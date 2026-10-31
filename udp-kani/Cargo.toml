@@ -1,0 +1,12 @@
+[package]
+name = "udp-kani"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust port of the Linux IPv4 UDP receive/send core (net/ipv4/udp.c) with Kani proofs"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
