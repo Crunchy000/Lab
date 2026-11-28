@@ -1,0 +1,10 @@
+[package]
+name = "hw"
+description = "The only crate in the kernel that contains `unsafe`: MMIO and three system-register reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

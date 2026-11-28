@@ -1,0 +1,18 @@
+[package]
+name = "kernel8"
+description = "Entry point binary: safe Rust, no #[no_mangle]"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kernel8"
+test = false
+bench = false
+
+[dependencies]
+unikernel = { path = "../unikernel" }
+
+[lints]
+workspace = true

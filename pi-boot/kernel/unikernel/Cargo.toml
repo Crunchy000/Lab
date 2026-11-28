@@ -1,0 +1,13 @@
+[package]
+name = "unikernel"
+description = "The unikernel itself, in safe Rust (#![forbid(unsafe_code)])"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hw = { path = "../hw" }
+
+[lints]
+workspace = true
