@@ -309,6 +309,14 @@ def inv_l2(st, ctx):
     )
 
 
+# Lemmas: proven where the path condition is still small, then added to
+# it, so later VCs can use them directly.
+LEMMAS = {
+    "header_ok": lambda st: HEADER_OK + [
+        st.x[2] == LEN, st.x[3] == BSS, st.x[4] == ENTRY, st.x[5] == CRC,
+        st.x[6] == STACK, st.x[7] == TOTAL, st.x[8] == SRC],
+}
+
 CUTS = {
     "in_el1": dict(kind="merge", inv=inv_in_el1,
                    havoc=["x9", "x10", "x19", "x20", "x21", "x22", "flags", "el"] + EL2_REGS),
@@ -360,6 +368,22 @@ DEBUG = os.environ.get("DEBUG")
 def DEBUG_TERMS(p):
     """Terms printed with a counterexample when DEBUG is set."""
     return [LEN, BSS, ENTRY, STACK, B, PART]
+
+
+def mentions_crc(e):
+    seen, stack = set(), [e]
+    while stack:
+        x = stack.pop()
+        if x.get_id() in seen:
+            continue
+        seen.add(x.get_id())
+        if z3.is_app(x) and x.decl().eq(CRC_RAW):
+            return True
+        if z3.is_quantifier(x):
+            stack.append(x.body())
+        else:
+            stack.extend(x.children())
+    return False
 
 
 class Failure(Exception):
@@ -439,6 +463,11 @@ class Prover:
                 ground.append(f)
         for f in pcond:
             flatten(f)
+        # Hypotheses about the CRC are expensive (the solver unfolds the
+        # recursive definition); drop them when the goal does not use it.
+        # Dropping hypotheses only weakens them, so this stays sound.
+        if not mentions_crc(goal):
+            ground = [g for g in ground if not mentions_crc(g)]
         def indices(e, out):
             seen = set()
             stack = [e]
@@ -450,6 +479,17 @@ class Prover:
                 if z3.is_select(x):
                     out.add(x.arg(1))
                 stack.extend(x.children())
+        # Goals about the CRC often follow by congruence alone. Try them with
+        # crc_raw uninterpreted first: valid for every function means valid
+        # for crc_raw, and it spares the solver unfolding the definition.
+        if mentions_crc(goal):
+            un = z3.Function("crc_any", sem.MEM, z3.BitVecSort(64), z3.BitVecSort(64), z3.BitVecSort(32))
+            sv = z3.Solver()
+            sv.set("timeout", 20000)
+            sv.add(*[z3.substitute_funs(g, (CRC_RAW, un(z3.Var(0, sem.MEM), z3.Var(1, z3.BitVecSort(64)), z3.Var(2, z3.BitVecSort(64))))) for g in ground])
+            sv.add(z3.Not(z3.substitute_funs(goal, (CRC_RAW, un(z3.Var(0, sem.MEM), z3.Var(1, z3.BitVecSort(64)), z3.Var(2, z3.BitVecSort(64)))))))
+            if sv.check() == z3.unsat:
+                return True
         # Many goals need no memory facts at all: try the ground part alone.
         sv = z3.Solver()
         sv.set("timeout", 20000)
@@ -569,6 +609,12 @@ class Prover:
                     work += self.at_cut(s, self.cut_at[s.pc])
                     break
                 s.skip_cut = False
+                lab = self.labels.get(s.pc)
+                if lab in LEMMAS and lab not in s.ctx:
+                    for i, f in enumerate(LEMMAS[lab](s)):
+                        self.prove(s.pcond, f, f"lemma {lab} ({i+1}) [path {'/'.join(s.path)}]")
+                        s.pcond.append(f)
+                    s.ctx[lab] = True
                 if s.pc in self.labels:
                     s.path.append(self.labels[s.pc])
                 if s.pc not in self.insns:

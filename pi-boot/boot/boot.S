@@ -164,6 +164,7 @@ in_el1:
         b.hi    halt
 
         // Copy len bytes to KERNEL_BASE.
+header_ok:
         mov     x9, #KERNEL_BASE
         mov     x11, #0
 copy_loop:

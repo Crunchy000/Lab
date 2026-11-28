@@ -30,7 +30,7 @@ for the Rust proofs.
 
 ```
 make              # build/kernel8.img
-make prove        # Z3 proof of the loader (about 4 minutes, 1008 VCs)
+make prove        # Z3 proof of the loader (about 2 minutes, 1024 VCs)
 make difftest     # semantics vs Unicorn
 make kani         # Kani proofs of the Rust crates
 make test         # host unit tests
@@ -134,8 +134,8 @@ or reaches the jump to the kernel. When it reaches the kernel:
 ### Checking that the checks can fail
 
 * The loader proof was run on two broken loaders. One had the
-  "image lies below the page tables" bounds check removed. It failed 4
-  VCs, starting with the copy loop's frame invariant: the copy could
+  "image lies below the page tables" bounds check removed. It failed
+  starting with the copy loop's frame invariant: the copy could
   overwrite its own source. The other mapped RAM as Device memory, and it
   failed the L2 page-table invariant.
 * `difftest.py` reports mismatches when sem.py's carry flag (`>=` changed
@@ -158,7 +158,9 @@ Be clear about the limits:
   quantified memory facts tractable, it instantiates them at the addresses
   each goal reads and solves a quantifier-free problem, falling back to
   Z3's own quantifier handling. Instances follow from the facts, so this
-  doesn't change what is proven. To check that the proof can fail, I ran
+  doesn't change what is proven. Likewise, goals about the CRC are first
+  tried with `crc_raw` uninterpreted: a goal that holds for every function
+  holds for `crc_raw`. To check that the proof can fail, I ran
   it on loaders with known bugs introduced, and it rejected them (see
   below).
 * **Not modeled:** caches and TLBs, beyond the order of maintenance
