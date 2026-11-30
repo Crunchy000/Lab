@@ -9,7 +9,6 @@
 //! the device itself (`svc #1` RECV/SEND) never calls it, so the two never
 //! compete for frames.
 
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -20,6 +19,7 @@ use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 
 use crate::arch;
 use crate::phy::VirtioNet;
+use crate::policy::{Budget, Grant, PortTable};
 
 /// Hard cap on sockets (including ones still closing): an app cannot use up
 /// the core's memory by opening sockets.
@@ -33,10 +33,11 @@ pub struct NetStack {
     pub dev: VirtioNet,
     iface: Interface,
     sockets: SocketSet<'static>,
-    count: usize,
+    /// Sockets in use against `MAX_SOCKETS` (verified arithmetic).
+    count: Budget,
     closing: Vec<SocketHandle>,
     /// TCP ports some process has bound: one owner per port, machine-wide.
-    ports: BTreeSet<u16>,
+    ports: PortTable,
 }
 
 impl NetStack {
@@ -49,7 +50,7 @@ impl NetStack {
             a.push(IpCidr::new(IpAddress::v4(OUR_IP[0], OUR_IP[1], OUR_IP[2], OUR_IP[3]), 24)).unwrap();
         });
         iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2)).unwrap();
-        NetStack { dev, iface, sockets: SocketSet::new(vec![]), count: 0, closing: Vec::new(), ports: BTreeSet::new() }
+        NetStack { dev, iface, sockets: SocketSet::new(vec![]), count: Budget::new(MAX_SOCKETS as u64), closing: Vec::new(), ports: PortTable::new() }
     }
 
     fn now() -> Instant {
@@ -64,7 +65,7 @@ impl NetStack {
             let h = self.closing[i];
             if matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed | tcp::State::TimeWait) {
                 self.sockets.remove(h);
-                self.count -= 1;
+                self.count.give(1);
                 self.closing.swap_remove(i);
             } else {
                 i += 1;
@@ -72,21 +73,24 @@ impl NetStack {
         }
     }
 
-    /// Claim a TCP port for the calling process; false if another process (or
-    /// this one) already holds it.
-    pub fn claim_port(&mut self, port: u16) -> bool {
-        self.ports.insert(port)
+    /// Claim a TCP port for process `owner` (see `policy::PortTable::claim`).
+    pub fn claim_port(&mut self, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
+        self.ports.claim(port, owner, allowed.is_some(), allowed.unwrap_or(&[]))
     }
 
-    pub fn release_port(&mut self, port: u16) {
-        self.ports.remove(&port);
+    pub fn release_port(&mut self, port: u16, owner: u8) {
+        self.ports.release(port, owner);
+    }
+
+    /// A process ended: it holds no port any more.
+    pub fn release_owner(&mut self, owner: u8) {
+        self.ports.release_owner(owner);
     }
 
     pub fn tcp_new(&mut self) -> Option<SocketHandle> {
-        if self.count >= MAX_SOCKETS {
+        if !self.count.take(1) {
             return None;
         }
-        self.count += 1;
         let rx = tcp::SocketBuffer::new(vec![0; BUF]);
         let tx = tcp::SocketBuffer::new(vec![0; BUF]);
         Some(self.sockets.add(tcp::Socket::new(rx, tx)))
@@ -100,7 +104,7 @@ impl NetStack {
     pub fn discard(&mut self, h: SocketHandle) {
         self.tcp(h).abort();
         self.sockets.remove(h);
-        self.count -= 1;
+        self.count.give(1);
     }
 
     /// Send FIN and drop the socket once the stack is done with it.

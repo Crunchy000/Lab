@@ -59,3 +59,6 @@ jobs:
 
       - name: Isolation core, two isolated processes at EL0, one attacked
         run: guest/procs.sh
+
+      - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
+        run: guest/tls.sh

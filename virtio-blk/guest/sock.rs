@@ -25,6 +25,7 @@ use smoltcp::wire::IpAddress;
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
 use crate::netstack::{NetStack, OUR_IP};
 use crate::vfs::{self, Vfs};
+use crate::policy::{self, Budget, Grant};
 use alloc::string::String;
 use crate::{arch, sys};
 
@@ -88,6 +89,8 @@ pub struct Fds {
     pub vfs: Vfs,
     /// If set, the only TCP ports this process may bind.
     allowed_ports: Option<Vec<u16>>,
+    /// Which process this is: the key under which the machine-wide port table records its ports.
+    owner: u8,
     /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
     waiting: Option<u64>,
 }
@@ -129,17 +132,23 @@ fn poll(net: &mut Option<NetStack>) {
 }
 
 impl Fds {
-    pub fn new(allowed_ports: Option<Vec<u16>>) -> Fds {
-        Fds { table: Vec::new(), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
+    pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
+        Fds { owner, table: Vec::new(), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
+    }
+
+    /// The table slot descriptor `fd` names, if it names one (verified bounds).
+    fn slot_of(&self, fd: i64) -> Option<usize> {
+        policy::fd_index(fd.checked_sub(3)?, self.table.len())
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
         let fd = Some(Fd { kind, nonblock });
-        if let Some(i) = self.table.iter().position(|e| e.is_none()) {
+        let used: Vec<bool> = self.table.iter().map(|e| e.is_some()).collect();
+        if let Some(i) = policy::first_free(&used) {
             self.table[i] = fd;
             return i as i64 + 3;
         }
-        if self.table.len() >= MAX_FDS {
+        if !(Budget { cap: MAX_FDS as u64, used: self.table.len() as u64 }).take(1) {
             return -EMFILE;
         }
         self.table.push(fd);
@@ -149,14 +158,12 @@ impl Fds {
     fn get(&mut self, fd: i64) -> Option<&mut Fd> {
         let mut fd = fd;
         for _ in 0..2 {
-            if let Some(Some(Fd { kind: Kind::Alias { to }, .. })) = self.table.get((fd.max(3) - 3) as usize).filter(|_| fd >= 3) {
+            if let Some(Some(Fd { kind: Kind::Alias { to }, .. })) = self.slot_of(fd).map(|i| &self.table[i]) {
                 fd = *to;
             }
         }
-        if fd < 3 {
-            return None;
-        }
-        self.table.get_mut((fd - 3) as usize).and_then(|e| e.as_mut()).filter(|f| !matches!(f.kind, Kind::Alias { .. }))
+        let i = self.slot_of(fd)?;
+        self.table[i].as_mut().filter(|f| !matches!(f.kind, Kind::Alias { .. }))
     }
 
     /// dup(2), F_DUPFD: a second descriptor for the same object.
@@ -168,7 +175,7 @@ impl Fds {
     }
 
     pub fn has(&self, fd: i64) -> bool {
-        fd >= 3 && self.table.get((fd - 3) as usize).map_or(false, |e| e.is_some())
+        self.slot_of(fd).is_some_and(|i| self.table[i].is_some())
     }
 
     /// The app is gone: give every socket back.
@@ -177,6 +184,10 @@ impl Fds {
             self.close(net, fd as i64 + 3);
         }
         self.table.clear();
+        // Backstop: whatever the descriptor bookkeeping missed, this process holds no port.
+        if let Some(n) = net.as_mut() {
+            n.release_owner(self.owner);
+        }
     }
 
     // ------------------------------------------------------------ sockets --
@@ -208,17 +219,19 @@ impl Fds {
             return -EADDRNOTAVAIL;
         }
         let Some(n) = net.as_mut() else { return -ENETDOWN };
-        if port != 0 && self.allowed_ports.as_ref().is_some_and(|a| !a.contains(&port)) {
-            return -EACCES; // this process is not allowed that port
-        }
         match self.get(fd).map(|f| &f.kind) {
             Some(Kind::Unbound { port: 0 }) => {}
             Some(Kind::Unbound { .. }) => return -EINVAL, // already bound
             Some(_) => return -EINVAL,
             None => return -EBADF,
         }
-        if port != 0 && !n.claim_port(port) {
-            return -EADDRINUSE;
+        if port != 0 {
+            match n.claim_port(port, self.owner, self.allowed_ports.as_deref()) {
+                Grant::Granted => {}
+                Grant::NotAllowed => return -EACCES, // this process may not use that port
+                Grant::InUse => return -EADDRINUSE,
+                Grant::Full => return -ENOMEM,
+            }
         }
         match self.get(fd) {
             None => -EBADF,
@@ -241,11 +254,18 @@ impl Fds {
         let fresh = port == 0;
         if fresh {
             // An ephemeral port nobody holds, and this process may use.
+            let mut tries = 0;
             loop {
                 port = self.next_port;
                 self.next_port = self.next_port.wrapping_add(1).max(49152);
-                if self.allowed_ports.as_ref().map_or(true, |a| a.contains(&port)) && n.claim_port(port) {
-                    break;
+                match n.claim_port(port, self.owner, self.allowed_ports.as_deref()) {
+                    Grant::Granted => break,
+                    Grant::Full => return -ENOMEM,
+                    _ => {}
+                }
+                tries += 1;
+                if tries >= 4096 {
+                    return -EADDRINUSE; // nothing it may use is free
                 }
             }
         }
@@ -256,7 +276,7 @@ impl Fds {
                     n.discard(h);
                 }
                 if fresh {
-                    n.release_port(port);
+                    n.release_port(port, self.owner);
                 }
                 return -ENOMEM;
             };
@@ -266,7 +286,7 @@ impl Fds {
                     n.discard(h);
                 }
                 if fresh {
-                    n.release_port(port);
+                    n.release_port(port, self.owner);
                 }
                 return -EADDRINUSE;
             }
@@ -298,7 +318,8 @@ impl Fds {
                 if addr != 0 && !sys::user_range(lenp, 4) {
                     return -EFAULT;
                 }
-                if self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Stream { .. })).count() >= MAX_STREAMS {
+                let streams = self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Stream { .. })).count();
+                if !(Budget { cap: MAX_STREAMS as u64, used: streams as u64 }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
                 }
                 let Some(spare) = n.tcp_new() else { return -ENOMEM };
@@ -557,7 +578,8 @@ impl Fds {
         if fd < 3 {
             return 0;
         }
-        let Some(slot) = self.table.get_mut((fd - 3) as usize) else { return -EBADF };
+        let Some(i) = self.slot_of(fd) else { return -EBADF };
+        let slot = &mut self.table[i];
         let Some(f) = slot.take() else { return -EBADF };
         match f.kind {
             Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h),
@@ -566,9 +588,9 @@ impl Fds {
                 for h in backlog {
                     n.discard(h);
                 }
-                n.release_port(port);
+                n.release_port(port, self.owner);
             }
-            Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port),
+            Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port, self.owner),
             _ => {}
         }
         poll(net);
@@ -856,8 +878,9 @@ impl Fds {
     }
 
     pub fn lseek(&mut self, fd: i64, off: i64, whence: u64) -> i64 {
-        let Fds { vfs, .. } = self;
-        let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = self.table.get_mut((fd - 3).max(0) as usize).and_then(|e| e.as_mut()) else {
+        let slot = self.slot_of(fd);
+        let Fds { vfs, table, .. } = self;
+        let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = slot.and_then(|i| table[i].as_mut()) else {
             return if self.has(fd) { -29 } else { -EBADF };
         };
         let base = match whence {
@@ -876,7 +899,7 @@ impl Fds {
     }
 
     pub fn fstat(&mut self, fd: i64, out: u64) -> i64 {
-        let (dir, size, p) = match self.table.get((fd - 3).max(0) as usize).and_then(|e| e.as_ref()).map(|f| &f.kind) {
+        let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table[i].as_ref()).map(|f| &f.kind) {
             Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
             Some(Kind::Dir { path, .. }) => (true, 0, path.clone()),
             Some(_) => (false, 0, String::from("/dev/socket")),
@@ -951,7 +974,7 @@ impl Fds {
     }
 
     pub fn ftruncate(&mut self, fd: i64, len: u64) -> i64 {
-        let Some(Fd { kind: Kind::File { path, write: true, .. }, .. }) = self.table.get((fd - 3).max(0) as usize).and_then(|e| e.as_ref()) else {
+        let Some(Fd { kind: Kind::File { path, write: true, .. }, .. }) = self.slot_of(fd).and_then(|i| self.table[i].as_ref()) else {
             return -EINVAL;
         };
         let p = path.clone();

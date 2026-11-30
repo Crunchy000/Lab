@@ -21,6 +21,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::policy::Budget;
+
 pub const BASE_ADDR: usize = 0x4600_0000;
 pub const BASE_MAX: usize = 0x0100_0000;
 pub const MAX_ENTRIES: usize = 64;
@@ -46,19 +48,9 @@ pub const O_DIRECTORY: u64 = 0x10000;
 /// Resolve `path` (absolute, or relative to `/`) without `.` or `..`.
 /// The result is always absolute and never climbs above the root.
 pub fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for c in path.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    let mut out = String::from("/");
-    out.push_str(&parts.join("/"));
-    out
+    let out = crate::policy::normalize(path.as_bytes());
+    // Whole components of a `str`, cut at ASCII '/', stay valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| String::from("/"))
 }
 
 fn parent(path: &str) -> &str {
@@ -140,12 +132,13 @@ pub struct Vfs {
     over: BTreeMap<String, Vec<u8>>,
     odirs: BTreeSet<String>,
     gone: BTreeSet<String>,
-    bytes: usize,
+    /// Bytes held by the overlay; every change goes through the verified `Budget`.
+    bytes: Budget,
 }
 
 impl Vfs {
     pub fn new() -> Vfs {
-        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), bytes: 0 }
+        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), bytes: Budget::new(MAX_BYTES as u64) }
     }
 
     fn is_gone(&self, path: &str) -> bool {
@@ -202,6 +195,11 @@ impl Vfs {
         self.over.len() + self.odirs.len()
     }
 
+    /// Whether one more file or directory fits (verified arithmetic).
+    fn entry_room(&self) -> bool {
+        Budget { cap: MAX_ENTRIES as u64, used: self.entries() as u64 }.take(1)
+    }
+
     /// Open (and maybe create or truncate) a file. Ok(true) if it is a directory.
     pub fn open(&mut self, path: &str, flags: u64) -> Result<bool, i64> {
         let write = flags & (O_WRONLY | O_RDWR) != 0;
@@ -233,7 +231,7 @@ impl Vfs {
                     Some(_) => return Err(ENOTDIR),
                     None => return Err(ENOENT),
                 }
-                if self.entries() >= MAX_ENTRIES {
+                if !self.entry_room() {
                     return Err(ENOSPC);
                 }
                 self.gone.remove(path);
@@ -249,13 +247,12 @@ impl Vfs {
             return Ok(());
         }
         let &(o, n) = self.base.files.get(path).ok_or(ENOENT)?;
-        if self.entries() >= MAX_ENTRIES {
+        if !self.entry_room() {
             return Err(ENOSPC);
         }
-        if self.bytes + n > MAX_BYTES {
+        if !self.bytes.take(n as u64) {
             return Err(ENOSPC);
         }
-        self.bytes += n;
         self.over.insert(String::from(path), archive()[o..o + n].to_vec());
         Ok(())
     }
@@ -266,13 +263,12 @@ impl Vfs {
         if len > MAX_FILE {
             return Err(EFBIG);
         }
-        let old = self.over.get(path).map_or(0, |d| d.len());
-        if len > old && self.bytes + (len - old) > MAX_BYTES {
+        let old = self.over.get(path).ok_or(ENOENT)?.len();
+        if !self.bytes.resize(old as u64, len as u64) {
             return Err(ENOSPC);
         }
         let d = self.over.get_mut(path).ok_or(ENOENT)?;
         d.resize(len, 0);
-        self.bytes = self.bytes - old + len;
         Ok(())
     }
 
@@ -282,14 +278,13 @@ impl Vfs {
         if end > MAX_FILE {
             return Err(EFBIG);
         }
-        let old = self.over.get(path).map_or(0, |d| d.len());
-        if end > old && self.bytes + (end - old) > MAX_BYTES {
+        let old = self.over.get(path).ok_or(ENOENT)?.len();
+        if end > old && !self.bytes.resize(old as u64, end as u64) {
             return Err(ENOSPC);
         }
         let d = self.over.get_mut(path).ok_or(ENOENT)?;
         if end > old {
             d.resize(end, 0);
-            self.bytes += end - old;
         }
         d[off as usize..end].copy_from_slice(data);
         Ok(data.len())
@@ -304,7 +299,7 @@ impl Vfs {
             Some(_) => return Err(ENOTDIR),
             None => return Err(ENOENT),
         }
-        if self.entries() >= MAX_ENTRIES {
+        if !self.entry_room() {
             return Err(ENOSPC);
         }
         self.gone.remove(path);
@@ -325,7 +320,7 @@ impl Vfs {
             return Err(ENOTEMPTY);
         }
         if let Some(d) = self.over.remove(path) {
-            self.bytes -= d.len();
+            self.bytes.give(d.len() as u64);
         }
         self.odirs.remove(path);
         if self.base.files.contains_key(path) || self.base.dirs.contains(path) {

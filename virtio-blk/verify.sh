@@ -49,3 +49,6 @@ guest/web.sh
 
 echo "== isolation core: two isolated processes, one attacked (aarch64) =="
 guest/procs.sh
+
+echo '== TLS with ALPN, terminated inside the isolated process =='
+guest/tls.sh

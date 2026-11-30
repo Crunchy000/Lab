@@ -18,10 +18,16 @@ under QEMU and checked from the host; "trusted" means assumed.
 | The virtio queues are memory safe: no descriptor is reused while the device owns it, chains are well formed, a hostile device's used-ring entries are refused | `src/virtq.rs` |
 | The virtio 1.2 initialisation sequence is followed in order; the device is only used after DRIVER_OK | `src/hw.rs`, `src/blk.rs`, `src/net.rs`, `src/rng.rs` |
 | The entropy device only ever writes inside the buffer it was given, and a length it makes up is rejected | `src/rng.rs` |
+| **Paths.** Every path the filesystem sees is absolute, with no `.`, no `..` and no empty component, whatever the app sends (so it cannot name anything outside the one root, and `..` at the root stays there) | `src/policy.rs`: `normalize`, `canon` |
+| **Caps.** The overlay's byte and entry counts, a process's descriptors and streams, and the machine's sockets can never be pushed over their cap (no overflow, no underflow, a failed request changes nothing, give-backs are exact) | `policy.rs`: `Budget` |
+| **Descriptors.** Any number the app passes as a file descriptor either names a slot inside the table or is refused; allocation hands out the lowest free slot | `policy.rs`: `fd_index`, `first_free` |
+| **Ports.** One owner per TCP port, machine-wide; a port outside a process's allow-list is never granted; a process can release only its own ports | `policy.rs`: `PortTable::claim`, `release` |
+| **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 40 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 52 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
-range check, a descriptor freed twice, ...). Verus must reject every one, and
+range check, a descriptor freed twice, a port granted outside the allow-list,
+a `..` left in a path, a file allowed to grow past the cap, ...). Verus must reject every one, and
 does.
 
 ## Tested from the host (QEMU `-M virt`)
@@ -35,6 +41,7 @@ does.
 | Two processes have separate memory (the same variable at the same address holds different values), separate overlay filesystems, and separate ports | `guest/procs.sh` |
 | A restart gives the process a pristine filesystem and no leftover sockets | `guest/web.sh` |
 | The filesystem refuses over-size files and floods, and a path cannot climb above the root | `guest/linux.sh` |
+| The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
 ## Trusted (not proven)
 
@@ -44,9 +51,16 @@ does.
 * The scheduler, the context switch, the code that installs the tables and
   switches `TTBR0`, and exception-vector assembly. The tables are proven; the
   code that loads them is not.
-* The TCP/IP stack (smoltcp), the socket and epoll layer, the filesystem layer
-  and the Linux syscall dispatch. Every pointer they receive goes through the
-  verified checks, but their logic is tested, not proven.
+* The TCP/IP stack (smoltcp) and, today, it runs inside the core: a bug there
+  is a bug in the core. (Planned: shrink the core to a verified UDP/IP layer
+  and move transport protocols into each process.)
+* The glue that calls the verified policy: that every file change, every
+  descriptor and every port goes through `policy.rs` is checked by tests and
+  planted bugs, not proven. The socket, epoll and filesystem logic around the
+  policy, and the Linux syscall dispatch, are tested, not proven. Every
+  pointer they receive goes through the verified checks.
+* TLS (rustls with a pure-Rust provider) runs at EL0, so a flaw in it harms
+  only that process, but it is not verified.
 * QEMU, and the virtual hardware it provides.
 * **Side channels.** Speculative execution (Spectre-style) is outside the
   proofs.
