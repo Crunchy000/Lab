@@ -1,0 +1,42 @@
+name: verus-multicore
+
+on:
+  push:
+    paths:
+      - "verus-multicore/**"
+      - ".github/workflows/verus-multicore.yml"
+  pull_request:
+    paths:
+      - "verus-multicore/**"
+      - ".github/workflows/verus-multicore.yml"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: verus-multicore
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Verus release
+        uses: actions/cache@v4
+        with:
+          path: verus-multicore/.verus
+          key: verus-${{ hashFiles('verus-multicore/tools/get-verus.sh') }}
+
+      - name: Install Verus + its Rust toolchain
+        run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
+
+      - name: Verify proofs
+        run: ./verify.sh --verify
+
+      - name: Mutation check (every injected bug must be rejected)
+        run: python3 tests/mutants.py "$VERUS"
+
+      - name: Build and run on all cores
+        env:
+          LANES: "2"
+          ITEMS: "20000000"
+        run: ./verify.sh
