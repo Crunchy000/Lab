@@ -1,5 +1,10 @@
 # virtio-blk (and virtio-net)
 
+**Try it:** `./demo.sh` runs the proofs, a real tokio + hyper server at EL0
+answering HTTP/1.1 and HTTP/2, and two isolated processes with one attacked.
+[ASSURANCE.md](ASSURANCE.md) says what is proven, what is tested and what is
+trusted.
+
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
 virtual machines** (QEMU `-M virt`) and drive QEMU's real devices over
