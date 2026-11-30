@@ -9,6 +9,7 @@
 //! the device itself (`svc #1` RECV/SEND) never calls it, so the two never
 //! compete for frames.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -34,6 +35,8 @@ pub struct NetStack {
     sockets: SocketSet<'static>,
     count: usize,
     closing: Vec<SocketHandle>,
+    /// TCP ports some process has bound: one owner per port, machine-wide.
+    ports: BTreeSet<u16>,
 }
 
 impl NetStack {
@@ -46,7 +49,7 @@ impl NetStack {
             a.push(IpCidr::new(IpAddress::v4(OUR_IP[0], OUR_IP[1], OUR_IP[2], OUR_IP[3]), 24)).unwrap();
         });
         iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2)).unwrap();
-        NetStack { dev, iface, sockets: SocketSet::new(vec![]), count: 0, closing: Vec::new() }
+        NetStack { dev, iface, sockets: SocketSet::new(vec![]), count: 0, closing: Vec::new(), ports: BTreeSet::new() }
     }
 
     fn now() -> Instant {
@@ -67,6 +70,16 @@ impl NetStack {
                 i += 1;
             }
         }
+    }
+
+    /// Claim a TCP port for the calling process; false if another process (or
+    /// this one) already holds it.
+    pub fn claim_port(&mut self, port: u16) -> bool {
+        self.ports.insert(port)
+    }
+
+    pub fn release_port(&mut self, port: u16) {
+        self.ports.remove(&port);
     }
 
     pub fn tcp_new(&mut self) -> Option<SocketHandle> {

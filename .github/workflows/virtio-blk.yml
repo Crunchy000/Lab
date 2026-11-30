@@ -56,3 +56,6 @@ jobs:
 
       - name: Isolation core, a tokio HTTP server at EL0 attacked from the host
         run: guest/web.sh
+
+      - name: Isolation core, two isolated processes at EL0, one attacked
+        run: guest/procs.sh

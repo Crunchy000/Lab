@@ -6,7 +6,9 @@
 //!
 //! Routes: / and /big (a 256 KiB body), /panic, /attack (reads core memory),
 //! /attack-syscalls (bad pointers, each must fail EFAULT), /scratch (a
-//! counter in the ephemeral overlay), /hang, /quit.
+//! counter in the ephemeral overlay), /poke and /peek (a counter in this
+//! process's memory), /bind-other and /bind-self, /attack-other, /hang, /quit.
+//! The port is the first argument (default 8080).
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +46,11 @@ fn raw_syscall_efault() -> String {
 struct State {
     hits: AtomicU64,
     quit: Notify,
+    port: u16,
 }
+
+/// Lives in this process's own memory: another process has its own copy.
+static POKES: AtomicU64 = AtomicU64::new(0);
 
 async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let hits = st.hits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -55,7 +61,23 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
                 Version::HTTP_2 => "HTTP/2",
                 _ => "HTTP/1.1",
             };
-            format!("Hello from tokio and hyper at EL0 under the verified core\nprotocol: {v}\nrequests: {hits}\n").into_bytes()
+            format!("Hello from tokio and hyper at EL0 under the verified core\nprotocol: {v}\nport: {}\nrequests: {hits}\n", st.port).into_bytes()
+        }
+        "/poke" => format!("pokes: {}\n", POKES.fetch_add(1, Ordering::Relaxed) + 1).into_bytes(),
+        "/peek" => format!("pokes: {}\n", POKES.load(Ordering::Relaxed)).into_bytes(),
+        // Bind a port: another process's, or our own again.
+        "/bind-other" | "/bind-self" => {
+            let port = if path == "/bind-self" { st.port } else if st.port == 8080 { 8081 } else { 8080 };
+            let r = match std::net::TcpListener::bind(("0.0.0.0", port)) {
+                Ok(_) => String::from("bound"),
+                Err(e) => format!("refused: errno {}", e.raw_os_error().unwrap_or(0)),
+            };
+            format!("bind {port}: {r}\n").into_bytes()
+        }
+        // The physical memory where another process lives is not in our address space.
+        "/attack-other" => {
+            let v = unsafe { std::ptr::read_volatile(0x4c00_0000 as *const u8) };
+            format!("read another process's memory: {v}\n").into_bytes()
         }
         "/scratch" => {
             // Scratch space is the ephemeral overlay: it starts empty on every run.
@@ -87,9 +109,10 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let l = TcpListener::bind("0.0.0.0:8080").await.unwrap();
+        let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(8080);
+        let l = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
         println!("web: tokio+hyper listening on {} (HTTP/1.1 and h2c)", l.local_addr().unwrap());
-        let st = Arc::new(State { hits: AtomicU64::new(0), quit: Notify::new() });
+        let st = Arc::new(State { hits: AtomicU64::new(0), quit: Notify::new(), port });
         loop {
             tokio::select! {
                 _ = st.quit.notified() => {

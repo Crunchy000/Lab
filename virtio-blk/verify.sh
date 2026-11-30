@@ -46,3 +46,6 @@ guest/linux.sh
 
 echo "== isolation core: a tokio HTTP server at EL0, attacked from the host =="
 guest/web.sh
+
+echo "== isolation core: two isolated processes, one attacked (aarch64) =="
+guest/procs.sh

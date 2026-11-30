@@ -37,7 +37,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 34 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 37 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -109,7 +109,7 @@ Result: `verified: 99  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 34 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 37 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -158,6 +158,7 @@ guest/httpd.sh             # picoserve guest
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
+guest/procs.sh             # two such processes, isolated from each other, one attacked
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -498,3 +499,50 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Not done.** `rename`, symlinks, `mmap` of files, permissions, a writable
   persistent volume. Open files are tracked by path, so deleting a file under
   an open descriptor makes later reads fail rather than keeping the data.
+
+## Several isolated processes (`guest/core.rs`, `src/mmu.rs`)
+
+The core runs up to four programs at EL0, each in its own address space.
+
+* **Memory (verified).** Every process sees the same virtual window
+  (`0x4800_0000..0x4c00_0000`), but the window of process `k` maps its own
+  64 MiB of physical memory, `APP_PHYS0 + k * APP_SIZE`. Each process has its
+  own pair of page tables built by the verified `mmu::build(l2_addr, pb)`.
+  `lemma_isolated` proves, for every one of the 2^32 virtual addresses, that a
+  process reaches only its own region and nothing in the core or the device
+  window; `lemma_procs_disjoint` proves the regions of different processes do
+  not overlap; `lemma_no_cross_process` puts the two together: *with
+  process p's tables, nothing EL0 can read, write or execute lies in the
+  region of any other process q*. Three more planted bugs (a window that
+  ignores its region, overlapping regions, a misaligned base) are rejected,
+  37 in all. The core reaches a process's memory through that process's own
+  tables (`activate(k)` switches `TTBR0`), so `sys.rs` is unchanged.
+* **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
+  process would block (`epoll_wait` with nothing ready sleeps and is retried).
+  The watchdog counts a process's own CPU time without a syscall (3 s), so a
+  process that spins is restarted without the others noticing. A fault, panic
+  or hang restarts only that process; the others keep their memory and their
+  connections.
+* **Network.** One TCP/IP stack in the core, one owner per TCP port: binding
+  a port another process holds fails with `EADDRINUSE`. A process may be
+  limited to certain ports (`net=8080` in its command line; anything else is
+  `EACCES`), and each process has a cap on its open connections on top of the
+  machine-wide cap.
+* **Files.** Each process has its own overlay on the shared read-only base
+  image; neither can name the other's files.
+* **Setup.** Process `k`'s ELF is staged at `0x4700_0000 + k * 0x40_0000` and
+  its command line (NUL-terminated text, optional leading `net=PORTS`) at
+  `0x46ff_0000 + k * 0x1000`. Each process needs 64 MiB of RAM at
+  `0x4800_0000 + k * 64 MiB`; `-m 256M` fits two, `-m 512M` four.
+* **Test (`guest/procs.sh`).** Two copies of the tokio + hyper server. From
+  the host: the same static variable at the same address holds different
+  values in each; their `/tmp` overlays differ; each refuses the other's
+  port; and after a panic, a read of core memory, a read of the other
+  process's physical memory and a hang in one, only that one restarts
+  while the other keeps answering and keeps its state.
+* **Not done.** A blocking `accept`/`recv` on a blocking socket still runs the
+  stack inside the core until it returns (tokio uses non-blocking sockets and
+  `epoll`); processes share one IP address, so there is no per-process IP or
+  NAT; processes share the read-only base image; the scheduler and the
+  per-process tables' *installation* are unverified (only the tables they
+  install are proven).

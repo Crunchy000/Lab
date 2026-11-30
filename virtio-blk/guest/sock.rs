@@ -29,6 +29,7 @@ use alloc::string::String;
 use crate::{arch, sys};
 
 const EEXIST: i64 = 17;
+const EACCES: i64 = 13;
 const EMFILE: i64 = 24;
 const EPIPE: i64 = 32;
 const EPROTONOSUPPORT: i64 = 93;
@@ -50,6 +51,8 @@ const EPOLLET: u32 = 1 << 31;
 const O_NONBLOCK: u64 = 0x800;
 const MAX_FDS: usize = 64;
 const BACKLOG: usize = 4;
+/// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`).
+const MAX_STREAMS: usize = 12;
 const IO_MAX: u64 = 1 << 20;
 
 #[derive(Clone, Copy)]
@@ -83,6 +86,10 @@ pub struct Fds {
     next_port: u16,
     /// The container's files: base image plus this run's overlay.
     pub vfs: Vfs,
+    /// If set, the only TCP ports this process may bind.
+    allowed_ports: Option<Vec<u16>>,
+    /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
+    waiting: Option<u64>,
 }
 
 fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -122,8 +129,8 @@ fn poll(net: &mut Option<NetStack>) {
 }
 
 impl Fds {
-    pub fn new() -> Fds {
-        Fds { table: Vec::new(), next_port: 49152, vfs: Vfs::new() }
+    pub fn new(allowed_ports: Option<Vec<u16>>) -> Fds {
+        Fds { table: Vec::new(), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
@@ -187,7 +194,7 @@ impl Fds {
         self.alloc(Kind::Unbound { port: 0 }, ty & O_NONBLOCK != 0)
     }
 
-    pub fn bind(&mut self, fd: i64, addr: u64, len: u64) -> i64 {
+    pub fn bind(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, len: u64) -> i64 {
         if len < 16 {
             return -EINVAL;
         }
@@ -200,9 +207,17 @@ impl Fds {
         if ip != [0; 4] && ip != OUR_IP {
             return -EADDRNOTAVAIL;
         }
-        if port != 0
-            && self.table.iter().flatten().any(|f| matches!(&f.kind, Kind::Listener { port: p, .. } | Kind::Unbound { port: p } if *p == port))
-        {
+        let Some(n) = net.as_mut() else { return -ENETDOWN };
+        if port != 0 && self.allowed_ports.as_ref().is_some_and(|a| !a.contains(&port)) {
+            return -EACCES; // this process is not allowed that port
+        }
+        match self.get(fd).map(|f| &f.kind) {
+            Some(Kind::Unbound { port: 0 }) => {}
+            Some(Kind::Unbound { .. }) => return -EINVAL, // already bound
+            Some(_) => return -EINVAL,
+            None => return -EBADF,
+        }
+        if port != 0 && !n.claim_port(port) {
             return -EADDRINUSE;
         }
         match self.get(fd) {
@@ -223,9 +238,16 @@ impl Fds {
             Some(Fd { kind: Kind::Listener { .. }, .. }) => return 0,
             Some(_) => return -EINVAL,
         };
-        if port == 0 {
-            port = self.next_port;
-            self.next_port = self.next_port.wrapping_add(1).max(49152);
+        let fresh = port == 0;
+        if fresh {
+            // An ephemeral port nobody holds, and this process may use.
+            loop {
+                port = self.next_port;
+                self.next_port = self.next_port.wrapping_add(1).max(49152);
+                if self.allowed_ports.as_ref().map_or(true, |a| a.contains(&port)) && n.claim_port(port) {
+                    break;
+                }
+            }
         }
         let mut backlog = Vec::new();
         for _ in 0..BACKLOG {
@@ -233,12 +255,18 @@ impl Fds {
                 for h in backlog {
                     n.discard(h);
                 }
+                if fresh {
+                    n.release_port(port);
+                }
                 return -ENOMEM;
             };
             if n.tcp(h).listen(port).is_err() {
                 n.discard(h);
                 for h in backlog {
                     n.discard(h);
+                }
+                if fresh {
+                    n.release_port(port);
                 }
                 return -EADDRINUSE;
             }
@@ -269,6 +297,9 @@ impl Fds {
                 }
                 if addr != 0 && !sys::user_range(lenp, 4) {
                     return -EFAULT;
+                }
+                if self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Stream { .. })).count() >= MAX_STREAMS {
+                    return -EMFILE; // this process's share of the sockets is used up
                 }
                 let Some(spare) = n.tcp_new() else { return -ENOMEM };
                 let (port, h) = match self.get(fd).map(|f| &mut f.kind) {
@@ -530,12 +561,14 @@ impl Fds {
         let Some(f) = slot.take() else { return -EBADF };
         match f.kind {
             Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h),
-            Kind::Listener { backlog, .. } => {
+            Kind::Listener { backlog, port, .. } => {
                 let n = net.as_mut().unwrap();
                 for h in backlog {
                     n.discard(h);
                 }
+                n.release_port(port);
             }
+            Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port),
             _ => {}
         }
         poll(net);
@@ -660,8 +693,13 @@ impl Fds {
         if !sys::user_range(evp, max * 16) {
             return -EFAULT;
         }
-        let deadline = (timeout_ms >= 0).then(|| arch::now_us() + timeout_ms as u64 * 1000);
-        loop {
+        // Asleep already? Keep the deadline from the first call.
+        let deadline = match self.waiting {
+            Some(d) => d,
+            None if timeout_ms >= 0 => arch::now_us() + timeout_ms as u64 * 1000,
+            None => u64::MAX,
+        };
+        {
             poll(net);
             let ints = match self.get(epfd) {
                 Some(Fd { kind: Kind::Epoll { interest }, .. }) => interest.clone(),
@@ -682,12 +720,16 @@ impl Fds {
                 }
             }
             if !out.is_empty() {
+                self.waiting = None;
                 return if sys::write_user(evp, out.len() as u64, &out) { (out.len() / 16) as i64 } else { -EFAULT };
             }
-            if deadline.map_or(false, |d| arch::now_us() >= d) || timeout_ms == 0 {
+            if timeout_ms == 0 || (deadline != u64::MAX && arch::now_us() >= deadline) {
+                self.waiting = None;
                 return 0;
             }
-            core::hint::spin_loop();
+            // Nothing yet: sleep. The core runs other processes and retries.
+            self.waiting = Some(deadline);
+            crate::linux::YIELD
         }
     }
 }
