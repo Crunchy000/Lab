@@ -1,8 +1,10 @@
 # virtio-blk
 
 A virtio-blk driver written in safe Rust and formally verified with
-[Verus](https://github.com/verus-lang/verus). It is tested against QEMU's real
-virtio-blk device.
+[Verus](https://github.com/verus-lang/verus). It runs **inside aarch64 and
+x86_64 virtual machines** and drives QEMU's real virtio-blk device. The same
+verified source is built once with Verus for the proofs and once as a
+bare-metal guest for each architecture.
 
 The split virtqueue at the centre of virtio is a pair of lock-free rings in
 memory that the driver and the device share. So this is the SPSC ring from
@@ -21,8 +23,10 @@ only read the other side's half:
 |---|---|---|
 | `src/virtq.rs` | ~780 | **Verified** split virtqueue: descriptor allocation, chain building, publishing, completions |
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
-| `src/hw.rs` | ~720 | **Trusted** boundary: typed access to shared memory and registers, with specs (the transport code is ~170 lines of it) |
-| `src/test.rs` | ~180 | Unverified test harness that runs against QEMU |
+| `src/hw.rs` | ~860 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
+| `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
+| `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
+| `guest/` | ~300 | Bare-metal VM guests: per-arch boot, console and exit, plus a heap |
 | `tests/mutants.py` | | Plants 15 bugs and requires Verus to reject each one |
 
 ## What is proven
@@ -94,50 +98,76 @@ Verus to reject each one with a verification error:
 | init | FEATURES_OK not re-read before the queue is set up |
 | init | driver accepts a feature the device did not offer |
 
-## Testing in QEMU
+## Running in VMs
 
 ```sh
-./verify.sh            # verify, build, run against QEMU
-./verify.sh --verify   # proofs only
+./verify.sh                # proofs, host test, aarch64 guest, x86_64 guest
+./verify.sh --verify       # proofs only
+guest/run.sh aarch64       # one guest
+guest/run.sh x86_64
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
-The test starts `qemu-system-aarch64 -M virt` with one `virtio-blk-device`
-(virtio-mmio, modern) backed by a 2 MiB image, and drives it through QEMU's
-**qtest** port. Every guest-memory and MMIO access the driver makes becomes a
-command on that socket, so the driver runs as a normal host program while
-QEMU's real device model does the I/O. It uses the qtest accelerator when the
-QEMU build has one and otherwise TCG with the CPU stopped (`-S`), which is what
-Ubuntu's QEMU needs; `QEMU_ACCEL=tcg` forces the second. The test:
+| Guest | Machine | Transport | Console / exit | Barriers |
+|---|---|---|---|---|
+| aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`) | PL011, semihosting | `dmb oshst` / `dmb oshld` |
+| x86_64 | QEMU `-M microvm` | virtio-mmio (24 slots at `0xfeb0_0000`) | COM1, `isa-debug-exit` | compiler fence (x86 is TSO) |
 
-1. finds the device by scanning the 32 virtio-mmio slots, initializes it, and
+`guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
+and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
+spec, proof and ghost item erased (vstd with `default-features = false`), so
+the guest runs exactly the exec code Verus verified. Everything that differs
+between the two architectures is outside the verified code:
+
+* `guest/arch/aarch64.rs`: entry at EL1, FP enabled, stack and BSS set up, PL011, semihosting exit.
+* `guest/arch/x86_64.rs`: a PVH ELF note so QEMU enters at `_start32`, identity-mapped 4 GiB with 2 MiB pages, a switch to long mode, COM1, and `isa-debug-exit`.
+* `src/hw.rs`: `wmb`/`rmb` per architecture, and each machine's virtio-mmio window and DMA region.
+
+Both guests use virtio-mmio, so one transport serves both. On x86_64,
+`microvm` provides virtio-mmio, which avoids a PCI transport for now.
+
+Each guest runs `src/scenario.rs`:
+
+1. finds the device by scanning the virtio-mmio slots, initializes it, and
    checks the capacity
 2. checks that out-of-range requests are refused before the device sees them
-3. reads the whole disk with 5 requests in flight (5 × 3 descriptors in a
-   16-entry queue) and compares it byte for byte with the image
-4. writes a new pattern over the whole disk, reads it back, and checks the host
-   image file too
-5. plays a misbehaving device by writing bogus used-ring entries over qtest
-   (an id of 999, a duplicate completion, a `used.idx` jump of 1000) and checks
-   that each is detected, the queue is fenced off, and nothing panics
+3. reads the whole 2 MiB disk with 5 requests in flight (5 × 3 descriptors in
+   a 16-entry queue) and compares it byte for byte with the expected pattern
+4. writes a new pattern over the whole disk and reads it back
+5. plays a misbehaving device by writing bogus used-ring entries (an id of 999,
+   a duplicate completion, a `used.idx` jump of 1000) and checks that each is
+   detected, the queue is fenced off, and nothing panics
 6. resets the device and checks that it works again
 
+The guest then exits QEMU, and `guest/run.sh` checks from the host that the
+disk image holds what the guest wrote:
+
 ```
+guest: verified virtio-blk driver, running inside the VM
 ok    device up: virtio-mmio v2 block device, 4096 sectors, queue size 16
 ok    out-of-range requests refused
 ok    read all 4096 sectors, 5 requests in flight, matches image
 ok    wrote all sectors and read them back
-ok    host-side disk image matches
 ok    misbehaving device detected, queue fenced off: used id 999 in a 16-entry queue
 ok    misbehaving device detected, queue fenced off: same request completed twice
 ok    misbehaving device detected, queue fenced off: used.idx jumps by 1000
 ok    device reset and reused after the faults
-all QEMU tests passed
+guest: all tests passed
+ok    host-side disk image matches what the x86_64 guest wrote
 ```
 
-CI (`.github/workflows/virtio-blk.yml`) runs the proofs, the mutation check
-and the QEMU test. It uses the same pinned Verus weekly release as
-`verus-multicore`.
+### Host test over qtest
+
+`./verify.sh --host` runs the same scenario from the host. It starts
+`qemu-system-aarch64 -M virt` and drives the device through QEMU's **qtest**
+port, so every guest-memory and MMIO access becomes a command on a socket. This
+is the fastest way to iterate on the driver. It uses the qtest accelerator when
+the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
+what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
+
+CI (`.github/workflows/virtio-blk.yml`) runs the proofs, the mutation check,
+the host test and both guests. It uses the same pinned Verus weekly release
+as `verus-multicore`.
 
 ## Trust boundary and assumptions
 
@@ -151,10 +181,11 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   head in the used ring. That is the virtio contract. A device that keeps
   reading after reporting completion is out of spec, and the proofs do not
   cover it.
-* **Ordering.** qtest executes accesses in program order. On real hardware,
-  `VqMem::publish` needs a write barrier (`dmb ishst` on AArch64) before the
-  `avail.idx` store, and that is the only change needed there. The proof already
-  guarantees that the chain is complete *in program order* before that store.
+* **Ordering.** The proof guarantees that a chain is complete *in program
+  order* before the `avail.idx` store. `Bus::wmb` (in `publish`) and `Bus::rmb`
+  (between reading `used.idx` and the element) carry that order to the device:
+  `dmb` on aarch64, a compiler fence on x86_64, and nothing over qtest, which
+  is ordered already.
 * **DMA buffer contents.** `DmaBuf::bytes` is the driver's view. It assumes the
   device writes only to buffers marked device-writable, while it holds them.
   The driver's memory safety does not depend on this, because bytes the driver
@@ -162,14 +193,16 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 * **Avail-slot reuse.** The driver overwrites `avail.ring[idx % size]` when it
   wraps. With at most `size` chains in flight, a correct device has consumed
   that slot by then (the standard virtio argument). This is not modelled.
-* **Raw access for tests.** The qtest plumbing is plain Rust outside `verus!`,
-  so verified code cannot call it.
+* **Raw access.** The `Bus` primitives (volatile MMIO in the guest, qtest on
+  the host) are plain Rust outside `verus!`, so verified code cannot call them.
+* **Erasure.** The guest build trusts Verus's ghost-code erasure under plain
+  `rustc`, which is also how Verus itself compiles verified crates.
 
 ## Not done yet
 
-* **Bare metal.** The driver runs on the host through qtest. Running it inside
-  the `pi-boot` unikernel needs the `hw.rs` bodies as volatile MMIO plus a
-  `no_std` build of the Verus-erased code.
+* **virtio-pci.** Needed for x86_64 `q35`/`pc` machines and for most clouds.
+  It is a new `Mmio`-style transport that finds its registers through PCI
+  capabilities. The virtqueue and blk layers would not change.
 * **Interrupts.** The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
 * **virtio-net.** It would reuse `VirtQueue` as is: one receive queue and one
   transmit queue.

@@ -34,6 +34,7 @@
 #![allow(unused_imports)]
 
 use crate::hw::*;
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Verify all proofs, then build the driver and run it against QEMU's virtio-blk.
-#   ./verify.sh            verify + build + QEMU test
+# Verify all proofs, then run the driver against QEMU's virtio-blk device:
+# from the host over qtest, then inside aarch64 and x86_64 VM guests.
+#   ./verify.sh            verify + host test + both guests
 #   ./verify.sh --verify   proofs only
-# Needs qemu-system-aarch64 on PATH (or QEMU=/path/to/it) for the test.
+#   ./verify.sh --host     verify + host test only
+# Needs qemu-system-aarch64 and qemu-system-x86_64 on PATH.
 set -euo pipefail
 cd "$(dirname "$0")"
 VERUS="${VERUS:-$(tools/get-verus.sh)}"
@@ -26,3 +28,9 @@ mkdir -p target
 
 echo "== testing against QEMU virtio-blk (qemu-system-aarch64 -M virt, qtest) =="
 ./target/virtio-blk-test
+[[ "${1:-}" == "--host" ]] && exit 0
+
+for arch in aarch64 x86_64; do
+  echo "== testing inside a $arch VM guest =="
+  guest/run.sh "$arch"
+done

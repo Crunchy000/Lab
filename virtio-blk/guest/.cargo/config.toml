@@ -1,0 +1,6 @@
+[build]
+target = "aarch64-unknown-none"
+
+[target.x86_64-unknown-none]
+# Fixed load address: no PIE, no runtime relocation.
+rustflags = ["-C", "relocation-model=static"]
