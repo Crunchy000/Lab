@@ -9,7 +9,8 @@ dest="$here/.verus/$VERUS_VERSION"
 bin="$dest/verus-x86-linux/verus"
 if [[ ! -x "$bin" ]]; then
   mkdir -p "$dest"
-  url="https://github.com/verus-lang/verus/releases/download/release/rolling/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+  # Use the weekly release, not "rolling/": rolling builds are pruned after a few days.
+  url="https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
   echo "downloading $url" >&2
   curl -fsSL --retry 4 -o "$dest/verus.zip" "$url"
   unzip -q -o "$dest/verus.zip" -d "$dest"

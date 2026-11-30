@@ -26,6 +26,7 @@ use vstd::thread::{spawn, JoinHandle};
 pub mod bench;
 pub mod ro_table;
 pub mod spsc;
+pub mod workq;
 
 use ro_table::{popcount, PopTable};
 use spsc::{channel, fifo_lemma, Consumer, Producer};
@@ -365,6 +366,7 @@ fn exit_with(ok: bool) {
 fn run_checks(cfg: &Config, total: &Vec<u64>) {
     bench::check_against_reference(cfg.lanes, cfg.items, total);
     bench::compare(cfg.items, cfg.cap, cfg.batch);
+    bench::balance_demo();
 }
 
 fn main() {

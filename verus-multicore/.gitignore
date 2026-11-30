@@ -1,3 +1,4 @@
 /.verus/
 /target/
 /target.verify.*
+/*.long-type-*.txt
