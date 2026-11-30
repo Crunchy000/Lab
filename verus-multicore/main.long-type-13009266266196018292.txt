@@ -1,1 +1,0 @@
-(vstd::prelude::Ghost<vstd::map::Map<vstd::prelude::nat, vstd::cell::pcell_maybe_uninit::PointsTo<u64>>>, vstd::prelude::Tracked<vstd::map::Map<vstd::prelude::nat, vstd::cell::pcell_maybe_uninit::PointsTo<u64>>>, vstd::prelude::Tracked<workq::WorkQ::__verus_sm_private_structs::workers>)
