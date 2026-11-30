@@ -102,6 +102,7 @@ pub enum Completion {
 }
 
 pub enum InitErr {
+    NotABlockDevice,
     NoVersion1,
     FeaturesRejected,
     QueueTooSmall,
@@ -149,6 +150,9 @@ impl BlkDev {
             r matches Ok(d) ==> d.wf() && forall|i: int| 0 <= i < d.pending().len() ==> d.pending()[i] is None,
     {
         let mut transport = transport;
+        if transport.get_device_id() != BLK_DEVICE {
+            return Err(InitErr::NotABlockDevice);
+        }
         transport.reset(bus);
         transport.add_status(bus, ACKNOWLEDGE);
         transport.add_status(bus, DRIVER);
@@ -174,7 +178,7 @@ impl BlkDev {
             transport.add_status(bus, FAILED);
             return Err(InitErr::FeaturesRejected);
         }
-        let qmax = transport.read_queue_max(bus);
+        let qmax = transport.read_queue_max(bus, 0);
         if qmax < QSIZE as u32 {
             transport.add_status(bus, FAILED);
             return Err(InitErr::QueueTooSmall);
@@ -186,7 +190,7 @@ impl BlkDev {
                 return Err(InitErr::OutOfDmaMemory);
             },
         };
-        transport.setup_queue(bus, &mem);
+        transport.setup_queue(bus, 0, &mem);
         let vq = VirtQueue::new(mem, QSIZE);
         transport.add_status(bus, DRIVER_OK);
         let capacity = transport.blk_capacity(bus);
@@ -254,7 +258,7 @@ impl BlkDev {
         let ghost t = ticket;
         match self.vq.submit(bus, &bufs, ticket) {
             Ok(h) => {
-                self.transport.notify(bus);
+                self.transport.notify(bus, 0);
                 assert(request_ok(t, self.device_view(h as nat), self.capacity as nat)) by {
                     assert(self.device_view(h as nat) == bufs@);
                 }

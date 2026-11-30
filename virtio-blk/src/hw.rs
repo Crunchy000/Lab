@@ -196,6 +196,33 @@ impl DmaBuf {
         bus.write(self.addr, src);
     }
 
+    /// Write `src` at offset `off`.
+    #[verifier::external_body]
+    pub fn write_at(&mut self, bus: &mut Bus, off: u32, src: &[u8])
+        requires
+            off as nat + src@.len() <= old(self).len(),
+        ensures
+            final(self).addr() == old(self).addr(),
+            final(self).len() == old(self).len(),
+            final(self).bytes() == splice(old(self).bytes(), off as int, src@),
+    {
+        bus.write(self.addr + off as u64, src);
+    }
+
+    /// Copy `n` bytes at offset `off` out of device memory: whatever is there.
+    #[verifier::external_body]
+    pub fn read_range(&mut self, bus: &mut Bus, off: u32, n: u32) -> (r: Vec<u8>)
+        requires
+            off as nat + n as nat <= old(self).len(),
+        ensures
+            r@.len() == n,
+            final(self).addr() == old(self).addr(),
+            final(self).len() == old(self).len(),
+            final(self).bytes() == old(self).bytes(),
+    {
+        bus.read(self.addr + off as u64, n as usize)
+    }
+
     /// Copy the buffer out of device memory. The result is whatever is there.
     #[verifier::external_body]
     pub fn read_all(&mut self, bus: &mut Bus) -> (r: Vec<u8>)
@@ -455,11 +482,22 @@ pub open spec fn next_phase(m: Transport, bit: u32) -> Option<Phase> {
     } else if m.phase() is Driver && bit == FEATURES_OK && m.features_written()
         && m.accepted() & F_VERSION_1 != 0 {
         Some(Phase::FeaturesSent)
-    } else if m.phase() is FeaturesOk && bit == DRIVER_OK && m.queue_ready() {
+    } else if m.phase() is FeaturesOk && bit == DRIVER_OK
+        && forall|q: nat| q < queues_needed(m.device_id()) ==> #[trigger] m.ready().contains(q) {
         Some(Phase::Live)
     } else {
         None
     }
+}
+
+/// Device types this driver knows (virtio 1.2 §5).
+pub const NET_DEVICE: u32 = 1;
+pub const BLK_DEVICE: u32 = 2;
+
+/// Queues the driver must set up before DRIVER_OK: virtio-net needs its
+/// receiveq and transmitq (§5.1.2), virtio-blk its one requestq.
+pub open spec fn queues_needed(device_id: u32) -> nat {
+    if device_id == NET_DEVICE { 2 } else { 1 }
 }
 
 /// A virtio device's transport registers: virtio-mmio version 2 (virtio 1.2
@@ -470,10 +508,22 @@ pub open spec fn next_phase(m: Transport, bit: u32) -> Option<Phase> {
 pub struct Transport {
     regs: Regs,
     status: u32,
+    id: u32,
 }
 
 impl Transport {
     pub uninterp spec fn phase(&self) -> Phase;
+
+    /// The virtio device type (fixed by the hardware).
+    pub uninterp spec fn device_id(&self) -> u32;
+
+    #[verifier::external_body]
+    pub fn get_device_id(&self) -> (r: u32)
+        ensures
+            r == self.device_id(),
+    {
+        self.id
+    }
 
     /// Feature bits the device offered.
     pub uninterp spec fn offered(&self) -> u64;
@@ -483,17 +533,20 @@ impl Transport {
 
     pub uninterp spec fn features_written(&self) -> bool;
 
-    pub uninterp spec fn queue_max(&self) -> nat;
+    /// QueueNumMax of each queue the driver has read it for.
+    pub uninterp spec fn queue_max(&self) -> Map<nat, nat>;
 
-    pub uninterp spec fn queue_ready(&self) -> bool;
+    /// Queues programmed and enabled since the last reset.
+    pub uninterp spec fn ready(&self) -> Set<nat>;
 
     /// Reset (write 0, wait until status reads 0).
     #[verifier::external_body]
     pub fn reset(&mut self, bus: &mut Bus)
         ensures
+            final(self).device_id() == old(self).device_id(),
             final(self).phase() is Reset,
             !final(self).features_written(),
-            !final(self).queue_ready(),
+            final(self).ready() == Set::<nat>::empty(),
     {
         self.regs.set_status(bus, 0);
         while self.regs.status(bus) != 0 {
@@ -508,12 +561,13 @@ impl Transport {
         requires
             next_phase(*old(self), bit) is Some,
         ensures
+            final(self).device_id() == old(self).device_id(),
             final(self).phase() == next_phase(*old(self), bit)->Some_0,
             final(self).offered() == old(self).offered(),
             final(self).accepted() == old(self).accepted(),
             final(self).features_written() == old(self).features_written(),
             final(self).queue_max() == old(self).queue_max(),
-            final(self).queue_ready() == old(self).queue_ready(),
+            final(self).ready() == old(self).ready(),
     {
         self.status |= bit;
         self.regs.set_status(bus, self.status);
@@ -526,13 +580,14 @@ impl Transport {
         requires
             old(self).phase() is FeaturesSent,
         ensures
+            final(self).device_id() == old(self).device_id(),
             ok ==> final(self).phase() is FeaturesOk,
             !ok ==> final(self).phase() == old(self).phase(),
             final(self).offered() == old(self).offered(),
             final(self).accepted() == old(self).accepted(),
             final(self).features_written() == old(self).features_written(),
             final(self).queue_max() == old(self).queue_max(),
-            final(self).queue_ready() == old(self).queue_ready(),
+            final(self).ready() == old(self).ready(),
     {
         self.regs.status(bus) & FEATURES_OK != 0
     }
@@ -542,10 +597,11 @@ impl Transport {
         requires
             old(self).phase() is Driver,
         ensures
+            final(self).device_id() == old(self).device_id(),
             final(self).offered() == r,
             final(self).phase() == old(self).phase(),
             final(self).features_written() == old(self).features_written(),
-            final(self).queue_ready() == old(self).queue_ready(),
+            final(self).ready() == old(self).ready(),
     {
         let lo = self.regs.device_features(bus, 0) as u64;
         let hi = self.regs.device_features(bus, 1) as u64;
@@ -559,53 +615,68 @@ impl Transport {
             old(self).phase() is Driver,
             f & old(self).offered() == f,
         ensures
+            final(self).device_id() == old(self).device_id(),
             final(self).accepted() == f,
             final(self).features_written(),
             final(self).phase() == old(self).phase(),
             final(self).offered() == old(self).offered(),
-            final(self).queue_ready() == old(self).queue_ready(),
+            final(self).ready() == old(self).ready(),
     {
         self.regs.driver_features(bus, 0, f as u32);
         self.regs.driver_features(bus, 1, (f >> 32) as u32);
     }
 
-    /// QueueNumMax for queue 0.
+    /// QueueNumMax for queue `q`.
     #[verifier::external_body]
-    pub fn read_queue_max(&mut self, bus: &mut Bus) -> (r: u32)
+    pub fn read_queue_max(&mut self, bus: &mut Bus, q: u16) -> (r: u32)
         requires
             old(self).phase() is FeaturesOk,
         ensures
-            final(self).queue_max() == r as nat,
+            final(self).device_id() == old(self).device_id(),
+            final(self).queue_max() == old(self).queue_max().insert(q as nat, r as nat),
             final(self).phase() == old(self).phase(),
             final(self).accepted() == old(self).accepted(),
-            final(self).queue_ready() == old(self).queue_ready(),
+            final(self).ready() == old(self).ready(),
     {
-        self.regs.queue_max(bus)
+        self.regs.queue_max(bus, q)
     }
 
-    /// Program queue 0 with `mem`'s areas and size, then set QueueReady.
+    /// Program queue `q` with `mem`'s areas and size, then enable it.
     #[verifier::external_body]
-    pub fn setup_queue(&mut self, bus: &mut Bus, mem: &VqMem)
+    pub fn setup_queue(&mut self, bus: &mut Bus, q: u16, mem: &VqMem)
         requires
             old(self).phase() is FeaturesOk,
-            0 < mem.size() <= old(self).queue_max(),
+            old(self).queue_max().contains_key(q as nat),
+            0 < mem.size() <= old(self).queue_max()[q as nat],
         ensures
-            final(self).queue_ready(),
+            final(self).device_id() == old(self).device_id(),
+            final(self).ready() == old(self).ready().insert(q as nat),
             final(self).phase() == old(self).phase(),
             final(self).accepted() == old(self).accepted(),
+            final(self).queue_max() == old(self).queue_max(),
     {
-        self.regs.setup_queue(bus, mem.size, mem.desc, mem.avail, mem.used);
+        assert!(q < 2, "this driver uses at most two queues");
+        self.regs.setup_queue(bus, q, mem.size, mem.desc, mem.avail, mem.used);
     }
 
-    /// QueueNotify(0): tell the device there is new work.
+    /// QueueNotify(q): tell the device there is new work on queue `q`.
     #[verifier::external_body]
-    pub fn notify(&mut self, bus: &mut Bus)
+    pub fn notify(&mut self, bus: &mut Bus, q: u16)
         requires
             old(self).phase() is Live,
         ensures
             *final(self) == *old(self),
     {
-        self.regs.notify(bus);
+        self.regs.notify(bus, q);
+    }
+
+    /// virtio-net config `mac` (needs VIRTIO_NET_F_MAC). Device-controlled.
+    #[verifier::external_body]
+    pub fn net_mac(&mut self, bus: &mut Bus) -> (r: [u8; 6])
+        ensures
+            *final(self) == *old(self),
+    {
+        core::array::from_fn(|i| self.regs.config8(bus, i as u64))
     }
 
     /// virtio-blk config `capacity` (in 512-byte sectors). Device-controlled.
@@ -858,7 +929,8 @@ pub enum Regs {
     Mmio { base: u64 },
     /// virtio-pci modern: the common, notify and device-config structures
     /// that the device's vendor capabilities point at (virtio 1.2 §4.1.4).
-    Pci { common: u64, notify: u64, device: u64 },
+    /// `notify` holds the resolved notify address of queues 0 and 1.
+    Pci { common: u64, notify_base: u64, notify_mult: u64, notify: [u64; 2], device: u64 },
 }
 
 impl Regs {
@@ -902,50 +974,60 @@ impl Regs {
         }
     }
 
-    /// Maximum size of queue 0.
-    fn queue_max(&self, bus: &mut Bus) -> u32 {
+    fn queue_max(&self, bus: &mut Bus, q: u16) -> u32 {
         match *self {
             Regs::Mmio { base } => {
-                bus.w32(base + 0x30, 0);
+                bus.w32(base + 0x30, q as u32);
                 bus.r32(base + 0x34)
             }
             Regs::Pci { common, .. } => {
-                bus.w16(common + 0x16, 0);
+                bus.w16(common + 0x16, q);
                 bus.r16(common + 0x18) as u32
             }
         }
     }
 
-    fn setup_queue(&self, bus: &mut Bus, size: u16, desc: u64, avail: u64, used: u64) {
+    fn setup_queue(&mut self, bus: &mut Bus, q: u16, size: u16, desc: u64, avail: u64, used: u64) {
         let w64 = |bus: &mut Bus, a: u64, v: u64| {
             bus.w32(a, v as u32);
             bus.w32(a + 4, (v >> 32) as u32);
         };
-        match *self {
+        match self {
             Regs::Mmio { base } => {
-                bus.w32(base + 0x30, 0);
+                let base = *base;
+                bus.w32(base + 0x30, q as u32);
                 bus.w32(base + 0x38, size as u32);
                 w64(bus, base + 0x80, desc);
                 w64(bus, base + 0x90, avail);
                 w64(bus, base + 0xa0, used);
                 bus.w32(base + 0x44, 1);
             }
-            Regs::Pci { common, .. } => {
-                bus.w16(common + 0x16, 0);
+            Regs::Pci { common, notify_base, notify_mult, notify, .. } => {
+                let common = *common;
+                bus.w16(common + 0x16, q);
                 bus.w16(common + 0x18, size);
                 w64(bus, common + 0x20, desc);
                 w64(bus, common + 0x28, avail);
                 w64(bus, common + 0x30, used);
+                // This queue's notify address: base + queue_notify_off * multiplier.
+                let off = bus.r16(common + 0x1e) as u64;
+                notify[q as usize] = *notify_base + off * *notify_mult;
                 bus.w16(common + 0x1c, 1);
             }
         }
     }
 
-    fn notify(&self, bus: &mut Bus) {
+    fn notify(&self, bus: &mut Bus, q: u16) {
         match *self {
-            Regs::Mmio { base } => bus.w32(base + 0x50, 0),
-            // The notify address of queue 0 was resolved during discovery.
-            Regs::Pci { notify, .. } => bus.w16(notify, 0),
+            Regs::Mmio { base } => bus.w32(base + 0x50, q as u32),
+            Regs::Pci { notify, .. } => bus.w16(notify[q as usize], q),
+        }
+    }
+
+    fn config8(&self, bus: &mut Bus, off: u64) -> u8 {
+        match *self {
+            Regs::Mmio { base } => bus.r8(base + 0x100 + off),
+            Regs::Pci { device, .. } => bus.r8(device + off),
         }
     }
 
@@ -958,17 +1040,25 @@ impl Regs {
 }
 
 impl Transport {
-    /// Find a virtio block device: on PCI first (x86_64 guests), then in the
-    /// machine's virtio-mmio slots.
     pub fn find_blk(bus: &mut Bus) -> Option<Transport> {
+        Self::find(bus, BLK_DEVICE)
+    }
+
+    pub fn find_net(bus: &mut Bus) -> Option<Transport> {
+        Self::find(bus, NET_DEVICE)
+    }
+
+    /// Find a virtio device of type `device_id`: on PCI first (x86_64
+    /// guests), then in the machine's virtio-mmio slots.
+    pub fn find(bus: &mut Bus, device_id: u32) -> Option<Transport> {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        if let Some(regs) = pci::find_blk(bus) {
-            return Some(Transport { regs, status: 0 });
+        if let Some(regs) = pci::find(bus, device_id) {
+            return Some(Transport { regs, status: 0, id: device_id });
         }
         (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE + i * 0x200).find_map(|b| {
-            // magic "virt", version 2, device id 2 (block)
-            let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == 2;
-            ok.then_some(Transport { regs: Regs::Mmio { base: b }, status: 0 })
+            // magic "virt", version 2, device id
+            let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == device_id;
+            ok.then_some(Transport { regs: Regs::Mmio { base: b }, status: 0, id: device_id })
         })
     }
 
@@ -1058,11 +1148,12 @@ mod pci {
     }
 
     /// Bus 0 only: enough for QEMU's `pc` and `q35` machines.
-    pub fn find_blk(bus: &mut Bus) -> Option<Regs> {
+    /// `device_id` is the virtio device type (1 = net, 2 = block).
+    pub fn find(_bus: &mut Bus, device_id: u32) -> Option<Regs> {
         for dev in 0..32 {
             let id = read32(dev, 0);
-            // 0x1af4:0x1042 is a modern (non-transitional) virtio block device.
-            if id != 0x1042_1af4 {
+            // 0x1af4:(0x1040 + type) is a modern (non-transitional) virtio device.
+            if id != ((0x1040 + device_id) << 16) | 0x1af4 {
                 continue;
             }
             // Decoding off while BARs are sized, then memory decoding and bus
@@ -1089,11 +1180,9 @@ mod pci {
                 }
                 cap = (w0 >> 8) & 0xfc;
             }
-            let (common, (nbase, mult), device) = (common?, notify?, device?);
-            // Queue 0's notify address: base + queue_notify_off * multiplier.
-            bus.w16(common + 0x16, 0);
-            let off = bus.r16(common + 0x1e) as u64;
-            return Some(Regs::Pci { common, notify: nbase + off * mult as u64, device });
+            let (common, (notify_base, mult), device) = (common?, notify?, device?);
+            // Per-queue notify addresses are resolved in `setup_queue`.
+            return Some(Regs::Pci { common, notify_base, notify_mult: mult as u64, notify: [0; 2], device });
         }
         None
     }

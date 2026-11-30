@@ -14,7 +14,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: virtio-blk
@@ -53,3 +53,15 @@ jobs:
 
       - name: Guest test inside an x86_64 VM (QEMU -M pc, virtio-pci)
         run: guest/run.sh x86_64 pc
+
+      - name: picoserve over virtio-net, aarch64 VM (QEMU -M virt)
+        run: guest/httpd.sh aarch64
+
+      - name: picoserve over virtio-net, x86_64 VM (QEMU -M microvm, virtio-mmio)
+        run: guest/httpd.sh x86_64 microvm
+
+      - name: picoserve over virtio-net, x86_64 VM (QEMU -M q35, virtio-pci)
+        run: guest/httpd.sh x86_64 q35
+
+      - name: picoserve over virtio-net, x86_64 VM (QEMU -M pc, virtio-pci)
+        run: guest/httpd.sh x86_64 pc

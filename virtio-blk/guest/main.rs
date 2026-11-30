@@ -13,7 +13,7 @@
 
 #![no_std]
 #![no_main]
-#![allow(unused_imports)]
+#![allow(unused_imports, unused_variables, dead_code)]
 
 extern crate alloc;
 
@@ -26,77 +26,22 @@ pub mod scenario;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
 
-use core::alloc::{GlobalAlloc, Layout};
-use core::fmt::Write;
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 mod arch;
-
-// ------------------------------------------------------------------ heap ----
-
-/// Bump allocator over `arch::HEAP` that also reclaims the most
-/// recent allocation when it is freed (enough for this test's patterns).
-struct Bump {
-    next: AtomicUsize,
-}
-
-const HEAP_START: usize = arch::HEAP.0;
-const HEAP_END: usize = arch::HEAP.1;
-
-unsafe impl GlobalAlloc for Bump {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let mut cur = self.next.load(Ordering::Relaxed);
-        if cur == 0 {
-            cur = HEAP_START;
-        }
-        let start = (cur + l.align() - 1) & !(l.align() - 1);
-        let end = start + l.size();
-        if end > HEAP_END {
-            return core::ptr::null_mut();
-        }
-        self.next.store(end, Ordering::Relaxed);
-        start as *mut u8
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if p as usize + l.size() == self.next.load(Ordering::Relaxed) {
-            self.next.store(p as usize, Ordering::Relaxed);
-        }
-    }
-}
-
-#[global_allocator]
-static HEAP: Bump = Bump { next: AtomicUsize::new(0) };
-
-// ------------------------------------------------------------ console -----
-
-struct Uart;
-
-impl Write for Uart {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        s.bytes().for_each(arch::putc);
-        Ok(())
-    }
-}
-
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    let _ = writeln!(Uart, "FAIL  guest panicked: {info}");
-    arch::exit(1)
-}
+#[macro_use]
+mod rt;
 
 // ------------------------------------------------------------------ main ----
 
 #[no_mangle]
 extern "C" fn guest_main() -> ! {
-    let _ = writeln!(Uart, "guest: verified virtio-blk driver, running inside the VM");
+    println!("guest: verified virtio-blk driver, running inside the VM");
     let mut bus = unsafe { hw::Bus::guest() };
     let mut alloc = hw::DmaAlloc::guest_ram();
     scenario::run(&mut bus, &mut alloc, &mut |s: &str| {
-        let _ = writeln!(Uart, "{s}");
+        println!("{s}");
     });
-    let _ = writeln!(Uart, "guest: all tests passed");
+    println!("guest: all tests passed");
     arch::exit(0)
 }
