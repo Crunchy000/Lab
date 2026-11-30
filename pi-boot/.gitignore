@@ -1,0 +1,4 @@
+build/
+kernel/target/
+__pycache__/
+*.elf.bin
