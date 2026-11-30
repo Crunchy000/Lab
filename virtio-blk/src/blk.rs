@@ -1,7 +1,7 @@
 //! Verified virtio-blk driver (virtio 1.2 §5.2) on top of the verified virtqueue.
 //!
 //! Proven here:
-//! * Device initialization follows §3.1.1 step by step (the `Mmio` phase
+//! * Device initialization follows §3.1.1 step by step (the `Transport` phase
 //!   preconditions), the driver accepts only features the device offered,
 //!   and it does not touch the queue until the device confirms FEATURES_OK.
 //! * Every request the device can see is well formed per §5.2.6
@@ -109,7 +109,7 @@ pub enum InitErr {
 }
 
 pub struct BlkDev {
-    mmio: Mmio,
+    transport: Transport,
     vq: VirtQueue<Ticket>,
     capacity: u64,
 }
@@ -117,7 +117,7 @@ pub struct BlkDev {
 impl BlkDev {
     pub closed spec fn wf(&self) -> bool {
         &&& self.vq.wf()
-        &&& self.mmio.phase() is Live
+        &&& self.transport.phase() is Live
     }
 
     pub closed spec fn pending(&self) -> Seq<Option<Ticket>> {
@@ -144,17 +144,17 @@ impl BlkDev {
     }
 
     /// Bring the device up (virtio 1.2 §3.1.1).
-    pub fn init(bus: &mut Bus, mmio: Mmio, alloc: &mut DmaAlloc) -> (r: Result<BlkDev, InitErr>)
+    pub fn init(bus: &mut Bus, transport: Transport, alloc: &mut DmaAlloc) -> (r: Result<BlkDev, InitErr>)
         ensures
             r matches Ok(d) ==> d.wf() && forall|i: int| 0 <= i < d.pending().len() ==> d.pending()[i] is None,
     {
-        let mut mmio = mmio;
-        mmio.reset(bus);
-        mmio.add_status(bus, ACKNOWLEDGE);
-        mmio.add_status(bus, DRIVER);
-        let offered = mmio.device_features(bus);
+        let mut transport = transport;
+        transport.reset(bus);
+        transport.add_status(bus, ACKNOWLEDGE);
+        transport.add_status(bus, DRIVER);
+        let offered = transport.device_features(bus);
         if offered & F_VERSION_1 == 0 {
-            mmio.add_status(bus, FAILED);
+            transport.add_status(bus, FAILED);
             return Err(InitErr::NoVersion1);
         }
         // Accept VERSION_1 and nothing else.
@@ -168,29 +168,29 @@ impl BlkDev {
                 want == offered & 0x1_0000_0000u64,
                 offered & 0x1_0000_0000u64 != 0,
         ;
-        mmio.set_features(bus, want);
-        mmio.add_status(bus, FEATURES_OK);
-        if !mmio.confirm_features(bus) {
-            mmio.add_status(bus, FAILED);
+        transport.set_features(bus, want);
+        transport.add_status(bus, FEATURES_OK);
+        if !transport.confirm_features(bus) {
+            transport.add_status(bus, FAILED);
             return Err(InitErr::FeaturesRejected);
         }
-        let qmax = mmio.read_queue_max(bus);
+        let qmax = transport.read_queue_max(bus);
         if qmax < QSIZE as u32 {
-            mmio.add_status(bus, FAILED);
+            transport.add_status(bus, FAILED);
             return Err(InitErr::QueueTooSmall);
         }
         let mem = match VqMem::new(bus, alloc, QSIZE) {
             Some(m) => m,
             None => {
-                mmio.add_status(bus, FAILED);
+                transport.add_status(bus, FAILED);
                 return Err(InitErr::OutOfDmaMemory);
             },
         };
-        mmio.setup_queue(bus, &mem);
+        transport.setup_queue(bus, &mem);
         let vq = VirtQueue::new(mem, QSIZE);
-        mmio.add_status(bus, DRIVER_OK);
-        let capacity = mmio.blk_capacity(bus);
-        Ok(BlkDev { mmio, vq, capacity })
+        transport.add_status(bus, DRIVER_OK);
+        let capacity = transport.blk_capacity(bus);
+        Ok(BlkDev { transport, vq, capacity })
     }
 
     /// Queue a read or write of `req.data.len() / 512` sectors at `sector`.
@@ -254,7 +254,7 @@ impl BlkDev {
         let ghost t = ticket;
         match self.vq.submit(bus, &bufs, ticket) {
             Ok(h) => {
-                self.mmio.notify(bus);
+                self.transport.notify(bus);
                 assert(request_ok(t, self.device_view(h as nat), self.capacity as nat)) by {
                     assert(self.device_view(h as nat) == bufs@);
                 }

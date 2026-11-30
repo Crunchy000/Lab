@@ -40,11 +40,11 @@ MUTANTS = [
      "if sector > self.capacity || nsec > self.capacity - sector {", "if sector > self.capacity {"),
     # ---- virtio-blk: device initialization (virtio 1.2 §3.1.1)
     ("blk.rs", "DRIVER_OK set instead of FEATURES_OK",
-     "        mmio.add_status(bus, FEATURES_OK);\n", "        mmio.add_status(bus, DRIVER_OK);\n"),
+     "        transport.add_status(bus, FEATURES_OK);\n", "        transport.add_status(bus, DRIVER_OK);\n"),
     ("blk.rs", "FEATURES_OK not re-read: queue set up although the device may have refused",
-     "if !mmio.confirm_features(bus) {", "if false {"),
+     "if !transport.confirm_features(bus) {", "if false {"),
     ("blk.rs", "driver accepts a feature the device did not offer",
-     "mmio.set_features(bus, want);", "mmio.set_features(bus, want | 0x1000_0000);"),
+     "transport.set_features(bus, want);", "transport.set_features(bus, want | 0x1000_0000);"),
 ]
 
 

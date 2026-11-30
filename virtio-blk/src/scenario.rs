@@ -96,8 +96,8 @@ fn expect_bug(dev: &mut BlkDev, bus: &mut Bus, alloc: &mut DmaAlloc, want: Bug, 
 }
 
 fn fresh(bus: &mut Bus, alloc: &mut DmaAlloc) -> BlkDev {
-    let mmio = Mmio::find_blk(bus).expect("no virtio-blk device found");
-    match BlkDev::init(bus, mmio, alloc) {
+    let transport = Transport::find_blk(bus).expect("no virtio-blk device found");
+    match BlkDev::init(bus, transport, alloc) {
         Ok(d) => d,
         Err(_) => panic!("device init failed"),
     }
@@ -107,9 +107,10 @@ fn fresh(bus: &mut Bus, alloc: &mut DmaAlloc) -> BlkDev {
 /// on exit, which the caller can check from outside the VM.
 pub fn run(bus: &mut Bus, alloc: &mut DmaAlloc, log: &mut dyn FnMut(&str)) {
     let initial: Vec<u8> = (0..DISK_SECTORS * 512).map(|o| pattern(0xA5, o)).collect();
+    let name = Transport::find_blk(bus).expect("no virtio-blk device found").describe();
     let mut dev = fresh(bus, alloc);
     assert_eq!(dev.capacity(), DISK_SECTORS, "capacity");
-    log(&format!("ok    device up: virtio-mmio v2 block device, {} sectors, queue size {QSIZE}", dev.capacity()));
+    log(&format!("ok    device up: {name} block device, {} sectors, queue size {QSIZE}", dev.capacity()));
 
     // Malformed requests are refused before the device sees them.
     let r = new_req(alloc);
