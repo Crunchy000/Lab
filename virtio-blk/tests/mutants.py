@@ -78,6 +78,12 @@ MUTANTS = [
      "if APP_FIRST <= j && j < APP_LAST {", "if APP_FIRST <= j && j <= APP_LAST {"),
     ("mmu.rs", "half of the core region left unmapped",
      "pub const CORE_BLOCKS: u64 = 64;", "pub const CORE_BLOCKS: u64 = 32;"),
+    ("mmu.rs", "process window ignores its own region: identity-mapped, so every process shares process 0's memory",
+     "            (pb | (base & 0x3ff_ffffu64)) | APP_FLAGS\n", "            base | APP_FLAGS\n"),
+    ("mmu.rs", "process regions overlap: region size halved, so one window runs past its region",
+     "pub const APP_SIZE: u64 = 0x0400_0000;", "pub const APP_SIZE: u64 = 0x0200_0000;"),
+    ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region",
+     "    &&& pb & 0x3ff_ffff == 0\n", "    &&& pb & 0x1f_ffff == 0\n"),
     # ---- isolation core: syscall boundary (sys.rs)
     ("sys.rs", "user pointer checked but not its length",
      "addr >= APP_START && len <= APP_END - APP_START && addr <= APP_END - len",

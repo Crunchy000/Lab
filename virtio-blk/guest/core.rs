@@ -1,8 +1,10 @@
 //! The isolation core (aarch64 `-M virt`): a small EL1 kernel that owns the
 //! virtio-net device, the page tables and the interrupt controller, and runs
-//! the picoserve web app (`app.rs`) unprivileged at EL0.
+//! one or more programs (the picoserve app `app.rs`, or Linux-ABI programs
+//! such as a tokio server) unprivileged at EL0, each in its own address space.
 //!
-//!   verified:   mmu.rs (page tables: the app reaches only the app region),
+//!   verified:   mmu.rs (page tables: a process reaches only its own region,
+//!               and no process can reach another's or the core's),
 //!               sys.rs (every app pointer and length checked),
 //!               net.rs + virtq.rs (the device and its rings)
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
@@ -12,9 +14,10 @@
 //! RECV and SEND syscalls. When the app panics, touches memory outside its
 //! region, executes something illegal, or stops making syscalls for 3 s
 //! (watchdog on the virtual timer), the core reloads it from the pristine
-//! image QEMU staged at 0x4700_0000 and starts it again. The device, its
-//! rings and the core carry on. `exit(0)` from the app (GET /quit) powers
-//! the machine off with success.
+//! image QEMU staged (0x4700_0000 for process 0, then one slot per extra
+//! process) and starts it again. The device, its rings, the core and the
+//! other processes carry on. `exit(0)` from a process (GET /quit) ends it;
+//! when every process has exited the machine powers off with success.
 
 #![no_std]
 #![no_main]
@@ -49,9 +52,16 @@ use alloc::vec::Vec;
 
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
-const APP_IMAGE_MAX: usize = 0x0100_0000;
+/// Process `k`'s image is at `APP_IMAGE + k * APP_IMAGE_STRIDE`.
+const APP_IMAGE_STRIDE: usize = 0x0040_0000;
+const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
+/// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
+const CMDLINE: usize = 0x46ff_0000;
+const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
+/// CPU time at EL0 without a syscall before a process counts as hung.
 const WATCHDOG_US: u64 = 3_000_000;
-const TICK_HZ: u64 = 10;
+/// Scheduler tick: also the preemption slice (10 ms).
+const TICK_HZ: u64 = 100;
 
 // ------------------------------------------------- EL0 entry and traps ---
 
@@ -268,19 +278,36 @@ extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 
-static mut L1: Table = Table([0; 512]);
-static mut L2: Table = Table([0; 512]);
+/// One pair of tables per process.
+static mut L1: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
+static mut L2: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
+static mut ACTIVE: usize = 0;
 
-/// Install the verified tables and turn the MMU on. Trusted: the hardware
-/// walk is what `mmu::walk` models, and these are the tables TTBR0 points at.
-fn mmu_on() {
-    let l2_addr = &raw const L2 as u64;
-    let (l1, l2) = mmu::build(l2_addr);
+fn l1_addr(k: usize) -> u64 {
+    unsafe { core::ptr::addr_of!(L1[k]) as u64 }
+}
+
+/// Build process `k`'s tables with the verified `mmu::build`: its window
+/// maps its own physical region, nothing else.
+fn build_tables(k: usize) {
+    let l2_addr = unsafe { core::ptr::addr_of!(L2[k]) as u64 };
+    let (l1, l2) = mmu::build(l2_addr, mmu::proc_base(k as u64));
     unsafe {
-        let t1 = &raw mut L1;
-        let t2 = &raw mut L2;
+        let t1 = core::ptr::addr_of_mut!(L1[k]);
+        let t2 = core::ptr::addr_of_mut!(L2[k]);
         (&mut (*t1).0)[..4].copy_from_slice(&l1);
         (&mut (*t2).0).copy_from_slice(&l2);
+    }
+}
+
+/// Install the verified tables and turn the MMU on with process 0's tables.
+/// Trusted: the hardware walk is what `mmu::walk` models, and these are the
+/// tables TTBR0 points at.
+fn mmu_on(nproc: usize) {
+    for k in 0..nproc {
+        build_tables(k);
+    }
+    unsafe {
         let mair: u64 = 0xff << 8; // attr0 Device-nGnRnE, attr1 Normal write-back
         let tcr: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23); // 4 GiB VA, 4K, EPD1
         core::arch::asm!(
@@ -299,8 +326,28 @@ fn mmu_on() {
             "bic {t}, {t}, #(1 << 1)",   // A off
             "msr sctlr_el1, {t}",
             "isb",
-            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) t1 as u64, t = out(reg) _,
+            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) l1_addr(0), t = out(reg) _,
         );
+        ACTIVE = 0;
+    }
+}
+
+/// Switch to process `k`'s address space. From here, every user address the
+/// core touches (`sys::read_user` and friends) is `k`'s.
+fn activate(k: usize) {
+    unsafe {
+        if ACTIVE == k {
+            return;
+        }
+        core::arch::asm!(
+            "msr ttbr0_el1, {ttbr}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            ttbr = in(reg) l1_addr(k),
+        );
+        ACTIVE = k;
     }
 }
 
@@ -364,11 +411,21 @@ struct Elf {
     image_end: u64,
 }
 
-fn app_image() -> (&'static [u8], Elf, Vec<Seg>) {
-    let img = unsafe { core::slice::from_raw_parts(APP_IMAGE as *const u8, APP_IMAGE_MAX) };
+fn image_base(k: usize) -> usize {
+    APP_IMAGE + k * APP_IMAGE_STRIDE
+}
+
+/// Is there an ELF image staged for process `k`?
+fn has_image(k: usize) -> bool {
+    let img = unsafe { core::slice::from_raw_parts(image_base(k) as *const u8, 5) };
+    &img[..4] == b"\x7fELF" && img[4] == 2
+}
+
+fn app_image(k: usize) -> (&'static [u8], Elf, Vec<Seg>) {
+    let img = unsafe { core::slice::from_raw_parts(image_base(k) as *const u8, APP_IMAGE_MAX) };
     let u16_at = |o: usize| u16::from_le_bytes([img[o], img[o + 1]]) as usize;
     let u64_at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
-    assert!(&img[..4] == b"\x7fELF" && img[4] == 2, "no 64-bit ELF image staged at {APP_IMAGE:#x}");
+    assert!(&img[..4] == b"\x7fELF" && img[4] == 2, "no 64-bit ELF image staged for process {k}");
     let entry = u64_at(0x18);
     let (phoff, phsz, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
     let mut segs = Vec::new();
@@ -390,18 +447,37 @@ fn app_image() -> (&'static [u8], Elf, Vec<Seg>) {
     (img, Elf { entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end }, segs)
 }
 
-/// Load the app and give it a fresh process: image, stack, brk and mmap state.
-fn load_app(ctx: &mut Ctx) -> linux::Proc {
-    let (img, elf, segs) = app_image();
+/// Process `k`'s argv and, if given, the TCP ports it may bind
+/// (`net=8080,8081` as the first word). Staged text, NUL-terminated.
+fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
+    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(0);
+    let text = core::str::from_utf8(&raw[..end]).unwrap_or("");
+    let mut words: Vec<String> = text.split_whitespace().map(String::from).collect();
+    let mut ports = None;
+    if words.first().is_some_and(|w| w.starts_with("net=")) {
+        let w = words.remove(0);
+        ports = Some(w[4..].split(',').filter_map(|p| p.parse().ok()).collect());
+    }
+    if words.is_empty() {
+        words.push(String::from("app"));
+    }
+    (words, ports)
+}
+
+/// Load process `k` (its address space must be the active one) and give it a
+/// fresh run: image, stack, brk and mmap state, empty overlay, no sockets.
+fn load_app(k: usize) -> (Ctx, linux::Proc) {
+    let (img, elf, segs) = app_image(k);
     for s in &segs {
         let ok = sys::load_segment(s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
         assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
     }
     unsafe { core::arch::asm!("ic iallu", "dsb ish", "isb") };
-    let mut proc = linux::Proc::new(elf.image_end, arch::now_us());
+    let (args, ports) = cmdline(k);
+    let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports);
     let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
-    *ctx = Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
-    proc
+    (Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] }, proc)
 }
 
 // ------------------------------------------------------------- syscalls --
@@ -415,13 +491,23 @@ mod nr {
 }
 const EFAULT: u64 = u64::MAX;
 
-struct Core {
-    /// The network stack on the device, if QEMU gave us one.
-    net: Option<netstack::NetStack>,
+struct Process {
+    ctx: Ctx,
     proc: linux::Proc,
     restarts: u64,
     last_fault: String,
-    last_syscall: u64,
+    /// Time at EL0 since the last syscall: the watchdog counts only the time
+    /// the process actually ran, not time spent waiting for its turn.
+    cpu_us: u64,
+    slice_start: u64,
+    done: bool,
+}
+
+struct Core {
+    /// The network stack on the device, if QEMU gave us one.
+    net: Option<netstack::NetStack>,
+    procs: Vec<Process>,
+    cur: usize,
 }
 
 enum Next {
@@ -429,53 +515,69 @@ enum Next {
     Exit(u64),
 }
 
-impl Core {
-    fn syscall(&mut self, n: u64, a: [u64; 3]) -> Next {
-        self.last_syscall = arch::now_us();
-        Next::Resume(match n {
-            nr::EXIT => return Next::Exit(a[0]),
-            nr::WRITE => match sys::read_user(a[0], a[1].min(4096)) {
-                Some(bytes) => {
-                    bytes.iter().copied().for_each(arch::putc);
-                    bytes.len() as u64
-                }
-                None => EFAULT,
-            },
-            nr::RECV | nr::SEND | nr::INFO if self.net.is_none() => EFAULT,
-            nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
-            nr::RECV => match self.net.as_mut().unwrap().dev.recv_frame() {
-                None => 0,
-                Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
-                Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
-            },
-            nr::SEND => match sys::read_user(a[0], a[1]) {
-                Some(f) if self.net.as_mut().unwrap().dev.send_frame(&f) => 0,
-                Some(_) => 1,
-                None => EFAULT,
-            },
-            nr::INFO => {
-                let mut info = [0u8; 88];
-                let dev = &self.net.as_ref().unwrap().dev;
-                info[..6].copy_from_slice(&dev.mac());
-                info[8..16].copy_from_slice(&self.restarts.to_le_bytes());
-                info[16..24].copy_from_slice(&dev.stats.device_faults.to_le_bytes());
-                let msg = self.last_fault.as_bytes();
-                let n = msg.len().min(63);
-                info[24..24 + n].copy_from_slice(&msg[..n]);
-                if sys::write_user(a[0], a[1], &info) { 0 } else { EFAULT }
+/// The core's own five calls (`svc #1`), for the native app.
+fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: [u64; 3]) -> Next {
+    Next::Resume(match n {
+        nr::EXIT => return Next::Exit(a[0]),
+        nr::WRITE => match sys::read_user(a[0], a[1].min(4096)) {
+            Some(bytes) => {
+                bytes.iter().copied().for_each(arch::putc);
+                bytes.len() as u64
             }
-            _ => EFAULT,
-        })
+            None => EFAULT,
+        },
+        nr::RECV | nr::SEND | nr::INFO if net.is_none() => EFAULT,
+        nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
+        nr::RECV => match net.as_mut().unwrap().dev.recv_frame() {
+            None => 0,
+            Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
+            Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
+        },
+        nr::SEND => match sys::read_user(a[0], a[1]) {
+            Some(f) if net.as_mut().unwrap().dev.send_frame(&f) => 0,
+            Some(_) => 1,
+            None => EFAULT,
+        },
+        nr::INFO => {
+            let mut info = [0u8; 88];
+            let dev = &net.as_ref().unwrap().dev;
+            info[..6].copy_from_slice(&dev.mac());
+            info[8..16].copy_from_slice(&p.restarts.to_le_bytes());
+            info[16..24].copy_from_slice(&dev.stats.device_faults.to_le_bytes());
+            let msg = p.last_fault.as_bytes();
+            let n = msg.len().min(63);
+            info[24..24 + n].copy_from_slice(&msg[..n]);
+            if sys::write_user(a[0], a[1], &info) { 0 } else { EFAULT }
+        }
+        _ => EFAULT,
+    })
+}
+
+impl Core {
+    /// "app" with one process, "app[k]" with several.
+    fn tag(&self, k: usize) -> String {
+        if self.procs.len() == 1 { String::from("app") } else { format!("app[{k}]") }
     }
 
-    /// The app is gone: say why, reload it, start it again.
-    fn restart(&mut self, ctx: &mut Ctx, why: String) {
-        self.restarts += 1;
-        println!("core: app {why}; restarting it (restart #{})", self.restarts);
-        self.last_fault = why;
-        self.proc.teardown(&mut self.net);
-        self.proc = load_app(ctx);
-        self.last_syscall = arch::now_us();
+    fn next_alive(&self, k: usize) -> usize {
+        let n = self.procs.len();
+        (1..=n).map(|i| (k + i) % n).find(|&j| !self.procs[j].done).unwrap_or(k)
+    }
+
+    /// Process `k` is gone: say why, reload it, start it again. Its sockets
+    /// and files go back to the core first.
+    fn restart(&mut self, k: usize, why: String) {
+        let tag = self.tag(k);
+        let p = &mut self.procs[k];
+        p.restarts += 1;
+        println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
+        p.last_fault = why;
+        p.proc.teardown(&mut self.net);
+        activate(k);
+        let (ctx, proc) = load_app(k);
+        p.ctx = ctx;
+        p.proc = proc;
+        p.cpu_us = 0;
     }
 }
 
@@ -497,8 +599,10 @@ fn describe(esr: u64, elr: u64) -> String {
 extern "C" fn guest_main() -> ! {
     println!("core: verified isolation core, running inside the VM");
     println!("ok    clock: {}", arch::timer_init());
-    mmu_on();
-    println!("ok    MMU on: verified page tables, app may touch only {:#x}..{:#x}", mmu::APP_START, mmu::APP_END);
+    assert!(has_image(0), "no ELF image staged for process 0 at {APP_IMAGE:#x}");
+    let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
+    mmu_on(nproc);
+    println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own {:#x}-byte region", mmu::APP_SIZE);
     unsafe {
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
@@ -517,52 +621,76 @@ extern "C" fn guest_main() -> ! {
         Err(_) => panic!("virtio-net init failed"),
     };
     watchdog_init();
-    println!("ok    watchdog: virtual timer at {TICK_HZ} Hz, app must make a syscall every {} s", WATCHDOG_US / 1_000_000);
+    println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
-    let mut ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
-    let proc = load_app(&mut ctx);
-    println!("ok    app loaded at EL0, entry {:#x}", ctx.elr);
     let net = dev.map(netstack::NetStack::new);
-    let mut core = Core { net, proc, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
+    let mut core = Core { net, procs: Vec::new(), cur: 0 };
+    for k in 0..nproc {
+        activate(k);
+        let (ctx, proc) = load_app(k);
+        println!("ok    process {k} loaded at EL0, entry {:#x}", ctx.elr);
+        core.procs.push(Process { ctx, proc, restarts: 0, last_fault: String::new(), cpu_us: 0, slice_start: 0, done: false });
+    }
     loop {
-        let esr = unsafe { run_user(&mut ctx) };
+        let k = core.cur;
+        activate(k);
+        core.procs[k].slice_start = arch::now_us();
+        let esr = unsafe { run_user(&mut core.procs[k].ctx) };
+        let now = arch::now_us();
+        core.procs[k].cpu_us += now - core.procs[k].slice_start;
         if esr == IRQ {
             irq_ack();
-            if arch::now_us() - core.last_syscall > WATCHDOG_US {
-                core.restart(&mut ctx, format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000));
+            if core.procs[k].cpu_us > WATCHDOG_US {
+                core.restart(k, format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000));
             }
+            core.cur = core.next_alive(k); // preemption: round robin
             continue;
         }
         if esr >> 26 != 0x15 {
-            let why = describe(esr, ctx.elr);
-            core.restart(&mut ctx, why);
+            let why = describe(esr, core.procs[k].ctx.elr);
+            core.restart(k, why);
             continue;
         }
         // The immediate of `svc` picks the ABI: #0 is Linux (what musl
         // emits), #1 is the core's own five calls.
+        core.procs[k].cpu_us = 0;
         let next = if esr & 0xffff == 0 {
-            let a = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
-            core.last_syscall = arch::now_us();
-            let r = core.proc.syscall(&mut core.net, ctx.x[8], a);
-            core.last_syscall = arch::now_us(); // a long epoll_wait is not a hang
-            match r {
+            let Core { net, procs, .. } = &mut core;
+            let p = &mut procs[k];
+            let x = &p.ctx.x;
+            let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
+            match p.proc.syscall(net, x[8], a) {
                 linux::Out::Ret(r) => Next::Resume(r as u64),
                 linux::Out::Exit(c) => Next::Exit(c),
+                linux::Out::Yield => {
+                    // Would block: retry the same `svc` after the others have had a turn.
+                    p.ctx.elr -= 4;
+                    core.cur = core.next_alive(k);
+                    continue;
+                }
             }
         } else {
-            core.syscall(ctx.x[8], [ctx.x[0], ctx.x[1], ctx.x[2]])
+            let Core { net, procs, .. } = &mut core;
+            let x = procs[k].ctx.x;
+            native_syscall(net, &procs[k], x[8], [x[0], x[1], x[2]])
         };
         match next {
-            Next::Resume(r) => ctx.x[0] = r,
+            Next::Resume(r) => core.procs[k].ctx.x[0] = r,
             Next::Exit(0) => {
-                let (i, o) = core.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
-                println!(
-                    "core: app exited normally after {} restarts; {i} frames in, {o} out; powering off",
-                    core.restarts
-                );
-                arch::exit(0)
+                let tag = core.tag(k);
+                let r = core.procs[k].restarts;
+                core.procs[k].done = true;
+                let Core { net, procs, .. } = &mut core;
+                procs[k].proc.teardown(net);
+                if core.procs.iter().all(|p| p.done) {
+                    let (i, o) = core.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
+                    println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
+                    arch::exit(0)
+                }
+                println!("core: {tag} exited normally after {r} restarts");
+                core.cur = core.next_alive(k);
             }
-            Next::Exit(code) => core.restart(&mut ctx, format!("panicked (exit code {code})")),
+            Next::Exit(code) => core.restart(k, format!("panicked (exit code {code})")),
         }
     }
 }

@@ -58,7 +58,13 @@ fn page_up(x: u64) -> u64 {
 pub enum Out {
     Ret(i64),
     Exit(u64),
+    /// Nothing to do yet (an `epoll_wait` that would block): run someone
+    /// else, then retry the same system call.
+    Yield,
 }
+
+/// What a syscall returns internally to ask for `Out::Yield`.
+pub const YIELD: i64 = i64::MIN;
 
 /// Per-run state of the Linux process: reset on every (re)start of the app.
 pub struct Proc {
@@ -68,12 +74,15 @@ pub struct Proc {
     rng: u64,
     seen_unknown: Vec<u64>,
     fds: Fds,
+    args: Vec<String>,
 }
 
 impl Proc {
-    pub fn new(image_end: u64, seed: u64) -> Proc {
+    /// `args` is the program's argv; `ports`, if set, are the only TCP ports
+    /// it may bind.
+    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>) -> Proc {
         let brk_start = page_up(image_end).max(BRK_BASE_MIN);
-        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new() }
+        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports), args }
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -99,7 +108,13 @@ impl Proc {
             c.copy_from_slice(&self.next_rand().to_le_bytes());
         }
         let at_random = put(&random, &mut top);
-        let name = put(b"app\0", &mut top);
+        let mut argv: Vec<u64> = Vec::new();
+        for a in self.args.iter().rev() {
+            let mut b = a.clone().into_bytes();
+            b.push(0);
+            argv.push(put(&b, &mut top));
+        }
+        argv.reverse();
         top &= !0xf;
         let auxv: [(u64, u64); 8] = [
             (3, phdr),     // AT_PHDR
@@ -111,7 +126,10 @@ impl Proc {
             (25, at_random), // AT_RANDOM
             (0, 0),        // AT_NULL
         ];
-        let mut words: Vec<u64> = alloc::vec![1, name, 0, 0]; // argc, argv[0], argv NULL, envp NULL
+        let mut words: Vec<u64> = alloc::vec![argv.len() as u64];
+        words.extend(&argv);
+        words.push(0); // argv NULL
+        words.push(0); // envp NULL
         for (k, v) in auxv {
             words.push(k);
             words.push(v);
@@ -158,7 +176,7 @@ impl Proc {
             29 => if a[1] == 0x5421 { self.fds.fionbio(a[0] as i64, a[2]) } else { -ENOTTY },
             // ------------------------------------------- sockets, epoll ----
             198 => self.fds.socket(net, a[0], a[1]),
-            200 => self.fds.bind(a[0] as i64, a[1], a[2]),
+            200 => self.fds.bind(net, a[0] as i64, a[1], a[2]),
             201 => self.fds.listen(net, a[0] as i64),
             202 => self.fds.accept(net, a[0] as i64, a[1], a[2], 0),
             242 => self.fds.accept(net, a[0] as i64, a[1], a[2], a[3]),
@@ -207,7 +225,7 @@ impl Proc {
                 -ENOSYS
             }
         };
-        Out::Ret(r)
+        if r == YIELD { Out::Yield } else { Out::Ret(r) }
     }
 
     // ------------------------------------------------------------ memory ---
