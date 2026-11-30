@@ -61,6 +61,13 @@ MUTANTS = [
      "if len < NET_HDR || len > token.get_len() {", "if len < NET_HDR {"),
     ("net.rs", "DRIVER_OK before the transmit queue is set up",
      "        transport.setup_queue(bus, TXQ, &tmem);\n", ""),
+    # ---- virtio-rng: the entropy source (rng.rs)
+    ("rng.rs", "entropy buffer posted device-readable: the device cannot fill it",
+     "bufs.push(Buf { addr: buf.get_addr(), len, write: true });", "bufs.push(Buf { addr: buf.get_addr(), len, write: false });"),
+    ("rng.rs", "returned length trusted without checking it fits the buffer",
+     "if len > token.get_len() {", "if false {"),
+    ("rng.rs", "DRIVER_OK before the queue is set up",
+     "        transport.setup_queue(bus, REQUESTQ, &mem);\n", ""),
     # ---- isolation core: page tables (mmu.rs)
     ("mmu.rs", "app region starts one 2 MiB block early: the core's last block opened to the app",
      "pub const APP_FIRST: u64 = 64;", "pub const APP_FIRST: u64 = 63;"),

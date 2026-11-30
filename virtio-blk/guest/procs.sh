@@ -26,6 +26,7 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 25
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -global virtio-mmio.force-legacy=false \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$pa-:8080,hostfwd=tcp:127.0.0.1:$pb-:8081" -device virtio-net-device,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT

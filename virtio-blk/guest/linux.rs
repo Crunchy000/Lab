@@ -17,9 +17,7 @@
 //!
 //! Sockets (TCP), epoll and eventfd live in `sock.rs`.
 //!
-//! One thread, no files, no signals delivered. `getrandom` is a seeded
-//! generator and **not cryptographically secure** until a virtio-rng driver
-//! replaces it.
+
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -86,6 +84,15 @@ impl Proc {
     }
 
     fn next_rand(&mut self) -> u64 {
+        // Real entropy when the machine has a virtio-rng device.
+        let mut b = [0u8; 8];
+        if crate::entropy::fill(&mut b) {
+            return u64::from_le_bytes(b);
+        }
+        self.splitmix()
+    }
+
+    fn splitmix(&mut self) -> u64 {
         // splitmix64, mixed with the counter each call. NOT secure.
         self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_add(arch::now_us());
         let mut z = self.rng;
@@ -362,10 +369,20 @@ impl Proc {
 
     fn getrandom(&mut self, buf: u64, len: u64) -> i64 {
         let len = len.min(256);
+        if !sys::user_range(buf, len) {
+            return -EFAULT;
+        }
         let mut v = alloc::vec![0u8; len as usize];
-        for c in v.chunks_mut(8) {
-            let r = self.next_rand().to_le_bytes();
-            c.copy_from_slice(&r[..c.len()]);
+        if !crate::entropy::fill(&mut v) {
+            // No virtio-rng: a seeded generator, NOT cryptographically secure.
+            for c in v.chunks_mut(8) {
+                let r = self.splitmix().to_le_bytes();
+                c.copy_from_slice(&r[..c.len()]);
+            }
+            if !self.seen_unknown.contains(&278) {
+                self.seen_unknown.push(278);
+                crate::println!("linux: getrandom without virtio-rng is NOT cryptographically secure");
+            }
         }
         if sys::write_user(buf, len, &v) { len as i64 } else { -EFAULT }
     }
