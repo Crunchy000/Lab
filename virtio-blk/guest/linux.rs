@@ -1,0 +1,317 @@
+//! Linux-style system calls (aarch64 numbering, `svc #0`) for the isolation
+//! core, so that ordinary `std` programs built for
+//! `aarch64-unknown-linux-musl` run at EL0 unmodified.
+//!
+//! Unverified dispatch over verified checks: every pointer the app passes is
+//! read or written only through `sys::read_user`, `sys::write_user` and
+//! `sys::clear_user`, which refuse anything outside the app region. `mmap`
+//! and `brk` hand out memory from inside that region only, so the page
+//! tables (`mmu.rs`) never change.
+//!
+//! Supported (everything else returns ENOSYS, and the first use of each is
+//! logged): brk, mmap/munmap/mremap/mprotect/madvise, read/write/writev on
+//! stdin/stdout/stderr, clock_gettime, getrandom, futex (single thread),
+//! set_tid_address, gettid/getpid, signals (accepted and ignored), ppoll
+//! (for std's startup check), ioctl/fcntl (answered for the std fds),
+//! exit/exit_group.
+//!
+//! One thread, no files, no signals delivered. `getrandom` is a seeded
+//! generator and **not cryptographically secure** until a virtio-rng driver
+//! replaces it.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::{arch, sys};
+
+pub const ENOENT: i64 = 2;
+pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EFAULT: i64 = 14;
+pub const EINVAL: i64 = 22;
+pub const ENOTTY: i64 = 25;
+pub const ENOSYS: i64 = 38;
+pub const ETIMEDOUT: i64 = 110;
+
+/// App memory map (everything inside mmu::APP_START..APP_END):
+///
+///   0x4800_0000  image (musl static ELF, loaded here by the core)
+///   0x4900_0000  brk heap  .. 0x4a00_0000
+///   0x4a00_0000  mmap area .. 0x4be0_0000
+///   0x4bef_f000  stack     .. 0x4bff_f000 (grows down)
+pub const BRK_BASE_MIN: u64 = 0x4900_0000;
+pub const BRK_LIMIT: u64 = 0x4a00_0000;
+pub const MMAP_START: u64 = 0x4a00_0000;
+pub const MMAP_LIMIT: u64 = 0x4be0_0000;
+pub const STACK_TOP: u64 = 0x4bff_f000;
+const PAGE: u64 = 4096;
+
+fn page_up(x: u64) -> u64 {
+    (x + PAGE - 1) & !(PAGE - 1)
+}
+
+pub enum Out {
+    Ret(i64),
+    Exit(u64),
+}
+
+/// Per-run state of the Linux process: reset on every (re)start of the app.
+pub struct Proc {
+    brk_start: u64,
+    brk: u64,
+    mmap_next: u64,
+    rng: u64,
+    seen_unknown: Vec<u64>,
+}
+
+impl Proc {
+    pub fn new(image_end: u64, seed: u64) -> Proc {
+        let brk_start = page_up(image_end).max(BRK_BASE_MIN);
+        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new() }
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        // splitmix64, mixed with the counter each call. NOT secure.
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_add(arch::now_us());
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// The initial stack for a static musl program (argc, argv, envp, auxv),
+    /// built through the verified `write_user`. Returns the initial SP.
+    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64) -> u64 {
+        let mut top = STACK_TOP;
+        let put = |bytes: &[u8], top: &mut u64| -> u64 {
+            *top -= bytes.len() as u64;
+            assert!(sys::write_user(*top, bytes.len() as u64, bytes), "initial stack outside app memory");
+            *top
+        };
+        let mut random = [0u8; 16];
+        for c in random.chunks_mut(8) {
+            c.copy_from_slice(&self.next_rand().to_le_bytes());
+        }
+        let at_random = put(&random, &mut top);
+        let name = put(b"app\0", &mut top);
+        top &= !0xf;
+        let auxv: [(u64, u64); 8] = [
+            (3, phdr),     // AT_PHDR
+            (4, phent),    // AT_PHENT
+            (5, phnum),    // AT_PHNUM
+            (6, PAGE),     // AT_PAGESZ
+            (9, entry),    // AT_ENTRY
+            (23, 0),       // AT_SECURE
+            (25, at_random), // AT_RANDOM
+            (0, 0),        // AT_NULL
+        ];
+        let mut words: Vec<u64> = alloc::vec![1, name, 0, 0]; // argc, argv[0], argv NULL, envp NULL
+        for (k, v) in auxv {
+            words.push(k);
+            words.push(v);
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        top -= bytes.len() as u64;
+        top &= !0xf;
+        assert!(sys::write_user(top, bytes.len() as u64, &bytes), "initial stack outside app memory");
+        top
+    }
+
+    fn user_str(&self, addr: u64, len: u64) -> Option<Vec<u8>> {
+        sys::read_user(addr, len)
+    }
+
+    pub fn syscall(&mut self, n: u64, a: [u64; 6]) -> Out {
+        let r: i64 = match n {
+            // ---------------------------------------------------- process --
+            93 | 94 => return Out::Exit(a[0]),
+            96 => 1,       // set_tid_address -> tid
+            178 | 172 => 1, // gettid, getpid
+            174 | 175 | 176 | 177 => 0, // getuid, geteuid, getgid, getegid
+            // ----------------------------------------------------- memory --
+            214 => self.brk(a[0]),
+            222 => self.mmap(a[0], a[1], a[2], a[3], a[4]),
+            215 => self.munmap(a[0], a[1]),
+            216 => self.mremap(a[0], a[1], a[2], a[3]),
+            226 | 233 => 0, // mprotect, madvise: accepted
+            // ----------------------------------------------------- stdio ---
+            64 => self.write(a[0], a[1], a[2]),
+            66 => self.writev(a[0], a[1], a[2]),
+            63 => if a[0] == 0 { 0 } else { -EBADF }, // read: stdin is at EOF
+            57 => 0,        // close
+            25 => 0,        // fcntl
+            29 => -ENOTTY,  // ioctl
+            73 => self.ppoll(a[0], a[1]),
+            // ------------------------------------------------------- time --
+            113 => self.clock_gettime(a[1]),
+            // ------------------------------------------------------ random --
+            278 => self.getrandom(a[0], a[1]),
+            // ------------------------------------------------------ misc ----
+            98 => self.futex(a[1] & 0x7f, a[4]),
+            134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
+            167 => 0,             // prctl
+            261 => -ENOSYS,       // prlimit64
+            56 => -ENOENT,        // openat: there are no files
+            _ => {
+                if !self.seen_unknown.contains(&n) {
+                    self.seen_unknown.push(n);
+                    crate::println!("linux: unsupported syscall {n} -> ENOSYS");
+                }
+                -ENOSYS
+            }
+        };
+        Out::Ret(r)
+    }
+
+    // ------------------------------------------------------------ memory ---
+
+    fn brk(&mut self, addr: u64) -> i64 {
+        if addr >= self.brk_start && addr <= BRK_LIMIT && addr > self.brk {
+            // Growing: new bytes must read as zero.
+            if !sys::clear_user(self.brk, addr - self.brk) {
+                return self.brk as i64;
+            }
+            self.brk = addr;
+        } else if addr >= self.brk_start && addr <= self.brk {
+            self.brk = addr;
+        }
+        self.brk as i64
+    }
+
+    fn mmap(&mut self, _hint: u64, len: u64, _prot: u64, flags: u64, fd: u64) -> i64 {
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_FIXED: u64 = 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        if len == 0 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 || fd as i64 != -1 {
+            return -EINVAL; // no files: anonymous private memory only
+        }
+        if flags & MAP_FIXED != 0 {
+            return -ENOMEM;
+        }
+        let len = page_up(len);
+        if len > MMAP_LIMIT - self.mmap_next {
+            return -ENOMEM;
+        }
+        let addr = self.mmap_next;
+        if !sys::clear_user(addr, len) {
+            return -ENOMEM;
+        }
+        self.mmap_next += len;
+        addr as i64
+    }
+
+    fn munmap(&mut self, addr: u64, len: u64) -> i64 {
+        let len = page_up(len);
+        // Only the topmost mapping is given back; the rest is kept (bump
+        // allocator), which is fine for a short-lived process.
+        if addr >= MMAP_START && addr.checked_add(len) == Some(self.mmap_next) {
+            self.mmap_next = addr;
+        }
+        0
+    }
+
+    fn mremap(&mut self, old: u64, old_len: u64, new_len: u64, _flags: u64) -> i64 {
+        let (old_len, new_len) = (page_up(old_len), page_up(new_len));
+        if old < MMAP_START || old.checked_add(old_len) != Some(self.mmap_next) {
+            // Not the top mapping: let the caller (musl) copy instead.
+            return -ENOMEM;
+        }
+        if new_len <= old_len {
+            self.mmap_next = old + new_len;
+            return old as i64;
+        }
+        if new_len - old_len > MMAP_LIMIT - self.mmap_next || !sys::clear_user(self.mmap_next, new_len - old_len) {
+            return -ENOMEM;
+        }
+        self.mmap_next = old + new_len;
+        old as i64
+    }
+
+    // ------------------------------------------------------------- stdio ---
+
+    fn write(&mut self, fd: u64, buf: u64, len: u64) -> i64 {
+        if fd != 1 && fd != 2 {
+            return -EBADF;
+        }
+        // The whole range must be app memory, whatever we then copy of it.
+        if !sys::user_range(buf, len) {
+            return -EFAULT;
+        }
+        let len = len.min(1 << 20);
+        match sys::read_user(buf, len) {
+            Some(b) => {
+                b.iter().copied().for_each(arch::putc);
+                b.len() as i64
+            }
+            None => -EFAULT,
+        }
+    }
+
+    fn writev(&mut self, fd: u64, iov: u64, cnt: u64) -> i64 {
+        if fd != 1 && fd != 2 {
+            return -EBADF;
+        }
+        if cnt > 1024 {
+            return -EINVAL;
+        }
+        let Some(v) = sys::read_user(iov, cnt * 16) else { return -EFAULT };
+        let mut total = 0i64;
+        for e in v.chunks(16) {
+            let base = u64::from_le_bytes(e[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(e[8..].try_into().unwrap());
+            let r = self.write(fd, base, len);
+            if r < 0 {
+                return if total > 0 { total } else { r };
+            }
+            total += r;
+        }
+        total
+    }
+
+    /// std calls ppoll on fds 0-2 at startup to find closed ones.
+    fn ppoll(&mut self, fds: u64, n: u64) -> i64 {
+        if n > 64 {
+            return -EINVAL;
+        }
+        let Some(mut v) = sys::read_user(fds, n * 8) else { return -EFAULT };
+        let mut ready = 0;
+        for e in v.chunks_mut(8) {
+            let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+            let revents: u16 = if (0..=2).contains(&fd) { 0 } else { 0x20 }; // POLLNVAL
+            e[6..8].copy_from_slice(&revents.to_le_bytes());
+            ready += (revents != 0) as i64;
+        }
+        if sys::write_user(fds, n * 8, &v) { ready } else { -EFAULT }
+    }
+
+    // -------------------------------------------------------------- time ---
+
+    fn clock_gettime(&mut self, tp: u64) -> i64 {
+        // No RTC: REALTIME and MONOTONIC both count from boot.
+        let us = arch::now_us();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
+        if sys::write_user(tp, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    fn getrandom(&mut self, buf: u64, len: u64) -> i64 {
+        let len = len.min(256);
+        let mut v = alloc::vec![0u8; len as usize];
+        for c in v.chunks_mut(8) {
+            let r = self.next_rand().to_le_bytes();
+            c.copy_from_slice(&r[..c.len()]);
+        }
+        if sys::write_user(buf, len, &v) { len as i64 } else { -EFAULT }
+    }
+
+    /// One thread: a wake has no one to wake, a wait could never be woken.
+    fn futex(&mut self, op: u64, _timeout: u64) -> i64 {
+        match op {
+            1 => 0,           // FUTEX_WAKE
+            0 | 9 => -EAGAIN, // FUTEX_WAIT: would block forever
+            _ => -ENOSYS,
+        }
+    }
+}

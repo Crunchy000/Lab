@@ -2,9 +2,10 @@
 
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
-and x86_64 virtual machines** and drive QEMU's real devices over either
-**virtio-mmio** or **virtio-pci**. The same verified source is built once with
-Verus for the proofs and once as a bare-metal guest for each architecture.
+virtual machines** (QEMU `-M virt`) and drive QEMU's real devices over
+**virtio-mmio**. The same verified source is built once with Verus for the
+proofs and once as a bare-metal guest. (x86_64 support, including virtio-pci,
+is [archived](archive/x86_64/README.md).)
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
 web server runs inside the VM and the host fetches pages from it
 ([below](#picoserve-over-the-verified-virtio-net-driver)). And a small
@@ -36,7 +37,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 33 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 34 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -104,11 +105,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 98  errors: 0`.
+Result: `verified: 99  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 33 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 34 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -152,44 +153,31 @@ Verus to reject each one with a verification error:
 ```sh
 ./verify.sh                # proofs, host test, all guests (blk and web server)
 ./verify.sh --verify       # proofs only
-guest/run.sh aarch64       # one blk guest
-guest/run.sh x86_64        # microvm (virtio-mmio)
-guest/run.sh x86_64 q35    # q35 (virtio-pci); also: pc
-guest/httpd.sh aarch64     # picoserve guest; same machine options
+guest/run.sh               # blk driver in a VM guest
+guest/httpd.sh             # picoserve guest
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
+guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`) | PL011, semihosting | `dmb oshst` / `dmb oshld` |
-| x86_64 | QEMU `-M microvm` | virtio-mmio (24 slots at `0xfeb0_0000`) | COM1, `isa-debug-exit` | compiler fence (x86 is TSO) |
-| x86_64 | QEMU `-M q35` | virtio-pci modern (`virtio-blk-pci,disable-legacy=on`) | COM1, `isa-debug-exit` | compiler fence |
-| x86_64 | QEMU `-M pc` | virtio-pci modern | COM1, `isa-debug-exit` | compiler fence |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
 spec, proof and ghost item erased (vstd with `default-features = false`), so
 the guest runs exactly the exec code Verus verified. Everything that differs
-between the two architectures is outside the verified code:
+the machine (boot, console, exit, clock) is outside the verified code:
 
-* `guest/arch/aarch64.rs`: entry at EL1, FP enabled, stack and BSS set up, PL011, semihosting exit.
-* `guest/arch/x86_64.rs`: a PVH ELF note so QEMU enters at `_start32`, identity-mapped 4 GiB with 2 MiB pages, a switch to long mode, COM1, and `isa-debug-exit`.
-* `src/hw.rs`: `wmb`/`rmb` per architecture, each machine's virtio-mmio window and DMA region, and the two register layouts behind `Transport`.
+* `guest/arch/aarch64.rs`: entry at EL1, FP enabled, stack and BSS set up, PL011, semihosting exit, generic timer.
+* `src/hw.rs`: `dmb` barriers, the machine's virtio-mmio window and DMA region, and the register layout behind `Transport`.
 
-**Transports.** `Transport` (in `hw.rs`) carries the ghost device-status state
-machine and the specs that `blk.rs` is verified against. Behind it, `Regs` is
-either a virtio-mmio v2 register block or the virtio-pci modern structures
-(common config, notify, device config) found through the device's vendor
-capabilities. The specs are identical, so the verified code and its proofs do
-not know or care which one is in use. On PCI the x86_64 guest:
-
-* scans bus 0 through the legacy `0xCF8`/`0xCFC` config ports (both `pc` and `q35` have them) for `1af4:1042`, a modern virtio block device
-* sizes any BARs that firmware left unassigned and places them at `0xe000_0000` (QEMU's PVH boot path does not enumerate PCI)
-* enables memory decoding and bus mastering, then walks the capability list for the common, notify and device-config structures
-
-It uses polling, so MSI-X is left alone. Transitional and legacy virtio-pci
-devices are not supported (`disable-legacy=on`).
+**Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state
+machine and the specs that `blk.rs` and `net.rs` are verified against. Behind
+it, `Regs` is the virtio-mmio v2 register block. The specs are
+transport-neutral, which is how the archived x86_64 virtio-pci transport
+plugged in. The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
 
 Each guest runs `src/scenario.rs`:
 
@@ -218,7 +206,7 @@ ok    misbehaving device detected, queue fenced off: same request completed twic
 ok    misbehaving device detected, queue fenced off: used.idx jumps by 1000
 ok    device reset and reused after the faults
 guest: all tests passed
-ok    host-side disk image matches what the x86_64 guest wrote
+ok    host-side disk image matches what the guest wrote
 ```
 
 ### Host test over qtest
@@ -237,10 +225,9 @@ as `verus-multicore`.
 ## picoserve over the verified virtio-net driver
 
 `guest/httpd.rs` is a second guest program: an HTTP server built from
-picoserve 0.21 and smoltcp 0.14 on top of `src/net.rs`. It runs on the same
-four machines (`-device virtio-net-device` on virt and microvm,
-`virtio-net-pci,disable-legacy=on` on q35 and pc) with QEMU user networking,
-and `guest/httpd.sh` reaches it through a host port forward.
+picoserve 0.21 and smoltcp 0.14 on top of `src/net.rs`. It runs on `-M virt`
+(`-device virtio-net-device`) with QEMU user networking, and `guest/httpd.sh`
+reaches it through a host port forward.
 
 ```
   host: python http.client ──▶ QEMU user net (hostfwd) ──▶ virtio-net device
@@ -254,7 +241,7 @@ and `guest/httpd.sh` reaches it through a host port forward.
 | smoltcp `Device` over `NetDev`: a pool of 1536-byte DMA buffers, 64 posted for receive and 32 for transmit, frames copied in and out | `guest/phy.rs` | no |
 | Executor: one task per listening socket (8), all polled in turn after each `Interface::poll`; no wakers needed | `guest/httpd.rs` | no |
 | picoserve `Socket` and `Timer` over smoltcp TCP sockets | `guest/httpd.rs` | no |
-| Clock: `cntvct_el0` on aarch64; on x86_64 the TSC, calibrated against PIT channel 0 (microvm has no port 0x61, so not channel 2) | `guest/arch/` | no |
+| Clock: `cntvct_el0` | `guest/arch/` | no |
 | TCP/IP and HTTP | smoltcp, picoserve | no |
 
 The verified driver's preconditions are erased in the guest build, so
@@ -383,6 +370,34 @@ app region, because each one goes through the verified `load_segment`.
 This is aarch64 only for now. TCG does not model caches, so cache
 maintenance for the DMA buffers is not exercised.
 
+### Linux-style syscalls: ordinary `std` programs at EL0
+
+`guest/linux.rs` gives the core a Linux system-call layer (aarch64 numbering,
+`svc #0`; the core's own five calls moved to `svc #1`). A plain Rust program
+built for `aarch64-unknown-linux-musl` (`guest/linux/hello`, static, loaded at
+`0x4800_0000`) then runs at EL0 unmodified: `std`, `HashMap`, the musl
+allocator.
+
+* **Supported:** `brk`, anonymous `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`,
+  `write`/`writev`/`read` on the std fds, `clock_gettime`, `getrandom`, `futex`
+  (single thread), `set_tid_address`, signals (accepted, never delivered),
+  `ppoll` (std's startup check), `ioctl`/`fcntl`, `exit`/`exit_group`.
+  Everything else returns `ENOSYS`, and the first use of each is logged.
+* **Memory model unchanged.** `mmap` and `brk` hand out memory only from inside
+  the app region (image, then brk heap, then the mmap area, then the stack),
+  and zero it with the verified `sys::clear_user`. Every pointer an app passes
+  goes through `read_user`/`write_user`/`clear_user`, so the page tables never
+  change and the proofs are untouched.
+* **Test (`guest/linux.sh`).** The program builds a `HashMap` and a large
+  `Vec`, then asks the core to touch memory it must not (the core's code,
+  device registers, the DMA region, the core heap, a range past the end of app
+  memory, a length that wraps): each is refused with `EFAULT`. The core logs a
+  clean exit.
+* **Known gaps.** `getrandom` is a seeded generator, **not cryptographically
+  secure** (TLS needs a virtio-rng driver first). `read`/`write` handle only
+  the std fds; there are no files, sockets or `epoll` yet. The app region is
+  read/write/execute for EL0 (per-page permissions are not used). One thread.
+
 ## Trust boundary and assumptions
 
 Everything the proofs assume is in `src/hw.rs`, and each item there is a
@@ -398,7 +413,7 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 * **Ordering.** The proof guarantees that a chain is complete *in program
   order* before the `avail.idx` store. `Bus::wmb` (in `publish`) and `Bus::rmb`
   (between reading `used.idx` and the element) carry that order to the device:
-  `dmb` on aarch64, a compiler fence on x86_64, and nothing over qtest, which
+  `dmb` on aarch64, and nothing over qtest, which
   is ordered already.
 * **DMA buffer contents.** `DmaBuf::bytes` is the driver's view. It assumes the
   device writes only to buffers marked device-writable, while it holds them.
@@ -414,18 +429,19 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 
 ## Not done yet
 
-* **PCI beyond bus 0, and aarch64 PCIe.** Discovery scans bus 0 with x86
-  port I/O. aarch64 `virt` also has a PCIe host (ECAM), which would need an
-  ECAM config accessor but no other change.
+* **aarch64 PCIe.** `virt` has a PCIe host (ECAM); the archived x86 PCI
+  transport (`archive/x86_64/pci.rs`) would need an ECAM config accessor.
 * **Interrupts.** The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
 * **Verifying more of the network path.** `phy.rs` and the executor are
   small but unverified, and smoltcp and picoserve are trusted. A verified
   `phy.rs` would be the next step, since it is where the driver's erased
   preconditions are kept by hand.
 * **DHCP.** The address is static (QEMU user networking's default).
-* **Isolation core on x86_64.** The same design with 4-level page tables,
-  ring 3 and `syscall`. Also: verifying the context-switch code, as
-  Atmosphere does for its kernel.
+* **Verifying the context switch**, as Atmosphere does for its kernel (Isla
+  with the Sail Arm model). A first attempt to check `mmu::walk` against Arm's
+  `AArch64_TranslateAddress` showed the symbolic run forks into hundreds of
+  paths per region, so it needs the model's configuration pinned down first
+  (`tools/isla/walkcheck.rs`).
 * **Zero-copy app I/O.** Frames are copied across syscalls. Sharing rings
   with the app (the verified SPSC ring from `verus-multicore`) would avoid
   the copies.

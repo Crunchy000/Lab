@@ -38,6 +38,7 @@ mod arch;
 #[macro_use]
 mod rt;
 mod phy;
+mod linux;
 
 use alloc::format;
 use alloc::string::String;
@@ -46,8 +47,6 @@ use alloc::vec::Vec;
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
 const APP_IMAGE_MAX: usize = 0x0100_0000;
-/// Initial sp_el0: top of the app's stack (see link-app.ld).
-const APP_STACK_TOP: u64 = 0x4900_0000;
 const WATCHDOG_US: u64 = 3_000_000;
 const TICK_HZ: u64 = 10;
 
@@ -353,7 +352,16 @@ struct Seg {
 /// Parse the staged ELF image (unverified, but each segment goes through
 /// the verified `sys::load_segment`, which refuses anything outside the
 /// app region).
-fn app_image() -> (&'static [u8], u64, Vec<Seg>) {
+struct Elf {
+    entry: u64,
+    /// Address of the program headers in memory (first PT_LOAD maps offset 0).
+    phdr: u64,
+    phent: u64,
+    phnum: u64,
+    image_end: u64,
+}
+
+fn app_image() -> (&'static [u8], Elf, Vec<Seg>) {
     let img = unsafe { core::slice::from_raw_parts(APP_IMAGE as *const u8, APP_IMAGE_MAX) };
     let u16_at = |o: usize| u16::from_le_bytes([img[o], img[o + 1]]) as usize;
     let u64_at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
@@ -361,6 +369,8 @@ fn app_image() -> (&'static [u8], u64, Vec<Seg>) {
     let entry = u64_at(0x18);
     let (phoff, phsz, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
     let mut segs = Vec::new();
+    let mut phdr = 0;
+    let mut image_end = 0;
     for i in 0..phnum {
         let p = phoff + i * phsz;
         if u32::from_le_bytes(img[p..p + 4].try_into().unwrap()) != 1 {
@@ -368,19 +378,27 @@ fn app_image() -> (&'static [u8], u64, Vec<Seg>) {
         }
         let (off, vaddr, filesz, memsz) = (u64_at(p + 8), u64_at(p + 16), u64_at(p + 32), u64_at(p + 40));
         assert!(off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64), "segment outside the image");
+        if off == 0 && phdr == 0 {
+            phdr = vaddr + phoff as u64;
+        }
+        image_end = image_end.max(vaddr.saturating_add(memsz));
         segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
     }
-    (img, entry, segs)
+    (img, Elf { entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end }, segs)
 }
 
-fn load_app(ctx: &mut Ctx) {
-    let (img, entry, segs) = app_image();
+/// Load the app and give it a fresh process: image, stack, brk and mmap state.
+fn load_app(ctx: &mut Ctx) -> linux::Proc {
+    let (img, elf, segs) = app_image();
     for s in &segs {
         let ok = sys::load_segment(s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
         assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
     }
     unsafe { core::arch::asm!("ic iallu", "dsb ish", "isb") };
-    *ctx = Ctx { x: [0; 31], sp: APP_STACK_TOP, elr: entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
+    let mut proc = linux::Proc::new(elf.image_end, arch::now_us());
+    let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
+    *ctx = Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
+    proc
 }
 
 // ------------------------------------------------------------- syscalls --
@@ -395,7 +413,9 @@ mod nr {
 const EFAULT: u64 = u64::MAX;
 
 struct Core {
-    dev: phy::VirtioNet,
+    /// The network device, if QEMU gave us one.
+    dev: Option<phy::VirtioNet>,
+    proc: linux::Proc,
     restarts: u64,
     last_fault: String,
     last_syscall: u64,
@@ -418,22 +438,24 @@ impl Core {
                 }
                 None => EFAULT,
             },
+            nr::RECV | nr::SEND | nr::INFO if self.dev.is_none() => EFAULT,
             nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
-            nr::RECV => match self.dev.recv_frame() {
+            nr::RECV => match self.dev.as_mut().unwrap().recv_frame() {
                 None => 0,
                 Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
                 Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
             },
             nr::SEND => match sys::read_user(a[0], a[1]) {
-                Some(f) if self.dev.send_frame(&f) => 0,
+                Some(f) if self.dev.as_mut().unwrap().send_frame(&f) => 0,
                 Some(_) => 1,
                 None => EFAULT,
             },
             nr::INFO => {
                 let mut info = [0u8; 88];
-                info[..6].copy_from_slice(&self.dev.mac());
+                let dev = self.dev.as_ref().unwrap();
+                info[..6].copy_from_slice(&dev.mac());
                 info[8..16].copy_from_slice(&self.restarts.to_le_bytes());
-                info[16..24].copy_from_slice(&self.dev.stats.device_faults.to_le_bytes());
+                info[16..24].copy_from_slice(&dev.stats.device_faults.to_le_bytes());
                 let msg = self.last_fault.as_bytes();
                 let n = msg.len().min(63);
                 info[24..24 + n].copy_from_slice(&msg[..n]);
@@ -448,7 +470,7 @@ impl Core {
         self.restarts += 1;
         println!("core: app {why}; restarting it (restart #{})", self.restarts);
         self.last_fault = why;
-        load_app(ctx);
+        self.proc = load_app(ctx);
         self.last_syscall = arch::now_us();
     }
 }
@@ -479,18 +501,24 @@ extern "C" fn guest_main() -> ! {
     }
     let bus = unsafe { hw::Bus::guest() };
     let alloc = hw::DmaAlloc::guest_ram();
-    let (dev, what) = match phy::VirtioNet::new(bus, alloc) {
-        Ok(d) => d,
+    let dev = match phy::VirtioNet::new(bus, alloc) {
+        Ok((d, what)) => {
+            println!("ok    device up: {what} network device, owned by the core");
+            Some(d)
+        }
+        Err(phy::Err::NoDevice) => {
+            println!("core: no network device; native RECV/SEND/INFO will fail");
+            None
+        }
         Err(_) => panic!("virtio-net init failed"),
     };
-    println!("ok    device up: {what} network device, owned by the core");
     watchdog_init();
     println!("ok    watchdog: virtual timer at {TICK_HZ} Hz, app must make a syscall every {} s", WATCHDOG_US / 1_000_000);
 
     let mut ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
-    load_app(&mut ctx);
+    let proc = load_app(&mut ctx);
     println!("ok    app loaded at EL0, entry {:#x}", ctx.elr);
-    let mut core = Core { dev, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
+    let mut core = Core { dev, proc, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
     loop {
         let esr = unsafe { run_user(&mut ctx) };
         if esr == IRQ {
@@ -505,12 +533,25 @@ extern "C" fn guest_main() -> ! {
             core.restart(&mut ctx, why);
             continue;
         }
-        match core.syscall(ctx.x[8], [ctx.x[0], ctx.x[1], ctx.x[2]]) {
+        // The immediate of `svc` picks the ABI: #0 is Linux (what musl
+        // emits), #1 is the core's own five calls.
+        let next = if esr & 0xffff == 0 {
+            let a = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
+            core.last_syscall = arch::now_us();
+            match core.proc.syscall(ctx.x[8], a) {
+                linux::Out::Ret(r) => Next::Resume(r as u64),
+                linux::Out::Exit(c) => Next::Exit(c),
+            }
+        } else {
+            core.syscall(ctx.x[8], [ctx.x[0], ctx.x[1], ctx.x[2]])
+        };
+        match next {
             Next::Resume(r) => ctx.x[0] = r,
             Next::Exit(0) => {
+                let (i, o) = core.dev.as_ref().map_or((0, 0), |d| (d.stats.rx_frames, d.stats.tx_frames));
                 println!(
-                    "core: app exited normally after {} restarts; {} frames in, {} out; powering off",
-                    core.restarts, core.dev.stats.rx_frames, core.dev.stats.tx_frames
+                    "core: app exited normally after {} restarts; {i} frames in, {o} out; powering off",
+                    core.restarts
                 );
                 arch::exit(0)
             }

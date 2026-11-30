@@ -18,8 +18,7 @@ pub mod net;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
 
-#[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
-#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
+#[path = "arch/aarch64.rs"]
 mod arch;
 #[macro_use]
 mod rt;
