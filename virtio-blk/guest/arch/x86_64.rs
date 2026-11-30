@@ -129,3 +129,53 @@ pub fn exit(code: u64) -> ! {
         unsafe { core::arch::asm!("hlt") }
     }
 }
+
+static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { core::arch::asm!("lfence; rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Measure the TSC rate against PIT channel 0 (1.193182 MHz), by polling
+/// its counter for 20 ms. Channel 0 is used because `microvm` has no port
+/// 0x61 to gate channel 2. Interrupts stay off, so its IRQ never fires.
+pub fn timer_init() -> alloc::string::String {
+    use core::sync::atomic::Ordering;
+    const PIT_HZ: u64 = 1_193_182;
+    const WANT: u64 = PIT_HZ / 50; // 20 ms
+    unsafe fn count() -> u16 {
+        outb(0x43, 0x00); // latch channel 0
+        u16::from_le_bytes([inb(0x40), inb(0x40)])
+    }
+    let (ticks, delta) = unsafe {
+        outb(0x43, 0x34); // channel 0, lobyte/hibyte, mode 2 (rate generator)
+        outb(0x40, 0);
+        outb(0x40, 0); // reload 65536
+        let mut last = count();
+        let (mut ticks, mut spins) = (0u64, 0u64);
+        let t0 = rdtsc();
+        while ticks < WANT && spins < 50_000_000 {
+            let c = count();
+            ticks += last.wrapping_sub(c) as u64; // counts down, wraps at 65536
+            last = c;
+            spins += 1;
+        }
+        (ticks, rdtsc() - t0)
+    };
+    if ticks >= WANT {
+        let per_ms = (delta as u128 * PIT_HZ as u128 / (ticks as u128 * 1000)) as u64;
+        TSC_PER_MS.store(per_ms, Ordering::Relaxed);
+        alloc::format!("TSC at {} MHz, calibrated against the PIT", per_ms / 1000)
+    } else {
+        TSC_PER_MS.store(1_000_000, Ordering::Relaxed);
+        "TSC, uncalibrated (no PIT): assuming 1 GHz".into()
+    }
+}
+
+/// Microseconds since boot, from the TSC.
+pub fn now_us() -> u64 {
+    let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    (rdtsc() as u128 * 1000 / per_ms as u128) as u64
+}

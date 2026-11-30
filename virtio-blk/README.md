@@ -1,11 +1,13 @@
-# virtio-blk
+# virtio-blk (and virtio-net)
 
-A virtio-blk driver written in safe Rust and formally verified with
-[Verus](https://github.com/verus-lang/verus). It runs **inside aarch64 and
-x86_64 virtual machines** and drives QEMU's real virtio-blk device over either
-**virtio-mmio** or **virtio-pci**. The same
-verified source is built once with Verus for the proofs and once as a
-bare-metal guest for each architecture.
+virtio-blk and virtio-net drivers written in safe Rust and formally verified
+with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
+and x86_64 virtual machines** and drive QEMU's real devices over either
+**virtio-mmio** or **virtio-pci**. The same verified source is built once with
+Verus for the proofs and once as a bare-metal guest for each architecture.
+On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
+web server runs inside the VM and the host fetches pages from it
+([below](#picoserve-over-the-verified-virtio-net-driver)).
 
 The split virtqueue at the centre of virtio is a pair of lock-free rings in
 memory that the driver and the device share. So this is the SPSC ring from
@@ -24,11 +26,12 @@ only read the other side's half:
 |---|---|---|
 | `src/virtq.rs` | ~780 | **Verified** split virtqueue: descriptor allocation, chain building, publishing, completions |
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
-| `src/hw.rs` | ~860 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
+| `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
+| `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
-| `guest/` | ~300 | Bare-metal VM guests: per-arch boot, console and exit, plus a heap |
-| `tests/mutants.py` | | Plants 15 bugs and requires Verus to reject each one |
+| `guest/` | ~950 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`) and the web server (`httpd.rs`, `phy.rs`) |
+| `tests/mutants.py` | | Plants 22 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -74,11 +77,30 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
   the spec says they are the same buffers for the same sector and direction.
   While the device holds them, the driver cannot touch them.
 
-Result: `verified: 37  errors: 0`.
+**virtio-net (`net.rs`)**
+
+* **Initialization** follows the same §3.1.1 state machine, accepts only
+  VERSION_1 and MAC (no offloads, no merged buffers), and cannot reach
+  DRIVER_OK until **both** the receive and the transmit queue are set up: the
+  `Transport` spec now knows the device type, and `queues_needed` says how many
+  queues each type must have ready.
+* **Every receive buffer the device can see** (`rx_ok`) is one
+  device-writable descriptor of at least 1526 bytes, enough for the 12-byte
+  `virtio_net_hdr` plus a full 1514-byte frame (§5.1.6.3).
+* **Every transmit buffer the device can see** (`tx_ok`) is one
+  device-readable descriptor covering exactly the header plus the frame
+  (1 to 1514 bytes), inside the buffer, with the header zeroed: no checksum
+  offload and no GSO are ever requested (§5.1.6.2).
+* **Received lengths are untrusted.** A used-ring length shorter than the
+  header or longer than the buffer comes back as `Rx::BadLength`; a frame
+  handed up always lies inside its buffer.
+* **Buffers round trip exactly once,** each on the queue it was posted on.
+
+Result: `verified: 54  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 15 realistic driver bugs, one at a time, and requires
+`tests/mutants.py` plants 22 realistic driver bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -98,15 +120,23 @@ Verus to reject each one with a verification error:
 | init | DRIVER_OK set instead of FEATURES_OK |
 | init | FEATURES_OK not re-read before the queue is set up |
 | init | driver accepts a feature the device did not offer |
+| net | receive buffer posted device-readable |
+| net | receive buffer smaller than a full frame accepted |
+| net | transmit header left uninitialized (stale offload flags) |
+| net | transmit length not checked against the buffer |
+| net | transmit descriptor omits the virtio-net header |
+| net | received length trusted without checking that it fits the buffer |
+| net | DRIVER_OK before the transmit queue is set up |
 
 ## Running in VMs
 
 ```sh
-./verify.sh                # proofs, host test, all four guests
+./verify.sh                # proofs, host test, all guests (blk and web server)
 ./verify.sh --verify       # proofs only
-guest/run.sh aarch64       # one guest
+guest/run.sh aarch64       # one blk guest
 guest/run.sh x86_64        # microvm (virtio-mmio)
 guest/run.sh x86_64 q35    # q35 (virtio-pci); also: pc
+guest/httpd.sh aarch64     # picoserve guest; same machine options
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -181,8 +211,68 @@ the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
 what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 
 CI (`.github/workflows/virtio-blk.yml`) runs the proofs, the mutation check,
-the host test and all four guests. It uses the same pinned Verus weekly release
+the host test, all four blk guests and all four web-server guests. It uses the same pinned Verus weekly release
 as `verus-multicore`.
+
+## picoserve over the verified virtio-net driver
+
+`guest/httpd.rs` is a second guest program: an HTTP server built from
+picoserve 0.21 and smoltcp 0.14 on top of `src/net.rs`. It runs on the same
+four machines (`-device virtio-net-device` on virt and microvm,
+`virtio-net-pci,disable-legacy=on` on q35 and pc) with QEMU user networking,
+and `guest/httpd.sh` reaches it through a host port forward.
+
+```
+  host: python http.client ──▶ QEMU user net (hostfwd) ──▶ virtio-net device
+                                                                │ rings
+  guest:  picoserve ◀── smoltcp TCP/IP ◀── phy.rs ◀── net.rs + virtq.rs (verified)
+```
+
+| Piece | Where | Verified? |
+|---|---|---|
+| Rings, virtio-net init, buffer formats | `src/virtq.rs`, `src/net.rs` | yes |
+| smoltcp `Device` over `NetDev`: a pool of 1536-byte DMA buffers, 64 posted for receive and 32 for transmit, frames copied in and out | `guest/phy.rs` | no |
+| Executor: one task per listening socket (8), all polled in turn after each `Interface::poll`; no wakers needed | `guest/httpd.rs` | no |
+| picoserve `Socket` and `Timer` over smoltcp TCP sockets | `guest/httpd.rs` | no |
+| Clock: `cntvct_el0` on aarch64; on x86_64 the TSC, calibrated against PIT channel 0 (microvm has no port 0x61, so not channel 2) | `guest/arch/` | no |
+| TCP/IP and HTTP | smoltcp, picoserve | no |
+
+The verified driver's preconditions are erased in the guest build, so
+`phy.rs` keeps them by construction: every buffer is big enough for a full
+frame, transmit frames are at most 1514 bytes, and the device is used only
+after `init` succeeded. The heap is now a size-class allocator
+(`guest/rt.rs`) because a server allocates and frees for as long as it runs.
+
+The guest takes a static address (10.0.2.15/24, gateway 10.0.2.2) and serves:
+
+* `/`: a status page (arch, uptime, request count, frames in and out, device faults caught)
+* `/big`: 256 KiB of a fixed pattern, so both rings wrap many times
+* `/quit`: replies, then exits QEMU with success once that connection closes
+
+`guest/httpd.sh` checks the page, 20 requests on one keep-alive connection, 8
+parallel connections, that the 256 KiB download arrives intact, and that the
+guest then shuts down cleanly:
+
+```
+ok    GET / from the host:
+        Hello from picoserve on a Verus-verified virtio-net driver!
+        arch: aarch64
+        uptime: 21 ms
+        requests: 1
+        frames received: 4
+        frames sent: 2
+        device faults caught: 0
+ok    20 requests on one keep-alive connection
+ok    8 parallel connections
+ok    256 KiB download intact (7803 KiB/s under TCG)
+ok    device faults caught: 0
+guest: picoserve on the verified virtio-net driver, running inside the VM
+ok    clock: generic timer at 62 MHz
+ok    device up: virtio-mmio v2 network device, MAC 52-54-00-12-34-56
+ok    listening on 10.0.2.15:80 (8 connections at a time)
+guest: shutting down after 32 requests (283 frames in, 263 out, 0 device faults)
+ok    picoserve served HTTP from the aarch64 guest, which then shut down cleanly
+```
 
 ## Trust boundary and assumptions
 
@@ -219,7 +309,10 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   port I/O. aarch64 `virt` also has a PCIe host (ECAM), which would need an
   ECAM config accessor but no other change.
 * **Interrupts.** The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
-* **virtio-net.** It would reuse `VirtQueue` as is: one receive queue and one
-  transmit queue.
+* **Verifying more of the network path.** `phy.rs` and the executor are
+  small but unverified, and smoltcp and picoserve are trusted. A verified
+  `phy.rs` would be the next step, since it is where the driver's erased
+  preconditions are kept by hand.
+* **DHCP.** The address is static (QEMU user networking's default).
 * **Multicore submission.** Several cores could feed one driver core through
   the verified SPSC rings from `verus-multicore`.

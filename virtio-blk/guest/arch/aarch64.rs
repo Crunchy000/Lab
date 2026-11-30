@@ -50,3 +50,19 @@ pub fn exit(code: u64) -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// Microseconds since boot, from the generic timer's virtual counter.
+pub fn now_us() -> u64 {
+    let (cnt, frq): (u64, u64);
+    unsafe {
+        core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
+    }
+    (cnt as u128 * 1_000_000 / frq as u128) as u64
+}
+
+pub fn timer_init() -> alloc::string::String {
+    let frq: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };
+    alloc::format!("generic timer at {} MHz", frq / 1_000_000)
+}

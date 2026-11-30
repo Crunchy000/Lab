@@ -45,6 +45,22 @@ MUTANTS = [
      "if !transport.confirm_features(bus) {", "if false {"),
     ("blk.rs", "driver accepts a feature the device did not offer",
      "transport.set_features(bus, want);", "transport.set_features(bus, want | 0x1000_0000);"),
+    # ---- virtio-net: buffer format (virtio 1.2 §5.1.6)
+    ("net.rs", "receive buffer posted device-readable (device cannot write the frame)",
+     "bufs.push(Buf { addr: buf.get_addr(), len, write: true });",
+     "bufs.push(Buf { addr: buf.get_addr(), len, write: false });"),
+    ("net.rs", "receive buffer smaller than a full frame accepted",
+     "if len < RX_MIN {", "if len < NET_HDR {"),
+    ("net.rs", "transmit header left uninitialized (stale offload flags)",
+     "        buf.write_le32(bus, 4, 0);\n", ""),
+    ("net.rs", "transmit length not checked against the buffer (device reads past it)",
+     "|| n > len - NET_HDR {", "{"),
+    ("net.rs", "transmit descriptor omits the virtio-net header",
+     "len: NET_HDR + n, write: false", "len: n, write: false"),
+    ("net.rs", "received length trusted without checking it fits the buffer",
+     "if len < NET_HDR || len > token.get_len() {", "if len < NET_HDR {"),
+    ("net.rs", "DRIVER_OK before the transmit queue is set up",
+     "        transport.setup_queue(bus, TXQ, &tmem);\n", ""),
 ]
 
 
