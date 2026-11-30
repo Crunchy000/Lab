@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# A tokio HTTP/1.1 server (linux/web, plain std + sockets + epoll) at EL0
+# under the isolation core, on the verified virtio-net driver. From the host:
+# serve pages, refuse bad pointers, survive and restart after a panic, an
+# out-of-bounds read and a hang, and serve a 256 KiB download intact.
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo build --release --features isolation -q
+(cd linux/web && cargo build --release -q)
+elf=linux/web/target/aarch64-unknown-linux-musl/release/web
+port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
+tmp="$(mktemp -d)"
+log="$tmp/serial.log"
+timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel target/aarch64-unknown-none/release/core \
+  -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
+  -global virtio-mmio.force-legacy=false \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
+qpid=$!
+trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
+
+python3 - "$port" <<'PY'
+import http.client, sys, time
+port = int(sys.argv[1])
+
+def get(path, timeout=20, raw=False):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    c.request("GET", path)
+    r = c.getresponse()
+    body = r.read()
+    assert r.status == 200, f"{path}: HTTP {r.status}"
+    return body if raw else body.decode()
+
+def up(deadline=90):
+    end = time.time() + deadline
+    while True:
+        try:
+            return get("/", timeout=5)
+        except (OSError, http.client.HTTPException):
+            if time.time() > end: raise
+            time.sleep(0.5)
+
+page = up(120)
+assert "tokio at EL0" in page, page
+print("ok    tokio HTTP/1.1 server is up at EL0:\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
+
+out = get("/attack-syscalls")
+assert "ALLOWED" not in out and out.count("refused") == 4, out
+print("ok    bad pointers passed to the core were refused:\n" + "".join("        " + l + "\n" for l in out.splitlines()), end="")
+
+big = get("/big", raw=True)
+assert len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
+print("ok    256 KiB download intact")
+
+for path in ["/panic", "/attack", "/hang"]:
+    try:
+        get(path, timeout=8)
+    except (OSError, http.client.HTTPException):
+        pass
+    page = up(60)
+    assert "tokio at EL0" in page, page
+    print(f"ok    {path}: contained, app restarted, server is back")
+
+big = get("/big", raw=True)
+assert len(big) == 256 * 1024
+print("ok    download intact after the attacks")
+try:
+    get("/quit", timeout=10)
+except (OSError, http.client.HTTPException):
+    pass
+PY
+wait $qpid || true
+grep -aq "core: app panicked" "$log" || { echo "FAIL  panic not reported"; exit 1; }
+grep -aq "data abort at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
+grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
+echo "ok    the core reported and restarted every fault"

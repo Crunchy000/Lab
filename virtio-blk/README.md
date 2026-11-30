@@ -157,6 +157,7 @@ guest/run.sh               # blk driver in a VM guest
 guest/httpd.sh             # picoserve guest
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
+guest/web.sh               # a tokio HTTP/1.1 server at EL0, attacked from the host
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -395,8 +396,33 @@ allocator.
   clean exit.
 * **Known gaps.** `getrandom` is a seeded generator, **not cryptographically
   secure** (TLS needs a virtio-rng driver first). `read`/`write` handle only
-  the std fds; there are no files, sockets or `epoll` yet. The app region is
+  the std fds and sockets; there are no files yet. The app region is
   read/write/execute for EL0 (per-page permissions are not used). One thread.
+
+### Sockets, epoll and eventfd (`guest/netstack.rs`, `guest/sock.rs`)
+
+The core owns the verified virtio-net driver and a smoltcp stack. The app
+holds only file descriptors. Supported: TCP `socket`/`bind`/`listen`/`accept4`,
+`recv`/`send`/`readv`/`writev`/`recvmsg`/`sendmsg`, `getsockname`/`getpeername`,
+`shutdown`, `epoll_create1`/`epoll_ctl`/`epoll_pwait` (level and edge
+triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
+`O_NONBLOCK` through `fcntl`, `ioctl(FIONBIO)` and `accept4` flags.
+
+* **Limits.** At most 32 sockets (including ones still closing) and 64
+  descriptors per run; an app cannot use up the core's memory with them.
+* **Pointers.** The whole buffer is range-checked before any socket byte is
+  consumed, so a bad pointer never loses data.
+* **Restart.** When the app is restarted, its sockets are given back to the
+  stack before the new run starts.
+* **Test (`guest/web.sh`).** An unmodified tokio current-thread HTTP/1.1 server
+  (`guest/linux/web`) runs at EL0. From the host: pages are served, bad
+  pointers are refused, a 256 KiB download is intact, and after a panic, a read
+  of core memory and a hang the core reports each fault, restarts the app and
+  the server comes back.
+* **Not verified.** This layer (and smoltcp) is unverified; the proofs cover
+  the page tables and the pointer checks it relies on. Only TCP over IPv4 so
+  far; UDP and IPv6 come next. One process: a blocking call runs the stack in
+  the core until it can return.
 
 ## Trust boundary and assumptions
 

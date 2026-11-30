@@ -43,3 +43,6 @@ guest/isolation.sh
 
 echo "== isolation core: a std program at EL0 through the Linux-style syscalls =="
 guest/linux.sh
+
+echo "== isolation core: a tokio HTTP server at EL0, attacked from the host =="
+guest/web.sh

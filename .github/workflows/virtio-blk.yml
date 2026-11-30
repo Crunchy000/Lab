@@ -53,3 +53,6 @@ jobs:
 
       - name: Isolation core, a std program at EL0 through Linux-style syscalls
         run: guest/linux.sh
+
+      - name: Isolation core, a tokio HTTP server at EL0 attacked from the host
+        run: guest/web.sh
