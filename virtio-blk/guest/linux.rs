@@ -15,6 +15,8 @@
 //! (for std's startup check), ioctl/fcntl (answered for the std fds),
 //! exit/exit_group.
 //!
+//! Sockets (TCP), epoll and eventfd live in `sock.rs`.
+//!
 //! One thread, no files, no signals delivered. `getrandom` is a seeded
 //! generator and **not cryptographically secure** until a virtio-rng driver
 //! replaces it.
@@ -22,6 +24,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::netstack::NetStack;
+use crate::sock::Fds;
 use crate::{arch, sys};
 
 pub const ENOENT: i64 = 2;
@@ -63,12 +67,13 @@ pub struct Proc {
     mmap_next: u64,
     rng: u64,
     seen_unknown: Vec<u64>,
+    fds: Fds,
 }
 
 impl Proc {
     pub fn new(image_end: u64, seed: u64) -> Proc {
         let brk_start = page_up(image_end).max(BRK_BASE_MIN);
-        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new() }
+        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new() }
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -122,10 +127,16 @@ impl Proc {
         sys::read_user(addr, len)
     }
 
-    pub fn syscall(&mut self, n: u64, a: [u64; 6]) -> Out {
+    /// The app is gone: give its sockets back to the stack.
+    pub fn teardown(&mut self, net: &mut Option<NetStack>) {
+        self.fds.close_all(net);
+    }
+
+    pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
         let r: i64 = match n {
             // ---------------------------------------------------- process --
             93 | 94 => return Out::Exit(a[0]),
+            129 | 130 | 131 => return Out::Exit(134), // kill/tkill/tgkill: abort() raising SIGABRT on itself
             96 => 1,       // set_tid_address -> tid
             178 | 172 => 1, // gettid, getpid
             174 | 175 | 176 | 177 => 0, // getuid, geteuid, getgid, getegid
@@ -136,12 +147,35 @@ impl Proc {
             216 => self.mremap(a[0], a[1], a[2], a[3]),
             226 | 233 => 0, // mprotect, madvise: accepted
             // ----------------------------------------------------- stdio ---
+            64 if a[0] > 2 => self.fds.write(net, a[0] as i64, a[1], a[2], false),
             64 => self.write(a[0], a[1], a[2]),
+            66 if a[0] > 2 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, true),
             66 => self.writev(a[0], a[1], a[2]),
-            63 => if a[0] == 0 { 0 } else { -EBADF }, // read: stdin is at EOF
-            57 => 0,        // close
-            25 => 0,        // fcntl
-            29 => -ENOTTY,  // ioctl
+            63 => if a[0] == 0 { 0 } else { self.fds.read(net, a[0] as i64, a[1], a[2], false) }, // stdin is at EOF
+            65 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, false),
+            57 => self.fds.close(net, a[0] as i64),
+            25 => if a[0] < 3 { 0 } else { self.fds.fcntl(a[0] as i64, a[1], a[2]) },
+            29 => if a[1] == 0x5421 { self.fds.fionbio(a[0] as i64, a[2]) } else { -ENOTTY },
+            // ------------------------------------------- sockets, epoll ----
+            198 => self.fds.socket(net, a[0], a[1]),
+            200 => self.fds.bind(a[0] as i64, a[1], a[2]),
+            201 => self.fds.listen(net, a[0] as i64),
+            202 => self.fds.accept(net, a[0] as i64, a[1], a[2], 0),
+            242 => self.fds.accept(net, a[0] as i64, a[1], a[2], a[3]),
+            204 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], false),
+            205 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], true),
+            206 => self.fds.write(net, a[0] as i64, a[1], a[2], a[3] & 0x40 != 0),
+            207 => self.fds.read(net, a[0] as i64, a[1], a[2], a[3] & 0x40 != 0),
+            208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
+            209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
+            210 => self.fds.shutdown(net, a[0] as i64, a[1]),
+            211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
+            212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
+            23 => self.fds.dup(a[0] as i64),
+            19 => self.fds.eventfd(a[0], a[1]),
+            20 => self.fds.epoll_create(),
+            21 => self.fds.epoll_ctl(a[0] as i64, a[1], a[2] as i64, a[3]),
+            22 => self.fds.epoll_wait(net, a[0] as i64, a[1], a[2], a[3] as i32 as i64),
             73 => self.ppoll(a[0], a[1]),
             // ------------------------------------------------------- time --
             113 => self.clock_gettime(a[1]),

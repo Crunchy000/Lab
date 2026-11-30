@@ -38,6 +38,8 @@ mod arch;
 #[macro_use]
 mod rt;
 mod phy;
+mod netstack;
+mod sock;
 mod linux;
 
 use alloc::format;
@@ -413,8 +415,8 @@ mod nr {
 const EFAULT: u64 = u64::MAX;
 
 struct Core {
-    /// The network device, if QEMU gave us one.
-    dev: Option<phy::VirtioNet>,
+    /// The network stack on the device, if QEMU gave us one.
+    net: Option<netstack::NetStack>,
     proc: linux::Proc,
     restarts: u64,
     last_fault: String,
@@ -438,21 +440,21 @@ impl Core {
                 }
                 None => EFAULT,
             },
-            nr::RECV | nr::SEND | nr::INFO if self.dev.is_none() => EFAULT,
+            nr::RECV | nr::SEND | nr::INFO if self.net.is_none() => EFAULT,
             nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
-            nr::RECV => match self.dev.as_mut().unwrap().recv_frame() {
+            nr::RECV => match self.net.as_mut().unwrap().dev.recv_frame() {
                 None => 0,
                 Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
                 Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
             },
             nr::SEND => match sys::read_user(a[0], a[1]) {
-                Some(f) if self.dev.as_mut().unwrap().send_frame(&f) => 0,
+                Some(f) if self.net.as_mut().unwrap().dev.send_frame(&f) => 0,
                 Some(_) => 1,
                 None => EFAULT,
             },
             nr::INFO => {
                 let mut info = [0u8; 88];
-                let dev = self.dev.as_ref().unwrap();
+                let dev = &self.net.as_ref().unwrap().dev;
                 info[..6].copy_from_slice(&dev.mac());
                 info[8..16].copy_from_slice(&self.restarts.to_le_bytes());
                 info[16..24].copy_from_slice(&dev.stats.device_faults.to_le_bytes());
@@ -470,6 +472,7 @@ impl Core {
         self.restarts += 1;
         println!("core: app {why}; restarting it (restart #{})", self.restarts);
         self.last_fault = why;
+        self.proc.teardown(&mut self.net);
         self.proc = load_app(ctx);
         self.last_syscall = arch::now_us();
     }
@@ -518,7 +521,8 @@ extern "C" fn guest_main() -> ! {
     let mut ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
     let proc = load_app(&mut ctx);
     println!("ok    app loaded at EL0, entry {:#x}", ctx.elr);
-    let mut core = Core { dev, proc, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
+    let net = dev.map(netstack::NetStack::new);
+    let mut core = Core { net, proc, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
     loop {
         let esr = unsafe { run_user(&mut ctx) };
         if esr == IRQ {
@@ -538,7 +542,9 @@ extern "C" fn guest_main() -> ! {
         let next = if esr & 0xffff == 0 {
             let a = [ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4], ctx.x[5]];
             core.last_syscall = arch::now_us();
-            match core.proc.syscall(ctx.x[8], a) {
+            let r = core.proc.syscall(&mut core.net, ctx.x[8], a);
+            core.last_syscall = arch::now_us(); // a long epoll_wait is not a hang
+            match r {
                 linux::Out::Ret(r) => Next::Resume(r as u64),
                 linux::Out::Exit(c) => Next::Exit(c),
             }
@@ -548,7 +554,7 @@ extern "C" fn guest_main() -> ! {
         match next {
             Next::Resume(r) => ctx.x[0] = r,
             Next::Exit(0) => {
-                let (i, o) = core.dev.as_ref().map_or((0, 0), |d| (d.stats.rx_frames, d.stats.tx_frames));
+                let (i, o) = core.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
                 println!(
                     "core: app exited normally after {} restarts; {i} frames in, {o} out; powering off",
                     core.restarts
