@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verify all proofs, then run the driver against QEMU's virtio-blk device:
-# from the host over qtest, then inside aarch64 and x86_64 VM guests.
-#   ./verify.sh            verify + host test + both guests
+# from the host over qtest, then inside aarch64 and x86_64 VM guests
+# (virtio-mmio on virt/microvm, virtio-pci on q35/pc).
+#   ./verify.sh            verify + host test + all four guests
 #   ./verify.sh --verify   proofs only
 #   ./verify.sh --host     verify + host test only
 # Needs qemu-system-aarch64 and qemu-system-x86_64 on PATH.
@@ -30,7 +31,7 @@ echo "== testing against QEMU virtio-blk (qemu-system-aarch64 -M virt, qtest) ==
 ./target/virtio-blk-test
 [[ "${1:-}" == "--host" ]] && exit 0
 
-for arch in aarch64 x86_64; do
-  echo "== testing inside a $arch VM guest =="
-  guest/run.sh "$arch"
+for vm in "aarch64" "x86_64 microvm" "x86_64 q35" "x86_64 pc"; do
+  echo "== testing inside a VM guest: $vm =="
+  guest/run.sh $vm
 done

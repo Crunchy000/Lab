@@ -2,7 +2,8 @@
 
 A virtio-blk driver written in safe Rust and formally verified with
 [Verus](https://github.com/verus-lang/verus). It runs **inside aarch64 and
-x86_64 virtual machines** and drives QEMU's real virtio-blk device. The same
+x86_64 virtual machines** and drives QEMU's real virtio-blk device over either
+**virtio-mmio** or **virtio-pci**. The same
 verified source is built once with Verus for the proofs and once as a
 bare-metal guest for each architecture.
 
@@ -58,7 +59,7 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 
 **virtio-blk (`blk.rs`)**
 
-* **Initialization follows virtio 1.2 §3.1.1.** The `Mmio` ghost `Phase` only
+* **Initialization follows virtio 1.2 §3.1.1.** The `Transport` ghost `Phase` only
   allows reset → ACKNOWLEDGE → DRIVER → negotiate → FEATURES_OK → re-read and
   confirm → queue setup → DRIVER_OK. The driver accepts only features that the
   device offered (`f & offered == f`, proven with `bit_vector`) and requires
@@ -101,10 +102,11 @@ Verus to reject each one with a verification error:
 ## Running in VMs
 
 ```sh
-./verify.sh                # proofs, host test, aarch64 guest, x86_64 guest
+./verify.sh                # proofs, host test, all four guests
 ./verify.sh --verify       # proofs only
 guest/run.sh aarch64       # one guest
-guest/run.sh x86_64
+guest/run.sh x86_64        # microvm (virtio-mmio)
+guest/run.sh x86_64 q35    # q35 (virtio-pci); also: pc
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -112,6 +114,8 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`) | PL011, semihosting | `dmb oshst` / `dmb oshld` |
 | x86_64 | QEMU `-M microvm` | virtio-mmio (24 slots at `0xfeb0_0000`) | COM1, `isa-debug-exit` | compiler fence (x86 is TSO) |
+| x86_64 | QEMU `-M q35` | virtio-pci modern (`virtio-blk-pci,disable-legacy=on`) | COM1, `isa-debug-exit` | compiler fence |
+| x86_64 | QEMU `-M pc` | virtio-pci modern | COM1, `isa-debug-exit` | compiler fence |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -121,10 +125,21 @@ between the two architectures is outside the verified code:
 
 * `guest/arch/aarch64.rs`: entry at EL1, FP enabled, stack and BSS set up, PL011, semihosting exit.
 * `guest/arch/x86_64.rs`: a PVH ELF note so QEMU enters at `_start32`, identity-mapped 4 GiB with 2 MiB pages, a switch to long mode, COM1, and `isa-debug-exit`.
-* `src/hw.rs`: `wmb`/`rmb` per architecture, and each machine's virtio-mmio window and DMA region.
+* `src/hw.rs`: `wmb`/`rmb` per architecture, each machine's virtio-mmio window and DMA region, and the two register layouts behind `Transport`.
 
-Both guests use virtio-mmio, so one transport serves both. On x86_64,
-`microvm` provides virtio-mmio, which avoids a PCI transport for now.
+**Transports.** `Transport` (in `hw.rs`) carries the ghost device-status state
+machine and the specs that `blk.rs` is verified against. Behind it, `Regs` is
+either a virtio-mmio v2 register block or the virtio-pci modern structures
+(common config, notify, device config) found through the device's vendor
+capabilities. The specs are identical, so the verified code and its proofs do
+not know or care which one is in use. On PCI the x86_64 guest:
+
+* scans bus 0 through the legacy `0xCF8`/`0xCFC` config ports (both `pc` and `q35` have them) for `1af4:1042`, a modern virtio block device
+* sizes any BARs that firmware left unassigned and places them at `0xe000_0000` (QEMU's PVH boot path does not enumerate PCI)
+* enables memory decoding and bus mastering, then walks the capability list for the common, notify and device-config structures
+
+It uses polling, so MSI-X is left alone. Transitional and legacy virtio-pci
+devices are not supported (`disable-legacy=on`).
 
 Each guest runs `src/scenario.rs`:
 
@@ -166,7 +181,7 @@ the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
 what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 
 CI (`.github/workflows/virtio-blk.yml`) runs the proofs, the mutation check,
-the host test and both guests. It uses the same pinned Verus weekly release
+the host test and all four guests. It uses the same pinned Verus weekly release
 as `verus-multicore`.
 
 ## Trust boundary and assumptions
@@ -174,7 +189,7 @@ as `verus-multicore`.
 Everything the proofs assume is in `src/hw.rs`, and each item there is a
 `#[verifier::external_body]` function with a spec:
 
-* **Typed accessors** (`VqMem`, `Mmio`, `DmaBuf`) compute the address of each
+* **Typed accessors** (`VqMem`, `Transport`, `DmaBuf`) compute the address of each
   field (e.g. `desc + 16*i`) and encode it as little-endian. They are short and
   map one-to-one onto the virtio spec layouts.
 * **`locked` / `reclaim`.** A chain is unlocked once the device has put its
@@ -200,9 +215,9 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 
 ## Not done yet
 
-* **virtio-pci.** Needed for x86_64 `q35`/`pc` machines and for most clouds.
-  It is a new `Mmio`-style transport that finds its registers through PCI
-  capabilities. The virtqueue and blk layers would not change.
+* **PCI beyond bus 0, and aarch64 PCIe.** Discovery scans bus 0 with x86
+  port I/O. aarch64 `virt` also has a PCIe host (ECAM), which would need an
+  ECAM config accessor but no other change.
 * **Interrupts.** The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
 * **virtio-net.** It would reuse `VirtQueue` as is: one receive queue and one
   transmit queue.

@@ -45,5 +45,11 @@ jobs:
       - name: Guest test inside an aarch64 VM (QEMU -M virt)
         run: guest/run.sh aarch64
 
-      - name: Guest test inside an x86_64 VM (QEMU -M microvm)
-        run: guest/run.sh x86_64
+      - name: Guest test inside an x86_64 VM (QEMU -M microvm, virtio-mmio)
+        run: guest/run.sh x86_64 microvm
+
+      - name: Guest test inside an x86_64 VM (QEMU -M q35, virtio-pci)
+        run: guest/run.sh x86_64 q35
+
+      - name: Guest test inside an x86_64 VM (QEMU -M pc, virtio-pci)
+        run: guest/run.sh x86_64 pc
