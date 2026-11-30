@@ -414,8 +414,10 @@ triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
   consumed, so a bad pointer never loses data.
 * **Restart.** When the app is restarted, its sockets are given back to the
   stack before the new run starts.
-* **Test (`guest/web.sh`).** An unmodified tokio current-thread HTTP/1.1 server
-  (`guest/linux/web`) runs at EL0. From the host: pages are served, bad
+* **Test (`guest/web.sh`).** An unmodified tokio + hyper current-thread server
+  (`guest/linux/web`) runs at EL0 and speaks HTTP/1.1 and HTTP/2 (cleartext,
+  prior knowledge) on one port. From the host (including `curl
+  --http2-prior-knowledge`): pages are served over both protocols, bad
   pointers are refused, a 256 KiB download is intact, and after a panic, a read
   of core memory and a hang the core reports each fault, restarts the app and
   the server comes back.
