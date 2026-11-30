@@ -147,7 +147,7 @@ LANES=2 ITEMS=20000000 BATCH=64 ./verify.sh
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
-`tools/get-verus.sh` downloads the pinned Verus release (`0.2026.11.29.f823b28`,
+`tools/get-verus.sh` downloads the pinned weekly Verus release (`0.2026.11.29.f823b28`,
 which bundles Z3) and its Rust toolchain (1.100.0). CI runs all three steps:
 `.github/workflows/verus-multicore.yml`.
 
