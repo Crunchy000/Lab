@@ -105,7 +105,7 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 99  errors: 0`.
+Result: `verified: 115  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
