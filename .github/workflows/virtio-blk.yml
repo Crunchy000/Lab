@@ -28,7 +28,7 @@ jobs:
           key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
 
       - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-system-x86
 
       - name: Install Verus + its Rust toolchain
         run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
@@ -39,5 +39,11 @@ jobs:
       - name: Mutation check (every planted bug must be rejected)
         run: python3 tests/mutants.py "$VERUS"
 
-      - name: Build and test against QEMU's virtio-blk device
-        run: ./verify.sh
+      - name: Host test against QEMU's virtio-blk device (qtest)
+        run: ./verify.sh --host
+
+      - name: Guest test inside an aarch64 VM (QEMU -M virt)
+        run: guest/run.sh aarch64
+
+      - name: Guest test inside an x86_64 VM (QEMU -M microvm)
+        run: guest/run.sh x86_64

@@ -19,17 +19,24 @@
 //! Values the device writes (used ring, status bytes, read data) come back
 //! with **no spec at all**: the proofs hold for any device behaviour.
 //!
-//! Transport: this build drives QEMU's real virtio-blk device through QEMU's
-//! qtest port (`-accel qtest`), where every guest-memory and MMIO access is a
-//! command on a socket and is executed in program order. On bare metal the same
-//! operations are volatile loads/stores, and `publish` needs a `dmb ishst`
-//! (AArch64) or `sfence` before the `avail.idx` store. The bodies here are the
-//! only code that would change.
+//! Two transports implement `Bus`, and the bodies below are written once
+//! against it:
+//!
+//! * **In a VM guest** (`target_os = "none"`, see `guest/`): volatile loads and
+//!   stores to the virtio-mmio registers and guest RAM, with `dmb` barriers
+//!   around the index accesses.
+//! * **On the host** (tests): QEMU's qtest port, where every guest-memory and
+//!   MMIO access is a command on a socket, executed in program order.
 
 #![allow(unused_imports)]
 
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(not(target_os = "none"))]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(not(target_os = "none"))]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(not(target_os = "none"))]
 use std::process::{Child, Command, Stdio};
 use vstd::prelude::*;
 
@@ -91,14 +98,22 @@ pub open spec fn splice(s: Seq<u8>, off: int, t: Seq<u8>) -> Seq<u8> {
 
 // ------------------------------------------------------------------ bus ----
 
-/// Connection to the machine. Its raw accessors (in the plain-Rust `impl`
+/// Connection to the machine. Its raw accessors (in the plain-Rust `impl`s
 /// below, outside `verus!`) cannot be called from verified code.
+#[cfg(not(target_os = "none"))]
 #[verifier::external_body]
 pub struct Bus {
     r: BufReader<UnixStream>,
     w: UnixStream,
     child: Child,
     qtest_clock: bool,
+}
+
+/// Inside the guest the bus is the CPU's own load/store path.
+#[cfg(target_os = "none")]
+#[verifier::external_body]
+pub struct Bus {
+    _private: (),
 }
 
 // -------------------------------------------------------------- DMA bufs ---
@@ -350,7 +365,8 @@ impl VqMem {
             final(self).avail() == old(self).avail(),
             final(self).reported() == old(self).reported(),
     {
-        // qtest executes accesses in order. On hardware: write barrier here.
+        // Descriptors and the ring slot must be visible before the index.
+        bus.wmb();
         let idx = bus.r16(self.avail + 2);
         bus.w16(self.avail + 2, idx.wrapping_add(1));
     }
@@ -378,6 +394,8 @@ impl VqMem {
             final(self).avail_idx() == old(self).avail_idx(),
             final(self).locked() == old(self).locked(),
     {
+        // Read the element only after the used.idx that covers it.
+        bus.rmb();
         let b = bus.read(self.used + 4 + 8 * slot as u64, 8);
         (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
     }
@@ -614,6 +632,72 @@ impl Mmio {
 // ------------------------------------------------- unverified plumbing ------
 // Plain Rust: invisible to (and not callable from) verified code.
 
+/// Guest transport: direct volatile access. Guest RAM and the virtio-mmio
+/// window are identity-mapped (the guest runs with the MMU off, so every access
+/// is Device-nGnRnE and strictly ordered; the barriers keep it correct with
+/// the MMU on as well).
+#[cfg(target_os = "none")]
+impl Bus {
+    /// Safety: only one `Bus` may exist, and only in a guest that owns the
+    /// virtio-mmio window and the DMA region.
+    pub unsafe fn guest() -> Bus {
+        Bus { _private: () }
+    }
+
+    pub fn r32(&mut self, a: u64) -> u32 {
+        unsafe { core::ptr::read_volatile(a as *const u32) }
+    }
+
+    pub fn w32(&mut self, a: u64, v: u32) {
+        unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+    }
+
+    pub fn r16(&mut self, a: u64) -> u16 {
+        unsafe { core::ptr::read_volatile(a as *const u16) }
+    }
+
+    pub fn w16(&mut self, a: u64, v: u16) {
+        unsafe { core::ptr::write_volatile(a as *mut u16, v) }
+    }
+
+    pub fn write(&mut self, a: u64, data: &[u8]) {
+        for (i, b) in data.iter().enumerate() {
+            unsafe { core::ptr::write_volatile((a + i as u64) as *mut u8, *b) }
+        }
+    }
+
+    pub fn read(&mut self, a: u64, n: usize) -> Vec<u8> {
+        (0..n).map(|i| unsafe { core::ptr::read_volatile((a + i as u64) as *const u8) }).collect()
+    }
+
+    pub fn step(&mut self) {
+        core::hint::spin_loop();
+    }
+
+    /// Order earlier stores before later ones (as seen by the device).
+    pub fn wmb(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dmb oshst")
+        }
+        // x86 is TSO: stores are not reordered with stores; stop the compiler.
+        #[cfg(target_arch = "x86_64")]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Order earlier loads before later ones.
+    pub fn rmb(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dmb oshld")
+        }
+        #[cfg(target_arch = "x86_64")]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Host transport: QEMU's qtest port.
+#[cfg(not(target_os = "none"))]
 impl Bus {
     /// Start QEMU (`-M virt`) with one virtio-blk-device backed by `disk`,
     /// and connect to its qtest socket. Uses the qtest accelerator (virtual
@@ -719,9 +803,15 @@ impl Bus {
         }
     }
 
+    /// qtest executes every access in order: nothing to do.
+    pub fn wmb(&mut self) {}
+
+    pub fn rmb(&mut self) {}
+
     pub fn quit(self) {}
 }
 
+#[cfg(not(target_os = "none"))]
 impl Drop for Bus {
     /// Never leave QEMU running, including when a test panics.
     fn drop(&mut self) {
@@ -730,18 +820,36 @@ impl Drop for Bus {
     }
 }
 
+/// Where the machine puts its virtio-mmio slots and which RAM this driver may
+/// use for DMA. The host qtest harness drives an aarch64 `virt` machine.
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+mod platform {
+    /// QEMU `-M virt` (aarch64): 32 slots; RAM starts at 0x4000_0000.
+    pub const MMIO_BASE: u64 = 0x0a00_0000;
+    pub const MMIO_SLOTS: u64 = 32;
+    pub const DMA: (u64, u64) = (0x4100_0000, 0x4200_0000);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod platform {
+    /// QEMU `-M microvm` (x86_64): 24 slots; RAM starts at 0.
+    pub const MMIO_BASE: u64 = 0xfeb0_0000;
+    pub const MMIO_SLOTS: u64 = 24;
+    pub const DMA: (u64, u64) = (0x0100_0000, 0x0200_0000);
+}
+
 impl DmaAlloc {
-    /// QEMU `virt` RAM starts at 0x4000_0000; this driver uses 16 MiB of it.
+    /// The 16 MiB of guest RAM reserved for DMA buffers.
     pub fn guest_ram() -> DmaAlloc {
-        DmaAlloc { next: 0x4100_0000, end: 0x4200_0000 }
+        DmaAlloc { next: platform::DMA.0, end: platform::DMA.1 }
     }
 }
 
 impl Mmio {
-    /// Scan the 32 virtio-mmio slots of QEMU `virt` for a version-2 block
-    /// device (magic "virt", version 2, device id 2).
+    /// Scan the machine's virtio-mmio slots for a version-2 block device
+    /// (magic "virt", version 2, device id 2).
     pub fn find_blk(bus: &mut Bus) -> Option<Mmio> {
-        (0..32u64).map(|i| 0x0a00_0000 + i * 0x200).find_map(|b| {
+        (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE + i * 0x200).find_map(|b| {
             let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == 2;
             ok.then_some(Mmio { base: b, status: 0 })
         })

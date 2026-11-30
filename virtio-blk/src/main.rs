@@ -3,12 +3,17 @@
 //! * `hw.rs`    TRUSTED: typed access to device memory and registers, with specs.
 //! * `virtq.rs` verified split virtqueue (lock-free rings shared with the device).
 //! * `blk.rs`   verified virtio-blk protocol: init sequence and request format.
-//! * `test.rs`  unverified test harness (this binary's `main`).
+//! * `scenario.rs` unverified device test, shared by the host and the VM guest.
+//! * `test.rs`  host test harness over QEMU's qtest port (this binary's `main`).
+//! * `guest/`   the same driver built as a bare-metal aarch64 VM guest.
 
 #![allow(unused_imports)]
 
+extern crate alloc;
+
 pub mod blk;
 pub mod hw;
+pub mod scenario;
 pub mod test;
 pub mod virtq;
 

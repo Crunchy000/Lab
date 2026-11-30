@@ -17,6 +17,7 @@
 
 use crate::hw::*;
 use crate::virtq::*;
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
