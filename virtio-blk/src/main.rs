@@ -13,8 +13,10 @@ extern crate alloc;
 
 pub mod blk;
 pub mod hw;
+pub mod mmu;
 pub mod net;
 pub mod scenario;
+pub mod sys;
 pub mod test;
 pub mod virtq;
 

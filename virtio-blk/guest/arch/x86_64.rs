@@ -99,6 +99,9 @@ pd:   .skip 4096 * 4
     options(att_syntax)
 );
 
+/// Who is running, for the panic message.
+pub const WHO: &str = "guest";
+
 pub const HEAP: (usize, usize) = (0x0200_0000, 0x0800_0000);
 
 unsafe fn outb(port: u16, v: u8) {

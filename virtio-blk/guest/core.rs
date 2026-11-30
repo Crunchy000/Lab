@@ -1,0 +1,520 @@
+//! The isolation core (aarch64 `-M virt`): a small EL1 kernel that owns the
+//! virtio-net device, the page tables and the interrupt controller, and runs
+//! the picoserve web app (`app.rs`) unprivileged at EL0.
+//!
+//!   verified:   mmu.rs (page tables: the app reaches only the app region),
+//!               sys.rs (every app pointer and length checked),
+//!               net.rs + virtq.rs (the device and its rings)
+//!   unverified: this file (boot, exception vectors, syscall dispatch,
+//!               restart, watchdog), phy.rs (frame copies)
+//!
+//! The app shares no memory with the core: frames are copied across the
+//! RECV and SEND syscalls. When the app panics, touches memory outside its
+//! region, executes something illegal, or stops making syscalls for 3 s
+//! (watchdog on the virtual timer), the core reloads it from the pristine
+//! image QEMU staged at 0x4700_0000 and starts it again. The device, its
+//! rings and the core carry on. `exit(0)` from the app (GET /quit) powers
+//! the machine off with success.
+
+#![no_std]
+#![no_main]
+#![allow(unused_imports, unused_variables, dead_code)]
+
+extern crate alloc;
+
+#[path = "../src/hw.rs"]
+pub mod hw;
+#[path = "../src/mmu.rs"]
+pub mod mmu;
+#[path = "../src/net.rs"]
+pub mod net;
+#[path = "../src/sys.rs"]
+pub mod sys;
+#[path = "../src/virtq.rs"]
+pub mod virtq;
+
+#[path = "arch/aarch64.rs"]
+mod arch;
+#[macro_use]
+mod rt;
+mod phy;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
+const APP_IMAGE: usize = 0x4700_0000;
+const APP_IMAGE_MAX: usize = 0x0100_0000;
+/// Initial sp_el0: top of the app's stack (see link-app.ld).
+const APP_STACK_TOP: u64 = 0x4900_0000;
+const WATCHDOG_US: u64 = 3_000_000;
+const TICK_HZ: u64 = 10;
+
+// ------------------------------------------------- EL0 entry and traps ---
+
+/// The app's registers while it is not running.
+#[repr(C, align(16))]
+struct Ctx {
+    x: [u64; 31],
+    sp: u64,
+    elr: u64,
+    spsr: u64,
+    fpcr: u64,
+    fpsr: u64,
+    q: [u128; 32],
+}
+
+/// `run_user` returns this instead of an ESR when an IRQ ended the run.
+const IRQ: u64 = u64::MAX;
+
+extern "C" {
+    /// Enter the app with `ctx` and return when it traps: the ESR for a
+    /// synchronous exception (syscall or fault), or `IRQ`.
+    fn run_user(ctx: *mut Ctx) -> u64;
+    static vectors: u8;
+}
+
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global run_user
+run_user:
+    sub     sp, sp, #176
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    stp     d8, d9, [sp, #96]
+    stp     d10, d11, [sp, #112]
+    stp     d12, d13, [sp, #128]
+    stp     d14, d15, [sp, #144]
+    str     x0, [sp, #160]
+    ldr     x1, [x0, #248]
+    msr     sp_el0, x1
+    ldr     x1, [x0, #256]
+    msr     elr_el1, x1
+    ldr     x1, [x0, #264]
+    msr     spsr_el1, x1
+    ldr     x1, [x0, #272]
+    msr     fpcr, x1
+    ldr     x1, [x0, #280]
+    msr     fpsr, x1
+    add     x1, x0, #288
+    ldp     q0, q1, [x1, #0]
+    ldp     q2, q3, [x1, #32]
+    ldp     q4, q5, [x1, #64]
+    ldp     q6, q7, [x1, #96]
+    ldp     q8, q9, [x1, #128]
+    ldp     q10, q11, [x1, #160]
+    ldp     q12, q13, [x1, #192]
+    ldp     q14, q15, [x1, #224]
+    ldp     q16, q17, [x1, #256]
+    ldp     q18, q19, [x1, #288]
+    ldp     q20, q21, [x1, #320]
+    ldp     q22, q23, [x1, #352]
+    ldp     q24, q25, [x1, #384]
+    ldp     q26, q27, [x1, #416]
+    ldp     q28, q29, [x1, #448]
+    ldp     q30, q31, [x1, #480]
+    ldp     x2, x3, [x0, #16]
+    ldp     x4, x5, [x0, #32]
+    ldp     x6, x7, [x0, #48]
+    ldp     x8, x9, [x0, #64]
+    ldp     x10, x11, [x0, #80]
+    ldp     x12, x13, [x0, #96]
+    ldp     x14, x15, [x0, #112]
+    ldp     x16, x17, [x0, #128]
+    ldp     x18, x19, [x0, #144]
+    ldp     x20, x21, [x0, #160]
+    ldp     x22, x23, [x0, #176]
+    ldp     x24, x25, [x0, #192]
+    ldp     x26, x27, [x0, #208]
+    ldp     x28, x29, [x0, #224]
+    ldr     x30, [x0, #240]
+    ldp     x0, x1, [x0, #0]
+    eret
+
+    // Save the app's registers into the Ctx whose address run_user left at
+    // [sp, #160] (SP_EL1 is still run_user's frame), then return from
+    // run_user with x0 = ESR or IRQ.
+    .macro SAVE_APP
+    stp     x0, x1, [sp, #-16]!
+    ldr     x0, [sp, #176]
+    stp     x2, x3, [x0, #16]
+    stp     x4, x5, [x0, #32]
+    stp     x6, x7, [x0, #48]
+    stp     x8, x9, [x0, #64]
+    stp     x10, x11, [x0, #80]
+    stp     x12, x13, [x0, #96]
+    stp     x14, x15, [x0, #112]
+    stp     x16, x17, [x0, #128]
+    stp     x18, x19, [x0, #144]
+    stp     x20, x21, [x0, #160]
+    stp     x22, x23, [x0, #176]
+    stp     x24, x25, [x0, #192]
+    stp     x26, x27, [x0, #208]
+    stp     x28, x29, [x0, #224]
+    str     x30, [x0, #240]
+    ldp     x2, x3, [sp], #16
+    stp     x2, x3, [x0, #0]
+    mrs     x1, sp_el0
+    str     x1, [x0, #248]
+    mrs     x1, elr_el1
+    str     x1, [x0, #256]
+    mrs     x1, spsr_el1
+    str     x1, [x0, #264]
+    mrs     x1, fpcr
+    str     x1, [x0, #272]
+    mrs     x1, fpsr
+    str     x1, [x0, #280]
+    add     x1, x0, #288
+    stp     q0, q1, [x1, #0]
+    stp     q2, q3, [x1, #32]
+    stp     q4, q5, [x1, #64]
+    stp     q6, q7, [x1, #96]
+    stp     q8, q9, [x1, #128]
+    stp     q10, q11, [x1, #160]
+    stp     q12, q13, [x1, #192]
+    stp     q14, q15, [x1, #224]
+    stp     q16, q17, [x1, #256]
+    stp     q18, q19, [x1, #288]
+    stp     q20, q21, [x1, #320]
+    stp     q22, q23, [x1, #352]
+    stp     q24, q25, [x1, #384]
+    stp     q26, q27, [x1, #416]
+    stp     q28, q29, [x1, #448]
+    stp     q30, q31, [x1, #480]
+    .endm
+
+trap_sync:
+    SAVE_APP
+    mrs     x0, esr_el1
+    b       back_to_core
+trap_irq:
+    SAVE_APP
+    mov     x0, #-1
+back_to_core:
+    ldp     d8, d9, [sp, #96]
+    ldp     d10, d11, [sp, #112]
+    ldp     d12, d13, [sp, #128]
+    ldp     d14, d15, [sp, #144]
+    ldp     x19, x20, [sp, #0]
+    ldp     x21, x22, [sp, #16]
+    ldp     x23, x24, [sp, #32]
+    ldp     x25, x26, [sp, #48]
+    ldp     x27, x28, [sp, #64]
+    ldp     x29, x30, [sp, #80]
+    add     sp, sp, #176
+    ret
+
+core_trap:
+    mrs     x0, esr_el1
+    mrs     x1, elr_el1
+    mrs     x2, far_el1
+    bl      core_fault
+
+    // VBAR_EL1: 16 entries of 0x80 bytes.
+    .balign 2048
+    .global vectors
+vectors:
+    .balign 0x80
+    b       core_trap   // current EL, SP_EL0: sync
+    .balign 0x80
+    b       core_trap   //   irq
+    .balign 0x80
+    b       core_trap   //   fiq
+    .balign 0x80
+    b       core_trap   //   serror
+    .balign 0x80
+    b       core_trap   // current EL, SP_ELx: sync (a bug in the core)
+    .balign 0x80
+    b       core_trap   //   irq (masked in the core)
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       trap_sync   // lower EL, AArch64: sync (syscall or app fault)
+    .balign 0x80
+    b       trap_irq    //   irq (watchdog tick)
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       core_trap   // lower EL, AArch32
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       core_trap
+    .balign 0x80
+    b       core_trap
+"#
+);
+
+#[no_mangle]
+extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
+    println!("FAIL  core fault: ESR {esr:#x} at {elr:#x}, address {far:#x}");
+    arch::exit(1)
+}
+
+// --------------------------------------------------------- MMU (trusted) --
+
+#[repr(C, align(4096))]
+struct Table([u64; 512]);
+
+static mut L1: Table = Table([0; 512]);
+static mut L2: Table = Table([0; 512]);
+
+/// Install the verified tables and turn the MMU on. Trusted: the hardware
+/// walk is what `mmu::walk` models, and these are the tables TTBR0 points at.
+fn mmu_on() {
+    let l2_addr = &raw const L2 as u64;
+    let (l1, l2) = mmu::build(l2_addr);
+    unsafe {
+        let t1 = &raw mut L1;
+        let t2 = &raw mut L2;
+        (&mut (*t1).0)[..4].copy_from_slice(&l1);
+        (&mut (*t2).0).copy_from_slice(&l2);
+        let mair: u64 = 0xff << 8; // attr0 Device-nGnRnE, attr1 Normal write-back
+        let tcr: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23); // 4 GiB VA, 4K, EPD1
+        core::arch::asm!(
+            "msr mair_el1, {mair}",
+            "msr tcr_el1, {tcr}",
+            "msr ttbr0_el1, {ttbr}",
+            "dsb ish",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            "mrs {t}, sctlr_el1",
+            "orr {t}, {t}, #1",          // M
+            "orr {t}, {t}, #(1 << 2)",   // C
+            "orr {t}, {t}, #(1 << 12)",  // I
+            "bic {t}, {t}, #(1 << 19)",  // WXN off (policy set per page)
+            "bic {t}, {t}, #(1 << 1)",   // A off
+            "msr sctlr_el1, {t}",
+            "isb",
+            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) t1 as u64, t = out(reg) _,
+        );
+    }
+}
+
+// ------------------------------------------------------ watchdog (GICv2) --
+
+const GICD: usize = 0x0800_0000;
+const GICC: usize = 0x0801_0000;
+const VTIMER_IRQ: usize = 27;
+
+fn w32(a: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+}
+fn r32(a: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(a as *const u32) }
+}
+
+fn tick_arm() {
+    let frq: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
+        core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                         in(reg) frq / TICK_HZ, in(reg) 1u64);
+    }
+}
+
+fn watchdog_init() {
+    w32(GICD, 1); // distributor on
+    w32(GICD + 0x100, 1 << VTIMER_IRQ); // enable PPI 27 (virtual timer)
+    unsafe { core::ptr::write_volatile((GICD + 0x400 + VTIMER_IRQ) as *mut u8, 0x80) };
+    w32(GICC + 0x4, 0xff); // priority mask: let everything through
+    w32(GICC, 1); // CPU interface on
+    tick_arm();
+}
+
+fn irq_ack() {
+    let iar = r32(GICC + 0xc);
+    if (iar & 0x3ff) as usize == VTIMER_IRQ {
+        tick_arm();
+    }
+    w32(GICC + 0x10, iar);
+}
+
+// ------------------------------------------------------------ app image --
+
+struct Seg {
+    vaddr: u64,
+    memsz: u64,
+    off: usize,
+    filesz: usize,
+}
+
+/// Parse the staged ELF image (unverified, but each segment goes through
+/// the verified `sys::load_segment`, which refuses anything outside the
+/// app region).
+fn app_image() -> (&'static [u8], u64, Vec<Seg>) {
+    let img = unsafe { core::slice::from_raw_parts(APP_IMAGE as *const u8, APP_IMAGE_MAX) };
+    let u16_at = |o: usize| u16::from_le_bytes([img[o], img[o + 1]]) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
+    assert!(&img[..4] == b"\x7fELF" && img[4] == 2, "no 64-bit ELF image staged at {APP_IMAGE:#x}");
+    let entry = u64_at(0x18);
+    let (phoff, phsz, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
+    let mut segs = Vec::new();
+    for i in 0..phnum {
+        let p = phoff + i * phsz;
+        if u32::from_le_bytes(img[p..p + 4].try_into().unwrap()) != 1 {
+            continue; // not PT_LOAD
+        }
+        let (off, vaddr, filesz, memsz) = (u64_at(p + 8), u64_at(p + 16), u64_at(p + 32), u64_at(p + 40));
+        assert!(off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64), "segment outside the image");
+        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
+    }
+    (img, entry, segs)
+}
+
+fn load_app(ctx: &mut Ctx) {
+    let (img, entry, segs) = app_image();
+    for s in &segs {
+        let ok = sys::load_segment(s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
+        assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
+    }
+    unsafe { core::arch::asm!("ic iallu", "dsb ish", "isb") };
+    *ctx = Ctx { x: [0; 31], sp: APP_STACK_TOP, elr: entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
+}
+
+// ------------------------------------------------------------- syscalls --
+
+mod nr {
+    pub const EXIT: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const RECV: u64 = 2;
+    pub const SEND: u64 = 3;
+    pub const INFO: u64 = 4;
+}
+const EFAULT: u64 = u64::MAX;
+
+struct Core {
+    dev: phy::VirtioNet,
+    restarts: u64,
+    last_fault: String,
+    last_syscall: u64,
+}
+
+enum Next {
+    Resume(u64),
+    Exit(u64),
+}
+
+impl Core {
+    fn syscall(&mut self, n: u64, a: [u64; 3]) -> Next {
+        self.last_syscall = arch::now_us();
+        Next::Resume(match n {
+            nr::EXIT => return Next::Exit(a[0]),
+            nr::WRITE => match sys::read_user(a[0], a[1].min(4096)) {
+                Some(bytes) => {
+                    bytes.iter().copied().for_each(arch::putc);
+                    bytes.len() as u64
+                }
+                None => EFAULT,
+            },
+            nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
+            nr::RECV => match self.dev.recv_frame() {
+                None => 0,
+                Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
+                Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
+            },
+            nr::SEND => match sys::read_user(a[0], a[1]) {
+                Some(f) if self.dev.send_frame(&f) => 0,
+                Some(_) => 1,
+                None => EFAULT,
+            },
+            nr::INFO => {
+                let mut info = [0u8; 88];
+                info[..6].copy_from_slice(&self.dev.mac());
+                info[8..16].copy_from_slice(&self.restarts.to_le_bytes());
+                info[16..24].copy_from_slice(&self.dev.stats.device_faults.to_le_bytes());
+                let msg = self.last_fault.as_bytes();
+                let n = msg.len().min(63);
+                info[24..24 + n].copy_from_slice(&msg[..n]);
+                if sys::write_user(a[0], a[1], &info) { 0 } else { EFAULT }
+            }
+            _ => EFAULT,
+        })
+    }
+
+    /// The app is gone: say why, reload it, start it again.
+    fn restart(&mut self, ctx: &mut Ctx, why: String) {
+        self.restarts += 1;
+        println!("core: app {why}; restarting it (restart #{})", self.restarts);
+        self.last_fault = why;
+        load_app(ctx);
+        self.last_syscall = arch::now_us();
+    }
+}
+
+fn describe(esr: u64, elr: u64) -> String {
+    let far: u64;
+    unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far) };
+    match esr >> 26 {
+        0x24 => format!("data abort at {far:#x} (pc {elr:#x})"),
+        0x20 => format!("instruction abort at {far:#x}"),
+        0x00 => format!("undefined instruction at {elr:#x}"),
+        0x22 | 0x26 => format!("alignment fault at {elr:#x}"),
+        ec => format!("exception class {ec:#x} at {elr:#x}"),
+    }
+}
+
+// ----------------------------------------------------------------- main ---
+
+#[no_mangle]
+extern "C" fn guest_main() -> ! {
+    println!("core: verified isolation core, running inside the VM");
+    println!("ok    clock: {}", arch::timer_init());
+    mmu_on();
+    println!("ok    MMU on: verified page tables, app may touch only {:#x}..{:#x}", mmu::APP_START, mmu::APP_END);
+    unsafe {
+        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
+        core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
+    }
+    let bus = unsafe { hw::Bus::guest() };
+    let alloc = hw::DmaAlloc::guest_ram();
+    let (dev, what) = match phy::VirtioNet::new(bus, alloc) {
+        Ok(d) => d,
+        Err(_) => panic!("virtio-net init failed"),
+    };
+    println!("ok    device up: {what} network device, owned by the core");
+    watchdog_init();
+    println!("ok    watchdog: virtual timer at {TICK_HZ} Hz, app must make a syscall every {} s", WATCHDOG_US / 1_000_000);
+
+    let mut ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] };
+    load_app(&mut ctx);
+    println!("ok    app loaded at EL0, entry {:#x}", ctx.elr);
+    let mut core = Core { dev, restarts: 0, last_fault: String::new(), last_syscall: arch::now_us() };
+    loop {
+        let esr = unsafe { run_user(&mut ctx) };
+        if esr == IRQ {
+            irq_ack();
+            if arch::now_us() - core.last_syscall > WATCHDOG_US {
+                core.restart(&mut ctx, format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000));
+            }
+            continue;
+        }
+        if esr >> 26 != 0x15 {
+            let why = describe(esr, ctx.elr);
+            core.restart(&mut ctx, why);
+            continue;
+        }
+        match core.syscall(ctx.x[8], [ctx.x[0], ctx.x[1], ctx.x[2]]) {
+            Next::Resume(r) => ctx.x[0] = r,
+            Next::Exit(0) => {
+                println!(
+                    "core: app exited normally after {} restarts; {} frames in, {} out; powering off",
+                    core.restarts, core.dev.stats.rx_frames, core.dev.stats.tx_frames
+                );
+                arch::exit(0)
+            }
+            Next::Exit(code) => core.restart(&mut ctx, format!("panicked (exit code {code})")),
+        }
+    }
+}

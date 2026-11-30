@@ -61,6 +61,31 @@ MUTANTS = [
      "if len < NET_HDR || len > token.get_len() {", "if len < NET_HDR {"),
     ("net.rs", "DRIVER_OK before the transmit queue is set up",
      "        transport.setup_queue(bus, TXQ, &tmem);\n", ""),
+    # ---- isolation core: page tables (mmu.rs)
+    ("mmu.rs", "app region starts one 2 MiB block early: the core's last block opened to the app",
+     "pub const APP_FIRST: u64 = 64;", "pub const APP_FIRST: u64 = 63;"),
+    ("mmu.rs", "core memory mapped with EL0 access",
+     "pub const CORE_FLAGS: u64 = 0x0040_0000_0000_0705;", "pub const CORE_FLAGS: u64 = 0x0040_0000_0000_0745;"),
+    ("mmu.rs", "core memory executable by the app (UXN clear)",
+     "pub const CORE_FLAGS: u64 = 0x0040_0000_0000_0705;", "pub const CORE_FLAGS: u64 = 0x0000_0000_0000_0705;"),
+    ("mmu.rs", "app memory executable by the core (PXN clear, ret2user)",
+     "pub const APP_FLAGS: u64 = 0x0020_0000_0000_0745;", "pub const APP_FLAGS: u64 = 0x0000_0000_0000_0745;"),
+    ("mmu.rs", "device memory (virtio, GIC, UART) open to the app",
+     "pub const DEV_BLOCK: u64 = 0x0060_0000_0000_0401;", "pub const DEV_BLOCK: u64 = 0x0060_0000_0000_0441;"),
+    ("mmu.rs", "unused level-1 entry points at a table nobody built",
+     "    l1.push(0);\n    l1.push(0);\n", "    l1.push(0x4000_0003);\n    l1.push(0);\n"),
+    ("mmu.rs", "builder's app range off by one",
+     "if APP_FIRST <= j && j < APP_LAST {", "if APP_FIRST <= j && j <= APP_LAST {"),
+    ("mmu.rs", "half of the core region left unmapped",
+     "pub const CORE_BLOCKS: u64 = 64;", "pub const CORE_BLOCKS: u64 = 32;"),
+    # ---- isolation core: syscall boundary (sys.rs)
+    ("sys.rs", "user pointer checked but not its length",
+     "addr >= APP_START && len <= APP_END - APP_START && addr <= APP_END - len",
+     "addr >= APP_START && addr < APP_END"),
+    ("sys.rs", "write_user ignores the app's buffer capacity",
+     "if n > cap || !user_range(addr, n) {", "if !user_range(addr, n) {"),
+    ("sys.rs", "ELF segment placed without a range check",
+     "if n > memsz || !user_range(vaddr, memsz) {", "if n > memsz {"),
 ]
 
 
