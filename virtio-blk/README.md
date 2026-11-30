@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 52 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 66 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -110,11 +110,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 152  errors: 0`.
+Result: `verified: 171  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 52 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 66 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -593,3 +593,21 @@ per run, so no key lives in the repository. ALPN offers `h2` and `http/1.1` on
 one port, which is what an AWS ALB needs to reach an HTTP/2 or gRPC target. TLS
 runs inside the isolated process: the core only moves bytes, and a bug in TLS
 harms only that process.
+
+## UDP in the core (`src/udp.rs`, `guest/udp.sh`)
+
+The core's network role is shrinking to what it can afford to verify. UDP/IP is
+the first piece: `parse` takes a frame straight off the device and either
+refuses it or returns a datagram whose payload is provably inside the frame
+(and inside the packet's own claimed length), with a valid IPv4 header
+checksum, addressed to us. `build` makes frames with proven lengths, ports and
+payload. A datagram is delivered only to the process that owns its destination
+port (the same verified `PortTable` as TCP, with its own UDP port space), into
+a queue with a byte cap and a length cap, so a flood cannot exhaust the core.
+
+Processes use ordinary sockets (`socket(SOCK_DGRAM)`, `bind`, `sendto`,
+`recvfrom`, `sendmsg`, `recvmsg`, `connect`, `epoll`): `guest/linux/udp` is a
+plain `std::net::UdpSocket` echo server. Anything above UDP (QUIC for HTTP/3,
+or TCP) can live inside the process, where a bug harms only that process.
+Limits today: no fragment reassembly, no ICMP, IPv4 only, and the core learns
+peers' link addresses by listening (QEMU's gateway is the fallback).

@@ -22,12 +22,14 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Caps.** The overlay's byte and entry counts, a process's descriptors and streams, and the machine's sockets can never be pushed over their cap (no overflow, no underflow, a failed request changes nothing, give-backs are exact) | `policy.rs`: `Budget` |
 | **Descriptors.** Any number the app passes as a file descriptor either names a slot inside the table or is refused; allocation hands out the lowest free slot | `policy.rs`: `fd_index`, `first_free` |
 | **Ports.** One owner per TCP port, machine-wide; a port outside a process's allow-list is never granted; a process can release only its own ports | `policy.rs`: `PortTable::claim`, `release` |
+| **UDP/IP in the core.** Whatever bytes arrive from the wire, the parser never reads outside the frame; the payload it returns lies inside both the frame and the packet's own claimed length (lying length fields, short frames and too-small header lengths are refused); an accepted frame has a valid IPv4 header checksum, is not a fragment, is UDP and is addressed to us; the ports it reports are the ones in the bytes. The builder produces frames with exactly the requested length, ports, IP total length and payload | `src/udp.rs`: `parse`, `build`, `sum_words` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 52 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 66 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
-a `..` left in a path, a file allowed to grow past the cap, ...). Verus must reject every one, and
+a `..` left in a path, a file allowed to grow past the cap, a UDP length
+trusted past the frame, ...). Verus must reject every one, and
 does.
 
 ## Tested from the host (QEMU `-M virt`)
@@ -41,6 +43,8 @@ does.
 | Two processes have separate memory (the same variable at the same address holds different values), separate overlay filesystems, and separate ports | `guest/procs.sh` |
 | A restart gives the process a pristine filesystem and no leftover sockets | `guest/web.sh` |
 | The filesystem refuses over-size files and floods, and a path cannot climb above the root | `guest/linux.sh` |
+| A plain std `UdpSocket` echo server runs at EL0 through the core's UDP layer: every size up to a full frame is echoed byte for byte; two processes get only the datagrams for their own ports and cannot take each other's; a flood of 3000 datagrams does not stop the server (queues are capped) | `guest/udp.sh` |
+| At boot the core builds a UDP frame, parses it back, and checks that flipping any single bit covered by a checksum makes it refuse the frame (the checksum *algorithm* is tested here, not proven) | the "udp:" line of every guest run |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
 ## Trusted (not proven)
@@ -51,9 +55,12 @@ does.
 * The scheduler, the context switch, the code that installs the tables and
   switches `TTBR0`, and exception-vector assembly. The tables are proven; the
   code that loads them is not.
-* The TCP/IP stack (smoltcp) and, today, it runs inside the core: a bug there
-  is a bug in the core. (Planned: shrink the core to a verified UDP/IP layer
-  and move transport protocols into each process.)
+* The TCP/IP stack (smoltcp), which still runs inside the core: a bug there is
+  a bug in the core. UDP no longer goes through it (it takes the verified
+  path above), and TCP is planned to move into each process. smoltcp still
+  sees every non-UDP frame, ARP included. UDP has no fragment reassembly
+  (fragments are dropped), no ICMP, and finds peers' link addresses by
+  listening, with QEMU's gateway as the fallback.
 * The glue that calls the verified policy: that every file change, every
   descriptor and every port goes through `policy.rs` is checked by tests and
   planted bugs, not proven. The socket, epoll and filesystem logic around the

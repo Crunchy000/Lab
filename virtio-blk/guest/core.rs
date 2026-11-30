@@ -37,6 +37,8 @@ pub mod policy;
 pub mod rng;
 #[path = "../src/sys.rs"]
 pub mod sys;
+#[path = "../src/udp.rs"]
+pub mod udp;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
 
@@ -634,6 +636,10 @@ extern "C" fn guest_main() -> ! {
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let net = dev.map(netstack::NetStack::new);
+    if net.is_some() {
+        assert!(netstack::NetStack::udp_selftest(), "UDP self-test failed");
+        println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
+    }
     let mut core = Core { net, procs: Vec::new(), cur: 0 };
     for k in 0..nproc {
         activate(k);

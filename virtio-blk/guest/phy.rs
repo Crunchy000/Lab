@@ -6,6 +6,7 @@
 //! for header + full frame), frames handed to `tx_send` are at most
 //! FRAME_MAX bytes, and the device is only used after `init` succeeded.
 
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -33,7 +34,15 @@ pub struct VirtioNet {
     tx_free: Vec<DmaBuf>,
     pub stats: Stats,
     broken: bool,
+    /// If set, UDP datagrams for this address are taken off the wire by the
+    /// verified parser (`udp::parse`) and queued here, not given to smoltcp.
+    pub udp_ip: Option<[u8; 4]>,
+    pub udp_in: VecDeque<(crate::udp::Datagram, Vec<u8>)>,
+    pub udp_flood_dropped: u64,
 }
+
+/// Most datagrams waiting between the wire and the sockets' own queues.
+const UDP_IN_MAX: usize = 64;
 
 pub enum Err {
     NoDevice,
@@ -58,7 +67,7 @@ impl VirtioNet {
             tx_free.push(alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?);
         }
         let stats = Stats::default();
-        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false }, what))
+        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false, udp_ip: None, udp_in: VecDeque::new(), udp_flood_dropped: 0 }, what))
     }
 
     pub fn mac(&self) -> [u8; 6] {
@@ -163,8 +172,20 @@ impl phy::Device for VirtioNet {
         if self.tx_free.is_empty() {
             return None;
         }
-        let frame = self.recv_frame()?;
-        Some((RxToken(frame), TxToken(self)))
+        loop {
+            let frame = self.recv_frame()?;
+            if let Some(ip) = self.udp_ip {
+                if let Some(d) = crate::udp::parse(&frame, ip) {
+                    if self.udp_in.len() < UDP_IN_MAX {
+                        self.udp_in.push_back((d, frame));
+                    } else {
+                        self.udp_flood_dropped += 1;
+                    }
+                    continue;
+                }
+            }
+            return Some((RxToken(frame), TxToken(self)));
+        }
     }
 
     fn transmit(&mut self, _now: Instant) -> Option<TxToken<'_>> {
