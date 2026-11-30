@@ -1,0 +1,605 @@
+//! Verified resource policy of the container layer: the arithmetic and
+//! bookkeeping behind every cap and every ownership rule that the unverified
+//! socket, file and process code consults.
+//!
+//! Proven here (the callers in `guest/` must route every change through
+//! these, which the tests and planted bugs check):
+//!
+//! * `Budget`: a usage counter that can never go above its cap, whatever
+//!   sizes are asked for (no overflow), and gives back exactly what was taken.
+//!   Used for the overlay's bytes and entries, per-process fds and streams
+//!   and the machine's sockets.
+//! * `PortTable`: one owner per TCP port, machine-wide; a port outside a
+//!   process's allow-list is never granted; a process can release only
+//!   its own ports; `release_owner` leaves the dead process holding nothing
+//!   and leaves every other process's ports untouched (restart).
+//! * `fd_index`: a file descriptor number from the app, whatever it is,
+//!   either names a slot inside the table or is refused.
+//! * `normalize`: the path the filesystem sees is absolute, has no `.` or
+//!   `..` component and no empty one, so it cannot name anything outside
+//!   the one root every process is given.
+
+#![allow(unused_imports)]
+
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+verus! {
+
+// ------------------------------------------------------------- budgets --
+
+pub struct Budget {
+    pub cap: u64,
+    pub used: u64,
+}
+
+impl Budget {
+    pub open spec fn ok(self) -> bool {
+        self.used <= self.cap
+    }
+
+    pub fn new(cap: u64) -> (b: Budget)
+        ensures
+            b.ok(),
+            b.cap == cap,
+            b.used == 0,
+    {
+        Budget { cap, used: 0 }
+    }
+
+    /// Reserve `n`. Succeeds exactly when it fits; on failure nothing changes.
+    /// Total: it checks its own preconditions, so unverified callers cannot misuse it.
+    pub fn take(&mut self, n: u64) -> (r: bool)
+        ensures
+            final(self).cap == old(self).cap,
+            old(self).ok() ==> final(self).ok(),
+            old(self).ok() ==> r == (old(self).used + n <= old(self).cap),
+            r ==> final(self).used == old(self).used + n,
+            !r ==> final(self).used == old(self).used,
+            r ==> final(self).ok(),
+    {
+        if self.used <= self.cap && n <= self.cap - self.used {
+            self.used = self.used + n;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Give back `n` that was taken (never more than is in use).
+    pub fn give(&mut self, n: u64)
+        ensures
+            final(self).cap == old(self).cap,
+            old(self).ok() ==> final(self).ok(),
+            n <= old(self).used ==> final(self).used == old(self).used - n,
+            n > old(self).used ==> final(self).used == 0,
+    {
+        self.used = if n <= self.used { self.used - n } else { 0 };
+    }
+
+    /// Change a reservation of `old_n` into one of `new_n` (a file growing or
+    /// shrinking). Never leaves the budget above its cap.
+    pub fn resize(&mut self, old_n: u64, new_n: u64) -> (r: bool)
+        ensures
+            final(self).cap == old(self).cap,
+            old(self).ok() ==> final(self).ok(),
+            (old(self).ok() && old_n <= old(self).used) ==> r == (old(self).used - old_n + new_n
+                <= old(self).cap),
+            r ==> final(self).used == old(self).used - old_n + new_n,
+            r ==> final(self).ok(),
+            !r ==> final(self).used == old(self).used,
+    {
+        if old_n <= self.used {
+            let rest = self.used - old_n;
+            if rest <= self.cap && new_n <= self.cap - rest {
+                self.used = rest + new_n;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// ------------------------------------------------------- fd numbers --
+
+/// The app passes any i64 as a descriptor. It names a slot only if it is in range.
+pub fn fd_index(fd: i64, len: usize) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(i) => i < len && i as int == fd as int && fd >= 0,
+            None => fd < 0 || fd >= len as int,
+        },
+{
+    if fd >= 0 && (fd as u64) < len as u64 {
+        Some(fd as usize)
+    } else {
+        None
+    }
+}
+
+/// The lowest free slot, if any (descriptors are handed out lowest first, as POSIX says).
+pub fn first_free(used: &[bool]) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(i) => i < used.len() && !used[i as int] && forall|j: int| 0 <= j < i ==> used[j],
+            None => forall|j: int| 0 <= j < used.len() ==> used[j],
+        },
+{
+    let mut i: usize = 0;
+    while i < used.len()
+        invariant
+            i <= used.len(),
+            forall|j: int| 0 <= j < i ==> used[j],
+        decreases used.len() - i,
+    {
+        if !used[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------- ports --
+
+pub const MAX_PORTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub port: u16,
+    pub owner: u8,
+}
+
+/// A fixed table of `MAX_PORTS` slots; a slot is empty or one process's claim.
+pub struct PortTable {
+    pub e: Vec<Option<Claim>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    Granted,
+    InUse,
+    NotAllowed,
+    Full,
+}
+
+fn contains(list: &[u16], port: u16) -> (b: bool)
+    ensures
+        b == exists|k: int| 0 <= k < list@.len() && list@[k] == port,
+{
+    let mut k: usize = 0;
+    while k < list.len()
+        invariant
+            k <= list@.len(),
+            forall|m: int| 0 <= m < k ==> list@[m] != port,
+        decreases list.len() - k,
+    {
+        if list[k] == port {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+pub open spec fn held_in(e: Seq<Option<Claim>>, port: u16, owner: u8) -> bool {
+    exists|i: int| 0 <= i < e.len() && e[i] == Some(Claim { port, owner })
+}
+
+pub open spec fn taken_in(e: Seq<Option<Claim>>, port: u16) -> bool {
+    exists|i: int| 0 <= i < e.len() && e[i] is Some && e[i]->Some_0.port == port
+}
+
+impl PortTable {
+    /// Well formed: the size is fixed, and no port appears in two slots (one
+    /// owner per port).
+    pub open spec fn wf(self) -> bool {
+        &&& self.e@.len() == MAX_PORTS
+        &&& forall|i: int, j: int|
+            0 <= i < MAX_PORTS && 0 <= j < MAX_PORTS && i != j && self.e@[i] is Some && self.e@[j] is Some
+                ==> self.e@[i]->Some_0.port != self.e@[j]->Some_0.port
+    }
+
+    pub open spec fn held(self, port: u16, owner: u8) -> bool {
+        held_in(self.e@, port, owner)
+    }
+
+    pub open spec fn taken(self, port: u16) -> bool {
+        taken_in(self.e@, port)
+    }
+
+    pub fn new() -> (t: PortTable)
+        ensures
+            t.wf(),
+            forall|p: u16| !t.taken(p),
+    {
+        let mut e: Vec<Option<Claim>> = Vec::new();
+        let mut i = 0;
+        while i < MAX_PORTS
+            invariant
+                i <= MAX_PORTS,
+                e@.len() == i,
+                forall|j: int| 0 <= j < i ==> e@[j] is None,
+            decreases MAX_PORTS - i,
+        {
+            e.push(None);
+            i += 1;
+        }
+        PortTable { e }
+    }
+
+    /// Who holds `port`, if anyone.
+    pub fn owner_of(&self, port: u16) -> (r: Option<u8>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                Some(o) => self.held(port, o),
+                None => !self.taken(port),
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                forall|j: int|
+                    0 <= j < i ==> !(self.e@[j] is Some && self.e@[j]->Some_0.port == port),
+            decreases self.e.len() - i,
+        {
+            if let Some(c) = self.e[i] {
+                if c.port == port {
+                    return Some(c.owner);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// `owner` asks for `port`. `restricted` says the owner has an allow-list
+    /// and `allowed` is that list. Granted only if the port is free, allowed
+    /// and there is room; no one else's claim is touched.
+    pub fn claim(&mut self, port: u16, owner: u8, restricted: bool, allowed: &[u16]) -> (r: Grant)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r == Grant::Granted ==> final(self).held(port, owner),
+            r == Grant::Granted ==> (!restricted || exists|k: int|
+                0 <= k < allowed@.len() && allowed@[k] == port),
+            r == Grant::Granted ==> !old(self).taken(port),
+            r == Grant::InUse ==> old(self).taken(port),
+            forall|p: u16, o: u8|
+                (p != port || r != Grant::Granted) ==> (final(self).held(p, o) == old(self).held(p, o)),
+    {
+        if restricted && !contains(allowed, port) {
+            return Grant::NotAllowed;
+        }
+        if self.owner_of(port).is_some() {
+            return Grant::InUse;
+        }
+        let ghost before = self.e@;
+        assert(before == old(self).e@);
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                self.wf(),
+                self.e@ == before,
+                old(self).e@ == before,
+                !self.taken(port),
+                !restricted || exists|k: int| 0 <= k < allowed@.len() && allowed@[k] == port,
+                forall|j: int| 0 <= j < i ==> self.e@[j] is Some,
+            decreases self.e.len() - i,
+        {
+            if self.e[i].is_none() {
+                proof {
+                    assert(forall|k: int|
+                        0 <= k < before.len() ==> !(before[k] is Some && before[k]->Some_0.port == port));
+                }
+                self.e.set(i, Some(Claim { port, owner }));
+                proof {
+                    let after = before.update(i as int, Some(Claim { port, owner }));
+                    assert(self.e@ == after);
+                    assert(!taken_in(before, port));
+                    assert(after[i as int] == Some(Claim { port, owner }));
+                    assert(held_in(after, port, owner));
+                    assert(old(self).e@ == before);
+                    assert forall|p: u16, o: u8| p != port implies (held_in(after, p, o) == held_in(before, p, o)) by {
+                        if held_in(after, p, o) {
+                            let k = choose|k: int| 0 <= k < after.len() && after[k] == Some(Claim { port: p, owner: o });
+                            assert(k != i as int);
+                            assert(before[k] == Some(Claim { port: p, owner: o }));
+                        }
+                        if held_in(before, p, o) {
+                            let k = choose|k: int| 0 <= k < before.len() && before[k] == Some(Claim { port: p, owner: o });
+                            assert(after[k] == Some(Claim { port: p, owner: o }));
+                        }
+                    }
+                }
+                return Grant::Granted;
+            }
+            i += 1;
+        }
+        Grant::Full
+    }
+
+    /// `owner` gives `port` back. Only a claim by that owner is removed.
+    pub fn release(&mut self, port: u16, owner: u8)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            forall|p: u16, o: u8| final(self).held(p, o) ==> old(self).held(p, o),
+            forall|p: u16, o: u8|
+                old(self).held(p, o) && !(p == port && o == owner) ==> final(self).held(p, o),
+            !final(self).held(port, owner),
+    {
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                self.e@.len() == MAX_PORTS,
+                forall|j: int|
+                    0 <= j < i ==> (self.e@[j] == old(self).e@[j] && self.e@[j] != Some(
+                        Claim { port, owner },
+                    )) || (self.e@[j] is None && old(self).e@[j] == Some(Claim { port, owner })),
+                forall|j: int| i <= j < MAX_PORTS ==> self.e@[j] == old(self).e@[j],
+                old(self).wf(),
+            decreases self.e.len() - i,
+        {
+            if let Some(c) = self.e[i] {
+                if c.port == port && c.owner == owner {
+                    self.e.set(i, None);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// A process ended: every claim it held goes, every other claim stays.
+    pub fn release_owner(&mut self, owner: u8)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            forall|p: u16| !final(self).held(p, owner),
+            forall|p: u16, o: u8| final(self).held(p, o) ==> old(self).held(p, o),
+            forall|p: u16, o: u8| old(self).held(p, o) && o != owner ==> final(self).held(p, o),
+    {
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                self.e@.len() == MAX_PORTS,
+                forall|j: int|
+                    0 <= j < i ==> (self.e@[j] == old(self).e@[j] && !(self.e@[j] is Some
+                        && self.e@[j]->Some_0.owner == owner)) || (self.e@[j] is None
+                        && old(self).e@[j] is Some && old(self).e@[j]->Some_0.owner == owner),
+                forall|j: int| i <= j < MAX_PORTS ==> self.e@[j] == old(self).e@[j],
+                old(self).wf(),
+            decreases self.e.len() - i,
+        {
+            if let Some(c) = self.e[i] {
+                if c.owner == owner {
+                    self.e.set(i, None);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+// ----------------------------------------------------------------- paths --
+
+/// `s[k..]` starts a component that is exactly `.`
+pub open spec fn is_dot(s: Seq<u8>, k: int) -> bool {
+    &&& s[k] == 46
+    &&& (k + 1 == s.len() || s[k + 1] == 47)
+}
+
+/// `s[k..]` starts a component that is exactly `..`
+pub open spec fn is_dotdot(s: Seq<u8>, k: int) -> bool {
+    &&& s[k] == 46
+    &&& k + 1 < s.len()
+    &&& s[k + 1] == 46
+    &&& (k + 2 == s.len() || s[k + 2] == 47)
+}
+
+/// A canonical path below the root: empty (the root itself), or `/a/b/c` where
+/// every component is non-empty and neither `.` nor `..`.
+pub open spec fn canon(s: Seq<u8>) -> bool {
+    s.len() == 0 || (s[0] == 47 && forall|i: int|
+        #![trigger s[i]]
+        0 <= i < s.len() && s[i] == 47 ==> {
+            &&& i + 1 < s.len()
+            &&& s[i + 1] != 47
+            &&& !is_dot(s, i + 1)
+            &&& !is_dotdot(s, i + 1)
+        })
+}
+
+proof fn lemma_canon_prefix(s: Seq<u8>, idx: int)
+    requires
+        canon(s),
+        0 <= idx < s.len(),
+        s[idx] == 47,
+    ensures
+        canon(s.take(idx)),
+{
+    let t = s.take(idx);
+    if idx > 0 {
+        assert(s[0] == 47);
+        assert(t[0] == 47);
+        assert forall|i: int| #![trigger t[i]] 0 <= i < t.len() && t[i] == 47 implies {
+            &&& i + 1 < t.len()
+            &&& t[i + 1] != 47
+            &&& !is_dot(t, i + 1)
+            &&& !is_dotdot(t, i + 1)
+        } by {
+            assert(s[i] == 47);
+            assert(i + 1 < s.len() && s[i + 1] != 47);
+            assert(i + 1 != idx);
+            assert(t[i + 1] == s[i + 1]);
+            if i + 2 < t.len() {
+                assert(t[i + 2] == s[i + 2]);
+            }
+            if i + 3 < t.len() {
+                assert(t[i + 3] == s[i + 3]);
+            }
+        }
+    }
+}
+
+proof fn lemma_canon_push(base: Seq<u8>, comp: Seq<u8>)
+    requires
+        canon(base),
+        comp.len() > 0,
+        forall|k: int| 0 <= k < comp.len() ==> comp[k] != 47,
+        !(comp.len() == 1 && comp[0] == 46),
+        !(comp.len() == 2 && comp[0] == 46 && comp[1] == 46),
+    ensures
+        canon(base.push(47).add(comp)),
+{
+    let t = base.push(47).add(comp);
+    let n = base.len() as int;
+    assert(t[0] == 47) by {
+        if n > 0 {
+            assert(t[0] == base[0]);
+        } else {
+            assert(t[0] == 47);
+        }
+    }
+    assert forall|i: int| #![trigger t[i]] 0 <= i < t.len() && t[i] == 47 implies {
+        &&& i + 1 < t.len()
+        &&& t[i + 1] != 47
+        &&& !is_dot(t, i + 1)
+        &&& !is_dotdot(t, i + 1)
+    } by {
+        if i < n {
+            assert(base[i] == 47);
+            assert(i + 1 < n && base[i + 1] != 47);
+            assert(t[i + 1] == base[i + 1]);
+            if i + 2 < n {
+                assert(t[i + 2] == base[i + 2]);
+            } else if i + 2 == n {
+                assert(t[i + 2] == 47);
+            }
+            if i + 3 < n {
+                assert(t[i + 3] == base[i + 3]);
+            } else if i + 3 == n {
+                assert(t[i + 3] == 47);
+            }
+        } else if i == n {
+            assert(t[i + 1] == comp[0]);
+            if comp.len() >= 2 {
+                assert(t[i + 2] == comp[1]);
+            }
+            if comp.len() >= 3 {
+                assert(t[i + 3] == comp[2]);
+            }
+        } else {
+            assert(t[i] == comp[i - n - 1]);
+            assert(false);
+        }
+    }
+}
+
+/// The path the filesystem sees: absolute, `.` and `..` resolved lexically
+/// (`..` at the root stays at the root), no empty or trailing component.
+pub fn normalize(p: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@.len() > 0,
+        r@.len() == 1 ==> r@[0] == 47,
+        r@.len() > 1 ==> canon(r@),
+{
+    let n = p.len();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == p@.len(),
+            i <= n,
+            canon(out@),
+        decreases n - i,
+    {
+        if p[i] == 47 {
+            i += 1;
+            continue;
+        }
+        let mut j: usize = i;
+        while j < n && p[j] != 47
+            invariant
+                i <= j <= n,
+                n == p@.len(),
+                forall|k: int| i <= k < j ==> p@[k] != 47,
+            decreases n - j,
+        {
+            j += 1;
+        }
+        let len = j - i;
+        if len == 1 && p[i] == 46 {
+            // `.`: nothing
+        } else if len == 2 && p[i] == 46 && p[i + 1] == 46 {
+            // `..`: drop the last component, if any
+            let mut k: usize = out.len();
+            while k > 0 && out[k - 1] != 47
+                invariant
+                    k <= out@.len(),
+                    forall|m: int| k <= m < out@.len() ==> out@[m] != 47,
+                decreases k,
+            {
+                k -= 1;
+            }
+            if k > 0 {
+                proof {
+                    lemma_canon_prefix(out@, (k - 1) as int);
+                }
+                out.truncate(k - 1);
+            }
+        } else {
+            let ghost base = out@;
+            proof {
+                let comp = p@.subrange(i as int, j as int);
+                assert(comp.len() > 0);
+                assert forall|m: int| 0 <= m < comp.len() implies comp[m] != 47 by {
+                    assert(comp[m] == p@[i as int + m]);
+                }
+                if comp.len() == 1 {
+                    assert(comp[0] == p@[i as int]);
+                }
+                if comp.len() == 2 {
+                    assert(comp[0] == p@[i as int]);
+                    assert(comp[1] == p@[i as int + 1]);
+                }
+                lemma_canon_push(base, comp);
+            }
+            out.push(47);
+            let mut m: usize = i;
+            while m < j
+                invariant
+                    i <= m <= j,
+                    j <= n,
+                    n == p@.len(),
+                    out@ == base.push(47).add(p@.subrange(i as int, m as int)),
+                decreases j - m,
+            {
+                out.push(p[m]);
+                m += 1;
+                proof {
+                    assert(p@.subrange(i as int, m as int) =~= p@.subrange(i as int, m as int - 1).push(p@[m as int - 1]));
+                }
+            }
+            proof {
+                assert(p@.subrange(i as int, j as int) == p@.subrange(i as int, m as int));
+            }
+        }
+        i = j;
+    }
+    if out.len() == 0 {
+        out.push(47);
+    }
+    out
+}
+
+} // verus!

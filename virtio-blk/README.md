@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 40 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 52 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -110,11 +110,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 123  errors: 0`.
+Result: `verified: 152  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 40 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 52 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -564,3 +564,32 @@ planted bugs are rejected (a device-readable buffer, a trusted length, DRIVER_OK
 before the queue). The glue in `guest/entropy.rs` is unverified. With no
 virtio-rng device (`-device virtio-rng-device`), `getrandom` falls back to a
 seeded generator and the core says it is **not cryptographically secure**.
+
+## Resource policy: caps, ports, descriptors, paths (`src/policy.rs`)
+
+The decisions that keep a container inside its limits are verified, and the
+unverified socket and filesystem code calls them:
+
+* `normalize` turns any app-supplied path into an absolute one with no `.`,
+  `..` or empty component, so it cannot name anything outside the root.
+* `Budget` is the arithmetic behind every cap (overlay bytes and entries,
+  descriptors, streams, sockets): it never goes over, never wraps, and gives
+  back exactly what was taken.
+* `PortTable` gives each TCP port one owner machine-wide, refuses ports outside
+  a process's allow-list, lets a process release only its own ports, and
+  `release_owner` frees everything a process held when it ends or restarts.
+* `fd_index` and `first_free` make sure a descriptor number from the app can
+  only ever name a slot inside the table.
+
+What is proven is the policy; that the glue calls it for every change is
+checked by the scripts and by planted bugs (see `ASSURANCE.md`).
+
+## TLS and ALPN (`guest/tls.sh`)
+
+The tokio + hyper server can also listen with TLS (rustls, pure-Rust crypto
+provider, so no C cross-compiler is needed). The certificate and key are DER
+files in the base image under `/etc/tls`; `tls.sh` generates a throwaway pair
+per run, so no key lives in the repository. ALPN offers `h2` and `http/1.1` on
+one port, which is what an AWS ALB needs to reach an HTTP/2 or gRPC target. TLS
+runs inside the isolated process: the core only moves bytes, and a bug in TLS
+harms only that process.

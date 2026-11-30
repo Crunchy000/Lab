@@ -31,6 +31,8 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/policy.rs"]
+pub mod policy;
 #[path = "../src/rng.rs"]
 pub mod rng;
 #[path = "../src/sys.rs"]
@@ -478,7 +480,7 @@ fn load_app(k: usize) -> (Ctx, linux::Proc) {
     }
     unsafe { core::arch::asm!("ic iallu", "dsb ish", "isb") };
     let (args, ports) = cmdline(k);
-    let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports);
+    let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
     let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
     (Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] }, proc)
 }

@@ -23,6 +23,7 @@ use hyper::{Request, Response, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio::sync::Notify;
 
 fn raw_syscall_efault() -> String {
@@ -106,6 +107,24 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
     Ok(Response::new(Full::new(Bytes::from(body))))
 }
 
+/// TLS with ALPN (h2, http/1.1). The certificate and key are DER files in the
+/// base image; the crypto is pure Rust, so it builds without a C compiler.
+fn tls_acceptor() -> Option<TlsAcceptor> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let cert = std::fs::read("/etc/tls/cert.der").ok()?;
+    let key = std::fs::read("/etc/tls/key.der").ok()?;
+    let key = PrivateKeyDer::try_from(key).ok()?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert)], key)
+        .map_err(|e| println!("web: tls config: {e}"))
+        .ok()?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Some(TlsAcceptor::from(Arc::new(cfg)))
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -113,6 +132,36 @@ fn main() {
         let l = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
         println!("web: tokio+hyper listening on {} (HTTP/1.1 and h2c)", l.local_addr().unwrap());
         let st = Arc::new(State { hits: AtomicU64::new(0), quit: Notify::new(), port });
+        // Optional second listener (argv[2]): the same service over TLS.
+        let tls_port: Option<u16> = std::env::args().nth(2).and_then(|p| p.parse().ok());
+        let tls = match (tls_port, tls_acceptor()) {
+            (Some(p), Some(acc)) => {
+                let tl = TcpListener::bind(("0.0.0.0", p)).await.unwrap();
+                println!("web: TLS listening on {} (ALPN h2, http/1.1)", tl.local_addr().unwrap());
+                let st = st.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match tl.accept().await {
+                            Ok((s, _)) => {
+                                let (st, acc) = (st.clone(), acc.clone());
+                                tokio::spawn(async move {
+                                    let Ok(t) = acc.accept(s).await else { return };
+                                    let svc = service_fn(move |req| route(st.clone(), req));
+                                    let _ = auto::Builder::new(TokioExecutor::new())
+                                        .serve_connection(TokioIo::new(t), svc)
+                                        .await;
+                                });
+                            }
+                            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                        }
+                    }
+                });
+                true
+            }
+            (Some(_), None) => { println!("web: no usable certificate in /etc/tls"); false }
+            _ => false,
+        };
+        let _ = tls;
         loop {
             tokio::select! {
                 _ = st.quit.notified() => {

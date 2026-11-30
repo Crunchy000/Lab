@@ -78,9 +78,9 @@ pub struct Proc {
 impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind.
-    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>) -> Proc {
+    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, owner: u8) -> Proc {
         let brk_start = page_up(image_end).max(BRK_BASE_MIN);
-        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports), args }
+        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
     }
 
     fn next_rand(&mut self) -> u64 {
