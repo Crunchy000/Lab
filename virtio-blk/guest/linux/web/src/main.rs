@@ -5,7 +5,8 @@
 //! smoltcp.
 //!
 //! Routes: / and /big (a 256 KiB body), /panic, /attack (reads core memory),
-//! /attack-syscalls (bad pointers, each must fail EFAULT), /hang, /quit.
+//! /attack-syscalls (bad pointers, each must fail EFAULT), /scratch (a
+//! counter in the ephemeral overlay), /hang, /quit.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +56,14 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
                 _ => "HTTP/1.1",
             };
             format!("Hello from tokio and hyper at EL0 under the verified core\nprotocol: {v}\nrequests: {hits}\n").into_bytes()
+        }
+        "/scratch" => {
+            // Scratch space is the ephemeral overlay: it starts empty on every run.
+            let _ = std::fs::create_dir("/tmp");
+            let n = std::fs::read_to_string("/tmp/count").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
+            let wrote = std::fs::write("/tmp/count", n.to_string()).is_ok();
+            let motd = std::fs::read_to_string("/etc/motd").unwrap_or_default();
+            format!("scratch count: {n} (written: {wrote})\nbase image says: {motd}").into_bytes()
         }
         "/big" => (0..256 * 1024).map(|i| (i % 251) as u8).collect(),
         "/attack-syscalls" => raw_syscall_efault().into_bytes(),

@@ -8,13 +8,15 @@ cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/web && cargo build --release -q)
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
-port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
 tmp="$(mktemp -d)"
+tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
+port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
 log="$tmp/serial.log"
 timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel target/aarch64-unknown-none/release/core \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -global virtio-mmio.force-legacy=false \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
 qpid=$!
@@ -63,6 +65,10 @@ big = get("/big", raw=True)
 assert len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
 print("ok    256 KiB download intact")
 
+a, b = get("/scratch"), get("/scratch")
+assert "scratch count: 1" in a and "scratch count: 2" in b and "container base image v1" in b, (a, b)
+print("ok    /scratch: the overlay keeps state within a run, and the base image is readable")
+
 for path in ["/panic", "/attack", "/hang"]:
     try:
         get(path, timeout=8)
@@ -75,6 +81,9 @@ for path in ["/panic", "/attack", "/hang"]:
 big = get("/big", raw=True)
 assert len(big) == 256 * 1024
 print("ok    download intact after the attacks")
+c = get("/scratch")
+assert "scratch count: 1" in c, c
+print("ok    after the restarts the overlay is empty again (ephemeral): " + c.splitlines()[0])
 try:
     get("/quit", timeout=10)
 except (OSError, http.client.HTTPException):

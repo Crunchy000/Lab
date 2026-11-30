@@ -24,6 +24,8 @@ use smoltcp::wire::IpAddress;
 
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
 use crate::netstack::{NetStack, OUR_IP};
+use crate::vfs::{self, Vfs};
+use alloc::string::String;
 use crate::{arch, sys};
 
 const EEXIST: i64 = 17;
@@ -65,6 +67,9 @@ enum Kind {
     EventFd { count: u64, seen: bool },
     /// dup/F_DUPFD of another descriptor (mio clones its epoll fd).
     Alias { to: i64 },
+    /// A regular file in the container's filesystem (`vfs.rs`), by path.
+    File { path: String, pos: u64, read: bool, write: bool, append: bool },
+    Dir { path: String, pos: usize },
 }
 
 struct Fd {
@@ -76,6 +81,8 @@ pub struct Fds {
     /// Descriptor `n` (n >= 3) is `table[n - 3]`.
     table: Vec<Option<Fd>>,
     next_port: u16,
+    /// The container's files: base image plus this run's overlay.
+    pub vfs: Vfs,
 }
 
 fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -116,7 +123,7 @@ fn poll(net: &mut Option<NetStack>) {
 
 impl Fds {
     pub fn new() -> Fds {
-        Fds { table: Vec::new(), next_port: 49152 }
+        Fds { table: Vec::new(), next_port: 49152, vfs: Vfs::new() }
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
@@ -349,6 +356,9 @@ impl Fds {
             return -EFAULT;
         }
         let len = len.min(IO_MAX);
+        if let Some(r) = self.file_io(fd, buf, len, false, None) {
+            return r;
+        }
         loop {
             poll(net);
             let f = self.get(fd).unwrap();
@@ -384,7 +394,7 @@ impl Fds {
                     return -EAGAIN; // one thread: nothing could ever fill it
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -ENOTCONN,
-                Kind::Epoll { .. } | Kind::Alias { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -404,6 +414,9 @@ impl Fds {
             return -EFAULT;
         }
         let len = len.min(IO_MAX);
+        if let Some(r) = self.file_io(fd, buf, len, true, None) {
+            return r;
+        }
         loop {
             poll(net);
             let f = self.get(fd).unwrap();
@@ -441,7 +454,7 @@ impl Fds {
                     return 8;
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -EPIPE,
-                Kind::Epoll { .. } | Kind::Alias { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -678,3 +691,241 @@ impl Fds {
         }
     }
 }
+
+// ------------------------------------------------------------------ files --
+
+const AT_REMOVEDIR: u64 = 0x200;
+const PATH_MAX: u64 = 255;
+
+/// A NUL-terminated path from app memory, resolved against `/`. The whole
+/// read goes through the verified `read_user`.
+fn user_path(addr: u64) -> Result<String, i64> {
+    use crate::mmu::{APP_END, APP_START};
+    if addr < APP_START || addr >= APP_END {
+        return Err(-EFAULT);
+    }
+    let n = PATH_MAX.min(APP_END - addr);
+    let b = sys::read_user(addr, n).ok_or(-EFAULT)?;
+    let end = b.iter().position(|&c| c == 0).ok_or(-ENAMETOOLONG)?;
+    let s = core::str::from_utf8(&b[..end]).map_err(|_| -EINVAL)?;
+    Ok(vfs::normalize(s))
+}
+const ENAMETOOLONG: i64 = 36;
+const EISDIR_: i64 = vfs::EISDIR;
+
+fn stat_bytes(dir: bool, size: u64, ino: u64) -> [u8; 128] {
+    let mut b = [0u8; 128];
+    let mode: u32 = if dir { 0o040755 } else { 0o100644 };
+    b[8..16].copy_from_slice(&ino.to_le_bytes());
+    b[16..20].copy_from_slice(&mode.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[48..56].copy_from_slice(&size.to_le_bytes());
+    b[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    b[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    b
+}
+
+fn ino(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3)) | 1
+}
+
+impl Fds {
+    /// read/write on a file or directory descriptor; None if `fd` is not one.
+    /// `at` is the offset for pread/pwrite (the position is left alone).
+    fn file_io(&mut self, fd: i64, buf: u64, len: u64, write: bool, at: Option<u64>) -> Option<i64> {
+        let Fds { table, vfs, .. } = self;
+        let idx = (fd - 3) as usize;
+        let mut fd = fd;
+        // follow a dup
+        if let Some(Some(Fd { kind: Kind::Alias { to }, .. })) = table.get(idx) {
+            fd = *to;
+        }
+        let f = table.get_mut((fd - 3).max(0) as usize)?.as_mut()?;
+        match &mut f.kind {
+            Kind::Dir { .. } => Some(-EISDIR_),
+            Kind::File { path, pos, read, write: w, append } => {
+                if len == 0 {
+                    return Some(0);
+                }
+                if write {
+                    if !*w {
+                        return Some(-EBADF);
+                    }
+                    let Some(data) = sys::read_user(buf, len) else { return Some(-EFAULT) };
+                    let off = match at {
+                        Some(o) => o,
+                        None if *append => vfs.stat(path).map_or(0, |s| s.size),
+                        None => *pos,
+                    };
+                    match vfs.write(path, off, &data) {
+                        Ok(n) => {
+                            if at.is_none() {
+                                *pos = off + n as u64;
+                            }
+                            Some(n as i64)
+                        }
+                        Err(e) => Some(-e),
+                    }
+                } else {
+                    if !*read {
+                        return Some(-EBADF);
+                    }
+                    let off = at.unwrap_or(*pos);
+                    let Some(data) = vfs.read(path, off, len as usize) else { return Some(-ENOENT) };
+                    if !sys::write_user(buf, len, &data) {
+                        return Some(-EFAULT);
+                    }
+                    if at.is_none() {
+                        *pos = off + data.len() as u64;
+                    }
+                    Some(data.len() as i64)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pio(&mut self, fd: i64, buf: u64, len: u64, off: u64, write: bool) -> i64 {
+        if !sys::user_range(buf, len) {
+            return -EFAULT;
+        }
+        match self.file_io(fd, buf, len.min(IO_MAX), write, Some(off)) {
+            Some(r) => r,
+            None => -29, // ESPIPE
+        }
+    }
+
+    pub fn openat(&mut self, path: u64, flags: u64) -> i64 {
+        let p = match user_path(path) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let dir = match self.vfs.open(&p, flags) {
+            Ok(d) => d,
+            Err(e) => return -e,
+        };
+        let acc = flags & 3;
+        let kind = if dir {
+            Kind::Dir { path: p, pos: 0 }
+        } else {
+            Kind::File { path: p, pos: 0, read: acc != O_WRONLY_ONLY, write: acc != 0, append: flags & vfs::O_APPEND != 0 }
+        };
+        self.alloc(kind, false)
+    }
+
+    pub fn lseek(&mut self, fd: i64, off: i64, whence: u64) -> i64 {
+        let Fds { vfs, .. } = self;
+        let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = self.table.get_mut((fd - 3).max(0) as usize).and_then(|e| e.as_mut()) else {
+            return if self.has(fd) { -29 } else { -EBADF };
+        };
+        let base = match whence {
+            0 => 0,
+            1 => *pos as i64,
+            2 => vfs.stat(path).map_or(0, |s| s.size) as i64,
+            _ => return -EINVAL,
+        };
+        match base.checked_add(off) {
+            Some(n) if n >= 0 => {
+                *pos = n as u64;
+                n
+            }
+            _ => -EINVAL,
+        }
+    }
+
+    pub fn fstat(&mut self, fd: i64, out: u64) -> i64 {
+        let (dir, size, p) = match self.table.get((fd - 3).max(0) as usize).and_then(|e| e.as_ref()).map(|f| &f.kind) {
+            Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
+            Some(Kind::Dir { path, .. }) => (true, 0, path.clone()),
+            Some(_) => (false, 0, String::from("/dev/socket")),
+            None => return -EBADF,
+        };
+        if sys::write_user(out, 128, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
+    }
+
+    pub fn statat(&mut self, path: u64, out: u64) -> i64 {
+        let p = match user_path(path) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match self.vfs.stat(&p) {
+            Some(s) => {
+                if sys::write_user(out, 128, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
+            }
+            None => -ENOENT,
+        }
+    }
+
+    pub fn getdents(&mut self, fd: i64, buf: u64, len: u64) -> i64 {
+        if !sys::user_range(buf, len) {
+            return -EFAULT;
+        }
+        let Fds { table, vfs, .. } = self;
+        let Some(Fd { kind: Kind::Dir { path, pos }, .. }) = table.get_mut((fd - 3).max(0) as usize).and_then(|e| e.as_mut()) else {
+            return -ENOTDIR_;
+        };
+        let mut names: Vec<(String, bool)> = alloc::vec![(String::from("."), true), (String::from(".."), true)];
+        names.extend(vfs.list(path));
+        let mut out: Vec<u8> = Vec::new();
+        while *pos < names.len() {
+            let (n, d) = &names[*pos];
+            let reclen = (19 + n.len() + 1 + 7) & !7;
+            if out.len() + reclen > len as usize {
+                break;
+            }
+            let mut e = alloc::vec![0u8; reclen];
+            e[..8].copy_from_slice(&ino(&alloc::format!("{path}/{n}")).to_le_bytes());
+            e[8..16].copy_from_slice(&((*pos + 1) as u64).to_le_bytes());
+            e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            e[18] = if *d { 4 } else { 8 };
+            e[19..19 + n.len()].copy_from_slice(n.as_bytes());
+            out.extend_from_slice(&e);
+            *pos += 1;
+        }
+        if out.is_empty() && *pos < names.len() {
+            return -EINVAL; // buffer too small for one entry
+        }
+        if sys::write_user(buf, out.len() as u64, &out) { out.len() as i64 } else { -EFAULT }
+    }
+
+    pub fn unlinkat(&mut self, path: u64, flags: u64) -> i64 {
+        match user_path(path) {
+            Ok(p) => match self.vfs.remove(&p, flags & AT_REMOVEDIR != 0) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        }
+    }
+
+    pub fn mkdirat(&mut self, path: u64) -> i64 {
+        match user_path(path) {
+            Ok(p) => match self.vfs.mkdir(&p) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        }
+    }
+
+    pub fn ftruncate(&mut self, fd: i64, len: u64) -> i64 {
+        let Some(Fd { kind: Kind::File { path, write: true, .. }, .. }) = self.table.get((fd - 3).max(0) as usize).and_then(|e| e.as_ref()) else {
+            return -EINVAL;
+        };
+        let p = path.clone();
+        match self.vfs.truncate(&p, len) {
+            Ok(()) => 0,
+            Err(e) => -e,
+        }
+    }
+
+    pub fn getcwd(&mut self, buf: u64, size: u64) -> i64 {
+        if size < 2 {
+            return -34; // ERANGE
+        }
+        if sys::write_user(buf, 2, b"/\0") { 2 } else { -EFAULT }
+    }
+}
+
+const ENOTDIR_: i64 = vfs::ENOTDIR;
+const O_WRONLY_ONLY: u64 = 1;

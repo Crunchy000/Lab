@@ -30,5 +30,43 @@ fn main() {
         efault("getrandom into the core's heap", libc::getrandom(0x4200_0000 as *mut _, 32, 0));
     }
     println!("all pointer checks held");
+
+    // The container's filesystem: a read-only base image plus an ephemeral
+    // overlay, reached through ordinary std::fs.
+    use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    assert_eq!(fs::read_to_string("/etc/motd").unwrap(), "container base image v1\n");
+    assert_eq!(fs::read_to_string("/../../etc/./motd").unwrap(), "container base image v1\n", "paths cannot climb above the root");
+    fs::create_dir("/tmp").unwrap();
+    fs::write("/tmp/a.txt", b"hello overlay").unwrap();
+    assert_eq!(fs::read("/tmp/a.txt").unwrap(), b"hello overlay");
+    // writing a base file copies it up; the base image is never changed
+    let mut f = fs::OpenOptions::new().read(true).write(true).open("/etc/motd").unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(b"CHANGED").unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    assert!(s.starts_with("CHANGEDer base image"), "{s}");
+    let mut names: Vec<String> = fs::read_dir("/").unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["etc", "tmp"], "{names:?}");
+    assert_eq!(fs::metadata("/tmp/a.txt").unwrap().len(), 13);
+    // deleting a base file hides it (a whiteout); the base itself stays
+    fs::remove_file("/etc/motd").unwrap();
+    assert!(fs::read("/etc/motd").is_err());
+    fs::remove_file("/tmp/a.txt").unwrap();
+    assert!(fs::read("/tmp/a.txt").is_err());
+    // limits: a file over the per-file cap, and a flood of files, are refused
+    let big = fs::write("/tmp/big", vec![1u8; 5 << 20]);
+    assert!(big.is_err(), "5 MiB file accepted");
+    let mut refused = 0;
+    for i in 0..100 {
+        if fs::write(format!("/tmp/f{i}"), b"x").is_err() {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no limit on the number of files");
+    println!("filesystem ok: base image, overlay, copy-up, whiteout, limits ({refused} creates refused)");
     std::process::exit(0)
 }
