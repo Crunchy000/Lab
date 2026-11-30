@@ -1,0 +1,42 @@
+name: virtio-blk
+
+on:
+  push:
+    paths:
+      - "virtio-blk/**"
+      - ".github/workflows/virtio-blk.yml"
+  pull_request:
+    paths:
+      - "virtio-blk/**"
+      - ".github/workflows/virtio-blk.yml"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: virtio-blk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Verus release
+        uses: actions/cache@v4
+        with:
+          path: virtio-blk/.verus
+          key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
+
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+
+      - name: Install Verus + its Rust toolchain
+        run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
+
+      - name: Verify proofs
+        run: ./verify.sh --verify
+
+      - name: Mutation check (every planted bug must be rejected)
+        run: python3 tests/mutants.py "$VERUS"
+
+      - name: Build and test against QEMU's virtio-blk device
+        run: ./verify.sh

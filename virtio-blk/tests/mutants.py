@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Proof sanity check: each mutant plants a real driver bug. Verus must REJECT
+every one with a verification error (not a compile error). If a mutant
+verifies, the proofs are not saying what we claim.
+
+usage: python3 tests/mutants.py /path/to/verus
+"""
+import json, shutil, subprocess, sys, tempfile, pathlib
+
+MUTANTS = [
+    # ---- virtqueue: shared-memory ring protocol
+    ("virtq.rs", "avail.idx published before the ring slot is written (device sees a stale head)",
+     "        self.mem.write_avail_slot(bus, slot, h);\n        self.mem.publish(bus);\n",
+     "        self.mem.publish(bus);\n        self.mem.write_avail_slot(bus, slot, h);\n"),
+    ("virtq.rs", "last descriptor keeps the NEXT flag (device walks off the chain)",
+     "has_next: !last,", "has_next: true,"),
+    ("virtq.rs", "descriptor links to itself (device loops forever)",
+     "let next = if last { 0 } else { descs[i + 1] };", "let next = if last { 0 } else { descs[i] };"),
+    ("virtq.rs", "free stack not shrunk: in-flight descriptors stay allocatable",
+     "        self.free.truncate(k);\n", ""),
+    ("virtq.rs", "no free-descriptor check: chain bigger than what is free",
+     "if self.broken || n == 0 || n > self.free.len() {", "if self.broken || n == 0 {"),
+    ("virtq.rs", "used-ring id trusted without a range check",
+     "if id >= self.size as u32 {", "if false {"),
+    ("virtq.rs", "descriptors recycled without unlocking (device may still be reading them)",
+     "                self.mem.reclaim(Ghost(h as nat));\n", ""),
+    ("virtq.rs", "descriptor double-free on completion",
+     "                assert(self.free@ =~= mid_free + s);\n",
+     "                self.free.push(slot.descs[0]);\n"),
+    # ---- virtio-blk: request format (virtio 1.2 §5.2.6)
+    ("blk.rs", "read request marks its data buffer device-readable",
+     "let device_writes_data = match kind {\n            Kind::Read => true,",
+     "let device_writes_data = match kind {\n            Kind::Read => false,"),
+    ("blk.rs", "read request sent with the write opcode",
+     "req.hdr.write_le32(bus, 0, match kind {\n            Kind::Read => VIRTIO_BLK_T_IN,",
+     "req.hdr.write_le32(bus, 0, match kind {\n            Kind::Read => VIRTIO_BLK_T_OUT,"),
+    ("blk.rs", "sector written at the wrong header offset",
+     "req.hdr.write_le64(bus, 8, sector);", "req.hdr.write_le64(bus, 4, sector);"),
+    ("blk.rs", "no end-of-disk check",
+     "if sector > self.capacity || nsec > self.capacity - sector {", "if sector > self.capacity {"),
+    # ---- virtio-blk: device initialization (virtio 1.2 §3.1.1)
+    ("blk.rs", "DRIVER_OK set instead of FEATURES_OK",
+     "        mmio.add_status(bus, FEATURES_OK);\n", "        mmio.add_status(bus, DRIVER_OK);\n"),
+    ("blk.rs", "FEATURES_OK not re-read: queue set up although the device may have refused",
+     "if !mmio.confirm_features(bus) {", "if false {"),
+    ("blk.rs", "driver accepts a feature the device did not offer",
+     "mmio.set_features(bus, want);", "mmio.set_features(bus, want | 0x1000_0000);"),
+]
+
+
+def run(verus, src):
+    p = subprocess.run([verus, str(src / "main.rs"), "--output-json"],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(p.stdout)["verification-results"]
+    except Exception:
+        return {"success": False, "errors": 0, "compile_error": p.stderr[-2000:]}
+
+
+def main():
+    verus = sys.argv[1]
+    root = pathlib.Path(__file__).resolve().parent.parent / "src"
+    base = run(verus, root)
+    assert base["success"], f"unmutated code must verify: {base}"
+    failed = False
+    for fname, what, old, new in MUTANTS:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d) / "src"
+            shutil.copytree(root, d)
+            f = d / fname
+            text = f.read_text()
+            assert text.count(old) == 1, f"mutant anchor not found exactly once: {what}"
+            f.write_text(text.replace(old, new))
+            r = run(verus, d)
+            if r.get("success"):
+                print(f"FAIL  mutant VERIFIED (proofs too weak): {what}"); failed = True
+            elif r.get("errors", 0) > 0:
+                print(f"ok    rejected ({r['errors']} verification errors): {what}")
+            else:
+                print(f"FAIL  mutant did not compile, so it tests nothing: {what}\n{r.get('compile_error','')}")
+                failed = True
+    print(f"{len(MUTANTS)} mutants, {'some survived' if failed else 'all rejected'}")
+    sys.exit(1 if failed else 0)
+
+
+main()
