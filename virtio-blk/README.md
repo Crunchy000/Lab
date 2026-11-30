@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 66 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 85 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -110,11 +110,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 171  errors: 0`.
+Result: `verified: 207  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 66 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 85 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -609,5 +609,21 @@ Processes use ordinary sockets (`socket(SOCK_DGRAM)`, `bind`, `sendto`,
 `recvfrom`, `sendmsg`, `recvmsg`, `connect`, `epoll`): `guest/linux/udp` is a
 plain `std::net::UdpSocket` echo server. Anything above UDP (QUIC for HTTP/3,
 or TCP) can live inside the process, where a bug harms only that process.
-Limits today: no fragment reassembly, no ICMP, IPv4 only, and the core learns
+`src/ip.rs` adds ICMP (echo reply, port unreachable) and IP fragment
+reassembly and fragmentation, all proven memory-safe and bounded, so datagrams
+up to 8184 bytes work. Limits today: IPv4 only, and the core learns
 peers' link addresses by listening (QEMU's gateway is the fallback).
+
+## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
+
+The core no longer contains a TCP stack. TCP runs in `netd`, a normal process
+at EL0 with its own address space and the smoltcp library. The core gives it
+the frames it does not handle itself (ARP, TCP), keeps a small record per socket
+(state, receive queue, send credit) and relays socket calls as messages. Which
+process may bind which port is still decided in the core by the verified port
+table, before `netd` hears of it. If `netd` crashes or hangs, the core restarts
+it, listeners are replayed and open connections are reset; the apps and the
+core keep running (`netd.sh` makes it crash every 4 s under load). With one `netd` per container (`netd for=0` on its command line), the core
+routes each TCP frame to the `netd` of the container that owns the destination
+port (verified header parse, verified port table), so a crash or compromise of
+one container's TCP stack cannot reach another's (`containers.sh`).

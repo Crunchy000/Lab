@@ -53,5 +53,11 @@ guest/procs.sh
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 
+echo '== one TCP server per container: one crashes, the other never notices =='
+guest/containers.sh
+
+echo '== TCP server process crashing under load: the core and the app carry on =='
+guest/netd.sh
+
 echo '== TLS with ALPN, terminated inside the isolated process =='
 guest/tls.sh

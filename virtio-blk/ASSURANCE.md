@@ -23,13 +23,15 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Descriptors.** Any number the app passes as a file descriptor either names a slot inside the table or is refused; allocation hands out the lowest free slot | `policy.rs`: `fd_index`, `first_free` |
 | **Ports.** One owner per TCP port, machine-wide; a port outside a process's allow-list is never granted; a process can release only its own ports | `policy.rs`: `PortTable::claim`, `release` |
 | **UDP/IP in the core.** Whatever bytes arrive from the wire, the parser never reads outside the frame; the payload it returns lies inside both the frame and the packet's own claimed length (lying length fields, short frames and too-small header lengths are refused); an accepted frame has a valid IPv4 header checksum, is not a fragment, is UDP and is addressed to us; the ports it reports are the ones in the bytes. The builder produces frames with exactly the requested length, ports, IP total length and payload | `src/udp.rs`: `parse`, `build`, `sum_words` |
+| **ICMP and IP fragments.** Echo requests for us get a reply that returns exactly the request's data to the sender (and nothing is answered unless header and ICMP checksums are valid); port-unreachable messages quote only the offending header and 8 bytes; fragment reassembly writes only inside its fixed buffer whatever offsets and lengths are claimed, never overwrites a block already received (first fragment wins, so a later overlapping fragment cannot rewrite accepted data), and calls a datagram complete exactly when every block is there; fragmentation produces pieces at multiples of 8 that tile the payload, only the last without more-fragments | `src/ip.rs`: `parse_ip`, `echo_reply`, `port_unreachable`, `Reasm::add`, `frag_at` |
+| **ARP and TCP routing.** An ARP request for our address is answered from bytes proven to be inside the frame; a TCP frame is routed by a destination port read from bytes proven to be inside a whole (unfragmented) packet with a valid IPv4 header and a TCP header that fits, so a frame reaches only the TCP server of the process that owns the port | `src/ip.rs`: `parse_arp`, `arp_reply`, `parse_tcp_route` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 66 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 85 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
-trusted past the frame, ...). Verus must reject every one, and
+trusted past the frame, a fragment allowed to overwrite one that arrived, ...). Verus must reject every one, and
 does.
 
 ## Tested from the host (QEMU `-M virt`)
@@ -44,7 +46,11 @@ does.
 | A restart gives the process a pristine filesystem and no leftover sockets | `guest/web.sh` |
 | The filesystem refuses over-size files and floods, and a path cannot climb above the root | `guest/linux.sh` |
 | A plain std `UdpSocket` echo server runs at EL0 through the core's UDP layer: every size up to a full frame is echoed byte for byte; two processes get only the datagrams for their own ports and cannot take each other's; a flood of 3000 datagrams does not stop the server (queues are capped) | `guest/udp.sh` |
+| Datagrams of 1473, 3000 and 8184 bytes cross QEMU's network as IP fragments in both directions, reassembled in the core and fragmented again on the way out, and come back byte for byte | `guest/udp.sh` |
+| At boot the core also checks, end to end: an echo request is answered with the same data and a corrupted one is not; a datagram for a closed port draws a port-unreachable quoting its header; fragments arriving out of order with an attacker's conflicting duplicate reassemble to the original | the "udp:" line of every guest run |
 | At boot the core builds a UDP frame, parses it back, and checks that flipping any single bit covered by a checksum makes it refuse the frame (the checksum *algorithm* is tested here, not proven) | the "udp:" line of every guest run |
+| TCP runs in its own process: the core contains no TCP code, the whole web, two-process and TLS suites pass through it, and when `netd` is made to crash every 4 s the core restarts it each time, replays the listening sockets, and the app is never disturbed | `guest/netd.sh`, `web.sh`, `procs.sh`, `tls.sh` |
+| With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
 ## Trusted (not proven)
@@ -55,12 +61,21 @@ does.
 * The scheduler, the context switch, the code that installs the tables and
   switches `TTBR0`, and exception-vector assembly. The tables are proven; the
   code that loads them is not.
-* The TCP/IP stack (smoltcp), which still runs inside the core: a bug there is
-  a bug in the core. UDP no longer goes through it (it takes the verified
-  path above), and TCP is planned to move into each process. smoltcp still
-  sees every non-UDP frame, ARP included. UDP has no fragment reassembly
-  (fragments are dropped), no ICMP, and finds peers' link addresses by
-  listening, with QEMU's gateway as the fallback.
+* **TCP is not in the core.** It runs in `netd`, an ordinary process at EL0
+  (smoltcp, `guest/linux/netd`), one per container if you start one for each
+  (`netd for=0`); the core binary contains no TCP code. The core keeps a small
+  record per socket, applies the verified port policy before `netd` hears of a
+  bind, routes each TCP frame to the `netd` of the process that owns its
+  destination port, and lets a `netd` touch only its own sockets. A bug in a
+  `netd` can disturb and read or alter the TCP traffic of the containers it
+  serves (all of them, if you run a single shared `netd`); it cannot touch the
+  core, any process's memory, or another `netd`'s containers. The messages
+  between the core and `netd` are parsed by plain Rust that treats `netd` as
+  untrusted (ids and lengths checked, frames must come from our address), but
+  that code is tested, not proven.
+* Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
+  link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
+  ARP and any frame the verified code does not recognise go to `netd`.
 * The glue that calls the verified policy: that every file change, every
   descriptor and every port goes through `policy.rs` is checked by tests and
   planted bugs, not proven. The socket, epoll and filesystem logic around the

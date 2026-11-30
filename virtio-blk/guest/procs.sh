@@ -9,19 +9,24 @@ set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/web && cargo build --release -q)
+(cd linux/netd && cargo build --release -q)
+netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
+printf 'netd\0' > "$tmp/cmdn"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=8080 web 8080\0' > "$tmp/cmd0"
 printf 'net=8081 web 8081\0' > "$tmp/cmd1"
 pa="${HTTPD_PORT_A:-$((20000 + RANDOM % 10000))}"
 pb="${HTTPD_PORT_B:-$((30000 + RANDOM % 10000))}"
 log="$tmp/serial.log"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel target/aarch64-unknown-none/release/core \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$elf,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$netd,addr=0x47800000,force-raw=on" \
+  -device "loader,file=$tmp/cmdn,addr=0x46ff2000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \

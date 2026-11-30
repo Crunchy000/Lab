@@ -5,7 +5,7 @@ verifies, the proofs are not saying what we claim.
 
 usage: python3 tests/mutants.py /path/to/verus
 """
-import json, shutil, subprocess, sys, tempfile, pathlib
+import json, os, shutil, subprocess, sys, tempfile, pathlib
 
 MUTANTS = [
     # ---- virtqueue: shared-memory ring protocol
@@ -156,6 +156,45 @@ MUTANTS = [
      "put16(&mut v, 34, src_port);\n    put16(&mut v, 36, dst_port);", "put16(&mut v, 34, dst_port);\n    put16(&mut v, 36, src_port);"),
     ("udp.rs", "built frame copies the payload to the wrong offset",
      "put8(&mut v, 42 + k, payload[k]);", "put8(&mut v, 41 + k, payload[k]);"),
+    # ---- ICMP, fragment reassembly and fragmentation (ip.rs)
+    ("ip.rs", "IP parser trusts the total length (payload can run past the frame)",
+     "if total < ihl || ETH_HDR + total > f.len() {", "if total < ihl {"),
+    ("ip.rs", "IP parser accepts a header length below the minimum",
+     "if ihl < IP_MIN || ETH_HDR + ihl > f.len() {", "if ETH_HDR + ihl > f.len() {"),
+    ("ip.rs", "IP parser skips the header checksum",
+     "if !valid(sum_words(f, ETH_HDR, ETH_HDR + ihl)) {", "if false {"),
+    ("ip.rs", "echo reply sent for an oversize request",
+     "i.payload_len < 8 || i.payload_len > FRAG_PAYLOAD {", "i.payload_len < 8 {"),
+    ("ip.rs", "echo reply sent for any ICMP type, not only a request",
+     "if f[off] != 8 || f[off + 1] != 0 {", "if f[off + 1] != 0 {"),
+    ("ip.rs", "port unreachable quotes more than the header and 8 bytes",
+     "let quote = ETH_HDR + i.ihl + 8;", "let quote = ETH_HDR + i.ihl + 16;"),
+    ("ip.rs", "a fragment may overwrite a block that already arrived",
+     "if !self.have[b] {", "if true {"),
+    ("ip.rs", "a fragment at an offset that is not a multiple of 8 is accepted",
+     "if len == 0 || off % 8 != 0 || off > MAX_IP_PAYLOAD", "if len == 0 || off > MAX_IP_PAYLOAD"),
+    ("ip.rs", "a fragment may write past the end of the reassembly buffer",
+     "off > MAX_IP_PAYLOAD || len > MAX_IP_PAYLOAD - off {", "off > MAX_IP_PAYLOAD {"),
+    ("ip.rs", "a datagram is called complete with blocks still missing",
+     "            if !self.have[c] {\n                return Add::Pending;", "            if false {\n                return Add::Pending;"),
+    ("ip.rs", "fragmentation marks a full-size last piece as having more to come",
+     "    if rest > FRAG_PAYLOAD {", "    if rest >= FRAG_PAYLOAD {"),
+    ("ip.rs", "fragment size is not a multiple of 8",
+     "pub const FRAG_PAYLOAD: usize = 1480;", "pub const FRAG_PAYLOAD: usize = 1481;"),
+    ("ip.rs", "ARP parser accepts a frame too short to hold an ARP packet",
+     "if f.len() < 42 || f.len() > 65535 {", "if f.len() > 65535 {"),
+    ("ip.rs", "ARP parser accepts a request for someone else's address",
+     "if f[38] != our_ip[0] || f[39] != our_ip[1]", "if false && f[38] != our_ip[0] || f[39] != our_ip[1]"),
+    ("ip.rs", "ARP answer is built as a request, not a reply",
+     "    put16(&mut v, 20, 2);\n    v\n}", "    put16(&mut v, 20, 1);\n    v\n}"),
+    ("ip.rs", "TCP router routes any IP protocol as TCP",
+     "if i.proto != 6 || i.flags_off & 0x3fff != 0 || i.payload_len < 20 {", "if i.flags_off & 0x3fff != 0 || i.payload_len < 20 {"),
+    ("ip.rs", "TCP router reads ports from a packet too short to hold a TCP header",
+     "i.flags_off & 0x3fff != 0 || i.payload_len < 20 {", "i.flags_off & 0x3fff != 0 {"),
+    ("ip.rs", "TCP router accepts a TCP header length below 5 words",
+     "if doff < 20 || doff > i.payload_len {", "if doff > i.payload_len {"),
+    ("ip.rs", "TCP router accepts a TCP header longer than the packet",
+     "if doff < 20 || doff > i.payload_len {", "if doff < 20 {"),
 ]
 
 
@@ -175,6 +214,8 @@ def main():
     assert base["success"], f"unmutated code must verify: {base}"
     failed = False
     for fname, what, old, new in MUTANTS:
+        if os.environ.get("ONLY") and os.environ["ONLY"] not in what:
+            continue
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d) / "src"
             shutil.copytree(root, d)

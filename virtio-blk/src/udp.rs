@@ -33,6 +33,8 @@ pub const UDP_HDR: usize = 8;
 pub const IP_MIN: usize = 20;
 /// Largest payload we build: a full Ethernet frame (1514) minus headers.
 pub const MAX_PAYLOAD: usize = 1472;
+/// Largest UDP payload we send (as several IP fragments if it exceeds one frame).
+pub const MAX_UDP_PAYLOAD: usize = 8184;
 
 pub open spec fn be16(s: Seq<u8>, i: int) -> int {
     s[i] as int * 256 + s[i + 1] as int
@@ -190,7 +192,7 @@ pub fn parse(f: &[u8], our_ip: [u8; 4]) -> (r: Option<Datagram>)
     })
 }
 
-fn put16(v: &mut Vec<u8>, i: usize, x: u16)
+pub fn put16(v: &mut Vec<u8>, i: usize, x: u16)
     requires
         i + 1 < old(v)@.len(),
         old(v)@.len() <= 65535,
@@ -208,7 +210,7 @@ fn put16(v: &mut Vec<u8>, i: usize, x: u16)
     }
 }
 
-fn put8(v: &mut Vec<u8>, i: usize, x: u8)
+pub fn put8(v: &mut Vec<u8>, i: usize, x: u8)
     requires
         i < old(v)@.len(),
     ensures
@@ -230,7 +232,7 @@ pub fn build(
     payload: &[u8],
 ) -> (v: Vec<u8>)
     requires
-        payload.len() <= MAX_PAYLOAD,
+        payload.len() <= MAX_UDP_PAYLOAD,
     ensures
         v@.len() == ETH_HDR + IP_MIN + UDP_HDR + payload.len(),
         v@.len() <= 65535,

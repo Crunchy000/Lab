@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod blk;
 pub mod hw;
+pub mod ip;
 pub mod mmu;
 pub mod net;
 pub mod policy;

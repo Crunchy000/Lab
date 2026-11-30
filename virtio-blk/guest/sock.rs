@@ -18,12 +18,9 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::State;
-use smoltcp::wire::IpAddress;
 
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
-use crate::netstack::{NetStack, OUR_IP};
+use crate::netstack::{NetStack, State, OUR_IP};
 use crate::vfs::{self, Vfs};
 use crate::policy::{self, Budget, Grant};
 use alloc::string::String;
@@ -70,8 +67,8 @@ struct Interest {
 
 enum Kind {
     Unbound { port: u16 },
-    Listener { port: u16, backlog: Vec<SocketHandle>, seen: usize },
-    Stream { h: SocketHandle, seen_rq: usize, out_armed: bool, hup_seen: bool },
+    Listener { port: u16, backlog: Vec<usize>, seen: usize },
+    Stream { h: usize, seen_rq: usize, out_armed: bool, hup_seen: bool },
     Epoll { interest: Vec<Interest> },
     EventFd { count: u64, seen: bool },
     /// dup/F_DUPFD of another descriptor (mio clones its epoll fd).
@@ -110,15 +107,6 @@ fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
     b
 }
 
-fn octets(a: IpAddress) -> [u8; 4] {
-    #[allow(irrefutable_let_patterns)]
-    if let IpAddress::Ipv4(v) = a {
-        v.octets()
-    } else {
-        [0; 4]
-    }
-}
-
 /// Write a `sockaddr_in` and its length at the app's `addr`/`lenp`, as
 /// accept(2) and getsockname(2) do. Null `addr` means "not wanted".
 fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
@@ -155,6 +143,10 @@ fn poll(net: &mut Option<NetStack>) {
 }
 
 impl Fds {
+    pub fn owner(&self) -> u8 {
+        self.owner
+    }
+
     pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
         Fds { owner, table: Vec::new(), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
     }
@@ -221,6 +213,9 @@ impl Fds {
         }
         if net.is_none() {
             return -ENETDOWN;
+        }
+        if ty & 0xf == 1 && !net.as_ref().unwrap().has_netd_for(self.owner) {
+            return -ENETDOWN; // no TCP server process is running
         }
         if ty & 0xf == 2 {
             let mine = self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Udp { .. })).count();
@@ -315,7 +310,7 @@ impl Fds {
         }
         let mut backlog = Vec::new();
         for _ in 0..BACKLOG {
-            let Some(h) = n.tcp_new() else {
+            let Some(h) = n.tcp_new(self.owner) else {
                 for h in backlog {
                     n.discard(h);
                 }
@@ -366,7 +361,7 @@ impl Fds {
                 if !(Budget { cap: MAX_STREAMS as u64, used: streams as u64 }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
                 }
-                let Some(spare) = n.tcp_new() else { return -ENOMEM };
+                let Some(spare) = n.tcp_new(self.owner) else { return -ENOMEM };
                 let (port, h) = match self.get(fd).map(|f| &mut f.kind) {
                     Some(Kind::Listener { port, backlog, seen }) => {
                         let h = backlog[i];
@@ -381,14 +376,14 @@ impl Fds {
                     _ => unreachable!(),
                 };
                 let _ = port;
-                let (rip, rport) = n.tcp(h).remote_endpoint().map_or(([0; 4], 0), |e| (octets(e.addr), e.port));
+                let (rip, rport) = n.tcp(h).remote_endpoint().unwrap_or(([0; 4], 0));
                 put_sockaddr(addr, lenp, rip, rport);
                 return self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, flags & O_NONBLOCK != 0);
             }
             if nonblock {
                 return -EAGAIN;
             }
-            core::hint::spin_loop();
+            return crate::linux::YIELD; // not ready: let netd and the others run
         }
     }
 
@@ -410,7 +405,7 @@ impl Fds {
                 let s = net.as_mut().unwrap().tcp(*h);
                 let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
                 match ep {
-                    Some(e) => (octets(e.addr), e.port),
+                    Some((ip, port)) => (ip, port),
                     None => return -ENOTCONN,
                 }
             }
@@ -478,7 +473,7 @@ impl Fds {
                     let rq = s.recv_queue();
                     if rq > 0 {
                         let mut v = vec![0u8; rq.min(len as usize)];
-                        let Ok(k) = s.recv_slice(&mut v) else { return -ECONNRESET };
+                        let k = s.recv_slice(&mut v);
                         *seen_rq = s.recv_queue();
                         let ok = sys::write_user(buf, k as u64, &v[..k]);
                         debug_assert!(ok);
@@ -508,7 +503,7 @@ impl Fds {
             if nonblock {
                 return -EAGAIN;
             }
-            core::hint::spin_loop();
+            return crate::linux::YIELD; // not ready: let netd and the others run
         }
     }
 
@@ -543,7 +538,7 @@ impl Fds {
                     if room > 0 {
                         let n = (len as usize).min(room);
                         let Some(v) = sys::read_user(buf, n as u64) else { return -EFAULT };
-                        let Ok(k) = s.send_slice(&v) else { return -EPIPE };
+                        let k = s.send_slice(&v);
                         if (k as u64) < len {
                             *out_armed = true; // buffer full: report writable again when it drains
                         }
@@ -571,7 +566,7 @@ impl Fds {
             if nonblock {
                 return -EAGAIN;
             }
-            core::hint::spin_loop();
+            return crate::linux::YIELD; // not ready: let netd and the others run
         }
     }
 
@@ -652,7 +647,7 @@ impl Fds {
 
     fn udp_send_from(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, to: Option<([u8; 4], u16)>) -> Option<i64> {
         self.udp_handle(fd)?;
-        if len > crate::udp::MAX_PAYLOAD as u64 {
+        if len > crate::udp::MAX_UDP_PAYLOAD as u64 {
             return Some(-EMSGSIZE);
         }
         let Some(data) = sys::read_user(buf, len) else { return Some(-EFAULT) };
@@ -749,7 +744,7 @@ impl Fds {
             };
             let mut data = Vec::new();
             for (base, l) in segs {
-                if data.len() as u64 + l > crate::udp::MAX_PAYLOAD as u64 {
+                if data.len() as u64 + l > crate::udp::MAX_UDP_PAYLOAD as u64 {
                     return -EMSGSIZE;
                 }
                 let Some(b) = sys::read_user(base, l) else { return -EFAULT };
