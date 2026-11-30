@@ -189,8 +189,9 @@ impl Proc {
             242 => self.fds.accept(net, a[0] as i64, a[1], a[2], a[3]),
             204 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], false),
             205 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], true),
-            206 => self.fds.write(net, a[0] as i64, a[1], a[2], a[3] & 0x40 != 0),
-            207 => self.fds.read(net, a[0] as i64, a[1], a[2], a[3] & 0x40 != 0),
+            203 => self.fds.connect(net, a[0] as i64, a[1], a[2]),
+            206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
+            207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
             209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
             210 => self.fds.shutdown(net, a[0] as i64, a[1]),

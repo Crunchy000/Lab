@@ -19,6 +19,7 @@ pub mod policy;
 pub mod rng;
 pub mod scenario;
 pub mod sys;
+pub mod udp;
 pub mod test;
 pub mod virtq;
 

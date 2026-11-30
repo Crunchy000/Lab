@@ -15,6 +15,8 @@ extern crate alloc;
 pub mod hw;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/udp.rs"]
+pub mod udp;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
 

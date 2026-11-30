@@ -60,5 +60,8 @@ jobs:
       - name: Isolation core, two isolated processes at EL0, one attacked
         run: guest/procs.sh
 
+      - name: UDP through the core's verified UDP/IP layer, two processes
+        run: guest/udp.sh
+
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh

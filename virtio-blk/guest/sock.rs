@@ -42,6 +42,11 @@ const ECONNRESET: i64 = 104;
 const ENOTCONN: i64 = 107;
 const ENOENT: i64 = 2;
 const ENOMEM: i64 = 12;
+const EDESTADDRREQ: i64 = 89;
+const EMSGSIZE: i64 = 90;
+const EOPNOTSUPP: i64 = 95;
+/// Per-process cap on UDP sockets (the machine-wide cap is `netstack::MAX_UDP`).
+const MAX_UDP_PER_PROC: usize = 4;
 
 const EPOLLIN: u32 = 0x1;
 const EPOLLOUT: u32 = 0x4;
@@ -74,6 +79,8 @@ enum Kind {
     /// A regular file in the container's filesystem (`vfs.rs`), by path.
     File { path: String, pos: u64, read: bool, write: bool, append: bool },
     Dir { path: String, pos: usize },
+    /// A UDP socket: `h` indexes the core's table; the queue lives in the core.
+    Udp { h: usize, peer: Option<([u8; 4], u16)>, seen: usize, out_armed: bool },
 }
 
 struct Fd {
@@ -123,6 +130,22 @@ fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
     let sa = sockaddr(ip, port);
     let n = cap.min(16);
     sys::write_user(addr, n, &sa[..n as usize]) && sys::write_user(lenp, 4, &16u32.to_le_bytes())
+}
+
+fn poll_stack(n: &mut NetStack) {
+    n.poll();
+}
+
+/// A `sockaddr_in` at the app's `addr`: (address, port).
+fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
+    if len < 16 {
+        return Err(-EINVAL);
+    }
+    let Some(b) = sys::read_user(addr, 16) else { return Err(-EFAULT) };
+    if u16::from_le_bytes([b[0], b[1]]) != 2 {
+        return Err(-EAFNOSUPPORT);
+    }
+    Ok(([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]])))
 }
 
 fn poll(net: &mut Option<NetStack>) {
@@ -199,8 +222,20 @@ impl Fds {
         if net.is_none() {
             return -ENETDOWN;
         }
+        if ty & 0xf == 2 {
+            let mine = self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Udp { .. })).count();
+            if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine as u64 }).take(1) {
+                return -EMFILE;
+            }
+            let Some(h) = net.as_mut().unwrap().udp_open(self.owner) else { return -ENOMEM };
+            let fd = self.alloc(Kind::Udp { h, peer: None, seen: 0, out_armed: true }, ty & O_NONBLOCK != 0);
+            if fd < 0 {
+                net.as_mut().unwrap().udp_close(h, self.owner);
+            }
+            return fd;
+        }
         if ty & 0xf != 1 {
-            return -EPROTONOSUPPORT; // TCP only for now
+            return -EPROTONOSUPPORT;
         }
         self.alloc(Kind::Unbound { port: 0 }, ty & O_NONBLOCK != 0)
     }
@@ -219,6 +254,15 @@ impl Fds {
             return -EADDRNOTAVAIL;
         }
         let Some(n) = net.as_mut() else { return -ENETDOWN };
+        if let Some(Kind::Udp { h, .. }) = self.get(fd).map(|f| &f.kind) {
+            let h = *h;
+            return match n.udp_bind(h, port, self.owner, self.allowed_ports.as_deref()) {
+                Grant::Granted => 0,
+                Grant::NotAllowed => -EACCES,
+                Grant::InUse => -EADDRINUSE,
+                Grant::Full => -ENOMEM,
+            };
+        }
         match self.get(fd).map(|f| &f.kind) {
             Some(Kind::Unbound { port: 0 }) => {}
             Some(Kind::Unbound { .. }) => return -EINVAL, // already bound
@@ -352,6 +396,16 @@ impl Fds {
         let (ip, port) = match self.get(fd).map(|f| &f.kind) {
             None => return -EBADF,
             Some(Kind::Unbound { port }) | Some(Kind::Listener { port, .. }) if !peer => (OUR_IP, *port),
+            Some(Kind::Udp { h, peer: p, .. }) => {
+                if peer {
+                    match *p {
+                        Some((ip, port)) => (ip, port),
+                        None => return -ENOTCONN,
+                    }
+                } else {
+                    (OUR_IP, net.as_mut().unwrap().udp_port(*h))
+                }
+            }
             Some(Kind::Stream { h, .. }) => {
                 let s = net.as_mut().unwrap().tcp(*h);
                 let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
@@ -411,6 +465,9 @@ impl Fds {
         if let Some(r) = self.file_io(fd, buf, len, false, None) {
             return r;
         }
+        if let Some(r) = self.udp_recv_into(net, fd, buf, len, nb, 0, 0) {
+            return r;
+        }
         loop {
             poll(net);
             let f = self.get(fd).unwrap();
@@ -446,7 +503,7 @@ impl Fds {
                     return -EAGAIN; // one thread: nothing could ever fill it
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -ENOTCONN,
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -467,6 +524,9 @@ impl Fds {
         }
         let len = len.min(IO_MAX);
         if let Some(r) = self.file_io(fd, buf, len, true, None) {
+            return r;
+        }
+        if let Some(r) = self.udp_send_from(net, fd, buf, len, None) {
             return r;
         }
         loop {
@@ -506,7 +566,7 @@ impl Fds {
                     return 8;
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -EPIPE,
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -541,9 +601,199 @@ impl Fds {
     /// sendmsg/recvmsg: only the iovec part of `msghdr` is used.
     pub fn msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, flags: u64, write: bool) -> i64 {
         let Some(h) = sys::read_user(msg, 56) else { return -EFAULT };
+        if matches!(self.get(fd).map(|f| &f.kind), Some(Kind::Udp { .. })) {
+            return self.udp_msg(net, fd, msg, &h, flags, write);
+        }
         let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
         let cnt = u64::from_le_bytes(h[24..32].try_into().unwrap());
         self.vectored(net, fd, iov, cnt, flags & 0x40 != 0, write)
+    }
+
+    // ---------------------------------------------------------------- UDP --
+
+    fn udp_handle(&mut self, fd: i64) -> Option<usize> {
+        match self.get(fd).map(|f| &f.kind) {
+            Some(Kind::Udp { h, .. }) => Some(*h),
+            _ => None,
+        }
+    }
+
+    /// Send `data` on UDP socket `fd` to `to` (or its connected peer).
+    /// `None` if `fd` is not a UDP socket.
+    fn udp_transmit(&mut self, net: &mut Option<NetStack>, fd: i64, to: Option<([u8; 4], u16)>, data: &[u8]) -> Option<i64> {
+        let h = self.udp_handle(fd)?;
+        let peer = match self.get(fd).map(|f| &f.kind) {
+            Some(Kind::Udp { peer, .. }) => *peer,
+            _ => None,
+        };
+        let Some((ip, port)) = to.or(peer) else { return Some(-EDESTADDRREQ) };
+        let owner = self.owner;
+        let allowed = self.allowed_ports.clone();
+        let n = net.as_mut().unwrap();
+        poll_stack(n);
+        if n.udp_port(h) == 0 {
+            match n.udp_bind(h, 0, owner, allowed.as_deref()) {
+                Grant::Granted => {}
+                Grant::NotAllowed => return Some(-EACCES),
+                _ => return Some(-EADDRINUSE),
+            }
+        }
+        let r = match n.udp_send(h, ip, port, data) {
+            Ok(k) => k as i64,
+            Err(e) => -e,
+        };
+        if r == -EAGAIN {
+            if let Some(Fd { kind: Kind::Udp { out_armed, .. }, .. }) = self.get(fd) {
+                *out_armed = true;
+            }
+        }
+        Some(r)
+    }
+
+    fn udp_send_from(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, to: Option<([u8; 4], u16)>) -> Option<i64> {
+        self.udp_handle(fd)?;
+        if len > crate::udp::MAX_PAYLOAD as u64 {
+            return Some(-EMSGSIZE);
+        }
+        let Some(data) = sys::read_user(buf, len) else { return Some(-EFAULT) };
+        self.udp_transmit(net, fd, to, &data)
+    }
+
+    /// Receive one datagram into `buf`; the source address goes to `addr`/`lenp`.
+    fn udp_recv_into(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool, addr: u64, lenp: u64) -> Option<i64> {
+        let h = self.udp_handle(fd)?;
+        let nonblock = nb || self.get(fd).is_some_and(|f| f.nonblock);
+        loop {
+            let n = net.as_mut().unwrap();
+            poll_stack(n);
+            if let Some((ip, port, data)) = n.udp_recv(h) {
+                let k = data.len().min(len as usize);
+                if !sys::write_user(buf, k as u64, &data[..k]) || !put_sockaddr(addr, lenp, ip, port) {
+                    return Some(-EFAULT);
+                }
+                if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
+                    *seen = net.as_mut().unwrap().udp_queued(h);
+                }
+                return Some(k as i64);
+            }
+            if nonblock {
+                return Some(-EAGAIN);
+            }
+            // Nothing yet: let another process run, then try this call again.
+            return Some(crate::linux::YIELD);
+        }
+    }
+
+    pub fn sendto(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> i64 {
+        if self.udp_handle(fd).is_none() {
+            return self.write(net, fd, buf, len, flags & 0x40 != 0);
+        }
+        let to = if addr != 0 {
+            match parse_sockaddr(addr, alen) {
+                Ok(t) => Some(t),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        self.udp_send_from(net, fd, buf, len, to).unwrap()
+    }
+
+    pub fn recvfrom(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64, addr: u64, lenp: u64) -> i64 {
+        if self.udp_handle(fd).is_none() {
+            return self.read(net, fd, buf, len, flags & 0x40 != 0);
+        }
+        if len > 0 && !sys::user_range(buf, len) {
+            return -EFAULT;
+        }
+        self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap()
+    }
+
+    pub fn connect(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, alen: u64) -> i64 {
+        let to = match parse_sockaddr(addr, alen) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        match self.get(fd).map(|f| &mut f.kind) {
+            Some(Kind::Udp { peer, .. }) => {
+                *peer = Some(to);
+                0
+            }
+            Some(_) => -EOPNOTSUPP, // outgoing TCP is not implemented
+            None => -EBADF,
+        }
+    }
+
+    /// sendmsg/recvmsg on a UDP socket: a datagram per call, scattered or gathered over the iovecs.
+    fn udp_msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, h: &[u8], flags: u64, write: bool) -> i64 {
+        let name = u64::from_le_bytes(h[0..8].try_into().unwrap());
+        let namelen = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
+        let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
+        let cnt = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        if cnt > 64 {
+            return -EINVAL;
+        }
+        let Some(v) = sys::read_user(iov, cnt * 16) else { return -EFAULT };
+        let segs: Vec<(u64, u64)> = v
+            .chunks(16)
+            .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..].try_into().unwrap())))
+            .collect();
+        if write {
+            let to = if name != 0 {
+                match parse_sockaddr(name, namelen) {
+                    Ok(t) => Some(t),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            let mut data = Vec::new();
+            for (base, l) in segs {
+                if data.len() as u64 + l > crate::udp::MAX_PAYLOAD as u64 {
+                    return -EMSGSIZE;
+                }
+                let Some(b) = sys::read_user(base, l) else { return -EFAULT };
+                data.extend_from_slice(&b);
+            }
+            return self.udp_transmit(net, fd, to, &data).unwrap();
+        }
+        let Some(hd) = self.udp_handle(fd) else { return -EBADF };
+        let nonblock = flags & 0x40 != 0 || self.get(fd).is_some_and(|f| f.nonblock);
+        for &(base, l) in &segs {
+            if l > 0 && !sys::user_range(base, l) {
+                return -EFAULT;
+            }
+        }
+        loop {
+            let n = net.as_mut().unwrap();
+            poll_stack(n);
+            if let Some((ip, port, data)) = n.udp_recv(hd) {
+                let mut off = 0usize;
+                for &(base, l) in &segs {
+                    let k = (data.len() - off).min(l as usize);
+                    if k > 0 && !sys::write_user(base, k as u64, &data[off..off + k]) {
+                        return -EFAULT;
+                    }
+                    off += k;
+                }
+                if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
+                    *seen = net.as_mut().unwrap().udp_queued(hd);
+                }
+                let mut ok = true;
+                if name != 0 && namelen >= 16 {
+                    ok &= sys::write_user(name, 16, &sockaddr(ip, port)) && sys::write_user(msg + 8, 4, &16u32.to_le_bytes());
+                } else {
+                    ok &= sys::write_user(msg + 8, 4, &0u32.to_le_bytes());
+                }
+                let trunc: u32 = if off < data.len() { 0x20 } else { 0 };
+                ok &= sys::write_user(msg + 40, 8, &0u64.to_le_bytes()) && sys::write_user(msg + 48, 4, &trunc.to_le_bytes());
+                return if ok { off as i64 } else { -EFAULT };
+            }
+            if nonblock {
+                return -EAGAIN;
+            }
+            return crate::linux::YIELD;
+        }
     }
 
     // --------------------------------------------------------- fcntl etc. --
@@ -591,6 +841,7 @@ impl Fds {
                 n.release_port(port, self.owner);
             }
             Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port, self.owner),
+            Kind::Udp { h, .. } => net.as_mut().unwrap().udp_close(h, self.owner),
             _ => {}
         }
         poll(net);
@@ -694,6 +945,17 @@ impl Fds {
                     m |= EPOLLIN;
                 }
                 *seen = ready;
+            }
+            Kind::Udp { h, seen, out_armed, .. } => {
+                let q = net.as_mut().unwrap().udp_queued(*h);
+                if q > 0 && (!et || q > *seen) {
+                    m |= EPOLLIN;
+                }
+                *seen = q;
+                if !et || *out_armed {
+                    m |= EPOLLOUT;
+                    *out_armed = false;
+                }
             }
             Kind::EventFd { count, seen } => {
                 if *count > 0 && (!et || !*seen) {
