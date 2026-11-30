@@ -43,7 +43,7 @@ def ask(data, tries=1, p=None):
     for _ in range(tries):
         s.sendto(data, ("127.0.0.1", p or port))
         try:
-            return s.recvfrom(4096)[0]
+            return s.recvfrom(65535)[0]
         except socket.timeout:
             pass
     raise SystemExit(f"no reply to {len(data)} bytes")
@@ -56,10 +56,10 @@ while True:
         if time.time() > end: raise
 print("ok    the UDP echo server is up at EL0:", r.decode())
 
-for n in [0 + 1, 17, 512, 1000, 1400, 1472]:
+for n in [0 + 1, 17, 512, 1000, 1400, 1472, 1473, 3000, 8184]:
     data = os.urandom(n)
-    assert ask(data) == data, f"echo of {n} bytes differs"
-print("ok    echoes of 1, 17, 512, 1000, 1400 and 1472 bytes (a full frame) are byte-identical")
+    got = ask(data); assert got == data, f"echo of {n} bytes differs (got {len(got)} bytes)"
+print("ok    echoes of 1 to 1472 bytes are byte-identical, and so are 1473, 3000 and 8184 bytes, which cross the wire as IP fragments both ways (reassembled, then fragmented again)")
 
 r = ask(b"other")
 assert r == b"refused: errno 98", r
@@ -78,7 +78,7 @@ for i in range(3000):
 time.sleep(2)
 s.settimeout(1)
 try:
-    while True: s.recvfrom(4096)
+    while True: s.recvfrom(65535)
 except socket.timeout:
     pass
 s.settimeout(3)

@@ -37,6 +37,8 @@ pub mod policy;
 pub mod rng;
 #[path = "../src/sys.rs"]
 pub mod sys;
+#[path = "../src/ip.rs"]
+pub mod ip;
 #[path = "../src/udp.rs"]
 pub mod udp;
 #[path = "../src/virtq.rs"]
@@ -563,7 +565,10 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: 
 impl Core {
     /// "app" with one process, "app[k]" with several.
     fn tag(&self, k: usize) -> String {
-        if self.procs.len() == 1 { String::from("app") } else { format!("app[{k}]") }
+        if self.procs[k].proc.is_netd {
+            return String::from("netd");
+        }
+        if self.procs.iter().filter(|p| !p.proc.is_netd).count() == 1 { String::from("app") } else { format!("app[{k}]") }
     }
 
     fn next_alive(&self, k: usize) -> usize {
@@ -585,7 +590,18 @@ impl Core {
         p.ctx = ctx;
         p.proc = proc;
         p.cpu_us = 0;
+        if p.proc.is_netd {
+            let serves = netd_serves(&p.proc);
+            if let Some(n) = self.net.as_mut() {
+                n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
+            }
+        }
     }
+}
+
+/// The processes a TCP server serves: `netd for=0,1`; none given means all.
+fn netd_serves(p: &linux::Proc) -> Vec<u8> {
+    p.arg("for").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default()
 }
 
 fn describe(esr: u64, elr: u64) -> String {
@@ -645,7 +661,15 @@ extern "C" fn guest_main() -> ! {
         activate(k);
         let (ctx, proc) = load_app(k);
         println!("ok    process {k} loaded at EL0, entry {:#x}", ctx.elr);
+        let is_netd = proc.is_netd;
         core.procs.push(Process { ctx, proc, restarts: 0, last_fault: String::new(), cpu_us: 0, slice_start: 0, done: false });
+        if is_netd {
+            let serves = netd_serves(&core.procs[k].proc);
+            if let Some(n) = core.net.as_mut() {
+                n.netd_start(k as u8, serves);
+                println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
+            }
+        }
     }
     loop {
         let k = core.cur;
@@ -698,7 +722,7 @@ extern "C" fn guest_main() -> ! {
                 core.procs[k].done = true;
                 let Core { net, procs, .. } = &mut core;
                 procs[k].proc.teardown(net);
-                if core.procs.iter().all(|p| p.done) {
+                if core.procs.iter().all(|p| p.done || p.proc.is_netd) {
                     let (i, o) = core.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)

@@ -15,6 +15,8 @@ extern crate alloc;
 pub mod hw;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/ip.rs"]
+pub mod ip;
 #[path = "../src/udp.rs"]
 pub mod udp;
 #[path = "../src/virtq.rs"]
@@ -25,6 +27,7 @@ mod arch;
 #[macro_use]
 mod rt;
 mod phy;
+mod phy_smoltcp;
 mod server;
 
 #[no_mangle]

@@ -3,7 +3,7 @@
 //!
 //! Datagrams: "quit" ends the program, "other" tries to bind a UDP port this
 //! process was not given (must fail), "stats" reports the counters, anything
-//! else is echoed back unchanged (up to a full Ethernet frame).
+//! else is echoed back unchanged (up to 8184 bytes: larger than one frame arrives and leaves as IP fragments).
 
 use std::net::UdpSocket;
 
@@ -11,7 +11,7 @@ fn main() {
     let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(9000);
     let s = UdpSocket::bind(("0.0.0.0", port)).expect("bind");
     println!("udp: echo server listening on {}", s.local_addr().unwrap());
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 9216];
     let (mut n, mut bytes) = (0u64, 0u64);
     loop {
         let (len, from) = s.recv_from(&mut buf).expect("recv_from");

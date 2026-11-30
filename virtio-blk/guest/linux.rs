@@ -66,6 +66,8 @@ pub const YIELD: i64 = i64::MIN;
 
 /// Per-run state of the Linux process: reset on every (re)start of the app.
 pub struct Proc {
+    /// This process is the TCP server (`netd`): it may call the core's two netd calls.
+    pub is_netd: bool,
     brk_start: u64,
     brk: u64,
     mmap_next: u64,
@@ -80,7 +82,14 @@ impl Proc {
     /// it may bind.
     pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, owner: u8) -> Proc {
         let brk_start = page_up(image_end).max(BRK_BASE_MIN);
-        Proc { brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
+        let is_netd = args.first().is_some_and(|a| a == "netd");
+        Proc { is_netd, brk_start, brk: brk_start, mmap_next: MMAP_START, rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
+    }
+
+    /// The value of an argument written `name=value` (the container manager's
+    /// settings travel on the command line).
+    pub fn arg(&self, name: &str) -> Option<&str> {
+        self.args.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='))
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -189,6 +198,23 @@ impl Proc {
             242 => self.fds.accept(net, a[0] as i64, a[1], a[2], a[3]),
             204 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], false),
             205 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], true),
+            0x1000 if self.is_netd => match net.as_mut() {
+                None => -ENOSYS,
+                Some(n) => match n.netd_recv(self.fds.owner(), a[2]) {
+                    None => YIELD,
+                    Some(None) => 0,
+                    Some(Some(m)) if m.len() as u64 <= a[1] => if sys::write_user(a[0], m.len() as u64, &m) { m.len() as i64 } else { -EFAULT },
+                    Some(Some(_)) => -90, // EMSGSIZE
+                },
+            },
+            0x1001 if self.is_netd => match (net.as_mut(), sys::read_user(a[0], a[1].min(20_000))) {
+                (Some(n), Some(m)) => {
+                    n.netd_send(self.fds.owner(), &m);
+                    0
+                }
+                (_, None) => -EFAULT,
+                _ => -ENOSYS,
+            },
             203 => self.fds.connect(net, a[0] as i64, a[1], a[2]),
             206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),

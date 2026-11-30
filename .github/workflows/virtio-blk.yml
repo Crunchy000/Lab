@@ -63,5 +63,11 @@ jobs:
       - name: UDP through the core's verified UDP/IP layer, two processes
         run: guest/udp.sh
 
+      - name: One TCP server per container, one crashing, the other unaffected
+        run: guest/containers.sh
+
+      - name: TCP server (netd) crashing under load, core and app unaffected
+        run: guest/netd.sh
+
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh

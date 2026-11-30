@@ -1,17 +1,14 @@
 //! Unverified glue: the verified virtio-net driver (`../src/net.rs`) as a
-//! smoltcp `Device`.
+//! plain frame interface (`recv_frame`, `send_frame`). No TCP/IP code here;
+//! `phy_smoltcp.rs` adapts it to smoltcp for the standalone picoserve build.
 //!
 //! The driver's preconditions are erased in this plain-Rust build, so this
 //! file keeps them by construction: every buffer is `BUF_LEN` bytes (enough
 //! for header + full frame), frames handed to `tx_send` are at most
 //! FRAME_MAX bytes, and the device is only used after `init` succeeded.
 
-use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-
-use smoltcp::phy::{self, DeviceCapabilities, Medium};
-use smoltcp::time::Instant;
 
 use crate::hw::{Bus, DmaAlloc, DmaBuf, Transport};
 use crate::net::{self, NetDev, Rx, FRAME_MAX, NET_HDR, NET_QSIZE, RX_MIN};
@@ -34,15 +31,7 @@ pub struct VirtioNet {
     tx_free: Vec<DmaBuf>,
     pub stats: Stats,
     broken: bool,
-    /// If set, UDP datagrams for this address are taken off the wire by the
-    /// verified parser (`udp::parse`) and queued here, not given to smoltcp.
-    pub udp_ip: Option<[u8; 4]>,
-    pub udp_in: VecDeque<(crate::udp::Datagram, Vec<u8>)>,
-    pub udp_flood_dropped: u64,
 }
-
-/// Most datagrams waiting between the wire and the sockets' own queues.
-const UDP_IN_MAX: usize = 64;
 
 pub enum Err {
     NoDevice,
@@ -67,11 +56,16 @@ impl VirtioNet {
             tx_free.push(alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?);
         }
         let stats = Stats::default();
-        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false, udp_ip: None, udp_in: VecDeque::new(), udp_flood_dropped: 0 }, what))
+        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false }, what))
     }
 
     pub fn mac(&self) -> [u8; 6] {
         self.dev.mac()
+    }
+
+    pub fn tx_room(&mut self) -> usize {
+        self.reclaim_tx();
+        self.tx_free.len()
     }
 
     pub fn reclaim_tx(&mut self) {
@@ -145,59 +139,3 @@ impl VirtioNet {
     }
 }
 
-pub struct RxToken(Vec<u8>);
-pub struct TxToken<'a>(&'a mut VirtioNet);
-
-impl phy::RxToken for RxToken {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-
-impl phy::TxToken for TxToken<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut frame = vec![0u8; len];
-        let r = f(&mut frame);
-        self.0.send_frame(&frame);
-        r
-    }
-}
-
-impl phy::Device for VirtioNet {
-    type RxToken<'a> = RxToken;
-    type TxToken<'a> = TxToken<'a>;
-
-    fn receive(&mut self, _now: Instant) -> Option<(RxToken, TxToken<'_>)> {
-        self.reclaim_tx();
-        if self.tx_free.is_empty() {
-            return None;
-        }
-        loop {
-            let frame = self.recv_frame()?;
-            if let Some(ip) = self.udp_ip {
-                if let Some(d) = crate::udp::parse(&frame, ip) {
-                    if self.udp_in.len() < UDP_IN_MAX {
-                        self.udp_in.push_back((d, frame));
-                    } else {
-                        self.udp_flood_dropped += 1;
-                    }
-                    continue;
-                }
-            }
-            return Some((RxToken(frame), TxToken(self)));
-        }
-    }
-
-    fn transmit(&mut self, _now: Instant) -> Option<TxToken<'_>> {
-        self.reclaim_tx();
-        (!self.tx_free.is_empty()).then(|| TxToken(self))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = FRAME_MAX as usize; // Ethernet header included
-        caps.max_burst_size = Some(NET_QSIZE as usize / 2);
-        caps
-    }
-}
