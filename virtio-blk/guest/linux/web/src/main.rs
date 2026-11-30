@@ -1,13 +1,26 @@
-//! An ordinary tokio HTTP/1.1 server (current-thread runtime) running at EL0
-//! under the isolation core. Nothing here knows about the core: it uses std,
-//! tokio and sockets, which reach the core as Linux syscalls on smoltcp.
+//! An ordinary tokio + hyper server (current-thread runtime) running at EL0
+//! under the isolation core. It speaks HTTP/1.1 and HTTP/2 (cleartext, prior
+//! knowledge, `h2c`) on the same port. Nothing here knows about the core: it
+//! uses std, tokio and sockets, which reach the core as Linux syscalls on
+//! smoltcp.
 //!
 //! Routes: / and /big (a 256 KiB body), /panic, /attack (reads core memory),
 //! /attack-syscalls (bad pointers, each must fail EFAULT), /hang, /quit.
 
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 fn raw_syscall_efault() -> String {
     // Each of these asks the core to read or write memory the app may not touch.
@@ -27,56 +40,68 @@ fn raw_syscall_efault() -> String {
     out
 }
 
-async fn handle(mut s: TcpStream, hits: u64) -> std::io::Result<bool> {
-    let mut buf = [0u8; 2048];
-    let mut n = 0;
-    loop {
-        let k = s.read(&mut buf[n..]).await?;
-        if k == 0 {
-            return Ok(false);
+struct State {
+    hits: AtomicU64,
+    quit: Notify,
+}
+
+async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    let hits = st.hits.fetch_add(1, Ordering::Relaxed) + 1;
+    let path = req.uri().path();
+    let body: Vec<u8> = match path {
+        "/" => {
+            let v = match req.version() {
+                Version::HTTP_2 => "HTTP/2",
+                _ => "HTTP/1.1",
+            };
+            format!("Hello from tokio and hyper at EL0 under the verified core\nprotocol: {v}\nrequests: {hits}\n").into_bytes()
         }
-        n += k;
-        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n == buf.len() {
-            break;
-        }
-    }
-    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let path = req.split_whitespace().nth(1).unwrap_or("/");
-    let (body, quit): (Vec<u8>, bool) = match path {
-        "/" => (format!("Hello from tokio at EL0 under the verified core\nrequests: {hits}\n").into_bytes(), false),
-        "/big" => ((0..256 * 1024).map(|i| (i % 251) as u8).collect(), false),
-        "/attack-syscalls" => (raw_syscall_efault().into_bytes(), false),
+        "/big" => (0..256 * 1024).map(|i| (i % 251) as u8).collect(),
+        "/attack-syscalls" => raw_syscall_efault().into_bytes(),
         "/attack" => {
             let v = unsafe { std::ptr::read_volatile(0x4008_0000 as *const u8) };
-            (format!("read core memory: {v}\n").into_bytes(), false)
+            format!("read core memory: {v}\n").into_bytes()
         }
         "/panic" => panic!("requested panic"),
         "/hang" => loop {
             std::hint::spin_loop();
         },
-        "/quit" => (b"bye\n".to_vec(), true),
-        _ => (b"not found\n".to_vec(), false),
+        "/quit" => {
+            st.quit.notify_one();
+            b"bye\n".to_vec()
+        }
+        _ => b"not found\n".to_vec(),
     };
-    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
-    s.write_all(head.as_bytes()).await?;
-    s.write_all(&body).await?;
-    s.shutdown().await?;
-    Ok(quit)
+    Ok(Response::new(Full::new(Bytes::from(body))))
 }
 
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let l = TcpListener::bind("0.0.0.0:8080").await.unwrap();
-        println!("web: tokio listening on {}", l.local_addr().unwrap());
-        let mut hits = 0u64;
+        println!("web: tokio+hyper listening on {} (HTTP/1.1 and h2c)", l.local_addr().unwrap());
+        let st = Arc::new(State { hits: AtomicU64::new(0), quit: Notify::new() });
         loop {
-            let (s, _) = l.accept().await.unwrap();
-            hits += 1;
-            let quit = tokio::time::timeout(Duration::from_secs(2), handle(s, hits)).await;
-            if let Ok(Ok(true)) = quit {
-                println!("web: quit requested");
-                return;
+            tokio::select! {
+                _ = st.quit.notified() => {
+                    // Let the response out before the process ends.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    println!("web: quit requested");
+                    return;
+                }
+                r = l.accept() => match r {
+                    Ok((s, _)) => {
+                        let st = st.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req| route(st.clone(), req));
+                            let _ = auto::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(s), svc)
+                                .await;
+                        });
+                    }
+                    // Out of sockets (the core's cap) or a transient error: back off.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                },
             }
         }
     });

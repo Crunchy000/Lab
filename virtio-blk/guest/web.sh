@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A tokio HTTP/1.1 server (linux/web, plain std + sockets + epoll) at EL0
+# A tokio + hyper server (HTTP/1.1 and HTTP/2 cleartext) (linux/web, plain std + sockets + epoll) at EL0
 # under the isolation core, on the verified virtio-net driver. From the host:
 # serve pages, refuse bad pointers, survive and restart after a panic, an
 # out-of-bounds read and a hang, and serve a 256 KiB download intact.
@@ -42,12 +42,22 @@ def up(deadline=90):
             time.sleep(0.5)
 
 page = up(120)
-assert "tokio at EL0" in page, page
-print("ok    tokio HTTP/1.1 server is up at EL0:\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
+assert "tokio and hyper at EL0" in page, page
+assert "protocol: HTTP/1.1" in page, page
+print("ok    tokio+hyper server is up at EL0 (HTTP/1.1):\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
 
 out = get("/attack-syscalls")
 assert "ALLOWED" not in out and out.count("refused") == 4, out
 print("ok    bad pointers passed to the core were refused:\n" + "".join("        " + l + "\n" for l in out.splitlines()), end="")
+
+import subprocess
+h2 = subprocess.run(["curl", "-sS", "--http2-prior-knowledge", "--max-time", "20", f"http://127.0.0.1:{port}/"],
+                    capture_output=True, text=True)
+assert "protocol: HTTP/2" in h2.stdout, (h2.stdout, h2.stderr)
+print("ok    the same port answers HTTP/2 (h2c, prior knowledge):\n" + "".join("        " + l + "\n" for l in h2.stdout.splitlines()), end="")
+h2big = subprocess.run(["curl", "-sS", "--http2-prior-knowledge", "--max-time", "30", f"http://127.0.0.1:{port}/big"], capture_output=True)
+assert len(h2big.stdout) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(h2big.stdout)), "h2 download corrupted"
+print("ok    256 KiB download intact over HTTP/2")
 
 big = get("/big", raw=True)
 assert len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
@@ -59,7 +69,7 @@ for path in ["/panic", "/attack", "/hang"]:
     except (OSError, http.client.HTTPException):
         pass
     page = up(60)
-    assert "tokio at EL0" in page, page
+    assert "tokio and hyper at EL0" in page, page
     print(f"ok    {path}: contained, app restarted, server is back")
 
 big = get("/big", raw=True)
