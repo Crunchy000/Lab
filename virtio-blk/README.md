@@ -7,7 +7,10 @@ and x86_64 virtual machines** and drive QEMU's real devices over either
 Verus for the proofs and once as a bare-metal guest for each architecture.
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
 web server runs inside the VM and the host fetches pages from it
-([below](#picoserve-over-the-verified-virtio-net-driver)).
+([below](#picoserve-over-the-verified-virtio-net-driver)). And a small
+**verified isolation core** can run that web server unprivileged, so a
+panic, a stray pointer or a hang in the app is contained and the app is
+restarted ([below](#isolation-core-the-app-at-el0)).
 
 The split virtqueue at the centre of virtio is a pair of lock-free rings in
 memory that the driver and the device share. So this is the SPSC ring from
@@ -27,11 +30,13 @@ only read the other side's half:
 | `src/virtq.rs` | ~780 | **Verified** split virtqueue: descriptor allocation, chain building, publishing, completions |
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
+| `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
+| `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
-| `guest/` | ~950 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`) and the web server (`httpd.rs`, `phy.rs`) |
-| `tests/mutants.py` | | Plants 22 bugs and requires Verus to reject each one |
+| `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
+| `tests/mutants.py` | | Plants 33 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -96,11 +101,14 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
   handed up always lies inside its buffer.
 * **Buffers round trip exactly once,** each on the queue it was posted on.
 
-Result: `verified: 54  errors: 0`.
+**Isolation core (`mmu.rs`, `sys.rs`)**: see
+[below](#isolation-core-the-app-at-el0).
+
+Result: `verified: 98  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 22 realistic driver bugs, one at a time, and requires
+`tests/mutants.py` plants 33 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -127,6 +135,17 @@ Verus to reject each one with a verification error:
 | net | transmit descriptor omits the virtio-net header |
 | net | received length trusted without checking that it fits the buffer |
 | net | DRIVER_OK before the transmit queue is set up |
+| mmu | app region starts one 2 MiB block early, opening the core's last block to the app |
+| mmu | core memory mapped with EL0 access |
+| mmu | core memory executable by the app (UXN clear) |
+| mmu | app memory executable by the core (PXN clear: ret2user) |
+| mmu | device memory (virtio, GIC, UART) open to the app |
+| mmu | an unused level-1 entry points at a table nobody built |
+| mmu | the builder's app range is off by one |
+| mmu | half of the core region left unmapped |
+| sys | user pointer checked but not its length |
+| sys | `write_user` ignores the app's buffer capacity |
+| sys | ELF segment placed without a range check |
 
 ## Running in VMs
 
@@ -137,6 +156,7 @@ guest/run.sh aarch64       # one blk guest
 guest/run.sh x86_64        # microvm (virtio-mmio)
 guest/run.sh x86_64 q35    # q35 (virtio-pci); also: pc
 guest/httpd.sh aarch64     # picoserve guest; same machine options
+guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -274,6 +294,95 @@ guest: shutting down after 32 requests (283 frames in, 263 out, 0 device faults)
 ok    picoserve served HTTP from the aarch64 guest, which then shut down cleanly
 ```
 
+## Isolation core: the app at EL0
+
+The web app above runs with the whole machine in its hands: a bug in
+smoltcp, picoserve or the app can corrupt the driver's rings, reset the
+device or hang the guest. `guest/core.rs` is a small EL1 kernel that takes
+the machine back. It owns the virtio-net device, the page tables and the
+interrupt controller, and runs the same `server.rs` as a separate program
+(`guest/app.rs`) at EL0. The app shares **no** memory with the core: frames
+cross on syscalls, and the core copies them.
+
+```
+  EL0   app.rs: picoserve + smoltcp + server.rs        0x4800_0000..0x4c00_0000 only
+          │ svc: RECV / SEND / WRITE / INFO / EXIT         (mmu.rs: proven)
+  ──────────────────────────────────────────────────────────────────────────
+  EL1   core.rs ── sys.rs: every pointer + length checked (proven)
+          ├── net.rs + virtq.rs: the device and its rings (proven)
+          ├── MMU: tables from mmu.rs (proven), installed by trusted code
+          └── GIC + virtual timer: 10 Hz watchdog tick
+```
+
+**What is proven**
+
+* **Page tables (`mmu.rs`).** `walk` models the MMU: level-1 and level-2
+  descriptors, block and table formats, AP/UXN/PXN and the memory-type
+  bits. `lemma_isolated` proves, for **every** 32-bit virtual address, that
+  the tables `build` makes:
+  * map it to itself
+  * give EL0 read, write or execute access only inside the app region
+  * never let the core execute app memory
+  * never expose device memory (virtio, GIC, UART) to the app or as code
+  * keep the whole core region mapped for the core
+  * never contain a table pointer to memory that was not built
+* **Syscall boundary (`sys.rs`).** `read_user`, `write_user` and
+  `load_segment` are the only ways the core touches app memory. Each checks
+  `[addr, addr + len)` against the app region without overflow, and the
+  copy is a trusted function that *requires* that check. With
+  `mmu::lemma_app_rw`, that means a syscall never makes the core read or
+  write anything the app could not already read or write itself (no
+  confused deputy), whatever the app passes. That includes lengths that wrap
+  the address space, buffers that straddle the region's end, and pointers
+  into the core, the DMA region or device memory.
+
+**What the core does (unverified)**
+
+* **Exception vectors and `run_user`.** These save and restore all 31
+  general registers, SP_EL0, ELR, SPSR, FPCR/FPSR and all 32 SIMD registers,
+  so an interrupted app resumes exactly.
+* **Syscalls.** `RECV` and `SEND` move one frame each, `WRITE` goes to the
+  console, `INFO` gives the MAC and the restart count, and `EXIT` ends the
+  app.
+* **Containment.** On a panic (`EXIT` with a nonzero code), a data or
+  instruction abort, an undefined instruction, or 3 s without a syscall
+  (watchdog on the virtual timer through the GICv2), the core logs the
+  fault, reloads the app from a pristine ELF image that QEMU staged at
+  `0x4700_0000` (core memory), and starts it again. The device, its rings
+  and the posted buffers are the core's, so they carry on unharmed.
+
+**The test (`guest/isolation.sh`)** attacks the running app from the host:
+
+```
+ok    app asked the core to touch memory it may not; every syscall refused:
+        refused: SEND the core's own code
+        refused: RECV into the core's DMA region
+        refused: WRITE a buffer straddling the end of app memory
+        refused: SEND with a length that wraps the address space
+        refused: INFO into device memory
+ok    GET /panic          contained: panicked (exit code 1); app restarted, server back
+ok    GET /attack         contained: data abort at 0x40080000 (pc 0x48005a04); app restarted, server back
+ok    GET /attack-device  contained: data abort at 0xa003e70 (pc 0x48005db0); app restarted, server back
+ok    GET /hang           contained: hung: no syscall for 3 s; app restarted, server back
+ok    256 KiB download intact after 4 restarts
+...
+core: app exited normally after 4 restarts; 260 frames in, 239 out; powering off
+ok    the verified core contained every attack and powered off cleanly
+```
+
+`/attack` reads the core's code and then writes over the DMA region where
+the virtio rings live. `/attack-device` writes the virtio-net status
+register, which would reset the device. Under `httpd.rs`, with no core,
+both succeed.
+
+**Trusted, in addition to the list below.** The hardware walk matches
+`mmu::walk`, and `mmu_on` installs the built tables where TTBR0 points.
+The trap and context-switch assembly, the GIC and timer setup, and the ELF
+parser are unverified. A bad segment from the parser still cannot leave the
+app region, because each one goes through the verified `load_segment`.
+This is aarch64 only for now. TCG does not model caches, so cache
+maintenance for the DMA buffers is not exercised.
+
 ## Trust boundary and assumptions
 
 Everything the proofs assume is in `src/hw.rs`, and each item there is a
@@ -314,5 +423,11 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   `phy.rs` would be the next step, since it is where the driver's erased
   preconditions are kept by hand.
 * **DHCP.** The address is static (QEMU user networking's default).
+* **Isolation core on x86_64.** The same design with 4-level page tables,
+  ring 3 and `syscall`. Also: verifying the context-switch code, as
+  Atmosphere does for its kernel.
+* **Zero-copy app I/O.** Frames are copied across syscalls. Sharing rings
+  with the app (the verified SPSC ring from `verus-multicore`) would avoid
+  the copies.
 * **Multicore submission.** Several cores could feed one driver core through
   the verified SPSC rings from `verus-multicore`.

@@ -65,7 +65,7 @@ impl VirtioNet {
         self.dev.mac()
     }
 
-    fn reclaim_tx(&mut self) {
+    pub fn reclaim_tx(&mut self) {
         while let Some(b) = self.dev.tx_poll(&mut self.bus) {
             self.tx_free.push(b);
         }
@@ -73,7 +73,7 @@ impl VirtioNet {
 
     /// One received frame, copied out of its DMA buffer; the buffer goes
     /// straight back to the device.
-    fn recv_frame(&mut self) -> Option<Vec<u8>> {
+    pub fn recv_frame(&mut self) -> Option<Vec<u8>> {
         loop {
             if self.broken {
                 return None;
@@ -99,14 +99,40 @@ impl VirtioNet {
         }
     }
 
-    fn send_frame(&mut self, frame: &[u8]) {
-        let Some(mut buf) = self.tx_free.pop() else { return };
+    /// Send one frame; false if no transmit buffer is free or it is too long.
+    pub fn send_frame(&mut self, frame: &[u8]) -> bool {
+        self.reclaim_tx();
+        if frame.is_empty() || frame.len() > FRAME_MAX as usize {
+            return false;
+        }
+        let Some(mut buf) = self.tx_free.pop() else { return false };
         debug_assert!(frame.len() <= FRAME_MAX as usize && buf.get_len() >= RX_MIN);
         buf.write_at(&mut self.bus, NET_HDR, frame);
         match self.dev.tx_send(&mut self.bus, buf, frame.len() as u32) {
-            Ok(_) => self.stats.tx_frames += 1,
-            Err(b) => self.tx_free.push(b),
+            Ok(_) => {
+                self.stats.tx_frames += 1;
+                true
+            }
+            Err(b) => {
+                self.tx_free.push(b);
+                false
+            }
         }
+    }
+}
+
+/// The device the web app (`server.rs`) runs on.
+pub type Phy = VirtioNet;
+
+impl VirtioNet {
+    /// With no core, there is no one to refuse anything.
+    pub fn attack_syscalls(&mut self) -> alloc::string::String {
+        "no syscalls here: the app drives the device itself\n".into()
+    }
+
+    /// Extra lines for the status page.
+    pub fn status(&mut self) -> alloc::string::String {
+        "isolation: none (app and driver share the machine)\n".into()
     }
 }
 

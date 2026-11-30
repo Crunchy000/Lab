@@ -65,3 +65,6 @@ jobs:
 
       - name: picoserve over virtio-net, x86_64 VM (QEMU -M pc, virtio-pci)
         run: guest/httpd.sh x86_64 pc
+
+      - name: Isolation core, app at EL0 attacked from the host (aarch64)
+        run: guest/isolation.sh

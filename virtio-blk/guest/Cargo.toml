@@ -21,6 +21,25 @@ path = "httpd.rs"
 test = false
 bench = false
 
+# The isolation core (aarch64 only): runs `app` at EL0.
+[[bin]]
+name = "core"
+path = "core.rs"
+test = false
+bench = false
+required-features = ["isolation"]
+
+# The web app as an EL0 program, for `core`.
+[[bin]]
+name = "app"
+path = "app.rs"
+test = false
+bench = false
+required-features = ["isolation"]
+
+[features]
+isolation = []
+
 [dependencies]
 # Must match the Verus release in ../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

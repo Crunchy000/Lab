@@ -2,7 +2,8 @@
 # Verify all proofs, then run the driver against QEMU's virtio-blk device:
 # from the host over qtest, then inside aarch64 and x86_64 VM guests
 # (virtio-mmio on virt/microvm, virtio-pci on q35/pc); then serve HTTP with
-# picoserve over the verified virtio-net driver in the same four guests.
+# picoserve over the verified virtio-net driver in the same four guests, and
+# attack it under the verified isolation core.
 #   ./verify.sh            verify + host test + all guests
 #   ./verify.sh --verify   proofs only
 #   ./verify.sh --host     verify + host test only
@@ -41,3 +42,6 @@ for vm in "aarch64" "x86_64 microvm" "x86_64 q35" "x86_64 pc"; do
   echo "== picoserve over virtio-net inside a VM guest: $vm =="
   guest/httpd.sh $vm
 done
+
+echo "== isolation core: picoserve at EL0, attacked from the host (aarch64) =="
+guest/isolation.sh

@@ -92,6 +92,11 @@ macro_rules! println {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    let _ = writeln!(Uart, "FAIL  guest panicked: {info}");
+    if arch::WHO == "app" {
+        // Contained by the core, which restarts the app.
+        let _ = writeln!(Uart, "app: panic: {info}");
+    } else {
+        let _ = writeln!(Uart, "FAIL  {} panicked: {info}", arch::WHO);
+    }
     arch::exit(1)
 }

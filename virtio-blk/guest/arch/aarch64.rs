@@ -29,7 +29,12 @@ _start:
 "#
 );
 
-pub const HEAP: (usize, usize) = (0x4200_0000, 0x4800_0000);
+/// Who is running, for the panic message.
+pub const WHO: &str = "guest";
+
+/// 0x4700_0000..0x4800_0000 is kept free for the app image that QEMU
+/// stages there for the isolation core (`core.rs`).
+pub const HEAP: (usize, usize) = (0x4200_0000, 0x4700_0000);
 
 pub fn putc(b: u8) {
     let dr = 0x0900_0000 as *mut u32; // PL011 data register
