@@ -18,6 +18,7 @@ pub mod mmu;
 pub mod net;
 pub mod policy;
 pub mod cores;
+pub mod chunks;
 pub mod rng;
 pub mod scenario;
 pub mod sys;
