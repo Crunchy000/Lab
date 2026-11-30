@@ -98,6 +98,7 @@ pub struct Bus {
     r: BufReader<UnixStream>,
     w: UnixStream,
     child: Child,
+    qtest_clock: bool,
 }
 
 // -------------------------------------------------------------- DMA bufs ---
@@ -614,13 +615,22 @@ impl Mmio {
 // Plain Rust: invisible to (and not callable from) verified code.
 
 impl Bus {
-    /// Start QEMU (`-M virt`, qtest accelerator) with one virtio-blk-device
-    /// backed by `disk`, and connect to its qtest socket.
+    /// Start QEMU (`-M virt`) with one virtio-blk-device backed by `disk`,
+    /// and connect to its qtest socket. Uses the qtest accelerator (virtual
+    /// clock) when this QEMU build has it; otherwise TCG with the CPU stopped
+    /// (`-S`), where the device runs on QEMU's real-time event loop. Distro
+    /// builds such as Ubuntu's leave the qtest accelerator out.
     pub fn launch(qemu: &str, disk: &str, sock: &str) -> Bus {
+        let accels = Command::new(qemu).args(["-accel", "help"]).output().expect("run qemu");
+        let qtest_clock = std::env::var("QEMU_ACCEL").as_deref() != Ok("tcg")
+            && String::from_utf8_lossy(&accels.stdout).lines().any(|l| l.trim() == "qtest");
+        let accel: &[&str] = if qtest_clock { &["-accel", "qtest"] } else { &["-accel", "tcg", "-S"] };
         let _ = std::fs::remove_file(sock);
         let l = UnixListener::bind(sock).expect("bind qtest socket");
-        let child = Command::new(qemu)
-            .args(["-M", "virt", "-accel", "qtest", "-display", "none", "-nodefaults"])
+        let mut child = Command::new(qemu)
+            .args(["-M", "virt"])
+            .args(accel)
+            .args(["-display", "none", "-nodefaults"])
             .args(["-qtest", &format!("unix:{sock}"), "-qtest-log", "/dev/null"])
             .args(["-drive", &format!("if=none,id=d0,file={disk},format=raw")])
             .args(["-device", "virtio-blk-device,drive=d0"])
@@ -628,9 +638,24 @@ impl Bus {
             .stdin(Stdio::null())
             .spawn()
             .expect("start qemu");
-        let (s, _) = l.accept().expect("qemu did not connect");
+        // Do not wait forever if QEMU refuses its arguments.
+        l.set_nonblocking(true).unwrap();
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(st) = child.try_wait().unwrap() {
+                        panic!("qemu exited before connecting: {st}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
         let _ = std::fs::remove_file(sock);
-        Bus { r: BufReader::new(s.try_clone().unwrap()), w: s, child }
+        Bus { r: BufReader::new(s.try_clone().unwrap()), w: s, child, qtest_clock }
     }
 
     fn cmd(&mut self, c: &str) -> String {
@@ -687,10 +712,19 @@ impl Bus {
 
     /// Let QEMU's event loop run (the device completes requests there).
     pub fn step(&mut self) {
-        self.cmd("clock_step 1000");
+        if self.qtest_clock {
+            self.cmd("clock_step 1000");
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+        }
     }
 
-    pub fn quit(mut self) {
+    pub fn quit(self) {}
+}
+
+impl Drop for Bus {
+    /// Never leave QEMU running, including when a test panics.
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

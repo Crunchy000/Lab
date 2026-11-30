@@ -106,7 +106,9 @@ The test starts `qemu-system-aarch64 -M virt` with one `virtio-blk-device`
 (virtio-mmio, modern) backed by a 2 MiB image, and drives it through QEMU's
 **qtest** port. Every guest-memory and MMIO access the driver makes becomes a
 command on that socket, so the driver runs as a normal host program while
-QEMU's real device model does the I/O. The test:
+QEMU's real device model does the I/O. It uses the qtest accelerator when the
+QEMU build has one and otherwise TCG with the CPU stopped (`-S`), which is what
+Ubuntu's QEMU needs; `QEMU_ACCEL=tcg` forces the second. The test:
 
 1. finds the device by scanning the 32 virtio-mmio slots, initializes it, and
    checks the capacity
