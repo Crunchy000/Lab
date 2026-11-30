@@ -782,6 +782,12 @@ pub fn channel<T>(cap: usize, batch: usize) -> (pc: (Producer<T>, Consumer<T>))
         proof {
             perms.tracked_insert(i as nat, perm);
         }
+        assert forall|j: nat| j < buffer@.len() implies
+            #[trigger] perms.dom().contains(j)
+            && buffer@[j as int].id() == perms[j].id()
+            && perms[j].is_uninit() by {
+            if j < i { assert(perms.dom().contains(j)); }
+        }
     }
     let ghost cells = Seq::new(buffer@.len(), |i: int| buffer@[i].id());
     let tracked (

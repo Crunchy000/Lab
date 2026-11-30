@@ -1,0 +1,1 @@
+vstd::tokens::MapToken<vstd::prelude::nat, workq::Claim, workq::WorkQ::__verus_sm_private_structs::workers>

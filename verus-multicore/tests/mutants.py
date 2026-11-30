@@ -27,6 +27,17 @@ MUTANTS = [
      "let v = half + (i % 2) as u8;", "let v = half + 1;"),
     ("main.rs", "worker miscounts into its private histogram",
      "hist.set(slot, cur + 1);", "hist.set(slot, if v == 7 { cur } else { cur + 1 });"),
+    ("workq.rs", "queue: a worker may start a new chunk before finishing its last (abandons items)",
+     "            require(c.cur == c.hi);\n", ""),
+    ("workq.rs", "queue: finish before every item was handed out",
+     "            require(pre.next == pre.cells.len());\n",
+     "            require(pre.next <= pre.cells.len());\n"),
+    ("workq.rs", "worker computes the wrong item's result",
+     "let r = work(pool.inputs[i as usize]);", "let r = work(pool.inputs[cur as usize]);"),
+    ("workq.rs", "worker writes outside its claimed chunk",
+     "pool.out[i as usize].put(Tracked(&mut p), r);", "pool.out[(i / 2) as usize].put(Tracked(&mut p), r);"),
+    ("workq.rs", "worker drops the last item of each chunk",
+     "            while i < new_next\n", "            while i + 1 < new_next\n"),
 ]
 
 def run(verus, src):
