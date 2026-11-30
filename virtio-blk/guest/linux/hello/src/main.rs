@@ -30,6 +30,13 @@ fn main() {
         efault("getrandom into the core's heap", libc::getrandom(0x4200_0000 as *mut _, 32, 0));
     }
     println!("all pointer checks held");
+    let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+    unsafe {
+        assert_eq!(libc::getrandom(a.as_mut_ptr() as *mut _, 64, 0), 64);
+        assert_eq!(libc::getrandom(b.as_mut_ptr() as *mut _, 64, 0), 64);
+    }
+    assert!(a != b && a.iter().any(|&x| x != 0), "getrandom gave the same or empty bytes");
+    println!("getrandom ok: two different 64-byte reads");
 
     // The container's filesystem: a read-only base image plus an ephemeral
     // overlay, reached through ordinary std::fs.

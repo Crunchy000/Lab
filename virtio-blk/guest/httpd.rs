@@ -31,8 +31,8 @@ extern "C" fn guest_main() -> ! {
     let clock = arch::timer_init();
     println!("ok    clock: {clock}");
     let bus = unsafe { hw::Bus::guest() };
-    let alloc = hw::DmaAlloc::guest_ram();
-    let (dev, what) = match phy::VirtioNet::new(bus, alloc) {
+    let mut alloc = hw::DmaAlloc::guest_ram();
+    let (dev, what) = match phy::VirtioNet::new(bus, &mut alloc) {
         Ok(d) => d,
         Err(phy::Err::NoDevice) => panic!("no virtio-net device"),
         Err(phy::Err::Init(_)) => panic!("virtio-net init failed"),

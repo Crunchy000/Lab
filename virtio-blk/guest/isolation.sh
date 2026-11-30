@@ -20,6 +20,7 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 25
   -semihosting-config enable=on,target=native \
   -kernel "$rel/core" -device "loader,file=$rel/app,addr=0x47000000,force-raw=on" \
   -global virtio-mmio.force-legacy=false \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-device,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT

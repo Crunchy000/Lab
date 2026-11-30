@@ -493,9 +493,11 @@ pub open spec fn next_phase(m: Transport, bit: u32) -> Option<Phase> {
 /// Device types this driver knows (virtio 1.2 §5).
 pub const NET_DEVICE: u32 = 1;
 pub const BLK_DEVICE: u32 = 2;
+pub const RNG_DEVICE: u32 = 4;
 
 /// Queues the driver must set up before DRIVER_OK: virtio-net needs its
-/// receiveq and transmitq (§5.1.2), virtio-blk its one requestq.
+/// receiveq and transmitq (§5.1.2), virtio-blk and virtio-rng their one
+/// requestq.
 pub open spec fn queues_needed(device_id: u32) -> nat {
     if device_id == NET_DEVICE { 2 } else { 1 }
 }
@@ -972,6 +974,10 @@ impl Transport {
 
     pub fn find_net(bus: &mut Bus) -> Option<Transport> {
         Self::find(bus, NET_DEVICE)
+    }
+
+    pub fn find_rng(bus: &mut Bus) -> Option<Transport> {
+        Self::find(bus, RNG_DEVICE)
     }
 
     /// Find a virtio device of type `device_id` in the machine's

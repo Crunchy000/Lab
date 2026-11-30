@@ -31,6 +31,8 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/rng.rs"]
+pub mod rng;
 #[path = "../src/sys.rs"]
 pub mod sys;
 #[path = "../src/virtq.rs"]
@@ -41,6 +43,7 @@ mod arch;
 #[macro_use]
 mod rt;
 mod phy;
+mod entropy;
 mod netstack;
 mod sock;
 mod vfs;
@@ -608,8 +611,8 @@ extern "C" fn guest_main() -> ! {
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
     }
     let bus = unsafe { hw::Bus::guest() };
-    let alloc = hw::DmaAlloc::guest_ram();
-    let dev = match phy::VirtioNet::new(bus, alloc) {
+    let mut alloc = hw::DmaAlloc::guest_ram();
+    let dev = match phy::VirtioNet::new(bus, &mut alloc) {
         Ok((d, what)) => {
             println!("ok    device up: {what} network device, owned by the core");
             Some(d)
@@ -620,6 +623,11 @@ extern "C" fn guest_main() -> ! {
         }
         Err(_) => panic!("virtio-net init failed"),
     };
+    if entropy::init(&mut alloc) {
+        println!("ok    entropy: virtio-rng, getrandom is seeded by the host");
+    } else {
+        println!("core: no virtio-rng device; getrandom is NOT cryptographically secure");
+    }
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 

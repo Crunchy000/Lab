@@ -42,10 +42,10 @@ pub enum Err {
 }
 
 impl VirtioNet {
-    pub fn new(mut bus: Bus, mut alloc: DmaAlloc) -> Result<(VirtioNet, &'static str), Err> {
+    pub fn new(mut bus: Bus, alloc: &mut DmaAlloc) -> Result<(VirtioNet, &'static str), Err> {
         let t = Transport::find_net(&mut bus).ok_or(Err::NoDevice)?;
         let what = t.describe();
-        let mut dev = NetDev::init(&mut bus, t, &mut alloc).map_err(Err::Init)?;
+        let mut dev = NetDev::init(&mut bus, t, alloc).map_err(Err::Init)?;
         // Fill the receive queue; keep the rest of the buffers for sending.
         for _ in 0..NET_QSIZE {
             let b = alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?;

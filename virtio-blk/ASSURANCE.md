@@ -16,9 +16,10 @@ under QEMU and checked from the host; "trusted" means assumed.
 | Every pointer and length an app passes to the core is checked against its region before the core touches memory; a length that wraps is refused; an ELF segment outside the region is refused | `src/sys.rs`: `user_range`, `read_user`, `write_user`, `clear_user`, `load_segment` |
 | What the core touches on an app's behalf, the app could touch itself (no confused deputy) | `lemma_app_rw` |
 | The virtio queues are memory safe: no descriptor is reused while the device owns it, chains are well formed, a hostile device's used-ring entries are refused | `src/virtq.rs` |
-| The virtio 1.2 initialisation sequence is followed in order; the device is only used after DRIVER_OK | `src/hw.rs`, `src/blk.rs`, `src/net.rs` |
+| The virtio 1.2 initialisation sequence is followed in order; the device is only used after DRIVER_OK | `src/hw.rs`, `src/blk.rs`, `src/net.rs`, `src/rng.rs` |
+| The entropy device only ever writes inside the buffer it was given, and a length it makes up is rejected | `src/rng.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 37 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 40 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, ...). Verus must reject every one, and
 does.
@@ -48,5 +49,7 @@ does.
   verified checks, but their logic is tested, not proven.
 * QEMU, and the virtual hardware it provides.
 * **Side channels.** Speculative execution (Spectre-style) is outside the
-  proofs. `getrandom` is not cryptographically secure until a virtio-rng
-  driver replaces it.
+  proofs.
+* **Entropy.** The bytes come from the host's pool through the verified
+  driver; the pool itself is trusted. Without a virtio-rng device `getrandom`
+  is not cryptographically secure, and the core says so.

@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 37 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 40 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -110,11 +110,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 115  errors: 0`.
+Result: `verified: 123  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 37 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 40 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -520,7 +520,7 @@ The core runs up to four programs at EL0, each in its own address space.
   process p's tables, nothing EL0 can read, write or execute lies in the
   region of any other process q*. Three more planted bugs (a window that
   ignores its region, overlapping regions, a misaligned base) are rejected,
-  37 in all. The core reaches a process's memory through that process's own
+  40 in all. The core reaches a process's memory through that process's own
   tables (`activate(k)` switches `TTBR0`), so `sys.rs` is unchanged.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
@@ -551,3 +551,16 @@ The core runs up to four programs at EL0, each in its own address space.
   NAT; processes share the read-only base image; the scheduler and the
   per-process tables' *installation* are unverified (only the tables they
   install are proven).
+
+## Entropy: the verified virtio-rng driver (`src/rng.rs`)
+
+`getrandom` for Linux programs now reads the host's entropy pool through a
+verified virtio-rng driver on the same verified virtqueue. Proven for any
+device behaviour: the init sequence is followed (VERSION_1 only, queue set up
+before DRIVER_OK), every buffer the device can see is one device-writable
+descriptor covering exactly the caller's buffer, and the length the device
+reports is inside the buffer it came back in (a longer one is rejected). Three
+planted bugs are rejected (a device-readable buffer, a trusted length, DRIVER_OK
+before the queue). The glue in `guest/entropy.rs` is unverified. With no
+virtio-rng device (`-device virtio-rng-device`), `getrandom` falls back to a
+seeded generator and the core says it is **not cryptographically secure**.

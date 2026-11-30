@@ -7,7 +7,7 @@
 #      attacks one (panic, bad memory access, hang) and the other carries on
 # See ASSURANCE.md for what is proven, tested and trusted.
 #   ./demo.sh             proofs + both guest demos
-#   ./demo.sh --mutants   also plant 37 bugs and show each is rejected (slow)
+#   ./demo.sh --mutants   also plant 40 bugs and show each is rejected (slow)
 # Needs qemu-system-aarch64 on PATH (see tools/ for a build recipe).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,7 +17,7 @@ bar() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 bar "1. proofs (Verus)"
 ./verify.sh --verify
 if [[ "${1:-}" == "--mutants" ]]; then
-  bar "1b. do the proofs have teeth? plant 37 bugs"
+  bar "1b. do the proofs have teeth? plant 40 bugs"
   python3 tests/mutants.py "$VERUS" | tail -4
 fi
 
