@@ -157,7 +157,7 @@ guest/run.sh               # blk driver in a VM guest
 guest/httpd.sh             # picoserve guest
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
-guest/web.sh               # a tokio HTTP/1.1 server at EL0, attacked from the host
+guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
@@ -475,3 +475,26 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   the copies.
 * **Multicore submission.** Several cores could feed one driver core through
   the verified SPSC rings from `verus-multicore`.
+
+## The container filesystem (`guest/vfs.rs`)
+
+A read-only base image with an ephemeral writable overlay, reached through
+ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
+`fstat`, `newfstatat`, `getdents64`, `unlinkat`, `mkdirat`, `ftruncate`).
+
+* **Base.** A tar archive QEMU stages at `0x4600_0000`
+  (`-device loader,file=base.tar,addr=0x46000000,force-raw=on`); the core only
+  reads it. Built from `guest/linux/rootfs` by the test scripts.
+* **Overlay.** Created and changed files live in the core's heap. Writing a
+  base file copies it up; deleting one leaves a whiteout. The overlay belongs
+  to the per-run state, so **a restart gives the app a pristine image again**.
+* **Limits.** 64 files and directories, 4 MiB per file, 8 MiB in total;
+  beyond that, `ENOSPC`/`EFBIG`.
+* **Paths** are resolved lexically against `/` and cannot climb above it.
+  Path strings are read through the verified `read_user`.
+* **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,
+  `/../../etc/motd`) and `guest/web.sh` (a counter in `/tmp` resets after a
+  panic, a core read and a hang).
+* **Not done.** `rename`, symlinks, `mmap` of files, permissions, a writable
+  persistent volume. Open files are tracked by path, so deleting a file under
+  an open descriptor makes later reads fail rather than keeping the data.

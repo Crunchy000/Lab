@@ -172,6 +172,19 @@ impl Proc {
             211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
             23 => self.fds.dup(a[0] as i64),
+            // --------------------------------------- the container's files --
+            56 => self.fds.openat(a[1], a[2]),
+            62 => self.fds.lseek(a[0] as i64, a[1] as i64, a[2]),
+            67 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], false),
+            68 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], true),
+            61 => self.fds.getdents(a[0] as i64, a[1], a[2]),
+            79 => self.fds.statat(a[1], a[2]),
+            80 => self.fds.fstat(a[0] as i64, a[1]),
+            35 => self.fds.unlinkat(a[1], a[2]),
+            34 => self.fds.mkdirat(a[1]),
+            46 => self.fds.ftruncate(a[0] as i64, a[1]),
+            82 | 83 => 0, // fsync, fdatasync: memory is the storage
+            17 => self.fds.getcwd(a[0], a[1]),
             19 => self.fds.eventfd(a[0], a[1]),
             20 => self.fds.epoll_create(),
             21 => self.fds.epoll_ctl(a[0] as i64, a[1], a[2] as i64, a[3]),
@@ -186,7 +199,6 @@ impl Proc {
             134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
             167 => 0,             // prctl
             261 => -ENOSYS,       // prlimit64
-            56 => -ENOENT,        // openat: there are no files
             _ => {
                 if !self.seen_unknown.contains(&n) {
                     self.seen_unknown.push(n);

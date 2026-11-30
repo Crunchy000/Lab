@@ -40,6 +40,7 @@ mod rt;
 mod phy;
 mod netstack;
 mod sock;
+mod vfs;
 mod linux;
 
 use alloc::format;
