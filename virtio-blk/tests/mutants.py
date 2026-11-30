@@ -195,6 +195,17 @@ MUTANTS = [
      "if doff < 20 || doff > i.payload_len {", "if doff > i.payload_len {"),
     ("ip.rs", "TCP router accepts a TCP header longer than the packet",
      "if doff < 20 || doff > i.payload_len {", "if doff < 20 {"),
+    # ---- core ownership (SMP)
+    ("cores.rs", "claim takes a core another container already owns",
+     "if core >= self.e.len() || self.e[core].is_some() {", "if core >= self.e.len() {"),
+    ("cores.rs", "claim_any hands out a core that is already owned",
+     "            if self.e[i].is_none() {\n                self.e.set(i, Some(owner));\n                return Some(i);",
+     "            if true {\n                self.e.set(i, Some(owner));\n                return Some(i);"),
+    ("cores.rs", "release_owner frees every container's cores, not just the owner's",
+     "            if self.e[i] == Some(owner) {\n                self.e.set(i, None);",
+     "            if self.e[i].is_some() {\n                self.e.set(i, None);"),
+    ("cores.rs", "may_run says yes to any container once the core is owned",
+     "core < self.e.len() && self.e[core] == Some(owner)", "core < self.e.len() && self.e[core].is_some()"),
 ]
 
 
