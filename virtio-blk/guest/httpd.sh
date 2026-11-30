@@ -1,46 +1,25 @@
 #!/usr/bin/env bash
-# Boot the picoserve guest (httpd.rs) with a virtio-net device on QEMU user
-# networking, then talk HTTP to it from the host:
-#   guest/httpd.sh aarch64           QEMU -M virt     (virtio-mmio)
-#   guest/httpd.sh x86_64 [machine]  QEMU -M microvm  (virtio-mmio, the default)
-#                                    QEMU -M q35/pc   (virtio-pci)
+# Boot the picoserve guest (httpd.rs) on aarch64 -M virt with a virtio-net
+# device on QEMU user networking, then talk HTTP to it from the host.
 # Checks: the index page, 20 keep-alive requests on one connection, 8
 # parallel connections, a 256 KiB download, then GET /quit, which makes the
 # guest exit with success.
 set -euo pipefail
 cd "$(dirname "$0")"
-arch="${1:?usage: httpd.sh aarch64|x86_64 [microvm|q35|pc]}"
-machine="${2:-}"
-target="$arch-unknown-none"
-cargo build --release --target "$target" -q
-elf="target/$target/release/httpd"
+cargo build --release -q
+elf="target/aarch64-unknown-none/release/httpd"
 port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
+what="aarch64"
 
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
-net=(-netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80")
-common=(-m 256M -display none -nodefaults -no-reboot -serial "file:$log" -kernel "$elf")
-case "$arch" in
-  aarch64)
-    qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57
-          -semihosting-config enable=on,target=native -global virtio-mmio.force-legacy=false
-          "${net[@]}" -device virtio-net-device,netdev=n0)
-    ok=0 ;;
-  x86_64)
-    machine="${machine:-microvm}"
-    case "$machine" in
-      microvm) dev=(-global virtio-mmio.force-legacy=false -device virtio-net-device,netdev=n0) ;;
-      q35|pc)  dev=(-device virtio-net-pci,netdev=n0,disable-legacy=on) ;;
-      *) echo "unknown x86_64 machine $machine" >&2; exit 2 ;;
-    esac
-    qemu=("${QEMU_X86_64:-qemu-system-x86_64}" -M "$machine"
-          -device isa-debug-exit,iobase=0xf4,iosize=4 "${net[@]}" "${dev[@]}")
-    ok=1 ;;   # isa-debug-exit: status = (code << 1) | 1
-  *) echo "unknown arch $arch" >&2; exit 2 ;;
-esac
-what="$arch${machine:+ ($machine)}"
+qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57
+      -semihosting-config enable=on,target=native -global virtio-mmio.force-legacy=false
+      -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-device,netdev=n0
+      -m 256M -display none -nodefaults -no-reboot -serial "file:$log" -kernel "$elf")
+ok=0
 
-timeout 300 "${qemu[@]}" "${common[@]}" &
+timeout 300 "${qemu[@]}" &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
 

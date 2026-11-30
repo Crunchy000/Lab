@@ -12,7 +12,8 @@ _start:
 "#
 );
 
-/// Syscall numbers (x8). Arguments in x0..x2, result in x0.
+/// The core's own syscalls: `svc #1`, number in x8, arguments in x0..x2,
+/// result in x0. (`svc #0` is the Linux ABI.)
 pub mod nr {
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
@@ -28,7 +29,7 @@ pub const EFAULT: u64 = u64::MAX;
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let r: u64;
     unsafe {
-        core::arch::asm!("svc #0", inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x8") n,
+        core::arch::asm!("svc #1", inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x8") n,
                          clobber_abi("C"));
     }
     r
@@ -39,7 +40,7 @@ pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> u64 {
 /// Who is running, for the panic message.
 pub const WHO: &str = "app";
 
-pub const HEAP: (usize, usize) = (0x4900_0000, 0x4c00_0000);
+pub const HEAP: (usize, usize) = (0x4900_0000, 0x4be0_0000);
 
 pub fn putc(b: u8) {
     syscall(nr::WRITE, &b as *const u8 as u64, 1, 0);

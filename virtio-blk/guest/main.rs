@@ -1,13 +1,10 @@
-//! The verified virtio-blk driver running as a bare-metal VM guest:
-//!
-//! * aarch64: QEMU `-M virt`, virtio-mmio, PL011 UART, semihosting exit
-//! * x86_64:  QEMU `-M microvm`, virtio-mmio, COM1 UART, isa-debug-exit
+//! The verified virtio-blk driver running as a bare-metal aarch64 VM guest
+//! (QEMU `-M virt`, virtio-mmio, PL011 UART, semihosting exit).
 //!
 //! It runs the same device test as the host harness (`../src/scenario.rs`),
 //! but here every register and ring access is a real load or store from the
-//! guest CPU (`hw.rs`, `target_os = "none"`). The driver code is identical on
-//! both architectures; `arch/` holds the only per-architecture glue (boot,
-//! console, exit) and `hw.rs` the barriers and the machine's addresses.
+//! guest CPU (`hw.rs`, `target_os = "none"`). `arch/aarch64.rs` holds the
+//! boot, console and exit glue.
 //!
 //! Unverified runtime glue: boot code, heap, console, exit, panic handler.
 
@@ -26,8 +23,7 @@ pub mod scenario;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
 
-#[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
-#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
+#[path = "arch/aarch64.rs"]
 mod arch;
 #[macro_use]
 mod rt;

@@ -86,6 +86,9 @@ MUTANTS = [
      "if n > cap || !user_range(addr, n) {", "if !user_range(addr, n) {"),
     ("sys.rs", "ELF segment placed without a range check",
      "if n > memsz || !user_range(vaddr, memsz) {", "if n > memsz {"),
+    ("sys.rs", "clear_user (mmap/brk zeroing) without a range check",
+     "    if !user_range(addr, len) {\n        return false;\n    }\n    zero_user(addr, len);",
+     "    zero_user(addr, len);"),
 ]
 
 

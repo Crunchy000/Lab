@@ -86,6 +86,20 @@ pub fn write_user(addr: u64, cap: u64, src: &[u8]) -> (r: bool)
     true
 }
 
+/// Zero `len` bytes of app memory at `addr`: anonymous mmap and brk memory
+/// must read as zero, whatever an earlier run left there. Returns false,
+/// touching nothing, if the range is not app memory.
+pub fn clear_user(addr: u64, len: u64) -> (r: bool)
+    ensures
+        r ==> user_ok(addr as nat, len as nat),
+{
+    if !user_range(addr, len) {
+        return false;
+    }
+    zero_user(addr, len);
+    true
+}
+
 /// Place an ELF segment: `memsz` bytes at `vaddr`, the first `data.len()`
 /// from the image and the rest zeroed. Refuses a segment outside the app
 /// region (the image is outside the proofs, but cannot escape them).

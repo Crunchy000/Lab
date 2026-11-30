@@ -28,7 +28,7 @@ jobs:
           key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
 
       - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-system-x86
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
 
       - name: Install Verus + its Rust toolchain
         run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
@@ -43,28 +43,13 @@ jobs:
         run: ./verify.sh --host
 
       - name: Guest test inside an aarch64 VM (QEMU -M virt)
-        run: guest/run.sh aarch64
+        run: guest/run.sh
 
-      - name: Guest test inside an x86_64 VM (QEMU -M microvm, virtio-mmio)
-        run: guest/run.sh x86_64 microvm
-
-      - name: Guest test inside an x86_64 VM (QEMU -M q35, virtio-pci)
-        run: guest/run.sh x86_64 q35
-
-      - name: Guest test inside an x86_64 VM (QEMU -M pc, virtio-pci)
-        run: guest/run.sh x86_64 pc
-
-      - name: picoserve over virtio-net, aarch64 VM (QEMU -M virt)
-        run: guest/httpd.sh aarch64
-
-      - name: picoserve over virtio-net, x86_64 VM (QEMU -M microvm, virtio-mmio)
-        run: guest/httpd.sh x86_64 microvm
-
-      - name: picoserve over virtio-net, x86_64 VM (QEMU -M q35, virtio-pci)
-        run: guest/httpd.sh x86_64 q35
-
-      - name: picoserve over virtio-net, x86_64 VM (QEMU -M pc, virtio-pci)
-        run: guest/httpd.sh x86_64 pc
+      - name: picoserve over virtio-net, aarch64 VM
+        run: guest/httpd.sh
 
       - name: Isolation core, app at EL0 attacked from the host (aarch64)
         run: guest/isolation.sh
+
+      - name: Isolation core, a std program at EL0 through Linux-style syscalls
+        run: guest/linux.sh
