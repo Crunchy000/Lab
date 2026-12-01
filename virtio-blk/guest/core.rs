@@ -653,6 +653,8 @@ extern "C" fn guest_main() -> ! {
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
+    let cores = arch::start_secondaries(arch::MAX_CORES);
+    println!("ok    smp: {cores} core(s) running (PSCI CPU_ON); secondaries park until the scheduler gives them a container");
     let mut net = dev.map(netstack::NetStack::new);
     if let Some(n) = net.as_mut() {
         assert!(n.handle_selftest(), "socket handle ownership self-test failed");

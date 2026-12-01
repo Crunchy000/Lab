@@ -16,7 +16,8 @@ rough order. Tick an item when it lands.
 - [x] Verified core-ownership table (`cores.rs`)
 - [x] Verified memory chunk-ownership table (`chunks.rs`)
 - [ ] Zero-on-transfer for chunks (a chunk is claimable only once clean)
-- [ ] Secondary-core boot (PSCI) under `-smp 4`, one container per core
+- [x] Secondary cores start via PSCI under `-smp 4` and park (`QEMU_SMP=4 guest/web.sh`)
+- [ ] One container per core: secondaries enable the MMU with a container's tables and run its threads
 - [ ] Per-container page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise` (partial unmap, W^X, zero on reuse)
 - [ ] Wait queues and timers instead of retry-polling
 - [ ] EEVDF-style fair share inside a container's cores

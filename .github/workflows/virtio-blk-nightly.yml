@@ -59,3 +59,6 @@ jobs:
 
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
+
+      - name: Secondary cores start (PSCI) and the web test still passes on 4 cores
+        run: QEMU_SMP=4 guest/web.sh
