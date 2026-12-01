@@ -29,9 +29,10 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Cores are exclusive (SMP groundwork).** A container owns whole cores; a core is never granted to a second container; a thread may be placed only on a core its container owns; a container that ends frees exactly its own cores | `cores.rs`: `claim`, `claim_any`, `may_run`, `release_owner` |
 | **Placement on cores.** A process is given only a started secondary core that nobody owns (`claim_in` over `[1, started)`); a secondary runs only the one process the table names as its owner, and checks `may_run` before every entry to EL0; core 0 runs exactly the processes that own no core | `cores.rs`: `claim_in`, `owner`, `holds_none`, `may_run` |
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
+| **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 103 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 107 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -56,6 +57,7 @@ does.
 | TCP runs in its own process: the core contains no TCP code, the whole web, two-process and TLS suites pass through it, and when `netd` is made to crash every 4 s the core restarts it each time, replays the listening sockets, and the app is never disturbed | `guest/netd.sh`, `web.sh`, `procs.sh`, `tls.sh` |
 | With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
 | **One process per core.** Under `-smp 4` the web app runs on core 1 and its `netd` on core 2, each core with its MMU on and that process's own page tables; a panic, a read of core memory and a hang (caught by that core's own timer) are each contained and restarted on that core. Under `-smp 4` the two-container test places three processes on cores of their own and the fourth on core 0, and B is still never disturbed | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
+| A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
 ## Trusted (not proven)
@@ -63,6 +65,11 @@ does.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.
+* **Memory wipes.** `zero_phys` (the `memset` behind `Ram::zero`, reaching a
+  process's region through the app window with that process's tables) is
+  trusted. Processes still have fixed 64 MiB regions; the chunk table hands
+  each region to its process (wiping it) at boot and again on every restart.
+  Moving chunks between containers comes with the per-container page map.
 * The scheduler, the context switch, the code that installs the tables and
   switches `TTBR0`, and exception-vector assembly. The tables are proven; the
   code that loads them is not.

@@ -27,6 +27,12 @@ pub mod udp;
 pub mod test;
 pub mod virtq;
 
+/// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
+/// binary never hands out memory chunks.
+pub fn zero_phys(_pa: u64, _len: u64) {
+    unreachable!("physical memory exists only in the guest")
+}
+
 fn main() {
     test::run();
 }
