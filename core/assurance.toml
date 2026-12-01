@@ -10,7 +10,7 @@
 #           trusted   assumed, nothing checks it
 #           contained untrusted code at EL0; a bug in it is contained by the proofs
 # relies:   ids of components this one's guarantee depends on (drawn as arrows)
-# files:    paths relative to virtio-blk/, checked to exist
+# files:    paths relative to core/, checked to exist
 
 [[layer]]
 id = "el0"

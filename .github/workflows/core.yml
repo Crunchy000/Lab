@@ -1,17 +1,17 @@
-name: virtio-blk
+name: core
 # Per pull request: proofs plus the quick guest tests (about 4 minutes).
 # The slow checks (planted-bug run, TCP server crash soak) run nightly in
-# virtio-blk-nightly.yml.
+# core-nightly.yml.
 
 on:
   push:
     paths:
-      - "virtio-blk/**"
-      - ".github/workflows/virtio-blk.yml"
+      - "core/**"
+      - ".github/workflows/core.yml"
   pull_request:
     paths:
-      - "virtio-blk/**"
-      - ".github/workflows/virtio-blk.yml"
+      - "core/**"
+      - ".github/workflows/core.yml"
   workflow_dispatch:
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 2
     defaults:
       run:
-        working-directory: virtio-blk
+        working-directory: core
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/diagram.py --check
@@ -31,15 +31,15 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: virtio-blk
+        working-directory: core
     steps:
       - uses: actions/checkout@v4
 
       - name: Cache Verus release
         uses: actions/cache@v4
         with:
-          path: virtio-blk/.verus
-          key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
+          path: core/.verus
+          key: verus-${{ hashFiles('core/tools/get-verus.sh') }}
 
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
@@ -59,7 +59,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: virtio-blk
+        working-directory: core
     steps:
       - uses: actions/checkout@v4
       - run: pip install capstone z3-solver

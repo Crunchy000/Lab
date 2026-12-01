@@ -227,8 +227,8 @@ the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
 what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 
 CI is split while the foundations are still moving.
-`.github/workflows/virtio-blk.yml` runs on every pull request: the proofs and
-the host test (a few minutes). `.github/workflows/virtio-blk-nightly.yml` runs
+`.github/workflows/core.yml` runs on every pull request: the proofs and
+the host test (a few minutes). `.github/workflows/core-nightly.yml` runs
 nightly and on demand: the mutation check (every planted bug must still be
 rejected) and every guest test under QEMU. `./verify.sh` runs everything
 locally. It uses the same pinned Verus weekly release as `verus-multicore`.
