@@ -19,7 +19,7 @@ printf 'net=9000,9001 udp 9001\0' > "$tmp/cmd1"
 port="${UDP_PORT:-$((20000 + RANDOM % 10000))}"
 portb="${UDP_PORT_B:-$((30000 + RANDOM % 10000))}"
 log="$tmp/serial.log"
-timeout 200 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+timeout 200 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel target/aarch64-unknown-none/release/core \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
