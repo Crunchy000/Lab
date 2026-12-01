@@ -206,6 +206,17 @@ MUTANTS = [
      "            if self.e[i].is_some() {\n                self.e.set(i, None);"),
     ("cores.rs", "may_run says yes to any container once the core is owned",
      "core < self.e.len() && self.e[core] == Some(owner)", "core < self.e.len() && self.e[core].is_some()"),
+    # ---- memory chunk ownership
+    ("chunks.rs", "claim takes a memory chunk another container already owns",
+     "if chunk >= self.e.len() || self.e[chunk].is_some() {", "if chunk >= self.e.len() {"),
+    ("chunks.rs", "claim_any hands out a memory chunk that is already owned",
+     "            if self.e[i].is_none() {\n                self.e.set(i, Some(owner));\n                return Some(i);",
+     "            if true {\n                self.e.set(i, Some(owner));\n                return Some(i);"),
+    ("chunks.rs", "release_owner frees every container's memory chunks, not just the owner's",
+     "            if self.e[i] == Some(owner) {\n                self.e.set(i, None);",
+     "            if self.e[i].is_some() {\n                self.e.set(i, None);"),
+    ("chunks.rs", "may_map says yes to any container once the memory chunk is owned",
+     "chunk < self.e.len() && self.e[chunk] == Some(owner)", "chunk < self.e.len() && self.e[chunk].is_some()"),
 ]
 
 
