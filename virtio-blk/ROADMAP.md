@@ -1,0 +1,38 @@
+# Roadmap and open security items
+
+What is done lives in `ASSURANCE.md`. This file is what is still to do, in
+rough order. Tick an item when it lands.
+
+## Design decisions so far
+
+* The Linux ABI stays in the core as long as the core is fully verified.
+* A container owns whole cores and whole 2 MiB memory chunks exclusively. No CPU or memory overcommit, no lending for now.
+* High-throughput I/O goes over shared rings on the verified UDP path; TCP stays in a per-container `netd` for compatibility.
+* Threads are required for compatibility with real software (`clone`, futex), scheduled only on the container's own cores.
+* SMP must be verified, not just working. Shared state in the core is kept tiny (core table, chunk table, cross-core messages), each with a proof.
+
+## Build order
+
+- [x] Verified core-ownership table (`cores.rs`)
+- [x] Verified memory chunk-ownership table (`chunks.rs`)
+- [ ] Zero-on-transfer for chunks (a chunk is claimable only once clean)
+- [ ] Secondary-core boot (PSCI) under `-smp 4`, one container per core
+- [ ] Per-container page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise` (partial unmap, W^X, zero on reuse)
+- [ ] Wait queues and timers instead of retry-polling
+- [ ] EEVDF-style fair share inside a container's cores
+- [ ] Threads: `clone`, futex, per-thread context; TLB shootdown (`tlbi ...is` + barriers) proved before reuse of a frame
+- [ ] Ring I/O interface for UDP (submission/completion rings)
+- [ ] HTTP/3 (QUIC, h3) over the ring interface; needs a QUIC-capable crypto provider
+- [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
+- [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
+
+## Security items to resolve
+
+1. [ ] **Copy-in-once.** Syscalls copy user memory into core-owned buffers exactly once and work only on the copy (double fetch / TOCTOU with threads). Prove the syscall layer never holds a user pointer after the copy.
+2. [ ] **Residual data between containers.** FP/SIMD state is saved per process already; add a test that a restarted process starts with zeroed FP state. Zero struct padding copied to the app (`stat`, `sockaddr`, `epoll_event`). ASID reuse only after a flush.
+3. [ ] **Unverified glue.** Move syscall argument decoding under proof; fuzz the syscall ABI from EL0.
+4. [ ] **Resource exhaustion inside the core.** Every core allocation made on a container's behalf is charged to a per-container budget (socket buffers, overlay, reassembly, netd messages); flood limits for interrupts and packets.
+5. [ ] **Speculation (Spectre v1).** Index masking or `csdb` inside the verified index helpers (`fd_index`, port lookup, ring indices).
+6. [ ] **Concurrency bugs in the core.** Fixed global lock order, small shared state, each shared structure proved; litmus-check the few shared primitives against Arm's memory model.
+7. [ ] **Trusted base.** Reproducible builds; a written list of what is trusted rather than proved (Verus, rustc, assembly, QEMU, device).
+8. [ ] Parked: PAC/BTI/MTE, Sail/Isla cross-check of `mmu::walk`, IPv6.
