@@ -1,4 +1,4 @@
-name: virtio-blk nightly
+name: core nightly
 
 # What does not run on every pull request: every planted bug must still be
 # rejected, and every guest test (aarch64 VMs under QEMU).
@@ -14,15 +14,15 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        working-directory: virtio-blk
+        working-directory: core
     steps:
       - uses: actions/checkout@v4
 
       - name: Cache Verus release
         uses: actions/cache@v4
         with:
-          path: virtio-blk/.verus
-          key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
+          path: core/.verus
+          key: verus-${{ hashFiles('core/tools/get-verus.sh') }}
 
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
