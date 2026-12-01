@@ -283,6 +283,7 @@ impl Fds {
     }
 
     pub fn listen(&mut self, net: &mut Option<NetStack>, fd: i64) -> i64 {
+        let owner = self.owner;
         let Some(n) = net.as_mut() else { return -ENETDOWN };
         let mut port = match self.get(fd) {
             None => return -EBADF,
@@ -312,17 +313,17 @@ impl Fds {
         for _ in 0..BACKLOG {
             let Some(h) = n.tcp_new(self.owner) else {
                 for h in backlog {
-                    n.discard(h);
+                    n.discard_for(h, owner);
                 }
                 if fresh {
                     n.release_port(port, self.owner);
                 }
                 return -ENOMEM;
             };
-            if n.tcp(h).listen(port).is_err() {
-                n.discard(h);
+            if n.tcp(h, owner).listen(port).is_err() {
+                n.discard_for(h, owner);
                 for h in backlog {
-                    n.discard(h);
+                    n.discard_for(h, owner);
                 }
                 if fresh {
                     n.release_port(port, self.owner);
@@ -336,6 +337,7 @@ impl Fds {
     }
 
     pub fn accept(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, flags: u64) -> i64 {
+        let owner = self.owner;
         let Some(n) = net.as_mut() else { return -ENETDOWN };
         loop {
             n.poll();
@@ -345,7 +347,7 @@ impl Fds {
             };
             let ready = match self.get(fd) {
                 Some(Fd { kind: Kind::Listener { backlog, .. }, .. }) => {
-                    backlog.iter().position(|&h| matches!(n.tcp(h).state(), State::Established | State::CloseWait))
+                    backlog.iter().position(|&h| matches!(n.tcp(h, owner).state(), State::Established | State::CloseWait))
                 }
                 _ => return -EINVAL,
             };
@@ -365,18 +367,18 @@ impl Fds {
                 let (port, h) = match self.get(fd).map(|f| &mut f.kind) {
                     Some(Kind::Listener { port, backlog, seen }) => {
                         let h = backlog[i];
-                        if n.tcp(spare).listen(*port).is_err() {
-                            n.discard(spare);
+                        if n.tcp(spare, owner).listen(*port).is_err() {
+                            n.discard_for(spare, owner);
                             return -ENOMEM;
                         }
                         backlog[i] = spare;
-                        *seen = backlog.iter().filter(|&&b| matches!(n.tcp(b).state(), State::Established | State::CloseWait)).count();
+                        *seen = backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait)).count();
                         (*port, h)
                     }
                     _ => unreachable!(),
                 };
                 let _ = port;
-                let (rip, rport) = n.tcp(h).remote_endpoint().unwrap_or(([0; 4], 0));
+                let (rip, rport) = n.tcp(h, owner).remote_endpoint().unwrap_or(([0; 4], 0));
                 put_sockaddr(addr, lenp, rip, rport);
                 return self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, flags & O_NONBLOCK != 0);
             }
@@ -388,6 +390,7 @@ impl Fds {
     }
 
     pub fn getsockname(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, peer: bool) -> i64 {
+        let owner = self.owner;
         let (ip, port) = match self.get(fd).map(|f| &f.kind) {
             None => return -EBADF,
             Some(Kind::Unbound { port }) | Some(Kind::Listener { port, .. }) if !peer => (OUR_IP, *port),
@@ -398,11 +401,11 @@ impl Fds {
                         None => return -ENOTCONN,
                     }
                 } else {
-                    (OUR_IP, net.as_mut().unwrap().udp_port(*h))
+                    (OUR_IP, net.as_mut().unwrap().udp_port(*h, owner))
                 }
             }
             Some(Kind::Stream { h, .. }) => {
-                let s = net.as_mut().unwrap().tcp(*h);
+                let s = net.as_mut().unwrap().tcp(*h, owner);
                 let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
                 match ep {
                     Some((ip, port)) => (ip, port),
@@ -415,11 +418,12 @@ impl Fds {
     }
 
     pub fn shutdown(&mut self, net: &mut Option<NetStack>, fd: i64, how: u64) -> i64 {
+        let owner = self.owner;
         match self.get(fd).map(|f| &f.kind) {
             None => -EBADF,
             Some(Kind::Stream { h, .. }) => {
                 if how != 0 {
-                    net.as_mut().unwrap().tcp(*h).close();
+                    net.as_mut().unwrap().tcp(*h, owner).close();
                 }
                 poll(net);
                 0
@@ -446,6 +450,7 @@ impl Fds {
     /// read/recv on one buffer. `nb` forces non-blocking (MSG_DONTWAIT, or a
     /// later vector element).
     pub fn read(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
+        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -469,7 +474,7 @@ impl Fds {
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
                 Kind::Stream { h, seen_rq, .. } => {
-                    let s = net.as_mut().unwrap().tcp(*h);
+                    let s = net.as_mut().unwrap().tcp(*h, owner);
                     let rq = s.recv_queue();
                     if rq > 0 {
                         let mut v = vec![0u8; rq.min(len as usize)];
@@ -508,6 +513,7 @@ impl Fds {
     }
 
     pub fn write(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
+        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -530,7 +536,7 @@ impl Fds {
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
                 Kind::Stream { h, out_armed, .. } => {
-                    let s = net.as_mut().unwrap().tcp(*h);
+                    let s = net.as_mut().unwrap().tcp(*h, owner);
                     if !s.may_send() {
                         return -EPIPE;
                     }
@@ -626,14 +632,14 @@ impl Fds {
         let allowed = self.allowed_ports.clone();
         let n = net.as_mut().unwrap();
         poll_stack(n);
-        if n.udp_port(h) == 0 {
+        if n.udp_port(h, owner) == 0 {
             match n.udp_bind(h, 0, owner, allowed.as_deref()) {
                 Grant::Granted => {}
                 Grant::NotAllowed => return Some(-EACCES),
                 _ => return Some(-EADDRINUSE),
             }
         }
-        let r = match n.udp_send(h, ip, port, data) {
+        let r = match n.udp_send(h, owner, ip, port, data) {
             Ok(k) => k as i64,
             Err(e) => -e,
         };
@@ -656,18 +662,19 @@ impl Fds {
 
     /// Receive one datagram into `buf`; the source address goes to `addr`/`lenp`.
     fn udp_recv_into(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool, addr: u64, lenp: u64) -> Option<i64> {
+        let owner = self.owner;
         let h = self.udp_handle(fd)?;
         let nonblock = nb || self.get(fd).is_some_and(|f| f.nonblock);
         loop {
             let n = net.as_mut().unwrap();
             poll_stack(n);
-            if let Some((ip, port, data)) = n.udp_recv(h) {
+            if let Some((ip, port, data)) = n.udp_recv(h, owner) {
                 let k = data.len().min(len as usize);
                 if !sys::write_user(buf, k as u64, &data[..k]) || !put_sockaddr(addr, lenp, ip, port) {
                     return Some(-EFAULT);
                 }
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = net.as_mut().unwrap().udp_queued(h);
+                    *seen = net.as_mut().unwrap().udp_queued(h, owner);
                 }
                 return Some(k as i64);
             }
@@ -721,6 +728,7 @@ impl Fds {
 
     /// sendmsg/recvmsg on a UDP socket: a datagram per call, scattered or gathered over the iovecs.
     fn udp_msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, h: &[u8], flags: u64, write: bool) -> i64 {
+        let owner = self.owner;
         let name = u64::from_le_bytes(h[0..8].try_into().unwrap());
         let namelen = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
         let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
@@ -762,7 +770,7 @@ impl Fds {
         loop {
             let n = net.as_mut().unwrap();
             poll_stack(n);
-            if let Some((ip, port, data)) = n.udp_recv(hd) {
+            if let Some((ip, port, data)) = n.udp_recv(hd, owner) {
                 let mut off = 0usize;
                 for &(base, l) in &segs {
                     let k = (data.len() - off).min(l as usize);
@@ -772,7 +780,7 @@ impl Fds {
                     off += k;
                 }
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = net.as_mut().unwrap().udp_queued(hd);
+                    *seen = net.as_mut().unwrap().udp_queued(hd, owner);
                 }
                 let mut ok = true;
                 if name != 0 && namelen >= 16 {
@@ -820,6 +828,7 @@ impl Fds {
     }
 
     pub fn close(&mut self, net: &mut Option<NetStack>, fd: i64) -> i64 {
+        let owner = self.owner;
         if fd < 3 {
             return 0;
         }
@@ -827,11 +836,11 @@ impl Fds {
         let slot = &mut self.table[i];
         let Some(f) = slot.take() else { return -EBADF };
         match f.kind {
-            Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h),
+            Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h, owner),
             Kind::Listener { backlog, port, .. } => {
                 let n = net.as_mut().unwrap();
                 for h in backlog {
-                    n.discard(h);
+                    n.discard_for(h, owner);
                 }
                 n.release_port(port, self.owner);
             }
@@ -901,12 +910,13 @@ impl Fds {
 
     /// Readiness bits to report for one registration.
     fn report(&mut self, net: &mut Option<NetStack>, it: Interest) -> u32 {
+        let owner = self.owner;
         let et = it.events & EPOLLET != 0;
         let Some(f) = self.get(it.fd as i64) else { return 0 };
         let mut m = 0u32;
         match &mut f.kind {
             Kind::Stream { h, seen_rq, out_armed, hup_seen } => {
-                let s = net.as_mut().unwrap().tcp(*h);
+                let s = net.as_mut().unwrap().tcp(*h, owner);
                 let rq = s.recv_queue();
                 let eof = !s.may_recv();
                 let dead = matches!(s.state(), State::Closed | State::TimeWait);
@@ -935,14 +945,14 @@ impl Fds {
             }
             Kind::Listener { backlog, seen, .. } => {
                 let n = net.as_mut().unwrap();
-                let ready = backlog.iter().filter(|&&b| matches!(n.tcp(b).state(), State::Established | State::CloseWait)).count();
+                let ready = backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait)).count();
                 if ready > 0 && (!et || ready > *seen) {
                     m |= EPOLLIN;
                 }
                 *seen = ready;
             }
             Kind::Udp { h, seen, out_armed, .. } => {
-                let q = net.as_mut().unwrap().udp_queued(*h);
+                let q = net.as_mut().unwrap().udp_queued(*h, owner);
                 if q > 0 && (!et || q > *seen) {
                     m |= EPOLLIN;
                 }
