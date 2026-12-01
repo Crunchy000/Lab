@@ -32,6 +32,7 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 | **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
+| **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 
 **Do the proofs say anything?** `tests/mutants.py` plants 107 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
@@ -66,6 +67,10 @@ does.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.
+* **Arm's Sail model and Isla** (the reference the assembly check relies on),
+  and the scope of that check: it runs with the MMU off, so how the hardware
+  translates an address is not part of it (that is the page-table walk item
+  above), only what each instruction does to registers and memory.
 * **Memory wipes.** `zero_phys` (the `memset` behind `Ram::zero`, reaching a
   process's region through the app window with that process's tables) is
   trusted. Processes still have fixed 64 MiB regions; the chunk table hands
@@ -74,8 +79,8 @@ does.
 * The scheduler, and the code that installs the tables and switches `TTBR0`
   (turning the MMU on, the TLB flush). The tables are proven; the code that
   loads them is not. The EL0 entry/exit assembly is proven (above), against
-  instruction semantics I wrote by hand in `asm_proof.py`; an Isla/Sail
-  cross-check of those semantics is not done.
+  instruction semantics written by hand in `asm_proof.py`, which are checked
+  against Arm's Sail model (below).
 * **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in
   assembly), the spinlock, the sleep-and-wake of idle cores (WFI, a
   physical-timer nap and a wake interrupt between cores), and the rule that a core holds the one big

@@ -474,7 +474,7 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   `phy.rs` would be the next step, since it is where the driver's erased
   preconditions are kept by hand.
 * **DHCP.** The address is static (QEMU user networking's default).
-* **Verifying the context switch**, as Atmosphere does for its kernel (Isla
+* **Verifying more of the context switch**, as Atmosphere does for its kernel (Isla
   with the Sail Arm model). A first attempt to check `mmu::walk` against Arm's
   `AArch64_TranslateAddress` showed the symbolic run forks into hundreds of
   paths per region, so it needs the model's configuration pinned down first
