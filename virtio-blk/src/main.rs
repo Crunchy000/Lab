@@ -19,6 +19,7 @@ pub mod net;
 pub mod policy;
 pub mod cores;
 pub mod chunks;
+pub mod netd_msg;
 pub mod rng;
 pub mod scenario;
 pub mod sys;
