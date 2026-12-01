@@ -117,6 +117,17 @@ MUTANTS = [
      "(l3_addr + (j - APP_FIRST) * 4096) | 3", "(l3_addr + (j - APP_FIRST + 1) * 4096) | 3"),
     ("mmu.rs", "an executable page is also writable",
      "pub const PG_RX: u64 = 0x0020_0000_0000_07c7;", "pub const PG_RX: u64 = 0x0020_0000_0000_0747;"),
+    # ---- verified slot tables: descriptors, TCP and UDP sockets (slots.rs)
+    ("slots.rs", "a table grows past its cap",
+     "        } else if n < self.cap {\n            self.v.push(Some(x));", "        } else if true {\n            self.v.push(Some(x));"),
+    ("slots.rs", "insert overwrites a live entry instead of finding a vacant slot",
+     "            if self.v[i].is_none() {\n                break;", "            if i + 1 == n || self.v[i].is_none() {\n                break;"),
+    ("slots.rs", "insert skips a vacant slot and appends (not the lowest free slot)",
+     "        if i < n {\n            self.v.set(i, Some(x));", "        if i + 1 < n {\n            self.v.set(i, Some(x));"),
+    ("slots.rs", "remove leaves the entry in place",
+     "            self.v.set_and_swap(i, &mut out);\n            out", "            None"),
+    ("slots.rs", "clear leaves the entries",
+     "        self.v.clear();", ""),
     # ---- resource policy: budgets, ports, fds, paths (policy.rs)
     ("policy.rs", "budget grants a reservation larger than what is left",
      "if self.used <= self.cap && n <= self.cap - self.used {", "if self.used <= self.cap && n <= self.cap {"),

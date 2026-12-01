@@ -43,6 +43,79 @@ impl SpinLock {
     }
 }
 
+/// A value that can only be reached while its lock is held. The only way to
+/// a `&mut T` is through a `Guard`, which borrows the lock for as long as the
+/// reference lives and unlocks when dropped; `Guard::unlocked` is the only way
+/// to run code without the lock, and it keeps the guard mutably borrowed, so
+/// nothing derived from it can be used meanwhile. "Every access to the shared
+/// state holds the lock, and the lock is not held at EL0" is therefore checked
+/// by the compiler. What stays trusted is `SpinLock` itself and the two
+/// `unsafe` lines in this type.
+pub struct Locked<T> {
+    lock: SpinLock,
+    value: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: `value` is only reached through a `Guard`, i.e. under `lock`.
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub const fn new() -> Locked<T> {
+        Locked { lock: SpinLock::new(), value: UnsafeCell::new(None) }
+    }
+
+    /// Set the value (once, before any other core is released).
+    pub fn set(&self, v: T) {
+        let mut g = self.lock();
+        *g.slot() = Some(v);
+    }
+
+    pub fn lock(&self) -> Guard<'_, T> {
+        self.lock.lock();
+        Guard { l: self }
+    }
+}
+
+pub struct Guard<'a, T> {
+    l: &'a Locked<T>,
+}
+
+impl<'a, T> Guard<'a, T> {
+    fn slot(&mut self) -> &mut Option<T> {
+        // SAFETY: a `Guard` exists only while `l.lock` is held, and `&mut self` is unique.
+        unsafe { &mut *self.l.value.get() }
+    }
+
+    /// Run `f` with the lock released, then take it again. `f` cannot touch
+    /// the value: this guard stays mutably borrowed for the duration.
+    pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.l.lock.unlock();
+        let r = f();
+        self.l.lock.lock();
+        r
+    }
+}
+
+impl<T> core::ops::Deref for Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: as in `slot`, and `&self` forbids a concurrent `&mut`.
+        unsafe { (*self.l.value.get()).as_ref().expect("shared state not set") }
+    }
+}
+
+impl<T> core::ops::DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.slot().as_mut().expect("shared state not set")
+    }
+}
+
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        self.l.lock.unlock();
+    }
+}
+
 // ------------------------------------------------------------------ heap ----
 
 /// Size-class allocator over `arch::HEAP`: blocks of 16 B .. 64 KiB are

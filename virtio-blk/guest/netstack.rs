@@ -23,6 +23,8 @@ use alloc::vec::Vec;
 use crate::arch;
 use crate::phy::VirtioNet;
 use crate::policy::{Budget, Grant, PortTable};
+use crate::slots::Slots;
+use crate::slots_ext::SlotsExt;
 use crate::ip;
 use crate::udp;
 
@@ -78,12 +80,10 @@ struct Netd {
 pub struct NetStack {
     pub dev: VirtioNet,
     /// TCP sockets (records only; the protocol runs in netd). Slot = handle.
-    socks: Vec<Option<TcpSock>>,
+    socks: Slots<TcpSock>,
     /// What a bad handle resolves to (see `tcp`).
     dead: TcpSock,
     next_id: u32,
-    /// Sockets in use against `MAX_SOCKETS` (verified arithmetic).
-    count: Budget,
     /// The TCP servers (netd processes), each with its own message queue.
     netds: Vec<Netd>,
     /// TCP ports some process has bound: one owner per port, machine-wide.
@@ -91,7 +91,7 @@ pub struct NetStack {
     /// UDP: its own port table (a UDP port is separate from a TCP port), the
     /// sockets, and the link-layer addresses we have heard.
     udp_ports: PortTable,
-    pub udp: Vec<Option<UdpSock>>,
+    udp: Slots<UdpSock>,
     next_udp_port: u16,
     neighbors: Vec<([u8; 4], [u8; 6])>,
     frags: Vec<FragSlot>,
@@ -103,14 +103,13 @@ impl NetStack {
     pub fn new(dev: VirtioNet) -> NetStack {
         NetStack {
             dev,
-            socks: Vec::new(),
+            socks: Slots::new(MAX_SOCKETS),
             dead: TcpSock::new(0, 0, 0),
             next_id: 1,
-            count: Budget::new(MAX_SOCKETS as u64),
             netds: Vec::new(),
             ports: PortTable::new(),
             udp_ports: PortTable::new(),
-            udp: Vec::new(),
+            udp: Slots::new(MAX_UDP),
             next_udp_port: 49152,
             neighbors: Vec::new(),
             frags: Vec::new(),
@@ -156,7 +155,7 @@ impl NetStack {
             }
         }
         for i in 0..self.socks.len() {
-            let Some(s) = self.socks[i].as_mut() else { continue };
+            let Some(s) = self.socks.get_mut(i) else { continue };
             let cmds = core::mem::take(&mut s.out);
             let link = s.netd;
             if let Some(nd) = self.netds.get_mut(link) {
@@ -164,10 +163,9 @@ impl NetStack {
             }
         }
         for i in 0..self.socks.len() {
-            let drop_it = self.socks[i].as_ref().is_some_and(|s| s.closing && matches!(s.state, State::Closed | State::TimeWait));
+            let drop_it = self.socks.get(i).is_some_and(|s| s.closing && matches!(s.state, State::Closed | State::TimeWait));
             if drop_it {
-                self.socks[i] = None;
-                self.count.give(1);
+                self.socks.remove(i);
             }
         }
     }
@@ -218,7 +216,10 @@ impl NetStack {
         let mut hello = vec![1u8];
         hello.extend_from_slice(&mac);
         nd.inbox.push_back(hello);
-        for s in self.socks.iter_mut().flatten().filter(|s| s.netd == i) {
+        self.socks.for_each_mut(|s| {
+            if s.netd != i {
+                return;
+            }
             s.out.clear();
             nd.inbox.push_back(msg_id(3, s.id));
             if s.state == State::Listen {
@@ -230,7 +231,7 @@ impl NetStack {
                 s.rx.clear();
                 s.remote = None;
             }
-        }
+        });
     }
 
     /// The TCP server `proc` asks for its next message. `Some(Some(msg))`:
@@ -287,7 +288,7 @@ impl NetStack {
     }
 
     fn sock_by_id(&mut self, id: u32, link: usize) -> Option<&mut TcpSock> {
-        self.socks.iter_mut().flatten().find(|s| s.id == id && s.netd == link)
+        self.socks.find_mut(|s| s.id == id && s.netd == link)
     }
 
     /// Claim a TCP port for process `owner` (see `policy::PortTable::claim`).
@@ -304,14 +305,14 @@ impl NetStack {
         self.ports.release_owner(owner);
         // Every TCP socket the process still holds is dropped (the peer sees a reset).
         for i in 0..self.socks.len() {
-            if self.socks[i].as_ref().is_some_and(|s| s.owner == owner) {
+            if self.socks.get(i).is_some_and(|s| s.owner == owner) {
                 self.discard(i);
             }
         }
         self.udp_ports.release_owner(owner);
-        for s in self.udp.iter_mut() {
-            if s.as_ref().is_some_and(|u| u.owner == owner) {
-                *s = None;
+        for h in 0..self.udp.len() {
+            if self.udp.get(h).is_some_and(|u| u.owner == owner) {
+                self.udp.remove(h);
             }
         }
     }
@@ -320,22 +321,14 @@ impl NetStack {
 
     pub fn udp_open(&mut self, owner: u8) -> Option<usize> {
         let sock = UdpSock { port: 0, owner, q: VecDeque::new(), bytes: Budget::new(UDP_QUEUE_BYTES), dropped: 0 };
-        if let Some(i) = self.udp.iter().position(|s| s.is_none()) {
-            self.udp[i] = Some(sock);
-            return Some(i);
-        }
-        if !(Budget { cap: MAX_UDP as u64, used: self.udp.len() as u64 }).take(1) {
-            return None;
-        }
-        self.udp.push(Some(sock));
-        Some(self.udp.len() - 1)
+        self.udp.insert(sock).ok()
     }
 
     /// Bind socket `h` of process `owner` to `port` (0: any free port).
     pub fn udp_bind(&mut self, h: usize, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
         let restricted = allowed.is_some();
         let allowed = allowed.unwrap_or(&[]);
-        let Some(Some(s)) = self.udp.get(h) else { return Grant::NotAllowed };
+        let Some(s) = self.udp.get(h) else { return Grant::NotAllowed };
         if s.owner != owner || s.port != 0 {
             return Grant::InUse;
         }
@@ -360,26 +353,23 @@ impl NetStack {
             }
         };
         if g == Grant::Granted {
-            self.udp[h].as_mut().unwrap().port = port;
+            if let Some(u) = self.udp.get_mut(h) {
+                u.port = port;
+            }
         }
         g
     }
 
     pub fn udp_port(&self, h: usize, owner: u8) -> u16 {
-        self.udp.get(h).and_then(|s| s.as_ref()).filter(|s| s.owner == owner).map_or(0, |s| s.port)
+        self.udp.get(h).filter(|s| s.owner == owner).map_or(0, |s| s.port)
     }
 
     pub fn udp_close(&mut self, h: usize, owner: u8) {
-        if let Some(s) = self.udp.get_mut(h) {
-            if let Some(u) = s.as_ref() {
-                if u.owner == owner {
-                    if u.port != 0 {
-                        self.udp_ports.release(u.port, owner);
-                    }
-                    *s = None;
-                }
-            }
+        let Some(u) = self.udp.get(h).filter(|u| u.owner == owner) else { return };
+        if u.port != 0 {
+            self.udp_ports.release(u.port, owner);
         }
+        self.udp.remove(h);
     }
 
     fn learn(&mut self, ip: [u8; 4], mac: [u8; 6]) {
@@ -395,7 +385,7 @@ impl NetStack {
     fn udp_deliver(&mut self, d: udp::Datagram, frame: &[u8]) {
         self.learn(d.src_ip, d.src_mac);
         let owner = self.udp_ports.owner_of(d.dst_port);
-        let sock = owner.and_then(|o| self.udp.iter_mut().flatten().find(|u| u.port == d.dst_port && u.owner == o));
+        let sock = owner.and_then(|o| self.udp.find_mut(|u| u.port == d.dst_port && u.owner == o));
         let Some(s) = sock else {
             // Nobody listens there: say so (ICMP port unreachable), at most once a millisecond.
             let now = arch::now_us();
@@ -448,14 +438,14 @@ impl NetStack {
     }
 
     pub fn udp_recv(&mut self, h: usize, owner: u8) -> Option<([u8; 4], u16, Vec<u8>)> {
-        let s = self.udp.get_mut(h)?.as_mut().filter(|s| s.owner == owner)?;
+        let s = self.udp.get_mut(h).filter(|s| s.owner == owner)?;
         let (ip, port, data) = s.q.pop_front()?;
         s.bytes.give(data.len() as u64);
         Some((ip, port, data))
     }
 
     pub fn udp_queued(&self, h: usize, owner: u8) -> usize {
-        self.udp.get(h).and_then(|s| s.as_ref()).filter(|s| s.owner == owner).map_or(0, |s| s.q.len())
+        self.udp.get(h).filter(|s| s.owner == owner).map_or(0, |s| s.q.len())
     }
 
     /// Send `payload` from socket `h` (which must be bound).
@@ -593,28 +583,22 @@ impl NetStack {
 
     pub fn tcp_new(&mut self, owner: u8) -> Option<usize> {
         let link = self.netd_for(owner)?;
-        if !self.count.take(1) {
-            return None;
-        }
         let id = self.next_id;
+        let i = self.socks.insert(TcpSock::new(id, owner, link)).ok()?;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let sock = TcpSock::new(id, owner, link);
         self.netds[link].inbox.push_back(msg_id(3, id));
-        if let Some(i) = self.socks.iter().position(|s| s.is_none()) {
-            self.socks[i] = Some(sock);
-            return Some(i);
-        }
-        self.socks.push(Some(sock));
-        Some(self.socks.len() - 1)
+        Some(i)
     }
 
     /// The TCP socket `h` of process `owner`. A handle that is stale or
     /// belongs to another process gets a dead socket (closed, nothing queued
     /// reaches anyone), never someone else's connection and never a panic.
     pub fn tcp(&mut self, h: usize, owner: u8) -> &mut TcpSock {
-        let live = self.socks.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == owner);
+        let live = self.socks.get(h).is_some_and(|s| s.owner == owner);
         if live {
-            return self.socks[h].as_mut().unwrap();
+            if let Some(s) = self.socks.get_mut(h) {
+                return s;
+            }
         }
         self.dead = TcpSock::new(0, owner, 0);
         &mut self.dead
@@ -622,18 +606,17 @@ impl NetStack {
 
     /// Drop process `owner`'s socket `h` at once; a handle it does not own is ignored.
     pub fn discard_for(&mut self, h: usize, owner: u8) {
-        if self.socks.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == owner) {
+        if self.socks.get(h).is_some_and(|s| s.owner == owner) {
             self.discard(h);
         }
     }
 
     /// Drop a socket at once (the peer sees a reset).
     fn discard(&mut self, h: usize) {
-        if let Some(mut s) = self.socks[h].take() {
+        if let Some(mut s) = self.socks.remove(h) {
             let nd = &mut self.netds[s.netd];
             nd.inbox.extend(core::mem::take(&mut s.out));
             nd.inbox.push_back(msg_id(6, s.id));
-            self.count.give(1);
         }
     }
 

@@ -37,12 +37,13 @@ only read the other side's half:
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
+| `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor, TCP and UDP socket tables: never over its cap, never overwrites a live entry |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 114 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 119 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -114,7 +115,7 @@ Result: `verified: 269  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 114 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 119 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
