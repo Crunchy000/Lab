@@ -72,6 +72,23 @@ na, nb = int(a.split()[1].rstrip(",")), int(b.split()[1].rstrip(","))
 assert nb < 5 and na > nb, (na, nb)
 print(f"ok    each datagram reaches only the process that owns its port (A saw {na}, B saw {nb})")
 
+r = ask(b"resolve localhost").decode()
+assert r.startswith("resolved localhost: ") and "127.0.0.1" in r, r
+print("ok    std resolves localhost from the container's /etc/hosts:", r)
+try:
+    host_ok = bool(socket.getaddrinfo("example.com", 0, socket.AF_INET))
+except OSError:
+    host_ok = False
+r = ask(b"resolve example.com", tries=2).decode()
+if host_ok:
+    assert r.startswith("resolved example.com: "), r
+    print("ok    std resolves example.com over UDP through the core (QEMU's DNS forwarder at 10.0.2.3), from a container with a port allow-list:", r)
+else:
+    print("note  this host cannot resolve example.com itself, so the guest lookup is not checked:", r)
+r = ask(b"resolve no-such-name.invalid", tries=2).decode()
+assert r.startswith("unresolved "), r
+print("ok    a name that does not exist is reported as an error, not a hang:", r)
+
 # A flood: far more datagrams than any queue holds, without reading replies.
 for i in range(3000):
     s.sendto(b"flood %d" % i, ("127.0.0.1", port))

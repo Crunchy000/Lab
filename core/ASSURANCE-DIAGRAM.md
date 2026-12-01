@@ -47,6 +47,7 @@ flowchart TB
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
       netdmsg["netd message gate (no spoofing)"]:::proven
       cores["Core ownership and placement"]:::proven
+      uring["UDP rings: bounds, untrusted indices, entries"]:::proven
       threads["Threads: one per core, placement, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
     end
@@ -89,6 +90,7 @@ flowchart TB
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
 | netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
 | Core ownership and placement | proven | src/cores.rs: claim_in, may_run | Big-lock discipline (review and tests only); Secondary start (PSCI), spinlock, idle wake |
+| UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Threads: one per core, placement, futex isolation, kill | proven | src/threads.rs: dispatch, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |

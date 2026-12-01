@@ -91,6 +91,9 @@ jobs:
       - name: Threads (clone, futex) under the verified thread table
         run: guest/threads.sh
 
+      - name: UDP over the core's rings (verified ring arithmetic)
+        run: guest/uring.sh
+
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
 

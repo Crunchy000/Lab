@@ -132,6 +132,15 @@ files = ["src/cores.rs"]
 relies = ["lock", "smp"]
 
 [[component]]
+id = "uring"
+layer = "core"
+name = "UDP rings: bounds, untrusted indices, entries"
+status = "proven"
+evidence = "src/uring.rs: next_sqe, post, parse_sqe"
+files = ["src/uring.rs"]
+relies = ["glue"]
+
+[[component]]
 id = "threads"
 layer = "core"
 name = "Threads: one per core, placement, futex isolation, kill"

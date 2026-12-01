@@ -22,7 +22,8 @@ rough order. Tick an item when it lands.
 - [ ] Wait queues and timers instead of retry-polling
 - [ ] EEVDF-style fair share inside a container's cores
 - [x] Threads: `clone`, futex (wait, wake, requeue, timeouts), per-thread context, sleeps; verified thread table (`threads.rs`: one thread per core, placement from the core table, futex isolation, kill and quiet before memory is reused); `cores=N` gives a container more cores; cross-core unmap tested (`QEMU_SMP=4 guest/threads.sh`). Still to do: prove the TLB shootdown (it is tested only), and frames reused across containers
-- [ ] Ring I/O interface for UDP (submission/completion rings)
+- [x] Ring I/O interface for UDP (submission/completion rings in the container's memory, one syscall per batch; verified ring arithmetic in `uring.rs`; `guest/uring.sh`). Still to do: completions without a syscall (the core filling rings as datagrams arrive), epoll readiness for a ring
+- [x] DNS for containers: `/etc/hosts`, `/etc/resolv.conf` (QEMU's forwarder), ephemeral UDP source ports for allow-listed containers (`guest/udp.sh`). DHCP still to do
 - [ ] HTTP/3 (QUIC, h3) over the ring interface; needs a QUIC-capable crypto provider
 - [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
