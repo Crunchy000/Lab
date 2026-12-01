@@ -31,6 +31,7 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
 | **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
+| **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
 
 **Do the proofs say anything?** `tests/mutants.py` plants 107 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
@@ -70,9 +71,11 @@ does.
   trusted. Processes still have fixed 64 MiB regions; the chunk table hands
   each region to its process (wiping it) at boot and again on every restart.
   Moving chunks between containers comes with the per-container page map.
-* The scheduler, the context switch, the code that installs the tables and
-  switches `TTBR0`, and exception-vector assembly. The tables are proven; the
-  code that loads them is not.
+* The scheduler, and the code that installs the tables and switches `TTBR0`
+  (turning the MMU on, the TLB flush). The tables are proven; the code that
+  loads them is not. The EL0 entry/exit assembly is proven (above), against
+  instruction semantics I wrote by hand in `asm_proof.py`; an Isla/Sail
+  cross-check of those semantics is not done.
 * **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in
   assembly), the spinlock, the sleep-and-wake of idle cores (WFI, a
   physical-timer nap and a wake interrupt between cores), and the rule that a core holds the one big
