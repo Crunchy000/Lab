@@ -41,3 +41,18 @@ jobs:
 
       - name: Host test against QEMU's virtio-blk device (qtest)
         run: ./verify.sh --host
+
+  asm:
+    # The EL0 entry/exit assembly, checked on the linked core binary.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: virtio-blk
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install capstone z3-solver
+      - name: Build the core
+        run: cd guest && cargo build --release --features isolation --bin core -q
+      - name: Prove run_user, the trap save and the vectors
+        run: python3 tests/asm_proof.py guest/target/aarch64-unknown-none/release/core
