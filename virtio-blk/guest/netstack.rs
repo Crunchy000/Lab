@@ -79,6 +79,8 @@ pub struct NetStack {
     pub dev: VirtioNet,
     /// TCP sockets (records only; the protocol runs in netd). Slot = handle.
     socks: Vec<Option<TcpSock>>,
+    /// What a bad handle resolves to (see `tcp`).
+    dead: TcpSock,
     next_id: u32,
     /// Sockets in use against `MAX_SOCKETS` (verified arithmetic).
     count: Budget,
@@ -102,6 +104,7 @@ impl NetStack {
         NetStack {
             dev,
             socks: Vec::new(),
+            dead: TcpSock::new(0, 0, 0),
             next_id: 1,
             count: Budget::new(MAX_SOCKETS as u64),
             netds: Vec::new(),
@@ -362,8 +365,8 @@ impl NetStack {
         g
     }
 
-    pub fn udp_port(&self, h: usize) -> u16 {
-        self.udp.get(h).and_then(|s| s.as_ref()).map_or(0, |s| s.port)
+    pub fn udp_port(&self, h: usize, owner: u8) -> u16 {
+        self.udp.get(h).and_then(|s| s.as_ref()).filter(|s| s.owner == owner).map_or(0, |s| s.port)
     }
 
     pub fn udp_close(&mut self, h: usize, owner: u8) {
@@ -444,20 +447,23 @@ impl NetStack {
         }
     }
 
-    pub fn udp_recv(&mut self, h: usize) -> Option<([u8; 4], u16, Vec<u8>)> {
-        let s = self.udp.get_mut(h)?.as_mut()?;
+    pub fn udp_recv(&mut self, h: usize, owner: u8) -> Option<([u8; 4], u16, Vec<u8>)> {
+        let s = self.udp.get_mut(h)?.as_mut().filter(|s| s.owner == owner)?;
         let (ip, port, data) = s.q.pop_front()?;
         s.bytes.give(data.len() as u64);
         Some((ip, port, data))
     }
 
-    pub fn udp_queued(&self, h: usize) -> usize {
-        self.udp.get(h).and_then(|s| s.as_ref()).map_or(0, |s| s.q.len())
+    pub fn udp_queued(&self, h: usize, owner: u8) -> usize {
+        self.udp.get(h).and_then(|s| s.as_ref()).filter(|s| s.owner == owner).map_or(0, |s| s.q.len())
     }
 
     /// Send `payload` from socket `h` (which must be bound).
-    pub fn udp_send(&mut self, h: usize, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> Result<usize, i64> {
-        let port = self.udp_port(h);
+    pub fn udp_send(&mut self, h: usize, owner: u8, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> Result<usize, i64> {
+        let port = self.udp_port(h, owner);
+        if port == 0 {
+            return Err(9); // EBADF: not this process's bound socket
+        }
         if payload.len() > udp::MAX_UDP_PAYLOAD || dst_port == 0 {
             return Err(EMSGSIZE);
         }
@@ -482,6 +488,25 @@ impl NetStack {
             self.dev.send_frame(&fr);
         }
         Ok(payload.len())
+    }
+
+    /// Boot self-test of handle ownership: a socket handle works only for the
+    /// process that opened it, and a bad TCP handle is a dead socket, not a panic.
+    pub fn handle_selftest(&mut self) -> bool {
+        let Some(h) = self.udp_open(0) else { return false };
+        let granted = self.udp_bind(h, 40000, 0, None) == Grant::Granted;
+        let mine = self.udp_port(h, 0) == 40000;
+        let theirs = self.udp_port(h, 1) == 0
+            && self.udp_queued(h, 1) == 0
+            && self.udp_recv(h, 1).is_none()
+            && self.udp_send(h, 1, [10, 0, 2, 2], 9, b"x").is_err();
+        self.udp_close(h, 1); // another process cannot close it
+        let still = self.udp_port(h, 0) == 40000;
+        self.udp_close(h, 0);
+        let gone = self.udp_port(h, 0) == 0;
+        let dead = self.tcp(9999, 1).state() == State::Closed && self.tcp(0, 1).state() == State::Closed;
+        self.release_owner(0);
+        granted && mine && theirs && still && gone && dead
     }
 
     /// Boot self-test of the checksums and framing: a frame we build must
@@ -583,12 +608,27 @@ impl NetStack {
         Some(self.socks.len() - 1)
     }
 
-    pub fn tcp(&mut self, h: usize) -> &mut TcpSock {
-        self.socks[h].as_mut().expect("live tcp socket")
+    /// The TCP socket `h` of process `owner`. A handle that is stale or
+    /// belongs to another process gets a dead socket (closed, nothing queued
+    /// reaches anyone), never someone else's connection and never a panic.
+    pub fn tcp(&mut self, h: usize, owner: u8) -> &mut TcpSock {
+        let live = self.socks.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == owner);
+        if live {
+            return self.socks[h].as_mut().unwrap();
+        }
+        self.dead = TcpSock::new(0, owner, 0);
+        &mut self.dead
+    }
+
+    /// Drop process `owner`'s socket `h` at once; a handle it does not own is ignored.
+    pub fn discard_for(&mut self, h: usize, owner: u8) {
+        if self.socks.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == owner) {
+            self.discard(h);
+        }
     }
 
     /// Drop a socket at once (the peer sees a reset).
-    pub fn discard(&mut self, h: usize) {
+    fn discard(&mut self, h: usize) {
         if let Some(mut s) = self.socks[h].take() {
             let nd = &mut self.netds[s.netd];
             nd.inbox.extend(core::mem::take(&mut s.out));
@@ -598,8 +638,8 @@ impl NetStack {
     }
 
     /// Send FIN and drop the record once the connection is finished.
-    pub fn close_graceful(&mut self, h: usize) {
-        let s = self.tcp(h);
+    pub fn close_graceful(&mut self, h: usize, owner: u8) {
+        let s = self.tcp(h, owner);
         s.close();
         s.closing = true;
     }
