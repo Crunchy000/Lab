@@ -29,7 +29,7 @@ name = "Hardware and reference models"
 [[component]]
 id = "apps"
 layer = "el0"
-name = "Container apps (tokio, hyper, std)"
+name = "Container apps (tokio, hyper, std, quinn + h3)"
 status = "contained"
 evidence = "guest/web.sh, procs.sh, containers.sh"
 files = ["guest/linux"]

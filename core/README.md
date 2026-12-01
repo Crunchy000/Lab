@@ -664,6 +664,20 @@ ring`) answers about twice as many echoes per second as the same server on
 `sendto`/`recvfrom` under QEMU (16849 against 9010 in one run). The app's side
 is ~120 lines (`guest/linux/udp/src/ring.rs`).
 
+**HTTP/3 (`guest/linux/h3`, `guest/h3.sh`).** quinn (QUIC) and h3, with
+rustls on the `ring` provider, run inside the container; the core knows
+nothing about QUIC or TLS. quinn's socket is an adapter over the core's UDP
+rings (`RingSocket`): a thread of the app's own sits in `ring_enter`, puts
+arriving datagrams in an inbox for quinn and recycles send buffers, while
+quinn's sends go straight onto the submission ring. From the host, an aioquic
+client does the TLS 1.3 handshake with ALPN `h3` against a certificate made
+per run, fetches `/` and a 256 KiB body byte for byte (about 2 MB/s under
+QEMU), runs 8 requests on parallel streams of one connection and 4
+connections at once, and is refused when it offers only `h2`. With
+`QEMU_SMP=4` and `cores=2`, the ring thread and the server run on two cores
+of the container. `ring` has some C and assembly, built with clang
+(`.cargo/config.toml`).
+
 ## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
 
 The core no longer contains a TCP stack. TCP runs in `netd`, a normal process

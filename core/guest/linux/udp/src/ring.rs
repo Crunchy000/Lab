@@ -68,11 +68,15 @@ impl Ring {
     }
 
     pub fn push(&mut self, op: u8, buf: &[u8], len: usize, user_data: u64, ip: [u8; 4], port: u16) {
+        self.push_raw(op, buf.as_ptr() as u64, len, user_data, ip, port)
+    }
+
+    pub fn push_raw(&mut self, op: u8, buf: u64, len: usize, user_data: u64, ip: [u8; 4], port: u16) {
         let i = (self.sq_tail % self.entries) as usize;
         let mut e = [0u8; 32];
         e[0] = op;
         e[4..8].copy_from_slice(&(len as u32).to_le_bytes());
-        e[8..16].copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
+        e[8..16].copy_from_slice(&buf.to_le_bytes());
         e[16..24].copy_from_slice(&user_data.to_le_bytes());
         e[24..28].copy_from_slice(&ip);
         e[28..30].copy_from_slice(&port.to_le_bytes());
