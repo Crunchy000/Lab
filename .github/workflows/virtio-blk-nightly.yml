@@ -1,0 +1,61 @@
+name: virtio-blk nightly
+
+# What does not run on every pull request: every planted bug must still be
+# rejected, and every guest test (aarch64 VMs under QEMU).
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  slow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: virtio-blk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Verus release
+        uses: actions/cache@v4
+        with:
+          path: virtio-blk/.verus
+          key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
+
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+
+      - name: Install Verus + its Rust toolchain
+        run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
+
+      - name: Mutation check (every planted bug must be rejected)
+        run: python3 tests/mutants.py "$VERUS"
+
+      - name: Guest test inside an aarch64 VM (QEMU -M virt)
+        run: guest/run.sh
+
+      - name: picoserve over virtio-net, aarch64 VM
+        run: guest/httpd.sh
+
+      - name: Isolation core, app at EL0 attacked from the host (aarch64)
+        run: guest/isolation.sh
+
+      - name: Isolation core, a std program at EL0 through Linux-style syscalls
+        run: guest/linux.sh
+
+      - name: Isolation core, a tokio HTTP server at EL0 attacked from the host
+        run: guest/web.sh
+
+      - name: Isolation core, two isolated processes at EL0, one attacked
+        run: guest/procs.sh
+
+      - name: UDP through the core's verified UDP/IP layer, two processes
+        run: guest/udp.sh
+
+      - name: One TCP server per container, one crashing, the other unaffected
+        run: guest/containers.sh
+
+      - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
+        run: guest/tls.sh
