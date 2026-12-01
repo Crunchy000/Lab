@@ -100,7 +100,22 @@ struct Ctx {
     fpcr: u64,
     fpsr: u64,
     q: [u128; 32],
+    /// TPIDR_EL0: the app's thread pointer (TLS).
+    tpidr: u64,
 }
+
+// The assembly below addresses these fields by offset; tests/asm_proof.py
+// checks that code against exactly these numbers.
+const _: () = {
+    assert!(core::mem::size_of::<Ctx>() == 816);
+    assert!(core::mem::offset_of!(Ctx, sp) == 248);
+    assert!(core::mem::offset_of!(Ctx, elr) == 256);
+    assert!(core::mem::offset_of!(Ctx, spsr) == 264);
+    assert!(core::mem::offset_of!(Ctx, fpcr) == 272);
+    assert!(core::mem::offset_of!(Ctx, fpsr) == 280);
+    assert!(core::mem::offset_of!(Ctx, q) == 288);
+    assert!(core::mem::offset_of!(Ctx, tpidr) == 800);
+};
 
 /// `run_user` returns this instead of an ESR when an IRQ ended the run.
 const IRQ: u64 = u64::MAX;
@@ -112,185 +127,7 @@ extern "C" {
     static vectors: u8;
 }
 
-core::arch::global_asm!(
-    r#"
-    .section .text
-    .global run_user
-run_user:
-    sub     sp, sp, #176
-    stp     x19, x20, [sp, #0]
-    stp     x21, x22, [sp, #16]
-    stp     x23, x24, [sp, #32]
-    stp     x25, x26, [sp, #48]
-    stp     x27, x28, [sp, #64]
-    stp     x29, x30, [sp, #80]
-    stp     d8, d9, [sp, #96]
-    stp     d10, d11, [sp, #112]
-    stp     d12, d13, [sp, #128]
-    stp     d14, d15, [sp, #144]
-    str     x0, [sp, #160]
-    ldr     x1, [x0, #248]
-    msr     sp_el0, x1
-    ldr     x1, [x0, #256]
-    msr     elr_el1, x1
-    ldr     x1, [x0, #264]
-    msr     spsr_el1, x1
-    ldr     x1, [x0, #272]
-    msr     fpcr, x1
-    ldr     x1, [x0, #280]
-    msr     fpsr, x1
-    add     x1, x0, #288
-    ldp     q0, q1, [x1, #0]
-    ldp     q2, q3, [x1, #32]
-    ldp     q4, q5, [x1, #64]
-    ldp     q6, q7, [x1, #96]
-    ldp     q8, q9, [x1, #128]
-    ldp     q10, q11, [x1, #160]
-    ldp     q12, q13, [x1, #192]
-    ldp     q14, q15, [x1, #224]
-    ldp     q16, q17, [x1, #256]
-    ldp     q18, q19, [x1, #288]
-    ldp     q20, q21, [x1, #320]
-    ldp     q22, q23, [x1, #352]
-    ldp     q24, q25, [x1, #384]
-    ldp     q26, q27, [x1, #416]
-    ldp     q28, q29, [x1, #448]
-    ldp     q30, q31, [x1, #480]
-    ldp     x2, x3, [x0, #16]
-    ldp     x4, x5, [x0, #32]
-    ldp     x6, x7, [x0, #48]
-    ldp     x8, x9, [x0, #64]
-    ldp     x10, x11, [x0, #80]
-    ldp     x12, x13, [x0, #96]
-    ldp     x14, x15, [x0, #112]
-    ldp     x16, x17, [x0, #128]
-    ldp     x18, x19, [x0, #144]
-    ldp     x20, x21, [x0, #160]
-    ldp     x22, x23, [x0, #176]
-    ldp     x24, x25, [x0, #192]
-    ldp     x26, x27, [x0, #208]
-    ldp     x28, x29, [x0, #224]
-    ldr     x30, [x0, #240]
-    ldp     x0, x1, [x0, #0]
-    eret
-
-    // Save the app's registers into the Ctx whose address run_user left at
-    // [sp, #160] (SP_EL1 is still run_user's frame), then return from
-    // run_user with x0 = ESR or IRQ.
-    .macro SAVE_APP
-    stp     x0, x1, [sp, #-16]!
-    ldr     x0, [sp, #176]
-    stp     x2, x3, [x0, #16]
-    stp     x4, x5, [x0, #32]
-    stp     x6, x7, [x0, #48]
-    stp     x8, x9, [x0, #64]
-    stp     x10, x11, [x0, #80]
-    stp     x12, x13, [x0, #96]
-    stp     x14, x15, [x0, #112]
-    stp     x16, x17, [x0, #128]
-    stp     x18, x19, [x0, #144]
-    stp     x20, x21, [x0, #160]
-    stp     x22, x23, [x0, #176]
-    stp     x24, x25, [x0, #192]
-    stp     x26, x27, [x0, #208]
-    stp     x28, x29, [x0, #224]
-    str     x30, [x0, #240]
-    ldp     x2, x3, [sp], #16
-    stp     x2, x3, [x0, #0]
-    mrs     x1, sp_el0
-    str     x1, [x0, #248]
-    mrs     x1, elr_el1
-    str     x1, [x0, #256]
-    mrs     x1, spsr_el1
-    str     x1, [x0, #264]
-    mrs     x1, fpcr
-    str     x1, [x0, #272]
-    mrs     x1, fpsr
-    str     x1, [x0, #280]
-    add     x1, x0, #288
-    stp     q0, q1, [x1, #0]
-    stp     q2, q3, [x1, #32]
-    stp     q4, q5, [x1, #64]
-    stp     q6, q7, [x1, #96]
-    stp     q8, q9, [x1, #128]
-    stp     q10, q11, [x1, #160]
-    stp     q12, q13, [x1, #192]
-    stp     q14, q15, [x1, #224]
-    stp     q16, q17, [x1, #256]
-    stp     q18, q19, [x1, #288]
-    stp     q20, q21, [x1, #320]
-    stp     q22, q23, [x1, #352]
-    stp     q24, q25, [x1, #384]
-    stp     q26, q27, [x1, #416]
-    stp     q28, q29, [x1, #448]
-    stp     q30, q31, [x1, #480]
-    .endm
-
-trap_sync:
-    SAVE_APP
-    mrs     x0, esr_el1
-    b       back_to_core
-trap_irq:
-    SAVE_APP
-    mov     x0, #-1
-back_to_core:
-    ldp     d8, d9, [sp, #96]
-    ldp     d10, d11, [sp, #112]
-    ldp     d12, d13, [sp, #128]
-    ldp     d14, d15, [sp, #144]
-    ldp     x19, x20, [sp, #0]
-    ldp     x21, x22, [sp, #16]
-    ldp     x23, x24, [sp, #32]
-    ldp     x25, x26, [sp, #48]
-    ldp     x27, x28, [sp, #64]
-    ldp     x29, x30, [sp, #80]
-    add     sp, sp, #176
-    ret
-
-core_trap:
-    mrs     x0, esr_el1
-    mrs     x1, elr_el1
-    mrs     x2, far_el1
-    bl      core_fault
-
-    // VBAR_EL1: 16 entries of 0x80 bytes.
-    .balign 2048
-    .global vectors
-vectors:
-    .balign 0x80
-    b       core_trap   // current EL, SP_EL0: sync
-    .balign 0x80
-    b       core_trap   //   irq
-    .balign 0x80
-    b       core_trap   //   fiq
-    .balign 0x80
-    b       core_trap   //   serror
-    .balign 0x80
-    b       core_trap   // current EL, SP_ELx: sync (a bug in the core)
-    .balign 0x80
-    b       core_trap   //   irq (masked in the core)
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       trap_sync   // lower EL, AArch64: sync (syscall or app fault)
-    .balign 0x80
-    b       trap_irq    //   irq (watchdog tick)
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       core_trap   // lower EL, AArch32
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       core_trap
-    .balign 0x80
-    b       core_trap
-"#
-);
+core::arch::global_asm!(include_str!("asm/el0.S"));
 
 #[no_mangle]
 extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
@@ -586,7 +423,7 @@ fn load_app(k: usize) -> (Ctx, linux::Proc) {
     let (args, ports) = cmdline(k);
     let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
     let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
-    (Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] }, proc)
+    (Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc)
 }
 
 // ------------------------------------------------------------- syscalls --
@@ -603,7 +440,7 @@ const EFAULT: u64 = u64::MAX;
 /// Each process's saved registers. Only the core the process runs on
 /// touches its slot, so it lives outside the locked core state.
 static mut CTXS: [Ctx; MAX_PROCS] =
-    [const { Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] } }; MAX_PROCS];
+    [const { Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 } }; MAX_PROCS];
 
 /// Process `k`'s registers. Called only by the core `k` runs on (or by
 /// core 0 before the other cores are released).

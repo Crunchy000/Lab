@@ -33,6 +33,12 @@ jobs:
       - name: Mutation check (every planted bug must be rejected)
         run: python3 tests/mutants.py "$VERUS"
 
+      - name: Assembly proof, every instruction mutated
+        run: |
+          pip install capstone z3-solver
+          (cd guest && cargo build --release --features isolation --bin core -q)
+          python3 tests/asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
+
       - name: Guest test inside an aarch64 VM (QEMU -M virt)
         run: guest/run.sh
 
