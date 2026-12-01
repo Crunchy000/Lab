@@ -1,0 +1,13 @@
+# Host fuzz targets for the verified core
+
+`run.sh` builds each target in `fuzz_targets/` against the core's own sources
+(`../src`, compiled as the guest compiles them: plain rustc, ghost code erased)
+with libFuzzer, and runs it:
+
+    fuzz/run.sh                  # every target, 60 s each
+    FUZZ_SECS=600 fuzz/run.sh ip # one target, longer
+
+A failing input is saved under `artifacts/<target>/`; run the target binary
+on it to replay. Each target checks the claims in `../ASSURANCE.md` against a
+reference written independently here (RFC parsers, plain models), not against
+the Verus specs, so a spec weaker than its claim shows up as a disagreement.

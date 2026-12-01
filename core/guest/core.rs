@@ -80,6 +80,8 @@ mod slots_ext;
 mod sock;
 mod vfs;
 mod linux;
+#[cfg(feature = "fuzz")]
+mod fuzz;
 
 use alloc::format;
 use alloc::string::String;
@@ -198,6 +200,8 @@ pub fn user_can(addr: u64, len: u64, write: bool) -> bool {
 /// Trusted: these are the tables the walk reads.
 fn install(k: usize, lo: u64, hi: u64) {
     let pm = pm_of(k);
+    #[cfg(feature = "fuzz")]
+    fuzz::dirty(k, lo, hi);
     unsafe {
         let t = core::ptr::addr_of_mut!(L3[k]) as *mut u64;
         for i in lo..hi {
@@ -216,7 +220,7 @@ fn install(k: usize, lo: u64, hi: u64) {
 /// Give the current process's pages `[addr, addr + len)` permission `perm`
 /// (`P_NONE` unmaps them). Page-aligned and inside the window.
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
-    assert!(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && len <= mmu::APP_END - addr && perm <= mmu::P_RX);
+    assert!(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= mmu::APP_END && len <= mmu::APP_END - addr && perm <= mmu::P_RX);
     let k = ACTIVE[arch::core_id()].load(Ordering::Relaxed);
     let (lo, hi) = ((addr - mmu::APP_START) / 4096, (addr + len - mmu::APP_START) / 4096);
     pm_of(k).set(lo, hi, perm);
@@ -605,6 +609,9 @@ struct Process {
     /// come off them before its memory is wiped or released.
     ending: Option<End>,
     done: bool,
+    /// Fuzz build only: coverage and the last call (`fuzz.rs`).
+    #[cfg(feature = "fuzz")]
+    fz: fuzz::ProcFuzz,
 }
 
 /// Everything the cores share. Held only under `BKL`.
@@ -636,10 +643,15 @@ enum Next {
     Exit(u64),
 }
 
-/// The core's own five calls (`svc #1`), for the native app.
-fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: [u64; 3]) -> Next {
+/// The core's own five calls (`svc #1`), for the native app. RECV, SEND and
+/// INFO hand over the raw device, so they work only for the one process of a
+/// machine that runs a single process (the native app owns the device).
+/// With more than one, any of them could take frames meant for another
+/// container and send frames as anybody (found by fuzz.sh).
+fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool, n: u64, a: [u64; 3]) -> Next {
     Next::Resume(match n {
         nr::EXIT => return Next::Exit(a[0]),
+        nr::RECV | nr::SEND | nr::INFO if !sole => EFAULT,
         nr::WRITE => match sys::read_user(crate::cur_pm(), a[0], a[1].min(4096)) {
             Some(bytes) => {
                 bytes.iter().copied().for_each(arch::putc);
@@ -1064,7 +1076,16 @@ extern "C" fn guest_main() -> ! {
         let (c, proc) = load_app(k);
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         let is_netd = proc.is_netd;
-        core.procs.push(Process { proc, restarts: 0, last_fault: String::new(), pid: 0, ending: None, done: false });
+        core.procs.push(Process {
+            proc,
+            restarts: 0,
+            last_fault: String::new(),
+            pid: 0,
+            ending: None,
+            done: false,
+            #[cfg(feature = "fuzz")]
+            fz: Default::default(),
+        });
         core.first_thread(k, c);
         if is_netd {
             let serves = netd_serves(&core.procs[k].proc);
@@ -1198,7 +1219,14 @@ fn run(c: usize) -> ! {
         let x = ctx(i).x;
         let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
         let next = if esr & 0xffff == 0 {
-            match core.thread_syscall(i, c, x[8], a) {
+            // Fuzz build: the fuzz calls, and coverage around every other call.
+            #[cfg(feature = "fuzz")]
+            if let Some(r) = fuzz::before(&mut core.procs[k].fz, x[8], a) {
+                ctx(i).x[0] = r as u64;
+                core.threads.park(i, c);
+                continue;
+            }
+            let n = match core.thread_syscall(i, c, x[8], a) {
                 Some(n) => n,
                 None => {
                     let Core { net, procs, .. } = &mut *core;
@@ -1208,10 +1236,25 @@ fn run(c: usize) -> ! {
                         linux::Out::Yield => TNext::Retry,
                     }
                 }
-            }
+            };
+            #[cfg(feature = "fuzz")]
+            let n = {
+                let f = &mut core.procs[k].fz;
+                fuzz::after_call(f);
+                match n {
+                    TNext::Retry if fuzz::give_up(f) => TNext::Ret(-4i64 as u64), // EINTR
+                    TNext::Retry => n,
+                    _ => {
+                        fuzz::not_blocked(f);
+                        n
+                    }
+                }
+            };
+            n
         } else {
             let Core { net, procs, .. } = &mut *core;
-            match native_syscall(net, &procs[k], x[8], [x[0], x[1], x[2]]) {
+            let sole = procs.len() == 1;
+            match native_syscall(net, &procs[k], sole, x[8], [x[0], x[1], x[2]]) {
                 Next::Resume(r) => TNext::Ret(r),
                 Next::Exit(code) => TNext::ExitGroup(code),
             }
@@ -1251,5 +1294,7 @@ fn run(c: usize) -> ! {
                 cur = i + 1;
             }
         }
+        #[cfg(feature = "fuzz")]
+        fuzz::after_trap(&*g, k, i, c);
     }
 }

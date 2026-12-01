@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
   -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
-  -kernel target/aarch64-unknown-none/release/core \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -global virtio-mmio.force-legacy=false \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \

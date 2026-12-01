@@ -122,6 +122,11 @@ impl Proc {
 
     /// The value of an argument written `name=value` (the container manager's
     /// settings travel on the command line).
+    /// The TCP and UDP ports this process may bind, if it is restricted.
+    pub fn allowed_ports(&self) -> Option<&[u16]> {
+        self.fds.allowed_ports()
+    }
+
     pub fn arg(&self, name: &str) -> Option<&str> {
         self.args.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='))
     }
@@ -330,7 +335,9 @@ impl Proc {
 
     /// Is `[addr, addr + len)` page-aligned and inside the mmap area?
     fn in_mmap_area(addr: u64, len: u64) -> bool {
-        addr % PAGE == 0 && len % PAGE == 0 && addr >= MMAP_START && len <= MMAP_LIMIT - addr
+        // `addr <= MMAP_LIMIT` first: without it the subtraction wraps for an
+        // address above the area and a huge range passes (found by fuzz.sh).
+        addr % PAGE == 0 && len % PAGE == 0 && addr >= MMAP_START && addr <= MMAP_LIMIT && len <= MMAP_LIMIT - addr
     }
 
     /// First run of `n` free pages in the mmap area.
@@ -388,7 +395,7 @@ impl Proc {
     /// (`PROT_NONE` ones too) or any page that is mapped. Never W and X at once.
     fn mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
         let len = page_up(len);
-        if addr % PAGE != 0 || addr < crate::mmu::APP_START || len > crate::mmu::APP_END - addr {
+        if addr % PAGE != 0 || addr < crate::mmu::APP_START || addr > crate::mmu::APP_END || len > crate::mmu::APP_END - addr {
             return -EINVAL;
         }
         let perm = match prot_perm(prot) {
@@ -414,7 +421,7 @@ impl Proc {
     fn madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
         const MADV_DONTNEED: u64 = 4;
         let len = page_up(len);
-        if addr % PAGE != 0 || addr < crate::mmu::APP_START || len > crate::mmu::APP_END - addr {
+        if addr % PAGE != 0 || addr < crate::mmu::APP_START || addr > crate::mmu::APP_END || len > crate::mmu::APP_END - addr {
             return -EINVAL;
         }
         if advice == MADV_DONTNEED {

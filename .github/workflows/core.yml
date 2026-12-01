@@ -69,3 +69,31 @@ jobs:
         run: python3 tests/asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: Prove the MMU enable, TTBR0 switch and TLB invalidation routines
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
+
+  fuzz:
+    # Short fuzzing on every PR: the host targets for the verified parsers and
+    # tables, then system calls from inside a container against the fuzz
+    # build of the core, with a second container as a canary. Longer runs,
+    # 4 cores and the uninstrumented replay are nightly (core-nightly.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: Host fuzz targets (30 s each)
+        run: FUZZ_SECS=30 fuzz/run.sh
+      - name: A Linux process cannot reach the raw device through the native ABI
+        run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
+      - name: System-call fuzzing inside a container, canary container alongside (2 min)
+        run: FUZZ_SECS=120 guest/fuzz.sh
+      - name: Keep the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: core/fuzz/artifacts
+          if-no-files-found: ignore

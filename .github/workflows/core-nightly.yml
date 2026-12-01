@@ -108,3 +108,34 @@ jobs:
 
       - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core
         run: QEMU_SMP=4 guest/threads.sh
+
+  fuzz:
+    # Longer fuzzing: host targets, system calls on 1 and 4 cores, and the
+    # saved corpus replayed on a fuzz build with no coverage counters and the
+    # checks off (timing as close to production as the fuzz calls allow).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: Host fuzz targets (4 min each)
+        run: FUZZ_SECS=240 fuzz/run.sh
+      - name: System-call fuzzing, one core (10 min), corpus saved
+        run: FUZZ_SECS=600 FUZZ_DUMP=/tmp/corpus.txt guest/fuzz.sh
+      - name: System-call fuzzing, four cores (5 min)
+        run: QEMU_SMP=4 FUZZ_SECS=300 guest/fuzz.sh
+      - name: The corpus on four cores, no coverage counters, no checks (5 min)
+        run: FUZZ_COV=0 FUZZ_CHECKS=0 QEMU_SMP=4 FUZZ_REPLAY=/tmp/corpus.txt FUZZ_SECS=300 guest/fuzz.sh
+      - name: Keep the crashing inputs and the corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-nightly
+          path: |
+            core/fuzz/artifacts
+            /tmp/corpus.txt
+          if-no-files-found: ignore
