@@ -41,6 +41,9 @@ taken to be x0..x30, SP_EL0, PC, PSTATE (NZCV, DIT, SSBS, TCO), the
 SIMD/FP registers, FPCR, FPSR and TPIDR_EL0 (the PMU, debug and SVE are
 not enabled for EL0).
 
+The instruction semantics used here (`step`) are checked against Arm's Sail
+model by tests/isla_check.py (nightly).
+
 --mutants: replace each instruction of the checked code by a nop, one at
 a time, and require the proof to fail for every one (so no instruction is
 there for nothing, and the obligations are strong enough to notice).

@@ -39,6 +39,30 @@ jobs:
           (cd guest && cargo build --release --features isolation --bin core -q)
           python3 tests/asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
 
+      - name: Cache Isla and the Arm Sail model
+        id: isla-cache
+        uses: actions/cache@v4
+        with:
+          path: isla-tree
+          key: isla-e9b5d945-d8b31014
+
+      - name: Build Isla (pinned)
+        if: steps.isla-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y -q libz3-dev
+          mkdir isla-tree && cd isla-tree
+          git clone -q https://github.com/rems-project/isla.git && git -C isla checkout -q e9b5d945394277656593a0d429466d7fa0a2b4b3
+          git clone -q https://github.com/rems-project/isla-snapshots.git && git -C isla-snapshots checkout -q d8b31014643035a3b11071e56ef30001de3f52ab
+          (cd isla && cargo build --release -q --bin isla-footprint)
+
+      - name: Assembly semantics against Arm's Sail model (Isla)
+        run: |
+          sudo apt-get install -y -q libz3-dev
+          T="$PWD/isla-tree"
+          export ISLA="$T/isla/target/release/isla-footprint" ISLA_ARCH="$T/isla-snapshots/armv8p5.ir" ISLA_CONFIG="$T/isla/configs/armv8p5.toml"
+          python3 tests/isla_check.py --selftest --cache "$T/footprints" guest/target/aarch64-unknown-none/release/core
+          python3 tests/isla_check.py --cache "$T/footprints" guest/target/aarch64-unknown-none/release/core
+
       - name: Guest test inside an aarch64 VM (QEMU -M virt)
         run: guest/run.sh
 
