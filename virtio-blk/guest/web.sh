@@ -75,11 +75,15 @@ a, b = get("/scratch"), get("/scratch")
 assert "scratch count: 1" in a and "scratch count: 2" in b and "container base image v1" in b, (a, b)
 print("ok    /scratch: the overlay keeps state within a run, and the base image is readable")
 
+out = get("/pagemap")
+assert "BAD" not in out and out.count(": ok") == 12, out
+print("ok    page map from inside the app:\n" + "".join("        " + l + "\n" for l in out.splitlines()), end="")
+
 get("/plant")
 assert "residue: found" in get("/residue")
 print("ok    /plant left a marker in the app's own memory, and the app reads it back")
 
-for path in ["/panic", "/attack", "/hang"]:
+for path in ["/panic", "/attack", "/read-unmapped", "/write-ro", "/exec-data", "/hang"]:
     try:
         get(path, timeout=8)
     except (OSError, http.client.HTTPException):
@@ -106,6 +110,8 @@ wait $qpid || true
 grep -aq "core: app panicked" "$log" || { echo "FAIL  panic not reported"; exit 1; }
 grep -aq "data abort at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
 grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
+grep -aq "data abort at 0x4be80000" "$log" || { echo "FAIL  read of an unmapped page not caught"; exit 1; }
+grep -aq "instruction abort at 0x4a" "$log" || { echo "FAIL  executing a writable page not caught (W^X)"; exit 1; }
 echo "ok    the core reported and restarted every fault"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=$(( QEMU_SMP - 1 < 2 ? QEMU_SMP - 1 : 2 ))

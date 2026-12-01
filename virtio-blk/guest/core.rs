@@ -140,9 +140,16 @@ extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 
-/// One pair of tables per process.
+/// One set of tables per process: level 1, level 2, and the 32 level-3
+/// tables of its app window (one per 2 MiB, contiguous).
 static mut L1: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
 static mut L2: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
+static mut L3: [[Table; mmu::L3_TABLES as usize]; MAX_PROCS] =
+    [const { [const { Table([0; 512]) }; mmu::L3_TABLES as usize] }; MAX_PROCS];
+/// Each process's page map (verified: it keeps the level-3 descriptors in
+/// step with the page permissions). Touched only by the core that process
+/// runs on, or by core 0 before the other cores are released.
+static mut PMS: [Option<mmu::PageMap>; MAX_PROCS] = [const { None }; MAX_PROCS];
 /// The address space each core has installed (`usize::MAX`: none yet).
 static ACTIVE: [AtomicUsize; arch::MAX_CORES] = [const { AtomicUsize::new(usize::MAX) }; arch::MAX_CORES];
 
@@ -150,17 +157,85 @@ fn l1_addr(k: usize) -> u64 {
     unsafe { core::ptr::addr_of!(L1[k]) as u64 }
 }
 
-/// Build process `k`'s tables with the verified `mmu::build`: its window
-/// maps its own physical region, nothing else.
+fn l3_addr(k: usize) -> u64 {
+    unsafe { core::ptr::addr_of!(L3[k]) as u64 }
+}
+
+/// Process `k`'s page map.
+fn pm_of(k: usize) -> &'static mut mmu::PageMap {
+    unsafe { (*core::ptr::addr_of_mut!(PMS[k])).as_mut().unwrap() }
+}
+
+/// The page map of the process whose address space this core has installed:
+/// what every syscall's pointer is checked against.
+pub fn cur_pm() -> &'static mmu::PageMap {
+    pm_of(ACTIVE[arch::core_id()].load(Ordering::Relaxed))
+}
+
+/// May the current process itself read (or write) all of `[addr, addr + len)`?
+pub fn user_can(addr: u64, len: u64, write: bool) -> bool {
+    cur_pm().range_ok(addr, len, write)
+}
+
+/// Copy process `k`'s level-3 descriptors for pages `[lo, hi)` from its page
+/// map into the installed tables, then drop stale translations on every core.
+/// Trusted: these are the tables the walk reads.
+fn install(k: usize, lo: u64, hi: u64) {
+    let pm = pm_of(k);
+    unsafe {
+        let t = core::ptr::addr_of_mut!(L3[k]) as *mut u64;
+        for i in lo..hi {
+            core::ptr::write_volatile(t.add(i as usize), pm.l3[i as usize]);
+        }
+        core::arch::asm!("dsb ishst");
+        if hi - lo > 64 {
+            core::arch::asm!("tlbi vmalle1is");
+        } else {
+            for i in lo..hi {
+                let va = mmu::APP_START + i * 4096;
+                core::arch::asm!("tlbi vaae1is, {}", in(reg) va >> 12);
+            }
+        }
+        core::arch::asm!("dsb ish", "isb");
+    }
+}
+
+/// Give the current process's pages `[addr, addr + len)` permission `perm`
+/// (`P_NONE` unmaps them). Page-aligned and inside the window.
+pub fn set_pages(addr: u64, len: u64, perm: u8) {
+    assert!(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && len <= mmu::APP_END - addr && perm <= mmu::P_RX);
+    let k = ACTIVE[arch::core_id()].load(Ordering::Relaxed);
+    let (lo, hi) = ((addr - mmu::APP_START) / 4096, (addr + len - mmu::APP_START) / 4096);
+    pm_of(k).set(lo, hi, perm);
+    install(k, lo, hi);
+}
+
+/// The current process's permission for the page holding `addr` (in the window).
+pub fn page_perm(addr: u64) -> u8 {
+    cur_pm().get((addr - mmu::APP_START) / 4096)
+}
+
+/// Build process `k`'s tables with the verified `mmu::build` (its window
+/// points at its own level-3 tables) and an empty page map: nothing of the
+/// window is mapped until the loader says so.
 fn build_tables(k: usize) {
     let l2_addr = unsafe { core::ptr::addr_of!(L2[k]) as u64 };
-    let (l1, l2) = mmu::build(l2_addr, mmu::proc_base(k as u64));
+    let (l1, l2) = mmu::build(l2_addr, l3_addr(k));
     unsafe {
         let t1 = core::ptr::addr_of_mut!(L1[k]);
         let t2 = core::ptr::addr_of_mut!(L2[k]);
         (&mut (*t1).0)[..4].copy_from_slice(&l1);
         (&mut (*t2).0).copy_from_slice(&l2);
+        *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::proc_base(k as u64)));
     }
+    install(k, 0, mmu::PAGES);
+}
+
+/// Before process `k`'s memory is wiped and its image loaded: map its whole
+/// window read-write (the wipe and the loader reach it through the window).
+fn open_window(k: usize) {
+    pm_of(k).set(0, mmu::PAGES, mmu::P_RW);
+    install(k, 0, mmu::PAGES);
 }
 
 /// Install the verified tables and turn the MMU on with process 0's tables.
@@ -342,6 +417,8 @@ struct Seg {
     memsz: u64,
     off: usize,
     filesz: usize,
+    /// ELF p_flags: X = 1, W = 2, R = 4.
+    flags: u32,
 }
 
 /// Parse the staged ELF image (unverified, but each segment goes through
@@ -382,12 +459,13 @@ fn app_image(k: usize) -> (&'static [u8], Elf, Vec<Seg>) {
             continue; // not PT_LOAD
         }
         let (off, vaddr, filesz, memsz) = (u64_at(p + 8), u64_at(p + 16), u64_at(p + 32), u64_at(p + 40));
+        let flags = u32::from_le_bytes(img[p + 4..p + 8].try_into().unwrap());
         assert!(off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64), "segment outside the image");
         if off == 0 && phdr == 0 {
             phdr = vaddr + phoff as u64;
         }
         image_end = image_end.max(vaddr.saturating_add(memsz));
-        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
+        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize, flags });
     }
     (img, Elf { entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end }, segs)
 }
@@ -414,10 +492,48 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
 /// fresh run: image, stack, brk and mmap state, empty overlay, no sockets.
 fn load_app(k: usize) -> (Ctx, linux::Proc) {
     let (img, elf, segs) = app_image(k);
+    // The window is open read-write here (`open_window`): place the segments.
     for s in &segs {
-        let ok = sys::load_segment(s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
+        let ok = sys::load_segment(crate::cur_pm(), s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
         assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
     }
+    // Then give every page its final permission: each segment's pages as its
+    // flags say (a page two segments share gets the union, which must not be
+    // writable and executable), the stack read-write, everything else unmapped.
+    let mut want = alloc::vec![mmu::P_NONE; mmu::PAGES as usize];
+    for s in &segs {
+        let p = match (s.flags & 2 != 0, s.flags & 1 != 0) {
+            (true, true) => panic!("process {k}: segment at {:#x} is writable and executable (W^X)", s.vaddr),
+            (true, false) => mmu::P_RW,
+            (false, true) => mmu::P_RX,
+            (false, false) => mmu::P_R,
+        };
+        let lo = (s.vaddr - mmu::APP_START) / 4096;
+        let hi = (s.vaddr + s.memsz - mmu::APP_START + 4095) / 4096;
+        for i in lo..hi {
+            let w = &mut want[i as usize];
+            *w = match (*w, p) {
+                (mmu::P_NONE, p) => p,
+                (a, b) if a == b => a,
+                (mmu::P_R, b) | (b, mmu::P_R) => b,
+                _ => panic!("process {k}: page {:#x} would be writable and executable (W^X)", mmu::APP_START + i * 4096),
+            };
+        }
+    }
+    let pm = pm_of(k);
+    let mut i = 0u64;
+    while i < mmu::PAGES {
+        let p = want[i as usize];
+        let mut j = i + 1;
+        while j < mmu::PAGES && want[j as usize] == p {
+            j += 1;
+        }
+        pm.set(i, j, p);
+        i = j;
+    }
+    let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
+    pm.set(slo, shi, mmu::P_RW);
+    install(k, 0, mmu::PAGES);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, ports) = cmdline(k);
@@ -492,7 +608,7 @@ enum Next {
 fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: [u64; 3]) -> Next {
     Next::Resume(match n {
         nr::EXIT => return Next::Exit(a[0]),
-        nr::WRITE => match sys::read_user(a[0], a[1].min(4096)) {
+        nr::WRITE => match sys::read_user(crate::cur_pm(), a[0], a[1].min(4096)) {
             Some(bytes) => {
                 bytes.iter().copied().for_each(arch::putc);
                 bytes.len() as u64
@@ -500,13 +616,13 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: 
             None => EFAULT,
         },
         nr::RECV | nr::SEND | nr::INFO if net.is_none() => EFAULT,
-        nr::RECV if !sys::user_range(a[0], a[1]) => EFAULT,
+        nr::RECV if !user_can(a[0], a[1], true) => EFAULT,
         nr::RECV => match net.as_mut().unwrap().dev.recv_frame() {
             None => 0,
-            Some(f) if sys::write_user(a[0], a[1], &f) => f.len() as u64,
+            Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
             Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
         },
-        nr::SEND => match sys::read_user(a[0], a[1]) {
+        nr::SEND => match sys::read_user(crate::cur_pm(), a[0], a[1]) {
             Some(f) if net.as_mut().unwrap().dev.send_frame(&f) => 0,
             Some(_) => 1,
             None => EFAULT,
@@ -520,7 +636,7 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, n: u64, a: 
             let msg = p.last_fault.as_bytes();
             let n = msg.len().min(63);
             info[24..24 + n].copy_from_slice(&msg[..n]);
-            if sys::write_user(a[0], a[1], &info) { 0 } else { EFAULT }
+            if sys::write_user(crate::cur_pm(), a[0], a[1], &info) { 0 } else { EFAULT }
         }
         _ => EFAULT,
     })
@@ -557,6 +673,7 @@ impl Core {
         p.last_fault = why;
         p.proc.teardown(&mut self.net);
         activate(k);
+        open_window(k);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
         self.chunks.release_owner(k as u8);
@@ -600,7 +717,7 @@ extern "C" fn guest_main() -> ! {
     assert!(has_image(0), "no ELF image staged for process 0 at {APP_IMAGE:#x}");
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     mmu_on(nproc);
-    println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own {:#x}-byte region", mmu::APP_SIZE);
+    println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own {:#x}-byte region, page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE);
     unsafe {
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
@@ -640,6 +757,7 @@ extern "C" fn guest_main() -> ! {
     let mut core = Core { net, procs: Vec::new(), cores: cores::CoreTable::new(), chunks: chunks::ChunkTable::new() };
     for k in 0..nproc {
         activate(k);
+        open_window(k);
         claim_region(&mut core.chunks, k);
         let (c, proc) = load_app(k);
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
