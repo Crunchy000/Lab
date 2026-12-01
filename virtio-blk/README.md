@@ -225,9 +225,13 @@ is the fastest way to iterate on the driver. It uses the qtest accelerator when
 the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
 what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 
-CI (`.github/workflows/virtio-blk.yml`) runs the proofs, the mutation check,
-the host test, all four blk guests and all four web-server guests. It uses the same pinned Verus weekly release
-as `verus-multicore`.
+CI is split to keep pull requests fast. `.github/workflows/virtio-blk.yml` runs
+on every pull request: the proofs, the host test and the quick guest tests
+(about four minutes after setup). `.github/workflows/virtio-blk-nightly.yml`
+runs nightly and on demand: the mutation check (every planted bug must still be
+rejected, about ten minutes) and the TCP server crash soak (`guest/netd.sh`,
+four minutes). `./verify.sh` runs everything locally. It uses the same pinned
+Verus weekly release as `verus-multicore`.
 
 ## picoserve over the verified virtio-net driver
 

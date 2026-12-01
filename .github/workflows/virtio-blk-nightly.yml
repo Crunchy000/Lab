@@ -1,0 +1,37 @@
+name: virtio-blk nightly
+
+# The slow checks that do not run on every pull request: every planted bug
+# must still be rejected, and the TCP server crash soak.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  slow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: virtio-blk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Verus release
+        uses: actions/cache@v4
+        with:
+          path: virtio-blk/.verus
+          key: verus-${{ hashFiles('virtio-blk/tools/get-verus.sh') }}
+
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+
+      - name: Install Verus + its Rust toolchain
+        run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
+
+      - name: Mutation check (every planted bug must be rejected)
+        run: python3 tests/mutants.py "$VERUS"
+
+      - name: TCP server (netd) crashing under load, core and app unaffected
+        run: guest/netd.sh

@@ -1,4 +1,7 @@
 name: virtio-blk
+# Per pull request: proofs plus the quick guest tests (about 4 minutes).
+# The slow checks (planted-bug run, TCP server crash soak) run nightly in
+# virtio-blk-nightly.yml.
 
 on:
   push:
@@ -14,7 +17,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: virtio-blk
@@ -35,9 +38,6 @@ jobs:
 
       - name: Verify proofs
         run: ./verify.sh --verify
-
-      - name: Mutation check (every planted bug must be rejected)
-        run: python3 tests/mutants.py "$VERUS"
 
       - name: Host test against QEMU's virtio-blk device (qtest)
         run: ./verify.sh --host
@@ -65,9 +65,6 @@ jobs:
 
       - name: One TCP server per container, one crashing, the other unaffected
         run: guest/containers.sh
-
-      - name: TCP server (netd) crashing under load, core and app unaffected
-        run: guest/netd.sh
 
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
