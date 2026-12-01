@@ -100,3 +100,9 @@ grep -aq "core: app panicked" "$log" || { echo "FAIL  panic not reported"; exit 
 grep -aq "data abort at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
 grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
 echo "ok    the core reported and restarted every fault"
+if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
+  want=$(( QEMU_SMP - 1 < 2 ? QEMU_SMP - 1 : 2 ))
+  got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
+  [ "$got" -ge "$want" ] || { echo "FAIL  expected $want processes on cores of their own, saw $got"; exit 1; }
+  grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
+fi

@@ -7,8 +7,17 @@
 //!               and no process can reach another's or the core's),
 //!               sys.rs (every app pointer and length checked),
 //!               net.rs + virtq.rs (the device and its rings)
+//!               cores.rs (which process may run on which core)
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
-//!               restart, watchdog), phy.rs (frame copies)
+//!               restart, watchdog, the lock), phy.rs (frame copies)
+//!
+//! SMP: every started secondary core turns its MMU on and is given one
+//! process of its own (verified `cores::claim_in`); it runs only that
+//! process (checked with `may_run` before each entry to EL0), with that
+//! process's tables, its own timer tick and watchdog. Processes left over
+//! share core 0. All state the cores share (device, network stack, sockets,
+//! filesystem, process records) is behind one lock, `BKL`, held only while a
+//! core is in the core, never while a process runs at EL0.
 //!
 //! The app shares no memory with the core: frames are copied across the
 //! RECV and SEND syscalls. When the app panics, touches memory outside its
@@ -25,6 +34,8 @@
 
 extern crate alloc;
 
+#[path = "../src/cores.rs"]
+pub mod cores;
 #[path = "../src/hw.rs"]
 pub mod hw;
 #[path = "../src/mmu.rs"]
@@ -60,6 +71,7 @@ mod linux;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
@@ -292,7 +304,8 @@ struct Table([u64; 512]);
 /// One pair of tables per process.
 static mut L1: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
 static mut L2: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
-static mut ACTIVE: usize = 0;
+/// The address space each core has installed (`usize::MAX`: none yet).
+static ACTIVE: [AtomicUsize; arch::MAX_CORES] = [const { AtomicUsize::new(usize::MAX) }; arch::MAX_CORES];
 
 fn l1_addr(k: usize) -> u64 {
     unsafe { core::ptr::addr_of!(L1[k]) as u64 }
@@ -339,17 +352,19 @@ fn mmu_on(nproc: usize) {
             "isb",
             mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) l1_addr(0), t = out(reg) _,
         );
-        ACTIVE = 0;
     }
+    ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
-/// Switch to process `k`'s address space. From here, every user address the
-/// core touches (`sys::read_user` and friends) is `k`'s.
+/// Switch this core to process `k`'s address space. From here, every user
+/// address this core touches (`sys::read_user` and friends) is `k`'s. Each
+/// core has its own TTBR0 and TLB, so the flush is local.
 fn activate(k: usize) {
+    let me = &ACTIVE[arch::core_id()];
+    if me.load(Ordering::Relaxed) == k {
+        return;
+    }
     unsafe {
-        if ACTIVE == k {
-            return;
-        }
         core::arch::asm!(
             "msr ttbr0_el1, {ttbr}",
             "isb",
@@ -358,8 +373,8 @@ fn activate(k: usize) {
             "isb",
             ttbr = in(reg) l1_addr(k),
         );
-        ACTIVE = k;
     }
+    me.store(k, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------ watchdog (GICv2) --
@@ -367,6 +382,12 @@ fn activate(k: usize) {
 const GICD: usize = 0x0800_0000;
 const GICC: usize = 0x0801_0000;
 const VTIMER_IRQ: usize = 27;
+/// EL1 physical timer: the short nap of an idle core.
+const NAP_IRQ: usize = 30;
+/// Software interrupt one core sends another to end its nap early.
+const WAKE_SGI: usize = 0;
+/// How long an idle core sleeps at most before it looks again.
+const NAP_US: u64 = 500;
 
 fn w32(a: usize, v: u32) {
     unsafe { core::ptr::write_volatile(a as *mut u32, v) }
@@ -386,8 +407,17 @@ fn tick_arm() {
 
 fn watchdog_init() {
     w32(GICD, 1); // distributor on
-    w32(GICD + 0x100, 1 << VTIMER_IRQ); // enable PPI 27 (virtual timer)
-    unsafe { core::ptr::write_volatile((GICD + 0x400 + VTIMER_IRQ) as *mut u8, 0x80) };
+    gic_cpu_init();
+}
+
+/// This core's side of the GIC: PPI enables and priorities are banked per
+/// core, as are the CPU interface and the virtual timer.
+fn gic_cpu_init() {
+    // Enable the tick (PPI 27), the nap timer (PPI 30) and the wake SGI.
+    w32(GICD + 0x100, (1 << VTIMER_IRQ) | (1 << NAP_IRQ) | (1 << WAKE_SGI));
+    for irq in [VTIMER_IRQ, NAP_IRQ, WAKE_SGI] {
+        unsafe { core::ptr::write_volatile((GICD + 0x400 + irq) as *mut u8, 0x80) };
+    }
     w32(GICC + 0x4, 0xff); // priority mask: let everything through
     w32(GICC, 1); // CPU interface on
     tick_arm();
@@ -395,10 +425,44 @@ fn watchdog_init() {
 
 fn irq_ack() {
     let iar = r32(GICC + 0xc);
-    if (iar & 0x3ff) as usize == VTIMER_IRQ {
-        tick_arm();
+    match (iar & 0x3ff) as usize {
+        VTIMER_IRQ => tick_arm(),
+        NAP_IRQ => unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") },
+        _ => {}
     }
     w32(GICC + 0x10, iar);
+}
+
+/// Cores asleep in `nap`, to be woken when another core makes progress.
+static NAPPING: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
+
+/// Sleep (WFI, lock not held) until another core wakes us, or `NAP_US`
+/// passes. The interrupt that ends the nap stays pending and is taken and
+/// acknowledged on the next entry to EL0, like any tick.
+fn nap(c: usize) {
+    let frq: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
+        core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb",
+                         in(reg) frq * NAP_US / 1_000_000, in(reg) 1u64);
+    }
+    NAPPING[c].store(true, Ordering::SeqCst);
+    unsafe { core::arch::asm!("dsb sy", "wfi") };
+    NAPPING[c].store(false, Ordering::SeqCst);
+}
+
+/// Something changed in the shared state: wake every napping core but `c`.
+fn wake_others(c: usize) {
+    let mut targets = 0u32;
+    for (i, n) in NAPPING.iter().enumerate() {
+        if i != c && n.load(Ordering::SeqCst) {
+            targets |= 1 << i;
+        }
+    }
+    if targets != 0 {
+        w32(GICD + 0xf00, (targets << 16) | WAKE_SGI as u32);
+    }
 }
 
 // ------------------------------------------------------------ app image --
@@ -484,7 +548,8 @@ fn load_app(k: usize) -> (Ctx, linux::Proc) {
         let ok = sys::load_segment(s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
         assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
     }
-    unsafe { core::arch::asm!("ic iallu", "dsb ish", "isb") };
+    // Inner-shareable: no core may run stale instructions from this region.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, ports) = cmdline(k);
     let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
     let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
@@ -502,8 +567,18 @@ mod nr {
 }
 const EFAULT: u64 = u64::MAX;
 
+/// Each process's saved registers. Only the core the process runs on
+/// touches its slot, so it lives outside the locked core state.
+static mut CTXS: [Ctx; MAX_PROCS] =
+    [const { Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32] } }; MAX_PROCS];
+
+/// Process `k`'s registers. Called only by the core `k` runs on (or by
+/// core 0 before the other cores are released).
+fn ctx(k: usize) -> &'static mut Ctx {
+    unsafe { &mut *core::ptr::addr_of_mut!(CTXS[k]) }
+}
+
 struct Process {
-    ctx: Ctx,
     proc: linux::Proc,
     restarts: u64,
     last_fault: String,
@@ -514,11 +589,25 @@ struct Process {
     done: bool,
 }
 
+/// Everything the cores share. Held only under `BKL`.
 struct Core {
     /// The network stack on the device, if QEMU gave us one.
     net: Option<netstack::NetStack>,
     procs: Vec<Process>,
-    cur: usize,
+    /// Verified: which process owns which core. A process that owns no core
+    /// runs on core 0, shared round-robin with the others like it.
+    cores: cores::CoreTable,
+}
+
+/// The one lock over `SHARED`, the device, the network stack and the
+/// filesystem: a core holds it whenever it is in the core (syscall,
+/// fault, restart), and never while its process runs at EL0.
+static BKL: rt::SpinLock = rt::SpinLock::new();
+static mut SHARED: Option<Core> = None;
+
+/// The shared state. The caller holds `BKL`.
+fn shared() -> &'static mut Core {
+    unsafe { (*core::ptr::addr_of_mut!(SHARED)).as_mut().unwrap() }
 }
 
 enum Next {
@@ -573,9 +662,16 @@ impl Core {
         if self.procs.iter().filter(|p| !p.proc.is_netd).count() == 1 { String::from("app") } else { format!("app[{k}]") }
     }
 
-    fn next_alive(&self, k: usize) -> usize {
+    /// Does process `k` run on core `c`? On a secondary, only the process the
+    /// verified table says owns it; on core 0, every process that owns none.
+    fn runs_on(&self, k: usize, c: usize) -> bool {
+        if c == 0 { self.cores.holds_none(k as u8) } else { self.cores.owner(c) == Some(k as u8) }
+    }
+
+    /// The first live process for core `c`, looking from `from` round-robin.
+    fn pick(&self, c: usize, from: usize) -> Option<usize> {
         let n = self.procs.len();
-        (1..=n).map(|i| (k + i) % n).find(|&j| !self.procs[j].done).unwrap_or(k)
+        (0..n).map(|i| (from + i) % n).find(|&j| !self.procs[j].done && self.runs_on(j, c))
     }
 
     /// Process `k` is gone: say why, reload it, start it again. Its sockets
@@ -588,8 +684,8 @@ impl Core {
         p.last_fault = why;
         p.proc.teardown(&mut self.net);
         activate(k);
-        let (ctx, proc) = load_app(k);
-        p.ctx = ctx;
+        let (c, proc) = load_app(k);
+        *ctx(k) = c;
         p.proc = proc;
         p.cpu_us = 0;
         if p.proc.is_netd {
@@ -653,8 +749,8 @@ extern "C" fn guest_main() -> ! {
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
-    let cores = arch::start_secondaries(arch::MAX_CORES);
-    println!("ok    smp: {cores} core(s) running (PSCI CPU_ON); secondaries park until the scheduler gives them a container");
+    let ncores = arch::start_secondaries(arch::MAX_CORES, l1_addr(0));
+    println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries wait for a process to own them");
     let mut net = dev.map(netstack::NetStack::new);
     if let Some(n) = net.as_mut() {
         assert!(n.handle_selftest(), "socket handle ownership self-test failed");
@@ -664,13 +760,14 @@ extern "C" fn guest_main() -> ! {
         assert!(netstack::NetStack::udp_selftest(), "UDP self-test failed");
         println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
     }
-    let mut core = Core { net, procs: Vec::new(), cur: 0 };
+    let mut core = Core { net, procs: Vec::new(), cores: cores::CoreTable::new() };
     for k in 0..nproc {
         activate(k);
-        let (ctx, proc) = load_app(k);
-        println!("ok    process {k} loaded at EL0, entry {:#x}", ctx.elr);
+        let (c, proc) = load_app(k);
+        println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
+        *ctx(k) = c;
         let is_netd = proc.is_netd;
-        core.procs.push(Process { ctx, proc, restarts: 0, last_fault: String::new(), cpu_us: 0, slice_start: 0, done: false });
+        core.procs.push(Process { proc, restarts: 0, last_fault: String::new(), cpu_us: 0, slice_start: 0, done: false });
         if is_netd {
             let serves = netd_serves(&core.procs[k].proc);
             if let Some(n) = core.net.as_mut() {
@@ -679,11 +776,86 @@ extern "C" fn guest_main() -> ! {
             }
         }
     }
+    // Placement: each process gets a started secondary core of its own while
+    // there are any; the rest share core 0.
+    for k in 0..nproc {
+        match core.cores.claim_in(1, ncores, k as u8) {
+            Some(c) => println!("ok    smp: {} (process {k}) owns core {c}", core.tag(k)),
+            None => println!("ok    smp: {} (process {k}) shares core 0", core.tag(k)),
+        }
+    }
+    unsafe { *core::ptr::addr_of_mut!(SHARED) = Some(core) };
+    BKL.lock();
+    arch::release_secondaries(secondary);
+    BKL.unlock();
+    run(0)
+}
+
+/// A secondary core, released by core 0: its MMU is already on (with process
+/// 0's tables, whose core half is the same in every process's tables).
+extern "C" fn secondary(c: usize) -> ! {
+    unsafe {
+        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
+        core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64);
+    }
+    gic_cpu_init();
+    run(c)
+}
+
+/// Acknowledge whatever woke an idle core that has no process to enter
+/// (with one, the pending interrupt is taken at EL0 instead).
+fn irq_drain() {
     loop {
-        let k = core.cur;
+        let iar = r32(GICC + 0xc);
+        if iar & 0x3ff >= 1020 {
+            return; // spurious: nothing pending
+        }
+        match (iar & 0x3ff) as usize {
+            VTIMER_IRQ => tick_arm(),
+            NAP_IRQ => unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") },
+            _ => {}
+        }
+        w32(GICC + 0x10, iar);
+    }
+}
+
+/// Core `c`'s scheduler: run the processes placed on it, round robin, and
+/// handle their traps under the lock.
+fn run(c: usize) -> ! {
+    BKL.lock();
+    let mut cur = 0;
+    let mut yielded = None;
+    let mut seen = [false; MAX_PROCS];
+    loop {
+        let core = shared();
+        let Some(k) = core.pick(c, cur) else {
+            BKL.unlock();
+            nap(c);
+            irq_drain();
+            BKL.lock();
+            continue;
+        };
+        if yielded == Some(k) {
+            // It would block and nothing else here can run: sleep until
+            // another core makes progress (or a short nap ends), then retry.
+            BKL.unlock();
+            nap(c);
+            BKL.lock();
+        }
+        yielded = None;
+        cur = k;
+        let core = shared();
+        assert!(c == 0 || core.cores.may_run(c, k as u8), "core {c} about to run process {k}, which does not own it");
         activate(k);
+        if c != 0 && !seen[k] {
+            seen[k] = true;
+            println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
+        }
         core.procs[k].slice_start = arch::now_us();
-        let esr = unsafe { run_user(&mut core.procs[k].ctx) };
+        BKL.unlock();
+        let esr = unsafe { run_user(ctx(k)) };
+        BKL.lock();
+        let core = shared();
         let now = arch::now_us();
         core.procs[k].cpu_us += now - core.procs[k].slice_start;
         if esr == IRQ {
@@ -691,44 +863,45 @@ extern "C" fn guest_main() -> ! {
             if core.procs[k].cpu_us > WATCHDOG_US {
                 core.restart(k, format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000));
             }
-            core.cur = core.next_alive(k); // preemption: round robin
+            cur = k + 1; // preemption: round robin
             continue;
         }
         if esr >> 26 != 0x15 {
-            let why = describe(esr, core.procs[k].ctx.elr);
+            let why = describe(esr, ctx(k).elr);
             core.restart(k, why);
             continue;
         }
         // The immediate of `svc` picks the ABI: #0 is Linux (what musl
         // emits), #1 is the core's own five calls.
         core.procs[k].cpu_us = 0;
+        let x = ctx(k).x;
         let next = if esr & 0xffff == 0 {
-            let Core { net, procs, .. } = &mut core;
-            let p = &mut procs[k];
-            let x = &p.ctx.x;
+            let Core { net, procs, .. } = &mut *core;
             let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
-            match p.proc.syscall(net, x[8], a) {
+            match procs[k].proc.syscall(net, x[8], a) {
                 linux::Out::Ret(r) => Next::Resume(r as u64),
                 linux::Out::Exit(c) => Next::Exit(c),
                 linux::Out::Yield => {
                     // Would block: retry the same `svc` after the others have had a turn.
-                    p.ctx.elr -= 4;
-                    core.cur = core.next_alive(k);
+                    ctx(k).elr -= 4;
+                    cur = k + 1;
+                    yielded = Some(k);
                     continue;
                 }
             }
         } else {
-            let Core { net, procs, .. } = &mut core;
-            let x = procs[k].ctx.x;
+            let Core { net, procs, .. } = &mut *core;
             native_syscall(net, &procs[k], x[8], [x[0], x[1], x[2]])
         };
+        wake_others(c);
         match next {
-            Next::Resume(r) => core.procs[k].ctx.x[0] = r,
+            Next::Resume(r) => ctx(k).x[0] = r,
             Next::Exit(0) => {
                 let tag = core.tag(k);
                 let r = core.procs[k].restarts;
                 core.procs[k].done = true;
-                let Core { net, procs, .. } = &mut core;
+                core.cores.release_owner(k as u8);
+                let Core { net, procs, .. } = &mut *core;
                 procs[k].proc.teardown(net);
                 if core.procs.iter().all(|p| p.done || p.proc.is_netd) {
                     let (i, o) = core.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
@@ -736,7 +909,7 @@ extern "C" fn guest_main() -> ! {
                     arch::exit(0)
                 }
                 println!("core: {tag} exited normally after {r} restarts");
-                core.cur = core.next_alive(k);
+                cur = k + 1;
             }
             Next::Exit(code) => core.restart(k, format!("panicked (exit code {code})")),
         }

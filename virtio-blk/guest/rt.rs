@@ -1,11 +1,47 @@
-//! Unverified guest runtime shared by both guest programs: heap, console,
-//! panic handler. Single CPU, no interrupts, so no locking is needed.
+//! Unverified guest runtime shared by the guest programs: heap, console,
+//! panic handler, and the one spinlock the isolation core uses on several
+//! cores. No interrupt handler ever runs Rust code in the core, so a lock is
+//! never taken re-entrantly on one CPU.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch;
+
+// ------------------------------------------------------------------ lock ----
+
+/// A test-and-set spinlock with backoff (trusted: not proved; it relies on
+/// Arm's acquire/release semantics for `ldaxr`/`stlr`). Not a ticket lock on
+/// purpose: when the host deschedules a waiting vCPU, a ticket lock would
+/// hand the lock to that sleeping vCPU and stall every other core behind it.
+pub struct SpinLock {
+    held: AtomicU32,
+}
+
+impl SpinLock {
+    pub const fn new() -> SpinLock {
+        SpinLock { held: AtomicU32::new(0) }
+    }
+    pub fn lock(&self) {
+        let mut spins = 1u32;
+        loop {
+            if self.held.load(Ordering::Relaxed) == 0
+                && self.held.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            {
+                return;
+            }
+            for _ in 0..spins {
+                core::hint::spin_loop();
+            }
+            spins = (spins * 2).min(1024);
+        }
+    }
+    pub fn unlock(&self) {
+        self.held.store(0, Ordering::Release);
+    }
+}
 
 // ------------------------------------------------------------------ heap ----
 
@@ -13,6 +49,7 @@ use crate::arch;
 /// recycled through one free list per power-of-two class; anything larger is
 /// carved from the top and never reused (only made at startup here).
 pub struct Heap {
+    lock: SpinLock,
     inner: UnsafeCell<HeapInner>,
 }
 
@@ -24,7 +61,7 @@ struct HeapInner {
 const MIN_SHIFT: u32 = 4;
 const CLASSES: usize = 13; // 16 B .. 64 KiB
 
-// SAFETY: one CPU, no interrupt handlers, so never accessed concurrently.
+// SAFETY: every access to `inner` holds `lock`.
 unsafe impl Sync for Heap {}
 
 fn class(l: &Layout) -> Option<usize> {
@@ -35,6 +72,25 @@ fn class(l: &Layout) -> Option<usize> {
 
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        self.lock.lock();
+        let p = self.alloc_locked(l);
+        self.lock.unlock();
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        self.lock.lock();
+        let h = &mut *self.inner.get();
+        if let Some(c) = class(&l) {
+            *(p as *mut usize) = h.free[c];
+            h.free[c] = p as usize;
+        }
+        self.lock.unlock();
+    }
+}
+
+impl Heap {
+    unsafe fn alloc_locked(&self, l: Layout) -> *mut u8 {
         let h = &mut *self.inner.get();
         if h.next == 0 {
             h.next = arch::HEAP.0;
@@ -58,18 +114,10 @@ unsafe impl GlobalAlloc for Heap {
         h.next = start + size;
         start as *mut u8
     }
-
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        let h = &mut *self.inner.get();
-        if let Some(c) = class(&l) {
-            *(p as *mut usize) = h.free[c];
-            h.free[c] = p as usize;
-        }
-    }
 }
 
 #[global_allocator]
-static HEAP: Heap = Heap { inner: UnsafeCell::new(HeapInner { next: 0, free: [0; CLASSES] }) };
+static HEAP: Heap = Heap { lock: SpinLock::new(), inner: UnsafeCell::new(HeapInner { next: 0, free: [0; CLASSES] }) };
 
 // ------------------------------------------------------------ console -----
 

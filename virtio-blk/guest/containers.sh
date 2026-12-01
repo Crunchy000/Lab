@@ -22,7 +22,7 @@ printf 'netd for=1\0' > "$tmp/cmd3"
 pa="${HTTPD_PORT_A:-$((20000 + RANDOM % 10000))}"
 pb="${HTTPD_PORT_B:-$((30000 + RANDOM % 10000))}"
 log="$tmp/serial.log"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M -display none \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel target/aarch64-unknown-none/release/core \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
@@ -89,3 +89,9 @@ wait $qpid || true
 n=$(grep -ac "core: netd panicked" "$log" || true)
 [ "$n" -ge 3 ] || { echo "FAIL  A's netd was not restarted at least 3 times (saw $n)"; exit 1; }
 echo "ok    the core contained $n crashes of A's netd; B's netd and both apps were never restarted"
+if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
+  want=$(( QEMU_SMP - 1 < 4 ? QEMU_SMP - 1 : 4 ))
+  got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
+  [ "$got" -ge "$want" ] || { echo "FAIL  expected $want processes on cores of their own, saw $got"; exit 1; }
+  grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
+fi

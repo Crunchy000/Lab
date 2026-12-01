@@ -14,6 +14,12 @@
 //! * `release_owner`: a container that ends holds no core afterwards and
 //!   every other container's cores are untouched.
 //! * `may_run`: true only for the container that owns the core.
+//! * `claim_in`: grants the first free core in `[lo, hi)` (the cores that
+//!   were actually started), or nothing; never one outside the range or one
+//!   already owned.
+//! * `owner`: the one container a core runs, as the table says.
+//! * `holds_none`: true exactly when a container owns no core (such
+//!   containers share the boot core).
 
 #![allow(unused_imports)]
 
@@ -117,6 +123,76 @@ impl CoreTable {
             i += 1;
         }
         None
+    }
+
+    /// Give `owner` the first free core in `[lo, hi)`, or nothing.
+    pub fn claim_in(&mut self, lo: usize, hi: usize, owner: u8) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            match r {
+                Some(c) => lo <= c < hi && c < MAX_CORES && final(self).held(c as int, owner)
+                    && old(self).e@[c as int] is None
+                    && (forall|k: int| k != c as int ==> final(self).e@[k] == old(self).e@[k]),
+                None => final(self).e@ == old(self).e@
+                    && forall|k: int| lo <= k < hi && k < MAX_CORES ==> old(self).e@[k] is Some,
+            },
+    {
+        let mut i: usize = lo;
+        while i < hi && i < self.e.len()
+            invariant
+                lo <= i,
+                self.wf(),
+                self.e@ == old(self).e@,
+                forall|j: int| lo <= j < i && j < MAX_CORES ==> self.e@[j] is Some,
+            decreases self.e.len() - i,
+        {
+            if self.e[i].is_none() {
+                let c = i;
+                self.e.set(c, Some(owner));
+                return Some(c);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Which container runs on `core`, if any.
+    pub fn owner(&self, core: usize) -> (r: Option<u8>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                Some(o) => self.held(core as int, o),
+                None => forall|o: u8| !self.held(core as int, o),
+            },
+    {
+        if core < self.e.len() { self.e[core] } else { None }
+    }
+
+    /// Does `owner` hold no core at all?
+    pub fn holds_none(&self, owner: u8) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == forall|c: int| !self.held(c, owner),
+    {
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                self.wf(),
+                forall|j: int| 0 <= j < i ==> self.e@[j] != Some(owner),
+            decreases self.e.len() - i,
+        {
+            if self.e[i] == Some(owner) {
+                assert(self.held(i as int, owner));
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// A container ended: every core it held is free, every other container's stays.

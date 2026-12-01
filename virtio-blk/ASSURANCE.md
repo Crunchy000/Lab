@@ -27,10 +27,11 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **ARP and TCP routing.** An ARP request for our address is answered from bytes proven to be inside the frame; a TCP frame is routed by a destination port read from bytes proven to be inside a whole (unfragmented) packet with a valid IPv4 header and a TCP header that fits, so a frame reaches only the TCP server of the process that owns the port | `src/ip.rs`: `parse_arp`, `arp_reply`, `parse_tcp_route` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 | **Cores are exclusive (SMP groundwork).** A container owns whole cores; a core is never granted to a second container; a thread may be placed only on a core its container owns; a container that ends frees exactly its own cores | `cores.rs`: `claim`, `claim_any`, `may_run`, `release_owner` |
+| **Placement on cores.** A process is given only a started secondary core that nobody owns (`claim_in` over `[1, started)`); a secondary runs only the one process the table names as its owner, and checks `may_run` before every entry to EL0; core 0 runs exactly the processes that own no core | `cores.rs`: `claim_in`, `owner`, `holds_none`, `may_run` |
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 99 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 103 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -54,6 +55,7 @@ does.
 | At boot the core builds a UDP frame, parses it back, and checks that flipping any single bit covered by a checksum makes it refuse the frame (the checksum *algorithm* is tested here, not proven) | the "udp:" line of every guest run |
 | TCP runs in its own process: the core contains no TCP code, the whole web, two-process and TLS suites pass through it, and when `netd` is made to crash every 4 s the core restarts it each time, replays the listening sockets, and the app is never disturbed | `guest/netd.sh`, `web.sh`, `procs.sh`, `tls.sh` |
 | With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
+| **One process per core.** Under `-smp 4` the web app runs on core 1 and its `netd` on core 2, each core with its MMU on and that process's own page tables; a panic, a read of core memory and a hang (caught by that core's own timer) are each contained and restarted on that core. Under `-smp 4` the two-container test places three processes on cores of their own and the fourth on core 0, and B is still never disturbed | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
 ## Trusted (not proven)
@@ -64,6 +66,20 @@ does.
 * The scheduler, the context switch, the code that installs the tables and
   switches `TTBR0`, and exception-vector assembly. The tables are proven; the
   code that loads them is not.
+* **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in
+  assembly), the spinlock, the sleep-and-wake of idle cores (WFI, a
+  physical-timer nap and a wake interrupt between cores), and the rule that a core holds the one big
+  lock whenever it is in the core and never while its process runs at EL0, are
+  tested, not proven, and not litmus-checked against Arm's memory model yet.
+  Which process a core may run is proven (above); that the lock is taken
+  around every use of shared state is checked by review and tests only. Cache
+  maintenance assumes QEMU's coherent model: on real hardware the I-cache and
+  D-cache steps around loading an image would need another look.
+* **Watchdog under an oversubscribed host.** The watchdog counts time spent
+  at EL0, measured on the wall clock; if the host deschedules a vCPU (more
+  QEMU cores than host CPUs) that time is counted too. Under QEMU we run at
+  most as many cores as the host has CPUs; beyond that, throughput also
+  collapses (lock holders get descheduled).
 * **TCP is not in the core.** It runs in `netd`, an ordinary process at EL0
   (smoltcp, `guest/linux/netd`), one per container if you start one for each
   (`netd for=0`); the core binary contains no TCP code. The core keeps a small

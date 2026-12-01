@@ -44,30 +44,75 @@ core::arch::global_asm!(
     .section .text.boot, "ax"
     .global _secondary
 _secondary:
-    // PSCI CPU_ON enters here with the MMU off, x0 = the context id we passed (the core number).
+    // PSCI CPU_ON enters here with the MMU off and x0 = the context id we
+    // passed: 0, or the page table (TTBR0) to turn the MMU on with before
+    // touching any memory, with the same MAIR/TCR/SCTLR settings as core 0.
     mov     x19, x0
+    mrs     x20, mpidr_el1
+    and     x20, x20, #0xff
+    msr     tpidr_el1, x20       // this core's number, for per-core state
     mov     x1, #(3 << 20)
     msr     cpacr_el1, x1
     isb
-    ldr     x1, =SEC_STACKS
-    add     x2, x19, #1
+    cbz     x19, 2f
+    mov     x1, #0xff00          // attr0 Device-nGnRnE, attr1 Normal write-back
+    msr     mair_el1, x1
+    ldr     x1, =0x803520        // 4 GiB VA, 4K granule, inner-shareable WB walks, EPD1
+    msr     tcr_el1, x1
+    msr     ttbr0_el1, x19
+    dsb     ish
+    tlbi    vmalle1
+    dsb     ish
+    isb
+    mrs     x1, sctlr_el1
+    orr     x1, x1, #1           // M
+    orr     x1, x1, #(1 << 2)    // C
+    orr     x1, x1, #(1 << 12)   // I
+    bic     x1, x1, #(1 << 19)   // WXN off (policy set per page)
+    bic     x1, x1, #(1 << 1)    // A off
+    msr     sctlr_el1, x1
+    isb
+2:  ldr     x1, =SEC_STACKS
+    add     x2, x20, #1
     lsl     x2, x2, #14          // (n + 1) * 16 KiB: the top of this core's stack
     add     sp, x1, x2
-    mov     x0, x19
+    mov     x0, x20
     bl      secondary_main
 1:  wfe
     b       1b
 "#
 );
 
+/// Where a started secondary goes once core 0 releases it (0: park forever).
+static SECONDARY_ENTRY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 #[no_mangle]
 extern "C" fn secondary_main(n: u64) -> ! {
+    use core::sync::atomic::Ordering::SeqCst;
     if (n as usize) < MAX_CORES {
-        CORE_UP[n as usize].store(true, core::sync::atomic::Ordering::SeqCst);
+        CORE_UP[n as usize].store(true, SeqCst);
     }
     loop {
-        unsafe { core::arch::asm!("wfe") };
+        let f = SECONDARY_ENTRY.load(SeqCst);
+        if f != 0 && (n as usize) < MAX_CORES {
+            let f: extern "C" fn(usize) -> ! = unsafe { core::mem::transmute(f) };
+            f(n as usize)
+        }
+        core::hint::spin_loop();
     }
+}
+
+/// Send every parked secondary to `f(core number)`.
+pub fn release_secondaries(f: extern "C" fn(usize) -> !) {
+    SECONDARY_ENTRY.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    unsafe { core::arch::asm!("dsb ish", "sev") };
+}
+
+/// This core's number (0 for the boot core).
+pub fn core_id() -> usize {
+    let t: u64;
+    unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) t, options(nomem, nostack)) };
+    t as usize
 }
 
 extern "C" {
@@ -77,7 +122,7 @@ extern "C" {
 /// PSCI CPU_ON (SMC64 function id 0xC4000003) over the hvc conduit QEMU's
 /// `virt` machine uses for a guest booted without firmware at EL1.
 /// Returns the PSCI status (0 = success).
-pub fn cpu_on(n: u64) -> i64 {
+pub fn cpu_on(n: u64, ttbr: u64) -> i64 {
     let r: i64;
     unsafe {
         core::arch::asm!(
@@ -85,7 +130,7 @@ pub fn cpu_on(n: u64) -> i64 {
             inout("x0") 0xC400_0003u64 as i64 => r,
             in("x1") n,                       // target MPIDR (Aff0 = core number on virt)
             in("x2") _secondary as usize as u64,
-            in("x3") n,                       // context id: handed back in x0
+            in("x3") ttbr,                    // context id: handed back in x0
             options(nostack),
         );
     }
@@ -93,12 +138,14 @@ pub fn cpu_on(n: u64) -> i64 {
 }
 
 /// Start cores `1..n` and wait (bounded) until each says it is running.
-/// Returns how many are up, counting core 0.
-pub fn start_secondaries(n: usize) -> usize {
+/// With `ttbr` non-zero each turns its MMU on with that table first.
+/// Returns how many are up, counting core 0; they are always `0..up`.
+pub fn start_secondaries(n: usize, ttbr: u64) -> usize {
     let n = n.min(MAX_CORES);
+    unsafe { core::arch::asm!("msr tpidr_el1, xzr") }; // core 0
     let mut up = 1;
     for c in 1..n {
-        if cpu_on(c as u64) != 0 {
+        if up != c || cpu_on(c as u64, ttbr) != 0 {
             continue;
         }
         let t0 = now_us();
