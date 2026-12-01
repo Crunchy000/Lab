@@ -10,7 +10,7 @@ it, edit `assurance.toml` and run
 flowchart TB
   subgraph el0["EL0: containers (untrusted)"]
     direction TB
-      apps["Container apps (tokio, hyper, std)"]:::contained
+      apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
       netd["netd: TCP (smoltcp), one per container"]:::contained
       tls["TLS (rustls)"]:::contained
   end
@@ -78,7 +78,7 @@ flowchart TB
 
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
-| Container apps (tokio, hyper, std) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
+| Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); ICMP, IP fragments, ARP, TCP routing |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
