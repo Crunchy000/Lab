@@ -133,6 +133,11 @@ extern "C" {
     /// synchronous exception (syscall or fault), or `IRQ`.
     fn run_user(ctx: *mut Ctx) -> u64;
     static vectors: u8;
+    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py.
+    fn mmu_enable(ttbr: u64, mair: u64, tcr: u64);
+    fn ttbr_switch(ttbr: u64);
+    fn tlb_inval_page(page: u64);
+    fn tlb_inval_all();
 }
 
 core::arch::global_asm!(include_str!("asm/el0.S"));
@@ -195,16 +200,13 @@ fn install(k: usize, lo: u64, hi: u64) {
         for i in lo..hi {
             core::ptr::write_volatile(t.add(i as usize), pm.l3[i as usize]);
         }
-        core::arch::asm!("dsb ishst");
         if hi - lo > 64 {
-            core::arch::asm!("tlbi vmalle1is");
+            tlb_inval_all();
         } else {
             for i in lo..hi {
-                let va = mmu::APP_START + i * 4096;
-                core::arch::asm!("tlbi vaae1is, {}", in(reg) va >> 12);
+                tlb_inval_page((mmu::APP_START + i * 4096) >> 12);
             }
         }
-        core::arch::asm!("dsb ish", "isb");
     }
 }
 
@@ -253,28 +255,7 @@ fn mmu_on(nproc: usize) {
     for k in 0..nproc {
         build_tables(k);
     }
-    unsafe {
-        let mair: u64 = 0xff << 8; // attr0 Device-nGnRnE, attr1 Normal write-back
-        let tcr: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23); // 4 GiB VA, 4K, EPD1
-        core::arch::asm!(
-            "msr mair_el1, {mair}",
-            "msr tcr_el1, {tcr}",
-            "msr ttbr0_el1, {ttbr}",
-            "dsb ish",
-            "tlbi vmalle1",
-            "dsb ish",
-            "isb",
-            "mrs {t}, sctlr_el1",
-            "orr {t}, {t}, #1",          // M
-            "orr {t}, {t}, #(1 << 2)",   // C
-            "orr {t}, {t}, #(1 << 12)",  // I
-            "bic {t}, {t}, #(1 << 19)",  // WXN off (policy set per page)
-            "bic {t}, {t}, #(1 << 1)",   // A off
-            "msr sctlr_el1, {t}",
-            "isb",
-            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) l1_addr(0), t = out(reg) _,
-        );
-    }
+    unsafe { mmu_enable(l1_addr(0), mmu::MAIR_EL1, mmu::TCR_EL1) };
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
@@ -317,16 +298,7 @@ fn activate(k: usize) {
     if me.load(Ordering::Relaxed) == k {
         return;
     }
-    unsafe {
-        core::arch::asm!(
-            "msr ttbr0_el1, {ttbr}",
-            "isb",
-            "tlbi vmalle1",
-            "dsb ish",
-            "isb",
-            ttbr = in(reg) l1_addr(k),
-        );
-    }
+    unsafe { ttbr_switch(l1_addr(k)) };
     me.store(k, Ordering::Relaxed);
 }
 

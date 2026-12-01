@@ -15,6 +15,7 @@ static mut SEC_STACKS: [[u8; SEC_STACK]; MAX_CORES] = [[0; SEC_STACK]; MAX_CORES
 pub static CORE_UP: [core::sync::atomic::AtomicBool; MAX_CORES] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CORES];
 
 core::arch::global_asm!(include_str!("../asm/secondary.S"));
+core::arch::global_asm!(include_str!("../asm/mmu.S"));
 
 /// Where a started secondary goes once core 0 releases it (0: park forever).
 static SECONDARY_ENTRY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

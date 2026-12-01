@@ -39,6 +39,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 | **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
+| **MMU enable, table switch, TLB invalidation.** `mmu_enable` writes exactly `MAIR_EL1`, `TCR_EL1` and `TTBR0_EL1` with the values Verus shows decode to what `mmu::walk` assumes (`lemma_sysregs`), then runs `dsb ish; tlbi vmalle1; dsb ish; isb` before the one write to `SCTLR_EL1`, which sets exactly M, C and I and clears exactly WXN and A. `ttbr_switch` writes `TTBR0_EL1` then flushes this core's TLB. `tlb_inval_page` and `tlb_inval_all` order the table stores before a broadcast invalidation and wait for it. Each returns to its caller, changes no register but the scratch `x3`, touches no memory. Core 0 and every secondary core call the same routine | `tests/mmu_asm_proof.py` (every instruction nopped in turn must fail the proof); `src/mmu.rs`: `lemma_sysregs` |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 | **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
 
@@ -82,8 +83,9 @@ does.
   `mremap`, `brk` and the loader ask for is unverified Linux glue
   (`guest/linux.rs`, `guest/core.rs`); whatever it asks, the verified map
   keeps W^X and keeps every page inside the process's region. Copying the
-  map's descriptors into the installed level-3 tables and the TLB
-  invalidation after a change (`install` in `guest/core.rs`) are trusted.
+  map's descriptors into the installed level-3 tables (`install` in
+  `guest/core.rs`), and calling the TLB routine after it, are trusted; the
+  routines themselves are proven (above).
 * **Arm's Sail model and Isla** (the reference the assembly check relies on),
   and the scope of that check: it runs with the MMU off, so how the hardware
   translates an address is not part of it (that is the page-table walk item
@@ -100,12 +102,15 @@ does.
   back, wipe or reload memory only when `quiet`), that a thread's saved
   registers are touched only by the core it is on or under the lock, and
   that the other cores are interrupted when a container is killed. A TLB
-  invalidation after a page-map change is broadcast to every core (`tlbi
-  ...is` then `dsb ish`), and the lock keeps the core from changing a map
-  while it copies to or from that container; this is tested, not proven.
-* The scheduler, and the code that installs the tables and switches `TTBR0`
-  (turning the MMU on, the TLB flush). The tables are proven; the code that
-  loads them is not. The EL0 entry/exit assembly is proven (above), against
+  invalidation after a page-map change is broadcast to every core (the
+  routine is proven on the binary, above); that it stops a thread already
+  running on another core is tested, not proven. The lock keeps the core
+  from changing a map while it copies to or from that container.
+* The scheduler, and the Rust that decides when to install tables and switch
+  `TTBR0` (which table address it passes, that it stores before it
+  invalidates). The routines that turn the MMU on, switch `TTBR0` and
+  invalidate the TLB are proven on the binary (above); that the sequence is
+  enough on real hardware, rather than on QEMU, rests on Arm ARM D8.14. The EL0 entry/exit assembly is proven (above), against
   instruction semantics written by hand in `asm_proof.py`, which are checked
   against Arm's Sail model (below).
 * **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in

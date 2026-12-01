@@ -38,6 +38,7 @@ jobs:
           pip install capstone z3-solver
           (cd guest && cargo build --release --features isolation --bin core -q)
           python3 tests/asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
+          python3 tests/mmu_asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
 
       - name: Cache Isla and the Arm Sail model
         id: isla-cache
