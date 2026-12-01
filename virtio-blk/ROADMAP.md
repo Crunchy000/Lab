@@ -18,7 +18,7 @@ rough order. Tick an item when it lands.
 - [x] Zero-on-transfer for chunks: a chunk is handed over only once wiped (verified in `chunks.rs`); every process region comes from the table and is wiped at boot and on each restart (`guest/web.sh` checks a marker is gone)
 - [x] Secondary cores start via PSCI under `-smp 4` and park (`QEMU_SMP=4 guest/web.sh`)
 - [x] One process per core: each started secondary turns its MMU on, owns one process (verified placement in `cores.rs`) and runs it at EL0 with that process's tables; leftovers share core 0; shared core state behind one lock; idle cores sleep until woken (`QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh`)
-- [ ] Per-container page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise` (partial unmap, W^X, zero on reuse)
+- [x] Per-process page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`: 4 KiB pages, level-3 tables, W^X by construction, partial unmap, zero on reuse (verified `PageMap` in `mmu.rs`; `guest/web.sh`). Moving memory chunks between containers on demand is still to do
 - [ ] Wait queues and timers instead of retry-polling
 - [ ] EEVDF-style fair share inside a container's cores
 - [ ] Threads: `clone`, futex, per-thread context; TLB shootdown (`tlbi ...is` + barriers) proved before reuse of a frame

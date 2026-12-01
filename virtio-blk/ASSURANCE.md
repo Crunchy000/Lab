@@ -13,8 +13,9 @@ under QEMU and checked from the host; "trusted" means assumed.
 | The regions of two different processes never overlap, and every region lies above the core's memory and inside the addressable range | `lemma_procs_disjoint`, `lemma_proc_region_ok` |
 | **With process p's tables, nothing EL0 can read, write or execute is in the region of another process q, in the core, or in the device window** | `lemma_no_cross_process` |
 | The core never executes app memory (no return-to-user attacks), and device memory is never executable | `isolated` |
-| Every pointer and length an app passes to the core is checked against its region before the core touches memory; a length that wraps is refused; an ELF segment outside the region is refused | `src/sys.rs`: `user_range`, `read_user`, `write_user`, `clear_user`, `load_segment` |
-| What the core touches on an app's behalf, the app could touch itself (no confused deputy) | `lemma_app_rw` |
+| **Page map (W^X).** Inside its window each 4 KiB page is exactly what the process's page map says: unmapped pages fault; mapped pages land on that page of its own region with read-only, read-write or read-execute access; no page is ever writable and executable. Unmapping or changing a page always updates its level-3 descriptor | `src/mmu.rs`: `PageMap` (`wf`, `set`, `range_ok`), `lemma_page`, `lemma_isolated` |
+| Every pointer and length an app passes to the core is checked against its page map before the core touches memory: the core reads only pages the app can read and writes only pages the app can write; a length that wraps is refused; a buffer that runs into an unmapped or read-only page is refused | `src/sys.rs`: `read_user`, `write_user`, `clear_user`, `load_segment`; `PageMap::range_ok` |
+| What the core touches on an app's behalf, the app could touch itself (no confused deputy) | `lemma_range` |
 | The virtio queues are memory safe: no descriptor is reused while the device owns it, chains are well formed, a hostile device's used-ring entries are refused | `src/virtq.rs` |
 | The virtio 1.2 initialisation sequence is followed in order; the device is only used after DRIVER_OK | `src/hw.rs`, `src/blk.rs`, `src/net.rs`, `src/rng.rs` |
 | The entropy device only ever writes inside the buffer it was given, and a length it makes up is rejected | `src/rng.rs` |
@@ -35,7 +36,7 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 | **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 112 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 119 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -60,6 +61,7 @@ does.
 | TCP runs in its own process: the core contains no TCP code, the whole web, two-process and TLS suites pass through it, and when `netd` is made to crash every 4 s the core restarts it each time, replays the listening sockets, and the app is never disturbed | `guest/netd.sh`, `web.sh`, `procs.sh`, `tls.sh` |
 | With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
 | **One process per core.** Under `-smp 4` the web app runs on core 1 and its `netd` on core 2, each core with its MMU on and that process's own page tables; a panic, a read of core memory and a hang (caught by that core's own timer) are each contained and restarted on that core. Under `-smp 4` the two-container test places three processes on cores of their own and the fourth on core 0, and B is still never disturbed | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
+| The page map from inside a tokio app: partial `munmap`, `mprotect` to read-only, `mmap`/`mprotect` asking for write+execute refused (`EACCES`), the core refusing to read an unmapped page or write a read-only one on the app's behalf (`EFAULT`), reused pages reading as zero; a read of an unmapped page, a write to a read-only page and a jump into a writable page each fault and are restarted | `guest/web.sh` |
 | A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
@@ -68,6 +70,12 @@ does.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.
+* **Page-map glue.** Which pages `mmap`, `munmap`, `mprotect`, `madvise`,
+  `mremap`, `brk` and the loader ask for is unverified Linux glue
+  (`guest/linux.rs`, `guest/core.rs`); whatever it asks, the verified map
+  keeps W^X and keeps every page inside the process's region. Copying the
+  map's descriptors into the installed level-3 tables and the TLB
+  invalidation after a change (`install` in `guest/core.rs`) are trusted.
 * **Arm's Sail model and Isla** (the reference the assembly check relies on),
   and the scope of that check: it runs with the MMU off, so how the hardware
   translates an address is not part of it (that is the page-table walk item

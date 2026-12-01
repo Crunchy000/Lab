@@ -115,11 +115,11 @@ fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
     if addr == 0 {
         return true;
     }
-    let Some(l) = sys::read_user(lenp, 4) else { return false };
+    let Some(l) = sys::read_user(crate::cur_pm(), lenp, 4) else { return false };
     let cap = u32::from_le_bytes(l[..4].try_into().unwrap()) as u64;
     let sa = sockaddr(ip, port);
     let n = cap.min(16);
-    sys::write_user(addr, n, &sa[..n as usize]) && sys::write_user(lenp, 4, &16u32.to_le_bytes())
+    sys::write_user(crate::cur_pm(), addr, n, &sa[..n as usize]) && sys::write_user(crate::cur_pm(), lenp, 4, &16u32.to_le_bytes())
 }
 
 fn poll_stack(n: &mut NetStack) {
@@ -131,7 +131,7 @@ fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
     if len < 16 {
         return Err(-EINVAL);
     }
-    let Some(b) = sys::read_user(addr, 16) else { return Err(-EFAULT) };
+    let Some(b) = sys::read_user(crate::cur_pm(), addr, 16) else { return Err(-EFAULT) };
     if u16::from_le_bytes([b[0], b[1]]) != 2 {
         return Err(-EAFNOSUPPORT);
     }
@@ -236,7 +236,7 @@ impl Fds {
         if len < 16 {
             return -EINVAL;
         }
-        let Some(b) = sys::read_user(addr, 16) else { return -EFAULT };
+        let Some(b) = sys::read_user(crate::cur_pm(), addr, 16) else { return -EFAULT };
         if u16::from_le_bytes([b[0], b[1]]) != 2 {
             return -EAFNOSUPPORT;
         }
@@ -350,10 +350,10 @@ impl Fds {
             };
             if let Some(i) = ready {
                 // Make sure there is room for the reply before taking the connection.
-                if addr != 0 && !sys::user_range(addr, 16) {
+                if addr != 0 && !crate::user_can(addr, 16, true) {
                     return -EFAULT;
                 }
-                if addr != 0 && !sys::user_range(lenp, 4) {
+                if addr != 0 && !crate::user_can(lenp, 4, true) {
                     return -EFAULT;
                 }
                 let streams = self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })).count();
@@ -435,7 +435,7 @@ impl Fds {
             return -EBADF;
         }
         if level == 1 && opt == 4 && val != 0 {
-            if !(sys::write_user(val, 4, &0u32.to_le_bytes()) && sys::write_user(lenp, 4, &4u32.to_le_bytes())) {
+            if !(sys::write_user(crate::cur_pm(), val, 4, &0u32.to_le_bytes()) && sys::write_user(crate::cur_pm(), lenp, 4, &4u32.to_le_bytes())) {
                 return -EFAULT;
             }
         }
@@ -455,7 +455,7 @@ impl Fds {
             return 0;
         }
         // The whole range must be app memory before any byte is consumed.
-        if !sys::user_range(buf, len) {
+        if !crate::user_can(buf, len, true) {
             return -EFAULT;
         }
         let len = len.min(IO_MAX);
@@ -477,7 +477,7 @@ impl Fds {
                         let mut v = vec![0u8; rq.min(len as usize)];
                         let k = s.recv_slice(&mut v);
                         *seen_rq = s.recv_queue();
-                        let ok = sys::write_user(buf, k as u64, &v[..k]);
+                        let ok = sys::write_user(crate::cur_pm(), buf, k as u64, &v[..k]);
                         debug_assert!(ok);
                         poll(net); // window update
                         return k as i64;
@@ -495,7 +495,7 @@ impl Fds {
                         let c = *count;
                         *count = 0;
                         *seen = false;
-                        return if sys::write_user(buf, 8, &c.to_le_bytes()) { 8 } else { -EFAULT };
+                        return if sys::write_user(crate::cur_pm(), buf, 8, &c.to_le_bytes()) { 8 } else { -EFAULT };
                     }
                     return -EAGAIN; // one thread: nothing could ever fill it
                 }
@@ -517,7 +517,7 @@ impl Fds {
         if len == 0 {
             return 0;
         }
-        if !sys::user_range(buf, len) {
+        if !crate::user_can(buf, len, false) {
             return -EFAULT;
         }
         let len = len.min(IO_MAX);
@@ -540,7 +540,7 @@ impl Fds {
                     let room = s.send_capacity() - s.send_queue();
                     if room > 0 {
                         let n = (len as usize).min(room);
-                        let Some(v) = sys::read_user(buf, n as u64) else { return -EFAULT };
+                        let Some(v) = sys::read_user(crate::cur_pm(), buf, n as u64) else { return -EFAULT };
                         let k = s.send_slice(&v);
                         if (k as u64) < len {
                             *out_armed = true; // buffer full: report writable again when it drains
@@ -554,7 +554,7 @@ impl Fds {
                     if len != 8 {
                         return -EINVAL;
                     }
-                    let Some(b) = sys::read_user(buf, 8) else { return -EFAULT };
+                    let Some(b) = sys::read_user(crate::cur_pm(), buf, 8) else { return -EFAULT };
                     let v = u64::from_le_bytes(b[..8].try_into().unwrap());
                     if v == u64::MAX {
                         return -EINVAL;
@@ -578,7 +578,7 @@ impl Fds {
         if cnt > 64 {
             return -EINVAL;
         }
-        let Some(v) = sys::read_user(iov, cnt * 16) else { return -EFAULT };
+        let Some(v) = sys::read_user(crate::cur_pm(), iov, cnt * 16) else { return -EFAULT };
         let mut total = 0i64;
         for e in v.chunks(16) {
             let base = u64::from_le_bytes(e[..8].try_into().unwrap());
@@ -598,7 +598,7 @@ impl Fds {
 
     /// sendmsg/recvmsg: only the iovec part of `msghdr` is used.
     pub fn msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, flags: u64, write: bool) -> i64 {
-        let Some(h) = sys::read_user(msg, 56) else { return -EFAULT };
+        let Some(h) = sys::read_user(crate::cur_pm(), msg, 56) else { return -EFAULT };
         if matches!(self.get(fd).map(|f| &f.kind), Some(Kind::Udp { .. })) {
             return self.udp_msg(net, fd, msg, &h, flags, write);
         }
@@ -653,7 +653,7 @@ impl Fds {
         if len > crate::udp::MAX_UDP_PAYLOAD as u64 {
             return Some(-EMSGSIZE);
         }
-        let Some(data) = sys::read_user(buf, len) else { return Some(-EFAULT) };
+        let Some(data) = sys::read_user(crate::cur_pm(), buf, len) else { return Some(-EFAULT) };
         self.udp_transmit(net, fd, to, &data)
     }
 
@@ -667,7 +667,7 @@ impl Fds {
             poll_stack(n);
             if let Some((ip, port, data)) = n.udp_recv(h, owner) {
                 let k = data.len().min(len as usize);
-                if !sys::write_user(buf, k as u64, &data[..k]) || !put_sockaddr(addr, lenp, ip, port) {
+                if !sys::write_user(crate::cur_pm(), buf, k as u64, &data[..k]) || !put_sockaddr(addr, lenp, ip, port) {
                     return Some(-EFAULT);
                 }
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
@@ -702,7 +702,7 @@ impl Fds {
         if self.udp_handle(fd).is_none() {
             return self.read(net, fd, buf, len, flags & 0x40 != 0);
         }
-        if len > 0 && !sys::user_range(buf, len) {
+        if len > 0 && !crate::user_can(buf, len, true) {
             return -EFAULT;
         }
         self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap()
@@ -733,7 +733,7 @@ impl Fds {
         if cnt > 64 {
             return -EINVAL;
         }
-        let Some(v) = sys::read_user(iov, cnt * 16) else { return -EFAULT };
+        let Some(v) = sys::read_user(crate::cur_pm(), iov, cnt * 16) else { return -EFAULT };
         let segs: Vec<(u64, u64)> = v
             .chunks(16)
             .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..].try_into().unwrap())))
@@ -752,7 +752,7 @@ impl Fds {
                 if data.len() as u64 + l > crate::udp::MAX_UDP_PAYLOAD as u64 {
                     return -EMSGSIZE;
                 }
-                let Some(b) = sys::read_user(base, l) else { return -EFAULT };
+                let Some(b) = sys::read_user(crate::cur_pm(), base, l) else { return -EFAULT };
                 data.extend_from_slice(&b);
             }
             return self.udp_transmit(net, fd, to, &data).unwrap();
@@ -760,7 +760,7 @@ impl Fds {
         let Some(hd) = self.udp_handle(fd) else { return -EBADF };
         let nonblock = flags & 0x40 != 0 || self.get(fd).is_some_and(|f| f.nonblock);
         for &(base, l) in &segs {
-            if l > 0 && !sys::user_range(base, l) {
+            if l > 0 && !crate::user_can(base, l, true) {
                 return -EFAULT;
             }
         }
@@ -771,7 +771,7 @@ impl Fds {
                 let mut off = 0usize;
                 for &(base, l) in &segs {
                     let k = (data.len() - off).min(l as usize);
-                    if k > 0 && !sys::write_user(base, k as u64, &data[off..off + k]) {
+                    if k > 0 && !sys::write_user(crate::cur_pm(), base, k as u64, &data[off..off + k]) {
                         return -EFAULT;
                     }
                     off += k;
@@ -781,12 +781,12 @@ impl Fds {
                 }
                 let mut ok = true;
                 if name != 0 && namelen >= 16 {
-                    ok &= sys::write_user(name, 16, &sockaddr(ip, port)) && sys::write_user(msg + 8, 4, &16u32.to_le_bytes());
+                    ok &= sys::write_user(crate::cur_pm(), name, 16, &sockaddr(ip, port)) && sys::write_user(crate::cur_pm(), msg + 8, 4, &16u32.to_le_bytes());
                 } else {
-                    ok &= sys::write_user(msg + 8, 4, &0u32.to_le_bytes());
+                    ok &= sys::write_user(crate::cur_pm(), msg + 8, 4, &0u32.to_le_bytes());
                 }
                 let trunc: u32 = if off < data.len() { 0x20 } else { 0 };
-                ok &= sys::write_user(msg + 40, 8, &0u64.to_le_bytes()) && sys::write_user(msg + 48, 4, &trunc.to_le_bytes());
+                ok &= sys::write_user(crate::cur_pm(), msg + 40, 8, &0u64.to_le_bytes()) && sys::write_user(crate::cur_pm(), msg + 48, 4, &trunc.to_le_bytes());
                 return if ok { off as i64 } else { -EFAULT };
             }
             if nonblock {
@@ -814,7 +814,7 @@ impl Fds {
     }
 
     pub fn fionbio(&mut self, fd: i64, arg: u64) -> i64 {
-        let Some(b) = sys::read_user(arg, 4) else { return -EFAULT };
+        let Some(b) = sys::read_user(crate::cur_pm(), arg, 4) else { return -EFAULT };
         match self.get(fd) {
             Some(f) => {
                 f.nonblock = b[..4] != [0; 4];
@@ -863,7 +863,7 @@ impl Fds {
         let (events, data) = if op == 2 {
             (0, 0)
         } else {
-            let Some(b) = sys::read_user(ev, 16) else { return -EFAULT };
+            let Some(b) = sys::read_user(crate::cur_pm(), ev, 16) else { return -EFAULT };
             (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
         };
         if !target_ok {
@@ -975,7 +975,7 @@ impl Fds {
             return -EINVAL;
         }
         let max = max.min(64); // fewer than asked for is always allowed
-        if !sys::user_range(evp, max * 16) {
+        if !crate::user_can(evp, max.saturating_mul(16), true) {
             return -EFAULT;
         }
         // Asleep already? Keep the deadline from the first call.
@@ -1006,7 +1006,7 @@ impl Fds {
             }
             if !out.is_empty() {
                 self.waiting = None;
-                return if sys::write_user(evp, out.len() as u64, &out) { (out.len() / 16) as i64 } else { -EFAULT };
+                return if sys::write_user(crate::cur_pm(), evp, out.len() as u64, &out) { (out.len() / 16) as i64 } else { -EFAULT };
             }
             if timeout_ms == 0 || (deadline != u64::MAX && arch::now_us() >= deadline) {
                 self.waiting = None;
@@ -1032,7 +1032,7 @@ fn user_path(addr: u64) -> Result<String, i64> {
         return Err(-EFAULT);
     }
     let n = PATH_MAX.min(APP_END - addr);
-    let b = sys::read_user(addr, n).ok_or(-EFAULT)?;
+    let b = sys::read_user(crate::cur_pm(), addr, n).ok_or(-EFAULT)?;
     let end = b.iter().position(|&c| c == 0).ok_or(-ENAMETOOLONG)?;
     let s = core::str::from_utf8(&b[..end]).map_err(|_| -EINVAL)?;
     Ok(vfs::normalize(s))
@@ -1078,7 +1078,7 @@ impl Fds {
                     if !*w {
                         return Some(-EBADF);
                     }
-                    let Some(data) = sys::read_user(buf, len) else { return Some(-EFAULT) };
+                    let Some(data) = sys::read_user(crate::cur_pm(), buf, len) else { return Some(-EFAULT) };
                     let off = match at {
                         Some(o) => o,
                         None if *append => vfs.stat(path).map_or(0, |s| s.size),
@@ -1099,7 +1099,7 @@ impl Fds {
                     }
                     let off = at.unwrap_or(*pos);
                     let Some(data) = vfs.read(path, off, len as usize) else { return Some(-ENOENT) };
-                    if !sys::write_user(buf, len, &data) {
+                    if !sys::write_user(crate::cur_pm(), buf, len, &data) {
                         return Some(-EFAULT);
                     }
                     if at.is_none() {
@@ -1113,7 +1113,7 @@ impl Fds {
     }
 
     pub fn pio(&mut self, fd: i64, buf: u64, len: u64, off: u64, write: bool) -> i64 {
-        if !sys::user_range(buf, len) {
+        if !crate::user_can(buf, len, !write) {
             return -EFAULT;
         }
         match self.file_io(fd, buf, len.min(IO_MAX), write, Some(off)) {
@@ -1168,7 +1168,7 @@ impl Fds {
             Some(_) => (false, 0, String::from("/dev/socket")),
             None => return -EBADF,
         };
-        if sys::write_user(out, 128, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
+        if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
     }
 
     pub fn statat(&mut self, path: u64, out: u64) -> i64 {
@@ -1178,14 +1178,14 @@ impl Fds {
         };
         match self.vfs.stat(&p) {
             Some(s) => {
-                if sys::write_user(out, 128, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
+                if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
             }
             None => -ENOENT,
         }
     }
 
     pub fn getdents(&mut self, fd: i64, buf: u64, len: u64) -> i64 {
-        if !sys::user_range(buf, len) {
+        if !crate::user_can(buf, len, true) {
             return -EFAULT;
         }
         let Fds { table, vfs, .. } = self;
@@ -1213,7 +1213,7 @@ impl Fds {
         if out.is_empty() && *pos < names.len() {
             return -EINVAL; // buffer too small for one entry
         }
-        if sys::write_user(buf, out.len() as u64, &out) { out.len() as i64 } else { -EFAULT }
+        if sys::write_user(crate::cur_pm(), buf, out.len() as u64, &out) { out.len() as i64 } else { -EFAULT }
     }
 
     pub fn unlinkat(&mut self, path: u64, flags: u64) -> i64 {
@@ -1251,7 +1251,7 @@ impl Fds {
         if size < 2 {
             return -34; // ERANGE
         }
-        if sys::write_user(buf, 2, b"/\0") { 2 } else { -EFAULT }
+        if sys::write_user(crate::cur_pm(), buf, 2, b"/\0") { 2 } else { -EFAULT }
     }
 }
 

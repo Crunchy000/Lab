@@ -43,7 +43,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 112 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 119 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -111,11 +111,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 239  errors: 0`.
+Result: `verified: 269  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 112 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 119 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -314,9 +314,12 @@ cross on syscalls, and the core copies them.
 
 **What is proven**
 
-* **Page tables (`mmu.rs`).** `walk` models the MMU: level-1 and level-2
-  descriptors, block and table formats, AP/UXN/PXN and the memory-type
-  bits. `lemma_isolated` proves, for **every** 32-bit virtual address, that
+* **Page tables (`mmu.rs`).** `walk` models the MMU: level-1, level-2 and
+  level-3 descriptors, block, table and page formats, AP/UXN/PXN and the
+  memory-type bits. Inside the app window each process has 4 KiB pages from
+  its verified `PageMap` (unmapped, read-only, read-write or read-execute,
+  never writable and executable); `lemma_page` proves each page is exactly
+  what the map says. `lemma_isolated` proves, for **every** 32-bit virtual address, that
   the tables `build` makes:
   * map it to itself
   * give EL0 read, write or execute access only inside the app region
@@ -326,9 +329,10 @@ cross on syscalls, and the core copies them.
   * never contain a table pointer to memory that was not built
 * **Syscall boundary (`sys.rs`).** `read_user`, `write_user` and
   `load_segment` are the only ways the core touches app memory. Each checks
-  `[addr, addr + len)` against the app region without overflow, and the
+  `[addr, addr + len)` against the app region without overflow and against
+  the page map (readable pages to read, read-write pages to write), and the
   copy is a trusted function that *requires* that check. With
-  `mmu::lemma_app_rw`, that means a syscall never makes the core read or
+  `mmu::lemma_range`, that means a syscall never makes the core read or
   write anything the app could not already read or write itself (no
   confused deputy), whatever the app passes. That includes lengths that wrap
   the address space, buffers that straddle the region's end, and pointers
@@ -394,11 +398,14 @@ allocator.
   (single thread), `set_tid_address`, signals (accepted, never delivered),
   `ppoll` (std's startup check), `ioctl`/`fcntl`, `exit`/`exit_group`.
   Everything else returns `ENOSYS`, and the first use of each is logged.
-* **Memory model unchanged.** `mmap` and `brk` hand out memory only from inside
-  the app region (image, then brk heap, then the mmap area, then the stack),
-  and zero it with the verified `sys::clear_user`. Every pointer an app passes
-  goes through `read_user`/`write_user`/`clear_user`, so the page tables never
-  change and the proofs are untouched.
+* **Memory model.** Each process has a verified page map of 4 KiB pages. The
+  loader maps each ELF segment with its own permission (text read-execute,
+  data read-write, constants read-only) and a 1 MiB stack; `brk`, `mmap`,
+  `munmap` (partial too), `mprotect`, `madvise(MADV_DONTNEED)` and `mremap`
+  change pages through the map, new pages read as zero, and a request for a
+  writable and executable page is refused with `EACCES`. Every pointer an
+  app passes goes through `read_user`/`write_user`/`clear_user`, which check
+  it against the map.
 * **Test (`guest/linux.sh`).** The program builds a `HashMap` and a large
   `Vec`, then asks the core to touch memory it must not (the core's code,
   device registers, the DMA region, the core heap, a range past the end of app
