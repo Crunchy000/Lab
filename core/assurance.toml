@@ -132,6 +132,15 @@ files = ["src/cores.rs"]
 relies = ["lock", "smp"]
 
 [[component]]
+id = "threads"
+layer = "core"
+name = "Threads: one per core, placement, futex isolation, kill"
+status = "proven"
+evidence = "src/threads.rs: dispatch, wake, kill, quiet"
+files = ["src/threads.rs"]
+relies = ["threadglue", "lock"]
+
+[[component]]
 id = "chunks"
 layer = "core"
 name = "Memory chunks: ownership, zero on transfer"
@@ -185,6 +194,14 @@ name = "Secondary start (PSCI), spinlock, idle wake"
 status = "tested"
 evidence = "QEMU_SMP=4 guest/web.sh, containers.sh (nightly)"
 files = ["guest/asm/secondary.S"]
+
+[[component]]
+id = "threadglue"
+layer = "core"
+name = "Thread glue (clone, futex, scheduler loop)"
+status = "tested"
+evidence = "guest/threads.sh (QEMU_SMP=4, nightly)"
+files = ["guest/core.rs"]
 
 [[component]]
 id = "watchdog"

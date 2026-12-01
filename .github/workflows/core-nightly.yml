@@ -88,6 +88,9 @@ jobs:
       - name: One TCP server per container, one crashing, the other unaffected
         run: guest/containers.sh
 
+      - name: Threads (clone, futex) under the verified thread table
+        run: guest/threads.sh
+
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
 
@@ -96,3 +99,6 @@ jobs:
 
       - name: Placement on 4 cores - two containers, three processes own a core and one shares core 0
         run: QEMU_SMP=4 guest/containers.sh
+
+      - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core
+        run: QEMU_SMP=4 guest/threads.sh

@@ -5,15 +5,16 @@
 //! Unverified dispatch over verified checks: every pointer the app passes is
 //! read or written only through `sys::read_user`, `sys::write_user` and
 //! `sys::clear_user`, which refuse anything outside the app region. `mmap`
-//! and `brk` hand out memory from inside that region only, so the page
-//! tables (`mmu.rs`) never change.
+//! and `brk` hand out memory from inside that region only, through the
+//! process's verified page map (`mmu.rs`).
 //!
 //! Supported (everything else returns ENOSYS, and the first use of each is
 //! logged): brk, mmap/munmap/mremap/mprotect/madvise, read/write/writev on
-//! stdin/stdout/stderr, clock_gettime, getrandom, futex (single thread),
-//! set_tid_address, gettid/getpid, signals (accepted and ignored), ppoll
-//! (for std's startup check), ioctl/fcntl (answered for the std fds),
-//! exit/exit_group.
+//! stdin/stdout/stderr, clock_gettime, getrandom, signals (accepted and
+//! ignored), ppoll (for std's startup check), ioctl/fcntl (answered for the
+//! std fds). Threads (clone, futex, exit vs exit_group, gettid, sleeps) are
+//! the core's own (`thread_syscall` in core.rs, over the verified
+//! `threads.rs`).
 //!
 //! Sockets (TCP), epoll and eventfd live in `sock.rs`.
 //!
@@ -202,10 +203,10 @@ impl Proc {
     pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
         let r: i64 = match n {
             // ---------------------------------------------------- process --
-            93 | 94 => return Out::Exit(a[0]),
+            // exit, exit_group, clone, futex, gettid, getpid, set_tid_address,
+            // nanosleep, sched_yield, getcpu: the core's thread layer
+            // (`thread_syscall` in core.rs), before this.
             129 | 130 | 131 => return Out::Exit(134), // kill/tkill/tgkill: abort() raising SIGABRT on itself
-            96 => 1,       // set_tid_address -> tid
-            178 | 172 => 1, // gettid, getpid
             174 | 175 | 176 | 177 => 0, // getuid, geteuid, getgid, getegid
             // ----------------------------------------------------- memory --
             214 => self.brk(a[0]),
@@ -281,7 +282,6 @@ impl Proc {
             // ------------------------------------------------------ random --
             278 => self.getrandom(a[0], a[1]),
             // ------------------------------------------------------ misc ----
-            98 => self.futex(a[1] & 0x7f, a[4]),
             134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
             167 => 0,             // prctl
             261 => -ENOSYS,       // prlimit64
@@ -561,14 +561,5 @@ impl Proc {
             }
         }
         if sys::write_user(crate::cur_pm(), buf, len, &v) { len as i64 } else { -EFAULT }
-    }
-
-    /// One thread: a wake has no one to wake, a wait could never be woken.
-    fn futex(&mut self, op: u64, _timeout: u64) -> i64 {
-        match op {
-            1 => 0,           // FUTEX_WAKE
-            0 | 9 => -EAGAIN, // FUTEX_WAIT: would block forever
-            _ => -ENOSYS,
-        }
     }
 }

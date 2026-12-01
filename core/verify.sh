@@ -53,6 +53,9 @@ guest/procs.sh
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 
+echo '== threads: clone, futex, condvar, barriers, sleeps under the verified thread table =='
+guest/threads.sh
+
 echo '== one TCP server per container: one crashes, the other never notices =='
 guest/containers.sh
 

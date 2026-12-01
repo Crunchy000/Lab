@@ -38,12 +38,13 @@ only read the other side's half:
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor, TCP and UDP socket tables: never over its cap, never overwrites a live entry |
+| `src/threads.rs` | ~560 | **Verified** thread table: one thread per core, placed only where the core table allows; futex wakes stay inside a container; a killed container's threads never run again and its memory is reused only once none is left |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 119 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 133 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -111,11 +112,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 269  errors: 0`.
+Result: `verified: 308  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 119 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 133 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -153,6 +154,16 @@ Verus to reject each one with a verification error:
 | sys | user pointer checked but not its length |
 | sys | `write_user` ignores the app's buffer capacity |
 | sys | ELF segment placed without a range check |
+| threads | dispatch ignores the core table (a thread runs on another container's core) |
+| threads | dispatch puts a second thread on a core that is already running one |
+| threads | a waiting thread is dispatched |
+| threads | a container that owns cores may also run on the boot core |
+| threads | a new thread takes a slot that holds a live thread |
+| threads | futex wake wakes another container's thread at the same address, ignores the address, or wakes more than asked |
+| threads | futex requeue moves another container's waiter |
+| threads | kill leaves a waiting thread to run later, or forgets one still on a core |
+| threads | `quiet` ignores dying threads (memory wiped while one still runs) |
+| threads | exit frees, or park and wait accept, a thread on another core |
 
 ## Running in VMs
 
