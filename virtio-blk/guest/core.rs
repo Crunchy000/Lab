@@ -50,6 +50,8 @@ pub mod netd_msg;
 pub mod policy;
 #[path = "../src/rng.rs"]
 pub mod rng;
+#[path = "../src/slots.rs"]
+pub mod slots;
 #[path = "../src/sys.rs"]
 pub mod sys;
 #[path = "../src/ip.rs"]
@@ -66,6 +68,7 @@ mod rt;
 mod phy;
 mod entropy;
 mod netstack;
+mod slots_ext;
 mod sock;
 mod vfs;
 mod linux;
@@ -472,16 +475,12 @@ struct Core {
     chunks: chunks::ChunkTable,
 }
 
-/// The one lock over `SHARED`, the device, the network stack and the
-/// filesystem: a core holds it whenever it is in the core (syscall,
-/// fault, restart), and never while its process runs at EL0.
-static BKL: rt::SpinLock = rt::SpinLock::new();
-static mut SHARED: Option<Core> = None;
-
-/// The shared state. The caller holds `BKL`.
-fn shared() -> &'static mut Core {
-    unsafe { (*core::ptr::addr_of_mut!(SHARED)).as_mut().unwrap() }
-}
+/// The one lock over the shared state (the device, the network stack, the
+/// filesystem, the process records). `Core` can only be reached through the
+/// guard `BKL.lock()` returns, so a core holds the lock whenever it touches
+/// shared state, and (`Guard::unlocked`) never while its process runs at EL0:
+/// the compiler enforces both.
+static BKL: rt::Locked<Core> = rt::Locked::new();
 
 enum Next {
     Resume(u64),
@@ -663,10 +662,11 @@ extern "C" fn guest_main() -> ! {
             None => println!("ok    smp: {} (process {k}) shares core 0", core.tag(k)),
         }
     }
-    unsafe { *core::ptr::addr_of_mut!(SHARED) = Some(core) };
-    BKL.lock();
-    arch::release_secondaries(secondary);
-    BKL.unlock();
+    BKL.set(core);
+    {
+        let _g = BKL.lock();
+        arch::release_secondaries(secondary);
+    }
     run(0)
 }
 
@@ -701,29 +701,26 @@ fn irq_drain() {
 /// Core `c`'s scheduler: run the processes placed on it, round robin, and
 /// handle their traps under the lock.
 fn run(c: usize) -> ! {
-    BKL.lock();
+    let mut g = BKL.lock();
     let mut cur = 0;
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
     loop {
-        let core = shared();
-        let Some(k) = core.pick(c, cur) else {
-            BKL.unlock();
-            nap(c);
-            irq_drain();
-            BKL.lock();
+        let Some(k) = g.pick(c, cur) else {
+            g.unlocked(|| {
+                nap(c);
+                irq_drain();
+            });
             continue;
         };
         if yielded == Some(k) {
             // It would block and nothing else here can run: sleep until
             // another core makes progress (or a short nap ends), then retry.
-            BKL.unlock();
-            nap(c);
-            BKL.lock();
+            g.unlocked(|| nap(c));
         }
         yielded = None;
         cur = k;
-        let core = shared();
+        let core = &mut *g;
         assert!(c == 0 || core.cores.may_run(c, k as u8), "core {c} about to run process {k}, which does not own it");
         activate(k);
         if c != 0 && !seen[k] {
@@ -731,10 +728,8 @@ fn run(c: usize) -> ! {
             println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
         }
         core.procs[k].slice_start = arch::now_us();
-        BKL.unlock();
-        let esr = unsafe { run_user(ctx(k)) };
-        BKL.lock();
-        let core = shared();
+        let esr = g.unlocked(|| unsafe { run_user(ctx(k)) });
+        let core = &mut *g;
         let now = arch::now_us();
         core.procs[k].cpu_us += now - core.procs[k].slice_start;
         if esr == IRQ {

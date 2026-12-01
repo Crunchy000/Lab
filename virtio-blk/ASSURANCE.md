@@ -33,8 +33,9 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 | **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
+| **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 107 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 112 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -83,11 +84,17 @@ does.
   against Arm's Sail model (below).
 * **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in
   assembly), the spinlock, the sleep-and-wake of idle cores (WFI, a
-  physical-timer nap and a wake interrupt between cores), and the rule that a core holds the one big
-  lock whenever it is in the core and never while its process runs at EL0, are
-  tested, not proven, and not litmus-checked against Arm's memory model yet.
-  Which process a core may run is proven (above); that the lock is taken
-  around every use of shared state is checked by review and tests only. Cache
+  physical-timer nap and a wake interrupt between cores) are tested, not
+  proven, and not litmus-checked against Arm's memory model yet (the spinlock
+  itself, its acquire/release ordering, is trusted). Which process a core may
+  run is proven (above). That the one big lock is held whenever a core touches
+  shared state, and never while its process runs at EL0, is enforced by the
+  compiler: the shared state is only reachable through the guard that
+  `BKL.lock()` returns (`rt::Locked`), and `Guard::unlocked`, the only way to
+  run without the lock, keeps the guard borrowed, so shared state cannot be
+  touched meanwhile. Only the two `unsafe` lines in `rt::Locked` are trusted.
+  The per-process register slots (`CTXS`) and per-core flags are deliberately
+  outside the lock, each touched only by the core its process runs on. Cache
   maintenance assumes QEMU's coherent model: on real hardware the I-cache and
   D-cache steps around loading an image would need another look.
 * **Watchdog under an oversubscribed host.** The watchdog counts time spent
@@ -110,9 +117,11 @@ does.
 * Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
   ARP and any frame the verified code does not recognise go to `netd`.
-* The glue that calls the verified policy: that every file change, every
-  descriptor and every port goes through `policy.rs` is checked by tests and
-  planted bugs, not proven. The socket, epoll and filesystem logic around the
+* The glue that calls the verified policy: that every file change and every
+  port goes through `policy.rs`, and that the per-process stream and UDP
+  counts are checked, is checked by tests and planted bugs, not proven. (The
+  descriptor table and the TCP and UDP socket tables no longer depend on
+  that: they are the verified `Slots`, above.) The socket, epoll and filesystem logic around the
   policy, and the Linux syscall dispatch, are tested, not proven. Every
   pointer they receive goes through the verified checks.
 * TLS (rustls with a pure-Rust provider) runs at EL0, so a flaw in it harms

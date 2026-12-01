@@ -23,6 +23,8 @@ use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
 use crate::netstack::{NetStack, State, OUR_IP};
 use crate::vfs::{self, Vfs};
 use crate::policy::{self, Budget, Grant};
+use crate::slots::Slots;
+use crate::slots_ext::SlotsExt;
 use alloc::string::String;
 use crate::{arch, sys};
 
@@ -87,7 +89,7 @@ struct Fd {
 
 pub struct Fds {
     /// Descriptor `n` (n >= 3) is `table[n - 3]`.
-    table: Vec<Option<Fd>>,
+    table: Slots<Fd>,
     next_port: u16,
     /// The container's files: base image plus this run's overlay.
     pub vfs: Vfs,
@@ -148,7 +150,7 @@ impl Fds {
     }
 
     pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
-        Fds { owner, table: Vec::new(), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -157,28 +159,23 @@ impl Fds {
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
-        let fd = Some(Fd { kind, nonblock });
-        let used: Vec<bool> = self.table.iter().map(|e| e.is_some()).collect();
-        if let Some(i) = policy::first_free(&used) {
-            self.table[i] = fd;
-            return i as i64 + 3;
+        // The verified table gives the lowest free slot, appends only below
+        // its cap and never overwrites a live descriptor.
+        match self.table.insert(Fd { kind, nonblock }) {
+            Ok(i) => i as i64 + 3,
+            Err(_) => -EMFILE,
         }
-        if !(Budget { cap: MAX_FDS as u64, used: self.table.len() as u64 }).take(1) {
-            return -EMFILE;
-        }
-        self.table.push(fd);
-        self.table.len() as i64 + 2
     }
 
     fn get(&mut self, fd: i64) -> Option<&mut Fd> {
         let mut fd = fd;
         for _ in 0..2 {
-            if let Some(Some(Fd { kind: Kind::Alias { to }, .. })) = self.slot_of(fd).map(|i| &self.table[i]) {
+            if let Some(Fd { kind: Kind::Alias { to }, .. }) = self.slot_of(fd).and_then(|i| self.table.get(i)) {
                 fd = *to;
             }
         }
         let i = self.slot_of(fd)?;
-        self.table[i].as_mut().filter(|f| !matches!(f.kind, Kind::Alias { .. }))
+        self.table.get_mut(i).filter(|f| !matches!(f.kind, Kind::Alias { .. }))
     }
 
     /// dup(2), F_DUPFD: a second descriptor for the same object.
@@ -190,7 +187,7 @@ impl Fds {
     }
 
     pub fn has(&self, fd: i64) -> bool {
-        self.slot_of(fd).is_some_and(|i| self.table[i].is_some())
+        self.slot_of(fd).is_some_and(|i| self.table.is_live(i))
     }
 
     /// The app is gone: give every socket back.
@@ -218,7 +215,7 @@ impl Fds {
             return -ENETDOWN; // no TCP server process is running
         }
         if ty & 0xf == 2 {
-            let mine = self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Udp { .. })).count();
+            let mine = self.table.live().filter(|f| matches!(f.kind, Kind::Udp { .. })).count();
             if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine as u64 }).take(1) {
                 return -EMFILE;
             }
@@ -359,7 +356,7 @@ impl Fds {
                 if addr != 0 && !sys::user_range(lenp, 4) {
                     return -EFAULT;
                 }
-                let streams = self.table.iter().flatten().filter(|f| matches!(f.kind, Kind::Stream { .. })).count();
+                let streams = self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })).count();
                 if !(Budget { cap: MAX_STREAMS as u64, used: streams as u64 }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
                 }
@@ -833,8 +830,7 @@ impl Fds {
             return 0;
         }
         let Some(i) = self.slot_of(fd) else { return -EBADF };
-        let slot = &mut self.table[i];
-        let Some(f) = slot.take() else { return -EBADF };
+        let Some(f) = self.table.remove(i) else { return -EBADF };
         match f.kind {
             Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h, owner),
             Kind::Listener { backlog, port, .. } => {
@@ -1065,13 +1061,13 @@ impl Fds {
     /// `at` is the offset for pread/pwrite (the position is left alone).
     fn file_io(&mut self, fd: i64, buf: u64, len: u64, write: bool, at: Option<u64>) -> Option<i64> {
         let Fds { table, vfs, .. } = self;
-        let idx = (fd - 3) as usize;
+        let idx = usize::try_from(fd.checked_sub(3)?).ok()?;
         let mut fd = fd;
         // follow a dup
-        if let Some(Some(Fd { kind: Kind::Alias { to }, .. })) = table.get(idx) {
+        if let Some(Fd { kind: Kind::Alias { to }, .. }) = table.get(idx) {
             fd = *to;
         }
-        let f = table.get_mut((fd - 3).max(0) as usize)?.as_mut()?;
+        let f = table.get_mut(usize::try_from(fd.checked_sub(3)?).ok()?)?;
         match &mut f.kind {
             Kind::Dir { .. } => Some(-EISDIR_),
             Kind::File { path, pos, read, write: w, append } => {
@@ -1147,7 +1143,7 @@ impl Fds {
     pub fn lseek(&mut self, fd: i64, off: i64, whence: u64) -> i64 {
         let slot = self.slot_of(fd);
         let Fds { vfs, table, .. } = self;
-        let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = slot.and_then(|i| table[i].as_mut()) else {
+        let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = slot.and_then(|i| table.get_mut(i)) else {
             return if self.has(fd) { -29 } else { -EBADF };
         };
         let base = match whence {
@@ -1166,7 +1162,7 @@ impl Fds {
     }
 
     pub fn fstat(&mut self, fd: i64, out: u64) -> i64 {
-        let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table[i].as_ref()).map(|f| &f.kind) {
+        let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind) {
             Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
             Some(Kind::Dir { path, .. }) => (true, 0, path.clone()),
             Some(_) => (false, 0, String::from("/dev/socket")),
@@ -1193,7 +1189,7 @@ impl Fds {
             return -EFAULT;
         }
         let Fds { table, vfs, .. } = self;
-        let Some(Fd { kind: Kind::Dir { path, pos }, .. }) = table.get_mut((fd - 3).max(0) as usize).and_then(|e| e.as_mut()) else {
+        let Some(Fd { kind: Kind::Dir { path, pos }, .. }) = fd.checked_sub(3).and_then(|i| usize::try_from(i).ok()).and_then(|i| table.get_mut(i)) else {
             return -ENOTDIR_;
         };
         let mut names: Vec<(String, bool)> = alloc::vec![(String::from("."), true), (String::from(".."), true)];
@@ -1241,7 +1237,7 @@ impl Fds {
     }
 
     pub fn ftruncate(&mut self, fd: i64, len: u64) -> i64 {
-        let Some(Fd { kind: Kind::File { path, write: true, .. }, .. }) = self.slot_of(fd).and_then(|i| self.table[i].as_ref()) else {
+        let Some(Fd { kind: Kind::File { path, write: true, .. }, .. }) = self.slot_of(fd).and_then(|i| self.table.get(i)) else {
             return -EINVAL;
         };
         let p = path.clone();
