@@ -10,5 +10,8 @@ SECTIONS
     .data : ALIGN(16) { *(.data .data.*) }
     .bss : ALIGN(16) { *(.bss .bss.* COMMON) }
     ASSERT(. <= 0x49000000, "app image overlaps its heap")
+    /* The heap (user/arch.rs) as a zero-filled read-write segment, so the
+       core maps it: nothing outside the image's segments and the stack is. */
+    .heap 0x49000000 (NOLOAD) : { . = . + (0x4be00000 - 0x49000000); }
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

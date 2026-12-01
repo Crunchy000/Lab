@@ -50,9 +50,40 @@ struct State {
     port: u16,
 }
 
-/// A spare spot in this process's memory window (between the mmap area and
-/// the stack), and the marker `/plant` leaves there.
-const RESIDUE_AT: usize = 0x4be8_0000;
+/// A spare spot in this process's memory (the far bottom of its 1 MiB
+/// stack, which a request never reaches), and the marker `/plant` leaves there.
+const RESIDUE_AT: usize = 0x4bf0_0000;
+/// Between the mmap area and the stack: never mapped.
+const UNMAPPED: usize = 0x4be8_0000;
+
+/// The page map from the inside: partial munmap, mprotect, W^X, and the core
+/// refusing to touch pages the app itself could not.
+fn pagemap_checks() -> String {
+    use libc::*;
+    let mut out = String::new();
+    let mut check = |name: &str, ok: bool| out += &format!("{name}: {}\n", if ok { "ok" } else { "BAD" });
+    unsafe {
+        let p = mmap(std::ptr::null_mut(), 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+        check("mmap 3 pages", p as isize != -1);
+        check("fresh pages read as zero", (0..3 * 4096).all(|i| *p.add(i) == 0));
+        for i in 0..3 { *p.add(i * 4096) = 7; }
+        check("munmap the middle page", munmap(p.add(4096) as *mut c_void, 4096) == 0);
+        check("the core refuses to read an unmapped page for us", write(1, p.add(4096) as *const c_void, 16) < 0 && *__errno_location() == EFAULT);
+        check("the pages around it survive", *p == 7 && *p.add(2 * 4096) == 7);
+        check("mprotect read-only", mprotect(p as *mut c_void, 4096, PROT_READ) == 0);
+        check("still readable", *p == 7);
+        check("the core refuses to write a read-only page for us", getrandom(p as *mut c_void, 16, 0) < 0 && *__errno_location() == EFAULT);
+        check("mprotect to write+exec refused (W^X)", mprotect(p as *mut c_void, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) < 0 && *__errno_location() == EACCES);
+        let wx = mmap(std::ptr::null_mut(), 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check("mmap write+exec refused (W^X)", wx as isize == -1 && *__errno_location() == EACCES);
+        check("mprotect an unmapped page refused", mprotect(p.add(4096) as *mut c_void, 4096, PROT_READ) < 0);
+        munmap(p as *mut c_void, 3 * 4096);
+        let q = mmap(std::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+        check("a reused page reads as zero", q as isize != -1 && *q == 0);
+        munmap(q as *mut c_void, 4096);
+    }
+    out
+}
 const RESIDUE: u64 = 0x2145_5544_4953_4552; // "RESIDUE!"
 
 /// Lives in this process's own memory: another process has its own copy.
@@ -96,6 +127,25 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
         // Leave a marker in a spare corner of our own memory (inside our
         // window, above anything the core hands out), then look for it. After
         // a restart the core must have wiped our memory: no marker.
+        "/pagemap" => pagemap_checks().into_bytes(),
+        // Each of these faults; the core contains it and restarts us.
+        "/read-unmapped" => {
+            let v = unsafe { std::ptr::read_volatile(UNMAPPED as *const u8) };
+            format!("read an unmapped page: {v}\n").into_bytes()
+        }
+        "/write-ro" => unsafe {
+            let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as *mut u8;
+            std::ptr::write_volatile(p, 1);
+            b"wrote a read-only page\n".to_vec()
+        },
+        "/exec-data" => unsafe {
+            // A `ret` instruction in a read-write page, then a call into it.
+            let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as *mut u32;
+            std::ptr::write_volatile(p, 0xd65f_03c0);
+            let f: extern "C" fn() = std::mem::transmute(p);
+            f();
+            b"ran code from a writable page\n".to_vec()
+        },
         "/plant" => {
             unsafe { std::ptr::write_volatile(RESIDUE_AT as *mut u64, RESIDUE) };
             b"planted\n".to_vec()

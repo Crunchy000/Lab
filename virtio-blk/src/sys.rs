@@ -1,13 +1,15 @@
 //! Verified syscall boundary: every pointer and length the app passes in is
 //! checked before the core touches memory on its behalf.
 //!
-//! Proven: the core reads or writes app memory only through `read_user` and
-//! `write_user`, and those touch only `[addr, addr + len)` inside the app
-//! region, which `mmu::lemma_app_rw` shows the app can already read and
-//! write itself. So a syscall never makes the core do more than the app
-//! could (no confused deputy), whatever the app passes, including lengths
-//! that would wrap around the address space. ELF segments of the app image
-//! are placed with the same check.
+//! Proven: the core reads or writes app memory only through `read_user`,
+//! `write_user` and `clear_user`, and those touch only `[addr, addr + len)`
+//! inside the app window, and only where the process's page map allows it:
+//! mapped pages to read, read-write pages to write. `mmu::lemma_range` shows
+//! those are exactly bytes the app can read (and write) itself. So a syscall
+//! never makes the core do more than the app could (no confused deputy),
+//! whatever the app passes, including lengths that would wrap around the
+//! address space or buffers that run into an unmapped or read-only page.
+//! ELF segments of the app image are placed with the same check.
 
 #![allow(unused_imports)]
 
@@ -23,6 +25,12 @@ pub open spec fn user_ok(addr: nat, len: nat) -> bool {
     &&& addr + len <= APP_END
 }
 
+/// The app may read (or, with `write`, write) all of `[addr, addr + len)`.
+pub open spec fn user_may(pm: PageMap, addr: u64, len: u64, write: bool) -> bool {
+    &&& user_ok(addr as nat, len as nat)
+    &&& pages_ok(pm.perm@, addr, len, write)
+}
+
 pub fn user_range(addr: u64, len: u64) -> (r: bool)
     ensures
         r == user_ok(addr as nat, len as nat),
@@ -30,11 +38,11 @@ pub fn user_range(addr: u64, len: u64) -> (r: bool)
     addr >= APP_START && len <= APP_END - APP_START && addr <= APP_END - len
 }
 
-/// Copy `len` bytes out of app memory (identity mapped).
+/// Copy `len` bytes out of app memory (through the app window).
 #[verifier::external_body]
-fn copy_from_user(addr: u64, len: u64) -> (r: Vec<u8>)
+fn copy_from_user(pm: &PageMap, addr: u64, len: u64) -> (r: Vec<u8>)
     requires
-        user_ok(addr as nat, len as nat),
+        user_may(*pm, addr, len, false),
     ensures
         r@.len() == len,
 {
@@ -43,77 +51,119 @@ fn copy_from_user(addr: u64, len: u64) -> (r: Vec<u8>)
 
 /// Copy `src` into app memory at `addr`.
 #[verifier::external_body]
-fn copy_to_user(addr: u64, src: &[u8])
+fn copy_to_user(pm: &PageMap, addr: u64, src: &[u8])
     requires
-        user_ok(addr as nat, src@.len()),
+        user_may(*pm, addr, src@.len() as u64, true),
+        src@.len() <= APP_END,
 {
     raw::write(addr, src)
 }
 
 /// Zero `len` bytes of app memory at `addr`.
 #[verifier::external_body]
-fn zero_user(addr: u64, len: u64)
+fn zero_user(pm: &PageMap, addr: u64, len: u64)
     requires
-        user_ok(addr as nat, len as nat),
+        user_may(*pm, addr, len, true),
 {
     raw::zero(addr, len as usize)
 }
 
-/// The app's buffer `[addr, addr + len)`, or `None` if it is not app memory.
-pub fn read_user(addr: u64, len: u64) -> (r: Option<Vec<u8>>)
+/// The app's buffer `[addr, addr + len)`, or `None` if the app could not
+/// read all of it itself.
+pub fn read_user(pm: &PageMap, addr: u64, len: u64) -> (r: Option<Vec<u8>>)
+    requires
+        pm.wf(),
     ensures
-        r is Some <==> user_ok(addr as nat, len as nat),
+        r is Some <==> user_may(*pm, addr, len, false),
         r matches Some(v) ==> v@.len() == len,
 {
-    if user_range(addr, len) {
-        Some(copy_from_user(addr, len))
+    if pm.range_ok(addr, len, false) {
+        Some(copy_from_user(pm, addr, len))
     } else {
         None
     }
 }
 
 /// Write `src` to the app's buffer at `addr` of capacity `cap`. Returns
-/// false, touching nothing, if it does not fit or is not app memory.
-pub fn write_user(addr: u64, cap: u64, src: &[u8]) -> (r: bool)
+/// false, touching nothing, if it does not fit or the app could not write
+/// all of it itself.
+pub fn write_user(pm: &PageMap, addr: u64, cap: u64, src: &[u8]) -> (r: bool)
+    requires
+        pm.wf(),
     ensures
-        r ==> user_ok(addr as nat, src@.len()) && src@.len() <= cap,
+        r ==> user_may(*pm, addr, src@.len() as u64, true) && src@.len() <= cap,
 {
     let n = src.len() as u64;
-    if n > cap || !user_range(addr, n) {
+    if n > cap || !pm.range_ok(addr, n, true) {
         return false;
     }
-    copy_to_user(addr, src);
+    copy_to_user(pm, addr, src);
     true
 }
 
-/// Zero `len` bytes of app memory at `addr`: anonymous mmap and brk memory
-/// must read as zero, whatever an earlier run left there. Returns false,
-/// touching nothing, if the range is not app memory.
-pub fn clear_user(addr: u64, len: u64) -> (r: bool)
+/// Zero `len` bytes of app memory at `addr`. Returns false, touching
+/// nothing, if the app could not write all of it itself.
+pub fn clear_user(pm: &PageMap, addr: u64, len: u64) -> (r: bool)
+    requires
+        pm.wf(),
     ensures
-        r ==> user_ok(addr as nat, len as nat),
+        r ==> user_may(*pm, addr, len, true),
 {
-    if !user_range(addr, len) {
+    if !pm.range_ok(addr, len, true) {
         return false;
     }
-    zero_user(addr, len);
+    zero_user(pm, addr, len);
     true
 }
 
 /// Place an ELF segment: `memsz` bytes at `vaddr`, the first `data.len()`
 /// from the image and the rest zeroed. Refuses a segment outside the app
-/// region (the image is outside the proofs, but cannot escape them).
-pub fn load_segment(vaddr: u64, memsz: u64, data: &[u8]) -> (r: bool)
+/// region or not mapped read-write (the loader maps it read-write first and
+/// gives it its final permission afterwards).
+pub fn load_segment(pm: &PageMap, vaddr: u64, memsz: u64, data: &[u8]) -> (r: bool)
+    requires
+        pm.wf(),
     ensures
-        r ==> user_ok(vaddr as nat, memsz as nat) && data@.len() <= memsz,
+        r ==> user_may(*pm, vaddr, memsz, true) && data@.len() <= memsz,
 {
     let n = data.len() as u64;
-    if n > memsz || !user_range(vaddr, memsz) {
+    if n > memsz || !pm.range_ok(vaddr, memsz, true) {
         return false;
     }
-    copy_to_user(vaddr, data);
-    zero_user(vaddr + n, memsz - n);
+    proof {
+        lemma_sub_range(pm.perm@, vaddr, memsz, n);
+    }
+    copy_to_user(pm, vaddr, data);
+    zero_user(pm, vaddr + n, memsz - n);
     true
+}
+
+/// A piece of an allowed range is allowed.
+proof fn lemma_sub_range(perm: Seq<u8>, addr: u64, len: u64, n: u64)
+    requires
+        user_ok(addr as nat, len as nat),
+        pages_ok(perm, addr, len, true),
+        n <= len,
+    ensures
+        pages_ok(perm, addr, n, true),
+        pages_ok(perm, (addr + n) as u64, (len - n) as u64, true),
+{
+    if n > 0 {
+        let e = (addr + len - 1) as u64;
+        let e1 = (addr + n - 1) as u64;
+        assert((e1 >> 12u64) <= (e >> 12u64)) by (bit_vector)
+            requires
+                e1 <= e,
+        ;
+    }
+    if len - n > 0 {
+        let e = (addr + len - 1) as u64;
+        let s2 = (addr + n) as u64;
+        assert((s2 >> 12u64) >= (addr >> 12u64)) by (bit_vector)
+            requires
+                addr <= s2,
+        ;
+    }
 }
 
 } // verus!
