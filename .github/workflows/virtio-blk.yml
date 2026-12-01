@@ -15,6 +15,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  diagram:
+    # ASSURANCE-DIAGRAM.md must match assurance.toml, and every file it names must exist.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    defaults:
+      run:
+        working-directory: virtio-blk
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/diagram.py --check
+
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

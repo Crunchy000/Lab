@@ -5,6 +5,9 @@ container workloads it runs, with how each one is checked. "Proven" means
 machine-checked by Verus for all inputs; "tested" means exercised by a script
 under QEMU and checked from the host; "trusted" means assumed.
 
+The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md)
+(generated from `assurance.toml`; update it in the PR that changes a claim).
+
 ## Proven (Verus, `./verify.sh --verify`)
 
 | Claim | Where |

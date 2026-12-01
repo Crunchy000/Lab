@@ -1,0 +1,256 @@
+# The data behind ASSURANCE-DIAGRAM.md. Edit this, then run
+#   python3 tools/diagram.py
+# CI (`diagram` job) fails if the diagram is out of date with this file or if a
+# file listed here no longer exists. Change a component's status in the same
+# PR that changes its proof, test or trust.
+#
+# status:   proven    machine-checked by Verus for all inputs
+#           binary    proven on the linked machine code (Capstone + Z3)
+#           tested    exercised under QEMU and checked from the host
+#           trusted   assumed, nothing checks it
+#           contained untrusted code at EL0; a bug in it is contained by the proofs
+# relies:   ids of components this one's guarantee depends on (drawn as arrows)
+# files:    paths relative to virtio-blk/, checked to exist
+
+[[layer]]
+id = "el0"
+name = "EL0: containers (untrusted)"
+
+[[layer]]
+id = "core"
+name = "Isolation core, EL1"
+
+[[layer]]
+id = "base"
+name = "Hardware and reference models"
+
+# ---- EL0 -------------------------------------------------------------------
+
+[[component]]
+id = "apps"
+layer = "el0"
+name = "Container apps (tokio, hyper, std)"
+status = "contained"
+evidence = "guest/web.sh, procs.sh, containers.sh"
+files = ["guest/linux"]
+relies = ["mmu", "usercopy"]
+
+[[component]]
+id = "netd"
+layer = "el0"
+name = "netd: TCP (smoltcp), one per container"
+status = "contained"
+evidence = "guest/netd.sh, containers.sh"
+files = ["guest/linux/netd", "guest/netd.sh"]
+relies = ["netdmsg", "ip"]
+
+[[component]]
+id = "tls"
+layer = "el0"
+name = "TLS (rustls)"
+status = "contained"
+evidence = "guest/tls.sh"
+files = ["guest/tls.sh"]
+
+# ---- Core: proven ----------------------------------------------------------
+
+[[component]]
+id = "mmu"
+layer = "core"
+name = "Page tables: isolation, no cross-process reach"
+status = "proven"
+evidence = "src/mmu.rs: lemma_isolated, lemma_no_cross_process"
+files = ["src/mmu.rs"]
+relies = ["ttbr", "hwwalk"]
+
+[[component]]
+id = "pagemap"
+layer = "core"
+name = "Per-process page map, 4 KiB pages, W^X (#28)"
+status = "proven"
+evidence = "src/mmu.rs: lemma_page, lemma_range"
+files = ["src/mmu.rs"]
+relies = ["ttbr"]
+
+[[component]]
+id = "usercopy"
+layer = "core"
+name = "User pointer checks, ELF loading"
+status = "proven"
+evidence = "src/sys.rs: user_range, read_user, load_segment"
+files = ["src/sys.rs"]
+
+[[component]]
+id = "virtio"
+layer = "core"
+name = "Virtqueues, virtio init, blk/net/rng drivers"
+status = "proven"
+evidence = "src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs"
+files = ["src/virtq.rs", "src/hw.rs", "src/blk.rs", "src/net.rs", "src/rng.rs"]
+relies = ["qemu", "entropy"]
+
+[[component]]
+id = "policy"
+layer = "core"
+name = "Filesystem paths, caps, descriptors, ports"
+status = "proven"
+evidence = "src/policy.rs: normalize, Budget, fd_index, PortTable"
+files = ["src/policy.rs"]
+relies = ["glue"]
+
+[[component]]
+id = "udp"
+layer = "core"
+name = "UDP/IP parse and build"
+status = "proven"
+evidence = "src/udp.rs: parse, build"
+files = ["src/udp.rs"]
+
+[[component]]
+id = "ip"
+layer = "core"
+name = "ICMP, IP fragments, ARP, TCP routing"
+status = "proven"
+evidence = "src/ip.rs: Reasm::add, parse_tcp_route"
+files = ["src/ip.rs"]
+
+[[component]]
+id = "netdmsg"
+layer = "core"
+name = "netd message gate (no spoofing)"
+status = "proven"
+evidence = "src/netd_msg.rs: parse_netd"
+files = ["src/netd_msg.rs"]
+
+[[component]]
+id = "cores"
+layer = "core"
+name = "Core ownership and placement"
+status = "proven"
+evidence = "src/cores.rs: claim_in, may_run"
+files = ["src/cores.rs"]
+relies = ["lock", "smp"]
+
+[[component]]
+id = "chunks"
+layer = "core"
+name = "Memory chunks: ownership, zero on transfer"
+status = "proven"
+evidence = "src/chunks.rs: grant, claim, wf"
+files = ["src/chunks.rs"]
+relies = ["zerophys"]
+
+# ---- Core: proven on the binary --------------------------------------------
+
+[[component]]
+id = "el0asm"
+layer = "core"
+name = "EL0 entry/exit assembly (174 instructions)"
+status = "binary"
+evidence = "tests/asm_proof.py (PR CI); tests/isla_check.py (nightly)"
+files = ["guest/asm/el0.S", "tests/asm_proof.py", "tests/isla_check.py"]
+relies = ["sail"]
+
+# ---- Core: tested ----------------------------------------------------------
+
+[[component]]
+id = "glue"
+layer = "core"
+name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
+status = "tested"
+evidence = "guest/linux.sh, web.sh, procs.sh; planted bugs"
+files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs"]
+relies = ["usercopy"]
+
+[[component]]
+id = "smp"
+layer = "core"
+name = "Secondary start (PSCI), spinlock, idle wake"
+status = "tested"
+evidence = "QEMU_SMP=4 guest/web.sh, containers.sh (nightly)"
+files = ["guest/asm/secondary.S"]
+
+[[component]]
+id = "watchdog"
+layer = "core"
+name = "Watchdog and process restart"
+status = "tested"
+evidence = "guest/procs.sh, web.sh"
+files = ["guest/core.rs"]
+
+[[component]]
+id = "checksum"
+layer = "core"
+name = "Checksum algorithm"
+status = "tested"
+evidence = "bit-flip self-test at every boot"
+files = ["src/udp.rs"]
+
+# ---- Core: trusted ---------------------------------------------------------
+
+[[component]]
+id = "ttbr"
+layer = "core"
+name = "Table install, TTBR0 switch, TLB flush"
+status = "trusted"
+evidence = "guest/core.rs"
+files = ["guest/core.rs"]
+
+[[component]]
+id = "zerophys"
+layer = "core"
+name = "zero_phys (the memset behind a wipe)"
+status = "trusted"
+evidence = "guest/core.rs"
+files = ["guest/core.rs"]
+
+[[component]]
+id = "sched"
+layer = "core"
+name = "Scheduler"
+status = "trusted"
+evidence = "guest/core.rs"
+files = ["guest/core.rs"]
+
+[[component]]
+id = "lock"
+layer = "core"
+name = "Big-lock discipline (review and tests only)"
+status = "trusted"
+evidence = "not litmus-checked against Arm's memory model"
+files = ["guest/core.rs"]
+
+# ---- Hardware and reference models -----------------------------------------
+
+[[component]]
+id = "hwwalk"
+layer = "base"
+name = "Hardware page-table walk matches mmu::walk"
+status = "trusted"
+evidence = "Sail cross-check started, unfinished"
+files = ["tools/isla"]
+
+[[component]]
+id = "sail"
+layer = "base"
+name = "Arm Sail model and Isla"
+status = "trusted"
+evidence = "pinned in the nightly workflow"
+
+[[component]]
+id = "qemu"
+layer = "base"
+name = "QEMU virt hardware, coherent caches"
+status = "trusted"
+
+[[component]]
+id = "entropy"
+layer = "base"
+name = "Host entropy pool"
+status = "trusted"
+
+[[component]]
+id = "spec"
+layer = "base"
+name = "Speculative side channels (out of scope)"
+status = "trusted"
