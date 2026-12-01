@@ -32,6 +32,9 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 | **Cores are exclusive (SMP groundwork).** A container owns whole cores; a core is never granted to a second container; a thread may be placed only on a core its container owns; a container that ends frees exactly its own cores | `cores.rs`: `claim`, `claim_any`, `may_run`, `release_owner` |
 | **Placement on cores.** A process is given only a started secondary core that nobody owns (`claim_in` over `[1, started)`); a secondary runs only the one process the table names as its owner, and checks `may_run` before every entry to EL0; core 0 runs exactly the processes that own no core | `cores.rs`: `claim_in`, `owner`, `holds_none`, `may_run` |
+| **Threads: one per core, placed by the core table.** At any time at most one thread is on a core (running, or killed there and not yet reaped). A thread is put on a core only if it is ready, no other thread is on that core, and the verified core table lets its container run there (a core it owns, or core 0 when it owns none). Each container draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `one_per_core`, `dispatch`, `spawn_in` |
+| **Futex isolation.** A futex wake or requeue changes only threads of the calling container that wait on exactly that address, and wakes at most the number asked (when it wakes fewer, none is left waiting there); every other thread, in this container or another, is untouched. Every container's window is at the same virtual address, so without this a wake in one container could wake another's | `threads.rs`: `wake`, `requeue` |
+| **A killed container's threads stop.** After `kill`, none of its threads is ready, waiting or running: each is freed, or marked dying on the core it was on, and is never dispatched again. `quiet` is true exactly when it has no thread left in any state; the core wipes, reloads or releases a container's memory only then, so no thread of it can still run on another core | `threads.rs`: `kill`, `quiet`, `exit` |
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
 | **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
@@ -39,7 +42,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 | **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 119 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 133 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -65,6 +68,8 @@ does.
 | With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
 | **One process per core.** Under `-smp 4` the web app runs on core 1 and its `netd` on core 2, each core with its MMU on and that process's own page tables; a panic, a read of core memory and a hang (caught by that core's own timer) are each contained and restarted on that core. Under `-smp 4` the two-container test places three processes on cores of their own and the fourth on core 0, and B is still never disturbed | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
 | The page map from inside a tokio app: partial `munmap`, `mprotect` to read-only, `mmap`/`mprotect` asking for write+execute refused (`EACCES`), the core refusing to read an unmapped page or write a read-only one on the app's behalf (`EFAULT`), reused pages reading as zero; a read of an unmapped page, a write to a read-only page and a jump into a writable page each fault and are restarted | `guest/web.sh` |
+| Plain `std` threads (musl's `pthread_create`: `clone`, futex, `exit`) run on several cores of one container at once: spawn and join, 8 threads on one atomic counter and on one contended mutex, condvar hand-offs, barriers, `sleep`, a condvar wait that times out, the 16-slot limit (the 17th thread is refused and slots are reused after join); with 4 cores the threads ran on cores 1 to 3 and the same work took about half the time on 4 threads | `guest/threads.sh` (`QEMU_SMP=4`) |
+| Unmapping a page on one core stops a thread of the same container that is reading it on another core: its next read faults (the unmap's TLB invalidation is broadcast) and the container is restarted | `QEMU_SMP=4 guest/threads.sh` |
 | A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
@@ -88,6 +93,16 @@ does.
   trusted. Processes still have fixed 64 MiB regions; the chunk table hands
   each region to its process (wiping it) at boot and again on every restart.
   Moving chunks between containers comes with the per-container page map.
+* **Thread glue.** `clone`, `futex`, `exit`, sleeps and the scheduler loop
+  in `guest/core.rs` are unverified, but every change of a thread's state goes
+  through the verified table (above). Trusted: that the glue asks it at each
+  step (dispatch before entering EL0, reap a dying thread when its core comes
+  back, wipe or reload memory only when `quiet`), that a thread's saved
+  registers are touched only by the core it is on or under the lock, and
+  that the other cores are interrupted when a container is killed. A TLB
+  invalidation after a page-map change is broadcast to every core (`tlbi
+  ...is` then `dsb ish`), and the lock keeps the core from changing a map
+  while it copies to or from that container; this is tested, not proven.
 * The scheduler, and the code that installs the tables and switches `TTBR0`
   (turning the MMU on, the TLB flush). The tables are proven; the code that
   loads them is not. The EL0 entry/exit assembly is proven (above), against

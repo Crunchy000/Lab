@@ -243,6 +243,39 @@ MUTANTS = [
     ("cores.rs", "holds_none says a container with a core holds none (it would also run on the boot core)",
      "            if self.e[i] == Some(owner) {\n                assert(self.held(i as int, owner));\n                return false;",
      "            if self.e[i] == Some(owner) && i > 0 {\n                assert(self.held(i as int, owner));\n                return false;"),
+    # ---- threads: placement, one per core, futex isolation, kill
+    ("threads.rs", "dispatch ignores the core table (a thread runs on another container's core)",
+     "        if !ok {\n            return false;\n        }\n", ""),
+    ("threads.rs", "dispatch puts a second thread on a core that is already running one",
+     "            if on {\n                return false;\n            }\n", ""),
+    ("threads.rs", "dispatch runs a thread that is waiting (or already running elsewhere)",
+     "if !matches!(th.st, St::Ready) {", "if matches!(th.st, St::Free) {"),
+    ("threads.rs", "a container that owns cores may also run on the boot core",
+     "let ok = if c == 0 { cores.holds_none(th.owner) }", "let ok = if c == 0 { true }"),
+    ("threads.rs", "spawn_in reuses a slot that holds a live thread",
+     "if matches!(self.t[i].st, St::Free) {", "if !matches!(self.t[i].st, St::Running(_)) {"),
+    ("threads.rs", "futex wake wakes another container's thread waiting at the same address",
+     "let hit = th.owner == owner && match th.st {\n                St::Waiting(a) => a == addr,",
+     "let hit = match th.st {\n                St::Waiting(a) => a == addr,"),
+    ("threads.rs", "futex wake ignores the address (wakes every waiter of the container)",
+     "St::Waiting(a) => a == addr,", "St::Waiting(a) => true,"),
+    ("threads.rs", "futex wake wakes more threads than asked",
+     "while k < self.t.len() && woke < n", "while k < self.t.len()"),
+    ("threads.rs", "futex requeue moves another container's waiter",
+     "let hit = th.owner == owner && match th.st {\n                St::Waiting(a) => a == from,",
+     "let hit = match th.st {\n                St::Waiting(a) => a == from,"),
+    ("threads.rs", "kill leaves a waiting thread to be woken (and run) after its container ended",
+     "                    _ => St::Free,\n", "                    other => other,\n"),
+    ("threads.rs", "kill forgets a thread still running on a core (its memory could be wiped under it)",
+     "St::Running(c) => St::Dying(c),", "St::Running(c) => St::Free,"),
+    ("threads.rs", "quiet ignores dying threads (memory wiped while one still runs)",
+     "if self.t[k].owner == owner && !matches!(self.t[k].st, St::Free) {",
+     "if self.t[k].owner == owner && matches!(self.t[k].st, St::Ready | St::Waiting(_)) {"),
+    ("threads.rs", "exit frees a thread that is on another core",
+     "        if !here {\n            return false;\n        }\n        let ghost a = self.t@;\n        self.t.set(i, Thread { owner: th.owner, st: St::Free });",
+     "        let ghost a = self.t@;\n        self.t.set(i, Thread { owner: th.owner, st: St::Free });"),
+    ("threads.rs", "park or wait accepted from a core the thread is not running on",
+     "St::Running(x) => x == c,\n            _ => false,\n        };", "St::Running(x) => true,\n            _ => false,\n        };"),
     # ---- memory chunk ownership
     ("chunks.rs", "claim takes a memory chunk another container already owns",
      "if chunk >= self.e.len() || self.e[chunk].is_some() {", "if chunk >= self.e.len() {"),
@@ -295,6 +328,8 @@ def main():
     failed = False
     for fname, what, old, new in MUTANTS:
         if os.environ.get("ONLY") and os.environ["ONLY"] not in what:
+            continue
+        if os.environ.get("ONLY_FILE") and os.environ["ONLY_FILE"] != fname:
             continue
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d) / "src"

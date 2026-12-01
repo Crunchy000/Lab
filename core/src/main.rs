@@ -19,6 +19,7 @@ pub mod net;
 pub mod policy;
 pub mod slots;
 pub mod cores;
+pub mod threads;
 pub mod chunks;
 pub mod netd_msg;
 pub mod rng;

@@ -21,7 +21,7 @@ rough order. Tick an item when it lands.
 - [x] Per-process page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`: 4 KiB pages, level-3 tables, W^X by construction, partial unmap, zero on reuse (verified `PageMap` in `mmu.rs`; `guest/web.sh`). Moving memory chunks between containers on demand is still to do
 - [ ] Wait queues and timers instead of retry-polling
 - [ ] EEVDF-style fair share inside a container's cores
-- [ ] Threads: `clone`, futex, per-thread context; TLB shootdown (`tlbi ...is` + barriers) proved before reuse of a frame
+- [x] Threads: `clone`, futex (wait, wake, requeue, timeouts), per-thread context, sleeps; verified thread table (`threads.rs`: one thread per core, placement from the core table, futex isolation, kill and quiet before memory is reused); `cores=N` gives a container more cores; cross-core unmap tested (`QEMU_SMP=4 guest/threads.sh`). Still to do: prove the TLB shootdown (it is tested only), and frames reused across containers
 - [ ] Ring I/O interface for UDP (submission/completion rings)
 - [ ] HTTP/3 (QUIC, h3) over the ring interface; needs a QUIC-capable crypto provider
 - [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
