@@ -28,8 +28,9 @@ under QEMU and checked from the host; "trusted" means assumed.
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 | **Cores are exclusive (SMP groundwork).** A container owns whole cores; a core is never granted to a second container; a thread may be placed only on a core its container owns; a container that ends frees exactly its own cores | `cores.rs`: `claim`, `claim_any`, `may_run`, `release_owner` |
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
+| **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 93 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 99 realistic bugs,
 one at a time (a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length

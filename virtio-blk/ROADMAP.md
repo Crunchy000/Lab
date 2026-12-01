@@ -28,9 +28,9 @@ rough order. Tick an item when it lands.
 
 ## Security items to resolve
 
-1. [ ] **Copy-in-once.** Syscalls copy user memory into core-owned buffers exactly once and work only on the copy (double fetch / TOCTOU with threads). Prove the syscall layer never holds a user pointer after the copy.
+1. [x] **Copy-in-once.** Holds by construction: the glue (`linux.rs`, `sock.rs`, `vfs.rs`) touches app memory only through the verified `sys.rs` (`read_user` returns an owned copy; `write_user`/`clear_user` write bounded ranges), and has no raw pointer to user memory. Keep it so: a grep in CI that fails if the glue gains an `unsafe` user pointer is still to add.
 2. [ ] **Residual data between containers.** FP/SIMD state is saved per process already; add a test that a restarted process starts with zeroed FP state. Zero struct padding copied to the app (`stat`, `sockaddr`, `epoll_event`). ASID reuse only after a flush.
-3. [ ] **Unverified glue.** Move syscall argument decoding under proof; fuzz the syscall ABI from EL0.
+3. [ ] **Unverified glue.** Done so far: the gate for untrusted `netd` messages (`netd_msg.rs`). Still to do: fd/socket state machines, filesystem overlay structure, syscall argument decoding. Move syscall argument decoding under proof; fuzz the syscall ABI from EL0.
 4. [ ] **Resource exhaustion inside the core.** Every core allocation made on a container's behalf is charged to a per-container budget (socket buffers, overlay, reassembly, netd messages); flood limits for interrupts and packets.
 5. [ ] **Speculation (Spectre v1).** Index masking or `csdb` inside the verified index helpers (`fd_index`, port lookup, ring indices).
 6. [ ] **Concurrency bugs in the core.** Fixed global lock order, small shared state, each shared structure proved; litmus-check the few shared primitives against Arm's memory model.

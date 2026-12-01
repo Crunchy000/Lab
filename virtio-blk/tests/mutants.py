@@ -217,6 +217,19 @@ MUTANTS = [
      "            if self.e[i].is_some() {\n                self.e.set(i, None);"),
     ("chunks.rs", "may_map says yes to any container once the memory chunk is owned",
      "chunk < self.e.len() && self.e[chunk] == Some(owner)", "chunk < self.e.len() && self.e[chunk].is_some()"),
+    # ---- untrusted TCP server (netd) gate
+    ("netd_msg.rs", "netd may send frames with any source MAC",
+     "        if !mac_eq(m, 7, our_mac) {\n            return NetdMsg::Ignore;\n        }\n", ""),
+    ("netd_msg.rs", "netd may send IPv4 from any source address",
+     "if m.len() >= 35 && ip_eq(m, 27, our_ip) {", "if m.len() >= 35 {"),
+    ("netd_msg.rs", "netd may send ARP claiming another host's address",
+     "if m.len() >= 43 && mac_eq(m, 23, our_mac) && ip_eq(m, 29, our_ip) {", "if m.len() >= 43 && mac_eq(m, 23, our_mac) {"),
+    ("netd_msg.rs", "netd may send ARP with another host's MAC",
+     "if m.len() >= 43 && mac_eq(m, 23, our_mac) && ip_eq(m, 29, our_ip) {", "if m.len() >= 43 && ip_eq(m, 29, our_ip) {"),
+    ("netd_msg.rs", "netd frame longer than one Ethernet frame is accepted",
+     "if m.len() < 15 || m.len() > 1 + MAX_FRAME {", "if m.len() < 15 {"),
+    ("netd_msg.rs", "state message read from a message too short to hold it",
+     "} else if kind == 2 && m.len() >= 14 {", "} else if kind == 2 && m.len() >= 8 {"),
 ]
 
 

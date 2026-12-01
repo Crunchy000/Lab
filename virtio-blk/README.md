@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 93 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 99 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -110,11 +110,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 226  errors: 0`.
+Result: `verified: 233  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 93 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 99 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |

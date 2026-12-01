@@ -31,6 +31,8 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/netd_msg.rs"]
+pub mod netd_msg;
 #[path = "../src/policy.rs"]
 pub mod policy;
 #[path = "../src/rng.rs"]

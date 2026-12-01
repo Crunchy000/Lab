@@ -255,45 +255,31 @@ impl NetStack {
     /// A message from the TCP server `proc`. It is untrusted: every id and
     /// length is checked, and it can only touch sockets that are its own.
     pub fn netd_send(&mut self, proc: u8, m: &[u8]) {
+        use crate::netd_msg::{parse_netd, NetdMsg};
         let Some(link) = self.netd_link(proc) else { return };
-        let Some((&kind, rest)) = m.split_first() else { return };
-        match kind {
-            1 => {
-                // A frame to put on the wire: IPv4 must come from our address.
-                let ok = match rest.get(12..14) {
-                    Some([0x08, 0x00]) => rest.len() >= 34 && rest[26..30] == OUR_IP,
-                    Some([0x08, 0x06]) => true,
-                    _ => false,
-                };
-                if ok && rest.len() <= 1514 {
-                    self.dev.send_frame(rest);
-                }
+        match parse_netd(m, OUR_IP, self.dev.mac()) {
+            NetdMsg::Frame => {
+                self.dev.send_frame(&m[1..]);
             }
-            2 if rest.len() >= 13 => {
-                let id = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+            NetdMsg::State { id, st, lport, rip, rport } => {
                 let Some(s) = self.sock_by_id(id, link) else { return };
-                if let Some(st) = State::from_u8(rest[4]) {
+                if let Some(st) = State::from_u8(st) {
                     s.state = st;
                 }
-                s.local_port = u16::from_le_bytes(rest[5..7].try_into().unwrap());
-                let rip: [u8; 4] = rest[7..11].try_into().unwrap();
-                let rport = u16::from_le_bytes(rest[11..13].try_into().unwrap());
+                s.local_port = lport;
                 s.remote = (rport != 0).then_some((rip, rport));
             }
-            3 if rest.len() > 4 => {
-                let id = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+            NetdMsg::Data { id } => {
                 let Some(s) = self.sock_by_id(id, link) else { return };
                 let room = BUF - s.rx.len();
-                s.rx.extend(&rest[4..4 + (rest.len() - 4).min(room)]);
+                s.rx.extend(&m[5..5 + (m.len() - 5).min(room)]);
             }
-            4 if rest.len() >= 8 => {
-                let id = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-                let n = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+            NetdMsg::Ack { id, n } => {
                 if let Some(s) = self.sock_by_id(id, link) {
-                    s.tx_free = (s.tx_free + n).min(BUF);
+                    s.tx_free = (s.tx_free + n as usize).min(BUF);
                 }
             }
-            _ => {}
+            NetdMsg::Ignore => {}
         }
     }
 
