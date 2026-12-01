@@ -8,7 +8,8 @@
 //!               sys.rs (every app pointer and length checked),
 //!               net.rs + virtq.rs (the device and its rings)
 //!               cores.rs (which process may run on which core),
-//!               threads.rs (which thread runs where; futex wakes)
+//!               threads.rs (which thread runs where; futex wakes),
+//!               uring.rs (UDP ring indices and entries)
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
 //!               restart, watchdog, the lock), phy.rs (frame copies)
 //!
@@ -43,6 +44,8 @@ pub mod chunks;
 pub mod cores;
 #[path = "../src/threads.rs"]
 pub mod threads;
+#[path = "../src/uring.rs"]
+pub mod uring;
 #[path = "../src/hw.rs"]
 pub mod hw;
 #[path = "../src/mmu.rs"]

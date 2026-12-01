@@ -53,6 +53,9 @@ guest/procs.sh
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 
+echo '== UDP over the core's rings (verified ring arithmetic) =='
+guest/uring.sh
+
 echo '== threads: clone, futex, condvar, barriers, sleeps under the verified thread table =='
 guest/threads.sh
 

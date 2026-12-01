@@ -342,7 +342,10 @@ impl NetStack {
             } else {
                 port
             };
-            let g = self.udp_ports.claim(p, owner, restricted, allowed);
+            // An allow-list limits the ports a process may bind by number; an
+            // ephemeral source port (49152 and up, picked here) is always
+            // allowed, so an allow-listed client can still send (DNS, ...).
+            let g = self.udp_ports.claim(p, owner, restricted && port != 0, allowed);
             if g == Grant::Granted {
                 port = p;
                 break g;

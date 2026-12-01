@@ -26,7 +26,7 @@ use crate::policy::{self, Budget, Grant};
 use crate::slots::Slots;
 use crate::slots_ext::SlotsExt;
 use alloc::string::String;
-use crate::{arch, sys};
+use crate::{arch, sys, uring};
 
 const EEXIST: i64 = 17;
 const EACCES: i64 = 13;
@@ -37,6 +37,7 @@ const EAFNOSUPPORT: i64 = 97;
 const EADDRINUSE: i64 = 98;
 const EADDRNOTAVAIL: i64 = 99;
 const ENETDOWN: i64 = 100;
+const EBUSY: i64 = 16;
 const ECONNRESET: i64 = 104;
 const ENOTCONN: i64 = 107;
 const ENOENT: i64 = 2;
@@ -99,6 +100,24 @@ pub struct Fds {
     owner: u8,
     /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
     waiting: Option<u64>,
+    /// Registered UDP rings, by the core's UDP socket handle.
+    rings: Vec<RingState>,
+}
+
+/// A UDP socket's rings: the verified indices, and the receive buffers the
+/// app has posted and no datagram has filled yet (at most `entries`).
+struct RingState {
+    h: usize,
+    r: uring::Ring,
+    pending: alloc::collections::VecDeque<(u64, u64, u32)>,
+}
+
+fn read_u32(addr: u64) -> Option<u32> {
+    sys::read_user(crate::cur_pm(), addr, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn write_u32(addr: u64, v: u32) -> bool {
+    sys::write_user(crate::cur_pm(), addr, 4, &v.to_le_bytes())
 }
 
 fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -150,7 +169,7 @@ impl Fds {
     }
 
     pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None }
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -607,6 +626,112 @@ impl Fds {
         self.vectored(net, fd, iov, cnt, flags & 0x40 != 0, write)
     }
 
+    // ---------------------------------------------------------- UDP rings --
+
+    /// ring_setup(fd, area, entries): register submission and completion
+    /// rings for UDP socket `fd` at `area` in the app's memory (read-write,
+    /// `64 + entries * 64` bytes; `entries` a power of two up to 256).
+    pub fn ring_setup(&mut self, fd: i64, area: u64, entries: u64) -> i64 {
+        let Some(h) = self.udp_handle(fd) else { return -EBADF };
+        if self.rings.iter().any(|r| r.h == h) {
+            return -EBUSY;
+        }
+        if entries > uring::MAX_ENTRIES as u64 {
+            return -EINVAL;
+        }
+        let Some(r) = uring::Ring::new(area, entries as u32) else { return -EINVAL };
+        if !sys::clear_user(crate::cur_pm(), area, r.size_bytes()) || !write_u32(r.field(uring::ENTRIES), entries as u32) {
+            return -EFAULT;
+        }
+        self.rings.push(RingState { h, r, pending: alloc::collections::VecDeque::new() });
+        0
+    }
+
+    /// ring_enter(fd, wait): take the app's new submissions (sends go out at
+    /// once, receive buffers wait for datagrams), fill what completions there
+    /// is room for, and publish both indices. Returns the completions posted.
+    /// With `wait`, a call that would post none and finds none unread waits.
+    pub fn ring_enter(&mut self, net: &mut Option<NetStack>, fd: i64, wait: u64) -> i64 {
+        let Some(h) = self.udp_handle(fd) else { return -EBADF };
+        let Some(ri) = self.rings.iter().position(|r| r.h == h) else { return -EINVAL };
+        let owner = self.owner;
+        let allowed = self.allowed_ports.clone();
+        let Some(n) = net.as_mut() else { return -ENETDOWN };
+        poll_stack(n);
+        let rs = &mut self.rings[ri];
+        let entries = rs.r.entries as usize;
+        // The app's two indices, read once.
+        let (Some(sq_tail), Some(cq_head)) = (read_u32(rs.r.field(uring::SQ_TAIL)), read_u32(rs.r.field(uring::CQ_HEAD))) else {
+            return -EFAULT;
+        };
+        if rs.r.sq_ready(sq_tail).is_none() {
+            return -EINVAL; // more submissions claimed than the ring holds
+        }
+        let mut posted = 0i64;
+        let post = |rs: &mut RingState, ud: u64, res: i64, flags: u32, ip: [u8; 4], port: u16| -> bool {
+            match rs.r.post(cq_head) {
+                Some(a) => sys::write_user(crate::cur_pm(), a, uring::CQE, &uring::build_cqe(ud, res as i32, flags, ip, port)),
+                None => false,
+            }
+        };
+        // Submissions: each may need a completion at once, so take one only
+        // while there is room for it; receive buffers are capped at `entries`.
+        while rs.r.cq_room(cq_head) > 0 && rs.pending.len() < entries {
+            let Some(a) = rs.r.next_sqe(sq_tail) else { break };
+            let Some(b) = sys::read_user(crate::cur_pm(), a, uring::SQE) else { return -EFAULT };
+            let ud = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            let Some(e) = uring::parse_sqe(&b) else {
+                post(rs, ud, -EINVAL, 0, [0; 4], 0);
+                posted += 1;
+                continue;
+            };
+            if e.op == uring::OP_RECV {
+                if crate::user_can(e.buf, e.len as u64, true) {
+                    rs.pending.push_back((e.user_data, e.buf, e.len));
+                } else {
+                    post(rs, ud, -EFAULT, 0, [0; 4], 0);
+                    posted += 1;
+                }
+                continue;
+            }
+            let res = match sys::read_user(crate::cur_pm(), e.buf, e.len as u64) {
+                None => -EFAULT,
+                Some(_) if e.port == 0 => -EDESTADDRREQ,
+                Some(data) => {
+                    if n.udp_port(h, owner) == 0 {
+                        let _ = n.udp_bind(h, 0, owner, allowed.as_deref());
+                    }
+                    match n.udp_send(h, owner, e.ip, e.port, &data) {
+                        Ok(k) => k as i64,
+                        Err(e) => -e,
+                    }
+                }
+            };
+            post(rs, e.user_data, res, 0, e.ip, e.port);
+            posted += 1;
+        }
+        // Datagrams into posted receive buffers, oldest first.
+        while !rs.pending.is_empty() && rs.r.cq_room(cq_head) > 0 {
+            let Some((ip, port, data)) = n.udp_recv(h, owner) else { break };
+            let (ud, buf, len) = rs.pending.pop_front().unwrap();
+            let k = data.len().min(len as usize);
+            let (res, flags) = if sys::write_user(crate::cur_pm(), buf, k as u64, &data[..k]) {
+                (k as i64, if k < data.len() { 1 } else { 0 })
+            } else {
+                (-EFAULT, 0)
+            };
+            post(rs, ud, res, flags, ip, port);
+            posted += 1;
+        }
+        if !write_u32(rs.r.field(uring::SQ_HEAD), rs.r.sq_head) || !write_u32(rs.r.field(uring::CQ_TAIL), rs.r.cq_tail) {
+            return -EFAULT;
+        }
+        if posted == 0 && wait != 0 && rs.r.cq_tail == cq_head {
+            return crate::linux::YIELD; // nothing to report yet: try again after the others ran
+        }
+        posted
+    }
+
     // ---------------------------------------------------------------- UDP --
 
     fn udp_handle(&mut self, fd: i64) -> Option<usize> {
@@ -841,7 +966,10 @@ impl Fds {
                 n.release_port(port, self.owner);
             }
             Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port, self.owner),
-            Kind::Udp { h, .. } => net.as_mut().unwrap().udp_close(h, self.owner),
+            Kind::Udp { h, .. } => {
+                self.rings.retain(|r| r.h != h);
+                net.as_mut().unwrap().udp_close(h, self.owner)
+            }
             _ => {}
         }
         poll(net);

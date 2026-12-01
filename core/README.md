@@ -39,12 +39,13 @@ only read the other side's half:
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor, TCP and UDP socket tables: never over its cap, never overwrites a live entry |
 | `src/threads.rs` | ~560 | **Verified** thread table: one thread per core, placed only where the core table allows; futex wakes stay inside a container; a killed container's threads never run again and its memory is reused only once none is left |
+| `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 133 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 144 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -112,11 +113,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 308  errors: 0`.
+Result: `verified: 348  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 133 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 144 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -164,6 +165,12 @@ Verus to reject each one with a verification error:
 | threads | kill leaves a waiting thread to run later, or forgets one still on a core |
 | threads | `quiet` ignores dying threads (memory wiped while one still runs) |
 | threads | exit frees, or park and wait accept, a thread on another core |
+| rings | a submission or completion count above the ring size trusted |
+| rings | submission index not reduced to a slot; completions written into the submission ring |
+| rings | a completion posted with no room, or `cq_tail` not advanced (an unread completion overwritten) |
+| rings | ring size not a power of two, or an area wrapping past the top of memory, accepted |
+| rings | an unknown operation, or a length above the largest UDP payload, accepted |
+| rings | the core skips a submission |
 
 ## Running in VMs
 
@@ -492,7 +499,7 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   small but unverified, and smoltcp and picoserve are trusted. A verified
   `phy.rs` would be the next step, since it is where the driver's erased
   preconditions are kept by hand.
-* **DHCP.** The address is static (QEMU user networking's default).
+* **DHCP.** The address is static (QEMU user networking's default), and so is the resolver (`/etc/resolv.conf`).
 * **Verifying more of the context switch**, as Atmosphere does for its kernel (Isla
   with the Sail Arm model). A first attempt to check `mmu::walk` against Arm's
   `AArch64_TranslateAddress` showed the symbolic run forks into hundreds of
@@ -635,6 +642,27 @@ or TCP) can live inside the process, where a bug harms only that process.
 reassembly and fragmentation, all proven memory-safe and bounded, so datagrams
 up to 8184 bytes work. Limits today: IPv4 only, and the core learns
 peers' link addresses by listening (QEMU's gateway is the fallback).
+
+**Names.** The container image has `/etc/hosts` and an `/etc/resolv.conf`
+naming QEMU's DNS forwarder (10.0.2.3), so a std program resolves names with
+musl's own resolver over ordinary UDP sockets; nothing in the core knows DNS.
+A port allow-list (`net=...`) limits the ports a process binds by number; an
+ephemeral source port (49152 and up) is always granted, so allow-listed
+containers can still be clients (`guest/udp.sh` resolves `localhost` and,
+when the host itself can, `example.com`).
+
+**Rings (`src/uring.rs`, `guest/uring.sh`).** Instead of one syscall per
+datagram, a process can register a submission ring and a completion ring in
+its own memory for a UDP socket (`ring_setup`, syscall `0x1100`) and hand the
+core a whole batch with one `ring_enter` (`0x1101`): sends go out at once,
+receive buffers wait in the core (at most the ring size) and are filled as
+datagrams arrive, and every result comes back as a completion. The core keeps
+its own copies of the indices it owns and reads the app's once per call;
+verified code computes every address it touches (always inside the ring) and
+decodes every entry. The ring echo server in `guest/linux/udp` (`udp 9000
+ring`) answers about twice as many echoes per second as the same server on
+`sendto`/`recvfrom` under QEMU (16849 against 9010 in one run). The app's side
+is ~120 lines (`guest/linux/udp/src/ring.rs`).
 
 ## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
 

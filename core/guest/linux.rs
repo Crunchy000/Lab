@@ -250,6 +250,9 @@ impl Proc {
                 (_, None) => -EFAULT,
                 _ => -ENOSYS,
             },
+            // UDP rings (this core's own ABI, see `sock.rs`).
+            0x1100 => self.fds.ring_setup(a[0] as i64, a[1], a[2]),
+            0x1101 => self.fds.ring_enter(net, a[0] as i64, a[1]),
             203 => self.fds.connect(net, a[0] as i64, a[1], a[2]),
             206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
