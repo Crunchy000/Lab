@@ -75,6 +75,10 @@ a, b = get("/scratch"), get("/scratch")
 assert "scratch count: 1" in a and "scratch count: 2" in b and "container base image v1" in b, (a, b)
 print("ok    /scratch: the overlay keeps state within a run, and the base image is readable")
 
+get("/plant")
+assert "residue: found" in get("/residue")
+print("ok    /plant left a marker in the app's own memory, and the app reads it back")
+
 for path in ["/panic", "/attack", "/hang"]:
     try:
         get(path, timeout=8)
@@ -87,6 +91,9 @@ for path in ["/panic", "/attack", "/hang"]:
 big = get("/big", raw=True)
 assert len(big) == 256 * 1024
 print("ok    download intact after the attacks")
+r = get("/residue")
+assert "residue: none" in r, r
+print("ok    after the restarts the app's memory was wiped: the marker is gone (zero on transfer)")
 c = get("/scratch")
 assert "scratch count: 1" in c, c
 print("ok    after the restarts the overlay is empty again (ephemeral): " + c.splitlines()[0])

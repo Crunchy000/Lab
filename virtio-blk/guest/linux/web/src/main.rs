@@ -50,6 +50,11 @@ struct State {
     port: u16,
 }
 
+/// A spare spot in this process's memory window (between the mmap area and
+/// the stack), and the marker `/plant` leaves there.
+const RESIDUE_AT: usize = 0x4be8_0000;
+const RESIDUE: u64 = 0x2145_5544_4953_4552; // "RESIDUE!"
+
 /// Lives in this process's own memory: another process has its own copy.
 static POKES: AtomicU64 = AtomicU64::new(0);
 
@@ -87,6 +92,17 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
             let wrote = std::fs::write("/tmp/count", n.to_string()).is_ok();
             let motd = std::fs::read_to_string("/etc/motd").unwrap_or_default();
             format!("scratch count: {n} (written: {wrote})\nbase image says: {motd}").into_bytes()
+        }
+        // Leave a marker in a spare corner of our own memory (inside our
+        // window, above anything the core hands out), then look for it. After
+        // a restart the core must have wiped our memory: no marker.
+        "/plant" => {
+            unsafe { std::ptr::write_volatile(RESIDUE_AT as *mut u64, RESIDUE) };
+            b"planted\n".to_vec()
+        }
+        "/residue" => {
+            let v = unsafe { std::ptr::read_volatile(RESIDUE_AT as *const u64) };
+            format!("residue: {}\n", if v == RESIDUE { "found" } else { "none" }).into_bytes()
         }
         "/big" => (0..256 * 1024).map(|i| (i % 251) as u8).collect(),
         "/attack-syscalls" => raw_syscall_efault().into_bytes(),

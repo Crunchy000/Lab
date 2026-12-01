@@ -34,6 +34,8 @@
 
 extern crate alloc;
 
+#[path = "../src/chunks.rs"]
+pub mod chunks;
 #[path = "../src/cores.rs"]
 pub mod cores;
 #[path = "../src/hw.rs"]
@@ -356,6 +358,37 @@ fn mmu_on(nproc: usize) {
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
+/// The chunk table's one trusted write (`chunks::Ram::zero`): wipe physical
+/// `[pa, pa + len)`, which must lie inside one process's region. The core's
+/// own map does not reach process memory, so the write goes through the app
+/// window with that process's tables, whose window maps exactly its region.
+pub fn zero_phys(pa: u64, len: u64) {
+    assert!(pa >= mmu::APP_PHYS0, "wipe below process memory");
+    let j = ((pa - mmu::APP_PHYS0) / mmu::APP_SIZE) as usize;
+    let pb = mmu::APP_PHYS0 + j as u64 * mmu::APP_SIZE;
+    assert!(j < MAX_PROCS && pa + len <= pb + mmu::APP_SIZE, "wipe outside one process's region");
+    let prev = ACTIVE[arch::core_id()].load(Ordering::Relaxed);
+    activate(j);
+    unsafe { core::ptr::write_bytes((mmu::APP_PHYS0 + (pa - pb)) as *mut u8, 0, len as usize) };
+    if prev != usize::MAX {
+        activate(prev);
+    }
+}
+
+/// Process `k`'s memory region, as chunk numbers.
+fn region_chunks(k: usize) -> core::ops::Range<usize> {
+    let first = (mmu::APP_PHYS0 + k as u64 * mmu::APP_SIZE) / chunks::CHUNK_BYTES;
+    first as usize..(first + mmu::APP_SIZE / chunks::CHUNK_BYTES) as usize
+}
+
+/// Give process `k` its region's chunks through the verified table, which
+/// wipes each one that is not known clean before handing it over.
+fn claim_region(t: &mut chunks::ChunkTable, k: usize) {
+    for c in region_chunks(k) {
+        assert!(t.claim(c, k as u8), "memory chunk {c} for process {k} is owned by someone else");
+    }
+}
+
 /// Switch this core to process `k`'s address space. From here, every user
 /// address this core touches (`sys::read_user` and friends) is `k`'s. Each
 /// core has its own TTBR0 and TLB, so the flush is local.
@@ -597,6 +630,9 @@ struct Core {
     /// Verified: which process owns which core. A process that owns no core
     /// runs on core 0, shared round-robin with the others like it.
     cores: cores::CoreTable,
+    /// Verified: which process owns which 2 MiB of memory; a chunk is handed
+    /// over only once wiped.
+    chunks: chunks::ChunkTable,
 }
 
 /// The one lock over `SHARED`, the device, the network stack and the
@@ -684,6 +720,10 @@ impl Core {
         p.last_fault = why;
         p.proc.teardown(&mut self.net);
         activate(k);
+        // Its memory goes back to the table and is handed over again, wiped:
+        // the new run sees nothing the old one left behind.
+        self.chunks.release_owner(k as u8);
+        claim_region(&mut self.chunks, k);
         let (c, proc) = load_app(k);
         *ctx(k) = c;
         p.proc = proc;
@@ -760,9 +800,10 @@ extern "C" fn guest_main() -> ! {
         assert!(netstack::NetStack::udp_selftest(), "UDP self-test failed");
         println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
     }
-    let mut core = Core { net, procs: Vec::new(), cores: cores::CoreTable::new() };
+    let mut core = Core { net, procs: Vec::new(), cores: cores::CoreTable::new(), chunks: chunks::ChunkTable::new() };
     for k in 0..nproc {
         activate(k);
+        claim_region(&mut core.chunks, k);
         let (c, proc) = load_app(k);
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         *ctx(k) = c;
@@ -776,6 +817,7 @@ extern "C" fn guest_main() -> ! {
             }
         }
     }
+    println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
     // Placement: each process gets a started secondary core of its own while
     // there are any; the rest share core 0.
     for k in 0..nproc {
@@ -901,6 +943,7 @@ fn run(c: usize) -> ! {
                 let r = core.procs[k].restarts;
                 core.procs[k].done = true;
                 core.cores.release_owner(k as u8);
+                core.chunks.release_owner(k as u8);
                 let Core { net, procs, .. } = &mut *core;
                 procs[k].proc.teardown(net);
                 if core.procs.iter().all(|p| p.done || p.proc.is_netd) {
