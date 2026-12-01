@@ -151,6 +151,22 @@ evidence = "tests/asm_proof.py (PR CI); tests/isla_check.py (nightly)"
 files = ["guest/asm/el0.S", "tests/asm_proof.py", "tests/isla_check.py"]
 relies = ["sail"]
 
+[[component]]
+id = "mmuasm"
+layer = "core"
+name = "MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"
+status = "binary"
+evidence = "tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs"
+files = ["guest/asm/mmu.S", "tests/mmu_asm_proof.py"]
+
+[[component]]
+id = "ttbr"
+layer = "core"
+name = "Table install: copying descriptors, calling the proved routines"
+status = "trusted"
+evidence = "guest/core.rs"
+files = ["guest/core.rs"]
+
 # ---- Core: tested ----------------------------------------------------------
 
 [[component]]
@@ -188,13 +204,6 @@ files = ["src/udp.rs"]
 
 # ---- Core: trusted ---------------------------------------------------------
 
-[[component]]
-id = "ttbr"
-layer = "core"
-name = "Table install, TTBR0 switch, TLB flush"
-status = "trusted"
-evidence = "guest/core.rs"
-files = ["guest/core.rs"]
 
 [[component]]
 id = "zerophys"

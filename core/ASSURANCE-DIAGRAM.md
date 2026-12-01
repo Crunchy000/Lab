@@ -18,7 +18,7 @@ flowchart TB
     direction TB
     subgraph core_trusted["Trusted (assumed)"]
       direction LR
-      ttbr["Table install, TTBR0 switch, TLB flush"]:::trusted
+      ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
       zerophys["zero_phys (the memset behind a wipe)"]:::trusted
       sched["Scheduler"]:::trusted
       lock["Big-lock discipline (review and tests only)"]:::trusted
@@ -33,6 +33,7 @@ flowchart TB
     subgraph core_binary["Proven on the binary (Capstone + Z3, semantics checked with Isla)"]
       direction LR
       el0asm["EL0 entry/exit assembly (174 instructions)"]:::binary
+      mmuasm["MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"]:::binary
     end
     subgraph core_proven["Proven (Verus)"]
       direction LR
@@ -77,8 +78,8 @@ flowchart TB
 | Container apps (tokio, hyper, std) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); ICMP, IP fragments, ARP, TCP routing |
 | TLS (rustls) | contained | guest/tls.sh |  |
-| Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install, TTBR0 switch, TLB flush; Hardware page-table walk matches mmu::walk |
-| Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install, TTBR0 switch, TLB flush |
+| Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
+| Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | Filesystem paths, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable | Syscall dispatch, sockets, epoll, VFS, policy glue |
@@ -88,11 +89,12 @@ flowchart TB
 | Core ownership and placement | proven | src/cores.rs: claim_in, may_run | Big-lock discipline (review and tests only); Secondary start (PSCI), spinlock, idle wake |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
+| MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
+| Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs | User pointer checks, ELF loading |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
-| Table install, TTBR0 switch, TLB flush | trusted | guest/core.rs |  |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |

@@ -89,6 +89,59 @@ pub const PG_R: u64 = 0x0060_0000_0000_07c7;
 pub const PG_RW: u64 = 0x0060_0000_0000_0747;
 pub const PG_RX: u64 = 0x0020_0000_0000_07c7;
 
+// ------------------------------------------------ system register values --
+
+/// MAIR_EL1: attribute 0 = Device-nGnRnE, attribute 1 = Normal write-back.
+/// The descriptors above select them by index (`device`, AttrIndx).
+pub const MAIR_EL1: u64 = 0xff00;
+/// TCR_EL1: T0SZ = 32 (a 4 GiB address space, so the walk starts at level 1
+/// with four entries), 4 KiB granule, inner-shareable write-back table walks,
+/// EPD1 = 1 (no walks through TTBR1: every address above 2^32 faults), a
+/// 32-bit physical address size, no top-byte-ignore, no hardware updates of
+/// the access flag or dirty state. These are the assumptions `walk` makes.
+pub const TCR_EL1: u64 = 0x80_3520;
+/// SCTLR_EL1 bits the core turns on (M: MMU, C: data cache, I: instruction
+/// cache) and off (WXN: so permissions come from the descriptors alone, A:
+/// alignment checking); every other bit keeps its value.
+pub const SCTLR_SET: u64 = 0x1005;
+pub const SCTLR_CLR: u64 = 0x8_0002;
+
+/// The register values say what `walk` assumes (Arm ARM D19, TCR_EL1 and MAIR_EL1 fields).
+pub proof fn lemma_sysregs()
+    ensures
+        MAIR_EL1 & 0xff == 0x00,
+        (MAIR_EL1 >> 8) & 0xff == 0xff,
+        TCR_EL1 & 0x3f == 32,
+        (TCR_EL1 >> 8) & 3 == 1,
+        (TCR_EL1 >> 10) & 3 == 1,
+        (TCR_EL1 >> 12) & 3 == 3,
+        (TCR_EL1 >> 14) & 3 == 0,
+        (TCR_EL1 >> 22) & 1 == 0,
+        (TCR_EL1 >> 23) & 1 == 1,
+        (TCR_EL1 >> 32) & 7 == 0,
+        (TCR_EL1 >> 37) & 3 == 0,
+        (TCR_EL1 >> 39) & 3 == 0,
+        SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12),
+        SCTLR_CLR == (1u64 << 1) | (1u64 << 19),
+        SCTLR_SET & SCTLR_CLR == 0,
+{
+    assert(MAIR_EL1 & 0xff == 0x00) by(compute_only);
+    assert((MAIR_EL1 >> 8) & 0xff == 0xff) by(compute_only);
+    assert(TCR_EL1 & 0x3f == 32) by(compute_only);
+    assert((TCR_EL1 >> 8) & 3 == 1) by(compute_only);
+    assert((TCR_EL1 >> 10) & 3 == 1) by(compute_only);
+    assert((TCR_EL1 >> 12) & 3 == 3) by(compute_only);
+    assert((TCR_EL1 >> 14) & 3 == 0) by(compute_only);
+    assert((TCR_EL1 >> 22) & 1 == 0) by(compute_only);
+    assert((TCR_EL1 >> 23) & 1 == 1) by(compute_only);
+    assert((TCR_EL1 >> 32) & 7 == 0) by(compute_only);
+    assert((TCR_EL1 >> 37) & 3 == 0) by(compute_only);
+    assert((TCR_EL1 >> 39) & 3 == 0) by(compute_only);
+    assert(SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12)) by(compute_only);
+    assert(SCTLR_CLR == (1u64 << 1) | (1u64 << 19)) by(compute_only);
+    assert(SCTLR_SET & SCTLR_CLR == 0) by(compute_only);
+}
+
 /// Page permissions in a `PageMap`. There is deliberately no read-write-execute.
 pub const P_NONE: u8 = 0;
 pub const P_R: u8 = 1;

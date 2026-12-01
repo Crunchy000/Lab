@@ -13,23 +13,10 @@ _secondary:
     msr     cpacr_el1, x1
     isb
     cbz     x19, 2f
-    mov     x1, #0xff00          // attr0 Device-nGnRnE, attr1 Normal write-back
-    msr     mair_el1, x1
-    ldr     x1, =0x803520        // 4 GiB VA, 4K granule, inner-shareable WB walks, EPD1
-    msr     tcr_el1, x1
-    msr     ttbr0_el1, x19
-    dsb     ish
-    tlbi    vmalle1
-    dsb     ish
-    isb
-    mrs     x1, sctlr_el1
-    orr     x1, x1, #1           // M
-    orr     x1, x1, #(1 << 2)    // C
-    orr     x1, x1, #(1 << 12)   // I
-    bic     x1, x1, #(1 << 19)   // WXN off (policy set per page)
-    bic     x1, x1, #(1 << 1)    // A off
-    msr     sctlr_el1, x1
-    isb
+    mov     x0, x19              // TTBR0
+    mov     x1, #0xff00          // MAIR_EL1 = mmu::MAIR_EL1 (checked by tests/mmu_asm_proof.py)
+    ldr     x2, =0x803520        // TCR_EL1 = mmu::TCR_EL1 (likewise)
+    bl      mmu_enable           // proved routine: guest/asm/mmu.S
 2:  ldr     x1, =SEC_STACKS
     add     x2, x20, #1
     lsl     x2, x2, #14          // (n + 1) * 16 KiB: the top of this core's stack
