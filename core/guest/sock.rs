@@ -133,7 +133,7 @@ fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
 }
 
 fn poll_stack(n: &mut NetStack) {
-    n.poll();
+    crate::rt::as_core(|| n.poll());
 }
 
 /// A `sockaddr_in` at the app's `addr`: (address, port), or -errno.
@@ -143,7 +143,7 @@ fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
 
 fn poll(net: &mut Option<NetStack>) {
     if let Some(n) = net {
-        n.poll();
+        crate::rt::as_core(|| n.poll());
     }
 }
 
@@ -357,7 +357,7 @@ impl Fds {
         let owner = self.owner;
         let Some(n) = net.as_mut() else { return -ENETDOWN };
         loop {
-            n.poll();
+            crate::rt::as_core(|| n.poll());
             let nonblock = match self.get(fd) {
                 None => return -EBADF,
                 Some(f) => f.nonblock,
