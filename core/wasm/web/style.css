@@ -1,0 +1,63 @@
+/* VOICE work: a technical demo for one engineer
+   IDEA a bench instrument: the terminal is a window on the bench, commands are its keys
+   PICTURE the live terminal in a window frame (title bar, lights, status bar)
+   COLOUR aluminium ground, graphite window, orange pointer; night graphite
+   TYPE Geist 500 + Geist, Geist Mono in the terminal
+   LAYOUT laptop: title across, window left (2/3), keys and notes right; phone: title, window, keys, notes */
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--ink:light-dark(#111,#ececec);--muted:light-dark(#55585e,#a0a3a8);--panel:light-dark(#f6f6f7,#1d1f21);--edge:light-dark(#c9cbcf,#33363a);--accent:#ff4f00;--ok:light-dark(#1b7a3a,#5fd38a);--win:#0c0d0e;--chrome:#1b1d20;--chrome-edge:#2c2f33}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Geist,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+.band{padding-block:clamp(20px,3vw,40px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));max-width:1320px;margin:0 auto}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:6px}
+.crumb{font-size:14px;color:var(--muted)}
+.crumb a{color:var(--ink);text-decoration-color:var(--accent);text-underline-offset:3px}
+h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacing:-.02em;margin:0 0 8px}
+.lede{color:var(--muted);max-width:70ch;margin:0 0 22px}
+.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:22px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+
+/* the window */
+.win{background:var(--win);border-radius:12px;border:1px solid #000;box-shadow:0 1px 0 rgba(255,255,255,.06) inset,0 18px 40px -18px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.25);overflow:hidden;display:flex;flex-direction:column}
+.titlebar{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:12px;padding:9px 12px;background:linear-gradient(#24272b,#1b1d20);border-bottom:1px solid #000;box-shadow:0 1px 0 var(--chrome-edge) inset;user-select:none}
+.lights{display:flex;gap:7px}
+.lights i{width:12px;height:12px;border-radius:50%;display:block;background:#3a3d42;box-shadow:0 0 0 .5px rgba(0,0,0,.6) inset}
+.lights i:first-child{background:var(--accent)}
+.wtitle{font:500 13px Geist,sans-serif;color:#c9ccd1;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wtitle b{color:#fff;font-weight:600}
+.badge{font:500 12px "Geist Mono",monospace;color:#ffb38f;border:1px solid #5a2a14;background:#2a160c;border-radius:5px;padding:2px 7px;white-space:nowrap}
+.tabs{display:flex;gap:2px;padding:6px 10px 0;background:#15171a;border-bottom:1px solid #000}
+.tab{font:500 12px Geist,sans-serif;color:#9a9da2;padding:5px 12px;border-radius:6px 6px 0 0;border:1px solid transparent;border-bottom:0}
+.tab.on{color:#fff;background:var(--win);border-color:#2a2d31}
+.body{padding:10px 12px;min-height:440px;display:flex}
+#term{flex:1;min-height:420px}
+#plain{color:#ddd;font:14px/1.35 "Geist Mono",ui-monospace,monospace;white-space:pre-wrap;margin:0;outline:none;overflow-wrap:anywhere}
+.statusbar{display:flex;flex-wrap:wrap;gap:4px 16px;justify-content:space-between;padding:6px 12px;background:#15171a;border-top:1px solid #000;font:12px "Geist Mono",monospace;color:#8d9096}
+.statusbar b{color:var(--accent);font-weight:500}
+.statusbar span{white-space:nowrap}
+
+/* the side */
+.side{display:flex;flex-direction:column;gap:16px}
+.panel{background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:16px}
+.panel h2{font-size:16px;font-weight:600;margin:0 0 10px}
+.panel p{margin:0;font-size:14px;color:var(--muted)}
+.cmds{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.cmds button{font:500 14px "Geist Mono",monospace;text-align:left;min-height:44px;padding:8px 10px;border-radius:7px;border:1px solid var(--edge);background:var(--bg);color:var(--ink);cursor:pointer;overflow-wrap:anywhere}
+.cmds button:hover,.cmds button:focus-visible{border-color:var(--accent);outline:none}
+.cmds button:active{transform:translateY(1px)}
+.cmds button span{display:block;font:13px Geist,sans-serif;color:var(--muted)}
+.facts{list-style:none;margin:0;padding:0;font-size:14px}
+.facts li{display:grid;grid-template-columns:6em minmax(0,1fr);gap:8px;padding:7px 0;border-top:1px solid var(--edge)}
+.facts li:first-child{border-top:0;padding-top:0}
+.tag{font-weight:600;font-size:13px}
+.v{color:var(--ok)}.t{color:var(--accent)}
+.go{display:flex;justify-content:space-between;align-items:center;gap:12px;text-decoration:none;background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:14px 16px}
+.go:hover{border-color:var(--accent)}
+.go strong{display:block;font-weight:600}
+.go span{font-size:14px;color:var(--muted)}
+.go em{font-style:normal;color:var(--accent);font-size:20px}
+.foot{font-size:13px;color:var(--muted);margin-top:16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.foot button{font:inherit;color:inherit;background:none;border:1px solid var(--edge);border-radius:6px;padding:4px 8px;cursor:pointer}
+@media(max-width:600px){.tabs{display:none}.body{min-height:380px}#term{min-height:360px}.titlebar{grid-template-columns:auto minmax(0,1fr)}.badge{display:none}}

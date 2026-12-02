@@ -50,7 +50,8 @@ jobs:
       - name: Stage the site
         run: |
           mkdir -p _site
-          cp core/wasm/web/index.html core/wasm/web/main.js core/wasm/web/rbox.js \
+          # index.html: rbox, native wasm. aarch64.html: the interpreter page.
+          cp core/wasm/web/*.html core/wasm/web/*.js core/wasm/web/*.css \
              core/wasm/web/core.wasm core/wasm/web/rbox.wasm _site/
           ls -l _site
       - uses: actions/upload-pages-artifact@v3

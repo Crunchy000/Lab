@@ -10,9 +10,16 @@ Linux kernel compiled to wasm in the browser.
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
-**Live:** <https://crunchy000.github.io/Lab/>, built and deployed by
+**Live:** two pages, built and deployed by
 `.github/workflows/core-wasm-pages.yml` on every push to `main` that touches
-`core/src` or `core/wasm` (needs Settings > Pages > Source: GitHub Actions).
+`core/src` or `core/wasm`:
+
+* <https://crunchy000.github.io/Lab/>: rbox, native wasm only (the
+  interpreter is never started there).
+* <https://crunchy000.github.io/Lab/aarch64.html>: wsh on the A64
+  interpreter under the verified page map (rbox is not loaded there).
+
+Both share the file store, so files written on one page show up on the other.
 
 ## Two modes
 
@@ -180,5 +187,7 @@ Size: `core.wasm` is about 145 KB, with the shell embedded.
 | `box/src/main.rs` | ~65 | rbox, the multicall container |
 | `web/rbox.js` | ~150 | Wires rbox's imports to the core; the wasm-mode shell |
 | `app/src/main.rs` | ~390 | The shell (aarch64, no libc) |
-| `web/index.html`, `web/main.js` | ~150 | Page, xterm.js, IndexedDB, run loop |
+| `web/index.html`, `web/wasm.js` | ~190 | The rbox page |
+| `web/aarch64.html`, `web/aarch64.js` | ~120 | The interpreter page |
+| `web/term.js`, `web/style.css` | ~240 | Shared: terminal, IndexedDB disk, window chrome |
 | `test/smoke.mjs`, `test/rbox.mjs` | ~150 | Headless checks under Node (one per mode) |
