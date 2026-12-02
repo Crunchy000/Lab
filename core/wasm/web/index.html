@@ -2,36 +2,46 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Verified core in the browser</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
-<style>
-  :root { --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6a6a66; --term: #111; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #e8e8e4; --muted: #9a9a94; } }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 960px; margin: 0 auto; padding: 16px; }
-  h1 { font-size: 20px; margin: 8px 0 4px; }
-  p { margin: 4px 0 12px; color: var(--muted); }
-  #term { background: var(--term); border-radius: 6px; padding: 8px; height: 480px; overflow: auto; }
-  #plain { color: #ddd; font: 14px/1.35 ui-monospace, monospace; white-space: pre-wrap; margin: 0; outline: none; }
-  #status { font-size: 13px; color: var(--muted); margin-top: 8px; }
-  button { font: inherit; font-size: 13px; }
-  .modes { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-  .modes button[aria-pressed="true"] { border-color: #ff4f00; }
-</style>
+<link rel="stylesheet" href="style.css">
+<title>rbox on the verified core</title>
+<meta name="description" content="A busybox-style Rust container compiled to WebAssembly, running natively in your browser with a formally verified core as its system-call host.">
 </head>
 <body>
-<main>
-  <h1>The verified core, in the browser</h1>
-  <p>The isolation core from <code>Lab/core</code> compiled to WebAssembly. Its verified page map, syscall checks and
-     file store run unchanged; an A64 interpreter stands in for the CPU and walks the same page-table descriptors.
-     Two containers: rbox (Rust coreutils compiled to wasm, running natively, the core as its WASI host) and
-     wsh (a static aarch64 program on the interpreter). Type <code>help</code>.</p>
-  <div class="modes"><button data-mode="wasm" aria-pressed="true">wasm container (rbox)</button><button data-mode="aarch64" aria-pressed="false">aarch64 on the interpreter (wsh)</button></div>
-  <div id="term"></div>
-  <div id="status">booting… <button id="wipe" hidden>Erase saved files</button></div>
+<main class="band">
+  <div class="top"><span class="crumb">Lab / core / wasm</span><span class="crumb"><a href="aarch64.html">aarch64 on the interpreter →</a></span></div>
+  <h1>A Rust container, native WebAssembly, on a verified core</h1>
+  <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to WebAssembly and run natively by your browser. It has no kernel of its own: every system call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a fresh sandboxed instance. Nothing is emulated.</p>
+  <div class="grid">
+    <section class="win" aria-label="rbox terminal">
+      <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>rbox</b> — wasm32-wasip1 — /</span><span class="badge">WASI → verified core</span></div>
+      <div class="tabs" aria-hidden="true"><span class="tab on">sh</span><span class="tab">disk: this browser</span></div>
+      <div class="body"><div id="term"></div></div>
+      <div class="statusbar"><span id="st-main"><b>loading</b></span><span id="st-size">core + rbox ≈ 2.2 MB</span><span id="st-files">files: –</span></div>
+    </section>
+    <div class="side">
+      <div class="panel">
+        <h2>Try a command</h2>
+        <div class="cmds" id="cmds"></div>
+      </div>
+      <div class="panel">
+        <h2>How it's kept in its box</h2>
+        <ul class="facts">
+          <li><span class="tag t">Sandbox</span><span>WebAssembly: rbox has its own memory and cannot name the core's</span></li>
+          <li><span class="tag v">Verified</span><span>every pointer and length rbox hands the core is checked before a byte is copied</span></li>
+          <li><span class="tag v">Verified</span><span>file store: byte, file-size and entry limits always hold</span></li>
+          <li><span class="tag t">Trusted</span><span>the WASI host glue and this page's JavaScript</span></li>
+        </ul>
+      </div>
+      <a class="go" href="aarch64.html"><span><strong>aarch64 on the interpreter</strong><span>A static aarch64 program under the verified page map, on a CPU interpreter</span></span><em aria-hidden="true">→</em></a>
+    </div>
+  </div>
+  <p class="foot"><span>Source: <a href="https://github.com/Crunchy000/Lab/tree/main/core/wasm">Crunchy000/Lab, core/wasm</a>. Files you write stay in this browser.</span><button id="wipe" type="button">Erase saved files</button></p>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
-<script type="module" src="main.js"></script>
+<script type="module" src="wasm.js"></script>
 </body>
 </html>

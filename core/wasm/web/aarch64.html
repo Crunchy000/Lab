@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
+<link rel="stylesheet" href="style.css">
+<title>aarch64 on the verified core</title>
+<meta name="description" content="An aarch64 program running in your browser on a CPU interpreter, isolated by the formally verified page map of Lab's isolation core.">
+</head>
+<body>
+<main class="band">
+  <div class="top"><span class="crumb"><a href="./">← rbox, native wasm</a></span><span class="crumb">Lab / core / wasm / aarch64</span></div>
+  <h1>An aarch64 program, isolated by a verified page map</h1>
+  <p class="lede">wsh is a static aarch64 Linux program. Here the core runs it on its own A64 interpreter, and every instruction fetch, load and store walks the same page-table entries the hardware MMU walks on the Pi, built by the verified page map. Try reaching into the core's memory: the walk refuses it and the core restarts the program.</p>
+  <div class="grid">
+    <section class="win" aria-label="wsh terminal">
+      <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>wsh</b> — aarch64 EL0 — A64 interpreter</span><span class="badge">MMU walk → verified map</span></div>
+      <div class="tabs" aria-hidden="true"><span class="tab on">wsh</span><span class="tab">disk: this browser</span></div>
+      <div class="body"><div id="term"></div></div>
+      <div class="statusbar"><span id="st-main"><b>loading</b></span><span id="st-size">core ≈ 50 KB</span><span id="st-files">restarts: 0</span></div>
+    </section>
+    <div class="side">
+      <div class="panel">
+        <h2>Try a command</h2>
+        <div class="cmds" id="cmds"></div>
+      </div>
+      <div class="panel">
+        <h2>How it's kept in its box</h2>
+        <ul class="facts">
+          <li><span class="tag v">Verified</span><span>page map: the program reaches only its own pages, W^X, core memory unmapped</span></li>
+          <li><span class="tag v">Verified</span><span>every syscall pointer and length checked against that map</span></li>
+          <li><span class="tag v">Verified</span><span>file store limits (shared with the rbox page)</span></li>
+          <li><span class="tag t">Trusted</span><span>the A64 interpreter, standing in for the CPU and its MMU</span></li>
+        </ul>
+      </div>
+      <a class="go" href="./"><span><strong>rbox, native wasm</strong><span>35 Rust coreutils compiled to WebAssembly, no interpreter</span></span><em aria-hidden="true">→</em></a>
+    </div>
+  </div>
+  <p class="foot"><span>Source: <a href="https://github.com/Crunchy000/Lab/tree/main/core/wasm">Crunchy000/Lab, core/wasm</a>. Files you write stay in this browser.</span><button id="wipe" type="button">Erase saved files</button></p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+<script type="module" src="aarch64.js"></script>
+</body>
+</html>

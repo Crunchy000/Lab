@@ -1,0 +1,119 @@
+// The rbox page: rbox (uutils coreutils, wasm32-wasip1) runs natively, one
+// instance per command, and the core answers its WASI calls. The core's A64
+// interpreter is never started here.
+import { loadCore, makeRbox } from "./rbox.js";
+import { makeConsole, attachDisk, wireCommands, wireWipe } from "./term.js";
+
+const st = (id, html) => { const e = document.getElementById(id); e.replaceChildren(); e.append(...html); };
+const b = (t) => { const x = document.createElement("b"); x.textContent = t; return x; };
+const tx = (t) => document.createTextNode(t);
+const nl = (s) => s.replace(/\r?\n/g, "\r\n");
+
+const HELP = `rbox: uutils coreutils built for wasm32-wasip1, running natively as its own
+WebAssembly instance (one per command). The verified core answers every
+WASI call and checks every pointer it is handed.
+applets: base64 basename cat comm cp cut date dirname echo expr factor false
+  fold head ls mkdir mv nl od paste printf pwd rm rmdir seq sort tac tail
+  tee touch tr true uniq wc yes uname
+shell: pipes (a | b), redirects (< > >>), 'quotes', ';', history (up/down).
+built in: help, clear.
+`;
+const CMDS = [
+  ["help", "what's here"],
+  ["seq 1 20 | sort -rn | head -n 5", "a pipeline"],
+  ["mkdir -p notes", "make a directory"],
+  ["echo 'hello from rbox' > notes/hi.txt", "write a file"],
+  ["ls -l notes", "list it"],
+  ["cat notes/hi.txt | tr a-z A-Z", "read, transform"],
+  ["factor 2026 9973 65537", "arithmetic"],
+  ["date -u", "the browser's clock"],
+];
+
+const termEl = document.getElementById("term");
+let line = "", ready = false;
+const hist = [];
+let hpos = 0, sh, save, k;
+const con = makeConsole(termEl, key);
+const prompt = () => con.write("\x1b[38;5;208mrbox\x1b[0m:/$ ");
+con.write("\x1b[2mloading the core and rbox…\x1b[0m\r\n");
+
+function files() {
+  try {
+    const r = sh.exec(["ls", "-R"]);
+    const n = new TextDecoder().decode(r.stdout).split("\n").filter((l) => l && !l.endsWith(":")).length;
+    st("st-files", [tx(`files: ${n}`)]);
+  } catch {}
+}
+
+function runLine(l) {
+  const t = l.trim();
+  if (t === "help") con.write(nl(HELP));
+  else if (t === "clear") con.clear();
+  else if (t) {
+    for (const part of t.split(";")) {
+      const t0 = performance.now();
+      const r = sh.run(part.trim());
+      if (r.out) con.write(nl(r.out));
+      if (r.err) con.write("\x1b[31m" + nl(r.err) + "\x1b[0m");
+      st("st-main", [b("ready"), tx(` · last command ${(performance.now() - t0).toFixed(1)} ms`)]);
+    }
+    save();
+    files();
+  }
+  prompt();
+}
+
+function key(s) {
+  if (!ready) return;
+  if (s === "\x1b[A" || s === "\x1b[B") {
+    hpos = Math.max(0, Math.min(hist.length, hpos + (s === "\x1b[A" ? -1 : 1)));
+    con.write("\b \b".repeat(line.length));
+    line = hist[hpos] ?? "";
+    con.write(line);
+    return;
+  }
+  for (const c of s) {
+    if (c === "\r") {
+      con.write("\r\n");
+      if (line.trim()) hist.push(line);
+      hpos = hist.length;
+      const l = line; line = "";
+      runLine(l);
+    } else if (c === "\x7f" || c === "\b") {
+      if (line) { line = line.slice(0, -1); con.write("\b \b"); }
+    } else if (c === "\x03") { line = ""; con.write("^C\r\n"); prompt(); }
+    else if (c >= " ") { line += c; con.write(c); }
+  }
+}
+
+wireCommands(document.getElementById("cmds"), CMDS, (cmd) => {
+  if (!ready) return;
+  con.write("\b \b".repeat(line.length));
+  line = cmd; con.write(cmd); key("\r"); con.focus();
+});
+wireWipe(document.getElementById("wipe"));
+
+try {
+  const t0 = performance.now();
+  const [coreBytes, rboxMod] = await Promise.all([
+    fetch("core.wasm").then((r) => r.arrayBuffer()),
+    fetch("rbox.wasm").then((r) => r.arrayBuffer()).then((x) => WebAssembly.compile(x)),
+  ]);
+  const core = await loadCore(coreBytes);
+  k = core.exports;
+  k.boot();
+  k.out_clear();
+  save = await attachDisk(k);
+  sh = makeRbox(core, rboxMod);
+  ready = true;
+  const ms = (performance.now() - t0).toFixed(0);
+  con.write(`\x1b[2mcore up, rbox compiled in ${ms} ms. Type help.\x1b[0m\r\n`);
+  st("st-main", [b("ready"), tx(` · loaded in ${ms} ms`)]);
+  files();
+  prompt();
+  con.focus();
+} catch (e) {
+  st("st-main", [b("failed"), tx(" · " + e.message)]);
+  con.write(`\r\n\x1b[31mcould not start: ${e.message}\x1b[0m\r\n`);
+}
+window.__demo = { key, get ready() { return ready; } };
