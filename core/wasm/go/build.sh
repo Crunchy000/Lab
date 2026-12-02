@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build Go programs for the core as GOOS=wasip1 containers (no Go runtime
-# changes: the core already answers WASI). Output goes to ../web/.
+# Build Go programs for the core as GOOS=wasip1 containers (the Go toolchain
+# is not modified: net and the scheduler are patched with `-overlay`, see
+# overlay.sh). Output goes to ../web/.
 #   ./build.sh            hello.wasm (goroutines, timers, files)
 #   ./build.sh kubectl    also kubectl.wasm (k8s.io/kubectl v0.34.2, with the
 #                         four small wasip1 patches in kubectl/*.patch)
@@ -8,29 +9,19 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export GOOS=wasip1 GOARCH=wasm
 
-# Go's net package with TCP going through the core's sockets (src/net.rs):
-# two small patches to GOROOT's net_fake.go and fd_fake.go, and one new file,
-# applied with `go build -overlay` (the toolchain is not modified).
-overlay=$(mktemp -d)
+here=$PWD
+source ./overlay.sh
+setup_overlay
 trap 'rm -rf "$overlay"' EXIT
-goroot=$(GOOS= GOARCH= go env GOROOT)
-for f in net_fake fd_fake; do
-  cp "$goroot/src/net/$f.go" "$overlay/$f.go"
-  patch -s "$overlay/$f.go" < "overlay/$f.go.patch"
-done
-cp overlay/core_net_wasip1.go "$overlay/"
-cat > "$overlay/overlay.json" <<JSON
-{"Replace": {
-  "$goroot/src/net/net_fake.go": "$overlay/net_fake.go",
-  "$goroot/src/net/fd_fake.go": "$overlay/fd_fake.go",
-  "$goroot/src/net/core_net_wasip1.go": "$overlay/core_net_wasip1.go"
-}}
-JSON
-export GOFLAGS="-overlay=$overlay/overlay.json"
 (cd hello && go build -ldflags="-s -w" -o ../../web/hello-go.wasm .)
 (cd nettest && go build -ldflags="-s -w" -o ../../web/nettest-go.wasm .)
 (cd miniapi && go build -ldflags="-s -w" -o ../../web/miniapi.wasm .)
-ls -l ../web/hello-go.wasm ../web/nettest-go.wasm ../web/miniapi.wasm
+mkdir -p ../web/images
+(cd images/hello-web && go build -ldflags="-s -w -X main.version=1" -o ../../../web/images/hello-web-1.wasm . \
+  && go build -ldflags="-s -w -X main.version=2" -o ../../../web/images/hello-web-2.wasm .)
+(cd images/curl && go build -ldflags="-s -w" -o ../../../web/images/curl.wasm .)
+(cd images/netctl && go build -ldflags="-s -w" -o ../../../web/images/netctl.wasm .)
+ls -l ../web/hello-go.wasm ../web/nettest-go.wasm ../web/miniapi.wasm ../web/images/*.wasm
 if [[ "${1:-}" == kubectl ]]; then
   work=$(mktemp -d)
   trap 'chmod -R u+w "$work"; rm -rf "$work" "$overlay"' EXIT

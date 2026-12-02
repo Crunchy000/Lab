@@ -116,6 +116,34 @@ WebSocket bridge behind the same calls; it is not built.)
   200-line Kubernetes-API-shaped server (discovery and pods): `kubectl
   version`, `run`, `get pods`, `get -o jsonpath`, `delete`.
 
+## Pod IPs, services, DNS
+
+Every container has an IP (`opts.ip` in `rbox.js`; the node is 10.0.0.1).
+Sockets are keyed by (IP, port), so three pods can all listen on :8080.
+Loopback means "my own IP". A *service* (`net_service_set`) maps a virtual
+IP and port to endpoints, round-robin, and a *name* (`net_dns_set`) maps a
+DNS name to an IP; names resolve with the cluster search domains
+(`hello`, `hello.default`, `hello.default.svc.cluster.local`, from the
+`POD_NAMESPACE` environment variable). Only privileged containers (flag at
+`begin`) may program services and names or start and kill containers; the rest
+get EPERM. `go/images/` holds the sample images (`hello-web`, `curl`,
+`netctl`); `test/browser/svc.html` shows it all.
+
+## The control plane
+
+`go/build-cluster.sh` builds the real kube-apiserver (v1.34.2, small wasip1
+patches) and `etcdlite`, an etcd stand-in (kine's etcd gRPC server over an
+in-memory log). `test/browser/apiserver.html` starts both as containers,
+waits for "Serving securely", and drives them with the real kubectl:
+about 7 s to serve, `kubectl create deployment` works, each command 170-300 ms.
+Nothing runs the controllers yet, so deployments stay at 0/1.
+
+Go on wasm has one thread and no preemption: a goroutine that spins without
+blocking would hold every other container. Two things follow. The overlay
+patches the runtime scheduler to yield to the host every 5 ms and poll the
+network (`go/overlay/proc.go.patch`), and code that spins on a closed channel
+must be fixed (kine's watch loop was; `go/etcdlite/kine-watch.patch`).
+
 ## Files
 
 | File | Role |

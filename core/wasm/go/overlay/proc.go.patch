@@ -1,0 +1,43 @@
+--- proc.go
++++ proc.go	2026-12-02 22:34:29.024093322 +0000
+@@ -3401,6 +3401,8 @@
+ // Tries to steal from other P's, get g from local or global queue, poll network.
+ // tryWakeP indicates that the returned goroutine is not normal (GC worker, trace
+ // reader) so the caller should try to wake a P.
++var wasiYieldAt int64
++
+ func findRunnable() (gp *g, inheritTime, tryWakeP bool) {
+ 	mp := getg().m
+ 
+@@ -3429,6 +3431,31 @@
+ 	// relevant.
+ 	now, pollUntil, _ := pp.timers.check(0, nil)
+ 
++	// The core (wasip1) runs many containers on one thread, and there is no
++	// sysmon: a container with always-runnable goroutines would never return to
++	// the host, starving the others. Every few ms, yield to the host and look
++	// at the network.
++	if GOOS == "wasip1" {
++		if t := nanotime(); t-wasiYieldAt > 5e6 {
++			wasiYieldAt = t
++			usleep(1)
++			if netpollinited() && netpollAnyWaiters() {
++				if list, delta := netpoll(0); !list.empty() {
++					gp := list.pop()
++					injectglist(&list)
++					netpollAdjustWaiters(delta)
++					trace := traceAcquire()
++					casgstatus(gp, _Gwaiting, _Grunnable)
++					if trace.ok() {
++						trace.GoUnpark(gp, 0)
++						traceRelease(trace)
++					}
++					return gp, false, false
++				}
++			}
++		}
++	}
++
+ 	// Try to schedule the trace reader.
+ 	if traceEnabled() || traceShuttingDown() {
+ 		gp := traceReader()

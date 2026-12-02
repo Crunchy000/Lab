@@ -35,9 +35,21 @@ const checks = [
     "JSPI: function function",
     "server exit 0",
     "client1 exit 0",
-    "hello /one from 127.0.0.1:8080",
-    "hello /two from 127.0.0.1:8080",
+    "hello /one from 10.0.0.1:8080",
+    "hello /two from 10.0.0.1:8080",
     "connect: Connection refused",
+  ]],
+  ["svc.html", [
+    "dns failed (WASI errno 63)",
+    "hello v1 from hello-2 (10.244.0.2), request 2",
+    "hello v1 from hello-3 (10.244.0.3), request 2",
+    "hello v1 from hello-4 (10.244.0.4), request 2",
+    "dial tcp 10.244.0.2:8080: connect: Connection refused",
+  ]],
+  ["apiserver.html", [
+    "apiserver is serving",
+    "deployment.apps/web created",
+    "kube-system       Active",
   ]],
   ["kube.html", [
     "Server Version: v1.34.0-miniapi",
@@ -48,6 +60,7 @@ const checks = [
 ];
 let bad = 0;
 for (const [page, want] of checks) {
+  if (page === "apiserver.html" && !existsSync(join(here, "..", "web", "images", "kube-apiserver.wasm"))) { console.log("skip apiserver.html (no web/images/kube-apiserver.wasm: go/build-cluster.sh)"); continue; }
   if (page === "kube.html" && !existsSync(join(here, "..", "web", "kubectl.wasm"))) { console.log("skip kube.html (no web/kubectl.wasm)"); continue; }
   const p = await browser.newPage();
   p.on("pageerror", (e) => console.log("pageerror:", e.message));

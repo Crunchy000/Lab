@@ -1,0 +1,53 @@
+<!doctype html><meta charset=utf-8><title>apiserver test</title><pre id=o></pre>
+<script type=module>
+import { loadCore, makeRbox } from "./rbox.js";
+const o = document.getElementById("o");
+const t0 = performance.now();
+const log = (...a) => { o.textContent += `[${((performance.now() - t0) / 1000).toFixed(1)}s] ` + a.join(" ") + "\n"; };
+const enc = new TextEncoder(), d = new TextDecoder();
+const pem = (t, buf) => `-----BEGIN ${t}-----\n${btoa(String.fromCharCode(...new Uint8Array(buf))).match(/.{1,64}/g).join("\n")}\n-----END ${t}-----\n`;
+try {
+  const core = await loadCore(new Uint8Array(await (await fetch("core.wasm")).arrayBuffer()));
+  core.exports.boot();
+  const box = async (f) => makeRbox(core, await WebAssembly.compileStreaming(fetch(f)));
+  const etcd = await box("images/etcdlite.wasm"); log("etcd compiled");
+  const api = await box("images/kube-apiserver.wasm"); log("apiserver compiled");
+  const kubectl = await box("kubectl.wasm"), rb = await box("rbox.wasm");
+  const kp = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  etcd.put("sa.key", enc.encode(pem("PRIVATE KEY", await crypto.subtle.exportKey("pkcs8", kp.privateKey))));
+  etcd.put("sa.pub", enc.encode(pem("PUBLIC KEY", await crypto.subtle.exportKey("spki", kp.publicKey))));
+  etcd.put("tokens.csv", enc.encode('admintoken,admin,1,"system:masters"\n'));
+  const exitLog = (n) => (r) => log(n, "EXITED", r.code, d.decode(r.stdout).slice(-2000), d.decode(r.stderr).slice(0, 2500));
+  const apiRec = { killed: false }, etcdRec = { killed: false };
+  etcd.spawn(["etcdlite", "-listen", "10.0.0.2:2379"], new Uint8Array(), { ip: "10.0.0.2", rec: etcdRec }).then(exitLog("etcd"));
+  for (let i = 0; i < 100 && !/listening/.test(etcd.drain(etcdRec).stdout); i++) await new Promise((r) => setTimeout(r, 200));
+  log("etcd is listening");
+  api.spawn(["kube-apiserver",
+    "--etcd-servers=http://10.0.0.2:2379", "--bind-address=0.0.0.0", "--advertise-address=10.0.0.3", "--secure-port=6443",
+    "--cert-dir=certs", "--service-account-issuer=https://kubernetes.default.svc",
+    "--service-account-key-file=sa.pub", "--service-account-signing-key-file=sa.key",
+    "--authorization-mode=AlwaysAllow", "--token-auth-file=tokens.csv", "--service-cluster-ip-range=10.96.0.0/24",
+    "--v=1"], new Uint8Array(), { ip: "10.0.0.3", priv: true, rec: apiRec }).then(exitLog("apiserver"));
+  let all = "", last = performance.now(), gap = 0;
+  setInterval(() => { const n = performance.now(); gap = Math.max(gap, n - last); last = n; }, 50);
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    log("max event-loop gap " + Math.round(gap) + " ms"); gap = 0;
+    for (const [n, b, rec] of [["etcd", etcd, etcdRec], ["api", api, apiRec]]) {
+      const x = b.drain(rec); const t = x.stdout + x.stderr;
+      if (t) { all += t; const m = /fatal error|panic:|SIGSEGV|exit status/.exec(t); if (m) log("CRASH TEXT: " + t.slice(Math.max(0, m.index - 300), m.index + 2500)); log(n + ":\n" + t.split("\n").slice(-25).join("\n")); }
+    }
+    if (/Serving securely|Starting\/Running|listening on/.test(all)) break;
+  }
+  const curl = await box("images/curl.wasm");
+  for (let i = 0; i < 6; i++) { const r = await curl.spawn(["curl", "-k", "https://10.0.0.3:6443/version"], new Uint8Array(), { ip: "10.0.0.9" }); log("curl", r.code, d.decode(r.stdout).slice(0, 120), d.decode(r.stderr).slice(0, 200)); await new Promise((r) => setTimeout(r, 1000)); }
+  kubectl.put("kubeconfig", enc.encode("apiVersion: v1\nkind: Config\nclusters:\n- {name: c, cluster: {server: 'https://10.0.0.3:6443', insecure-skip-tls-verify: true}}\ncontexts:\n- {name: x, context: {cluster: c, user: u}}\ncurrent-context: x\nusers:\n- {name: u, user: {token: admintoken}}\n"));
+  const k = async (...args) => {
+    const t1 = performance.now();
+    const r = await kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args], new Uint8Array(), { ip: "10.0.0.9" });
+    log("$ kubectl " + args.join(" ") + `  (${Math.round(performance.now() - t1)} ms, exit ${r.code})\n` + d.decode(r.stdout) + d.decode(r.stderr).split("\n").filter((l) => l && !/^[WI]\d{4}/.test(l)).join("\n"));
+  };
+  if (/Serving securely/.test(all)) { log("apiserver is serving"); await k("version"); await k("get", "namespaces"); await k("create", "deployment", "web", "--image=hello"); await k("get", "deployments"); await k("api-resources"); }
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

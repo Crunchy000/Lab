@@ -37,6 +37,7 @@ extern "C" {
 // WASI errno values.
 const SUCCESS: i32 = 0;
 const EAGAIN: i32 = 6;
+const EPERM: i32 = 63;
 const EBADF: i32 = 8;
 const EEXIST: i32 = 20;
 const EFAULT: i32 = 21;
@@ -85,6 +86,11 @@ struct Run {
     /// While one `poll_oneoff` call is being retried: when its first attempt
     /// ran, which relative timeouts count from.
     poll_base: Option<u64>,
+    /// The container's network identity (`net::Ip`): the node's, or a pod's.
+    ip: u32,
+    /// May change the cluster's service and name tables and start and stop
+    /// containers (the kubelet, kube-proxy and DNS of the demo cluster).
+    privileged: bool,
 }
 
 /// The containers that are running, by id (`wasi_begin`). Several can be
@@ -137,6 +143,8 @@ impl Run {
             rng: 0x9e37_79b9_7f4a_7c15,
             wake_ns: u64::MAX,
             poll_base: None,
+            ip: crate::net::NODE_IP,
+            privileged: false,
         }
     }
 }
@@ -395,6 +403,18 @@ fn touch(path: &str) {
 pub extern "C" fn wasi_begin() -> u32 {
     let b = unsafe { core::mem::take(&mut crate::machine::SCRATCH) };
     let mut rd = crate::machine::Rd::new(&b);
+    // [flags u32][ip u32][nenv u32]{len u32, bytes}[argc u32]{len u32, bytes}[stdin]
+    let flags = rd.u32().unwrap_or(0);
+    let ip = rd.u32().unwrap_or(crate::net::NODE_IP);
+    let nenv = rd.u32().unwrap_or(0);
+    let mut extra_env = Vec::new();
+    for _ in 0..nenv {
+        let Some(n) = rd.u32() else { break };
+        let Some(a) = rd.take(n as usize) else { break };
+        let mut a = a.to_vec();
+        a.push(0);
+        extra_env.push(a);
+    }
     let argc = rd.u32().unwrap_or(0);
     let mut args = Vec::new();
     for _ in 0..argc {
@@ -405,7 +425,7 @@ pub extern "C" fn wasi_begin() -> u32 {
         args.push(a);
     }
     let stdin = rd.rest().to_vec();
-    let env = ["HOME=/", "PATH=/bin", "TERM=xterm-256color", "COLUMNS=80", "LANG=C.UTF-8", "TZ=UTC"]
+    let mut env: Vec<Vec<u8>> = ["HOME=/", "PATH=/bin", "TERM=xterm-256color", "COLUMNS=80", "LANG=C.UTF-8", "TZ=UTC"]
         .iter()
         .map(|s| {
             let mut v = s.as_bytes().to_vec();
@@ -413,6 +433,7 @@ pub extern "C" fn wasi_begin() -> u32 {
             v
         })
         .collect();
+    env.extend(extra_env);
     let run = Run {
             args,
             env,
@@ -427,6 +448,8 @@ pub extern "C" fn wasi_begin() -> u32 {
             rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
             wake_ns: u64::MAX,
             poll_base: None,
+            ip,
+            privileged: flags & 1 != 0,
         };
     unsafe {
         let id = match RUNS.iter().position(|r| r.is_none()) {
@@ -463,6 +486,25 @@ pub extern "C" fn wasi_end() -> u32 {
     v.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());
     v.extend_from_slice(&run.stdout);
     v.extend_from_slice(&run.stderr);
+    unsafe {
+        crate::machine::SCRATCH = v;
+        crate::machine::SCRATCH.len() as u32
+    }
+}
+
+/// Take what container `id` has written to stdout and stderr so far (it keeps
+/// running): `scratch` gets `[stdout_len u32][stdout][stderr]`, and the length
+/// is returned. Lets a page show the log of a server that never exits.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn wasi_drain(id: u32) -> u32 {
+    let Some(Some(run)) = (unsafe { RUNS.get_mut(id as usize) }) else { return 0 };
+    let out = core::mem::take(&mut run.stdout);
+    let err = core::mem::take(&mut run.stderr);
+    let mut v = Vec::new();
+    v.extend_from_slice(&(out.len() as u32).to_le_bytes());
+    v.extend_from_slice(&out);
+    v.extend_from_slice(&err);
     unsafe {
         crate::machine::SCRATCH = v;
         crate::machine::SCRATCH.len() as u32
@@ -631,7 +673,7 @@ fn event(ud: u64, ty: u8) -> [u8; 32] {
 /// and run another) waits and asks again.
 #[no_mangle]
 pub extern "C" fn wasi_poll_oneoff(subs: u32, events: u32, n: u32, nevents: u32) -> i32 {
-    if n == 0 || n > 64 {
+    if n == 0 || n > 16384 {
         return EINVAL;
     }
     let b = tryf!(rd(subs, n.saturating_mul(48)));
@@ -737,11 +779,12 @@ pub extern "C" fn wasi_sock_shutdown(fd: u32, how: u32) -> i32 {
     }
 }
 
-/// Listen on `port` (0: any free one) of any address. The new fd and the port.
+/// Listen on `port` (0: any free one). The address is the container's own IP
+/// whatever it asks for (any, loopback or its own). The new fd and the port.
 #[no_mangle]
-pub extern "C" fn net_listen(_ip: u32, port: u32, fd_out: u32, port_out: u32) -> i32 {
+pub extern "C" fn net_listen(ip: u32, port: u32, fd_out: u32, port_out: u32) -> i32 {
     let Ok(port) = u16::try_from(port) else { return EINVAL };
-    match crate::net::listen(port) {
+    match crate::net::listen(r().ip, ip, port) {
         Ok((id, p)) => {
             let nfd = new_fd(Fd::Sock { id });
             if wr32(fd_out, nfd) && wr32(port_out, p as u32) { SUCCESS } else { EFAULT }
@@ -750,11 +793,11 @@ pub extern "C" fn net_listen(_ip: u32, port: u32, fd_out: u32, port_out: u32) ->
     }
 }
 
-/// Connect to the listener on `port`; the connection exists when this returns.
+/// Connect to `ip:port`; the connection exists when this returns.
 #[no_mangle]
-pub extern "C" fn net_connect(_ip: u32, port: u32, fd_out: u32) -> i32 {
+pub extern "C" fn net_connect(ip: u32, port: u32, fd_out: u32) -> i32 {
     let Ok(port) = u16::try_from(port) else { return EINVAL };
-    match crate::net::connect(port) {
+    match crate::net::connect(r().ip, ip, port) {
         Ok(id) => {
             let nfd = new_fd(Fd::Sock { id });
             if wr32(fd_out, nfd) { SUCCESS } else { EFAULT }
@@ -763,14 +806,145 @@ pub extern "C" fn net_connect(_ip: u32, port: u32, fd_out: u32) -> i32 {
     }
 }
 
-/// The local (`peer` = 0) or remote port of a socket. Addresses are always
-/// 127.0.0.1.
+/// The local (`peer` = 0) or remote address of a socket.
 #[no_mangle]
-pub extern "C" fn net_sockname(fd: u32, peer: u32, port_out: u32) -> i32 {
+pub extern "C" fn net_sockname(fd: u32, peer: u32, ip_out: u32, port_out: u32) -> i32 {
     let Some(id) = sock_id(fd) else { return EBADF };
-    let Some((l, rm)) = crate::net::ports(id) else { return EBADF };
-    let p = if peer == 0 { l } else { rm };
-    if wr32(port_out, p as u32) { SUCCESS } else { EFAULT }
+    let Some((l, rm)) = crate::net::addrs(id) else { return EBADF };
+    let (ip, p) = if peer == 0 { l } else { rm };
+    if wr32(ip_out, ip) && wr32(port_out, p as u32) { SUCCESS } else { EFAULT }
+}
+
+/// A name's IPv4 address as this container sees it (its namespace is the
+/// `POD_NAMESPACE` environment variable).
+#[no_mangle]
+pub extern "C" fn net_resolve(name: u32, len: u32, ip_out: u32) -> i32 {
+    if len > 255 {
+        return EINVAL;
+    }
+    let b = tryf!(rd(name, len));
+    let Ok(name) = String::from_utf8(b) else { return EINVAL };
+    let run = r();
+    let ns = run
+        .env
+        .iter()
+        .find_map(|e| e.strip_prefix(b"POD_NAMESPACE=").map(|v| v.strip_suffix(&[0]).unwrap_or(v)))
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .unwrap_or("default");
+    match crate::net::resolve(&name, ns, run.ip) {
+        Some(ip) => {
+            if wr32(ip_out, ip) { SUCCESS } else { EFAULT }
+        }
+        None => ENOENT,
+    }
+}
+
+// The calls below change the whole cluster's networking or start containers:
+// only privileged containers (the demo's kubelet, kube-proxy and DNS) may.
+
+fn privileged() -> bool {
+    r().privileged
+}
+
+/// `vip:port` forwards to `n` endpoints, `[ip u32, port u32]` each at `eps`.
+#[no_mangle]
+pub extern "C" fn net_service_set(vip: u32, port: u32, eps: u32, n: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    let Ok(port) = u16::try_from(port) else { return EINVAL };
+    if n > 1024 {
+        return EINVAL;
+    }
+    let b = tryf!(rd(eps, n.saturating_mul(8)));
+    let mut v = Vec::new();
+    let mut r = crate::machine::Rd::new(&b);
+    while let (Some(ip), Some(p)) = (r.u32(), r.u32()) {
+        let Ok(p) = u16::try_from(p) else { return EINVAL };
+        v.push((ip, p));
+    }
+    crate::net::service_set(vip, port, v);
+    SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn net_service_del(vip: u32, port: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    let Ok(port) = u16::try_from(port) else { return EINVAL };
+    crate::net::service_del(vip, port);
+    SUCCESS
+}
+
+/// Name `name` resolves to `ip`; ip 0 removes the name.
+#[no_mangle]
+pub extern "C" fn net_dns_set(name: u32, len: u32, ip: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    if len > 255 {
+        return EINVAL;
+    }
+    let b = tryf!(rd(name, len));
+    let Ok(name) = String::from_utf8(b) else { return EINVAL };
+    if ip == 0 {
+        crate::net::dns_del(&name);
+    } else {
+        crate::net::dns_set(&name, ip);
+    }
+    SUCCESS
+}
+
+#[link(wasm_import_module = "host")]
+extern "C" {
+    /// A container image (a wasm module) for JS to keep under its digest.
+    fn container_load(digest: *const u8, dlen: u32, data: *const u8, len: u32) -> i32;
+    /// Start a container described by JSON (digest, argv, env, ip). Its id, or
+    /// minus an errno.
+    fn container_spawn(json: *const u8, len: u32) -> i32;
+    fn container_kill(id: u32) -> i32;
+}
+
+/// Hand JS a module to keep under `digest`; ENOENT from `net_spawn` later
+/// means it has none.
+#[no_mangle]
+pub extern "C" fn net_load(digest: u32, dlen: u32, data: u32, len: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    if dlen > 256 || len > 256 << 20 {
+        return EINVAL;
+    }
+    let d = tryf!(rd(digest, dlen));
+    let b = tryf!(rd(data, len));
+    unsafe { container_load(d.as_ptr(), d.len() as u32, b.as_ptr(), b.len() as u32) }
+}
+
+/// Start a container: `json` is `{"digest","argv","env","ip","priv"}`. Its id
+/// is written to `id_out`.
+#[no_mangle]
+pub extern "C" fn net_spawn(json: u32, len: u32, id_out: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    if len > 1 << 16 {
+        return EINVAL;
+    }
+    let b = tryf!(rd(json, len));
+    let id = unsafe { container_spawn(b.as_ptr(), b.len() as u32) };
+    if id < 0 {
+        return id.saturating_neg();
+    }
+    if wr32(id_out, id as u32) { SUCCESS } else { EFAULT }
+}
+
+#[no_mangle]
+pub extern "C" fn net_kill(id: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    unsafe { container_kill(id) }
 }
 
 #[no_mangle]

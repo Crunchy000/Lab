@@ -1,0 +1,19 @@
+--- a/pkg/server/watch.go
++++ b/pkg/server/watch.go
+@@ -149,7 +149,15 @@
+ 						inner = false
+ 					}
+ 				}
+-			case revision = <-progressCh:
++			case r, ok := <-progressCh:
++				if !ok {
++					// Cancelled: stop selecting on the closed channel (it is always
++					// ready, so without preemption this loop would spin and starve the
++					// goroutine that closes wr.Events).
++					progressCh = nil
++					continue
++				}
++				revision = r
+ 				// have been requested to send progress with no events
+ 			}
+ 

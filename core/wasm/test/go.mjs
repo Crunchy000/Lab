@@ -25,7 +25,7 @@ check(hello, ["hello", "a"], /hello from go \[hello a\]\nx <nil>\ngoroutine ok/)
 // in-memory sockets (two containers at once need the browser, browser.mjs).
 if (existsSync("web/nettest-go.wasm")) {
   const n = makeRbox(core, await WebAssembly.compile(readFileSync("web/nettest-go.wasm")));
-  check(n, ["nettest", "self"], /hello \/c from 127\.0\.0\.1:\d+ \(127\.0\.0\.1:\d+\)[\s\S]*self ok/);
+  check(n, ["nettest", "self"], /hello \/c from 10\.0\.0\.1:\d+ \(10\.0\.0\.1:\d+\)[\s\S]*self ok/);
 }
 
 const kpath = process.argv[4] ?? "web/kubectl.wasm";

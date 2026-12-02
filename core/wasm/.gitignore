@@ -7,3 +7,4 @@
 /web/kubectl.wasm
 /web/nettest-go.wasm
 /web/miniapi.wasm
+/web/images/*.wasm

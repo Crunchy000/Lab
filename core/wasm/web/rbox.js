@@ -55,10 +55,12 @@ export function makeRbox(core, rboxModule) {
         if (suspendable) {
           wasi.poll_oneoff = new WebAssembly.Suspending(async (...a) => {
             for (;;) {
+              if (c.rec?.killed) { enter(c); k.wasi_proc_exit(137); throw new Exit(137); }
               const e = once(a);
               if (e !== 6) return e;
               const w = k.wasi_poll_wake_ms();
               await core.waitFor(w < 0 ? Infinity : w - core.nowMs());
+              if (c.rec?.killed) { enter(c); k.wasi_proc_exit(137); throw new Exit(137); }
             }
           });
         } else {
@@ -81,16 +83,29 @@ export function makeRbox(core, rboxModule) {
     return { wasi_snapshot_preview1: wasi, core_net: cnet };
   }
 
-  function begin(argv, stdin) {
+  const ipNum = (ip) => (typeof ip === "number" ? ip : ip.split(".").reduce((n, x) => n * 256 + Number(x), 0)) >>> 0;
+
+  // opts: { ip: "10.244.0.5" (the container's network identity; default the
+  // node's), env: ["K=V"], priv: may program services/DNS and start containers,
+  // rec: the runtime's record of it (see loadCore) }
+  function begin(argv, stdin, opts = {}) {
+    const env = (opts.env ?? []).map((e) => enc.encode(e));
     const parts = argv.map((a) => enc.encode(a));
-    const head = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0) + stdin.length);
+    const size = 12 + env.reduce((n, p) => n + 4 + p.length, 0) + 4 + parts.reduce((n, p) => n + 4 + p.length, 0) + stdin.length;
+    const head = new Uint8Array(size);
     const dv = new DataView(head.buffer);
-    dv.setUint32(0, parts.length, true);
-    let o = 4;
+    dv.setUint32(0, opts.priv ? 1 : 0, true);
+    dv.setUint32(4, ipNum(opts.ip ?? "10.0.0.1"), true);
+    dv.setUint32(8, env.length, true);
+    let o = 12;
+    for (const p of env) { dv.setUint32(o, p.length, true); head.set(p, o + 4); o += 4 + p.length; }
+    dv.setUint32(o, parts.length, true); o += 4;
     for (const p of parts) { dv.setUint32(o, p.length, true); head.set(p, o + 4); o += 4 + p.length; }
     head.set(stdin, o);
     scratchPut(head);
-    return { id: k.wasi_begin(), exports: null };
+    const id = k.wasi_begin();
+    if (opts.rec) opts.rec.id = id;
+    return { id, exports: null, rec: opts.rec ?? null };
   }
 
   function finish(c, trap) {
@@ -111,8 +126,8 @@ export function makeRbox(core, rboxModule) {
 
   // Run one command to completion: argv (strings), stdin (bytes) ->
   // { code, stdout, stderr }. Nothing else runs meanwhile.
-  function exec(argv, stdin = new Uint8Array()) {
-    const c = begin(argv, stdin);
+  function exec(argv, stdin = new Uint8Array(), opts = {}) {
+    const c = begin(argv, stdin, opts);
     let trap = null;
     try {
       const inst = new WebAssembly.Instance(rboxModule, importsFor(c, false));
@@ -127,9 +142,9 @@ export function makeRbox(core, rboxModule) {
 
   // The same, suspendable (WebAssembly JSPI): while this container waits in
   // poll_oneoff, others started with `spawn` run. Returns a promise.
-  async function spawn(argv, stdin = new Uint8Array()) {
+  async function spawn(argv, stdin = new Uint8Array(), opts = {}) {
     if (typeof WebAssembly.Suspending !== "function") throw new Error("this browser has no WebAssembly JSPI");
-    const c = begin(argv, stdin);
+    const c = begin(argv, stdin, opts);
     let trap = null;
     try {
       // (Async: the main thread may not compile big modules synchronously.)
@@ -204,7 +219,18 @@ export function makeRbox(core, rboxModule) {
     return { out: dec.decode(data), err };
   }
 
-  return { exec, spawn, run, put };
+  // What a running container (started with opts.rec) has printed since the
+  // last drain: { stdout, stderr } as strings.
+  function drain(rec) {
+    const n = k.wasi_drain(rec.id);
+    if (!n) return { stdout: "", stderr: "" };
+    const r = scratchGet(n);
+    const ol = new DataView(r.buffer).getUint32(0, true);
+    const dec = new TextDecoder();
+    return { stdout: dec.decode(r.slice(4, 4 + ol)), stderr: dec.decode(r.slice(4 + ol)) };
+  }
+
+  return { exec, spawn, run, put, drain };
 }
 
 // Instantiate core.wasm with the host imports both modes need.
@@ -212,24 +238,84 @@ export async function loadCore(bytes, t0 = performance.now()) {
   const guestHost = {};
   const waiters = new Set();
   const nowMs = () => performance.now() - t0;
+  const wakeAll = () => { for (const w of [...waiters]) w(); waiters.clear(); };
+  let k = null; // the core's exports, once instantiated
+  const dec = new TextDecoder();
+  const core = { exports: null, guestHost, nowMs };
+
+  // What a privileged container (the demo's kubelet) can ask of the page: keep
+  // an image (a wasm module) under its digest, start a container from it,
+  // stop one. A started container is a `spawn` of its module; `byCid` is the
+  // record of each, `rec.killed` is what stops it at its next wait.
+  const runtime = {
+    modules: new Map(), // digest -> Promise<WebAssembly.Module>
+    byCid: new Map(),   // container id -> { cid, killed, done, result }
+    boxes: new Map(),   // WebAssembly.Module -> makeRbox(core, module)
+    nextCid: 1,
+    onExit: null,       // (rec) => void, for the page's log
+    box(mod) {
+      let b = this.boxes.get(mod);
+      if (!b) { b = makeRbox(core, mod); this.boxes.set(mod, b); }
+      return b;
+    },
+  };
+  core.runtime = runtime;
+
   const host = {
     now_ms: nowMs,
     // A socket changed: let containers waiting in poll_oneoff look again.
-    net_wake: () => { for (const w of waiters) w(); waiters.clear(); },
+    net_wake: wakeAll,
     wall_ms: () => Date.now(),
     guest_read_into: (...a) => guestHost.guest_read_into(...a),
     guest_write_from: (...a) => guestHost.guest_write_from(...a),
     guest_size: () => guestHost.guest_size(),
+    container_load: (dp, dl, bp, bl) => {
+      const digest = dec.decode(new Uint8Array(k.memory.buffer, dp, dl));
+      const data = new Uint8Array(k.memory.buffer, bp, bl).slice();
+      runtime.modules.set(digest, WebAssembly.compile(data));
+      return 0;
+    },
+    container_spawn: (p, l) => {
+      let spec;
+      try { spec = JSON.parse(dec.decode(new Uint8Array(k.memory.buffer, p, l))); } catch { return -28; }
+      const modp = runtime.modules.get(spec.digest);
+      if (!modp) return -44; // ENOENT: load the image first
+      const rec = { cid: runtime.nextCid++, spec, killed: false, done: false, result: null };
+      runtime.byCid.set(rec.cid, rec);
+      // Not now: we are inside a call from the container that asked, and the
+      // new one must not enter the core until that returns.
+      Promise.resolve().then(async () => {
+        try {
+          if (!rec.killed) {
+            const box = runtime.box(await modp);
+            rec.result = await box.spawn(spec.argv ?? [], new Uint8Array(), { ip: spec.ip, env: spec.env, priv: !!spec.priv, rec });
+          }
+        } catch (e) { rec.result = { code: 134, stdout: new Uint8Array(), stderr: new TextEncoder().encode(String(e)) }; }
+        rec.done = true;
+        runtime.onExit?.(rec);
+        wakeAll();
+      });
+      return rec.cid;
+    },
+    container_kill: (cid) => {
+      const rec = runtime.byCid.get(cid);
+      if (!rec) return 44;
+      rec.killed = true;
+      wakeAll();
+      return 0;
+    },
   };
   const { instance } = await WebAssembly.instantiate(bytes, { host });
+  k = instance.exports;
+  core.exports = k;
   // Resolve after `ms` or when a socket changes, whichever is first.
-  const waitFor = (ms) => new Promise((res) => {
+  core.waitFor = (ms) => new Promise((res) => {
     let t = null;
     const done = () => { if (t !== null) clearTimeout(t); waiters.delete(done); res(); };
     waiters.add(done);
     if (ms !== Infinity) t = setTimeout(done, Math.max(0, ms));
   });
   const sab = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
-  const sleepSync = (ms) => { if (sab) Atomics.wait(sab, 0, 0, ms); else for (const e = performance.now() + ms; performance.now() < e;); };
-  return { exports: instance.exports, guestHost, nowMs, waitFor, sleepSync };
+  core.sleepSync = (ms) => { if (sab) Atomics.wait(sab, 0, 0, ms); else for (const e = performance.now() + ms; performance.now() < e;); };
+  return core;
 }

@@ -1,0 +1,43 @@
+<!doctype html><meta charset=utf-8><title>service test</title><pre id=o></pre>
+<script type=module>
+import { loadCore, makeRbox } from "./rbox.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+const d = new TextDecoder();
+try {
+  const core = await loadCore(new Uint8Array(await (await fetch("core.wasm")).arrayBuffer()));
+  core.exports.boot();
+  const box = async (f) => makeRbox(core, await WebAssembly.compileStreaming(fetch(f)));
+  const [hello1, hello2, curl, netctl] = await Promise.all(["hello-web-1", "hello-web-2", "curl", "netctl"].map((n) => box(`images/${n}.wasm`)));
+
+  // three pods, each with its own IP, all listening on :8080
+  const pods = [2, 3, 4].map((n) => {
+    const ip = `10.244.0.${n}`;
+    const rec = { killed: false };
+    return { ip, rec, run: hello1.spawn(["hello-web", "8080"], new Uint8Array(), { ip, rec, env: [`POD_NAME=hello-${n}`, `POD_IP=${ip}`] }) };
+  });
+  const sh = async (b, argv, opts = {}) => { const r = await b.spawn(argv, new Uint8Array(), opts); return d.decode(r.stdout).trimEnd() + d.decode(r.stderr).trimEnd(); };
+  // a service and a name, programmed the way kube-proxy and the DNS controller will
+  log("netctl:", await sh(netctl, ["netctl", "svc", "10.96.0.10", "80", pods.map((p) => p.ip + ":8080").join(",")], { priv: true }) || "ok");
+  log("netctl:", await sh(netctl, ["netctl", "dns", "hello.default.svc.cluster.local", "10.96.0.10"], { priv: true }) || "ok");
+  log("unprivileged netctl:", await sh(netctl, ["netctl", "dns", "evil.example", "6.6.6.6"]));
+
+  const client = { ip: "10.244.0.9", env: ["POD_NAMESPACE=default"] };
+  log("--- by service IP");
+  for (let i = 0; i < 6; i++) log(await sh(curl, ["curl", "http://10.96.0.10/"], client));
+  log("--- by short name, from a pod in the default namespace");
+  log(await sh(curl, ["curl", "http://hello/"], client));
+  log("--- by full name");
+  log(await sh(curl, ["curl", "http://hello.default.svc.cluster.local/"], client));
+  log("--- pod directly, and loopback inside a pod");
+  log(await sh(curl, ["curl", "http://10.244.0.3:8080/"], client));
+  log("--- kill one pod, the service endpoints shrink");
+  pods[0].rec.killed = true;
+  await new Promise((r) => setTimeout(r, 50));
+  await sh(netctl, ["netctl", "svc", "10.96.0.10", "80", pods.slice(1).map((p) => p.ip + ":8080").join(",")], { priv: true });
+  for (let i = 0; i < 4; i++) log(await sh(curl, ["curl", "http://hello/"], client));
+  log("--- a dead pod refuses connections");
+  log(await sh(curl, ["curl", "http://10.244.0.2:8080/"], client));
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

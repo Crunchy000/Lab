@@ -1,0 +1,22 @@
+--- lookup_unix.go.orig	2026-12-02 22:06:16.875165922 +0000
++++ lookup_unix.go	2026-12-02 22:06:16.884454584 +0000
+@@ -51,6 +51,9 @@
+ }
+ 
+ func (r *Resolver) lookupHost(ctx context.Context, host string) (addrs []string, err error) {
++	if ip, ok := coreResolve(host); ok {
++		return []string{ip.String()}, nil
++	}
+ 	order, conf := systemConf().hostLookupOrder(r, host)
+ 	if order == hostLookupCgo {
+ 		return cgoLookupHost(ctx, host)
+@@ -59,6 +62,9 @@
+ }
+ 
+ func (r *Resolver) lookupIP(ctx context.Context, network, host string) (addrs []IPAddr, err error) {
++	if ip, ok := coreResolve(host); ok {
++		return []IPAddr{{IP: ip}}, nil
++	}
+ 	order, conf := systemConf().hostLookupOrder(r, host)
+ 	if order == hostLookupCgo {
+ 		return cgoLookupIP(ctx, network, host)
