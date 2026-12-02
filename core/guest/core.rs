@@ -841,7 +841,7 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool,
 fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) -> u64 {
     match n {
         nr::RECV if !user_can(a[0], a[1], true) => EFAULT,
-        nr::RECV => match net.dev.recv_frame() {
+        nr::RECV => match rt::as_core(|| net.dev.recv_frame()) {
             None => 0,
             Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
             Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
@@ -1009,7 +1009,12 @@ impl Core {
         let Some(p) = self.procs.get_mut(k) else { return };
         p.restarts = p.restarts.saturating_add(1);
         println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
-        p.last_fault = why;
+        // The text is the core's, not the container's: keep it out of the
+        // container's arena, which is reset for the next run.
+        let prev = rt::op_begin(rt::CORE);
+        p.last_fault = String::from(why.as_str());
+        rt::op_end(prev);
+        drop(why);
         p.proc.teardown(&mut self.net);
         // Its files, sockets and tables go back to the heap now.
         p.proc = linux::Proc::stopped(k as u8);
@@ -1043,6 +1048,8 @@ impl Core {
             return;
         }
         p.heap_wait = false;
+        // Nothing of its old run is left (teardown freed it): start on a fresh arena.
+        if !rt::arena_reset_if_idle(k) { { println!("DBG not idle {k}"); }; }
         let prev = rt::op_begin(k);
         let mut why = "";
         let loaded = if activate(k) {

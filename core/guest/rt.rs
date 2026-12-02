@@ -160,6 +160,8 @@ struct Arena {
     free: [usize; CLASSES],
     /// First free large block (0: none); each starts with `[size, next]`.
     large: usize,
+    /// Bytes handed out from this arena and not yet freed.
+    live: usize,
 }
 
 /// Contexts: 0..CORE are the containers, CORE is the core itself.
@@ -215,6 +217,10 @@ unsafe impl GlobalAlloc for Heap {
         let h = &mut *self.inner.get();
         let a = h.current();
         let mut p = h.arenas[a].alloc(l);
+        if !p.is_null() {
+            let ar = &mut h.arenas[a];
+            ar.live = ar.live.saturating_add(l.size());
+        }
         if p.is_null() && h.rbase != 0 && l.align() <= heap::SEG {
             // The verified reserve: this context's own segment.
             if let Some(off) = h.reserve.alloc(a, l.size().max(1), l.align()) {
@@ -239,6 +245,7 @@ unsafe impl GlobalAlloc for Heap {
             None => {
                 if let Some(ar) = h.arenas.iter_mut().find(|ar| ar.lo <= a && a < ar.hi) {
                     ar.dealloc(a, l);
+                    ar.live = ar.live.saturating_sub(l.size());
                 }
             }
         }
@@ -258,7 +265,7 @@ impl HeapInner {
 
 impl Arena {
     const fn new(lo: usize, hi: usize) -> Arena {
-        Arena { lo, hi, next: lo, free: [0; CLASSES], large: 0 }
+        Arena { lo, hi, next: lo, free: [0; CLASSES], large: 0, live: 0 }
     }
 
     unsafe fn alloc(&mut self, l: Layout) -> *mut u8 {
@@ -489,6 +496,35 @@ pub fn reserve_clear(a: usize) -> bool {
             *s = false;
         }
         true
+    })
+}
+
+/// Run `f` as the core's own work: what it allocates comes from the core's
+/// arena, not from the container whose system call is running. The network
+/// stack's state (frames, connection tables) belongs to the core and outlives
+/// the call, so it must not sit in a container's arena, which is reset when
+/// the container restarts.
+pub fn as_core<R>(f: impl FnOnce() -> R) -> R {
+    let prev = op_begin(CORE);
+    let r = f();
+    op_end(prev);
+    r
+}
+
+/// Container `a` has nothing left in its arena (everything it was handed is
+/// freed): forget how the arena was carved up, so the next run starts with
+/// the whole share as one block. Without this the arena stays divided into
+/// the size classes the last runs happened to use (blocks are recycled only
+/// within their class), and after enough restarts a start can find no block
+/// of the class it needs although the arena is empty. False (nothing
+/// changed) if anything of the arena is still live.
+pub fn arena_reset_if_idle(a: usize) -> bool {
+    with_heap(|h| match h.arenas.get_mut(a) {
+        Some(ar) if a < CORE && ar.live == 0 => {
+            *ar = Arena::new(ar.lo, ar.hi);
+            true
+        }
+        _ => false,
     })
 }
 
