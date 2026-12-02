@@ -16,6 +16,7 @@ STATUS = {
     # id: (legend, fill, stroke)
     "proven": ("Proven (Verus)", "#b7e4c7", "#2d6a4f"),
     "binary": ("Proven on the binary (Capstone + Z3, semantics checked with Isla)", "#a9d6e5", "#01497c"),
+    "model": ("Checked in Arm's memory model (herd7, VMSA), every execution", "#d8c7f0", "#5a189a"),
     "tested": ("Tested under QEMU", "#ffe8a3", "#b08900"),
     "trusted": ("Trusted (assumed)", "#f4b6b6", "#9d0208"),
     "contained": ("Untrusted at EL0, contained by the proofs", "#e0e0e0", "#555555"),
@@ -82,7 +83,7 @@ def render(data):
     for s, (_, fill, stroke) in STATUS.items():
         out.append(f"  classDef {s} fill:{fill},stroke:{stroke},color:#000")
     out += ["```", "", "| Colour | Meaning |", "|---|---|"]
-    names = {"proven": "green", "binary": "blue", "tested": "yellow", "trusted": "red", "contained": "grey"}
+    names = {"proven": "green", "binary": "blue", "model": "purple", "tested": "yellow", "trusted": "red", "contained": "grey"}
     for s, (legend, _, _) in STATUS.items():
         out.append(f"| {names[s]} | {legend} |")
     out += ["", "| Component | Status | Evidence | Relies on |", "|---|---|---|---|"]

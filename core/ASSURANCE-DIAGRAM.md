@@ -31,6 +31,10 @@ flowchart TB
       watchdog["Watchdog and process restart"]:::tested
       checksum["Checksum algorithm"]:::tested
     end
+    subgraph core_model["Checked in Arm's memory model (herd7, VMSA), every execution"]
+      direction LR
+      shootdown["Cross-core TLB shootdown: a thread on another core stops using an unmapped page"]:::model
+    end
     subgraph core_binary["Proven on the binary (Capstone + Z3, semantics checked with Isla)"]
       direction LR
       el0asm["EL0 entry/exit assembly (174 instructions)"]:::binary
@@ -55,6 +59,7 @@ flowchart TB
   subgraph base["Hardware and reference models"]
     direction TB
       hwwalk["Hardware page-table walk matches mmu::walk"]:::trusted
+      armvmsa["Arm's VMSA memory model and herd7"]:::trusted
       sail["Arm Sail model and Isla"]:::trusted
       qemu["QEMU virt hardware, coherent caches"]:::trusted
       entropy["Host entropy pool"]:::trusted
@@ -63,6 +68,7 @@ flowchart TB
   el0 ~~~ core ~~~ base
   classDef proven fill:#b7e4c7,stroke:#2d6a4f,color:#000
   classDef binary fill:#a9d6e5,stroke:#01497c,color:#000
+  classDef model fill:#d8c7f0,stroke:#5a189a,color:#000
   classDef tested fill:#ffe8a3,stroke:#b08900,color:#000
   classDef trusted fill:#f4b6b6,stroke:#9d0208,color:#000
   classDef contained fill:#e0e0e0,stroke:#555555,color:#000
@@ -72,6 +78,7 @@ flowchart TB
 |---|---|
 | green | Proven (Verus) |
 | blue | Proven on the binary (Capstone + Z3, semantics checked with Isla) |
+| purple | Checked in Arm's memory model (herd7, VMSA), every execution |
 | yellow | Tested under QEMU |
 | red | Trusted (assumed) |
 | grey | Untrusted at EL0, contained by the proofs |
@@ -95,6 +102,7 @@ flowchart TB
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
+| Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
@@ -105,6 +113,7 @@ flowchart TB
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |
 | Hardware page-table walk matches mmu::walk | trusted | Sail cross-check started, unfinished |  |
+| Arm's VMSA memory model and herd7 | trusted | herdtools7 pinned in core.yml |  |
 | Arm Sail model and Isla | trusted | pinned in the nightly workflow |  |
 | QEMU virt hardware, coherent caches | trusted |  |  |
 | Host entropy pool | trusted |  |  |
