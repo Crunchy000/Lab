@@ -29,6 +29,13 @@ overflow-checks = true
 debug-assertions = true
 
 [[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "udp"
 path = "fuzz_targets/udp.rs"
 test = false

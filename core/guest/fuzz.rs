@@ -18,8 +18,9 @@
 //!   W^X, PXN on every app page, the installed level-3 tables equal to the
 //!   verified page map: this checks the trusted `install` glue), the tables
 //!   above them unchanged since boot, the saved SPSR (EL0t only), chunk and
-//!   core ownership, and that every TCP/UDP port in use belongs to a live
-//!   process allowed to hold it. A violation stops the machine with the last
+//!   core ownership, that every TCP/UDP port in use belongs to a live
+//!   process allowed to hold it, and that no call has allocated more than a
+//!   heap reserve segment (what `src/heap.rs` assumes). A violation stops the machine with the last
 //!   call that ran, so it can be replayed. The checks can be turned off at
 //!   run time (`FUZZ_CTL`) to measure without them.
 //!
@@ -202,7 +203,8 @@ pub fn dirty(k: usize, lo: u64, hi: u64) {
 
 /// Process `k`'s installed level-3 tables: what the hardware walks.
 fn installed_l3(k: usize) -> &'static [u64] {
-    unsafe { core::slice::from_raw_parts(crate::l3_addr(k) as *const u64, mmu::PAGES as usize) }
+    let a = crate::l3_addr(k).expect("fuzz build: a process number");
+    unsafe { core::slice::from_raw_parts(a as *const u64, mmu::PAGES as usize) }
 }
 
 /// Check process `k`'s installed level-3 tables, decoded independently of
@@ -219,7 +221,7 @@ fn check_pages(k: usize, full: bool) -> Result<(), String> {
         _ => alloc::vec![(0, mmu::PAGES)],
     };
     *d = Some(Vec::new());
-    let pm = crate::pm_of(k);
+    let pm = crate::pm_of(k).expect("fuzz build: a process with a page map");
     let pb = mmu::proc_base(k as u64);
     let t = installed_l3(k);
     for (lo, hi) in ranges {
@@ -274,7 +276,7 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<
 /// `mmu::build` made at boot.
 fn check_upper(k: usize) -> Result<(), String> {
     let l2_addr = unsafe { core::ptr::addr_of!(crate::L2[k]) as u64 };
-    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k));
+    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k).expect("fuzz build: a process number"));
     let (t1, t2) = unsafe { (&(*core::ptr::addr_of!(crate::L1[k])).0, &(*core::ptr::addr_of!(crate::L2[k])).0) };
     if t1[..4] != l1[..] || t1[4..].iter().any(|&d| d != 0) {
         return Err(alloc::format!("process {k}: level-1 table changed since boot"));
@@ -362,6 +364,12 @@ pub fn after_trap(core: &crate::Core, k: usize, i: usize, c: usize) {
         // process, the tables above and ownership every `SWEEP_US`.
         if core.procs[k].fz.on() {
             check_pages(k, false)?;
+        }
+        // What the heap budget assumes (src/heap.rs): no call allocates more
+        // than a reserve segment.
+        let peak = crate::rt::op_peak();
+        if peak > crate::rt::HEAP_SEG {
+            return Err(alloc::format!("one call allocated {peak} bytes, more than a reserve segment ({})", crate::rt::HEAP_SEG));
         }
         let now = arch::now_us();
         if now - LAST_SWEEP.load(Ordering::Relaxed) >= SWEEP_US {

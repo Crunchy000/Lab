@@ -57,6 +57,9 @@ const EPOLLET: u32 = 1 << 31;
 
 const O_NONBLOCK: u64 = 0x800;
 const MAX_FDS: usize = 64;
+
+/// Most bytes one file read or write copies through the core's heap.
+const IO_CHUNK: u64 = 64 * 1024;
 const BACKLOG: usize = 4;
 /// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`).
 const MAX_STREAMS: usize = 12;
@@ -135,7 +138,7 @@ fn poll_stack(n: &mut NetStack) {
 
 /// A `sockaddr_in` at the app's `addr`: (address, port), or -errno.
 fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
-    abi::read_sockaddr_in(crate::cur_pm(), addr, len).map_err(|e| -e)
+    abi::read_sockaddr_in(crate::cur_pm(), addr, len).map_err(|e| e.wrapping_neg())
 }
 
 fn poll(net: &mut Option<NetStack>) {
@@ -153,6 +156,11 @@ impl Fds {
         self.allowed_ports.as_deref()
     }
 
+    /// No descriptors and an empty filesystem (a stopped process).
+    pub fn stopped(owner: u8) -> Fds {
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, waiting: None, rings: Vec::new() }
+    }
+
     pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
         Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None, rings: Vec::new() }
     }
@@ -166,7 +174,8 @@ impl Fds {
         // The verified table gives the lowest free slot, appends only below
         // its cap and never overwrites a live descriptor.
         match self.table.insert(Fd { kind, nonblock }) {
-            Ok(i) => i as i64 + 3,
+            // i < MAX_FDS: the descriptor number is small.
+            Ok(i) => (i as i64).saturating_add(3),
             Err(_) => -EMFILE,
         }
     }
@@ -197,7 +206,7 @@ impl Fds {
     /// The app is gone: give every socket back.
     pub fn close_all(&mut self, net: &mut Option<NetStack>) {
         for fd in 0..self.table.len() {
-            self.close(net, fd as i64 + 3);
+            self.close(net, (fd as i64).saturating_add(3));
         }
         self.table.clear();
         // Backstop: whatever the descriptor bookkeeping missed, this process holds no port.
@@ -212,21 +221,19 @@ impl Fds {
         if domain != 2 {
             return -EAFNOSUPPORT;
         }
-        if net.is_none() {
-            return -ENETDOWN;
-        }
-        if ty & 0xf == 1 && !net.as_ref().unwrap().has_netd_for(self.owner) {
+        let Some(n) = net.as_mut() else { return -ENETDOWN };
+        if ty & 0xf == 1 && !n.has_netd_for(self.owner) {
             return -ENETDOWN; // no TCP server process is running
         }
         if ty & 0xf == 2 {
-            let mine = self.table.live().filter(|f| matches!(f.kind, Kind::Udp { .. })).count();
-            if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine as u64 }).take(1) {
+            let mine = count(self.table.live().filter(|f| matches!(f.kind, Kind::Udp { .. })));
+            if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine }).take(1) {
                 return -EMFILE;
             }
-            let Some(h) = net.as_mut().unwrap().udp_open(self.owner) else { return -ENOMEM };
+            let Some(h) = n.udp_open(self.owner) else { return -ENOMEM };
             let fd = self.alloc(Kind::Udp { h, peer: None, seen: 0, out_armed: true }, ty & O_NONBLOCK != 0);
             if fd < 0 {
-                net.as_mut().unwrap().udp_close(h, self.owner);
+                n.udp_close(h, self.owner);
             }
             return fd;
         }
@@ -299,7 +306,7 @@ impl Fds {
                     Grant::Full => return -ENOMEM,
                     _ => {}
                 }
-                tries += 1;
+                tries += 1u32;
                 if tries >= 4096 {
                     return -EADDRINUSE; // nothing it may use is free
                 }
@@ -328,8 +335,22 @@ impl Fds {
             }
             backlog.push(h);
         }
-        self.get(fd).unwrap().kind = Kind::Listener { port, backlog, seen: 0 };
-        0
+        match self.get(fd) {
+            Some(f) => {
+                f.kind = Kind::Listener { port, backlog, seen: 0 };
+                0
+            }
+            None => {
+                // Not reached: `fd` was checked above and nothing closed it.
+                for h in backlog {
+                    n.discard_for(h, owner);
+                }
+                if fresh {
+                    n.release_port(port, self.owner);
+                }
+                -EBADF
+            }
+        }
     }
 
     pub fn accept(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, flags: u64) -> i64 {
@@ -355,25 +376,29 @@ impl Fds {
                 if addr != 0 && !crate::user_can(lenp, 4, true) {
                     return -EFAULT;
                 }
-                let streams = self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })).count();
-                if !(Budget { cap: MAX_STREAMS as u64, used: streams as u64 }).take(1) {
+                let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
+                if !(Budget { cap: MAX_STREAMS as u64, used: streams }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
                 }
                 let Some(spare) = n.tcp_new(self.owner) else { return -ENOMEM };
-                let (port, h) = match self.get(fd).map(|f| &mut f.kind) {
+                let h = match self.get(fd).map(|f| &mut f.kind) {
                     Some(Kind::Listener { port, backlog, seen }) => {
-                        let h = backlog[i];
-                        if n.tcp(spare, owner).listen(*port).is_err() {
+                        let (Some(&h), true) = (backlog.get(i), n.tcp(spare, owner).listen(*port).is_ok()) else {
                             n.discard_for(spare, owner);
                             return -ENOMEM;
+                        };
+                        if let Some(b) = backlog.get_mut(i) {
+                            *b = spare;
                         }
-                        backlog[i] = spare;
-                        *seen = backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait)).count();
-                        (*port, h)
+                        *seen = count(backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait))) as usize;
+                        h
                     }
-                    _ => unreachable!(),
+                    _ => {
+                        // Not reached: the listener was found just above.
+                        n.discard_for(spare, owner);
+                        return -EINVAL;
+                    }
                 };
-                let _ = port;
                 let (rip, rport) = n.tcp(h, owner).remote_endpoint().unwrap_or(([0; 4], 0));
                 put_sockaddr(addr, lenp, rip, rport);
                 return self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, flags & O_NONBLOCK != 0);
@@ -397,11 +422,13 @@ impl Fds {
                         None => return -ENOTCONN,
                     }
                 } else {
-                    (OUR_IP, net.as_mut().unwrap().udp_port(*h, owner))
+                    let Some(n) = net.as_mut() else { return -ENETDOWN };
+                    (OUR_IP, n.udp_port(*h, owner))
                 }
             }
             Some(Kind::Stream { h, .. }) => {
-                let s = net.as_mut().unwrap().tcp(*h, owner);
+                let Some(n) = net.as_mut() else { return -ENETDOWN };
+                let s = n.tcp(*h, owner);
                 let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
                 match ep {
                     Some((ip, port)) => (ip, port),
@@ -418,8 +445,8 @@ impl Fds {
         match self.get(fd).map(|f| &f.kind) {
             None => -EBADF,
             Some(Kind::Stream { h, .. }) => {
-                if how != 0 {
-                    net.as_mut().unwrap().tcp(*h, owner).close();
+                if let (true, Some(n)) = (how != 0, net.as_mut()) {
+                    n.tcp(*h, owner).close();
                 }
                 poll(net);
                 0
@@ -466,18 +493,19 @@ impl Fds {
         }
         loop {
             poll(net);
-            let f = self.get(fd).unwrap();
+            let Some(f) = self.get(fd) else { return -EBADF };
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
                 Kind::Stream { h, seen_rq, .. } => {
-                    let s = net.as_mut().unwrap().tcp(*h, owner);
+                    let Some(n) = net.as_mut() else { return -ENETDOWN };
+                    let s = n.tcp(*h, owner);
                     let rq = s.recv_queue();
                     if rq > 0 {
                         let mut v = vec![0u8; rq.min(len as usize)];
                         let k = s.recv_slice(&mut v);
                         *seen_rq = s.recv_queue();
-                        let ok = sys::write_user(crate::cur_pm(), buf, k as u64, &v[..k]);
-                        debug_assert!(ok);
+                        // Checked writable above, before anything was consumed.
+                        let _ = sys::write_user(crate::cur_pm(), buf, k as u64, v.get(..k).unwrap_or(&v));
                         poll(net); // window update
                         return k as i64;
                     }
@@ -528,15 +556,16 @@ impl Fds {
         }
         loop {
             poll(net);
-            let f = self.get(fd).unwrap();
+            let Some(f) = self.get(fd) else { return -EBADF };
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
                 Kind::Stream { h, out_armed, .. } => {
-                    let s = net.as_mut().unwrap().tcp(*h, owner);
+                    let Some(n) = net.as_mut() else { return -ENETDOWN };
+                    let s = n.tcp(*h, owner);
                     if !s.may_send() {
                         return -EPIPE;
                     }
-                    let room = s.send_capacity() - s.send_queue();
+                    let room = s.send_capacity().saturating_sub(s.send_queue());
                     if room > 0 {
                         let n = (len as usize).min(room);
                         let Some(v) = sys::read_user(crate::cur_pm(), buf, n as u64) else { return -EFAULT };
@@ -576,7 +605,7 @@ impl Fds {
     pub fn vectored(&mut self, net: &mut Option<NetStack>, fd: i64, iov: u64, cnt: u64, nb: bool, write: bool) -> i64 {
         let v = match abi::read_iovecs(crate::cur_pm(), iov, cnt, 64) {
             Ok(v) => v,
-            Err(e) => return -e,
+            Err(e) => return e.wrapping_neg(),
         };
         let mut total = 0i64;
         for (base, len) in v {
@@ -634,7 +663,7 @@ impl Fds {
         let allowed = self.allowed_ports.clone();
         let Some(n) = net.as_mut() else { return -ENETDOWN };
         poll_stack(n);
-        let rs = &mut self.rings[ri];
+        let Some(rs) = self.rings.get_mut(ri) else { return -EINVAL };
         let entries = rs.r.entries as usize;
         // The app's two indices, read once.
         let (Some(sq_tail), Some(cq_head)) = (read_u32(rs.r.field(uring::SQ_TAIL)), read_u32(rs.r.field(uring::CQ_HEAD))) else {
@@ -658,7 +687,7 @@ impl Fds {
             let ud = abi::rd64(&b, 16);
             let Some(e) = uring::parse_sqe(&b) else {
                 post(rs, ud, -EINVAL, 0, [0; 4], 0);
-                posted += 1;
+                posted = posted.saturating_add(1);
                 continue;
             };
             if e.op == uring::OP_RECV {
@@ -666,7 +695,7 @@ impl Fds {
                     rs.pending.push_back((e.user_data, e.buf, e.len));
                 } else {
                     post(rs, ud, -EFAULT, 0, [0; 4], 0);
-                    posted += 1;
+                    posted = posted.saturating_add(1);
                 }
                 continue;
             }
@@ -679,25 +708,25 @@ impl Fds {
                     }
                     match n.udp_send(h, owner, e.ip, e.port, &data) {
                         Ok(k) => k as i64,
-                        Err(e) => -e,
+                        Err(e) => e.wrapping_neg(),
                     }
                 }
             };
             post(rs, e.user_data, res, 0, e.ip, e.port);
-            posted += 1;
+            posted = posted.saturating_add(1);
         }
         // Datagrams into posted receive buffers, oldest first.
         while !rs.pending.is_empty() && rs.r.cq_room(cq_head) > 0 {
+            let Some((ud, buf, len)) = rs.pending.front().copied() else { break };
             let Some((ip, port, data)) = n.udp_recv(h, owner) else { break };
-            let (ud, buf, len) = rs.pending.pop_front().unwrap();
+            rs.pending.pop_front();
             let k = data.len().min(len as usize);
-            let (res, flags) = if sys::write_user(crate::cur_pm(), buf, k as u64, &data[..k]) {
-                (k as i64, if k < data.len() { 1 } else { 0 })
-            } else {
-                (-EFAULT, 0)
+            let (res, flags) = match data.get(..k) {
+                Some(part) if sys::write_user(crate::cur_pm(), buf, k as u64, part) => (k as i64, if k < data.len() { 1 } else { 0 }),
+                _ => (-EFAULT, 0),
             };
             post(rs, ud, res, flags, ip, port);
-            posted += 1;
+            posted = posted.saturating_add(1);
         }
         if !write_u32(rs.r.field(uring::SQ_HEAD), rs.r.sq_head) || !write_u32(rs.r.field(uring::CQ_TAIL), rs.r.cq_tail) {
             return -EFAULT;
@@ -728,7 +757,7 @@ impl Fds {
         let Some((ip, port)) = to.or(peer) else { return Some(-EDESTADDRREQ) };
         let owner = self.owner;
         let allowed = self.allowed_ports.clone();
-        let n = net.as_mut().unwrap();
+        let Some(n) = net.as_mut() else { return Some(-ENETDOWN) };
         poll_stack(n);
         if n.udp_port(h, owner) == 0 {
             match n.udp_bind(h, 0, owner, allowed.as_deref()) {
@@ -739,7 +768,7 @@ impl Fds {
         }
         let r = match n.udp_send(h, owner, ip, port, data) {
             Ok(k) => k as i64,
-            Err(e) => -e,
+            Err(e) => e.wrapping_neg(),
         };
         if r == -EAGAIN {
             if let Some(Fd { kind: Kind::Udp { out_armed, .. }, .. }) = self.get(fd) {
@@ -764,15 +793,17 @@ impl Fds {
         let h = self.udp_handle(fd)?;
         let nonblock = nb || self.get(fd).is_some_and(|f| f.nonblock);
         loop {
-            let n = net.as_mut().unwrap();
+            let Some(n) = net.as_mut() else { return Some(-ENETDOWN) };
             poll_stack(n);
             if let Some((ip, port, data)) = n.udp_recv(h, owner) {
                 let k = data.len().min(len as usize);
-                if !sys::write_user(crate::cur_pm(), buf, k as u64, &data[..k]) || !put_sockaddr(addr, lenp, ip, port) {
+                let part = data.get(..k).unwrap_or(&data);
+                if !sys::write_user(crate::cur_pm(), buf, k as u64, part) || !put_sockaddr(addr, lenp, ip, port) {
                     return Some(-EFAULT);
                 }
+                let q = n.udp_queued(h, owner);
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = net.as_mut().unwrap().udp_queued(h, owner);
+                    *seen = q;
                 }
                 return Some(k as i64);
             }
@@ -796,7 +827,7 @@ impl Fds {
         } else {
             None
         };
-        self.udp_send_from(net, fd, buf, len, to).unwrap()
+        self.udp_send_from(net, fd, buf, len, to).unwrap_or(-EBADF)
     }
 
     pub fn recvfrom(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64, addr: u64, lenp: u64) -> i64 {
@@ -806,7 +837,7 @@ impl Fds {
         if len > 0 && !crate::user_can(buf, len, true) {
             return -EFAULT;
         }
-        self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap()
+        self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap_or(-EBADF)
     }
 
     pub fn connect(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, alen: u64) -> i64 {
@@ -830,7 +861,7 @@ impl Fds {
         let (name, namelen) = (h.name, h.namelen as u64);
         let segs = match abi::read_iovecs(crate::cur_pm(), h.iov, h.iovlen, 64) {
             Ok(v) => v,
-            Err(e) => return -e,
+            Err(e) => return e.wrapping_neg(),
         };
         if write {
             let to = if name != 0 {
@@ -850,7 +881,7 @@ impl Fds {
                 let Some(b) = sys::read_user(crate::cur_pm(), base, l) else { return -EFAULT };
                 data.extend_from_slice(&b);
             }
-            return self.udp_transmit(net, fd, to, &data).unwrap();
+            return self.udp_transmit(net, fd, to, &data).unwrap_or(-EBADF);
         }
         let Some(hd) = self.udp_handle(fd) else { return -EBADF };
         let nonblock = flags & 0x40 != 0 || self.get(fd).is_some_and(|f| f.nonblock);
@@ -860,19 +891,22 @@ impl Fds {
             }
         }
         loop {
-            let n = net.as_mut().unwrap();
+            let Some(n) = net.as_mut() else { return -ENETDOWN };
             poll_stack(n);
             if let Some((ip, port, data)) = n.udp_recv(hd, owner) {
-                let mut off = 0usize;
+                // Scatter: each iovec takes the next bytes, as many as fit.
+                let mut rest: &[u8] = &data;
                 for &(base, l) in &segs {
-                    let k = (data.len() - off).min(l as usize);
-                    if k > 0 && !sys::write_user(crate::cur_pm(), base, k as u64, &data[off..off + k]) {
+                    let (part, more) = rest.split_at(rest.len().min(l as usize));
+                    if !part.is_empty() && !sys::write_user(crate::cur_pm(), base, part.len() as u64, part) {
                         return -EFAULT;
                     }
-                    off += k;
+                    rest = more;
                 }
+                let off = data.len().saturating_sub(rest.len());
+                let q = n.udp_queued(hd, owner);
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = net.as_mut().unwrap().udp_queued(hd, owner);
+                    *seen = q;
                 }
                 let named = name != 0 && namelen >= 16;
                 let mut ok = !named || sys::write_user(crate::cur_pm(), name, 16, &abi::sockaddr(ip, port));
@@ -908,7 +942,7 @@ impl Fds {
         let Some(b) = sys::read_user(crate::cur_pm(), arg, 4) else { return -EFAULT };
         match self.get(fd) {
             Some(f) => {
-                f.nonblock = b[..4] != [0; 4];
+                f.nonblock = b.iter().any(|&x| x != 0);
                 0
             }
             None => -EBADF,
@@ -922,20 +956,21 @@ impl Fds {
         }
         let Some(i) = self.slot_of(fd) else { return -EBADF };
         let Some(f) = self.table.remove(i) else { return -EBADF };
+        if let Kind::Udp { h, .. } = f.kind {
+            self.rings.retain(|r| r.h != h);
+        }
+        // A socket exists only on a machine with a network stack.
+        let Some(n) = net.as_mut() else { return 0 };
         match f.kind {
-            Kind::Stream { h, .. } => net.as_mut().unwrap().close_graceful(h, owner),
+            Kind::Stream { h, .. } => n.close_graceful(h, owner),
             Kind::Listener { backlog, port, .. } => {
-                let n = net.as_mut().unwrap();
                 for h in backlog {
                     n.discard_for(h, owner);
                 }
                 n.release_port(port, self.owner);
             }
-            Kind::Unbound { port } if port != 0 => net.as_mut().unwrap().release_port(port, self.owner),
-            Kind::Udp { h, .. } => {
-                self.rings.retain(|r| r.h != h);
-                net.as_mut().unwrap().udp_close(h, self.owner)
-            }
+            Kind::Unbound { port } if port != 0 => n.release_port(port, self.owner),
+            Kind::Udp { h, .. } => n.udp_close(h, self.owner),
             _ => {}
         }
         poll(net);
@@ -986,11 +1021,15 @@ impl Fds {
                 0
             }
             (2, Some(i)) => {
-                interest.swap_remove(i);
+                if i < interest.len() {
+                    interest.swap_remove(i);
+                }
                 0
             }
             (3, Some(i)) => {
-                interest[i] = Interest { fd: fd as i32, events, data };
+                if let Some(x) = interest.get_mut(i) {
+                    *x = Interest { fd: fd as i32, events, data };
+                }
                 0
             }
             (2 | 3, None) => -ENOENT,
@@ -1004,9 +1043,11 @@ impl Fds {
         let et = it.events & EPOLLET != 0;
         let Some(f) = self.get(it.fd as i64) else { return 0 };
         let mut m = 0u32;
-        match &mut f.kind {
-            Kind::Stream { h, seen_rq, out_armed, hup_seen } => {
-                let s = net.as_mut().unwrap().tcp(*h, owner);
+        // A socket exists only on a machine with a network stack.
+        let n = net.as_mut();
+        match (&mut f.kind, n) {
+            (Kind::Stream { h, seen_rq, out_armed, hup_seen }, Some(n)) => {
+                let s = n.tcp(*h, owner);
                 let rq = s.recv_queue();
                 let eof = !s.may_recv();
                 let dead = matches!(s.state(), State::Closed | State::TimeWait);
@@ -1033,16 +1074,15 @@ impl Fds {
                     }
                 }
             }
-            Kind::Listener { backlog, seen, .. } => {
-                let n = net.as_mut().unwrap();
-                let ready = backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait)).count();
+            (Kind::Listener { backlog, seen, .. }, Some(n)) => {
+                let ready = count(backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait))) as usize;
                 if ready > 0 && (!et || ready > *seen) {
                     m |= EPOLLIN;
                 }
                 *seen = ready;
             }
-            Kind::Udp { h, seen, out_armed, .. } => {
-                let q = net.as_mut().unwrap().udp_queued(*h, owner);
+            (Kind::Udp { h, seen, out_armed, .. }, Some(n)) => {
+                let q = n.udp_queued(*h, owner);
                 if q > 0 && (!et || q > *seen) {
                     m |= EPOLLIN;
                 }
@@ -1052,7 +1092,7 @@ impl Fds {
                     *out_armed = false;
                 }
             }
-            Kind::EventFd { count, seen } => {
+            (Kind::EventFd { count, seen }, _) => {
                 if *count > 0 && (!et || !*seen) {
                     m |= EPOLLIN;
                     *seen = true;
@@ -1075,7 +1115,7 @@ impl Fds {
         // Asleep already? Keep the deadline from the first call.
         let deadline = match self.waiting {
             Some(d) => d,
-            None if timeout_ms >= 0 => arch::now_us() + timeout_ms as u64 * 1000,
+            None if timeout_ms >= 0 => abi::deadline(arch::now_us(), (timeout_ms as u64).saturating_mul(1000)),
             None => u64::MAX,
         };
         {
@@ -1087,7 +1127,7 @@ impl Fds {
             };
             let mut out: Vec<u8> = Vec::new();
             for it in ints {
-                if out.len() as u64 >= max * 16 {
+                if out.len() as u64 >= max.saturating_mul(16) {
                     break;
                 }
                 let m = self.report(net, it);
@@ -1124,22 +1164,34 @@ fn user_path(addr: u64) -> Result<String, i64> {
     }
     let n = PATH_MAX.min(APP_END - addr);
     let b = sys::read_user(crate::cur_pm(), addr, n).ok_or(-EFAULT)?;
-    let end = b.iter().position(|&c| c == 0).ok_or(-ENAMETOOLONG)?;
-    let s = core::str::from_utf8(&b[..end]).map_err(|_| -EINVAL)?;
+    let name = b.split(|&c| c == 0).next().filter(|t| t.len() < b.len()).ok_or(-ENAMETOOLONG)?;
+    let s = core::str::from_utf8(name).map_err(|_| -EINVAL)?;
     Ok(vfs::normalize(s))
 }
 const ENAMETOOLONG: i64 = 36;
 const EISDIR_: i64 = vfs::EISDIR;
 
+/// `bytes` into `b` from offset `at` (as much as fits).
+fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+    for (d, s) in b.iter_mut().skip(at).zip(bytes) {
+        *d = *s;
+    }
+}
+
+/// Count what an iterator yields (saturating, so no overflow check).
+fn count<I: Iterator>(it: I) -> u64 {
+    it.fold(0u64, |n, _| n.saturating_add(1))
+}
+
 fn stat_bytes(dir: bool, size: u64, ino: u64) -> [u8; 128] {
     let mut b = [0u8; 128];
     let mode: u32 = if dir { 0o040755 } else { 0o100644 };
-    b[8..16].copy_from_slice(&ino.to_le_bytes());
-    b[16..20].copy_from_slice(&mode.to_le_bytes());
-    b[20..24].copy_from_slice(&1u32.to_le_bytes());
-    b[48..56].copy_from_slice(&size.to_le_bytes());
-    b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    b[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    put(&mut b, 8, &ino.to_le_bytes());
+    put(&mut b, 16, &mode.to_le_bytes());
+    put(&mut b, 20, &1u32.to_le_bytes());
+    put(&mut b, 48, &size.to_le_bytes());
+    put(&mut b, 56, &4096u32.to_le_bytes());
+    put(&mut b, 64, &size.div_ceil(512).to_le_bytes());
     b
 }
 
@@ -1165,6 +1217,10 @@ impl Fds {
                 if len == 0 {
                     return Some(0);
                 }
+                // At most IO_CHUNK bytes per call (a short count, which POSIX
+                // allows): the copy lives on the core's heap, so its size must
+                // not be the app's to choose.
+                let len = len.min(IO_CHUNK);
                 if write {
                     if !*w {
                         return Some(-EBADF);
@@ -1178,11 +1234,11 @@ impl Fds {
                     match vfs.write(path, off, &data) {
                         Ok(n) => {
                             if at.is_none() {
-                                *pos = off + n as u64;
+                                *pos = off.saturating_add(n as u64);
                             }
                             Some(n as i64)
                         }
-                        Err(e) => Some(-e),
+                        Err(e) => Some(e.wrapping_neg()),
                     }
                 } else {
                     if !*read {
@@ -1194,7 +1250,7 @@ impl Fds {
                         return Some(-EFAULT);
                     }
                     if at.is_none() {
-                        *pos = off + data.len() as u64;
+                        *pos = off.saturating_add(data.len() as u64);
                     }
                     Some(data.len() as i64)
                 }
@@ -1220,7 +1276,7 @@ impl Fds {
         };
         let dir = match self.vfs.open(&p, flags) {
             Ok(d) => d,
-            Err(e) => return -e,
+            Err(e) => return e.wrapping_neg(),
         };
         let acc = flags & 3;
         let kind = if dir {
@@ -1286,20 +1342,21 @@ impl Fds {
         let mut names: Vec<(String, bool)> = alloc::vec![(String::from("."), true), (String::from(".."), true)];
         names.extend(vfs.list(path));
         let mut out: Vec<u8> = Vec::new();
-        while *pos < names.len() {
-            let (n, d) = &names[*pos];
-            let reclen = (19 + n.len() + 1 + 7) & !7;
-            if out.len() + reclen > len as usize {
+        while let Some((n, d)) = names.get(*pos) {
+            // Names are paths of at most PATH_MAX bytes: no overflow.
+            let reclen = (n.len().saturating_add(19 + 1 + 7)) & !7;
+            if out.len().saturating_add(reclen) > len as usize {
                 break;
             }
+            let next = pos.saturating_add(1);
             let mut e = alloc::vec![0u8; reclen];
-            e[..8].copy_from_slice(&ino(&alloc::format!("{path}/{n}")).to_le_bytes());
-            e[8..16].copy_from_slice(&((*pos + 1) as u64).to_le_bytes());
-            e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            e[18] = if *d { 4 } else { 8 };
-            e[19..19 + n.len()].copy_from_slice(n.as_bytes());
+            put(&mut e, 0, &ino(&alloc::format!("{path}/{n}")).to_le_bytes());
+            put(&mut e, 8, &(next as u64).to_le_bytes());
+            put(&mut e, 16, &(reclen as u16).to_le_bytes());
+            put(&mut e, 18, &[if *d { 4 } else { 8 }]);
+            put(&mut e, 19, n.as_bytes());
             out.extend_from_slice(&e);
-            *pos += 1;
+            *pos = next;
         }
         if out.is_empty() && *pos < names.len() {
             return -EINVAL; // buffer too small for one entry
@@ -1311,7 +1368,7 @@ impl Fds {
         match user_path(path) {
             Ok(p) => match self.vfs.remove(&p, flags & AT_REMOVEDIR != 0) {
                 Ok(()) => 0,
-                Err(e) => -e,
+                Err(e) => e.wrapping_neg(),
             },
             Err(e) => e,
         }
@@ -1321,7 +1378,7 @@ impl Fds {
         match user_path(path) {
             Ok(p) => match self.vfs.mkdir(&p) {
                 Ok(()) => 0,
-                Err(e) => -e,
+                Err(e) => e.wrapping_neg(),
             },
             Err(e) => e,
         }
@@ -1334,7 +1391,7 @@ impl Fds {
         let p = path.clone();
         match self.vfs.truncate(&p, len) {
             Ok(()) => 0,
-            Err(e) => -e,
+            Err(e) => e.wrapping_neg(),
         }
     }
 

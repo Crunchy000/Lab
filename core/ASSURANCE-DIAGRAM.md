@@ -26,6 +26,7 @@ flowchart TB
     end
     subgraph core_tested["Tested under QEMU"]
       direction LR
+      arenas["Heap shares per container, charging each call, restart on spill"]:::tested
       glue["Syscall dispatch, sockets, epoll, VFS, policy glue"]:::tested
       smp["Secondary start (PSCI), spinlock, idle wake"]:::tested
       threadglue["Thread glue (clone, futex, scheduler loop)"]:::tested
@@ -36,10 +37,11 @@ flowchart TB
       direction LR
       shootdown["Cross-core TLB shootdown: a thread on another core stops using an unmapped page"]:::model
     end
-    subgraph core_binary["Proven on the binary (Capstone + Z3, semantics checked with Isla)"]
+    subgraph core_binary["Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla)"]
       direction LR
       el0asm["EL0 entry/exit assembly (174 instructions)"]:::binary
       mmuasm["MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"]:::binary
+      nopanic["No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart)"]:::binary
     end
     subgraph core_proven["Proven (Verus)"]
       direction LR
@@ -53,10 +55,13 @@ flowchart TB
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
       netdmsg["netd message gate (no spoofing)"]:::proven
+      netown["Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"]:::proven
+      files["Overlay storage: disk limits, in-bounds reads and writes"]:::proven
       cores["Core ownership and placement"]:::proven
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
       threads["Threads: one per core, placement, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
+      heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
     end
   end
   subgraph base["Hardware and reference models"]
@@ -80,7 +85,7 @@ flowchart TB
 | Colour | Meaning |
 |---|---|
 | green | Proven (Verus) |
-| blue | Proven on the binary (Capstone + Z3, semantics checked with Isla) |
+| blue | Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla) |
 | purple | Checked in Arm's memory model (herd7, VMSA), every execution |
 | yellow | Tested under QEMU |
 | red | Trusted (assumed) |
@@ -89,7 +94,7 @@ flowchart TB
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
-| netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); ICMP, IP fragments, ARP, TCP routing |
+| netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; ICMP, IP fragments, ARP, TCP routing |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
@@ -101,12 +106,17 @@ flowchart TB
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
 | netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
+| Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Core ownership and placement | proven | src/cores.rs: claim_in, may_run | Big-lock discipline (review and tests only); Secondary start (PSCI), spinlock, idle wake |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Threads: one per core, placement, futex isolation, kill | proven | src/threads.rs: dispatch, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
+| Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
+| Heap shares per container, charging each call, restart on spill | tested | guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build | Heap reserve: one segment per container, never overlapping, room for a whole call |
+| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |

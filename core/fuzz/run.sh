@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 secs="${FUZZ_SECS:-60}"
 targets=("$@")
-[[ ${#targets[@]} == 0 ]] && targets=(udp ip reasm netd_msg paths tables page_map)
+[[ ${#targets[@]} == 0 ]] && targets=(udp ip reasm netd_msg paths tables page_map files)
 export RUSTFLAGS="--cfg fuzzing -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
 -Cllvm-args=-sanitizer-coverage-trace-compares -Cdebug-assertions -Coverflow-checks"

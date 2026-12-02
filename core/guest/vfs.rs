@@ -10,24 +10,24 @@
 //!   whenever the app is restarted: every run starts from the pristine image.
 //! * **Limits.** At most `MAX_ENTRIES` files and directories, `MAX_FILE` bytes
 //!   per file and `MAX_BYTES` in total. A write over a limit fails with
-//!   `ENOSPC`/`EFBIG`; the app cannot use up the core's memory.
-//! * **Paths** are resolved lexically against `/` by `normalize`, which can
-//!   never produce a path above the root: there is nothing to escape to.
+//!   `ENOSPC`/`EFBIG`; the app cannot use up the core's memory. The overlay's
+//!   bytes, and the limits, live in the verified `files::Store` (proven: the
+//!   limits always hold, reads and writes stay inside the file).
+//! * **Paths** are resolved lexically against `/` by the verified
+//!   `policy::normalize`, which can never produce a path above the root:
+//!   there is nothing to escape to.
 //!
-//! Unverified, but small. `normalize` and the limits are the first candidates
-//! for proofs.
+//! Unverified here: the map from names to the store's file numbers, the
+//! whiteouts and the directory tree.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::policy::Budget;
+use crate::files::{self, Store};
 
 pub const BASE_ADDR: usize = 0x4600_0000;
 pub const BASE_MAX: usize = 0x0100_0000;
-pub const MAX_ENTRIES: usize = 64;
-pub const MAX_FILE: usize = 4 << 20;
-pub const MAX_BYTES: usize = 8 << 20;
 
 pub const ENOENT: i64 = 2;
 pub const EEXIST: i64 = 17;
@@ -129,16 +129,29 @@ impl Base {
 
 pub struct Vfs {
     base: Base,
-    over: BTreeMap<String, Vec<u8>>,
+    /// Overlay files: name -> file number in `store`.
+    over: BTreeMap<String, usize>,
     odirs: BTreeSet<String>,
     gone: BTreeSet<String>,
-    /// Bytes held by the overlay; every change goes through the verified `Budget`.
-    bytes: Budget,
+    /// Verified: the overlay's bytes, its limits, every read and write.
+    store: Store,
 }
 
 impl Vfs {
+    /// A filesystem with nothing in it, which allocates nothing: what a
+    /// stopped process holds while it waits to be restarted.
+    pub fn empty() -> Vfs {
+        Vfs {
+            base: Base { files: BTreeMap::new(), dirs: BTreeSet::new() },
+            over: BTreeMap::new(),
+            odirs: BTreeSet::new(),
+            gone: BTreeSet::new(),
+            store: Store::new(),
+        }
+    }
+
     pub fn new() -> Vfs {
-        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), bytes: Budget::new(MAX_BYTES as u64) }
+        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::new() }
     }
 
     fn is_gone(&self, path: &str) -> bool {
@@ -161,8 +174,8 @@ impl Vfs {
         if self.is_gone(path) && !self.over.contains_key(path) && !self.odirs.contains(path) {
             return None;
         }
-        if let Some(d) = self.over.get(path) {
-            return Some(Stat { dir: false, size: d.len() as u64 });
+        if let Some(&id) = self.over.get(path) {
+            return Some(Stat { dir: false, size: self.store.size(id).unwrap_or(0) as u64 });
         }
         if self.odirs.contains(path) {
             return Some(Stat { dir: true, size: 0 });
@@ -177,27 +190,23 @@ impl Vfs {
     }
 
     /// Up to `len` bytes of the file at offset `off`.
+    /// Up to `len` bytes of the file at offset `off` (verified: exactly
+    /// `[off, off + len)` cut at the end, whatever `off` and `len` are).
     pub fn read(&self, path: &str, off: u64, len: usize) -> Option<Vec<u8>> {
-        let data: &[u8] = if let Some(d) = self.over.get(path) {
-            d
-        } else if self.is_gone(path) {
+        if let Some(&id) = self.over.get(path) {
+            return self.store.read(id, off, len);
+        }
+        if self.is_gone(path) {
             return None;
-        } else {
-            let &(o, n) = self.base.files.get(path)?;
-            &archive()[o..o + n]
-        };
-        let off = (off as usize).min(data.len());
-        let end = off.saturating_add(len).min(data.len());
-        Some(data[off..end].to_vec())
+        }
+        let data = self.base_bytes(path)?;
+        let (a, b) = files::span(off, len, data.len());
+        Some(data.get(a..b)?.to_vec())
     }
 
-    fn entries(&self) -> usize {
-        self.over.len() + self.odirs.len()
-    }
-
-    /// Whether one more file or directory fits (verified arithmetic).
-    fn entry_room(&self) -> bool {
-        Budget { cap: MAX_ENTRIES as u64, used: self.entries() as u64 }.take(1)
+    /// The overlay file `path`'s number in the store.
+    fn id(&self, path: &str) -> Result<usize, i64> {
+        self.over.get(path).copied().ok_or(ENOENT)
     }
 
     /// Open (and maybe create or truncate) a file. Ok(true) if it is a directory.
@@ -231,14 +240,19 @@ impl Vfs {
                     Some(_) => return Err(ENOTDIR),
                     None => return Err(ENOENT),
                 }
-                if !self.entry_room() {
-                    return Err(ENOSPC);
-                }
+                let id = self.store.create(&[])?;
                 self.gone.remove(path);
-                self.over.insert(String::from(path), Vec::new());
+                self.over.insert(String::from(path), id);
                 Ok(false)
             }
         }
+    }
+
+    /// The bytes of `path` in the base image (the archive built into the
+    /// core; its index, made at build time, points inside it).
+    fn base_bytes(&self, path: &str) -> Option<&'static [u8]> {
+        let &(o, n) = self.base.files.get(path)?;
+        archive().get(o..o.checked_add(n)?)
     }
 
     /// Make sure `path` (an existing file) is in the overlay.
@@ -246,48 +260,20 @@ impl Vfs {
         if self.over.contains_key(path) {
             return Ok(());
         }
-        let &(o, n) = self.base.files.get(path).ok_or(ENOENT)?;
-        if !self.entry_room() {
-            return Err(ENOSPC);
-        }
-        if !self.bytes.take(n as u64) {
-            return Err(ENOSPC);
-        }
-        self.over.insert(String::from(path), archive()[o..o + n].to_vec());
+        let data = self.base_bytes(path).ok_or(ENOENT)?;
+        let id = self.store.create(data)?;
+        self.over.insert(String::from(path), id);
         Ok(())
     }
 
     pub fn truncate(&mut self, path: &str, len: u64) -> Result<(), i64> {
         self.copy_up(path)?;
-        let len = usize::try_from(len).map_err(|_| EFBIG)?;
-        if len > MAX_FILE {
-            return Err(EFBIG);
-        }
-        let old = self.over.get(path).ok_or(ENOENT)?.len();
-        if !self.bytes.resize(old as u64, len as u64) {
-            return Err(ENOSPC);
-        }
-        let d = self.over.get_mut(path).ok_or(ENOENT)?;
-        d.resize(len, 0);
-        Ok(())
+        self.store.truncate(self.id(path)?, len)
     }
 
     pub fn write(&mut self, path: &str, off: u64, data: &[u8]) -> Result<usize, i64> {
         self.copy_up(path)?;
-        let end = usize::try_from(off).ok().and_then(|o| o.checked_add(data.len())).ok_or(EFBIG)?;
-        if end > MAX_FILE {
-            return Err(EFBIG);
-        }
-        let old = self.over.get(path).ok_or(ENOENT)?.len();
-        if end > old && !self.bytes.resize(old as u64, end as u64) {
-            return Err(ENOSPC);
-        }
-        let d = self.over.get_mut(path).ok_or(ENOENT)?;
-        if end > old {
-            d.resize(end, 0);
-        }
-        d[off as usize..end].copy_from_slice(data);
-        Ok(data.len())
+        self.store.write(self.id(path)?, off, data)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), i64> {
@@ -299,7 +285,7 @@ impl Vfs {
             Some(_) => return Err(ENOTDIR),
             None => return Err(ENOENT),
         }
-        if !self.entry_room() {
+        if !self.store.add_dir() {
             return Err(ENOSPC);
         }
         self.gone.remove(path);
@@ -319,10 +305,12 @@ impl Vfs {
         if dir && !self.list(path).is_empty() {
             return Err(ENOTEMPTY);
         }
-        if let Some(d) = self.over.remove(path) {
-            self.bytes.give(d.len() as u64);
+        if let Some(id) = self.over.remove(path) {
+            self.store.remove(id);
         }
-        self.odirs.remove(path);
+        if self.odirs.remove(path) {
+            self.store.drop_dir();
+        }
         if self.base.files.contains_key(path) || self.base.dirs.contains(path) {
             self.gone.insert(String::from(path));
         }

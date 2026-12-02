@@ -27,6 +27,15 @@
 //!   around the index accesses.
 //! * **On the host** (tests): QEMU's qtest port, where every guest-memory and
 //!   MMIO access is a command on a socket, executed in program order.
+//!
+//! Address arithmetic here is `wrapping_add`: every address is a physical
+//! address in the low 4 GiB (guest RAM, or a virtio-mmio slot), and every
+//! offset added to one is below the size of the buffer, ring or register
+//! block it points into, so no sum comes near 2^64. Nothing in this file
+//! can panic (`tools/panic_audit.py`). The `DmaBuf` accessors also check
+//! their own bounds precondition at run time and do nothing (or read
+//! nothing) outside it, so unverified glue that misses one cannot reach
+//! past the buffer.
 
 #![allow(unused_imports)]
 
@@ -169,7 +178,10 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, le32(v)),
     {
-        bus.write(self.addr + off as u64, &v.to_le_bytes());
+        if (off as u64).saturating_add(4) > self.len as u64 {
+            return;
+        }
+        bus.write(self.addr.wrapping_add(off as u64), &v.to_le_bytes());
     }
 
     #[verifier::external_body]
@@ -181,7 +193,10 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, le64(v)),
     {
-        bus.write(self.addr + off as u64, &v.to_le_bytes());
+        if (off as u64).saturating_add(8) > self.len as u64 {
+            return;
+        }
+        bus.write(self.addr.wrapping_add(off as u64), &v.to_le_bytes());
     }
 
     #[verifier::external_body]
@@ -193,6 +208,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == src@,
     {
+        if src.len() != self.len as usize {
+            return;
+        }
         bus.write(self.addr, src);
     }
 
@@ -206,7 +224,10 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, src@),
     {
-        bus.write(self.addr + off as u64, src);
+        if (off as u64).saturating_add(src.len() as u64) > self.len as u64 {
+            return;
+        }
+        bus.write(self.addr.wrapping_add(off as u64), src);
     }
 
     /// Copy `n` bytes at offset `off` out of device memory: whatever is there.
@@ -220,7 +241,10 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == old(self).bytes(),
     {
-        bus.read(self.addr + off as u64, n as usize)
+        if (off as u64).saturating_add(n as u64) > self.len as u64 {
+            return Vec::new();
+        }
+        bus.read(self.addr.wrapping_add(off as u64), n as usize)
     }
 
     /// Copy the buffer out of device memory. The result is whatever is there.
@@ -347,7 +371,7 @@ impl VqMem {
         let flags: u16 = (d.has_next as u16) | ((d.write as u16) << 1);
         b[12..14].copy_from_slice(&flags.to_le_bytes());
         b[14..16].copy_from_slice(&d.next.to_le_bytes());
-        bus.write(self.desc + 16 * i as u64, &b);
+        bus.write(self.desc.wrapping_add(16 * i as u64), &b);
     }
 
     /// Write `avail.ring[slot]`. The device only looks at slots below
@@ -364,7 +388,7 @@ impl VqMem {
             final(self).locked() == old(self).locked(),
             final(self).reported() == old(self).reported(),
     {
-        bus.w16(self.avail + 4 + 2 * slot as u64, head);
+        bus.w16(self.avail.wrapping_add(4 + 2 * slot as u64), head);
     }
 
     /// Store `avail.idx + 1`: hands the chain at the next available slot to
@@ -394,8 +418,8 @@ impl VqMem {
     {
         // Descriptors and the ring slot must be visible before the index.
         bus.wmb();
-        let idx = bus.r16(self.avail + 2);
-        bus.w16(self.avail + 2, idx.wrapping_add(1));
+        let idx = bus.r16(self.avail.wrapping_add(2));
+        bus.w16(self.avail.wrapping_add(2), idx.wrapping_add(1));
     }
 
     /// Read `used.idx`. The device controls it: no spec on the value.
@@ -404,7 +428,7 @@ impl VqMem {
         ensures
             *final(self) == *old(self),
     {
-        bus.r16(self.used + 2)
+        bus.r16(self.used.wrapping_add(2))
     }
 
     /// Read `used.ring[slot]` = (id, len). Any values at all; the only ghost
@@ -423,8 +447,9 @@ impl VqMem {
     {
         // Read the element only after the used.idx that covers it.
         bus.rmb();
-        let b = bus.read(self.used + 4 + 8 * slot as u64, 8);
-        (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
+        let b = bus.read(self.used.wrapping_add(4 + 8 * slot as u64), 8);
+        let w = |k: usize| u32::from_le_bytes(core::array::from_fn(|j| b.get(k + j).copied().unwrap_or(0)));
+        (w(0), w(4))
     }
 
     /// Ghost-only (no code): the device has returned chain `h`, so it no
@@ -656,7 +681,6 @@ impl Transport {
             final(self).accepted() == old(self).accepted(),
             final(self).queue_max() == old(self).queue_max(),
     {
-        assert!(q < 2, "this driver uses at most two queues");
         self.regs.setup_queue(bus, q, mem.size, mem.desc, mem.avail, mem.used);
     }
 
@@ -733,12 +757,12 @@ impl Bus {
 
     pub fn write(&mut self, a: u64, data: &[u8]) {
         for (i, b) in data.iter().enumerate() {
-            unsafe { core::ptr::write_volatile((a + i as u64) as *mut u8, *b) }
+            unsafe { core::ptr::write_volatile(a.wrapping_add(i as u64) as *mut u8, *b) }
         }
     }
 
     pub fn read(&mut self, a: u64, n: usize) -> Vec<u8> {
-        (0..n).map(|i| unsafe { core::ptr::read_volatile((a + i as u64) as *const u8) }).collect()
+        (0..n).map(|i| unsafe { core::ptr::read_volatile(a.wrapping_add(i as u64) as *const u8) }).collect()
     }
 
     pub fn step(&mut self) {
@@ -918,52 +942,52 @@ pub struct Regs {
 
 impl Regs {
     fn status(&self, bus: &mut Bus) -> u32 {
-        bus.r32(self.base + 0x70)
+        bus.r32(self.base.wrapping_add(0x70))
     }
 
     fn set_status(&self, bus: &mut Bus, v: u32) {
-        bus.w32(self.base + 0x70, v)
+        bus.w32(self.base.wrapping_add(0x70), v)
     }
 
     fn device_features(&self, bus: &mut Bus, sel: u32) -> u32 {
-        bus.w32(self.base + 0x14, sel);
-        bus.r32(self.base + 0x10)
+        bus.w32(self.base.wrapping_add(0x14), sel);
+        bus.r32(self.base.wrapping_add(0x10))
     }
 
     fn driver_features(&self, bus: &mut Bus, sel: u32, v: u32) {
-        bus.w32(self.base + 0x24, sel);
-        bus.w32(self.base + 0x20, v);
+        bus.w32(self.base.wrapping_add(0x24), sel);
+        bus.w32(self.base.wrapping_add(0x20), v);
     }
 
     fn queue_max(&self, bus: &mut Bus, q: u16) -> u32 {
-        bus.w32(self.base + 0x30, q as u32);
-        bus.r32(self.base + 0x34)
+        bus.w32(self.base.wrapping_add(0x30), q as u32);
+        bus.r32(self.base.wrapping_add(0x34))
     }
 
     fn setup_queue(&mut self, bus: &mut Bus, q: u16, size: u16, desc: u64, avail: u64, used: u64) {
         let base = self.base;
         let w64 = |bus: &mut Bus, a: u64, v: u64| {
             bus.w32(a, v as u32);
-            bus.w32(a + 4, (v >> 32) as u32);
+            bus.w32(a.wrapping_add(4), (v >> 32) as u32);
         };
-        bus.w32(base + 0x30, q as u32);
-        bus.w32(base + 0x38, size as u32);
-        w64(bus, base + 0x80, desc);
-        w64(bus, base + 0x90, avail);
-        w64(bus, base + 0xa0, used);
-        bus.w32(base + 0x44, 1);
+        bus.w32(base.wrapping_add(0x30), q as u32);
+        bus.w32(base.wrapping_add(0x38), size as u32);
+        w64(bus, base.wrapping_add(0x80), desc);
+        w64(bus, base.wrapping_add(0x90), avail);
+        w64(bus, base.wrapping_add(0xa0), used);
+        bus.w32(base.wrapping_add(0x44), 1);
     }
 
     fn notify(&self, bus: &mut Bus, q: u16) {
-        bus.w32(self.base + 0x50, q as u32)
+        bus.w32(self.base.wrapping_add(0x50), q as u32)
     }
 
     fn config8(&self, bus: &mut Bus, off: u64) -> u8 {
-        bus.r8(self.base + 0x100 + off)
+        bus.r8(self.base.wrapping_add(0x100).wrapping_add(off))
     }
 
     fn config32(&self, bus: &mut Bus, off: u64) -> u32 {
-        bus.r32(self.base + 0x100 + off)
+        bus.r32(self.base.wrapping_add(0x100).wrapping_add(off))
     }
 }
 
@@ -983,7 +1007,7 @@ impl Transport {
     /// Find a virtio device of type `device_id` in the machine's
     /// virtio-mmio slots.
     pub fn find(bus: &mut Bus, device_id: u32) -> Option<Transport> {
-        (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE + i * 0x200).find_map(|b| {
+        (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE.wrapping_add(i.wrapping_mul(0x200))).find_map(|b| {
             // magic "virt", version 2, device id
             let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == device_id;
             ok.then_some(Transport { regs: Regs { base: b }, status: 0, id: device_id })

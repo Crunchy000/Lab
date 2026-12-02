@@ -17,6 +17,10 @@ pub mod ip;
 pub mod mmu;
 pub mod net;
 pub mod policy;
+pub mod netown;
+pub mod files;
+pub mod pages;
+pub mod heap;
 pub mod slots;
 pub mod cores;
 pub mod threads;
@@ -33,9 +37,9 @@ pub mod vmem;
 pub mod abi;
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
-/// binary never hands out memory chunks.
-pub fn zero_phys(_pa: u64, _len: u64) {
-    unreachable!("physical memory exists only in the guest")
+/// binary never hands out memory chunks, so it refuses every wipe.
+pub fn zero_phys(_pa: u64, _len: u64) -> bool {
+    false
 }
 
 fn main() {

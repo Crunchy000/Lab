@@ -54,7 +54,8 @@ jobs:
         run: ./verify.sh --host
 
   asm:
-    # The EL0 entry/exit assembly, checked on the linked core binary.
+    # The EL0 entry/exit assembly and the panic audit, checked on the linked
+    # core binary.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -69,6 +70,8 @@ jobs:
         run: python3 tests/asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: Prove the MMU enable, TTBR0 switch and TLB invalidation routines
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
+      - name: No panic reachable after boot, except where proven or an allocation failure
+        run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
 
   tlb:
     # The cross-core TLB shootdown, checked against Arm's VMSA memory model.
@@ -121,6 +124,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: Host fuzz targets (30 s each)
         run: FUZZ_SECS=30 fuzz/run.sh
+      - name: One container using up its heap share is restarted alone; the others keep serving
+        run: guest/heap.sh
       - name: A Linux process cannot reach the raw device through the native ABI
         run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
       - name: System-call fuzzing inside a container, canary container alongside (2 min)

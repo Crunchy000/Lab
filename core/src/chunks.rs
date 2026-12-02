@@ -44,15 +44,18 @@ pub struct Ram {
 
 impl Ram {
     /// Wipe chunk `c` (its 2 MiB at physical `c * CHUNK_BYTES`). Trusted: the
-    /// write itself is one `memset` in the platform code.
+    /// write itself is one `memset` in the platform code, which refuses (and
+    /// writes nothing) unless the chunk lies inside one process's region.
     #[verifier::external_body]
-    pub fn zero(&mut self, c: usize)
+    pub fn zero(&mut self, c: usize) -> (ok: bool)
         requires
             c < MAX_CHUNKS,
         ensures
-            final(self).z@ == old(self).z@.update(c as int, true),
+            ok ==> final(self).z@ == old(self).z@.update(c as int, true),
+            !ok ==> final(self).z@ == old(self).z@,
     {
-        crate::zero_phys(c as u64 * CHUNK_BYTES, CHUNK_BYTES);
+        // c < 2^21 and CHUNK_BYTES = 2^21: the product cannot wrap.
+        crate::zero_phys((c as u64).wrapping_mul(CHUNK_BYTES), CHUNK_BYTES)
     }
 }
 
@@ -118,25 +121,28 @@ impl ChunkTable {
         chunk < self.e.len() && self.e[chunk] == Some(owner)
     }
 
-    /// Hand the free chunk `c` to `owner`, wiping it first unless it is known clean.
-    fn grant(&mut self, c: usize, owner: u8)
+    /// Hand the free chunk `c` to `owner`, wiping it first unless it is known
+    /// clean. If the wipe is refused, nothing changes and the answer is false.
+    fn grant(&mut self, c: usize, owner: u8) -> (ok: bool)
         requires
             old(self).wf(),
             c < MAX_CHUNKS,
             old(self).e@[c as int] is None,
         ensures
             final(self).wf(),
-            final(self).held(c as int, owner),
-            final(self).zeroed(c as int),
+            ok ==> final(self).held(c as int, owner),
+            ok ==> final(self).zeroed(c as int),
+            !ok ==> final(self).e@ == old(self).e@,
             forall|k: int| k != c as int ==> final(self).e@[k] == old(self).e@[k],
             forall|k: int| k != c as int ==> final(self).clean@[k] == old(self).clean@[k],
             forall|k: int| k != c as int ==> final(self).ram.z@[k] == old(self).ram.z@[k],
     {
-        if !self.clean[c] {
-            self.ram.zero(c);
+        if !self.clean[c] && !self.ram.zero(c) {
+            return false;
         }
         self.clean.set(c, false);
         self.e.set(c, Some(owner));
+        true
     }
 
     /// `owner` asks for `chunk`. Granted only if it is free, and then only
@@ -155,11 +161,12 @@ impl ChunkTable {
         if chunk >= self.e.len() || self.e[chunk].is_some() {
             return false;
         }
-        self.grant(chunk, owner);
-        true
+        self.grant(chunk, owner)
     }
 
-    /// Give `owner` any free chunk (the lowest), wiped. Never one that is owned.
+    /// Give `owner` any free chunk (the lowest), wiped. Never one that is
+    /// owned. `None` when every chunk is owned, or the lowest free one could
+    /// not be wiped.
     pub fn claim_any(&mut self, owner: u8) -> (r: Option<usize>)
         requires
             old(self).wf(),
@@ -170,8 +177,7 @@ impl ChunkTable {
                     && old(self).e@[c as int] is None
                     && final(self).zeroed(c as int)
                     && (forall|k: int| k != c as int ==> final(self).e@[k] == old(self).e@[k]),
-                None => final(self).e@ == old(self).e@
-                    && forall|k: int| 0 <= k < MAX_CHUNKS ==> old(self).e@[k] is Some,
+                None => final(self).e@ == old(self).e@,
             },
     {
         let mut i: usize = 0;
@@ -186,8 +192,10 @@ impl ChunkTable {
             decreases self.e.len() - i,
         {
             if self.e[i].is_none() {
-                self.grant(i, owner);
-                return Some(i);
+                if self.grant(i, owner) {
+                    return Some(i);
+                }
+                return None;
             }
             i += 1;
         }

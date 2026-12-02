@@ -43,16 +43,150 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **MMU enable, table switch, TLB invalidation.** `mmu_enable` writes exactly `MAIR_EL1`, `TCR_EL1` and `TTBR0_EL1` with the values Verus shows decode to what `mmu::walk` assumes (`lemma_sysregs`), then runs `dsb ish; tlbi vmalle1; dsb ish; isb` before the one write to `SCTLR_EL1`, which sets exactly M, C and I and clears exactly WXN and A. `ttbr_switch` writes `TTBR0_EL1` then flushes this core's TLB. `tlb_inval_page` and `tlb_inval_all` order the table stores before a broadcast invalidation and wait for it. Each returns to its caller, changes no register but the scratch `x3`, touches no memory. Core 0 and every secondary core call the same routine | `tests/mmu_asm_proof.py` (every instruction nopped in turn must fail the proof); `src/mmu.rs`: `lemma_sysregs` |
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
-| **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
+| **Slot tables.** The descriptor table is a verified type with private storage (the TCP and UDP socket tables are `netown::Owned`, which proves the same and adds each slot's owner, below): a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index`; `netown.rs`: `Owned::insert`, `remove` |
 | **Memory system calls cannot crash the core.** `brk`, `mmap`, `munmap`, `mremap`, `mprotect` and `madvise` are verified whole, not just their pointer checks: for every value an app can put in its registers, no arithmetic overflows or wraps, no index is out of bounds and nothing can panic (so one container cannot stop the machine through them, the class of the bug fuzzing found in #39). Every page range they ask the core to change is whole pages inside the app window, so the core's `set_pages` check never fires; `mmap` and `mremap` return only ranges inside the mmap area made of pages no live mapping held; `brk` stays in the brk heap | `src/vmem.rs`: `Mm::{brk, mmap, munmap, mremap, mprotect, madvise}`, trait `Space` |
 | **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `bind`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `readv`, `writev` on sockets, `epoll_ctl`, `epoll_wait`, `accept`, `getsockname` and the UDP rings | `src/abi.rs` |
+| **Sockets belong to their process.** Every TCP and UDP socket slot carries the process that opened it (and, for TCP, the `netd` that runs it and its id), set when the slot is filled and out of the glue's reach. A lookup, change, bind or close on behalf of a process finds only that process's own sockets; a process that ends loses exactly its own | `src/netown.rs`: `Owned` (`get`, `get_mut`, `remove_own`, `set_key`, `release_owner`) |
+| **UDP: delivery and source ports.** A UDP socket is bound only to a port the port table grants its owner (by number only if the allow-list has it; an ephemeral port is picked by the core), and stays bound only while its owner holds the port; no two sockets share a port. So a datagram is queued only on a socket bound to its destination port whose process holds that port, and a process sends only from a port it holds (the frame is then built by the verified `udp::build`, with our address) | `netown.rs`: `UdpTable` (invariant `wf`, `bind`, `target`, `port_of`, `close`, `release_owner`) |
+| **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress` |
+| **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
+| **Disk limits.** A container's writable overlay never holds more than 8 MiB in all, no file is longer than 4 MiB, and files plus directories never number more than 64, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
+| **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
+| **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 157 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 187 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
-trusted past the frame, a fragment allowed to overwrite one that arrived, ...). Verus must reject every one, and
+trusted past the frame, a fragment allowed to overwrite one that arrived, a
+`netd` sending from another container's port, a file growing past its cap, a
+heap reserve block past its segment, ...). Verus must reject every one, and
 does.
+
+## No panics after boot (`tools/panic_audit.py`, on the linked binary)
+
+A panic in the core stops the whole machine, so it is a denial of service
+open to any container that can reach it. **Claim: once the core has booted,
+nothing an app does (any system call, with any register and memory
+contents) and nothing a device does (any frame, entropy or disk answer)
+makes the core panic. Running out of heap included: a container that uses
+up its share of the core's heap is restarted, and the machine stops only
+if a single call allocates more than a 1 MiB reserve segment on top of its
+share (the most any call has allocated in the tests is 152 KiB, and the
+fuzz build fails above 1 MiB).**
+
+How it is checked. The core is built with overflow checks on and line tables
+kept (`guest/Cargo.toml`; neither changes what is loaded). The optimiser has
+already deleted every bounds check, `unwrap`, `assert` and overflow check it
+could show cannot fail, so the branches to the panic handler left in the
+binary are exactly the panics that can still happen. `tools/panic_audit.py`
+disassembles the binary, walks the call graph backwards from the panic
+handler, finds every branch into a panic primitive (`unwrap_failed`, index
+and slice failures, overflow, `assert`, `unreachable`, allocation failure)
+and reads which source line it came from. Each one must be:
+
+| Class | Count | Why it cannot fire |
+|---|---|---|
+| verified | 322 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
+| heap | 110 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| open | **0** | anything else; one open site fails the check |
+
+The boot-time stops (a bad image, a failed self-test, page tables not
+where the proofs need them) go through one function, `fatal`, and the script
+also checks that `fatal` is reachable only from `guest_main`: nothing the
+scheduler or a system call runs can reach it. Nothing in the binary calls a
+panicking function through a pointer.
+
+To get there, every `unwrap`, index, slice, `assert`, `unreachable` and
+unchecked sum in the unverified glue that an app or a device can reach was
+replaced: lookups return "no such thing" (`EBADF`, `ENETDOWN`, `EINVAL`, or
+the request is dropped), counters and time sums saturate, errno negation and
+device addresses wrap, the ELF loader checks every header and segment once
+at boot (`parse_image`), and a process that cannot be reloaded on restart
+stays stopped instead of stopping the machine. `Ram::zero` can now refuse
+(nothing is written outside one region), and the verified chunk table hands
+out a chunk only when its wipe succeeded.
+
+**Preconditions.** A verified site is safe only if its function's `requires`
+hold, and unverified glue does not have to prove them. Every call from glue
+into a verified function with a precondition beyond its own type's `wf` meets
+it, and the non-obvious ones are checked at run time rather than assumed:
+
+| Verified call | Precondition | How the glue meets it |
+|---|---|---|
+| `mmu::build` | tables page-aligned below 4 GiB | checked in `build_tables` (boot; `fatal` otherwise) |
+| `PageMap::set`, `get`, `proc_base` | `lo <= hi <= PAGES`, `p <= P_RX`, `i < PAGES`, `k < MAX_PROCS` | `set_pages` checks the range; `load_app` clamps; a `const` assertion ties the window and the stack to `PAGES`; `page_perm` and `pm_of` check |
+| `abi::read_iovecs`, `add_total` | `max <= 1024`; counts non-negative | constant 1024 or 64; added only after an `r < 0` return |
+| `abi::rd64`, `uring::parse_sqe` | enough bytes | buffers come from `sys::read_user`, whose result has exactly the length asked (8, `SQE`) |
+| `ip::build_ip`, `frag_count`, `frag_at`, `udp::build` | payload within `MAX_IP_PAYLOAD` / `MAX_UDP_PAYLOAD`; `idx < nfrag` | checked in `udp_send` and on reassembly; `idx` runs over `0..frag_count` |
+| `heap::Reserve::alloc`, `seg_addr`, `seg_of` | segment below `SEGS`; size at least 1; alignment at most `SEG`; reserve below the top of memory | the context is clamped to `rt::CORE` (`SEGS - 1`); `size.max(1)`; checked against `SEG`; the reserve lies inside the 64 MiB heap |
+| `DmaBuf::read_range`, `write_at` | inside the buffer | the verified drivers' results bound received lengths; `send_frame` checks; the trusted accessors also refuse out-of-range offsets themselves |
+
+The glue never writes a verified type's fields directly (it only reads
+`PageMap::l3` to install it), so each value stays `wf`.
+
+**Does the check say anything?** `tests/panic_mutants.py` puts back 10 kinds
+of panic site that were removed (an unchecked index, a heap pointer that
+can wrap, a sum that can overflow, an errno negated without
+wrapping, a slice by an app's length, a `fatal` reachable from the scheduler,
+an `assert` in a trusted device step, ...), builds the core and runs the
+audit, which must fail; it catches all 10 (nightly). The audit runs on every
+pull request.
+
+**The heap.** The core's heap is one fixed 64 MiB area. It is split at
+boot (`rt::partition`) into one share per container (about 11.5 MiB
+each), one for the core, and a reserve of one 1 MiB segment per container
+and one for the core:
+
+* **Charged to whom the work is for.** Everything allocated during a
+  system call of container `k`, or while loading it, comes from `k`'s share
+  (`rt::op_begin`/`op_end` around each call in `guest/core.rs`). A
+  container that fills or fragments its share hurts only itself.
+  `heap=<KiB>` on a container's command line gives it a smaller share.
+* **Running out is a restart, not a stop.** If `k`'s share cannot serve an
+  allocation in the middle of a call, the allocation comes from `k`'s
+  reserve segment, the call finishes, and the core ends `k` and restarts
+  it. The restart waits until every block taken from the segment has been
+  freed (`rt::reserve_clear`), so each run of `k` starts with a whole
+  empty segment. `guest/heap.sh` (per PR, and on 4 cores nightly) runs a
+  container limited to 2 MiB that writes files until something gives: it
+  is restarted over and over, and a web server in another container
+  answers every request meanwhile. With the restart removed, the machine
+  stops.
+* **Proven** (`src/heap.rs`, used by the allocator for every spilled
+  block): segments never overlap and each block lies inside its segment,
+  aligned, after every block still live there; an empty segment has its
+  whole 1 MiB free, so allocations from it succeed as long as their
+  (aligned) sizes add up to 1 MiB.
+* **What one call allocates is small.** App data is copied onto the heap in
+  bounded pieces (a file read or write moves at most 64 KiB per call, the
+  console 64 KiB, a UDP send 8 KiB, a TCP send at most the socket's 16 KiB,
+  a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a time, a raw
+  frame 1,514 bytes). Overlay files are stored in 4 KiB pieces
+  (`src/pages.rs`), and a piece of zeros takes no memory, so growing a file
+  to 4 MiB in one call allocates a few KiB. The allocator counts every
+  byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
+  and the fuzz build stops with a violation if any call goes over 1 MiB.
+* **Large blocks are reused.** Blocks over 64 KiB are freed into an
+  address-ordered list where neighbours merge, and a free block at the top
+  of a share returns to its bump pointer (`guest/rt.rs`). Before this such
+  blocks were never freed, and a container that grew and deleted a 4 MiB
+  file stopped the machine within 8 rounds; `guest/linux.sh` runs 24 rounds
+  plus an 8 MiB single write.
+
+Measured, not proven: that one call never allocates more than a segment
+beyond its share (above). Trusted: the arenas in `guest/rt.rs` (size
+classes, the large-block list), that every allocation while working for a
+container happens between `op_begin` and `op_end`, and `pages.rs` (plain
+index arithmetic, fuzzed against a model in `fuzz/fuzz_targets/files.rs`).
+Work the core does for nobody in particular (its tables, messages) comes
+from its own share, sized at boot with 4 MiB to spare.
+
+Also assumed: the standard library's collections keep their own invariants;
+Verus and the compiler are right; and the scope is the core (`guest/core.rs`
+and the glue it links). Apps at EL0 panic freely: the core contains and
+restarts them (tested, below).
 
 ## Tested from the host (QEMU `-M virt`)
 
@@ -97,6 +231,7 @@ them, and specs that are weaker than the claims above.
 | Messages from `netd` | `netd_msg.rs` | a frame goes on the wire exactly when it is from our MAC and address |
 | Paths | `paths.rs` | `normalize` resolves `.` and `..` like a plain resolver (the proof shows the result is canonical, not that it is the same path); idempotent |
 | Port, slot, core tables and budgets | `tables.rs` | random operation sequences against plain models |
+| Overlay store and its 4 KiB pieces | `files.rs` | random creates, reads, writes, truncates and removes around piece edges and runs of zeros, against a plain `Vec` model: every result and every file's bytes match, the byte count matches, the limits hold |
 | Page map | `page_map.rs` | every descriptor decoded independently: own region, W^X, PXN, the model's permission; `range_ok` matches the model for wrapping and out-of-window ranges |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
@@ -116,6 +251,11 @@ them, and specs that are weaker than the claims above.
   seconds as TCP retransmitted), and `SEND` put any frame on the wire, with any
   source address, around the `netd` checks. `RECV`, `SEND` and `INFO` now work
   only when the machine runs a single process.
+* (Found while proving the network ownership above, not by the fuzzer.) A
+  container's `netd` could send any IPv4 frame from our address, so it
+  could send TCP or UDP from another container's port. `netd_egress` now
+  lets out only ARP and TCP from ports of the containers it serves; a boot
+  self-test checks it on every run ("netd egress").
 * An ICMP echo reply to an all-zero echo request carried checksum 0 instead of
   0xffff, so the receiver dropped it (`ip.rs`: `icmp_with_checksum`). The
   proof's spec did not claim a valid ICMP checksum; the fuzz target's
@@ -183,15 +323,12 @@ without.
   trusted. Processes still have fixed 64 MiB regions; the chunk table hands
   each region to its process (wiping it) at boot and again on every restart.
   Moving chunks between containers comes with the per-container page map.
-* **The rest of the system-call glue is not proven panic-free.** The
-  dispatch in `guest/linux.rs`, the socket and epoll state in
-  `guest/sock.rs` and the thread calls in `guest/core.rs` decode the app's
-  structures with verified code (`abi.rs`) and touch its memory only through
-  `sys.rs`, but their own control flow (table lookups, `unwrap`s on state
-  they set up earlier, the `assert!`s on the thread table) is unverified. It
-  is fuzzed with the invariant checks on (below). The network stack and the
-  filesystem glue (`netstack.rs`, `vfs.rs`) are being moved to verified code
-  separately.
+* **The system-call glue's logic.** The dispatch in `guest/linux.rs`, the
+  socket and epoll state in `guest/sock.rs`, the thread calls in
+  `guest/core.rs` and the network and filesystem glue cannot panic (above),
+  and they decode the app's structures with verified code (`abi.rs`) and
+  touch its memory only through `sys.rs`; that they compute the right answer
+  is tested and fuzzed with the invariant checks on (below), not proven.
 * **Thread glue.** `clone`, `futex`, `exit`, sleeps and the scheduler loop
   in `guest/core.rs` are unverified, but every change of a thread's state goes
   through the verified table (above). Trusted: that the glue asks it at each
@@ -237,21 +374,32 @@ without.
   (`netd for=0`); the core binary contains no TCP code. The core keeps a small
   record per socket, applies the verified port policy before `netd` hears of a
   bind, routes each TCP frame to the `netd` of the process that owns its
-  destination port, and lets a `netd` touch only its own sockets. A bug in a
-  `netd` can disturb and read or alter the TCP traffic of the containers it
-  serves (all of them, if you run a single shared `netd`); it cannot touch the
-  core, any process's memory, or another `netd`'s containers. The messages
-  between the core and `netd` are parsed by plain Rust that treats `netd` as
-  untrusted (ids and lengths checked, frames must come from our address), but
-  that code is tested, not proven.
+  destination port, lets a `netd` touch only its own sockets, and lets its
+  frames out only from ports of the containers it serves (all proven, above).
+  A bug in a `netd` can disturb and read or alter the TCP traffic of the
+  containers it serves (all of them, if you run a single shared `netd`); it
+  cannot touch the core, any process's memory, or another `netd`'s
+  containers. ARP replies go to every `netd` (they carry no container's
+  traffic). Which process is a `netd`, and whom it serves, is the machine's
+  configuration (its command line), which is trusted.
+* **Network and filesystem glue** (`guest/netstack.rs`, `guest/vfs.rs`).
+  Every ownership decision and every limit is made by the verified tables
+  above, whose fields the glue cannot reach. Trusted: that the glue passes
+  the calling process's own number (the core knows which process trapped),
+  queues a delivered datagram on the socket the verified `target` named,
+  sends a `netd` frame only when `netd_egress` said yes, and that each
+  container's `Vfs`, and so its `Store`, is its own. The map from file names
+  to the store's file numbers, whiteouts and the directory tree are tested,
+  not proven; whatever they do, the limits and bounds above hold.
 * Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
-  ARP and any frame the verified code does not recognise go to `netd`.
+  ARP replies go to every `netd`; any other frame the verified code does not
+  recognise is dropped.
 * The glue that calls the verified policy: that every file change and every
   port goes through `policy.rs`, and that the per-process stream and UDP
   counts are checked, is checked by tests and planted bugs, not proven. (The
   descriptor table and the TCP and UDP socket tables no longer depend on
-  that: they are the verified `Slots`, above.) The socket, epoll and filesystem logic around the
+  that: they are the verified `Slots` and `netown::Owned`, above.) The socket, epoll and filesystem logic around the
   policy, and the Linux syscall dispatch, are tested, not proven. Every
   pointer they receive goes through the verified checks.
 * TLS (rustls with a pure-Rust provider) runs at EL0, so a flaw in it harms

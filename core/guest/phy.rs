@@ -86,15 +86,15 @@ impl VirtioNet {
                 Rx::Frame { mut buf, len } => {
                     let frame = buf.read_range(&mut self.bus, NET_HDR, len);
                     let _ = self.dev.rx_post(&mut self.bus, buf);
-                    self.stats.rx_frames += 1;
+                    self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1);
                     return Some(frame);
                 }
                 Rx::BadLength { buf } => {
-                    self.stats.device_faults += 1;
+                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);
                     let _ = self.dev.rx_post(&mut self.bus, buf);
                 }
                 Rx::DeviceBug | Rx::Broken => {
-                    self.stats.device_faults += 1;
+                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);
                     self.broken = true;
                     crate::println!("net: device misbehaved, receive queue fenced off");
                 }
@@ -109,11 +109,16 @@ impl VirtioNet {
             return false;
         }
         let Some(mut buf) = self.tx_free.pop() else { return false };
-        debug_assert!(frame.len() <= FRAME_MAX as usize && buf.get_len() >= RX_MIN);
+        // `write_at`'s precondition, checked rather than assumed: the frame
+        // fits after the header (every buffer here is BUF_LEN >= RX_MIN).
+        if (NET_HDR as usize).saturating_add(frame.len()) > buf.get_len() as usize {
+            self.tx_free.push(buf);
+            return false;
+        }
         buf.write_at(&mut self.bus, NET_HDR, frame);
         match self.dev.tx_send(&mut self.bus, buf, frame.len() as u32) {
             Ok(_) => {
-                self.stats.tx_frames += 1;
+                self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);
                 true
             }
             Err(b) => {

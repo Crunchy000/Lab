@@ -42,12 +42,15 @@ pub fn release_secondaries(f: extern "C" fn(usize) -> !) {
     unsafe { core::arch::asm!("dsb ish", "sev") };
 }
 
-/// This core's number (0 for the boot core).
+/// This core's number (0 for the boot core): always below `MAX_CORES`
+/// (`secondary_main` runs no Rust on a core numbered higher; the mask is
+/// the identity on every core number in use, and tells the compiler so).
 pub fn core_id() -> usize {
     let t: u64;
     unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) t, options(nomem, nostack)) };
-    t as usize
+    t as usize & (MAX_CORES - 1)
 }
+const _: () = assert!(MAX_CORES.is_power_of_two());
 
 extern "C" {
     fn _secondary();
@@ -83,7 +86,7 @@ pub fn start_secondaries(n: usize, ttbr: u64) -> usize {
             continue;
         }
         let t0 = now_us();
-        while !CORE_UP[c].load(core::sync::atomic::Ordering::SeqCst) && now_us() - t0 < 200_000 {
+        while !CORE_UP[c].load(core::sync::atomic::Ordering::SeqCst) && now_us().saturating_sub(t0) < 200_000 {
             core::hint::spin_loop();
         }
         if CORE_UP[c].load(core::sync::atomic::Ordering::SeqCst) {
@@ -127,7 +130,8 @@ pub fn now_us() -> u64 {
         core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack));
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
     }
-    (cnt as u128 * 1_000_000 / frq as u128) as u64
+    // CNTFRQ_EL0 is set by firmware (QEMU: 62.5 MHz); never 0, but say so.
+    (cnt as u128 * 1_000_000 / frq.max(1) as u128) as u64
 }
 
 pub fn timer_init() -> alloc::string::String {

@@ -63,7 +63,7 @@ pub fn fill(out: &mut [u8]) -> bool {
                     break Vec::new();
                 }
                 Entropy::Empty => {
-                    if arch::now_us() - start > TIMEOUT_US {
+                    if arch::now_us().saturating_sub(start) > TIMEOUT_US {
                         return false; // the buffer stays with the device; later fills fail
                     }
                     core::hint::spin_loop();
@@ -71,9 +71,12 @@ pub fn fill(out: &mut [u8]) -> bool {
                 Entropy::DeviceBug | Entropy::Broken => return false,
             }
         };
-        let n = got.len().min(out.len() - done);
-        out[done..done + n].copy_from_slice(&got[..n]);
-        done += n;
+        let mut n = 0;
+        for (d, s) in out.iter_mut().skip(done).zip(&got) {
+            *d = *s;
+            n += 1;
+        }
+        done = done.saturating_add(n);
         if got.is_empty() {
             return false;
         }
