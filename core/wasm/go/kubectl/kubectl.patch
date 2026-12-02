@@ -1,0 +1,133 @@
+diff -ruN a/pkg/cmd/cmd.go b/pkg/cmd/cmd.go
+--- a/pkg/cmd/cmd.go	2026-12-02 21:12:31.167543240 +0000
++++ b/pkg/cmd/cmd.go	2026-12-02 21:13:56.984183116 +0000
+@@ -24,7 +24,6 @@
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
+-	"syscall"
+ 
+ 	"github.com/spf13/cobra"
+ 
+@@ -251,7 +250,7 @@
+ 
+ 	// invoke cmd binary relaying the environment and args given
+ 	// append executablePath to cmdArgs, as execve will make first argument the "binary name".
+-	return syscall.Exec(executablePath, append([]string{executablePath}, cmdArgs...), environment)
++	return syscallExec(executablePath, append([]string{executablePath}, cmdArgs...), environment)
+ }
+ 
+ // HandlePluginCommand receives a pluginHandler and command-line arguments and attempts to find
+diff -ruN a/pkg/cmd/exec_other.go b/pkg/cmd/exec_other.go
+--- a/pkg/cmd/exec_other.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/cmd/exec_other.go	2026-12-02 21:13:53.468538787 +0000
+@@ -0,0 +1,7 @@
++//go:build !wasip1
++
++package cmd
++
++import "syscall"
++
++var syscallExec = syscall.Exec
+diff -ruN a/pkg/cmd/exec_wasip1.go b/pkg/cmd/exec_wasip1.go
+--- a/pkg/cmd/exec_wasip1.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/cmd/exec_wasip1.go	2026-12-02 21:13:53.468538787 +0000
+@@ -0,0 +1,7 @@
++//go:build wasip1
++
++package cmd
++
++import "errors"
++
++func syscallExec(string, []string, []string) error { return errors.New("plugins are not supported on wasip1") }
+diff -ruN a/pkg/util/term/resizeevents.go b/pkg/util/term/resizeevents.go
+--- a/pkg/util/term/resizeevents.go	2026-12-02 21:12:31.203785077 +0000
++++ b/pkg/util/term/resizeevents.go	2026-12-02 21:13:33.207758167 +0000
+@@ -1,5 +1,4 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !wasip1
+ 
+ /*
+ Copyright 2016 The Kubernetes Authors.
+diff -ruN a/pkg/util/term/resizeevents_wasip1.go b/pkg/util/term/resizeevents_wasip1.go
+--- a/pkg/util/term/resizeevents_wasip1.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/util/term/resizeevents_wasip1.go	2026-12-02 21:13:36.924538196 +0000
+@@ -0,0 +1,48 @@
++//go:build wasip1
++
++package term
++
++import (
++	"time"
++
++	"k8s.io/apimachinery/pkg/util/runtime"
++	"k8s.io/client-go/tools/remotecommand"
++)
++
++// monitorResizeEvents spawns a goroutine that periodically gets the terminal size and tries to send
++// it to the resizeEvents channel if the size has changed. The goroutine stops when the stop channel
++// is closed.
++func monitorResizeEvents(fd uintptr, resizeEvents chan<- remotecommand.TerminalSize, stop chan struct{}) {
++	go func() {
++		defer runtime.HandleCrash()
++
++		size := GetSize(fd)
++		if size == nil {
++			return
++		}
++		lastSize := *size
++
++		for {
++			// see if we need to stop running
++			select {
++			case <-stop:
++				return
++			default:
++			}
++
++			size := GetSize(fd)
++			if size == nil {
++				return
++			}
++
++			if size.Height != lastSize.Height || size.Width != lastSize.Width {
++				lastSize.Height = size.Height
++				lastSize.Width = size.Width
++				resizeEvents <- *size
++			}
++
++			// sleep to avoid hot looping
++			time.Sleep(250 * time.Millisecond)
++		}
++	}()
++}
+diff -ruN a/pkg/util/umask.go b/pkg/util/umask.go
+--- a/pkg/util/umask.go	2026-12-02 21:12:31.203892431 +0000
++++ b/pkg/util/umask.go	2026-12-02 21:13:24.704281257 +0000
+@@ -1,5 +1,4 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !wasip1
+ 
+ /*
+ Copyright 2014 The Kubernetes Authors.
+diff -ruN a/pkg/util/umask_wasip1.go b/pkg/util/umask_wasip1.go
+--- a/pkg/util/umask_wasip1.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/util/umask_wasip1.go	2026-12-02 21:13:44.688538473 +0000
+@@ -0,0 +1,6 @@
++//go:build wasip1
++
++package util
++
++// Umask: there is no umask on wasip1.
++func Umask(mask int) (int, error) { return 0, nil }
+diff -ruN a/pkg/util/umask_windows.go b/pkg/util/umask_windows.go
+--- a/pkg/util/umask_windows.go	2026-12-02 21:12:31.203937262 +0000
++++ b/pkg/util/umask_windows.go	2026-12-02 21:13:30.451651654 +0000
+@@ -1,5 +1,4 @@
+ //go:build windows
+-// +build windows
+ 
+ /*
+ Copyright 2014 The Kubernetes Authors.

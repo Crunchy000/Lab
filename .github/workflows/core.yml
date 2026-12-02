@@ -30,7 +30,7 @@ jobs:
     # The browser build (core/wasm): the verified sources compiled to wasm32,
     # the rbox wasm container on it, checked headless in Node.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: core/wasm
@@ -41,6 +41,14 @@ jobs:
           node-version: 22
       - name: Build and smoke-test
         run: ./build.sh
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Go containers (GOOS=wasip1) on the core, kubectl included
+        run: |
+          go/build.sh kubectl
+          node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
       - name: Unverified glue is panic-free by lint
         run: cargo clippy --release --target wasm32-unknown-unknown -q -- -D warnings
       - name: No panic reachable in the wasm core, except where proven or an allocation failure

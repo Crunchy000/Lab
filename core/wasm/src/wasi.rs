@@ -71,8 +71,9 @@ struct Run {
     exit: Option<i32>,
     /// The container's memory as an app window: pages `[0, size / 4096)`
     /// read-write at `APP_START + offset`, the rest unmapped.
-    pm: PageMap,
     pm_size: u32,
+    /// One page map per 64 MiB window of the memory (see `window_pm`).
+    pms: Vec<PageMap>,
     rng: u64,
 }
 
@@ -101,8 +102,8 @@ impl Run {
             stderr: Vec::new(),
             fds: Vec::new(),
             exit: None,
-            pm: PageMap::new(mmu::APP_PHYS0),
             pm_size: u32::MAX,
+            pms: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -118,29 +119,96 @@ pub fn guest_write(off: u64, src: &[u8]) {
     unsafe { guest_write_from(off as u32, src.as_ptr(), src.len() as u32) };
 }
 
-/// Refresh the page map if the container's memory grew.
-fn sync_pm(run: &mut Run) {
+/// The container's memory is checked in windows of `APP_SIZE` (64 MiB, the
+/// verified page map's span): window `k` covers offsets
+/// `[k * APP_SIZE, (k + 1) * APP_SIZE)`, mapped read-write up to the
+/// memory's current size. A copy that crosses a window boundary is split,
+/// and each piece goes through the verified check of its own window.
+const WIN: u64 = mmu::APP_SIZE;
+
+/// Offset of the window the verified check is working on (read by
+/// `machine::raw_read` / `raw_write` to reach the right bytes).
+static mut WIN_BASE: u64 = 0;
+
+pub fn win_base() -> u64 {
+    unsafe { WIN_BASE }
+}
+
+/// The page map of window `k` for the memory's current size. The maps are
+/// rebuilt only when the memory grows.
+fn window_pm(run: &mut Run, k: u64) -> Option<&PageMap> {
     let size = unsafe { guest_size() };
     if size != run.pm_size {
-        let pages = (size as u64 / 4096).min(mmu::PAGES);
-        run.pm = PageMap::new(mmu::APP_PHYS0);
-        run.pm.set(0, pages, mmu::P_RW);
+        run.pms.clear();
+        let mut w = 0u64;
+        while w.saturating_mul(WIN) < size as u64 {
+            let pages = ((size as u64).saturating_sub(w.saturating_mul(WIN)) / 4096).min(mmu::PAGES);
+            run.pms.push(window_map(pages));
+            w = w.saturating_add(1);
+        }
         run.pm_size = size;
+    }
+    run.pms.get(usize::try_from(k).ok()?)
+}
+
+/// A page map with pages `[0, pages)` read-write (`pages <= PAGES`).
+#[inline(never)]
+fn window_map(pages: u64) -> PageMap {
+    let mut pm = PageMap::new(mmu::APP_PHYS0);
+    pm.set(0, pages, mmu::P_RW);
+    pm
+}
+
+/// The pieces of `[ptr, ptr + len)` per window: (window, offset in it, length).
+fn pieces(ptr: u32, len: u32) -> Vec<(u64, u64, u64)> {
+    let (mut at, end) = (ptr as u64, (ptr as u64).saturating_add(len as u64));
+    let mut v = Vec::new();
+    loop {
+        let k = at / WIN;
+        let stop = end.min(k.saturating_add(1).saturating_mul(WIN));
+        v.push((k, at % WIN, stop.saturating_sub(at)));
+        if stop >= end {
+            return v;
+        }
+        at = stop;
     }
 }
 
 /// Read `[ptr, ptr + len)` of the container's memory, through the verified check.
 fn rd(ptr: u32, len: u32) -> Option<Vec<u8>> {
     let run = r();
-    sync_pm(run);
-    sys::read_user(&run.pm, mmu::APP_START + ptr as u64, len as u64)
+    let mut out = Vec::new();
+    for (k, off, n) in pieces(ptr, len) {
+        let pm = window_pm(run, k)?;
+        unsafe { WIN_BASE = k.saturating_mul(WIN) };
+        out.extend_from_slice(&sys::read_user(pm, mmu::APP_START.saturating_add(off), n)?);
+    }
+    Some(out)
 }
 
-/// Write `data` at `ptr` in the container's memory, through the verified check.
+/// Write `data` at `ptr` in the container's memory, through the verified
+/// check. Every piece is checked before any is written.
 fn wr(ptr: u32, data: &[u8]) -> bool {
     let run = r();
-    sync_pm(run);
-    sys::write_user(&run.pm, mmu::APP_START + ptr as u64, data.len() as u64, data)
+    let Ok(len) = u32::try_from(data.len()) else { return false };
+    let ps = pieces(ptr, len);
+    for &(k, off, n) in &ps {
+        let Some(pm) = window_pm(run, k) else { return false };
+        if !pm.range_ok(mmu::APP_START.saturating_add(off), n, true) {
+            return false;
+        }
+    }
+    let mut rest = data;
+    for (k, off, n) in ps {
+        let Some((a, b)) = rest.split_at_checked(n as usize) else { return false };
+        let Some(pm) = window_pm(run, k) else { return false };
+        unsafe { WIN_BASE = k.saturating_mul(WIN) };
+        if !sys::write_user(pm, mmu::APP_START.saturating_add(off), n, a) {
+            return false;
+        }
+        rest = b;
+    }
+    true
 }
 
 fn wr32(ptr: u32, v: u32) -> bool {
@@ -323,8 +391,8 @@ pub extern "C" fn wasi_begin() {
             stderr: Vec::new(),
             fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr), Some(Fd::Dir { path: String::new() })],
             exit: None,
-            pm: PageMap::new(mmu::APP_PHYS0),
             pm_size: u32::MAX,
+            pms: Vec::new(),
             rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
         })
     };
@@ -476,6 +544,75 @@ pub extern "C" fn wasi_random_get(buf: u32, len: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn wasi_proc_exit(code: u32) {
     r().exit = Some(code as i32);
+}
+
+/// Clock and fd subscriptions. fd subscriptions are always ready (stdin is
+/// fully buffered before the run, files never block); with none, the call
+/// waits for the earliest clock deadline. There is no other thread to run
+/// meanwhile, so the wait is a spin on the clock (bounded: one minute).
+#[no_mangle]
+pub extern "C" fn wasi_poll_oneoff(subs: u32, events: u32, n: u32, nevents: u32) -> i32 {
+    if n == 0 || n > 64 {
+        return EINVAL;
+    }
+    let b = tryf!(rd(subs, n.saturating_mul(48)));
+    let mut out = Vec::new();
+    let mut fd_ready = 0u32;
+    let now = now_us().saturating_mul(1000);
+    // (deadline in ns on the monotonic clock, userdata) of each clock subscription.
+    let mut clocks = Vec::new();
+    for s in b.as_chunks::<48>().0 {
+        let mut r = crate::machine::Rd::new(s);
+        let ud = r.take(8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
+        let tag = r.u8().unwrap_or(0);
+        let mut r = crate::machine::Rd::new(s.get(24..).unwrap_or(&[]));
+        let timeout = r.take(8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
+        let flags = s.get(40).copied().unwrap_or(0);
+        match tag {
+            0 => {
+                let abs = flags & 1 != 0;
+                let id = s.get(16).copied().unwrap_or(1);
+                let dl = if !abs {
+                    now.saturating_add(timeout)
+                } else if id == 0 {
+                    // Realtime: convert to the monotonic clock.
+                    now.saturating_add(timeout.saturating_sub(wall_ns()))
+                } else {
+                    timeout
+                };
+                clocks.push((dl, ud));
+            }
+            1 | 2 => {
+                let mut e = [0u8; 32];
+                if let Some(d) = e.get_mut(0..8) {
+                    d.copy_from_slice(&ud.to_le_bytes());
+                }
+                if let Some(t) = e.get_mut(10) {
+                    *t = tag;
+                }
+                out.extend_from_slice(&e);
+                fd_ready = fd_ready.saturating_add(1);
+            }
+            _ => return EINVAL,
+        }
+    }
+    if fd_ready == 0 {
+        let first = clocks.iter().map(|c| c.0).min().unwrap_or(now);
+        let limit = now.saturating_add(60_000_000_000);
+        while now_us().saturating_mul(1000) < first.min(limit) {}
+        let t = now_us().saturating_mul(1000);
+        for (dl, ud) in clocks {
+            if dl <= t || dl == first {
+                let mut e = [0u8; 32];
+                if let Some(d) = e.get_mut(0..8) {
+                    d.copy_from_slice(&ud.to_le_bytes());
+                }
+                out.extend_from_slice(&e);
+            }
+        }
+    }
+    let k = (out.len() / 32) as u32;
+    if wr(events, &out) && wr32(nevents, k) { SUCCESS } else { EFAULT }
 }
 
 #[no_mangle]

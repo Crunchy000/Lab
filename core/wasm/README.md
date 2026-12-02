@@ -17,7 +17,7 @@ WebAssembly and used as the system-call host of wasm containers in a web page.
 ```
   page (web/)                          core.wasm (src/)                          box/ (rbox.wasm)
   ──────────────────────────────────   ───────────────────────────────────────   ────────────────
-  xterm.js, shell (rbox.js)  ──────▶   wasi.rs: the WASI host, 29 calls     ◀──  uutils coreutils
+  xterm.js, shell (rbox.js)  ──────▶   wasi.rs: the WASI host, 30 calls     ◀──  uutils coreutils
   IndexedDB ◀─ snapshot()/restore() ─  ├─ sys.rs   VERIFIED pointer checks         wasm32-wasip1,
   performance.now() ── now_ms ───────▶ ├─ files.rs VERIFIED disk limits            one instance
                                        └─ mmu.rs   VERIFIED page map (ranges)      per command
@@ -54,6 +54,38 @@ redirects, cp, mv, rm, base64, factor, date, error paths; plus bad-pointer
 cases that must get EFAULT from the verified check). CI runs it (`wasm` job
 in `core.yml`).
 
+## Go containers (GOOS=wasip1)
+
+Go programs run on the same core with no runtime changes: `GOOS=wasip1
+GOARCH=wasm` is Go's own WASI port, and the core already answers WASI.
+
+```sh
+go/build.sh           # web/hello-go.wasm: goroutines, timers, files
+go/build.sh kubectl   # also web/kubectl.wasm (k8s.io/kubectl v0.34.2)
+node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
+```
+
+* **kubectl** builds with four small patches (`go/kubectl/*.patch`): wasip1
+  counts as `unix` in Go's build tags, but `x/sys/unix` has no termios,
+  winsize, umask or exec there, so `moby/term`, kubectl's umask and
+  resize-event helpers and the plugin `exec` get wasip1 stubs. It is 128 MB
+  (20 MB gzipped).
+* **Works:** every offline command, e.g. `create … --dry-run=client -o
+  yaml`, `kustomize`, `config view`. About 150 to 300 ms a command under
+  Node, mostly instantiating the module and starting the Go runtime (native
+  kubectl: about 30 ms).
+* **Missing: the network.** WASI preview 1 has no `connect`, so any
+  command that talks to an API server fails with "connection refused".
+  That needs a socket extension in the core plus a proxy the browser can
+  reach (WebSocket to TCP), wired into Go's dialer.
+* **Core changes it needed:** `poll_oneoff` (Go sleeps and timers; fd
+  subscriptions are always ready, clock ones spin on the clock), and pointer
+  checks for memories over 64 MiB. kubectl's heap passes 64 MiB, the span of
+  one verified page map, so the container memory is now checked in 64 MiB
+  windows, each through the verified `sys::read_user` / `write_user`. A
+  copy that crosses a window boundary is split, and all its pieces are
+  checked before any is written.
+
 ## Files
 
 | File | Role |
@@ -66,3 +98,5 @@ in `core.yml`).
 | `web/index.html`, `web/wasm.js` | The page |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |
 | `test/rbox.mjs` | Headless check under Node |
+| `go/` | Go containers: hello and kubectl for wasip1, build script, patches |
+| `test/go.mjs` | Headless check of the Go containers |
