@@ -42,10 +42,11 @@ store and the rest of P0: the bad outcome must then be possible (the test can
 see the bug it is meant to rule out).
 
 --mutants also drops each instruction of the routine in turn and reports
-whether the model still forbids the bad outcome. It does not fail on a
-survivor: an instruction can be needed for something these tests do not
-look at (the `isb` orders this core's own later instruction fetch and
-accesses); the report says which instructions these properties rest on.
+whether the model still forbids the bad outcome. Dropping `dsb ishst`, the
+`tlbi` or `dsb ish` must make it possible (otherwise the test is weaker than
+ASSURANCE.md says). The final `isb` is not needed for these properties: it
+orders this core's own later instruction fetch and accesses, which these
+tests do not look at.
 
 Not covered: the Rust that calls the routines (that the descriptor store
 comes before the call, that the right page is passed: `install` in
@@ -179,6 +180,8 @@ def main():
                     v, _ = run(f"{test}-{r}-no{i}", test, m)
                     need = "needed" if v != "Never" else "not needed by this test"
                     print(f"      without `{ins}`: bad outcome {v.lower()} ({need})")
+                    if v == "Never" and ins != "isb":
+                        bad.append(f"{test} with {r}: still forbidden without `{ins}` (ASSURANCE.md says it is needed)")
 
     if bad:
         print("\nFAILED:\n" + "\n".join(bad))

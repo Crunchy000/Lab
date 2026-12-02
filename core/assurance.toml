@@ -6,6 +6,7 @@
 #
 # status:   proven    machine-checked by Verus for all inputs
 #           binary    proven on the linked machine code (Capstone + Z3)
+#           model     every execution checked in Arm's own axiomatic model (herd7)
 #           tested    exercised under QEMU and checked from the host
 #           trusted   assumed, nothing checks it
 #           contained untrusted code at EL0; a bug in it is contained by the proofs
@@ -178,6 +179,15 @@ evidence = "tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs"
 files = ["guest/asm/mmu.S", "tests/mmu_asm_proof.py"]
 
 [[component]]
+id = "shootdown"
+layer = "core"
+name = "Cross-core TLB shootdown: a thread on another core stops using an unmapped page"
+status = "model"
+evidence = "tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines"
+files = ["tests/tlb_litmus.py"]
+relies = ["mmuasm", "armvmsa"]
+
+[[component]]
 id = "ttbr"
 layer = "core"
 name = "Table install: copying descriptors, calling the proved routines"
@@ -264,6 +274,13 @@ name = "Hardware page-table walk matches mmu::walk"
 status = "trusted"
 evidence = "Sail cross-check started, unfinished"
 files = ["tools/isla"]
+
+[[component]]
+id = "armvmsa"
+layer = "base"
+name = "Arm's VMSA memory model and herd7"
+status = "trusted"
+evidence = "herdtools7 pinned in core.yml"
 
 [[component]]
 id = "sail"
