@@ -52,8 +52,6 @@ import struct
 import subprocess
 import sys
 
-import capstone
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                         # core/
 
@@ -181,6 +179,7 @@ def disassemble(path):
         i = bisect.bisect_right(starts, a) - 1
         return funcs[i] if i >= 0 and a < funcs[i].addr + funcs[i].size else None
 
+    import capstone
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     md.skipdata = True
     calls = collections.defaultdict(list)     # caller -> [(site, callee)]
@@ -447,6 +446,9 @@ def classify(path, sites, callsites, origins, vlines):
         """('verified' | 'open' | 'library', where), or None if no frame is the core's."""
         crate = [(fn, loc) for fn, loc in frs if not is_lib_path(loc)]
         if not crate:
+            # Nothing of ours in the chain: library code inlined whole.
+            if frs and all(BTREE_INTERNAL.search(loc) for _, loc in frs):
+                return "library", frs[0][1]
             return None
         inner = [loc for _, loc in frs[:frs.index(crate[0])]]
         if any(BTREE_INTERNAL.search(l) for l in inner):

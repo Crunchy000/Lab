@@ -1,6 +1,5 @@
 // The rbox page: rbox (uutils coreutils, wasm32-wasip1) runs natively, one
-// instance per command, and the core answers its WASI calls. The core's A64
-// interpreter is never started here.
+// instance per command, and the core answers its WASI calls.
 import { loadCore, makeRbox } from "./rbox.js";
 import { makeConsole, attachDisk, wireCommands, wireWipe } from "./term.js";
 

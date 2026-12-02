@@ -188,6 +188,26 @@ Verus and the compiler are right; and the scope is the core (`guest/core.rs`
 and the glue it links). Apps at EL0 panic freely: the core contains and
 restarts them (tested, below).
 
+### The wasm core (`core/wasm`)
+
+The browser build has the same two guarantees, checked the same way.
+
+* **Memory safety.** The pointer, length and file-store checks are the same
+  Verus-verified `sys.rs`, `mmu.rs`, `files.rs` and `pages.rs` as above. The
+  unverified glue (`wasi.rs`, `machine.rs`) is held to clippy's deny-lints:
+  no `unwrap`, `expect`, indexing, unchecked arithmetic, `panic!` or slice
+  casts (`cargo clippy -- -D warnings`, in CI).
+* **No panics.** `tools/wasm_panic_audit.py` does for `core_wasm.wasm` what
+  `panic_audit.py` does for the arm binary: it walks the call graph back
+  from every panic primitive, maps each branch to a source line with the DWARF
+  line table, and requires each to be inside a Verus-verified function, a
+  library invariant, or an allocation failure. Currently 16 verified, 12
+  library, 30 heap, 0 open.
+* **What this does not cover.** Isolation of the *container* (rbox) from the
+  core comes from the browser's WebAssembly engine, not from our proofs: the
+  verified checks cover what rbox hands the core, the engine keeps rbox out of
+  everything else.
+
 ## Tested from the host (QEMU `-M virt`)
 
 | Claim | Script |
