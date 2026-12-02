@@ -10,7 +10,7 @@ it, edit `assurance.toml` and run
 flowchart TB
   subgraph el0["EL0: containers (untrusted)"]
     direction TB
-      apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
+      apps["Container apps (tokio, hyper, std, quinn + h3, Go net/http)"]:::contained
       netd["netd: TCP (smoltcp), one per container"]:::contained
       tls["TLS (rustls)"]:::contained
   end
@@ -48,7 +48,7 @@ flowchart TB
       mmu["Page tables: isolation, no cross-process reach"]:::proven
       pagemap["Per-process page map, 4 KiB pages, W^X (#28)"]:::proven
       usercopy["User pointer checks, ELF loading"]:::proven
-      vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
+      vmem["Memory syscalls (brk, mmap incl. MAP_FIXED, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
       abi["Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound"]:::proven
       virtio["Virtqueues, virtio init, blk/net/rng drivers"]:::proven
       policy["Filesystem paths, caps, descriptors, ports"]:::proven
@@ -93,13 +93,13 @@ flowchart TB
 
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
-| Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
+| Container apps (tokio, hyper, std, quinn + h3, Go net/http) | contained | guest/web.sh, procs.sh, containers.sh, goapi.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; ICMP, IP fragments, ARP, TCP routing |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
-| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
+| Memory syscalls (brk, mmap incl. MAP_FIXED, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, mmap_fixed, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | Filesystem paths, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable | Syscall dispatch, sockets, epoll, VFS, policy glue |
@@ -116,10 +116,10 @@ flowchart TB
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
 | Heap shares per container, charging each call, restart on spill | tested | guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build | Heap reserve: one segment per container, never overlapping, room for a whole call |
-| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
+| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap incl. MAP_FIXED, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
-| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
+| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap incl. MAP_FIXED, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |

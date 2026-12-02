@@ -30,10 +30,10 @@ name = "Hardware and reference models"
 [[component]]
 id = "apps"
 layer = "el0"
-name = "Container apps (tokio, hyper, std, quinn + h3)"
+name = "Container apps (tokio, hyper, std, quinn + h3, Go net/http)"
 status = "contained"
-evidence = "guest/web.sh, procs.sh, containers.sh"
-files = ["guest/linux"]
+evidence = "guest/web.sh, procs.sh, containers.sh, goapi.sh"
+files = ["guest/linux", "guest/goapi.sh", "guest/linux/go/corevm.patch"]
 relies = ["mmu", "usercopy"]
 
 [[component]]
@@ -84,9 +84,9 @@ files = ["src/sys.rs"]
 [[component]]
 id = "vmem"
 layer = "core"
-name = "Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"
+name = "Memory syscalls (brk, mmap incl. MAP_FIXED, munmap, mremap, mprotect, madvise): no panic, no wraparound"
 status = "proven"
-evidence = "src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk"
+evidence = "src/vmem.rs: Mm::mmap, mmap_fixed, munmap, mremap, mprotect, madvise, brk"
 files = ["src/vmem.rs"]
 relies = ["pagemap", "usercopy", "memglue"]
 

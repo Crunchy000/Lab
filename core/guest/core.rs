@@ -102,7 +102,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 const APP_IMAGE: usize = 0x4700_0000;
 /// Process `k`'s image is at `APP_IMAGE + k * APP_IMAGE_STRIDE`.
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
-const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
+/// End of the staging area (the app window starts here). The last staged
+/// image may run on past its own slot up to this point, so one program
+/// bigger than a slot (a Go server, say) can be staged last.
+const APP_IMAGE_END: usize = 0x4800_0000;
 /// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
 const CMDLINE: usize = 0x46ff_0000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
@@ -535,11 +538,50 @@ fn image_base(k: usize) -> Option<usize> {
     (k < MAX_PROCS).then(|| APP_IMAGE + k * APP_IMAGE_STRIDE)
 }
 
-/// Is there an ELF image staged for process `k`?
-fn has_image(k: usize) -> bool {
-    let Some(base) = image_base(k) else { return false };
+/// Does an ELF image start at `base`?
+fn elf_at(base: usize) -> bool {
     let img = unsafe { core::slice::from_raw_parts(base as *const u8, 5) };
     img.starts_with(b"\x7fELF\x02")
+}
+
+/// How many bytes of the image at `base` its headers say the file has: the
+/// end of the program headers or of the last segment's file contents,
+/// whichever is further. `None` if the headers do not fit before
+/// `APP_IMAGE_END`.
+fn elf_extent(base: usize) -> Option<usize> {
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_END.checked_sub(base)?) };
+    let u16_at = |o: usize| le::<2>(img, o).map(|b| u16::from_le_bytes(b) as usize);
+    let u64_at = |o: usize| le::<8>(img, o).map(|b| u64::from_le_bytes(b) as usize);
+    let (phoff, phsz, phnum) = (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?);
+    let mut end = phsz.checked_mul(phnum)?.checked_add(phoff)?;
+    for i in 0..phnum {
+        let p = i.checked_mul(phsz)?.checked_add(phoff)?;
+        end = end.max(u64_at(p.checked_add(8)?)?.checked_add(u64_at(p.checked_add(32)?)?)?);
+    }
+    Some(end)
+}
+
+/// Is there an ELF image staged for process `k`? Slot `k` holds one only if
+/// it starts with the ELF magic and the image before it ends before it (a
+/// big image staged last runs over the slots after its own).
+fn has_image(k: usize) -> bool {
+    let Some(base) = image_base(k) else { return false };
+    if !elf_at(base) {
+        return false;
+    }
+    match k.checked_sub(1).and_then(image_base) {
+        None => true,
+        Some(prev) => elf_at(prev) && elf_extent(prev).is_some_and(|e| e <= APP_IMAGE_STRIDE),
+    }
+}
+
+/// The bytes process `k`'s image may use: its slot, or, if no image is
+/// staged after it, everything up to the end of the staging area.
+fn image_max(k: usize) -> usize {
+    match image_base(k) {
+        Some(base) if !has_image(k + 1) => APP_IMAGE_END.saturating_sub(base),
+        _ => APP_IMAGE_STRIDE,
+    }
 }
 
 fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
@@ -549,7 +591,8 @@ fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
 /// Parse and check process `k`'s staged image.
 fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
+    let max = image_max(k);
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, max) };
     let bad = |what: &str| format!("process {k}: {what}");
     let u16_at = |o: usize| le::<2>(img, o).map(|b| u16::from_le_bytes(b) as usize).ok_or_else(|| bad("truncated ELF header"));
     let u32_at = |o: usize| le::<4>(img, o).map(u32::from_le_bytes).ok_or_else(|| bad("truncated program header"));
@@ -571,7 +614,7 @@ fn parse_image(k: usize) -> Result<Image, String> {
         let flags = u32_at(p.saturating_add(4))?;
         let (off, vaddr) = (u64_at(p.saturating_add(8))?, u64_at(p.saturating_add(16))?);
         let (filesz, memsz) = (u64_at(p.saturating_add(32))?, u64_at(p.saturating_add(40))?);
-        if !off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64) || filesz > memsz {
+        if !off.checked_add(filesz).is_some_and(|e| e <= max as u64) || filesz > memsz {
             return Err(bad("segment outside the image"));
         }
         let end = match vaddr.checked_add(memsz) {
@@ -1144,6 +1187,24 @@ impl Core {
                 }
             }
             98 => self.futex(i, c, k, a),
+            123 => {
+                // sched_getaffinity: the cores this container may run on
+                // (the Go runtime sizes GOMAXPROCS from it).
+                let mut m = 0u64;
+                for core in 0..arch::MAX_CORES.min(64) {
+                    if self.runs_on(k as usize, core) {
+                        m |= 1 << core;
+                    }
+                }
+                if a[1] < 8 {
+                    err(linux::EINVAL)
+                } else if !sys::write_user(cur_pm(), a[2], 8, &m.to_le_bytes()) {
+                    err(linux::EFAULT)
+                } else {
+                    TNext::Ret(8)
+                }
+            }
+            122 => TNext::Ret(0), // sched_setaffinity: placement is the core table's, accepted and ignored
             101 => self.sleep(i, c, a[0], false),
             115 => self.sleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
             _ => return None,

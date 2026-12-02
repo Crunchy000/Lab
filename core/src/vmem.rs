@@ -62,7 +62,7 @@ const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
 const MAP_PRIVATE: u64 = 0x02;
-const MAP_FIXED: u64 = 0x10;
+pub const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MREMAP_MAYMOVE: u64 = 1;
 const MADV_DONTNEED: u64 = 4;
@@ -416,31 +416,39 @@ impl Mm {
         self.brk as i64
     }
 
-    pub fn mmap<S: Space>(&mut self, s: &mut S, len: u64, prot: u64, flags: u64, fd: u64) -> (r: i64)
+    /// mmap(addr, len, prot, flags, fd). Without `MAP_FIXED` the address is
+    /// only a hint and is ignored: the pages come from the first free run of
+    /// the mmap area. With `MAP_FIXED` the range must lie inside the mmap
+    /// area; whatever the process had mapped there is replaced (Linux
+    /// semantics), which is how the Go runtime commits parts of the address
+    /// space it reserved earlier with `PROT_NONE`.
+    pub fn mmap<S: Space>(&mut self, s: &mut S, addr: u64, len: u64, prot: u64, flags: u64, fd: u64) -> (r: i64)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).brk_view() == old(self).brk_view(),
-            r >= 0 ==> {
-                &&& in_area(r as int, (len + (PAGE - 1)) as int / PAGE as int * PAGE as int)
-                &&& forall|a: int|
-                    r <= a < r + len && a % PAGE as int == 0 ==> {
-                        &&& !old(self).reserved_at(#[trigger] slot_of(a))
-                        &&& final(self).reserved_at(slot_of(a))
-                    }
-            },
+            r >= 0 ==> in_area(r as int, (len + (PAGE - 1)) as int / PAGE as int * PAGE as int),
+            r >= 0 ==> forall|a: int|
+                r <= a < r + len && a % PAGE as int == 0 ==> final(self).reserved_at(
+                    #[trigger] slot_of(a),
+                ),
+            r >= 0 && flags & MAP_FIXED == 0 ==> forall|a: int|
+                r <= a < r + len && a % PAGE as int == 0 ==> !old(self).reserved_at(
+                    #[trigger] slot_of(a),
+                ),
+            r >= 0 && flags & MAP_FIXED != 0 ==> r == addr,
     {
         if len == 0 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 || fd as i64 != -1 {
             return -EINVAL;  // no files: anonymous private memory only
-        }
-        if flags & MAP_FIXED != 0 {
-            return -ENOMEM;
         }
         let perm = match prot_perm(prot) {
             Some(p) => p,
             None => return -EACCES,
         };
+        if flags & MAP_FIXED != 0 {
+            return self.mmap_fixed(s, addr, len, perm);
+        }
         if len > MMAP_LIMIT - MMAP_START {
             return -ENOMEM;
         }
@@ -463,6 +471,46 @@ impl Mm {
         proof {
             assert forall|a: int| addr <= a < addr + len && a % PAGE as int == 0 implies i <= #[trigger] slot_of(a) < i + n by {}
         }
+        addr as i64
+    }
+
+    /// `MAP_FIXED`: map `[addr, addr + len)` zeroed with `perm`, replacing
+    /// what was there. Only inside the mmap area, so it can never overwrite
+    /// the image, the brk heap or the stack.
+    fn mmap_fixed<S: Space>(&mut self, s: &mut S, addr: u64, len: u64, perm: u8) -> (r: i64)
+        requires
+            old(self).wf(),
+            perm <= P_RX,
+        ensures
+            final(self).wf(),
+            final(self).brk_view() == old(self).brk_view(),
+            r >= 0 ==> r == addr,
+            r >= 0 ==> in_area(r as int, (len + (PAGE - 1)) as int / PAGE as int * PAGE as int),
+            r >= 0 ==> forall|a: int|
+                r <= a < r + len && a % PAGE as int == 0 ==> final(self).reserved_at(
+                    #[trigger] slot_of(a),
+                ),
+    {
+        let plen = match page_up(len) {
+            Some(v) => v,
+            None => return -ENOMEM,
+        };
+        if plen == 0 || !in_mmap_area(addr, plen) {
+            return -ENOMEM;
+        }
+        if addr > i64::MAX as u64 {
+            return -ENOMEM;
+        }
+        let (i, n) = slots(addr, plen);
+        if !Self::map_zeroed(s, addr, plen, perm) {
+            // The old pages may be gone: the range is no longer the
+            // process's, as after a failed mmap on Linux.
+            s.set_pages(addr, plen, P_NONE);
+            self.mark(i, n, false);
+            return -ENOMEM;
+        }
+        self.mark(i, n, true);
+        assert(plen == (len + (PAGE - 1)) as int / PAGE as int * PAGE as int);
         addr as i64
     }
 

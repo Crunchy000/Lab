@@ -103,6 +103,12 @@ jobs:
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
 
+      - name: A Go HTTPS server at EL0 (patched Go toolchain), driven by kubectl from the host
+        run: guest/goapi.sh
+
+      - name: The Go server on 2 cores of a 4-core machine
+        run: QEMU_SMP=4 GOAPI_CORES=2 guest/goapi.sh
+
       - name: One container using up its heap share is restarted alone (4 cores)
         run: QEMU_SMP=4 guest/heap.sh
 

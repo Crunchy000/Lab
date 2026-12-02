@@ -294,6 +294,10 @@ const CALLS: &[(u32, &[K])] = &[
     // The core's UDP rings (setup on a socket, then enter).
     (0x1100, &[Fd, Mem, Int(&[0, 1, 2, 4, 64, 4096, u64::MAX])]),
     (0x1101, &[Fd, Int(&[0, 1, 2, 64, u64::MAX])]),
+    (122, &[Int(&[0, 1]), Len, In]),
+    (123, &[Int(&[0, 1]), Int(&[0, 4, 8, 128, u64::MAX]), Out]),
+    (160, &[Out]),
+    (169, &[Out, Ptr]),
     (134, &[Int(&[2, 11, 13]), Ptr, Out]),
     (135, &[Int(&[0, 1, 2]), Ptr, Out]),
     (261, &[Int(&[0]), Int(&[3, 7]), Ptr, Out]),

@@ -197,12 +197,26 @@ impl Proc {
             // exit, exit_group, clone, futex, gettid, getpid, set_tid_address,
             // nanosleep, sched_yield, getcpu: the core's thread layer
             // (`thread_syscall` in core.rs), before this.
-            129 | 130 | 131 => return Out::Exit(134), // kill/tkill/tgkill: abort() raising SIGABRT on itself
+            // kill/tkill/tgkill, always aimed at the caller's own container
+            // (there is nothing else it can name). Signals whose default
+            // action is to be ignored (SIGCHLD, SIGURG, SIGWINCH), and signal
+            // 0 (a liveness probe), return 0: the Go runtime sends SIGURG to
+            // its own threads to preempt goroutines, and that is only a hint.
+            // Anything else (abort() raising SIGABRT) ends the process as
+            // the signal's default action would.
+            129 | 130 | 131 => {
+                let sig = if n == 131 { a[2] } else { a[1] };
+                match sig {
+                    0 | 17 | 23 | 28 => 0,
+                    1..=64 => return Out::Exit(128 + sig),
+                    _ => -EINVAL,
+                }
+            }
             174 | 175 | 176 | 177 => 0, // getuid, geteuid, getgid, getegid
             // ----------------------------------------------------- memory --
             // Memory: verified handlers (vmem.rs), no panic or wraparound for any arguments.
             214 => self.mm.brk(&mut Cur, a[0]),
-            222 => self.mm.mmap(&mut Cur, a[1], a[2], a[3], a[4]),
+            222 => self.mm.mmap(&mut Cur, a[0], a[1], a[2], a[3], a[4]),
             215 => self.mm.munmap(&mut Cur, a[0], a[1]),
             216 => self.mm.mremap(&mut Cur, a[0], a[1], a[2], a[3]),
             226 => self.mm.mprotect(&mut Cur, a[0], a[1], a[2]),
@@ -273,7 +287,9 @@ impl Proc {
             22 => self.fds.epoll_wait(net, a[0] as i64, a[1], a[2], a[3] as i32 as i64),
             73 => self.ppoll(a[0], a[1]),
             // ------------------------------------------------------- time --
-            113 => self.clock_gettime(a[1]),
+            113 => self.clock_gettime(a[0], a[1]),
+            169 => self.gettimeofday(a[0]),
+            160 => self.uname(a[0]),
             // ------------------------------------------------------ random --
             278 => self.getrandom(a[0], a[1]),
             // ------------------------------------------------------ misc ----
@@ -338,13 +354,36 @@ impl Proc {
 
     // -------------------------------------------------------------- time ---
 
-    fn clock_gettime(&mut self, tp: u64) -> i64 {
-        // No RTC: REALTIME and MONOTONIC both count from boot.
-        let us = arch::now_us();
+    fn clock_gettime(&mut self, clk: u64, tp: u64) -> i64 {
+        // REALTIME (0), REALTIME_COARSE (5), REALTIME_ALARM (8) and TAI (11)
+        // are wall-clock time from the RTC; every other clock counts from boot.
+        let us = if matches!(clk, 0 | 5 | 8 | 11) { arch::wall_us() } else { arch::now_us() };
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
         if sys::write_user(crate::cur_pm(), tp, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    /// gettimeofday(tv, tz): wall-clock seconds and microseconds; no time zone.
+    fn gettimeofday(&mut self, tv: u64) -> i64 {
+        if tv == 0 {
+            return 0;
+        }
+        let us = arch::wall_us();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        b[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+        if sys::write_user(crate::cur_pm(), tv, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    /// uname(buf): six 65-byte fields. A Linux 6.1 release string, so that
+    /// runtimes that gate features on the kernel version take the modern path.
+    fn uname(&mut self, buf: u64) -> i64 {
+        let mut b = [0u8; 6 * 65];
+        for (i, f) in [&b"Linux"[..], b"core", b"6.1.0-lab-core", b"#1 SMP", b"aarch64", b"(none)"].iter().enumerate() {
+            b[i * 65..i * 65 + f.len()].copy_from_slice(f);
+        }
+        if sys::write_user(crate::cur_pm(), buf, b.len() as u64, &b) { 0 } else { -EFAULT }
     }
 
     fn getrandom(&mut self, buf: u64, len: u64) -> i64 {

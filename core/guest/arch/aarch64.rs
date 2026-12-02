@@ -134,8 +134,22 @@ pub fn now_us() -> u64 {
     (cnt as u128 * 1_000_000 / frq.max(1) as u128) as u64
 }
 
+/// Wall-clock time at boot, in microseconds since the Unix epoch, read once
+/// from the PL031 real-time clock that QEMU `-M virt` has at 0x0901_0000
+/// (its data register counts seconds since the epoch). 0 if it reads 0.
+static BOOT_EPOCH_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Microseconds since the Unix epoch: the RTC at boot plus the time since.
+pub fn wall_us() -> u64 {
+    BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
+}
+
 pub fn timer_init() -> alloc::string::String {
     let frq: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };
-    alloc::format!("generic timer at {} MHz", frq / 1_000_000)
+    // PL031 RTCDR (device memory, identity mapped in the first GiB).
+    let rtc = unsafe { core::ptr::read_volatile(0x0901_0000 as *const u32) } as u64;
+    let epoch = (rtc * 1_000_000).saturating_sub(now_us());
+    BOOT_EPOCH_US.store(epoch, core::sync::atomic::Ordering::Relaxed);
+    alloc::format!("generic timer at {} MHz, wall clock from the PL031 RTC ({rtc} s since the epoch)", frq / 1_000_000)
 }

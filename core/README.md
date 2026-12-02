@@ -54,7 +54,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 187 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 190 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -123,11 +123,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 523  errors: 0`.
+Result: `verified: 524  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 187 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 190 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -196,6 +196,7 @@ guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
 guest/procs.sh             # two such processes, isolated from each other, one attacked
+guest/goapi.sh             # a Go HTTPS server at EL0 (patched Go toolchain), driven by kubectl from the host
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
