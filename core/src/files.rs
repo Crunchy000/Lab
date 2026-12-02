@@ -28,6 +28,25 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Give `d` room for exactly `n` bytes (at least its length), so a file's
+/// heap block is the size of the file, not up to twice it, and shrinks when
+/// the file does. Trusted: it changes only capacity, never the contents.
+#[verifier::external_body]
+fn fit(d: &mut Vec<u8>, n: usize)
+    ensures
+        final(d)@ == old(d)@,
+{
+    let n = n.max(d.len());
+    if d.capacity() < n {
+        d.reserve_exact(n - d.len());
+    } else if d.capacity() > n {
+        // A new block of exactly n (`shrink_to` checks again, with a panic).
+        let mut e = Vec::with_capacity(n);
+        e.extend_from_slice(d);
+        *d = e;
+    }
+}
+
 pub const MAX_ENTRIES: u64 = 64;
 pub const MAX_FILE: usize = 4 << 20;
 pub const MAX_BYTES: u64 = 8 << 20;
@@ -471,6 +490,7 @@ impl Store {
             None => Vec::new(),
         };
         assert(d@ == od);
+        fit(&mut d, end);
         while d.len() < end
             invariant
                 old_len == od.len(),
@@ -568,7 +588,9 @@ impl Store {
         };
         if n <= old_len {
             d.truncate(n);
+            fit(&mut d, n);
         } else {
+            fit(&mut d, n);
             while d.len() < n
                 invariant
                     old_len == od.len(),

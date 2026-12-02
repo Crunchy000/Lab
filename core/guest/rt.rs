@@ -129,8 +129,11 @@ impl<T> Drop for Guard<'_, T> {
 // ------------------------------------------------------------------ heap ----
 
 /// Size-class allocator over `arch::HEAP`: blocks of 16 B .. 64 KiB are
-/// recycled through one free list per power-of-two class; anything larger is
-/// carved from the top and never reused (only made at startup here).
+/// recycled through one free list per power-of-two class. Anything larger
+/// (an overlay file's bytes, a process image) is a whole number of 64 KiB
+/// units: freed ones go on an address-ordered list where neighbours merge,
+/// and a free block at the top gives its space back to the bump pointer, so
+/// growing, shrinking and deleting large blocks does not leak.
 pub struct Heap {
     lock: SpinLock,
     inner: UnsafeCell<HeapInner>,
@@ -139,7 +142,12 @@ pub struct Heap {
 struct HeapInner {
     next: usize,
     free: [usize; CLASSES],
+    /// First free large block (0: none); each starts with `[size, next]`.
+    large: usize,
 }
+
+/// Large blocks are multiples of this, aligned to it.
+const LARGE: usize = 64 * 1024;
 
 const MIN_SHIFT: u32 = 4;
 const CLASSES: usize = 13; // 16 B .. 64 KiB
@@ -165,9 +173,17 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         self.lock.lock();
         let h = &mut *self.inner.get();
-        if let Some(c) = class(&l) {
-            *(p as *mut usize) = h.free[c];
-            h.free[c] = p as usize;
+        match class(&l) {
+            Some(c) => {
+                *(p as *mut usize) = h.free[c];
+                h.free[c] = p as usize;
+            }
+            None if l.align() <= LARGE => {
+                if let Some(n) = large_size(l.size()) {
+                    h.free_large(p as usize, n);
+                }
+            }
+            None => {} // over-aligned: never made by the core
         }
         self.lock.unlock();
     }
@@ -190,6 +206,13 @@ impl Heap {
                 let b = (1usize << MIN_SHIFT) << (c % CLASSES);
                 (b, b)
             }
+            None if l.align() <= LARGE => {
+                let Some(n) = large_size(l.size()) else { return core::ptr::null_mut() };
+                if let Some(p) = h.take_large(n) {
+                    return p as *mut u8;
+                }
+                (n, LARGE)
+            }
             None => (l.size(), l.align()),
         };
         // `align` is a power of two (`Layout` guarantees it).
@@ -207,8 +230,81 @@ impl Heap {
     }
 }
 
+/// `size` rounded up to whole large units.
+fn large_size(size: usize) -> Option<usize> {
+    Some(size.checked_add(LARGE - 1)? & !(LARGE - 1)).filter(|&n| n > 0)
+}
+
+impl HeapInner {
+    /// First fit from the free large blocks; the rest of a bigger block stays free.
+    unsafe fn take_large(&mut self, n: usize) -> Option<usize> {
+        let mut prev: *mut usize = &mut self.large;
+        let mut cur = self.large;
+        while cur != 0 {
+            let size = *(cur as *const usize);
+            let next = *(cur as *const usize).add(1);
+            if size >= n {
+                if size == n {
+                    *prev = next;
+                } else {
+                    // size > n, both multiples of LARGE: the rest is a block.
+                    let rest = cur.wrapping_add(n);
+                    *(rest as *mut usize) = size.wrapping_sub(n);
+                    *(rest as *mut usize).add(1) = next;
+                    *prev = rest;
+                }
+                return Some(cur);
+            }
+            prev = (cur as *mut usize).add(1);
+            cur = next;
+        }
+        None
+    }
+
+    /// Put `[p, p + n)` back: kept in address order, merged with free
+    /// neighbours, and given back to the bump pointer if it ends there.
+    unsafe fn free_large(&mut self, p: usize, n: usize) {
+        let mut prev: *mut usize = &mut self.large;
+        let mut before = 0usize;
+        let mut cur = self.large;
+        while cur != 0 && cur < p {
+            before = cur;
+            prev = (cur as *mut usize).add(1);
+            cur = *(cur as *const usize).add(1);
+        }
+        let (mut start, mut size, mut next) = (p, n, cur);
+        if cur != 0 && p.checked_add(n) == Some(cur) {
+            size = size.saturating_add(*(cur as *const usize));
+            next = *(cur as *const usize).add(1);
+        }
+        if before != 0 && before.checked_add(*(before as *const usize)) == Some(p) {
+            start = before;
+            size = size.saturating_add(*(before as *const usize));
+            // `before`'s link slot is `prev`; it is replaced below.
+            prev = self.link_to(before);
+        }
+        if start.checked_add(size) == Some(self.next) && next == 0 {
+            *prev = 0;
+            self.next = start;
+            return;
+        }
+        *(start as *mut usize) = size;
+        *(start as *mut usize).add(1) = next;
+        *prev = start;
+    }
+
+    /// The link that points at free block `b` (the list head or its predecessor's next).
+    unsafe fn link_to(&mut self, b: usize) -> *mut usize {
+        let mut link: *mut usize = &mut self.large;
+        while *link != 0 && *link != b {
+            link = (*link as *mut usize).add(1);
+        }
+        link
+    }
+}
+
 #[global_allocator]
-static HEAP: Heap = Heap { lock: SpinLock::new(), inner: UnsafeCell::new(HeapInner { next: 0, free: [0; CLASSES] }) };
+static HEAP: Heap = Heap { lock: SpinLock::new(), inner: UnsafeCell::new(HeapInner { next: 0, free: [0; CLASSES], large: 0 }) };
 
 // ------------------------------------------------------------ console -----
 

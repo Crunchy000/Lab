@@ -57,6 +57,9 @@ const EPOLLET: u32 = 1 << 31;
 
 const O_NONBLOCK: u64 = 0x800;
 const MAX_FDS: usize = 64;
+
+/// Most bytes one file read or write copies through the core's heap.
+const IO_CHUNK: u64 = 64 * 1024;
 const BACKLOG: usize = 4;
 /// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`).
 const MAX_STREAMS: usize = 12;
@@ -1209,6 +1212,10 @@ impl Fds {
                 if len == 0 {
                     return Some(0);
                 }
+                // At most IO_CHUNK bytes per call (a short count, which POSIX
+                // allows): the copy lives on the core's heap, so its size must
+                // not be the app's to choose.
+                let len = len.min(IO_CHUNK);
                 if write {
                     if !*w {
                         return Some(-EBADF);

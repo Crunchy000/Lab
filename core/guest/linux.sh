@@ -25,5 +25,6 @@ grep -aq "all pointer checks held" "$tmp/out.log" || { echo "FAIL  a bad pointer
 grep -aq "getrandom ok" "$tmp/out.log" || { echo "FAIL  getrandom test failed"; exit 1; }
 grep -aq "entropy: virtio-rng" "$tmp/out.log" || { echo "FAIL  virtio-rng not up"; exit 1; }
 grep -aq "filesystem ok" "$tmp/out.log" || { echo "FAIL  filesystem test did not finish"; exit 1; }
+grep -aq "core heap ok" "$tmp/out.log" || { echo "FAIL  the app could use up the core's heap"; exit 1; }
 grep -aq "app exited normally after 0 restarts" "$tmp/out.log" || { echo "FAIL  core did not see a clean exit"; exit 1; }
 echo "ok    a std program ran at EL0 under the verified core"

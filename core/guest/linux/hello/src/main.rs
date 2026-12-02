@@ -75,5 +75,30 @@ fn main() {
     }
     assert!(refused > 0, "no limit on the number of files");
     println!("filesystem ok: base image, overlay, copy-up, whiteout, limits ({refused} creates refused)");
+
+    // The core's heap is shared by every container, so nothing one app does
+    // may use it up. One write of 8 MiB is cut short (the core copies at most
+    // 64 KiB per call), and growing, shrinking and deleting a 4 MiB file over
+    // and over must not leak: before the fix, each round left about 8 MiB of
+    // the core's 64 MiB heap behind and the machine stopped within 8 rounds.
+    for i in 0..100 {
+        let _ = fs::remove_file(format!("/tmp/f{i}"));
+    }
+    let huge = vec![7u8; 8 << 20];
+    let fd = fs::File::create("/tmp/huge").unwrap();
+    let n = unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd), huge.as_ptr() as *const _, huge.len()) };
+    assert!(n > 0 && (n as usize) <= 64 << 10, "one write moved {n} bytes");
+    drop(fd);
+    fs::remove_file("/tmp/huge").unwrap();
+    let four = vec![3u8; 4 << 20];
+    for round in 0..24 {
+        fs::write("/tmp/churn", &four).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let f = fs::OpenOptions::new().write(true).open("/tmp/churn").unwrap();
+        f.set_len(0).unwrap();
+        f.set_len(3 << 20).unwrap();
+        drop(f);
+        fs::remove_file("/tmp/churn").unwrap();
+    }
+    println!("core heap ok: a write of 8 MiB moved {n} bytes; 24 rounds of a 4 MiB file grown, shrunk and deleted");
     std::process::exit(0)
 }

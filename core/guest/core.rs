@@ -826,6 +826,10 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
             Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
             Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
         },
+        // A bad buffer is EFAULT; longer than a frame is refused before
+        // anything is copied onto the core's heap.
+        nr::SEND if !user_can(a[0], a[1], false) => EFAULT,
+        nr::SEND if a[1] > net::FRAME_MAX as u64 => 1,
         nr::SEND => match sys::read_user(crate::cur_pm(), a[0], a[1]) {
             Some(f) if net.dev.send_frame(&f) => 0,
             Some(_) => 1,

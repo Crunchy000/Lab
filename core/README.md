@@ -374,7 +374,8 @@ cross on syscalls, and the core copies them.
   standard library's collections, or an allocation failure; none is open,
   and the boot-only stop is unreachable once the core runs. So no system
   call and no device answer can stop the machine except by exhausting the
-  core's heap. See [ASSURANCE.md](ASSURANCE.md#no-panics-after-boot-toolspanic_auditpy-on-the-linked-binary).
+  core's heap, which every copy, queue and file is capped against (not yet
+  proven to fit). See [ASSURANCE.md](ASSURANCE.md#no-panics-after-boot-toolspanic_auditpy-on-the-linked-binary).
 
 **What the core does (unverified)**
 

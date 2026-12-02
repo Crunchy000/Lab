@@ -81,9 +81,9 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 324 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
-| library | 75 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 107 | allocation failure, which stops the machine |
+| verified | 322 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
+| heap | 109 | allocation failure, which stops the machine |
 | open | **0** | anything else; one open site fails the check |
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -127,8 +127,33 @@ an `assert` in a trusted device step, ...), builds the core and runs the
 audit, which must fail; it catches all 10 (nightly). The audit runs on every
 pull request.
 
-Assumed: the heap is big enough (allocation failure is a stop, not a
-recovery); the standard library's collections keep their own invariants;
+**The heap.** The core's heap is one fixed 64 MiB area shared by every
+container, so what an app can make the core allocate is bounded:
+
+* App data is copied onto the heap in bounded pieces: a file read or write
+  moves at most 64 KiB per call (a short count, as POSIX allows), a console
+  write 64 KiB, a UDP send 8 KiB, a TCP send what the socket has room for
+  (16 KiB), a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a
+  time, and a raw frame only up to 1,514 bytes.
+* Overlay files are held at exactly their length (`files::fit`), so a
+  container's files take at most its 8 MiB disk limit; deleting or
+  shrinking a file gives the space back.
+* Blocks over 64 KiB are freed into an address-ordered list where
+  neighbours merge, and a free block at the top returns to the bump
+  pointer (`guest/rt.rs`). Before this, such blocks were never freed, and a
+  container that grew and deleted a 4 MiB file stopped the machine within
+  8 rounds; `guest/linux.sh` now runs 24 rounds plus an 8 MiB single write
+  and requires the machine to stay up (the old core fails it).
+* Every queue is capped (UDP 64 KiB per socket, TCP 16 KiB, 64 messages
+  per `netd`, 4 reassembly slots, fixed socket and descriptor counts).
+
+Not proven: that these caps add up to less than the heap under every
+pattern. Blocks up to 64 KiB are kept in per-size free lists that do not
+merge, and the large-block list can fragment, so the heap exception above
+stays an assumption rather than a theorem. A per-container heap budget
+would close it.
+
+Also assumed: the standard library's collections keep their own invariants;
 Verus and the compiler are right; and the scope is the core (`guest/core.rs`
 and the glue it links). Apps at EL0 panic freely: the core contains and
 restarts them (tested, below).

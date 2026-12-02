@@ -295,7 +295,8 @@ impl Proc {
         if !crate::user_can(buf, len, false) {
             return -EFAULT;
         }
-        let len = len.min(1 << 20);
+        // A short write past 64 KiB: the copy lives on the core's heap.
+        let len = len.min(64 * 1024);
         match sys::read_user(crate::cur_pm(), buf, len) {
             Some(b) => {
                 b.iter().copied().for_each(arch::putc);
