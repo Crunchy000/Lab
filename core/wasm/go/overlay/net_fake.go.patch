@@ -1,0 +1,15 @@
+--- net_fake.go.orig	2026-12-02 21:32:49.179230736 +0000
++++ net_fake.go	2026-12-02 21:32:49.190679238 +0000
+@@ -52,6 +52,12 @@
+ 		return nil, os.NewSyscallError("socket", syscall.ENOTSUP)
+ 	}
+ 
++	// TCP streams go through the core, so containers can reach each other.
++	// (UDP and the rest stay on Go's in-process fake network.)
++	if sotype == syscall.SOCK_STREAM && (net == "tcp" || net == "tcp4" || net == "tcp6") {
++		return coreSocket(net, laddr, raddr)
++	}
++
+ 	fd := &netFD{
+ 		family: family,
+ 		sotype: sotype,

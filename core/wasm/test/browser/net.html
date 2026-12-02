@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><title>net test</title><pre id=o></pre>
+<script type=module>
+import { loadCore, makeRbox } from "./rbox.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+try {
+  log("JSPI:", typeof WebAssembly.Suspending, typeof WebAssembly.promising);
+  const core = await loadCore(new Uint8Array(await (await fetch("core.wasm")).arrayBuffer()));
+  core.exports.boot();
+  const mod = await WebAssembly.compileStreaming(fetch("nettest-go.wasm"));
+  const sh = makeRbox(core, mod);
+  const d = new TextDecoder();
+  const t0 = performance.now();
+  const server = sh.spawn(["nettest", "serve", "8080", "2"]);
+  const c1 = sh.spawn(["nettest", "get", "8080", "/one"]);
+  const c2 = sh.spawn(["nettest", "get", "8080", "/two"]);
+  for (const [n, p] of [["server", server], ["client1", c1], ["client2", c2]]) {
+    const r = await p;
+    log(n, "exit", r.code, JSON.stringify(d.decode(r.stdout)), JSON.stringify(d.decode(r.stderr).slice(0, 300)));
+  }
+  log("elapsed ms", Math.round(performance.now() - t0));
+  const r = await sh.spawn(["nettest", "get", "8080", "/late"]);
+  log("after the server exited:", r.code, JSON.stringify(d.decode(r.stdout)));
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

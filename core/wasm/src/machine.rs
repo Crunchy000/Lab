@@ -94,11 +94,11 @@ impl<'a> Rd<'a> {
 /// pages that allow the access. The memory is the running wasm container's
 /// linear memory (`wasi.rs`).
 pub fn raw_read(addr: u64, len: usize) -> Vec<u8> {
-    crate::wasi::guest_read(addr.wrapping_sub(mmu::APP_START), len)
+    crate::wasi::guest_read(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::wasi::win_base()), len)
 }
 
 pub fn raw_write(addr: u64, src: &[u8]) {
-    crate::wasi::guest_write(addr.wrapping_sub(mmu::APP_START), src)
+    crate::wasi::guest_write(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::wasi::win_base()), src)
 }
 
 /// A file or directory of the container's disk. Names and the tree are

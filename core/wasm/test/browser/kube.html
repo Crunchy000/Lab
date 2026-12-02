@@ -1,0 +1,31 @@
+<!doctype html><meta charset=utf-8><title>kube test</title><pre id=o></pre>
+<script type=module>
+import { loadCore, makeRbox } from "./rbox.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+const enc = new TextEncoder(), d = new TextDecoder();
+try {
+  const core = await loadCore(new Uint8Array(await (await fetch("core.wasm")).arrayBuffer()));
+  core.exports.boot();
+  const mod = async (f) => makeRbox(core, await WebAssembly.compileStreaming(fetch(f)));
+  const [api, kubectl] = [await mod("miniapi.wasm"), await mod("kubectl.wasm")];
+  kubectl.put("kubeconfig", enc.encode("apiVersion: v1\nkind: Config\nclusters:\n- {name: c, cluster: {server: 'http://127.0.0.1:6443'}}\ncontexts:\n- {name: x, context: {cluster: c, user: u}}\ncurrent-context: x\nusers:\n- {name: u, user: {}}\n"));
+  const server = api.spawn(["miniapi", "6443"]);   // runs until the page is closed
+  const k = async (...args) => {
+    const t0 = performance.now();
+    const r = await kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args]);
+    log("$ kubectl " + args.join(" ") + `   (${Math.round(performance.now() - t0)} ms, exit ${r.code})`);
+    log(d.decode(r.stdout) + d.decode(r.stderr).split("\n").filter(l => l && !/^[WI]\d{4}/.test(l)).join("\n"));
+    return r;
+  };
+  await k("version");
+  await k("get", "pods");
+  await k("run", "web", "--image=nginx");
+  await k("run", "db", "--image=postgres");
+  await k("get", "pods");
+  await k("get", "pod", "web", "-o", "jsonpath={.metadata.name} {.status.phase}");
+  await k("delete", "pod", "web");
+  await k("get", "pods");
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

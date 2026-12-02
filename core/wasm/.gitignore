@@ -3,3 +3,7 @@
 /web/core.wasm
 /box/target/
 /web/rbox.wasm
+/web/hello-go.wasm
+/web/kubectl.wasm
+/web/nettest-go.wasm
+/web/miniapi.wasm
