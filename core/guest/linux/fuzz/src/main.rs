@@ -235,7 +235,8 @@ const PROTS: &[u64] = &[0, 1, 3, 5, 7, 4, 2, 0x10];
 
 /// The calls and what each argument takes. Left out on purpose: exit,
 /// exit_group, kill, tkill, tgkill and the native EXIT (they end the
-/// fuzzer, which the core handles the same way every time).
+/// fuzzer, which the core handles the same way every time), and clone (a
+/// second thread would run the fuzzer's own code on a stack it does not own).
 const CALLS: &[(u32, &[K])] = &[
     (63, &[Fd, Out, Len]),
     (64, &[Fd, In, Len]),
@@ -286,6 +287,13 @@ const CALLS: &[(u32, &[K])] = &[
     (226, &[Mem, MemLen, Prot]),
     (233, &[Mem, MemLen, Int(&[4, 0, 8, 1, 2, 14])]),
     (96, &[Ptr]),
+    (124, &[]),
+    (168, &[Out, Out, Ptr]),
+    (101, &[Ptr, Out]),
+    (115, &[Int(&[0, 1, 4, 99]), Int(&[0, 1]), Ptr, Out]),
+    // The core's UDP rings (setup on a socket, then enter).
+    (0x1100, &[Fd, Mem, Int(&[0, 1, 2, 4, 64, 4096, u64::MAX])]),
+    (0x1101, &[Fd, Int(&[0, 1, 2, 64, u64::MAX])]),
     (134, &[Int(&[2, 11, 13]), Ptr, Out]),
     (135, &[Int(&[0, 1, 2]), Ptr, Out]),
     (261, &[Int(&[0]), Int(&[3, 7]), Ptr, Out]),

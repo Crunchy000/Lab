@@ -24,8 +24,8 @@
 //!   run time (`FUZZ_CTL`) to measure without them.
 //!
 //! * **No endless blocking** for fuzzing processes: a call that would block
-//!   for more than `BLOCK_US` returns `EINTR`, so one blocking call does not
-//!   stall the fuzzer.
+//!   for more than `BLOCK_US` returns `EINTR`, and a futex wait or sleep ends
+//!   after at most `BLOCK_US`, so one blocking call does not stall the fuzzer.
 //!
 //! Calls (Linux ABI, `svc #0`, numbers outside Linux's range):
 //!   FUZZ_CTL(flags)        bit 0: checks on; bit 1: coverage for this process.
@@ -46,7 +46,7 @@ pub const FUZZ_COV: u64 = 0x2001;
 pub const FUZZ_PC: u64 = 0x2002;
 
 /// A fuzzing process's call that would block returns EINTR after this long.
-const BLOCK_US: u64 = 20_000;
+pub const BLOCK_US: u64 = 20_000;
 /// Full sweep (every process, every table, ownership) at most this often.
 const SWEEP_US: u64 = 500_000;
 

@@ -1244,6 +1244,12 @@ fn run(c: usize) -> ! {
                 match n {
                     TNext::Retry if fuzz::give_up(f) => TNext::Ret(-4i64 as u64), // EINTR
                     TNext::Retry => n,
+                    TNext::Block if f.on() => {
+                        // A fuzzing thread's futex wait or sleep ends soon, whatever it asked.
+                        let d = &mut core.tinfo[i].deadline;
+                        *d = (*d).min(arch::now_us() + fuzz::BLOCK_US);
+                        n
+                    }
                     _ => {
                         fuzz::not_blocked(f);
                         n
