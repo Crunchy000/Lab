@@ -51,14 +51,16 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress` |
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
 | **Disk limits.** A container's writable overlay never holds more than 8 MiB in all, no file is longer than 4 MiB, and files plus directories never number more than 64, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
+| **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 182 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 187 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
 trusted past the frame, a fragment allowed to overwrite one that arrived, a
-`netd` sending from another container's port, a file growing past its cap, ...). Verus must reject every one, and
+`netd` sending from another container's port, a file growing past its cap, a
+heap reserve block past its segment, ...). Verus must reject every one, and
 does.
 
 ## No panics after boot (`tools/panic_audit.py`, on the linked binary)
@@ -67,7 +69,11 @@ A panic in the core stops the whole machine, so it is a denial of service
 open to any container that can reach it. **Claim: once the core has booted,
 nothing an app does (any system call, with any register and memory
 contents) and nothing a device does (any frame, entropy or disk answer)
-makes the core panic, except running out of the core's heap.**
+makes the core panic. Running out of heap included: a container that uses
+up its share of the core's heap is restarted, and the machine stops only
+if a single call allocates more than a 1 MiB reserve segment on top of its
+share (the most any call has allocated in the tests is 152 KiB, and the
+fuzz build fails above 1 MiB).**
 
 How it is checked. The core is built with overflow checks on and line tables
 kept (`guest/Cargo.toml`; neither changes what is loaded). The optimiser has
@@ -83,7 +89,7 @@ and reads which source line it came from. Each one must be:
 |---|---|---|
 | verified | 322 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 109 | allocation failure, which stops the machine |
+| heap | 110 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -114,6 +120,7 @@ it, and the non-obvious ones are checked at run time rather than assumed:
 | `abi::read_iovecs`, `add_total` | `max <= 1024`; counts non-negative | constant 1024 or 64; added only after an `r < 0` return |
 | `abi::rd64`, `uring::parse_sqe` | enough bytes | buffers come from `sys::read_user`, whose result has exactly the length asked (8, `SQE`) |
 | `ip::build_ip`, `frag_count`, `frag_at`, `udp::build` | payload within `MAX_IP_PAYLOAD` / `MAX_UDP_PAYLOAD`; `idx < nfrag` | checked in `udp_send` and on reassembly; `idx` runs over `0..frag_count` |
+| `heap::Reserve::alloc`, `seg_addr`, `seg_of` | segment below `SEGS`; size at least 1; alignment at most `SEG`; reserve below the top of memory | the context is clamped to `rt::CORE` (`SEGS - 1`); `size.max(1)`; checked against `SEG`; the reserve lies inside the 64 MiB heap |
 | `DmaBuf::read_range`, `write_at` | inside the buffer | the verified drivers' results bound received lengths; `send_frame` checks; the trusted accessors also refuse out-of-range offsets themselves |
 
 The glue never writes a verified type's fields directly (it only reads
@@ -127,31 +134,54 @@ an `assert` in a trusted device step, ...), builds the core and runs the
 audit, which must fail; it catches all 10 (nightly). The audit runs on every
 pull request.
 
-**The heap.** The core's heap is one fixed 64 MiB area shared by every
-container, so what an app can make the core allocate is bounded:
+**The heap.** The core's heap is one fixed 64 MiB area. It is split at
+boot (`rt::partition`) into one share per container (about 11.5 MiB
+each), one for the core, and a reserve of one 1 MiB segment per container
+and one for the core:
 
-* App data is copied onto the heap in bounded pieces: a file read or write
-  moves at most 64 KiB per call (a short count, as POSIX allows), a console
-  write 64 KiB, a UDP send 8 KiB, a TCP send what the socket has room for
-  (16 KiB), a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a
-  time, and a raw frame only up to 1,514 bytes.
-* Overlay files are held at exactly their length (`files::fit`), so a
-  container's files take at most its 8 MiB disk limit; deleting or
-  shrinking a file gives the space back.
-* Blocks over 64 KiB are freed into an address-ordered list where
-  neighbours merge, and a free block at the top returns to the bump
-  pointer (`guest/rt.rs`). Before this, such blocks were never freed, and a
-  container that grew and deleted a 4 MiB file stopped the machine within
-  8 rounds; `guest/linux.sh` now runs 24 rounds plus an 8 MiB single write
-  and requires the machine to stay up (the old core fails it).
-* Every queue is capped (UDP 64 KiB per socket, TCP 16 KiB, 64 messages
-  per `netd`, 4 reassembly slots, fixed socket and descriptor counts).
+* **Charged to whom the work is for.** Everything allocated during a
+  system call of container `k`, or while loading it, comes from `k`'s share
+  (`rt::op_begin`/`op_end` around each call in `guest/core.rs`). A
+  container that fills or fragments its share hurts only itself.
+  `heap=<KiB>` on a container's command line gives it a smaller share.
+* **Running out is a restart, not a stop.** If `k`'s share cannot serve an
+  allocation in the middle of a call, the allocation comes from `k`'s
+  reserve segment, the call finishes, and the core ends `k` and restarts
+  it. The restart waits until every block taken from the segment has been
+  freed (`rt::reserve_clear`), so each run of `k` starts with a whole
+  empty segment. `guest/heap.sh` (per PR, and on 4 cores nightly) runs a
+  container limited to 2 MiB that writes files until something gives: it
+  is restarted over and over, and a web server in another container
+  answers every request meanwhile. With the restart removed, the machine
+  stops.
+* **Proven** (`src/heap.rs`, used by the allocator for every spilled
+  block): segments never overlap and each block lies inside its segment,
+  aligned, after every block still live there; an empty segment has its
+  whole 1 MiB free, so allocations from it succeed as long as their
+  (aligned) sizes add up to 1 MiB.
+* **What one call allocates is small.** App data is copied onto the heap in
+  bounded pieces (a file read or write moves at most 64 KiB per call, the
+  console 64 KiB, a UDP send 8 KiB, a TCP send at most the socket's 16 KiB,
+  a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a time, a raw
+  frame 1,514 bytes). Overlay files are stored in 4 KiB pieces
+  (`src/pages.rs`), and a piece of zeros takes no memory, so growing a file
+  to 4 MiB in one call allocates a few KiB. The allocator counts every
+  byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
+  and the fuzz build stops with a violation if any call goes over 1 MiB.
+* **Large blocks are reused.** Blocks over 64 KiB are freed into an
+  address-ordered list where neighbours merge, and a free block at the top
+  of a share returns to its bump pointer (`guest/rt.rs`). Before this such
+  blocks were never freed, and a container that grew and deleted a 4 MiB
+  file stopped the machine within 8 rounds; `guest/linux.sh` runs 24 rounds
+  plus an 8 MiB single write.
 
-Not proven: that these caps add up to less than the heap under every
-pattern. Blocks up to 64 KiB are kept in per-size free lists that do not
-merge, and the large-block list can fragment, so the heap exception above
-stays an assumption rather than a theorem. A per-container heap budget
-would close it.
+Measured, not proven: that one call never allocates more than a segment
+beyond its share (above). Trusted: the arenas in `guest/rt.rs` (size
+classes, the large-block list), that every allocation while working for a
+container happens between `op_begin` and `op_end`, and `pages.rs` (plain
+index arithmetic, fuzzed against a model in `fuzz/fuzz_targets/files.rs`).
+Work the core does for nobody in particular (its tables, messages) comes
+from its own share, sized at boot with 4 MiB to spare.
 
 Also assumed: the standard library's collections keep their own invariants;
 Verus and the compiler are right; and the scope is the core (`guest/core.rs`
@@ -201,6 +231,7 @@ them, and specs that are weaker than the claims above.
 | Messages from `netd` | `netd_msg.rs` | a frame goes on the wire exactly when it is from our MAC and address |
 | Paths | `paths.rs` | `normalize` resolves `.` and `..` like a plain resolver (the proof shows the result is canonical, not that it is the same path); idempotent |
 | Port, slot, core tables and budgets | `tables.rs` | random operation sequences against plain models |
+| Overlay store and its 4 KiB pieces | `files.rs` | random creates, reads, writes, truncates and removes around piece edges and runs of zeros, against a plain `Vec` model: every result and every file's bytes match, the byte count matches, the limits hold |
 | Page map | `page_map.rs` | every descriptor decoded independently: own region, W^X, PXN, the model's permission; `range_ok` matches the model for wrapping and out-of-window ranges |
 
 **Found so far** (each fixed in the PR that added the fuzzing):

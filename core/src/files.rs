@@ -24,28 +24,10 @@
 #![allow(unused_imports)]
 
 use alloc::vec::Vec;
+use crate::pages::Pages;
 use vstd::prelude::*;
 
 verus! {
-
-/// Give `d` room for exactly `n` bytes (at least its length), so a file's
-/// heap block is the size of the file, not up to twice it, and shrinks when
-/// the file does. Trusted: it changes only capacity, never the contents.
-#[verifier::external_body]
-fn fit(d: &mut Vec<u8>, n: usize)
-    ensures
-        final(d)@ == old(d)@,
-{
-    let n = n.max(d.len());
-    if d.capacity() < n {
-        d.reserve_exact(n - d.len());
-    } else if d.capacity() > n {
-        // A new block of exactly n (`shrink_to` checks again, with a panic).
-        let mut e = Vec::with_capacity(n);
-        e.extend_from_slice(d);
-        *d = e;
-    }
-}
 
 pub const MAX_ENTRIES: u64 = 64;
 pub const MAX_FILE: usize = 4 << 20;
@@ -55,32 +37,32 @@ pub const ENOSPC: i64 = 28;
 pub const EFBIG: i64 = 27;
 pub const ENOENT: i64 = 2;
 
-pub open spec fn flen(x: Option<Vec<u8>>) -> int {
+pub open spec fn flen(x: Option<Pages>) -> int {
     match x {
         Some(v) => v@.len() as int,
         None => 0,
     }
 }
 
-pub open spec fn flive(x: Option<Vec<u8>>) -> int {
+pub open spec fn flive(x: Option<Pages>) -> int {
     if x is Some { 1 } else { 0 }
 }
 
 /// The bytes held by all files.
-pub open spec fn total(s: Seq<Option<Vec<u8>>>) -> int
+pub open spec fn total(s: Seq<Option<Pages>>) -> int
     decreases s.len(),
 {
     if s.len() == 0 { 0 } else { total(s.drop_last()) + flen(s.last()) }
 }
 
 /// The number of files.
-pub open spec fn nlive(s: Seq<Option<Vec<u8>>>) -> int
+pub open spec fn nlive(s: Seq<Option<Pages>>) -> int
     decreases s.len(),
 {
     if s.len() == 0 { 0 } else { nlive(s.drop_last()) + flive(s.last()) }
 }
 
-proof fn lemma_update(s: Seq<Option<Vec<u8>>>, i: int, x: Option<Vec<u8>>)
+proof fn lemma_update(s: Seq<Option<Pages>>, i: int, x: Option<Pages>)
     requires
         0 <= i < s.len(),
     ensures
@@ -97,7 +79,7 @@ proof fn lemma_update(s: Seq<Option<Vec<u8>>>, i: int, x: Option<Vec<u8>>)
     }
 }
 
-proof fn lemma_push(s: Seq<Option<Vec<u8>>>, x: Option<Vec<u8>>)
+proof fn lemma_push(s: Seq<Option<Pages>>, x: Option<Pages>)
     ensures
         total(s.push(x)) == total(s) + flen(x),
         nlive(s.push(x)) == nlive(s) + flive(x),
@@ -105,7 +87,7 @@ proof fn lemma_push(s: Seq<Option<Vec<u8>>>, x: Option<Vec<u8>>)
     assert(s.push(x).drop_last() =~= s);
 }
 
-proof fn lemma_bounds(s: Seq<Option<Vec<u8>>>, i: int)
+proof fn lemma_bounds(s: Seq<Option<Pages>>, i: int)
     requires
         0 <= i < s.len(),
     ensures
@@ -123,7 +105,7 @@ proof fn lemma_bounds(s: Seq<Option<Vec<u8>>>, i: int)
     }
 }
 
-proof fn lemma_nonneg(s: Seq<Option<Vec<u8>>>)
+proof fn lemma_nonneg(s: Seq<Option<Pages>>)
     ensures
         total(s) >= 0,
         nlive(s) >= 0,
@@ -136,7 +118,7 @@ proof fn lemma_nonneg(s: Seq<Option<Vec<u8>>>)
 }
 
 /// Every slot live: then there are as many files as slots.
-proof fn lemma_all_live(s: Seq<Option<Vec<u8>>>)
+proof fn lemma_all_live(s: Seq<Option<Pages>>)
     requires
         forall|i: int| 0 <= i < s.len() ==> s[i] is Some,
     ensures
@@ -175,7 +157,7 @@ pub fn span(off: u64, len: usize, size: usize) -> (r: (usize, usize))
 }
 
 pub struct Store {
-    f: Vec<Option<Vec<u8>>>,
+    f: Vec<Option<Pages>>,
     used: u64,
     dirs: u64,
 }
@@ -190,7 +172,7 @@ impl Store {
     }
 
     /// The files' contents, by number (`None`: no such file).
-    pub closed spec fn files(self) -> Seq<Option<Vec<u8>>> {
+    pub closed spec fn files(self) -> Seq<Option<Pages>> {
         self.f@
     }
 
@@ -313,11 +295,7 @@ impl Store {
         if data.len() as u64 > MAX_BYTES - self.used {
             return Err(ENOSPC);
         }
-        let mut v: Vec<u8> = Vec::new();
-        v.extend_from_slice(data);
-        proof {
-            assert(v@ =~= data@);
-        }
+        let v = Pages::from_slice(data);
         let n = self.f.len();
         let mut i: usize = 0;
         while i < n
@@ -429,7 +407,7 @@ impl Store {
                         out@ == d@.subrange(a as int, k as int),
                     decreases b - k,
                 {
-                    out.push(d[k]);
+                    out.push(d.get(k));
                     proof {
                         assert(out@ =~= d@.subrange(a as int, k as int + 1));
                     }
@@ -483,14 +461,13 @@ impl Store {
         }
         let ghost s0 = self.f@;
         let ghost od = self.f@[id as int]->Some_0@;
-        let mut cur: Option<Vec<u8>> = None;
+        let mut cur: Option<Pages> = None;
         self.f.set_and_swap(id, &mut cur);
         let mut d = match cur {
             Some(d) => d,
-            None => Vec::new(),
+            None => Pages::new(),
         };
         assert(d@ == od);
-        fit(&mut d, end);
         while d.len() < end
             invariant
                 old_len == od.len(),
@@ -580,17 +557,15 @@ impl Store {
         }
         let ghost s0 = self.f@;
         let ghost od = self.f@[id as int]->Some_0@;
-        let mut cur: Option<Vec<u8>> = None;
+        let mut cur: Option<Pages> = None;
         self.f.set_and_swap(id, &mut cur);
         let mut d = match cur {
             Some(d) => d,
-            None => Vec::new(),
+            None => Pages::new(),
         };
         if n <= old_len {
             d.truncate(n);
-            fit(&mut d, n);
         } else {
-            fit(&mut d, n);
             while d.len() < n
                 invariant
                     old_len == od.len(),

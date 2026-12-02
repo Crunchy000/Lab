@@ -413,6 +413,18 @@ MUTANTS = [
      "d.set(start + k, data[k]);", "d.set(k, data[k]);"),
     ("files.rs", "a file copied in over MAX_FILE",
      "if data.len() > MAX_FILE {", "if false {"),
+    # ---- heap reserve (heap.rs)
+    ("heap.rs", "a spilled block allowed past the end of its segment",
+     "if off > SEG || size > SEG - off {", "if off > SEG {"),
+    ("heap.rs", "a spilled block placed at the bump pointer without its alignment",
+     "self.bump[s] = off + size;\n        self.live[s] = self.live[s] + 1;\n        proof {\n            assert forall",
+     "self.bump[s] = b + size;\n        self.live[s] = self.live[s] + 1;\n        proof {\n            assert forall"),
+    ("heap.rs", "an emptied segment that does not start over",
+     "            if self.live[s] == 0 {\n                self.bump[s] = 0;\n            }", "            if false {\n                self.bump[s] = 0;\n            }"),
+    ("heap.rs", "a block freed back into the wrong segment's count",
+     "        if self.live[s] > 0 {\n            self.live[s] = self.live[s] - 1;", "        if self.live[0] > 0 {\n            self.live[0] = self.live[0] - 1;"),
+    ("heap.rs", "segments laid out overlapping",
+     "    base + s * SEG + off\n", "    base + s * (SEG / 2) + off\n"),
 ]
 
 

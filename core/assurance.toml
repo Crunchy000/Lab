@@ -215,13 +215,30 @@ evidence = "tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs"
 files = ["guest/asm/mmu.S", "tests/mmu_asm_proof.py"]
 
 [[component]]
+id = "heapres"
+layer = "core"
+name = "Heap reserve: one segment per container, never overlapping, room for a whole call"
+status = "proven"
+evidence = "src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of"
+files = ["src/heap.rs"]
+
+[[component]]
+id = "arenas"
+layer = "core"
+name = "Heap shares per container, charging each call, restart on spill"
+status = "tested"
+evidence = "guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build"
+files = ["guest/rt.rs", "guest/heap.sh", "src/pages.rs"]
+relies = ["heapres"]
+
+[[component]]
 id = "nopanic"
 layer = "core"
-name = "No panic after boot: every panic site proven unreachable, library-internal or out of heap"
+name = "No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart)"
 status = "binary"
 evidence = "tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md"
 files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
-relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue"]
+relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas"]
 
 [[component]]
 id = "shootdown"

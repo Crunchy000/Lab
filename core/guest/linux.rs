@@ -98,6 +98,12 @@ impl Proc {
         Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
     }
 
+    /// What a process holds between its end and its restart: nothing of its
+    /// old files, sockets or arguments.
+    pub fn stopped(owner: u8) -> Proc {
+        Proc { is_netd: false, mm: crate::vmem::Mm::new(0), rng: 1, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new() }
+    }
+
     /// The value of an argument written `name=value` (the container manager's
     /// settings travel on the command line).
     /// The TCP and UDP ports this process may bind, if it is restricted.

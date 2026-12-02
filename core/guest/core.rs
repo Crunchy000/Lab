@@ -54,6 +54,8 @@ pub mod mmu;
 pub mod net;
 #[path = "../src/files.rs"]
 pub mod files;
+#[path = "../src/pages.rs"]
+pub mod pages;
 #[path = "../src/netown.rs"]
 pub mod netown;
 #[path = "../src/netd_msg.rs"]
@@ -106,6 +108,9 @@ const CMDLINE: usize = 0x46ff_0000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
 /// CPU time at EL0 without a syscall before a process counts as hung.
 const WATCHDOG_US: u64 = 3_000_000;
+/// The core's own share of the heap after boot (on top of what boot used):
+/// its tables, messages and the work it does for no container in particular.
+const CORE_HEAP: usize = 4 << 20;
 /// Scheduler tick: also the preemption slice (10 ms).
 const TICK_HZ: u64 = 100;
 
@@ -602,6 +607,17 @@ fn parse_image(k: usize) -> Result<Image, String> {
 
 /// Process `k`'s argv and, if given, the TCP ports it may bind
 /// (`net=8080,8081` as the first word). Staged text, NUL-terminated.
+/// A `heap=<KiB>` on process `k`'s command line: a smaller share of the
+/// core's heap than the even split.
+fn heap_kib(k: usize) -> Option<usize> {
+    if k >= MAX_PROCS {
+        return None;
+    }
+    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
+    let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok())?;
+    text.split_whitespace().find_map(|w| w.strip_prefix("heap=")?.parse().ok())
+}
+
 fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
     let mut words: Vec<String> = Vec::new();
     let mut ports = None;
@@ -612,6 +628,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
+                _ if w.starts_with("heap=") => {} // read by `heap_kib`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -759,6 +776,9 @@ struct Process {
     /// come off them before its memory is wiped or released.
     ending: Option<End>,
     done: bool,
+    /// Ended after using up its heap share, and waiting for the blocks it
+    /// took from its reserve segment to be freed before it restarts.
+    heap_wait: bool,
     /// Fuzz build only: coverage and the last call (`fuzz.rs`).
     #[cfg(feature = "fuzz")]
     fz: fuzz::ProcFuzz,
@@ -951,6 +971,11 @@ impl Core {
                 p.proc.teardown(net);
                 if self.procs.iter().all(|p| p.done || p.proc.is_netd) {
                     let (i, o) = self.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
+                    println!(
+                        "core: heap: the most one call allocated was {} KiB (reserve segment {} KiB)",
+                        rt::op_peak() >> 10,
+                        rt::HEAP_SEG >> 10
+                    );
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
                 }
@@ -986,15 +1011,47 @@ impl Core {
         println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
         p.last_fault = why;
         p.proc.teardown(&mut self.net);
+        // Its files, sockets and tables go back to the heap now.
+        p.proc = linux::Proc::stopped(k as u8);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
         self.chunks.release_owner(k as u8);
+        self.reload(k);
+    }
+
+    /// Restart the containers waiting for their reserve segment, if it is
+    /// empty now.
+    fn retry_heap_waits(&mut self) {
+        for k in 0..self.procs.len() {
+            if self.procs.get(k).is_some_and(|p| p.heap_wait) {
+                self.reload(k);
+            }
+        }
+    }
+
+    /// Load container `k` again and start it. Only once its reserve segment
+    /// is empty (`rt::reserve_clear`): until then it waits (`heap_wait`, retried
+    /// by the scheduler), so every run starts with a whole segment.
+    fn reload(&mut self, k: usize) {
+        let tag = self.tag(k);
+        let Some(p) = self.procs.get_mut(k) else { return };
+        if !rt::reserve_clear(k) {
+            if !p.heap_wait {
+                println!("core: {tag} waits for the heap it borrowed to be freed before it restarts");
+            }
+            p.heap_wait = true;
+            return;
+        }
+        p.heap_wait = false;
+        let prev = rt::op_begin(k);
         let loaded = if activate(k) {
             open_window(k);
             if claim_region(&mut self.chunks, k) { load_app(k, &p.image) } else { None }
         } else {
             None
         };
+        // A start that does not fit its own share is not a start.
+        let loaded = if rt::op_end(prev) { None } else { loaded };
         let started = match loaded {
             Some((c, proc)) => {
                 p.proc = proc;
@@ -1004,6 +1061,7 @@ impl Core {
         };
         let Some(p) = self.procs.get_mut(k) else { return };
         if !started {
+            p.proc = linux::Proc::stopped(k as u8);
             println!("FAIL  core: {tag} could not be restarted; it stays stopped");
             p.done = true;
             self.cores.release_owner(k as u8);
@@ -1291,13 +1349,37 @@ extern "C" fn guest_main() -> ! {
         }
         println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
     }
+    // The core's own tables, before the heap is split (the chunk table alone
+    // is several MiB).
+    let chunks = chunks::ChunkTable::new();
+    let threads = threads::ThreadTable::new();
+    let tinfo = alloc::vec![TINFO0; MAX_THREADS];
+    // Split the heap: the core keeps what it has used and CORE_HEAP more,
+    // then the reserve, then one share per container (`rt::partition`).
+    if !rt::partition(CORE_HEAP, arch::core_id) {
+        fatal("the heap is too small to give each container its share");
+    }
+    for k in 0..nproc {
+        if let Some(kib) = heap_kib(k) {
+            if rt::limit(k, kib.saturating_mul(1024)) {
+                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (heap=)");
+            }
+        }
+    }
+    let shares = rt::arena_use();
+    println!(
+        "ok    heap: each container has its own {} KiB share of the core's heap, the core {} KiB, plus a {} KiB reserve segment each (verified)",
+        shares[0].1 >> 10,
+        shares[rt::CORE].1 >> 10,
+        rt::HEAP_SEG >> 10
+    );
     let mut core = Core {
         net,
         procs: Vec::new(),
         cores: cores::CoreTable::new(),
-        chunks: chunks::ChunkTable::new(),
-        threads: threads::ThreadTable::new(),
-        tinfo: alloc::vec![TINFO0; MAX_THREADS],
+        chunks,
+        threads,
+        tinfo,
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -1307,7 +1389,12 @@ extern "C" fn guest_main() -> ! {
         if !claim_region(&mut core.chunks, k) {
             fatal("a process's memory chunks are taken");
         }
-        let Some((c, proc)) = load_app(k, &image) else { fatal("a process image does not fit its window") };
+        let prev = rt::op_begin(k);
+        let loaded = load_app(k, &image);
+        if rt::op_end(prev) {
+            fatal("a process's start does not fit its share of the heap");
+        }
+        let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         let is_netd = proc.is_netd;
         core.procs.push(Process {
@@ -1318,6 +1405,7 @@ extern "C" fn guest_main() -> ! {
             pid: 0,
             ending: None,
             done: false,
+            heap_wait: false,
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });
@@ -1402,6 +1490,9 @@ fn run(c: usize) -> ! {
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
     loop {
+        if g.procs.iter().any(|p| p.heap_wait) {
+            g.retry_heap_waits();
+        }
         let Some(i) = g.pick(c, cur) else {
             g.unlocked(|| {
                 nap(c);
@@ -1476,10 +1567,14 @@ fn run(c: usize) -> ! {
         }
         let x = ctx(i).x;
         let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
+        // The call works for container k: what it allocates comes from k's
+        // share of the heap (`rt::op_begin`, `src/heap.rs`).
+        let prev = rt::op_begin(k);
         let next = if esr & 0xffff == 0 {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
             if let Some(r) = core.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, x[8], a)) {
+                rt::op_end(prev);
                 ctx(i).x[0] = r as u64;
                 core.threads.park(i, c);
                 continue;
@@ -1530,6 +1625,14 @@ fn run(c: usize) -> ! {
                 None => TNext::Ret(EFAULT),
             }
         };
+        if rt::op_end(prev) {
+            // Its share ran out and the call finished on its reserve segment:
+            // it ends now and restarts once that segment is free again.
+            core.fail(i, c, End::Restart(String::from("used up its share of the core's heap")));
+            wake_others(c);
+            cur = after;
+            continue;
+        }
         if !matches!(next, TNext::Retry) {
             wake_others(c);
         }

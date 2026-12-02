@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("fill") {
+        fill();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -101,4 +104,22 @@ fn main() {
     }
     println!("core heap ok: a write of 8 MiB moved {n} bytes; 24 rounds of a 4 MiB file grown, shrunk and deleted");
     std::process::exit(0)
+}
+
+/// `hello fill`: write files until the filesystem refuses, then delete them
+/// and start over, forever. Under a small `heap=` share the core runs out of
+/// this container's share long before the 8 MiB overlay limit (guest/heap.sh).
+fn fill() -> ! {
+    let chunk = vec![0x5au8; 256 << 10];
+    println!("fill: writing files until something gives");
+    loop {
+        let mut n = 0;
+        while std::fs::write(format!("/f{n}"), &chunk).is_ok() {
+            n += 1;
+        }
+        println!("fill: {n} files of 256 KiB, then refused");
+        for i in 0..n {
+            let _ = std::fs::remove_file(format!("/f{i}"));
+        }
+    }
 }

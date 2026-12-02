@@ -18,8 +18,9 @@
 //!   W^X, PXN on every app page, the installed level-3 tables equal to the
 //!   verified page map: this checks the trusted `install` glue), the tables
 //!   above them unchanged since boot, the saved SPSR (EL0t only), chunk and
-//!   core ownership, and that every TCP/UDP port in use belongs to a live
-//!   process allowed to hold it. A violation stops the machine with the last
+//!   core ownership, that every TCP/UDP port in use belongs to a live
+//!   process allowed to hold it, and that no call has allocated more than a
+//!   heap reserve segment (what `src/heap.rs` assumes). A violation stops the machine with the last
 //!   call that ran, so it can be replayed. The checks can be turned off at
 //!   run time (`FUZZ_CTL`) to measure without them.
 //!
@@ -363,6 +364,12 @@ pub fn after_trap(core: &crate::Core, k: usize, i: usize, c: usize) {
         // process, the tables above and ownership every `SWEEP_US`.
         if core.procs[k].fz.on() {
             check_pages(k, false)?;
+        }
+        // What the heap budget assumes (src/heap.rs): no call allocates more
+        // than a reserve segment.
+        let peak = crate::rt::op_peak();
+        if peak > crate::rt::HEAP_SEG {
+            return Err(alloc::format!("one call allocated {peak} bytes, more than a reserve segment ({})", crate::rt::HEAP_SEG));
         }
         let now = arch::now_us();
         if now - LAST_SWEEP.load(Ordering::Relaxed) >= SWEEP_US {

@@ -128,22 +128,60 @@ impl<T> Drop for Guard<'_, T> {
 
 // ------------------------------------------------------------------ heap ----
 
-/// Size-class allocator over `arch::HEAP`: blocks of 16 B .. 64 KiB are
-/// recycled through one free list per power-of-two class. Anything larger
-/// (an overlay file's bytes, a process image) is a whole number of 64 KiB
+/// The verified reserve (`src/heap.rs`): which container's segment a spilled
+/// block comes from, and that segments never overlap.
+#[path = "../src/heap.rs"]
+#[allow(dead_code)]
+mod heap;
+
+/// The global allocator over `arch::HEAP`.
+///
+/// Until `partition` is called (only the isolation core calls it, first
+/// thing at boot) the whole heap is one arena. After it, the heap is one
+/// arena per container, one for the core, and the verified reserve
+/// (`src/heap.rs`). Each allocation comes from the arena of whoever the core
+/// is working for on this CPU (`op_begin`); if that arena cannot serve it,
+/// from that container's segment of the reserve, and the container is marked
+/// as having spilled (`op_end` tells the core, which restarts it).
+///
+/// Inside an arena: blocks of 16 B .. 64 KiB are recycled through one free
+/// list per power-of-two class. Anything larger is a whole number of 64 KiB
 /// units: freed ones go on an address-ordered list where neighbours merge,
-/// and a free block at the top gives its space back to the bump pointer, so
-/// growing, shrinking and deleting large blocks does not leak.
+/// and a free block at the top gives its space back to the bump pointer.
 pub struct Heap {
     lock: SpinLock,
     inner: UnsafeCell<HeapInner>,
 }
 
-struct HeapInner {
+struct Arena {
+    lo: usize,
+    hi: usize,
     next: usize,
     free: [usize; CLASSES],
     /// First free large block (0: none); each starts with `[size, next]`.
     large: usize,
+}
+
+/// Contexts: 0..CORE are the containers, CORE is the core itself.
+pub const ARENAS: usize = heap::SEGS;
+pub const CORE: usize = ARENAS - 1;
+/// Bytes per reserve segment: the most one call may take from it.
+pub const HEAP_SEG: usize = heap::SEG;
+/// Per-CPU context slots (at least the core's `MAX_CORES`).
+const CPUS: usize = 8;
+
+struct HeapInner {
+    arenas: [Arena; ARENAS],
+    reserve: heap::Reserve,
+    /// Where the reserve starts (0 until `partition`).
+    rbase: usize,
+    /// Which CPU is asking (set by `partition`; until then everything is the core's).
+    who: Option<fn() -> usize>,
+    ctx: [usize; CPUS],
+    spilled: [bool; ARENAS],
+    /// Bytes allocated in each context's current call, and the most any call took.
+    op: [usize; ARENAS],
+    peak: usize,
 }
 
 /// Large blocks are multiples of this, aligned to it.
@@ -162,10 +200,32 @@ fn class(l: &Layout) -> Option<usize> {
     (0..CLASSES).find(|&c| size <= (1usize << MIN_SHIFT) << c)
 }
 
+/// `size` rounded up to whole large units.
+fn large_size(size: usize) -> Option<usize> {
+    Some(size.checked_add(LARGE - 1)? & !(LARGE - 1)).filter(|&n| n > 0)
+}
+
+fn round_up(x: usize, a: usize) -> Option<usize> {
+    Some(x.checked_add(a - 1)? & !(a - 1))
+}
+
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         self.lock.lock();
-        let p = self.alloc_locked(l);
+        let h = &mut *self.inner.get();
+        let a = h.current();
+        let mut p = h.arenas[a].alloc(l);
+        if p.is_null() && h.rbase != 0 && l.align() <= heap::SEG {
+            // The verified reserve: this context's own segment.
+            if let Some(off) = h.reserve.alloc(a, l.size().max(1), l.align()) {
+                p = heap::seg_addr(h.rbase, a, off, l.size().max(1)) as *mut u8;
+                h.spilled[a] = true;
+            }
+        }
+        if !p.is_null() && a < CORE {
+            h.op[a] = h.op[a].saturating_add(l.size());
+            h.peak = h.peak.max(h.op[a]);
+        }
         self.lock.unlock();
         p
     }
@@ -173,33 +233,40 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         self.lock.lock();
         let h = &mut *self.inner.get();
-        match class(&l) {
-            Some(c) => {
-                *(p as *mut usize) = h.free[c];
-                h.free[c] = p as usize;
-            }
-            None if l.align() <= LARGE => {
-                if let Some(n) = large_size(l.size()) {
-                    h.free_large(p as usize, n);
+        let a = p as usize;
+        match (h.rbase != 0).then(|| heap::seg_of(h.rbase, a)).flatten() {
+            Some(s) => h.reserve.free(s),
+            None => {
+                if let Some(ar) = h.arenas.iter_mut().find(|ar| ar.lo <= a && a < ar.hi) {
+                    ar.dealloc(a, l);
                 }
             }
-            None => {} // over-aligned: never made by the core
         }
         self.lock.unlock();
     }
 }
 
-impl Heap {
-    unsafe fn alloc_locked(&self, l: Layout) -> *mut u8 {
-        let h = &mut *self.inner.get();
-        if h.next == 0 {
-            h.next = arch::HEAP.0;
+impl HeapInner {
+    /// Whose arena this CPU allocates from.
+    fn current(&self) -> usize {
+        match self.who {
+            Some(f) => self.ctx.get(f() % CPUS).copied().unwrap_or(CORE).min(CORE),
+            None => CORE,
         }
+    }
+}
+
+impl Arena {
+    const fn new(lo: usize, hi: usize) -> Arena {
+        Arena { lo, hi, next: lo, free: [0; CLASSES], large: 0 }
+    }
+
+    unsafe fn alloc(&mut self, l: Layout) -> *mut u8 {
         let (size, align) = match class(&l) {
             Some(c) => {
-                if h.free[c] != 0 {
-                    let p = h.free[c];
-                    h.free[c] = *(p as *const usize);
+                if self.free[c] != 0 {
+                    let p = self.free[c];
+                    self.free[c] = *(p as *const usize);
                     return p as *mut u8;
                 }
                 // Class blocks are naturally aligned to their size.
@@ -208,7 +275,7 @@ impl Heap {
             }
             None if l.align() <= LARGE => {
                 let Some(n) = large_size(l.size()) else { return core::ptr::null_mut() };
-                if let Some(p) = h.take_large(n) {
+                if let Some(p) = self.take_large(n) {
                     return p as *mut u8;
                 }
                 (n, LARGE)
@@ -216,26 +283,31 @@ impl Heap {
             None => (l.size(), l.align()),
         };
         // `align` is a power of two (`Layout` guarantees it).
-        let mask = align.wrapping_sub(1);
-        let Some(start) = h.next.checked_add(mask).map(|a| a & !mask) else {
-            return core::ptr::null_mut();
-        };
+        let Some(start) = round_up(self.next, align) else { return core::ptr::null_mut() };
         match start.checked_add(size) {
-            Some(end) if end <= arch::HEAP.1 => {
-                h.next = end;
+            Some(end) if end <= self.hi => {
+                self.next = end;
                 start as *mut u8
             }
             _ => core::ptr::null_mut(),
         }
     }
-}
 
-/// `size` rounded up to whole large units.
-fn large_size(size: usize) -> Option<usize> {
-    Some(size.checked_add(LARGE - 1)? & !(LARGE - 1)).filter(|&n| n > 0)
-}
+    unsafe fn dealloc(&mut self, p: usize, l: Layout) {
+        match class(&l) {
+            Some(c) => {
+                *(p as *mut usize) = self.free[c];
+                self.free[c] = p;
+            }
+            None if l.align() <= LARGE => {
+                if let Some(n) = large_size(l.size()) {
+                    self.free_large(p, n);
+                }
+            }
+            None => {} // over-aligned: never made by the core
+        }
+    }
 
-impl HeapInner {
     /// First fit from the free large blocks; the rest of a bigger block stays free.
     unsafe fn take_large(&mut self, n: usize) -> Option<usize> {
         let mut prev: *mut usize = &mut self.large;
@@ -304,7 +376,143 @@ impl HeapInner {
 }
 
 #[global_allocator]
-static HEAP: Heap = Heap { lock: SpinLock::new(), inner: UnsafeCell::new(HeapInner { next: 0, free: [0; CLASSES], large: 0 }) };
+static HEAP: Heap = Heap {
+    lock: SpinLock::new(),
+    inner: UnsafeCell::new(HeapInner {
+        arenas: [
+            Arena::new(0, 0),
+            Arena::new(0, 0),
+            Arena::new(0, 0),
+            Arena::new(0, 0),
+            Arena::new(arch::HEAP.0, arch::HEAP.1),
+        ],
+        reserve: heap::Reserve::new(),
+        rbase: 0,
+        who: None,
+        ctx: [CORE; CPUS],
+        spilled: [false; ARENAS],
+        op: [0; ARENAS],
+        peak: 0,
+    }),
+};
+
+fn with_heap<R>(f: impl FnOnce(&mut HeapInner) -> R) -> R {
+    HEAP.lock.lock();
+    // SAFETY: under the heap's lock.
+    let r = f(unsafe { &mut *HEAP.inner.get() });
+    HEAP.lock.unlock();
+    r
+}
+
+/// Split the heap (isolation core only, at boot): the core keeps what it has
+/// used plus `core_bytes`, then the reserve, then the rest in equal arenas,
+/// one per container. `who` says which CPU is running. False (nothing
+/// changed) if it does not fit.
+pub fn partition(core_bytes: usize, who: fn() -> usize) -> bool {
+    with_heap(|h| {
+        let c = &h.arenas[CORE];
+        let Some(core_end) = round_up(c.next, LARGE).and_then(|e| e.checked_add(core_bytes)) else { return false };
+        let Some(rend) = (heap::SEGS * heap::SEG).checked_add(core_end) else { return false };
+        let Some(first) = round_up(rend, LARGE) else { return false };
+        if first >= arch::HEAP.1 {
+            return false;
+        }
+        let each = ((arch::HEAP.1 - first) / CORE) & !(LARGE - 1);
+        if each == 0 {
+            return false;
+        }
+        h.arenas[CORE].hi = core_end;
+        for k in 0..CORE {
+            let lo = first + k * each;
+            h.arenas[k] = Arena::new(lo, lo + each);
+        }
+        h.rbase = core_end;
+        h.who = Some(who);
+        true
+    })
+}
+
+/// Shrink container `a`'s arena to at most `bytes` (its command line's
+/// `heap=`, in KiB): the rest of its share goes unused. False if it has
+/// already used more.
+pub fn limit(a: usize, bytes: usize) -> bool {
+    with_heap(|h| {
+        let Some(ar) = h.arenas.get_mut(a) else { return false };
+        let Some(hi) = round_up(bytes, LARGE).and_then(|b| ar.lo.checked_add(b)) else { return false };
+        if a >= CORE || hi < ar.next || hi > ar.hi {
+            return false;
+        }
+        ar.hi = hi;
+        true
+    })
+}
+
+/// Start a call on behalf of context `a` (a container, or `CORE`): this
+/// CPU's allocations go to its arena until `op_end`. Returns the previous
+/// context, for `op_end`.
+pub fn op_begin(a: usize) -> usize {
+    with_heap(|h| {
+        let a = a.min(CORE);
+        let cpu = h.who.map_or(0, |f| f() % CPUS);
+        let prev = h.ctx.get(cpu).copied().unwrap_or(CORE);
+        if let Some(x) = h.ctx.get_mut(cpu) {
+            *x = a;
+        }
+        if let Some(o) = h.op.get_mut(a) {
+            *o = 0;
+        }
+        prev
+    })
+}
+
+/// End the call: back to context `prev`. True if the call's context took
+/// memory from the reserve (its arena ran out): the core then restarts it.
+pub fn op_end(prev: usize) -> bool {
+    with_heap(|h| {
+        let cpu = h.who.map_or(0, |f| f() % CPUS);
+        let a = h.ctx.get(cpu).copied().unwrap_or(CORE);
+        if let Some(x) = h.ctx.get_mut(cpu) {
+            *x = prev.min(CORE);
+        }
+        h.spilled.get(a).copied().unwrap_or(false)
+    })
+}
+
+/// Container `a`'s segment of the reserve is empty again: it may start
+/// afresh (`heap::Reserve::is_empty`), and its spill mark is cleared.
+pub fn reserve_clear(a: usize) -> bool {
+    with_heap(|h| {
+        if a >= ARENAS || !h.reserve.is_empty(a) {
+            return false;
+        }
+        if let Some(s) = h.spilled.get_mut(a) {
+            *s = false;
+        }
+        true
+    })
+}
+
+/// Bytes allocated so far in context `a`'s current call.
+pub fn op_bytes(a: usize) -> usize {
+    with_heap(|h| h.op.get(a).copied().unwrap_or(0))
+}
+
+/// The most any single call of a container has allocated so far, in bytes
+/// (counting every allocation, not net of frees).
+pub fn op_peak() -> usize {
+    with_heap(|h| h.peak)
+}
+
+/// Bytes in use (bump) and size of each arena.
+pub fn arena_use() -> [(usize, usize); ARENAS] {
+    with_heap(|h| {
+        let mut r = [(0, 0); ARENAS];
+        for (x, a) in r.iter_mut().zip(h.arenas.iter()) {
+            *x = (a.next.saturating_sub(a.lo), a.hi.saturating_sub(a.lo));
+        }
+        r
+    })
+}
 
 // ------------------------------------------------------------ console -----
 

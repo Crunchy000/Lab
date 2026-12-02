@@ -103,6 +103,9 @@ jobs:
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
 
+      - name: One container using up its heap share is restarted alone (4 cores)
+        run: QEMU_SMP=4 guest/heap.sh
+
       - name: One process per core (4 cores) - web app and netd each on their own core
         run: QEMU_SMP=4 guest/web.sh
 

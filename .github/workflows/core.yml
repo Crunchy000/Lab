@@ -124,6 +124,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: Host fuzz targets (30 s each)
         run: FUZZ_SECS=30 fuzz/run.sh
+      - name: One container using up its heap share is restarted alone; the others keep serving
+        run: guest/heap.sh
       - name: A Linux process cannot reach the raw device through the native ABI
         run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
       - name: System-call fuzzing inside a container, canary container alongside (2 min)

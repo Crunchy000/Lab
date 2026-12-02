@@ -19,6 +19,8 @@ pub mod net;
 pub mod policy;
 pub mod netown;
 pub mod files;
+pub mod pages;
+pub mod heap;
 pub mod slots;
 pub mod cores;
 pub mod threads;

@@ -138,6 +138,18 @@ pub struct Vfs {
 }
 
 impl Vfs {
+    /// A filesystem with nothing in it, which allocates nothing: what a
+    /// stopped process holds while it waits to be restarted.
+    pub fn empty() -> Vfs {
+        Vfs {
+            base: Base { files: BTreeMap::new(), dirs: BTreeSet::new() },
+            over: BTreeMap::new(),
+            odirs: BTreeSet::new(),
+            gone: BTreeSet::new(),
+            store: Store::new(),
+        }
+    }
+
     pub fn new() -> Vfs {
         Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::new() }
     }
