@@ -69,3 +69,38 @@ jobs:
         run: python3 tests/asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: Prove the MMU enable, TTBR0 switch and TLB invalidation routines
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
+
+  tlb:
+    # The cross-core TLB shootdown, checked against Arm's VMSA memory model.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore herd7
+        id: herd-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: herd-tree
+          key: herd-49f05b55a2c47977fff9427fd1bf4e8ec36cb1fe
+      - name: Build herd7 (herdtools7, pinned)
+        if: steps.herd-cache.outputs.cache-hit != 'true'
+        working-directory: .
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ocaml-nox ocaml-dune menhir libmenhir-ocaml-dev libzarith-ocaml-dev liblogs-ocaml-dev
+          git clone -q https://github.com/herd/herdtools7.git herd-tree
+          cd herd-tree && git checkout -q 49f05b55a2c47977fff9427fd1bf4e8ec36cb1fe
+          make Version.ml && dune build --profile release herd/herd.exe
+      - name: Save herd7
+        if: steps.herd-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: herd-tree
+          key: herd-49f05b55a2c47977fff9427fd1bf4e8ec36cb1fe
+      - name: Shootdown litmus tests (stop, reuse, write)
+        run: |
+          export HERD="$GITHUB_WORKSPACE/herd-tree/_build/default/herd/herd.exe" HERD_LIBDIR="$GITHUB_WORKSPACE/herd-tree/herd/libdir"
+          python3 tests/tlb_litmus.py --mutants --keep litmus-out
