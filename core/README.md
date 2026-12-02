@@ -41,11 +41,13 @@ only read the other side's half:
 | `src/threads.rs` | ~560 | **Verified** thread table: one thread per core, placed only where the core table allows; futex wakes stay inside a container; a killed container's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
+| `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
+| `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
 | `src/hw.rs` | ~1200 | **Trusted** boundary: typed access to shared memory and registers, with specs, plus the two `Bus` transports (guest MMIO and host qtest) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 144 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 157 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -113,11 +115,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 348  errors: 0`.
+Result: `verified: 421  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 144 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 157 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -355,6 +357,11 @@ cross on syscalls, and the core copies them.
   confused deputy), whatever the app passes. That includes lengths that wrap
   the address space, buffers that straddle the region's end, and pointers
   into the core, the DMA region or device memory.
+* **Memory syscalls and syscall structures (`vmem.rs`, `abi.rs`).** The
+  memory calls are verified whole and every structure an app passes in memory
+  is decoded by verified code, so for any register values an app can pass
+  they cannot overflow, wrap, index out of bounds or panic, which would stop
+  every container. See [ASSURANCE.md](ASSURANCE.md).
 
 **What the core does (unverified)**
 

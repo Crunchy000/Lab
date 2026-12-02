@@ -4,8 +4,10 @@
 //!
 //! Unverified dispatch over verified checks: every pointer the app passes is
 //! read or written only through `sys::read_user`, `sys::write_user` and
-//! `sys::clear_user`, which refuse anything outside the app region. `mmap`
-//! and `brk` hand out memory from inside that region only, through the
+//! `sys::clear_user`, which refuse anything outside the app region. The
+//! memory calls (brk, mmap, munmap, mremap, mprotect, madvise) are verified
+//! whole in `vmem.rs`: no panic or wraparound for any arguments, and memory
+//! handed out only from the brk heap and the mmap area, through the
 //! process's verified page map (`mmu.rs`).
 //!
 //! Supported (everything else returns ENOSYS, and the first use of each is
@@ -25,7 +27,7 @@ use alloc::vec::Vec;
 
 use crate::netstack::NetStack;
 use crate::sock::Fds;
-use crate::{arch, sys};
+use crate::{abi, arch, sys};
 
 pub const ENOENT: i64 = 2;
 pub const EBADF: i64 = 9;
@@ -37,52 +39,32 @@ pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
 pub const ETIMEDOUT: i64 = 110;
 
-/// App memory map (everything inside mmu::APP_START..APP_END):
-///
-///   0x4800_0000  image (musl static ELF, loaded here by the core)
-///   0x4900_0000  brk heap  .. 0x4a00_0000
-///   0x4a00_0000  mmap area .. 0x4be0_0000
-///   0x4bef_f000  stack     .. 0x4bff_f000 (grows down)
-pub const BRK_BASE_MIN: u64 = 0x4900_0000;
-pub const BRK_LIMIT: u64 = 0x4a00_0000;
-pub const MMAP_START: u64 = 0x4a00_0000;
-pub const MMAP_LIMIT: u64 = 0x4be0_0000;
-pub const STACK_TOP: u64 = 0x4bff_f000;
-/// The stack is mapped read-write from here to `STACK_TOP` (1 MiB).
-pub const STACK_BOTTOM: u64 = 0x4bef_f000;
-const PAGE: u64 = 4096;
-const MMAP_PAGES: usize = ((MMAP_LIMIT - MMAP_START) / PAGE) as usize;
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 2;
-const PROT_EXEC: u64 = 4;
-const EACCES: i64 = 13;
+pub use crate::vmem::{BRK_BASE_MIN, BRK_LIMIT, MMAP_LIMIT, MMAP_START, PAGE, STACK_BOTTOM, STACK_TOP};
 
-/// The page permission for `prot`: there is no writable-and-executable page (W^X).
-fn prot_perm(prot: u64) -> Result<u8, i64> {
-    Ok(match (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0, prot & PROT_READ != 0) {
-        (true, true, _) => return Err(-EACCES),
-        (true, false, _) => crate::mmu::P_RW,
-        (false, true, _) => crate::mmu::P_RX,
-        (false, false, true) => crate::mmu::P_R,
-        (false, false, false) => crate::mmu::P_NONE,
-    })
-}
+/// The current process's address space, for the verified memory handlers
+/// (`vmem.rs`). Trusted: each method forwards to the core or to the verified
+/// user-copy functions, which check the range again.
+struct Cur;
 
-/// Map `[addr, addr + len)` (page-aligned) with `perm`, reading as zeros:
-/// mapped read-write and wiped first, then given its permission.
-fn map_zeroed(addr: u64, len: u64, perm: u8) -> bool {
-    crate::set_pages(addr, len, crate::mmu::P_RW);
-    if !sys::clear_user(crate::cur_pm(), addr, len) {
-        return false;
+impl crate::vmem::Space for Cur {
+    fn set_pages(&mut self, addr: u64, len: u64, perm: u8) {
+        crate::set_pages(addr, len, perm)
     }
-    if perm != crate::mmu::P_RW {
-        crate::set_pages(addr, len, perm);
-    }
-    true
-}
 
-fn page_up(x: u64) -> u64 {
-    (x + PAGE - 1) & !(PAGE - 1)
+    fn page_perm(&self, addr: u64) -> u8 {
+        crate::page_perm(addr)
+    }
+
+    fn clear(&mut self, addr: u64, len: u64) -> bool {
+        sys::clear_user(crate::cur_pm(), addr, len)
+    }
+
+    fn copy(&mut self, dst: u64, src: u64, len: u64) -> bool {
+        match sys::read_user(crate::cur_pm(), src, len) {
+            Some(v) => sys::write_user(crate::cur_pm(), dst, len, &v),
+            None => false,
+        }
+    }
 }
 
 pub enum Out {
@@ -100,11 +82,8 @@ pub const YIELD: i64 = i64::MIN;
 pub struct Proc {
     /// This process is the TCP server (`netd`): it may call the core's two netd calls.
     pub is_netd: bool,
-    brk_start: u64,
-    brk: u64,
-    /// Pages of the mmap area handed out by `mmap` (whatever their
-    /// permission, `PROT_NONE` included), so they are not handed out twice.
-    reserved: Vec<bool>,
+    /// The brk heap and the mmap area (verified, `vmem.rs`).
+    mm: crate::vmem::Mm,
     rng: u64,
     seen_unknown: Vec<u64>,
     fds: Fds,
@@ -115,9 +94,8 @@ impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind.
     pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, owner: u8) -> Proc {
-        let brk_start = page_up(image_end).max(BRK_BASE_MIN);
         let is_netd = args.first().is_some_and(|a| a == "netd");
-        Proc { is_netd, brk_start, brk: brk_start, reserved: alloc::vec![false; MMAP_PAGES], rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
     }
 
     /// The value of an argument written `name=value` (the container manager's
@@ -214,12 +192,13 @@ impl Proc {
             129 | 130 | 131 => return Out::Exit(134), // kill/tkill/tgkill: abort() raising SIGABRT on itself
             174 | 175 | 176 | 177 => 0, // getuid, geteuid, getgid, getegid
             // ----------------------------------------------------- memory --
-            214 => self.brk(a[0]),
-            222 => self.mmap(a[0], a[1], a[2], a[3], a[4]),
-            215 => self.munmap(a[0], a[1]),
-            216 => self.mremap(a[0], a[1], a[2], a[3]),
-            226 => self.mprotect(a[0], a[1], a[2]),
-            233 => self.madvise(a[0], a[1], a[2]),
+            // Memory: verified handlers (vmem.rs), no panic or wraparound for any arguments.
+            214 => self.mm.brk(&mut Cur, a[0]),
+            222 => self.mm.mmap(&mut Cur, a[1], a[2], a[3], a[4]),
+            215 => self.mm.munmap(&mut Cur, a[0], a[1]),
+            216 => self.mm.mremap(&mut Cur, a[0], a[1], a[2], a[3]),
+            226 => self.mm.mprotect(&mut Cur, a[0], a[1], a[2]),
+            233 => self.mm.madvise(&mut Cur, a[0], a[1], a[2]),
             // ----------------------------------------------------- stdio ---
             64 if a[0] > 2 => self.fds.write(net, a[0] as i64, a[1], a[2], false),
             64 => self.write(a[0], a[1], a[2]),
@@ -304,187 +283,6 @@ impl Proc {
         if r == YIELD { Out::Yield } else { Out::Ret(r) }
     }
 
-    // ------------------------------------------------------------ memory ---
-
-    fn brk(&mut self, addr: u64) -> i64 {
-        if addr < self.brk_start || addr > BRK_LIMIT {
-            return self.brk as i64;
-        }
-        let (old_top, new_top) = (page_up(self.brk), page_up(addr));
-        if new_top > old_top && !map_zeroed(old_top, new_top - old_top, crate::mmu::P_RW) {
-            return self.brk as i64;
-        }
-        if addr > self.brk {
-            // Growing inside the last page: those bytes must read as zero too.
-            let end = addr.min(old_top);
-            if end > self.brk && !sys::clear_user(crate::cur_pm(), self.brk, end - self.brk) {
-                return self.brk as i64;
-            }
-        }
-        if new_top < old_top {
-            crate::set_pages(new_top, old_top - new_top, crate::mmu::P_NONE);
-        }
-        self.brk = addr;
-        self.brk as i64
-    }
-
-    /// Index in `reserved` of the mmap-area page at `addr`.
-    fn slot(addr: u64) -> usize {
-        ((addr - MMAP_START) / PAGE) as usize
-    }
-
-    /// Is `[addr, addr + len)` page-aligned and inside the mmap area?
-    fn in_mmap_area(addr: u64, len: u64) -> bool {
-        // `addr <= MMAP_LIMIT` first: without it the subtraction wraps for an
-        // address above the area and a huge range passes (found by fuzz.sh).
-        addr % PAGE == 0 && len % PAGE == 0 && addr >= MMAP_START && addr <= MMAP_LIMIT && len <= MMAP_LIMIT - addr
-    }
-
-    /// First run of `n` free pages in the mmap area.
-    fn find_free(&self, n: usize) -> Option<usize> {
-        let mut run = 0;
-        for (i, &r) in self.reserved.iter().enumerate() {
-            run = if r { 0 } else { run + 1 };
-            if run == n {
-                return Some(i + 1 - n);
-            }
-        }
-        None
-    }
-
-    fn mmap(&mut self, _hint: u64, len: u64, prot: u64, flags: u64, fd: u64) -> i64 {
-        const MAP_PRIVATE: u64 = 0x02;
-        const MAP_FIXED: u64 = 0x10;
-        const MAP_ANONYMOUS: u64 = 0x20;
-        if len == 0 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 || fd as i64 != -1 {
-            return -EINVAL; // no files: anonymous private memory only
-        }
-        if flags & MAP_FIXED != 0 {
-            return -ENOMEM;
-        }
-        let perm = match prot_perm(prot) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if len > MMAP_LIMIT - MMAP_START {
-            return -ENOMEM;
-        }
-        let len = page_up(len);
-        let n = (len / PAGE) as usize;
-        let Some(i) = self.find_free(n) else { return -ENOMEM };
-        let addr = MMAP_START + i as u64 * PAGE;
-        if !map_zeroed(addr, len, perm) {
-            return -ENOMEM;
-        }
-        self.reserved[i..i + n].iter_mut().for_each(|r| *r = true);
-        addr as i64
-    }
-
-    fn munmap(&mut self, addr: u64, len: u64) -> i64 {
-        let len = page_up(len);
-        if len == 0 || !Self::in_mmap_area(addr, len) {
-            return -EINVAL;
-        }
-        crate::set_pages(addr, len, crate::mmu::P_NONE);
-        let i = Self::slot(addr);
-        self.reserved[i..i + (len / PAGE) as usize].iter_mut().for_each(|r| *r = false);
-        0
-    }
-
-    /// Change the permission of pages the process has: its mmap'd pages
-    /// (`PROT_NONE` ones too) or any page that is mapped. Never W and X at once.
-    fn mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
-        let len = page_up(len);
-        if addr % PAGE != 0 || addr < crate::mmu::APP_START || addr > crate::mmu::APP_END || len > crate::mmu::APP_END - addr {
-            return -EINVAL;
-        }
-        let perm = match prot_perm(prot) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let mut a = addr;
-        while a < addr + len {
-            let ours = Self::in_mmap_area(a, PAGE) && self.reserved[Self::slot(a)];
-            if !ours && crate::page_perm(a) == crate::mmu::P_NONE {
-                return -ENOMEM;
-            }
-            a += PAGE;
-        }
-        if len > 0 {
-            crate::set_pages(addr, len, perm);
-        }
-        0
-    }
-
-    /// `MADV_DONTNEED` on private anonymous memory: the pages read as zero
-    /// afterwards. Every other advice is accepted and ignored.
-    fn madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
-        const MADV_DONTNEED: u64 = 4;
-        let len = page_up(len);
-        if addr % PAGE != 0 || addr < crate::mmu::APP_START || addr > crate::mmu::APP_END || len > crate::mmu::APP_END - addr {
-            return -EINVAL;
-        }
-        if advice == MADV_DONTNEED {
-            let mut a = addr;
-            while a < addr + len {
-                if crate::page_perm(a) == crate::mmu::P_RW {
-                    sys::clear_user(crate::cur_pm(), a, PAGE);
-                }
-                a += PAGE;
-            }
-        }
-        0
-    }
-
-    fn mremap(&mut self, old: u64, old_len: u64, new_len: u64, flags: u64) -> i64 {
-        const MREMAP_MAYMOVE: u64 = 1;
-        let (old_len, new_len) = (page_up(old_len), page_up(new_len));
-        if old_len == 0 || new_len == 0 || !Self::in_mmap_area(old, old_len)
-            || !self.reserved[Self::slot(old)..Self::slot(old) + (old_len / PAGE) as usize].iter().all(|&r| r)
-        {
-            return -EINVAL;
-        }
-        let perm = crate::page_perm(old);
-        if new_len <= old_len {
-            if new_len < old_len {
-                self.munmap(old + new_len, old_len - new_len);
-            }
-            return old as i64;
-        }
-        // Grow in place if the pages after it are free.
-        let extra = new_len - old_len;
-        if Self::in_mmap_area(old + old_len, extra) {
-            let (i, n) = (Self::slot(old + old_len), (extra / PAGE) as usize);
-            if !self.reserved[i..i + n].iter().any(|&r| r) && map_zeroed(old + old_len, extra, perm) {
-                self.reserved[i..i + n].iter_mut().for_each(|r| *r = true);
-                return old as i64;
-            }
-        }
-        if flags & MREMAP_MAYMOVE == 0 || perm == crate::mmu::P_NONE {
-            return -ENOMEM;
-        }
-        // Move: a new mapping, the old contents copied over, the old one unmapped.
-        let n = (new_len / PAGE) as usize;
-        let Some(i) = self.find_free(n) else { return -ENOMEM };
-        let new = MMAP_START + i as u64 * PAGE;
-        if !map_zeroed(new, new_len, crate::mmu::P_RW) {
-            return -ENOMEM;
-        }
-        self.reserved[i..i + n].iter_mut().for_each(|r| *r = true);
-        let mut off = 0;
-        while off < old_len {
-            let c = (old_len - off).min(64 * 1024);
-            let Some(v) = sys::read_user(crate::cur_pm(), old + off, c) else { break };
-            sys::write_user(crate::cur_pm(), new + off, c, &v);
-            off += c;
-        }
-        if perm != crate::mmu::P_RW {
-            crate::set_pages(new, new_len, perm);
-        }
-        self.munmap(old, old_len);
-        new as i64
-    }
-
     // ------------------------------------------------------------- stdio ---
 
     fn write(&mut self, fd: u64, buf: u64, len: u64) -> i64 {
@@ -509,37 +307,24 @@ impl Proc {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
-        if cnt > 1024 {
-            return -EINVAL;
-        }
-        let Some(v) = sys::read_user(crate::cur_pm(), iov, cnt * 16) else { return -EFAULT };
+        let v = match abi::read_iovecs(crate::cur_pm(), iov, cnt, 1024) {
+            Ok(v) => v,
+            Err(e) => return -e,
+        };
         let mut total = 0i64;
-        for e in v.chunks(16) {
-            let base = u64::from_le_bytes(e[..8].try_into().unwrap());
-            let len = u64::from_le_bytes(e[8..].try_into().unwrap());
+        for (base, len) in v {
             let r = self.write(fd, base, len);
             if r < 0 {
                 return if total > 0 { total } else { r };
             }
-            total += r;
+            total = abi::add_total(total, r);
         }
         total
     }
 
     /// std calls ppoll on fds 0-2 at startup to find closed ones.
     fn ppoll(&mut self, fds: u64, n: u64) -> i64 {
-        if n > 64 {
-            return -EINVAL;
-        }
-        let Some(mut v) = sys::read_user(crate::cur_pm(), fds, n * 8) else { return -EFAULT };
-        let mut ready = 0;
-        for e in v.chunks_mut(8) {
-            let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
-            let revents: u16 = if (0..=2).contains(&fd) { 0 } else { 0x20 }; // POLLNVAL
-            e[6..8].copy_from_slice(&revents.to_le_bytes());
-            ready += (revents != 0) as i64;
-        }
-        if sys::write_user(crate::cur_pm(), fds, n * 8, &v) { ready } else { -EFAULT }
+        abi::ppoll_std(crate::cur_pm(), fds, n)
     }
 
     // -------------------------------------------------------------- time ---

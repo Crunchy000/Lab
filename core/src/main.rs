@@ -29,6 +29,8 @@ pub mod sys;
 pub mod udp;
 pub mod test;
 pub mod virtq;
+pub mod vmem;
+pub mod abi;
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
 /// binary never hands out memory chunks.
