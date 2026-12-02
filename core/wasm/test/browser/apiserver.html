@@ -17,7 +17,7 @@ try {
   etcd.put("sa.key", enc.encode(pem("PRIVATE KEY", await crypto.subtle.exportKey("pkcs8", kp.privateKey))));
   etcd.put("sa.pub", enc.encode(pem("PUBLIC KEY", await crypto.subtle.exportKey("spki", kp.publicKey))));
   etcd.put("tokens.csv", enc.encode('admintoken,admin,1,"system:masters"\n'));
-  const exitLog = (n) => (r) => log(n, "EXITED", r.code, d.decode(r.stdout).slice(-2000), d.decode(r.stderr).slice(0, 2500));
+  const exitLog = (n) => (r) => log(n, "EXITED", r.code, (d.decode(r.stdout) + d.decode(r.stderr)).split("\n").filter((l) => !/FLAG:/.test(l)).slice(-30).join("\n").slice(-3500));
   const apiRec = { killed: false }, etcdRec = { killed: false };
   etcd.spawn(["etcdlite", "-listen", "10.0.0.2:2379"], new Uint8Array(), { ip: "10.0.0.2", rec: etcdRec }).then(exitLog("etcd"));
   for (let i = 0; i < 100 && !/listening/.test(etcd.drain(etcdRec).stdout); i++) await new Promise((r) => setTimeout(r, 200));
@@ -47,7 +47,24 @@ try {
     const r = await kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args], new Uint8Array(), { ip: "10.0.0.9" });
     log("$ kubectl " + args.join(" ") + `  (${Math.round(performance.now() - t1)} ms, exit ${r.code})\n` + d.decode(r.stdout) + d.decode(r.stderr).split("\n").filter((l) => l && !/^[WI]\d{4}/.test(l)).join("\n"));
   };
-  if (/Serving securely/.test(all)) { log("apiserver is serving"); await k("version"); await k("get", "namespaces"); await k("create", "deployment", "web", "--image=hello"); await k("get", "deployments"); await k("api-resources"); }
+  const kcfg = enc.encode("apiVersion: v1\nkind: Config\nclusters:\n- {name: c, cluster: {server: 'https://10.0.0.3:6443', insecure-skip-tls-verify: true}}\ncontexts:\n- {name: x, context: {cluster: c, user: u}}\ncurrent-context: x\nusers:\n- {name: u, user: {token: admintoken}}\n");
+  etcd.put("kubeconfig", kcfg);
+  const withCtl = location.search.includes("ctl");
+  const recs = {};
+  if (withCtl && /Serving securely/.test(all)) {
+    const sched = await box("images/kube-scheduler.wasm"), cm = await box("images/kube-controller-manager.wasm");
+    recs.sched = { killed: false }; recs.cm = { killed: false };
+    sched.spawn(["kube-scheduler", "--kubeconfig=kubeconfig", "--leader-elect=false", "--v=2"], new Uint8Array(), { ip: "10.0.0.4", rec: recs.sched }).then(exitLog("scheduler"));
+    cm.spawn(["kube-controller-manager", "--kubeconfig=kubeconfig", "--leader-elect=false", "--use-service-account-credentials=false",
+      "--service-account-private-key-file=sa.key", "--controllers=deployment-controller,replicaset-controller,endpointslice-controller,endpoint-controller,namespace-controller,serviceaccount-controller,serviceaccount-token-controller,garbage-collector-controller", "--v=2"], new Uint8Array(), { ip: "10.0.0.5", rec: recs.cm }).then(exitLog("controller-manager"));
+    for (const [n, b] of [["scheduler", sched], ["controller-manager", cm]]) recs[n] = b;
+    const t2 = performance.now();
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      for (const [n, b, rec] of [["scheduler", sched, recs.sched], ["cm", cm, recs.cm]]) { const x = b.drain(rec); const t = x.stdout + x.stderr; if (t) log(n + ":\n" + t.split("\n").slice(-8).join("\n")); }
+    }
+  }
+  if (/Serving securely/.test(all)) { log("apiserver is serving"); await k("version"); await k("get", "namespaces"); await k("create", "deployment", "web", "--image=hello"); await k("get", "deployments"); if (withCtl) { await new Promise((r) => setTimeout(r, 4000)); await k("get", "replicasets,pods"); await k("describe", "deployment", "web"); } else await k("api-resources"); }
   log("DONE");
 } catch (e) { log("ERROR", e.stack || e); }
 </script>
