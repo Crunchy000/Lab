@@ -1,0 +1,98 @@
+#!/bin/sh
+# PID 1 of the Linux comparison VM. Reads bench.* from the kernel command line:
+#   bench.mode=prep            install busybox links, load the app images, power off
+#   bench.mode=docker          run bench.app in a Docker container (default bridge
+#                              network, ports published with -p, like `docker run -p`)
+#   bench.mode=process         run bench.app as a plain process (no container)
+#   bench.app=web|udp|bench    bench.args=comma,separated,args   bench.n=instances
+# Lines starting "bench:" are for the host: timestamps are /proc/uptime seconds.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -e /bin/mount ] || /bin/busybox --install -s
+mount -t proc proc /proc; mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts; mount -t tmpfs shm /dev/shm
+mount -t tmpfs run /run; mount -t tmpfs tmp /tmp
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+up() { cut -d' ' -f1 /proc/uptime; }
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^bench\.$1=//p"; }
+mode="$(arg mode)"; app="$(arg app)"; args="$(arg args | tr ',' ' ')"; n="$(arg n)"; n="${n:-1}"
+echo "bench: init $(up)"
+modprobe virtio_net 2>/dev/null; modprobe virtio_rng 2>/dev/null
+hostname bench
+ip link set lo up; ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+echo 'nameserver 10.0.2.3' > /etc/resolv.conf
+echo "bench: net $(up)"
+
+mem() { # used = MemTotal - MemAvailable, in KiB
+  awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print t-a}' /proc/meminfo
+}
+start_docker() {
+  dockerd --log-level=error >/run/dockerd.log 2>&1 &
+  dpid=$!
+  until docker version >/dev/null 2>&1; do sleep 0.1; done
+  echo "bench: dockerd-ready $(up)"
+}
+publish() { # docker -p flags for app instance $1
+  case "$app" in
+    web) echo "-p $((8080 + $1)):$((8080 + $1))" ;;
+    udp) echo "-p $((9000 + $1)):$((9000 + $1))/udp" ;;
+  esac
+}
+port_args() { # the app's own arguments for instance $1
+  case "$app" in
+    web) echo "$((8080 + $1)) $args" ;;
+    udp) echo "$((9000 + $1)) $args" ;;
+    *) echo "$args" ;;
+  esac
+}
+
+case "$mode" in
+prep)
+  start_docker
+  for f in /images/*.tar; do docker load -q -i "$f"; done
+  docker images --format 'bench: image {{.Repository}}:{{.Tag}} {{.Size}}'
+  kill $dpid; wait $dpid
+  sync; echo "bench: prep done"; poweroff -f ;;
+docker)
+  echo "bench: mem-before-docker $(mem)"
+  start_docker
+  echo "bench: mem-docker-idle $(mem)"
+  i=0
+  while [ $i -lt "$n" ]; do
+    if [ "$app" = bench ]; then
+      t0=$(up)
+      docker run --rm --name app$i bench/$app:1 $(port_args $i)
+      echo "bench: app-exit $(up) started-at $t0"
+      sync; poweroff -f
+    fi
+    t0=$(up)
+    docker run -d --restart always --name app$i $(publish $i) bench/$app:1 $(port_args $i) >/dev/null
+    echo "bench: container-started $(up) run-called $t0"
+    i=$((i + 1))
+  done ;;
+process)
+  echo "bench: mem-before-app $(mem)"
+  if [ "$app" = bench ]; then
+    /images/bin/$app $args; echo "bench: app-exit $(up)"; sync; poweroff -f
+  fi
+  i=0
+  while [ $i -lt "$n" ]; do
+    (cd / && exec /images/bin/$app $(port_args $i)) &
+    i=$((i + 1))
+  done
+  echo "bench: process-started $(up)" ;;
+*) echo "bench: unknown mode '$mode'"; exec sh ;;
+esac
+# Report memory every 2 s for the host to read: whole VM, and (Docker) the containers.
+while true; do
+  c=""
+  if [ "$mode" = docker ]; then
+    c=" containers $(cat /sys/fs/cgroup/system.slice/docker-*.scope/memory.current /sys/fs/cgroup/docker/*/memory.current 2>/dev/null | awk '{s+=$1}END{print int(s/1024)}')"
+  fi
+  d=""
+  for p in dockerd containerd containerd-shim-runc-v2 docker-proxy; do
+    for i in $(pidof $p); do d="$d $(awk '/VmRSS/{print $2}' /proc/$i/status)"; done
+  done
+  echo "bench: mem $(up) used $(mem)$c daemons-rss $(echo $d | tr ' ' '\n' | awk '{s+=$1}END{print s+0}')"
+  sleep 2
+done
