@@ -128,24 +128,22 @@ impl Proc {
     }
 
     /// The initial stack for a static musl program (argc, argv, envp, auxv),
-    /// built through the verified `write_user`. Returns the initial SP.
-    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64) -> u64 {
+    /// built through the verified `write_user`. Returns the initial SP, or
+    /// `None` if it does not fit in the stack (the arguments are at most 512
+    /// bytes of staged text, so it always fits).
+    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64) -> Option<u64> {
         let mut top = STACK_TOP;
-        let put = |bytes: &[u8], top: &mut u64| -> u64 {
-            *top -= bytes.len() as u64;
-            assert!(sys::write_user(crate::cur_pm(), *top, bytes.len() as u64, bytes), "initial stack outside app memory");
-            *top
+        let put = |bytes: &[u8], top: &mut u64| -> Option<u64> {
+            *top = top.checked_sub(bytes.len() as u64).filter(|&t| t >= STACK_BOTTOM)?;
+            sys::write_user(crate::cur_pm(), *top, bytes.len() as u64, bytes).then_some(*top)
         };
-        let mut random = [0u8; 16];
-        for c in random.chunks_mut(8) {
-            c.copy_from_slice(&self.next_rand().to_le_bytes());
-        }
-        let at_random = put(&random, &mut top);
+        let random = (self.next_rand() as u128 | (self.next_rand() as u128) << 64).to_le_bytes();
+        let at_random = put(&random, &mut top)?;
         let mut argv: Vec<u64> = Vec::new();
         for a in self.args.iter().rev() {
             let mut b = a.clone().into_bytes();
             b.push(0);
-            argv.push(put(&b, &mut top));
+            argv.push(put(&b, &mut top)?);
         }
         argv.reverse();
         top &= !0xf;
@@ -167,11 +165,15 @@ impl Proc {
             words.push(k);
             words.push(v);
         }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        top -= bytes.len() as u64;
-        top &= !0xf;
-        assert!(sys::write_user(crate::cur_pm(), top, bytes.len() as u64, &bytes), "initial stack outside app memory");
-        top
+        let mut bytes: Vec<u8> = Vec::new();
+        for w in &words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        top = top.checked_sub(bytes.len() as u64)? & !0xf;
+        if top < STACK_BOTTOM || !sys::write_user(crate::cur_pm(), top, bytes.len() as u64, &bytes) {
+            return None;
+        }
+        Some(top)
     }
 
     fn user_str(&self, addr: u64, len: u64) -> Option<Vec<u8>> {
@@ -309,7 +311,7 @@ impl Proc {
         }
         let v = match abi::read_iovecs(crate::cur_pm(), iov, cnt, 1024) {
             Ok(v) => v,
-            Err(e) => return -e,
+            Err(e) => return e.wrapping_neg(),
         };
         let mut total = 0i64;
         for (base, len) in v {

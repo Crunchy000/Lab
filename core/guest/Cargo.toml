@@ -58,3 +58,12 @@ panic = "abort"
 panic = "abort"
 opt-level = 2
 debug = false
+
+# The core's own code, and the verified sources it is built from, are built
+# with overflow checks in release too: an arithmetic overflow is then a panic
+# site that tools/panic_audit.py sees, instead of a silent wrap. Line tables
+# (not loaded into memory; they change no code) let the audit say which
+# source line each site in the binary came from. See ASSURANCE.md, "No panics".
+[profile.release.package.virtio-blk-guest]
+overflow-checks = true
+debug = "line-tables-only"

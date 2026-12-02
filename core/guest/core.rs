@@ -151,6 +151,9 @@ extern "C" {
 
 core::arch::global_asm!(include_str!("asm/el0.S"));
 
+/// An exception taken from the core itself (EL1): a bug in the core, not
+/// something an app or a device can cause (the panic audit shows the core
+/// has no panic sites, and the binary proofs that EL0 traps return here).
 #[no_mangle]
 extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
     println!("FAIL  core fault: ESR {esr:#x} at {elr:#x}, address {far:#x}");
@@ -175,23 +178,56 @@ static mut PMS: [Option<mmu::PageMap>; MAX_PROCS] = [const { None }; MAX_PROCS];
 /// The address space each core has installed (`usize::MAX`: none yet).
 static ACTIVE: [AtomicUsize; arch::MAX_CORES] = [const { AtomicUsize::new(usize::MAX) }; arch::MAX_CORES];
 
-fn l1_addr(k: usize) -> u64 {
-    unsafe { core::ptr::addr_of!(L1[k]) as u64 }
+// Process numbers. Every `k` the core uses is below `nproc <= MAX_PROCS`
+// (one per staged image, `guest_main`); the accessors below still check, and
+// do nothing (or refuse) for any other number, so none of them can panic.
+
+/// Process `k`'s level-1 table, if `k` is a process number.
+fn l1_addr(k: usize) -> Option<u64> {
+    (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L1[k % MAX_PROCS]) as u64 })
 }
 
-fn l3_addr(k: usize) -> u64 {
-    unsafe { core::ptr::addr_of!(L3[k]) as u64 }
+fn l3_addr(k: usize) -> Option<u64> {
+    (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L3[k % MAX_PROCS]) as u64 })
 }
 
-/// Process `k`'s page map.
-fn pm_of(k: usize) -> &'static mut mmu::PageMap {
-    unsafe { (*core::ptr::addr_of_mut!(PMS[k])).as_mut().unwrap() }
+/// Process `k`'s page map, once `build_tables(k)` has made it.
+fn pm_of(k: usize) -> Option<&'static mut mmu::PageMap> {
+    if k >= MAX_PROCS {
+        return None;
+    }
+    unsafe { (*core::ptr::addr_of_mut!(PMS[k % MAX_PROCS])).as_mut() }
+}
+
+/// The process whose address space this core has installed (`usize::MAX`:
+/// none yet).
+fn active() -> usize {
+    ACTIVE[arch::core_id()].load(Ordering::Relaxed)
 }
 
 /// The page map of the process whose address space this core has installed:
-/// what every syscall's pointer is checked against.
+/// what every syscall's pointer is checked against. A core runs a process
+/// only after `activate`, so there is always one; if there were not, the
+/// answer would be a page map with nothing mapped, and every pointer would
+/// be refused.
 pub fn cur_pm() -> &'static mmu::PageMap {
-    pm_of(ACTIVE[arch::core_id()].load(Ordering::Relaxed))
+    match pm_of(active()) {
+        Some(pm) => pm,
+        None => deny_all(),
+    }
+}
+
+/// A page map with nothing mapped (made the first time it is asked for).
+fn deny_all() -> &'static mmu::PageMap {
+    use core::sync::atomic::AtomicPtr;
+    static NONE: AtomicPtr<mmu::PageMap> = AtomicPtr::new(core::ptr::null_mut());
+    let p = NONE.load(Ordering::Acquire);
+    if !p.is_null() {
+        return unsafe { &*p };
+    }
+    let m: &'static mmu::PageMap = alloc::boxed::Box::leak(alloc::boxed::Box::new(mmu::PageMap::new(mmu::proc_base(0))));
+    NONE.store(m as *const mmu::PageMap as *mut mmu::PageMap, Ordering::Release);
+    m
 }
 
 /// May the current process itself read (or write) all of `[addr, addr + len)`?
@@ -203,50 +239,73 @@ pub fn user_can(addr: u64, len: u64, write: bool) -> bool {
 /// map into the installed tables, then drop stale translations on every core.
 /// Trusted: these are the tables the walk reads.
 fn install(k: usize, lo: u64, hi: u64) {
-    let pm = pm_of(k);
+    let Some(pm) = pm_of(k) else { return };
+    let hi = hi.min(mmu::PAGES);
     #[cfg(feature = "fuzz")]
     fuzz::dirty(k, lo, hi);
+    let Some(t) = l3_addr(k) else { return };
+    let t = t as *mut u64;
+    for i in lo..hi {
+        // `pm.l3` has an entry per page of the window (`PageMap::wf`).
+        let Some(&d) = pm.l3.get(i as usize) else { return };
+        unsafe { core::ptr::write_volatile(t.add(i as usize), d) };
+    }
     unsafe {
-        let t = core::ptr::addr_of_mut!(L3[k]) as *mut u64;
-        for i in lo..hi {
-            core::ptr::write_volatile(t.add(i as usize), pm.l3[i as usize]);
-        }
-        if hi - lo > 64 {
+        if hi.saturating_sub(lo) > 64 {
             tlb_inval_all();
         } else {
             for i in lo..hi {
-                tlb_inval_page((mmu::APP_START + i * 4096) >> 12);
+                // i < PAGES: the address is inside the window, far below 2^64.
+                tlb_inval_page(mmu::APP_START.wrapping_add(i.wrapping_mul(4096)) >> 12);
             }
         }
     }
 }
 
 /// Give the current process's pages `[addr, addr + len)` permission `perm`
-/// (`P_NONE` unmaps them). Page-aligned and inside the window.
+/// (`P_NONE` unmaps them). Page-aligned and inside the window: the verified
+/// callers (`vmem.rs`, `Space::set_pages`) require it; anything else is
+/// ignored.
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
-    assert!(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= mmu::APP_END && len <= mmu::APP_END - addr && perm <= mmu::P_RX);
-    let k = ACTIVE[arch::core_id()].load(Ordering::Relaxed);
-    let (lo, hi) = ((addr - mmu::APP_START) / 4096, (addr + len - mmu::APP_START) / 4096);
-    pm_of(k).set(lo, hi, perm);
+    if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= mmu::APP_END
+        && len <= mmu::APP_END - addr && perm <= mmu::P_RX)
+    {
+        return;
+    }
+    let k = active();
+    // In the window: both fit, and hi <= PAGES.
+    let (lo, hi) = ((addr - mmu::APP_START) / 4096, (addr - mmu::APP_START + len) / 4096);
+    let Some(pm) = pm_of(k) else { return };
+    pm.set(lo, hi, perm);
     install(k, lo, hi);
 }
 
-/// The current process's permission for the page holding `addr` (in the window).
+/// The current process's permission for the page holding `addr` (in the
+/// window; outside it, no page: `P_NONE`).
 pub fn page_perm(addr: u64) -> u8 {
-    cur_pm().get((addr - mmu::APP_START) / 4096)
+    match addr.checked_sub(mmu::APP_START) {
+        Some(off) if off / 4096 < mmu::PAGES => cur_pm().get(off / 4096),
+        _ => mmu::P_NONE,
+    }
 }
 
 /// Build process `k`'s tables with the verified `mmu::build` (its window
 /// points at its own level-3 tables) and an empty page map: nothing of the
 /// window is mapped until the loader says so.
 fn build_tables(k: usize) {
+    let (Some(_), Some(l3)) = (l1_addr(k), l3_addr(k)) else { return };
+    let k = k % MAX_PROCS;
     let l2_addr = unsafe { core::ptr::addr_of!(L2[k]) as u64 };
-    let (l1, l2) = mmu::build(l2_addr, l3_addr(k));
+    let (l1, l2) = mmu::build(l2_addr, l3);
     unsafe {
-        let t1 = core::ptr::addr_of_mut!(L1[k]);
-        let t2 = core::ptr::addr_of_mut!(L2[k]);
-        (&mut (*t1).0)[..4].copy_from_slice(&l1);
-        (&mut (*t2).0).copy_from_slice(&l2);
+        let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
+        let t2 = &mut (*core::ptr::addr_of_mut!(L2[k])).0;
+        for (d, s) in t1.iter_mut().zip(l1.iter()) {
+            *d = *s;
+        }
+        for (d, s) in t2.iter_mut().zip(l2.iter()) {
+            *d = *s;
+        }
         *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::proc_base(k as u64)));
     }
     install(k, 0, mmu::PAGES);
@@ -255,7 +314,8 @@ fn build_tables(k: usize) {
 /// Before process `k`'s memory is wiped and its image loaded: map its whole
 /// window read-write (the wipe and the loader reach it through the window).
 fn open_window(k: usize) {
-    pm_of(k).set(0, mmu::PAGES, mmu::P_RW);
+    let Some(pm) = pm_of(k) else { return };
+    pm.set(0, mmu::PAGES, mmu::P_RW);
     install(k, 0, mmu::PAGES);
 }
 
@@ -266,51 +326,77 @@ fn mmu_on(nproc: usize) {
     for k in 0..nproc {
         build_tables(k);
     }
-    unsafe { mmu_enable(l1_addr(0), mmu::MAIR_EL1, mmu::TCR_EL1) };
+    let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
+    unsafe { mmu_enable(l1, mmu::MAIR_EL1, mmu::TCR_EL1) };
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`): wipe physical
-/// `[pa, pa + len)`, which must lie inside one process's region. The core's
-/// own map does not reach process memory, so the write goes through the app
-/// window with that process's tables, whose window maps exactly its region.
-pub fn zero_phys(pa: u64, len: u64) {
-    assert!(pa >= mmu::APP_PHYS0, "wipe below process memory");
-    let j = ((pa - mmu::APP_PHYS0) / mmu::APP_SIZE) as usize;
-    let pb = mmu::APP_PHYS0 + j as u64 * mmu::APP_SIZE;
-    assert!(j < MAX_PROCS && pa + len <= pb + mmu::APP_SIZE, "wipe outside one process's region");
-    let prev = ACTIVE[arch::core_id()].load(Ordering::Relaxed);
-    activate(j);
-    unsafe { core::ptr::write_bytes((mmu::APP_PHYS0 + (pa - pb)) as *mut u8, 0, len as usize) };
+/// `[pa, pa + len)`. Refused (false, nothing written) unless it lies inside
+/// one process's region. The core's own map does not reach process memory,
+/// so the write goes through the app window with that process's tables,
+/// whose window maps exactly its region.
+pub fn zero_phys(pa: u64, len: u64) -> bool {
+    let Some(off) = pa.checked_sub(mmu::APP_PHYS0) else { return false };
+    let j = off / mmu::APP_SIZE;
+    let inner = off % mmu::APP_SIZE;
+    if j >= MAX_PROCS as u64 || len > mmu::APP_SIZE - inner {
+        return false;
+    }
+    let prev = active();
+    if !activate(j as usize) {
+        return false;
+    }
+    // The window starts at APP_START and maps the region from its base.
+    unsafe { core::ptr::write_bytes((mmu::APP_START + inner) as *mut u8, 0, len as usize) };
     if prev != usize::MAX {
         activate(prev);
     }
+    true
 }
 
-/// Process `k`'s memory region, as chunk numbers.
+/// Process `k`'s memory region, as chunk numbers (none for a `k` that is not
+/// a process number).
 fn region_chunks(k: usize) -> core::ops::Range<usize> {
+    if k >= MAX_PROCS {
+        return 0..0;
+    }
+    // k < 4: no overflow anywhere here.
     let first = (mmu::APP_PHYS0 + k as u64 * mmu::APP_SIZE) / chunks::CHUNK_BYTES;
     first as usize..(first + mmu::APP_SIZE / chunks::CHUNK_BYTES) as usize
 }
 
 /// Give process `k` its region's chunks through the verified table, which
-/// wipes each one that is not known clean before handing it over.
-fn claim_region(t: &mut chunks::ChunkTable, k: usize) {
-    for c in region_chunks(k) {
-        assert!(t.claim(c, k as u8), "memory chunk {c} for process {k} is owned by someone else");
-    }
+/// wipes each one that is not known clean before handing it over. False if
+/// any of them could not be had (owned by someone else, or not wiped).
+fn claim_region(t: &mut chunks::ChunkTable, k: usize) -> bool {
+    region_chunks(k).all(|c| t.claim(c, k as u8))
 }
 
 /// Switch this core to process `k`'s address space. From here, every user
 /// address this core touches (`sys::read_user` and friends) is `k`'s. Each
-/// core has its own TTBR0 and TLB, so the flush is local.
-fn activate(k: usize) {
+/// core has its own TTBR0 and TLB, so the flush is local. False (nothing
+/// changed) for a `k` that is not a process number.
+fn activate(k: usize) -> bool {
     let me = &ACTIVE[arch::core_id()];
     if me.load(Ordering::Relaxed) == k {
-        return;
+        return true;
     }
-    unsafe { ttbr_switch(l1_addr(k)) };
+    let Some(l1) = l1_addr(k) else { return false };
+    unsafe { ttbr_switch(l1) };
     me.store(k, Ordering::Relaxed);
+    true
+}
+
+/// Stop the machine at boot, when what QEMU staged cannot be run (no image,
+/// a malformed one, a device that will not start). Only `guest_main` may
+/// call it before the first process runs: `tools/panic_audit.py` checks that
+/// no path from the scheduler (`run`) or a secondary core reaches it, so
+/// nothing an app or a device does after boot can stop the machine.
+#[inline(never)]
+fn fatal(why: &str) -> ! {
+    println!("FAIL  core: {why}");
+    arch::exit(1)
 }
 
 // ------------------------------------------------------ watchdog (GICv2) --
@@ -381,11 +467,12 @@ fn nap(c: usize) {
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
         core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb",
-                         in(reg) frq * NAP_US / 1_000_000, in(reg) 1u64);
+                         in(reg) (frq / 1_000_000).saturating_mul(NAP_US), in(reg) 1u64);
     }
-    NAPPING[c].store(true, Ordering::SeqCst);
+    let Some(me) = NAPPING.get(c) else { return };
+    me.store(true, Ordering::SeqCst);
     unsafe { core::arch::asm!("dsb sy", "wfi") };
-    NAPPING[c].store(false, Ordering::SeqCst);
+    me.store(false, Ordering::SeqCst);
 }
 
 /// Something changed in the shared state: wake every napping core but `c`.
@@ -393,7 +480,7 @@ fn wake_others(c: usize) {
     let mut targets = 0u32;
     for (i, n) in NAPPING.iter().enumerate() {
         if i != c && n.load(Ordering::SeqCst) {
-            targets |= 1 << i;
+            targets |= 1 << (i % arch::MAX_CORES); // i < MAX_CORES = 8
         }
     }
     if targets != 0 {
@@ -408,70 +495,117 @@ struct Seg {
     memsz: u64,
     off: usize,
     filesz: usize,
-    /// ELF p_flags: X = 1, W = 2, R = 4.
-    flags: u32,
 }
 
-/// Parse the staged ELF image (unverified, but each segment goes through
-/// the verified `sys::load_segment`, which refuses anything outside the
-/// app region).
-struct Elf {
+/// A staged ELF image, parsed and checked once at boot (unverified, but each
+/// segment still goes through the verified `sys::load_segment`, which
+/// refuses anything outside the app region). A restart reloads from the
+/// pristine image with what was found here, so nothing about the image can
+/// fail after boot.
+struct Image {
+    img: &'static [u8],
     entry: u64,
     /// Address of the program headers in memory (first PT_LOAD maps offset 0).
     phdr: u64,
     phent: u64,
     phnum: u64,
     image_end: u64,
+    segs: Vec<Seg>,
+    /// Each page's final permission: each segment's pages as its flags say
+    /// (a page two segments share gets the union), everything else unmapped.
+    want: Vec<u8>,
 }
 
-fn image_base(k: usize) -> usize {
-    APP_IMAGE + k * APP_IMAGE_STRIDE
+fn image_base(k: usize) -> Option<usize> {
+    (k < MAX_PROCS).then(|| APP_IMAGE + k * APP_IMAGE_STRIDE)
 }
 
 /// Is there an ELF image staged for process `k`?
 fn has_image(k: usize) -> bool {
-    let img = unsafe { core::slice::from_raw_parts(image_base(k) as *const u8, 5) };
-    &img[..4] == b"\x7fELF" && img[4] == 2
+    let Some(base) = image_base(k) else { return false };
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 5) };
+    img.starts_with(b"\x7fELF\x02")
 }
 
-fn app_image(k: usize) -> (&'static [u8], Elf, Vec<Seg>) {
-    let img = unsafe { core::slice::from_raw_parts(image_base(k) as *const u8, APP_IMAGE_MAX) };
-    let u16_at = |o: usize| u16::from_le_bytes([img[o], img[o + 1]]) as usize;
-    let u64_at = |o: usize| u64::from_le_bytes(img[o..o + 8].try_into().unwrap());
-    assert!(&img[..4] == b"\x7fELF" && img[4] == 2, "no 64-bit ELF image staged for process {k}");
-    let entry = u64_at(0x18);
-    let (phoff, phsz, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
+fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
+    img.get(o..o.checked_add(N)?)?.try_into().ok()
+}
+
+/// Parse and check process `k`'s staged image.
+fn parse_image(k: usize) -> Result<Image, String> {
+    let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
+    let bad = |what: &str| format!("process {k}: {what}");
+    let u16_at = |o: usize| le::<2>(img, o).map(|b| u16::from_le_bytes(b) as usize).ok_or_else(|| bad("truncated ELF header"));
+    let u32_at = |o: usize| le::<4>(img, o).map(u32::from_le_bytes).ok_or_else(|| bad("truncated program header"));
+    let u64_at = |o: usize| le::<8>(img, o).map(u64::from_le_bytes).ok_or_else(|| bad("truncated program header"));
+    if !img.starts_with(b"\x7fELF\x02") {
+        return Err(bad("no 64-bit ELF image staged"));
+    }
+    let entry = u64_at(0x18)?;
+    let (phoff, phsz, phnum) = (u64_at(0x20)? as usize, u16_at(0x36)?, u16_at(0x38)?);
     let mut segs = Vec::new();
     let mut phdr = 0;
     let mut image_end = 0;
+    let mut want = alloc::vec![mmu::P_NONE; mmu::PAGES as usize];
     for i in 0..phnum {
-        let p = phoff + i * phsz;
-        if u32::from_le_bytes(img[p..p + 4].try_into().unwrap()) != 1 {
+        let p = i.checked_mul(phsz).and_then(|o| o.checked_add(phoff)).ok_or_else(|| bad("program header outside the image"))?;
+        if u32_at(p)? != 1 {
             continue; // not PT_LOAD
         }
-        let (off, vaddr, filesz, memsz) = (u64_at(p + 8), u64_at(p + 16), u64_at(p + 32), u64_at(p + 40));
-        let flags = u32::from_le_bytes(img[p + 4..p + 8].try_into().unwrap());
-        assert!(off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64), "segment outside the image");
-        if off == 0 && phdr == 0 {
-            phdr = vaddr + phoff as u64;
+        let flags = u32_at(p.saturating_add(4))?;
+        let (off, vaddr) = (u64_at(p.saturating_add(8))?, u64_at(p.saturating_add(16))?);
+        let (filesz, memsz) = (u64_at(p.saturating_add(32))?, u64_at(p.saturating_add(40))?);
+        if !off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64) || filesz > memsz {
+            return Err(bad("segment outside the image"));
         }
-        image_end = image_end.max(vaddr.saturating_add(memsz));
-        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize, flags });
+        let end = match vaddr.checked_add(memsz) {
+            Some(e) if vaddr >= mmu::APP_START && e <= mmu::APP_END => e,
+            _ => return Err(format!("process {k}: segment at {vaddr:#x} is outside the app window")),
+        };
+        if off == 0 && phdr == 0 {
+            phdr = vaddr.saturating_add(phoff as u64);
+        }
+        image_end = image_end.max(end);
+        let p = match (flags & 2 != 0, flags & 1 != 0) {
+            (true, true) => return Err(format!("process {k}: segment at {vaddr:#x} is writable and executable (W^X)")),
+            (true, false) => mmu::P_RW,
+            (false, true) => mmu::P_RX,
+            (false, false) => mmu::P_R,
+        };
+        // Inside the window: lo <= hi <= PAGES.
+        let lo = (vaddr - mmu::APP_START) / 4096;
+        let hi = (end - mmu::APP_START).div_ceil(4096);
+        for i in lo..hi {
+            let Some(w) = want.get_mut(i as usize) else { break };
+            *w = match (*w, p) {
+                (mmu::P_NONE, p) => p,
+                (a, b) if a == b => a,
+                (mmu::P_R, b) | (b, mmu::P_R) => b,
+                _ => return Err(format!("process {k}: page {:#x} would be writable and executable (W^X)", mmu::APP_START.wrapping_add(i.wrapping_mul(4096)))),
+            };
+        }
+        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
     }
-    (img, Elf { entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end }, segs)
+    Ok(Image { img, entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end, segs, want })
 }
 
 /// Process `k`'s argv and, if given, the TCP ports it may bind
 /// (`net=8080,8081` as the first word). Staged text, NUL-terminated.
 fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
-    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
-    let end = raw.iter().position(|&c| c == 0).unwrap_or(0);
-    let text = core::str::from_utf8(&raw[..end]).unwrap_or("");
-    let mut words: Vec<String> = text.split_whitespace().map(String::from).collect();
+    let mut words: Vec<String> = Vec::new();
     let mut ports = None;
-    if words.first().is_some_and(|w| w.starts_with("net=")) {
-        let w = words.remove(0);
-        ports = Some(w[4..].split(',').filter_map(|p| p.parse().ok()).collect());
+    if k < MAX_PROCS {
+        let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
+        let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok()).unwrap_or("");
+        let mut first = true;
+        for w in text.split_whitespace() {
+            match w.strip_prefix("net=") {
+                Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
+                _ => words.push(String::from(w)),
+            }
+            first = false;
+        }
     }
     if words.is_empty() {
         words.push(String::from("app"));
@@ -479,47 +613,28 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
     (words, ports)
 }
 
-/// Load process `k` (its address space must be the active one) and give it a
-/// fresh run: image, stack, brk and mmap state, empty overlay, no sockets.
-fn load_app(k: usize) -> (Ctx, linux::Proc) {
-    let (img, elf, segs) = app_image(k);
+/// Load process `k` (its address space must be the active one, with its
+/// window open) and give it a fresh run: image, stack, brk and mmap state,
+/// empty overlay, no sockets. `None` if a segment or the stack could not be
+/// placed (the checks at boot mean it always can).
+fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // The window is open read-write here (`open_window`): place the segments.
-    for s in &segs {
-        let ok = sys::load_segment(crate::cur_pm(), s.vaddr, s.memsz, &img[s.off..s.off + s.filesz]);
-        assert!(ok, "app segment at {:#x} is outside the app region", s.vaddr);
-    }
-    // Then give every page its final permission: each segment's pages as its
-    // flags say (a page two segments share gets the union, which must not be
-    // writable and executable), the stack read-write, everything else unmapped.
-    let mut want = alloc::vec![mmu::P_NONE; mmu::PAGES as usize];
-    for s in &segs {
-        let p = match (s.flags & 2 != 0, s.flags & 1 != 0) {
-            (true, true) => panic!("process {k}: segment at {:#x} is writable and executable (W^X)", s.vaddr),
-            (true, false) => mmu::P_RW,
-            (false, true) => mmu::P_RX,
-            (false, false) => mmu::P_R,
-        };
-        let lo = (s.vaddr - mmu::APP_START) / 4096;
-        let hi = (s.vaddr + s.memsz - mmu::APP_START + 4095) / 4096;
-        for i in lo..hi {
-            let w = &mut want[i as usize];
-            *w = match (*w, p) {
-                (mmu::P_NONE, p) => p,
-                (a, b) if a == b => a,
-                (mmu::P_R, b) | (b, mmu::P_R) => b,
-                _ => panic!("process {k}: page {:#x} would be writable and executable (W^X)", mmu::APP_START + i * 4096),
-            };
+    for s in &im.segs {
+        let bytes = im.img.get(s.off..s.off.checked_add(s.filesz)?)?;
+        if !sys::load_segment(crate::cur_pm(), s.vaddr, s.memsz, bytes) {
+            return None;
         }
     }
-    let pm = pm_of(k);
-    let mut i = 0u64;
-    while i < mmu::PAGES {
-        let p = want[i as usize];
+    // Then give every page its final permission, and the stack read-write.
+    let pm = pm_of(k)?;
+    let mut i = 0usize;
+    while i < im.want.len().min(mmu::PAGES as usize) {
+        let p = im.want[i];
         let mut j = i + 1;
-        while j < mmu::PAGES && want[j as usize] == p {
+        while j < im.want.len().min(mmu::PAGES as usize) && im.want[j] == p {
             j += 1;
         }
-        pm.set(i, j, p);
+        pm.set(i as u64, j as u64, p.min(mmu::P_RX));
         i = j;
     }
     let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
@@ -528,9 +643,9 @@ fn load_app(k: usize) -> (Ctx, linux::Proc) {
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, ports) = cmdline(k);
-    let mut proc = linux::Proc::new(elf.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
-    let sp = proc.initial_stack(elf.phdr, elf.phent, elf.phnum, elf.entry);
-    (Ctx { x: [0; 31], sp, elr: elf.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc)
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
+    let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
+    Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
 
 // ------------------------------------------------------------- syscalls --
@@ -553,9 +668,18 @@ const MAX_THREADS: usize = threads::MAX_THREADS;
 static mut CTXS: [Ctx; MAX_THREADS] =
     [const { Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 } }; MAX_THREADS];
 
+/// Where a thread number that is not a slot (never: the verified table
+/// hands out only slots below MAX_THREADS) would have its registers.
+static mut NO_CTX: Ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 };
+
 /// Thread `i`'s registers.
 fn ctx(i: usize) -> &'static mut Ctx {
-    unsafe { &mut *core::ptr::addr_of_mut!(CTXS[i]) }
+    unsafe {
+        match (*core::ptr::addr_of_mut!(CTXS)).get_mut(i) {
+            Some(c) => c,
+            None => &mut *core::ptr::addr_of_mut!(NO_CTX),
+        }
+    }
 }
 
 /// The core's per-thread bookkeeping that the verified table does not need.
@@ -594,7 +718,7 @@ enum TNext {
 
 /// Thread ids are slot + 1 (0 is not a tid).
 fn tid(i: usize) -> u64 {
-    i as u64 + 1
+    (i as u64).saturating_add(1)
 }
 
 /// Interrupt every other core: those running a thread at EL0 come back to
@@ -604,6 +728,8 @@ fn kick_others() {
 }
 
 struct Process {
+    /// Its staged image, checked at boot.
+    image: Image,
     proc: linux::Proc,
     restarts: u64,
     last_fault: String,
@@ -663,40 +789,56 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool,
             }
             None => EFAULT,
         },
-        nr::RECV | nr::SEND | nr::INFO if net.is_none() => EFAULT,
+        nr::RECV | nr::SEND | nr::INFO => match net.as_mut() {
+            None => EFAULT,
+            Some(net) => native_net(net, p, n, a),
+        },
+        _ => EFAULT,
+    })
+}
+
+/// RECV, SEND and INFO on the device (the caller checked they are allowed).
+fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) -> u64 {
+    match n {
         nr::RECV if !user_can(a[0], a[1], true) => EFAULT,
-        nr::RECV => match net.as_mut().unwrap().dev.recv_frame() {
+        nr::RECV => match net.dev.recv_frame() {
             None => 0,
             Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
             Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
         },
         nr::SEND => match sys::read_user(crate::cur_pm(), a[0], a[1]) {
-            Some(f) if net.as_mut().unwrap().dev.send_frame(&f) => 0,
+            Some(f) if net.dev.send_frame(&f) => 0,
             Some(_) => 1,
             None => EFAULT,
         },
-        nr::INFO => {
+        _ => {
+            // INFO: MAC, restarts, device faults, the last fault (63 bytes).
             let mut info = [0u8; 88];
-            let dev = &net.as_ref().unwrap().dev;
-            info[..6].copy_from_slice(&dev.mac());
-            info[8..16].copy_from_slice(&p.restarts.to_le_bytes());
-            info[16..24].copy_from_slice(&dev.stats.device_faults.to_le_bytes());
             let msg = p.last_fault.as_bytes();
-            let n = msg.len().min(63);
-            info[24..24 + n].copy_from_slice(&msg[..n]);
+            let parts: [&[u8]; 4] = [
+                &net.dev.mac(),
+                &p.restarts.to_le_bytes(),
+                &net.dev.stats.device_faults.to_le_bytes(),
+                msg.get(..63).unwrap_or(msg),
+            ];
+            for (at, part) in [0usize, 8, 16, 24].into_iter().zip(parts) {
+                for (d, s) in info.iter_mut().skip(at).zip(part) {
+                    *d = *s;
+                }
+            }
             if sys::write_user(crate::cur_pm(), a[0], a[1], &info) { 0 } else { EFAULT }
         }
-        _ => EFAULT,
-    })
+    }
 }
 
 impl Core {
     /// "app" with one process, "app[k]" with several.
     fn tag(&self, k: usize) -> String {
-        if self.procs[k].proc.is_netd {
+        if self.procs.get(k).is_some_and(|p| p.proc.is_netd) {
             return String::from("netd");
         }
-        if self.procs.iter().filter(|p| !p.proc.is_netd).count() == 1 { String::from("app") } else { format!("app[{k}]") }
+        let mut apps = self.procs.iter().filter(|p| !p.proc.is_netd);
+        if apps.next().is_some() && apps.next().is_none() { String::from("app") } else { format!("app[{k}]") }
     }
 
     /// Does process `k` run on core `c`? On a secondary, only the process the
@@ -705,21 +847,29 @@ impl Core {
         if c == 0 { self.cores.holds_none(k as u8) } else { self.cores.owner(c) == Some(k as u8) }
     }
 
+    /// Thread `i`'s container (`None`: `i` is not a thread slot).
+    fn owner(&self, i: usize) -> Option<usize> {
+        self.threads.get(i).map(|t| t.owner as usize)
+    }
+
     /// The first thread core `c` may run, looking from slot `from`
     /// round-robin: a ready one, or a waiting one whose time is up (made
     /// ready here, with its timeout result).
     fn pick(&mut self, c: usize, from: usize) -> Option<usize> {
         let now = arch::now_us();
         for j in 0..MAX_THREADS {
-            let i = (from + j) % MAX_THREADS;
-            let th = self.threads.get(i).unwrap();
+            let i = (from % MAX_THREADS + j) % MAX_THREADS;
+            let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
+            let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
                 threads::St::Ready if self.runs_on(k, c) => return Some(i),
-                threads::St::Waiting(_) if self.tinfo[i].deadline <= now && self.runs_on(k, c) => {
-                    assert!(self.threads.timeout(i));
-                    ctx(i).x[0] = if self.tinfo[i].sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
-                    return Some(i);
+                threads::St::Waiting(_) if t.deadline <= now && self.runs_on(k, c) => {
+                    let sleeping = t.sleeping;
+                    if self.threads.timeout(i) {
+                        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
+                        return Some(i);
+                    }
                 }
                 _ => {}
             }
@@ -731,20 +881,25 @@ impl Core {
     /// cores are interrupted, and the last one off a core finishes the job.
     fn end_proc(&mut self, k: usize, end: End) {
         self.threads.kill(k as u8);
-        if self.procs[k].ending.is_none() {
-            self.procs[k].ending = Some(end);
+        if let Some(p) = self.procs.get_mut(k) {
+            if p.ending.is_none() {
+                p.ending = Some(end);
+            }
         }
         kick_others();
     }
 
     /// Thread `i` is off core `c` for good (it exited, or its container is
     /// ending). If it was the container's last thread, finish the container:
-    /// only now may its memory be wiped or handed back.
+    /// only now may its memory be wiped or handed back. (If the table says
+    /// `i` is not on `c`, which the callers rule out, nothing happens.)
     fn reap(&mut self, i: usize, c: usize, code: u64) {
-        let k = self.threads.get(i).unwrap().owner as usize;
-        assert!(self.threads.exit(i, c), "reaping thread {i}, which is not on core {c}");
+        let Some(k) = self.owner(i) else { return };
+        if !self.threads.exit(i, c) {
+            return;
+        }
         if self.threads.quiet(k as u8) {
-            let end = self.procs[k].ending.take().unwrap_or(End::Exit(code));
+            let end = self.procs.get_mut(k).and_then(|p| p.ending.take()).unwrap_or(End::Exit(code));
             self.finish(k, end);
         }
     }
@@ -752,7 +907,7 @@ impl Core {
     /// Thread `i` on core `c` takes its whole container down (fault,
     /// watchdog, exit_group).
     fn fail(&mut self, i: usize, c: usize, end: End) {
-        let k = self.threads.get(i).unwrap().owner as usize;
+        let Some(k) = self.owner(i) else { return };
         self.end_proc(k, end);
         self.reap(i, c, 0);
     }
@@ -763,12 +918,13 @@ impl Core {
             End::Restart(why) => self.restart(k, why),
             End::Exit(0) => {
                 let tag = self.tag(k);
-                let r = self.procs[k].restarts;
-                self.procs[k].done = true;
                 self.cores.release_owner(k as u8);
                 self.chunks.release_owner(k as u8);
                 let Core { net, procs, .. } = self;
-                procs[k].proc.teardown(net);
+                let Some(p) = procs.get_mut(k) else { return };
+                p.done = true;
+                let r = p.restarts;
+                p.proc.teardown(net);
                 if self.procs.iter().all(|p| p.done || p.proc.is_netd) {
                     let (i, o) = self.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
@@ -780,34 +936,56 @@ impl Core {
         }
     }
 
-    /// Start container `k`'s first thread with registers `c`.
-    fn first_thread(&mut self, k: usize, c: Ctx) {
-        let i = self.threads.spawn_in(k as u8).expect("a container with no threads has a free slot");
+    /// Start container `k`'s first thread with registers `c`. False if it
+    /// has no free thread slot (it has none running, so it always has).
+    fn first_thread(&mut self, k: usize, c: Ctx) -> bool {
+        let Some(i) = self.threads.spawn_in(k as u8) else { return false };
         *ctx(i) = c;
-        self.tinfo[i] = TINFO0;
-        self.procs[k].pid = tid(i);
+        if let Some(t) = self.tinfo.get_mut(i) {
+            *t = TINFO0;
+        }
+        if let Some(p) = self.procs.get_mut(k) {
+            p.pid = tid(i);
+        }
+        true
     }
 
     /// Process `k` is gone: say why, reload it, start it again. Its sockets
     /// and files go back to the core first. Called only once no thread of it
-    /// is left (`threads.quiet`).
+    /// is left (`threads.quiet`). If it cannot be started again (it always
+    /// can: the image was checked at boot), it stays stopped, with its
+    /// memory and cores released; nothing else is disturbed.
     fn restart(&mut self, k: usize, why: String) {
         let tag = self.tag(k);
-        let p = &mut self.procs[k];
-        p.restarts += 1;
+        let Some(p) = self.procs.get_mut(k) else { return };
+        p.restarts = p.restarts.saturating_add(1);
         println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
         p.last_fault = why;
         p.proc.teardown(&mut self.net);
-        activate(k);
-        open_window(k);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
         self.chunks.release_owner(k as u8);
-        claim_region(&mut self.chunks, k);
-        let (c, proc) = load_app(k);
-        p.proc = proc;
-        self.first_thread(k, c);
-        let p = &mut self.procs[k];
+        let loaded = if activate(k) {
+            open_window(k);
+            if claim_region(&mut self.chunks, k) { load_app(k, &p.image) } else { None }
+        } else {
+            None
+        };
+        let started = match loaded {
+            Some((c, proc)) => {
+                p.proc = proc;
+                self.first_thread(k, c)
+            }
+            None => false,
+        };
+        let Some(p) = self.procs.get_mut(k) else { return };
+        if !started {
+            println!("FAIL  core: {tag} could not be restarted; it stays stopped");
+            p.done = true;
+            self.cores.release_owner(k as u8);
+            self.chunks.release_owner(k as u8);
+            return;
+        }
         if p.proc.is_netd {
             let serves = netd_serves(&p.proc);
             if let Some(n) = self.net.as_mut() {
@@ -831,7 +1009,7 @@ const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const SLEEP: u64 = u64::MAX;
 
 fn err(e: i64) -> TNext {
-    TNext::Ret(-e as u64)
+    TNext::Ret(e.wrapping_neg() as u64)
 }
 
 fn read_u32(addr: u64) -> Option<u32> {
@@ -861,17 +1039,19 @@ impl Core {
     /// The calls that are about threads, or that need to know which thread
     /// is calling. Everything else goes to the Linux layer (`None`).
     fn thread_syscall(&mut self, i: usize, c: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
-        let k = self.threads.get(i).unwrap().owner;
+        let k = self.owner(i)? as u8;
         Some(match n {
             220 => self.clone_thread(i, k, a),
             93 => TNext::ExitThread(a[0]),
             94 => TNext::ExitGroup(a[0]),
             96 => {
-                self.tinfo[i].clear_tid = a[0];
+                if let Some(t) = self.tinfo.get_mut(i) {
+                    t.clear_tid = a[0];
+                }
                 TNext::Ret(tid(i))
             }
             178 => TNext::Ret(tid(i)),
-            172 => TNext::Ret(self.procs[k as usize].pid),
+            172 => TNext::Ret(self.procs.get(k as usize).map_or(0, |p| p.pid)),
             124 => TNext::Yield(0),
             168 => {
                 // getcpu: which core this thread is on.
@@ -915,7 +1095,9 @@ impl Core {
             child.tpidr = a[3];
         }
         *ctx(j) = child;
-        self.tinfo[j] = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
+        if let Some(t) = self.tinfo.get_mut(j) {
+            *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
+        }
         if f & CLONE_PARENT_SETTID != 0 {
             write_u32(a[2], tid(j) as u32);
         }
@@ -952,13 +1134,7 @@ impl Core {
                 match read_u32(uaddr) {
                     None => err(linux::EFAULT),
                     Some(v) if v != val => err(linux::EAGAIN),
-                    Some(_) => {
-                        assert!(self.threads.wait(i, c, uaddr));
-                        self.tinfo[i].deadline = deadline;
-                        self.tinfo[i].sleeping = false;
-                        ctx(i).x[0] = 0;
-                        TNext::Block
-                    }
+                    Some(_) => self.block(i, c, uaddr, deadline, false),
                 }
             }
             // FUTEX_WAKE, FUTEX_WAKE_BITSET (every waiter matches any bitset).
@@ -977,7 +1153,7 @@ impl Core {
                 }
                 let w = self.threads.wake(k, uaddr, count(a[2]));
                 let m = self.threads.requeue(k, uaddr, a[4], count(a[3]));
-                TNext::Ret((w + m) as u64)
+                TNext::Ret((w as u64).saturating_add(m as u64))
             }
             _ => err(linux::ENOSYS),
         }
@@ -989,9 +1165,22 @@ impl Core {
             Ok(t) => t,
             Err(e) => return err(e),
         };
-        assert!(self.threads.wait(i, c, SLEEP));
-        self.tinfo[i].deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
-        self.tinfo[i].sleeping = true;
+        let deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
+        self.block(i, c, SLEEP, deadline, true)
+    }
+
+    /// Thread `i`, running on core `c`, waits on `addr` until `deadline`.
+    /// (The verified table refuses only if `i` is not running on `c`, which
+    /// it is, since this is its system call; the call would then just
+    /// return EAGAIN.)
+    fn block(&mut self, i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext {
+        if !self.threads.wait(i, c, addr) {
+            return err(linux::EAGAIN);
+        }
+        if let Some(t) = self.tinfo.get_mut(i) {
+            t.deadline = deadline;
+            t.sleeping = sleeping;
+        }
         ctx(i).x[0] = 0;
         TNext::Block
     }
@@ -1020,8 +1209,17 @@ fn describe(esr: u64, elr: u64) -> String {
 extern "C" fn guest_main() -> ! {
     println!("core: verified isolation core, running inside the VM");
     println!("ok    clock: {}", arch::timer_init());
-    assert!(has_image(0), "no ELF image staged for process 0 at {APP_IMAGE:#x}");
+    if !has_image(0) {
+        fatal("no ELF image staged for process 0");
+    }
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
+    let mut images = Vec::new();
+    for k in 0..nproc {
+        match parse_image(k) {
+            Ok(im) => images.push(im),
+            Err(why) => fatal(&why),
+        }
+    }
     mmu_on(nproc);
     println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own {:#x}-byte region, page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE);
     unsafe {
@@ -1039,7 +1237,7 @@ extern "C" fn guest_main() -> ! {
             println!("core: no network device; native RECV/SEND/INFO will fail");
             None
         }
-        Err(_) => panic!("virtio-net init failed"),
+        Err(_) => fatal("virtio-net init failed"),
     };
     if entropy::init(&mut alloc) {
         println!("ok    entropy: virtio-rng, getrandom is seeded by the host");
@@ -1049,15 +1247,20 @@ extern "C" fn guest_main() -> ! {
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
-    let ncores = arch::start_secondaries(arch::MAX_CORES, l1_addr(0));
+    let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
+    let ncores = arch::start_secondaries(arch::MAX_CORES, l1);
     println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries wait for a process to own them");
     let mut net = dev.map(netstack::NetStack::new);
     if let Some(n) = net.as_mut() {
-        assert!(n.handle_selftest(), "socket handle ownership self-test failed");
+        if !n.handle_selftest() {
+            fatal("socket handle ownership self-test failed");
+        }
         println!("ok    handles: a socket handle works only for the process that opened it; a stale or foreign handle is a dead socket");
     }
     if net.is_some() {
-        assert!(netstack::NetStack::udp_selftest(), "UDP self-test failed");
+        if !netstack::NetStack::udp_selftest() {
+            fatal("UDP self-test failed");
+        }
         println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
     }
     let mut core = Core {
@@ -1068,14 +1271,19 @@ extern "C" fn guest_main() -> ! {
         threads: threads::ThreadTable::new(),
         tinfo: alloc::vec![TINFO0; MAX_THREADS],
     };
-    for k in 0..nproc {
-        activate(k);
+    for (k, image) in images.into_iter().enumerate() {
+        if !activate(k) {
+            fatal("no address space for a process");
+        }
         open_window(k);
-        claim_region(&mut core.chunks, k);
-        let (c, proc) = load_app(k);
+        if !claim_region(&mut core.chunks, k) {
+            fatal("a process's memory chunks are taken");
+        }
+        let Some((c, proc)) = load_app(k, &image) else { fatal("a process image does not fit its window") };
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         let is_netd = proc.is_netd;
         core.procs.push(Process {
+            image,
             proc,
             restarts: 0,
             last_fault: String::new(),
@@ -1085,9 +1293,11 @@ extern "C" fn guest_main() -> ! {
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });
-        core.first_thread(k, c);
+        if !core.first_thread(k, c) {
+            fatal("no thread slot for a process");
+        }
         if is_netd {
-            let serves = netd_serves(&core.procs[k].proc);
+            let serves = core.procs.get(k).map(|p| netd_serves(&p.proc)).unwrap_or_default();
             if let Some(n) = core.net.as_mut() {
                 n.netd_start(k as u8, serves);
                 println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
@@ -1106,7 +1316,7 @@ extern "C" fn guest_main() -> ! {
     // Then a process that asks for more (`cores=N` on its command line) gets
     // more of the cores left over, for its threads.
     for k in 0..nproc {
-        let want: usize = core.procs[k].proc.arg("cores").and_then(|v| v.parse().ok()).unwrap_or(1);
+        let want: usize = core.procs.get(k).and_then(|p| p.proc.arg("cores")?.parse().ok()).unwrap_or(1);
         for _ in 1..want {
             match core.cores.claim_in(1, ncores, k as u8) {
                 Some(c) => println!("ok    smp: {} (process {k}) also owns core {c}", core.tag(k)),
@@ -1154,7 +1364,12 @@ fn irq_drain() {
 /// handle their traps under the lock. Every change of a thread's state goes
 /// through the verified thread table.
 fn run(c: usize) -> ! {
-    let mut g = BKL.lock();
+    let Some(mut g) = BKL.lock() else {
+        // Never: core 0 sets the shared state before it releases anyone.
+        loop {
+            unsafe { core::arch::asm!("wfi") };
+        }
+    };
     let mut cur = 0;
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
@@ -1175,52 +1390,68 @@ fn run(c: usize) -> ! {
         }
         yielded = None;
         cur = i;
+        // The next thread to look at, round robin (i < MAX_THREADS).
+        let after = (i + 1) % MAX_THREADS;
         let core = &mut *g;
-        let k = core.threads.get(i).unwrap().owner as usize;
-        assert!(core.threads.dispatch(i, c, &core.cores), "core {c} may not run thread {i} of process {k}");
-        activate(k);
-        if c != 0 && !seen[k] {
-            seen[k] = true;
+        let Some(k) = core.owner(i) else { continue };
+        if !core.threads.dispatch(i, c, &core.cores) || !activate(k) {
+            // `pick` chose it because the table lets it run here, so the
+            // table does not refuse; if it did, look further.
+            cur = after;
+            continue;
+        }
+        if c != 0 && k < MAX_PROCS && !seen[k % MAX_PROCS] {
+            seen[k % MAX_PROCS] = true;
             println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
         }
-        core.tinfo[i].slice_start = arch::now_us();
+        if let Some(t) = core.tinfo.get_mut(i) {
+            t.slice_start = arch::now_us();
+        }
         let esr = g.unlocked(|| unsafe { run_user(ctx(i)) });
         let core = &mut *g;
         if esr == IRQ {
             irq_ack();
         }
-        if matches!(core.threads.get(i).unwrap().st, threads::St::Dying(_)) {
+        if core.threads.get(i).is_some_and(|t| matches!(t.st, threads::St::Dying(_))) {
             // Its container ended (on another core) while it ran.
             core.reap(i, c, 0);
-            cur = i + 1;
+            cur = after;
             continue;
         }
-        let t = &mut core.tinfo[i];
-        t.cpu_us += arch::now_us() - t.slice_start;
+        let now = arch::now_us();
+        let cpu_us = match core.tinfo.get_mut(i) {
+            Some(t) => {
+                t.cpu_us = t.cpu_us.saturating_add(now.saturating_sub(t.slice_start));
+                t.cpu_us
+            }
+            None => 0,
+        };
         if esr == IRQ {
-            if t.cpu_us > WATCHDOG_US {
+            if cpu_us > WATCHDOG_US {
                 core.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));
             } else {
                 core.threads.park(i, c);
             }
-            cur = i + 1; // preemption: round robin
+            cur = after; // preemption: round robin
             continue;
         }
         if esr >> 26 != 0x15 {
             let why = describe(esr, ctx(i).elr);
             core.fail(i, c, End::Restart(why));
-            cur = i + 1;
+            cur = after;
             continue;
         }
         // The immediate of `svc` picks the ABI: #0 is Linux (what musl
         // emits), #1 is the core's own five calls.
-        t.cpu_us = 0;
+        if let Some(t) = core.tinfo.get_mut(i) {
+            t.cpu_us = 0;
+        }
         let x = ctx(i).x;
         let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
         let next = if esr & 0xffff == 0 {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
-            if let Some(r) = fuzz::before(&mut core.procs[k].fz, x[8], a) {
+            if let Some(r) = core.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, x[8], a)) {
                 ctx(i).x[0] = r as u64;
                 core.threads.park(i, c);
                 continue;
@@ -1229,29 +1460,34 @@ fn run(c: usize) -> ! {
                 Some(n) => n,
                 None => {
                     let Core { net, procs, .. } = &mut *core;
-                    match procs[k].proc.syscall(net, x[8], a) {
-                        linux::Out::Ret(r) => TNext::Ret(r as u64),
-                        linux::Out::Exit(code) => TNext::ExitGroup(code),
-                        linux::Out::Yield => TNext::Retry,
+                    match procs.get_mut(k).map(|p| p.proc.syscall(net, x[8], a)) {
+                        Some(linux::Out::Ret(r)) => TNext::Ret(r as u64),
+                        Some(linux::Out::Exit(code)) => TNext::ExitGroup(code),
+                        Some(linux::Out::Yield) => TNext::Retry,
+                        None => err(linux::ENOSYS),
                     }
                 }
             };
             #[cfg(feature = "fuzz")]
-            let n = {
-                let f = &mut core.procs[k].fz;
-                fuzz::after_call(f);
-                match n {
-                    TNext::Retry if fuzz::give_up(f) => TNext::Ret(-4i64 as u64), // EINTR
-                    TNext::Retry => n,
-                    TNext::Block if f.on() => {
-                        // A fuzzing thread's futex wait or sleep ends soon, whatever it asked.
-                        let d = &mut core.tinfo[i].deadline;
-                        *d = (*d).min(arch::now_us() + fuzz::BLOCK_US);
-                        n
-                    }
-                    _ => {
-                        fuzz::not_blocked(f);
-                        n
+            let n = match core.procs.get_mut(k) {
+                None => n,
+                Some(p) => {
+                    let f = &mut p.fz;
+                    fuzz::after_call(f);
+                    match n {
+                        TNext::Retry if fuzz::give_up(f) => TNext::Ret(-4i64 as u64), // EINTR
+                        TNext::Retry => n,
+                        TNext::Block if f.on() => {
+                            // A fuzzing thread's futex wait or sleep ends soon, whatever it asked.
+                            if let Some(t) = core.tinfo.get_mut(i) {
+                                t.deadline = t.deadline.min(arch::now_us().saturating_add(fuzz::BLOCK_US));
+                            }
+                            n
+                        }
+                        _ => {
+                            fuzz::not_blocked(f);
+                            n
+                        }
                     }
                 }
             };
@@ -1259,9 +1495,10 @@ fn run(c: usize) -> ! {
         } else {
             let Core { net, procs, .. } = &mut *core;
             let sole = procs.len() == 1;
-            match native_syscall(net, &procs[k], sole, x[8], [x[0], x[1], x[2]]) {
-                Next::Resume(r) => TNext::Ret(r),
-                Next::Exit(code) => TNext::ExitGroup(code),
+            match procs.get(k).map(|p| native_syscall(net, p, sole, x[8], [x[0], x[1], x[2]])) {
+                Some(Next::Resume(r)) => TNext::Ret(r),
+                Some(Next::Exit(code)) => TNext::ExitGroup(code),
+                None => TNext::Ret(EFAULT),
             }
         };
         if !matches!(next, TNext::Retry) {
@@ -1275,28 +1512,31 @@ fn run(c: usize) -> ! {
             TNext::Yield(r) => {
                 ctx(i).x[0] = r;
                 core.threads.park(i, c);
-                cur = i + 1;
+                cur = after;
             }
             TNext::Retry => {
-                // Would block: retry the same `svc` after the others have had a turn.
-                ctx(i).elr -= 4;
+                // Would block: retry the same `svc` after the others have had
+                // a turn. ELR is just past the `svc` the app executed, so it
+                // is at least 4.
+                let e = &mut ctx(i).elr;
+                *e = e.wrapping_sub(4);
                 core.threads.park(i, c);
-                cur = i + 1;
+                cur = after;
                 yielded = Some(i);
             }
-            TNext::Block => cur = i + 1,
+            TNext::Block => cur = after,
             TNext::ExitThread(code) => {
                 // CLONE_CHILD_CLEARTID: zero the tid word and wake a joiner.
-                let ct = core.tinfo[i].clear_tid;
+                let ct = core.tinfo.get(i).map_or(0, |t| t.clear_tid);
                 if ct != 0 && ct % 4 == 0 && write_u32(ct, 0) {
                     core.threads.wake(k as u8, ct, 1);
                 }
                 core.reap(i, c, code);
-                cur = i + 1;
+                cur = after;
             }
             TNext::ExitGroup(code) => {
                 core.fail(i, c, End::Exit(code));
-                cur = i + 1;
+                cur = after;
             }
         }
         #[cfg(feature = "fuzz")]

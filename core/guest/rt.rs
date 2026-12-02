@@ -35,7 +35,7 @@ impl SpinLock {
             for _ in 0..spins {
                 core::hint::spin_loop();
             }
-            spins = (spins * 2).min(1024);
+            spins = spins.saturating_mul(2).min(1024);
         }
     }
     pub fn unlock(&self) {
@@ -66,26 +66,33 @@ impl<T> Locked<T> {
 
     /// Set the value (once, before any other core is released).
     pub fn set(&self, v: T) {
-        let mut g = self.lock();
-        *g.slot() = Some(v);
+        self.lock.lock();
+        // SAFETY: the lock is held.
+        unsafe { *self.value.get() = Some(v) };
+        self.lock.unlock();
     }
 
-    pub fn lock(&self) -> Guard<'_, T> {
+    /// Take the lock. `None` (lock released again) if the value was never set.
+    pub fn lock(&self) -> Option<Guard<'_, T>> {
         self.lock.lock();
-        Guard { l: self }
+        // SAFETY: the lock is held, and no `Guard` exists (it would hold it).
+        match unsafe { (*self.value.get()).as_mut() } {
+            Some(v) => Some(Guard { l: self, v: v as *mut T }),
+            None => {
+                self.lock.unlock();
+                None
+            }
+        }
     }
 }
 
 pub struct Guard<'a, T> {
     l: &'a Locked<T>,
+    /// The value: set before the lock is taken, never unset.
+    v: *mut T,
 }
 
 impl<'a, T> Guard<'a, T> {
-    fn slot(&mut self) -> &mut Option<T> {
-        // SAFETY: a `Guard` exists only while `l.lock` is held, and `&mut self` is unique.
-        unsafe { &mut *self.l.value.get() }
-    }
-
     /// Run `f` with the lock released, then take it again. `f` cannot touch
     /// the value: this guard stays mutably borrowed for the duration.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
@@ -99,14 +106,17 @@ impl<'a, T> Guard<'a, T> {
 impl<T> core::ops::Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: as in `slot`, and `&self` forbids a concurrent `&mut`.
-        unsafe { (*self.l.value.get()).as_ref().expect("shared state not set") }
+        // SAFETY: a `Guard` exists only while `l.lock` is held, `v` points
+        // into `l.value`, which is `Some` and never changes while a guard
+        // exists, and `&self` forbids a concurrent `&mut`.
+        unsafe { &*self.v }
     }
 }
 
 impl<T> core::ops::DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.slot().as_mut().expect("shared state not set")
+        // SAFETY: as in `deref`, and `&mut self` is unique.
+        unsafe { &mut *self.v }
     }
 }
 
@@ -137,10 +147,11 @@ const CLASSES: usize = 13; // 16 B .. 64 KiB
 // SAFETY: every access to `inner` holds `lock`.
 unsafe impl Sync for Heap {}
 
+/// The size class of `l`, if it has one: `16 << c` is at least its size and
+/// its alignment.
 fn class(l: &Layout) -> Option<usize> {
-    let size = l.size().max(l.align()).max(1 << MIN_SHIFT);
-    let c = (size.next_power_of_two().trailing_zeros() - MIN_SHIFT) as usize;
-    (c < CLASSES).then_some(c)
+    let size = l.size().max(l.align());
+    (0..CLASSES).find(|&c| size <= (1usize << MIN_SHIFT) << c)
 }
 
 unsafe impl GlobalAlloc for Heap {
@@ -176,16 +187,23 @@ impl Heap {
                     return p as *mut u8;
                 }
                 // Class blocks are naturally aligned to their size.
-                (1usize << (c as u32 + MIN_SHIFT), 1usize << (c as u32 + MIN_SHIFT))
+                let b = (1usize << MIN_SHIFT) << (c % CLASSES);
+                (b, b)
             }
             None => (l.size(), l.align()),
         };
-        let start = (h.next + align - 1) & !(align - 1);
-        if start + size > arch::HEAP.1 {
+        // `align` is a power of two (`Layout` guarantees it).
+        let mask = align.wrapping_sub(1);
+        let Some(start) = h.next.checked_add(mask).map(|a| a & !mask) else {
             return core::ptr::null_mut();
+        };
+        match start.checked_add(size) {
+            Some(end) if end <= arch::HEAP.1 => {
+                h.next = end;
+                start as *mut u8
+            }
+            _ => core::ptr::null_mut(),
         }
-        h.next = start + size;
-        start as *mut u8
     }
 }
 
