@@ -1,0 +1,24 @@
+[package]
+name = "wsh"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A tiny shell, built as a static aarch64 Linux-ABI program (no libc). The
+# browser core runs it at "EL0" on its A64 interpreter. See ../README.md.
+
+[[bin]]
+name = "wsh"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

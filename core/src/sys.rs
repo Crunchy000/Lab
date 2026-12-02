@@ -191,18 +191,36 @@ mod raw {
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
 
+    // The browser build (../wasm): app memory is the current process's
+    // arena, a byte array in the core's linear memory, reached through the
+    // (trusted) `crate::machine::user_bytes`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn read(addr: u64, len: usize) -> Vec<u8> {
+        crate::machine::user_bytes(addr, len).to_vec()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn write(addr: u64, src: &[u8]) {
+        crate::machine::user_bytes(addr, src.len()).copy_from_slice(src)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zero(addr: u64, len: usize) {
+        crate::machine::user_bytes(addr, len).fill(0)
+    }
+
     // The host test binary never runs the isolation core.
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn read(_addr: u64, _len: usize) -> Vec<u8> {
         unreachable!("app memory exists only in the guest")
     }
 
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn write(_addr: u64, _src: &[u8]) {
         unreachable!("app memory exists only in the guest")
     }
 
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn zero(_addr: u64, _len: usize) {
         unreachable!("app memory exists only in the guest")
     }
