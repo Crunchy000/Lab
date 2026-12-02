@@ -171,11 +171,11 @@ impl NetStack {
         if nd.frames >= INBOX_FRAMES {
             return; // a flood: dropped
         }
-        let mut m = Vec::with_capacity(frame.len() + 1);
+        let mut m = Vec::with_capacity(frame.len().saturating_add(1));
         m.push(2);
         m.extend_from_slice(&frame);
         nd.inbox.push_back(m);
-        nd.frames += 1;
+        nd.frames = nd.frames.saturating_add(1);
     }
 
     // --------------------------------------------------------------- netd --
@@ -234,7 +234,7 @@ impl NetStack {
         let nd = self.netds.get_mut(i)?;
         if let Some(m) = nd.inbox.pop_front() {
             if m.first() == Some(&2) {
-                nd.frames -= 1;
+                nd.frames = nd.frames.saturating_sub(1);
             }
             nd.wait = None;
             return Some(Some(m));
@@ -258,7 +258,7 @@ impl NetStack {
         match parse_netd(m, OUR_IP, self.dev.mac()) {
             NetdMsg::Frame => {
                 if netown::netd_egress(m, OUR_IP, self.dev.mac(), &self.ports, &self.netds, link) {
-                    self.dev.send_frame(&m[1..]);
+                    self.dev.send_frame(m.get(1..).unwrap_or(&[]));
                 }
             }
             NetdMsg::State { id, st, lport, rip, rport } => {
@@ -271,12 +271,15 @@ impl NetStack {
             }
             NetdMsg::Data { id } => {
                 let Some(s) = self.sock_by_id(id, link) else { return };
-                let room = BUF - s.rx.len();
-                s.rx.extend(&m[5..5 + (m.len() - 5).min(room)]);
+                // The data follows a 5-byte header (`parse_netd` checked it is
+                // there); take what fits in the receive buffer.
+                let room = BUF.saturating_sub(s.rx.len());
+                let data = m.get(5..).unwrap_or(&[]);
+                s.rx.extend(data.get(..room).unwrap_or(data));
             }
             NetdMsg::Ack { id, n } => {
                 if let Some(s) = self.sock_by_id(id, link) {
-                    s.tx_free = (s.tx_free + n as usize).min(BUF);
+                    s.tx_free = s.tx_free.saturating_add(n as usize).min(BUF);
                 }
             }
             NetdMsg::Ignore => {}
@@ -367,11 +370,13 @@ impl NetStack {
             }
             return;
         };
+        // `udp::parse` proves the payload lies inside the frame.
+        let Some(payload) = d.off.checked_add(d.len).and_then(|e| frame.get(d.off..e)) else { return };
         if s.q.len() >= UDP_QUEUE_LEN || !s.bytes.take(d.len as u64) {
-            s.dropped += 1;
+            s.dropped = s.dropped.saturating_add(1);
             return;
         }
-        s.q.push_back((d.src_ip, d.src_port, frame[d.off..d.off + d.len].to_vec()));
+        s.q.push_back((d.src_ip, d.src_port, payload.to_vec()));
     }
 
     /// One more fragment of a UDP datagram: keep it in a bounded slot, and when the
@@ -379,27 +384,35 @@ impl NetStack {
     fn reassemble(&mut self, info: ip::IpInfo, frame: &[u8]) {
         let now = arch::now_us();
         self.frags.retain(|s| now.wrapping_sub(s.born) < FRAG_TIMEOUT_US);
+        // `ip::parse_ip` proves the payload lies inside the frame.
+        let Some(payload) = info.payload_off.checked_add(info.payload_len).and_then(|e| frame.get(info.payload_off..e)) else { return };
         let i = match self.frags.iter().position(|s| s.src == info.src_ip && s.id == info.id) {
             Some(i) => i,
             None => {
                 if self.frags.len() >= FRAG_SLOTS {
-                    self.frags.remove(0); // the oldest
+                    take(&mut self.frags, 0); // the oldest
                 }
                 self.frags.push(FragSlot { src: info.src_ip, id: info.id, mac: info.src_mac, r: ip::Reasm::new(), born: now });
-                self.frags.len() - 1
+                self.frags.len().saturating_sub(1)
             }
         };
         let off = ((info.flags_off & 0x1fff) as usize) * 8;
         let more = info.flags_off & 0x2000 != 0;
-        let payload = &frame[info.payload_off..info.payload_off + info.payload_len];
-        match self.frags[i].r.add(off, more, payload) {
+        let Some(slot) = self.frags.get_mut(i) else { return };
+        match slot.r.add(off, more, payload) {
             ip::Add::Pending => {}
             ip::Add::Rejected => {
-                self.frags.remove(i);
+                take(&mut self.frags, i);
             }
             ip::Add::Complete => {
-                let s = self.frags.remove(i);
-                let full = ip::build_ip(self.dev.mac(), s.mac, s.src, OUR_IP, 17, s.id, 0, &s.r.data[..s.r.total]);
+                let Some(s) = take(&mut self.frags, i) else { return };
+                // `Reasm` keeps `total` within its buffer (verified).
+                let data = s.r.data.get(..s.r.total).unwrap_or(&[]);
+                // `build_ip`'s precondition, checked rather than assumed.
+                if data.len() > ip::MAX_IP_PAYLOAD {
+                    return;
+                }
+                let full = ip::build_ip(self.dev.mac(), s.mac, s.src, OUR_IP, 17, s.id, 0, data);
                 if let Some(d) = udp::parse(&full, OUR_IP) {
                     self.udp_deliver(d, &full);
                 }
@@ -434,7 +447,12 @@ impl NetStack {
             return if self.dev.send_frame(&frame) { Ok(payload.len()) } else { Err(EAGAIN) };
         }
         // Too big for one frame: send the IP payload as fragments (all or none).
-        let body = &frame[udp::ETH_HDR + udp::IP_MIN..];
+        let Some(body) = frame.get(udp::ETH_HDR + udp::IP_MIN..) else { return Err(EMSGSIZE) };
+        // `frag_count`'s precondition (0 < len <= MAX_IP_PAYLOAD), checked
+        // rather than taken from `udp::build`'s length.
+        if body.is_empty() || body.len() > ip::MAX_IP_PAYLOAD {
+            return Err(EMSGSIZE);
+        }
         let n = ip::frag_count(body.len());
         if self.dev.tx_room() < n {
             return Err(EAGAIN);
@@ -442,9 +460,11 @@ impl NetStack {
         let id = self.next_ip_id;
         self.next_ip_id = self.next_ip_id.wrapping_add(1);
         for idx in 0..n {
+            // `frag_at` proves each piece lies inside the payload.
             let (off, len, more) = ip::frag_at(body.len(), idx);
+            let Some(piece) = off.checked_add(len).and_then(|e| body.get(off..e)) else { break };
             let flags_off = (off / 8) as u16 | if more { 0x2000 } else { 0 };
-            let fr = ip::build_ip(dst_mac, mac, OUR_IP, dst_ip, 17, id, flags_off, &body[off..off + len]);
+            let fr = ip::build_ip(dst_mac, mac, OUR_IP, dst_ip, 17, id, flags_off, piece);
             self.dev.send_frame(&fr);
         }
         Ok(payload.len())
@@ -482,10 +502,12 @@ impl NetStack {
             return false;
         }
         let msg = |proto: u8, sport: u16, flags_off: u16| {
-            let mut seg = vec![0u8; 20];
-            seg[0..2].copy_from_slice(&sport.to_be_bytes());
-            seg[2..4].copy_from_slice(&40000u16.to_be_bytes());
-            seg[12] = 5 << 4;
+            let mut seg = Vec::with_capacity(20);
+            seg.extend_from_slice(&sport.to_be_bytes());
+            seg.extend_from_slice(&40000u16.to_be_bytes());
+            seg.extend_from_slice(&[0; 8]);
+            seg.push(5 << 4);
+            seg.extend_from_slice(&[0; 7]);
             let mut m = vec![1u8];
             m.extend_from_slice(&ip::build_ip(GATEWAY_MAC, me, OUR_IP, [10, 0, 2, 2], proto, 1, flags_off, &seg));
             m
@@ -499,7 +521,7 @@ impl NetStack {
             && !ok(&msg(6, 7003, 0))
             && !ok(&msg(6, 7001, 0x2000))
             && !ok(&msg(17, 7001, 0))
-            && !netown::netd_egress(&msg(6, 7001, 0), OUR_IP, me, &ports, &netds, a + 1)
+            && !netown::netd_egress(&msg(6, 7001, 0), OUR_IP, me, &ports, &netds, a.wrapping_add(1))
     }
 
     /// Boot self-test of the checksums and framing: a frame we build must
@@ -509,17 +531,19 @@ impl NetStack {
         let payload = b"verified udp self-test, odd length!";
         let f = udp::build(GATEWAY_MAC, [2; 6], [10, 0, 2, 2], OUR_IP, 1234, 4433, payload);
         let Some(d) = udp::parse(&f, OUR_IP) else { return false };
-        if d.src_port != 1234 || d.dst_port != 4433 || d.src_ip != [10, 0, 2, 2] || &f[d.off..d.off + d.len] != payload {
+        if d.src_port != 1234 || d.dst_port != 4433 || d.src_ip != [10, 0, 2, 2] || sub(&f, d.off..d.off.saturating_add(d.len)) != payload {
             return false;
         }
         for i in 14..f.len() {
             let mut g = f.clone();
-            g[i] ^= 0x10;
+            if let Some(b) = g.get_mut(i) {
+                *b ^= 0x10;
+            }
             if udp::parse(&g, OUR_IP).is_some() {
                 return false;
             }
         }
-        if !(udp::parse(&f, [10, 0, 2, 16]).is_none() && udp::parse(&f[..40], OUR_IP).is_none()) {
+        if !(udp::parse(&f, [10, 0, 2, 16]).is_none() && udp::parse(sub(&f, 0..40), OUR_IP).is_none()) {
             return false;
         }
         Self::ip_selftest()
@@ -529,36 +553,44 @@ impl NetStack {
     fn ip_selftest() -> bool {
         let me = [2u8; 6];
         // An echo request for us gets an echo reply with the same data, and a corrupted one gets nothing.
+        let body = b"ping data 0123456789";
         let mut msg = vec![8u8, 0, 0, 0, 0x12, 0x34, 0, 1];
-        msg.extend_from_slice(b"ping data 0123456789");
-        let c = !fold(&msg);
-        msg[2..4].copy_from_slice(&c.to_be_bytes());
+        msg.extend_from_slice(body);
+        let c = (!fold(&msg)).to_be_bytes();
+        let mut msg = vec![8u8, 0, c[0], c[1], 0x12, 0x34, 0, 1];
+        msg.extend_from_slice(body);
         let req = ip::build_ip(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 1, 7, 0, &msg);
         let Some(rep) = ip::echo_reply(&req, OUR_IP, me) else { return false };
-        if rep[34] != 0 || fold(&rep[34..]) != 0xffff || rep[34 + 8..] != msg[8..] || rep[0..6] != GATEWAY_MAC || rep[30..34] != [10, 0, 2, 2] {
+        let at = |b: &[u8], i: usize| b.get(i).copied();
+        let tail = |b: &[u8], i: usize| b.get(i..).unwrap_or(&[]).to_vec();
+        if at(&rep, 34) != Some(0) || fold(&tail(&rep, 34)) != 0xffff || tail(&rep, 42) != tail(&msg, 8)
+            || sub(&rep, 0..6) != GATEWAY_MAC || sub(&rep, 30..34) != [10, 0, 2, 2]
+        {
             return false;
         }
         let mut bad = req.clone();
-        bad[40] ^= 1;
+        if let Some(b) = bad.get_mut(40) {
+            *b ^= 1;
+        }
         if ip::echo_reply(&bad, OUR_IP, me).is_some() {
             return false;
         }
         // A UDP datagram for a closed port is answered with port unreachable quoting its header and 8 bytes.
         let u = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 5, 6, b"closed port");
         let Some(pu) = ip::port_unreachable(&u, OUR_IP, me) else { return false };
-        if pu[34] != 3 || pu[35] != 3 || fold(&pu[34..]) != 0xffff || pu[34 + 8..] != u[14..14 + 20 + 8] {
+        if at(&pu, 34) != Some(3) || at(&pu, 35) != Some(3) || fold(&tail(&pu, 34)) != 0xffff || tail(&pu, 42) != sub(&u, 14..42) {
             return false;
         }
         // Fragments arrive out of order, with a duplicate and a conflicting overlap: first wins.
-        let data: Vec<u8> = (0..4000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let data: Vec<u8> = (0..4000u32).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
         let big = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 1, 2, &data);
-        let body = &big[34..];
+        let body = big.get(34..).unwrap_or(&[]);
         let n = ip::frag_count(body.len());
         let mut r = ip::Reasm::new();
         let mut done = false;
         let mut feed = |r: &mut ip::Reasm, idx: usize, poison: bool| -> bool {
             let (off, len, more) = ip::frag_at(body.len(), idx);
-            let mut piece = body[off..off + len].to_vec();
+            let mut piece = sub(body, off..off.saturating_add(len)).to_vec();
             if poison {
                 piece.iter_mut().for_each(|b| *b ^= 0xff); // an attacker's overlapping copy
             }
@@ -579,7 +611,7 @@ impl NetStack {
         if !feed(&mut r, 1, true) || !feed(&mut r, 0, false) {
             return false;
         }
-        done && r.data[..r.total] == *body
+        done && r.data.get(..r.total) == Some(body)
     }
 
     // ---------------------------------------------------------------- TCP --
@@ -712,7 +744,7 @@ impl TcpSock {
         BUF
     }
     pub fn send_queue(&self) -> usize {
-        BUF - self.tx_free
+        BUF.saturating_sub(self.tx_free)
     }
     pub fn remote_endpoint(&self) -> Option<([u8; 4], u16)> {
         self.remote
@@ -724,8 +756,8 @@ impl TcpSock {
     /// Move up to `buf.len()` received bytes out; the sender may send that much more.
     pub fn recv_slice(&mut self, buf: &mut [u8]) -> usize {
         let n = buf.len().min(self.rx.len());
-        for (i, b) in self.rx.drain(..n).enumerate() {
-            buf[i] = b;
+        for (d, b) in buf.iter_mut().zip(self.rx.drain(..n)) {
+            *d = b;
         }
         if n > 0 {
             let mut m = msg_id(8, self.id);
@@ -769,12 +801,30 @@ impl TcpSock {
 
 /// Ones-complement sum of 16-bit words, folded (checksum helper for the self-test).
 fn fold(b: &[u8]) -> u16 {
-    let mut s: u32 = 0;
+    let mut s: u64 = 0;
     for c in b.chunks(2) {
-        s += ((c[0] as u32) << 8) | *c.get(1).unwrap_or(&0) as u32;
+        let w = ((*c.first().unwrap_or(&0) as u64) << 8) | *c.get(1).unwrap_or(&0) as u64;
+        s = s.wrapping_add(w);
     }
     while s > 0xffff {
         s = (s & 0xffff) + (s >> 16);
     }
     s as u16
+}
+
+/// Remove and return `v[i]`, if there is one.
+fn take<T>(v: &mut Vec<T>, i: usize) -> Option<T> {
+    // Move it to the end, keeping the others in order, and pop it.
+    let rest = v.get_mut(i..)?;
+    if let Some(n) = rest.len().checked_sub(1) {
+        for k in 0..n {
+            rest.swap(k, k + 1);
+        }
+    }
+    if i < v.len() { v.pop() } else { None }
+}
+
+/// `b[r]`, or nothing if the range is not inside `b` (self-tests only).
+fn sub(b: &[u8], r: core::ops::Range<usize>) -> &[u8] {
+    b.get(r).unwrap_or(&[])
 }

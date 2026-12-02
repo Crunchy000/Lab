@@ -32,7 +32,10 @@
 //! address in the low 4 GiB (guest RAM, or a virtio-mmio slot), and every
 //! offset added to one is below the size of the buffer, ring or register
 //! block it points into, so no sum comes near 2^64. Nothing in this file
-//! can panic (`tools/panic_audit.py`).
+//! can panic (`tools/panic_audit.py`). The `DmaBuf` accessors also check
+//! their own bounds precondition at run time and do nothing (or read
+//! nothing) outside it, so unverified glue that misses one cannot reach
+//! past the buffer.
 
 #![allow(unused_imports)]
 
@@ -175,6 +178,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, le32(v)),
     {
+        if (off as u64).saturating_add(4) > self.len as u64 {
+            return;
+        }
         bus.write(self.addr.wrapping_add(off as u64), &v.to_le_bytes());
     }
 
@@ -187,6 +193,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, le64(v)),
     {
+        if (off as u64).saturating_add(8) > self.len as u64 {
+            return;
+        }
         bus.write(self.addr.wrapping_add(off as u64), &v.to_le_bytes());
     }
 
@@ -199,6 +208,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == src@,
     {
+        if src.len() != self.len as usize {
+            return;
+        }
         bus.write(self.addr, src);
     }
 
@@ -212,6 +224,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == splice(old(self).bytes(), off as int, src@),
     {
+        if (off as u64).saturating_add(src.len() as u64) > self.len as u64 {
+            return;
+        }
         bus.write(self.addr.wrapping_add(off as u64), src);
     }
 
@@ -226,6 +241,9 @@ impl DmaBuf {
             final(self).len() == old(self).len(),
             final(self).bytes() == old(self).bytes(),
     {
+        if (off as u64).saturating_add(n as u64) > self.len as u64 {
+            return Vec::new();
+        }
         bus.read(self.addr.wrapping_add(off as u64), n as usize)
     }
 

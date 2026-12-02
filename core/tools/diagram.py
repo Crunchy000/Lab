@@ -15,7 +15,7 @@ OUT = ROOT / "ASSURANCE-DIAGRAM.md"
 STATUS = {
     # id: (legend, fill, stroke)
     "proven": ("Proven (Verus)", "#b7e4c7", "#2d6a4f"),
-    "binary": ("Proven on the binary (Capstone + Z3, semantics checked with Isla)", "#a9d6e5", "#01497c"),
+    "binary": ("Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla)", "#a9d6e5", "#01497c"),
     "model": ("Checked in Arm's memory model (herd7, VMSA), every execution", "#d8c7f0", "#5a189a"),
     "tested": ("Tested under QEMU", "#ffe8a3", "#b08900"),
     "trusted": ("Trusted (assumed)", "#f4b6b6", "#9d0208"),

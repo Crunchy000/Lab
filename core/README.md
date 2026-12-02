@@ -49,7 +49,8 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 169 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 182 bugs and requires Verus to reject each one |
+| `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
 
@@ -117,11 +118,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 433  errors: 0`.
+Result: `verified: 506  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 169 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 182 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -367,6 +368,13 @@ cross on syscalls, and the core copies them.
   is decoded by verified code, so for any register values an app can pass
   they cannot overflow, wrap, index out of bounds or panic, which would stop
   every container. See [ASSURANCE.md](ASSURANCE.md).
+* **No panics after boot (`tools/panic_audit.py`).** Checked on the linked
+  binary on every pull request: every branch left to the panic handler is in
+  verified code (with its preconditions met by the glue), inside the
+  standard library's collections, or an allocation failure; none is open,
+  and the boot-only stop is unreachable once the core runs. So no system
+  call and no device answer can stop the machine except by exhausting the
+  core's heap. See [ASSURANCE.md](ASSURANCE.md#no-panics-after-boot-toolspanic_auditpy-on-the-linked-binary).
 
 **What the core does (unverified)**
 

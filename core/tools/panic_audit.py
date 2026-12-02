@@ -44,6 +44,7 @@ site) with their source lines, innermost first.
 
 import bisect
 import collections
+import glob
 import os
 import re
 import shutil
@@ -85,6 +86,11 @@ LIBRARY = re.compile(
     r"|^<core::fmt::"
     r"|^<&?(str|u8|u16|u32|u64|usize|i32|i64|core::fmt::Arguments) as core::fmt::"
 )
+
+# The B-tree's own navigation (inlined into the core when it iterates a
+# BTreeMap): its unwraps hold for every tree the safe API can build. Not
+# map.rs or set.rs, whose `Index` impls panic on a missing key.
+BTREE_INTERNAL = re.compile(r"/alloc/src/collections/btree/(navigate|node|mem|fix|remove|append|split|search|borrow)\.rs:")
 
 BRANCH = re.compile(r"^(bl?|b\.\w+|cbn?z|tbn?z)$")
 
@@ -285,7 +291,26 @@ def sites_of(path):
         if k > 0 and BRANCH.match(ins[k - 1][1]) and ins[k - 1][1] not in ("b", "bl"):
             src.append(ins[k - 1][0])       # falls through into the block
         origins[site] = src or [site]
-    return sites, pointers, callsites, origins
+    # After boot. The core's deliberate stop for what QEMU staged wrongly
+    # (`fatal`) must be reachable only from `guest_main`, before the first
+    # process runs: never from the scheduler (`run`, which every trap returns
+    # to), from a secondary core, or from code reached through a pointer.
+    calls_out = collections.defaultdict(set)
+    for c, lst in calls.items():
+        for _, t in lst:
+            calls_out[c].add(t)
+    after = {a for a, f in byaddr.items() if re.fullmatch(r"core::(run|secondary)", f.name)}
+    after |= {a for a in taken if not byaddr[a].lib and byaddr[a].name not in ("core::secondary",)
+              and not byaddr[a].name.startswith(("guest_main", "_start"))}
+    seen, work = set(after), list(after)
+    while work:
+        for t in calls_out.get(work.pop(), ()):
+            if t not in seen:
+                seen.add(t)
+                work.append(t)
+    fatal = [byaddr[a].name for a in seen if byaddr[a].name == "core::fatal"]
+    run_found = any(byaddr[a].name == "core::run" for a in after)
+    return sites, pointers, callsites, origins, (run_found, fatal)
 
 
 # ---------------------------------------------------- verified source lines --
@@ -361,7 +386,8 @@ def scan_verus(text):
 
 def frames(debug, addrs):
     """{addr: [(function, 'file:line')]}, innermost first, paths relative to core/."""
-    sym = shutil.which("llvm-symbolizer")
+    sym = shutil.which("llvm-symbolizer") or next(
+        iter(sorted(glob.glob("/usr/lib/llvm-*/bin/llvm-symbolizer"), reverse=True)), None)
     if not sym:
         sys.exit("llvm-symbolizer not found (needed to classify sites)")
     out = subprocess.run([sym, "--obj", debug, "--inlining", "-C"],
@@ -418,10 +444,13 @@ def classify(path, sites, callsites, origins, vlines):
     cfr = frames(path, calls_of) if calls_of else {}
 
     def judge(frs):
-        """('verified' | 'open', where), or None if no frame is the core's."""
+        """('verified' | 'open' | 'library', where), or None if no frame is the core's."""
         crate = [(fn, loc) for fn, loc in frs if not is_lib_path(loc)]
         if not crate:
             return None
+        inner = [loc for _, loc in frs[:frs.index(crate[0])]]
+        if any(BTREE_INTERNAL.search(l) for l in inner):
+            return "library", crate[0][1]
         return ("verified" if in_verified(crate[0][1], crate[0][0], vlines) else "open"), crate[0][1]
 
     out = []
@@ -438,7 +467,7 @@ def classify(path, sites, callsites, origins, vlines):
             if bad:
                 cls, where = bad[0]
             elif all(js):
-                cls, where = "verified", js[0][1]
+                cls, where = ("verified" if all(j[0] == "verified" for j in js) else "library"), js[0][1]
             elif any("/vstd-" in loc for frs in checks for _, loc in frs) and callsites.get(f.addr):
                 ok = all(judge(cfr.get(c, [])) is not None and judge(cfr.get(c, []))[0] == "verified"
                          for c in callsites[f.addr])
@@ -457,7 +486,7 @@ def main():
     if len(args) != 1:
         sys.exit(__doc__)
     path = args[0]
-    sites, pointers, callsites, origins = sites_of(path)
+    sites, pointers, callsites, origins, (run_found, fatal) = sites_of(path)
     rows = classify(path, sites, callsites, origins, verified_lines())
     count = collections.Counter(r[0] for r in rows)
     if listing:
@@ -472,6 +501,13 @@ def main():
             print(f"pointer  {f.name}: can panic and its address is taken")
     print("panic sites: " + ", ".join(f"{count[c]} {c}" for c in ("verified", "library", "heap", "open"))
           + f"; address-taken panicking functions: {len(pointers)}")
+    if not run_found:
+        print("FAIL: no `core::run` in the binary: is this the core?")
+        sys.exit(1)
+    if fatal:
+        print("FAIL: `core::fatal` (stop the machine) is reachable after boot")
+        sys.exit(1)
+    print("after boot: `core::fatal` is reachable only from guest_main")
     if count["open"] or pointers:
         print("FAIL: the core has panic sites nothing shows unreachable (--list shows them)")
         sys.exit(1)

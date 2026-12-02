@@ -40,6 +40,9 @@ jobs:
           python3 tests/asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
           python3 tests/mmu_asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
 
+      - name: Panic audit, planted panics (each must be caught)
+        run: python3 tests/panic_mutants.py
+
       - name: Cache Isla and the Arm Sail model
         id: isla-cache
         uses: actions/cache@v4

@@ -36,10 +36,11 @@ flowchart TB
       direction LR
       shootdown["Cross-core TLB shootdown: a thread on another core stops using an unmapped page"]:::model
     end
-    subgraph core_binary["Proven on the binary (Capstone + Z3, semantics checked with Isla)"]
+    subgraph core_binary["Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla)"]
       direction LR
       el0asm["EL0 entry/exit assembly (174 instructions)"]:::binary
       mmuasm["MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"]:::binary
+      nopanic["No panic after boot: every panic site proven unreachable, library-internal or out of heap"]:::binary
     end
     subgraph core_proven["Proven (Verus)"]
       direction LR
@@ -82,7 +83,7 @@ flowchart TB
 | Colour | Meaning |
 |---|---|
 | green | Proven (Verus) |
-| blue | Proven on the binary (Capstone + Z3, semantics checked with Isla) |
+| blue | Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla) |
 | purple | Checked in Arm's memory model (herd7, VMSA), every execution |
 | yellow | Tested under QEMU |
 | red | Trusted (assumed) |
@@ -111,6 +112,7 @@ flowchart TB
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
+| No panic after boot: every panic site proven unreachable, library-internal or out of heap | binary | tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop) |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |

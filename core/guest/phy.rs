@@ -109,7 +109,12 @@ impl VirtioNet {
             return false;
         }
         let Some(mut buf) = self.tx_free.pop() else { return false };
-        debug_assert!(frame.len() <= FRAME_MAX as usize && buf.get_len() >= RX_MIN);
+        // `write_at`'s precondition, checked rather than assumed: the frame
+        // fits after the header (every buffer here is BUF_LEN >= RX_MIN).
+        if (NET_HDR as usize).saturating_add(frame.len()) > buf.get_len() as usize {
+            self.tx_free.push(buf);
+            return false;
+        }
         buf.write_at(&mut self.bus, NET_HDR, frame);
         match self.dev.tx_send(&mut self.bus, buf, frame.len() as u32) {
             Ok(_) => {

@@ -187,10 +187,9 @@ impl Vfs {
         if self.is_gone(path) {
             return None;
         }
-        let &(o, n) = self.base.files.get(path)?;
-        let data = &archive()[o..o + n];
+        let data = self.base_bytes(path)?;
         let (a, b) = files::span(off, len, data.len());
-        Some(data[a..b].to_vec())
+        Some(data.get(a..b)?.to_vec())
     }
 
     /// The overlay file `path`'s number in the store.
@@ -237,13 +236,20 @@ impl Vfs {
         }
     }
 
+    /// The bytes of `path` in the base image (the archive built into the
+    /// core; its index, made at build time, points inside it).
+    fn base_bytes(&self, path: &str) -> Option<&'static [u8]> {
+        let &(o, n) = self.base.files.get(path)?;
+        archive().get(o..o.checked_add(n)?)
+    }
+
     /// Make sure `path` (an existing file) is in the overlay.
     fn copy_up(&mut self, path: &str) -> Result<(), i64> {
         if self.over.contains_key(path) {
             return Ok(());
         }
-        let &(o, n) = self.base.files.get(path).ok_or(ENOENT)?;
-        let id = self.store.create(&archive()[o..o + n])?;
+        let data = self.base_bytes(path).ok_or(ENOENT)?;
+        let id = self.store.create(data)?;
         self.over.insert(String::from(path), id);
         Ok(())
     }

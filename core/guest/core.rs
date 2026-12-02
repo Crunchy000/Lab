@@ -300,6 +300,12 @@ fn build_tables(k: usize) {
     let (Some(_), Some(l3)) = (l1_addr(k), l3_addr(k)) else { return };
     let k = k % MAX_PROCS;
     let l2_addr = unsafe { core::ptr::addr_of!(L2[k]) as u64 };
+    // `mmu::build`'s precondition: page-aligned tables below 4 GiB. The
+    // linker places them so; checked here rather than assumed.
+    let below_4g = |a: u64, n: u64| a.checked_add(n).is_some_and(|e| e <= 0x1_0000_0000);
+    if l2_addr & 0xfff != 0 || !below_4g(l2_addr, 1) || l3 & 0xfff != 0 || !below_4g(l3, mmu::L3_BYTES) {
+        fatal("page tables are not page-aligned below 4 GiB");
+    }
     let (l1, l2) = mmu::build(l2_addr, l3);
     unsafe {
         let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
@@ -621,6 +627,16 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
 /// window open) and give it a fresh run: image, stack, brk and mmap state,
 /// empty overlay, no sockets. `None` if a segment or the stack could not be
 /// placed (the checks at boot mean it always can).
+// What `load_app` and `set_pages` rely on to keep `PageMap::set` inside its
+// contract (lo <= hi <= PAGES): the window is exactly PAGES pages and holds
+// the stack.
+const _: () = assert!(
+    mmu::APP_END - mmu::APP_START == mmu::PAGES * 4096
+        && mmu::APP_START <= linux::STACK_BOTTOM
+        && linux::STACK_BOTTOM <= linux::STACK_TOP
+        && linux::STACK_TOP <= mmu::APP_END
+);
+
 fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // The window is open read-write here (`open_window`): place the segments.
     for s in &im.segs {

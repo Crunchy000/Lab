@@ -5,7 +5,7 @@
 # PR that changes its proof, test or trust.
 #
 # status:   proven    machine-checked by Verus for all inputs
-#           binary    proven on the linked machine code (Capstone + Z3)
+#           binary    checked on the linked machine code (Capstone, with Z3 for the assembly proofs)
 #           model     every execution checked in Arm's own axiomatic model (herd7)
 #           tested    exercised under QEMU and checked from the host
 #           trusted   assumed, nothing checks it
@@ -213,6 +213,15 @@ name = "MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"
 status = "binary"
 evidence = "tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs"
 files = ["guest/asm/mmu.S", "tests/mmu_asm_proof.py"]
+
+[[component]]
+id = "nopanic"
+layer = "core"
+name = "No panic after boot: every panic site proven unreachable, library-internal or out of heap"
+status = "binary"
+evidence = "tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md"
+files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
+relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue"]
 
 [[component]]
 id = "shootdown"
