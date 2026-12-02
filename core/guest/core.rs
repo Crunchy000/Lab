@@ -1044,25 +1044,46 @@ impl Core {
         }
         p.heap_wait = false;
         let prev = rt::op_begin(k);
+        let mut why = "";
         let loaded = if activate(k) {
             open_window(k);
-            if claim_region(&mut self.chunks, k) { load_app(k, &p.image) } else { None }
+            if claim_region(&mut self.chunks, k) {
+                let l = load_app(k, &p.image);
+                if l.is_none() {
+                    why = "loading its image failed";
+                }
+                l
+            } else {
+                why = "its memory chunks were not free";
+                None
+            }
         } else {
+            why = "no address space";
             None
         };
         // A start that does not fit its own share is not a start.
-        let loaded = if rt::op_end(prev) { None } else { loaded };
+        let spilled = rt::op_end(prev);
+        let loaded = if spilled {
+            why = "its start needed more heap than its share";
+            None
+        } else {
+            loaded
+        };
         let started = match loaded {
             Some((c, proc)) => {
                 p.proc = proc;
-                self.first_thread(k, c)
+                let ok = self.first_thread(k, c);
+                if !ok {
+                    why = "no free thread slot";
+                }
+                ok
             }
             None => false,
         };
         let Some(p) = self.procs.get_mut(k) else { return };
         if !started {
             p.proc = linux::Proc::stopped(k as u8);
-            println!("FAIL  core: {tag} could not be restarted; it stays stopped");
+            println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
             p.done = true;
             self.cores.release_owner(k as u8);
             self.chunks.release_owner(k as u8);

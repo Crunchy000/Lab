@@ -71,6 +71,6 @@ print(f"ok    A used up its heap share {n} times and was restarted each time; B 
 assert n >= 3, f"A's heap share never ran out ({n})"
 assert fail == 0 and ok >= 20, (ok, fail)
 PY
-grep -aq "FAIL\|panicked at\|allocation of" "$log" && { grep -a "FAIL\|panicked at\|allocation of" "$log" | head -5; echo "FAIL  the core stopped or failed"; exit 1; }
+grep -aq "FAIL\|panicked at\|allocation of" "$log" && { grep -a "FAIL\|panicked at\|allocation of" "$log" | head -5; echo "--- serial log, last 40 lines"; tail -n 40 "$log"; echo "FAIL  the core stopped or failed"; exit 1; }
 grep -a "^ok    heap" "$log"
 echo "ok    one container using up its heap share stopped only itself"
