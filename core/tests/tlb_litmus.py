@@ -30,10 +30,11 @@ execution. For each, the bad outcome must have no execution:
          someone else). P1 reads x with no synchronisation at all. Bad: P1
          read the new data. A stale translation never shows a thread what is
          put in the frame after the unmap.
-  write  P0 unmaps x, invalidates, then reads the frame through another
-         mapping. P1 writes x with no synchronisation. Bad: P0 read P1's
-         value. A thread's late store never lands in a frame after the core
-         has taken it back.
+  write  P0 unmaps x, invalidates, then wipes the frame through another
+         mapping and reads it back. P1 writes x with no synchronisation. Bad:
+         P0 read P1's value after its own wipe. A thread's late store never
+         lands in a frame after the core has taken it back. (A store that
+         lands before the unmap is allowed: the wipe overwrites it.)
 
 each with `tlb_inval_page` and with `tlb_inval_all`. Before trusting the
 "never", every test is also run with no maintenance between the descriptor
@@ -105,7 +106,7 @@ def litmus(name, test, seq):
         init += ["[PTE(z)]=(oa:PA(x))", "0:X6=z", "[x]=1"]
         cond = "exists (1:X0=2)"
     elif test == "write":
-        p0 += ["LDR W3,[X6]"]
+        p0 += ["MOV W7,#2", "STR W7,[X6]", "LDR W3,[X6]"]
         p1 = ["MOV W0,#3", "L0:", "STR W0,[X2]"]
         init += ["[PTE(z)]=(oa:PA(x))", "0:X6=z", "[x]=1"]
         cond = "exists (0:X3=3)"
