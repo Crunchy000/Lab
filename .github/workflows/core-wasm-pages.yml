@@ -1,0 +1,68 @@
+name: core-wasm-pages
+# Build the browser demo of the core (core/wasm: the wasm core, the rbox
+# container and the aarch64 shell), run its headless checks, and publish
+# core/wasm/web to GitHub Pages. Deploys on pushes to main; pull requests
+# only build (the `wasm` job in core.yml).
+#
+# One-time setting: Settings > Pages > Build and deployment > Source:
+# "GitHub Actions".
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/src/**"
+      - "core/wasm/**"
+      - ".github/workflows/core-wasm-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/wasm/target
+            core/wasm/app/target
+            core/wasm/box/target
+          key: core-wasm-${{ hashFiles('core/wasm/**/Cargo.lock', 'core/wasm/**/rust-toolchain.toml') }}
+      - name: Build and test (aarch64 shell, rbox, core)
+        working-directory: core/wasm
+        run: ./build.sh
+      - name: Stage the site
+        run: |
+          mkdir -p _site
+          cp core/wasm/web/index.html core/wasm/web/main.js core/wasm/web/rbox.js \
+             core/wasm/web/core.wasm core/wasm/web/rbox.wasm _site/
+          ls -l _site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

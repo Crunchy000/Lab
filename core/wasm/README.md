@@ -10,6 +10,10 @@ Linux kernel compiled to wasm in the browser.
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
+**Live:** <https://crunchy000.github.io/Lab/>, built and deployed by
+`.github/workflows/core-wasm-pages.yml` on every push to `main` that touches
+`core/src` or `core/wasm` (needs Settings > Pages > Source: GitHub Actions).
+
 ## Two modes
 
 | | **wasm container** (default) | **aarch64 on the interpreter** |
