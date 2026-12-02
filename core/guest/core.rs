@@ -52,6 +52,10 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/files.rs"]
+pub mod files;
+#[path = "../src/netown.rs"]
+pub mod netown;
 #[path = "../src/netd_msg.rs"]
 pub mod netd_msg;
 #[path = "../src/policy.rs"]
@@ -1256,6 +1260,10 @@ extern "C" fn guest_main() -> ! {
             fatal("socket handle ownership self-test failed");
         }
         println!("ok    handles: a socket handle works only for the process that opened it; a stale or foreign handle is a dead socket");
+        if !n.egress_selftest() {
+            fatal("netd egress self-test failed");
+        }
+        println!("ok    netd egress: a TCP server may send only ARP and TCP from ports of the processes it serves (verified)");
     }
     if net.is_some() {
         if !netstack::NetStack::udp_selftest() {
@@ -1494,7 +1502,8 @@ fn run(c: usize) -> ! {
             n
         } else {
             let Core { net, procs, .. } = &mut *core;
-            let sole = procs.len() == 1;
+            // Verified gate: the raw device only on a single-process machine.
+            let sole = netown::device_call_allowed(procs.len());
             match procs.get(k).map(|p| native_syscall(net, p, sole, x[8], [x[0], x[1], x[2]])) {
                 Some(Next::Resume(r)) => TNext::Ret(r),
                 Some(Next::Exit(code)) => TNext::ExitGroup(code),

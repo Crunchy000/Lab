@@ -53,6 +53,8 @@ flowchart TB
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
       netdmsg["netd message gate (no spoofing)"]:::proven
+      netown["Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"]:::proven
+      files["Overlay storage: disk limits, in-bounds reads and writes"]:::proven
       cores["Core ownership and placement"]:::proven
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
       threads["Threads: one per core, placement, futex isolation, kill"]:::proven
@@ -89,7 +91,7 @@ flowchart TB
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
-| netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); ICMP, IP fragments, ARP, TCP routing |
+| netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; ICMP, IP fragments, ARP, TCP routing |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
@@ -101,6 +103,8 @@ flowchart TB
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
 | netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
+| Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Core ownership and placement | proven | src/cores.rs: claim_in, may_run | Big-lock discipline (review and tests only); Secondary start (PSCI), spinlock, idle wake |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Threads: one per core, placement, futex isolation, kill | proven | src/threads.rs: dispatch, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |

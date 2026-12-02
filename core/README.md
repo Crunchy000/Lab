@@ -37,9 +37,11 @@ only read the other side's half:
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
-| `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor, TCP and UDP socket tables: never over its cap, never overwrites a live entry |
+| `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
 | `src/threads.rs` | ~560 | **Verified** thread table: one thread per core, placed only where the core table allows; futex wakes stay inside a container; a killed container's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
+| `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
+| `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
@@ -47,7 +49,7 @@ only read the other side's half:
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `tests/mutants.py` | | Plants 157 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 169 bugs and requires Verus to reject each one |
 
 ## What is proven
 
@@ -115,11 +117,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 421  errors: 0`.
+Result: `verified: 433  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 157 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 169 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -173,6 +175,9 @@ Verus to reject each one with a verification error:
 | rings | ring size not a power of two, or an area wrapping past the top of memory, accepted |
 | rings | an unknown operation, or a length above the largest UDP payload, accepted |
 | rings | the core skips a submission |
+| network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
+| network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
+| disk | a file growing past 4 MiB, a write or truncate past the 8 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 
 ## Running in VMs
 
