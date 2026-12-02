@@ -38,9 +38,54 @@ pub struct Machine {
 
 static mut M: Option<Machine> = None;
 
+impl Machine {
+    fn new() -> Machine {
+        Machine { names: Vec::new(), store: Store::new(), dirty: false, boot_us: now_us() }
+    }
+}
+
+/// The machine; the first call makes it (`boot` resets it), so there is no
+/// "not booted" state to panic on.
 #[allow(static_mut_refs)]
 pub fn m() -> &'static mut Machine {
-    unsafe { M.as_mut().expect("boot first") }
+    unsafe { M.get_or_insert_with(Machine::new) }
+}
+
+/// A bounds-checked reader over bytes JS handed us.
+pub struct Rd<'a> {
+    b: &'a [u8],
+    o: usize,
+}
+
+impl<'a> Rd<'a> {
+    pub fn new(b: &'a [u8]) -> Rd<'a> {
+        Rd { b, o: 0 }
+    }
+
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let e = self.o.checked_add(n)?;
+        let s = self.b.get(self.o..e)?;
+        self.o = e;
+        Some(s)
+    }
+
+    pub fn rest(&mut self) -> &'a [u8] {
+        let s = self.b.get(self.o..).unwrap_or(&[]);
+        self.o = self.b.len();
+        s
+    }
+
+    pub fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
 }
 
 /// Container memory `[addr, addr + len)`. Trusted, and only called by
@@ -49,11 +94,11 @@ pub fn m() -> &'static mut Machine {
 /// pages that allow the access. The memory is the running wasm container's
 /// linear memory (`wasi.rs`).
 pub fn raw_read(addr: u64, len: usize) -> Vec<u8> {
-    crate::wasi::guest_read(addr - mmu::APP_START, len)
+    crate::wasi::guest_read(addr.wrapping_sub(mmu::APP_START), len)
 }
 
 pub fn raw_write(addr: u64, src: &[u8]) {
-    crate::wasi::guest_write(addr - mmu::APP_START, src)
+    crate::wasi::guest_write(addr.wrapping_sub(mmu::APP_START), src)
 }
 
 /// A file or directory of the container's disk. Names and the tree are
@@ -95,23 +140,15 @@ impl Machine {
     }
 
     pub fn restore(&mut self, b: &[u8]) {
-        let mut o = 0usize;
-        while o + 3 <= b.len() {
-            let dir = b[o] == 1;
-            o += 1;
-            let nl = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
-            o += 2;
-            let Some(name) = b.get(o..o + nl) else { break };
-            o += nl;
-            let Some(len) = b.get(o..o + 4) else { break };
-            let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
-            o += 4;
-            let Some(data) = b.get(o..o + len) else { break };
-            o += len;
+        let mut r = Rd::new(b);
+        while let (Some(kind), Some(nl)) = (r.u8(), r.u16()) {
+            let Some(name) = r.take(nl as usize) else { break };
+            let Some(len) = r.u32() else { break };
+            let Some(data) = r.take(len as usize) else { break };
             let Ok(name) = core::str::from_utf8(name) else { continue };
             // The verified store enforces the disk limits on what comes back.
             let name = String::from(name);
-            if dir {
+            if kind == 1 {
                 if self.store.add_dir() {
                     self.names.push(Entry { name, node: Node::Dir, mtime_ns: wall_ns() });
                 }
@@ -138,9 +175,8 @@ pub extern "C" fn scratch(len: u32) -> *mut u8 {
 
 #[no_mangle]
 pub extern "C" fn boot() {
-    let boot_us = now_us();
     unsafe {
-        M = Some(Machine { names: Vec::new(), store: Store::new(), dirty: false, boot_us })
+        M = Some(Machine::new())
     }
 }
 

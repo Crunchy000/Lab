@@ -85,7 +85,27 @@ pub fn active() -> bool {
 
 #[allow(static_mut_refs)]
 fn r() -> &'static mut Run {
-    unsafe { RUN.as_mut().expect("no container running") }
+    // Outside a run (a call JS should not make) there is an empty one, so
+    // there is no "not running" state to panic on.
+    unsafe { RUN.get_or_insert_with(Run::empty) }
+}
+
+impl Run {
+    fn empty() -> Run {
+        Run {
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            stdin_off: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            fds: Vec::new(),
+            exit: None,
+            pm: PageMap::new(mmu::APP_PHYS0),
+            pm_size: u32::MAX,
+            rng: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
 }
 
 pub fn guest_read(off: u64, len: usize) -> Vec<u8> {
@@ -131,7 +151,7 @@ fn wr64(ptr: u32, v: u64) -> bool {
 }
 
 fn rd32(ptr: u32) -> Option<u32> {
-    rd(ptr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    Some(u32::from_le_bytes(rd(ptr, 4)?.try_into().ok()?))
 }
 
 /// The iovec list `[(buf, len)]` at `iovs`.
@@ -139,8 +159,13 @@ fn iovecs(iovs: u32, n: u32) -> Option<Vec<(u32, u32)>> {
     if n > 1024 {
         return None;
     }
-    let b = rd(iovs, n * 8)?;
-    Some(b.chunks(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()), u32::from_le_bytes(c[4..8].try_into().unwrap()))).collect())
+    let b = rd(iovs, n.saturating_mul(8))?;
+    let mut r = crate::machine::Rd::new(&b);
+    let mut v = Vec::new();
+    while let (Some(p), Some(l)) = (r.u32(), r.u32()) {
+        v.push((p, l));
+    }
+    Some(v)
 }
 
 macro_rules! tryf {
@@ -166,20 +191,34 @@ fn join(base: &str, rel: &str) -> String {
             p => parts.push(p),
         }
     }
-    parts.join("/")
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(p);
+    }
+    out
 }
 
 fn find(path: &str) -> Option<(usize, Node)> {
     if path.is_empty() {
         return Some((usize::MAX, Node::Dir));
     }
-    m().names.iter().position(|e| e.name == path).map(|k| (k, m().names[k].node))
+    let mut k = 0usize;
+    for e in &m().names {
+        if e.name == path {
+            return Some((k, e.node));
+        }
+        k = k.saturating_add(1);
+    }
+    None
 }
 
 fn parent_ok(path: &str) -> bool {
     match path.rfind('/') {
         None => true,
-        Some(i) => matches!(find(&path[..i]), Some((_, Node::Dir))),
+        Some(i) => matches!(path.get(..i).and_then(find), Some((_, Node::Dir))),
     }
 }
 
@@ -203,14 +242,16 @@ fn resolve(fd: u32, ptr: u32, len: u32) -> Result<String, i32> {
 
 fn new_fd(f: Fd) -> u32 {
     let fds = &mut r().fds;
-    for (k, s) in fds.iter_mut().enumerate() {
+    let mut k = 0u32;
+    for s in fds.iter_mut() {
         if s.is_none() {
             *s = Some(f);
-            return k as u32;
+            return k;
         }
+        k = k.saturating_add(1);
     }
     fds.push(Some(f));
-    fds.len() as u32 - 1
+    (fds.len() as u32).saturating_sub(1)
 }
 
 fn filestat(node: Option<Node>, ft: u8, ino: u64, mtime: u64) -> [u8; 64] {
@@ -219,13 +260,21 @@ fn filestat(node: Option<Node>, ft: u8, ino: u64, mtime: u64) -> [u8; 64] {
         Some(Node::File(id)) => m().store.size(id).unwrap_or(0) as u64,
         _ => 0,
     };
-    b[0..8].copy_from_slice(&1u64.to_le_bytes());
-    b[8..16].copy_from_slice(&ino.to_le_bytes());
-    b[16] = ft;
-    b[24..32].copy_from_slice(&1u64.to_le_bytes());
-    b[32..40].copy_from_slice(&size.to_le_bytes());
-    for o in [40, 48, 56] {
-        b[o..o + 8].copy_from_slice(&mtime.to_le_bytes());
+    // dev, ino, filetype, (padding), nlink, size, atim, mtim, ctim
+    let mut put = |o: usize, v: u64| {
+        if let Some(d) = b.get_mut(o..o.saturating_add(8)) {
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put(0, 1);
+    put(8, ino);
+    put(24, 1);
+    put(32, size);
+    put(40, mtime);
+    put(48, mtime);
+    put(56, mtime);
+    if let Some(t) = b.get_mut(16) {
+        *t = ft;
     }
     b
 }
@@ -245,20 +294,17 @@ fn touch(path: &str) {
 #[allow(static_mut_refs)]
 pub extern "C" fn wasi_begin() {
     let b = unsafe { core::mem::take(&mut crate::machine::SCRATCH) };
-    let mut o = 0usize;
-    let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize).unwrap_or(0);
-    let argc = u32_at(0);
-    o += 4;
+    let mut rd = crate::machine::Rd::new(&b);
+    let argc = rd.u32().unwrap_or(0);
     let mut args = Vec::new();
     for _ in 0..argc {
-        let n = u32_at(o);
-        o += 4;
-        let mut a = b.get(o..o + n).unwrap_or(&[]).to_vec();
+        let Some(n) = rd.u32() else { break };
+        let Some(a) = rd.take(n as usize) else { break };
+        let mut a = a.to_vec();
         a.push(0);
         args.push(a);
-        o += n;
     }
-    let stdin = b.get(o..).unwrap_or(&[]).to_vec();
+    let stdin = rd.rest().to_vec();
     let env = ["HOME=/", "PATH=/bin", "TERM=xterm-256color", "COLUMNS=80", "LANG=C.UTF-8", "TZ=UTC"]
         .iter()
         .map(|s| {
@@ -308,9 +354,10 @@ pub extern "C" fn wasi_end() -> u32 {
 #[allow(static_mut_refs)]
 pub extern "C" fn fs_put(append: u32) -> i32 {
     let b = unsafe { core::mem::take(&mut crate::machine::SCRATCH) };
-    let Some(n) = b.get(0..4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize) else { return EINVAL };
-    let Some(Ok(path)) = b.get(4..4 + n).map(|p| core::str::from_utf8(p)) else { return EINVAL };
-    let data = &b[4 + n..];
+    let mut rd = crate::machine::Rd::new(&b);
+    let Some(n) = rd.u32() else { return EINVAL };
+    let Some(Ok(path)) = rd.take(n as usize).map(core::str::from_utf8) else { return EINVAL };
+    let data = rd.rest();
     let path = join("", path);
     let mm = m();
     let id = match find(&path) {
@@ -359,17 +406,23 @@ fn errno(e: i64) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasi_args_sizes_get(argc: u32, size: u32) -> i32 {
-    let n: usize = r().args.iter().map(|a| a.len()).sum();
+    let n: usize = r().args.iter().fold(0usize, |t, a| t.saturating_add(a.len()));
     if wr32(argc, r().args.len() as u32) && wr32(size, n as u32) { SUCCESS } else { EFAULT }
 }
 
 fn put_list(list: Vec<Vec<u8>>, ptrs: u32, buf: u32) -> i32 {
     let mut at = buf;
-    for (k, a) in list.iter().enumerate() {
-        if !wr32(ptrs + 4 * k as u32, at) || !wr(at, a) {
-            return EFAULT;
+    let mut k = 0u32;
+    for a in list.iter() {
+        let slot = k.checked_mul(4).and_then(|o| ptrs.checked_add(o));
+        let next = at.checked_add(a.len() as u32);
+        match (slot, next) {
+            (Some(slot), Some(next)) if wr32(slot, at) && wr(at, a) => {
+                at = next;
+                k = k.saturating_add(1);
+            }
+            _ => return EFAULT,
         }
-        at += a.len() as u32;
     }
     SUCCESS
 }
@@ -381,7 +434,7 @@ pub extern "C" fn wasi_args_get(ptrs: u32, buf: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasi_environ_sizes_get(count: u32, size: u32) -> i32 {
-    let n: usize = r().env.iter().map(|a| a.len()).sum();
+    let n: usize = r().env.iter().fold(0usize, |t, a| t.saturating_add(a.len()));
     if wr32(count, r().env.len() as u32) && wr32(size, n as u32) { SUCCESS } else { EFAULT }
 }
 
@@ -397,7 +450,7 @@ pub extern "C" fn wasi_clock_res_get(_id: u32, out: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasi_clock_time_get(id: u32, _precision: u64, out: u32) -> i32 {
-    let t = if id == 0 { wall_ns() } else { (now_us() - m().boot_us) * 1000 };
+    let t = if id == 0 { wall_ns() } else { now_us().saturating_sub(m().boot_us).saturating_mul(1000) };
     if wr64(out, t) { SUCCESS } else { EFAULT }
 }
 
@@ -452,7 +505,7 @@ pub extern "C" fn wasi_fd_write(fd: u32, iovs: u32, n: u32, nwritten: u32) -> i3
             let at = if *append { mm.store.size(*id).unwrap_or(0) as u64 } else { *off };
             match mm.store.write(*id, at, &data) {
                 Ok(k) => {
-                    *off = at + k as u64;
+                    *off = at.saturating_add(k as u64);
                     mm.dirty = true;
                     let p = path.clone();
                     touch(&p);
@@ -470,12 +523,12 @@ pub extern "C" fn wasi_fd_write(fd: u32, iovs: u32, n: u32, nwritten: u32) -> i3
 #[no_mangle]
 pub extern "C" fn wasi_fd_read(fd: u32, iovs: u32, n: u32, nread: u32) -> i32 {
     let list = tryf!(iovecs(iovs, n));
-    let want: usize = list.iter().map(|(_, l)| *l as usize).sum();
+    let want: usize = list.iter().fold(0usize, |t, (_, l)| t.saturating_add(*l as usize));
     let run = r();
     let data = match run.fds.get_mut(fd as usize) {
         Some(Some(Fd::Stdin)) => {
-            let end = (run.stdin_off + want).min(run.stdin.len());
-            let d = run.stdin[run.stdin_off..end].to_vec();
+            let end = run.stdin_off.saturating_add(want).min(run.stdin.len());
+            let d = run.stdin.get(run.stdin_off..end).unwrap_or(&[]).to_vec();
             run.stdin_off = end;
             d
         }
@@ -484,7 +537,7 @@ pub extern "C" fn wasi_fd_read(fd: u32, iovs: u32, n: u32, nread: u32) -> i32 {
             let size = mm.store.size(*id).unwrap_or(0) as u64;
             let k = (want as u64).min(size.saturating_sub(*off)) as usize;
             let d = tryf!(mm.store.read(*id, *off, k));
-            *off += d.len() as u64;
+            *off = off.saturating_add(d.len() as u64);
             d
         }
         Some(Some(Fd::Dir { .. })) => return EISDIR,
@@ -495,11 +548,12 @@ pub extern "C" fn wasi_fd_read(fd: u32, iovs: u32, n: u32, nread: u32) -> i32 {
         if at >= data.len() {
             break;
         }
-        let k = (l as usize).min(data.len() - at);
-        if !wr(p, &data[at..at + k]) {
+        let end = at.saturating_add(l as usize).min(data.len());
+        let Some(chunk) = data.get(at..end) else { return EFAULT };
+        if !wr(p, chunk) {
             return EFAULT;
         }
-        at += k;
+        at = end;
     }
     if wr32(nread, data.len() as u32) { SUCCESS } else { EFAULT }
 }
@@ -560,7 +614,7 @@ pub extern "C" fn wasi_fd_filestat_get(fd: u32, out: u32) -> i32 {
         Some(Some(Fd::Dir { .. })) => filestat(Some(Node::Dir), FT_DIR, 1, 0),
         Some(Some(Fd::File { id, path, .. })) => {
             let mt = m().names.iter().find(|e| e.name == *path).map(|e| e.mtime_ns).unwrap_or(0);
-            filestat(Some(Node::File(*id)), FT_FILE, *id as u64 + 2, mt)
+            filestat(Some(Node::File(*id)), FT_FILE, (*id as u64).saturating_add(2), mt)
         }
         _ => return EBADF,
     };
@@ -611,21 +665,30 @@ pub extern "C" fn wasi_fd_readdir(fd: u32, buf: u32, len: u32, cookie: u64, used
     };
     let prefix = if path.is_empty() { String::new() } else { path.clone() + "/" };
     let mut list: Vec<(Vec<u8>, u8, u64)> = vec![(b".".to_vec(), FT_DIR, 1), (b"..".to_vec(), FT_DIR, 1)];
-    for (k, e) in m().names.iter().enumerate() {
+    let mut k = 0u64;
+    for e in m().names.iter() {
+        k = k.saturating_add(1);
         if let Some(rest) = e.name.strip_prefix(&prefix) {
             if !rest.is_empty() && !rest.contains('/') {
                 let ft = if e.node == Node::Dir { FT_DIR } else { FT_FILE };
-                list.push((rest.as_bytes().to_vec(), ft, k as u64 + 2));
+                list.push((rest.as_bytes().to_vec(), ft, k.saturating_add(1)));
             }
         }
     }
     let mut out = Vec::new();
-    for (i, (name, ft, ino)) in list.iter().enumerate().skip(cookie as usize) {
+    let mut i = cookie;
+    for (name, ft, ino) in list.iter().skip(usize::try_from(cookie).unwrap_or(usize::MAX)) {
         let mut d = [0u8; 24];
-        d[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-        d[8..16].copy_from_slice(&ino.to_le_bytes());
-        d[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
-        d[20] = *ft;
+        let (cookie_d, rest) = d.split_at_mut(8);
+        i = i.saturating_add(1);
+        cookie_d.copy_from_slice(&i.to_le_bytes());
+        let (ino_d, rest) = rest.split_at_mut(8);
+        ino_d.copy_from_slice(&ino.to_le_bytes());
+        let (len_d, rest) = rest.split_at_mut(4);
+        len_d.copy_from_slice(&(name.len() as u32).to_le_bytes());
+        if let Some(t) = rest.first_mut() {
+            *t = *ft;
+        }
         out.extend_from_slice(&d);
         out.extend_from_slice(name);
         if out.len() >= len as usize {
@@ -706,7 +769,10 @@ pub extern "C" fn wasi_path_filestat_get(fd: u32, _flags: u32, ptr: u32, len: u3
             let mt = m().names.get(k).map(|e| e.mtime_ns).unwrap_or(0);
             filestat(Some(Node::Dir), FT_DIR, k.wrapping_add(2) as u64, mt)
         }
-        Some((k, n @ Node::File(_))) => filestat(Some(n), FT_FILE, k as u64 + 2, m().names[k].mtime_ns),
+        Some((k, n @ Node::File(_))) => {
+            let mt = m().names.get(k).map(|e| e.mtime_ns).unwrap_or(0);
+            filestat(Some(n), FT_FILE, (k as u64).saturating_add(2), mt)
+        }
         None => return ENOENT,
     };
     if wr(out, &st) { SUCCESS } else { EFAULT }
@@ -762,7 +828,7 @@ pub extern "C" fn wasi_path_remove_directory(fd: u32, ptr: u32, len: u32) -> i32
     if mm.names.iter().any(|e| e.name.starts_with(&prefix)) {
         return ENOTEMPTY;
     }
-    mm.names.remove(k);
+    remove_at(&mut mm.names, k);
     mm.store.drop_dir();
     mm.dirty = true;
     SUCCESS
@@ -777,7 +843,7 @@ pub extern "C" fn wasi_path_unlink_file(fd: u32, ptr: u32, len: u32) -> i32 {
     match find(&path) {
         Some((k, Node::File(id))) => {
             let mm = m();
-            mm.names.remove(k);
+            remove_at(&mut mm.names, k);
             mm.store.remove(id);
             mm.dirty = true;
             SUCCESS
@@ -805,7 +871,7 @@ pub extern "C" fn wasi_path_rename(fd: u32, ptr: u32, len: u32, fd2: u32, ptr2: 
     if let Some((t, tn)) = find(&to) {
         match (tn, node) {
             (Node::File(id), Node::File(_)) => {
-                mm.names.remove(t);
+                remove_at(&mut mm.names, t);
                 mm.store.remove(id);
             }
             (Node::Dir, _) => return EISDIR,
@@ -837,4 +903,14 @@ pub extern "C" fn wasi_path_symlink(_: u32, _: u32, _: u32, _: u32, _: u32) -> i
 #[no_mangle]
 pub extern "C" fn wasi_path_readlink(_: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> i32 {
     EINVAL
+}
+
+/// `Vec::remove` without its out-of-range panic: an index past the end removes nothing.
+fn remove_at<T>(v: &mut Vec<T>, k: usize) {
+    let mut i = 0usize;
+    v.retain(|_| {
+        let keep = i != k;
+        i = i.saturating_add(1);
+        keep
+    });
 }

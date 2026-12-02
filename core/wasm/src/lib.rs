@@ -15,16 +15,35 @@
 //! Unverified glue: `machine.rs` (the disk and the clock) and `wasi.rs`.
 
 #![allow(dead_code, unused_imports, unused_variables)]
+// The unverified glue (`machine.rs`, `wasi.rs`) must not be able to panic: no
+// unwrap, no indexing that can fail, no overflowing arithmetic. The verified
+// modules below are proven instead (Verus), so the lints are off for them.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice,
+    clippy::fallible_impl_from
+)]
 
 extern crate alloc;
 
 #[path = "../../src/files.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod files;
 #[path = "../../src/mmu.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod mmu;
 #[path = "../../src/pages.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod pages;
 #[path = "../../src/sys.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod sys;
 
 pub mod machine;
