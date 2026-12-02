@@ -43,7 +43,7 @@ name = "netd: TCP (smoltcp), one per container"
 status = "contained"
 evidence = "guest/netd.sh, containers.sh"
 files = ["guest/linux/netd", "guest/netd.sh"]
-relies = ["netdmsg", "ip"]
+relies = ["netdmsg", "netown", "ip"]
 
 [[component]]
 id = "tls"
@@ -122,6 +122,24 @@ name = "netd message gate (no spoofing)"
 status = "proven"
 evidence = "src/netd_msg.rs: parse_netd"
 files = ["src/netd_msg.rs"]
+
+[[component]]
+id = "netown"
+layer = "core"
+name = "Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"
+status = "proven"
+evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed"
+files = ["src/netown.rs", "guest/netstack.rs"]
+relies = ["glue"]
+
+[[component]]
+id = "files"
+layer = "core"
+name = "Overlay storage: disk limits, in-bounds reads and writes"
+status = "proven"
+evidence = "src/files.rs: Store (create, read, write, truncate, remove), span"
+files = ["src/files.rs", "guest/vfs.rs"]
+relies = ["glue"]
 
 [[component]]
 id = "cores"
