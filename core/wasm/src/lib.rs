@@ -1,23 +1,18 @@
-//! The isolation core in the browser: a proof of concept.
+//! The isolation core in the browser.
 //!
 //! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`) are
-//! compiled for wasm32 exactly as for the aarch64 guest. What changes is
-//! everything below them:
+//! compiled for wasm32 exactly as for the aarch64 guest. The containers are
+//! WebAssembly programs (`box/`, rbox, built for `wasm32-wasip1`): the browser
+//! runs each natively as its own instance, and this module is their WASI
+//! host (`wasi.rs`). Every pointer a container passes is checked by the
+//! verified `sys.rs` against a page map covering exactly its memory before
+//! the core copies; the disk is the verified `files::Store`, saved by JS to
+//! IndexedDB.
 //!
-//! | aarch64 guest                  | here                                      |
-//! |--------------------------------|-------------------------------------------|
-//! | the CPU at EL0                 | `a64.rs`, an A64 interpreter (trusted)     |
-//! | the MMU walking the L3 tables  | `Walker`, walking the same L3 descriptors  |
-//! | `svc` -> EL1 exception vector  | `Exit::Syscall` returned from `Cpu::run`   |
-//! | timer IRQ / watchdog           | the instruction budget per `run` call      |
-//! | PL011 UART                     | `out` buffer read by JS, `key` from JS     |
-//! | CNTVCT_EL0                     | `now_ms` imported from JS                  |
-//! | virtio-blk overlay             | files kept in the verified `files::Store`, |
-//! |                                | saved by JS to IndexedDB                   |
+//! Isolation of a container from the core comes from the wasm engine (each
+//! instance has its own linear memory). There is no CPU interpreter.
 //!
-//! One process, one CPU. The app is a static aarch64 ELF (`app/`, `wsh`).
-//!
-//! Unverified glue: this file and `a64.rs`.
+//! Unverified glue: `machine.rs` (the disk and the clock) and `wasi.rs`.
 
 #![allow(dead_code, unused_imports, unused_variables)]
 
@@ -32,6 +27,5 @@ pub mod pages;
 #[path = "../../src/sys.rs"]
 pub mod sys;
 
-pub mod a64;
 pub mod machine;
 pub mod wasi;

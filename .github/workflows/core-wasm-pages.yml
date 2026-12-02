@@ -1,6 +1,6 @@
 name: core-wasm-pages
-# Build the browser demo of the core (core/wasm: the wasm core, the rbox
-# container and the aarch64 shell), run its headless checks, and publish
+# Build the browser demo of the core (core/wasm: the wasm core and the rbox
+# container), run its headless checks, and publish
 # core/wasm/web to GitHub Pages. Deploys on pushes to main; pull requests
 # only build (the `wasm` job in core.yml).
 #
@@ -41,16 +41,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/wasm/target
-            core/wasm/app/target
             core/wasm/box/target
           key: core-wasm-${{ hashFiles('core/wasm/**/Cargo.lock', 'core/wasm/**/rust-toolchain.toml') }}
-      - name: Build and test (aarch64 shell, rbox, core)
+      - name: Build and test (rbox, core)
         working-directory: core/wasm
         run: ./build.sh
       - name: Stage the site
         run: |
           mkdir -p _site
-          # index.html: rbox, native wasm. aarch64.html: the interpreter page.
           cp core/wasm/web/*.html core/wasm/web/*.js core/wasm/web/*.css \
              core/wasm/web/core.wasm core/wasm/web/rbox.wasm _site/
           ls -l _site

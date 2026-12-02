@@ -28,7 +28,7 @@ jobs:
 
   wasm:
     # The browser build (core/wasm): the verified sources compiled to wasm32,
-    # the A64 interpreter running the aarch64 shell, checked headless in Node.
+    # the rbox wasm container on it, checked headless in Node.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:

@@ -12,7 +12,7 @@
 </head>
 <body>
 <main class="band">
-  <div class="top"><span class="crumb">Lab / core / wasm</span><span class="crumb"><a href="aarch64.html">aarch64 on the interpreter →</a></span></div>
+  <div class="top"><span class="crumb">Lab / core / wasm</span></div>
   <h1>A Rust container, native WebAssembly, on a verified core</h1>
   <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to WebAssembly and run natively by your browser. It has no kernel of its own: every system call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a fresh sandboxed instance. Nothing is emulated.</p>
   <div class="grid">
@@ -36,7 +36,6 @@
           <li><span class="tag t">Trusted</span><span>the WASI host glue and this page's JavaScript</span></li>
         </ul>
       </div>
-      <a class="go" href="aarch64.html"><span><strong>aarch64 on the interpreter</strong><span>A static aarch64 program under the verified page map, on a CPU interpreter</span></span><em aria-hidden="true">→</em></a>
     </div>
   </div>
   <p class="foot"><span>Source: <a href="https://github.com/Crunchy000/Lab/tree/main/core/wasm">Crunchy000/Lab, core/wasm</a>. Files you write stay in this browser.</span><button id="wipe" type="button">Erase saved files</button></p>
