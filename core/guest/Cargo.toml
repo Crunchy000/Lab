@@ -39,6 +39,11 @@ required-features = ["isolation"]
 
 [features]
 isolation = []
+# The fuzz build (fuzz.sh; never for production): fuzzing calls, run-time
+# checks of the proven invariants, and with fuzz-cov, coverage from
+# SanitizerCoverage counters (needs the RUSTFLAGS fuzz.sh sets).
+fuzz = ["isolation"]
+fuzz-cov = ["fuzz"]
 
 [dependencies]
 # Must match the Verus release in ../tools/get-verus.sh.

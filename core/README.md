@@ -691,3 +691,29 @@ core keep running (`netd.sh` makes it crash every 4 s under load). With one `net
 routes each TCP frame to the `netd` of the container that owns the destination
 port (verified header parse, verified port table), so a crash or compromise of
 one container's TCP stack cannot reach another's (`containers.sh`).
+
+## Fuzzing (`guest/fuzz.sh`, `fuzz/run.sh`)
+
+Two kinds, both in CI (short on every PR, longer nightly); what they check
+and what they found is in [ASSURANCE.md](ASSURANCE.md#fuzzed-guestfuzzsh-fuzzrunsh).
+
+* **System calls, from inside a container.** `guest/fuzz.sh` boots the *fuzz
+  build* of the core (`--features fuzz-cov`, `guest/fuzz.rs`; never
+  production) with two containers: `guest/linux/fuzz`, a coverage-guided
+  system-call fuzzer, and the tokio web app as a canary, each with its own
+  `netd`. The fuzz build counts edges with SanitizerCoverage inline 8-bit
+  counters and hands the fuzzer the edges each call reached (`FUZZ_COV`), and
+  re-checks the proven invariants (page tables, W^X, chunk, core and port
+  ownership) after every call. The host checks the canary answers throughout.
+  `FUZZ_SECS`, `FUZZ_SEED`, `QEMU_SMP`, `FUZZ_CHECKS=0`, `FUZZ_COV=0`,
+  `FUZZ_DUMP=file` / `FUZZ_REPLAY=file` (replay a corpus on a build without
+  counters), `FUZZ_TRACE=1` (print each call), `FUZZ_PROBE=1` (the native-ABI
+  probe).
+* **The verified parsers and tables, on the host.** `fuzz/run.sh` builds the
+  targets in `fuzz/fuzz_targets/` with libFuzzer (stable Rust, no
+  `cargo fuzz` needed) and runs each for `FUZZ_SECS`. Each one compares the
+  verified code with an independent reference, so a spec that says less than
+  the claim fails too.
+
+`guest/bench.sh` measures requests per second through the core
+(`CORE_KERNEL=` picks a build), to compare the fuzz build with production.

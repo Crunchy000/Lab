@@ -168,6 +168,10 @@ impl Fds {
         self.owner
     }
 
+    pub fn allowed_ports(&self) -> Option<&[u16]> {
+        self.allowed_ports.as_deref()
+    }
+
     pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
         Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None, rings: Vec::new() }
     }

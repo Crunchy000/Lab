@@ -103,8 +103,8 @@ flowchart TB
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
-| Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs |  |
-| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs | User pointer checks, ELF loading |
+| Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
+| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |

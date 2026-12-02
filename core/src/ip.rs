@@ -349,7 +349,10 @@ fn icmp_with_checksum(p: &mut Vec<u8>)
 {
     put16(p, 2, 0);
     let s = sum_words(p, 0, p.len());
-    let c = ((65535 - s % 65535) % 65535) as u16;
+    // A message that sums to zero (an all-zero echo reply) needs 0xffff:
+    // with 0 the receiver's sum is 0, which is not valid (found by
+    // fuzz/fuzz_targets/ip.rs).
+    let c = if s == 0 { 0xffffu16 } else { ((65535 - s % 65535) % 65535) as u16 };
     put16(p, 2, c);
 }
 

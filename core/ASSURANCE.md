@@ -79,6 +79,84 @@ does.
 | A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
 
+## Fuzzed (`guest/fuzz.sh`, `fuzz/run.sh`)
+
+Fuzzing looks for what the proofs do not cover: the unverified glue around
+them, and specs that are weaker than the claims above.
+
+| What | How | Oracle |
+|---|---|---|
+| Every Linux and native system call, at EL0 inside a container, with a second container (the tokio web app and its own `netd`) as a canary | `guest/fuzz.sh`: `guest/linux/fuzz`, a coverage-guided fuzzer, against the **fuzz build** of the core (below). Arguments aimed at the core, the devices, other windows, unmapped and read-only pages, buffers that run off a mapping, wrapping lengths, foreign descriptors, `..` paths, ports outside the allow-list | After every call the core re-checks the proven invariants on the live state and stops on a violation; the core must never fault or panic; the canary must answer every request from the host within 5 s for the whole run and is never restarted |
+| The same calls with no coverage counters and the checks off, on 4 cores | `FUZZ_COV=0 FUZZ_CHECKS=0 FUZZ_REPLAY=corpus QEMU_SMP=4 guest/fuzz.sh` replays a saved corpus on a build with no instrumentation, so timing that the counters or checks would change is still exercised | the core never faults, the canary is never disturbed |
+| May a Linux process reach the raw device through the native ABI? | `FUZZ_PROBE=1 guest/fuzz.sh` | it gets no frames and cannot send one |
+| UDP/IPv4 parse and build | `fuzz/fuzz_targets/udp.rs` | accepts exactly what an independent RFC 768/791/1071 parser accepts, same fields; `build` round-trips |
+| IPv4, ICMP echo and port unreachable, ARP, TCP routing | `ip.rs` | same accept decisions and fields as independent parsers; every reply has valid IP and ICMP checksums, goes back to the sender, and returns (or quotes) exactly the right bytes |
+| Fragment reassembly and fragmentation | `reasm.rs` | a block model: first fragment wins per block, a refused fragment changes nothing, complete exactly when every block is there; pieces tile |
+| Messages from `netd` | `netd_msg.rs` | a frame goes on the wire exactly when it is from our MAC and address |
+| Paths | `paths.rs` | `normalize` resolves `.` and `..` like a plain resolver (the proof shows the result is canonical, not that it is the same path); idempotent |
+| Port, slot, core tables and budgets | `tables.rs` | random operation sequences against plain models |
+| Page map | `page_map.rs` | every descriptor decoded independently: own region, W^X, PXN, the model's permission; `range_ok` matches the model for wrapping and out-of-window ranges |
+
+**Found so far** (each fixed in the PR that added the fuzzing):
+
+* Any process could stop the whole machine (every container) with one call:
+  `munmap`, `mremap` or `mmap` on an address above the mmap area, or
+  `mprotect`/`madvise` on an address above the app window. A bounds check of
+  the form `len <= LIMIT - addr` wrapped for `addr > LIMIT`, the range passed,
+  and an index out of bounds panicked the core (`linux.rs`: `in_mmap_area`,
+  `mprotect`, `madvise`; `core.rs`: `set_pages` had the same check). No memory
+  was reached: Rust's bounds check is what stopped it.
+* Any Linux process could use the native ABI (`svc #1`) meant for the single
+  native app: `RECV` took frames off the device that were meant for other
+  containers (the probe took the canary's TCP segments; its requests slowed to
+  seconds as TCP retransmitted), and `SEND` put any frame on the wire, with any
+  source address, around the `netd` checks. `RECV`, `SEND` and `INFO` now work
+  only when the machine runs a single process.
+* An ICMP echo reply to an all-zero echo request carried checksum 0 instead of
+  0xffff, so the receiver dropped it (`ip.rs`: `icmp_with_checksum`). The
+  proof's spec did not claim a valid ICMP checksum; the fuzz target's
+  reference does.
+
+### The fuzz build is not production
+
+`cargo build --features fuzz` (or `fuzz-cov`) adds three system calls
+(`guest/fuzz.rs`) that break isolation on purpose: `FUZZ_COV` tells a process
+which edges of the core its last call reached, `FUZZ_PC` maps them to
+addresses of the core's code, and `FUZZ_CTL` lets a process switch the
+machine's invariant checks off and make its own blocking calls return `EINTR`
+after 20 ms. Nothing in this document's proven or tested claims is about a
+fuzz build, and no production script builds one. With `fuzz-cov` the core is
+compiled with SanitizerCoverage inline 8-bit counters (one byte increment per
+edge, no call), which changes the machine code: the binary proofs
+(`asm_proof.py`, `mmu_asm_proof.py`) are about the production build only.
+
+The invariant checks (`fuzz.rs`), run after each call of the fuzzing process
+and, for every process, at most every 0.5 s:
+
+* the installed level-3 tables equal the verified page map (this checks the
+  trusted `install` glue), and every valid descriptor, decoded independently
+  of `mmu.rs`, maps a page of that process's own region, has PXN, is never
+  writable and executable, and has exactly the page map's permission;
+* the level-1 and level-2 tables are still what `mmu::build` made;
+* the core that handled the call still has that process's tables installed,
+  and the saved SPSR holds only NZCV (EL0t);
+* every running process owns its memory chunks and nobody else may map them;
+  every owned core belongs to a running process that may run on it; every
+  TCP and UDP port in use belongs to a running process whose allow-list has it.
+
+Planting a bug in `install` (one descriptor written without UXN) is caught
+within a second of fuzzing.
+
+**Cost.** Coverage and the checks cost nothing measurable when no process is
+fuzzing (`guest/bench.sh`, the tokio app and `netd`, keep-alive GETs from the
+host, QEMU TCG on a 4-CPU host, one run each): production 1173 req/s on one
+connection and 2036 on four; fuzz build without counters 1212 and 2167; with
+counters 1178 and 2210; with `-smp 4` and four connections, production 903 and
+with counters 920. `QEMU_SMP=4` `web.sh` and `containers.sh` pass on the
+counters build. The fuzzer itself makes about 1,500 calls per second with the
+checks (decoding only the descriptors written since the last check) and 1,700
+without.
+
 ## Trusted (not proven)
 
 * The hardware's page-table walk matches the model in `mmu::walk`. A

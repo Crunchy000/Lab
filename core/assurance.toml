@@ -192,7 +192,7 @@ id = "ttbr"
 layer = "core"
 name = "Table install: copying descriptors, calling the proved routines"
 status = "trusted"
-evidence = "guest/core.rs"
+evidence = "guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs)"
 files = ["guest/core.rs"]
 
 # ---- Core: tested ----------------------------------------------------------
@@ -202,8 +202,8 @@ id = "glue"
 layer = "core"
 name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
 status = "tested"
-evidence = "guest/linux.sh, web.sh, procs.sh; planted bugs"
-files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs"]
+evidence = "guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh)"
+files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh"]
 relies = ["usercopy"]
 
 [[component]]

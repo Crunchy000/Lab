@@ -1,0 +1,78 @@
+[package]
+name = "core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Host-side fuzz targets for the core's pure, verified Rust (cargo-fuzz,
+# libFuzzer). Each target checks what ASSURANCE.md claims about that code
+# against an independent reference written here, so it tests the specs as
+# well as the code: a spec that is weaker than the claim shows up as a
+# disagreement. See README.md.
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Must match the Verus release in ../tools/get-verus.sh.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc", "std"] }
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "udp"
+path = "fuzz_targets/udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip"
+path = "fuzz_targets/ip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reasm"
+path = "fuzz_targets/reasm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netd_msg"
+path = "fuzz_targets/netd_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tables"
+path = "fuzz_targets/tables.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_map"
+path = "fuzz_targets/page_map.rs"
+test = false
+doc = false
+bench = false

@@ -291,6 +291,14 @@ impl NetStack {
         self.socks.find_mut(|s| s.id == id && s.netd == link)
     }
 
+    /// Which process holds TCP (UDP) port `port`, if any.
+    pub fn tcp_owner(&self, port: u16) -> Option<u8> {
+        self.ports.owner_of(port)
+    }
+    pub fn udp_owner(&self, port: u16) -> Option<u8> {
+        self.udp_ports.owner_of(port)
+    }
+
     /// Claim a TCP port for process `owner` (see `policy::PortTable::claim`).
     pub fn claim_port(&mut self, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
         self.ports.claim(port, owner, allowed.is_some(), allowed.unwrap_or(&[]))
