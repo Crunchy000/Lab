@@ -1,0 +1,270 @@
+{
+ "host": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cpus": 4,
+  "date": "2026-12-02",
+  "kernel": "6.18.44-fc-v1098",
+  "kvm": false,
+  "mem": "512M",
+  "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
+  "reps": 3,
+  "secs": 10,
+  "wrk": "wrk debian/4.1.0-4build2 [epoll] Copyright (C) 2012 Will Glozer"
+ },
+ "http": {
+  "core": {
+   "boot_to_first_response_s": 1.1516904489999433,
+   "c16_errors": 2,
+   "c16_p50_ms": 2.51,
+   "c16_p99_ms": 12.59,
+   "c16_rps": 4029.06,
+   "c1_errors": 0,
+   "c1_p50_ms": 0.711,
+   "c1_p99_ms": 2.47,
+   "c1_rps": 1304.35,
+   "guest_touched_kib": 8360,
+   "qemu_rss_kib": 215284,
+   "restart_after_crash_s": 1.4958611639999617
+  },
+  "docker": {
+   "boot_to_first_response_s": 25.29489796100006,
+   "c16_errors": 0,
+   "c16_p50_ms": 14.02,
+   "c16_p99_ms": 76.14,
+   "c16_rps": 939.12,
+   "c1_errors": 0,
+   "c1_p50_ms": 1.21,
+   "c1_p99_ms": 14.03,
+   "c1_rps": 671.62,
+   "container_cgroup_kib": 2024,
+   "daemons_rss_kib": 137152,
+   "docker_run_s": 5.919999999999998,
+   "dockerd_ready_s": 18.88,
+   "guest_init_s": 1.86,
+   "guest_touched_kib": 281052,
+   "guest_used_kib": 76140,
+   "qemu_rss_kib": 1608280,
+   "restart_after_crash_s": 7.4670443219999925
+  },
+  "process": {
+   "boot_to_first_response_s": 3.256034960000079,
+   "c16_errors": 0,
+   "c16_p50_ms": 6.67,
+   "c16_p99_ms": 208.04,
+   "c16_rps": 1894.1,
+   "c1_errors": 0,
+   "c1_p50_ms": 0.683,
+   "c1_p99_ms": 10.61,
+   "c1_rps": 1262.77,
+   "daemons_rss_kib": 0,
+   "guest_init_s": 1.71,
+   "guest_touched_kib": 53092,
+   "guest_used_kib": 23088,
+   "qemu_rss_kib": 536092
+  }
+ },
+ "idle_host_cpu_pct": {
+  "core": {
+   "1": 99.29524727270818,
+   "4": 83.09575324195507
+  },
+  "docker": {
+   "1": 25.59878537859113,
+   "4": 39.19777253561904
+  },
+  "process": {
+   "1": 12.599208731893544,
+   "4": 19.39907778918127
+  }
+ },
+ "micro": {
+  "core": {
+   "clock_gettime": 3753.55,
+   "cpu_single": 371.706,
+   "file_create_write_unlink": 32.26,
+   "file_open_close": 14.14,
+   "file_random_read_512": 9.449,
+   "file_read_4k": 523.699,
+   "file_write_4k": 387.5,
+   "futex_roundtrip": 19.365,
+   "mmap_touch_page": 1661.328,
+   "syscall_getpid": 3476.45,
+   "thread_spawn_join": 934.57
+  },
+  "docker": {
+   "clock_gettime": 154.061,
+   "cpu_single": 342.713,
+   "file_create_write_unlink": 1150.201,
+   "file_open_close": 28.664,
+   "file_random_read_512": 11.611,
+   "file_read_4k": 455.291,
+   "file_write_4k": 107.352,
+   "futex_roundtrip": 59.966,
+   "mmap_touch_page": 12084.303,
+   "syscall_getpid": 2119.942,
+   "thread_spawn_join": 1048.645
+  },
+  "process": {
+   "clock_gettime": 151.656,
+   "cpu_single": 371.529,
+   "file_create_write_unlink": 452.881,
+   "file_open_close": 17.459,
+   "file_random_read_512": 6.48,
+   "file_read_4k": 871.857,
+   "file_write_4k": 166.274,
+   "futex_roundtrip": 53.5,
+   "mmap_touch_page": 10734.212,
+   "syscall_getpid": 2158.602,
+   "thread_spawn_join": 930.915
+  }
+ },
+ "min_mem_mib": {
+  "core": 256,
+  "docker": 256,
+  "process": 96
+ },
+ "scaling": {
+  "core": {
+   "1": {
+    "n1_errors": 57,
+    "n1_p50_ms": 2.83,
+    "n1_p99_ms": 8.34,
+    "n1_rps": 3672.97,
+    "n2_errors": 20,
+    "n2_p50_ms": 5.92,
+    "n2_p99_ms": 25.38,
+    "n2_rps": 3280.74
+   },
+   "2": {
+    "cpu_speedup": 0.906,
+    "n1_errors": 18,
+    "n1_p50_ms": 3.67,
+    "n1_p99_ms": 13.81,
+    "n1_rps": 2848.44,
+    "n2_errors": 46,
+    "n2_p50_ms": 10.28,
+    "n2_p99_ms": 44.54,
+    "n2_rps": 1836.75
+   },
+   "4": {
+    "cpu_speedup": 1.965,
+    "n1_errors": 8,
+    "n1_p50_ms": 9.33,
+    "n1_p99_ms": 28.78,
+    "n1_rps": 1074.53,
+    "n2_errors": 24,
+    "n2_p50_ms": 8.95,
+    "n2_p99_ms": 27.75,
+    "n2_rps": 2340.11
+   }
+  },
+  "docker": {
+   "1": {
+    "n1_errors": 0,
+    "n1_p50_ms": 13.62,
+    "n1_p99_ms": 240.08,
+    "n1_rps": 871.49,
+    "n2_errors": 0,
+    "n2_p50_ms": 39.44,
+    "n2_p99_ms": 376.74,
+    "n2_rps": 615.87
+   },
+   "2": {
+    "cpu_speedup": 1.656,
+    "n1_errors": 0,
+    "n1_p50_ms": 8.97,
+    "n1_p99_ms": 34.58,
+    "n1_rps": 1477.5,
+    "n2_errors": 0,
+    "n2_p50_ms": 16.93,
+    "n2_p99_ms": 641.67,
+    "n2_rps": 1529.52
+   },
+   "4": {
+    "cpu_speedup": 2.626,
+    "n1_errors": 0,
+    "n1_p50_ms": 10.58,
+    "n1_p99_ms": 66.54,
+    "n1_rps": 1387.85,
+    "n2_errors": 0,
+    "n2_p50_ms": 11.9,
+    "n2_p99_ms": 96.59,
+    "n2_rps": 2530.67
+   }
+  },
+  "process": {
+   "1": {
+    "n1_errors": 0,
+    "n1_p50_ms": 7.97,
+    "n1_p99_ms": 39.34,
+    "n1_rps": 1601.56,
+    "n2_errors": 0,
+    "n2_p50_ms": 20.19,
+    "n2_p99_ms": 185.79,
+    "n2_rps": 1267.9499999999998
+   },
+   "2": {
+    "cpu_speedup": 1.607,
+    "n1_errors": 0,
+    "n1_p50_ms": 7.71,
+    "n1_p99_ms": 21.4,
+    "n1_rps": 1830.5,
+    "n2_errors": 0,
+    "n2_p50_ms": 9.99,
+    "n2_p99_ms": 524.39,
+    "n2_rps": 2707.44
+   },
+   "4": {
+    "cpu_speedup": 2.614,
+    "n1_errors": 0,
+    "n1_p50_ms": 5.56,
+    "n1_p99_ms": 22.63,
+    "n1_rps": 2430.86,
+    "n2_errors": 0,
+    "n2_p50_ms": 7.28,
+    "n2_p99_ms": 18.3,
+    "n2_rps": 4177.49
+   }
+  }
+ },
+ "sizes": {
+  "core_kernel": 389600,
+  "linux_initramfs": 1208320,
+  "linux_kernel": 9220096,
+  "linux_rootfs_used": 432812032,
+  "netd": 668528,
+  "web": 3685880
+ },
+ "udp": {
+  "core": {
+   "w16_lost": 0,
+   "w16_p50_ms": 1.906922000216582,
+   "w16_p99_ms": 3.2660770002621575,
+   "w16_pps": 8160.1,
+   "w1_lost": 0,
+   "w1_p50_ms": 0.7942790002744005,
+   "w1_p99_ms": 1.4617279998674348,
+   "w1_pps": 1277.1
+  },
+  "docker": {
+   "w16_lost": 0,
+   "w16_p50_ms": 6.926389000000199,
+   "w16_p99_ms": 28.97455299989815,
+   "w16_pps": 1774.5,
+   "w1_lost": 0,
+   "w1_p50_ms": 0.7390159998976742,
+   "w1_p99_ms": 7.825714999853517,
+   "w1_pps": 1005.0
+  },
+  "process": {
+   "w16_lost": 0,
+   "w16_p50_ms": 3.263467999659042,
+   "w16_p99_ms": 15.909669999928155,
+   "w16_pps": 3999.5,
+   "w1_lost": 0,
+   "w1_p50_ms": 0.3401320000193664,
+   "w1_p99_ms": 2.817527999923186,
+   "w1_pps": 2120.0
+  }
+ }
+}

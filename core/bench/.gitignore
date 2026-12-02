@@ -1,0 +1,3 @@
+linuxvm/out/
+results/serial-*.log
+results/.mon-*
