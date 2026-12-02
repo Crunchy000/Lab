@@ -19,6 +19,7 @@ flowchart TB
     subgraph core_trusted["Trusted (assumed)"]
       direction LR
       ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
+      memglue["Space for the memory syscalls (set_pages, page_perm, copies)"]:::trusted
       zerophys["zero_phys (the memset behind a wipe)"]:::trusted
       sched["Scheduler"]:::trusted
       lock["Big-lock discipline (review and tests only)"]:::trusted
@@ -45,6 +46,8 @@ flowchart TB
       mmu["Page tables: isolation, no cross-process reach"]:::proven
       pagemap["Per-process page map, 4 KiB pages, W^X (#28)"]:::proven
       usercopy["User pointer checks, ELF loading"]:::proven
+      vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
+      abi["Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound"]:::proven
       virtio["Virtqueues, virtio init, blk/net/rng drivers"]:::proven
       policy["Filesystem paths, caps, descriptors, ports"]:::proven
       udp["UDP/IP parse and build"]:::proven
@@ -91,6 +94,8 @@ flowchart TB
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
+| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
+| Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | Filesystem paths, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
@@ -104,11 +109,12 @@ flowchart TB
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
-| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading |
+| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
+| Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |

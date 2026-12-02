@@ -44,9 +44,11 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 | **Slot tables.** The descriptor table, the TCP socket table and the UDP socket table are one verified type with private storage: a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index` |
+| **Memory system calls cannot crash the core.** `brk`, `mmap`, `munmap`, `mremap`, `mprotect` and `madvise` are verified whole, not just their pointer checks: for every value an app can put in its registers, no arithmetic overflows or wraps, no index is out of bounds and nothing can panic (so one container cannot stop the machine through them, the class of the bug fuzzing found in #39). Every page range they ask the core to change is whole pages inside the app window, so the core's `set_pages` check never fires; `mmap` and `mremap` return only ranges inside the mmap area made of pages no live mapping held; `brk` stays in the brk heap | `src/vmem.rs`: `Mm::{brk, mmap, munmap, mremap, mprotect, madvise}`, trait `Space` |
+| **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `bind`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `readv`, `writev` on sockets, `epoll_ctl`, `epoll_wait`, `accept`, `getsockname` and the UDP rings | `src/abi.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 144 realistic bugs,
-one at a time (a window that ignores its region, overlapping regions, a missing
+**Do the proofs say anything?** `tests/mutants.py` plants 157 realistic bugs,
+one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
 trusted past the frame, a fragment allowed to overwrite one that arrived, ...). Verus must reject every one, and
@@ -105,7 +107,9 @@ them, and specs that are weaker than the claims above.
   the form `len <= LIMIT - addr` wrapped for `addr > LIMIT`, the range passed,
   and an index out of bounds panicked the core (`linux.rs`: `in_mmap_area`,
   `mprotect`, `madvise`; `core.rs`: `set_pages` had the same check). No memory
-  was reached: Rust's bounds check is what stopped it.
+  was reached: Rust's bounds check is what stopped it. These calls are now
+  verified whole (`vmem.rs`), which rules out the class rather than this one
+  bug, and the wrapping check is one of the planted mutants Verus rejects.
 * Any Linux process could use the native ABI (`svc #1`) meant for the single
   native app: `RECV` took frames off the device that were meant for other
   containers (the probe took the canary's TCP segments; its requests slowed to
@@ -162,10 +166,11 @@ without.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.
-* **Page-map glue.** Which pages `mmap`, `munmap`, `mprotect`, `madvise`,
-  `mremap`, `brk` and the loader ask for is unverified Linux glue
-  (`guest/linux.rs`, `guest/core.rs`); whatever it asks, the verified map
-  keeps W^X and keeps every page inside the process's region. Copying the
+* **Page-map glue.** The memory system calls are verified (`vmem.rs`,
+  above); the `Space` implementation they call (`Cur` in `guest/linux.rs`,
+  forwarding to `set_pages`, `page_perm` and the verified `sys` copies) and
+  which pages the loader asks for are unverified; whatever they ask, the
+  verified map keeps W^X and keeps every page inside the process's region. Copying the
   map's descriptors into the installed level-3 tables (`install` in
   `guest/core.rs`), and calling the TLB routine after it, are trusted; the
   routines themselves are proven (above).
@@ -178,6 +183,15 @@ without.
   trusted. Processes still have fixed 64 MiB regions; the chunk table hands
   each region to its process (wiping it) at boot and again on every restart.
   Moving chunks between containers comes with the per-container page map.
+* **The rest of the system-call glue is not proven panic-free.** The
+  dispatch in `guest/linux.rs`, the socket and epoll state in
+  `guest/sock.rs` and the thread calls in `guest/core.rs` decode the app's
+  structures with verified code (`abi.rs`) and touch its memory only through
+  `sys.rs`, but their own control flow (table lookups, `unwrap`s on state
+  they set up earlier, the `assert!`s on the thread table) is unverified. It
+  is fuzzed with the invariant checks on (below). The network stack and the
+  filesystem glue (`netstack.rs`, `vfs.rs`) are being moved to verified code
+  separately.
 * **Thread glue.** `clone`, `futex`, `exit`, sleeps and the scheduler loop
   in `guest/core.rs` are unverified, but every change of a thread's state goes
   through the verified table (above). Trusted: that the glue asks it at each

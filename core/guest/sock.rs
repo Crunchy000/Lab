@@ -19,6 +19,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::abi;
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
 use crate::netstack::{NetStack, State, OUR_IP};
 use crate::vfs::{self, Vfs};
@@ -112,49 +113,29 @@ struct RingState {
     pending: alloc::collections::VecDeque<(u64, u64, u32)>,
 }
 
+// The app's structures are decoded and encoded by the verified `abi.rs`.
+
 fn read_u32(addr: u64) -> Option<u32> {
-    sys::read_user(crate::cur_pm(), addr, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    abi::read_u32(crate::cur_pm(), addr)
 }
 
 fn write_u32(addr: u64, v: u32) -> bool {
-    sys::write_user(crate::cur_pm(), addr, 4, &v.to_le_bytes())
-}
-
-fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
-    b[2..4].copy_from_slice(&port.to_be_bytes());
-    b[4..8].copy_from_slice(&ip);
-    b
+    abi::write_u32(crate::cur_pm(), addr, v)
 }
 
 /// Write a `sockaddr_in` and its length at the app's `addr`/`lenp`, as
 /// accept(2) and getsockname(2) do. Null `addr` means "not wanted".
 fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
-    if addr == 0 {
-        return true;
-    }
-    let Some(l) = sys::read_user(crate::cur_pm(), lenp, 4) else { return false };
-    let cap = u32::from_le_bytes(l[..4].try_into().unwrap()) as u64;
-    let sa = sockaddr(ip, port);
-    let n = cap.min(16);
-    sys::write_user(crate::cur_pm(), addr, n, &sa[..n as usize]) && sys::write_user(crate::cur_pm(), lenp, 4, &16u32.to_le_bytes())
+    abi::put_sockaddr(crate::cur_pm(), addr, lenp, ip, port)
 }
 
 fn poll_stack(n: &mut NetStack) {
     n.poll();
 }
 
-/// A `sockaddr_in` at the app's `addr`: (address, port).
+/// A `sockaddr_in` at the app's `addr`: (address, port), or -errno.
 fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
-    if len < 16 {
-        return Err(-EINVAL);
-    }
-    let Some(b) = sys::read_user(crate::cur_pm(), addr, 16) else { return Err(-EFAULT) };
-    if u16::from_le_bytes([b[0], b[1]]) != 2 {
-        return Err(-EAFNOSUPPORT);
-    }
-    Ok(([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]])))
+    abi::read_sockaddr_in(crate::cur_pm(), addr, len).map_err(|e| -e)
 }
 
 fn poll(net: &mut Option<NetStack>) {
@@ -256,15 +237,10 @@ impl Fds {
     }
 
     pub fn bind(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, len: u64) -> i64 {
-        if len < 16 {
-            return -EINVAL;
-        }
-        let Some(b) = sys::read_user(crate::cur_pm(), addr, 16) else { return -EFAULT };
-        if u16::from_le_bytes([b[0], b[1]]) != 2 {
-            return -EAFNOSUPPORT;
-        }
-        let port = u16::from_be_bytes([b[2], b[3]]);
-        let ip = [b[4], b[5], b[6], b[7]];
+        let (ip, port) = match parse_sockaddr(addr, len) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
         if ip != [0; 4] && ip != OUR_IP {
             return -EADDRNOTAVAIL;
         }
@@ -578,7 +554,7 @@ impl Fds {
                         return -EINVAL;
                     }
                     let Some(b) = sys::read_user(crate::cur_pm(), buf, 8) else { return -EFAULT };
-                    let v = u64::from_le_bytes(b[..8].try_into().unwrap());
+                    let v = abi::rd64(&b, 0);
                     if v == u64::MAX {
                         return -EINVAL;
                     }
@@ -598,20 +574,18 @@ impl Fds {
 
     /// readv/writev/recvmsg/sendmsg: a list of `iovec`s at `iov`.
     pub fn vectored(&mut self, net: &mut Option<NetStack>, fd: i64, iov: u64, cnt: u64, nb: bool, write: bool) -> i64 {
-        if cnt > 64 {
-            return -EINVAL;
-        }
-        let Some(v) = sys::read_user(crate::cur_pm(), iov, cnt * 16) else { return -EFAULT };
+        let v = match abi::read_iovecs(crate::cur_pm(), iov, cnt, 64) {
+            Ok(v) => v,
+            Err(e) => return -e,
+        };
         let mut total = 0i64;
-        for e in v.chunks(16) {
-            let base = u64::from_le_bytes(e[..8].try_into().unwrap());
-            let len = u64::from_le_bytes(e[8..].try_into().unwrap());
+        for (base, len) in v {
             let nb = nb || total > 0;
             let r = if write { self.write(net, fd, base, len, nb) } else { self.read(net, fd, base, len, nb) };
             if r < 0 {
                 return if total > 0 { total } else { r };
             }
-            total += r;
+            total = abi::add_total(total, r);
             if (r as u64) < len {
                 break;
             }
@@ -621,13 +595,11 @@ impl Fds {
 
     /// sendmsg/recvmsg: only the iovec part of `msghdr` is used.
     pub fn msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, flags: u64, write: bool) -> i64 {
-        let Some(h) = sys::read_user(crate::cur_pm(), msg, 56) else { return -EFAULT };
+        let Some(h) = abi::read_msghdr(crate::cur_pm(), msg) else { return -EFAULT };
         if matches!(self.get(fd).map(|f| &f.kind), Some(Kind::Udp { .. })) {
             return self.udp_msg(net, fd, msg, &h, flags, write);
         }
-        let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
-        let cnt = u64::from_le_bytes(h[24..32].try_into().unwrap());
-        self.vectored(net, fd, iov, cnt, flags & 0x40 != 0, write)
+        self.vectored(net, fd, h.iov, h.iovlen, flags & 0x40 != 0, write)
     }
 
     // ---------------------------------------------------------- UDP rings --
@@ -683,7 +655,7 @@ impl Fds {
         while rs.r.cq_room(cq_head) > 0 && rs.pending.len() < entries {
             let Some(a) = rs.r.next_sqe(sq_tail) else { break };
             let Some(b) = sys::read_user(crate::cur_pm(), a, uring::SQE) else { return -EFAULT };
-            let ud = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            let ud = abi::rd64(&b, 16);
             let Some(e) = uring::parse_sqe(&b) else {
                 post(rs, ud, -EINVAL, 0, [0; 4], 0);
                 posted += 1;
@@ -853,20 +825,13 @@ impl Fds {
     }
 
     /// sendmsg/recvmsg on a UDP socket: a datagram per call, scattered or gathered over the iovecs.
-    fn udp_msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, h: &[u8], flags: u64, write: bool) -> i64 {
+    fn udp_msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, h: &abi::MsgHdr, flags: u64, write: bool) -> i64 {
         let owner = self.owner;
-        let name = u64::from_le_bytes(h[0..8].try_into().unwrap());
-        let namelen = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
-        let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
-        let cnt = u64::from_le_bytes(h[24..32].try_into().unwrap());
-        if cnt > 64 {
-            return -EINVAL;
-        }
-        let Some(v) = sys::read_user(crate::cur_pm(), iov, cnt * 16) else { return -EFAULT };
-        let segs: Vec<(u64, u64)> = v
-            .chunks(16)
-            .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..].try_into().unwrap())))
-            .collect();
+        let (name, namelen) = (h.name, h.namelen as u64);
+        let segs = match abi::read_iovecs(crate::cur_pm(), h.iov, h.iovlen, 64) {
+            Ok(v) => v,
+            Err(e) => return -e,
+        };
         if write {
             let to = if name != 0 {
                 match parse_sockaddr(name, namelen) {
@@ -878,7 +843,8 @@ impl Fds {
             };
             let mut data = Vec::new();
             for (base, l) in segs {
-                if data.len() as u64 + l > crate::udp::MAX_UDP_PAYLOAD as u64 {
+                // `l` is the app's: compare without adding, so a huge `l` cannot wrap past the check.
+                if l > (crate::udp::MAX_UDP_PAYLOAD as u64).saturating_sub(data.len() as u64) {
                     return -EMSGSIZE;
                 }
                 let Some(b) = sys::read_user(crate::cur_pm(), base, l) else { return -EFAULT };
@@ -908,14 +874,10 @@ impl Fds {
                 if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
                     *seen = net.as_mut().unwrap().udp_queued(hd, owner);
                 }
-                let mut ok = true;
-                if name != 0 && namelen >= 16 {
-                    ok &= sys::write_user(crate::cur_pm(), name, 16, &sockaddr(ip, port)) && sys::write_user(crate::cur_pm(), msg + 8, 4, &16u32.to_le_bytes());
-                } else {
-                    ok &= sys::write_user(crate::cur_pm(), msg + 8, 4, &0u32.to_le_bytes());
-                }
+                let named = name != 0 && namelen >= 16;
+                let mut ok = !named || sys::write_user(crate::cur_pm(), name, 16, &abi::sockaddr(ip, port));
                 let trunc: u32 = if off < data.len() { 0x20 } else { 0 };
-                ok &= sys::write_user(crate::cur_pm(), msg + 40, 8, &0u64.to_le_bytes()) && sys::write_user(crate::cur_pm(), msg + 48, 4, &trunc.to_le_bytes());
+                ok &= abi::write_msghdr_result(crate::cur_pm(), msg, if named { 16 } else { 0 }, trunc);
                 return if ok { off as i64 } else { -EFAULT };
             }
             if nonblock {
@@ -995,8 +957,8 @@ impl Fds {
         let (events, data) = if op == 2 {
             (0, 0)
         } else {
-            let Some(b) = sys::read_user(crate::cur_pm(), ev, 16) else { return -EFAULT };
-            (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+            let Some(e) = abi::read_epoll_event(crate::cur_pm(), ev) else { return -EFAULT };
+            e
         };
         if !target_ok {
             return -EBADF;
@@ -1130,10 +1092,7 @@ impl Fds {
                 }
                 let m = self.report(net, it);
                 if m != 0 {
-                    let mut e = [0u8; 16];
-                    e[..4].copy_from_slice(&m.to_le_bytes());
-                    e[8..].copy_from_slice(&it.data.to_le_bytes());
-                    out.extend_from_slice(&e);
+                    abi::push_epoll_event(&mut out, m, it.data);
                 }
             }
             if !out.is_empty() {

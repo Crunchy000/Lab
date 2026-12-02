@@ -68,6 +68,10 @@ pub mod ip;
 pub mod udp;
 #[path = "../src/virtq.rs"]
 pub mod virtq;
+#[path = "../src/vmem.rs"]
+pub mod vmem;
+#[path = "../src/abi.rs"]
+pub mod abi;
 
 #[path = "arch/aarch64.rs"]
 mod arch;
@@ -831,22 +835,17 @@ fn err(e: i64) -> TNext {
 }
 
 fn read_u32(addr: u64) -> Option<u32> {
-    sys::read_user(cur_pm(), addr, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    abi::read_u32(cur_pm(), addr)
 }
 
 fn write_u32(addr: u64, v: u32) -> bool {
-    sys::write_user(cur_pm(), addr, 4, &v.to_le_bytes())
+    abi::write_u32(cur_pm(), addr, v)
 }
 
-/// A `struct timespec` in the app's memory, in microseconds (rounded up).
+/// A `struct timespec` in the app's memory, in microseconds (rounded up,
+/// saturating); verified decoding (`abi.rs`).
 fn read_ts(addr: u64) -> Result<u64, i64> {
-    let b = sys::read_user(cur_pm(), addr, 16).ok_or(linux::EFAULT)?;
-    let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
-    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-        return Err(linux::EINVAL);
-    }
-    Ok((sec as u64).saturating_mul(1_000_000).saturating_add((nsec as u64).div_ceil(1000)))
+    abi::read_timespec_us(cur_pm(), addr)
 }
 
 /// A futex count: INT_MAX (or anything negative as an int) means everyone.
@@ -943,7 +942,7 @@ impl Core {
                     u64::MAX
                 } else {
                     match read_ts(a[3]) {
-                        Ok(t) if op == 0 => arch::now_us().saturating_add(t),
+                        Ok(t) if op == 0 => abi::deadline(arch::now_us(), t),
                         Ok(t) => t, // the clocks count from boot (clock_gettime)
                         Err(e) => return err(e),
                     }
@@ -991,7 +990,7 @@ impl Core {
             Err(e) => return err(e),
         };
         assert!(self.threads.wait(i, c, SLEEP));
-        self.tinfo[i].deadline = if absolute { t } else { arch::now_us().saturating_add(t) };
+        self.tinfo[i].deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
         self.tinfo[i].sleeping = true;
         ctx(i).x[0] = 0;
         TNext::Block
