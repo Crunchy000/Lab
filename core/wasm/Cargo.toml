@@ -1,0 +1,28 @@
+[package]
+name = "core-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The isolation core built for the browser (wasm32-unknown-unknown). The
+# verified sources in ../src are compiled unchanged, ghost code erased, as in
+# ../guest. See README.md.
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Must match ../guest/Cargo.toml and ../tools/get-verus.sh.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+overflow-checks = true
+lto = true
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

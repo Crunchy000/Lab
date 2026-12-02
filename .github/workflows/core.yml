@@ -26,6 +26,22 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 tools/diagram.py --check
 
+  wasm:
+    # The browser build (core/wasm): the verified sources compiled to wasm32,
+    # the A64 interpreter running the aarch64 shell, checked headless in Node.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: core/wasm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and smoke-test
+        run: ./build.sh
+
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

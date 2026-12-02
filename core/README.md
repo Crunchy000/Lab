@@ -4,6 +4,9 @@
 answering HTTP/1.1 and HTTP/2, and two isolated processes with one attacked.
 [ASSURANCE.md](ASSURANCE.md) says what is proven, what is tested and what is
 trusted.
+**In the browser:** [`wasm/`](wasm/README.md) builds the verified page map,
+syscall checks and file store for WebAssembly and runs an aarch64 shell under
+them in a web page (a proof of concept, with the plan for the rest).
 
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
