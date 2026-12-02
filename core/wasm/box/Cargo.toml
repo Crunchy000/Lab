@@ -1,0 +1,59 @@
+[package]
+name = "rbox"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A busybox-style multicall container built from uutils coreutils, for
+# wasm32-wasip1. The browser core is its WASI host. See ../README.md.
+
+[[bin]]
+name = "rbox"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]
+
+[dependencies]
+uu_base64 = "=0.13.0"
+uu_basename = "=0.13.0"
+uu_cat = "=0.13.0"
+uu_comm = "=0.13.0"
+uu_cp = "=0.13.0"
+uu_cut = "=0.13.0"
+uu_date = "=0.13.0"
+uu_dirname = "=0.13.0"
+uu_echo = "=0.13.0"
+uu_expr = "=0.13.0"
+uu_factor = "=0.13.0"
+uu_false = "=0.13.0"
+uu_fold = "=0.13.0"
+uu_head = "=0.13.0"
+uu_ls = "=0.13.0"
+uu_mkdir = "=0.13.0"
+uu_mv = "=0.13.0"
+uu_nl = "=0.13.0"
+uu_od = "=0.13.0"
+uu_paste = "=0.13.0"
+uu_printf = "=0.13.0"
+uu_pwd = "=0.13.0"
+uu_rm = "=0.13.0"
+uu_rmdir = "=0.13.0"
+uu_seq = "=0.13.0"
+uu_sort = "=0.13.0"
+uu_tac = "=0.13.0"
+uu_tail = "=0.13.0"
+uu_tee = "=0.13.0"
+uu_touch = "=0.13.0"
+uu_tr = "=0.13.0"
+uu_true = "=0.13.0"
+uu_uniq = "=0.13.0"
+uu_wc = "=0.13.0"
+uu_yes = "=0.13.0"
+uu_uname = "=0.13.0"

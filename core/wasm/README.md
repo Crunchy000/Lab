@@ -1,16 +1,47 @@
 # The core in the browser (WebAssembly)
 
-A proof of concept that the isolation core can run in a web page, and a plan
-for taking it the rest of the way. Prompted by
+A proof of concept that the isolation core can run in a web page, with two
+kinds of container, and a plan for taking it the rest of the way. Prompted by
 [pithings/unkernel](https://github.com/pithings/unkernel), which runs a real
 Linux kernel compiled to wasm in the browser.
 
 ```sh
-./build.sh          # build app/ (aarch64) and the wasm core, then the headless check
+./build.sh          # build app/ (aarch64), box/ (wasm32-wasip1) and the core, then both headless checks
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
-## What runs today
+## Two modes
+
+| | **wasm container** (default) | **aarch64 on the interpreter** |
+|---|---|---|
+| Container | `box/`: rbox, 35 uutils coreutils applets in one multicall binary, `wasm32-wasip1`, 6.3 MB | `app/`: wsh, a static aarch64 ELF with no libc |
+| How it runs | Natively, as its own WebAssembly instance (one per command) | Interpreted by `a64.rs`, inside the core |
+| Its syscalls | 29 WASI calls, each answered by the core (`src/wasi.rs`) | Linux `svc #0`, answered by the core (`src/machine.rs`) |
+| What keeps it out of the core | **The wasm sandbox**: its memory is a separate linear memory, and it cannot name the core's | **The verified page map** (`mmu.rs`), walked by the interpreter on every access |
+| What the verified checks do | `sys::read_user` / `write_user` check every pointer and length it passes against a page map covering exactly its memory, before the core copies (the core cannot be made to copy out of range or wrap) | The same checks, plus the page map is the isolation itself (W^X, core memory unmapped) |
+| Files | The verified `files::Store` (limits on bytes, file size, entries), with directories | The same store, so files show up in both modes |
+| Speed | A command takes a few ms | About 250 M instructions/s at best |
+| Lost | The page map no longer isolates; wasm does. A64 binaries do not run | Needs an interpreter that covers what binaries use |
+
+The wasm mode is why the interpreter is optional: once the container itself
+is wasm, the browser runs it directly, and the core only has to be its
+WASI host. The price is that isolation comes from the wasm engine, not from
+our proofs. A trap in the container (out-of-bounds access, unreachable)
+ends that container's instance and the core carries on.
+
+rbox, not rustybox: [samuela/rustybox](https://github.com/samuela/rustybox)
+was the first idea, but it is a c2rust transpile of busybox last changed in
+2020 that needs removed nightly features (`llvm_asm!`) and calls glibc
+directly, so it does not build today, for wasm or otherwise.
+[uutils coreutils](https://github.com/uutils/coreutils) is maintained,
+pure Rust, and supports `wasm32-wasip1` upstream; `box/` takes 35 of its
+applets from crates.io (`uu_* = 0.13.0`).
+
+The wasm-mode shell (`web/rbox.js`) is small and runs in JS: words with
+quotes, pipes, `<`, `>`, `>>`, `;`. Each stage is a fresh instance; stdout of
+one is stdin of the next.
+
+## What runs today (aarch64 mode)
 
 ```
   page (web/)                         core.wasm (src/)                          app/ (aarch64 ELF)
@@ -45,7 +76,10 @@ Linux kernel compiled to wasm in the browser.
   file store saved to IndexedDB after every change and restored at boot
   through the verified `Store::create` (so the disk limits hold for restored
   data too), and the timer is the instruction budget of each `run` call.
-* **Checked.** `test/smoke.mjs` drives the shell under Node and requires
+* **Checked.** `test/rbox.mjs` runs 22 command lines in wasm mode
+  (files, directories, pipes, redirects, cp, mv, rm, base64, factor, date,
+  error paths) and 4 bad-pointer cases that must get EFAULT from the
+  verified check. `test/smoke.mjs` drives the shell under Node and requires
   each answer, including the two attacks and the restart. `selftest` in
   the shell compares 5 integer workloads run by the interpreter against the
   answers rustc computed at compile time; planting a bug in `rbit` or
@@ -117,13 +151,16 @@ Size: `core.wasm` is about 145 KB, with the shell embedded.
      tables, not aarch64 descriptors, so our `mmu.rs` proofs would not
      describe what it walks without a re-targeted spec.
    * *Or skip emulation*: compile apps to `wasm32-wasip1` and run each as its
-     own wasm instance, with the core as its WASI host. Fast and simple, but
-     isolation then comes from wasm itself, the page-map proofs no longer
-     apply, and apps must be rebuilt.
+     own wasm instance, with the core as its WASI host. **Now built** (the
+     wasm mode above). Fast and simple, but isolation then comes from wasm
+     itself, the page-map proofs no longer apply, and apps must be rebuilt.
 
-   **Recommendation: grow `a64.rs`** (with step 2), because it is the only
-   path that keeps the verified page map meaningful and keeps the same
-   aarch64 binaries running on the Pi and in the page.
+   **Recommendation: keep both.** The wasm mode is the practical default
+   for anything that can be rebuilt (it is fast, and the WASI surface is
+   small enough to verify next: `wasi.rs`'s fd table and path handling are
+   the obvious targets). Grow `a64.rs` (with step 2) for unmodified aarch64
+   binaries, because it is the only path where the verified page map is
+   the isolation and the same binaries run on the Pi.
 5. **Network over Wisp** below `sock.rs` (outbound TCP and DNS).
 6. **SMP over Web Workers**, last: it needs cross-origin isolation headers,
    and a single CPU is enough for a terminal.
@@ -135,6 +172,9 @@ Size: `core.wasm` is about 145 KB, with the shell embedded.
 | `src/lib.rs` | ~40 | Pulls in the verified sources |
 | `src/machine.rs` | ~690 | **Trusted**: arena, page walk, ELF loader, syscalls, exports to JS |
 | `src/a64.rs` | ~790 | **Trusted**: A64 integer interpreter |
+| `src/wasi.rs` | ~840 | **Trusted**: the core as WASI host for wasm containers |
+| `box/src/main.rs` | ~65 | rbox, the multicall container |
+| `web/rbox.js` | ~150 | Wires rbox's imports to the core; the wasm-mode shell |
 | `app/src/main.rs` | ~390 | The shell (aarch64, no libc) |
 | `web/index.html`, `web/main.js` | ~150 | Page, xterm.js, IndexedDB, run loop |
-| `test/smoke.mjs` | ~80 | Headless check under Node |
+| `test/smoke.mjs`, `test/rbox.mjs` | ~150 | Headless checks under Node (one per mode) |

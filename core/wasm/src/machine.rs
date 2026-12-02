@@ -34,9 +34,15 @@ const ENOSYS: i64 = 38;
 extern "C" {
     /// Milliseconds since the page loaded (`performance.now()`).
     fn now_ms() -> f64;
+    /// Milliseconds since 1970 (`Date.now()`).
+    fn wall_ms() -> f64;
 }
 
-fn now_us() -> u64 {
+pub fn wall_ns() -> u64 {
+    (unsafe { wall_ms() } * 1e6) as u64
+}
+
+pub fn now_us() -> u64 {
     (unsafe { now_ms() } * 1000.0) as u64
 }
 
@@ -46,7 +52,7 @@ enum Fd {
     File { id: usize, off: u64, append: bool },
 }
 
-struct Machine {
+pub struct Machine {
     /// The process's physical memory: page `i` of the app window is at
     /// `arena[i * 4096 ..]`, as `mmu::pte` maps it (`pb | i << 12`).
     arena: Vec<u8>,
@@ -55,13 +61,13 @@ struct Machine {
     fds: Vec<Option<Fd>>,
     /// The container's files: names here (unverified), contents and limits
     /// in the verified store.
-    names: Vec<(String, usize)>,
-    store: Store,
+    pub names: Vec<Entry>,
+    pub store: Store,
     input: VecDeque<u8>,
-    out: Vec<u8>,
+    pub out: Vec<u8>,
     /// Files changed since JS last saved them.
-    dirty: bool,
-    boot_us: u64,
+    pub dirty: bool,
+    pub boot_us: u64,
     restarts: u32,
     /// The ELF the core loads (the built-in shell unless JS gave another).
     image: Vec<u8>,
@@ -71,17 +77,45 @@ struct Machine {
 static mut M: Option<Machine> = None;
 
 #[allow(static_mut_refs)]
-fn m() -> &'static mut Machine {
+pub fn m() -> &'static mut Machine {
     unsafe { M.as_mut().expect("boot first") }
 }
 
-/// App memory `[addr, addr + len)` as bytes of the arena. Trusted, and only
-/// called by `sys.rs`'s `raw` functions, after the verified check
-/// (`PageMap::range_ok`) put the whole range inside the app window and on
-/// pages that allow the access.
-pub fn user_bytes(addr: u64, len: usize) -> &'static mut [u8] {
+/// App memory `[addr, addr + len)`. Trusted, and only called by `sys.rs`'s
+/// `raw` functions, after the verified check (`PageMap::range_ok`) put the
+/// whole range inside the app window and on pages that allow the access.
+/// The app is the interpreted process (its arena) or, while a wasm container
+/// runs, that container's linear memory (`wasi.rs`).
+pub fn raw_read(addr: u64, len: usize) -> Vec<u8> {
+    if crate::wasi::active() {
+        return crate::wasi::guest_read(addr - mmu::APP_START, len);
+    }
     let o = (addr - mmu::APP_START) as usize;
-    &mut m().arena[o..o + len]
+    m().arena[o..o + len].to_vec()
+}
+
+pub fn raw_write(addr: u64, src: &[u8]) {
+    if crate::wasi::active() {
+        return crate::wasi::guest_write(addr - mmu::APP_START, src);
+    }
+    let o = (addr - mmu::APP_START) as usize;
+    m().arena[o..o + src.len()].copy_from_slice(src)
+}
+
+/// A file or directory of the container's disk. Names and the tree are
+/// unverified; file contents and the disk limits live in the verified
+/// `files::Store`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Node {
+    File(usize),
+    Dir,
+}
+
+pub struct Entry {
+    /// Full path without a leading slash, e.g. `notes/a.txt`.
+    pub name: String,
+    pub node: Node,
+    pub mtime_ns: u64,
 }
 
 // ------------------------------------------------------------- page walk --
@@ -287,7 +321,10 @@ impl Machine {
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
-        self.names.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
+        self.names.iter().find_map(|e| match e.node {
+            Node::File(id) if e.name == name => Some(id),
+            _ => None,
+        })
     }
 
     fn new_fd(&mut self, f: Fd) -> i64 {
@@ -319,10 +356,11 @@ impl Machine {
             },
             61 => self.sys_getdents(a[0], a[1], a[2]),
             35 => match self.path(a[1]) {
-                Ok(p) => match self.names.iter().position(|(n, _)| *n == p) {
+                Ok(p) => match self.names.iter().position(|e| e.name == p && e.node != Node::Dir) {
                     Some(k) => {
-                        let (_, id) = self.names.remove(k);
-                        self.store.remove(id);
+                        if let Node::File(id) = self.names.remove(k).node {
+                            self.store.remove(id);
+                        }
                         self.dirty = true;
                         0
                     }
@@ -449,7 +487,7 @@ impl Machine {
             }
             None if flags & O_CREAT != 0 => match self.store.create(&[]) {
                 Ok(id) => {
-                    self.names.push((p, id));
+                    self.names.push(Entry { name: p, node: Node::File(id), mtime_ns: wall_ns() });
                     self.dirty = true;
                     id
                 }
@@ -469,7 +507,11 @@ impl Machine {
         let mut out = Vec::new();
         let mut k = pos;
         while k < self.names.len() {
-            let name = self.names[k].0.as_bytes();
+            if self.names[k].name.contains('/') {
+                k += 1;
+                continue;
+            }
+            let name = self.names[k].name.as_bytes();
             let reclen = (19 + name.len() + 1).div_ceil(8) * 8;
             if out.len() + reclen > len as usize {
                 break;
@@ -478,7 +520,7 @@ impl Machine {
             rec[0..8].copy_from_slice(&(k as u64 + 1).to_le_bytes());
             rec[8..16].copy_from_slice(&(k as u64 + 1).to_le_bytes());
             rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            rec[18] = 8; // DT_REG
+            rec[18] = if self.names[k].node == Node::Dir { 4 } else { 8 }; // DT_DIR, DT_REG
             rec[19..19 + name.len()].copy_from_slice(name);
             out.extend_from_slice(&rec);
             k += 1;
@@ -543,12 +585,17 @@ impl Machine {
 
     // ------------------------------------------------------ disk snapshot
 
-    /// The files as `[name_len u16][name][len u32][data]...`, for IndexedDB.
+    /// The disk as `[kind u8][name_len u16][name][len u32][data]...` (kind 0
+    /// file, 1 directory), for IndexedDB.
     fn snapshot(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        for (name, id) in &self.names {
-            let size = self.store.size(*id).unwrap_or(0);
-            let data = self.store.read(*id, 0, size).unwrap_or_default();
+        for e in &self.names {
+            let name = &e.name;
+            let data = match e.node {
+                Node::File(id) => self.store.read(id, 0, self.store.size(id).unwrap_or(0)).unwrap_or_default(),
+                Node::Dir => Vec::new(),
+            };
+            v.push((e.node == Node::Dir) as u8);
             v.extend_from_slice(&(name.len() as u16).to_le_bytes());
             v.extend_from_slice(name.as_bytes());
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -559,7 +606,9 @@ impl Machine {
 
     fn restore(&mut self, b: &[u8]) {
         let mut o = 0usize;
-        while o + 2 <= b.len() {
+        while o + 3 <= b.len() {
+            let dir = b[o] == 1;
+            o += 1;
             let nl = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
             o += 2;
             let Some(name) = b.get(o..o + nl) else { break };
@@ -571,8 +620,13 @@ impl Machine {
             o += len;
             let Ok(name) = core::str::from_utf8(name) else { continue };
             // The verified store enforces the disk limits on what comes back.
-            if let Ok(id) = self.store.create(data) {
-                self.names.push((String::from(name), id));
+            let name = String::from(name);
+            if dir {
+                if self.store.add_dir() {
+                    self.names.push(Entry { name, node: Node::Dir, mtime_ns: wall_ns() });
+                }
+            } else if let Ok(id) = self.store.create(data) {
+                self.names.push(Entry { name, node: Node::File(id), mtime_ns: wall_ns() });
             }
         }
     }
@@ -581,7 +635,7 @@ impl Machine {
 // --------------------------------------------------------------- exports --
 
 /// Scratch space JS writes into before `restore` or `load_image`.
-static mut SCRATCH: Vec<u8> = Vec::new();
+pub static mut SCRATCH: Vec<u8> = Vec::new();
 
 #[no_mangle]
 #[allow(static_mut_refs)]

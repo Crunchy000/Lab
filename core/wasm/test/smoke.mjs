@@ -2,11 +2,9 @@
 // commands, and require the expected output (and the isolation responses).
 // Usage: node test/smoke.mjs path/to/core.wasm
 import { readFileSync } from "node:fs";
+import { loadCore } from "../web/rbox.js";
 
-const wasm = readFileSync(process.argv[2] ?? "web/core.wasm");
-const t0 = performance.now();
-const { instance } = await WebAssembly.instantiate(wasm, { host: { now_ms: () => performance.now() - t0 } });
-const k = instance.exports;
+const k = (await loadCore(readFileSync(process.argv[2] ?? "web/core.wasm"))).exports;
 const dec = new TextDecoder();
 let all = "";
 function drain() {

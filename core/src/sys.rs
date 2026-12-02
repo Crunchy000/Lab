@@ -192,21 +192,21 @@ mod raw {
     }
 
     // The browser build (../wasm): app memory is the current process's
-    // arena, a byte array in the core's linear memory, reached through the
-    // (trusted) `crate::machine::user_bytes`.
+    // arena in the core's linear memory, or the linear memory of a wasm
+    // container, reached through the (trusted) `crate::machine` accessors.
     #[cfg(target_arch = "wasm32")]
     pub fn read(addr: u64, len: usize) -> Vec<u8> {
-        crate::machine::user_bytes(addr, len).to_vec()
+        crate::machine::raw_read(addr, len)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn write(addr: u64, src: &[u8]) {
-        crate::machine::user_bytes(addr, src.len()).copy_from_slice(src)
+        crate::machine::raw_write(addr, src)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn zero(addr: u64, len: usize) {
-        crate::machine::user_bytes(addr, len).fill(0)
+        crate::machine::raw_write(addr, &alloc::vec![0u8; len])
     }
 
     // The host test binary never runs the isolation core.

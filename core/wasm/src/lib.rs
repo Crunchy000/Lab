@@ -34,3 +34,4 @@ pub mod sys;
 
 pub mod a64;
 pub mod machine;
+pub mod wasi;
