@@ -21,6 +21,13 @@ function check(sh, argv, want) {
 const hello = makeRbox(core, await WebAssembly.compile(readFileSync(process.argv[3] ?? "web/hello-go.wasm")));
 check(hello, ["hello", "a"], /hello from go \[hello a\]\nx <nil>\ngoroutine ok/);
 
+// Sockets: an http server and client in one container, over the core's
+// in-memory sockets (two containers at once need the browser, browser.mjs).
+if (existsSync("web/nettest-go.wasm")) {
+  const n = makeRbox(core, await WebAssembly.compile(readFileSync("web/nettest-go.wasm")));
+  check(n, ["nettest", "self"], /hello \/c from 127\.0\.0\.1:\d+ \(127\.0\.0\.1:\d+\)[\s\S]*self ok/);
+}
+
 const kpath = process.argv[4] ?? "web/kubectl.wasm";
 if (existsSync(kpath)) {
   const k = makeRbox(core, await WebAssembly.compile(readFileSync(kpath)));

@@ -60,7 +60,7 @@ Go programs run on the same core with no runtime changes: `GOOS=wasip1
 GOARCH=wasm` is Go's own WASI port, and the core already answers WASI.
 
 ```sh
-go/build.sh           # web/hello-go.wasm: goroutines, timers, files
+go/build.sh           # web/hello-go.wasm, nettest-go.wasm, miniapi.wasm
 go/build.sh kubectl   # also web/kubectl.wasm (k8s.io/kubectl v0.34.2)
 node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
 ```
@@ -74,17 +74,47 @@ node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
   yaml`, `kustomize`, `config view`. About 150 to 300 ms a command under
   Node, mostly instantiating the module and starting the Go runtime (native
   kubectl: about 30 ms).
-* **Missing: the network.** WASI preview 1 has no `connect`, so any
-  command that talks to an API server fails with "connection refused".
-  That needs a socket extension in the core plus a proxy the browser can
-  reach (WebSocket to TCP), wired into Go's dialer.
+* **Network: yes, between containers.** See [Sockets](#sockets).
 * **Core changes it needed:** `poll_oneoff` (Go sleeps and timers; fd
-  subscriptions are always ready, clock ones spin on the clock), and pointer
+  never blocks: it reports what is ready, or EAGAIN and the next clock deadline), and pointer
   checks for memories over 64 MiB. kubectl's heap passes 64 MiB, the span of
   one verified page map, so the container memory is now checked in 64 MiB
   windows, each through the verified `sys::read_user` / `write_user`. A
   copy that crosses a window boundary is split, and all its pieces are
   checked before any is written.
+
+## Sockets
+
+Containers reach each other over sockets the core keeps in memory
+(`src/net.rs`): one address space, like one machine. The IP address is
+ignored (everything is 127.0.0.1) and the port names the listener. A
+connection is two buffers, so there is nothing to proxy and a container
+cannot reach anything outside the page. (Reaching a real cluster would be a
+WebSocket bridge behind the same calls; it is not built.)
+
+* **Go:** `go build -overlay` swaps two files of Go's own `net` package
+  (`go/overlay/`, two small patches and one new file; the toolchain is not
+  modified). Go's wasip1 `net` already runs the real poller on socket fds
+  (it has to, for `FileListener`); only `socket()` was an in-process fake.
+  Now TCP goes through the `core_net` imports (`listen`, `connect`,
+  `sockname`) plus WASI's own `sock_accept`, `sock_shutdown`, `fd_read`,
+  `fd_write` and `poll_oneoff`. UDP stays on Go's in-process fake. So
+  `net.Listen`, `net.Dial` and `net/http` work, between containers too.
+* **Waiting:** the core never blocks. `poll_oneoff` reports what is ready
+  and otherwise returns EAGAIN with the next clock deadline; the JS around it
+  waits. `exec()` waits synchronously (Node, one container at a time: a wait
+  with nothing to wake it throws "deadlock"). `spawn()` suspends the
+  container with [WebAssembly JSPI](https://github.com/WebAssembly/js-promise-integration)
+  and lets others run, so a server, a client and kubectl can all be alive at
+  once. That needs a browser with JSPI (Chrome 137+); Firefox and Safari
+  do not ship it yet, so the multi-container demo is Chromium-only for now.
+* **Containers:** the core keeps one run per container (`wasi_begin` returns
+  its id, `wasi_switch` selects it), and a closed container closes its
+  sockets, so its peers see the end of the stream.
+* **Check:** `test/browser.mjs` (headless Chromium) runs `nettest` as one
+  server and two clients at once, and real kubectl against `miniapi`, a
+  200-line Kubernetes-API-shaped server (discovery and pods): `kubectl
+  version`, `run`, `get pods`, `get -o jsonpath`, `delete`.
 
 ## Files
 
@@ -100,3 +130,6 @@ node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
 | `test/rbox.mjs` | Headless check under Node |
 | `go/` | Go containers: hello and kubectl for wasip1, build script, patches |
 | `test/go.mjs` | Headless check of the Go containers |
+| `src/net.rs` | **Trusted**: the in-memory sockets |
+| `go/overlay/`, `go/nettest/`, `go/miniapi/` | Go `net` overlay for the core's sockets; socket test program; a tiny API server |
+| `test/browser.mjs`, `test/browser/` | Several containers at once, in headless Chromium |

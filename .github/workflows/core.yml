@@ -49,6 +49,11 @@ jobs:
         run: |
           go/build.sh kubectl
           node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
+      - name: Containers talking to each other, in a browser (several Go containers at once, JSPI)
+        run: |
+          npm install --no-save --prefix /tmp/pw playwright@1.63.0
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+          NODE_PATH=/tmp/pw/node_modules node test/browser.mjs
       - name: Unverified glue is panic-free by lint
         run: cargo clippy --release --target wasm32-unknown-unknown -q -- -D warnings
       - name: No panic reachable in the wasm core, except where proven or an allocation failure

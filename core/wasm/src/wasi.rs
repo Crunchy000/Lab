@@ -36,6 +36,7 @@ extern "C" {
 
 // WASI errno values.
 const SUCCESS: i32 = 0;
+const EAGAIN: i32 = 6;
 const EBADF: i32 = 8;
 const EEXIST: i32 = 20;
 const EFAULT: i32 = 21;
@@ -51,6 +52,7 @@ const ESPIPE: i32 = 70;
 const FT_CHAR: u8 = 2;
 const FT_DIR: u8 = 3;
 const FT_FILE: u8 = 4;
+const FT_SOCKET: u8 = 6; // SOCKET_STREAM
 
 enum Fd {
     Stdin,
@@ -58,6 +60,8 @@ enum Fd {
     Stderr,
     Dir { path: String },
     File { id: usize, path: String, off: u64, append: bool },
+    /// A socket of `net.rs` (always non-blocking).
+    Sock { id: usize },
 }
 
 struct Run {
@@ -75,20 +79,46 @@ struct Run {
     /// One page map per 64 MiB window of the memory (see `window_pm`).
     pms: Vec<PageMap>,
     rng: u64,
+    /// When nothing was ready at the last `poll_oneoff`: the earliest clock
+    /// deadline asked for (monotonic ns), or `u64::MAX`.
+    wake_ns: u64,
+    /// While one `poll_oneoff` call is being retried: when its first attempt
+    /// ran, which relative timeouts count from.
+    poll_base: Option<u64>,
 }
 
-static mut RUN: Option<Run> = None;
+/// The containers that are running, by id (`wasi_begin`). Several can be
+/// alive at once, each suspended in `poll_oneoff` while another runs; JS calls
+/// `wasi_switch` before it enters the core for one of them.
+static mut RUNS: Vec<Option<Run>> = Vec::new();
+static mut CUR: usize = 0;
+static mut FALLBACK: Option<Run> = None;
 
 pub fn active() -> bool {
     #[allow(static_mut_refs)]
-    unsafe { RUN.is_some() }
+    unsafe { RUNS.iter().any(|r| r.is_some()) }
 }
 
 #[allow(static_mut_refs)]
 fn r() -> &'static mut Run {
     // Outside a run (a call JS should not make) there is an empty one, so
     // there is no "not running" state to panic on.
-    unsafe { RUN.get_or_insert_with(Run::empty) }
+    unsafe {
+        let cur = CUR;
+        if RUNS.len() <= cur {
+            RUNS.resize_with(cur.saturating_add(1), || None);
+        }
+        match RUNS.get_mut(cur) {
+            Some(slot) => slot.get_or_insert_with(Run::empty),
+            None => FALLBACK.get_or_insert_with(Run::empty),
+        }
+    }
+}
+
+/// Make container `id` the one the next `wasi_*` calls are for.
+#[no_mangle]
+pub extern "C" fn wasi_switch(id: u32) {
+    unsafe { CUR = id as usize }
 }
 
 impl Run {
@@ -105,6 +135,8 @@ impl Run {
             pm_size: u32::MAX,
             pms: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
+            wake_ns: u64::MAX,
+            poll_base: None,
         }
     }
 }
@@ -360,7 +392,7 @@ fn touch(path: &str) {
 /// container and calls its `_start`.
 #[no_mangle]
 #[allow(static_mut_refs)]
-pub extern "C" fn wasi_begin() {
+pub extern "C" fn wasi_begin() -> u32 {
     let b = unsafe { core::mem::take(&mut crate::machine::SCRATCH) };
     let mut rd = crate::machine::Rd::new(&b);
     let argc = rd.u32().unwrap_or(0);
@@ -381,8 +413,7 @@ pub extern "C" fn wasi_begin() {
             v
         })
         .collect();
-    unsafe {
-        RUN = Some(Run {
+    let run = Run {
             args,
             env,
             stdin,
@@ -394,8 +425,23 @@ pub extern "C" fn wasi_begin() {
             pm_size: u32::MAX,
             pms: Vec::new(),
             rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
-        })
-    };
+            wake_ns: u64::MAX,
+            poll_base: None,
+        };
+    unsafe {
+        let id = match RUNS.iter().position(|r| r.is_none()) {
+            Some(i) => i,
+            None => {
+                RUNS.push(None);
+                RUNS.len().saturating_sub(1)
+            }
+        };
+        if let Some(slot) = RUNS.get_mut(id) {
+            *slot = Some(run);
+        }
+        CUR = id;
+        id as u32
+    }
 }
 
 /// End the run; its stdout and stderr go to `scratch` as
@@ -403,8 +449,15 @@ pub extern "C" fn wasi_begin() {
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn wasi_end() -> u32 {
-    let run = unsafe { RUN.take() };
+    let run = unsafe { RUNS.get_mut(CUR).and_then(|s| s.take()) };
     let Some(run) = run else { return 0 };
+    // Its sockets close with it: peers see the end of the stream, and its
+    // listeners stop accepting.
+    for f in run.fds.iter().flatten() {
+        if let Fd::Sock { id } = f {
+            crate::net::close(*id);
+        }
+    }
     let mut v = Vec::new();
     v.extend_from_slice(&run.exit.unwrap_or(0).to_le_bytes());
     v.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());
@@ -546,10 +599,36 @@ pub extern "C" fn wasi_proc_exit(code: u32) {
     r().exit = Some(code as i32);
 }
 
-/// Clock and fd subscriptions. fd subscriptions are always ready (stdin is
-/// fully buffered before the run, files never block); with none, the call
-/// waits for the earliest clock deadline. There is no other thread to run
-/// meanwhile, so the wait is a spin on the clock (bounded: one minute).
+/// Whether an fd subscription is ready: sockets by their buffers, everything
+/// else always (stdin is fully buffered before the run, files never block).
+fn fd_ready(fd: u32, read: bool) -> bool {
+    match r().fds.get(fd as usize) {
+        Some(Some(Fd::Sock { id })) => {
+            if read {
+                crate::net::readable(*id)
+            } else {
+                crate::net::writable(*id)
+            }
+        }
+        _ => true,
+    }
+}
+
+fn event(ud: u64, ty: u8) -> [u8; 32] {
+    let mut e = [0u8; 32];
+    if let Some(d) = e.get_mut(0..8) {
+        d.copy_from_slice(&ud.to_le_bytes());
+    }
+    if let Some(t) = e.get_mut(10) {
+        *t = ty;
+    }
+    e
+}
+
+/// Report the subscriptions that are ready now. This never waits: when none
+/// is, it returns EAGAIN and leaves the earliest clock deadline for
+/// `wasi_poll_wake_ms`, and the caller (JS, which can suspend the container
+/// and run another) waits and asks again.
 #[no_mangle]
 pub extern "C" fn wasi_poll_oneoff(subs: u32, events: u32, n: u32, nevents: u32) -> i32 {
     if n == 0 || n > 64 {
@@ -557,10 +636,10 @@ pub extern "C" fn wasi_poll_oneoff(subs: u32, events: u32, n: u32, nevents: u32)
     }
     let b = tryf!(rd(subs, n.saturating_mul(48)));
     let mut out = Vec::new();
-    let mut fd_ready = 0u32;
     let now = now_us().saturating_mul(1000);
-    // (deadline in ns on the monotonic clock, userdata) of each clock subscription.
-    let mut clocks = Vec::new();
+    // Relative timeouts count from the first attempt of a retried call.
+    let base = r().poll_base.unwrap_or(now);
+    let mut wake = u64::MAX;
     for s in b.as_chunks::<48>().0 {
         let mut r = crate::machine::Rd::new(s);
         let ud = r.take(8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
@@ -573,46 +652,125 @@ pub extern "C" fn wasi_poll_oneoff(subs: u32, events: u32, n: u32, nevents: u32)
                 let abs = flags & 1 != 0;
                 let id = s.get(16).copied().unwrap_or(1);
                 let dl = if !abs {
-                    now.saturating_add(timeout)
+                    base.saturating_add(timeout)
                 } else if id == 0 {
                     // Realtime: convert to the monotonic clock.
                     now.saturating_add(timeout.saturating_sub(wall_ns()))
                 } else {
                     timeout
                 };
-                clocks.push((dl, ud));
+                if dl <= now {
+                    out.extend_from_slice(&event(ud, 0));
+                } else {
+                    wake = wake.min(dl);
+                }
             }
             1 | 2 => {
-                let mut e = [0u8; 32];
-                if let Some(d) = e.get_mut(0..8) {
-                    d.copy_from_slice(&ud.to_le_bytes());
+                let fd = s.get(16..20).and_then(|x| x.try_into().ok()).map(u32::from_le_bytes).unwrap_or(u32::MAX);
+                if fd_ready(fd, tag == 1) {
+                    out.extend_from_slice(&event(ud, tag));
                 }
-                if let Some(t) = e.get_mut(10) {
-                    *t = tag;
-                }
-                out.extend_from_slice(&e);
-                fd_ready = fd_ready.saturating_add(1);
             }
             _ => return EINVAL,
         }
     }
-    if fd_ready == 0 {
-        let first = clocks.iter().map(|c| c.0).min().unwrap_or(now);
-        let limit = now.saturating_add(60_000_000_000);
-        while now_us().saturating_mul(1000) < first.min(limit) {}
-        let t = now_us().saturating_mul(1000);
-        for (dl, ud) in clocks {
-            if dl <= t || dl == first {
-                let mut e = [0u8; 32];
-                if let Some(d) = e.get_mut(0..8) {
-                    d.copy_from_slice(&ud.to_le_bytes());
-                }
-                out.extend_from_slice(&e);
-            }
-        }
+    if out.is_empty() {
+        let run = r();
+        run.wake_ns = wake;
+        run.poll_base = Some(base);
+        return EAGAIN;
     }
+    r().poll_base = None;
     let k = (out.len() / 32) as u32;
     if wr(events, &out) && wr32(nevents, k) { SUCCESS } else { EFAULT }
+}
+
+/// After an EAGAIN from `wasi_poll_oneoff`: the earliest clock deadline it
+/// saw, in milliseconds on the page's clock (`now_ms`), or -1 for none.
+#[no_mangle]
+pub extern "C" fn wasi_poll_wake_ms() -> f64 {
+    let w = r().wake_ns;
+    if w == u64::MAX {
+        -1.0
+    } else {
+        (w as f64) / 1e6
+    }
+}
+
+// ---------------------------------------------------------------- sockets --
+// Standard WASI sock_accept / sock_shutdown, and the `core_net` module Go's
+// net package is overlaid with (go/build.sh): listen, connect, sockname.
+
+#[no_mangle]
+pub extern "C" fn wasi_fd_fdstat_set_flags(fd: u32, _flags: u32) -> i32 {
+    match r().fds.get(fd as usize) {
+        Some(Some(_)) => SUCCESS,
+        _ => EBADF,
+    }
+}
+
+fn sock_id(fd: u32) -> Option<usize> {
+    match r().fds.get(fd as usize) {
+        Some(Some(Fd::Sock { id })) => Some(*id),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasi_sock_accept(fd: u32, _flags: u32, out: u32) -> i32 {
+    let Some(id) = sock_id(fd) else { return EBADF };
+    match crate::net::accept(id) {
+        Ok(c) => {
+            let nfd = new_fd(Fd::Sock { id: c });
+            if wr32(out, nfd) { SUCCESS } else { EFAULT }
+        }
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasi_sock_shutdown(fd: u32, how: u32) -> i32 {
+    let Some(id) = sock_id(fd) else { return EBADF };
+    match crate::net::shutdown(id, how) {
+        Ok(()) => SUCCESS,
+        Err(e) => e,
+    }
+}
+
+/// Listen on `port` (0: any free one) of any address. The new fd and the port.
+#[no_mangle]
+pub extern "C" fn net_listen(_ip: u32, port: u32, fd_out: u32, port_out: u32) -> i32 {
+    let Ok(port) = u16::try_from(port) else { return EINVAL };
+    match crate::net::listen(port) {
+        Ok((id, p)) => {
+            let nfd = new_fd(Fd::Sock { id });
+            if wr32(fd_out, nfd) && wr32(port_out, p as u32) { SUCCESS } else { EFAULT }
+        }
+        Err(e) => e,
+    }
+}
+
+/// Connect to the listener on `port`; the connection exists when this returns.
+#[no_mangle]
+pub extern "C" fn net_connect(_ip: u32, port: u32, fd_out: u32) -> i32 {
+    let Ok(port) = u16::try_from(port) else { return EINVAL };
+    match crate::net::connect(port) {
+        Ok(id) => {
+            let nfd = new_fd(Fd::Sock { id });
+            if wr32(fd_out, nfd) { SUCCESS } else { EFAULT }
+        }
+        Err(e) => e,
+    }
+}
+
+/// The local (`peer` = 0) or remote port of a socket. Addresses are always
+/// 127.0.0.1.
+#[no_mangle]
+pub extern "C" fn net_sockname(fd: u32, peer: u32, port_out: u32) -> i32 {
+    let Some(id) = sock_id(fd) else { return EBADF };
+    let Some((l, rm)) = crate::net::ports(id) else { return EBADF };
+    let p = if peer == 0 { l } else { rm };
+    if wr32(port_out, p as u32) { SUCCESS } else { EFAULT }
 }
 
 #[no_mangle]
@@ -651,6 +809,10 @@ pub extern "C" fn wasi_fd_write(fd: u32, iovs: u32, n: u32, nwritten: u32) -> i3
                 Err(e) => return errno(e),
             }
         }
+        Some(Some(Fd::Sock { id })) => match crate::net::write(*id, &data) {
+            Ok(k) => k,
+            Err(e) => return e,
+        },
         Some(Some(Fd::Dir { .. })) => return EISDIR,
         Some(Some(Fd::Stdin)) | Some(None) | None => return EBADF,
     };
@@ -677,6 +839,10 @@ pub extern "C" fn wasi_fd_read(fd: u32, iovs: u32, n: u32, nread: u32) -> i32 {
             *off = off.saturating_add(d.len() as u64);
             d
         }
+        Some(Some(Fd::Sock { id })) => match crate::net::read(*id, want) {
+            Ok(d) => d,
+            Err(e) => return e,
+        },
         Some(Some(Fd::Dir { .. })) => return EISDIR,
         _ => return EBADF,
     };
@@ -699,7 +865,9 @@ pub extern "C" fn wasi_fd_read(fd: u32, iovs: u32, n: u32, nread: u32) -> i32 {
 pub extern "C" fn wasi_fd_close(fd: u32) -> i32 {
     match r().fds.get_mut(fd as usize) {
         Some(s @ Some(_)) => {
-            *s = None;
+            if let Some(Fd::Sock { id }) = s.take() {
+                crate::net::close(id);
+            }
             SUCCESS
         }
         _ => EBADF,
@@ -735,10 +903,14 @@ pub extern "C" fn wasi_fd_fdstat_get(fd: u32, out: u32) -> i32 {
         Some(Some(Fd::Stdin | Fd::Stdout | Fd::Stderr)) => FT_CHAR,
         Some(Some(Fd::Dir { .. })) => FT_DIR,
         Some(Some(Fd::File { .. })) => FT_FILE,
+        Some(Some(Fd::Sock { .. })) => FT_SOCKET,
         _ => return EBADF,
     };
     let mut b = [0u8; 24];
     b[0] = ft;
+    if ft == FT_SOCKET {
+        b[2] = 4; // FDFLAGS_NONBLOCK: sockets never block
+    }
     b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     if wr(out, &b) { SUCCESS } else { EFAULT }

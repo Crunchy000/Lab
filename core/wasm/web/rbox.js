@@ -11,25 +11,22 @@ class Exit { constructor(code) { this.code = code; } }
 
 export function makeRbox(core, rboxModule) {
   const k = core.exports;
-  let guest = null; // the running container's exports
+  // `core.current` is the container whose WASI call the core is answering (see
+  // `enter`), shared by every makeRbox on this core: containers of different
+  // modules can be alive at once when they run suspended (`spawn`), and the
+  // core and the memory-copy imports below are pointed at the right one on
+  // every call.
   // host.* imports the core uses to reach the container's memory.
   core.guestHost.guest_read_into = (src, len, dst) => {
-    new Uint8Array(k.memory.buffer, dst, len).set(new Uint8Array(guest.memory.buffer, src, len));
+    new Uint8Array(k.memory.buffer, dst, len).set(new Uint8Array(core.current.exports.memory.buffer, src, len));
   };
   core.guestHost.guest_write_from = (dst, src, len) => {
-    new Uint8Array(guest.memory.buffer, dst, len).set(new Uint8Array(k.memory.buffer, src, len));
+    new Uint8Array(core.current.exports.memory.buffer, dst, len).set(new Uint8Array(k.memory.buffer, src, len));
   };
-  core.guestHost.guest_size = () => guest.memory.buffer.byteLength;
+  core.guestHost.guest_size = () => core.current.exports.memory.buffer.byteLength;
+  const enter = (c) => { core.current = c; k.wasi_switch(c.id); };
 
-  const wasi = {};
-  for (const imp of WebAssembly.Module.imports(rboxModule)) {
-    if (imp.module !== "wasi_snapshot_preview1") continue;
-    const f = k["wasi_" + imp.name];
-    if (imp.name === "proc_exit") wasi.proc_exit = (c) => { f(c); throw new Exit(c); };
-    else if (f) wasi[imp.name] = f;
-    else wasi[imp.name] = () => 52; // ENOSYS
-  }
-  const imports = { wasi_snapshot_preview1: wasi };
+  const imps = WebAssembly.Module.imports(rboxModule);
   const applets = [];
 
   function scratchPut(bytes) {
@@ -38,8 +35,53 @@ export function makeRbox(core, rboxModule) {
   }
   function scratchGet(len) { return new Uint8Array(k.memory.buffer, k.scratch_ptr(), len).slice(); }
 
-  // Run one command: argv (strings), stdin (bytes) -> { code, stdout, stderr }.
-  function exec(argv, stdin = new Uint8Array()) {
+  // Imports for one container: the core's `wasi_*` exports (and `net_*` for
+  // the Go overlay's `core_net` module), each entering the container first.
+  // poll_oneoff is where a container waits: for a clock or for a socket. The
+  // core never waits itself; it says EAGAIN and when the next clock is due.
+  function importsFor(c, suspendable) {
+    const wasi = {}, cnet = {};
+    for (const imp of imps) {
+      if (imp.module === "core_net") {
+        const f = k["net_" + imp.name];
+        cnet[imp.name] = f ? (...a) => { enter(c); return f(...a); } : () => 52;
+        continue;
+      }
+      if (imp.module !== "wasi_snapshot_preview1") continue;
+      const f = k["wasi_" + imp.name];
+      if (imp.name === "proc_exit") wasi.proc_exit = (code) => { enter(c); f(code); throw new Exit(code); };
+      else if (imp.name === "poll_oneoff") {
+        const once = (a) => { enter(c); return f(...a); };
+        if (suspendable) {
+          wasi.poll_oneoff = new WebAssembly.Suspending(async (...a) => {
+            for (;;) {
+              const e = once(a);
+              if (e !== 6) return e;
+              const w = k.wasi_poll_wake_ms();
+              await core.waitFor(w < 0 ? Infinity : w - core.nowMs());
+            }
+          });
+        } else {
+          wasi.poll_oneoff = (...a) => {
+            for (;;) {
+              const e = once(a);
+              if (e !== 6) return e;
+              const w = k.wasi_poll_wake_ms();
+              // Nothing else can run while this container waits, so a wait
+              // with no clock can never end.
+              if (w < 0) throw new Error("deadlock: waiting for a socket with no other container able to run (use spawn)");
+              const dt = w - core.nowMs();
+              if (dt > 0) core.sleepSync(dt);
+            }
+          };
+        }
+      } else if (f) wasi[imp.name] = (...a) => { enter(c); return f(...a); };
+      else wasi[imp.name] = () => 52; // ENOSYS
+    }
+    return { wasi_snapshot_preview1: wasi, core_net: cnet };
+  }
+
+  function begin(argv, stdin) {
     const parts = argv.map((a) => enc.encode(a));
     const head = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0) + stdin.length);
     const dv = new DataView(head.buffer);
@@ -48,17 +90,11 @@ export function makeRbox(core, rboxModule) {
     for (const p of parts) { dv.setUint32(o, p.length, true); head.set(p, o + 4); o += 4 + p.length; }
     head.set(stdin, o);
     scratchPut(head);
-    k.wasi_begin();
-    let trap = null;
-    try {
-      const inst = new WebAssembly.Instance(rboxModule, imports);
-      guest = inst.exports;
-      inst.exports._start();
-    } catch (e) {
-      if (!(e instanceof Exit)) trap = e;
-    } finally {
-      guest = null;
-    }
+    return { id: k.wasi_begin(), exports: null };
+  }
+
+  function finish(c, trap) {
+    enter(c);
     const n = k.wasi_end();
     const r = scratchGet(n);
     const v = new DataView(r.buffer);
@@ -69,7 +105,42 @@ export function makeRbox(core, rboxModule) {
       code = 134;
       stderr = new Uint8Array([...stderr, ...enc.encode(`rbox: the container trapped (${trap.message}); the core is unharmed\n`)]);
     }
+    core.current = null;
     return { code, stdout: r.slice(8, 8 + ol), stderr };
+  }
+
+  // Run one command to completion: argv (strings), stdin (bytes) ->
+  // { code, stdout, stderr }. Nothing else runs meanwhile.
+  function exec(argv, stdin = new Uint8Array()) {
+    const c = begin(argv, stdin);
+    let trap = null;
+    try {
+      const inst = new WebAssembly.Instance(rboxModule, importsFor(c, false));
+      c.exports = inst.exports;
+      enter(c);
+      inst.exports._start();
+    } catch (e) {
+      if (!(e instanceof Exit)) trap = e;
+    }
+    return finish(c, trap);
+  }
+
+  // The same, suspendable (WebAssembly JSPI): while this container waits in
+  // poll_oneoff, others started with `spawn` run. Returns a promise.
+  async function spawn(argv, stdin = new Uint8Array()) {
+    if (typeof WebAssembly.Suspending !== "function") throw new Error("this browser has no WebAssembly JSPI");
+    const c = begin(argv, stdin);
+    let trap = null;
+    try {
+      // (Async: the main thread may not compile big modules synchronously.)
+      const inst = await WebAssembly.instantiate(rboxModule, importsFor(c, true));
+      c.exports = inst.exports;
+      enter(c);
+      await WebAssembly.promising(inst.exports._start)();
+    } catch (e) {
+      if (!(e instanceof Exit)) trap = e;
+    }
+    return finish(c, trap);
   }
 
   function put(path, data, append) {
@@ -133,19 +204,32 @@ export function makeRbox(core, rboxModule) {
     return { out: dec.decode(data), err };
   }
 
-  return { exec, run, put };
+  return { exec, spawn, run, put };
 }
 
 // Instantiate core.wasm with the host imports both modes need.
 export async function loadCore(bytes, t0 = performance.now()) {
   const guestHost = {};
+  const waiters = new Set();
+  const nowMs = () => performance.now() - t0;
   const host = {
-    now_ms: () => performance.now() - t0,
+    now_ms: nowMs,
+    // A socket changed: let containers waiting in poll_oneoff look again.
+    net_wake: () => { for (const w of waiters) w(); waiters.clear(); },
     wall_ms: () => Date.now(),
     guest_read_into: (...a) => guestHost.guest_read_into(...a),
     guest_write_from: (...a) => guestHost.guest_write_from(...a),
     guest_size: () => guestHost.guest_size(),
   };
   const { instance } = await WebAssembly.instantiate(bytes, { host });
-  return { exports: instance.exports, guestHost };
+  // Resolve after `ms` or when a socket changes, whichever is first.
+  const waitFor = (ms) => new Promise((res) => {
+    let t = null;
+    const done = () => { if (t !== null) clearTimeout(t); waiters.delete(done); res(); };
+    waiters.add(done);
+    if (ms !== Infinity) t = setTimeout(done, Math.max(0, ms));
+  });
+  const sab = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  const sleepSync = (ms) => { if (sab) Atomics.wait(sab, 0, 0, ms); else for (const e = performance.now() + ms; performance.now() < e;); };
+  return { exports: instance.exports, guestHost, nowMs, waitFor, sleepSync };
 }

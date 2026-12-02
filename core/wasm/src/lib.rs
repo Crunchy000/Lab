@@ -47,4 +47,5 @@ pub mod pages;
 pub mod sys;
 
 pub mod machine;
+pub mod net;
 pub mod wasi;
