@@ -1,0 +1,24 @@
+<!doctype html><meta charset=utf-8><title>p3 threads test</title><pre id=o></pre>
+<script type=module>
+// A WASI 0.3 task with cooperative threads (Rust std::thread on wasi-libc's
+// coop-threads sysroot): four threads, a mutex, a channel, sleeps, joins.
+import { loadCore } from "./rbox.js";
+import { compileP3, makeP3 } from "./p3.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+try {
+  const core = await loadCore(new Uint8Array(await (await fetch("core.wasm")).arrayBuffer()));
+  core.exports.boot();
+  const t = makeP3(core, await compileP3(await (await fetch("threads-p3.p3b")).arrayBuffer()));
+  const d = new TextDecoder();
+  const r = await t.spawn(["threads"]);
+  log("exit", r.code, d.decode(r.stdout).trim(), d.decode(r.stderr).trim());
+  // Without JSPI (exec) a task has one thread: spawning is refused cleanly.
+  const s = t.exec(["threads"]);
+  log("exec exit", s.code, d.decode(s.stderr).split("\n")[1] ?? "");
+  // The thread cap: spawning past it fails with an error the task can handle.
+  const l = await t.spawn(["threads", "limit"]);
+  log("limit exit", l.code, d.decode(l.stdout).trim().replace(/\n/g, " | "));
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

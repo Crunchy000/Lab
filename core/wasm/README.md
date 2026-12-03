@@ -83,10 +83,21 @@ WASI 0.1 host above stays for the Go containers (Go has no p3 target).
   task passes or receives goes through `sys::read_user` / `write_user`
   (`GuestMem`, shared with the WASI 0.1 host); file data through the
   verified `files::Store`. A bad pointer stops the task, never the core.
-* **One thread.** p3 is cooperative (no threads, no preemption). The host
-  end of every stream finishes a copy at once, so a task only ever waits for
-  a clock: `waitable-set.wait` returns "not yet" and the page sleeps
-  (synchronously, or suspended with JSPI in `spawn`).
+* **Cooperative threads.** p3 has no preemption. A task may start threads
+  with the component model's thread built-ins (`thread.new-indirect`,
+  `thread.yield`, `thread.suspend`, `thread.resume-later`, the
+  `*-then-resume` / `*-then-promote` switches, `thread.index`,
+  `context.get/set` per thread). The core keeps the thread table, capped at
+  64 per task (a refused spawn is `EAGAIN` to the task); `web/p3.js`
+  schedules them, one JSPI stack each, in `spawn` only (in `exec`, without
+  JSPI, a task has one thread). Rust's `std::thread`, `Mutex`, channels and
+  `sleep` work on wasi-libc built with `-DENABLE_COOP_THREADS=ON`:
+  `p3/threads/build.sh` builds that libc (clang 23) and a test task, whose
+  output matches Wasmtime's (`-W component-model-threading=y`). Rust's own
+  `wasm32-wasip3` libc has no threads yet, so rbox stays single-threaded.
+  The host end of every stream finishes a copy at once, so a task only ever
+  waits for a clock or another thread: `waitable-set.wait` returns "not yet"
+  and the page sleeps or runs another thread.
 * **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes
   a maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
@@ -100,7 +111,10 @@ WASI 0.1 host above stays for the Go containers (Go has no p3 target).
   task exports. These stop the task with a message.
 * **Checked by** `test/p3.mjs`: 24 command lines, the limits, and bad
   pointers into p3 calls (return area past the end, wrapping, a stream
-  buffer past the end, a wrong handle kind). The wasm panic audit and the
+  buffer past the end, a wrong handle kind). `test/browser/threads.html`
+  (in `test/browser.mjs`): four threads with a mutex, a channel, yields,
+  sleeps and joins; the thread cap (63 spawned, then `WouldBlock`, all
+  joined); and a clean failure without JSPI. The wasm panic audit and the
   clippy lints cover `src/p3.rs` like the rest of the glue.
 
 ## Go containers (GOOS=wasip1)
@@ -185,5 +199,6 @@ WebSocket bridge behind the same calls; it is not built.)
 | `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
 | `web/p3.js` | Runs a bundle: instantiation, canon functions into the core, the shell |
 | `test/p3.mjs` | Headless check of the WASI 0.3 tasks |
+| `p3/threads/` | Cooperative-threads test task (Rust `std::thread`) and the wasi-libc build it needs |
 | `go/overlay/`, `go/nettest/`, `go/miniapi/` | Go `net` overlay for the core's sockets; socket test program; a tiny API server |
 | `test/browser.mjs`, `test/browser/` | Several containers at once, in headless Chromium |

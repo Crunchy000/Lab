@@ -202,7 +202,7 @@ The browser build has the same two guarantees, checked the same way.
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
   library invariant, or an allocation failure. Currently 18 verified, 13
-  library, 54 heap, 0 open (with the WASI 0.3 host, `p3.rs`).
+  library, 55 heap, 0 open (with the WASI 0.3 host, `p3.rs`).
 * **What this does not cover.** Isolation of the *container* (rbox) from the
   core comes from the browser's WebAssembly engine, not from our proofs: the
   verified checks cover what rbox hands the core, the engine keeps rbox out of
@@ -211,8 +211,14 @@ The browser build has the same two guarantees, checked the same way.
   string, list and stream buffer of the component model's canonical ABI.
   Per-task memory is bounded by the engine (a maximum `p3/plan` writes into
   the task's memory); the core's own per-task state is bounded by caps in
-  unverified glue (handles, output). Proving those caps and the handle table
-  in Verus is the next step, not done.
+  unverified glue (handles, output, threads). Proving those caps and the
+  handle table in Verus is the next step, not done.
+* **Cooperative threads.** The core keeps the thread table (at most 64 per
+  task, checked on every switch); the scheduler that parks and resumes the
+  threads is trusted JavaScript in `web/p3.js` (on JSPI), as is the rest of
+  the page. Threads share the task's one memory, so a thread cannot reach
+  more than its task could; a thread a task never resumes is its own
+  deadlock, which ends at the time limit.
 
 ## Tested from the host (QEMU `-M virt`)
 

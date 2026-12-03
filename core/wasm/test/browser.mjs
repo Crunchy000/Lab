@@ -31,6 +31,11 @@ const browser = await chromium.launch();
 
 // page, then [what the output must contain]
 const checks = [
+  ["threads.html", [
+    "exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
+    "exec exit 134",
+    "limit exit 0 spawned 63 threads, then: operation would block | joined 63",
+  ]],
   ["net.html", [
     "JSPI: function function",
     "server exit 0",
@@ -48,6 +53,8 @@ const checks = [
 ];
 let bad = 0;
 for (const [page, want] of checks) {
+  if (page === "threads.html" && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log("skip threads.html (no web/threads-p3.p3b)"); continue; }
+  if (page === "net.html" && !existsSync(join(here, "..", "web", "nettest-go.wasm"))) { console.log("skip net.html (no web/nettest-go.wasm)"); continue; }
   if (page === "kube.html" && !existsSync(join(here, "..", "web", "kubectl.wasm"))) { console.log("skip kube.html (no web/kubectl.wasm)"); continue; }
   const p = await browser.newPage();
   p.on("pageerror", (e) => console.log("pageerror:", e.message));

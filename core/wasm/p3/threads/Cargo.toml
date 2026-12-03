@@ -1,0 +1,17 @@
+[package]
+name = "threads"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A WASI 0.3 task that uses Rust's std::thread, built against wasi-libc's
+# cooperative-threads sysroot (see build.sh): the check for the core's
+# thread built-ins (test/browser/threads.html).
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+
+[workspace]
