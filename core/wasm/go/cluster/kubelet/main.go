@@ -129,7 +129,21 @@ func (k *kubelet) heartbeat() error {
 		return err
 	}
 	n.Status = status
-	_, err = nodes.UpdateStatus(ctx, n, metav1.UpdateOptions{})
+	if n, err = nodes.UpdateStatus(ctx, n, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	// The apiserver adds a not-ready taint when a node registers; with no node
+	// lifecycle controller running, the kubelet clears it once it reports Ready.
+	var keep []corev1.Taint
+	for _, t := range n.Spec.Taints {
+		if t.Key != "node.kubernetes.io/not-ready" && t.Key != "node.kubernetes.io/unreachable" {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) != len(n.Spec.Taints) {
+		n.Spec.Taints = keep
+		_, err = nodes.Update(ctx, n, metav1.UpdateOptions{})
+	}
 	return err
 }
 

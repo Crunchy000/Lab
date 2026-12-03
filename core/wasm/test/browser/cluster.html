@@ -46,7 +46,7 @@ try {
   if (!(await waitFor("apiserver", "kube-apiserver", /Serving securely/, 90))) throw new Error("apiserver did not come up:\n" + logs.apiserver.split("\n").slice(-15).join("\n"));
   log("apiserver up");
   start("registry", "registry", ["registry", ":5000"], { ip: "10.0.0.6" });
-  start("scheduler", "kube-scheduler", ["kube-scheduler", "--kubeconfig=kubeconfig", "--leader-elect=false"], { ip: "10.0.0.4" });
+  start("scheduler", "kube-scheduler", ["kube-scheduler", "--kubeconfig=kubeconfig", "--leader-elect=false", "--v=3"], { ip: "10.0.0.4" });
   start("controller-manager", "kube-controller-manager", ["kube-controller-manager", "--kubeconfig=kubeconfig", "--leader-elect=false", "--use-service-account-credentials=false",
     "--service-account-private-key-file=sa.key", "--controllers=deployment-controller,replicaset-controller,endpointslice-controller,namespace-controller,serviceaccount-controller,serviceaccount-token-controller,garbage-collector-controller"], { ip: "10.0.0.5" });
   await waitFor("registry", "registry", /listening/); log("registry up");
@@ -72,7 +72,7 @@ try {
     }
     log(`curl ${url} x${n}:\n  ` + seen.join("\n  "));
   };
-  const until = async (what, fn, secs = 25) => { for (let i = 0; i < secs; i++) { for (const [n, img] of [["kubelet", "kubelet"], ["kubeproxy", "kubeproxy"], ["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"]]) pump(n, img); if (await fn()) return true; await sleep(1000); } log("TIMEOUT waiting for", what); for (const [n, img] of [["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"], ["kubelet", "kubelet"], ["registry", "registry"]]) { pump(n, img); log(n + " log tail:\n" + logs[n].split("\n").filter((l) => !/FLAG:|Caches populated/.test(l)).slice(-10).join("\n")); } return false; };
+  const until = async (what, fn, secs = 80) => { for (let i = 0; i < secs; i++) { for (const [n, img] of [["kubelet", "kubelet"], ["kubeproxy", "kubeproxy"], ["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"]]) pump(n, img); if (await fn()) return true; await sleep(1000); } log("TIMEOUT waiting for", what); for (const [n, img] of [["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"], ["kubelet", "kubelet"], ["registry", "registry"]]) { pump(n, img); log(n + " log tail:\n" + logs[n].split("\n").filter((l) => !/FLAG:|Caches populated/.test(l)).slice(-25).join("\n")); } return false; };
   const quiet = async (...args) => { const r = await b.kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args], new Uint8Array(), { ip: "10.0.0.9" }); return d.decode(r.stdout); };
 
   await until("node Ready", async () => /node-1\s+Ready/.test(await quiet("get", "nodes")));
