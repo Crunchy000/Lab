@@ -236,6 +236,17 @@ MUTANTS = [
      "if doff < 20 || doff > i.payload_len {", "if doff > i.payload_len {"),
     ("ip.rs", "TCP router accepts a TCP header longer than the packet",
      "if doff < 20 || doff > i.payload_len {", "if doff < 20 {"),
+    # ---- lambda pools: a socket passes only within a tenant
+    ("netown.rs", "pass_within ignores the tenants (a connection passes to another tenant's task)",
+     "        if !tenants.same_tenant(from, to) {\n            return false;\n        }\n", ""),
+    ("netown.rs", "pass_within passes a socket whatever its owner",
+     "                    if tg.owner == from {\n                        self.t.set(h, Some(Tag { owner: to, ..tg }));\n                        return true;",
+     "                    if true {\n                        self.t.set(h, Some(Tag { owner: to, ..tg }));\n                        return true;"),
+    ("netown.rs", "same_tenant says yes for an unknown process",
+     "            (Some(x), Some(y)) => x == y,\n            _ => false,", "            (Some(x), Some(y)) => x == y,\n            _ => true,"),
+    ("netown.rs", "tenant_of reads the next process's tenant",
+     "if (p as usize) < self.of.len() { Some(self.of[p as usize]) } else { None }",
+     "if (p as usize) + 1 < self.of.len() { Some(self.of[p as usize + 1]) } else { None }"),
     # ---- UDP rings: shared indices untrusted, every access inside the area
     ("uring.rs", "a submission count larger than the ring is trusted (the core reads stale or foreign entries)",
      "        if n > self.entries {\n            return None;\n        }\n", ""),

@@ -54,7 +54,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 189 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 193 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -127,7 +127,7 @@ Result: `verified: 523  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 189 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 193 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -729,8 +729,19 @@ any core of the pool, its own TCP ports and `netd`):
   on descriptor 3 (`linux/lambda`). When the task exits, or crashes, its
   memory goes back to the verified chunk table and is wiped, its files and
   sockets are dropped, and a fresh copy is loaded to wait for the next
-  connection. Connections that arrive meanwhile wait in the core's backlog.
-  One connection at a time per lambda process.
+  connection. Connections that arrive meanwhile wait in the core's backlog
+  (8 listening sockets per port; more than that at once are refused).
+* **Lambda pool**: several lambda processes with the same `tenant=T` and
+  the same `lambda=PORT` are one pool. The first holds the port and the
+  core's listening sockets; each connection passes to an idle copy, which
+  is wiped and reloaded from the staged image after it. The socket passes
+  only between processes of the same tenant (verified
+  `netown::pass_within`; the tenant table is fixed at boot from the
+  operator's configuration). A copy is a whole process with its own 64 MiB,
+  so the pool size is bounded by the process slots and memory the machine
+  has. `guest/pool.sh`: three copies answer three slow requests at once
+  (1.6 s, not 4.5 s), each fresh, then 8 connections at once and 60 in a
+  row, all from fresh copies.
 
 `guest/lambda.sh` runs one of each, each with its own `netd`: every lambda
 answer comes from a fresh copy (its static counter is 1 and it sees no file

@@ -779,6 +779,8 @@ struct Process {
     /// exits. `held` is its loaded first thread, waiting for a connection.
     lambda: Option<u16>,
     held: Option<Ctx>,
+    /// Its tenant (`tenant=T`; its own number if not given).
+    tenant: u8,
     served: u64,
     done: bool,
     /// Ended after using up its heap share, and waiting for the blocks it
@@ -1032,7 +1034,19 @@ impl Core {
         self.reload(k);
     }
 
-    /// Start every lambda task that is waiting and has a connection.
+    /// The process that listens for lambda copy `k`'s pool: the first
+    /// process of the same tenant that is a lambda on the same port.
+    fn pool_leader(&self, k: usize) -> Option<usize> {
+        let p = self.procs.get(k)?;
+        let (port, t) = (p.lambda?, p.tenant);
+        self.procs.iter().position(|q| q.lambda == Some(port) && q.tenant == t)
+    }
+
+    /// Start every lambda copy that is waiting, with a connection from its
+    /// pool's port if one has arrived. A pool is the lambda processes of one
+    /// tenant on one port; its first process holds the port and the core's
+    /// listening sockets, and each connection passes to an idle copy
+    /// (verified: only within the tenant).
     fn start_lambdas(&mut self) {
         for k in 0..self.procs.len() {
             let Some(p) = self.procs.get(k) else { continue };
@@ -1040,12 +1054,17 @@ impl Core {
             if p.done || p.ending.is_some() || p.heap_wait {
                 continue;
             }
+            let Some(lead) = self.pool_leader(k) else { continue };
+            let allowed = self.procs.get(lead).and_then(|q| q.proc.allowed_ports().map(|a| a.to_vec()));
             let Some(n) = self.net.as_mut() else { return };
-            let allowed = p.proc.allowed_ports();
-            if !n.lambda_listen(k as u8, port, allowed) {
+            if !n.lambda_listen(lead as u8, port, allowed.as_deref()) {
                 continue;
             }
-            let Some(h) = n.lambda_take(k as u8) else { continue };
+            let Some(h) = n.lambda_take(lead as u8) else { continue };
+            if !n.lambda_pass(h, lead as u8, k as u8) {
+                n.discard_for(h, lead as u8);
+                continue;
+            }
             let Some(p) = self.procs.get_mut(k) else { continue };
             if p.proc.adopt_stream(h) != 3 {
                 // Never in a fresh process; drop the connection rather than misnumber it.
@@ -1086,7 +1105,7 @@ impl Core {
         }
         p.heap_wait = false;
         // Nothing of its old run is left (teardown freed it): start on a fresh arena.
-        if !rt::arena_reset_if_idle(k) { { println!("DBG not idle {k}"); }; }
+        rt::arena_reset_if_idle(k);
         let prev = rt::op_begin(k);
         let mut why = "";
         let loaded = if activate(k) {
@@ -1475,6 +1494,7 @@ extern "C" fn guest_main() -> ! {
             ending: None,
             lambda: None,
             held: None,
+            tenant: k as u8,
             served: 0,
             done: false,
             heap_wait: false,
@@ -1482,6 +1502,11 @@ extern "C" fn guest_main() -> ! {
             fz: Default::default(),
         });
         let lambda = core.procs.get(k).and_then(|p| p.proc.arg("lambda")?.parse::<u16>().ok());
+        if let Some(t) = core.procs.get(k).and_then(|p| p.proc.arg("tenant")?.parse::<u8>().ok()) {
+            if let Some(p) = core.procs.get_mut(k) {
+                p.tenant = t;
+            }
+        }
         if let Some(port) = lambda {
             if let Some(p) = core.procs.get_mut(k) {
                 p.lambda = Some(port);
@@ -1498,6 +1523,10 @@ extern "C" fn guest_main() -> ! {
                 println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
             }
         }
+    }
+    let tenants: Vec<u8> = core.procs.iter().map(|p| p.tenant).collect();
+    if let Some(n) = core.net.as_mut() {
+        n.set_tenants(tenants);
     }
     println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
     println!("ok    smp: {ncores} core(s), one pool: any core runs any process's threads, each with its own page tables");

@@ -97,6 +97,9 @@ jobs:
       - name: Task classes - a lambda task per connection, wiped after each, beside a service task
         run: guest/lambda.sh
 
+      - name: A lambda pool - three copies of one tenant's lambda on one port
+        run: guest/pool.sh
+
       - name: UDP over the core's rings (verified ring arithmetic)
         run: guest/uring.sh
 

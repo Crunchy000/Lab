@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use crate::arch;
 use crate::phy::VirtioNet;
-use crate::netown::{self, NetdMap, Owned, Tag, UdpTable};
+use crate::netown::{self, NetdMap, Owned, Tag, Tenants, UdpTable};
 use crate::policy::{Budget, Grant, PortTable};
 use crate::ip;
 use crate::udp;
@@ -97,6 +97,9 @@ pub struct NetStack {
     /// Lambda tasks' ports: the core listens for them, so connections wait
     /// in the backlog while the task is stopped, wiped or reloaded.
     lambdas: Vec<Lambda>,
+    /// Which tenant each process belongs to (verified: fixed once set, and a
+    /// socket passes only within a tenant).
+    tenants: Tenants,
 }
 
 /// A lambda task's port and the listening sockets the core keeps for it
@@ -107,8 +110,9 @@ struct Lambda {
     backlog: Vec<usize>,
 }
 
-/// Listening sockets the core keeps per lambda port.
-const LAMBDA_BACKLOG: usize = 4;
+/// Listening sockets the core keeps per lambda port: connections beyond
+/// these, all at once, are refused (the TCP server answers with a reset).
+const LAMBDA_BACKLOG: usize = 8;
 
 impl NetStack {
     pub fn new(dev: VirtioNet) -> NetStack {
@@ -125,6 +129,7 @@ impl NetStack {
             next_ip_id: 1,
             last_icmp_us: 0,
             lambdas: Vec::new(),
+            tenants: Tenants::new(Vec::new()),
         }
     }
 
@@ -372,6 +377,18 @@ impl NetStack {
         }
         self.lambdas.push(Lambda { owner, port, backlog });
         true
+    }
+
+    /// Set the tenants once, at boot: process `k` belongs to `of[k]`.
+    pub fn set_tenants(&mut self, of: Vec<u8>) {
+        self.tenants = Tenants::new(of);
+    }
+
+    /// Hand the connection `h`, taken from the pool's listening process
+    /// `from`, to the pool's copy `to`: only if both are the same tenant's
+    /// (verified `Owned::pass_within`).
+    pub fn lambda_pass(&mut self, h: usize, from: u8, to: u8) -> bool {
+        from == to || self.socks.pass_within(h, from, to, &self.tenants)
     }
 
     /// A connection waiting for lambda task `owner`, if one has arrived: its

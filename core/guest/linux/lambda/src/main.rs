@@ -26,7 +26,14 @@ fn main() {
         }
     }
     let path = std::str::from_utf8(&req).ok().and_then(|r| r.split(' ').nth(1)).unwrap_or("?").to_string();
-    let body = format!("lambda: path {path}, runs in this copy {runs}, file from an earlier run {}\n", if seen { "yes" } else { "no" });
+    if path == "/slow" {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+    let body = format!(
+        "lambda: path {path}, runs in this copy {runs}, file from an earlier run {}, pid {}\n",
+        if seen { "yes" } else { "no" },
+        std::process::id()
+    );
     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body.as_bytes());
