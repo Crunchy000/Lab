@@ -40,6 +40,8 @@ use crate::fs::{find, join, parent_ok, remove_at, touch};
 use crate::guest::GuestMem;
 use crate::policy::Budget;
 use crate::slots::Slots;
+use crate::tasks::Tasks;
+use crate::machine::CUR_TASK;
 
 #[link(wasm_import_module = "host")]
 extern "C" {
@@ -245,11 +247,20 @@ impl Run {
         Some(self.table.remove((h as usize).checked_sub(1)?)?.h)
     }
 
+    /// A stopped run (a call outside any task, with a stale id, from inside
+    /// realloc, or past a limit) never touches task memory: whichever
+    /// memory the page has selected may belong to another task.
     fn rd(&mut self, ptr: u32, len: u32) -> Option<Vec<u8>> {
+        if self.trap.is_some() {
+            return None;
+        }
         self.mem.rd(ptr, len)
     }
 
     fn wr(&mut self, ptr: u32, data: &[u8]) -> bool {
+        if self.trap.is_some() {
+            return false;
+        }
         self.mem.wr(ptr, data)
     }
 
@@ -375,9 +386,14 @@ fn seed() -> u64 {
 
 // ------------------------------------------------------------ runs --
 
-static mut RUNS: Vec<Option<Run>> = Vec::new();
-static mut CUR: usize = 0;
+/// Every task this core hosts, in the verified task table (`tasks.rs`):
+/// a call finds only the run of the task the page switched to, by its id
+/// (slot, generation), and an ended task's id never names anything again.
+static mut RUNS: Option<Tasks<Run>> = None;
 static mut FALLBACK: Option<Run> = None;
+/// The generation of the task `p3_begin` started last (its slot is the
+/// return value).
+static mut BEGUN_GEN: u32 = 0;
 /// Set while the core is inside the task's `cabi_realloc` (`alloc_copy`),
 /// which holds a `&mut` to the task's run. A call into the core from there
 /// is the task's bug (the component model forbids it: `may_leave`); it gets
@@ -396,7 +412,8 @@ fn r() -> &'static mut Run {
             f.trap("the task called the core from inside cabi_realloc");
             return f;
         }
-        match RUNS.get_mut(CUR).and_then(|s| s.as_mut()) {
+        let (i, g) = CUR_TASK;
+        match RUNS.as_mut().and_then(|t| t.get_mut(i, g)) {
             Some(run) => {
                 // Every call into the core comes through here: a task past
                 // its time limit is stopped at its next call.
@@ -431,18 +448,38 @@ pub extern "C" fn p3_begin() -> u32 {
     }
     let run = Run::new(args, rd.rest().to_vec());
     unsafe {
-        let id = match RUNS.iter().position(|r| r.is_none()) {
-            Some(i) => i,
-            None => {
-                RUNS.push(None);
-                RUNS.len().saturating_sub(1)
+        let runs = RUNS.get_or_insert_with(|| Tasks::new(crate::machine::MAX_TASKS));
+        let Ok((i, g)) = runs.start(run) else { return u32::MAX };
+        // The task's files go in the same slot of the files table: both
+        // tables start and end together, which this checks.
+        match crate::machine::fs_start() {
+            Some(id) if id == (i, g) => {}
+            other => {
+                if let Some((fi, fg)) = other {
+                    crate::machine::fs_end(fi, fg);
+                }
+                let _ = runs.end(i, g);
+                return u32::MAX;
             }
-        };
-        if let Some(slot) = RUNS.get_mut(id) {
-            *slot = Some(run);
         }
-        CUR = id;
-        id as u32
+        CUR_TASK = (i, g);
+        BEGUN_GEN = g;
+        i
+    }
+}
+
+/// The generation of the task the last `p3_begin` started; with its slot,
+/// the id the page passes to `p3_switch`.
+#[no_mangle]
+pub extern "C" fn p3_begin_gen() -> u32 {
+    unsafe { BEGUN_GEN }
+}
+
+/// Forget every task (`boot`).
+pub fn reset() {
+    unsafe {
+        RUNS = None;
+        IN_ALLOC = false;
     }
 }
 
@@ -454,8 +491,12 @@ pub extern "C" fn p3_set_time_limit_ms(ms: u32) {
 }
 
 #[no_mangle]
-pub extern "C" fn p3_switch(id: u32) {
-    unsafe { CUR = id as usize }
+pub extern "C" fn p3_switch(idx: u32, gen: u32) {
+    // Never while the core is inside a task's realloc (only the page calls
+    // this, but the core does not rely on it).
+    if unsafe { !IN_ALLOC } {
+        unsafe { CUR_TASK = (idx, gen) }
+    }
 }
 
 /// End the run: `[exit i32][stdout_len u32][stdout][stderr]` into `scratch`.
@@ -465,7 +506,9 @@ pub extern "C" fn p3_end() -> u32 {
     // A trap thrown inside realloc unwinds past `alloc_copy` without
     // clearing the flag; the page always ends the task after that.
     unsafe { IN_ALLOC = false };
-    let Some(run) = (unsafe { RUNS.get_mut(CUR).and_then(|s| s.take()) }) else { return 0 };
+    let (i, g) = unsafe { CUR_TASK };
+    crate::machine::fs_end(i, g);
+    let Some(run) = (unsafe { RUNS.as_mut().and_then(|t| t.end(i, g)) }) else { return 0 };
     let mut v = Vec::new();
     v.extend_from_slice(&run.exit.unwrap_or(0).to_le_bytes());
     v.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());

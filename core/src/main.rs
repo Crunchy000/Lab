@@ -22,6 +22,7 @@ pub mod files;
 pub mod pages;
 pub mod heap;
 pub mod slots;
+pub mod tasks;
 pub mod cores;
 pub mod threads;
 pub mod uring;

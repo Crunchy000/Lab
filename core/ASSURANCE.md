@@ -43,6 +43,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **MMU enable, table switch, TLB invalidation.** `mmu_enable` writes exactly `MAIR_EL1`, `TCR_EL1` and `TTBR0_EL1` with the values Verus shows decode to what `mmu::walk` assumes (`lemma_sysregs`), then runs `dsb ish; tlbi vmalle1; dsb ish; isb` before the one write to `SCTLR_EL1`, which sets exactly M, C and I and clears exactly WXN and A. `ttbr_switch` writes `TTBR0_EL1` then flushes this core's TLB. `tlb_inval_page` and `tlb_inval_all` order the table stores before a broadcast invalidation and wait for it. Each returns to its caller, changes no register but the scratch `x3`, touches no memory. Core 0 and every secondary core call the same routine | `tests/mmu_asm_proof.py` (every instruction nopped in turn must fail the proof); `src/mmu.rs`: `lemma_sysregs` |
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
+| **Task table.** Each task the core hosts has one slot, named by an id of the slot and its generation. A lookup with an id finds that slot or nothing; starting, changing or ending one task leaves every other slot (state, liveness, generation) exactly as it was; ending a task raises its slot's generation and none ever goes down, so an ended task's id never names anything again; a slot whose generation reaches the maximum is retired; the table never passes its cap | `src/tasks.rs`: `Tasks::start`, `get`, `get_mut`, `end`, `lemma_ended_id_dead` |
 | **Slot tables.** The descriptor table is a verified type with private storage (the TCP and UDP socket tables are `netown::Owned`, which proves the same and adds each slot's owner, below): a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index`; `netown.rs`: `Owned::insert`, `remove` |
 | **Memory system calls cannot crash the core.** `brk`, `mmap`, `munmap`, `mremap`, `mprotect` and `madvise` are verified whole, not just their pointer checks: for every value an app can put in its registers, no arithmetic overflows or wraps, no index is out of bounds and nothing can panic (so one container cannot stop the machine through them, the class of the bug fuzzing found in #39). Every page range they ask the core to change is whole pages inside the app window, so the core's `set_pages` check never fires; `mmap` and `mremap` return only ranges inside the mmap area made of pages no live mapping held; `brk` stays in the brk heap | `src/vmem.rs`: `Mm::{brk, mmap, munmap, mremap, mprotect, madvise}`, trait `Space` |
 | **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `bind`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `readv`, `writev` on sockets, `epoll_ctl`, `epoll_wait`, `accept`, `getsockname` and the UDP rings | `src/abi.rs` |
@@ -201,9 +202,9 @@ The browser build has the same two guarantees, checked the same way.
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 24 verified, 12
-  library, 38 heap, 0 open (`slots.rs` and `policy.rs` are compiled in
-  too).
+  library invariant, or an allocation failure. Currently 27 verified, 14
+  library, 39 heap, 0 open (`slots.rs`, `policy.rs` and `tasks.rs` are
+  compiled in too).
 * **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
   program, such as an rbox command) from the core comes from the browser's
   WebAssembly engine, not from our proofs: the verified checks cover what the
@@ -215,19 +216,28 @@ The browser build has the same two guarantees, checked the same way.
   handle never overwritten, a refused insert changes nothing); its stdout
   and stderr caps are `policy::Budget` (16 MiB each, cannot overflow); every
   path goes through `policy::normalize` (no name outside the task's root).
-* **One core per task.** Each task runs on its own instance of `core_wasm`
-  (`web/task.js`), whose memory has a 256 MiB maximum, so a task that traps
-  the core mid-call or exhausts its memory loses only its own core; the
-  next task starts clean. Files are a disk image handed in and taken back
-  through the verified `files::Store`; a trapped task keeps no changes.
-  Tasks run in a Web Worker that the page terminates past the time limit.
-  These are enforced by the engine and the page (trusted), not proven.
+* **Tasks on one core cannot reach each other's state (proven).** A core
+  hosts many tasks at once. Everything it keeps for a task (handle table,
+  streams, futures, threads, budgets, files) is in that task's slot of the
+  verified task table (`tasks.rs`), found only by the task's id (slot and
+  generation): a lookup finds exactly that slot or nothing; starting,
+  changing or ending one task leaves every other slot exactly as it was;
+  and an ended task's id never names anything again, even after its slot
+  is reused. A call with an id that names no task touches no task memory.
+  Memory between tasks is kept apart by the engine (each task its own
+  linear memory); the page's choice of which memory the core copies into
+  is trusted. Files are a disk image handed in and taken back through the
+  verified `files::Store`; a trapped task keeps no changes. After a trap,
+  the page moves new tasks to a fresh core instance (memory maximum
+  256 MiB), and tasks run in a Web Worker the page terminates past the time
+  limit (enforced by the engine and the page, not proven).
 * **Randomness and re-entry.** `wasi:random/random` comes from
   `crypto.getRandomValues`. A task's `cabi_realloc` that calls back into the
   core is stopped, and the nested call never sees the task's state
   (`test/p3.mjs`).
 * **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` export
-  with random handles and pointers; 500,000 calls over five seeds found no
+  with random handles, pointers and task ids (live and ended), several
+  tasks live at once; 500,000 calls over five seeds found no
   trap in the core (CI runs 20,000 each build).
 * **Still trusted in the wasm build.** The browser's engine; `web/*.js`
   (it tells the core which memory is the task's, and schedules threads);

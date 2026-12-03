@@ -34,6 +34,7 @@ const checks = [
   ["tasks.html", [
     "spin exit 137 killed",
     "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
+    "three at once 0,0,0 all correct",
   ]],
   ["threads.html", [
     "exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",

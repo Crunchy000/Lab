@@ -17,7 +17,7 @@ in a web page.
 
 | Term | Meaning here |
 |---|---|
-| **Task** | One call into a component: one run of a program's `wasi:cli/run` export, from `p3_begin` to `p3_end` (the component model's own term). Each command in the demo shell is one task. It has its own wasm instances and one linear memory (capped), its own handle table, streams and futures, stdout and stderr, and a time limit. |
+| **Task** | One call into a component: one run of a program's `wasi:cli/run` export, from `p3_begin` to `p3_end` (the component model's own term). Each command in the demo shell is one task. It has its own wasm instances and one linear memory (capped), its own slot in the core's verified task table (handles, streams, futures, files, stdout and stderr), and a time limit. Many tasks share a core. |
 | **Thread** | A cooperative thread inside a task (component-model `thread.*`). Threads share their task's memory and switch only when one yields or waits. At most 64 per task. |
 | **Subtask** | A call a task makes into the host that finishes later (a clock wait). It belongs to the task that made it. |
 
@@ -92,13 +92,17 @@ process. See [../README.md](../README.md).
   (synchronously in `exec`, suspended with [WebAssembly
   JSPI](https://github.com/WebAssembly/js-promise-integration) in `spawn`;
   JSPI needs Chrome 137+).
-* **One core per task.** `web/task.js` runs every task on its own fresh
-  instance of `core.wasm` (256 MiB memory maximum), dropped afterwards, so a
-  task that fills the core or traps it mid-call cannot affect another. Files
-  are a disk image the caller holds, restored into the task's core and taken
-  back after; a trapped task keeps no file changes. `workerTasks` runs tasks
-  in a Web Worker and terminates it past the time limit, which also stops a
-  loop that makes no calls.
+* **Many tasks per core, kept apart by proof.** A core hosts many tasks at
+  once (up to 1024). Each has its own wasm instances and linear memory, and
+  everything the core keeps for it (handles, streams, threads, files,
+  budgets) is in its own slot of the verified task table
+  (`core/src/tasks.rs`): a call for one task reaches only that slot, and an
+  ended task's id never names anything again. Files are a disk image the
+  caller holds, restored into the task's slot and taken back when it ends;
+  a trapped task keeps no file changes. After a trap the page moves new
+  tasks to a fresh core instance (256 MiB memory maximum). `workerTasks`
+  runs a core in a Web Worker and terminates it past a task's time limit,
+  which also stops a loop that makes no calls.
 * **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
@@ -151,7 +155,7 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 | `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
 | `p3/threads/` | Cooperative-threads test task (Rust `std::thread`) and the wasi-libc build it needs |
 | `web/core.js` | Loads core.wasm; the shell |
-| `web/task.js`, `web/task-worker.js` | Each task on a fresh core; the worker that is killed at the time limit |
+| `web/task.js`, `web/task-worker.js` | Many tasks on one core; the worker that is killed at the time limit |
 | `web/p3.js` | Runs a bundle as a task: instantiation, canon functions into the core, the thread scheduler |
 | `web/index.html`, `web/wasm.js` | The page |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |

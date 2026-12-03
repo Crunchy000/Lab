@@ -1,6 +1,6 @@
 <!doctype html><meta charset=utf-8><title>p3 tasks test</title><pre id=o></pre>
 <script type=module>
-// Tasks in a worker (web/task.js workerTasks), each on a fresh core: a task
+// Tasks in a worker (web/task.js workerTasks), many on one core: a task
 // that loops without calling the host is killed at its time limit, and the
 // next task runs on a new worker.
 import { workerTasks } from "./task.js";
@@ -15,6 +15,10 @@ try {
   log("spin exit", s.code, s.killed ? "killed" : "not killed", `after ${Math.round((performance.now() - t0) / 100) * 100} ms`);
   const r = await t.exec(["threads"], new Uint8Array(), { timeMs: 5000 });
   log("next exit", r.code, d.decode(r.stdout).trim());
+  // Three tasks at once on the worker's one core, each with its own memory
+  // and its own slot in the verified task table.
+  const many = await Promise.all([1, 2, 3].map(() => t.exec(["threads"], new Uint8Array(), { timeMs: 5000 })));
+  log("three at once", many.map((x) => x.code).join(","), many.every((x) => d.decode(x.stdout).includes("total 1998000")) ? "all correct" : "WRONG");
   log("DONE");
 } catch (e) { log("ERROR", e.stack || e); }
 </script>

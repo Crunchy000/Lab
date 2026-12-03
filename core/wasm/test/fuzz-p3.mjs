@@ -47,9 +47,15 @@ const arg = () => {
   }
 };
 
+// Several tasks live on the core at once; calls go to a random one, or to
+// the id of one that has ended (which must name nothing).
+let live = [], dead = [], cur = null;
 function begin() {
   k.scratch(4);
-  k.p3_begin();
+  const i = k.p3_begin();
+  if (i === 0xffffffff) { console.log("FAIL: the core refused a task with", live.length, "live"); process.exit(1); }
+  cur = [i, k.p3_begin_gen()];
+  live.push(cur);
   k.p3_set_time_limit_ms(60_000);
   bump = 1024;
   new Uint8Array(mem.buffer).fill(0);
@@ -59,6 +65,10 @@ let calls = 0, stopped = 0, tasks = 0;
 const maxPages = 268435456 / 65536;
 begin();
 for (let i = 0; i < iters; i++) {
+  if (rnd() % 8 === 0) {
+    cur = dead.length && rnd() % 4 === 0 ? pick(dead) : pick(live);
+    k.p3_switch(cur[0], cur[1]);
+  }
   const name = pick(fns);
   const f = k[name];
   // (i64 parameters need a BigInt: a TypeError below says which.)
@@ -82,11 +92,14 @@ for (let i = 0; i < iters; i++) {
   if (k.p3_trap() > 0 || rnd() % 500 === 0) {
     stopped++;
     k.p3_end();
-    tasks++;
-    begin();
+    if (live.includes(cur)) { live = live.filter((x) => x !== cur); dead.push(cur); if (dead.length > 64) dead.shift(); tasks++; }
+    if (!live.length || rnd() % 2) begin();
+    if (live.length < 8 && rnd() % 4 === 0) begin();
+    cur = pick(live);
+    k.p3_switch(cur[0], cur[1]);
   }
 }
-k.p3_end();
+for (const [a, g] of live) { k.p3_switch(a, g); k.p3_end(); }
 // The core still serves a task normally afterwards.
 begin();
 k.p3_clocks_system_clock__now(16);

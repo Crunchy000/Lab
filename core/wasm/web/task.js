@@ -1,17 +1,22 @@
-// Tasks, each on a fresh core.
+// Tasks: many on one core, each with its own memory, files and handles.
 //
-// Every task gets its own instance of core.wasm, made for it and dropped
-// after it. So whatever a task does to the core (fill its memory, trap it
-// halfway through a call), the next task starts from a core in its initial
-// state, and two tasks never share the core's state. The core's own memory
-// has a maximum (see .cargo/config.toml), so one task cannot make it grow
-// without bound either.
+// A core hosts many tasks at once (up to 1024). Each task has its own wasm
+// instances and linear memory (the engine keeps them apart), and everything
+// the core keeps for it (handle table, streams, threads, files, budgets) is
+// in its own slot of the verified task table (`core/src/tasks.rs`): a call
+// for one task can only reach that task's slot, and an ended task's id never
+// names anything again. The page tells the core which task is calling
+// (`p3_switch`) and gives the core's copies that task's memory; that wiring
+// is trusted.
 //
 // The files are a disk image the caller holds: restored into the task's
-// core before it runs (through the verified `files::Store`, so the disk
-// limits hold), and taken back afterwards. A task that trapped keeps none of
-// its file changes. The demo shell passes its image from one task to the
+// slot when it starts (through the verified `files::Store`, so the disk
+// limits hold) and taken back when it ends. A task that trapped keeps none
+// of its file changes. The demo shell passes its image from one task to the
 // next; a lambda-style caller gives each task its own.
+//
+// If a task traps, the core instance may have been cut off mid-call, so the
+// next task gets a new one (tasks already running finish on the old one).
 //
 // `makeTasks` runs tasks in this thread (Node, tests); `workerTasks` runs
 // them in a Web Worker it can terminate, so a task stuck in a loop that
@@ -23,64 +28,48 @@ import { makeP3 } from "./p3.js";
 const enc = new TextEncoder();
 const DEFAULT_LIMITS = { timeMs: 10_000 };
 
-async function freshCore(coreModule, disk) {
-  const core = await loadCore(coreModule);
-  const k = core.exports;
-  k.boot();
-  if (disk && disk.length) {
-    const p = k.scratch(disk.length);
-    new Uint8Array(k.memory.buffer, p, disk.length).set(disk);
-    k.restore();
+// A host: one core instance and the p3 runner over it; replaced after a trap.
+export async function makeHost(coreModule, comp) {
+  let cur = null;
+  async function fresh() {
+    const core = await loadCore(coreModule);
+    core.exports.boot();
+    cur = { core, p3: makeP3(core, comp) };
   }
-  return core;
-}
-
-function takeDisk(k, disk) {
-  if (!k.dirty()) return disk;
-  const len = k.snapshot();
-  return new Uint8Array(k.memory.buffer, k.scratch_ptr(), len).slice();
-}
-
-// Run one task on a fresh core. Returns { code, stdout, stderr, trapped, disk }.
-export async function runTask(coreModule, comp, argv, { stdin = new Uint8Array(), disk = null, limits = DEFAULT_LIMITS, jspi = true } = {}) {
-  let core;
-  try {
-    core = await freshCore(coreModule, disk);
-    const t = makeP3(core, comp, limits);
-    const r = jspi && typeof WebAssembly.Suspending === "function" ? await t.spawn(argv, stdin, limits) : t.exec(argv, stdin, limits);
-    return { ...r, disk: r.trapped ? disk : takeDisk(core.exports, disk) };
-  } catch (e) {
-    // The core itself trapped (or could not start): the instance is dropped.
-    return { code: 134, stdout: new Uint8Array(), stderr: enc.encode(`the task stopped the core (${e.message}); that core is discarded\n`), trapped: true, disk };
-  }
-}
-
-// Write a file into a disk image (the shell's `>` and `>>`). Returns { err, disk }.
-export async function putFile(coreModule, disk, path, data, append) {
-  const core = await freshCore(coreModule, disk);
-  const k = core.exports;
-  const p = enc.encode(path);
-  const b = new Uint8Array(4 + p.length + data.length);
-  new DataView(b.buffer).setUint32(0, p.length, true);
-  b.set(p, 4); b.set(data, 4 + p.length);
-  const at = k.scratch(b.length); // may grow the core's memory: take the buffer after
-  new Uint8Array(k.memory.buffer, at, b.length).set(b);
-  const err = k.fs_put(append ? 1 : 0);
-  return { err, disk: err ? disk : takeDisk(k, disk) };
+  await fresh();
+  return {
+    // Run one task. Returns { code, stdout, stderr, trapped, disk }.
+    async run(argv, { stdin = new Uint8Array(), disk = null, limits = DEFAULT_LIMITS, jspi = true } = {}) {
+      const h = cur;
+      let r;
+      try {
+        r = jspi && typeof WebAssembly.Suspending === "function" ? await h.p3.spawn(argv, stdin, limits, disk) : h.p3.exec(argv, stdin, limits, disk);
+      } catch (e) {
+        r = { code: 134, stdout: new Uint8Array(), stderr: enc.encode(`the task stopped the core (${e.message})\n`), trapped: true, disk };
+      }
+      if (r.trapped && h === cur) await fresh();
+      return r;
+    },
+    async put(disk, path, data, append) {
+      try { return cur.p3.putFile(disk, path, data, append); } catch (e) { await fresh(); return { err: 1, disk }; }
+    },
+  };
 }
 
 // A task runner in this thread, holding one disk image across tasks.
 export async function makeTasks(coreBytes, comp, { limits = DEFAULT_LIMITS, jspi = false } = {}) {
   const mod = coreBytes instanceof WebAssembly.Module ? coreBytes : await WebAssembly.compile(coreBytes);
+  const host = await makeHost(mod, comp);
   const self = {
     disk: null,
+    host,
     async exec(argv, stdin = new Uint8Array(), lim = limits) {
-      const r = await runTask(mod, comp, argv, { stdin, disk: self.disk, limits: lim, jspi });
+      const r = await host.run(argv, { stdin, disk: self.disk, limits: lim, jspi });
       self.disk = r.disk;
       return r;
     },
     async put(path, data, append) {
-      const r = await putFile(mod, self.disk, path, data, append);
+      const r = await host.put(self.disk, path, data, append);
       self.disk = r.disk;
       return r.err;
     },
@@ -89,9 +78,9 @@ export async function makeTasks(coreBytes, comp, { limits = DEFAULT_LIMITS, jspi
   return self;
 }
 
-// The same, in a Web Worker (`task-worker.js`). A task still running
-// `graceMs` after its time limit is stopped by terminating the worker; a
-// new one is started for the next task.
+// The same, in a Web Worker (`task-worker.js`), one host per worker. A task
+// still running `graceMs` after its time limit is stopped by terminating the
+// worker; a new one is started for the next task.
 export async function workerTasks(coreBytes, bundleBytes, { limits = DEFAULT_LIMITS, graceMs = 1000 } = {}) {
   let worker = null, ready = null, seq = 0;
   const pending = new Map();

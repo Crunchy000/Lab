@@ -76,6 +76,36 @@ await check("cat ../../notes/a.txt", "first line");
   report(refused, "the core's memory cannot grow to 4 GiB (it has a maximum)");
 }
 
+// Tasks on the same core: each has its own slot in the verified task
+// table. Two tasks run at once on one core; neither sees the other's files,
+// and once a task has ended its id names nothing (its slot is reused under
+// a new generation).
+{
+  const host = tasks.host;
+  const fresh = await loadCore(coreBytes);
+  const k = fresh.exports;
+  k.boot();
+  const put = (bytes) => { const p = k.scratch(bytes.length); new Uint8Array(k.memory.buffer, p, bytes.length).set(bytes); };
+  const file = (name, data) => { const n = new TextEncoder().encode(name), d = new TextEncoder().encode(data); const b = new Uint8Array(4 + n.length + d.length); new DataView(b.buffer).setUint32(0, n.length, true); b.set(n, 4); b.set(d, 4 + n.length); return b; };
+  put(new Uint8Array(4)); const a = k.p3_begin(), ag = k.p3_begin_gen();
+  put(file("secret.txt", "only A")); k.fs_put(0);
+  put(new Uint8Array(4)); const b = k.p3_begin(), bg = k.p3_begin_gen();
+  const bLen = k.snapshot();
+  report(a !== b && bLen === 0, "a second task on the same core sees none of the first task's files", `A=${a}/${ag} B=${b}/${bg} B's disk ${bLen} bytes`);
+  k.p3_switch(a, ag);
+  const aLen = k.snapshot();
+  report(aLen > 0, "the first task still has its own file", `${aLen} bytes`);
+  k.p3_end();
+  put(new Uint8Array(4)); const c = k.p3_begin(), cg = k.p3_begin_gen();
+  k.p3_switch(a, ag);
+  k.p3_clocks_system_clock__now(0);
+  const t = k.p3_trap();
+  const msg = t ? new TextDecoder().decode(new Uint8Array(k.memory.buffer, k.scratch_ptr(), t)) : "";
+  report(c === a && cg === ag + 1 && /no task is running/.test(msg), "an ended task's id names nothing (and touches no memory), though a new task took its slot", `new task ${c}/${cg}: ${msg}`);
+  k.p3_switch(b, bg); k.p3_end(); k.p3_switch(c, cg); k.p3_end();
+  void host;
+}
+
 // The verified checks on p3 calls: a return area or buffer outside the
 // task's memory is refused before the core copies (the task traps).
 {

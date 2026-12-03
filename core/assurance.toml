@@ -160,6 +160,14 @@ files = ["src/files.rs", "guest/vfs.rs"]
 relies = ["glue"]
 
 [[component]]
+id = "tasks"
+layer = "core"
+name = "Task table: a task reaches only its own state; ended ids name nothing"
+status = "proven"
+evidence = "src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead"
+files = ["src/tasks.rs"]
+
+[[component]]
 id = "cores"
 layer = "core"
 name = "Core ownership and placement"

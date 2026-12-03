@@ -82,7 +82,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   // limits.timeMs: the task's wall-clock limit (checked at each call it makes
   // into the core; a pure compute loop needs a worker to be cut off).
-  function begin(argv, stdin, limits = {}) {
+  // Start a task in the core: its run and its files (the disk image
+  // `disk`, if any), under the id (slot, generation) the core hands out.
+  function begin(argv, stdin, limits = {}, disk = null) {
     const parts = argv.map((a) => enc.encode(a));
     const head = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0) + stdin.length);
     const dv = new DataView(head.buffer);
@@ -94,11 +96,14 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     // `exports.memory` is what the core's copies use; set once the
     // task's memory exists.
     const id = k.p3_begin();
+    if (id === 0xffffffff) throw new Error("the core is hosting as many tasks as it can");
+    const gen = k.p3_begin_gen();
     if (limits.timeMs) k.p3_set_time_limit_ms(limits.timeMs);
+    if (disk && disk.length) { scratchPut(disk); k.restore(); }
     // Thread 1 is the task's main thread; `storage` is its two context slots
     // (wasi-libc keeps the stack pointer and TLS base there).
     const main = { idx: 1, storage: [0, 0], state: "running", started: true, resume: null };
-    return { id, exports: { memory: null }, realloc: null, threads: new Map([[1, main]]), cur: 1, fail: null };
+    return { id, gen, disk, exports: { memory: null }, realloc: null, threads: new Map([[1, main]]), cur: 1, fail: null };
   }
 
   // The cooperative scheduler of one task. One thread runs at a time; a
@@ -108,7 +113,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
   // one) after a sleep. No thread runnable and no clock is a deadlock.
   function makeScheduler(c) {
     const T = c.threads, ready = [];
-    const enter = () => { core.current = c; k.p3_switch(c.id); };
+    const enter = () => { core.current = c; k.p3_switch(c.id, c.gen); };
     const fail = (e) => { if (c.fail) c.fail(e); };
     const live = (i) => {
       enter();
@@ -194,7 +199,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     const sched = makeScheduler(c);
     const exportsOf = (i) => insts[i];
     const item = (list, i) => { const a = list[i].alias; return exportsOf(a[0])[a[1]]; };
-    const enter = () => { core.current = c; k.p3_switch(c.id); };
+    const enter = () => { core.current = c; k.p3_switch(c.id, c.gen); };
     const check = () => {
       const t = k.p3_trap();
       if (t) throw new Error(dec.decode(scratchGet(t)));
@@ -341,7 +346,11 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   function finish(c, trap, ok) {
     core.current = c;
-    k.p3_switch(c.id);
+    k.p3_switch(c.id, c.gen);
+    // The task's files, taken back before it ends; a task that trapped
+    // keeps none of its changes.
+    let disk = c.disk;
+    if (!trap && k.dirty()) { const len = k.snapshot(); disk = scratchGet(len); }
     const n = k.p3_end();
     const r = scratchGet(n);
     const v = new DataView(r.buffer);
@@ -353,13 +362,13 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
       stderr = new Uint8Array([...stderr, ...enc.encode(`the task trapped (${trap.message})\n`)]);
     }
     core.current = null;
-    return { code, stdout: r.slice(8, 8 + ol), stderr, trapped: !!trap };
+    return { code, stdout: r.slice(8, 8 + ol), stderr, trapped: !!trap, disk };
   }
 
   // Run one command to completion; nothing else runs meanwhile. A wait for a
   // clock sleeps the thread (fine in Node and in a worker).
-  function exec(argv, stdin = new Uint8Array(), limits = defaults) {
-    const c = begin(argv, stdin, limits);
+  function exec(argv, stdin = new Uint8Array(), limits = defaults, disk = null) {
+    const c = begin(argv, stdin, limits, disk);
     let trap = null, ok;
     try {
       const { run, err } = instantiateSync(c);
@@ -396,9 +405,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   // The same, suspendable (JSPI): a task waiting for a clock lets the
   // page (and other tasks) run. Returns a promise.
-  async function spawn(argv, stdin = new Uint8Array(), limits = defaults) {
+  async function spawn(argv, stdin = new Uint8Array(), limits = defaults, disk = null) {
     if (typeof WebAssembly.Suspending !== "function") throw new Error("this browser has no WebAssembly JSPI");
-    const c = begin(argv, stdin, limits);
+    const c = begin(argv, stdin, limits, disk);
     let trap = null, ok;
     try {
       const run = await instantiateAll(c, true);
@@ -411,15 +420,24 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     return finish(c, trap, ok);
   }
 
-  function put(path, data, append) {
+  // Write a file into a disk image (the shell's `>` and `>>`), as a task of
+  // its own with no program: { err, disk }.
+  function putFile(disk, path, data, append) {
+    const c = begin([], new Uint8Array(), {}, disk);
     const p = enc.encode(path);
     const b = new Uint8Array(4 + p.length + data.length);
     new DataView(b.buffer).setUint32(0, p.length, true);
     b.set(p, 4); b.set(data, 4 + p.length);
     scratchPut(b);
-    return k.fs_put(append ? 1 : 0);
+    const err = k.fs_put(append ? 1 : 0);
+    const r = finish(c, null, true);
+    return { err, disk: err ? disk : r.disk };
   }
 
-  const { run } = makeShell(exec, put);
-  return { exec, spawn, run, put };
+  // A shell over one disk image, carried from task to task.
+  const sh = { disk: null };
+  sh.exec = (argv, stdin, limits) => { const r = exec(argv, stdin, limits, sh.disk); sh.disk = r.disk; return r; };
+  sh.put = (path, data, append) => { const r = putFile(sh.disk, path, data, append); sh.disk = r.disk; return r.err; };
+  const { run } = makeShell(sh.exec, sh.put);
+  return { exec, spawn, putFile, run, shell: sh };
 }

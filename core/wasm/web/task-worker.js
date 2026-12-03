@@ -1,21 +1,23 @@
-// The worker side of `workerTasks` (task.js): runs one task at a time, each
-// on a fresh core. The page terminates this worker if a task runs past its
-// time limit.
-import { runTask, putFile } from "./task.js";
+// The worker side of `workerTasks` (task.js): one core here hosts the
+// tasks, many at once. The page terminates this worker if a task runs past
+// its time limit.
+import { makeHost } from "./task.js";
 import { compileP3 } from "./p3.js";
 
-let core = null, comp = null;
+let host = null;
 onmessage = async ({ data: m }) => {
   try {
     let r;
     if (m.op === "init") {
-      core = await WebAssembly.compile(m.core);
-      comp = await compileP3(m.bundle);
+      host = await makeHost(await WebAssembly.compile(m.core), await compileP3(m.bundle));
       r = true;
     } else if (m.op === "run") {
-      r = await runTask(core, comp, m.argv, { stdin: m.stdin, disk: m.disk, limits: m.limits });
+      // Not awaited: several tasks run at once, each reply when it ends.
+      host.run(m.argv, { stdin: m.stdin, disk: m.disk, limits: m.limits })
+        .then((r) => postMessage({ id: m.id, r }), (e) => postMessage({ id: m.id, err: String(e && e.message || e) }));
+      return;
     } else if (m.op === "put") {
-      r = await putFile(core, m.disk, m.path, m.data, m.append);
+      r = await host.put(m.disk, m.path, m.data, m.append);
     }
     postMessage({ id: m.id, r });
   } catch (e) {
