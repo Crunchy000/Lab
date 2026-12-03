@@ -2,7 +2,7 @@
 <script type=module>
 // A WASI 0.3 task with cooperative threads (Rust std::thread on wasi-libc's
 // coop-threads sysroot): four threads, a mutex, a channel, sleeps, joins.
-import { loadCore } from "./rbox.js";
+import { loadCore } from "./core.js";
 import { compileP3, makeP3 } from "./p3.js";
 const o = document.getElementById("o");
 const log = (...a) => { o.textContent += a.join(" ") + "\n"; };

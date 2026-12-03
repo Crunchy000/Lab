@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# A busybox-style multicall container built from uutils coreutils, for
-# wasm32-wasip1. The browser core is its WASI host. See ../README.md.
+# A busybox-style multicall program built from uutils coreutils, for
+# wasm32-wasip3 (build with p3.sh). The browser core is its WASI host; each
+# run is one task. See ../README.md.
 
 [[bin]]
 name = "rbox"

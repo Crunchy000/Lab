@@ -194,20 +194,20 @@ The browser build has the same two guarantees, checked the same way.
 
 * **Memory safety.** The pointer, length and file-store checks are the same
   Verus-verified `sys.rs`, `mmu.rs`, `files.rs` and `pages.rs` as above. The
-  unverified glue (`wasi.rs`, `p3.rs`, `net.rs`, `machine.rs`) is held to clippy's deny-lints:
+  unverified glue (`p3.rs`, `guest.rs`, `fs.rs`, `machine.rs`) is held to clippy's deny-lints:
   no `unwrap`, `expect`, indexing, unchecked arithmetic, `panic!` or slice
   casts (`cargo clippy -- -D warnings`, in CI).
 * **No panics.** `tools/wasm_panic_audit.py` does for `core_wasm.wasm` what
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 18 verified, 13
-  library, 55 heap, 0 open (with the WASI 0.3 host, `p3.rs`).
-* **What this does not cover.** Isolation of the *container* (rbox) from the
-  core comes from the browser's WebAssembly engine, not from our proofs: the
-  verified checks cover what rbox hands the core, the engine keeps rbox out of
-  everything else.
-* **WASI 0.3 tasks (`p3.rs`).** The same checks cover every return area,
+  library invariant, or an allocation failure. Currently 17 verified, 12
+  library, 40 heap, 0 open.
+* **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
+  program, such as an rbox command) from the core comes from the browser's
+  WebAssembly engine, not from our proofs: the verified checks cover what the
+  task hands the core, the engine keeps the task out of everything else.
+* **The WASI 0.3 host (`p3.rs`).** The same checks cover every return area,
   string, list and stream buffer of the component model's canonical ABI.
   Per-task memory is bounded by the engine (a maximum `p3/plan` writes into
   the task's memory); the core's own per-task state is bounded by caps in

@@ -1,4 +1,5 @@
 [toolchain]
-channel = "1.100.0"
-targets = ["wasm32-wasip1"]
+# wasm32-wasip3 is nightly-only; p3.sh pins the same nightly.
+channel = "nightly-2026-12-02"
+targets = ["wasm32-wasip3"]
 profile = "minimal"

@@ -1,32 +1,33 @@
-//! The core as the WASI 0.3 (p3) host of a wasm container. Trusted,
-//! unverified glue, like `wasi.rs` (the WASI 0.1 host it sits beside).
+//! The core as the WASI 0.3 (p3) host of a task. Trusted,
+//! unverified glue, like `guest.rs` and `fs.rs`.
 //!
-//! A p3 container is a component. The page (`web/p3.js`) instantiates its
+//! A task is a component. The page (`web/p3.js`) instantiates its
 //! core modules from the flat plan `p3/plan` wrote, and wires every `canon`
 //! function to an export here: the async built-ins (`p3_stream_read`,
 //! `p3_waitable_set_wait`, ...) and the lowered WASI functions
 //! (`p3_filesystem_types__descriptor_open_at`, ...), with the core-wasm
 //! signature the canonical ABI gives each.
 //!
-//! What this module keeps, per container, is the component instance's one
+//! What this module keeps, per task, is the component instance's one
 //! handle table (resources, stream and future ends, waitable sets, subtasks,
 //! indices from 1, freed slots reused) and the streams and futures between
-//! the container and the host. Every pointer the container passes, and every
+//! the task and the host. Every pointer the task passes, and every
 //! byte the core writes back (return areas, strings, lists, stream data), goes
 //! through the verified `sys::read_user` / `sys::write_user` (`GuestMem`),
-//! and file data through the verified `files::Store`, as in WASI 0.1.
+//! and file data through the verified `files::Store`.
 //!
-//! One thread, no preemption. p3 is cooperative: a container that has
-//! nothing to do calls `waitable-set.wait`. The core never blocks: the host
-//! end of every stream finishes a copy at once (files and stdout are memory,
-//! stdin is read before the run), so a container only waits for a clock.
+//! No preemption. p3 is cooperative: a task (or one of its threads) that
+//! has nothing to do calls `waitable-set.wait`. The core never blocks: the
+//! host end of every stream finishes a copy at once (files and stdout are
+//! memory, stdin is read before the run), so a task only waits for a clock
+//! or for another of its threads.
 //! Then `waitable-set.wait` returns `WOULD_BLOCK` and the page sleeps until
 //! `p3_wake_ms` and calls it again (synchronously in Node, suspended with
 //! JSPI in a browser).
 //!
-//! Not here yet: wasi:sockets (p3 sockets map onto `net.rs`; see README),
-//! streams and futures with both ends in the container, futures the
-//! container creates, and exported (container-defined) resources. These trap
+//! Not here yet: wasi:sockets (would need a socket layer in the core),
+//! streams and futures with both ends in the task, futures the
+//! task creates, and exported (task-defined) resources. These trap
 //! with a message rather than misbehave.
 
 use alloc::format;
@@ -35,11 +36,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::machine::{m, now_us, wall_ns, Entry, Node};
-use crate::wasi::{errno, find, join, parent_ok, remove_at, touch, GuestMem};
+use crate::fs::{find, join, parent_ok, remove_at, touch};
+use crate::guest::GuestMem;
 
 #[link(wasm_import_module = "host")]
 extern "C" {
-    /// Allocate in the container with the realloc the current canon
+    /// Allocate in the task with the realloc the current canon
     /// function names (`cabi_realloc`); 0 if it has none.
     fn guest_alloc(align: u32, size: u32) -> u32;
 }
@@ -80,9 +82,9 @@ const E_ACCESS: u8 = 0;
 const E_BAD_DESCRIPTOR: u8 = 2;
 const E_EXIST: u8 = 6;
 const E_FILE_TOO_LARGE: u8 = 7;
-const E_INVALID: u8 = 11;
-const E_IS_DIRECTORY: u8 = 13;
-const E_NO_ENTRY: u8 = 19;
+pub(crate) const E_INVALID: u8 = 11;
+pub(crate) const E_IS_DIRECTORY: u8 = 13;
+pub(crate) const E_NO_ENTRY: u8 = 19;
 const E_INSUFFICIENT_SPACE: u8 = 22;
 const E_NOT_DIRECTORY: u8 = 23;
 const E_NOT_EMPTY: u8 = 24;
@@ -94,12 +96,12 @@ const E_CROSS_DEVICE: u8 = 35;
 const T_DIR: u8 = 2;
 const T_FILE: u8 = 5;
 
-/// The verified store's errno as a filesystem error-code.
-fn fs_err(e: i64) -> u8 {
-    match errno(e) {
-        51 => E_INSUFFICIENT_SPACE,
-        22 => E_FILE_TOO_LARGE,
-        44 => E_NO_ENTRY,
+/// The verified store's (Linux) errno as a filesystem error-code.
+pub(crate) fn fs_err(e: i64) -> u8 {
+    match e {
+        28 => E_INSUFFICIENT_SPACE,
+        27 => E_FILE_TOO_LARGE,
+        2 => E_NO_ENTRY,
         _ => E_INVALID,
     }
 }
@@ -109,14 +111,14 @@ enum Desc {
     File { id: usize, path: String, write: bool },
 }
 
-/// Where the bytes a container writes into a stream go.
+/// Where the bytes a task writes into a stream go.
 enum Sink {
     Stdout,
     Stderr,
     File { id: usize, path: String, off: u64, append: bool },
 }
 
-/// Where the elements a container reads from a stream come from.
+/// Where the elements a task reads from a stream come from.
 enum Source {
     Bytes { data: Vec<u8>, off: usize },
     File { id: usize, off: u64 },
@@ -209,7 +211,7 @@ impl Run {
         }
     }
 
-    /// Stop the container: JS throws after the call returns.
+    /// Stop the task: JS throws after the call returns.
     fn trap(&mut self, msg: &str) {
         if self.trap.is_none() {
             self.trap = Some(String::from(msg));
@@ -250,7 +252,7 @@ impl Run {
         self.mem.wr(ptr, data)
     }
 
-    /// Write, or trap: a bad return-area pointer is the container's bug.
+    /// Write, or trap: a bad return-area pointer is the task's bug.
     fn put(&mut self, ptr: u32, data: &[u8]) {
         if !self.wr(ptr, data) {
             self.trap("out-of-bounds pointer (refused by the verified check)");
@@ -265,7 +267,7 @@ impl Run {
         self.put(ptr, &v.to_le_bytes())
     }
 
-    /// Allocate `data` in the container and copy it there; its pointer.
+    /// Allocate `data` in the task and copy it there; its pointer.
     fn alloc_copy(&mut self, align: u32, data: &[u8]) -> u32 {
         let Ok(len) = u32::try_from(data.len()) else {
             self.trap("allocation too large");
@@ -369,14 +371,14 @@ fn r() -> &'static mut Run {
             // already trapped, so nothing it does is kept.
             None => {
                 let f = FALLBACK.get_or_insert_with(|| Run::new(Vec::new(), Vec::new()));
-                f.trap("no p3 container is running");
+                f.trap("no task is running");
                 f
             }
         }
     }
 }
 
-/// Start a p3 container run: `scratch` holds `[argc u32][len u32 arg]...[stdin...]`.
+/// Start a task run: `scratch` holds `[argc u32][len u32 arg]...[stdin...]`.
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn p3_begin() -> u32 {
@@ -447,7 +449,7 @@ pub extern "C" fn p3_trap() -> u32 {
     }
 }
 
-/// When the clock the container waits for is due (ms on the `now_ms`
+/// When the clock the task waits for is due (ms on the `now_ms`
 /// clock), or -1 if it waits for nothing that time will bring.
 #[no_mangle]
 pub extern "C" fn p3_wake_ms() -> f64 {
@@ -457,7 +459,7 @@ pub extern "C" fn p3_wake_ms() -> f64 {
 
 // -------------------------------------------- streams and futures --
 
-/// `stream.new`: both ends to the container, `readable | writable << 32`.
+/// `stream.new`: both ends to the task, `readable | writable << 32`.
 #[no_mangle]
 pub extern "C" fn p3_stream_new(elem: u32) -> u64 {
     let run = r();
@@ -492,7 +494,7 @@ pub extern "C" fn p3_stream_read(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
         return DROPPED;
     }
     let Some(src) = st.source.as_mut() else {
-        run.trap("stream.read: both ends are in the container (not supported)");
+        run.trap("stream.read: both ends are in the task (not supported)");
         return 0;
     };
     // Take up to n elements from the source.
@@ -582,7 +584,7 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
     }
     let res: Result<(), u8> = match st.sink.as_mut() {
         None => {
-            run.trap("stream.write: the readable end is still in the container (not supported)");
+            run.trap("stream.write: the readable end is still in the task (not supported)");
             return 0;
         }
         Some(Sink::Stdout) | Some(Sink::Stderr) => {
@@ -636,8 +638,8 @@ fn drop_end(h: u32, readable: bool) {
         return;
     };
     run.remove(h);
-    // The container is done with its end: the host end ends too, and the
-    // stream's future (if the container wrote) reports success.
+    // The task is done with its end: the host end ends too, and the
+    // stream's future (if the task wrote) reports success.
     let fut = run.streams.get(k).and_then(|s| s.as_ref()).and_then(|s| s.fut);
     if let Some(slot) = run.streams.get_mut(k) {
         *slot = None;
@@ -718,7 +720,7 @@ pub extern "C" fn p3_future_drop_readable(h: u32) {
     }
 }
 
-/// `future.new`, `future.write`, `stream` ends both in the container,
+/// `future.new`, `future.write`, `stream` ends both in the task,
 /// `resource.new`, ...: built-ins this host does not offer yet.
 #[no_mangle]
 pub extern "C" fn p3_unsupported() {
@@ -983,8 +985,8 @@ pub extern "C" fn p3_cli_stdin__read_via_stream(ret: u32) {
     run.put32(ret.wrapping_add(4), fh);
 }
 
-/// Take a readable stream end the container passes to the host: it leaves
-/// the container's table and the host becomes its reader.
+/// Take a readable stream end the task passes to the host: it leaves
+/// the task's table and the host becomes its reader.
 fn take_readable(run: &mut Run, h: u32, sink: Sink, fut_elem: u32) -> u32 {
     let Some(k) = stream_of(run, h, true) else {
         run.trap("expected a readable stream end");

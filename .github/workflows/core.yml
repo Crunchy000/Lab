@@ -28,7 +28,7 @@ jobs:
 
   wasm:
     # The browser build (core/wasm): the verified sources compiled to wasm32,
-    # the rbox wasm container on it (WASI 0.1, and WASI 0.3 as a component),
+    # WASI 0.3 tasks on it (rbox, and a cooperative-threads task),
     # checked headless in Node.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -45,17 +45,9 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
-      - name: Build and smoke-test (WASI 0.1 and WASI 0.3 tasks)
+      - name: Build and smoke-test (WASI 0.3 tasks)
         run: ./build.sh
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.4'
-          cache: false
-      - name: Go containers (GOOS=wasip1) on the core, kubectl included
-        run: |
-          go/build.sh kubectl
-          node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
-      - name: In a browser (JSPI) - cooperative threads, and Go containers talking to each other
+      - name: In a browser (JSPI), cooperative threads
         run: |
           npm install --no-save --prefix /tmp/pw playwright@1.63.0
           /tmp/pw/node_modules/.bin/playwright install --with-deps chromium

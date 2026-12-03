@@ -1,6 +1,6 @@
 // The rbox page: rbox (uutils coreutils, a wasm32-wasip3 component) runs
 // natively, one instance per command, and the core answers its WASI 0.3 calls.
-import { loadCore } from "./rbox.js";
+import { loadCore } from "./core.js";
 import { compileP3, makeP3 } from "./p3.js";
 import { makeConsole, attachDisk, wireCommands, wireWipe } from "./term.js";
 

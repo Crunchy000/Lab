@@ -1,11 +1,10 @@
-// Containers talking to each other, in a real browser: several Go
-// containers alive at once on one core, each suspended in poll_oneoff while
-// another runs (WebAssembly JSPI, Chrome 137+). The pages in test/browser/
-// are served with web/ and check themselves; this opens each in headless
-// Chromium and fails unless it reaches its last line and the checks hold.
+// Tasks that need a real browser: cooperative threads, each a suspended
+// WebAssembly JSPI call (Chrome 137+). The pages in test/browser/ are served
+// with web/ and check themselves; this opens each in headless Chromium and
+// fails unless it reaches its last line and the checks hold.
 //
-// Usage: node test/browser.mjs        (needs `playwright`, and the Go wasm
-//        files from go/build.sh kubectl)
+// Usage: node test/browser.mjs        (needs `playwright`, and
+//        web/threads-p3.p3b from p3/threads/build.sh)
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { join, extname } from "node:path";
@@ -36,26 +35,10 @@ const checks = [
     "exec exit 134",
     "limit exit 0 spawned 63 threads, then: operation would block | joined 63",
   ]],
-  ["net.html", [
-    "JSPI: function function",
-    "server exit 0",
-    "client1 exit 0",
-    "hello /one from 127.0.0.1:8080",
-    "hello /two from 127.0.0.1:8080",
-    "connect: Connection refused",
-  ]],
-  ["kube.html", [
-    "Server Version: v1.34.0-miniapi",
-    "pod/web created",
-    "db     1/1     Running",
-    'pod "web" deleted',
-  ]],
 ];
 let bad = 0;
 for (const [page, want] of checks) {
   if (page === "threads.html" && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log("skip threads.html (no web/threads-p3.p3b)"); continue; }
-  if (page === "net.html" && !existsSync(join(here, "..", "web", "nettest-go.wasm"))) { console.log("skip net.html (no web/nettest-go.wasm)"); continue; }
-  if (page === "kube.html" && !existsSync(join(here, "..", "web", "kubectl.wasm"))) { console.log("skip kube.html (no web/kubectl.wasm)"); continue; }
   const p = await browser.newPage();
   p.on("pageerror", (e) => console.log("pageerror:", e.message));
   await p.goto(`http://localhost:${port}/${page}`);
@@ -69,4 +52,4 @@ for (const [page, want] of checks) {
 await browser.close();
 srv.close();
 if (bad) process.exit(1);
-console.log("browser containers: PASS");
+console.log("browser tasks: PASS");

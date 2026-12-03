@@ -1,7 +1,7 @@
 //! rbox: a busybox-style multicall binary from uutils coreutils, built for
-//! wasm32-wasip1. `rbox APPLET ARGS...` (or argv[0] = APPLET) runs one
-//! utility. Everything it does to the outside world goes through WASI
-//! imports, which the browser core answers.
+//! wasm32-wasip3 (see p3.sh). `rbox APPLET ARGS...` (or argv[0] = APPLET) runs one
+//! utility. Everything it does to the outside world goes through WASI 0.3
+//! imports, which the browser core answers. Each run is one task.
 
 use std::ffi::OsString;
 
