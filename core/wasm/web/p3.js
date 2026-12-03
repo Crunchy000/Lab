@@ -80,8 +80,10 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     try { return ra(0, 0, align, size) >>> 0; } finally { c.inAlloc = false; }
   };
 
-  // limits.timeMs: the task's wall-clock limit (checked at each call it makes
-  // into the core; a pure compute loop needs a worker to be cut off).
+  // limits.timeMs: a lambda task's wall-clock limit (checked at each call it
+  // makes into the core and at each refuel). limits.service: a long-running
+  // service task instead, with no time limit: fuel only makes it yield (run
+  // it with `spawn`, so the others get their turn).
   // Start a task in the core: its run and its files (the disk image
   // `disk`, if any), under the id (slot, generation) the core hands out.
   function begin(argv, stdin, limits = {}, disk = null) {
@@ -98,7 +100,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     const id = k.p3_begin();
     if (id === 0xffffffff) throw new Error("the core is hosting as many tasks as it can");
     const gen = k.p3_begin_gen();
-    if (limits.timeMs) k.p3_set_time_limit_ms(limits.timeMs);
+    if (limits.timeMs && !limits.service) k.p3_set_time_limit_ms(limits.timeMs);
     if (disk && disk.length) { scratchPut(disk); k.restore(); }
     // Thread 1 is the task's main thread; `storage` is its two context slots
     // (wasi-libc keeps the stack pointer and TLS base there).

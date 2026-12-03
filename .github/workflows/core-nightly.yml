@@ -94,6 +94,9 @@ jobs:
       - name: Threads (clone, futex) under the verified thread table
         run: guest/threads.sh
 
+      - name: Task classes - a lambda task per connection, wiped after each, beside a service task
+        run: guest/lambda.sh
+
       - name: UDP over the core's rings (verified ring arithmetic)
         run: guest/uring.sh
 

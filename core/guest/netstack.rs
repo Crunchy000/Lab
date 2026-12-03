@@ -94,7 +94,21 @@ pub struct NetStack {
     frags: Vec<FragSlot>,
     next_ip_id: u16,
     last_icmp_us: u64,
+    /// Lambda tasks' ports: the core listens for them, so connections wait
+    /// in the backlog while the task is stopped, wiped or reloaded.
+    lambdas: Vec<Lambda>,
 }
+
+/// A lambda task's port and the listening sockets the core keeps for it
+/// (owned by the task in the verified socket table, like any of its sockets).
+struct Lambda {
+    owner: u8,
+    port: u16,
+    backlog: Vec<usize>,
+}
+
+/// Listening sockets the core keeps per lambda port.
+const LAMBDA_BACKLOG: usize = 4;
 
 impl NetStack {
     pub fn new(dev: VirtioNet) -> NetStack {
@@ -110,6 +124,7 @@ impl NetStack {
             frags: Vec::new(),
             next_ip_id: 1,
             last_icmp_us: 0,
+            lambdas: Vec::new(),
         }
     }
 
@@ -308,16 +323,82 @@ impl NetStack {
         self.ports.release(port, owner);
     }
 
-    /// A process ended: it holds no port any more.
+    /// A process ended: it holds no port any more. A lambda task keeps its
+    /// port and the core's listening sockets for it, so connections that
+    /// arrive while it is wiped and reloaded wait for its next run.
     pub fn release_owner(&mut self, owner: u8) {
         self.ports.release_owner(owner);
-        // Every TCP socket the process still holds is dropped (the peer sees a reset).
+        let keep: Vec<usize> = self.lambdas.iter().filter(|l| l.owner == owner).flat_map(|l| l.backlog.iter().copied()).collect();
+        // Every other TCP socket the process still holds is dropped (the peer sees a reset).
         for i in 0..self.socks.len() {
-            if self.socks.tag(i).is_some_and(|t| t.owner == owner) {
+            if self.socks.tag(i).is_some_and(|t| t.owner == owner) && !keep.contains(&i) {
                 self.discard(i);
             }
         }
         self.udp.release_owner(owner);
+        let ports: Vec<u16> = self.lambdas.iter().filter(|l| l.owner == owner).map(|l| l.port).collect();
+        for port in ports {
+            self.ports.claim(port, owner, false, &[]);
+        }
+    }
+
+    // ------------------------------------------------------------ lambdas --
+
+    /// Listen on `port` for lambda task `owner`: the port is claimed for it
+    /// under the verified port table (its `net=` allow-list applies) and the
+    /// core keeps the listening sockets. True once listening (again: a no-op).
+    pub fn lambda_listen(&mut self, owner: u8, port: u16, allowed: Option<&[u16]>) -> bool {
+        if self.lambdas.iter().any(|l| l.owner == owner && l.port == port) {
+            return true;
+        }
+        if self.netd_for(owner).is_none() {
+            return false; // its TCP server has not started yet
+        }
+        if self.claim_port(port, owner, allowed) != Grant::Granted {
+            return false;
+        }
+        let mut backlog = Vec::new();
+        for _ in 0..LAMBDA_BACKLOG {
+            let Some(h) = self.tcp_new(owner) else { break };
+            if self.tcp(h, owner).listen(port).is_err() {
+                self.discard_for(h, owner);
+                break;
+            }
+            backlog.push(h);
+        }
+        if backlog.is_empty() {
+            self.release_port(port, owner);
+            return false;
+        }
+        self.lambdas.push(Lambda { owner, port, backlog });
+        true
+    }
+
+    /// A connection waiting for lambda task `owner`, if one has arrived: its
+    /// socket handle (the task's own), with a fresh listener in its place.
+    pub fn lambda_take(&mut self, owner: u8) -> Option<usize> {
+        self.poll();
+        let li = self.lambdas.iter().position(|l| l.owner == owner)?;
+        let (port, ready) = {
+            let l = self.lambdas.get(li)?;
+            let r = l.backlog.iter().position(|&h| {
+                self.socks.get(h, owner).is_some_and(|s| matches!(s.state, State::Established | State::CloseWait))
+            });
+            (l.port, r?)
+        };
+        let fresh = self.tcp_new(owner).filter(|&n| {
+            let ok = self.tcp(n, owner).listen(port).is_ok();
+            if !ok {
+                self.discard_for(n, owner);
+            }
+            ok
+        });
+        let l = self.lambdas.get_mut(li)?;
+        let h = match fresh {
+            Some(n) => core::mem::replace(l.backlog.get_mut(ready)?, n),
+            None => take(&mut l.backlog, ready)?,
+        };
+        Some(h)
     }
 
     // ------------------------------------------------------------- UDP ----

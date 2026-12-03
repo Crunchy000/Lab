@@ -716,6 +716,27 @@ connections at once, and is refused when it offers only `h2`. With
 pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
 
+## Task classes: lambda and service (`guest/lambda.sh`)
+
+A process is one of two classes, on the same task model (own page tables,
+any core of the pool, its own TCP ports and `netd`):
+
+* **Service** (the default): a long-running container, as above. It keeps
+  its state, its sockets and its files until it exits or is restarted.
+* **Lambda** (`lambda=PORT` on its command line): the core claims the port
+  for it (its `net=` allow-list applies) and keeps the listening sockets.
+  When a connection arrives the core starts the task with that connection
+  on descriptor 3 (`linux/lambda`). When the task exits, or crashes, its
+  memory goes back to the verified chunk table and is wiped, its files and
+  sockets are dropped, and a fresh copy is loaded to wait for the next
+  connection. Connections that arrive meanwhile wait in the core's backlog.
+  One connection at a time per lambda process.
+
+`guest/lambda.sh` runs one of each, each with its own `netd`: every lambda
+answer comes from a fresh copy (its static counter is 1 and it sees no file
+an earlier run wrote), for connections in a row, at once, and after a
+crash, while the service's request counter keeps growing.
+
 ## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
 
 The core no longer contains a TCP stack. TCP runs in `netd`, a normal process

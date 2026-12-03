@@ -29,6 +29,16 @@ try {
   const many = await Promise.all([1, 2, 3].map(() => t.exec(["threads"], new Uint8Array(), { timeMs: 5000 })));
   log("three at once", many.map((x) => x.code).join(","), many.every((x) => d.decode(x.stdout).includes("total 1998000")) ? "all correct" : "WRONG");
 
+  // A service task: no time limit, so the same spin is never stopped or
+  // killed; fuel makes it yield, so lambda tasks beside it still finish.
+  const sv = await workerTasks(core, await get("threads-p3.p3b"), { limits: { timeMs: 300 }, graceMs: 200 });
+  let svDone = false;
+  sv.exec(["threads", "spin"], new Uint8Array(), { service: true }).then(() => { svDone = true; }, () => { svDone = true; });
+  const beside = await Promise.all([1, 2].map(() => sv.exec(["threads"], new Uint8Array(), { timeMs: 5000 })));
+  await new Promise((r) => setTimeout(r, 1000));
+  log("service: spin", svDone ? "ended" : "still running after 1 s", "| beside it", beside.map((x) => x.code).join(","), beside.every((x) => d.decode(x.stdout).includes("total 1998000")) ? "correct" : "WRONG");
+  sv.terminate();
+
   const nf = await workerTasks(core, await get("threads-nofuel.p3b"), { limits: { timeMs: 300 }, graceMs: 200 });
   t0 = performance.now();
   const k = await nf.exec(["threads", "spin"]);

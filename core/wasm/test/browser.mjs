@@ -34,6 +34,7 @@ const checks = [
   ["tasks.html", [
     "fuel: spin exit 134 not killed time limit",
     "fuel: a task beside it finished while it spun",
+    "service: spin still running after 1 s | beside it 0,0 correct",
     "no fuel: spin exit 137 killed",
     "no fuel: next exit 0 correct",
     "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",

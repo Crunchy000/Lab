@@ -56,6 +56,13 @@ export async function makeHost(coreModule, comp) {
   };
 }
 
+// Two classes of task. A lambda task (the default) runs one request under a
+// time limit and ends. A service task (`limits: { service: true }`) is long
+// running: no time limit and no kill, while fuel makes it yield so the
+// tasks beside it keep running; it ends when it exits (or the worker is
+// terminated). Both have their own memory under the same memory maximum
+// and their own slot in the core's verified task table.
+
 // A task runner in this thread, holding one disk image across tasks.
 export async function makeTasks(coreBytes, comp, { limits = DEFAULT_LIMITS, jspi = false } = {}) {
   const mod = coreBytes instanceof WebAssembly.Module ? coreBytes : await WebAssembly.compile(coreBytes);
@@ -109,7 +116,8 @@ export async function workerTasks(coreBytes, bundleBytes, { limits = DEFAULT_LIM
     if (!worker) start();
     await ready;
     let timer;
-    const timeout = new Promise((res) => { timer = setTimeout(() => res(null), timeMs + graceMs); });
+    // A service task has no time limit: nothing kills the worker for it.
+    const timeout = Number.isFinite(timeMs) ? new Promise((res) => { timer = setTimeout(() => res(null), timeMs + graceMs); }) : new Promise(() => {});
     const r = await Promise.race([call(msg), timeout]);
     clearTimeout(timer);
     if (r === null) {
@@ -123,7 +131,7 @@ export async function workerTasks(coreBytes, bundleBytes, { limits = DEFAULT_LIM
   const self = {
     disk: null,
     async exec(argv, stdin = new Uint8Array(), lim = limits) {
-      const r = await send({ op: "run", argv, stdin, disk: self.disk, limits: lim }, lim.timeMs ?? limits.timeMs);
+      const r = await send({ op: "run", argv, stdin, disk: self.disk, limits: lim }, lim.service ? Infinity : lim.timeMs ?? limits.timeMs);
       self.disk = r.disk;
       return r;
     },

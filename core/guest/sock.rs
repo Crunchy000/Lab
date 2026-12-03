@@ -170,6 +170,12 @@ impl Fds {
         policy::fd_index(fd.checked_sub(3)?, self.table.len())
     }
 
+    /// A connection the core accepted for this process (a lambda task's):
+    /// its socket `h` becomes the next descriptor (3 in a fresh process).
+    pub fn adopt_stream(&mut self, h: usize) -> i64 {
+        self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, false)
+    }
+
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
         // The verified table gives the lowest free slot, appends only below
         // its cap and never overwrites a live descriptor.

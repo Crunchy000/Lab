@@ -774,6 +774,12 @@ struct Process {
     /// Ending (restart or exit), waiting for its threads on other cores to
     /// come off them before its memory is wiped or released.
     ending: Option<End>,
+    /// A lambda task (`lambda=PORT`): the core listens on its port, starts it
+    /// for one connection (descriptor 3), and wipes and reloads it when it
+    /// exits. `held` is its loaded first thread, waiting for a connection.
+    lambda: Option<u16>,
+    held: Option<Ctx>,
+    served: u64,
     done: bool,
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
@@ -950,6 +956,7 @@ impl Core {
     fn finish(&mut self, k: usize, end: End) {
         match end {
             End::Restart(why) => self.restart(k, why),
+            End::Exit(0) if self.procs.get(k).is_some_and(|p| p.lambda.is_some()) => self.recycle(k),
             End::Exit(0) => {
                 let tag = self.tag(k);
                 self.chunks.release_owner(k as u8);
@@ -1013,6 +1020,47 @@ impl Core {
         self.reload(k);
     }
 
+    /// A lambda task served its connection and exited: everything of that
+    /// run goes (files, sockets, memory, wiped through the verified chunk
+    /// table), and a fresh copy is loaded to wait for the next connection.
+    fn recycle(&mut self, k: usize) {
+        let Some(p) = self.procs.get_mut(k) else { return };
+        p.served = p.served.saturating_add(1);
+        p.proc.teardown(&mut self.net);
+        p.proc = linux::Proc::stopped(k as u8);
+        self.chunks.release_owner(k as u8);
+        self.reload(k);
+    }
+
+    /// Start every lambda task that is waiting and has a connection.
+    fn start_lambdas(&mut self) {
+        for k in 0..self.procs.len() {
+            let Some(p) = self.procs.get(k) else { continue };
+            let (Some(port), true) = (p.lambda, p.held.is_some()) else { continue };
+            if p.done || p.ending.is_some() || p.heap_wait {
+                continue;
+            }
+            let Some(n) = self.net.as_mut() else { return };
+            let allowed = p.proc.allowed_ports();
+            if !n.lambda_listen(k as u8, port, allowed) {
+                continue;
+            }
+            let Some(h) = n.lambda_take(k as u8) else { continue };
+            let Some(p) = self.procs.get_mut(k) else { continue };
+            if p.proc.adopt_stream(h) != 3 {
+                // Never in a fresh process; drop the connection rather than misnumber it.
+                if let Some(n) = self.net.as_mut() {
+                    n.discard_for(h, k as u8);
+                }
+                continue;
+            }
+            let Some(c) = p.held.take() else { continue };
+            if !self.first_thread(k, c) {
+                println!("FAIL  core: lambda process {k} has no free thread slot");
+            }
+        }
+    }
+
     /// Restart the containers waiting for their reserve segment, if it is
     /// empty now.
     fn retry_heap_waits(&mut self) {
@@ -1066,6 +1114,12 @@ impl Core {
             loaded
         };
         let started = match loaded {
+            Some((c, proc)) if p.lambda.is_some() => {
+                // A lambda waits for its next connection.
+                p.proc = proc;
+                p.held = Some(c);
+                true
+            }
             Some((c, proc)) => {
                 p.proc = proc;
                 let ok = self.first_thread(k, c);
@@ -1419,12 +1473,22 @@ extern "C" fn guest_main() -> ! {
             last_fault: String::new(),
             pid: 0,
             ending: None,
+            lambda: None,
+            held: None,
+            served: 0,
             done: false,
             heap_wait: false,
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });
-        if !core.first_thread(k, c) {
+        let lambda = core.procs.get(k).and_then(|p| p.proc.arg("lambda")?.parse::<u16>().ok());
+        if let Some(port) = lambda {
+            if let Some(p) = core.procs.get_mut(k) {
+                p.lambda = Some(port);
+                p.held = Some(c);
+            }
+            println!("ok    lambda: process {k} is a lambda task on port {port}: started per connection, wiped after each");
+        } else if !core.first_thread(k, c) {
             fatal("no thread slot for a process");
         }
         if is_netd {
@@ -1489,6 +1553,9 @@ fn run(c: usize) -> ! {
     loop {
         if g.procs.iter().any(|p| p.heap_wait) {
             g.retry_heap_waits();
+        }
+        if g.procs.iter().any(|p| p.held.is_some()) {
+            g.start_lambdas();
         }
         let Some(i) = g.pick(c, cur) else {
             g.unlocked(|| {

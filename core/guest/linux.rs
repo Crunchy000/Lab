@@ -111,6 +111,11 @@ impl Proc {
         self.fds.allowed_ports()
     }
 
+    /// Give this process the connection `h` the core accepted for it.
+    pub fn adopt_stream(&mut self, h: usize) -> i64 {
+        self.fds.adopt_stream(h)
+    }
+
     pub fn arg(&self, name: &str) -> Option<&str> {
         self.args.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='))
     }
