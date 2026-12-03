@@ -12,7 +12,10 @@
 //! Isolation of a container from the core comes from the wasm engine (each
 //! instance has its own linear memory). There is no CPU interpreter.
 //!
-//! Unverified glue: `machine.rs` (the disk and the clock) and `wasi.rs`.
+//! Unverified glue: `machine.rs` (the disk and the clock), `wasi.rs` (the
+//! WASI 0.1 host) and `p3.rs` (the WASI 0.3 host: the component model's
+//! canonical ABI, streams, futures, waitables, and wasi:cli, clocks, random,
+//! filesystem).
 
 #![allow(dead_code, unused_imports, unused_variables)]
 // The unverified glue (`machine.rs`, `wasi.rs`) must not be able to panic: no
@@ -48,4 +51,5 @@ pub mod sys;
 
 pub mod machine;
 pub mod net;
+pub mod p3;
 pub mod wasi;

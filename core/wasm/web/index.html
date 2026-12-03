@@ -14,13 +14,13 @@
 <main class="band">
   <div class="top"><span class="crumb">Lab / core / wasm</span></div>
   <h1>A Rust container, native WebAssembly, on a verified core</h1>
-  <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to WebAssembly and run natively by your browser. It has no kernel of its own: every system call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a fresh sandboxed instance. Nothing is emulated.</p>
+  <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to a WASI 0.3 component and run natively by your browser. It has no kernel of its own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. Nothing is emulated.</p>
   <div class="grid">
     <section class="win" aria-label="rbox terminal">
-      <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>rbox</b> — wasm32-wasip1 — /</span><span class="badge">WASI → verified core</span></div>
+      <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>rbox</b> — wasm32-wasip3 — /</span><span class="badge">WASI 0.3 → verified core</span></div>
       <div class="tabs" aria-hidden="true"><span class="tab on">sh</span><span class="tab">disk: this browser</span></div>
       <div class="body"><div id="term"></div></div>
-      <div class="statusbar"><span id="st-main"><b>loading</b></span><span id="st-size">core + rbox ≈ 2.2 MB</span><span id="st-files">files: –</span></div>
+      <div class="statusbar"><span id="st-main"><b>loading</b></span><span id="st-size">core + rbox ≈ 2.3 MB</span><span id="st-files">files: –</span></div>
     </section>
     <div class="side">
       <div class="panel">
@@ -33,7 +33,8 @@
           <li><span class="tag t">Sandbox</span><span>WebAssembly: rbox has its own memory and cannot name the core's</span></li>
           <li><span class="tag v">Verified</span><span>every pointer and length rbox hands the core is checked before a byte is copied</span></li>
           <li><span class="tag v">Verified</span><span>file store: byte, file-size and entry limits always hold</span></li>
-          <li><span class="tag t">Trusted</span><span>the WASI host glue and this page's JavaScript</span></li>
+          <li><span class="tag t">Engine</span><span>memory budget: 64 MiB, written into rbox's memory limit, so growth past it fails</span></li>
+          <li><span class="tag t">Trusted</span><span>the WASI 0.3 host glue (canonical ABI, handles, streams) and this page's JavaScript</span></li>
         </ul>
       </div>
     </div>

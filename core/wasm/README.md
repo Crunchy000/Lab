@@ -4,7 +4,7 @@ The verified isolation core's pointer checks and file store, built for
 WebAssembly and used as the system-call host of wasm containers in a web page.
 
 ```sh
-./build.sh          # build box/ (wasm32-wasip1) and the core, then the headless check
+./build.sh          # build rbox (wasm32-wasip1 and wasm32-wasip3), p3/plan and the core, then the headless checks
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
@@ -53,6 +53,55 @@ Checked by `test/rbox.mjs` (22 command lines: files, directories, pipes,
 redirects, cp, mv, rm, base64, factor, date, error paths; plus bad-pointer
 cases that must get EFAULT from the verified check). CI runs it (`wasm` job
 in `core.yml`).
+
+## WASI 0.3 tasks (the main line)
+
+The page now runs rbox built for **WASI 0.3** (`wasm32-wasip3`, a
+component) as short, lambda-style tasks: a command starts, computes inside a
+fixed memory budget, reads stdin and files, writes stdout, and exits. The
+WASI 0.1 host above stays for the Go containers (Go has no p3 target).
+
+```
+  box/p3.sh            rbox -> wasm32-wasip3 component (nightly Rust; uucore and getrandom patched for p3)
+  p3/plan              component -> bundle: its core modules + its own wiring as JSON (build time)
+  web/p3.js            instantiates the modules in order; every `canon` function calls the core
+  src/p3.rs            the canonical ABI (handles, streams, futures, waitable sets, subtasks)
+                       and wasi:cli, clocks, random, filesystem, behind the verified checks
+```
+
+* **Why a bundle.** Browsers run core wasm, not components. `p3/plan`
+  reads the component with `wasmparser` and writes its instantiation recipe
+  flat (which core instance gets which imports; which imports are canon
+  built-ins or lowered WASI functions). It decides nothing about what a task
+  may do. One component level with a `wasi:cli/run` export is supported,
+  which is what Rust's `wasm32-wasip3` produces.
+* **Versions.** rbox imports the `@0.3.0` interfaces; the host matches any
+  `0.3.x`. WASI 0.3.1 (August 2026) added component-model features
+  (`map<K, V>`, annotations), not new calls in cli, clocks, random or
+  filesystem.
+* **Verified checks.** Every return area, string, list and stream buffer a
+  task passes or receives goes through `sys::read_user` / `write_user`
+  (`GuestMem`, shared with the WASI 0.1 host); file data through the
+  verified `files::Store`. A bad pointer stops the task, never the core.
+* **One thread.** p3 is cooperative (no threads, no preemption). The host
+  end of every stream finishes a copy at once, so a task only ever waits for
+  a clock: `waitable-set.wait` returns "not yet" and the page sleeps
+  (synchronously, or suspended with JSPI in `spawn`).
+* **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes
+  a maximum into the task's memory, so the wasm engine itself fails
+  `memory.grow` past it and the task sees its own out-of-memory error
+  (`sort` on more input than fits prints `sort: out of memory`). In the core:
+  at most 4096 handles and 16 MiB each of stdout and stderr. Time: a
+  wall-clock limit (10 s by default), checked at every call the task makes
+  into the core; a pure compute loop that makes no calls needs a worker to be
+  cut off (not built).
+* **Not yet:** `wasi:sockets` (would map onto `net.rs`), streams or futures
+  with both ends inside a task, `future.new`/`future.write`, and resources a
+  task exports. These stop the task with a message.
+* **Checked by** `test/p3.mjs`: 24 command lines, the limits, and bad
+  pointers into p3 calls (return area past the end, wrapping, a stream
+  buffer past the end, a wrong handle kind). The wasm panic audit and the
+  clippy lints cover `src/p3.rs` like the rest of the glue.
 
 ## Go containers (GOOS=wasip1)
 
@@ -131,5 +180,10 @@ WebSocket bridge behind the same calls; it is not built.)
 | `go/` | Go containers: hello and kubectl for wasip1, build script, patches |
 | `test/go.mjs` | Headless check of the Go containers |
 | `src/net.rs` | **Trusted**: the in-memory sockets |
+| `src/p3.rs` | **Trusted**: the core as WASI 0.3 host (canonical ABI, handles, streams, WASI) |
+| `box/p3.sh` | rbox for `wasm32-wasip3` (pinned nightly, two dependency patches) |
+| `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
+| `web/p3.js` | Runs a bundle: instantiation, canon functions into the core, the shell |
+| `test/p3.mjs` | Headless check of the WASI 0.3 tasks |
 | `go/overlay/`, `go/nettest/`, `go/miniapi/` | Go `net` overlay for the core's sockets; socket test program; a tiny API server |
 | `test/browser.mjs`, `test/browser/` | Several containers at once, in headless Chromium |
