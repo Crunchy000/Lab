@@ -56,7 +56,7 @@ try {
     recs.sched = { killed: false }; recs.cm = { killed: false };
     sched.spawn(["kube-scheduler", "--kubeconfig=kubeconfig", "--leader-elect=false", "--v=2"], new Uint8Array(), { ip: "10.0.0.4", rec: recs.sched }).then(exitLog("scheduler"));
     cm.spawn(["kube-controller-manager", "--kubeconfig=kubeconfig", "--leader-elect=false", "--use-service-account-credentials=false",
-      "--service-account-private-key-file=sa.key", "--controllers=deployment-controller,replicaset-controller,endpointslice-controller,endpoint-controller,namespace-controller,serviceaccount-controller,serviceaccount-token-controller,garbage-collector-controller", "--v=2"], new Uint8Array(), { ip: "10.0.0.5", rec: recs.cm }).then(exitLog("controller-manager"));
+      "--service-account-private-key-file=sa.key", "--controllers=deployment-controller,replicaset-controller,endpointslice-controller,namespace-controller,serviceaccount-controller,serviceaccount-token-controller,garbage-collector-controller", "--v=2"], new Uint8Array(), { ip: "10.0.0.5", rec: recs.cm }).then(exitLog("controller-manager"));
     for (const [n, b] of [["scheduler", sched], ["controller-manager", cm]]) recs[n] = b;
     const t2 = performance.now();
     for (let i = 0; i < 8; i++) {

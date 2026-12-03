@@ -1,11 +1,11 @@
 module etcdlite
 
-go 1.24
+go 1.24.0
 
 require (
 	github.com/k3s-io/kine v1.14.2
 	github.com/sirupsen/logrus v1.9.3
-	google.golang.org/grpc v1.75.1
+	google.golang.org/grpc v1.79.3
 )
 
 require (
@@ -22,13 +22,13 @@ require (
 	go.etcd.io/etcd/client/v3 v3.6.4 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.27.0 // indirect
-	golang.org/x/net v0.43.0 // indirect
-	golang.org/x/sys v0.35.0 // indirect
-	golang.org/x/text v0.28.0 // indirect
+	golang.org/x/net v0.48.0 // indirect
+	golang.org/x/sys v0.39.0 // indirect
+	golang.org/x/text v0.32.0 // indirect
 	golang.org/x/time v0.12.0 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20250707201910-8d1bb00bc6a7 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20250707201910-8d1bb00bc6a7 // indirect
-	google.golang.org/protobuf v1.36.8 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20251202230838-ff82c1b0f217 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20251202230838-ff82c1b0f217 // indirect
+	google.golang.org/protobuf v1.36.10 // indirect
 	k8s.io/apimachinery v0.30.11 // indirect
 	k8s.io/client-go v0.30.11 // indirect
 	k8s.io/klog/v2 v2.130.1 // indirect

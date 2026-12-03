@@ -241,7 +241,7 @@ export async function loadCore(bytes, t0 = performance.now()) {
   const wakeAll = () => { for (const w of [...waiters]) w(); waiters.clear(); };
   let k = null; // the core's exports, once instantiated
   const dec = new TextDecoder();
-  const core = { exports: null, guestHost, nowMs };
+  const core = { exports: null, guestHost, nowMs, wakeAll, waiters };
 
   // What a privileged container (the demo's kubelet) can ask of the page: keep
   // an image (a wasm module) under its digest, start a container from it,
@@ -296,6 +296,11 @@ export async function loadCore(bytes, t0 = performance.now()) {
         wakeAll();
       });
       return rec.cid;
+    },
+    container_state: (cid) => {
+      const rec = runtime.byCid.get(cid);
+      if (!rec) return -2;
+      return rec.done ? (rec.result?.code ?? 0) : -1;
     },
     container_kill: (cid) => {
       const rec = runtime.byCid.get(cid);

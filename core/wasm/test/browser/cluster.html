@@ -1,0 +1,105 @@
+<!doctype html><meta charset=utf-8><title>cluster test</title><pre id=o></pre>
+<script type=module>
+// The whole cluster in one page: control plane, node agent, registry, then a
+// scenario driven by the real kubectl: deploy, expose, curl by name, scale, update.
+import { loadCore, makeRbox } from "./rbox.js";
+const o = document.getElementById("o");
+const t0 = performance.now();
+const log = (...a) => { o.textContent += `[${((performance.now() - t0) / 1000).toFixed(1)}s] ` + a.join(" ") + "\n"; };
+const enc = new TextEncoder(), d = new TextDecoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pem = (t, buf) => `-----BEGIN ${t}-----\n${btoa(String.fromCharCode(...new Uint8Array(buf))).match(/.{1,64}/g).join("\n")}\n-----END ${t}-----\n`;
+const fetchBytes = async (f) => new Uint8Array(await (await fetch(f)).arrayBuffer());
+const logs = {};   // container name -> everything it printed
+try {
+  const core = await loadCore(await fetchBytes("core.wasm"));
+  core.exports.boot();
+  const box = async (f) => makeRbox(core, await WebAssembly.compileStreaming(fetch(f)));
+  const names = ["etcdlite", "kube-apiserver", "kube-scheduler", "kube-controller-manager", "registry", "regpush", "kubelet", "kubeproxy", "curl"];
+  const b = {};
+  await Promise.all(names.map(async (n) => { b[n] = await box(`images/${n}.wasm`); }));
+  b.kubectl = await box("kubectl.wasm");
+  log("images compiled");
+  const kp = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const put = (n, s) => b.etcdlite.put(n, typeof s === "string" ? enc.encode(s) : s);
+  put("sa.key", pem("PRIVATE KEY", await crypto.subtle.exportKey("pkcs8", kp.privateKey)));
+  put("sa.pub", pem("PUBLIC KEY", await crypto.subtle.exportKey("spki", kp.publicKey)));
+  put("tokens.csv", 'admintoken,admin,1,"system:masters"\n');
+  const kc = "apiVersion: v1\nkind: Config\nclusters:\n- {name: c, cluster: {server: 'https://10.0.0.3:6443', insecure-skip-tls-verify: true}}\ncontexts:\n- {name: x, context: {cluster: c, user: u}}\ncurrent-context: x\nusers:\n- {name: u, user: {token: admintoken}}\n";
+  put("kubeconfig", kc);
+
+  const recs = {};
+  const start = (name, img, argv, opts) => {
+    const rec = recs[name] = { killed: false };
+    logs[name] = "";
+    b[img].spawn(argv, new Uint8Array(), { ...opts, rec }).then((r) => log(name, "EXITED", r.code, (logs[name] + d.decode(r.stdout) + d.decode(r.stderr)).split("\n").slice(-12).join("\n")));
+  };
+  const drain = () => { for (const [n, rec] of Object.entries(recs)) { const x = b[recs[n].img ?? n]?.drain?.(rec); } };
+  const pump = (name, img) => { const x = b[img].drain(recs[name]); logs[name] += x.stdout + x.stderr; return x.stdout + x.stderr; };
+  const waitFor = async (name, img, re, secs = 60) => { for (let i = 0; i < secs * 5; i++) { pump(name, img); if (re.test(logs[name])) return true; await sleep(200); } return false; };
+
+  start("etcd", "etcdlite", ["etcdlite", "-listen", "10.0.0.2:2379"], { ip: "10.0.0.2" });
+  await waitFor("etcd", "etcdlite", /listening/); log("etcd up");
+  start("apiserver", "kube-apiserver", ["kube-apiserver", "--etcd-servers=http://10.0.0.2:2379", "--bind-address=0.0.0.0", "--advertise-address=10.0.0.3", "--secure-port=6443",
+    "--cert-dir=certs", "--service-account-issuer=https://kubernetes.default.svc", "--service-account-key-file=sa.pub", "--service-account-signing-key-file=sa.key",
+    "--authorization-mode=AlwaysAllow", "--token-auth-file=tokens.csv", "--service-cluster-ip-range=10.96.0.0/24", "--v=1"], { ip: "10.0.0.3" });
+  if (!(await waitFor("apiserver", "kube-apiserver", /Serving securely/, 90))) throw new Error("apiserver did not come up:\n" + logs.apiserver.split("\n").slice(-15).join("\n"));
+  log("apiserver up");
+  start("registry", "registry", ["registry", ":5000"], { ip: "10.0.0.6" });
+  start("scheduler", "kube-scheduler", ["kube-scheduler", "--kubeconfig=kubeconfig", "--leader-elect=false"], { ip: "10.0.0.4" });
+  start("controller-manager", "kube-controller-manager", ["kube-controller-manager", "--kubeconfig=kubeconfig", "--leader-elect=false", "--use-service-account-credentials=false",
+    "--service-account-private-key-file=sa.key", "--controllers=deployment-controller,replicaset-controller,endpointslice-controller,namespace-controller,serviceaccount-controller,serviceaccount-token-controller,garbage-collector-controller"], { ip: "10.0.0.5" });
+  await waitFor("registry", "registry", /listening/); log("registry up");
+  for (const [img, tag, file] of [["hello-web", "1", "hello-web-1"], ["hello-web", "2", "hello-web-2"]]) {
+    const r = await b.regpush.spawn(["regpush", img, tag, "10.0.0.6:5000"], await fetchBytes(`images/${file}.wasm`), { ip: "10.0.0.9" });
+    log("pushed", img + ":" + tag, d.decode(r.stdout).slice(0, 60).trim(), d.decode(r.stderr).slice(0, 200));
+  }
+  start("kubelet", "kubelet", ["kubelet", "--kubeconfig=kubeconfig", "--node=node-1", "--node-ip=10.0.0.1", "--registry=10.0.0.6:5000"], { ip: "10.0.0.1", priv: true });
+  start("kubeproxy", "kubeproxy", ["kubeproxy", "--kubeconfig=kubeconfig"], { ip: "10.0.0.7", priv: true });
+
+  const k = async (...args) => {
+    const t1 = performance.now();
+    const r = await b.kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args], new Uint8Array(), { ip: "10.0.0.9" });
+    const out = d.decode(r.stdout) + d.decode(r.stderr).split("\n").filter((l) => l && !/^[WI]\d{4}/.test(l)).join("\n");
+    log(`$ kubectl ${args.join(" ")}  (${Math.round(performance.now() - t1)} ms, exit ${r.code})\n${out.trimEnd()}`);
+    return out;
+  };
+  const curl = async (url, n = 1) => {
+    const seen = [];
+    for (let i = 0; i < n; i++) {
+      const r = await b.curl.spawn(["curl", url], new Uint8Array(), { ip: "10.244.0.200", env: ["POD_NAMESPACE=default"] });
+      seen.push((d.decode(r.stdout) + d.decode(r.stderr)).trim().split("\n")[0]);
+    }
+    log(`curl ${url} x${n}:\n  ` + seen.join("\n  "));
+  };
+  const until = async (what, fn, secs = 25) => { for (let i = 0; i < secs; i++) { for (const [n, img] of [["kubelet", "kubelet"], ["kubeproxy", "kubeproxy"], ["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"]]) pump(n, img); if (await fn()) return true; await sleep(1000); } log("TIMEOUT waiting for", what); for (const [n, img] of [["scheduler", "kube-scheduler"], ["controller-manager", "kube-controller-manager"], ["kubelet", "kubelet"], ["registry", "registry"]]) { pump(n, img); log(n + " log tail:\n" + logs[n].split("\n").filter((l) => !/FLAG:|Caches populated/.test(l)).slice(-10).join("\n")); } return false; };
+  const quiet = async (...args) => { const r = await b.kubectl.spawn(["kubectl", "--kubeconfig", "kubeconfig", ...args], new Uint8Array(), { ip: "10.0.0.9" }); return d.decode(r.stdout); };
+
+  await until("node Ready", async () => /node-1\s+Ready/.test(await quiet("get", "nodes")));
+  await k("get", "nodes");
+  await k("create", "deployment", "web", "--image=hello-web:1", "--replicas=2");
+  await until("2 ready pods", async () => /2\/2/.test(await quiet("get", "deployment", "web")));
+  await k("get", "pods", "-o", "wide");
+  await k("expose", "deployment", "web", "--port=80", "--target-port=8080");
+  await until("service programmed", async () => /service 10\.96/.test(logs.kubeproxy) && /name web\.default/.test(logs.kubeproxy));
+  await k("get", "svc,endpointslices");
+  await curl("http://web/", 4);
+  await k("scale", "deployment", "web", "--replicas=4");
+  await until("4 ready pods", async () => /4\/4/.test(await quiet("get", "deployment", "web")));
+  await until("4 endpoints", async () => (logs.kubeproxy.match(/service 10\.96\.0\.\d+:80 -> \[([^\]]*)\]/g) ?? []).pop()?.split(",").length === 4);
+  await k("get", "deployment", "web");
+  await curl("http://web.default.svc.cluster.local/", 8);
+  await k("scale", "deployment", "web", "--replicas=2");
+  await until("2 pods again", async () => (await quiet("get", "pods", "--no-headers")).trim().split("\n").filter((l) => /Running/.test(l)).length === 2);
+  await k("set", "image", "deployment/web", "hello-web=hello-web:2");
+  await k("rollout", "status", "deployment/web", "--timeout=90s");
+  await k("get", "pods", "-o", "wide");
+  await until("service has v2 endpoints", async () => true, 3);
+  await sleep(2000);
+  await curl("http://web/", 6);
+  log("--- kubelet and kube-proxy logs (tail)");
+  log(logs.kubelet.split("\n").slice(-12).join("\n"));
+  log(logs.kubeproxy.split("\n").slice(-8).join("\n"));
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

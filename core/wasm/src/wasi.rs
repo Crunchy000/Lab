@@ -904,6 +904,7 @@ extern "C" {
     /// minus an errno.
     fn container_spawn(json: *const u8, len: u32) -> i32;
     fn container_kill(id: u32) -> i32;
+    fn container_state(id: u32) -> i32;
 }
 
 /// Hand JS a module to keep under `digest`; ENOENT from `net_spawn` later
@@ -937,6 +938,17 @@ pub extern "C" fn net_spawn(json: u32, len: u32, id_out: u32) -> i32 {
         return id.saturating_neg();
     }
     if wr32(id_out, id as u32) { SUCCESS } else { EFAULT }
+}
+
+/// A container's state: -1 still running, -2 no such container, otherwise
+/// its exit code. Written to `out`.
+#[no_mangle]
+pub extern "C" fn net_state(id: u32, out: u32) -> i32 {
+    if !privileged() {
+        return EPERM;
+    }
+    let s = unsafe { container_state(id) };
+    if wr32(out, s as u32) { SUCCESS } else { EFAULT }
 }
 
 #[no_mangle]
