@@ -53,11 +53,20 @@ const con = makeConsole(termEl, key);
 const prompt = () => con.write("\x1b[38;5;208mrbox\x1b[0m:/$ ");
 con.write("\x1b[2mloading the core and rbox…\x1b[0m\r\n");
 
+// Every file on the disk (paths from the root), from `ls -R1p /`: a header
+// per directory ("/notes:"), then its entries, directories ending in "/".
 async function files() {
   try {
-    const r = await sh.exec(["ls", "-R"]);
-    const n = new TextDecoder().decode(r.stdout).split("\n").filter((l) => l && !l.endsWith(":")).length;
-    st("st-files", [tx(`files: ${n}`)]);
+    const r = await sh.exec(["ls", "-R1p", "/"]);
+    const list = [];
+    let dir = "";
+    for (const l of new TextDecoder().decode(r.stdout).split("\n")) {
+      if (!l) continue;
+      if (l.endsWith(":")) { dir = l.slice(0, -1).replace(/^\/+/, ""); continue; }
+      if (!l.endsWith("/")) list.push(dir ? `${dir}/${l}` : l);
+    }
+    st("st-files", [tx(`files: ${list.length}`)]);
+    fillPicker(list.sort());
   } catch {}
 }
 
@@ -142,6 +151,38 @@ print(sys.version.split()[0], [fib(i) for i in range(12)])
 print(json.dumps({"files": __import__("os").listdir("/")}))
 `;
 const edName = document.getElementById("ed-name");
+const edFiles = document.getElementById("ed-files");
+// The file picker: the disk's files, the open one selected.
+function fillPicker(list) {
+  const cur = cleanName();
+  edFiles.replaceChildren(new Option(list.length ? "open a file from the disk…" : "no files on the disk yet", ""), ...list.map((f) => new Option(f, f, false, f === cur)));
+  edFiles.append(new Option("+ new file", "\u0000new"));
+}
+edFiles.addEventListener("change", async () => {
+  const f = edFiles.value;
+  if (!f) return;
+  if (edDirty && !confirmDiscard(f)) { edFiles.value = cleanName(); return; }
+  if (f === "\u0000new") {
+    edFiles.value = "";
+    edName.value = "";
+    if (ed) { ed.set("", "text"); edDirty = false; }
+    edStatus("new file: type its name (.py or .rb), then Save");
+    edName.focus();
+    return;
+  }
+  if (!ready || busy) { edStatus("busy: try again in a moment"); return; }
+  busy = true;
+  try { await editFile(f); } finally { busy = false; }
+});
+// Unsaved changes: keep them unless the user picks again within 3 s.
+let discardFor = null, discardAt = 0;
+function confirmDiscard(f) {
+  const now = performance.now();
+  if (discardFor === f && now - discardAt < 3000) { discardFor = null; return true; }
+  discardFor = f; discardAt = now;
+  edStatus(`${cleanName()} has unsaved changes: Save, or pick again to discard them`);
+  return false;
+}
 let ed = null, edDirty = false;
 const langOf = (f) => (/\.py$/.test(f) ? "python" : /\.rb$/.test(f) ? "ruby" : "text");
 const edStatus = (t) => { document.getElementById("ed-st").textContent = t; };
@@ -157,7 +198,8 @@ async function saveFile() {
     if (sh.disk !== saved) { saved = sh.disk; diskPut(saved ?? new Uint8Array()); }
     edDirty = false;
     edStatus(`saved ${f} · ${ed.text.length} bytes`);
-    files();
+    await files();
+    edFiles.value = f;
     return f;
   } finally { busy = false; }
 }
@@ -176,6 +218,7 @@ async function editFile(f) {
   const r = await sh.exec(["cat", f]);
   const text = r.code ? "" : new TextDecoder().decode(r.stdout);
   edName.value = f;
+  if ([...edFiles.options].some((o) => o.value === f)) edFiles.value = f;
   ed.set(text, langOf(f));
   edDirty = false;
   edStatus(r.code ? `new file ${f}` : `opened ${f} · ${text.length} bytes`);
@@ -243,4 +286,4 @@ try {
   st("st-main", [b("failed"), tx(" · " + e.message)]);
   con.write(`\r\n\x1b[31mcould not start: ${e.message}\x1b[0m\r\n`);
 }
-window.__demo = { key, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; } };
+window.__demo = { key, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; }, get dirty() { return edDirty; } };
