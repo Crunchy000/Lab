@@ -19,10 +19,11 @@
 //! Unverified glue: `machine.rs` (the disk and the clock), `guest.rs` (the
 //! copies), `fs.rs` (paths) and `p3.rs` (the WASI 0.3 host: the component
 //! model's canonical ABI, streams, futures, waitables, threads, and wasi:cli,
-//! clocks, random, filesystem).
+//! clocks, random, filesystem; and `p2.rs` inside it, the same for WASI 0.2,
+//! which WASI 0.1 programs reach through the adapter `p3/plan` wraps them in).
 
 #![allow(dead_code, unused_imports, unused_variables)]
-// The unverified glue (`machine.rs`, `guest.rs`, `fs.rs`, `p3.rs`) must not be able to panic: no
+// The unverified glue (`machine.rs`, `guest.rs`, `fs.rs`, `p3.rs`, `p2.rs`) must not be able to panic: no
 // unwrap, no indexing that can fail, no overflowing arithmetic. The verified
 // modules below are proven instead (Verus), so the lints are off for them.
 #![deny(

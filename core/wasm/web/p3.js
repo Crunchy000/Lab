@@ -34,11 +34,21 @@ export async function compileP3(buf) {
 // The core's export for a lowered WASI function, e.g. wasi:filesystem/types@0.3.0
 // "[method]descriptor.open-at" -> p3_filesystem_types__descriptor_open_at. Any
 // 0.3.x version matches (0.3.1 only added component-model features).
+// WASI 0.2 functions go to p2_* (src/p2.rs), any 0.2.x.
 function exportName(iface, name) {
-  const m = /^wasi:([a-z-]+)\/([a-z-]+)@0\.3\.\d+$/.exec(iface);
+  const m = /^wasi:([a-z-]+)\/([a-z-]+)@0\.([23])\.\d+$/.exec(iface);
   if (!m) return null;
-  const fn = name.replace(/^\[[a-z]+\]/, "").replace(/[.-]/g, "_");
-  return `p3_${m[1]}_${m[2]}`.replace(/-/g, "_") + "__" + fn;
+  const fn = name.replace(/^\[[a-z-]+\]/, "").replace(/[.-]/g, "_");
+  return `p${m[3]}_${m[1]}_${m[2]}`.replace(/-/g, "_") + "__" + fn;
+}
+// 0.2 calls that wait for a clock: the core returns 1 ("not yet") and
+// sets p3_wake_ms; the page sleeps and calls again.
+const P2_BLOCKING = new Set(["p2_io_poll__poll", "p2_io_poll__pollable_block"]);
+// 0.2 resource types, as p2_resource_drop numbers them.
+const P2_RESOURCES = { "filesystem/types#descriptor": 0, "io/streams#input-stream": 1, "io/streams#output-stream": 2, "io/poll#pollable": 3, "io/error#error": 4, "filesystem/types#directory-entry-stream": 5 };
+function p2Resource(r) {
+  const m = /^wasi:([a-z-]+\/[a-z-]+)@0\.2\.\d+#([a-z-]+)$/.exec(r);
+  return m ? P2_RESOURCES[`${m[1]}#${m[2]}`] ?? -1 : null;
 }
 const ASYNC_LOWERED = new Set(["p3_clocks_monotonic_clock__wait_for", "p3_clocks_monotonic_clock__wait_until"]);
 
@@ -64,10 +74,14 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   // The core reaches the task's memory through these (checked by the core first).
   const mem = () => core.current.exports.memory;
+  // (A zero-length copy may name any address, even past the end, which
+  // a typed array refuses: copy nothing.)
   core.guestHost.guest_read_into = (src, len, dst) => {
+    if (len === 0) return;
     new Uint8Array(k.memory.buffer, dst, len).set(new Uint8Array(mem().buffer, src, len));
   };
   core.guestHost.guest_write_from = (dst, src, len) => {
+    if (len === 0) return;
     new Uint8Array(mem().buffer, dst, len).set(new Uint8Array(k.memory.buffer, src, len));
   };
   core.guestHost.guest_size = () => mem().buffer.byteLength;
@@ -226,14 +240,36 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
           const name = exportName(f.iface, f.name);
           const fn = name && k[name];
           if (!fn || (f.async && !ASYNC_LOWERED.has(name))) return bad(`${f.iface}#${f.name}${f.async ? " (async)" : ""}`);
-          if (name === "p3_cli_exit__exit" || name === "p3_cli_exit__exit_with_code") {
+          if (P2_BLOCKING.has(name)) {
+            const once = wrap(f, fn);
+            if (suspendable) {
+              // The thread waits; the scheduler retries the call (which
+              // writes its result once it succeeds).
+              return new WebAssembly.Suspending(async (...a) => {
+                if (once(...a) !== 1) return;
+                await sched.block("waiting", () => (once(...a) === 1 ? WOULD_BLOCK : 0));
+              });
+            }
+            return (...a) => {
+              while (once(...a) === 1) {
+                const dt = k.p3_wake_ms() - core.nowMs();
+                if (dt > 0) core.sleepSync(dt);
+              }
+            };
+          }
+          if (/^p[23]_cli_exit__exit(_with_code)?$/.test(name)) {
             return wrap(f, (v) => { fn(v); throw new Exit(name.endsWith("code") ? v & 255 : v ? 1 : 0); });
           }
           return wrap(f, fn);
         }
         case "context.get": return () => c.threads.get(c.cur).storage[f.slot];
         case "context.set": return (v) => { c.threads.get(c.cur).storage[f.slot] = v; };
-        case "resource.drop": return wrap(f, k.p3_resource_drop);
+        case "resource.drop": {
+          const r2 = p2Resource(f.resource);
+          if (r2 === null) return wrap(f, k.p3_resource_drop);
+          if (r2 < 0) return bad(`resource.drop of ${f.resource}`);
+          return wrap(f, (h) => k.p2_resource_drop(r2, h));
+        }
         case "stream.new": case "stream.read": case "stream.write": {
           const e = elemCode(f.elem);
           if (e < 0) return bad(`stream<${f.elem}>`);

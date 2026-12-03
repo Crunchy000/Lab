@@ -1,0 +1,13 @@
+[package]
+name = "compat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A small test task for WASI 0.1 and 0.2 (test/compat.mjs): clocks, stdin,
+# the environment, randomness, directories and exit codes. No dependencies.
+
+[workspace]
+
+[profile.release]
+opt-level = "s"

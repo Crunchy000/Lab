@@ -25,15 +25,15 @@ k.boot();
 const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
 core.current = { exports: { memory: mem } };
 core.guestHost.guest_size = () => mem.buffer.byteLength;
-core.guestHost.guest_read_into = (s, l, d) => new Uint8Array(k.memory.buffer, d, l).set(new Uint8Array(mem.buffer, s, l));
-core.guestHost.guest_write_from = (d, s, l) => new Uint8Array(mem.buffer, d, l).set(new Uint8Array(k.memory.buffer, s, l));
+core.guestHost.guest_read_into = (s, l, d) => l && new Uint8Array(k.memory.buffer, d, l).set(new Uint8Array(mem.buffer, s, l));
+core.guestHost.guest_write_from = (d, s, l) => l && new Uint8Array(mem.buffer, d, l).set(new Uint8Array(k.memory.buffer, s, l));
 let bump = 1024;
 core.guestHost.guest_alloc = (align, size) => { const p = (bump + align - 1) & ~(align - 1); if (p + size > 65536) return 0; bump = p + size; return p; };
 
 // Every export a task's imports can map to (p3.js: canon built-ins and
 // lowered WASI functions), not the page's own (begin, end, switch, trap).
 const PAGE_ONLY = new Set(["p3_begin", "p3_end", "p3_switch", "p3_trap", "p3_wake_ms", "p3_set_time_limit_ms"]);
-const fns = Object.keys(k).filter((n) => n.startsWith("p3_") && !PAGE_ONLY.has(n) && typeof k[n] === "function");
+const fns = Object.keys(k).filter((n) => (n.startsWith("p3_") || n.startsWith("p2_")) && !PAGE_ONLY.has(n) && typeof k[n] === "function");
 const arg = () => {
   switch (rnd() % 8) {
     case 0: return 0;
