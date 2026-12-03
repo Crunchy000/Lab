@@ -5,8 +5,8 @@ answering HTTP/1.1 and HTTP/2, and two isolated processes with one attacked.
 [ASSURANCE.md](ASSURANCE.md) says what is proven, what is tested and what is
 trusted.
 **In the browser:** [`wasm/`](wasm/README.md) builds the verified pointer
-checks and file store for WebAssembly and uses them as the system-call host of
-native wasm containers in a web page.
+checks and file store for WebAssembly and uses them as the WASI 0.3 host of
+native wasm tasks in a web page.
 
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64

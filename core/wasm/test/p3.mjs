@@ -2,7 +2,7 @@
 // wasm32-wasip3 (a component), bundled by p3/plan, with the core as its host.
 // Usage: node test/p3.mjs web/core.wasm web/rbox-p3.p3b
 import { readFileSync } from "node:fs";
-import { loadCore } from "../web/rbox.js";
+import { loadCore } from "../web/core.js";
 import { compileP3, makeP3 } from "../web/p3.js";
 
 const core = await loadCore(readFileSync(process.argv[2] ?? "web/core.wasm"));

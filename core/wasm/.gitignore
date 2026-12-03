@@ -1,12 +1,6 @@
 /target/
-/app/target/
 /web/core.wasm
 /box/target/
-/web/rbox.wasm
-/web/hello-go.wasm
-/web/kubectl.wasm
-/web/nettest-go.wasm
-/web/miniapi.wasm
 /box/vendor-p3/
 /web/rbox-p3.p3b
 /p3/plan/target/

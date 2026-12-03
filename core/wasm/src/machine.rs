@@ -1,4 +1,4 @@
-//! The browser host state: the container disk (names in unverified glue,
+//! The browser host state: the task disk (names in unverified glue,
 //! contents and limits in the verified `files::Store`), the clock, and the
 //! exports JavaScript uses to save and restore the disk. Trusted,
 //! unverified glue around the verified `files.rs` and `sys.rs`.
@@ -27,7 +27,7 @@ pub fn now_us() -> u64 {
 }
 
 pub struct Machine {
-    /// The container's files: names here (unverified), contents and limits
+    /// The tasks' files: names here (unverified), contents and limits
     /// in the verified store.
     pub names: Vec<Entry>,
     pub store: Store,
@@ -88,20 +88,20 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// Container memory `[addr, addr + len)`. Trusted, and only called by
+/// Task memory `[addr, addr + len)`. Trusted, and only called by
 /// `sys.rs`'s `raw` functions, after the verified check
 /// (`PageMap::range_ok`) put the whole range inside the app window and on
-/// pages that allow the access. The memory is the running wasm container's
-/// linear memory (`wasi.rs`).
+/// pages that allow the access. The memory is the running task's
+/// linear memory (`guest.rs`).
 pub fn raw_read(addr: u64, len: usize) -> Vec<u8> {
-    crate::wasi::guest_read(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::wasi::win_base()), len)
+    crate::guest::guest_read(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::guest::win_base()), len)
 }
 
 pub fn raw_write(addr: u64, src: &[u8]) {
-    crate::wasi::guest_write(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::wasi::win_base()), src)
+    crate::guest::guest_write(addr.wrapping_sub(mmu::APP_START).wrapping_add(crate::guest::win_base()), src)
 }
 
-/// A file or directory of the container's disk. Names and the tree are
+/// A file or directory of the task disk. Names and the tree are
 /// unverified; file contents and the disk limits live in the verified
 /// `files::Store`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,7 +161,7 @@ impl Machine {
 
 // --------------------------------------------------------------- exports --
 
-/// Scratch space JS writes into before `restore` or a container run.
+/// Scratch space JS writes into before `restore` or a task run.
 pub static mut SCRATCH: Vec<u8> = Vec::new();
 
 #[no_mangle]

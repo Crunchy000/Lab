@@ -14,7 +14,7 @@
 //! The page (`web/p3.js`) instantiates the modules in order and wires every
 //! `canon` function to the core (`src/p3.rs`), which implements the canonical
 //! ABI and WASI behind the verified pointer checks. This tool decides nothing
-//! about what a container may do; it only flattens the component's own wiring.
+//! about what a task may do; it only flattens the component's own wiring.
 //!
 //! Supported: one component level (the shape `wasm-component-ld` and
 //! `wit-component` emit for a program), imports that are host instances, and

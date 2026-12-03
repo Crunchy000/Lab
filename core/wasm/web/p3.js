@@ -1,4 +1,4 @@
-// WASI 0.3 (p3) containers: a component, run natively, one instance per
+// WASI 0.3 (p3) tasks: a component, run natively, one instance per
 // command, with the core as its host.
 //
 // Browsers do not run components, so `p3/plan` (at build time) flattens one
@@ -8,9 +8,9 @@
 // built-ins (stream.read, waitable-set.wait, ...) and the lowered WASI
 // functions. The core checks every pointer with the verified sys.rs and keeps
 // the handle table; JS only copies bytes when the core asks, and runs the
-// container's `cabi_realloc` when the core needs memory in it.
+// task's `cabi_realloc` when the core needs memory in it.
 
-import { makeShell } from "./rbox.js";
+import { makeShell } from "./core.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 class Exit { constructor(code) { this.code = code; } }
@@ -62,7 +62,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
   }
   const scratchGet = (len) => new Uint8Array(k.memory.buffer, k.scratch_ptr(), len).slice();
 
-  // The core reaches the container's memory through these (as for WASI 0.1).
+  // The core reaches the task's memory through these (checked by the core first).
   const mem = () => core.current.exports.memory;
   core.guestHost.guest_read_into = (src, len, dst) => {
     new Uint8Array(k.memory.buffer, dst, len).set(new Uint8Array(mem().buffer, src, len));
@@ -88,7 +88,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     head.set(stdin, o);
     scratchPut(head);
     // `exports.memory` is what the core's copies use; set once the
-    // container's memory exists.
+    // task's memory exists.
     const id = k.p3_begin();
     if (limits.timeMs) k.p3_set_time_limit_ms(limits.timeMs);
     // Thread 1 is the task's main thread; `storage` is its two context slots
@@ -184,7 +184,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     };
   }
 
-  // The imports, instances and functions of one container, from the plan.
+  // The imports, instances and functions of one task, from the plan.
   function link(c, suspendable) {
     const insts = [], funcs = [];
     const sched = makeScheduler(c);
@@ -195,7 +195,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
       const t = k.p3_trap();
       if (t) throw new Error(dec.decode(scratchGet(t)));
     };
-    // Every call into the core: select the container, its memory and
+    // Every call into the core: select the task, its memory and
     // realloc for this function, call, then trap if the core said so.
     const wrap = (f, fn) => (...a) => {
       enter();
@@ -345,7 +345,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     let stderr = r.slice(8 + ol);
     if (trap) {
       code = 134;
-      stderr = new Uint8Array([...stderr, ...enc.encode(`rbox: the container trapped (${trap.message}); the core is unharmed\n`)]);
+      stderr = new Uint8Array([...stderr, ...enc.encode(`the task trapped (${trap.message}); the core is unharmed\n`)]);
     }
     core.current = null;
     return { code, stdout: r.slice(8, 8 + ol), stderr };
@@ -389,8 +389,8 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     }
   }
 
-  // The same, suspendable (JSPI): a container waiting for a clock lets the
-  // page (and other containers) run. Returns a promise.
+  // The same, suspendable (JSPI): a task waiting for a clock lets the
+  // page (and other tasks) run. Returns a promise.
   async function spawn(argv, stdin = new Uint8Array(), limits = defaults) {
     if (typeof WebAssembly.Suspending !== "function") throw new Error("this browser has no WebAssembly JSPI");
     const c = begin(argv, stdin, limits);

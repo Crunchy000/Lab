@@ -1,24 +1,27 @@
-//! The isolation core in the browser.
+//! The isolation core in the browser, as host of WASI 0.3 tasks.
+//!
+//! A **task** is one call into a component: one run of a program's
+//! `wasi:cli/run` export, from `p3_begin` to `p3_end`. It has its own
+//! WebAssembly instances and one linear memory (capped by `p3/plan`), its own
+//! handle table, streams and futures, output and time limit. A task may start
+//! cooperative **threads** (component-model `thread.*`), which share its
+//! memory; the calls it makes into the host that finish later are its
+//! **subtasks**. The browser runs each task natively; isolation of a task's
+//! memory comes from the wasm engine.
 //!
 //! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`) are
-//! compiled for wasm32 exactly as for the aarch64 guest. The containers are
-//! WebAssembly programs (`box/`, rbox, built for `wasm32-wasip1`): the browser
-//! runs each natively as its own instance, and this module is their WASI
-//! host (`wasi.rs`). Every pointer a container passes is checked by the
-//! verified `sys.rs` against a page map covering exactly its memory before
-//! the core copies; the disk is the verified `files::Store`, saved by JS to
-//! IndexedDB.
+//! compiled for wasm32 exactly as for the aarch64 core. Every pointer a task
+//! passes is checked by the verified `sys.rs` against a page map covering
+//! exactly its memory before the core copies (`guest.rs`); the disk is the
+//! verified `files::Store`, saved by JS to IndexedDB.
 //!
-//! Isolation of a container from the core comes from the wasm engine (each
-//! instance has its own linear memory). There is no CPU interpreter.
-//!
-//! Unverified glue: `machine.rs` (the disk and the clock), `wasi.rs` (the
-//! WASI 0.1 host) and `p3.rs` (the WASI 0.3 host: the component model's
-//! canonical ABI, streams, futures, waitables, and wasi:cli, clocks, random,
-//! filesystem).
+//! Unverified glue: `machine.rs` (the disk and the clock), `guest.rs` (the
+//! copies), `fs.rs` (paths) and `p3.rs` (the WASI 0.3 host: the component
+//! model's canonical ABI, streams, futures, waitables, threads, and wasi:cli,
+//! clocks, random, filesystem).
 
 #![allow(dead_code, unused_imports, unused_variables)]
-// The unverified glue (`machine.rs`, `wasi.rs`) must not be able to panic: no
+// The unverified glue (`machine.rs`, `guest.rs`, `fs.rs`, `p3.rs`) must not be able to panic: no
 // unwrap, no indexing that can fail, no overflowing arithmetic. The verified
 // modules below are proven instead (Verus), so the lints are off for them.
 #![deny(
@@ -49,7 +52,7 @@ pub mod pages;
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod sys;
 
+pub mod fs;
+pub mod guest;
 pub mod machine;
-pub mod net;
 pub mod p3;
-pub mod wasi;

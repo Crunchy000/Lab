@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Build rbox for WASI 0.3 (wasm32-wasip3): the same source as the wasip1
-# build, as a component. Rust's wasm32-wasip3 target is nightly-only, so the
+# Build rbox for WASI 0.3 (wasm32-wasip3), as a component. Rust's wasm32-wasip3 target is nightly-only, so the
 # nightly is pinned here. Two dependencies need a one-line change each for
 # p3 (they know p1 and p2 only); they are copied from the cargo registry into
-# vendor-p3/ (not committed), patched, and swapped in with --config, so the
-# wasip1 build (Cargo.toml, Cargo.lock) is untouched:
+# vendor-p3/ (not committed), patched, and swapped in with --config, so
+# Cargo.toml and Cargo.lock stay as committed:
 #   * uucore 0.13.0: treats `target_env = "p2"` as the component targets;
 #     add p3 next to it (3 cfg lines in fs.rs and fsext).
 #   * getrandom 0.2.17 (through rand 0.8, num-bigint): calls the p1
@@ -56,7 +55,7 @@ pub fn getrandom_inner(dest: &mut [MaybeUninit<u8>]) -> Result<(), Error> {
     Ok(())
 }
 RS
-# The patches rewrite Cargo.lock's sources; keep the wasip1 lock as committed.
+# The patches rewrite Cargo.lock's sources; keep the lock as committed.
 cp Cargo.lock vendor-p3/Cargo.lock.orig
 trap 'cp vendor-p3/Cargo.lock.orig Cargo.lock' EXIT
 cargo +"$NIGHTLY" build --release --target wasm32-wasip3 \
