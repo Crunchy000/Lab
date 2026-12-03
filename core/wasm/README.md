@@ -160,6 +160,11 @@ See [../README.md](../README.md).
   backstop. The handle table
   and thread table are the verified `slots.rs`, and the output caps the
   verified `policy::Budget`.
+* **Code editor.** A CodeMirror pane under the terminal. Save writes the
+  file into the disk image the same way the shell's `>` does (through the
+  verified store); Run (Ctrl/Cmd-Enter) saves and runs it as a task,
+  `python` for `.py` and `ruby` for `.rb`. `edit FILE` in the shell opens
+  a file in it. It is page JavaScript, trusted like the rest of `web/`.
 * **Devices are JavaScript.** Console through xterm.js, clock from
   `performance.now()`, the file store saved to IndexedDB after every change
   and restored at boot through the verified `Store::create` (so the disk
@@ -230,6 +235,7 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 | `web/task.js`, `web/task-worker.js` | Many tasks on one core; the worker that is killed at the time limit |
 | `web/p3.js` | Runs a bundle as a task: instantiation, canon functions into the core, the thread scheduler |
 | `web/index.html`, `web/wasm.js` | The page |
+| `editor/` | The page's code editor (CodeMirror 6, Python and Ruby highlighting), pinned in `package-lock.json` and bundled into `web/editor.js` by `build.sh` |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |
 | `test/p3.mjs` | Headless task checks under Node |
 | `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |

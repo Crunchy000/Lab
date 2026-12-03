@@ -61,3 +61,18 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .foot{font-size:13px;color:var(--muted);margin-top:16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
 .foot button{font:inherit;color:inherit;background:none;border:1px solid var(--edge);border-radius:6px;padding:4px 8px;cursor:pointer}
 @media(max-width:600px){.tabs{display:none}.body{min-height:380px}#term{min-height:360px}.titlebar{grid-template-columns:auto minmax(0,1fr)}.badge{display:none}}
+
+/* the editor: a second window under the terminal */
+.stack{display:flex;flex-direction:column;gap:16px}
+.edbar{grid-template-columns:auto minmax(0,1fr) auto}
+.fname input{width:100%;max-width:280px;font:500 13px "Geist Mono",monospace;color:#fff;background:#0f1012;border:1px solid #2c2f33;border-radius:6px;padding:5px 8px}
+.fname input:focus-visible{outline:none;border-color:var(--accent)}
+.edbtns{display:flex;gap:6px}
+.edbtns button{font:500 13px Geist,sans-serif;color:#e6e7e9;background:#2a2d31;border:1px solid #3a3d42;border-radius:6px;padding:5px 12px;min-height:32px;cursor:pointer}
+.edbtns button:hover,.edbtns button:focus-visible{border-color:var(--accent);outline:none}
+.edbtns .run{background:var(--accent);border-color:var(--accent);color:#fff}
+.edbody{height:300px;background:#282c34}
+.edbody .cm-editor{height:100%}
+.statusbar code{font:inherit;color:#c9ccd1}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(max-width:600px){.edbody{height:260px}.edbar .lights{display:none}.edbar{grid-template-columns:minmax(0,1fr) auto}}

@@ -2,7 +2,8 @@
 # Build the browser core: rbox (box/, uutils coreutils for WASI 0.3), the
 # p3 bundler (p3/plan) and the wasm core into web/, the WASI 0.1 and 0.2
 # test tasks (p3/compat: rbox and a small checker for both), the prebuilt
-# interpreters (p3/prebuilt.sh: CPython and CRuby, WASI 0.1), then run the
+# interpreters (p3/prebuilt.sh: CPython and CRuby, WASI 0.1), the page's code
+# editor (editor/: CodeMirror, bundled into web/editor.js), then run the
 # headless task checks under Node. With clang 23 on PATH, also the
 # cooperative-threads task (p3/threads), checked in a browser by
 # test/browser.mjs.
@@ -22,6 +23,7 @@ else
 fi
 p3/compat/build.sh
 p3/prebuilt.sh
+(cd editor && npm ci --no-audit --no-fund -q && npm run -s build)   # web/editor.js
 ls -l web/core.wasm web/*.p3b
 node test/p3.mjs web/core.wasm web/rbox-p3.p3b > /dev/null
 echo "wasm task test (WASI 0.3): PASS"
