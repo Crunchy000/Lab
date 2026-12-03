@@ -32,3 +32,5 @@ RUSTFLAGS="-C link-self-contained=no -L $LIB -C link-arg=$LIB/crt1-command.o" \
   cargo +"$NIGHTLY" build --release --target wasm32-wasip3
 (cd ../plan && cargo build --release -q)
 ../plan/target/release/p3plan target/wasm32-wasip3/release/threads.wasm ../../web/threads-p3.p3b
+# The same without fuel, for the browser test of killing a worker.
+../plan/target/release/p3plan --fuel 0 target/wasm32-wasip3/release/threads.wasm ../../test/browser/threads-nofuel.p3b

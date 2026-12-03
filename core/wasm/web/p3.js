@@ -322,18 +322,41 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
       return (funcs[i] = canon(f));
     }
     const space = { func, memory: (i) => item(plan.coreMemories, i), table: (i) => item(plan.coreTables, i), global: (i) => item(plan.coreGlobals, i) };
-    return { insts, space, run: () => func(plan.run) };
+    // `p3plan --fuel` adds a counter to the task's code that calls this
+    // when it runs out: the core checks the time limit (and stops the task
+    // past it), and in spawn a long-running task lets the page and other
+    // tasks run every few milliseconds.
+    const FUEL = BigInt(plan.fuel ?? 0);
+    let lastYield = core.nowMs();
+    // (Not through `wrap`: the counter can run out inside the task's own
+    // realloc, which is not a call into the core; that waits for the next.)
+    const refuelSync = () => {
+      if (c.inAlloc) return FUEL;
+      enter();
+      k.p3_fuel();
+      check();
+      return FUEL;
+    };
+    const refuel = suspendable
+      ? new WebAssembly.Suspending(() => {
+        refuelSync();
+        if (core.nowMs() - lastYield < 10) return FUEL;
+        return new Promise((res) => setTimeout(res, 0)).then(() => { lastYield = core.nowMs(); return refuelSync(); });
+      })
+      : refuelSync;
+    const fuel = { refuel };
+    return { insts, space, fuel, run: () => func(plan.run) };
   }
 
   async function instantiateAll(c, suspendable) {
-    const { insts, space, run } = link(c, suspendable);
+    const { insts, space, fuel, run } = link(c, suspendable);
     for (const ci of plan.coreInstances) {
       if (ci.exports) {
         const o = {};
         for (const [name, kind, i] of ci.exports) o[name] = space[kind](i);
         insts.push(o);
       } else {
-        const imports = {};
+        const imports = { "p3-fuel": fuel };
         for (const [name, i] of ci.args) imports[name] = insts[i];
         const m = modules[ci.module];
         const inst = await WebAssembly.instantiate(m, imports);
@@ -383,14 +406,14 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
   // The same walk as instantiateAll, synchronously (new WebAssembly.Instance).
   function instantiateSync(c) {
     try {
-      const { insts, space, run } = link(c, false);
+      const { insts, space, fuel, run } = link(c, false);
       for (const ci of plan.coreInstances) {
         if (ci.exports) {
           const o = {};
           for (const [name, kind, i] of ci.exports) o[name] = space[kind](i);
           insts.push(o);
         } else {
-          const imports = {};
+          const imports = { "p3-fuel": fuel };
           for (const [name, i] of ci.args) imports[name] = insts[i];
           const inst = new WebAssembly.Instance(modules[ci.module], imports);
           insts.push(inst.exports);

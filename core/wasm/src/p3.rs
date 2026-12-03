@@ -490,6 +490,14 @@ pub extern "C" fn p3_set_time_limit_ms(ms: u32) {
     run.deadline_us = now_us().saturating_add(u64::from(ms).saturating_mul(1000));
 }
 
+/// The task's fuel ran out (`p3plan` counts function entries and loop
+/// back-edges): check its time limit, as at any other call. A task past it
+/// is stopped here, even one that makes no other calls.
+#[no_mangle]
+pub extern "C" fn p3_fuel() {
+    let _ = r();
+}
+
 #[no_mangle]
 pub extern "C" fn p3_switch(idx: u32, gen: u32) {
     // Never while the core is inside a task's realloc (only the page calls

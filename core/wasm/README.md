@@ -101,15 +101,26 @@ process. See [../README.md](../README.md).
   caller holds, restored into the task's slot and taken back when it ends;
   a trapped task keeps no file changes. After a trap the page moves new
   tasks to a fresh core instance (256 MiB memory maximum). `workerTasks`
-  runs a core in a Web Worker and terminates it past a task's time limit,
-  which also stops a loop that makes no calls.
+  runs a core in a Web Worker and terminates it past a task's time limit
+  plus a grace period, as a backstop.
+* **Fuel.** `p3plan --fuel N` (1,000,000 by default; 0 for none) adds a
+  counter to the task's code, taken down at every function entry and loop
+  back-edge. When it runs out the task calls the host (`p3-fuel.refuel`),
+  which checks the time limit in the core and refills it. So a task that
+  loops without making calls is still stopped at its time limit, alone,
+  without killing the worker and the other tasks on it; and in `spawn` it
+  lets the page and other tasks run every 10 ms or so. The counter is
+  a global the task's own code cannot name (it is added after compiling),
+  but it lives in the task's instance: a task can only make itself be
+  checked more often, never less, because the host decides what to refill.
 * **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
   (`sort` on more input than fits prints `sort: out of memory`). In the core:
   at most 4096 handles, 64 threads and 16 MiB each of stdout and stderr.
   Time: a wall-clock limit (10 s by default), checked at every call the task
-  makes into the core, and enforced by killing the worker. The handle table
+  makes into the core and at every refuel, with killing the worker as the
+  backstop. The handle table
   and thread table are the verified `slots.rs`, and the output caps the
   verified `policy::Budget`.
 * **Devices are JavaScript.** Console through xterm.js, clock from
@@ -133,9 +144,13 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   export a task can reach, with random handles and pointers (in range, at
   the end, wrapping); the core must never trap itself, stay under its memory
   maximum, and still serve the next task. Seeded, so failures reproduce.
-* `test/browser.mjs` (headless Chromium, `test/browser/tasks.html`): a task
-  spinning with no host calls is killed at its time limit and the next task
-  runs. `test/browser/threads.html`: four
+* `test/p3.mjs` also runs a task spinning with no host calls (`threads
+  spin`) under a 300 ms limit: fuel stops it at the limit in `exec`, with no
+  worker, and the next task runs.
+* `test/browser.mjs` (headless Chromium, `test/browser/tasks.html`): with
+  fuel, a spinning task is stopped at its time limit, the worker is not
+  killed, and a task beside it finishes while it spins; without fuel
+  (`--fuel 0`), the worker is killed and the next task runs. `test/browser/threads.html`: four
   threads with a mutex, a channel, yields, sleeps and joins; the thread cap
   (63 spawned, then `WouldBlock`, all joined); and a clean failure without
   JSPI.
@@ -152,7 +167,7 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 | `src/fs.rs` | **Trusted**: paths and directory names over the verified store |
 | `src/machine.rs` | **Trusted**: the disk (names), the clock, save and restore for JS |
 | `box/` | rbox, the multicall program, and `p3.sh` to build it for `wasm32-wasip3` |
-| `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
+| `p3/plan/` | Build-time tool: component to bundle, with the memory budget and fuel (`src/fuel.rs`) |
 | `p3/threads/` | Cooperative-threads test task (Rust `std::thread`) and the wasi-libc build it needs |
 | `web/core.js` | Loads core.wasm; the shell |
 | `web/task.js`, `web/task-worker.js` | Many tasks on one core; the worker that is killed at the time limit |

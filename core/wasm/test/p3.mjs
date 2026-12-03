@@ -63,6 +63,20 @@ await check("cat ../../notes/a.txt", "first line");
   report(after.out === "still fine\n", "the core is fine afterwards", after.out);
 }
 
+// Fuel: a task in a loop that makes no calls into the core still reaches
+// it every so often (p3plan's counter), so the time limit stops it in
+// exec, without a worker to kill, and the next task runs.
+{
+  const threads = await compileP3(readFileSync("web/threads-p3.p3b"));
+  const spinner = await makeTasks(coreBytes, threads);
+  const t0 = Date.now();
+  const r = await spinner.exec(["threads", "spin"], new Uint8Array(), { timeMs: 300 });
+  const ms = Date.now() - t0;
+  report(r.trapped && /time limit/.test(new TextDecoder().decode(r.stderr)) && ms < 3000, `a loop with no host calls is stopped at its time limit by fuel (${ms} ms)`, new TextDecoder().decode(r.stderr));
+  const after = await spinner.exec(["threads", "limit", "3"]);
+  report(after.code === 0, "the next task runs", new TextDecoder().decode(after.stderr));
+}
+
 // Tasks do not share a core or files: another runner (another caller's
 // tasks) sees none of the files above, and a task's core has a memory
 // maximum, so it cannot grow without bound.

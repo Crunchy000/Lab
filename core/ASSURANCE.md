@@ -229,8 +229,12 @@ The browser build has the same two guarantees, checked the same way.
   is trusted. Files are a disk image handed in and taken back through the
   verified `files::Store`; a trapped task keeps no changes. After a trap,
   the page moves new tasks to a fresh core instance (memory maximum
-  256 MiB), and tasks run in a Web Worker the page terminates past the time
-  limit (enforced by the engine and the page, not proven).
+  256 MiB). Time: `p3plan` adds a fuel counter to each task's code (taken
+  down at every function entry and loop back-edge), so even a task that
+  makes no calls reaches the core at least every million steps, where its
+  time limit is checked; it is stopped alone, and in `spawn` other tasks
+  run meanwhile. Killing the Web Worker past the limit stays as a backstop.
+  Enforced by the engine, `p3plan` and the page; tested, not proven.
 * **Randomness and re-entry.** `wasi:random/random` comes from
   `crypto.getRandomValues`. A task's `cabi_realloc` that calls back into the
   core is stopped, and the nested call never sees the task's state
@@ -241,7 +245,7 @@ The browser build has the same two guarantees, checked the same way.
   trap in the core (CI runs 20,000 each build).
 * **Still trusted in the wasm build.** The browser's engine; `web/*.js`
   (it tells the core which memory is the task's, and schedules threads);
-  `p3/plan`; the stream and future state machine in `p3.rs` (memory safe by
+  `p3/plan` (including the fuel it adds); the stream and future state machine in `p3.rs` (memory safe by
   lint, its protocol properties unproven).
 
 ## Tested from the host (QEMU `-M virt`)

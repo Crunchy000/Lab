@@ -1,6 +1,6 @@
 // Tasks that need a real browser: cooperative threads, each a suspended
-// WebAssembly JSPI call (Chrome 137+), and tasks in a worker that is killed
-// at the time limit. The pages in test/browser/ are served
+// WebAssembly JSPI call (Chrome 137+), and tasks in a worker: stopped at the
+// time limit by fuel, or (built without fuel) by killing the worker. The pages in test/browser/ are served
 // with web/ and check themselves; this opens each in headless Chromium and
 // fails unless it reaches its last line and the checks hold.
 //
@@ -32,7 +32,10 @@ const browser = await chromium.launch();
 // page, then [what the output must contain]
 const checks = [
   ["tasks.html", [
-    "spin exit 137 killed",
+    "fuel: spin exit 134 not killed time limit",
+    "fuel: a task beside it finished while it spun",
+    "no fuel: spin exit 137 killed",
+    "no fuel: next exit 0 correct",
     "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
     "three at once 0,0,0 all correct",
   ]],

@@ -503,6 +503,8 @@ fn cap_memory(m: &[u8], max_pages: u64) -> Result<(Vec<u8>, Vec<(u64, u64)>), St
     Ok((o, seen))
 }
 
+mod fuel;
+
 fn main() {
     let mut a: Vec<String> = std::env::args().collect();
     // --max-mib N: the task's memory budget (default 64 MiB).
@@ -514,8 +516,18 @@ fn main() {
         });
         a.drain(k..k + 2);
     }
+    // --fuel N: loop iterations and calls between visits to the host
+    // (0: no fuel; see fuel.rs).
+    let mut slice = 1_000_000i64;
+    if let Some(k) = a.iter().position(|x| x == "--fuel") {
+        slice = a.get(k + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| {
+            eprintln!("p3plan: --fuel needs a number");
+            std::process::exit(2)
+        });
+        a.drain(k..k + 2);
+    }
     let (Some(inp), Some(out)) = (a.get(1), a.get(2)) else {
-        eprintln!("usage: p3plan [--max-mib N] in.wasm out.p3b");
+        eprintln!("usage: p3plan [--max-mib N] [--fuel N] in.wasm out.p3b");
         std::process::exit(2);
     };
     let bytes = std::fs::read(inp).unwrap_or_else(|e| {
@@ -526,6 +538,11 @@ fn main() {
         eprintln!("p3plan: {inp}: {e}");
         std::process::exit(1)
     });
+    // The page refills the counter with the same slice.
+    let json = match json.strip_suffix('}') {
+        Some(j) => format!("{j},\"fuel\":{slice}}}"),
+        None => json,
+    };
     // The JSON names modules by index; their bytes follow it in order, each
     // as [len u32][bytes].
     let mut o = Vec::new();
@@ -533,11 +550,22 @@ fn main() {
     o.extend_from_slice(&(json.len() as u32).to_le_bytes());
     o.extend_from_slice(json.as_bytes());
     let mut mems = Vec::new();
+    let mut fueled = 0;
     for (s, e) in &modules {
         let (m, seen) = cap_memory(&bytes[*s..*e], max_mib * 16).unwrap_or_else(|e| {
             eprintln!("p3plan: {inp}: {e}");
             std::process::exit(1)
         });
+        let m = if slice > 0 {
+            let (m, did) = fuel::add_fuel(&m, slice).unwrap_or_else(|e| {
+                eprintln!("p3plan: {inp}: {e}");
+                std::process::exit(1)
+            });
+            fueled += did as usize;
+            m
+        } else {
+            m
+        };
         mems.extend(seen);
         o.extend_from_slice(&(m.len() as u32).to_le_bytes());
         o.extend_from_slice(&m);
@@ -547,8 +575,9 @@ fn main() {
         std::process::exit(1)
     });
     eprintln!(
-        "p3plan: {} modules, plan {} bytes, memory (initial, max) in KiB: {:?}",
+        "p3plan: {} modules ({} with fuel), plan {} bytes, memory (initial, max) in KiB: {:?}",
         modules.len(),
+        fueled,
         json.len(),
         mems.iter().map(|(a, b)| (a * 64, b * 64)).collect::<Vec<_>>()
     );

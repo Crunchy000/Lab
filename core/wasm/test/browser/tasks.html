@@ -1,24 +1,40 @@
 <!doctype html><meta charset=utf-8><title>p3 tasks test</title><pre id=o></pre>
 <script type=module>
-// Tasks in a worker (web/task.js workerTasks), many on one core: a task
-// that loops without calling the host is killed at its time limit, and the
-// next task runs on a new worker.
+// Tasks in a worker (web/task.js workerTasks), many on one core.
+// * With fuel (p3plan's counter), a task that loops without calling the
+//   host still reaches the core: it is stopped at its time limit without
+//   killing the worker, and while it spins it lets other tasks run.
+// * Without fuel (a bundle built with --fuel 0), the same loop never
+//   reaches the core, so the worker is killed at the time limit; the next
+//   task runs on a new worker.
 import { workerTasks } from "./task.js";
 const o = document.getElementById("o");
 const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
 try {
   const get = async (f) => (await fetch(f)).arrayBuffer();
-  const t = await workerTasks(await get("core.wasm"), await get("threads-p3.p3b"), { limits: { timeMs: 300 }, graceMs: 200 });
+  const core = await get("core.wasm");
   const d = new TextDecoder();
-  const t0 = performance.now();
-  const s = await t.exec(["threads", "spin"]);
-  log("spin exit", s.code, s.killed ? "killed" : "not killed", `after ${Math.round((performance.now() - t0) / 100) * 100} ms`);
+  const t = await workerTasks(core, await get("threads-p3.p3b"), { limits: { timeMs: 300 }, graceMs: 2000 });
+  let t0 = performance.now(), otherAt = 0;
+  const [s] = await Promise.all([
+    t.exec(["threads", "spin"]),
+    t.exec(["threads"], new Uint8Array(), { timeMs: 5000 }).then((r) => { otherAt = performance.now(); return r; }),
+  ]);
+  log("fuel: spin exit", s.code, s.killed ? "killed" : "not killed", /time limit/.test(d.decode(s.stderr)) ? "time limit" : d.decode(s.stderr));
+  log("fuel: a task beside it", otherAt && otherAt - t0 < 300 ? "finished while it spun" : `finished after ${Math.round(otherAt - t0)} ms`);
   const r = await t.exec(["threads"], new Uint8Array(), { timeMs: 5000 });
   log("next exit", r.code, d.decode(r.stdout).trim());
   // Three tasks at once on the worker's one core, each with its own memory
   // and its own slot in the verified task table.
   const many = await Promise.all([1, 2, 3].map(() => t.exec(["threads"], new Uint8Array(), { timeMs: 5000 })));
   log("three at once", many.map((x) => x.code).join(","), many.every((x) => d.decode(x.stdout).includes("total 1998000")) ? "all correct" : "WRONG");
+
+  const nf = await workerTasks(core, await get("threads-nofuel.p3b"), { limits: { timeMs: 300 }, graceMs: 200 });
+  t0 = performance.now();
+  const k = await nf.exec(["threads", "spin"]);
+  log("no fuel: spin exit", k.code, k.killed ? "killed" : "not killed");
+  const n = await nf.exec(["threads"], new Uint8Array(), { timeMs: 5000 });
+  log("no fuel: next exit", n.code, d.decode(n.stdout).includes("total 1998000") ? "correct" : "WRONG");
   log("DONE");
 } catch (e) { log("ERROR", e.stack || e); }
 </script>
