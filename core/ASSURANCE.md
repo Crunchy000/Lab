@@ -201,24 +201,38 @@ The browser build has the same two guarantees, checked the same way.
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 17 verified, 12
-  library, 40 heap, 0 open.
+  library invariant, or an allocation failure. Currently 24 verified, 12
+  library, 38 heap, 0 open (`slots.rs` and `policy.rs` are compiled in
+  are compiled in too).
 * **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
   program, such as an rbox command) from the core comes from the browser's
   WebAssembly engine, not from our proofs: the verified checks cover what the
   task hands the core, the engine keeps the task out of everything else.
 * **The WASI 0.3 host (`p3.rs`).** The same checks cover every return area,
   string, list and stream buffer of the component model's canonical ABI.
-  Per-task memory is bounded by the engine (a maximum `p3/plan` writes into
-  the task's memory); the core's own per-task state is bounded by caps in
-  unverified glue (handles, output, threads). Proving those caps and the
-  handle table in Verus is the next step, not done.
-* **Cooperative threads.** The core keeps the thread table (at most 64 per
-  task, checked on every switch); the scheduler that parks and resumes the
-  threads is trusted JavaScript in `web/p3.js` (on JSPI), as is the rest of
-  the page. Threads share the task's one memory, so a thread cannot reach
-  more than its task could; a thread a task never resumes is its own
-  deadlock, which ends at the time limit.
+  Proven, by reusing verified modules: the task's handle table and thread
+  table are `slots.rs` (never more than 4096 handles or 64 threads, a live
+  handle never overwritten, a refused insert changes nothing); its stdout
+  and stderr caps are `policy::Budget` (16 MiB each, cannot overflow); every
+  path goes through `policy::normalize` (no name outside the task's root).
+* **One core per task.** Each task runs on its own instance of `core_wasm`
+  (`web/task.js`), whose memory has a 256 MiB maximum, so a task that traps
+  the core mid-call or exhausts its memory loses only its own core; the
+  next task starts clean. Files are a disk image handed in and taken back
+  through the verified `files::Store`; a trapped task keeps no changes.
+  Tasks run in a Web Worker that the page terminates past the time limit.
+  These are enforced by the engine and the page (trusted), not proven.
+* **Randomness and re-entry.** `wasi:random/random` comes from
+  `crypto.getRandomValues`. A task's `cabi_realloc` that calls back into the
+  core is stopped, and the nested call never sees the task's state
+  (`test/p3.mjs`).
+* **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` export
+  with random handles and pointers; 500,000 calls over five seeds found no
+  trap in the core (CI runs 20,000 each build).
+* **Still trusted in the wasm build.** The browser's engine; `web/*.js`
+  (it tells the core which memory is the task's, and schedules threads);
+  `p3/plan`; the stream and future state machine in `p3.rs` (memory safe by
+  lint, its protocol properties unproven).
 
 ## Tested from the host (QEMU `-M virt`)
 

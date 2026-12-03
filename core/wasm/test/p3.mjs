@@ -48,6 +48,11 @@ await check("cat c.txt", /No such file/, "err");
 await check("rmdir notes", /rmdir/, "err");
 await check("ls -l notes", /a\.txt/);
 await check("uname -a", /./);
+// Paths go through the verified policy::normalize: `..` at the root stays
+// at the root, so no name reaches outside the task's files.
+await check("echo top > ../../../top.txt", "");
+await check("ls /", /top\.txt/);
+await check("cat ../../notes/a.txt", "first line");
 
 // Per-task limits.
 {
@@ -90,6 +95,15 @@ await check("uname -a", /./);
     ["waitable-set.wait on a non-set handle", () => k.p3_waitable_set_wait(12345, 0)],
   ];
   for (const [what, f] of cases) { f(); report(trapped(), what); }
+  // The handle table is the verified Slots, capped at 4096: the next
+  // handle is refused and stops the task. Handles start at 1.
+  {
+    k.p3_trap();
+    const first = k.p3_waitable_set_new();
+    let n = 1;
+    while (!trapped() && n < 5000) { k.p3_waitable_set_new(); n++; }
+    report(first >= 1 && (first - 1) + (n - 1) === 4096, `handle table holds exactly 4096, then refuses (first handle ${first}, refused at call ${n})`);
+  }
   // wasi:random/random comes from the platform's cryptographic generator,
   // not the insecure stream.
   {

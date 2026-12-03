@@ -92,14 +92,22 @@ process. See [../README.md](../README.md).
   (synchronously in `exec`, suspended with [WebAssembly
   JSPI](https://github.com/WebAssembly/js-promise-integration) in `spawn`;
   JSPI needs Chrome 137+).
+* **One core per task.** `web/task.js` runs every task on its own fresh
+  instance of `core.wasm` (256 MiB memory maximum), dropped afterwards, so a
+  task that fills the core or traps it mid-call cannot affect another. Files
+  are a disk image the caller holds, restored into the task's core and taken
+  back after; a trapped task keeps no file changes. `workerTasks` runs tasks
+  in a Web Worker and terminates it past the time limit, which also stops a
+  loop that makes no calls.
 * **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
   (`sort` on more input than fits prints `sort: out of memory`). In the core:
   at most 4096 handles, 64 threads and 16 MiB each of stdout and stderr.
   Time: a wall-clock limit (10 s by default), checked at every call the task
-  makes into the core; a pure compute loop that makes no calls needs a
-  worker to be cut off (not built).
+  makes into the core, and enforced by killing the worker. The handle table
+  and thread table are the verified `slots.rs`, and the output caps the
+  verified `policy::Budget`.
 * **Devices are JavaScript.** Console through xterm.js, clock from
   `performance.now()`, the file store saved to IndexedDB after every change
   and restored at boot through the verified `Store::create` (so the disk
@@ -117,7 +125,13 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   redirects, cp, mv, rm, base64, factor, date, error paths), the limits, and
   bad pointers into p3 calls (return area past the end, wrapping, a stream
   buffer past the end, a wrong handle kind).
-* `test/browser.mjs` (headless Chromium, `test/browser/threads.html`): four
+* `test/fuzz-p3.mjs` (Node): random sequences of calls into every `p3_*`
+  export a task can reach, with random handles and pointers (in range, at
+  the end, wrapping); the core must never trap itself, stay under its memory
+  maximum, and still serve the next task. Seeded, so failures reproduce.
+* `test/browser.mjs` (headless Chromium, `test/browser/tasks.html`): a task
+  spinning with no host calls is killed at its time limit and the next task
+  runs. `test/browser/threads.html`: four
   threads with a mutex, a channel, yields, sleeps and joins; the thread cap
   (63 spawned, then `WouldBlock`, all joined); and a clean failure without
   JSPI.
@@ -137,8 +151,10 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 | `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
 | `p3/threads/` | Cooperative-threads test task (Rust `std::thread`) and the wasi-libc build it needs |
 | `web/core.js` | Loads core.wasm; the shell |
+| `web/task.js`, `web/task-worker.js` | Each task on a fresh core; the worker that is killed at the time limit |
 | `web/p3.js` | Runs a bundle as a task: instantiation, canon functions into the core, the thread scheduler |
 | `web/index.html`, `web/wasm.js` | The page |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |
 | `test/p3.mjs` | Headless task checks under Node |
+| `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |
 | `test/browser.mjs`, `test/browser/` | Task checks that need a browser (threads) |

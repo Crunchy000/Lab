@@ -38,6 +38,8 @@ use alloc::vec::Vec;
 use crate::machine::{m, now_us, wall_ns, Entry, Node};
 use crate::fs::{find, join, parent_ok, remove_at, touch};
 use crate::guest::GuestMem;
+use crate::policy::Budget;
+use crate::slots::Slots;
 
 #[link(wasm_import_module = "host")]
 extern "C" {
@@ -169,8 +171,14 @@ struct Run {
     stderr: Vec<u8>,
     exit: Option<i32>,
     mem: GuestMem,
-    table: Vec<Option<Slot>>,
-    free: Vec<u32>,
+    /// The handle table: handle `h` is slot `h - 1` (0 names nothing). A
+    /// verified `Slots`: never more than `MAX_HANDLES` slots, a live handle
+    /// is never overwritten, the lowest free slot is reused.
+    table: Slots<Slot>,
+    /// The verified output caps (`policy::Budget`): bytes of stdout and of
+    /// stderr can never pass `MAX_OUTPUT`.
+    out_budget: Budget,
+    err_budget: Budget,
     streams: Vec<Option<Stream>>,
     futures: Vec<Option<Future>>,
     rng: u64,
@@ -179,10 +187,10 @@ struct Run {
     wake_us: u64,
     /// The task's wall-clock limit (µs on the `now_ms` clock), or MAX.
     deadline_us: u64,
-    /// The task's thread table (indices from 1, freed ones reused): which
-    /// indices are live. Index 1 is the main thread. The page keeps each
-    /// thread's stack (a suspended JSPI call); the core keeps the count.
-    threads: Vec<bool>,
+    /// The task's thread table, a verified `Slots` capped at `MAX_THREADS`:
+    /// thread index `i` is slot `i - 1`; index 1 is the main thread. The
+    /// page keeps each thread's stack (a suspended JSPI call).
+    threads: Slots<()>,
 }
 
 impl Run {
@@ -199,15 +207,16 @@ impl Run {
             stderr: Vec::new(),
             exit: None,
             mem: GuestMem::new(),
-            table: vec![None],
-            free: Vec::new(),
+            table: Slots::new(MAX_HANDLES),
+            out_budget: Budget::new(MAX_OUTPUT as u64),
+            err_budget: Budget::new(MAX_OUTPUT as u64),
             streams: Vec::new(),
             futures: Vec::new(),
             rng: seed(),
             trap: None,
             wake_us: u64::MAX,
             deadline_us: u64::MAX,
-            threads: vec![false, true],
+            threads: main_thread(),
         }
     }
 
@@ -219,29 +228,21 @@ impl Run {
     }
 
     fn add(&mut self, h: H) -> u32 {
-        if self.free.is_empty() && self.table.len() > MAX_HANDLES {
-            self.trap("over the task's handle limit");
-            return 0;
-        }
-        let slot = Slot { h, set: 0, pending: None };
-        if let Some(i) = self.free.pop() {
-            if let Some(s) = self.table.get_mut(i as usize) {
-                *s = Some(slot);
-                return i;
+        match self.table.insert(Slot { h, set: 0, pending: None }) {
+            Ok(i) => u32::try_from(i.saturating_add(1)).unwrap_or(0),
+            Err(_) => {
+                self.trap("over the task's handle limit");
+                0
             }
         }
-        self.table.push(Some(slot));
-        u32::try_from(self.table.len().saturating_sub(1)).unwrap_or(0)
     }
 
-    fn slot(&mut self, i: u32) -> Option<&mut Slot> {
-        self.table.get_mut(i as usize).and_then(|s| s.as_mut())
+    fn slot(&mut self, h: u32) -> Option<&mut Slot> {
+        self.table.get_mut((h as usize).checked_sub(1)?)
     }
 
-    fn remove(&mut self, i: u32) -> Option<H> {
-        let s = self.table.get_mut(i as usize)?.take()?;
-        self.free.push(i);
-        Some(s.h)
+    fn remove(&mut self, h: u32) -> Option<H> {
+        Some(self.table.remove((h as usize).checked_sub(1)?)?.h)
     }
 
     fn rd(&mut self, ptr: u32, len: u32) -> Option<Vec<u8>> {
@@ -628,8 +629,8 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
             return 0;
         }
         Some(Sink::Stdout) | Some(Sink::Stderr) => {
-            let out = if matches!(st.sink, Some(Sink::Stdout)) { &mut run.stdout } else { &mut run.stderr };
-            if out.len().saturating_add(data.len()) > MAX_OUTPUT {
+            let (out, budget) = if matches!(st.sink, Some(Sink::Stdout)) { (&mut run.stdout, &mut run.out_budget) } else { (&mut run.stderr, &mut run.err_budget) };
+            if !budget.take(data.len() as u64) {
                 run.trap("over the task's output limit");
                 return 0;
             }
@@ -805,7 +806,7 @@ pub extern "C" fn p3_waitable_set_drop(s: u32) {
         run.trap("waitable-set.drop: not a waitable set");
         return;
     }
-    if run.table.iter().flatten().any(|x| x.set == s) {
+    if (0..run.table.len()).any(|i| run.table.get(i).is_some_and(|x| x.set == s)) {
         run.trap("waitable-set.drop: the set still has waitables");
         return;
     }
@@ -817,9 +818,8 @@ pub extern "C" fn p3_waitable_set_drop(s: u32) {
 fn next_event(run: &mut Run, s: u32) -> Option<(u32, u32, u32)> {
     let now = now_us();
     let mut wake = u64::MAX;
-    let mut i = 0u32;
-    for slot in run.table.iter_mut() {
-        if let Some(x) = slot {
+    for k in 0..run.table.len() {
+        if let Some(x) = run.table.get_mut(k) {
             if let H::Subtask { deadline_us } = x.h {
                 if x.pending.is_none() && deadline_us != u64::MAX {
                     if deadline_us <= now {
@@ -833,11 +833,10 @@ fn next_event(run: &mut Run, s: u32) -> Option<(u32, u32, u32)> {
             if x.set == s {
                 if let Some((code, payload)) = x.pending.take() {
                     run.wake_us = u64::MAX;
-                    return Some((code, i, payload));
+                    return Some((code, u32::try_from(k.saturating_add(1)).unwrap_or(0), payload));
                 }
             }
         }
-        i = i.saturating_add(1);
     }
     run.wake_us = wake;
     None
@@ -920,28 +919,27 @@ pub extern "C" fn p3_subtask_cancel(h: u32) -> u32 {
 /// then returns EAGAIN).
 #[no_mangle]
 pub extern "C" fn p3_thread_new() -> i32 {
-    let run = r();
-    if let Some(k) = run.threads.iter().skip(1).position(|t| !*t) {
-        let k = k.saturating_add(1);
-        if let Some(t) = run.threads.get_mut(k) {
-            *t = true;
-            return i32::try_from(k).unwrap_or(-1);
-        }
+    match r().threads.insert(()) {
+        Ok(k) => i32::try_from(k.saturating_add(1)).unwrap_or(-1),
+        Err(()) => -1,
     }
-    if run.threads.len() > MAX_THREADS {
-        return -1;
-    }
-    run.threads.push(true);
-    i32::try_from(run.threads.len().saturating_sub(1)).unwrap_or(-1)
+}
+
+/// A thread table holding only the main thread (index 1).
+fn main_thread() -> Slots<()> {
+    let mut t = Slots::new(MAX_THREADS);
+    let _ = t.insert(());
+    t
 }
 
 /// Thread `i` returned from its start function: its index is free again.
 #[no_mangle]
 pub extern "C" fn p3_thread_exit(i: u32) {
     let run = r();
-    match run.threads.get_mut(i as usize) {
-        Some(t) if *t && i > 1 => *t = false,
-        _ => run.trap("thread exit: not a live thread"),
+    // The main thread (1) never exits this way; `remove` empties exactly
+    // the one slot, or reports it was not live.
+    if i <= 1 || run.threads.remove((i as usize).saturating_sub(1)).is_none() {
+        run.trap("thread exit: not a live thread");
     }
 }
 
@@ -949,7 +947,7 @@ pub extern "C" fn p3_thread_exit(i: u32) {
 #[no_mangle]
 pub extern "C" fn p3_thread_live(i: u32) -> u32 {
     let run = r();
-    let live = matches!(run.threads.get(i as usize), Some(true));
+    let live = (i as usize).checked_sub(1).is_some_and(|k| run.threads.is_live(k));
     if !live {
         run.trap("not a live thread index");
     }

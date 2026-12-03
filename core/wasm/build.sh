@@ -21,6 +21,8 @@ fi
 ls -l web/core.wasm web/rbox-p3.p3b
 node test/p3.mjs web/core.wasm web/rbox-p3.p3b > /dev/null
 echo "wasm task test (WASI 0.3): PASS"
+node test/fuzz-p3.mjs web/core.wasm 20000 > /dev/null
+echo "p3 host fuzz (20000 calls): PASS"
 if [[ "${1:-}" == serve ]]; then
   cd web && python3 -m http.server 8000
 fi

@@ -9,7 +9,8 @@
 //! **subtasks**. The browser runs each task natively; isolation of a task's
 //! memory comes from the wasm engine.
 //!
-//! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`) are
+//! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`,
+//! `policy.rs`, `slots.rs`) are
 //! compiled for wasm32 exactly as for the aarch64 core. Every pointer a task
 //! passes is checked by the verified `sys.rs` against a page map covering
 //! exactly its memory before the core copies (`guest.rs`); the disk is the
@@ -48,6 +49,12 @@ pub mod mmu;
 #[path = "../../src/pages.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod pages;
+#[path = "../../src/policy.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod policy;
+#[path = "../../src/slots.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod slots;
 #[path = "../../src/sys.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod sys;
