@@ -53,8 +53,8 @@ pub const MAX_CORES: usize = 256;
 
 /// Threads per task, and tasks.
 pub const PER_PROC: usize = 16;
-pub const PROCS: usize = 4;
-pub const MAX_THREADS: usize = 64;
+pub const PROCS: usize = 16;
+pub const MAX_THREADS: usize = 256;
 
 #[derive(Clone, Copy)]
 pub enum St {

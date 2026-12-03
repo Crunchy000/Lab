@@ -565,7 +565,7 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 
 ## Several isolated processes (`guest/core.rs`, `src/mmu.rs`)
 
-The core runs up to four programs at EL0, each in its own address space.
+The core runs up to sixteen programs at EL0, each in its own address space.
 
 * **Memory (verified).** Every process sees the same virtual window
   (`0x4800_0000..0x4c00_0000`), but the window of process `k` maps its own
@@ -604,7 +604,12 @@ The core runs up to four programs at EL0, each in its own address space.
 * **Setup.** Process `k`'s ELF is staged at `0x4700_0000 + k * 0x40_0000` and
   its command line (NUL-terminated text, optional leading `net=PORTS`) at
   `0x46ff_0000 + k * 0x1000`. Each process needs 64 MiB of RAM at
-  `0x4800_0000 + k * 64 MiB`; `-m 256M` fits two, `-m 512M` four.
+  `0x4800_0000 + k * 64 MiB`, so the machine needs 128 MiB for the core plus
+  64 MiB per process (`-m 512M` fits six, `-m 1152M` all sixteen). There are
+  four image slots of 4 MiB (`0x4700_0000 + j * 4 MiB`); a process whose
+  command line says `image=J` runs the program staged in slot `J`, so copies
+  of one program (a lambda pool) share one image. Each process gets an equal
+  share of the core's heap, split among the processes actually running.
 * **Test (`guest/procs.sh`).** Two copies of the tokio + hyper server. From
   the host: the same static variable at the same address holds different
   values in each; their `/tmp` overlays differ; each refuses the other's
@@ -738,10 +743,11 @@ any core of the pool, its own TCP ports and `netd`):
   only between processes of the same tenant (verified
   `netown::pass_within`; the tenant table is fixed at boot from the
   operator's configuration). A copy is a whole process with its own 64 MiB,
-  so the pool size is bounded by the process slots and memory the machine
-  has. `guest/pool.sh`: three copies answer three slow requests at once
-  (1.6 s, not 4.5 s), each fresh, then 8 connections at once and 60 in a
-  row, all from fresh copies.
+  so a pool of N copies needs 64 MiB of machine memory each, and the machine
+  holds up to 16 processes. `guest/pool.sh` (`POOL=N`, 1 to 15 copies plus
+  their `netd`): with 8 copies, 8 slow requests (1.5 s each) at once are
+  answered in 1.7 s by 8 different copies, each fresh; then 8 at once and 60
+  in a row, all from fresh copies. Also run with 15 copies.
 
 `guest/lambda.sh` runs one of each, each with its own `netd`: every lambda
 answer comes from a fresh copy (its static counter is 1 and it sees no file

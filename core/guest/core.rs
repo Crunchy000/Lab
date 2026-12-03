@@ -375,7 +375,7 @@ fn region_chunks(k: usize) -> core::ops::Range<usize> {
     if k >= MAX_PROCS {
         return 0..0;
     }
-    // k < 4: no overflow anywhere here.
+    // k < MAX_PROCS (16): no overflow anywhere here.
     let first = (mmu::APP_PHYS0 + k as u64 * mmu::APP_SIZE) / chunks::CHUNK_BYTES;
     first as usize..(first + mmu::APP_SIZE / chunks::CHUNK_BYTES) as usize
 }
@@ -530,8 +530,25 @@ struct Image {
     want: Vec<u8>,
 }
 
+/// Staged image slots: the 16 MiB below the app regions.
+const IMAGE_SLOTS: usize = (mmu::APP_PHYS0 as usize - APP_IMAGE) / APP_IMAGE_STRIDE;
+
+/// Where process `k`'s program is staged: its own slot, or the slot of the
+/// process its `image=J` names (copies of one program, such as a lambda
+/// pool, share one staged image).
 fn image_base(k: usize) -> Option<usize> {
-    (k < MAX_PROCS).then(|| APP_IMAGE + k * APP_IMAGE_STRIDE)
+    let slot = cmd_word(k, "image=").and_then(|j| j.parse::<usize>().ok()).unwrap_or(k);
+    (slot < IMAGE_SLOTS).then(|| APP_IMAGE + slot * APP_IMAGE_STRIDE)
+}
+
+/// The value of `name...` on process `k`'s staged command line.
+fn cmd_word(k: usize, name: &str) -> Option<String> {
+    if k >= MAX_PROCS {
+        return None;
+    }
+    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
+    let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok())?;
+    text.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
 
 /// Is there an ELF image staged for process `k`?
@@ -627,7 +644,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
-                _ if w.starts_with("heap=") => {} // read by `heap_kib`
+                _ if w.starts_with("heap=") || w.starts_with("image=") => {} // read by `heap_kib`, `image_base`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1445,7 +1462,7 @@ extern "C" fn guest_main() -> ! {
     let tinfo = alloc::vec![TINFO0; MAX_THREADS];
     // Split the heap: the core keeps what it has used and CORE_HEAP more,
     // then the reserve, then one share per container (`rt::partition`).
-    if !rt::partition(CORE_HEAP, arch::core_id) {
+    if !rt::partition(CORE_HEAP, nproc, arch::core_id) {
         fatal("the heap is too small to give each container its share");
     }
     for k in 0..nproc {

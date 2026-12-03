@@ -386,13 +386,12 @@ impl Arena {
 static HEAP: Heap = Heap {
     lock: SpinLock::new(),
     inner: UnsafeCell::new(HeapInner {
-        arenas: [
-            Arena::new(0, 0),
-            Arena::new(0, 0),
-            Arena::new(0, 0),
-            Arena::new(0, 0),
-            Arena::new(arch::HEAP.0, arch::HEAP.1),
-        ],
+        arenas: {
+            // The containers' arenas are empty until `partition`; the core's is the whole heap.
+            let mut a = [const { Arena::new(0, 0) }; ARENAS];
+            a[CORE] = Arena::new(arch::HEAP.0, arch::HEAP.1);
+            a
+        },
         reserve: heap::Reserve::new(),
         rbase: 0,
         who: None,
@@ -413,9 +412,9 @@ fn with_heap<R>(f: impl FnOnce(&mut HeapInner) -> R) -> R {
 
 /// Split the heap (isolation core only, at boot): the core keeps what it has
 /// used plus `core_bytes`, then the reserve, then the rest in equal arenas,
-/// one per container. `who` says which CPU is running. False (nothing
-/// changed) if it does not fit.
-pub fn partition(core_bytes: usize, who: fn() -> usize) -> bool {
+/// one per container that is running (`n`; the others get none). `who` says
+/// which CPU is running. False (nothing changed) if it does not fit.
+pub fn partition(core_bytes: usize, n: usize, who: fn() -> usize) -> bool {
     with_heap(|h| {
         let c = &h.arenas[CORE];
         let Some(core_end) = round_up(c.next, LARGE).and_then(|e| e.checked_add(core_bytes)) else { return false };
@@ -424,14 +423,15 @@ pub fn partition(core_bytes: usize, who: fn() -> usize) -> bool {
         if first >= arch::HEAP.1 {
             return false;
         }
-        let each = ((arch::HEAP.1 - first) / CORE) & !(LARGE - 1);
+        let n = n.clamp(1, CORE);
+        let each = ((arch::HEAP.1 - first) / n) & !(LARGE - 1);
         if each == 0 {
             return false;
         }
         h.arenas[CORE].hi = core_end;
         for k in 0..CORE {
-            let lo = first + k * each;
-            h.arenas[k] = Arena::new(lo, lo + each);
+            let lo = first + k.min(n) * each;
+            h.arenas[k] = Arena::new(lo, if k < n { lo + each } else { lo });
         }
         h.rbase = core_end;
         h.who = Some(who);

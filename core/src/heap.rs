@@ -37,8 +37,8 @@ use vstd::prelude::*;
 
 verus! {
 
-/// One segment per container (4) and one for the core.
-pub const SEGS: usize = 5;
+/// One segment per container (16) and one for the core.
+pub const SEGS: usize = 17;
 /// Bytes per segment: the most one call may allocate from it.
 pub const SEG: usize = 0x10_0000;
 
