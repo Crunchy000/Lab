@@ -1,11 +1,13 @@
 # The core in the browser (WebAssembly)
 
 The verified isolation core's pointer checks and file store, built for
-WebAssembly and used as the WASI 0.3 host of short, lambda-style **tasks**
-in a web page.
+WebAssembly and used as the WASI host of short, lambda-style **tasks**
+in a web page: WASI 0.3 natively, WASI 0.2 through a layer on the same
+host, and WASI 0.1 programs wrapped with the standard adapter. The demo
+runs rbox (0.3) and prebuilt, unmodified CPython 3.12 and CRuby 3.4 (0.1).
 
 ```sh
-./build.sh          # build rbox (wasm32-wasip3), p3/plan and the core, then the headless checks
+./build.sh          # build rbox (0.3, 0.2, 0.1), the 0.1/0.2 test task, python and ruby, p3/plan and the core, then the headless checks
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
@@ -122,7 +124,33 @@ See [../README.md](../README.md).
   running: no time limit and nothing kills it, while fuel makes it yield so
   the tasks beside it keep running (`spawn` only). The arm core has the same
   two classes (see "Task classes" in `../README.md`).
-* **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
+* **WASI 0.2 (`src/p2.rs`).** A 0.2 component has the same canonical ABI
+  without the async parts. Its `wasi:io` streams, pollables and errors, and
+  filesystem directory iterators, are resources in the task's same verified
+  handle table; its buffers go through the same verified checks and its
+  files through the same `files::Store`. The 0.2 functions whose 0.3
+  versions take the same arguments share their code (only the result
+  layouts differ: 0.2's `error-code` and `descriptor-type` are one-byte
+  enums). The core never blocks: every stream finishes at once, so a 0.2
+  task only waits on a clock pollable, and `poll` / `pollable.block`
+  return "not yet" and the page sleeps (or, in `spawn`, suspends the task
+  with JSPI so others run). `p3.js` sends `@0.2.x` imports to `p2_*`.
+* **WASI 0.1.** `p3plan --adapter wasi_snapshot_preview1.command.wasm`
+  takes a 0.1 core module and wraps it, as `wasm-tools component new
+  --adapt` does, in a 0.2 component (`wit-component`). The adapter
+  (Wasmtime's, from the pinned `@bytecodealliance/jco` npm package,
+  `p3/adapter.sh`) is one more core module inside the task, under the
+  task's memory budget and fuel. One limit of the adapter: 0.2's `exit`
+  takes ok or err, so a 0.1 program's nonzero exit code arrives as 1.
+* **Prebuilt interpreters (`p3/prebuilt.sh`).** CPython 3.12.0 from VMware
+  Wasm Labs' webassembly-language-runtimes (its stdlib is packed inside the
+  binary with wasi-vfs, so `import json` works and the disk stays free),
+  and CRuby 3.4 from ruby.wasm 2.10.1's minimal profile (no stdlib: run it
+  with `--disable-gems`, which the page adds). Both are unmodified WASI 0.1
+  binaries pinned by SHA-256, each about 25 MB; the page fetches one the
+  first time it is used. They run with a 128 MiB budget, read and write the
+  task's files, and stop at the time limit like any task.
+* **Per-task limits.** Memory: `p3plan --max-mib N` (128 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
   (`sort` on more input than fits prints `sort: out of memory`). In the core:
@@ -137,7 +165,9 @@ See [../README.md](../README.md).
   and restored at boot through the verified `Store::create` (so the disk
   limits hold for restored data too). All tasks share this one filesystem
   for now.
-* **Not yet:** `wasi:sockets`, streams or futures with both ends inside a
+* **Disk.** The verified store's limits: 16 MiB in all, 8 MiB per file,
+  128 files and directories.
+* **Not yet:** `wasi:sockets` (0.3 and 0.2), streams or futures with both ends inside a
   task, `future.new`/`future.write`, and resources a task exports. These
   stop the task with a message.
 
@@ -150,7 +180,7 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   bad pointers into p3 calls (return area past the end, wrapping, a stream
   buffer past the end, a wrong handle kind).
 * `test/fuzz-p3.mjs` (Node): random sequences of calls into every `p3_*`
-  export a task can reach, with random handles and pointers (in range, at
+  and `p2_*` export a task can reach, with random handles and pointers (in range, at
   the end, wrapping); the core must never trap itself, stay under its memory
   maximum, and still serve the next task. Seeded, so failures reproduce.
 * `test/p3.mjs` also runs a task spinning with no host calls (`threads
@@ -164,6 +194,18 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   threads with a mutex, a channel, yields, sleeps and joins; the thread cap
   (63 spawned, then `WouldBlock`, all joined); and a clean failure without
   JSPI.
+* `test/compat.mjs` (Node): rbox built for `wasm32-wasip2` and for
+  `wasm32-wasip1` (wrapped) runs the same command lines as the 0.3 build;
+  `p3/compat`, a small test task built for both, checks clock waits
+  (`poll`), stdin, the environment, randomness, directories, exit codes, the
+  per-file disk limit and fuel.
+* `test/prebuilt.mjs` (Node): `python -c` with the stdlib, a script from the
+  disk that writes a file the next task reads, `MemoryError` past the
+  128 MiB budget; the same for `ruby -e`, and an endless Ruby loop stopped
+  at its time limit.
+* `test/browser.mjs`, `test/browser/compat.html`: with JSPI, two 0.1 (and
+  two 0.2) tasks sleeping 300 ms at once on one worker finish in about
+  300 ms, since a clock wait suspends the task instead of the worker.
 * The wasm panic audit and the clippy deny-lints cover all the glue. CI runs
   all of these (`wasm` job in `core.yml`).
 
@@ -173,6 +215,11 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 |---|---|
 | `src/lib.rs` | Pulls in the verified sources |
 | `src/p3.rs` | **Trusted**: the core as WASI 0.3 host (canonical ABI, handles, streams, threads, WASI) |
+| `src/p2.rs` | **Trusted**: WASI 0.2 on the same host (io streams and poll, cli, clocks, random, filesystem) |
+| `p3/adapter.sh` | Fetches and checks the WASI 0.1 adapter `p3plan --adapter` wraps 0.1 modules with |
+| `p3/compat/` | WASI 0.1 / 0.2 test task, and `build.sh` for it and rbox's 0.1 and 0.2 builds |
+| `p3/prebuilt.sh` | Fetches, checks and bundles prebuilt CPython and CRuby (WASI 0.1) |
+| `test/compat.mjs`, `test/prebuilt.mjs` | WASI 0.2 / 0.1 checks and the interpreters, under Node |
 | `src/guest.rs` | **Trusted**: copies to and from a task's memory, after the verified checks |
 | `src/fs.rs` | **Trusted**: paths and directory names over the verified store |
 | `src/machine.rs` | **Trusted**: the disk (names), the clock, save and restore for JS |

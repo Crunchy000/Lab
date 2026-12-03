@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the browser core: rbox (box/, uutils coreutils for WASI 0.3), the
-# p3 bundler (p3/plan) and the wasm core into web/, then run the headless
-# task checks under Node. With clang 23 on PATH, also the
+# p3 bundler (p3/plan) and the wasm core into web/, the WASI 0.1 and 0.2
+# test tasks (p3/compat: rbox and a small checker for both), the prebuilt
+# interpreters (p3/prebuilt.sh: CPython and CRuby, WASI 0.1), then run the
+# headless task checks under Node. With clang 23 on PATH, also the
 # cooperative-threads task (p3/threads), checked in a browser by
 # test/browser.mjs.
 #   ./build.sh          build + test
@@ -10,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 box/p3.sh
 (cd p3/plan && cargo build --release)
-p3/plan/target/release/p3plan --max-mib 64 box/target/wasm32-wasip3/release/rbox.wasm web/rbox-p3.p3b
+p3/plan/target/release/p3plan --max-mib 128 box/target/wasm32-wasip3/release/rbox.wasm web/rbox-p3.p3b
 cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/core_wasm.wasm web/core.wasm
 if command -v "${CLANG:-clang-23}" > /dev/null; then
@@ -18,9 +20,15 @@ if command -v "${CLANG:-clang-23}" > /dev/null; then
 else
   echo "skip p3/threads (needs clang 23 for wasi-libc's cooperative threads)"
 fi
-ls -l web/core.wasm web/rbox-p3.p3b
+p3/compat/build.sh
+p3/prebuilt.sh
+ls -l web/core.wasm web/*.p3b
 node test/p3.mjs web/core.wasm web/rbox-p3.p3b > /dev/null
 echo "wasm task test (WASI 0.3): PASS"
+node test/compat.mjs web/core.wasm web/rbox-p2.p3b web/rbox-p1.p3b web/compat-p2.p3b web/compat-p1.p3b > /dev/null
+echo "wasm task test (WASI 0.2 and 0.1): PASS"
+node test/prebuilt.mjs web/core.wasm web/python.p3b web/ruby.p3b > /dev/null
+echo "prebuilt python and ruby: PASS"
 node test/fuzz-p3.mjs web/core.wasm 20000 > /dev/null
 echo "p3 host fuzz (20000 calls): PASS"
 if [[ "${1:-}" == serve ]]; then

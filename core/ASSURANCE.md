@@ -49,7 +49,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **UDP: delivery and source ports.** A UDP socket is bound only to a port the port table grants its owner (by number only if the allow-list has it; an ephemeral port is picked by the core), and stays bound only while its owner holds the port; no two sockets share a port. So a datagram is queued only on a socket bound to its destination port whose process holds that port, and a process sends only from a port it holds (the frame is then built by the verified `udp::build`, with our address) | `netown.rs`: `UdpTable` (invariant `wf`, `bind`, `target`, `port_of`, `close`, `release_owner`) |
 | **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress` |
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
-| **Disk limits.** A container's writable overlay never holds more than 8 MiB in all, no file is longer than 4 MiB, and files plus directories never number more than 64, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
+| **Disk limits.** A container's writable overlay never holds more than 16 MiB in all, no file is longer than 8 MiB, and files plus directories never number more than 128 (on arm a container's heap share, about 11.5 MiB, is the tighter bound in practice: past it the container is restarted, below), whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 
@@ -193,15 +193,15 @@ The browser build has the same two guarantees, checked the same way.
 
 * **Memory safety.** The pointer, length and file-store checks are the same
   Verus-verified `sys.rs`, `mmu.rs`, `files.rs` and `pages.rs` as above. The
-  unverified glue (`p3.rs`, `guest.rs`, `fs.rs`, `machine.rs`) is held to clippy's deny-lints:
+  unverified glue (`p3.rs`, `p2.rs`, `guest.rs`, `fs.rs`, `machine.rs`) is held to clippy's deny-lints:
   no `unwrap`, `expect`, indexing, unchecked arithmetic, `panic!` or slice
   casts (`cargo clippy -- -D warnings`, in CI).
 * **No panics.** `tools/wasm_panic_audit.py` does for `core_wasm.wasm` what
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 27 verified, 14
-  library, 39 heap, 0 open (`slots.rs`, `policy.rs` and `tasks.rs` are
+  library invariant, or an allocation failure. Currently 25 verified, 14
+  library, 40 heap, 0 open (`slots.rs`, `policy.rs` and `tasks.rs` are
   compiled in too).
 * **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
   program, such as an rbox command) from the core comes from the browser's
@@ -233,11 +233,23 @@ The browser build has the same two guarantees, checked the same way.
   time limit is checked; it is stopped alone, and in `spawn` other tasks
   run meanwhile. Killing the Web Worker past the limit stays as a backstop.
   Enforced by the engine, `p3plan` and the page; tested, not proven.
+* **WASI 0.2 and 0.1 (`p2.rs`).** A WASI 0.2 component uses the same
+  canonical ABI without its async parts; its streams, pollables, errors and
+  directory iterators are resources in the same verified handle table, its
+  buffers go through the same verified checks and its files through the
+  same `files::Store`. A WASI 0.1 program (a core module) is wrapped by
+  `p3plan` with the standard `wasi_snapshot_preview1` adapter, which runs
+  inside the task as one more of its core modules (its own code, under its
+  memory budget and fuel), so a 0.1 program reaches the core only through
+  the 0.2 functions. Checked by `test/compat.mjs` (rbox and a test task
+  built for both), `test/prebuilt.mjs` (unmodified CPython and CRuby
+  builds) and the fuzzer; trusted like `p3.rs`, and the adapter is trusted
+  only to be the program's own code.
 * **Randomness and re-entry.** `wasi:random/random` comes from
   `crypto.getRandomValues`. A task's `cabi_realloc` that calls back into the
   core is stopped, and the nested call never sees the task's state
   (`test/p3.mjs`).
-* **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` export
+* **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` and `p2_*` export
   with random handles, pointers and task ids (live and ended), several
   tasks live at once; 500,000 calls over five seeds found no
   trap in the core (CI runs 20,000 each build).
@@ -251,7 +263,7 @@ The browser build has the same two guarantees, checked the same way.
   register save and restore (`run_user`, checked by `tests/asm_proof.py`).
 * **Still trusted in the wasm build.** The browser's engine; `web/*.js`
   (it tells the core which memory is the task's, and schedules threads);
-  `p3/plan` (including the fuel it adds); the stream and future state machine in `p3.rs` (memory safe by
+  `p3/plan` (including the fuel it adds, and the 0.1 wrapping); the stream and future state machine in `p3.rs` (memory safe by
   lint, its protocol properties unproven).
 
 ## Tested from the host (QEMU `-M virt`)

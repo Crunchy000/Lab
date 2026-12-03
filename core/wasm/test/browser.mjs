@@ -4,8 +4,9 @@
 // with web/ and check themselves; this opens each in headless Chromium and
 // fails unless it reaches its last line and the checks hold.
 //
-// Usage: node test/browser.mjs        (needs `playwright`, and
-//        web/threads-p3.p3b from p3/threads/build.sh)
+// Usage: node test/browser.mjs        (needs `playwright`,
+//        web/threads-p3.p3b from p3/threads/build.sh, and
+//        web/compat-p{1,2}.p3b from p3/compat/build.sh)
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { join, extname } from "node:path";
@@ -39,6 +40,11 @@ const checks = [
     "no fuel: next exit 0 correct",
     "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
     "three at once 0,0,0 all correct",
+  ]],
+  ["compat.html", [
+    "p1 two sleeps slept", "p1 two sleeps", "overlapped",
+    "p1 tree deep file 9 true / b / 0 / NotFound",
+    "p2 tree deep file 9 true / b / 0 / NotFound",
   ]],
   ["threads.html", [
     "exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",

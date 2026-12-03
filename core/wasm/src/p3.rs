@@ -43,6 +43,9 @@ use crate::slots::Slots;
 use crate::tasks::Tasks;
 use crate::machine::CUR_TASK;
 
+#[path = "p2.rs"]
+mod p2;
+
 #[link(wasm_import_module = "host")]
 extern "C" {
     /// Allocate in the task with the realloc the current canon
@@ -110,6 +113,17 @@ pub(crate) fn fs_err(e: i64) -> u8 {
     }
 }
 
+/// Set while a WASI 0.2 function runs (`p2.rs` wraps the 0.3 ones it
+/// shares): the result writers below then use 0.2's layouts and codes.
+pub(crate) static mut V2: bool = false;
+pub(crate) fn v2() -> bool {
+    unsafe { V2 }
+}
+/// 0.2's filesystem error-code enum has `would-block` (1), which 0.3 dropped.
+pub(crate) fn code2(c: u8) -> u8 {
+    if c == 0 { 0 } else { c.saturating_add(1) }
+}
+
 enum Desc {
     Dir { path: String },
     File { id: usize, path: String, write: bool },
@@ -155,6 +169,16 @@ enum H {
     Set,
     /// A host call lowered async (`wait-for`): done once the clock passes.
     Subtask { deadline_us: u64 },
+    // WASI 0.2 resources (`p2.rs`).
+    /// `wasi:io/streams.input-stream` / `output-stream`: stream `k`.
+    In(usize),
+    Out(usize),
+    /// `wasi:io/poll.pollable`: ready once the clock passes (0: always).
+    Poll { deadline_us: u64 },
+    /// `wasi:io/error.error`: a 0.3 filesystem error-code.
+    Error(u8),
+    /// `wasi:filesystem/types.directory-entry-stream`: stream `k`.
+    DirIter(usize),
 }
 
 struct Slot {
@@ -363,6 +387,8 @@ impl Run {
     fn write_result(&mut self, elem: u32, ptr: u32, v: Result<(), u8>) {
         match (v, elem) {
             (Ok(()), _) => self.put(ptr, &[0]),
+            // 0.2: filesystem's error-code is an enum too.
+            (Err(c), FUT_FS) if v2() => self.put(ptr, &[1, code2(c)]),
             (Err(c), FUT_CLI) => self.put(ptr, &[1, c]),
             (Err(c), _) => self.put(ptr, &[1, 0, 0, 0, c]),
         }
@@ -448,6 +474,7 @@ pub extern "C" fn p3_begin() -> u32 {
     }
     let run = Run::new(args, rd.rest().to_vec());
     unsafe {
+        V2 = false;
         let runs = RUNS.get_or_insert_with(|| Tasks::new(crate::machine::MAX_TASKS));
         let Ok((i, g)) = runs.start(run) else { return u32::MAX };
         // The task's files go in the same slot of the files table: both
@@ -670,39 +697,14 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
         run.trap("stream.write: buffer out of bounds (refused by the verified check)");
         return 0;
     };
-    let Some(Some(st)) = run.streams.get_mut(k) else { return 0 };
-    if st.host_done {
+    if run.streams.get(k).and_then(|s| s.as_ref()).is_some_and(|s| s.host_done) {
         return DROPPED;
     }
-    let res: Result<(), u8> = match st.sink.as_mut() {
-        None => {
-            run.trap("stream.write: the readable end is still in the task (not supported)");
-            return 0;
-        }
-        Some(Sink::Stdout) | Some(Sink::Stderr) => {
-            let (out, budget) = if matches!(st.sink, Some(Sink::Stdout)) { (&mut run.stdout, &mut run.out_budget) } else { (&mut run.stderr, &mut run.err_budget) };
-            if !budget.take(data.len() as u64) {
-                run.trap("over the task's output limit");
-                return 0;
-            }
-            out.extend_from_slice(&data);
-            Ok(())
-        }
-        Some(Sink::File { id, path, off, append }) => {
-            let mm = m();
-            let at = if *append { mm.store.size(*id).unwrap_or(0) as u64 } else { *off };
-            match mm.store.write(*id, at, &data) {
-                Ok(w) => {
-                    *off = at.saturating_add(w as u64);
-                    mm.dirty = true;
-                    let p = path.clone();
-                    touch(&p);
-                    Ok(())
-                }
-                Err(e) => Err(fs_err(e)),
-            }
-        }
+    let res = match sink_write(run, k, &data) {
+        Some(r) => r,
+        None => return 0,
     };
+    let Some(Some(st)) = run.streams.get_mut(k) else { return 0 };
     match res {
         Ok(()) => COMPLETED | (n << 4),
         Err(c) => {
@@ -713,6 +715,63 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
             }
             DROPPED
         }
+    }
+}
+
+/// Write `data` to stream `k`'s host end (stdout, stderr or a file): Ok,
+/// a filesystem error-code, or None if the task was stopped (output limit,
+/// or the readable end still in the task).
+fn sink_write(run: &mut Run, k: usize, data: &[u8]) -> Option<Result<(), u8>> {
+    let Some(Some(st)) = run.streams.get_mut(k) else { return Some(Err(E_BAD_DESCRIPTOR)) };
+    match st.sink.as_mut() {
+        None => {
+            run.trap("stream.write: the readable end is still in the task (not supported)");
+            None
+        }
+        Some(Sink::Stdout) | Some(Sink::Stderr) => {
+            let (out, budget) = if matches!(st.sink, Some(Sink::Stdout)) { (&mut run.stdout, &mut run.out_budget) } else { (&mut run.stderr, &mut run.err_budget) };
+            if !budget.take(data.len() as u64) {
+                run.trap("over the task's output limit");
+                return None;
+            }
+            out.extend_from_slice(data);
+            Some(Ok(()))
+        }
+        Some(Sink::File { id, path, off, append }) => {
+            let mm = m();
+            let at = if *append { mm.store.size(*id).unwrap_or(0) as u64 } else { *off };
+            Some(match mm.store.write(*id, at, data) {
+                Ok(w) => {
+                    *off = at.saturating_add(w as u64);
+                    mm.dirty = true;
+                    let p = path.clone();
+                    touch(&p);
+                    Ok(())
+                }
+                Err(e) => Err(fs_err(e)),
+            })
+        }
+    }
+}
+
+/// Up to `n` bytes from a byte source (stdin or a file); empty at its end.
+fn source_bytes(src: &mut Source, n: usize) -> Vec<u8> {
+    match src {
+        Source::Bytes { data, off } => {
+            let rest = data.get(*off..).unwrap_or(&[]);
+            let take = rest.len().min(n);
+            let v = rest.get(..take).unwrap_or(&[]).to_vec();
+            *off = off.saturating_add(take);
+            v
+        }
+        Source::File { id, off } => {
+            let size = m().store.size(*id).unwrap_or(0) as u64;
+            let take = size.saturating_sub(*off).min(n as u64).min(1 << 20) as usize;
+            let v = if take == 0 { Vec::new() } else { m().store.read(*id, *off, take).unwrap_or_default() };
+            *off = off.saturating_add(v.len() as u64);
+            v
+        }
+        Source::Dir { .. } => Vec::new(),
     }
 }
 
@@ -845,7 +904,7 @@ pub extern "C" fn p3_waitable_join(w: u32, s: u32) {
         return;
     }
     match run.slot(w) {
-        Some(slot) if !matches!(slot.h, H::Set | H::Desc(_)) => slot.set = s,
+        Some(slot) if matches!(slot.h, H::StreamR(_) | H::StreamW(_) | H::FutureR(_) | H::Subtask { .. }) => slot.set = s,
         _ => run.trap("waitable.join: not a waitable"),
     }
 }
@@ -1241,11 +1300,13 @@ fn ret_unit(run: &mut Run, ret: u32, v: Result<(), u8>) {
 
 /// `result<T, error-code>` where T has alignment 4 or less: payload at +4.
 fn ret_err4(run: &mut Run, ret: u32, c: u8) {
+    let c = if v2() { code2(c) } else { c };
     run.put(ret, &[1, 0, 0, 0, c]);
 }
 
 /// `result<T, error-code>` where T has alignment 8: payload at +8.
 fn ret_err8(run: &mut Run, ret: u32, c: u8) {
+    let c = if v2() { code2(c) } else { c };
     run.put(ret, &[1, 0, 0, 0, 0, 0, 0, 0, c]);
 }
 
@@ -1316,8 +1377,13 @@ pub extern "C" fn p3_filesystem_types__descriptor_get_flags(h: u32, ret: u32) {
         Ok(Desc::Dir { .. }) => 1 | 32, // read, mutate-directory
         Ok(Desc::File { write: true, .. }) => 1 | 2,
         Ok(Desc::File { .. }) => 1,
+        Err(e) if v2() => return run.put(ret, &[1, code2(e)]),
         Err(e) => return ret_err4(run, ret, e),
     };
+    // 0.2: result<flags, enum>, payload at 1.
+    if v2() {
+        return run.put(ret, &[0, flags]);
+    }
     run.put(ret, &[0, 0, 0, 0, flags]);
 }
 
@@ -1327,8 +1393,13 @@ pub extern "C" fn p3_filesystem_types__descriptor_get_type(h: u32, ret: u32) {
     let t = match desc(run, h) {
         Ok(Desc::Dir { .. }) => T_DIR,
         Ok(Desc::File { .. }) => T_FILE,
+        Err(e) if v2() => return run.put(ret, &[1, code2(e)]),
         Err(e) => return ret_err4(run, ret, e),
     };
+    // 0.2: descriptor-type is an enum with `unknown` first; payload at 1.
+    if v2() {
+        return run.put(ret, &[0, t.saturating_add(1)]);
+    }
     run.put(ret, &[0, 0, 0, 0, t]);
 }
 
@@ -1437,6 +1508,19 @@ fn stat_of(path: &str) -> Result<[u8; 104], u8> {
 
 fn ret_stat(run: &mut Run, ret: u32, v: Result<[u8; 104], u8>) {
     match v {
+        Ok(st) if v2() => {
+            // 0.2's descriptor-stat (96 bytes): the type is a one-byte enum
+            // (`unknown` first), so everything after it moves up 8 bytes.
+            let mut b = [0u8; 96];
+            if let (Some(d), Some(s)) = (b.get_mut(8..96), st.get(16..104)) {
+                d.copy_from_slice(s);
+            }
+            if let (Some(d), Some(t)) = (b.get_mut(0), st.first()) {
+                *d = t.saturating_add(1);
+            }
+            run.put(ret, &[0]);
+            run.put(ret.wrapping_add(8), &b);
+        }
         Ok(st) => {
             run.put(ret, &[0]);
             run.put(ret.wrapping_add(8), &st);
