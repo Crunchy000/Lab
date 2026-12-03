@@ -19,7 +19,7 @@
 #   FUZZ_PROBE=1 ...                           instead of fuzzing: may a Linux process take
 #                                              the canary's frames or spoof through svc #1?
 #   FUZZ_TRACE=1 ...                           print every call (to find what stopped a run)
-#   QEMU_SMP=4 ...                             each process on its own core
+#   QEMU_SMP=4 ...                             the processes on a pool of 4 cores
 set -euo pipefail
 cd "$(dirname "$0")"
 secs="${FUZZ_SECS:-60}"

@@ -23,6 +23,11 @@
 //!   it is our own ARP, or an unfragmented TCP segment whose source port is
 //!   held by a process that `netd` serves. One container's `netd` cannot
 //!   send as another container.
+//! * `Tenants` and `pass_within`: every process belongs to one tenant, fixed
+//!   when the table is built from the operator's configuration. A socket
+//!   changes hands only through `pass_within`, only from its owner, and only
+//!   to another process of the same tenant (a lambda pool's copies), so a
+//!   connection to a tenant's port never reaches another tenant's task.
 //! * `device_call_allowed`: the native calls that hand over the raw device
 //!   (`svc #1` RECV, SEND, INFO) are allowed only on a machine running a
 //!   single process. With two or more processes no process gets a frame
@@ -50,6 +55,64 @@ pub fn device_call_allowed(nprocs: usize) -> (r: bool)
         r <==> nprocs == 1,
 {
     nprocs == 1
+}
+
+// ------------------------------------------------------------ tenants --
+
+/// Which tenant each process belongs to (process `k` is entry `k`), from the
+/// operator's configuration. Fixed once built: there is no call that
+/// changes it.
+pub struct Tenants {
+    of: Vec<u8>,
+}
+
+impl Tenants {
+    pub closed spec fn tenant(self, p: u8) -> Option<u8> {
+        if (p as int) < self.of@.len() { Some(self.of@[p as int]) } else { None }
+    }
+
+    /// Processes `a` and `b` are both known and belong to the same tenant.
+    pub open spec fn same(self, a: u8, b: u8) -> bool {
+        &&& self.tenant(a) is Some
+        &&& self.tenant(a) == self.tenant(b)
+    }
+
+    pub fn new(of: Vec<u8>) -> (t: Tenants)
+        ensures
+            forall|p: u8| #[trigger] t.tenant(p) == (if (p as int) < of@.len() { Some(of@[p as int]) } else { None }),
+    {
+        Tenants { of }
+    }
+
+    pub fn tenant_of(&self, p: u8) -> (r: Option<u8>)
+        ensures
+            r == self.tenant(p),
+    {
+        if (p as usize) < self.of.len() { Some(self.of[p as usize]) } else { None }
+    }
+
+    pub fn same_tenant(&self, a: u8, b: u8) -> (r: bool)
+        ensures
+            r == self.same(a, b),
+    {
+        match (self.tenant_of(a), self.tenant_of(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Whatever sockets pass around a pool, each stays with its tenant: a socket
+/// owned by a process of tenant `t` before `pass_within` is owned by a
+/// process of tenant `t` after it.
+pub proof fn lemma_pass_keeps_tenant<T>(before: Owned<T>, after: Owned<T>, h: int, from: u8, to: u8, tenants: Tenants)
+    requires
+        before.owns(h, from),
+        tenants.same(from, to),
+        after.owns(h, to),
+    ensures
+        tenants.tenant(after.tags()[h]->Some_0.owner) == tenants.tenant(before.tags()[h]->Some_0.owner),
+{
 }
 
 // ------------------------------------------------------- owned slots --
@@ -330,6 +393,38 @@ impl<T> Owned<T> {
                 Some(tg) => {
                     if tg.owner == who {
                         self.t.set(h, Some(Tag { key, ..tg }));
+                        return true;
+                    }
+                },
+                None => {},
+            }
+        }
+        false
+    }
+
+    /// Socket `h` passes from process `from` to process `to` of the same
+    /// tenant, keeping its netd and id. Anything else changes nothing.
+    pub fn pass_within(&mut self, h: usize, from: u8, to: u8, tenants: &Tenants) -> (r: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).cap_of() == old(self).cap_of(),
+            r <==> old(self).owns(h as int, from) && tenants.same(from, to),
+            r ==> final(self).tags() == old(self).tags().update(
+                h as int,
+                Some(Tag { owner: to, ..old(self).tags()[h as int]->Some_0 }),
+            ),
+            !r ==> final(self).tags() == old(self).tags(),
+    {
+        if !tenants.same_tenant(from, to) {
+            return false;
+        }
+        if h < self.t.len() {
+            match self.t[h] {
+                Some(tg) => {
+                    if tg.owner == from {
+                        self.t.set(h, Some(Tag { owner: to, ..tg }));
                         return true;
                     }
                 },

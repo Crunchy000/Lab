@@ -116,6 +116,6 @@ echo "ok    the core reported and restarted every fault"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=$(( QEMU_SMP - 1 < 2 ? QEMU_SMP - 1 : 2 ))
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
-  [ "$got" -ge "$want" ] || { echo "FAIL  expected $want processes on cores of their own, saw $got"; exit 1; }
+  [ "$got" -ge "$want" ] || { echo "FAIL  expected processes on $want secondary cores, saw $got"; exit 1; }
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
 fi

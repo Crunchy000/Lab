@@ -71,22 +71,6 @@ export async function diskPut(bytes) {
   try { const db = await idb(); db.transaction(STORE, "readwrite").objectStore(STORE).put(bytes, KEY); } catch {}
 }
 
-/// Restore the saved disk into the core; returns a `save()` for after changes.
-export async function attachDisk(k) {
-  const saved = await diskGet();
-  if (saved && saved.length) {
-    const p = k.scratch(saved.length);
-    new Uint8Array(k.memory.buffer, p, saved.length).set(saved);
-    k.restore();
-  }
-  return () => {
-    if (k.dirty()) {
-      const len = k.snapshot();
-      diskPut(new Uint8Array(k.memory.buffer, k.scratch_ptr(), len).slice());
-    }
-  };
-}
-
 export function wireCommands(box, list, run) {
   const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   box.innerHTML = list.map(([c, d], i) =>

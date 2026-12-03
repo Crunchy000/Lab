@@ -9,7 +9,8 @@
 //! **subtasks**. The browser runs each task natively; isolation of a task's
 //! memory comes from the wasm engine.
 //!
-//! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`) are
+//! The verified sources (`mmu.rs`, `sys.rs`, `files.rs`, `pages.rs`,
+//! `policy.rs`, `slots.rs`, `tasks.rs`) are
 //! compiled for wasm32 exactly as for the aarch64 core. Every pointer a task
 //! passes is checked by the verified `sys.rs` against a page map covering
 //! exactly its memory before the core copies (`guest.rs`); the disk is the
@@ -18,10 +19,11 @@
 //! Unverified glue: `machine.rs` (the disk and the clock), `guest.rs` (the
 //! copies), `fs.rs` (paths) and `p3.rs` (the WASI 0.3 host: the component
 //! model's canonical ABI, streams, futures, waitables, threads, and wasi:cli,
-//! clocks, random, filesystem).
+//! clocks, random, filesystem; and `p2.rs` inside it, the same for WASI 0.2,
+//! which WASI 0.1 programs reach through the adapter `p3/plan` wraps them in).
 
 #![allow(dead_code, unused_imports, unused_variables)]
-// The unverified glue (`machine.rs`, `guest.rs`, `fs.rs`, `p3.rs`) must not be able to panic: no
+// The unverified glue (`machine.rs`, `guest.rs`, `fs.rs`, `p3.rs`, `p2.rs`) must not be able to panic: no
 // unwrap, no indexing that can fail, no overflowing arithmetic. The verified
 // modules below are proven instead (Verus), so the lints are off for them.
 #![deny(
@@ -48,6 +50,15 @@ pub mod mmu;
 #[path = "../../src/pages.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod pages;
+#[path = "../../src/policy.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod policy;
+#[path = "../../src/slots.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod slots;
+#[path = "../../src/tasks.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod tasks;
 #[path = "../../src/sys.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod sys;

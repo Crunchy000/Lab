@@ -1,10 +1,12 @@
 // Tasks that need a real browser: cooperative threads, each a suspended
-// WebAssembly JSPI call (Chrome 137+). The pages in test/browser/ are served
+// WebAssembly JSPI call (Chrome 137+), and tasks in a worker: stopped at the
+// time limit by fuel, or (built without fuel) by killing the worker. The pages in test/browser/ are served
 // with web/ and check themselves; this opens each in headless Chromium and
 // fails unless it reaches its last line and the checks hold.
 //
-// Usage: node test/browser.mjs        (needs `playwright`, and
-//        web/threads-p3.p3b from p3/threads/build.sh)
+// Usage: node test/browser.mjs        (needs `playwright`,
+//        web/threads-p3.p3b from p3/threads/build.sh, and
+//        web/compat-p{1,2}.p3b from p3/compat/build.sh)
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { join, extname } from "node:path";
@@ -30,6 +32,20 @@ const browser = await chromium.launch();
 
 // page, then [what the output must contain]
 const checks = [
+  ["tasks.html", [
+    "fuel: spin exit 134 not killed time limit",
+    "fuel: a task beside it finished while it spun",
+    "service: spin still running after 1 s | beside it 0,0 correct",
+    "no fuel: spin exit 137 killed",
+    "no fuel: next exit 0 correct",
+    "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
+    "three at once 0,0,0 all correct",
+  ]],
+  ["compat.html", [
+    "p1 two sleeps slept", "p1 two sleeps", "overlapped",
+    "p1 tree deep file 9 true / b / 0 / NotFound",
+    "p2 tree deep file 9 true / b / 0 / NotFound",
+  ]],
   ["threads.html", [
     "exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
     "exec exit 134",
@@ -38,7 +54,7 @@ const checks = [
 ];
 let bad = 0;
 for (const [page, want] of checks) {
-  if (page === "threads.html" && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log("skip threads.html (no web/threads-p3.p3b)"); continue; }
+  if ((page === "threads.html" || page === "tasks.html") && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log(`skip ${page} (no web/threads-p3.p3b)`); continue; }
   const p = await browser.newPage();
   p.on("pageerror", (e) => console.log("pageerror:", e.message));
   await p.goto(`http://localhost:${port}/${page}`);

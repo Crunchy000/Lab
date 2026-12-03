@@ -6,3 +6,11 @@
 /p3/plan/target/
 /web/threads-p3.p3b
 /web/rbox.wasm
+/test/browser/threads-nofuel.p3b
+/p3/adapter/
+/p3/compat/target/
+/web/*-p1.p3b
+/web/*-p2.p3b
+/web/ruby.p3b
+/web/python.p3b
+/p3/prebuilt/

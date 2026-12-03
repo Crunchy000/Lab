@@ -1,6 +1,12 @@
 //! p3plan: a WASI 0.3 (p3) component -> the bundle the page instantiates.
 //!
-//!   p3plan in.wasm out.p3b
+//!   p3plan [--max-mib N] [--fuel N] [--adapter A.wasm] in.wasm out.p3b
+//!
+//! `in.wasm` is a WASI 0.3 or 0.2 component, or a WASI 0.1 core module: that
+//! one is first wrapped in a 0.2 component with `wit-component` and the
+//! standard `wasi_snapshot_preview1` command adapter (`--adapter`; see
+//! `../adapter.sh`), exactly as `wasm-tools component new --adapt` does. The
+//! adapter is a core module inside the task, like the program's own code.
 //!
 //! A component is core modules plus a recipe for wiring them: which core
 //! instance gets which imports, and which imports are `canon` built-ins
@@ -226,7 +232,7 @@ impl Plan {
     fn find_run(&self, exports: &[(String, ComponentExternalKind, u32)]) -> Option<u32> {
         let (_, _, inst) = exports
             .iter()
-            .find(|(n, k, _)| n.starts_with("wasi:cli/run@0.3") && *k == ComponentExternalKind::Instance)?;
+            .find(|(n, k, _)| (n.starts_with("wasi:cli/run@0.3") || n.starts_with("wasi:cli/run@0.2")) && *k == ComponentExternalKind::Instance)?;
         let CInst::Args(args) = self.insts.get(*inst as usize)? else { return None };
         let (_, _, f) = args.iter().find(|(_, k, _)| *k == ComponentExternalKind::Func)?;
         match self.funcs.get(*f as usize)? {
@@ -411,7 +417,7 @@ fn build(bytes: &[u8]) -> Result<(String, Vec<(usize, usize)>), String> {
     }
     let _ = components;
     p.run = p.find_run(&exports);
-    let Some(run) = p.run else { return Err("no wasi:cli/run@0.3 export (is this a command?)".into()) };
+    let Some(run) = p.run else { return Err("no wasi:cli/run@0.3 or @0.2 export (is this a command?)".into()) };
     let mut j = String::from("{\"version\":1");
     let _ = write!(j, ",\"run\":{run}");
     let _ = write!(j, ",\"coreInstances\":[{}]", p.core_instances.join(","));
@@ -503,10 +509,24 @@ fn cap_memory(m: &[u8], max_pages: u64) -> Result<(Vec<u8>, Vec<(u64, u64)>), St
     Ok((o, seen))
 }
 
+mod fuel;
+
+/// A WASI 0.1 command (a core module importing `wasi_snapshot_preview1`)
+/// as a WASI 0.2 component: the module, the adapter that implements 0.1 with
+/// 0.2 calls, and the wiring between them.
+fn wrap_p1(module: &[u8], adapter: &[u8]) -> Result<Vec<u8>, String> {
+    wit_component::ComponentEncoder::default()
+        .module(module).map_err(|e| format!("{e:#}"))?
+        .adapter("wasi_snapshot_preview1", adapter).map_err(|e| format!("{e:#}"))?
+        .validate(true)
+        .encode()
+        .map_err(|e| format!("{e:#}"))
+}
+
 fn main() {
     let mut a: Vec<String> = std::env::args().collect();
-    // --max-mib N: the task's memory budget (default 64 MiB).
-    let mut max_mib = 64u64;
+    // --max-mib N: the task's memory budget (default 128 MiB).
+    let mut max_mib = 128u64;
     if let Some(k) = a.iter().position(|x| x == "--max-mib") {
         max_mib = a.get(k + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| {
             eprintln!("p3plan: --max-mib needs a number");
@@ -514,18 +534,58 @@ fn main() {
         });
         a.drain(k..k + 2);
     }
+    // --fuel N: loop iterations and calls between visits to the host
+    // (0: no fuel; see fuel.rs).
+    let mut slice = 1_000_000i64;
+    if let Some(k) = a.iter().position(|x| x == "--fuel") {
+        slice = a.get(k + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| {
+            eprintln!("p3plan: --fuel needs a number");
+            std::process::exit(2)
+        });
+        a.drain(k..k + 2);
+    }
+    // --adapter FILE: the wasi_snapshot_preview1 command adapter, for 0.1 modules.
+    let mut adapter = None;
+    if let Some(k) = a.iter().position(|x| x == "--adapter") {
+        let Some(f) = a.get(k + 1) else {
+            eprintln!("p3plan: --adapter needs a file");
+            std::process::exit(2)
+        };
+        adapter = Some(std::fs::read(f).unwrap_or_else(|e| {
+            eprintln!("p3plan: {f}: {e}");
+            std::process::exit(1)
+        }));
+        a.drain(k..k + 2);
+    }
     let (Some(inp), Some(out)) = (a.get(1), a.get(2)) else {
-        eprintln!("usage: p3plan [--max-mib N] in.wasm out.p3b");
+        eprintln!("usage: p3plan [--max-mib N] [--fuel N] [--adapter A.wasm] in.wasm out.p3b");
         std::process::exit(2);
     };
     let bytes = std::fs::read(inp).unwrap_or_else(|e| {
         eprintln!("p3plan: {inp}: {e}");
         std::process::exit(1)
     });
+    let bytes = if wasmparser::Parser::is_core_wasm(&bytes) {
+        let Some(a) = adapter else {
+            eprintln!("p3plan: {inp}: a core module (WASI 0.1?): pass --adapter wasi_snapshot_preview1.command.wasm to wrap it");
+            std::process::exit(1)
+        };
+        wrap_p1(&bytes, &a).unwrap_or_else(|e| {
+            eprintln!("p3plan: {inp}: wrapping as a WASI 0.1 command: {e:#}");
+            std::process::exit(1)
+        })
+    } else {
+        bytes
+    };
     let (json, modules) = build(&bytes).unwrap_or_else(|e| {
         eprintln!("p3plan: {inp}: {e}");
         std::process::exit(1)
     });
+    // The page refills the counter with the same slice.
+    let json = match json.strip_suffix('}') {
+        Some(j) => format!("{j},\"fuel\":{slice}}}"),
+        None => json,
+    };
     // The JSON names modules by index; their bytes follow it in order, each
     // as [len u32][bytes].
     let mut o = Vec::new();
@@ -533,11 +593,22 @@ fn main() {
     o.extend_from_slice(&(json.len() as u32).to_le_bytes());
     o.extend_from_slice(json.as_bytes());
     let mut mems = Vec::new();
+    let mut fueled = 0;
     for (s, e) in &modules {
         let (m, seen) = cap_memory(&bytes[*s..*e], max_mib * 16).unwrap_or_else(|e| {
             eprintln!("p3plan: {inp}: {e}");
             std::process::exit(1)
         });
+        let m = if slice > 0 {
+            let (m, did) = fuel::add_fuel(&m, slice).unwrap_or_else(|e| {
+                eprintln!("p3plan: {inp}: {e}");
+                std::process::exit(1)
+            });
+            fueled += did as usize;
+            m
+        } else {
+            m
+        };
         mems.extend(seen);
         o.extend_from_slice(&(m.len() as u32).to_le_bytes());
         o.extend_from_slice(&m);
@@ -547,8 +618,9 @@ fn main() {
         std::process::exit(1)
     });
     eprintln!(
-        "p3plan: {} modules, plan {} bytes, memory (initial, max) in KiB: {:?}",
+        "p3plan: {} modules ({} with fuel), plan {} bytes, memory (initial, max) in KiB: {:?}",
         modules.len(),
+        fueled,
         json.len(),
         mems.iter().map(|(a, b)| (a * 64, b * 64)).collect::<Vec<_>>()
     );

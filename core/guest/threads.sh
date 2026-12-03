@@ -3,8 +3,8 @@
 # spawns threads (musl's pthread_create: clone, futex, exit), takes a
 # contended mutex, hands off through a condvar, meets at barriers, sleeps,
 # times out, hits its container's thread-slot limit, and runs busy threads on
-# several cores at once (`cores=4` asks for them; with QEMU_SMP=N, N>2, they
-# must actually land on more than one core).
+# several cores of the pool at once (with QEMU_SMP=N, N>2, they must
+# actually land on more than one core).
 #
 # Then the cross-core unmap check: one thread reads a page in a loop while
 # another, on a different core, unmaps it; the reader must fault at once
@@ -28,7 +28,7 @@ run() { # cmdline, log, seconds
 smp="${QEMU_SMP:-1}"
 
 log="$tmp/threads.log"
-run "threads cores=4" "$log" 300
+run "threads" "$log" 300
 cat "$log" | grep -av "^ok    \|^core: verified"
 for c in spawn/join atomics mutex condvar barrier sleep timeout slots; do
   grep -aq "^$c: ok" "$log" || { echo "FAIL  threads: $c"; exit 1; }
@@ -43,7 +43,7 @@ echo "ok    threads: clone, futex, condvar, barrier, sleeps and slot limit under
 
 if [ "$smp" -gt 2 ]; then
   log="$tmp/shootdown.log"
-  run "threads cores=2 shootdown" "$log" 60 &
+  run "threads shootdown" "$log" 60 &
   qp=$!
   for _ in $(seq 1 300); do
     grep -aq "restarting it" "$log" 2>/dev/null && break

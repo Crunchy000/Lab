@@ -41,7 +41,7 @@ only read the other side's half:
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
-| `src/threads.rs` | ~560 | **Verified** thread table: one thread per core, placed only where the core table allows; futex wakes stay inside a container; a killed container's threads never run again and its memory is reused only once none is left |
+| `src/threads.rs` | ~640 | **Verified** thread table on a pool of cores: one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
@@ -54,7 +54,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 187 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 193 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -127,7 +127,7 @@ Result: `verified: 523  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 187 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 193 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -165,10 +165,11 @@ Verus to reject each one with a verification error:
 | sys | user pointer checked but not its length |
 | sys | `write_user` ignores the app's buffer capacity |
 | sys | ELF segment placed without a range check |
-| threads | dispatch ignores the core table (a thread runs on another container's core) |
+| threads | dispatch ignores the core's page tables (a thread runs under another task's tables) |
+| threads | install switches a core's tables while a thread (running or dying) is on it, or records them for the wrong core |
+| threads | exit changes a core's recorded tables (outside install) |
 | threads | dispatch puts a second thread on a core that is already running one |
 | threads | a waiting thread is dispatched |
-| threads | a container that owns cores may also run on the boot core |
 | threads | a new thread takes a slot that holds a live thread |
 | threads | futex wake wakes another container's thread at the same address, ignores the address, or wakes more than asked |
 | threads | futex requeue moves another container's waiter |
@@ -564,7 +565,7 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 
 ## Several isolated processes (`guest/core.rs`, `src/mmu.rs`)
 
-The core runs up to four programs at EL0, each in its own address space.
+The core runs up to sixteen programs at EL0, each in its own address space.
 
 * **Memory (verified).** Every process sees the same virtual window
   (`0x4800_0000..0x4c00_0000`), but the window of process `k` maps its own
@@ -579,6 +580,14 @@ The core runs up to four programs at EL0, each in its own address space.
   ignores its region, overlapping regions, a misaligned base) are rejected,
   40 in all. The core reaches a process's memory through that process's own
   tables (`activate(k)` switches `TTBR0`), so `sys.rs` is unchanged.
+* **Many per core (verified).** The started cores are one pool: any core
+  runs any process's threads, so several processes share each core one
+  after another. The verified thread table records which process's tables
+  each core has installed; it lets a core switch tables only when no thread
+  is on it, and puts a thread only on a core holding its own process's
+  tables (`threads.rs`, invariant `own_space`). With `lemma_no_cross_process`,
+  a process never reaches the memory of another one on the same core. The
+  per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
@@ -595,7 +604,12 @@ The core runs up to four programs at EL0, each in its own address space.
 * **Setup.** Process `k`'s ELF is staged at `0x4700_0000 + k * 0x40_0000` and
   its command line (NUL-terminated text, optional leading `net=PORTS`) at
   `0x46ff_0000 + k * 0x1000`. Each process needs 64 MiB of RAM at
-  `0x4800_0000 + k * 64 MiB`; `-m 256M` fits two, `-m 512M` four.
+  `0x4800_0000 + k * 64 MiB`, so the machine needs 128 MiB for the core plus
+  64 MiB per process (`-m 512M` fits six, `-m 1152M` all sixteen). There are
+  four image slots of 4 MiB (`0x4700_0000 + j * 4 MiB`); a process whose
+  command line says `image=J` runs the program staged in slot `J`, so copies
+  of one program (a lambda pool) share one image. Each process gets an equal
+  share of the core's heap, split among the processes actually running.
 * **Test (`guest/procs.sh`).** Two copies of the tokio + hyper server. From
   the host: the same static variable at the same address holds different
   values in each; their `/tmp` overlays differ; each refuses the other's
@@ -606,8 +620,9 @@ The core runs up to four programs at EL0, each in its own address space.
   stack inside the core until it returns (tokio uses non-blocking sockets and
   `epoll`); processes share one IP address, so there is no per-process IP or
   NAT; processes share the read-only base image; the scheduler and the
-  per-process tables' *installation* are unverified (only the tables they
-  install are proven).
+  per-process tables' *installation* (the `TTBR0` write after the verified
+  record, and saving and restoring registers) are unverified; which tables a
+  core may run a thread under, and the tables themselves, are proven.
 
 ## Entropy: the verified virtio-rng driver (`src/rng.rs`)
 
@@ -702,9 +717,42 @@ client does the TLS 1.3 handshake with ALPN `h3` against a certificate made
 per run, fetches `/` and a 256 KiB body byte for byte (about 2 MB/s under
 QEMU), runs 8 requests on parallel streams of one connection and 4
 connections at once, and is refused when it offers only `h2`. With
-`QEMU_SMP=4` and `cores=2`, the ring thread and the server run on two cores
-of the container. `ring` has some C and assembly, built with clang
+`QEMU_SMP=4`, the ring thread and the server run on two cores of the
+pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
+
+## Task classes: lambda and service (`guest/lambda.sh`)
+
+A process is one of two classes, on the same task model (own page tables,
+any core of the pool, its own TCP ports and `netd`):
+
+* **Service** (the default): a long-running container, as above. It keeps
+  its state, its sockets and its files until it exits or is restarted.
+* **Lambda** (`lambda=PORT` on its command line): the core claims the port
+  for it (its `net=` allow-list applies) and keeps the listening sockets.
+  When a connection arrives the core starts the task with that connection
+  on descriptor 3 (`linux/lambda`). When the task exits, or crashes, its
+  memory goes back to the verified chunk table and is wiped, its files and
+  sockets are dropped, and a fresh copy is loaded to wait for the next
+  connection. Connections that arrive meanwhile wait in the core's backlog
+  (8 listening sockets per port; more than that at once are refused).
+* **Lambda pool**: several lambda processes with the same `tenant=T` and
+  the same `lambda=PORT` are one pool. The first holds the port and the
+  core's listening sockets; each connection passes to an idle copy, which
+  is wiped and reloaded from the staged image after it. The socket passes
+  only between processes of the same tenant (verified
+  `netown::pass_within`; the tenant table is fixed at boot from the
+  operator's configuration). A copy is a whole process with its own 64 MiB,
+  so a pool of N copies needs 64 MiB of machine memory each, and the machine
+  holds up to 16 processes. `guest/pool.sh` (`POOL=N`, 1 to 15 copies plus
+  their `netd`): with 8 copies, 8 slow requests (1.5 s each) at once are
+  answered in 1.7 s by 8 different copies, each fresh; then 8 at once and 60
+  in a row, all from fresh copies. Also run with 15 copies.
+
+`guest/lambda.sh` runs one of each, each with its own `netd`: every lambda
+answer comes from a fresh copy (its static counter is 1 and it sees no file
+an earlier run wrote), for connections in a row, at once, and after a
+crash, while the service's request counter keeps growing.
 
 ## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
 

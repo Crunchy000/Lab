@@ -31,9 +31,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **ICMP and IP fragments.** Echo requests for us get a reply that returns exactly the request's data to the sender (and nothing is answered unless header and ICMP checksums are valid); port-unreachable messages quote only the offending header and 8 bytes; fragment reassembly writes only inside its fixed buffer whatever offsets and lengths are claimed, never overwrites a block already received (first fragment wins, so a later overlapping fragment cannot rewrite accepted data), and calls a datagram complete exactly when every block is there; fragmentation produces pieces at multiples of 8 that tile the payload, only the last without more-fragments | `src/ip.rs`: `parse_ip`, `echo_reply`, `port_unreachable`, `Reasm::add`, `frag_at` |
 | **ARP and TCP routing.** An ARP request for our address is answered from bytes proven to be inside the frame; a TCP frame is routed by a destination port read from bytes proven to be inside a whole (unfragmented) packet with a valid IPv4 header and a TCP header that fits, so a frame reaches only the TCP server of the process that owns the port | `src/ip.rs`: `parse_arp`, `arp_reply`, `parse_tcp_route` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
-| **Cores are exclusive (SMP groundwork).** A container owns whole cores; a core is never granted to a second container; a thread may be placed only on a core its container owns; a container that ends frees exactly its own cores | `cores.rs`: `claim`, `claim_any`, `may_run`, `release_owner` |
-| **Placement on cores.** A process is given only a started secondary core that nobody owns (`claim_in` over `[1, started)`); a secondary runs only the one process the table names as its owner, and checks `may_run` before every entry to EL0; core 0 runs exactly the processes that own no core | `cores.rs`: `claim_in`, `owner`, `holds_none`, `may_run` |
-| **Threads: one per core, placed by the core table.** At any time at most one thread is on a core (running, or killed there and not yet reaped). A thread is put on a core only if it is ready, no other thread is on that core, and the verified core table lets its container run there (a core it owns, or core 0 when it owns none). Each container draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `one_per_core`, `dispatch`, `spawn_in` |
+| **Many tasks per core, each under its own page tables.** The started cores are one pool: any core runs any task's threads, one after another. At any time at most one thread is on a core (running, or killed there and not yet reaped), and every thread on a core is a thread of the task whose page tables that core has installed (invariant `own_space`). A core's tables change only through `install`, and only when no thread is on it; `dispatch` puts a ready thread only on a core holding its own task's tables. With the page-table proofs (a task's tables reach only its own region, `lemma_no_cross_process`), a task never reaches the memory of another task on the same core, before or after it. Each task draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `own_space` and `one_per_core`, `install`, `dispatch`, `lemma_runs_in_own_space`, `lemma_shared_core`, `spawn_in` |
 | **Futex isolation.** A futex wake or requeue changes only threads of the calling container that wait on exactly that address, and wakes at most the number asked (when it wakes fewer, none is left waiting there); every other thread, in this container or another, is untouched. Every container's window is at the same virtual address, so without this a wake in one container could wake another's | `threads.rs`: `wake`, `requeue` |
 | **A killed container's threads stop.** After `kill`, none of its threads is ready, waiting or running: each is freed, or marked dying on the core it was on, and is never dispatched again. `quiet` is true exactly when it has no thread left in any state; the core wipes, reloads or releases a container's memory only then, so no thread of it can still run on another core | `threads.rs`: `kill`, `quiet`, `exit` |
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
@@ -43,6 +41,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **MMU enable, table switch, TLB invalidation.** `mmu_enable` writes exactly `MAIR_EL1`, `TCR_EL1` and `TTBR0_EL1` with the values Verus shows decode to what `mmu::walk` assumes (`lemma_sysregs`), then runs `dsb ish; tlbi vmalle1; dsb ish; isb` before the one write to `SCTLR_EL1`, which sets exactly M, C and I and clears exactly WXN and A. `ttbr_switch` writes `TTBR0_EL1` then flushes this core's TLB. `tlb_inval_page` and `tlb_inval_all` order the table stores before a broadcast invalidation and wait for it. Each returns to its caller, changes no register but the scratch `x3`, touches no memory. Core 0 and every secondary core call the same routine | `tests/mmu_asm_proof.py` (every instruction nopped in turn must fail the proof); `src/mmu.rs`: `lemma_sysregs` |
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
+| **Task table.** Each task the core hosts has one slot, named by an id of the slot and its generation. A lookup with an id finds that slot or nothing; starting, changing or ending one task leaves every other slot (state, liveness, generation) exactly as it was; ending a task raises its slot's generation and none ever goes down, so an ended task's id never names anything again; a slot whose generation reaches the maximum is retired; the table never passes its cap | `src/tasks.rs`: `Tasks::start`, `get`, `get_mut`, `end`, `lemma_ended_id_dead` |
 | **Slot tables.** The descriptor table is a verified type with private storage (the TCP and UDP socket tables are `netown::Owned`, which proves the same and adds each slot's owner, below): a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index`; `netown.rs`: `Owned::insert`, `remove` |
 | **Memory system calls cannot crash the core.** `brk`, `mmap`, `munmap`, `mremap`, `mprotect` and `madvise` are verified whole, not just their pointer checks: for every value an app can put in its registers, no arithmetic overflows or wraps, no index is out of bounds and nothing can panic (so one container cannot stop the machine through them, the class of the bug fuzzing found in #39). Every page range they ask the core to change is whole pages inside the app window, so the core's `set_pages` check never fires; `mmap` and `mremap` return only ranges inside the mmap area made of pages no live mapping held; `brk` stays in the brk heap | `src/vmem.rs`: `Mm::{brk, mmap, munmap, mremap, mprotect, madvise}`, trait `Space` |
 | **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `bind`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `readv`, `writev` on sockets, `epoll_ctl`, `epoll_wait`, `accept`, `getsockname` and the UDP rings | `src/abi.rs` |
@@ -50,11 +49,11 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **UDP: delivery and source ports.** A UDP socket is bound only to a port the port table grants its owner (by number only if the allow-list has it; an ephemeral port is picked by the core), and stays bound only while its owner holds the port; no two sockets share a port. So a datagram is queued only on a socket bound to its destination port whose process holds that port, and a process sends only from a port it holds (the frame is then built by the verified `udp::build`, with our address) | `netown.rs`: `UdpTable` (invariant `wf`, `bind`, `target`, `port_of`, `close`, `release_owner`) |
 | **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress` |
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
-| **Disk limits.** A container's writable overlay never holds more than 8 MiB in all, no file is longer than 4 MiB, and files plus directories never number more than 64, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
+| **Disk limits.** A container's writable overlay never holds more than 16 MiB in all, no file is longer than 8 MiB, and files plus directories never number more than 128 (on arm a container's heap share, about 11.5 MiB, is the tighter bound in practice: past it the container is restarted, below), whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 187 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 193 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -194,31 +193,78 @@ The browser build has the same two guarantees, checked the same way.
 
 * **Memory safety.** The pointer, length and file-store checks are the same
   Verus-verified `sys.rs`, `mmu.rs`, `files.rs` and `pages.rs` as above. The
-  unverified glue (`p3.rs`, `guest.rs`, `fs.rs`, `machine.rs`) is held to clippy's deny-lints:
+  unverified glue (`p3.rs`, `p2.rs`, `guest.rs`, `fs.rs`, `machine.rs`) is held to clippy's deny-lints:
   no `unwrap`, `expect`, indexing, unchecked arithmetic, `panic!` or slice
   casts (`cargo clippy -- -D warnings`, in CI).
 * **No panics.** `tools/wasm_panic_audit.py` does for `core_wasm.wasm` what
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 17 verified, 12
-  library, 40 heap, 0 open.
+  library invariant, or an allocation failure. Currently 25 verified, 14
+  library, 40 heap, 0 open (`slots.rs`, `policy.rs` and `tasks.rs` are
+  compiled in too).
 * **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
   program, such as an rbox command) from the core comes from the browser's
   WebAssembly engine, not from our proofs: the verified checks cover what the
   task hands the core, the engine keeps the task out of everything else.
 * **The WASI 0.3 host (`p3.rs`).** The same checks cover every return area,
   string, list and stream buffer of the component model's canonical ABI.
-  Per-task memory is bounded by the engine (a maximum `p3/plan` writes into
-  the task's memory); the core's own per-task state is bounded by caps in
-  unverified glue (handles, output, threads). Proving those caps and the
-  handle table in Verus is the next step, not done.
-* **Cooperative threads.** The core keeps the thread table (at most 64 per
-  task, checked on every switch); the scheduler that parks and resumes the
-  threads is trusted JavaScript in `web/p3.js` (on JSPI), as is the rest of
-  the page. Threads share the task's one memory, so a thread cannot reach
-  more than its task could; a thread a task never resumes is its own
-  deadlock, which ends at the time limit.
+  Proven, by reusing verified modules: the task's handle table and thread
+  table are `slots.rs` (never more than 4096 handles or 64 threads, a live
+  handle never overwritten, a refused insert changes nothing); its stdout
+  and stderr caps are `policy::Budget` (16 MiB each, cannot overflow); every
+  path goes through `policy::normalize` (no name outside the task's root).
+* **Tasks on one core cannot reach each other's state (proven).** A core
+  hosts many tasks at once. Everything it keeps for a task (handle table,
+  streams, futures, threads, budgets, files) is in that task's slot of the
+  verified task table (`tasks.rs`), found only by the task's id (slot and
+  generation): a lookup finds exactly that slot or nothing; starting,
+  changing or ending one task leaves every other slot exactly as it was;
+  and an ended task's id never names anything again, even after its slot
+  is reused. A call with an id that names no task touches no task memory.
+  Memory between tasks is kept apart by the engine (each task its own
+  linear memory); the page's choice of which memory the core copies into
+  is trusted. Files are a disk image handed in and taken back through the
+  verified `files::Store`; a trapped task keeps no changes. After a trap,
+  the page moves new tasks to a fresh core instance (memory maximum
+  256 MiB). Time: `p3plan` adds a fuel counter to each task's code (taken
+  down at every function entry and loop back-edge), so even a task that
+  makes no calls reaches the core at least every million steps, where its
+  time limit is checked; it is stopped alone, and in `spawn` other tasks
+  run meanwhile. Killing the Web Worker past the limit stays as a backstop.
+  Enforced by the engine, `p3plan` and the page; tested, not proven.
+* **WASI 0.2 and 0.1 (`p2.rs`).** A WASI 0.2 component uses the same
+  canonical ABI without its async parts; its streams, pollables, errors and
+  directory iterators are resources in the same verified handle table, its
+  buffers go through the same verified checks and its files through the
+  same `files::Store`. A WASI 0.1 program (a core module) is wrapped by
+  `p3plan` with the standard `wasi_snapshot_preview1` adapter, which runs
+  inside the task as one more of its core modules (its own code, under its
+  memory budget and fuel), so a 0.1 program reaches the core only through
+  the 0.2 functions. Checked by `test/compat.mjs` (rbox and a test task
+  built for both), `test/prebuilt.mjs` (unmodified CPython and CRuby
+  builds) and the fuzzer; trusted like `p3.rs`, and the adapter is trusted
+  only to be the program's own code.
+* **Randomness and re-entry.** `wasi:random/random` comes from
+  `crypto.getRandomValues`. A task's `cabi_realloc` that calls back into the
+  core is stopped, and the nested call never sees the task's state
+  (`test/p3.mjs`).
+* **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` and `p2_*` export
+  with random handles, pointers and task ids (live and ended), several
+  tasks live at once; 500,000 calls over five seeds found no
+  trap in the core (CI runs 20,000 each build).
+* **The same model on arm.** The arm core runs many tasks per core too
+  (each a process with its own page tables): a proven invariant of the
+  thread table says every thread on a core is under its own task's tables,
+  and a core switches tables only when no thread is on it (`threads.rs`,
+  in the proven table above). What stays trusted there is the `TTBR0`
+  write and TLB flush that follow the verified record (`activate`, whose
+  assembly `ttbr_switch` is checked by `tests/mmu_asm_proof.py`) and the
+  register save and restore (`run_user`, checked by `tests/asm_proof.py`).
+* **Still trusted in the wasm build.** The browser's engine; `web/*.js`
+  (it tells the core which memory is the task's, and schedules threads);
+  `p3/plan` (including the fuel it adds, and the 0.1 wrapping); the stream and future state machine in `p3.rs` (memory safe by
+  lint, its protocol properties unproven).
 
 ## Tested from the host (QEMU `-M virt`)
 
@@ -239,8 +285,11 @@ The browser build has the same two guarantees, checked the same way.
 | At boot the core also checks, end to end: an echo request is answered with the same data and a corrupted one is not; a datagram for a closed port draws a port-unreachable quoting its header; fragments arriving out of order with an attacker's conflicting duplicate reassemble to the original | the "udp:" line of every guest run |
 | At boot the core builds a UDP frame, parses it back, and checks that flipping any single bit covered by a checksum makes it refuse the frame (the checksum *algorithm* is tested here, not proven) | the "udp:" line of every guest run |
 | TCP runs in its own process: the core contains no TCP code, the whole web, two-process and TLS suites pass through it, and when `netd` is made to crash every 4 s the core restarts it each time, replays the listening sockets, and the app is never disturbed | `guest/netd.sh`, `web.sh`, `procs.sh`, `tls.sh` |
+| **Lambda tasks are fresh for every connection.** A lambda task (`lambda=PORT`) is started by the core for one connection on its own port, and when it exits (or crashes) its memory goes back to the verified chunk table and is wiped before the fresh copy gets it (zero on transfer, proven), and its files and sockets are dropped. From the host, 6 connections in a row, 4 at once and one after a crash are each answered by a copy whose static counter is 1 and which sees no file an earlier run wrote; a service task beside it keeps its state. The connection's socket belongs to the lambda's own process in the verified socket table, on a port the verified port table gives it | `guest/lambda.sh` |
+| **A connection stays with its tenant across a lambda pool.** A socket changes owner only through `pass_within`, only from its owner, and only to a process of the same tenant; the tenant table has no call that changes it after boot. So a connection to a tenant's port reaches only that tenant's tasks, whichever copy serves it | `src/netown.rs`: `Tenants`, `Owned::pass_within`, `lemma_pass_keeps_tenant` |
+| A lambda pool of 8 copies (and of 15, the most the 16 process slots allow next to its `netd`) on one port answers 8 slow requests at once on 8 different copies, then 8 at once and 60 in a row, every answer from a freshly wiped copy | `POOL=8 guest/pool.sh` (nightly) |
 | With one `netd` per container, crashing A's `netd` every 4 s disturbs A only while it restarts and **never disturbs B** (zero failed requests for B), because B's traffic never passes through A's `netd` | `guest/containers.sh` |
-| **One process per core.** Under `-smp 4` the web app runs on core 1 and its `netd` on core 2, each core with its MMU on and that process's own page tables; a panic, a read of core memory and a hang (caught by that core's own timer) are each contained and restarted on that core. Under `-smp 4` the two-container test places three processes on cores of their own and the fourth on core 0, and B is still never disturbed | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
+| **Many processes per core.** Under `-smp 4` the cores are one pool: in the two-container test every secondary core runs all four processes (both apps and both `netd`s) one after another, each with its own page tables, while A's `netd` crashes every 4 s; B is still never disturbed. In the web test a panic, a read of core memory and a hang (caught by the core's own timer) are each contained and restarted | `QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh` (nightly); `procs.sh`, `udp.sh`, `tls.sh`, `netd.sh` also take `QEMU_SMP` |
 | The page map from inside a tokio app: partial `munmap`, `mprotect` to read-only, `mmap`/`mprotect` asking for write+execute refused (`EACCES`), the core refusing to read an unmapped page or write a read-only one on the app's behalf (`EFAULT`), reused pages reading as zero; a read of an unmapped page, a write to a read-only page and a jump into a writable page each fault and are restarted | `guest/web.sh` |
 | Plain `std` threads (musl's `pthread_create`: `clone`, futex, `exit`) run on several cores of one container at once: spawn and join, 8 threads on one atomic counter and on one contended mutex, condvar hand-offs, barriers, `sleep`, a condvar wait that times out, the 16-slot limit (the 17th thread is refused and slots are reused after join); with 4 cores the threads ran on cores 1 to 3 and the same work took about half the time on 4 threads | `guest/threads.sh` (`QEMU_SMP=4`) |
 | Unmapping a page on one core stops a thread of the same container that is reading it on another core: its next read faults (the unmap's TLB invalidation is broadcast) and the container is restarted | `QEMU_SMP=4 guest/threads.sh` |

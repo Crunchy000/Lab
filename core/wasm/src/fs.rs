@@ -7,26 +7,23 @@ use alloc::vec::Vec;
 
 use crate::machine::{m, wall_ns, Entry, Node};
 
-/// Join `rel` onto directory `base` and normalise (`.`, `..`, slashes).
+/// Join `rel` onto directory `base` (both as the task gives them) and
+/// normalise. The normalising is the verified `policy::normalize`: what it
+/// returns is absolute with no `.`, `..` or empty component, so the name
+/// below (the same without its leading `/`; "" for the root) can never
+/// reach outside the task's root, whatever `rel` holds.
 pub(crate) fn join(base: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = if rel.starts_with('/') { Vec::new() } else { base.split('/').filter(|p| !p.is_empty()).collect() };
-    for p in rel.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
+    let mut p: Vec<u8> = Vec::new();
+    if !rel.starts_with('/') {
+        p.push(b'/');
+        p.extend_from_slice(base.as_bytes());
+        p.push(b'/');
     }
-    let mut out = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        out.push_str(p);
-    }
-    out
+    p.extend_from_slice(rel.as_bytes());
+    let n = crate::policy::normalize(&p);
+    // Splitting at '/' keeps whole UTF-8 sequences, so this is valid UTF-8.
+    let name = n.get(1..).unwrap_or(&[]);
+    String::from_utf8(name.to_vec()).unwrap_or_default()
 }
 
 pub(crate) fn find(path: &str) -> Option<(usize, Node)> {

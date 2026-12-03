@@ -38,6 +38,13 @@ use alloc::vec::Vec;
 use crate::machine::{m, now_us, wall_ns, Entry, Node};
 use crate::fs::{find, join, parent_ok, remove_at, touch};
 use crate::guest::GuestMem;
+use crate::policy::Budget;
+use crate::slots::Slots;
+use crate::tasks::Tasks;
+use crate::machine::CUR_TASK;
+
+#[path = "p2.rs"]
+mod p2;
 
 #[link(wasm_import_module = "host")]
 extern "C" {
@@ -106,6 +113,17 @@ pub(crate) fn fs_err(e: i64) -> u8 {
     }
 }
 
+/// Set while a WASI 0.2 function runs (`p2.rs` wraps the 0.3 ones it
+/// shares): the result writers below then use 0.2's layouts and codes.
+pub(crate) static mut V2: bool = false;
+pub(crate) fn v2() -> bool {
+    unsafe { V2 }
+}
+/// 0.2's filesystem error-code enum has `would-block` (1), which 0.3 dropped.
+pub(crate) fn code2(c: u8) -> u8 {
+    if c == 0 { 0 } else { c.saturating_add(1) }
+}
+
 enum Desc {
     Dir { path: String },
     File { id: usize, path: String, write: bool },
@@ -151,6 +169,16 @@ enum H {
     Set,
     /// A host call lowered async (`wait-for`): done once the clock passes.
     Subtask { deadline_us: u64 },
+    // WASI 0.2 resources (`p2.rs`).
+    /// `wasi:io/streams.input-stream` / `output-stream`: stream `k`.
+    In(usize),
+    Out(usize),
+    /// `wasi:io/poll.pollable`: ready once the clock passes (0: always).
+    Poll { deadline_us: u64 },
+    /// `wasi:io/error.error`: a 0.3 filesystem error-code.
+    Error(u8),
+    /// `wasi:filesystem/types.directory-entry-stream`: stream `k`.
+    DirIter(usize),
 }
 
 struct Slot {
@@ -169,8 +197,14 @@ struct Run {
     stderr: Vec<u8>,
     exit: Option<i32>,
     mem: GuestMem,
-    table: Vec<Option<Slot>>,
-    free: Vec<u32>,
+    /// The handle table: handle `h` is slot `h - 1` (0 names nothing). A
+    /// verified `Slots`: never more than `MAX_HANDLES` slots, a live handle
+    /// is never overwritten, the lowest free slot is reused.
+    table: Slots<Slot>,
+    /// The verified output caps (`policy::Budget`): bytes of stdout and of
+    /// stderr can never pass `MAX_OUTPUT`.
+    out_budget: Budget,
+    err_budget: Budget,
     streams: Vec<Option<Stream>>,
     futures: Vec<Option<Future>>,
     rng: u64,
@@ -179,10 +213,10 @@ struct Run {
     wake_us: u64,
     /// The task's wall-clock limit (µs on the `now_ms` clock), or MAX.
     deadline_us: u64,
-    /// The task's thread table (indices from 1, freed ones reused): which
-    /// indices are live. Index 1 is the main thread. The page keeps each
-    /// thread's stack (a suspended JSPI call); the core keeps the count.
-    threads: Vec<bool>,
+    /// The task's thread table, a verified `Slots` capped at `MAX_THREADS`:
+    /// thread index `i` is slot `i - 1`; index 1 is the main thread. The
+    /// page keeps each thread's stack (a suspended JSPI call).
+    threads: Slots<()>,
 }
 
 impl Run {
@@ -199,15 +233,16 @@ impl Run {
             stderr: Vec::new(),
             exit: None,
             mem: GuestMem::new(),
-            table: vec![None],
-            free: Vec::new(),
+            table: Slots::new(MAX_HANDLES),
+            out_budget: Budget::new(MAX_OUTPUT as u64),
+            err_budget: Budget::new(MAX_OUTPUT as u64),
             streams: Vec::new(),
             futures: Vec::new(),
-            rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
+            rng: seed(),
             trap: None,
             wake_us: u64::MAX,
             deadline_us: u64::MAX,
-            threads: vec![false, true],
+            threads: main_thread(),
         }
     }
 
@@ -219,36 +254,37 @@ impl Run {
     }
 
     fn add(&mut self, h: H) -> u32 {
-        if self.free.is_empty() && self.table.len() > MAX_HANDLES {
-            self.trap("over the task's handle limit");
-            return 0;
-        }
-        let slot = Slot { h, set: 0, pending: None };
-        if let Some(i) = self.free.pop() {
-            if let Some(s) = self.table.get_mut(i as usize) {
-                *s = Some(slot);
-                return i;
+        match self.table.insert(Slot { h, set: 0, pending: None }) {
+            Ok(i) => u32::try_from(i.saturating_add(1)).unwrap_or(0),
+            Err(_) => {
+                self.trap("over the task's handle limit");
+                0
             }
         }
-        self.table.push(Some(slot));
-        u32::try_from(self.table.len().saturating_sub(1)).unwrap_or(0)
     }
 
-    fn slot(&mut self, i: u32) -> Option<&mut Slot> {
-        self.table.get_mut(i as usize).and_then(|s| s.as_mut())
+    fn slot(&mut self, h: u32) -> Option<&mut Slot> {
+        self.table.get_mut((h as usize).checked_sub(1)?)
     }
 
-    fn remove(&mut self, i: u32) -> Option<H> {
-        let s = self.table.get_mut(i as usize)?.take()?;
-        self.free.push(i);
-        Some(s.h)
+    fn remove(&mut self, h: u32) -> Option<H> {
+        Some(self.table.remove((h as usize).checked_sub(1)?)?.h)
     }
 
+    /// A stopped run (a call outside any task, with a stale id, from inside
+    /// realloc, or past a limit) never touches task memory: whichever
+    /// memory the page has selected may belong to another task.
     fn rd(&mut self, ptr: u32, len: u32) -> Option<Vec<u8>> {
+        if self.trap.is_some() {
+            return None;
+        }
         self.mem.rd(ptr, len)
     }
 
     fn wr(&mut self, ptr: u32, data: &[u8]) -> bool {
+        if self.trap.is_some() {
+            return false;
+        }
         self.mem.wr(ptr, data)
     }
 
@@ -273,7 +309,22 @@ impl Run {
             self.trap("allocation too large");
             return 0;
         };
-        let p = unsafe { guest_alloc(align, len) };
+        // A stopped task (and a call that re-entered from realloc) never
+        // runs task code again.
+        if self.trap.is_some() || unsafe { IN_ALLOC } {
+            return 0;
+        }
+        let p = unsafe {
+            IN_ALLOC = true;
+            REENTERED_CALL = false;
+            let p = guest_alloc(align, len);
+            IN_ALLOC = false;
+            p
+        };
+        if unsafe { REENTERED_CALL } {
+            self.trap("the task called the core from inside cabi_realloc");
+            return 0;
+        }
         if p == 0 && len != 0 {
             self.trap("cabi_realloc failed (or none was given)");
             return 0;
@@ -336,11 +387,14 @@ impl Run {
     fn write_result(&mut self, elem: u32, ptr: u32, v: Result<(), u8>) {
         match (v, elem) {
             (Ok(()), _) => self.put(ptr, &[0]),
+            // 0.2: filesystem's error-code is an enum too.
+            (Err(c), FUT_FS) if v2() => self.put(ptr, &[1, code2(c)]),
             (Err(c), FUT_CLI) => self.put(ptr, &[1, c]),
             (Err(c), _) => self.put(ptr, &[1, 0, 0, 0, c]),
         }
     }
 
+    /// The `wasi:random/insecure` stream (xorshift). Not for keys.
     fn next_rand(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -349,16 +403,43 @@ impl Run {
     }
 }
 
+/// A seed for the insecure stream, from the secure generator (never 0,
+/// which xorshift would keep).
+fn seed() -> u64 {
+    let x = crate::machine::secure_u64();
+    if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x }
+}
+
 // ------------------------------------------------------------ runs --
 
-static mut RUNS: Vec<Option<Run>> = Vec::new();
-static mut CUR: usize = 0;
+/// Every task this core hosts, in the verified task table (`tasks.rs`):
+/// a call finds only the run of the task the page switched to, by its id
+/// (slot, generation), and an ended task's id never names anything again.
+static mut RUNS: Option<Tasks<Run>> = None;
 static mut FALLBACK: Option<Run> = None;
+/// The generation of the task `p3_begin` started last (its slot is the
+/// return value).
+static mut BEGUN_GEN: u32 = 0;
+/// Set while the core is inside the task's `cabi_realloc` (`alloc_copy`),
+/// which holds a `&mut` to the task's run. A call into the core from there
+/// is the task's bug (the component model forbids it: `may_leave`); it gets
+/// `REENTERED`, a separate throwaway run, so the core never makes a second
+/// `&mut` to the same run, and the task is stopped once realloc returns.
+static mut IN_ALLOC: bool = false;
+static mut REENTERED_CALL: bool = false;
+static mut REENTERED: Option<Run> = None;
 
 #[allow(static_mut_refs)]
 fn r() -> &'static mut Run {
     unsafe {
-        match RUNS.get_mut(CUR).and_then(|s| s.as_mut()) {
+        if IN_ALLOC {
+            REENTERED_CALL = true;
+            let f = REENTERED.get_or_insert_with(|| Run::new(Vec::new(), Vec::new()));
+            f.trap("the task called the core from inside cabi_realloc");
+            return f;
+        }
+        let (i, g) = CUR_TASK;
+        match RUNS.as_mut().and_then(|t| t.get_mut(i, g)) {
             Some(run) => {
                 // Every call into the core comes through here: a task past
                 // its time limit is stopped at its next call.
@@ -393,18 +474,39 @@ pub extern "C" fn p3_begin() -> u32 {
     }
     let run = Run::new(args, rd.rest().to_vec());
     unsafe {
-        let id = match RUNS.iter().position(|r| r.is_none()) {
-            Some(i) => i,
-            None => {
-                RUNS.push(None);
-                RUNS.len().saturating_sub(1)
+        V2 = false;
+        let runs = RUNS.get_or_insert_with(|| Tasks::new(crate::machine::MAX_TASKS));
+        let Ok((i, g)) = runs.start(run) else { return u32::MAX };
+        // The task's files go in the same slot of the files table: both
+        // tables start and end together, which this checks.
+        match crate::machine::fs_start() {
+            Some(id) if id == (i, g) => {}
+            other => {
+                if let Some((fi, fg)) = other {
+                    crate::machine::fs_end(fi, fg);
+                }
+                let _ = runs.end(i, g);
+                return u32::MAX;
             }
-        };
-        if let Some(slot) = RUNS.get_mut(id) {
-            *slot = Some(run);
         }
-        CUR = id;
-        id as u32
+        CUR_TASK = (i, g);
+        BEGUN_GEN = g;
+        i
+    }
+}
+
+/// The generation of the task the last `p3_begin` started; with its slot,
+/// the id the page passes to `p3_switch`.
+#[no_mangle]
+pub extern "C" fn p3_begin_gen() -> u32 {
+    unsafe { BEGUN_GEN }
+}
+
+/// Forget every task (`boot`).
+pub fn reset() {
+    unsafe {
+        RUNS = None;
+        IN_ALLOC = false;
     }
 }
 
@@ -415,16 +517,33 @@ pub extern "C" fn p3_set_time_limit_ms(ms: u32) {
     run.deadline_us = now_us().saturating_add(u64::from(ms).saturating_mul(1000));
 }
 
+/// The task's fuel ran out (`p3plan` counts function entries and loop
+/// back-edges): check its time limit, as at any other call. A task past it
+/// is stopped here, even one that makes no other calls.
 #[no_mangle]
-pub extern "C" fn p3_switch(id: u32) {
-    unsafe { CUR = id as usize }
+pub extern "C" fn p3_fuel() {
+    let _ = r();
+}
+
+#[no_mangle]
+pub extern "C" fn p3_switch(idx: u32, gen: u32) {
+    // Never while the core is inside a task's realloc (only the page calls
+    // this, but the core does not rely on it).
+    if unsafe { !IN_ALLOC } {
+        unsafe { CUR_TASK = (idx, gen) }
+    }
 }
 
 /// End the run: `[exit i32][stdout_len u32][stdout][stderr]` into `scratch`.
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn p3_end() -> u32 {
-    let Some(run) = (unsafe { RUNS.get_mut(CUR).and_then(|s| s.take()) }) else { return 0 };
+    // A trap thrown inside realloc unwinds past `alloc_copy` without
+    // clearing the flag; the page always ends the task after that.
+    unsafe { IN_ALLOC = false };
+    let (i, g) = unsafe { CUR_TASK };
+    crate::machine::fs_end(i, g);
+    let Some(run) = (unsafe { RUNS.as_mut().and_then(|t| t.end(i, g)) }) else { return 0 };
     let mut v = Vec::new();
     v.extend_from_slice(&run.exit.unwrap_or(0).to_le_bytes());
     v.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());
@@ -578,39 +697,14 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
         run.trap("stream.write: buffer out of bounds (refused by the verified check)");
         return 0;
     };
-    let Some(Some(st)) = run.streams.get_mut(k) else { return 0 };
-    if st.host_done {
+    if run.streams.get(k).and_then(|s| s.as_ref()).is_some_and(|s| s.host_done) {
         return DROPPED;
     }
-    let res: Result<(), u8> = match st.sink.as_mut() {
-        None => {
-            run.trap("stream.write: the readable end is still in the task (not supported)");
-            return 0;
-        }
-        Some(Sink::Stdout) | Some(Sink::Stderr) => {
-            let out = if matches!(st.sink, Some(Sink::Stdout)) { &mut run.stdout } else { &mut run.stderr };
-            if out.len().saturating_add(data.len()) > MAX_OUTPUT {
-                run.trap("over the task's output limit");
-                return 0;
-            }
-            out.extend_from_slice(&data);
-            Ok(())
-        }
-        Some(Sink::File { id, path, off, append }) => {
-            let mm = m();
-            let at = if *append { mm.store.size(*id).unwrap_or(0) as u64 } else { *off };
-            match mm.store.write(*id, at, &data) {
-                Ok(w) => {
-                    *off = at.saturating_add(w as u64);
-                    mm.dirty = true;
-                    let p = path.clone();
-                    touch(&p);
-                    Ok(())
-                }
-                Err(e) => Err(fs_err(e)),
-            }
-        }
+    let res = match sink_write(run, k, &data) {
+        Some(r) => r,
+        None => return 0,
     };
+    let Some(Some(st)) = run.streams.get_mut(k) else { return 0 };
     match res {
         Ok(()) => COMPLETED | (n << 4),
         Err(c) => {
@@ -621,6 +715,63 @@ pub extern "C" fn p3_stream_write(elem: u32, h: u32, ptr: u32, n: u32) -> u32 {
             }
             DROPPED
         }
+    }
+}
+
+/// Write `data` to stream `k`'s host end (stdout, stderr or a file): Ok,
+/// a filesystem error-code, or None if the task was stopped (output limit,
+/// or the readable end still in the task).
+fn sink_write(run: &mut Run, k: usize, data: &[u8]) -> Option<Result<(), u8>> {
+    let Some(Some(st)) = run.streams.get_mut(k) else { return Some(Err(E_BAD_DESCRIPTOR)) };
+    match st.sink.as_mut() {
+        None => {
+            run.trap("stream.write: the readable end is still in the task (not supported)");
+            None
+        }
+        Some(Sink::Stdout) | Some(Sink::Stderr) => {
+            let (out, budget) = if matches!(st.sink, Some(Sink::Stdout)) { (&mut run.stdout, &mut run.out_budget) } else { (&mut run.stderr, &mut run.err_budget) };
+            if !budget.take(data.len() as u64) {
+                run.trap("over the task's output limit");
+                return None;
+            }
+            out.extend_from_slice(data);
+            Some(Ok(()))
+        }
+        Some(Sink::File { id, path, off, append }) => {
+            let mm = m();
+            let at = if *append { mm.store.size(*id).unwrap_or(0) as u64 } else { *off };
+            Some(match mm.store.write(*id, at, data) {
+                Ok(w) => {
+                    *off = at.saturating_add(w as u64);
+                    mm.dirty = true;
+                    let p = path.clone();
+                    touch(&p);
+                    Ok(())
+                }
+                Err(e) => Err(fs_err(e)),
+            })
+        }
+    }
+}
+
+/// Up to `n` bytes from a byte source (stdin or a file); empty at its end.
+fn source_bytes(src: &mut Source, n: usize) -> Vec<u8> {
+    match src {
+        Source::Bytes { data, off } => {
+            let rest = data.get(*off..).unwrap_or(&[]);
+            let take = rest.len().min(n);
+            let v = rest.get(..take).unwrap_or(&[]).to_vec();
+            *off = off.saturating_add(take);
+            v
+        }
+        Source::File { id, off } => {
+            let size = m().store.size(*id).unwrap_or(0) as u64;
+            let take = size.saturating_sub(*off).min(n as u64).min(1 << 20) as usize;
+            let v = if take == 0 { Vec::new() } else { m().store.read(*id, *off, take).unwrap_or_default() };
+            *off = off.saturating_add(v.len() as u64);
+            v
+        }
+        Source::Dir { .. } => Vec::new(),
     }
 }
 
@@ -753,7 +904,7 @@ pub extern "C" fn p3_waitable_join(w: u32, s: u32) {
         return;
     }
     match run.slot(w) {
-        Some(slot) if !matches!(slot.h, H::Set | H::Desc(_)) => slot.set = s,
+        Some(slot) if matches!(slot.h, H::StreamR(_) | H::StreamW(_) | H::FutureR(_) | H::Subtask { .. }) => slot.set = s,
         _ => run.trap("waitable.join: not a waitable"),
     }
 }
@@ -765,7 +916,7 @@ pub extern "C" fn p3_waitable_set_drop(s: u32) {
         run.trap("waitable-set.drop: not a waitable set");
         return;
     }
-    if run.table.iter().flatten().any(|x| x.set == s) {
+    if (0..run.table.len()).any(|i| run.table.get(i).is_some_and(|x| x.set == s)) {
         run.trap("waitable-set.drop: the set still has waitables");
         return;
     }
@@ -777,9 +928,8 @@ pub extern "C" fn p3_waitable_set_drop(s: u32) {
 fn next_event(run: &mut Run, s: u32) -> Option<(u32, u32, u32)> {
     let now = now_us();
     let mut wake = u64::MAX;
-    let mut i = 0u32;
-    for slot in run.table.iter_mut() {
-        if let Some(x) = slot {
+    for k in 0..run.table.len() {
+        if let Some(x) = run.table.get_mut(k) {
             if let H::Subtask { deadline_us } = x.h {
                 if x.pending.is_none() && deadline_us != u64::MAX {
                     if deadline_us <= now {
@@ -793,11 +943,10 @@ fn next_event(run: &mut Run, s: u32) -> Option<(u32, u32, u32)> {
             if x.set == s {
                 if let Some((code, payload)) = x.pending.take() {
                     run.wake_us = u64::MAX;
-                    return Some((code, i, payload));
+                    return Some((code, u32::try_from(k.saturating_add(1)).unwrap_or(0), payload));
                 }
             }
         }
-        i = i.saturating_add(1);
     }
     run.wake_us = wake;
     None
@@ -880,28 +1029,27 @@ pub extern "C" fn p3_subtask_cancel(h: u32) -> u32 {
 /// then returns EAGAIN).
 #[no_mangle]
 pub extern "C" fn p3_thread_new() -> i32 {
-    let run = r();
-    if let Some(k) = run.threads.iter().skip(1).position(|t| !*t) {
-        let k = k.saturating_add(1);
-        if let Some(t) = run.threads.get_mut(k) {
-            *t = true;
-            return i32::try_from(k).unwrap_or(-1);
-        }
+    match r().threads.insert(()) {
+        Ok(k) => i32::try_from(k.saturating_add(1)).unwrap_or(-1),
+        Err(()) => -1,
     }
-    if run.threads.len() > MAX_THREADS {
-        return -1;
-    }
-    run.threads.push(true);
-    i32::try_from(run.threads.len().saturating_sub(1)).unwrap_or(-1)
+}
+
+/// A thread table holding only the main thread (index 1).
+fn main_thread() -> Slots<()> {
+    let mut t = Slots::new(MAX_THREADS);
+    let _ = t.insert(());
+    t
 }
 
 /// Thread `i` returned from its start function: its index is free again.
 #[no_mangle]
 pub extern "C" fn p3_thread_exit(i: u32) {
     let run = r();
-    match run.threads.get_mut(i as usize) {
-        Some(t) if *t && i > 1 => *t = false,
-        _ => run.trap("thread exit: not a live thread"),
+    // The main thread (1) never exits this way; `remove` empties exactly
+    // the one slot, or reports it was not live.
+    if i <= 1 || run.threads.remove((i as usize).saturating_sub(1)).is_none() {
+        run.trap("thread exit: not a live thread");
     }
 }
 
@@ -909,7 +1057,7 @@ pub extern "C" fn p3_thread_exit(i: u32) {
 #[no_mangle]
 pub extern "C" fn p3_thread_live(i: u32) -> u32 {
     let run = r();
-    let live = matches!(run.threads.get(i as usize), Some(true));
+    let live = (i as usize).checked_sub(1).is_some_and(|k| run.threads.is_live(k));
     if !live {
         run.trap("not a live thread index");
     }
@@ -1069,10 +1217,12 @@ pub extern "C" fn p3_clocks_system_clock__get_resolution() -> u64 {
     1000
 }
 
-/// Not cryptographic: a xorshift seeded from the clocks, as in WASI 0.1.
+/// `wasi:random/random`: the platform's cryptographic generator
+/// (`crypto.getRandomValues`), as the interface requires.
 #[no_mangle]
 pub extern "C" fn p3_random_random__get_random_u64() -> u64 {
-    r().next_rand()
+    let _ = r();
+    crate::machine::secure_u64()
 }
 
 #[no_mangle]
@@ -1082,12 +1232,7 @@ pub extern "C" fn p3_random_random__get_random_bytes(len: u64, ret: u32) {
         run.trap("get-random-bytes: too many bytes");
         return;
     }
-    let mut v = Vec::with_capacity(len as usize);
-    while v.len() < len as usize {
-        let x = run.next_rand();
-        v.extend_from_slice(&x.to_le_bytes());
-    }
-    v.truncate(len as usize);
+    let v = crate::machine::secure_bytes(len as usize);
     let p = run.alloc_copy(1, &v);
     run.put32(ret, p);
     run.put32(ret.wrapping_add(4), len as u32);
@@ -1155,11 +1300,13 @@ fn ret_unit(run: &mut Run, ret: u32, v: Result<(), u8>) {
 
 /// `result<T, error-code>` where T has alignment 4 or less: payload at +4.
 fn ret_err4(run: &mut Run, ret: u32, c: u8) {
+    let c = if v2() { code2(c) } else { c };
     run.put(ret, &[1, 0, 0, 0, c]);
 }
 
 /// `result<T, error-code>` where T has alignment 8: payload at +8.
 fn ret_err8(run: &mut Run, ret: u32, c: u8) {
+    let c = if v2() { code2(c) } else { c };
     run.put(ret, &[1, 0, 0, 0, 0, 0, 0, 0, c]);
 }
 
@@ -1230,8 +1377,13 @@ pub extern "C" fn p3_filesystem_types__descriptor_get_flags(h: u32, ret: u32) {
         Ok(Desc::Dir { .. }) => 1 | 32, // read, mutate-directory
         Ok(Desc::File { write: true, .. }) => 1 | 2,
         Ok(Desc::File { .. }) => 1,
+        Err(e) if v2() => return run.put(ret, &[1, code2(e)]),
         Err(e) => return ret_err4(run, ret, e),
     };
+    // 0.2: result<flags, enum>, payload at 1.
+    if v2() {
+        return run.put(ret, &[0, flags]);
+    }
     run.put(ret, &[0, 0, 0, 0, flags]);
 }
 
@@ -1241,8 +1393,13 @@ pub extern "C" fn p3_filesystem_types__descriptor_get_type(h: u32, ret: u32) {
     let t = match desc(run, h) {
         Ok(Desc::Dir { .. }) => T_DIR,
         Ok(Desc::File { .. }) => T_FILE,
+        Err(e) if v2() => return run.put(ret, &[1, code2(e)]),
         Err(e) => return ret_err4(run, ret, e),
     };
+    // 0.2: descriptor-type is an enum with `unknown` first; payload at 1.
+    if v2() {
+        return run.put(ret, &[0, t.saturating_add(1)]);
+    }
     run.put(ret, &[0, 0, 0, 0, t]);
 }
 
@@ -1351,6 +1508,19 @@ fn stat_of(path: &str) -> Result<[u8; 104], u8> {
 
 fn ret_stat(run: &mut Run, ret: u32, v: Result<[u8; 104], u8>) {
     match v {
+        Ok(st) if v2() => {
+            // 0.2's descriptor-stat (96 bytes): the type is a one-byte enum
+            // (`unknown` first), so everything after it moves up 8 bytes.
+            let mut b = [0u8; 96];
+            if let (Some(d), Some(s)) = (b.get_mut(8..96), st.get(16..104)) {
+                d.copy_from_slice(s);
+            }
+            if let (Some(d), Some(t)) = (b.get_mut(0), st.first()) {
+                *d = t.saturating_add(1);
+            }
+            run.put(ret, &[0]);
+            run.put(ret.wrapping_add(8), &b);
+        }
         Ok(st) => {
             run.put(ret, &[0]);
             run.put(ret.wrapping_add(8), &st);

@@ -26,7 +26,8 @@ export function makeShell(exec, put) {
   }
 
   // Run a command line; returns { out, err } as text for the terminal.
-  function run(line) {
+  // `exec` and `put` may return promises (tasks in a worker).
+  async function run(line) {
     let toks;
     try { toks = words(line); } catch (e) { return { out: "", err: `sh: ${e.message}\n` }; }
     if (!toks.length) return { out: "", err: "" };
@@ -42,16 +43,16 @@ export function makeShell(exec, put) {
     if (stages.some((s) => !s.length)) return { out: "", err: "sh: empty command in pipeline\n" };
     let data = new Uint8Array(), err = "";
     if (input) {
-      const r = exec(["cat", input]);
+      const r = await exec(["cat", input]);
       if (r.code) return { out: "", err: dec.decode(r.stderr) };
       data = r.stdout;
     }
     for (const argv of stages) {
-      const r = exec(argv, data);
+      const r = await exec(argv, data);
       data = r.stdout; err += dec.decode(r.stderr);
     }
     if (redirect) {
-      const e = put(redirect.path, data, redirect.append);
+      const e = await put(redirect.path, data, redirect.append);
       if (e) err += `sh: ${redirect.path}: cannot write (error ${e})\n`;
       return { out: "", err };
     }
@@ -60,21 +61,32 @@ export function makeShell(exec, put) {
   return { run };
 }
 
-// Instantiate core.wasm with its host imports (clock, and the task-memory
-// copies `p3.js` fills in).
+// Instantiate core.wasm (bytes, or a compiled WebAssembly.Module) with its
+// host imports (clock, randomness, and the task-memory copies `p3.js` fills
+// in).
 export async function loadCore(bytes, t0 = performance.now()) {
   const guestHost = {};
   const nowMs = () => performance.now() - t0;
+  let inst = null;
   const host = {
     now_ms: nowMs,
     wall_ms: () => Date.now(),
+    // wasi:random/random: the platform's cryptographic generator, into the
+    // core's own memory (getRandomValues takes at most 64 KiB a call).
+    random_fill: (ptr, len) => {
+      for (let o = 0; o < len; o += 65536) {
+        crypto.getRandomValues(new Uint8Array(inst.exports.memory.buffer, ptr + o, Math.min(65536, len - o)));
+      }
+    },
     guest_read_into: (...a) => guestHost.guest_read_into(...a),
     guest_write_from: (...a) => guestHost.guest_write_from(...a),
     guest_size: () => guestHost.guest_size(),
     // Allocate in the task (its cabi_realloc).
     guest_alloc: (align, size) => guestHost.guest_alloc ? guestHost.guest_alloc(align, size) : 0,
   };
-  const { instance } = await WebAssembly.instantiate(bytes, { host });
+  const made = await WebAssembly.instantiate(bytes, { host });
+  const instance = made.instance ?? made;
+  inst = instance;
   // Resolve after `ms` (never, for Infinity).
   const waitFor = (ms) => new Promise((res) => { if (ms !== Infinity) setTimeout(res, Math.max(0, ms)); });
   const sab = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;

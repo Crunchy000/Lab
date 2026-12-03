@@ -1,11 +1,13 @@
 # The core in the browser (WebAssembly)
 
 The verified isolation core's pointer checks and file store, built for
-WebAssembly and used as the WASI 0.3 host of short, lambda-style **tasks**
-in a web page.
+WebAssembly and used as the WASI host of short, lambda-style **tasks**
+in a web page: WASI 0.3 natively, WASI 0.2 through a layer on the same
+host, and WASI 0.1 programs wrapped with the standard adapter. The demo
+runs rbox (0.3) and prebuilt, unmodified CPython 3.12 and CRuby 3.4 (0.1).
 
 ```sh
-./build.sh          # build rbox (wasm32-wasip3), p3/plan and the core, then the headless checks
+./build.sh          # build rbox (0.3, 0.2, 0.1), the 0.1/0.2 test task, python and ruby, p3/plan and the core, then the headless checks
 ./build.sh serve    # the same, then open http://localhost:8000
 ```
 
@@ -17,14 +19,18 @@ in a web page.
 
 | Term | Meaning here |
 |---|---|
-| **Task** | One call into a component: one run of a program's `wasi:cli/run` export, from `p3_begin` to `p3_end` (the component model's own term). Each command in the demo shell is one task. It has its own wasm instances and one linear memory (capped), its own handle table, streams and futures, stdout and stderr, and a time limit. |
+| **Task** | One call into a component: one run of a program's `wasi:cli/run` export, from `p3_begin` to `p3_end` (the component model's own term). Each command in the demo shell is one task. It has its own wasm instances and one linear memory (capped), its own slot in the core's verified task table (handles, streams, futures, files, stdout and stderr), and a time limit. Many tasks share a core. |
 | **Thread** | A cooperative thread inside a task (component-model `thread.*`). Threads share their task's memory and switch only when one yields or waits. At most 64 per task. |
 | **Subtask** | A call a task makes into the host that finishes later (a clock wait). It belongs to the task that made it. |
 
-On the aarch64 core (QEMU, Raspberry Pi) the words are different: a
-**process** is one address space, and a **container** owns cores, memory,
-ports and a disk overlay for one or more processes. A task is closest to a
-process. See [../README.md](../README.md).
+The aarch64 core (QEMU, Raspberry Pi) uses the same model: its cores are
+one pool, and many tasks share each core one after another, each a
+**process** with its own page tables (proven: a thread runs only on a core
+holding its own task's tables, `src/threads.rs`). A **container** owns
+memory, ports and a disk overlay for one or more processes. TCP lives in a
+per-container `netd`, which is just a long-lived service task in the same
+pool, serving only its own container's tasks (proven in `src/netown.rs`).
+See [../README.md](../README.md).
 
 ## How it works
 
@@ -92,20 +98,76 @@ process. See [../README.md](../README.md).
   (synchronously in `exec`, suspended with [WebAssembly
   JSPI](https://github.com/WebAssembly/js-promise-integration) in `spawn`;
   JSPI needs Chrome 137+).
-* **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
+* **Many tasks per core, kept apart by proof.** A core hosts many tasks at
+  once (up to 1024). Each has its own wasm instances and linear memory, and
+  everything the core keeps for it (handles, streams, threads, files,
+  budgets) is in its own slot of the verified task table
+  (`core/src/tasks.rs`): a call for one task reaches only that slot, and an
+  ended task's id never names anything again. Files are a disk image the
+  caller holds, restored into the task's slot and taken back when it ends;
+  a trapped task keeps no file changes. After a trap the page moves new
+  tasks to a fresh core instance (256 MiB memory maximum). `workerTasks`
+  runs a core in a Web Worker and terminates it past a task's time limit
+  plus a grace period, as a backstop.
+* **Fuel.** `p3plan --fuel N` (1,000,000 by default; 0 for none) adds a
+  counter to the task's code, taken down at every function entry and loop
+  back-edge. When it runs out the task calls the host (`p3-fuel.refuel`),
+  which checks the time limit in the core and refills it. So a task that
+  loops without making calls is still stopped at its time limit, alone,
+  without killing the worker and the other tasks on it; and in `spawn` it
+  lets the page and other tasks run every 10 ms or so. The counter is
+  a global the task's own code cannot name (it is added after compiling),
+  but it lives in the task's instance: a task can only make itself be
+  checked more often, never less, because the host decides what to refill.
+* **Two task classes.** A lambda task (the default) runs one request under a
+  time limit and ends. A service task (`limits: { service: true }`) is long
+  running: no time limit and nothing kills it, while fuel makes it yield so
+  the tasks beside it keep running (`spawn` only). The arm core has the same
+  two classes (see "Task classes" in `../README.md`).
+* **WASI 0.2 (`src/p2.rs`).** A 0.2 component has the same canonical ABI
+  without the async parts. Its `wasi:io` streams, pollables and errors, and
+  filesystem directory iterators, are resources in the task's same verified
+  handle table; its buffers go through the same verified checks and its
+  files through the same `files::Store`. The 0.2 functions whose 0.3
+  versions take the same arguments share their code (only the result
+  layouts differ: 0.2's `error-code` and `descriptor-type` are one-byte
+  enums). The core never blocks: every stream finishes at once, so a 0.2
+  task only waits on a clock pollable, and `poll` / `pollable.block`
+  return "not yet" and the page sleeps (or, in `spawn`, suspends the task
+  with JSPI so others run). `p3.js` sends `@0.2.x` imports to `p2_*`.
+* **WASI 0.1.** `p3plan --adapter wasi_snapshot_preview1.command.wasm`
+  takes a 0.1 core module and wraps it, as `wasm-tools component new
+  --adapt` does, in a 0.2 component (`wit-component`). The adapter
+  (Wasmtime's, from the pinned `@bytecodealliance/jco` npm package,
+  `p3/adapter.sh`) is one more core module inside the task, under the
+  task's memory budget and fuel. One limit of the adapter: 0.2's `exit`
+  takes ok or err, so a 0.1 program's nonzero exit code arrives as 1.
+* **Prebuilt interpreters (`p3/prebuilt.sh`).** CPython 3.12.0 from VMware
+  Wasm Labs' webassembly-language-runtimes (its stdlib is packed inside the
+  binary with wasi-vfs, so `import json` works and the disk stays free),
+  and CRuby 3.4 from ruby.wasm 2.10.1's minimal profile (no stdlib: run it
+  with `--disable-gems`, which the page adds). Both are unmodified WASI 0.1
+  binaries pinned by SHA-256, each about 25 MB; the page fetches one the
+  first time it is used. They run with a 128 MiB budget, read and write the
+  task's files, and stop at the time limit like any task.
+* **Per-task limits.** Memory: `p3plan --max-mib N` (128 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
   (`sort` on more input than fits prints `sort: out of memory`). In the core:
   at most 4096 handles, 64 threads and 16 MiB each of stdout and stderr.
   Time: a wall-clock limit (10 s by default), checked at every call the task
-  makes into the core; a pure compute loop that makes no calls needs a
-  worker to be cut off (not built).
+  makes into the core and at every refuel, with killing the worker as the
+  backstop. The handle table
+  and thread table are the verified `slots.rs`, and the output caps the
+  verified `policy::Budget`.
 * **Devices are JavaScript.** Console through xterm.js, clock from
   `performance.now()`, the file store saved to IndexedDB after every change
   and restored at boot through the verified `Store::create` (so the disk
   limits hold for restored data too). All tasks share this one filesystem
   for now.
-* **Not yet:** `wasi:sockets`, streams or futures with both ends inside a
+* **Disk.** The verified store's limits: 16 MiB in all, 8 MiB per file,
+  128 files and directories.
+* **Not yet:** `wasi:sockets` (0.3 and 0.2), streams or futures with both ends inside a
   task, `future.new`/`future.write`, and resources a task exports. These
   stop the task with a message.
 
@@ -117,10 +179,33 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   redirects, cp, mv, rm, base64, factor, date, error paths), the limits, and
   bad pointers into p3 calls (return area past the end, wrapping, a stream
   buffer past the end, a wrong handle kind).
-* `test/browser.mjs` (headless Chromium, `test/browser/threads.html`): four
+* `test/fuzz-p3.mjs` (Node): random sequences of calls into every `p3_*`
+  and `p2_*` export a task can reach, with random handles and pointers (in range, at
+  the end, wrapping); the core must never trap itself, stay under its memory
+  maximum, and still serve the next task. Seeded, so failures reproduce.
+* `test/p3.mjs` also runs a task spinning with no host calls (`threads
+  spin`) under a 300 ms limit: fuel stops it at the limit in `exec`, with no
+  worker, and the next task runs.
+* `test/browser.mjs` (headless Chromium, `test/browser/tasks.html`): with
+  fuel, a spinning task is stopped at its time limit, the worker is not
+  killed, and a task beside it finishes while it spins; a service task
+  running the same loop is not stopped and tasks beside it finish; without fuel
+  (`--fuel 0`), the worker is killed and the next task runs. `test/browser/threads.html`: four
   threads with a mutex, a channel, yields, sleeps and joins; the thread cap
   (63 spawned, then `WouldBlock`, all joined); and a clean failure without
   JSPI.
+* `test/compat.mjs` (Node): rbox built for `wasm32-wasip2` and for
+  `wasm32-wasip1` (wrapped) runs the same command lines as the 0.3 build;
+  `p3/compat`, a small test task built for both, checks clock waits
+  (`poll`), stdin, the environment, randomness, directories, exit codes, the
+  per-file disk limit and fuel.
+* `test/prebuilt.mjs` (Node): `python -c` with the stdlib, a script from the
+  disk that writes a file the next task reads, `MemoryError` past the
+  128 MiB budget; the same for `ruby -e`, and an endless Ruby loop stopped
+  at its time limit.
+* `test/browser.mjs`, `test/browser/compat.html`: with JSPI, two 0.1 (and
+  two 0.2) tasks sleeping 300 ms at once on one worker finish in about
+  300 ms, since a clock wait suspends the task instead of the worker.
 * The wasm panic audit and the clippy deny-lints cover all the glue. CI runs
   all of these (`wasm` job in `core.yml`).
 
@@ -130,15 +215,22 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 |---|---|
 | `src/lib.rs` | Pulls in the verified sources |
 | `src/p3.rs` | **Trusted**: the core as WASI 0.3 host (canonical ABI, handles, streams, threads, WASI) |
+| `src/p2.rs` | **Trusted**: WASI 0.2 on the same host (io streams and poll, cli, clocks, random, filesystem) |
+| `p3/adapter.sh` | Fetches and checks the WASI 0.1 adapter `p3plan --adapter` wraps 0.1 modules with |
+| `p3/compat/` | WASI 0.1 / 0.2 test task, and `build.sh` for it and rbox's 0.1 and 0.2 builds |
+| `p3/prebuilt.sh` | Fetches, checks and bundles prebuilt CPython and CRuby (WASI 0.1) |
+| `test/compat.mjs`, `test/prebuilt.mjs` | WASI 0.2 / 0.1 checks and the interpreters, under Node |
 | `src/guest.rs` | **Trusted**: copies to and from a task's memory, after the verified checks |
 | `src/fs.rs` | **Trusted**: paths and directory names over the verified store |
 | `src/machine.rs` | **Trusted**: the disk (names), the clock, save and restore for JS |
 | `box/` | rbox, the multicall program, and `p3.sh` to build it for `wasm32-wasip3` |
-| `p3/plan/` | Build-time tool: component to bundle, with the memory budget |
+| `p3/plan/` | Build-time tool: component to bundle, with the memory budget and fuel (`src/fuel.rs`) |
 | `p3/threads/` | Cooperative-threads test task (Rust `std::thread`) and the wasi-libc build it needs |
 | `web/core.js` | Loads core.wasm; the shell |
+| `web/task.js`, `web/task-worker.js` | Many tasks on one core; the worker that is killed at the time limit |
 | `web/p3.js` | Runs a bundle as a task: instantiation, canon functions into the core, the thread scheduler |
 | `web/index.html`, `web/wasm.js` | The page |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |
 | `test/p3.mjs` | Headless task checks under Node |
+| `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |
 | `test/browser.mjs`, `test/browser/` | Task checks that need a browser (threads) |

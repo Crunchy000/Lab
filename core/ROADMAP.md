@@ -6,22 +6,22 @@ rough order. Tick an item when it lands.
 ## Design decisions so far
 
 * The Linux ABI stays in the core as long as the core is fully verified.
-* A container owns whole cores and whole 2 MiB memory chunks exclusively. No CPU or memory overcommit, no lending for now.
+* One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). The cores are one pool; a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
 * High-throughput I/O goes over shared rings on the verified UDP path; TCP stays in a per-container `netd` for compatibility.
-* Threads are required for compatibility with real software (`clone`, futex), scheduled only on the container's own cores.
+* Threads are required for compatibility with real software (`clone`, futex), scheduled on any core of the pool, each core switching page tables only between threads.
 * SMP must be verified, not just working. Shared state in the core is kept tiny (core table, chunk table, cross-core messages), each with a proof.
 
 ## Build order
 
-- [x] Verified core-ownership table (`cores.rs`)
+- [x] Verified core-ownership table (`cores.rs`), since replaced by the pool: the thread table records each core's installed page tables (`threads.rs`)
 - [x] Verified memory chunk-ownership table (`chunks.rs`)
 - [x] Zero-on-transfer for chunks: a chunk is handed over only once wiped (verified in `chunks.rs`); every process region comes from the table and is wiped at boot and on each restart (`guest/web.sh` checks a marker is gone)
 - [x] Secondary cores start via PSCI under `-smp 4` and park (`QEMU_SMP=4 guest/web.sh`)
-- [x] One process per core: each started secondary turns its MMU on, owns one process (verified placement in `cores.rs`) and runs it at EL0 with that process's tables; leftovers share core 0; shared core state behind one lock; idle cores sleep until woken (`QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh`)
+- [x] One process per core: each started secondary turns its MMU on, owned one process (verified placement in `cores.rs`), now replaced by the pool: any core runs any process at EL0 with that process's tables (verified in `threads.rs`); shared core state behind one lock; idle cores sleep until woken (`QEMU_SMP=4 guest/web.sh`, `QEMU_SMP=4 guest/containers.sh`)
 - [x] Per-process page map behind `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`: 4 KiB pages, level-3 tables, W^X by construction, partial unmap, zero on reuse (verified `PageMap` in `mmu.rs`; `guest/web.sh`). Moving memory chunks between containers on demand is still to do
 - [ ] Wait queues and timers instead of retry-polling
-- [ ] EEVDF-style fair share inside a container's cores
-- [x] Threads: `clone`, futex (wait, wake, requeue, timeouts), per-thread context, sleeps; verified thread table (`threads.rs`: one thread per core, placement from the core table, futex isolation, kill and quiet before memory is reused); `cores=N` gives a container more cores; cross-core unmap tested (`QEMU_SMP=4 guest/threads.sh`). TLB shootdown checked in Arm's VMSA memory model (`tests/tlb_litmus.py`: a thread on another core stops, cannot read the frame's new data, cannot write into it after the wipe). Still to do: frames reused across containers
+- [ ] EEVDF-style fair share across the pool
+- [x] Threads: `clone`, futex (wait, wake, requeue, timeouts), per-thread context, sleeps; verified thread table (`threads.rs`: one thread per core, each thread under its own task's page tables, futex isolation, kill and quiet before memory is reused); threads of one task run on several cores at once; cross-core unmap tested (`QEMU_SMP=4 guest/threads.sh`). TLB shootdown checked in Arm's VMSA memory model (`tests/tlb_litmus.py`: a thread on another core stops, cannot read the frame's new data, cannot write into it after the wipe). Still to do: frames reused across containers
 - [x] Ring I/O interface for UDP (submission/completion rings in the container's memory, one syscall per batch; verified ring arithmetic in `uring.rs`; `guest/uring.sh`). Still to do: completions without a syscall (the core filling rings as datagrams arrive), epoll readiness for a ring
 - [x] DNS for containers: `/etc/hosts`, `/etc/resolv.conf` (QEMU's forwarder), ephemeral UDP source ports for allow-listed containers (`guest/udp.sh`). DHCP still to do
 - [x] HTTP/3 (QUIC, h3) over the ring interface: quinn + h3 with rustls on the `ring` provider inside the container, its datagrams through the core's UDP rings from a thread of its own (`guest/h3.sh`). Still to do: GSO-style batches (several datagrams per send entry), IPv6

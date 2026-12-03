@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::files::Store;
+use crate::tasks::Tasks;
 use crate::mmu;
 
 #[link(wasm_import_module = "host")]
@@ -16,6 +17,25 @@ extern "C" {
     fn now_ms() -> f64;
     /// Milliseconds since 1970 (`Date.now()`).
     fn wall_ms() -> f64;
+    /// Fill `[ptr, ptr + len)` of our memory from the platform's
+    /// cryptographic generator (`crypto.getRandomValues`).
+    fn random_fill(ptr: *mut u8, len: u32);
+}
+
+/// A `u64` from the platform's cryptographic generator.
+pub fn secure_u64() -> u64 {
+    let mut b = [0u8; 8];
+    unsafe { random_fill(b.as_mut_ptr(), 8) };
+    u64::from_le_bytes(b)
+}
+
+/// `n` bytes from the platform's cryptographic generator.
+pub fn secure_bytes(n: usize) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec![0u8; n];
+    if let Ok(len) = u32::try_from(n) {
+        unsafe { random_fill(v.as_mut_ptr(), len) };
+    }
+    v
 }
 
 pub fn wall_ns() -> u64 {
@@ -36,7 +56,30 @@ pub struct Machine {
     pub boot_us: u64,
 }
 
-static mut M: Option<Machine> = None;
+/// Each task's files, in the verified task table (`tasks.rs`), under the
+/// same id as its run in `p3.rs`: a task reaches only its own files.
+static mut FS: Option<Tasks<Machine>> = None;
+/// The task the next calls are for: (slot, generation), set by `p3_switch`.
+pub static mut CUR_TASK: (u32, u32) = (u32::MAX, 0);
+/// Outside any task (a call the page should not make): a throwaway disk.
+static mut NO_TASK: Option<Machine> = None;
+/// Tasks one core hosts at once.
+pub const MAX_TASKS: usize = 1024;
+
+#[allow(static_mut_refs)]
+fn fs() -> &'static mut Tasks<Machine> {
+    unsafe { FS.get_or_insert_with(|| Tasks::new(MAX_TASKS)) }
+}
+
+/// Start the files of a new task; its id, which must equal its run's.
+pub fn fs_start() -> Option<(u32, u32)> {
+    fs().start(Machine::new()).ok()
+}
+
+/// Drop the files of task `(idx, gen)`.
+pub fn fs_end(idx: u32, gen: u32) {
+    let _ = fs().end(idx, gen);
+}
 
 impl Machine {
     fn new() -> Machine {
@@ -44,11 +87,17 @@ impl Machine {
     }
 }
 
-/// The machine; the first call makes it (`boot` resets it), so there is no
-/// "not booted" state to panic on.
+/// The current task's files (`CUR_TASK`), found through the verified task
+/// table; outside a task, a throwaway disk that no task ever sees.
 #[allow(static_mut_refs)]
 pub fn m() -> &'static mut Machine {
-    unsafe { M.get_or_insert_with(Machine::new) }
+    unsafe {
+        let (i, g) = CUR_TASK;
+        match FS.as_mut().and_then(|t| t.get_mut(i, g)) {
+            Some(x) => x,
+            None => NO_TASK.insert(Machine::new()),
+        }
+    }
 }
 
 /// A bounds-checked reader over bytes JS handed us.
@@ -173,14 +222,17 @@ pub extern "C" fn scratch(len: u32) -> *mut u8 {
     }
 }
 
+/// Forget every task (a fresh core).
 #[no_mangle]
 pub extern "C" fn boot() {
     unsafe {
-        M = Some(Machine::new())
+        FS = None;
+        CUR_TASK = (u32::MAX, 0);
     }
+    crate::p3::reset();
 }
 
-/// Restore files saved earlier (from `scratch`).
+/// Restore files saved earlier (from `scratch`) into the current task.
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn restore() {

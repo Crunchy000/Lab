@@ -2,4 +2,7 @@
 # The audit (tools/wasm_panic_audit.py) maps each panic call to its source line
 # through the debug line table. Merging identical blocks (tail merging) makes
 # several checks share one call with one line, so keep each check's own.
-rustflags = ["-C", "llvm-args=-enable-tail-merge=false"]
+#
+# The core's memory maximum (256 MiB): each task runs on its own core
+# instance (web/task.js), and this bounds what one task can make it hold.
+rustflags = ["-C", "llvm-args=-enable-tail-merge=false", "-C", "link-arg=--max-memory=268435456"]

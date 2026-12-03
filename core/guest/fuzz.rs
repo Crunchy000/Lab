@@ -304,15 +304,21 @@ fn check_ownership(core: &crate::Core) -> Result<(), String> {
             }
         }
     }
-    for c in 1..arch::MAX_CORES {
-        if let Some(o) = core.cores.owner(c) {
-            let o = o as usize;
-            if o >= n || core.procs[o].done {
-                return Err(alloc::format!("core {c} is owned by process {o}, which has ended"));
+    // The pool: every thread on a core is under its own process's tables,
+    // as the table records them, and one thread per core.
+    for c in 0..arch::MAX_CORES {
+        let mut on = 0;
+        for i in 0..crate::MAX_THREADS {
+            let Some(t) = core.threads.get(i) else { continue };
+            if matches!(t.st, crate::threads::St::Running(x) | crate::threads::St::Dying(x) if x == c) {
+                on += 1;
+                if core.threads.sp.get(c).copied().flatten() != Some(t.owner) {
+                    return Err(alloc::format!("thread {i} of process {} is on core {c} under another process's tables", t.owner));
+                }
             }
-            if !core.cores.may_run(c, o as u8) {
-                return Err(alloc::format!("core {c}'s owner {o} may not run on it"));
-            }
+        }
+        if on > 1 {
+            return Err(alloc::format!("{on} threads on core {c}"));
         }
     }
     if let Some(net) = core.net.as_ref() {

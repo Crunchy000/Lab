@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><title>WASI 0.1 / 0.2 tasks test</title><pre id=o></pre>
+<script type=module>
+// WASI 0.1 and 0.2 tasks in a worker, with JSPI (spawn): a 0.2 clock wait
+// (`poll`, `pollable.block`) suspends the task instead of sleeping the
+// worker, so two tasks sleeping 300 ms at once take about 300 ms, not 600.
+import { workerTasks } from "./task.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+try {
+  const get = async (f) => (await fetch(f)).arrayBuffer();
+  const core = await get("core.wasm");
+  const d = new TextDecoder();
+  for (const v of ["p1", "p2"]) {
+    const t = await workerTasks(core, await get(`compat-${v}.p3b`));
+    const t0 = performance.now();
+    const rs = await Promise.all([1, 2].map(() => t.exec(["compat", "sleep", "300"])));
+    const ms = performance.now() - t0;
+    log(v, "two sleeps", rs.map((r) => d.decode(r.stdout).trim()).join(" | "), ms < 550 ? "overlapped" : `took ${Math.round(ms)} ms`);
+    const tr = await t.exec(["compat", "tree"]);
+    log(v, "tree", d.decode(tr.stdout).trim().replace(/\n/g, " / "));
+    t.terminate();
+  }
+  log("DONE");
+} catch (e) { log("ERROR", e.message, e.stack); }
+</script>

@@ -8,6 +8,9 @@ publish = false
 # runs (its core modules plus the instantiation plan as JSON). See ../README.md.
 
 [dependencies]
-wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "component-model"] }
+wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "component-model", "simd"] }
+wasm-encoder = { version = "=0.264.0", default-features = false, features = ["std", "wasmparser"] }
+# Wraps WASI 0.1 core modules in a component with the preview1 adapter.
+wit-component = { version = "=0.264.0", default-features = false }
 
 [workspace]

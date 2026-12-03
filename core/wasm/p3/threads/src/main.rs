@@ -1,10 +1,18 @@
 //! Cooperative threads on the core: `threads` runs four threads that share
 //! a mutex, yield, sleep different times and report over a channel, then
 //! joins them. `threads limit` spawns parked threads until the host refuses.
+//! `threads spin` loops forever without calling the host.
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("spin") {
+        // A loop that never calls the host: only killing the worker stops it.
+        let mut x = 0u64;
+        loop {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("limit") {
         let most = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(1000);
         return limit(most);

@@ -94,6 +94,12 @@ jobs:
       - name: Threads (clone, futex) under the verified thread table
         run: guest/threads.sh
 
+      - name: Task classes - a lambda task per connection, wiped after each, beside a service task
+        run: guest/lambda.sh
+
+      - name: A lambda pool - eight copies of one tenant's lambda on one port
+        run: POOL=8 guest/pool.sh
+
       - name: UDP over the core's rings (verified ring arithmetic)
         run: guest/uring.sh
 
@@ -106,10 +112,10 @@ jobs:
       - name: One container using up its heap share is restarted alone (4 cores)
         run: QEMU_SMP=4 guest/heap.sh
 
-      - name: One process per core (4 cores) - web app and netd each on their own core
+      - name: Pool of 4 cores - web app and netd, each with its own page tables
         run: QEMU_SMP=4 guest/web.sh
 
-      - name: Placement on 4 cores - two containers, three processes own a core and one shares core 0
+      - name: Pool of 4 cores - two containers, four processes sharing every core
         run: QEMU_SMP=4 guest/containers.sh
 
       - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core

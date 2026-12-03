@@ -92,6 +92,10 @@ echo "ok    the core contained $n crashes of A's netd; B's netd and both apps we
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=$(( QEMU_SMP - 1 < 4 ? QEMU_SMP - 1 : 4 ))
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
-  [ "$got" -ge "$want" ] || { echo "FAIL  expected $want processes on cores of their own, saw $got"; exit 1; }
+  [ "$got" -ge "$want" ] || { echo "FAIL  expected processes on $want secondary cores, saw $got"; exit 1; }
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
+  # The pool: some core ran more than one process, each with its own tables.
+  shared=$(grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | awk '{print $4}' | sort | uniq -c | awk '$1 > 1' | wc -l)
+  [ "$shared" -ge 1 ] || { echo "FAIL  no core ran more than one process"; exit 1; }
+  echo "ok    $shared core(s) ran several processes, each under its own page tables"
 fi

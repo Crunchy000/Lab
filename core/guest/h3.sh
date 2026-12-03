@@ -23,7 +23,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 openssl x509 -in "$tmp/cert.pem" -outform DER -out "$tmp/root/etc/tls/cert.der"
 openssl pkcs8 -topk8 -nocrypt -in "$tmp/key.pem" -outform DER -out "$tmp/root/etc/tls/key.der"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf 'net=4433 h3srv 4433 cores=2\0' > "$tmp/cmd0"
+printf 'net=4433 h3srv 4433\0' > "$tmp/cmd0"
 port="${H3_PORT:-$((20000 + RANDOM % 10000))}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \

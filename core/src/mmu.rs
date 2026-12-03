@@ -57,7 +57,7 @@ pub const APP_LAST: u64 = 96;  // 0x4c00_0000 (exclusive)
 /// app used to live, so its virtual and physical addresses coincide.
 pub const APP_PHYS0: u64 = 0x4800_0000;
 pub const APP_SIZE: u64 = 0x0400_0000;
-pub const MAX_PROCS: u64 = 4;
+pub const MAX_PROCS: u64 = 16;
 
 /// `pb` is a legal physical base for a process region: 64 MiB aligned, above
 /// the core's memory, and inside the 4 GiB the tables can address.
@@ -918,9 +918,9 @@ pub proof fn lemma_proc_region_ok(k: nat)
     ensures
         region_ok(proc_pb(k) as u64),
 {
-    assert(k * APP_SIZE <= 3 * APP_SIZE) by (nonlinear_arith)
+    assert(k * APP_SIZE <= (MAX_PROCS - 1) * APP_SIZE) by (nonlinear_arith)
         requires
-            k <= 3,
+            k <= MAX_PROCS - 1,
     ;
     let pb = proc_pb(k) as u64;
     assert(pb % 0x0400_0000 == 0) by (nonlinear_arith)
@@ -940,9 +940,9 @@ pub fn proc_base(k: u64) -> (r: u64)
 {
     proof {
         lemma_proc_region_ok(k as nat);
-        assert(k * APP_SIZE <= 3 * APP_SIZE) by (nonlinear_arith)
+        assert(k * APP_SIZE <= (MAX_PROCS - 1) * APP_SIZE) by (nonlinear_arith)
             requires
-                k <= 3,
+                k <= MAX_PROCS - 1,
         ;
     }
     APP_PHYS0 + k * APP_SIZE
