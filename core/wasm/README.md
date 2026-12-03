@@ -117,6 +117,11 @@ See [../README.md](../README.md).
   a global the task's own code cannot name (it is added after compiling),
   but it lives in the task's instance: a task can only make itself be
   checked more often, never less, because the host decides what to refill.
+* **Two task classes.** A lambda task (the default) runs one request under a
+  time limit and ends. A service task (`limits: { service: true }`) is long
+  running: no time limit and nothing kills it, while fuel makes it yield so
+  the tasks beside it keep running (`spawn` only). The arm core has the same
+  two classes (see "Task classes" in `../README.md`).
 * **Per-task limits.** Memory: `p3plan --max-mib N` (64 by default) writes a
   maximum into the task's memory, so the wasm engine itself fails
   `memory.grow` past it and the task sees its own out-of-memory error
@@ -153,7 +158,8 @@ There is no CPU interpreter and no aarch64 program in the browser build.
   worker, and the next task runs.
 * `test/browser.mjs` (headless Chromium, `test/browser/tasks.html`): with
   fuel, a spinning task is stopped at its time limit, the worker is not
-  killed, and a task beside it finishes while it spins; without fuel
+  killed, and a task beside it finishes while it spins; a service task
+  running the same loop is not stopped and tasks beside it finish; without fuel
   (`--fuel 0`), the worker is killed and the next task runs. `test/browser/threads.html`: four
   threads with a mutex, a channel, yields, sleeps and joins; the thread cap
   (63 spawned, then `WouldBlock`, all joined); and a clean failure without
