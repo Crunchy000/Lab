@@ -91,12 +91,103 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     // container's memory exists.
     const id = k.p3_begin();
     if (limits.timeMs) k.p3_set_time_limit_ms(limits.timeMs);
-    return { id, exports: { memory: null }, realloc: null, ctx: [0, 0] };
+    // Thread 1 is the task's main thread; `storage` is its two context slots
+    // (wasi-libc keeps the stack pointer and TLS base there).
+    const main = { idx: 1, storage: [0, 0], state: "running", started: true, resume: null };
+    return { id, exports: { memory: null }, realloc: null, threads: new Map([[1, main]]), cur: 1, fail: null };
+  }
+
+  // The cooperative scheduler of one task. One thread runs at a time; a
+  // thread that blocks parks its JSPI-suspended call (`park`) and the next
+  // one runs: a thread made ready by yield or resume-later, else a thread
+  // whose waitable-set.wait now has an event, else (if a clock will bring
+  // one) after a sleep. No thread runnable and no clock is a deadlock.
+  function makeScheduler(c) {
+    const T = c.threads, ready = [];
+    const enter = () => { core.current = c; k.p3_switch(c.id); };
+    const fail = (e) => { if (c.fail) c.fail(e); };
+    const live = (i) => {
+      enter();
+      const t = T.get(i);
+      if (!t || !k.p3_thread_live(i)) { k.p3_trap(); throw new Error(`thread ${i} does not exist`); }
+      return t;
+    };
+    function run(t, value = 0) {
+      c.cur = t.idx;
+      t.state = "running";
+      if (!t.started) {
+        t.started = true;
+        WebAssembly.promising(t.fn)(t.arg).then(() => {
+          try {
+            enter();
+            k.p3_thread_exit(t.idx);
+            T.delete(t.idx);
+            next();
+          } catch (e) { fail(e); }
+        }, fail);
+      } else {
+        const r = t.resume;
+        t.resume = null;
+        r(value);
+      }
+    }
+    function next() {
+      for (let i; (i = ready.shift()) !== undefined;) {
+        const t = T.get(i);
+        if (t && t.state === "ready") return run(t);
+      }
+      let wake = Infinity, parked = false;
+      for (const t of T.values()) {
+        if (t.state === "waiting") {
+          const e = t.poll();
+          if (e !== WOULD_BLOCK) return run(t, e);
+          const w = k.p3_wake_ms();
+          if (w >= 0) wake = Math.min(wake, w);
+        }
+        if (t.state === "waiting" || t.state === "suspended") parked = true;
+      }
+      if (wake !== Infinity) return void core.waitFor(wake - core.nowMs()).then(() => { try { next(); } catch (e) { fail(e); } });
+      if (parked) fail(new Error("deadlock: every thread is waiting and nothing can wake one"));
+    }
+    // Park the current thread in `state`; switch (after its stack is
+    // suspended) to `to`, or to whatever is runnable.
+    function block(state, poll, to) {
+      const t = T.get(c.cur);
+      t.state = state;
+      if (poll) t.poll = poll;
+      if (state === "ready") ready.push(t.idx);
+      return new Promise((res) => {
+        t.resume = res;
+        Promise.resolve().then(() => { try { to ? run(to) : next(); } catch (e) { fail(e); } });
+      });
+    }
+    return {
+      block,
+      yield_() {
+        const others = ready.length > 0 || [...T.values()].some((t) => t.state === "waiting");
+        return others ? block("ready") : 0;
+      },
+      resumeLater(i) {
+        const t = live(i);
+        if (t.state !== "suspended") throw new Error("thread.resume-later: the thread is not suspended");
+        t.state = "ready";
+        ready.push(i);
+      },
+      switchTo(i, yielding, promote) {
+        const t = live(i);
+        if (promote) {
+          if (t.state !== "ready") return yielding ? this.yield_() : block("suspended");
+          ready.splice(ready.indexOf(i), 1);
+        } else if (t.state !== "suspended") throw new Error("thread switch: the thread is not suspended");
+        return block(yielding ? "ready" : "suspended", null, t);
+      },
+    };
   }
 
   // The imports, instances and functions of one container, from the plan.
   function link(c, suspendable) {
     const insts = [], funcs = [];
+    const sched = makeScheduler(c);
     const exportsOf = (i) => insts[i];
     const item = (list, i) => { const a = list[i].alias; return exportsOf(a[0])[a[1]]; };
     const enter = () => { core.current = c; k.p3_switch(c.id); };
@@ -128,8 +219,8 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
           }
           return wrap(f, fn);
         }
-        case "context.get": return () => c.ctx[f.slot];
-        case "context.set": return (v) => { c.ctx[f.slot] = v; };
+        case "context.get": return () => c.threads.get(c.cur).storage[f.slot];
+        case "context.set": return (v) => { c.threads.get(c.cur).storage[f.slot] = v; };
         case "resource.drop": return wrap(f, k.p3_resource_drop);
         case "stream.new": case "stream.read": case "stream.write": {
           const e = elemCode(f.elem);
@@ -157,26 +248,54 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
           // at p3_wake_ms". The only thing that comes due is a clock.
           const once = wrap(f, k.p3_waitable_set_wait);
           if (suspendable) {
+            // The thread waits; others run; the scheduler polls it again.
             return new WebAssembly.Suspending(async (s, p) => {
-              for (;;) {
-                const e = once(s, p) >>> 0;
-                if (e !== WOULD_BLOCK) return e;
-                await core.waitFor(k.p3_wake_ms() - core.nowMs());
-              }
+              const e = once(s, p) >>> 0;
+              if (e !== WOULD_BLOCK) return e;
+              return sched.block("waiting", () => once(s, p) >>> 0);
             });
           }
           return (s, p) => {
             for (;;) {
               const e = once(s, p) >>> 0;
               if (e !== WOULD_BLOCK) return e;
-              const dt = k.p3_wake_ms() - core.nowMs();
+              const w = k.p3_wake_ms();
+              // One thread and no clock to wait for: nothing can ever happen.
+              if (w < 0) throw new Error("deadlock: waiting with nothing that can wake the task");
+              const dt = w - core.nowMs();
               if (dt > 0) core.sleepSync(dt);
             }
           };
         }
         case "subtask.drop": return wrap(f, k.p3_subtask_drop);
         case "subtask.cancel": return wrap(f, k.p3_subtask_cancel);
-        case "thread.yield": return () => 0; // nothing else to run in this container
+        // Cooperative threads (🧵). Each thread is a JSPI-suspended call; the
+        // core keeps the thread table's indices and its limit. Without JSPI
+        // (exec), a task has only its main thread: new threads are refused
+        // (-1, which pthread_create reports as EAGAIN) and yield is a no-op.
+        case "thread.index": return () => c.cur;
+        case "thread.new-indirect": {
+          if (!suspendable) return () => -1;
+          return wrap(f, (fi, arg) => {
+            const i = k.p3_thread_new();
+            if (i < 0) return -1;
+            const fn = item(plan.coreTables, f.table).get(fi);
+            if (!fn) throw new Error("thread.new-indirect: no function at that table index");
+            c.threads.set(i, { idx: i, storage: [0, 0], state: "suspended", started: false, resume: null, fn, arg });
+            return i;
+          });
+        }
+        case "thread.resume-later": return (i) => sched.resumeLater(i);
+        case "thread.yield":
+          return suspendable ? new WebAssembly.Suspending(() => sched.yield_()) : () => 0;
+        case "thread.suspend":
+          return suspendable ? new WebAssembly.Suspending(() => sched.block("suspended")) : bad("thread.suspend without JSPI");
+        case "thread.yield-then-resume": case "thread.suspend-then-resume":
+        case "thread.yield-then-promote": case "thread.suspend-then-promote": {
+          if (!suspendable) return bad(op + " without JSPI");
+          const yielding = op.startsWith("thread.yield"), promote = op.endsWith("promote");
+          return new WebAssembly.Suspending((i) => sched.switchTo(i, yielding, promote));
+        }
         case "backpressure.inc": case "backpressure.dec": return () => {};
         default: return bad(op + (f.what ? ` (${f.what})` : ""));
       }
@@ -278,7 +397,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     let trap = null, ok;
     try {
       const run = await instantiateAll(c, true);
-      ok = ((await WebAssembly.promising(run)()) >>> 0) === 0;
+      // A trap or exit in any thread ends the task.
+      const failed = new Promise((_, rej) => { c.fail = rej; });
+      ok = ((await Promise.race([WebAssembly.promising(run)(), failed])) >>> 0) === 0;
     } catch (e) {
       if (e instanceof Exit) ok = e.code === 0; else trap = e;
     }

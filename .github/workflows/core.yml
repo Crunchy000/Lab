@@ -40,6 +40,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: clang 23, for wasi-libc's cooperative threads (the p3/threads task)
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
       - name: Build and smoke-test (WASI 0.1 and WASI 0.3 tasks)
         run: ./build.sh
       - uses: actions/setup-go@v5
@@ -50,7 +55,7 @@ jobs:
         run: |
           go/build.sh kubectl
           node test/go.mjs web/core.wasm web/hello-go.wasm web/kubectl.wasm
-      - name: Containers talking to each other, in a browser (several Go containers at once, JSPI)
+      - name: In a browser (JSPI) - cooperative threads, and Go containers talking to each other
         run: |
           npm install --no-save --prefix /tmp/pw playwright@1.63.0
           /tmp/pw/node_modules/.bin/playwright install --with-deps chromium

@@ -48,6 +48,8 @@ extern "C" {
 /// (Its own memory is bounded by the wasm engine: `p3/plan --max-mib`.)
 const MAX_HANDLES: usize = 4096;
 const MAX_OUTPUT: usize = 16 << 20;
+/// Cooperative threads per task, the implicit main thread included.
+const MAX_THREADS: usize = 64;
 
 // Canonical ABI codes.
 const BLOCKED: u32 = 0xffff_ffff;
@@ -175,6 +177,10 @@ struct Run {
     wake_us: u64,
     /// The task's wall-clock limit (µs on the `now_ms` clock), or MAX.
     deadline_us: u64,
+    /// The task's thread table (indices from 1, freed ones reused): which
+    /// indices are live. Index 1 is the main thread. The page keeps each
+    /// thread's stack (a suspended JSPI call); the core keeps the count.
+    threads: Vec<bool>,
 }
 
 impl Run {
@@ -199,6 +205,7 @@ impl Run {
             trap: None,
             wake_us: u64::MAX,
             deadline_us: u64::MAX,
+            threads: vec![false, true],
         }
     }
 
@@ -804,9 +811,8 @@ fn deliver(run: &mut Run, ptr: u32, ev: (u32, u32, u32)) -> u32 {
     code
 }
 
-/// `waitable-set.wait`: an event, or `WOULD_BLOCK` (JS sleeps until
-/// `p3_wake_ms` and calls again). Waiting with nothing that could ever
-/// happen traps (a deadlock).
+/// `waitable-set.wait`: an event, or `WOULD_BLOCK` (JS runs another thread,
+/// or sleeps until `p3_wake_ms`, and calls again).
 #[no_mangle]
 pub extern "C" fn p3_waitable_set_wait(s: u32, ptr: u32) -> u32 {
     let run = r();
@@ -816,10 +822,9 @@ pub extern "C" fn p3_waitable_set_wait(s: u32, ptr: u32) -> u32 {
     }
     match next_event(run, s) {
         Some(ev) => deliver(run, ptr, ev),
-        None if run.wake_us == u64::MAX => {
-            run.trap("deadlock: waiting with nothing that can wake the container");
-            0
-        }
+        // Nothing yet. With cooperative threads another thread may still
+        // cause the event, so the page decides when a wait is a deadlock
+        // (`p3_wake_ms` is -1 when no clock will end it).
         None => WOULD_BLOCK,
     }
 }
@@ -864,6 +869,49 @@ pub extern "C" fn p3_subtask_cancel(h: u32) -> u32 {
             0
         }
     }
+}
+
+// ------------------------------------------------- cooperative threads --
+
+/// `thread.new-indirect`: a new thread index, or -1 when the task is at its
+/// thread limit (the spec lets a host refuse; wasi-libc's `pthread_create`
+/// then returns EAGAIN).
+#[no_mangle]
+pub extern "C" fn p3_thread_new() -> i32 {
+    let run = r();
+    if let Some(k) = run.threads.iter().skip(1).position(|t| !*t) {
+        let k = k.saturating_add(1);
+        if let Some(t) = run.threads.get_mut(k) {
+            *t = true;
+            return i32::try_from(k).unwrap_or(-1);
+        }
+    }
+    if run.threads.len() > MAX_THREADS {
+        return -1;
+    }
+    run.threads.push(true);
+    i32::try_from(run.threads.len().saturating_sub(1)).unwrap_or(-1)
+}
+
+/// Thread `i` returned from its start function: its index is free again.
+#[no_mangle]
+pub extern "C" fn p3_thread_exit(i: u32) {
+    let run = r();
+    match run.threads.get_mut(i as usize) {
+        Some(t) if *t && i > 1 => *t = false,
+        _ => run.trap("thread exit: not a live thread"),
+    }
+}
+
+/// Whether `i` names a live thread of the task (else the built-in traps).
+#[no_mangle]
+pub extern "C" fn p3_thread_live(i: u32) -> u32 {
+    let run = r();
+    let live = matches!(run.threads.get(i as usize), Some(true));
+    if !live {
+        run.trap("not a live thread index");
+    }
+    live as u32
 }
 
 // ------------------------------------------------------ wasi:cli --
