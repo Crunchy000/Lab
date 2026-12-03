@@ -73,11 +73,8 @@ struct Run {
     stderr: Vec<u8>,
     fds: Vec<Option<Fd>>,
     exit: Option<i32>,
-    /// The container's memory as an app window: pages `[0, size / 4096)`
-    /// read-write at `APP_START + offset`, the rest unmapped.
-    pm_size: u32,
-    /// One page map per 64 MiB window of the memory (see `window_pm`).
-    pms: Vec<PageMap>,
+    /// The page maps over the container's memory (see `GuestMem`).
+    mem: GuestMem,
     rng: u64,
     /// When nothing was ready at the last `poll_oneoff`: the earliest clock
     /// deadline asked for (monotonic ns), or `u64::MAX`.
@@ -132,8 +129,7 @@ impl Run {
             stderr: Vec::new(),
             fds: Vec::new(),
             exit: None,
-            pm_size: u32::MAX,
-            pms: Vec::new(),
+            mem: GuestMem::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
             wake_ns: u64::MAX,
             poll_base: None,
@@ -166,21 +162,71 @@ pub fn win_base() -> u64 {
     unsafe { WIN_BASE }
 }
 
-/// The page map of window `k` for the memory's current size. The maps are
-/// rebuilt only when the memory grows.
-fn window_pm(run: &mut Run, k: u64) -> Option<&PageMap> {
-    let size = unsafe { guest_size() };
-    if size != run.pm_size {
-        run.pms.clear();
-        let mut w = 0u64;
-        while w.saturating_mul(WIN) < size as u64 {
-            let pages = ((size as u64).saturating_sub(w.saturating_mul(WIN)) / 4096).min(mmu::PAGES);
-            run.pms.push(window_map(pages));
-            w = w.saturating_add(1);
-        }
-        run.pm_size = size;
+/// The page maps the verified checks use for one container's memory: the
+/// memory as an app window, pages `[0, size / 4096)` read-write at
+/// `APP_START + offset`, the rest unmapped; one page map per 64 MiB window.
+/// Shared by the WASI 0.1 host here and the WASI 0.3 host (`p3.rs`).
+pub(crate) struct GuestMem {
+    pm_size: u32,
+    pms: Vec<PageMap>,
+}
+
+impl GuestMem {
+    pub(crate) fn new() -> GuestMem {
+        GuestMem { pm_size: u32::MAX, pms: Vec::new() }
     }
-    run.pms.get(usize::try_from(k).ok()?)
+
+    /// The page map of window `k` for the memory's current size. The maps
+    /// are rebuilt only when the memory grows.
+    fn window_pm(&mut self, k: u64) -> Option<&PageMap> {
+        let size = unsafe { guest_size() };
+        if size != self.pm_size {
+            self.pms.clear();
+            let mut w = 0u64;
+            while w.saturating_mul(WIN) < size as u64 {
+                let pages = ((size as u64).saturating_sub(w.saturating_mul(WIN)) / 4096).min(mmu::PAGES);
+                self.pms.push(window_map(pages));
+                w = w.saturating_add(1);
+            }
+            self.pm_size = size;
+        }
+        self.pms.get(usize::try_from(k).ok()?)
+    }
+
+    /// Read `[ptr, ptr + len)` of the container's memory, through the verified check.
+    pub(crate) fn rd(&mut self, ptr: u32, len: u32) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for (k, off, n) in pieces(ptr, len) {
+            let pm = self.window_pm(k)?;
+            unsafe { WIN_BASE = k.saturating_mul(WIN) };
+            out.extend_from_slice(&sys::read_user(pm, mmu::APP_START.saturating_add(off), n)?);
+        }
+        Some(out)
+    }
+
+    /// Write `data` at `ptr` in the container's memory, through the verified
+    /// check. Every piece is checked before any is written.
+    pub(crate) fn wr(&mut self, ptr: u32, data: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(data.len()) else { return false };
+        let ps = pieces(ptr, len);
+        for &(k, off, n) in &ps {
+            let Some(pm) = self.window_pm(k) else { return false };
+            if !pm.range_ok(mmu::APP_START.saturating_add(off), n, true) {
+                return false;
+            }
+        }
+        let mut rest = data;
+        for (k, off, n) in ps {
+            let Some((a, b)) = rest.split_at_checked(n as usize) else { return false };
+            let Some(pm) = self.window_pm(k) else { return false };
+            unsafe { WIN_BASE = k.saturating_mul(WIN) };
+            if !sys::write_user(pm, mmu::APP_START.saturating_add(off), n, a) {
+                return false;
+            }
+            rest = b;
+        }
+        true
+    }
 }
 
 /// A page map with pages `[0, pages)` read-write (`pages <= PAGES`).
@@ -206,41 +252,12 @@ fn pieces(ptr: u32, len: u32) -> Vec<(u64, u64, u64)> {
     }
 }
 
-/// Read `[ptr, ptr + len)` of the container's memory, through the verified check.
 fn rd(ptr: u32, len: u32) -> Option<Vec<u8>> {
-    let run = r();
-    let mut out = Vec::new();
-    for (k, off, n) in pieces(ptr, len) {
-        let pm = window_pm(run, k)?;
-        unsafe { WIN_BASE = k.saturating_mul(WIN) };
-        out.extend_from_slice(&sys::read_user(pm, mmu::APP_START.saturating_add(off), n)?);
-    }
-    Some(out)
+    r().mem.rd(ptr, len)
 }
 
-/// Write `data` at `ptr` in the container's memory, through the verified
-/// check. Every piece is checked before any is written.
 fn wr(ptr: u32, data: &[u8]) -> bool {
-    let run = r();
-    let Ok(len) = u32::try_from(data.len()) else { return false };
-    let ps = pieces(ptr, len);
-    for &(k, off, n) in &ps {
-        let Some(pm) = window_pm(run, k) else { return false };
-        if !pm.range_ok(mmu::APP_START.saturating_add(off), n, true) {
-            return false;
-        }
-    }
-    let mut rest = data;
-    for (k, off, n) in ps {
-        let Some((a, b)) = rest.split_at_checked(n as usize) else { return false };
-        let Some(pm) = window_pm(run, k) else { return false };
-        unsafe { WIN_BASE = k.saturating_mul(WIN) };
-        if !sys::write_user(pm, mmu::APP_START.saturating_add(off), n, a) {
-            return false;
-        }
-        rest = b;
-    }
-    true
+    r().mem.wr(ptr, data)
 }
 
 fn wr32(ptr: u32, v: u32) -> bool {
@@ -280,7 +297,7 @@ macro_rules! tryf {
 // ------------------------------------------------------------- paths --
 
 /// Join `rel` onto directory `base` and normalise (`.`, `..`, slashes).
-fn join(base: &str, rel: &str) -> String {
+pub(crate) fn join(base: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = if rel.starts_with('/') { Vec::new() } else { base.split('/').filter(|p| !p.is_empty()).collect() };
     for p in rel.split('/') {
         match p {
@@ -301,7 +318,7 @@ fn join(base: &str, rel: &str) -> String {
     out
 }
 
-fn find(path: &str) -> Option<(usize, Node)> {
+pub(crate) fn find(path: &str) -> Option<(usize, Node)> {
     if path.is_empty() {
         return Some((usize::MAX, Node::Dir));
     }
@@ -315,7 +332,7 @@ fn find(path: &str) -> Option<(usize, Node)> {
     None
 }
 
-fn parent_ok(path: &str) -> bool {
+pub(crate) fn parent_ok(path: &str) -> bool {
     match path.rfind('/') {
         None => true,
         Some(i) => matches!(path.get(..i).and_then(find), Some((_, Node::Dir))),
@@ -379,7 +396,7 @@ fn filestat(node: Option<Node>, ft: u8, ino: u64, mtime: u64) -> [u8; 64] {
     b
 }
 
-fn touch(path: &str) {
+pub(crate) fn touch(path: &str) {
     if let Some(e) = m().names.iter_mut().find(|e| e.name == path) {
         e.mtime_ns = wall_ns();
     }
@@ -422,8 +439,7 @@ pub extern "C" fn wasi_begin() -> u32 {
             stderr: Vec::new(),
             fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr), Some(Fd::Dir { path: String::new() })],
             exit: None,
-            pm_size: u32::MAX,
-            pms: Vec::new(),
+            mem: GuestMem::new(),
             rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
             wake_ns: u64::MAX,
             poll_base: None,
@@ -514,7 +530,7 @@ pub extern "C" fn fs_put(append: u32) -> i32 {
 }
 
 /// The verified store's Linux errno as a WASI errno.
-fn errno(e: i64) -> i32 {
+pub(crate) fn errno(e: i64) -> i32 {
     match e {
         28 => 51, // ENOSPC
         27 => 22, // EFBIG
@@ -1215,7 +1231,7 @@ pub extern "C" fn wasi_path_readlink(_: u32, _: u32, _: u32, _: u32, _: u32, _: 
 }
 
 /// `Vec::remove` without its out-of-range panic: an index past the end removes nothing.
-fn remove_at<T>(v: &mut Vec<T>, k: usize) {
+pub(crate) fn remove_at<T>(v: &mut Vec<T>, k: usize) {
     let mut i = 0usize;
     v.retain(|_| {
         let keep = i != k;

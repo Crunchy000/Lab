@@ -194,19 +194,25 @@ The browser build has the same two guarantees, checked the same way.
 
 * **Memory safety.** The pointer, length and file-store checks are the same
   Verus-verified `sys.rs`, `mmu.rs`, `files.rs` and `pages.rs` as above. The
-  unverified glue (`wasi.rs`, `machine.rs`) is held to clippy's deny-lints:
+  unverified glue (`wasi.rs`, `p3.rs`, `net.rs`, `machine.rs`) is held to clippy's deny-lints:
   no `unwrap`, `expect`, indexing, unchecked arithmetic, `panic!` or slice
   casts (`cargo clippy -- -D warnings`, in CI).
 * **No panics.** `tools/wasm_panic_audit.py` does for `core_wasm.wasm` what
   `panic_audit.py` does for the arm binary: it walks the call graph back
   from every panic primitive, maps each branch to a source line with the DWARF
   line table, and requires each to be inside a Verus-verified function, a
-  library invariant, or an allocation failure. Currently 16 verified, 12
-  library, 30 heap, 0 open.
+  library invariant, or an allocation failure. Currently 18 verified, 13
+  library, 54 heap, 0 open (with the WASI 0.3 host, `p3.rs`).
 * **What this does not cover.** Isolation of the *container* (rbox) from the
   core comes from the browser's WebAssembly engine, not from our proofs: the
   verified checks cover what rbox hands the core, the engine keeps rbox out of
   everything else.
+* **WASI 0.3 tasks (`p3.rs`).** The same checks cover every return area,
+  string, list and stream buffer of the component model's canonical ABI.
+  Per-task memory is bounded by the engine (a maximum `p3/plan` writes into
+  the task's memory); the core's own per-task state is bounded by caps in
+  unverified glue (handles, output). Proving those caps and the handle table
+  in Verus is the next step, not done.
 
 ## Tested from the host (QEMU `-M virt`)
 

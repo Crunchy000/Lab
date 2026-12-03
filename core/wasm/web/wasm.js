@@ -1,6 +1,7 @@
-// The rbox page: rbox (uutils coreutils, wasm32-wasip1) runs natively, one
-// instance per command, and the core answers its WASI calls.
-import { loadCore, makeRbox } from "./rbox.js";
+// The rbox page: rbox (uutils coreutils, a wasm32-wasip3 component) runs
+// natively, one instance per command, and the core answers its WASI 0.3 calls.
+import { loadCore } from "./rbox.js";
+import { compileP3, makeP3 } from "./p3.js";
 import { makeConsole, attachDisk, wireCommands, wireWipe } from "./term.js";
 
 const st = (id, html) => { const e = document.getElementById(id); e.replaceChildren(); e.append(...html); };
@@ -8,8 +9,9 @@ const b = (t) => { const x = document.createElement("b"); x.textContent = t; ret
 const tx = (t) => document.createTextNode(t);
 const nl = (s) => s.replace(/\r?\n/g, "\r\n");
 
-const HELP = `rbox: uutils coreutils built for wasm32-wasip1, running natively as its own
-WebAssembly instance (one per command). The verified core answers every
+const HELP = `rbox: uutils coreutils built for wasm32-wasip3 (a WASI 0.3 component),
+running natively as its own WebAssembly instance (one per command), with a
+64 MiB memory budget and a 10 s time limit. The verified core answers every
 WASI call and checks every pointer it is handed.
 applets: base64 basename cat comm cp cut date dirname echo expr factor false
   fold head ls mkdir mv nl od paste printf pwd rm rmdir seq sort tac tail
@@ -96,14 +98,13 @@ try {
   const t0 = performance.now();
   const [coreBytes, rboxMod] = await Promise.all([
     fetch("core.wasm").then((r) => r.arrayBuffer()),
-    fetch("rbox.wasm").then((r) => r.arrayBuffer()).then((x) => WebAssembly.compile(x)),
+    fetch("rbox-p3.p3b").then((r) => r.arrayBuffer()).then((x) => compileP3(x)),
   ]);
   const core = await loadCore(coreBytes);
   k = core.exports;
   k.boot();
-  k.out_clear();
   save = await attachDisk(k);
-  sh = makeRbox(core, rboxMod);
+  sh = makeP3(core, rboxMod);
   ready = true;
   const ms = (performance.now() - t0).toFixed(0);
   con.write(`\x1b[2mcore up, rbox compiled in ${ms} ms. Type help.\x1b[0m\r\n`);

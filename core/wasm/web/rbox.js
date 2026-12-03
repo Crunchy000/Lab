@@ -152,6 +152,14 @@ export function makeRbox(core, rboxModule) {
     return k.fs_put(append ? 1 : 0);
   }
 
+  const { run } = makeShell(exec, put);
+  return { exec, spawn, run, put };
+}
+
+// The shell, over any `exec` (WASI 0.1 rbox here, WASI 0.3 in p3.js): words with
+// '…' and "…" quoting, pipes (a | b), and < > >> on files. Stages run one after
+// another, each with the whole stdout of the last as its stdin.
+export function makeShell(exec, put) {
   function words(line) {
     const out = []; let cur = null, q = null;
     for (let i = 0; i < line.length; i++) {
@@ -203,8 +211,7 @@ export function makeRbox(core, rboxModule) {
     }
     return { out: dec.decode(data), err };
   }
-
-  return { exec, spawn, run, put };
+  return { run };
 }
 
 // Instantiate core.wasm with the host imports both modes need.
@@ -220,6 +227,8 @@ export async function loadCore(bytes, t0 = performance.now()) {
     guest_read_into: (...a) => guestHost.guest_read_into(...a),
     guest_write_from: (...a) => guestHost.guest_write_from(...a),
     guest_size: () => guestHost.guest_size(),
+    // WASI 0.3 only: allocate in the container (its cabi_realloc).
+    guest_alloc: (align, size) => guestHost.guest_alloc ? guestHost.guest_alloc(align, size) : 0,
   };
   const { instance } = await WebAssembly.instantiate(bytes, { host });
   // Resolve after `ms` or when a socket changes, whichever is first.

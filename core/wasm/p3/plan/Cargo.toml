@@ -1,0 +1,13 @@
+[package]
+name = "p3plan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Build-time tool: turns a WASI 0.3 (p3) component into the bundle the page
+# runs (its core modules plus the instantiation plan as JSON). See ../README.md.
+
+[dependencies]
+wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "component-model"] }
+
+[workspace]

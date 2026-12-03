@@ -42,15 +42,16 @@ jobs:
             ~/.cargo/git
             core/wasm/target
             core/wasm/box/target
+            core/wasm/p3/plan/target
           key: core-wasm-${{ hashFiles('core/wasm/**/Cargo.lock', 'core/wasm/**/rust-toolchain.toml') }}
-      - name: Build and test (rbox, core)
+      - name: Build and test (rbox for WASI 0.1 and 0.3, p3/plan, core)
         working-directory: core/wasm
         run: ./build.sh
       - name: Stage the site
         run: |
           mkdir -p _site
           cp core/wasm/web/*.html core/wasm/web/*.js core/wasm/web/*.css \
-             core/wasm/web/core.wasm core/wasm/web/rbox.wasm _site/
+             core/wasm/web/core.wasm core/wasm/web/rbox.wasm core/wasm/web/rbox-p3.p3b _site/
           ls -l _site
       - uses: actions/upload-pages-artifact@v3
         with:
