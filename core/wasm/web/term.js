@@ -71,13 +71,20 @@ export async function diskPut(bytes) {
   try { const db = await idb(); db.transaction(STORE, "readwrite").objectStore(STORE).put(bytes, KEY); } catch {}
 }
 
+// Command buttons: [command, label?, description]; a command may be a
+// function, called at tap time. A tap runs it.
 export function wireCommands(box, list, run) {
-  const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-  box.innerHTML = list.map(([c, d], i) =>
-    `<button type="button" data-i="${i}" title="${esc(c)}">${esc(c.length > 20 ? c.split(" ")[0] + " …" : c)}<span>${esc(d)}</span></button>`).join("");
+  const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  box.innerHTML = list.map((e, i) => {
+    const [c, label, d] = e.length > 2 ? e : [e[0], null, e[1]];
+    const name = label ?? (c.length > 20 ? c.split(" ")[0] + " …" : c);
+    return `<button type="button" data-i="${i}"${typeof c === "string" ? ` title="${esc(c)}"` : ""}>${esc(name)}<span>${esc(d)}</span></button>`;
+  }).join("");
   box.addEventListener("click", (e) => {
     const b = e.target.closest("button");
-    if (b) run(list[+b.dataset.i][0]);
+    if (!b) return;
+    const c = list[+b.dataset.i][0];
+    run(typeof c === "function" ? c() : c);
   });
 }
 
