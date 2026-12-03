@@ -178,6 +178,83 @@ See [../README.md](../README.md).
 
 There is no CPU interpreter and no aarch64 program in the browser build.
 
+## The Kubernetes lab (`web/kube/`)
+
+A training environment in the demo page: `docker` / `podman` / `buildah`,
+a registry, `kubectl` against a three-node cluster, and `curl` / `http`.
+The sample apps, Dockerfiles and manifests are written to `k8s/` on the
+disk the first time the page runs (`k8s/README.txt` walks through them).
+
+```
+  docker build -t registry.lab/hello-py:v1 k8s/hello-py    # FROM python:3.12, WORKDIR, COPY, ENV, EXPOSE, CMD
+  docker push registry.lab/hello-py:v1
+  kubectl apply -f k8s/manifests                            # Namespace, Deployments, Services, Gateway, HTTPRoute
+  curl http://hello-py.demo/api                             # service DNS name -> a pod -> one task
+  curl -v http://hello.lab.test/rb                          # Gateway -> HTTPRoute -> service -> pod
+```
+
+**What is real.** Every container process is a task on a core, under the
+same checks as any other task. Each worker node (`lab-worker`,
+`lab-worker2`, `lab-worker3`) is its own Web Worker with its own core; a
+build node runs `docker build` and `docker run`. An image is a config plus
+one disk image of files, made through the verified store, so an image holds
+at most 16 MiB (8 MiB a file, 128 entries). `RUN` runs its command as a task
+in the image being built. Base images: `python:3.12` and `ruby:3.4` (the
+prebuilt interpreters plus rbox's applets), `rbox` / `busybox`, `scratch`.
+
+**What is page JavaScript, not verified.** The control plane (object store,
+deployment, replica set, endpoint and Gateway API controllers, scheduler,
+kubelet), the registry, the CLIs and the in-page network. Nothing goes
+over a socket: curl's request is handed to the target as an object. The
+CLIs are written from the Docker, kubectl, curl and HTTPie references, not
+taken from those projects; manifests are parsed with js-yaml (pinned), so
+standard YAML works unchanged.
+
+**Two kinds of container.** A container with a port (`containerPort` or
+`EXPOSE`) is a server: each request runs its command once as a task, CGI
+style (RFC 3875: the request in the environment, the body on stdin, the
+response on stdout), with the pod's disk carried between requests. A
+Python request takes about 60 ms. The kubelet sends one check request at
+start (the readiness probe's path, or `/`); a failure is a restart and
+`CrashLoopBackOff`. A container without a port is a process: one service
+task with no time limit, in a worker of its own so `kubectl delete` can
+stop it; its output reaches `kubectl logs` when it ends (tasks get their
+output at exit for now). Why CGI: the prebuilt CPython and CRuby are WASI
+0.1 programs, and WASI 0.1 cannot open a socket. The sample apps serve
+HTTP themselves when they are not run as CGI, so the same Dockerfiles work
+under real Docker.
+
+**Working directory.** The WASI libcs in these programs start in `/` and
+ignore `initial-cwd` (which the core now sets from a task's environment
+call, `p3_set_env`). For `WORKDIR` the runtime makes a relative script or
+path argument absolute, and the base images carry a two-line start-up hook
+(`/etc/lab/sitecustomize.py` via `PYTHONPATH`, `/etc/lab/chdir.rb` via
+`RUBYOPT`) that changes directory.
+
+**kubectl:** apply / create / delete (`-f FILE|DIR|-`), get (`-o
+wide|yaml|json|name|jsonpath`, `-l`, `-A`, `--show-labels`), describe,
+logs, exec, run, expose, scale, set image, rollout
+status|restart|history|undo, wait, label, cordon / uncordon / drain,
+config set-context --current --namespace. Kinds: Namespace, Pod,
+Deployment, ReplicaSet, Service (ClusterIP, NodePort, LoadBalancer),
+Endpoints, ConfigMap, Event, Node, GatewayClass, Gateway, HTTPRoute (path,
+method, header and query matches; URLRewrite, RequestRedirect and header
+filters; weighted backends; `allowedRoutes`).
+
+**Not yet:** sockets between tasks (for programs that can use
+`wasi:sockets`), `kubectl logs -f` and live process output, Secrets,
+volumes, Jobs, StatefulSets, Ingress, NetworkPolicy, saving the cluster
+across page reloads.
+
+Checks: `test/kube.mjs` (Node, 39 checks: build, push, `ErrImagePull`
+before the push, rollout, spread over the nodes, services, gateway,
+pod IPs, scale, rolling update and undo, drain, a crashing container, a
+wrong `targetPort`, a route from a namespace the listener does not allow,
+a process pod) and `test/browser-kube.mjs` (the demo page in headless
+Chromium: the walkthrough typed into the terminal, three node workers, a
+long-running process pod stopped by `kubectl delete`, the cluster view and
+its namespace filter).
+
 ## Checks
 
 * `test/p3.mjs` (Node): 24 command lines (files, directories, pipes,
@@ -235,8 +312,10 @@ There is no CPU interpreter and no aarch64 program in the browser build.
 | `web/task.js`, `web/task-worker.js` | Many tasks on one core; the worker that is killed at the time limit |
 | `web/p3.js` | Runs a bundle as a task: instantiation, canon functions into the core, the thread scheduler |
 | `web/index.html`, `web/wasm.js` | The page |
-| `editor/` | The page's code editor (CodeMirror 6, Python and Ruby highlighting), pinned in `package-lock.json` and bundled into `web/editor.js` by `build.sh` |
+| `editor/` | js-yaml for `kubectl`, bundled into `web/yaml.js`; and the page's code editor (CodeMirror 6, Python and Ruby highlighting), pinned in `package-lock.json` and bundled into `web/editor.js` by `build.sh` |
 | `web/term.js`, `web/style.css` | Terminal, IndexedDB disk, window chrome |
 | `test/p3.mjs` | Headless task checks under Node |
 | `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |
 | `test/browser.mjs`, `test/browser/` | Task checks that need a browser (threads) |
+| `web/kube/` | The Kubernetes lab: `node.js` / `node-worker.js` (a node: a core in a worker), `runtime.js` (containers, CGI), `image.js` (images, Dockerfile builder, registry), `cluster.js` (control plane and kubelet), `net.js` (names and routing), `kubectl.js`, `cli.js` (docker, curl, http), `samples.js`, `view.js` (the live cluster view) |
+| `test/kube.mjs`, `test/browser-kube.mjs` | The Kubernetes lab under Node and in the demo page |

@@ -60,6 +60,7 @@ jobs:
           cp core/wasm/web/*.html core/wasm/web/*.js core/wasm/web/*.css \
              core/wasm/web/core.wasm core/wasm/web/rbox-p3.p3b \
              core/wasm/web/python.p3b core/wasm/web/ruby.p3b _site/
+          cp -r core/wasm/web/kube _site/
           ls -l _site
       - uses: actions/upload-pages-artifact@v3
         with:

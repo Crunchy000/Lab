@@ -1,9 +1,9 @@
 {
   "name": "core-wasm-editor",
   "private": true,
-  "description": "The demo page's code editor (CodeMirror 6), bundled into web/editor.js by build.sh.",
+  "description": "The demo page's code editor (CodeMirror 6), bundled into web/editor.js, and js-yaml for kubectl's manifests, bundled into web/yaml.js, by build.sh.",
   "scripts": {
-    "build": "esbuild src.js --bundle --format=esm --minify --target=es2022 --outfile=../web/editor.js"
+    "build": "esbuild src.js --bundle --format=esm --minify --target=es2022 --outfile=../web/editor.js && esbuild yaml.js --bundle --format=esm --minify --target=es2022 --outfile=../web/yaml.js"
   },
   "devDependencies": {
     "codemirror": "6.0.2",
@@ -14,6 +14,7 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.2",
     "@codemirror/theme-one-dark": "6.1.3",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "js-yaml": "4.1.1"
   }
 }

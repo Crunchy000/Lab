@@ -192,6 +192,8 @@ struct Slot {
 struct Run {
     args: Vec<String>,
     env: Vec<(String, String)>,
+    /// The working directory the task starts in (`initial-cwd`).
+    cwd: String,
     stdin: Vec<u8>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -228,6 +230,7 @@ impl Run {
         Run {
             args,
             env,
+            cwd: String::from("/"),
             stdin,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -493,6 +496,37 @@ pub extern "C" fn p3_begin() -> u32 {
         BEGUN_GEN = g;
         i
     }
+}
+
+/// Set the environment and working directory of the task just started
+/// (`p3_begin`): `scratch` holds `[n u32]`, then `n` pairs `[len u32 key]
+/// [len u32 value]`, then optionally `[len u32 cwd]`. Replaces the default
+/// environment. Keys or values past the scratch end are dropped; a cwd that
+/// is not absolute is ignored. Returns the number of pairs set.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn p3_set_env() -> u32 {
+    let b = unsafe { core::mem::take(&mut crate::machine::SCRATCH) };
+    let mut rd = crate::machine::Rd::new(&b);
+    let n = rd.u32().unwrap_or(0);
+    let mut env = Vec::new();
+    for _ in 0..n.min(4096) {
+        let Some(kl) = rd.u32() else { break };
+        let Some(k) = rd.take(kl as usize) else { break };
+        let Some(vl) = rd.u32() else { break };
+        let Some(v) = rd.take(vl as usize) else { break };
+        env.push((String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned()));
+    }
+    let cwd = rd.u32().and_then(|l| rd.take(l as usize)).map(|c| String::from_utf8_lossy(c).into_owned());
+    let run = r();
+    let set = env.len() as u32;
+    run.env = env;
+    if let Some(c) = cwd {
+        if c.starts_with('/') {
+            run.cwd = c;
+        }
+    }
+    set
 }
 
 /// The generation of the task the last `p3_begin` started; with its slot,
@@ -1104,10 +1138,11 @@ pub extern "C" fn p3_cli_environment__get_environment(ret: u32) {
 #[no_mangle]
 pub extern "C" fn p3_cli_environment__get_initial_cwd(ret: u32) {
     let run = r();
-    let p = run.alloc_copy(1, b"/");
+    let cwd = run.cwd.clone();
+    let p = run.alloc_copy(1, cwd.as_bytes());
     run.put(ret, &[1, 0, 0, 0]);
     run.put32(ret.wrapping_add(4), p);
-    run.put32(ret.wrapping_add(8), 1);
+    run.put32(ret.wrapping_add(8), cwd.len() as u32);
 }
 
 #[no_mangle]

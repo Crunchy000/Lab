@@ -14,7 +14,7 @@
 <main class="band">
   <div class="top"><span class="crumb">Lab / core / wasm</span></div>
   <h1>Rust tasks, native WebAssembly, on a verified core</h1>
-  <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to a WASI 0.3 component and run natively by your browser. It has no kernel of its own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. Nothing is emulated.</p>
+  <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to a WASI 0.3 component and run natively by your browser, beside prebuilt CPython and CRuby. They have no kernel of their own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. New: a Kubernetes lab. <code>docker build</code> a Python or Ruby app, push it to the lab registry and <code>kubectl apply</code> it to a three-node cluster. The control plane is page JavaScript; every container process is a real task on a node's core.</p>
   <div class="grid">
     <div class="stack">
     <section class="win editor" aria-label="code editor">
@@ -50,11 +50,17 @@
           <li><span class="tag t">Engine</span><span>memory budget: 128 MiB, written into each program's memory limit, so growth past it fails</span></li>
           <li><span class="tag t">Trusted</span><span>the editor (CodeMirror) is page JavaScript: it saves into the same disk image, through the verified store, as any task</span></li>
           <li><span class="tag t">Engine</span><span>python and ruby: unmodified WASI 0.1 builds, wrapped with the standard 0.1 adapter, which runs inside their sandbox</span></li>
+          <li><span class="tag t">Trusted</span><span>the Kubernetes lab: docker, kubectl, curl, the scheduler, controllers, registry, gateway and the in-page network are page JavaScript; every container process they start is a task on a node's core, and an image's files go through the verified store</span></li>
           <li><span class="tag t">Trusted</span><span>the WASI 0.3 and 0.2 host glue (canonical ABI, handles, streams) and this page's JavaScript</span></li>
         </ul>
       </div>
     </div>
   </div>
+  <section class="win kube" aria-label="cluster">
+    <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>kind-lab</b>: 3 worker nodes, live</span><span class="badge">pods = tasks on the core</span></div>
+    <div class="kv" id="kube"><p class="kv-empty">starting the cluster…</p></div>
+    <div class="statusbar"><span>control plane, registry and gateway: page JavaScript</span><span>each node: a core in its own Web Worker</span><span>click a pod or row for <code>kubectl describe</code></span></div>
+  </section>
   <p class="foot"><span>Source: <a href="https://github.com/Crunchy000/Lab/tree/main/core/wasm">Crunchy000/Lab, core/wasm</a>. Files you write stay in this browser.</span><button id="wipe" type="button">Erase saved files</button></p>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
