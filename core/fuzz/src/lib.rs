@@ -6,8 +6,6 @@
 
 extern crate alloc;
 
-#[path = "../../src/cores.rs"]
-pub mod cores;
 #[path = "../../src/files.rs"]
 pub mod files;
 #[path = "../../src/pages.rs"]
@@ -22,6 +20,8 @@ pub mod netd_msg;
 pub mod policy;
 #[path = "../../src/slots.rs"]
 pub mod slots;
+#[path = "../../src/threads.rs"]
+pub mod threads;
 #[path = "../../src/udp.rs"]
 pub mod udp;
 

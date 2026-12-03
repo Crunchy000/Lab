@@ -7,19 +7,20 @@
 //!               and no process can reach another's or the core's),
 //!               sys.rs (every app pointer and length checked),
 //!               net.rs + virtq.rs (the device and its rings)
-//!               cores.rs (which process may run on which core),
-//!               threads.rs (which thread runs where; futex wakes),
+//!               threads.rs (which thread runs where, with which task's
+//!               page tables; futex wakes),
 //!               uring.rs (UDP ring indices and entries)
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
 //!               restart, watchdog, the lock), phy.rs (frame copies)
 //!
-//! SMP: every started secondary core turns its MMU on and is given one
-//! process of its own (verified `cores::claim_in`; `cores=N` on a process's
-//! command line asks for more of the cores left over). Processes left over
-//! share core 0. A process may have up to 16 threads (`clone`); a core runs
-//! only threads of the process that owns it, each put there by the verified
-//! thread table (`threads::dispatch`), one at a time, with that process's
-//! tables, its own timer tick and watchdog. All state the cores share (device, network stack, sockets,
+//! SMP: the started cores are one pool. Every process (task) has its own
+//! page tables, and any core runs any task's threads, many tasks one after
+//! another on the same core: before a thread runs, its core installs its
+//! task's tables through the verified thread table (`threads::install`, only
+//! with no thread on that core), and `threads::dispatch` puts a thread only
+//! on a core holding its own task's tables. A task may have up to 16
+//! threads (`clone`); each core has its own timer tick, and each thread its
+//! watchdog. All state the cores share (device, network stack, sockets,
 //! filesystem, process records) is behind one lock, `BKL`, held only while a
 //! core is in the core, never while a process runs at EL0.
 //!
@@ -40,8 +41,6 @@ extern crate alloc;
 
 #[path = "../src/chunks.rs"]
 pub mod chunks;
-#[path = "../src/cores.rs"]
-pub mod cores;
 #[path = "../src/threads.rs"]
 pub mod threads;
 #[path = "../src/uring.rs"]
@@ -789,14 +788,11 @@ struct Core {
     /// The network stack on the device, if QEMU gave us one.
     net: Option<netstack::NetStack>,
     procs: Vec<Process>,
-    /// Verified: which process owns which core. A process that owns no core
-    /// runs on core 0, shared round-robin with the others like it.
-    cores: cores::CoreTable,
     /// Verified: which process owns which 2 MiB of memory; a chunk is handed
     /// over only once wiped.
     chunks: chunks::ChunkTable,
     /// Verified: every thread's state and core; one thread per core, placed
-    /// only where `cores` allows, futex wakes only within a container.
+    /// only on a core holding its task's page tables, futex wakes only within a container.
     threads: threads::ThreadTable,
     tinfo: Vec<Tinfo>,
 }
@@ -885,12 +881,6 @@ impl Core {
         if apps.next().is_some() && apps.next().is_none() { String::from("app") } else { format!("app[{k}]") }
     }
 
-    /// Does process `k` run on core `c`? On a secondary, only the process the
-    /// verified table says owns it; on core 0, every process that owns none.
-    fn runs_on(&self, k: usize, c: usize) -> bool {
-        if c == 0 { self.cores.holds_none(k as u8) } else { self.cores.owner(c) == Some(k as u8) }
-    }
-
     /// Thread `i`'s container (`None`: `i` is not a thread slot).
     fn owner(&self, i: usize) -> Option<usize> {
         self.threads.get(i).map(|t| t.owner as usize)
@@ -907,8 +897,8 @@ impl Core {
             let k = th.owner as usize;
             let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
-                threads::St::Ready if self.runs_on(k, c) => return Some(i),
-                threads::St::Waiting(_) if t.deadline <= now && self.runs_on(k, c) => {
+                threads::St::Ready => return Some(i),
+                threads::St::Waiting(_) if t.deadline <= now => {
                     let sleeping = t.sleeping;
                     if self.threads.timeout(i) {
                         ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
@@ -962,7 +952,6 @@ impl Core {
             End::Restart(why) => self.restart(k, why),
             End::Exit(0) => {
                 let tag = self.tag(k);
-                self.cores.release_owner(k as u8);
                 self.chunks.release_owner(k as u8);
                 let Core { net, procs, .. } = self;
                 let Some(p) = procs.get_mut(k) else { return };
@@ -1092,7 +1081,6 @@ impl Core {
             p.proc = linux::Proc::stopped(k as u8);
             println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
             p.done = true;
-            self.cores.release_owner(k as u8);
             self.chunks.release_owner(k as u8);
             return;
         }
@@ -1359,7 +1347,7 @@ extern "C" fn guest_main() -> ! {
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     let ncores = arch::start_secondaries(arch::MAX_CORES, l1);
-    println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries wait for a process to own them");
+    println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
     let mut net = dev.map(netstack::NetStack::new);
     if let Some(n) = net.as_mut() {
         if !n.handle_selftest() {
@@ -1404,7 +1392,6 @@ extern "C" fn guest_main() -> ! {
     let mut core = Core {
         net,
         procs: Vec::new(),
-        cores: cores::CoreTable::new(),
         chunks,
         threads,
         tinfo,
@@ -1449,25 +1436,7 @@ extern "C" fn guest_main() -> ! {
         }
     }
     println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
-    // Placement: each process gets a started secondary core of its own while
-    // there are any; the rest share core 0.
-    for k in 0..nproc {
-        match core.cores.claim_in(1, ncores, k as u8) {
-            Some(c) => println!("ok    smp: {} (process {k}) owns core {c}", core.tag(k)),
-            None => println!("ok    smp: {} (process {k}) shares core 0", core.tag(k)),
-        }
-    }
-    // Then a process that asks for more (`cores=N` on its command line) gets
-    // more of the cores left over, for its threads.
-    for k in 0..nproc {
-        let want: usize = core.procs.get(k).and_then(|p| p.proc.arg("cores")?.parse().ok()).unwrap_or(1);
-        for _ in 1..want {
-            match core.cores.claim_in(1, ncores, k as u8) {
-                Some(c) => println!("ok    smp: {} (process {k}) also owns core {c}", core.tag(k)),
-                None => break,
-            }
-        }
-    }
+    println!("ok    smp: {ncores} core(s), one pool: any core runs any process's threads, each with its own page tables");
     BKL.set(core);
     {
         let _g = BKL.lock();
@@ -1541,9 +1510,13 @@ fn run(c: usize) -> ! {
         let after = (i + 1) % MAX_THREADS;
         let core = &mut *g;
         let Some(k) = core.owner(i) else { continue };
-        if !core.threads.dispatch(i, c, &core.cores) || !activate(k) {
-            // `pick` chose it because the table lets it run here, so the
-            // table does not refuse; if it did, look further.
+        // Install its task's tables on this core (recorded in the verified
+        // table first, then TTBR0), then put it here: `dispatch` refuses a
+        // core whose tables are another task's.
+        if !core.threads.install(c, k as u8) || !activate(k) || !core.threads.dispatch(i, c) {
+            // No thread is on this core between two of them, and `pick`
+            // chose a ready one, so none of these refuses; if one did,
+            // look further.
             cur = after;
             continue;
         }

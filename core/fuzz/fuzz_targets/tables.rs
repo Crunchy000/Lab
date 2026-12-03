@@ -2,11 +2,12 @@
 //! sequences of operations: the port table (one owner per port, allow-lists,
 //! release only your own, release everything on restart), the slot table
 //! behind descriptors and sockets (lowest free slot, never overwrite a live
-//! one, cap), the core table (exclusive cores, placement in a range), and the
-//! budgets (never over the cap, exact give-backs).
+//! one, cap), the thread table on a pool of cores (one thread per core, each
+//! under its own task's page tables, tables switched only on an empty core),
+//! and the budgets (never over the cap, exact give-backs).
 #![no_main]
 
-use core_fuzz::{cores, policy, slots::Slots, Input};
+use core_fuzz::{policy, slots::Slots, threads, Input};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeMap;
 
@@ -19,8 +20,7 @@ fuzz_target!(|data: &[u8]| {
     let mut zero: Slots<u32> = Slots::new(0);
     assert!(zero.insert(1).is_err(), "a zero-cap table took an entry");
     let mut sm: Vec<Option<u32>> = Vec::new();
-    let mut ct = cores::CoreTable::new();
-    let mut cm: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut tt = threads::ThreadTable::new();
     let mut b = policy::Budget::new(i.u64() % 10_000);
     let (bcap, mut bused) = (b.cap, 0u64);
     let mut scap_known: Option<usize> = None;
@@ -88,30 +88,33 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(r, want, "remove({k})");
             }
             7 => {
-                let c = i.below(cores::MAX_CORES + 2);
+                // A core switches tables: only with no thread on it.
+                let c = i.below(6);
                 let o = i.below(4) as u8;
-                let r = ct.claim(c, o);
-                let want = c < cores::MAX_CORES && !cm.contains_key(&c);
-                assert_eq!(r, want, "core claim({c}, {o})");
-                if r {
-                    cm.insert(c, o);
-                }
+                let empty = !tt.t.iter().any(|t| matches!(t.st, threads::St::Running(x) | threads::St::Dying(x) if x == c));
+                let was = tt.sp.get(c).copied();
+                let r = tt.install(c, o);
+                assert_eq!(r, empty, "install({c}, {o}) with the core empty: {empty}");
+                assert_eq!(tt.sp[c], if r { Some(o) } else { was.flatten() });
             }
             8 => {
-                let (lo, hi) = (i.below(8), i.below(10));
-                let o = i.below(4) as u8;
-                match ct.claim_in(lo, hi, o) {
-                    Some(c) => {
-                        assert!(lo <= c && c < hi && !cm.contains_key(&c), "claim_in gave core {c} of [{lo}, {hi})");
-                        cm.insert(c, o);
-                    }
-                    None => assert!((lo..hi.min(cores::MAX_CORES)).all(|c| cm.contains_key(&c)), "claim_in refused with a free core"),
+                // A task gets a thread, and a core tries to run one.
+                if i.bool() {
+                    tt.spawn_in(i.below(4) as u8);
                 }
+                let (t, c) = (i.below(threads::MAX_THREADS), i.below(6));
+                let ok = matches!(tt.t[t].st, threads::St::Ready) && tt.sp[c] == Some(tt.t[t].owner)
+                    && !tt.t.iter().any(|x| matches!(x.st, threads::St::Running(y) | threads::St::Dying(y) if y == c));
+                assert_eq!(tt.dispatch(t, c), ok, "dispatch({t}, {c})");
             }
             9 => {
-                let o = i.below(4) as u8;
-                ct.release_owner(o);
-                cm.retain(|_, x| *x != o);
+                let (t, c) = (i.below(threads::MAX_THREADS), i.below(6));
+                match i.below(4) {
+                    0 => { tt.park(t, c); }
+                    1 => { tt.exit(t, c); }
+                    2 => tt.kill(i.below(4) as u8),
+                    _ => { tt.wait(t, c, 0x1000); }
+                }
             }
             10 => {
                 let n = i.u64() % 5000;
@@ -142,14 +145,13 @@ fuzz_target!(|data: &[u8]| {
         for port in [80u16, 8080, 9000, 1, 2, 3, 0, 65535] {
             assert_eq!(ports.owner_of(port), pm.get(&port).copied(), "owner of port {port}");
         }
-        for c in 0..10 {
-            assert_eq!(ct.owner(c), cm.get(&c).copied(), "owner of core {c}");
-            for o in 0..4u8 {
-                assert_eq!(ct.may_run(c, o), cm.get(&c) == Some(&o));
+        // Every thread on a core is under its own task's tables, one per core.
+        for c in 0..6 {
+            let on: Vec<_> = tt.t.iter().filter(|t| matches!(t.st, threads::St::Running(x) | threads::St::Dying(x) if x == c)).collect();
+            assert!(on.len() <= 1, "two threads on core {c}");
+            if let Some(t) = on.first() {
+                assert_eq!(tt.sp[c], Some(t.owner), "core {c} runs a thread under another task's tables");
             }
-        }
-        for o in 0..4u8 {
-            assert_eq!(ct.holds_none(o), !cm.values().any(|x| *x == o), "holds_none({o})");
         }
         assert_eq!(slots.len(), sm.len());
         for (k, s) in sm.iter().enumerate() {

@@ -168,15 +168,6 @@ evidence = "src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead"
 files = ["src/tasks.rs"]
 
 [[component]]
-id = "cores"
-layer = "core"
-name = "Core ownership and placement"
-status = "proven"
-evidence = "src/cores.rs: claim_in, may_run"
-files = ["src/cores.rs"]
-relies = ["lock", "smp"]
-
-[[component]]
 id = "uring"
 layer = "core"
 name = "UDP rings: bounds, untrusted indices, entries"
@@ -188,9 +179,9 @@ relies = ["glue"]
 [[component]]
 id = "threads"
 layer = "core"
-name = "Threads: one per core, placement, futex isolation, kill"
+name = "Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"
 status = "proven"
-evidence = "src/threads.rs: dispatch, wake, kill, quiet"
+evidence = "src/threads.rs: install, dispatch, invariant own_space, lemma_runs_in_own_space, wake, kill, quiet"
 files = ["src/threads.rs"]
 relies = ["threadglue", "lock"]
 

@@ -58,9 +58,8 @@ flowchart TB
       netown["Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"]:::proven
       files["Overlay storage: disk limits, in-bounds reads and writes"]:::proven
       tasks["Task table: a task reaches only its own state; ended ids name nothing"]:::proven
-      cores["Core ownership and placement"]:::proven
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
-      threads["Threads: one per core, placement, futex isolation, kill"]:::proven
+      threads["Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
     end
@@ -110,9 +109,8 @@ flowchart TB
 | Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
-| Core ownership and placement | proven | src/cores.rs: claim_in, may_run | Big-lock discipline (review and tests only); Secondary start (PSCI), spinlock, idle wake |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
-| Threads: one per core, placement, futex isolation, kill | proven | src/threads.rs: dispatch, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
+| Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill | proven | src/threads.rs: install, dispatch, invariant own_space, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |

@@ -21,10 +21,14 @@ in a web page.
 | **Thread** | A cooperative thread inside a task (component-model `thread.*`). Threads share their task's memory and switch only when one yields or waits. At most 64 per task. |
 | **Subtask** | A call a task makes into the host that finishes later (a clock wait). It belongs to the task that made it. |
 
-On the aarch64 core (QEMU, Raspberry Pi) the words are different: a
-**process** is one address space, and a **container** owns cores, memory,
-ports and a disk overlay for one or more processes. A task is closest to a
-process. See [../README.md](../README.md).
+The aarch64 core (QEMU, Raspberry Pi) uses the same model: its cores are
+one pool, and many tasks share each core one after another, each a
+**process** with its own page tables (proven: a thread runs only on a core
+holding its own task's tables, `src/threads.rs`). A **container** owns
+memory, ports and a disk overlay for one or more processes. TCP lives in a
+per-container `netd`, which is just a long-lived service task in the same
+pool, serving only its own container's tasks (proven in `src/netown.rs`).
+See [../README.md](../README.md).
 
 ## How it works
 
