@@ -16,12 +16,23 @@
   <h1>Rust tasks, native WebAssembly, on a verified core</h1>
   <p class="lede">rbox is 35 Rust coreutils in one binary, compiled to a WASI 0.3 component and run natively by your browser. It has no kernel of its own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. Nothing is emulated.</p>
   <div class="grid">
+    <div class="stack">
     <section class="win" aria-label="rbox terminal">
       <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="wtitle"><b>rbox</b> — wasm32-wasip3 — /</span><span class="badge">WASI 0.3 → verified core</span></div>
       <div class="tabs" aria-hidden="true"><span class="tab on">sh</span><span class="tab">disk: this browser</span></div>
       <div class="body"><div id="term"></div></div>
       <div class="statusbar"><span id="st-main"><b>loading</b></span><span id="st-size">core + rbox ≈ 2.3 MB</span><span id="st-files">files: –</span></div>
     </section>
+    <section class="win editor" aria-label="code editor">
+      <div class="titlebar edbar">
+        <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+        <label class="fname"><span class="sr">File name</span><input id="ed-name" value="hello.py" spellcheck="false" autocomplete="off"></label>
+        <span class="edbtns"><button type="button" id="ed-save">Save</button><button type="button" id="ed-run" class="run">Run ▶</button></span>
+      </div>
+      <div id="ed" class="edbody"></div>
+      <div class="statusbar"><span id="ed-st">loading the editor…</span><span>Ctrl/⌘-Enter runs · <code>edit f.py</code> opens a file</span></div>
+    </section>
+    </div>
     <div class="side">
       <div class="panel">
         <h2>Try a command</h2>
@@ -34,6 +45,7 @@
           <li><span class="tag v">Verified</span><span>every pointer and length rbox hands the core is checked before a byte is copied</span></li>
           <li><span class="tag v">Verified</span><span>file store: byte, file-size and entry limits always hold</span></li>
           <li><span class="tag t">Engine</span><span>memory budget: 128 MiB, written into each program's memory limit, so growth past it fails</span></li>
+          <li><span class="tag t">Trusted</span><span>the editor (CodeMirror) is page JavaScript: it saves into the same disk image, through the verified store, as any task</span></li>
           <li><span class="tag t">Engine</span><span>python and ruby: unmodified WASI 0.1 builds, wrapped with the standard 0.1 adapter, which runs inside their sandbox</span></li>
           <li><span class="tag t">Trusted</span><span>the WASI 0.3 and 0.2 host glue (canonical ABI, handles, streams) and this page's JavaScript</span></li>
         </ul>

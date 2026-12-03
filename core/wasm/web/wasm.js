@@ -24,7 +24,9 @@ interpreters (prebuilt WASI 0.1 builds, about 25 MB each, fetched on first use):
   python   CPython 3.12 with its standard library: python -c '...', python f.py
   ruby     CRuby 3.4, no standard library: ruby -e '...', ruby f.rb
 shell: pipes (a | b), redirects (< > >>), 'quotes', ';', history (up/down).
-built in: help, clear.
+built in: help, clear, edit FILE (opens FILE in the editor below).
+editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
+  runs it here: .py with python, .rb with ruby, .sh line by line.
 `;
 const CMDS = [
   ["help", "what's here"],
@@ -74,6 +76,7 @@ async function runLine(l) {
   const t = l.trim();
   if (t === "help") con.write(nl(HELP));
   else if (t === "clear") con.clear();
+  else if (/^edit(\s|$)/.test(t)) await editFile(t.slice(4).trim());
   else if (t) {
     for (const part of splitSemis(t)) {
       const t0 = performance.now();
@@ -113,11 +116,82 @@ function key(s) {
   }
 }
 
-wireCommands(document.getElementById("cmds"), CMDS, (cmd) => {
-  if (!ready) return;
+// Type a command into the terminal and run it, as if typed.
+function typeCmd(cmd, focus = true) {
+  if (!ready || busy) return;
   con.write("\b \b".repeat(line.length));
-  line = cmd; con.write(cmd); key("\r"); con.focus();
-});
+  line = cmd; con.write(cmd); key("\r");
+  if (focus) con.focus();
+}
+wireCommands(document.getElementById("cmds"), CMDS, typeCmd);
+
+// ----------------------------------------------------------- editor --
+// CodeMirror (editor.js, bundled by build.sh). It reads and writes files
+// through the same tasks as the shell: `cat` to open, the shell's `>` to
+// save, so a file goes through the verified store like any other.
+const SAMPLE = `# Edit me, then press Run (or Ctrl/Cmd-Enter).
+import sys, json
+
+def fib(n):
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+print(sys.version.split()[0], [fib(i) for i in range(12)])
+print(json.dumps({"files": __import__("os").listdir("/")}))
+`;
+const edName = document.getElementById("ed-name");
+let ed = null, edDirty = false;
+const langOf = (f) => (/\.py$/.test(f) ? "python" : /\.rb$/.test(f) ? "ruby" : "text");
+const edStatus = (t) => { document.getElementById("ed-st").textContent = t; };
+const cleanName = () => edName.value.trim().replace(/^\/+/, "");
+async function saveFile() {
+  const f = cleanName();
+  if (!f || /[\s'"|<>;]/.test(f)) { edStatus("file name: no spaces, quotes or | < > ;"); return null; }
+  if (!ready || busy) { edStatus("busy: try again in a moment"); return null; }
+  busy = true;
+  try {
+    const e = await sh.put(f, new TextEncoder().encode(ed.text), false);
+    if (e) { edStatus(`could not save ${f} (error ${e}: disk full, or no such directory?)`); return null; }
+    if (sh.disk !== saved) { saved = sh.disk; diskPut(saved ?? new Uint8Array()); }
+    edDirty = false;
+    edStatus(`saved ${f} · ${ed.text.length} bytes`);
+    files();
+    return f;
+  } finally { busy = false; }
+}
+async function runFile() {
+  const f = await saveFile();
+  if (!f) return;
+  const lang = langOf(f);
+  if (lang === "python") typeCmd(`python ${f}`, false);
+  else if (lang === "ruby") typeCmd(`ruby ${f}`, false);
+  else typeCmd(`cat ${f}`, false);
+}
+// `edit FILE`: open it (an empty buffer if it does not exist yet).
+async function editFile(f) {
+  if (!ed) { con.write("edit: the editor has not loaded\r\n"); return; }
+  if (!f) { con.write("usage: edit FILE\r\n"); return; }
+  const r = await sh.exec(["cat", f]);
+  const text = r.code ? "" : new TextDecoder().decode(r.stdout);
+  edName.value = f;
+  ed.set(text, langOf(f));
+  edDirty = false;
+  edStatus(r.code ? `new file ${f}` : `opened ${f} · ${text.length} bytes`);
+  document.getElementById("ed").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+import("./editor.js").then(({ makeEditor }) => {
+  ed = makeEditor(document.getElementById("ed"), {
+    doc: SAMPLE, lang: "python",
+    onRun: (run = true) => (run ? runFile() : saveFile()),
+    onChange: () => { if (!edDirty) { edDirty = true; edStatus(`${cleanName()} · not saved`); } },
+  });
+  edStatus("hello.py · not saved");
+  edName.addEventListener("change", () => { ed.setLang(langOf(cleanName())); });
+  document.getElementById("ed-save").onclick = saveFile;
+  document.getElementById("ed-run").onclick = runFile;
+}, (e) => edStatus(`the editor could not load (${e.message})`));
 wireWipe(document.getElementById("wipe"));
 
 try {
@@ -169,4 +243,4 @@ try {
   st("st-main", [b("failed"), tx(" · " + e.message)]);
   con.write(`\r\n\x1b[31mcould not start: ${e.message}\x1b[0m\r\n`);
 }
-window.__demo = { key, get ready() { return ready; } };
+window.__demo = { key, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; } };
