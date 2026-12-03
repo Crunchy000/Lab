@@ -203,7 +203,7 @@ The browser build has the same two guarantees, checked the same way.
   line table, and requires each to be inside a Verus-verified function, a
   library invariant, or an allocation failure. Currently 24 verified, 12
   library, 38 heap, 0 open (`slots.rs` and `policy.rs` are compiled in
-  are compiled in too).
+  too).
 * **What this does not cover.** Isolation of a *task* (one run of a WASI 0.3
   program, such as an rbox command) from the core comes from the browser's
   WebAssembly engine, not from our proofs: the verified checks cover what the
