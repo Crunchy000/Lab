@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>p3 tasks test</title><pre id=o></pre>
+<script type=module>
+// Tasks in a worker (web/task.js workerTasks), each on a fresh core: a task
+// that loops without calling the host is killed at its time limit, and the
+// next task runs on a new worker.
+import { workerTasks } from "./task.js";
+const o = document.getElementById("o");
+const log = (...a) => { o.textContent += a.join(" ") + "\n"; };
+try {
+  const get = async (f) => (await fetch(f)).arrayBuffer();
+  const t = await workerTasks(await get("core.wasm"), await get("threads-p3.p3b"), { limits: { timeMs: 300 }, graceMs: 200 });
+  const d = new TextDecoder();
+  const t0 = performance.now();
+  const s = await t.exec(["threads", "spin"]);
+  log("spin exit", s.code, s.killed ? "killed" : "not killed", `after ${Math.round((performance.now() - t0) / 100) * 100} ms`);
+  const r = await t.exec(["threads"], new Uint8Array(), { timeMs: 5000 });
+  log("next exit", r.code, d.decode(r.stdout).trim());
+  log("DONE");
+} catch (e) { log("ERROR", e.stack || e); }
+</script>

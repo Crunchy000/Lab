@@ -1,5 +1,6 @@
 // Tasks that need a real browser: cooperative threads, each a suspended
-// WebAssembly JSPI call (Chrome 137+). The pages in test/browser/ are served
+// WebAssembly JSPI call (Chrome 137+), and tasks in a worker that is killed
+// at the time limit. The pages in test/browser/ are served
 // with web/ and check themselves; this opens each in headless Chromium and
 // fails unless it reaches its last line and the checks hold.
 //
@@ -30,6 +31,10 @@ const browser = await chromium.launch();
 
 // page, then [what the output must contain]
 const checks = [
+  ["tasks.html", [
+    "spin exit 137 killed",
+    "next exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
+  ]],
   ["threads.html", [
     "exit 0 total 1998000 order [3, 2, 1, 0] returns [0, 10, 20, 30]",
     "exec exit 134",
@@ -38,7 +43,7 @@ const checks = [
 ];
 let bad = 0;
 for (const [page, want] of checks) {
-  if (page === "threads.html" && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log("skip threads.html (no web/threads-p3.p3b)"); continue; }
+  if ((page === "threads.html" || page === "tasks.html") && !existsSync(join(here, "..", "web", "threads-p3.p3b"))) { console.log(`skip ${page} (no web/threads-p3.p3b)`); continue; }
   const p = await browser.newPage();
   p.on("pageerror", (e) => console.log("pageerror:", e.message));
   await p.goto(`http://localhost:${port}/${page}`);

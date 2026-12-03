@@ -350,10 +350,10 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     let stderr = r.slice(8 + ol);
     if (trap) {
       code = 134;
-      stderr = new Uint8Array([...stderr, ...enc.encode(`the task trapped (${trap.message}); the core is unharmed\n`)]);
+      stderr = new Uint8Array([...stderr, ...enc.encode(`the task trapped (${trap.message})\n`)]);
     }
     core.current = null;
-    return { code, stdout: r.slice(8, 8 + ol), stderr };
+    return { code, stdout: r.slice(8, 8 + ol), stderr, trapped: !!trap };
   }
 
   // Run one command to completion; nothing else runs meanwhile. A wait for a

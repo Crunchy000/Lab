@@ -1,56 +1,74 @@
 // Headless check of WASI 0.3 (p3) tasks under Node: rbox built for
 // wasm32-wasip3 (a component), bundled by p3/plan, with the core as its host.
+// Command lines run as tasks, each on a fresh core (web/task.js); the
+// low-level cases at the end call one core's exports directly.
 // Usage: node test/p3.mjs web/core.wasm web/rbox-p3.p3b
 import { readFileSync } from "node:fs";
 import { loadCore } from "../web/core.js";
 import { compileP3, makeP3 } from "../web/p3.js";
+import { makeTasks } from "../web/task.js";
 
-const core = await loadCore(readFileSync(process.argv[2] ?? "web/core.wasm"));
+const coreBytes = readFileSync(process.argv[2] ?? "web/core.wasm");
+const core = await loadCore(coreBytes);
 const comp = await compileP3(readFileSync(process.argv[3] ?? "web/rbox-p3.p3b"));
 core.exports.boot();
 const sh = makeP3(core, comp);
+const tasks = await makeTasks(coreBytes, comp);
 let bad = 0;
 function report(ok, what, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}\n${detail.replace(/^/gm, "     ")}`);
   if (!ok) bad++;
 }
-function check(line, want, field = "out") {
-  const r = sh.run(line);
+async function check(line, want, field = "out") {
+  const r = await tasks.run(line);
   const got = r[field];
   report(typeof want === "string" ? got.includes(want) : want.test(got), `$ ${line}`, r.out + r.err);
 }
-check("echo hello from wasi 0.3", "hello from wasi 0.3");
-check("mkdir notes", "");
-check("echo 'first line' > notes/a.txt", "");
-check("echo second >> notes/a.txt", "");
-check("cat notes/a.txt", "first line\nsecond");
-check("ls notes", "a.txt");
-check("seq 1 10 | sort -rn | head -n 3", "10\n9\n8");
-check("printf 'b\\na\\nb\\nc\\n' | sort | uniq -c", /2 b/);
-check("wc -l notes/a.txt", /2 notes\/a.txt/);
-check("cp notes/a.txt b.txt", "");
-check("mv b.txt c.txt", "");
-check("ls", /c\.txt/);
-check("base64 c.txt | base64 -d", "first line");
-check("factor 1001", "1001: 7 11 13");
-check("expr 6 '*' 7", "42");
-check("tr a-z A-Z < c.txt", "FIRST LINE");
-check("date -u +%Y", /20\d\d/);
-check("tail -c 7 notes/a.txt", "second");
-check("od -c c.txt | head -n 1", /f\s+i\s+r\s+s\s+t/);
-check("rm c.txt", "");
-check("cat c.txt", /No such file/, "err");
-check("rmdir notes", /rmdir/, "err");
-check("ls -l notes", /a\.txt/);
-check("uname -a", /./);
+await check("echo hello from wasi 0.3", "hello from wasi 0.3");
+await check("mkdir notes", "");
+await check("echo 'first line' > notes/a.txt", "");
+await check("echo second >> notes/a.txt", "");
+await check("cat notes/a.txt", "first line\nsecond");
+await check("ls notes", "a.txt");
+await check("seq 1 10 | sort -rn | head -n 3", "10\n9\n8");
+await check("printf 'b\\na\\nb\\nc\\n' | sort | uniq -c", /2 b/);
+await check("wc -l notes/a.txt", /2 notes\/a.txt/);
+await check("cp notes/a.txt b.txt", "");
+await check("mv b.txt c.txt", "");
+await check("ls", /c\.txt/);
+await check("base64 c.txt | base64 -d", "first line");
+await check("factor 1001", "1001: 7 11 13");
+await check("expr 6 '*' 7", "42");
+await check("tr a-z A-Z < c.txt", "FIRST LINE");
+await check("date -u +%Y", /20\d\d/);
+await check("tail -c 7 notes/a.txt", "second");
+await check("od -c c.txt | head -n 1", /f\s+i\s+r\s+s\s+t/);
+await check("rm c.txt", "");
+await check("cat c.txt", /No such file/, "err");
+await check("rmdir notes", /rmdir/, "err");
+await check("ls -l notes", /a\.txt/);
+await check("uname -a", /./);
 
 // Per-task limits.
 {
   // The time limit: `sleep`-like waits go through wait-for and waitable-set.wait.
-  const r = sh.exec(["yes"], new Uint8Array(), { timeMs: 200 });
+  const r = await tasks.exec(["yes"], new Uint8Array(), { timeMs: 200 });
   report(r.code !== 0 && /time limit|output limit/.test(new TextDecoder().decode(r.stderr)), "yes (endless output) is stopped by a limit", new TextDecoder().decode(r.stderr));
-  const after = sh.run("echo still fine");
+  const after = await tasks.run("echo still fine");
   report(after.out === "still fine\n", "the core is fine afterwards", after.out);
+}
+
+// Tasks do not share a core or files: another runner (another caller's
+// tasks) sees none of the files above, and a task's core has a memory
+// maximum, so it cannot grow without bound.
+{
+  const other = await makeTasks(coreBytes, comp);
+  const r = await other.run("cat notes/a.txt");
+  report(/No such file/.test(r.err), "another caller's tasks do not see these files", r.err);
+  const fresh = await loadCore(coreBytes);
+  let refused = false;
+  try { fresh.exports.memory.grow(65536 - fresh.exports.memory.buffer.byteLength / 65536); } catch { refused = true; }
+  report(refused, "the core's memory cannot grow to 4 GiB (it has a maximum)");
 }
 
 // The verified checks on p3 calls: a return area or buffer outside the
