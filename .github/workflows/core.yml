@@ -52,6 +52,8 @@ jobs:
           npm install --no-save --prefix /tmp/pw playwright@1.63.0
           /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
           NODE_PATH=/tmp/pw/node_modules node test/browser.mjs
+      - name: In a browser, the Kubernetes lab in the demo page (three node workers)
+        run: NODE_PATH=/tmp/pw/node_modules node test/browser-kube.mjs
       - name: Unverified glue is panic-free by lint
         run: cargo clippy --release --target wasm32-unknown-unknown -q -- -D warnings
       - name: No panic reachable in the wasm core, except where proven or an allocation failure

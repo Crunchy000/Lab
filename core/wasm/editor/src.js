@@ -7,9 +7,11 @@ import { indentWithTab } from "@codemirror/commands";
 import { python } from "@codemirror/lang-python";
 import { StreamLanguage } from "@codemirror/language";
 import { ruby } from "@codemirror/legacy-modes/mode/ruby";
+import { yaml } from "@codemirror/legacy-modes/mode/yaml";
+import { dockerFile } from "@codemirror/legacy-modes/mode/dockerfile";
 import { oneDark } from "@codemirror/theme-one-dark";
 
-const langs = { python: () => python(), ruby: () => StreamLanguage.define(ruby), text: () => [] };
+const langs = { python: () => python(), ruby: () => StreamLanguage.define(ruby), yaml: () => StreamLanguage.define(yaml), dockerfile: () => StreamLanguage.define(dockerFile), text: () => [] };
 
 // An editor in `parent`. `onRun` is called for Ctrl/Cmd-Enter.
 export function makeEditor(parent, { doc = "", lang = "python", onRun = () => {}, onChange = () => {} } = {}) {

@@ -1,0 +1,621 @@
+// The lab cluster's control plane: an object store with the Kubernetes API
+// shapes (apiVersion, kind, metadata, spec, status), and the controllers
+// that act on it: deployments, replica sets, the scheduler, endpoints,
+// Gateway API, and a kubelet per worker node that runs pods' containers as
+// tasks on that node's core. Page JavaScript, not verified, and much
+// smaller than the real control plane (no etcd, no watches over HTTP, no
+// admission). Containers are real: each process is a wasm task on a core.
+//
+// Two kinds of container. A container with a port (the pod's containerPort
+// or the image's EXPOSE) is a server: the kubelet checks it once at start
+// (an HTTP GET of the readiness probe's path, or "/"), and then every
+// request to it runs its command as one task, CGI style (runtime.js). A
+// container without a port is a process: its command runs as one long task
+// (a service task, no time limit), and its output reaches `kubectl logs`
+// when it ends (tasks get their output at exit for now).
+import { makeContainer, cgiRequest } from "./runtime.js";
+
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+export const KINDS = {
+  Namespace: { plural: "namespaces", short: ["ns", "namespace"], cluster: true, api: ["v1"] },
+  Node: { plural: "nodes", short: ["no", "node"], cluster: true, api: ["v1"] },
+  Pod: { plural: "pods", short: ["po", "pod"], api: ["v1"] },
+  Service: { plural: "services", short: ["svc", "service"], api: ["v1"] },
+  Endpoints: { plural: "endpoints", short: ["ep"], api: ["v1"] },
+  ConfigMap: { plural: "configmaps", short: ["cm", "configmap"], api: ["v1"] },
+  Event: { plural: "events", short: ["ev", "event"], api: ["v1"] },
+  Deployment: { plural: "deployments", short: ["deploy", "deployment"], api: ["apps/v1"] },
+  ReplicaSet: { plural: "replicasets", short: ["rs", "replicaset"], api: ["apps/v1"] },
+  GatewayClass: { plural: "gatewayclasses", short: ["gc", "gatewayclass"], cluster: true, api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
+  Gateway: { plural: "gateways", short: ["gtw", "gateway"], api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
+  HTTPRoute: { plural: "httproutes", short: ["httproute"], api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
+};
+const GROUP = (k) => { const a = KINDS[k].api[0]; return a.includes("/") ? a.split("/")[0] : ""; };
+export const resourceName = (kind) => KINDS[kind].plural + (GROUP(kind) ? "." + GROUP(kind) : "");
+export function kindOf(word) {
+  const w = String(word).toLowerCase().replace(/\.(apps|gateway\.networking\.k8s\.io)$/, "");
+  for (const [k, v] of Object.entries(KINDS)) if (v.plural === w || v.short.includes(w) || k.toLowerCase() === w) return k;
+  return null;
+}
+
+const DNS1123 = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const rand = (n) => { const a = "bcdfghjklmnpqrstvwxz2456789"; let s = ""; for (let i = 0; i < n; i++) s += a[Math.floor(Math.random() * a.length)]; return s; };
+const uid = () => crypto.randomUUID();
+function hash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(16).padStart(8, "0").slice(0, 10); }
+export const matches = (sel, labels) => !!sel && Object.keys(sel).length > 0 && Object.entries(sel).every(([k, v]) => labels?.[k] === v);
+const iso = (ms) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
+
+export const WORKERS = ["lab-worker", "lab-worker2", "lab-worker3"];
+export const CONTROL_PLANE = "lab-control-plane";
+
+// `runners`: { [workerName]: node runner (node.js) }. `forkRunner(name)`
+// gives a process container its own runner (its own worker in the page), so
+// deleting the pod can stop it; null runs it on the node's runner.
+export function makeCluster({ engine, runners, forkRunner = null, now = () => Date.now() }) {
+  const objs = new Map();
+  const listeners = new Set();
+  const kubelet = new Map();     // pod uid -> kubelet state
+  const ops = new Set();         // in-flight kubelet work (for settle)
+  let rv = 1, dirty = false, timer = null, svcIp = 10, gwIp = 200, nodePort = 30000;
+  const podIp = {};
+
+  const key = (kind, ns, name) => `${kind}/${KINDS[kind].cluster ? "" : ns}/${name}`;
+  const get = (kind, ns, name) => objs.get(key(kind, ns, name)) ?? null;
+  const list = (kind, ns = null) => [...objs.values()].filter((o) => o.kind === kind && (ns === null || KINDS[kind].cluster || o.metadata.namespace === ns));
+  function save(o) {
+    o.metadata.resourceVersion = String(++rv);
+    objs.set(key(o.kind, o.metadata.namespace, o.metadata.name), o);
+    poke();
+    return o;
+  }
+  function remove(o) { objs.delete(key(o.kind, o.metadata.namespace, o.metadata.name)); poke(); }
+  function poke() {
+    dirty = true;
+    if (!timer) timer = setTimeout(() => { timer = null; reconcile(); }, 0);
+    for (const f of listeners) f();
+  }
+  function meta(name, ns, extra = {}) {
+    const m = { name, uid: uid(), creationTimestamp: iso(now()), ...extra };
+    if (ns !== null) m.namespace = ns;
+    return m;
+  }
+  function obj(kind, name, ns, spec = {}, extra = {}) {
+    return { apiVersion: KINDS[kind].api[0], kind, metadata: meta(name, KINDS[kind].cluster ? null : ns, extra), spec, status: {} };
+  }
+
+  // ------------------------------------------------------------ events --
+  function event(o, type, reason, message) {
+    const ns = o.metadata.namespace ?? "default";
+    const name = `${o.metadata.name}.${hash(reason + message + o.metadata.uid)}`;
+    const t = iso(now());
+    const ev = get("Event", ns, name);
+    if (ev) { ev.count++; ev.lastTimestamp = t; save(ev); return; }
+    const e = obj("Event", name, ns);
+    delete e.spec; delete e.status;
+    Object.assign(e, { involvedObject: { kind: o.kind, name: o.metadata.name, namespace: o.metadata.namespace, uid: o.metadata.uid }, type, reason, message, count: 1, firstTimestamp: t, lastTimestamp: t, source: { component: reason === "Scheduled" ? "default-scheduler" : o.kind === "Pod" ? "kubelet" : `${o.kind.toLowerCase()}-controller` } });
+    save(e);
+    const evs = list("Event");
+    if (evs.length > 400) for (const x of evs.slice(0, evs.length - 400)) objs.delete(key("Event", x.metadata.namespace, x.metadata.name));
+  }
+
+  // -------------------------------------------------------------- boot --
+  function boot() {
+    for (const ns of ["default", "kube-system", "kube-public", "kube-node-lease", "lab-gateway-system"]) {
+      const o = obj("Namespace", ns, null); o.status = { phase: "Active" }; o.metadata.labels = { "kubernetes.io/metadata.name": ns }; save(o);
+    }
+    [CONTROL_PLANE, ...WORKERS].forEach((n, i) => {
+      const cp = n === CONTROL_PLANE;
+      const o = obj("Node", n, null, cp ? { taints: [{ key: "node-role.kubernetes.io/control-plane", effect: "NoSchedule" }] } : { podCIDR: `10.244.${i}.0/24` });
+      o.metadata.labels = { "kubernetes.io/hostname": n, "kubernetes.io/os": "wasi", "kubernetes.io/arch": "wasm32", ...(cp ? { "node-role.kubernetes.io/control-plane": "" } : {}) };
+      o.status = {
+        addresses: [{ type: "InternalIP", address: `172.18.0.${i + 2}` }, { type: "Hostname", address: n }],
+        conditions: [{ type: "Ready", status: "True", reason: "KubeletReady", message: cp ? "control plane (page JavaScript)" : "kubelet is posting ready status; one core in a Web Worker" }],
+        capacity: { cpu: "1", memory: "256Mi", pods: "110" },
+        nodeInfo: { kubeletVersion: "v1.34.0-lab", containerRuntimeVersion: "lab://tasks-on-the-verified-core", operatingSystem: "wasi", architecture: "wasm32", osImage: "Lab wasm core" },
+      };
+      save(o);
+      podIp[n] = 2;
+    });
+    const k = obj("Service", "kubernetes", "default", { type: "ClusterIP", clusterIP: "10.96.0.1", ports: [{ name: "https", port: 443, protocol: "TCP", targetPort: 6443 }] });
+    k.metadata.labels = { component: "apiserver", provider: "kubernetes" };
+    save(k);
+    const dns = obj("Service", "kube-dns", "kube-system", { type: "ClusterIP", clusterIP: "10.96.0.10", ports: [{ name: "dns", port: 53, protocol: "UDP", targetPort: 53 }] });
+    dns.metadata.labels = { "k8s-app": "kube-dns" };
+    save(dns);
+    const gc = obj("GatewayClass", "lab", null, { controllerName: "lab.dev/gateway-controller", description: "The lab's Gateway API implementation (page JavaScript)" });
+    save(gc);
+  }
+
+  // -------------------------------------------------------- validation --
+  function validate(o) {
+    const kind = o?.kind;
+    if (!o || typeof o !== "object") return "the object is not a mapping";
+    if (!KINDS[kind]) return `no matches for kind "${kind}" in version "${o.apiVersion}" (the lab knows ${Object.keys(KINDS).filter((k) => !["Event", "Endpoints", "Node"].includes(k)).join(", ")})`;
+    if (!KINDS[kind].api.includes(o.apiVersion)) return `no matches for kind "${kind}" in version "${o.apiVersion}" (use apiVersion: ${KINDS[kind].api[0]})`;
+    const name = o.metadata?.name;
+    if (!name) return `${kind}: metadata.name: Required value`;
+    if (!DNS1123.test(name) || name.length > 63) return `${kind} "${name}" is invalid: metadata.name: a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character`;
+    const containers = kind === "Pod" ? o.spec?.containers : ["Deployment", "ReplicaSet"].includes(kind) ? o.spec?.template?.spec?.containers : null;
+    if (containers !== null) {
+      if (!Array.isArray(containers) || !containers.length) return `${kind} "${name}" is invalid: spec${kind === "Pod" ? "" : ".template.spec"}.containers: Required value`;
+      for (const c of containers) {
+        if (!c.name) return `${kind} "${name}" is invalid: containers.name: Required value`;
+        if (!c.image) return `${kind} "${name}" is invalid: containers[${c.name}].image: Required value`;
+      }
+    }
+    if (kind === "Deployment" || kind === "ReplicaSet") {
+      const sel = o.spec?.selector?.matchLabels;
+      if (!sel) return `${kind}.apps "${name}" is invalid: spec.selector: Required value`;
+      if (!matches(sel, o.spec.template?.metadata?.labels)) return `${kind}.apps "${name}" is invalid: spec.template.metadata.labels: Invalid value: ${JSON.stringify(o.spec.template?.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``;
+    }
+    if (kind === "Service") {
+      if (!Array.isArray(o.spec?.ports) || !o.spec.ports.length) return `Service "${name}" is invalid: spec.ports: Required value`;
+      for (const p of o.spec.ports) if (!(p.port > 0 && p.port < 65536)) return `Service "${name}" is invalid: spec.ports.port: Invalid value: ${p.port}`;
+      if (o.spec.type && !["ClusterIP", "NodePort", "LoadBalancer"].includes(o.spec.type)) return `Service "${name}" is invalid: spec.type: Unsupported value: "${o.spec.type}" (the lab has ClusterIP, NodePort, LoadBalancer)`;
+    }
+    if (kind === "Gateway" && !o.spec?.gatewayClassName) return `Gateway "${name}" is invalid: spec.gatewayClassName: Required value`;
+    if (kind === "Gateway" && !(o.spec?.listeners?.length)) return `Gateway "${name}" is invalid: spec.listeners: Required value`;
+    return null;
+  }
+
+  // Create or update from a manifest. Returns { action, obj } or { error }.
+  // `mode`: "apply" (create or update), "create" (fail if it exists), "replace".
+  function apply(input, { namespace = "default", mode = "apply" } = {}) {
+    const o = structuredClone(input);
+    const err = validate(o);
+    if (err) return { error: err };
+    const kind = o.kind;
+    const ns = KINDS[kind].cluster ? null : (o.metadata.namespace ?? namespace);
+    if (ns !== null && o.metadata.namespace && namespace && o.metadata.namespace !== namespace && input.__nsFlag) return { error: `the namespace from the provided object "${o.metadata.namespace}" does not match the namespace "${namespace}". You must pass '--namespace=${o.metadata.namespace}' to perform this operation.` };
+    if (ns !== null && !get("Namespace", null, ns)) return { error: `namespaces "${ns}" not found` };
+    if (ns !== null && get("Namespace", null, ns).metadata.deletionTimestamp) return { error: `${resourceName(kind)} "${o.metadata.name}" is forbidden: unable to create new content in namespace ${ns} because it is being terminated` };
+    const cur = get(kind, ns, o.metadata.name);
+    if (cur && mode === "create") return { error: `${resourceName(kind)} "${o.metadata.name}" already exists` };
+    if (cur) {
+      if (kind === "Pod" && JSON.stringify(stripPod(o.spec)) !== JSON.stringify(stripPod(cur.spec))) return { error: `Pod "${cur.metadata.name}" is invalid: spec: Forbidden: pod updates may not change fields other than spec.containers[*].image (delete and re-create the pod)` };
+      const before = JSON.stringify([cur.spec, cur.metadata.labels ?? {}, cur.metadata.annotations ?? {}, cur.data ?? null]);
+      if (o.metadata.labels) cur.metadata.labels = o.metadata.labels;
+      if (o.metadata.annotations) cur.metadata.annotations = { ...cur.metadata.annotations, ...o.metadata.annotations };
+      if (kind === "Service") o.spec = { ...o.spec, clusterIP: cur.spec.clusterIP, ports: o.spec.ports.map((p, i) => ({ ...p, nodePort: p.nodePort ?? cur.spec.ports[i]?.nodePort })) };
+      if (kind === "ConfigMap") cur.data = o.data ?? {};
+      else if (o.spec) cur.spec = defaults(kind, o.spec);
+      const after = JSON.stringify([cur.spec, cur.metadata.labels ?? {}, cur.metadata.annotations ?? {}, cur.data ?? null]);
+      if (before === after) return { action: "unchanged", obj: cur };
+      cur.metadata.generation = (cur.metadata.generation ?? 1) + 1;
+      save(cur);
+      return { action: "configured", obj: cur };
+    }
+    const n = { apiVersion: o.apiVersion, kind, metadata: meta(o.metadata.name, ns, { generation: 1 }), spec: defaults(kind, o.spec ?? {}), status: {} };
+    if (o.metadata.labels) n.metadata.labels = o.metadata.labels;
+    if (o.metadata.annotations) n.metadata.annotations = o.metadata.annotations;
+    if (kind === "ConfigMap") { delete n.spec; delete n.status; n.data = o.data ?? {}; }
+    if (kind === "Namespace") { n.status = { phase: "Active" }; n.metadata.labels = { ...n.metadata.labels, "kubernetes.io/metadata.name": n.metadata.name }; }
+    if (kind === "Service") {
+      n.spec.clusterIP = `10.96.${Math.floor(svcIp / 250)}.${(svcIp++ % 250) + 2}`;
+      if (n.spec.type === "NodePort" || n.spec.type === "LoadBalancer") for (const p of n.spec.ports) p.nodePort ??= nodePort++;
+      if (n.spec.type === "LoadBalancer") n.status = { loadBalancer: { ingress: [{ ip: `172.18.255.${gwIp++}` }] } };
+    }
+    if (kind === "Pod") n.status = { phase: "Pending", conditions: [] };
+    save(n);
+    return { action: "created", obj: n };
+  }
+  const stripPod = (s) => ({ ...s, containers: (s.containers ?? []).map((c) => ({ ...c, image: "" })), nodeName: undefined });
+  function defaults(kind, spec) {
+    const s = structuredClone(spec);
+    if (kind === "Deployment") {
+      s.replicas ??= 1;
+      s.strategy ??= { type: "RollingUpdate", rollingUpdate: { maxSurge: "25%", maxUnavailable: "25%" } };
+      s.revisionHistoryLimit ??= 10;
+    }
+    if (kind === "Service") {
+      s.type ??= "ClusterIP";
+      s.ports = s.ports.map((p) => ({ protocol: "TCP", ...p, targetPort: p.targetPort ?? p.port }));
+    }
+    if (kind === "Pod") s.restartPolicy ??= "Always";
+    return s;
+  }
+
+  // Delete: returns { error } or { obj }. Pods go through Terminating;
+  // deleting a namespace deletes everything in it.
+  function del(kind, ns, name) {
+    const o = get(kind, KINDS[kind].cluster ? null : ns, name);
+    if (!o) return { error: `${resourceName(kind)} "${name}" not found` };
+    if (kind === "Node") return { error: `the lab's nodes cannot be deleted (cordon or drain them instead)` };
+    if (kind === "Namespace" && ["default", "kube-system", "kube-public", "kube-node-lease"].includes(name)) return { error: `namespaces "${name}" is forbidden: this namespace may not be deleted` };
+    if (kind === "Pod" || kind === "Namespace") {
+      if (!o.metadata.deletionTimestamp) {
+        o.metadata.deletionTimestamp = iso(now());
+        o.metadata.deletionGracePeriodSeconds = 1;
+        if (kind === "Namespace") { o.status.phase = "Terminating"; for (const x of [...objs.values()]) if (x.metadata.namespace === name) del(x.kind, name, x.metadata.name); }
+        if (kind === "Pod") { stopPod(o); event(o, "Normal", "Killing", `Stopping container${o.spec.containers.length > 1 ? "s" : ""} ${o.spec.containers.map((c) => c.name).join(", ")}`); }
+        save(o);
+      }
+      return { obj: o };
+    }
+    remove(o);
+    // Garbage collection: what this object owns goes with it.
+    for (const x of [...objs.values()]) if (x.metadata.ownerReferences?.some((r) => r.uid === o.metadata.uid)) del(x.kind, x.metadata.namespace, x.metadata.name);
+    return { obj: o };
+  }
+
+  // --------------------------------------------------------- reconcile --
+  function reconcile() {
+    for (let i = 0; i < 20 && dirty; i++) {
+      dirty = false;
+      const before = rv;
+      for (const d of list("Deployment")) syncDeployment(d);
+      for (const rs of list("ReplicaSet")) syncReplicaSet(rs);
+      for (const p of list("Pod")) schedule(p);
+      for (const p of list("Pod")) if (p.spec.nodeName && !p.metadata.deletionTimestamp && !kubelet.has(p.metadata.uid)) startPod(p);
+      for (const s of list("Service")) syncEndpoints(s);
+      for (const g of list("Gateway")) syncGateway(g);
+      for (const r of list("HTTPRoute")) syncRoute(r);
+      for (const d of list("Deployment")) deploymentStatus(d);
+      if (rv !== before) dirty = true;
+    }
+  }
+  // Timed work: terminating pods and namespaces, back-off restarts.
+  const tick = setInterval(() => {
+    const t = now();
+    for (const p of list("Pod")) if (p.metadata.deletionTimestamp && t - Date.parse(p.metadata.deletionTimestamp) >= 1000) { remove(p); kubelet.delete(p.metadata.uid); }
+    for (const n of list("Namespace")) if (n.metadata.deletionTimestamp && ![...objs.values()].some((x) => x.metadata.namespace === n.metadata.name && x.kind !== "Event")) {
+      for (const e of list("Event", n.metadata.name)) objs.delete(key("Event", e.metadata.namespace, e.metadata.name));
+      remove(n);
+    }
+    for (const [u, ks] of kubelet) for (const c of ks.containers) if (c.backoffUntil && t >= c.backoffUntil) { c.backoffUntil = 0; track(runContainer(ks, c)); }
+  }, 250);
+
+  const owned = (kind, owner) => list(kind, owner.metadata.namespace).filter((x) => x.metadata.ownerReferences?.some((r) => r.uid === owner.metadata.uid));
+  const ownerRef = (o) => [{ apiVersion: o.apiVersion, kind: o.kind, name: o.metadata.name, uid: o.metadata.uid, controller: true, blockOwnerDeletion: true }];
+  const live = (p) => !p.metadata.deletionTimestamp;
+  const isReady = (p) => live(p) && p.status.conditions?.some((c) => c.type === "Ready" && c.status === "True");
+  const pct = (v, n, up) => { if (typeof v === "number") return v; const m = /^(\d+)%$/.exec(String(v ?? "25%")); const x = (m ? +m[1] : 25) * n / 100; return up ? Math.ceil(x) : Math.floor(x); };
+
+  function syncDeployment(d) {
+    if (d.spec.paused) return;
+    const tmpl = d.spec.template;
+    const h = hash(JSON.stringify(tmpl));
+    const rss = owned("ReplicaSet", d);
+    let cur = rss.find((r) => r.metadata.labels?.["pod-template-hash"] === h);
+    const desired = d.spec.replicas;
+    if (!cur) {
+      const revs = rss.map((r) => +(r.metadata.annotations?.["deployment.kubernetes.io/revision"] ?? 0));
+      const rev = String(Math.max(0, ...revs) + 1);
+      const labels = { ...tmpl.metadata?.labels, "pod-template-hash": h };
+      cur = obj("ReplicaSet", `${d.metadata.name}-${h}`, d.metadata.namespace, {
+        replicas: 0, selector: { matchLabels: { ...d.spec.selector.matchLabels, "pod-template-hash": h } },
+        template: { metadata: { ...structuredClone(tmpl.metadata ?? {}), labels }, spec: structuredClone(tmpl.spec) },
+      });
+      cur.metadata.labels = labels;
+      cur.metadata.annotations = { "deployment.kubernetes.io/revision": rev, "deployment.kubernetes.io/desired-replicas": String(desired) };
+      cur.metadata.ownerReferences = ownerRef(d);
+      save(cur);
+      d.metadata.annotations = { ...d.metadata.annotations, "deployment.kubernetes.io/revision": rev };
+      save(d);
+      event(d, "Normal", "ScalingReplicaSet", `Scaled up replica set ${cur.metadata.name} from 0 to ${rss.some((r) => r.spec.replicas > 0) ? 1 : desired}`);
+    }
+    const old = rss.filter((r) => r !== cur && r.spec.replicas > 0);
+    const setReplicas = (rs, n) => {
+      if (rs.spec.replicas === n) return;
+      event(d, "Normal", "ScalingReplicaSet", `Scaled ${n > rs.spec.replicas ? "up" : "down"} replica set ${rs.metadata.name} from ${rs.spec.replicas} to ${n}`);
+      rs.spec.replicas = n; save(rs);
+    };
+    if (!old.length) { setReplicas(cur, desired); return; }
+    if (d.spec.strategy?.type === "Recreate") {
+      for (const r of old) setReplicas(r, 0);
+      if (!old.some((r) => owned("Pod", r).length)) setReplicas(cur, desired);
+      return;
+    }
+    const ru = d.spec.strategy?.rollingUpdate ?? {};
+    const surge = pct(ru.maxSurge, desired, true), unavail = pct(ru.maxUnavailable, desired, false);
+    const total = [cur, ...old].reduce((a, r) => a + r.spec.replicas, 0);
+    const room = Math.max(0, desired + Math.max(surge, unavail ? 0 : 1) - total);
+    setReplicas(cur, Math.min(desired, cur.spec.replicas + room));
+    const ready = [cur, ...old].flatMap((r) => owned("Pod", r)).filter(isReady).length;
+    let canRemove = ready - (desired - unavail);
+    // Old pods that are not ready can always go.
+    for (const r of old) {
+      const notReady = owned("Pod", r).filter((p) => !isReady(p)).length;
+      const n = Math.min(r.spec.replicas, Math.max(0, canRemove) + notReady);
+      if (n > 0) { setReplicas(r, r.spec.replicas - n); canRemove -= Math.max(0, n - notReady); }
+    }
+  }
+  function deploymentStatus(d) {
+    const rss = owned("ReplicaSet", d);
+    const h = hash(JSON.stringify(d.spec.template));
+    const pods = rss.flatMap((r) => owned("Pod", r)).filter(live);
+    const upd = pods.filter((p) => p.metadata.labels?.["pod-template-hash"] === h);
+    const ready = pods.filter(isReady).length;
+    const s = { observedGeneration: d.metadata.generation, replicas: pods.length, updatedReplicas: upd.length, readyReplicas: ready, availableReplicas: ready, unavailableReplicas: Math.max(0, d.spec.replicas - ready) };
+    const avail = ready >= d.spec.replicas - pct(d.spec.strategy?.rollingUpdate?.maxUnavailable, d.spec.replicas, false);
+    const done = upd.length === d.spec.replicas && pods.length === d.spec.replicas && upd.filter(isReady).length === d.spec.replicas;
+    s.conditions = [
+      { type: "Available", status: avail ? "True" : "False", reason: avail ? "MinimumReplicasAvailable" : "MinimumReplicasUnavailable", message: avail ? "Deployment has minimum availability." : "Deployment does not have minimum availability." },
+      { type: "Progressing", status: "True", reason: done ? "NewReplicaSetAvailable" : "ReplicaSetUpdated", message: `ReplicaSet "${d.metadata.name}-${h}" ${done ? "has successfully progressed" : "is progressing"}.` },
+    ];
+    if (JSON.stringify(s) !== JSON.stringify(d.status)) { d.status = s; save(d); }
+  }
+
+  function syncReplicaSet(rs) {
+    const pods = owned("Pod", rs).filter(live);
+    const want = rs.spec.replicas ?? 1;
+    for (let i = pods.length; i < want; i++) {
+      const p = obj("Pod", `${rs.metadata.name}-${rand(5)}`, rs.metadata.namespace, defaults("Pod", structuredClone(rs.spec.template.spec)));
+      p.metadata.labels = { ...rs.spec.template.metadata?.labels };
+      p.metadata.ownerReferences = ownerRef(rs);
+      p.status = { phase: "Pending", conditions: [] };
+      save(p);
+      event(rs, "Normal", "SuccessfulCreate", `Created pod: ${p.metadata.name}`);
+    }
+    if (pods.length > want) {
+      const order = [...pods].sort((a, b) => (isReady(a) - isReady(b)) || (Date.parse(b.metadata.creationTimestamp) - Date.parse(a.metadata.creationTimestamp)));
+      for (const p of order.slice(0, pods.length - want)) { del("Pod", p.metadata.namespace, p.metadata.name); event(rs, "Normal", "SuccessfulDelete", `Deleted pod: ${p.metadata.name}`); }
+    }
+    const all = owned("Pod", rs).filter(live);
+    const s = { replicas: all.length, readyReplicas: all.filter(isReady).length, availableReplicas: all.filter(isReady).length, observedGeneration: rs.metadata.generation ?? 1 };
+    if (JSON.stringify(s) !== JSON.stringify(rs.status)) { rs.status = s; save(rs); }
+  }
+
+  // ---------------------------------------------------------- scheduler --
+  function schedule(p) {
+    if (p.spec.nodeName || !live(p)) return;
+    const nodes = WORKERS.map((n) => get("Node", null, n)).filter((n) => !n.spec.unschedulable && (!p.spec.nodeSelector || matches(p.spec.nodeSelector, n.metadata.labels)));
+    if (!nodes.length) {
+      const why = `0/${WORKERS.length + 1} nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, ${WORKERS.length} node(s) ${p.spec.nodeSelector ? "didn't match Pod's node affinity/selector" : "were unschedulable"}.`;
+      if (!p.status.conditions?.some((c) => c.type === "PodScheduled")) { p.status.conditions = [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: why }]; save(p); event(p, "Warning", "FailedScheduling", why); }
+      return;
+    }
+    const load = (n) => list("Pod").filter((x) => x.spec.nodeName === n.metadata.name && live(x)).length;
+    // Fewest pods first; then spread a deployment's pods across nodes.
+    const sib = (n) => list("Pod", p.metadata.namespace).filter((x) => x.spec.nodeName === n.metadata.name && live(x) && x.metadata.ownerReferences?.[0]?.uid === p.metadata.ownerReferences?.[0]?.uid).length;
+    const best = [...nodes].sort((a, b) => (sib(a) - sib(b)) || (load(a) - load(b)))[0];
+    p.spec.nodeName = best.metadata.name;
+    p.status.conditions = [{ type: "PodScheduled", status: "True" }];
+    save(p);
+    event(p, "Normal", "Scheduled", `Successfully assigned ${p.metadata.namespace}/${p.metadata.name} to ${best.metadata.name}`);
+  }
+
+  // ------------------------------------------------------------ kubelet --
+  const track = (pr) => { ops.add(pr); pr.finally(() => ops.delete(pr)); return pr; };
+  function startPod(p) {
+    const node = p.spec.nodeName;
+    const i = WORKERS.indexOf(node) + 1;
+    p.status.hostIP = `172.18.0.${i + 2}`;
+    p.status.podIP = `10.244.${i}.${podIp[node]++}`;
+    p.status.podIPs = [{ ip: p.status.podIP }];
+    p.status.startTime = iso(now());
+    const ks = { pod: p, node, runner: runners[node], containers: p.spec.containers.map((c) => ({ spec: c, state: { waiting: { reason: "ContainerCreating" } }, restarts: 0, ready: false, logs: [], ports: [] })), stopped: false };
+    kubelet.set(p.metadata.uid, ks);
+    podStatus(ks);
+    for (const c of ks.containers) track(pullAndRun(ks, c));
+  }
+  async function pullAndRun(ks, c) {
+    const p = ks.pod;
+    event(p, "Normal", "Pulling", `Pulling image "${c.spec.image}"`);
+    const t0 = performance.now();
+    const r = await engine.pull(c.spec.image);
+    if (ks.stopped) return;
+    if (r.error) {
+      c.pullFails = (c.pullFails ?? 0) + 1;
+      c.state = { waiting: { reason: c.pullFails > 1 ? "ImagePullBackOff" : "ErrImagePull", message: r.error } };
+      event(p, "Warning", "Failed", `Failed to pull image "${c.spec.image}": ${r.error}`);
+      if (c.pullFails > 1) event(p, "Normal", "BackOff", `Back-off pulling image "${c.spec.image}"`);
+      podStatus(ks);
+      setTimeout(() => { if (!ks.stopped) track(pullAndRun(ks, c)); }, Math.min(20_000, 2000 * c.pullFails));
+      return;
+    }
+    c.image = r.image;
+    event(p, "Normal", "Pulled", `Successfully pulled image "${c.spec.image}" in ${Math.round(performance.now() - t0)}ms. Image size: ${r.image.disk?.length ?? 0} bytes.`);
+    await runContainer(ks, c);
+  }
+
+  function containerEnv(p, spec) {
+    const env = {};
+    const cmOf = (name) => get("ConfigMap", p.metadata.namespace, name);
+    for (const ef of spec.envFrom ?? []) {
+      const cm = ef.configMapRef && cmOf(ef.configMapRef.name);
+      if (cm) for (const [k, v] of Object.entries(cm.data ?? {})) env[(ef.prefix ?? "") + k] = String(v);
+      else if (ef.configMapRef && !ef.configMapRef.optional) throw new Error(`configmap "${ef.configMapRef.name}" not found`);
+    }
+    for (const e of spec.env ?? []) {
+      if ("value" in e) env[e.name] = String(e.value).replace(/\$\((\w+)\)/g, (m, k) => env[k] ?? m);
+      else if (e.valueFrom?.configMapKeyRef) {
+        const cm = cmOf(e.valueFrom.configMapKeyRef.name);
+        if (!cm) throw new Error(`configmap "${e.valueFrom.configMapKeyRef.name}" not found`);
+        env[e.name] = String(cm.data?.[e.valueFrom.configMapKeyRef.key] ?? "");
+      } else if (e.valueFrom?.fieldRef) {
+        const f = e.valueFrom.fieldRef.fieldPath;
+        env[e.name] = { "metadata.name": p.metadata.name, "metadata.namespace": p.metadata.namespace, "status.podIP": p.status.podIP, "spec.nodeName": p.spec.nodeName, "status.hostIP": p.status.hostIP }[f] ?? "";
+      }
+    }
+    // Service links, as the kubelet sets them.
+    for (const s of list("Service", p.metadata.namespace)) {
+      const n = s.metadata.name.toUpperCase().replace(/-/g, "_");
+      env[`${n}_SERVICE_HOST`] ??= s.spec.clusterIP;
+      env[`${n}_SERVICE_PORT`] ??= String(s.spec.ports[0].port);
+    }
+    return env;
+  }
+
+  async function runContainer(ks, c) {
+    const p = ks.pod;
+    if (ks.stopped) return;
+    let env;
+    try { env = containerEnv(p, c.spec); } catch (e) {
+      c.state = { waiting: { reason: "CreateContainerConfigError", message: e.message } };
+      event(p, "Warning", "Failed", `Error: ${e.message}`);
+      podStatus(ks);
+      c.backoffUntil = now() + 5000;
+      return;
+    }
+    const cfg = c.image.config;
+    const argv = c.spec.command ? [...c.spec.command, ...(c.spec.args ?? [])] : [...cfg.entrypoint, ...(c.spec.args ?? cfg.cmd)];
+    c.ports = [...new Set([...(c.spec.ports ?? []).map((x) => x.containerPort), ...cfg.exposed])];
+    if (c.ports.length) env.PORT ??= String(c.ports[0]);
+    c.argv = argv;
+    // A process gets a runner of its own (its own worker in the page), so
+    // deleting the pod can stop it without touching the node's other tasks.
+    const runner = c.ports.length || !forkRunner ? ks.runner : forkRunner(ks.node);
+    c.proc = runner;
+    c.ct = makeContainer({ node: runner, image: c.image, env, workdir: c.spec.workingDir, hostname: p.metadata.name });
+    event(p, "Normal", "Created", `Created container ${c.spec.name}`);
+    const started = iso(now());
+    c.state = { running: { startedAt: started } };
+    event(p, "Normal", "Started", `Started container ${c.spec.name}`);
+    podStatus(ks);
+    if (c.ports.length) {
+      // A server: one check request; ready if it answers.
+      const probe = c.spec.readinessProbe?.httpGet ?? c.spec.startupProbe?.httpGet ?? null;
+      const res = await cgiRequest(c.ct, argv, { method: "GET", url: `http://${p.status.podIP}:${c.ports[0]}${probe?.path ?? "/"}`, headers: [["user-agent", "kube-probe/1.34"], ["host", `${p.status.podIP}:${c.ports[0]}`]] }, { serverName: p.status.podIP, serverPort: c.ports[0], remoteAddr: p.status.hostIP });
+      if (ks.stopped) return;
+      addLogs(c, res.stderr);
+      if (res.failed || (probe && (res.status < 200 || res.status >= 400))) {
+        addLogs(c, enc.encode(`[kubelet] start check GET ${probe?.path ?? "/"} failed: ${res.failed ? dec.decode(res.body).trim() : "HTTP " + res.status}\n`));
+        return exited(ks, c, res.code || 1, started);
+      }
+      c.ready = true;
+      podStatus(ks);
+      return;
+    }
+    // A process: one long task.
+    c.ready = true;
+    podStatus(ks);
+    const r = await c.ct.exec(argv, new Uint8Array(), { service: true });
+    if (runner !== ks.runner) runner.terminate();
+    c.proc = null;
+    if (ks.stopped) return;
+    addLogs(c, r.stdout); addLogs(c, r.stderr);
+    exited(ks, c, r.code, started);
+  }
+  function exited(ks, c, code, started) {
+    const p = ks.pod;
+    c.ready = false;
+    c.last = { terminated: { exitCode: code, reason: code === 0 ? "Completed" : "Error", startedAt: started, finishedAt: iso(now()) } };
+    const policy = p.spec.restartPolicy ?? "Always";
+    const restart = policy === "Always" || (policy === "OnFailure" && code !== 0);
+    if (!restart) { c.state = c.last; c.done = true; podStatus(ks); return; }
+    c.restarts++;
+    const wait = Math.min(40_000, 2500 * 2 ** Math.min(4, c.restarts - 1));
+    c.state = { waiting: { reason: "CrashLoopBackOff", message: `back-off ${Math.round(wait / 1000)}s restarting failed container=${c.spec.name} pod=${p.metadata.name}` } };
+    event(p, "Warning", "BackOff", `Back-off restarting failed container ${c.spec.name} in pod ${p.metadata.name}`);
+    c.backoffUntil = now() + wait;
+    podStatus(ks);
+  }
+  function addLogs(c, bytes) {
+    if (!bytes?.length) return;
+    const t = iso(now());
+    for (const l of dec.decode(bytes).replace(/\n$/, "").split("\n")) c.logs.push([t, l]);
+    if (c.logs.length > 2000) c.logs.splice(0, c.logs.length - 2000);
+  }
+  function podStatus(ks) {
+    const p = ks.pod;
+    if (!get("Pod", p.metadata.namespace, p.metadata.name)) return;
+    const cs = ks.containers.map((c) => ({ name: c.spec.name, image: c.spec.image, imageID: c.image?.id ?? "", ready: c.ready, restartCount: c.restarts, started: !!c.state.running, state: c.state, ...(c.last ? { lastState: c.last } : {}) }));
+    const ready = cs.every((c) => c.ready);
+    const done = ks.containers.every((c) => c.done);
+    p.status.phase = done ? (ks.containers.every((c) => c.state.terminated?.exitCode === 0) ? "Succeeded" : "Failed") : ks.containers.some((c) => c.state.running || c.restarts) ? "Running" : "Pending";
+    p.status.containerStatuses = cs;
+    p.status.conditions = [
+      { type: "PodScheduled", status: "True" },
+      { type: "Initialized", status: "True" },
+      { type: "ContainersReady", status: ready ? "True" : "False" },
+      { type: "Ready", status: ready ? "True" : "False" },
+    ];
+    save(p);
+  }
+  function stopPod(p) {
+    const ks = kubelet.get(p.metadata.uid);
+    if (!ks) return;
+    ks.stopped = true;
+    for (const c of ks.containers) { c.ready = false; if (c.proc && c.proc !== ks.runner) c.proc.terminate(); }
+    p.status.conditions = (p.status.conditions ?? []).map((c) => (c.type === "Ready" || c.type === "ContainersReady" ? { ...c, status: "False" } : c));
+  }
+
+  // ---------------------------------------------- endpoints and gateway --
+  function syncEndpoints(s) {
+    if (!s.spec.selector) return;
+    const pods = list("Pod", s.metadata.namespace).filter((p) => matches(s.spec.selector, p.metadata.labels) && live(p) && p.status.podIP);
+    const addr = (p) => ({ ip: p.status.podIP, nodeName: p.spec.nodeName, targetRef: { kind: "Pod", name: p.metadata.name, namespace: p.metadata.namespace, uid: p.metadata.uid } });
+    const ready = pods.filter(isReady).map(addr), notReady = pods.filter((p) => !isReady(p)).map(addr);
+    const subsets = ready.length || notReady.length ? [{ ...(ready.length ? { addresses: ready } : {}), ...(notReady.length ? { notReadyAddresses: notReady } : {}), ports: s.spec.ports.map((p) => ({ name: p.name, port: typeof p.targetPort === "number" ? p.targetPort : p.port, protocol: p.protocol })) }] : [];
+    let ep = get("Endpoints", s.metadata.namespace, s.metadata.name);
+    if (!ep) { ep = obj("Endpoints", s.metadata.name, s.metadata.namespace); delete ep.spec; delete ep.status; ep.metadata.labels = s.metadata.labels; ep.subsets = []; }
+    if (JSON.stringify(ep.subsets) !== JSON.stringify(subsets)) { ep.subsets = subsets; save(ep); }
+  }
+  function syncGateway(g) {
+    const gc = get("GatewayClass", null, g.spec.gatewayClassName);
+    const ours = gc?.spec.controllerName === "lab.dev/gateway-controller";
+    const routes = list("HTTPRoute").filter((r) => routeParents(r).some((x) => x.gw === g && x.ok));
+    const s = structuredClone(g.status ?? {});
+    if (ours) {
+      s.addresses = g.status?.addresses ?? [{ type: "IPAddress", value: `172.18.255.${gwIp++}` }];
+      s.conditions = [{ type: "Accepted", status: "True", reason: "Accepted", message: "accepted by the lab gateway controller" }, { type: "Programmed", status: "True", reason: "Programmed", message: "listening in the page" }];
+      s.listeners = g.spec.listeners.map((l) => ({ name: l.name, supportedKinds: [{ group: "gateway.networking.k8s.io", kind: "HTTPRoute" }], attachedRoutes: routes.filter((r) => routeParents(r).some((x) => x.gw === g && x.ok && (!x.ref.sectionName || x.ref.sectionName === l.name))).length, conditions: [{ type: "Programmed", status: l.protocol === "HTTP" ? "True" : "False", reason: l.protocol === "HTTP" ? "Programmed" : "UnsupportedProtocol" }] }));
+    } else {
+      s.conditions = [{ type: "Accepted", status: "Unknown", reason: "Pending", message: gc ? `GatewayClass "${gc.metadata.name}" is not handled by the lab controller` : `GatewayClass "${g.spec.gatewayClassName}" not found` }];
+    }
+    if (JSON.stringify(s) !== JSON.stringify(g.status)) { g.status = s; save(g); }
+  }
+  // The gateways an HTTPRoute attaches to: [{ ref, gw, ok, reason }].
+  function routeParents(r) {
+    return (r.spec.parentRefs ?? []).map((ref) => {
+      const gw = get("Gateway", ref.namespace ?? r.metadata.namespace, ref.name);
+      if (!gw) return { ref, gw: null, ok: false, reason: "NoMatchingParent" };
+      const ls = gw.spec.listeners.filter((l) => !ref.sectionName || l.name === ref.sectionName);
+      const allowed = ls.some((l) => {
+        const from = l.allowedRoutes?.namespaces?.from ?? "Same";
+        if (from === "All") return true;
+        if (from === "Same") return gw.metadata.namespace === r.metadata.namespace;
+        const sel = l.allowedRoutes.namespaces.selector?.matchLabels;
+        return matches(sel, get("Namespace", null, r.metadata.namespace)?.metadata.labels);
+      });
+      return { ref, gw, ok: allowed && ls.length > 0, reason: ls.length ? (allowed ? "Accepted" : "NotAllowedByListeners") : "NoMatchingListenerHostname" };
+    });
+  }
+  function syncRoute(r) {
+    const parents = routeParents(r).map(({ ref, ok, reason }) => {
+      const missing = (r.spec.rules ?? []).flatMap((x) => x.backendRefs ?? []).filter((b) => !get("Service", b.namespace ?? r.metadata.namespace, b.name));
+      return { parentRef: ref, controllerName: "lab.dev/gateway-controller", conditions: [{ type: "Accepted", status: ok ? "True" : "False", reason }, { type: "ResolvedRefs", status: missing.length ? "False" : "True", reason: missing.length ? "BackendNotFound" : "ResolvedRefs", ...(missing.length ? { message: `service "${missing[0].name}" not found` } : {}) }] };
+    });
+    if (JSON.stringify(parents) !== JSON.stringify(r.status?.parents)) { r.status = { parents }; save(r); }
+  }
+
+  // Serve a request at a pod IP and port: { res } or { refused }.
+  async function serveAt(p, port, req, from) {
+    const ks = kubelet.get(p.metadata.uid);
+    const c = ks?.containers.find((x) => x.ports.includes(port));
+    if (!ks || !c || ks.stopped || !c.state.running || !c.ct) return { refused: true };
+    const res = await cgiRequest(c.ct, c.argv, req, { serverName: p.status.podIP, serverPort: port, remoteAddr: from });
+    addLogs(c, res.stderr);
+    if (res.failed) addLogs(c, enc.encode(`[kubelet] ${req.method} ${new URL(req.url).pathname}: ${dec.decode(res.body).trim()}\n`));
+    return { res, pod: p };
+  }
+
+  // Wait until the controllers and kubelets are idle (tests, scripts).
+  async function settle(ms = 20_000) {
+    const end = now() + ms;
+    for (;;) {
+      if (timer || dirty) await new Promise((r) => setTimeout(r, 0));
+      if (ops.size) await Promise.race([Promise.allSettled([...ops]), new Promise((r) => setTimeout(r, 200))]);
+      const busy = dirty || timer || ops.size || list("Pod").some((p) => p.metadata.deletionTimestamp) || list("Namespace").some((n) => n.metadata.deletionTimestamp);
+      if (!busy) return true;
+      if (now() > end) return false;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  boot();
+  return {
+    get, list, apply, del, save, event, settle, serveAt, routeParents, isReady, kubelet, KINDS,
+    logs(p, container) {
+      const ks = kubelet.get(p.metadata.uid);
+      const c = ks?.containers.find((x) => !container || x.spec.name === container);
+      return c ? c.logs : null;
+    },
+    container(p, name) { const ks = kubelet.get(p.metadata.uid); return ks?.containers.find((x) => !name || x.spec.name === name) ?? null; },
+    onChange(f) { listeners.add(f); return () => listeners.delete(f); },
+    stop() { clearInterval(tick); clearTimeout(timer); for (const ks of kubelet.values()) ks.stopped = true; },
+    templateHash: (t) => hash(JSON.stringify(t)),
+  };
+}

@@ -100,7 +100,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
   // it with `spawn`, so the others get their turn).
   // Start a task in the core: its run and its files (the disk image
   // `disk`, if any), under the id (slot, generation) the core hands out.
-  function begin(argv, stdin, limits = {}, disk = null) {
+  // `env` (an object, replacing the default environment) and `cwd` (the
+  // task's initial-cwd) are optional.
+  function begin(argv, stdin, limits = {}, disk = null, { env = null, cwd = null } = {}) {
     const parts = argv.map((a) => enc.encode(a));
     const head = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0) + stdin.length);
     const dv = new DataView(head.buffer);
@@ -115,6 +117,18 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     if (id === 0xffffffff) throw new Error("the core is hosting as many tasks as it can");
     const gen = k.p3_begin_gen();
     if (limits.timeMs && !limits.service) k.p3_set_time_limit_ms(limits.timeMs);
+    if (env || cwd) {
+      const kv = Object.entries(env ?? {}).flat().map((x) => enc.encode(String(x)));
+      const tail = cwd ? [enc.encode(cwd)] : [];
+      const parts = [...kv, ...tail];
+      const b = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0));
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, kv.length / 2, true);
+      let o = 4;
+      for (const p of parts) { dv.setUint32(o, p.length, true); b.set(p, o + 4); o += 4 + p.length; }
+      scratchPut(b);
+      k.p3_set_env();
+    }
     if (disk && disk.length) { scratchPut(disk); k.restore(); }
     // Thread 1 is the task's main thread; `storage` is its two context slots
     // (wasi-libc keeps the stack pointer and TLS base there).
@@ -428,8 +442,8 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   // Run one command to completion; nothing else runs meanwhile. A wait for a
   // clock sleeps the thread (fine in Node and in a worker).
-  function exec(argv, stdin = new Uint8Array(), limits = defaults, disk = null) {
-    const c = begin(argv, stdin, limits, disk);
+  function exec(argv, stdin = new Uint8Array(), limits = defaults, disk = null, opts = {}) {
+    const c = begin(argv, stdin, limits, disk, opts);
     let trap = null, ok;
     try {
       const { run, err } = instantiateSync(c);
@@ -466,9 +480,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
 
   // The same, suspendable (JSPI): a task waiting for a clock lets the
   // page (and other tasks) run. Returns a promise.
-  async function spawn(argv, stdin = new Uint8Array(), limits = defaults, disk = null) {
+  async function spawn(argv, stdin = new Uint8Array(), limits = defaults, disk = null, opts = {}) {
     if (typeof WebAssembly.Suspending !== "function") throw new Error("this browser has no WebAssembly JSPI");
-    const c = begin(argv, stdin, limits, disk);
+    const c = begin(argv, stdin, limits, disk, opts);
     let trap = null, ok;
     try {
       const run = await instantiateAll(c, true);

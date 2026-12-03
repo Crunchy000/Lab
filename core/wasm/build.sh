@@ -23,7 +23,7 @@ else
 fi
 p3/compat/build.sh
 p3/prebuilt.sh
-(cd editor && npm ci --no-audit --no-fund -q && npm run -s build)   # web/editor.js
+(cd editor && npm ci --no-audit --no-fund -q && npm run -s build)   # web/editor.js, web/yaml.js
 ls -l web/core.wasm web/*.p3b
 node test/p3.mjs web/core.wasm web/rbox-p3.p3b > /dev/null
 echo "wasm task test (WASI 0.3): PASS"
@@ -31,6 +31,8 @@ node test/compat.mjs web/core.wasm web/rbox-p2.p3b web/rbox-p1.p3b web/compat-p2
 echo "wasm task test (WASI 0.2 and 0.1): PASS"
 node test/prebuilt.mjs web/core.wasm web/python.p3b web/ruby.p3b > /dev/null
 echo "prebuilt python and ruby: PASS"
+node test/kube.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
+echo "kubernetes lab (docker build, registry, kubectl, services, gateway): PASS"
 node test/fuzz-p3.mjs web/core.wasm 20000 > /dev/null
 echo "p3 host fuzz (20000 calls): PASS"
 if [[ "${1:-}" == serve ]]; then

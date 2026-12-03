@@ -39,11 +39,12 @@ export async function makeHost(coreModule, comp) {
   await fresh();
   return {
     // Run one task. Returns { code, stdout, stderr, trapped, disk }.
-    async run(argv, { stdin = new Uint8Array(), disk = null, limits = DEFAULT_LIMITS, jspi = true } = {}) {
+    // `env` and `cwd` (optional) set the task's environment and initial-cwd.
+    async run(argv, { stdin = new Uint8Array(), disk = null, limits = DEFAULT_LIMITS, jspi = true, env = null, cwd = null } = {}) {
       const h = cur;
       let r;
       try {
-        r = jspi && typeof WebAssembly.Suspending === "function" ? await h.p3.spawn(argv, stdin, limits, disk) : h.p3.exec(argv, stdin, limits, disk);
+        r = jspi && typeof WebAssembly.Suspending === "function" ? await h.p3.spawn(argv, stdin, limits, disk, { env, cwd }) : h.p3.exec(argv, stdin, limits, disk, { env, cwd });
       } catch (e) {
         r = { code: 134, stdout: new Uint8Array(), stderr: enc.encode(`the task stopped the core (${e.message})\n`), trapped: true, disk };
       }
