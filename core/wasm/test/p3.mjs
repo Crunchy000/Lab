@@ -72,6 +72,26 @@ check("uname -a", /./);
     ["waitable-set.wait on a non-set handle", () => k.p3_waitable_set_wait(12345, 0)],
   ];
   for (const [what, f] of cases) { f(); report(trapped(), what); }
+  // wasi:random/random comes from the platform's cryptographic generator,
+  // not the insecure stream.
+  {
+    const real = crypto.getRandomValues;
+    crypto.getRandomValues = (a) => a.fill(0xab);
+    const x = BigInt.asUintN(64, k.p3_random_random__get_random_u64());
+    crypto.getRandomValues = real;
+    report(x === 0xababababababababn, "get-random-u64 comes from crypto.getRandomValues", x.toString(16));
+  }
+  // A task whose cabi_realloc calls back into the core is stopped, and the
+  // re-entered call gets nothing of the task's state.
+  {
+    let inner = null;
+    core.guestHost.guest_alloc = () => { inner = k.p3_cli_environment__get_arguments(32); return 64; };
+    k.p3_cli_environment__get_arguments(0);
+    const t = k.p3_trap();
+    const msg = t ? new TextDecoder().decode(new Uint8Array(k.memory.buffer, k.scratch_ptr(), t)) : "";
+    report(/inside cabi_realloc/.test(msg), "a call into the core from inside cabi_realloc stops the task", msg);
+    core.guestHost.guest_alloc = saved.guest_alloc;
+  }
   k.p3_end();
   Object.assign(core.guestHost, saved);
   core.current = cur;

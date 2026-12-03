@@ -16,6 +16,25 @@ extern "C" {
     fn now_ms() -> f64;
     /// Milliseconds since 1970 (`Date.now()`).
     fn wall_ms() -> f64;
+    /// Fill `[ptr, ptr + len)` of our memory from the platform's
+    /// cryptographic generator (`crypto.getRandomValues`).
+    fn random_fill(ptr: *mut u8, len: u32);
+}
+
+/// A `u64` from the platform's cryptographic generator.
+pub fn secure_u64() -> u64 {
+    let mut b = [0u8; 8];
+    unsafe { random_fill(b.as_mut_ptr(), 8) };
+    u64::from_le_bytes(b)
+}
+
+/// `n` bytes from the platform's cryptographic generator.
+pub fn secure_bytes(n: usize) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec![0u8; n];
+    if let Ok(len) = u32::try_from(n) {
+        unsafe { random_fill(v.as_mut_ptr(), len) };
+    }
+    v
 }
 
 pub fn wall_ns() -> u64 {

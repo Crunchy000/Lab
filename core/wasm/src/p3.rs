@@ -203,7 +203,7 @@ impl Run {
             free: Vec::new(),
             streams: Vec::new(),
             futures: Vec::new(),
-            rng: now_us() ^ wall_ns() ^ 0x9e37_79b9_7f4a_7c15,
+            rng: seed(),
             trap: None,
             wake_us: u64::MAX,
             deadline_us: u64::MAX,
@@ -273,7 +273,22 @@ impl Run {
             self.trap("allocation too large");
             return 0;
         };
-        let p = unsafe { guest_alloc(align, len) };
+        // A stopped task (and a call that re-entered from realloc) never
+        // runs task code again.
+        if self.trap.is_some() || unsafe { IN_ALLOC } {
+            return 0;
+        }
+        let p = unsafe {
+            IN_ALLOC = true;
+            REENTERED_CALL = false;
+            let p = guest_alloc(align, len);
+            IN_ALLOC = false;
+            p
+        };
+        if unsafe { REENTERED_CALL } {
+            self.trap("the task called the core from inside cabi_realloc");
+            return 0;
+        }
         if p == 0 && len != 0 {
             self.trap("cabi_realloc failed (or none was given)");
             return 0;
@@ -341,6 +356,7 @@ impl Run {
         }
     }
 
+    /// The `wasi:random/insecure` stream (xorshift). Not for keys.
     fn next_rand(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -349,15 +365,36 @@ impl Run {
     }
 }
 
+/// A seed for the insecure stream, from the secure generator (never 0,
+/// which xorshift would keep).
+fn seed() -> u64 {
+    let x = crate::machine::secure_u64();
+    if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x }
+}
+
 // ------------------------------------------------------------ runs --
 
 static mut RUNS: Vec<Option<Run>> = Vec::new();
 static mut CUR: usize = 0;
 static mut FALLBACK: Option<Run> = None;
+/// Set while the core is inside the task's `cabi_realloc` (`alloc_copy`),
+/// which holds a `&mut` to the task's run. A call into the core from there
+/// is the task's bug (the component model forbids it: `may_leave`); it gets
+/// `REENTERED`, a separate throwaway run, so the core never makes a second
+/// `&mut` to the same run, and the task is stopped once realloc returns.
+static mut IN_ALLOC: bool = false;
+static mut REENTERED_CALL: bool = false;
+static mut REENTERED: Option<Run> = None;
 
 #[allow(static_mut_refs)]
 fn r() -> &'static mut Run {
     unsafe {
+        if IN_ALLOC {
+            REENTERED_CALL = true;
+            let f = REENTERED.get_or_insert_with(|| Run::new(Vec::new(), Vec::new()));
+            f.trap("the task called the core from inside cabi_realloc");
+            return f;
+        }
         match RUNS.get_mut(CUR).and_then(|s| s.as_mut()) {
             Some(run) => {
                 // Every call into the core comes through here: a task past
@@ -424,6 +461,9 @@ pub extern "C" fn p3_switch(id: u32) {
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn p3_end() -> u32 {
+    // A trap thrown inside realloc unwinds past `alloc_copy` without
+    // clearing the flag; the page always ends the task after that.
+    unsafe { IN_ALLOC = false };
     let Some(run) = (unsafe { RUNS.get_mut(CUR).and_then(|s| s.take()) }) else { return 0 };
     let mut v = Vec::new();
     v.extend_from_slice(&run.exit.unwrap_or(0).to_le_bytes());
@@ -1069,10 +1109,12 @@ pub extern "C" fn p3_clocks_system_clock__get_resolution() -> u64 {
     1000
 }
 
-/// Not cryptographic: a xorshift seeded from the clocks, as in WASI 0.1.
+/// `wasi:random/random`: the platform's cryptographic generator
+/// (`crypto.getRandomValues`), as the interface requires.
 #[no_mangle]
 pub extern "C" fn p3_random_random__get_random_u64() -> u64 {
-    r().next_rand()
+    let _ = r();
+    crate::machine::secure_u64()
 }
 
 #[no_mangle]
@@ -1082,12 +1124,7 @@ pub extern "C" fn p3_random_random__get_random_bytes(len: u64, ret: u32) {
         run.trap("get-random-bytes: too many bytes");
         return;
     }
-    let mut v = Vec::with_capacity(len as usize);
-    while v.len() < len as usize {
-        let x = run.next_rand();
-        v.extend_from_slice(&x.to_le_bytes());
-    }
-    v.truncate(len as usize);
+    let v = crate::machine::secure_bytes(len as usize);
     let p = run.alloc_copy(1, &v);
     run.put32(ret, p);
     run.put32(ret.wrapping_add(4), len as u32);

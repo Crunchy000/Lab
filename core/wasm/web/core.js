@@ -65,9 +65,17 @@ export function makeShell(exec, put) {
 export async function loadCore(bytes, t0 = performance.now()) {
   const guestHost = {};
   const nowMs = () => performance.now() - t0;
+  let inst = null;
   const host = {
     now_ms: nowMs,
     wall_ms: () => Date.now(),
+    // wasi:random/random: the platform's cryptographic generator, into the
+    // core's own memory (getRandomValues takes at most 64 KiB a call).
+    random_fill: (ptr, len) => {
+      for (let o = 0; o < len; o += 65536) {
+        crypto.getRandomValues(new Uint8Array(inst.exports.memory.buffer, ptr + o, Math.min(65536, len - o)));
+      }
+    },
     guest_read_into: (...a) => guestHost.guest_read_into(...a),
     guest_write_from: (...a) => guestHost.guest_write_from(...a),
     guest_size: () => guestHost.guest_size(),
@@ -75,6 +83,7 @@ export async function loadCore(bytes, t0 = performance.now()) {
     guest_alloc: (align, size) => guestHost.guest_alloc ? guestHost.guest_alloc(align, size) : 0,
   };
   const { instance } = await WebAssembly.instantiate(bytes, { host });
+  inst = instance;
   // Resolve after `ms` (never, for Infinity).
   const waitFor = (ms) => new Promise((res) => { if (ms !== Infinity) setTimeout(res, Math.max(0, ms)); });
   const sab = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;

@@ -71,9 +71,13 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     new Uint8Array(mem().buffer, dst, len).set(new Uint8Array(k.memory.buffer, src, len));
   };
   core.guestHost.guest_size = () => mem().buffer.byteLength;
+  // While the task's realloc runs, a call from it into the core is refused
+  // (the component model's may_leave rule); the core checks this too.
   core.guestHost.guest_alloc = (align, size) => {
-    const ra = core.current.realloc;
-    return ra ? ra(0, 0, align, size) >>> 0 : 0;
+    const c = core.current, ra = c.realloc;
+    if (!ra) return 0;
+    c.inAlloc = true;
+    try { return ra(0, 0, align, size) >>> 0; } finally { c.inAlloc = false; }
   };
 
   // limits.timeMs: the task's wall-clock limit (checked at each call it makes
@@ -198,6 +202,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     // Every call into the core: select the task, its memory and
     // realloc for this function, call, then trap if the core said so.
     const wrap = (f, fn) => (...a) => {
+      if (c.inAlloc) throw new Error("the task called the core from inside cabi_realloc");
       enter();
       if (f.memory !== undefined && !c.exports.memory) c.exports.memory = item(plan.coreMemories, f.memory);
       c.realloc = f.realloc !== undefined ? func(f.realloc) : null;
