@@ -38,9 +38,33 @@ import json, os, sys, platform
 
 NAME = os.environ.get("APP_NAME", "hello-py")
 POD = os.environ.get("HOSTNAME", "?")
+COLOR = os.environ.get("COLOR", "blue")
+STYLE = """body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #1d2330 }
+main { max-width: 34rem; margin: 3rem auto; padding: 0 1rem }
+.card { background: #fff; border-radius: 14px; padding: 1.5rem 1.75rem; border-top: 8px solid var(--c) }
+h1 { margin: 0 0 .25rem; font-size: 1.6rem } dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem 1rem }
+dt { color: #667 } dd { margin: 0; font-family: ui-monospace, monospace } a { color: var(--c) }
+"""
 
 
-def handle(method, path, query, body):
+def page():
+    # What a browser asks for (Accept: text/html); curl gets plain text.
+    rows = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in [
+        ("pod", POD), ("node", os.environ.get("NODE_NAME", "")),
+        ("python", platform.python_version()), ("color", COLOR)])
+    return (f'<!doctype html><html><head><meta charset="utf-8"><title>{NAME}</title>'
+            f'<link rel="stylesheet" href="/style.css"></head>'
+            f'<body style="--c: {COLOR}"><main><div class="card"><h1>Hello from {NAME}</h1>'
+            f'<p>Served by a Python task on a node of the cluster. Reload to land on another pod.</p>'
+            f'<dl>{rows}</dl><p><a href="/api">/api</a> · <a href="http://hello-rb.lab.test/">hello-rb</a></p>'
+            f'</div></main></body></html>\\n')
+
+
+def handle(method, path, query, body, accept=""):
+    if path == "/style.css":
+        return 200, "text/css", STYLE
+    if path == "/" and "text/html" in accept:
+        return 200, "text/html; charset=utf-8", page()
     if path == "/healthz":
         return 200, "text/plain", "ok\\n"
     if path == "/api":
@@ -56,7 +80,7 @@ def handle(method, path, query, body):
 if "GATEWAY_INTERFACE" in os.environ:
     body = sys.stdin.read() if os.environ.get("CONTENT_LENGTH") else ""
     status, ctype, text = handle(os.environ["REQUEST_METHOD"], os.environ.get("PATH_INFO") or "/",
-                                 os.environ.get("QUERY_STRING", ""), body)
+                                 os.environ.get("QUERY_STRING", ""), body, os.environ.get("HTTP_ACCEPT", ""))
     print(f"Status: {status}\\nContent-Type: {ctype}\\n\\n{text}", end="")
     print(f"{os.environ['REQUEST_METHOD']} {os.environ.get('REQUEST_URI', '/')} {status}", file=sys.stderr)
 else:
@@ -67,7 +91,8 @@ else:
         def go(self):
             u = urlsplit(self.path)
             n = int(self.headers.get("Content-Length") or 0)
-            status, ctype, text = handle(self.command, u.path, u.query, self.rfile.read(n).decode())
+            status, ctype, text = handle(self.command, u.path, u.query, self.rfile.read(n).decode(),
+                                         self.headers.get("Accept", ""))
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.end_headers()
@@ -91,19 +116,38 @@ const APP_RB = `# hello-rb: a tiny web app with no gems and no standard library.
 # Docker it serves HTTP itself with a TCPServer.
 NAME = ENV.fetch("APP_NAME", "hello-rb")
 POD = ENV.fetch("HOSTNAME", "?")
+COLOR = ENV.fetch("COLOR", "red")
+STYLE = <<~CSS
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #faf6f2; color: #2a1d1d }
+  main { max-width: 34rem; margin: 3rem auto; padding: 0 1rem }
+  .card { background: #fff; border-radius: 14px; padding: 1.5rem 1.75rem; border-left: 8px solid var(--c) }
+  h1 { margin: 0 0 .25rem; font-size: 1.6rem } ul { padding-left: 1.2rem } a { color: var(--c) }
+  code { font-family: ui-monospace, monospace }
+CSS
 
-def handle(method, path, query)
+# What a browser asks for (Accept: text/html); curl gets plain text.
+def page
+  items = { "pod" => POD, "node" => ENV.fetch("NODE_NAME", ""), "ruby" => RUBY_VERSION, "color" => COLOR }
+    .map { |k, v| "<li>#{k}: <code>#{v}</code></li>" }.join
+  %(<!doctype html><html><head><meta charset="utf-8"><title>#{NAME}</title>) +
+    %(<link rel="stylesheet" href="/style.css"></head><body style="--c: #{COLOR}"><main><div class="card">) +
+    %(<h1>Hello from #{NAME}</h1><p>Served by a Ruby task on one of the cluster's nodes.</p><ul>#{items}</ul>) +
+    %(<p><a href="/api">/api</a> · <a href="http://hello-py.lab.test/">hello-py</a></p></div></main></body></html>\\n)
+end
+
+def handle(method, path, query, accept = "")
   case path
+  when "/style.css" then [200, "text/css", STYLE]
+  when "/" then accept.include?("text/html") ? [200, "text/html; charset=utf-8", page] : [200, "text/plain", "Hello from #{NAME} on pod #{POD} (Ruby #{RUBY_VERSION})\\n"]
   when "/healthz" then [200, "text/plain", "ok\\n"]
   when "/api"
     [200, "application/json", %({"app":"#{NAME}","pod":"#{POD}","ruby":"#{RUBY_VERSION}","method":"#{method}","query":"#{query}"})]
-  when "/" then [200, "text/plain", "Hello from #{NAME} on pod #{POD} (Ruby #{RUBY_VERSION})\\n"]
   else [404, "text/plain", "#{path}: not found\\n"]
   end
 end
 
 if ENV["GATEWAY_INTERFACE"]
-  status, ctype, text = handle(ENV["REQUEST_METHOD"], ENV["PATH_INFO"].to_s.empty? ? "/" : ENV["PATH_INFO"], ENV["QUERY_STRING"].to_s)
+  status, ctype, text = handle(ENV["REQUEST_METHOD"], ENV["PATH_INFO"].to_s.empty? ? "/" : ENV["PATH_INFO"], ENV["QUERY_STRING"].to_s, ENV["HTTP_ACCEPT"].to_s)
   print "Status: #{status}\\nContent-Type: #{ctype}\\n\\n#{text}"
   $stderr.puts "#{ENV["REQUEST_METHOD"]} #{ENV["REQUEST_URI"]} #{status}"
 else
@@ -113,8 +157,11 @@ else
     c = server.accept
     method, target = c.gets.to_s.split
     path, query = target.to_s.split("?", 2)
-    while (l = c.gets) && l != "\\r\\n"; end
-    status, ctype, text = handle(method, path, query.to_s)
+    accept = ""
+    while (l = c.gets) && l != "\\r\\n"
+      accept = l.split(":", 2)[1].strip if l.downcase.start_with?("accept:")
+    end
+    status, ctype, text = handle(method, path, query.to_s, accept)
     c.print "HTTP/1.1 #{status} X\\r\\nContent-Type: #{ctype}\\r\\nContent-Length: #{text.bytesize}\\r\\nConnection: close\\r\\n\\r\\n#{text}"
     c.close
   end
@@ -199,32 +246,35 @@ spec:
         namespaces:
           from: Same
 ---
+# Each app on its own name, through the one Gateway.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: hello
+  name: hello-py
   namespace: demo
 spec:
   parentRefs:
     - name: lab-gateway
   hostnames:
-    - hello.lab.test
+    - hello-py.lab.test
   rules:
-    - matches:
-        - path:
-            type: PathPrefix
-            value: /rb
-      filters:
-        - type: URLRewrite
-          urlRewrite:
-            path:
-              type: ReplacePrefixMatch
-              replacePrefixMatch: /
-      backendRefs:
-        - name: hello-rb
-          port: 80
     - backendRefs:
         - name: hello-py
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: hello-rb
+  namespace: demo
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames:
+    - hello-rb.lab.test
+  rules:
+    - backendRefs:
+        - name: hello-rb
           port: 80
 `;
 
@@ -240,8 +290,10 @@ Build the images, push them to the lab registry, deploy, and call them:
   kubectl apply -f k8s/manifests
   kubectl get pods -n demo -o wide
   curl http://hello-py.demo/api
-  curl http://hello.lab.test/rb
-  curl -v http://hello.lab.test/
+  curl http://hello-py.lab.test/
+  curl -v http://hello-rb.lab.test/api
+
+Or open http://hello-py.lab.test/ in the Browser tab.
 
 Then try: kubectl scale deploy/hello-py -n demo --replicas=5,
 kubectl logs deploy/hello-py -n demo, kubectl drain lab-worker2,

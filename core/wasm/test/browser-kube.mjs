@@ -22,7 +22,7 @@ const srv = createServer((q, s) => {
 });
 await new Promise((r) => srv.listen(0, r));
 const browser = await chromium.launch();
-const page = await browser.newPage({ viewport: { width: 1320, height: 1500 } });
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
 await page.goto(`http://localhost:${srv.address().port}/`);
@@ -60,8 +60,41 @@ report(new Set(r.out.match(/lab-worker\d?/g)).size === 3, "pods on all three wor
 const pods = new Set();
 for (let i = 0; i < 6; i++) { const x = await cmd("curl -s hello-py.demo/api"); try { pods.add(JSON.parse(x.out).pod); } catch { pods.add("bad: " + x.out + x.err); } }
 report(pods.size === 3 && ![...pods].some((p) => p.startsWith("bad")), "a service spreads requests over its three pods", [...pods].join("\n"));
-r = await cmd("curl -s http://hello.lab.test/rb");
-report(/Hello from hello-rb/.test(r.out), "through the Gateway to Ruby", r.out + r.err);
+r = await cmd("curl -s http://hello-rb.lab.test/");
+report(/Hello from hello-rb/.test(r.out), "through the Gateway to Ruby, on its own hostname", r.out + r.err);
+
+// The browser tab: a page from a pod, in a sandboxed frame.
+await tap("browse hello-py");
+const fr = page.frameLocator(".br-frame");
+await fr.locator("h1").waitFor({ timeout: 30_000 });
+const shown = await lab(() => ({ tab: document.querySelector("#tab-browser").getAttribute("aria-selected"), doc: document.querySelector(".br-frame").srcdoc, sandbox: document.querySelector(".br-frame").getAttribute("sandbox"), st: document.querySelector(".br-st").textContent }));
+const h1 = await fr.locator("h1").textContent();
+const bg = await fr.locator(".card").evaluate((e) => getComputedStyle(e).borderTopWidth);
+report(shown.tab === "true" && h1 === "Hello from hello-py" && bg === "8px" && !/<link/i.test(shown.doc) && /Content-Security-Policy/.test(shown.doc) && shown.sandbox === "allow-scripts allow-forms" && /^200/.test(shown.st),
+  "browse: the Python app's page in the Browser tab, its stylesheet inlined through the lab, CSP and sandbox on", JSON.stringify({ h1, bg, st: shown.st, sandbox: shown.sandbox }));
+const frame = page.frames().find((f) => f !== page.mainFrame());
+const probe = await frame.evaluate(async () => {
+  const out = {};
+  try { out.parent = parent.document ? "reached" : "?"; } catch { out.parent = "blocked"; }
+  try { await fetch("/x"); out.fetch = "reached"; } catch { out.fetch = "blocked"; }
+  try { localStorage.length; out.storage = "reached"; } catch { out.storage = "blocked"; }
+  out.origin = origin;
+  return out;
+});
+report(probe.parent === "blocked" && probe.fetch === "blocked" && probe.storage === "blocked" && probe.origin === "null", "the page cannot reach the demo page, its storage or the network", JSON.stringify(probe));
+await fr.locator('a[href*="hello-rb"]').click();
+await page.waitForFunction(() => /hello-rb\.lab\.test/.test(document.querySelector(".br-url input").value) && /^200/.test(document.querySelector(".br-st").textContent), null, { timeout: 30_000 });
+report(await fr.locator("h1").textContent() === "Hello from hello-rb", "a link in the page goes through the lab to the Ruby app");
+await page.locator(".br-b[data-a=back]").click();
+await page.waitForFunction(() => /hello-py/.test(document.querySelector(".br-url input").value), null, { timeout: 30_000 });
+await fr.locator("h1", { hasText: "hello-py" }).waitFor({ timeout: 30_000 });
+report(true, "back");
+const leave = page.frames().find((f) => f !== page.mainFrame());
+await leave.evaluate((u) => { location.href = u; }, `http://localhost:${srv.address().port}/index.html`).catch(() => {});
+await page.waitForFunction(() => /blocked/.test(document.querySelector(".br-st").textContent), null, { timeout: 10_000 }).catch(() => {});
+const after = await lab(() => document.querySelector(".br-st").textContent);
+report(/blocked/.test(after) && await fr.locator("h2").textContent() === "Blocked", "a script that navigates the frame out of the lab is put back", after);
+await lab(() => window.__demo.showTab("cluster"));
 
 // A process pod: one long task in its own worker; delete stops it.
 await cmd("kubectl run ticker --image=python -n demo -- python -c 'import time\nwhile True: time.sleep(1)'");
@@ -75,9 +108,12 @@ report(!/ticker/.test(r.out), "kubectl delete stops it (its worker is terminated
 
 // The view.
 await page.waitForTimeout(300);
+const routeLinks = await lab(() => [...document.querySelectorAll("#kv-gw a[data-open]")].map((a) => a.dataset.open).join(" "));
+report(/hello-py\.lab\.test/.test(routeLinks) && /hello-rb\.lab\.test/.test(routeLinks), "route hostnames in the cluster view open in the browser", routeLinks);
 const view = await lab(() => ({ chips: document.querySelectorAll(".kv-pod").length, deps: document.querySelectorAll("#kv-deploy tbody tr").length, svcs: document.querySelector("#kv-svc").textContent, gw: document.querySelector("#kv-gw").textContent, reg: document.querySelector("#kv-reg").textContent }));
 report(view.chips === 5 && view.deps === 2 && /hello-py/.test(view.svcs) && /lab-gateway/.test(view.gw) && /accepted/.test(view.gw) && /hello-rb/.test(view.reg), "the cluster view: 5 pods, 2 deployments, services, gateway, registry", JSON.stringify(view));
 await page.waitForTimeout(200);
+await page.locator("#tab-logs").click();
 const logs = await lab(() => document.querySelector("#kv-log").textContent);
 const onePod = await lab(() => [...document.querySelectorAll("#kv-logpod option")].map((o) => o.value).find((v) => v.includes("hello-rb")));
 await page.selectOption("#kv-logpod", onePod);
@@ -85,6 +121,7 @@ await page.waitForTimeout(100);
 const oneLog = await lab(() => document.querySelector("#kv-log").textContent);
 report(/hello-py-\S+ GET \/api 200/.test(logs) && /GET \/healthz 200/.test(oneLog) && !/hello-py/.test(oneLog), "the log pane: every pod's lines, and one pod's from the dropdown", logs.slice(-300) + "\n---\n" + oneLog.slice(-300));
 await page.selectOption("#kv-logpod", "");
+await page.locator("#tab-cluster").click();
 await page.selectOption("#kv-ns", "kube-system");
 const sys = await lab(() => document.querySelectorAll(".kv-pod").length);
 await page.selectOption("#kv-ns", "demo");
@@ -96,8 +133,16 @@ const r3 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=6
 report(r.code === 0 && r3.code === 0 && before === 5, "tap delete pod: its deployment replaces it", r.out + r3.out);
 await tap("get pods");
 if (process.argv[2]) {
-  await page.locator(".kube").scrollIntoViewIfNeeded();
-  await page.screenshot({ path: process.argv[2], fullPage: true });
+  await page.screenshot({ path: process.argv[2] });
+  await page.locator("#tab-browser").click();
+  await lab(() => window.__demo.browser.open("http://hello-py.lab.test/"));
+  await page.waitForTimeout(300);
+  await page.locator("#tab-logs").click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-browser.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-phone.png"), fullPage: true });
 }
 report(!errors.length, "no page errors", errors.join("\n"));
 console.log(`${((Date.now() - t0) / 1000).toFixed(1)} s`);

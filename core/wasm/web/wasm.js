@@ -11,6 +11,7 @@ import { workerNode } from "./kube/node.js";
 import { makeLab } from "./kube/cli.js";
 import { diskIo, SAMPLE_FILES, SAMPLE_DIRS } from "./kube/samples.js";
 import { makeClusterView } from "./kube/view.js";
+import { makeBrowser } from "./kube/browser.js";
 import { WORKERS } from "./kube/cluster.js";
 
 const st = (id, html) => { const e = document.getElementById(id); e.replaceChildren(); e.append(...html); };
@@ -39,7 +40,8 @@ kubernetes lab (k8s/README.txt has a walkthrough):
   three worker nodes, each a core in its own Web Worker; a server container
   runs its command once per request (CGI), a process container as one task.
 shell: pipes (a | b), redirects (< > >>), 'quotes', ';', history (up/down).
-built in: help, clear, edit FILE (opens FILE in the editor below).
+built in: help, clear, edit FILE (opens FILE in the Editor tab),
+  browse URL (opens a page served in the cluster in the Browser tab).
 editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
   runs it here: .py with python, .rb with ruby, .sh line by line.
 `;
@@ -47,19 +49,87 @@ editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
 // command into the terminal and runs it. A function is resolved at tap time.
 const firstPod = () => window.__lab?.cluster.list("Pod", "demo").find((p) => !p.metadata.deletionTimestamp)?.metadata.name;
 const CMDS = [
+  { step: "1. Build and push", text: "docker build each app from its Dockerfile (FROM python, FROM ruby) and push it to the lab registry." },
   ["docker build -t registry.lab/hello-py:v1 k8s/hello-py; docker push registry.lab/hello-py:v1; docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1", "build", "build both apps, push to the registry"],
+  { step: "2. Deploy", text: "A namespace, two deployments with services, and a Gateway with a route per app. Watch the Cluster tab." },
   ["kubectl apply -f k8s/manifests", "kubectl apply", "namespace, deployments, services, gateway"],
   ["kubectl get pods -n demo -o wide", "get pods", "pods, their IPs and nodes"],
+  { step: "3. Open the apps", text: "Each app has its own name on the gateway. Reload to land on another pod." },
+  ["browse http://hello-py.lab.test/", "browse hello-py", "the Python app in the Browser tab"],
+  ["browse http://hello-rb.lab.test/", "browse hello-rb", "the Ruby app in the Browser tab"],
+  ["curl -s http://hello-py.demo/api", "curl api", "the Python app's JSON, by service name"],
+  ["kubectl logs deploy/hello-py -n demo", "get log", "the Python app's log (or the Logs tab)"],
+  { step: "4. Look around" },
   ["kubectl get svc -n demo", "get svc", "services and cluster IPs"],
   ["kubectl get gateway,httproute -n demo", "get gw", "the gateway and its routes"],
   ["kubectl get deployment -n demo", "get deployment", "ready replicas"],
   ["kubectl get nodes -o wide", "get nodes", "three workers, each a core"],
-  ["kubectl logs deploy/hello-py -n demo", "get log", "the Python app's log"],
+  { step: "5. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
   [() => (firstPod() ? `kubectl delete pod ${firstPod()} -n demo` : "kubectl get pods -n demo"), "delete pod", "the deployment replaces it"],
   ["kubectl delete namespace demo", "delete namespace", "remove everything in demo"],
 ];
 // Interpreters: argv[0] -> bundle and the arguments it always gets.
 const PROGRAMS = { python: { file: "python.p3b" }, ruby: { file: "ruby.p3b", args: ["--disable-gems"] } };
+
+// The layout: a main pane (Editor, Cluster, Browser) over a bottom pane
+// (Terminal, Logs), with the tutorial beside them; on a narrow screen they
+// stack. Each pane remembers its tab in this browser.
+const GROUPS = { main: ["editor", "cluster", "browser"], bottom: ["terminal", "logs"] };
+const BADGES = { editor: "files on the verified store", cluster: "pods = tasks on the core", browser: "pages from pods, sandboxed", terminal: "WASI 0.3 → verified core", logs: "kubectl logs, live" };
+const groupOf = (name) => Object.keys(GROUPS).find((g) => GROUPS[g].includes(name));
+const cur = { main: "editor", bottom: "terminal" };
+const dot = (name, on) => { const d = document.querySelector(`#tab-${name} .dot`); if (d) d.hidden = !on; };
+function showTab(name, focus = false, scroll = true) {
+  const g = groupOf(name);
+  if (!g) return;
+  cur[g] = name;
+  for (const t of GROUPS[g]) {
+    const b = document.getElementById("tab-" + t), on = t === name;
+    b.setAttribute("aria-selected", String(on));
+    b.tabIndex = on ? 0 : -1;
+    document.getElementById("pane-" + t).hidden = !on;
+    if (on && focus) b.focus();
+  }
+  dot(name, false);
+  document.getElementById("badge-" + g).textContent = BADGES[name];
+  try { localStorage.setItem("tab-" + g, name); } catch {}
+  const w = document.getElementById("pane-" + name).closest(".win").getBoundingClientRect();
+  if (scroll && (w.top < 0 || w.top > innerHeight - 120)) document.getElementById("pane-" + name).closest(".win").scrollIntoView({ block: "start", behavior: "smooth" });
+}
+for (const list of document.querySelectorAll(".wtabs")) {
+  list.addEventListener("click", (e) => { const b = e.target.closest("[role=tab]"); if (b) showTab(b.id.slice(4)); });
+  list.addEventListener("keydown", (e) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    const names = [...list.querySelectorAll("[role=tab]")].map((b) => b.id.slice(4));
+    const g = groupOf(names[0]);
+    if (d) { e.preventDefault(); showTab(names[(names.indexOf(cur[g]) + d + names.length) % names.length], true); }
+  });
+}
+for (const g of Object.keys(GROUPS)) { try { const t = localStorage.getItem("tab-" + g); if (t && t !== cur[g]) showTab(t, false, false); } catch {} }
+// The splitter between the main and bottom panes (desktop layout): drag, or
+// arrow keys; the main pane's share of the height is remembered.
+{
+  const ide = document.querySelector(".ide"), split = document.querySelector(".ide-split");
+  const set = (f) => { f = Math.min(0.8, Math.max(0.25, f)); ide.style.setProperty("--split", f.toFixed(3)); ide.style.setProperty("--main", f.toFixed(3) + "fr"); ide.style.setProperty("--bottom", (1 - f).toFixed(3) + "fr"); try { localStorage.setItem("split", f); } catch {} };
+  try { const f = +localStorage.getItem("split"); if (f) set(f); } catch {}
+  const frac = () => +getComputedStyle(ide).getPropertyValue("--split") || 0.6;
+  split.addEventListener("pointerdown", (e) => {
+    const main = document.querySelector(".ide-main").getBoundingClientRect(), bottom = document.querySelector(".ide-bottom").getBoundingClientRect();
+    const total = bottom.bottom - main.top;
+    split.setPointerCapture(e.pointerId);
+    const move = (m) => set((m.clientY - main.top) / total);
+    split.addEventListener("pointermove", move);
+    split.addEventListener("pointerup", () => split.removeEventListener("pointermove", move), { once: true });
+  });
+  split.addEventListener("keydown", (e) => { const d = { ArrowUp: -0.05, ArrowDown: 0.05 }[e.key]; if (d) { e.preventDefault(); set(frac() + d); } });
+}
+let browser = null;
+async function browse(url) {
+  if (!browser) { con.write("browse: the cluster has not started yet\r\n"); return; }
+  if (!url) { con.write("usage: browse URL   (for example browse http://hello-py.lab.test/)\r\n"); return; }
+  showTab("browser");
+  await browser.open(url);
+}
 
 const termEl = document.getElementById("term");
 let line = "", ready = false;
@@ -102,6 +172,7 @@ async function runLine(l) {
   if (t === "help") con.write(nl(HELP));
   else if (t === "clear") con.clear();
   else if (/^edit(\s|$)/.test(t)) await editFile(t.slice(4).trim());
+  else if (/^browse(\s|$)/.test(t)) await browse(t.slice(6).trim());
   else if (t) {
     for (const part of splitSemis(t)) {
       const t0 = performance.now();
@@ -144,6 +215,7 @@ function key(s) {
 // Type a command into the terminal and run it, as if typed.
 function typeCmd(cmd, focus = true) {
   if (!ready || busy) return;
+  if (cur.bottom !== "terminal") showTab("terminal", false, false);
   con.write("\b \b".repeat(line.length));
   line = cmd; con.write(cmd); key("\r");
   if (focus) con.focus();
@@ -240,7 +312,7 @@ async function editFile(f) {
   ed.set(text, langOf(f));
   edDirty = false;
   edStatus(r.code ? `new file ${f}` : `opened ${f} · ${text.length} bytes`);
-  document.getElementById("ed").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  showTab("editor");
 }
 import("./editor.js").then(({ makeEditor }) => {
   ed = makeEditor(document.getElementById("ed"), {
@@ -327,7 +399,11 @@ try {
     for (const [p, c] of Object.entries(SAMPLE_FILES)) await sh.put(p, new TextEncoder().encode(c));
     saved = sh.disk; diskPut(saved ?? new Uint8Array());
   }
-  makeClusterView(document.getElementById("kube"), lab, { run: (c) => typeCmd(c) });
+  browser = makeBrowser(document.getElementById("browser"), lab);
+  makeClusterView(document.getElementById("kube"), lab, { run: (c) => typeCmd(c), open: (u) => { showTab("browser"); browser.open(u); }, logsRoot: document.getElementById("logs") });
+  // A dot on the Cluster and Logs tabs when they change while hidden.
+  lab.cluster.onChange(() => { if (cur.main !== "cluster") dot("cluster", true); });
+  lab.cluster.onLog(() => { if (cur.bottom !== "logs") dot("logs", true); });
   window.__lab = lab;
   ready = true;
   const ms = (performance.now() - t0).toFixed(0);
@@ -340,4 +416,4 @@ try {
   st("st-main", [b("failed"), tx(" · " + e.message)]);
   con.write(`\r\n\x1b[31mcould not start: ${e.message}\x1b[0m\r\n`);
 }
-window.__demo = { key, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; }, get dirty() { return edDirty; } };
+window.__demo = { key, showTab, get browser() { return browser; }, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; }, get dirty() { return edDirty; } };

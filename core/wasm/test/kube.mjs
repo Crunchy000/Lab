@@ -57,7 +57,7 @@ report(r.code !== 0 && /no such file/.test(r.err), "docker build without a Docke
 
 // Deploy before pushing: ErrImagePull.
 r = await run("kubectl apply -f k8s/manifests");
-report(r.code === 0 && /namespace\/demo created/.test(r.out) && /deployment\.apps\/hello-py created/.test(r.out) && /httproute\.gateway\.networking\.k8s\.io\/hello created/.test(r.out), "kubectl apply -f DIR (multi-document YAML)", r.out + r.err);
+report(r.code === 0 && /namespace\/demo created/.test(r.out) && /deployment\.apps\/hello-py created/.test(r.out) && /httproute\.gateway\.networking\.k8s\.io\/hello-rb created/.test(r.out), "kubectl apply -f DIR (multi-document YAML)", r.out + r.err);
 await lab.cluster.settle(3000);
 r = await run("kubectl get pods -n demo");
 report(/ErrImagePull|ImagePullBackOff/.test(r.out), "pods of an image not in the registry: ErrImagePull", r.out);
@@ -85,12 +85,20 @@ for (let i = 0; i < 6; i++) pods.add(JSON.parse((await run("curl -s hello-py.dem
 report(pods.size === 3, "the service spreads requests over the 3 endpoints", [...pods].join(" "));
 r = await run("curl -s -X POST -d name=lab http://hello-py.demo/api");
 report(JSON.parse(r.out || "{}").body === "name=lab" && JSON.parse(r.out).method === "POST", "POST with a body (stdin of the task)", r.out + r.err);
-r = await run("curl -i http://hello.lab.test/rb");
-report(/^HTTP\/1\.1 200 OK/.test(r.out) && /Ruby 3\.4/.test(r.out), "through the Gateway: HTTPRoute hostname, /rb rewritten to / on the Ruby service", r.out + r.err);
-r = await run("curl -s http://hello.lab.test/healthz");
-report(r.out === "ok\n", "the Gateway's default rule goes to hello-py", r.out + r.err);
-r = await run("curl -s -o /dev/null -w %{http_code} http://hello.lab.test/missing");
+r = await run("curl -i http://hello-rb.lab.test/");
+report(/^HTTP\/1\.1 200 OK/.test(r.out) && /Ruby 3\.4/.test(r.out), "through the Gateway: the Ruby app on its own hostname", r.out + r.err);
+r = await run("curl -s http://hello-py.lab.test/healthz");
+report(r.out === "ok\n", "the Python app on its own hostname", r.out + r.err);
+r = await run("curl -s -o /dev/null -w %{http_code} http://hello-py.lab.test/missing");
 report(r.out === "404", "the app's own 404 through the gateway", r.out + r.err);
+r = await run("curl -s -H 'Accept: text/html' http://hello-rb.lab.test/");
+const css = await run("curl -s http://hello-py.lab.test/style.css");
+report(/^<!doctype html>/.test(r.out) && /<h1>Hello from hello-rb<\/h1>/.test(r.out) && /href="\/style\.css"/.test(r.out) && /\.card/.test(css.out), "a browser's Accept: text/html gets an HTML page, with its stylesheet", r.out + r.err + css.out);
+await sh.put("k8s/rewrite.yaml", enc.encode("apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: legacy\n  namespace: demo\nspec:\n  parentRefs:\n    - name: lab-gateway\n  hostnames: [legacy.lab.test]\n  rules:\n    - matches:\n        - path: {type: PathPrefix, value: /rb}\n      filters:\n        - type: URLRewrite\n          urlRewrite:\n            path: {type: ReplacePrefixMatch, replacePrefixMatch: /}\n      backendRefs:\n        - name: hello-rb\n          port: 80\n"));
+await run("kubectl apply -f k8s/rewrite.yaml");
+await lab.cluster.settle();
+r = await run("curl -s http://legacy.lab.test/rb/api");
+report(/"ruby":"3\.4/.test(r.out), "an HTTPRoute URLRewrite: /rb/api rewritten to /api on the Ruby service", r.out + r.err);
 const podIp = lab.cluster.list("Pod", "demo").find((p) => p.metadata.name.startsWith("hello-rb")).status.podIP;
 r = await run(`curl -s http://${podIp}:8080/api`);
 report(/"ruby":"3\.4/.test(r.out), "curl a pod IP and container port", r.out + r.err);
@@ -113,7 +121,7 @@ r = await run("kubectl scale deploy/hello-py -n demo --replicas=1");
 await lab.cluster.settle();
 r = await run("kubectl get deploy hello-py -n demo");
 report(/hello-py\s+1\/1/.test(r.out), "kubectl scale down to 1", r.out + r.err);
-await sh.put("k8s/hello-py/app.py", enc.encode(SAMPLE_FILES["k8s/hello-py/app.py"].replace("Hello from", "Howdy from")));
+await sh.put("k8s/hello-py/app.py", enc.encode(SAMPLE_FILES["k8s/hello-py/app.py"].replaceAll("Hello from", "Howdy from")));
 await run("docker build -t registry.lab/hello-py:v2 k8s/hello-py");
 await run("docker push registry.lab/hello-py:v2");
 r = await run("kubectl set image deployment/hello-py web=registry.lab/hello-py:v2 -n demo");

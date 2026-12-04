@@ -10,14 +10,14 @@
 html,body{margin:0}
 body{background:var(--bg);color:var(--ink);font:16px/1.55 Geist,system-ui,sans-serif;overflow-x:clip}
 a{color:inherit}
-.band{padding-block:clamp(20px,3vw,40px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));max-width:1320px;margin:0 auto}
+.band{padding-block:clamp(20px,3vw,40px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));max-width:1600px;margin:0 auto}
 .top{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:6px}
 .crumb{font-size:14px;color:var(--muted)}
 .crumb a{color:var(--ink);text-decoration-color:var(--accent);text-underline-offset:3px}
 h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacing:-.02em;margin:0 0 8px}
 .lede{color:var(--muted);max-width:70ch;margin:0 0 22px}
-.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:22px;align-items:start}
-@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+.grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:22px;align-items:start}
+@media(max-width:1100px){.grid{grid-template-columns:minmax(0,1fr)}.side{order:-1}}
 
 /* the window */
 .win{background:var(--win);border-radius:12px;border:1px solid #000;box-shadow:0 1px 0 rgba(255,255,255,.06) inset,0 18px 40px -18px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.25);overflow:hidden;display:flex;flex-direction:column}
@@ -75,14 +75,38 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .edbtns button{font:500 13px Geist,sans-serif;color:#e6e7e9;background:#2a2d31;border:1px solid #3a3d42;border-radius:6px;padding:5px 12px;min-height:32px;cursor:pointer}
 .edbtns button:hover,.edbtns button:focus-visible{border-color:var(--accent);outline:none}
 .edbtns .run{background:var(--accent);border-color:var(--accent);color:#fff}
-.edbody{height:280px;background:#282c34}
+.edbody{flex:1;min-height:0;background:#282c34}
 .edbody .cm-editor{height:100%}
 .statusbar code{font:inherit;color:#c9ccd1}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-@media(max-width:600px){.edbody{height:240px}.fname label{max-width:none}.edbar.titlebar{display:flex;flex-wrap:wrap}.edbar .fname{flex:1 1 100%;order:2}.edbar .edbtns{margin-left:auto}.edbar .lights{display:none}.edbar{grid-template-columns:minmax(0,1fr) auto}}
+@media(max-width:600px){.pane{height:auto;min-height:480px}#pane-editor .edbody{min-height:300px}.br-frame{min-height:420px}.wbar .lights{display:none}.wbar{grid-template-columns:minmax(0,1fr)}.fname label{max-width:none}.edbar{flex-wrap:wrap}.edbar .fname{flex:1 1 100%;order:2}.edbar .edbtns{margin-left:auto}.edbar .lights{display:none}.edbar{grid-template-columns:minmax(0,1fr) auto}}
 
-/* the cluster view: a third window, full width under the others */
-.kube{margin-top:22px}
+/* the workspace: one window, tabs for the editor, the browser and the cluster */
+.wbar{grid-template-columns:auto minmax(0,1fr) auto}
+.wtabs{display:flex;gap:4px;justify-content:center;flex-wrap:wrap}
+.wtabs button{font:500 13px Geist,sans-serif;color:#9a9da2;background:none;border:1px solid transparent;border-radius:6px;padding:4px 14px;min-height:30px;cursor:pointer;position:relative}
+.wtabs button:hover{color:#fff}
+.wtabs button[aria-selected=true]{color:#fff;background:#0f1012;border-color:#3a3d42}
+.wtabs button:focus-visible{outline:none;border-color:var(--accent)}
+.wtabs .dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.pane{display:flex;flex-direction:column;height:clamp(460px,72vh,720px)}
+.pane[hidden]{display:none}
+.toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;background:#15171a;border-bottom:1px solid #000}
+.toolbar .fname{flex:1}
+#pane-cluster .kv{flex:1;min-height:0;overflow:auto}
+/* the browser */
+.br{flex:1;min-height:0;display:flex;flex-direction:column}
+.br-bar{display:flex;gap:6px;align-items:center;padding:8px 12px;background:#15171a;border-bottom:1px solid #000}
+.br-b,.br-go{font:500 14px Geist,sans-serif;color:#e6e7e9;background:#2a2d31;border:1px solid #3a3d42;border-radius:6px;min-width:32px;min-height:32px;padding:0 8px;cursor:pointer}
+.br-go{background:var(--accent);border-color:var(--accent);color:#fff;padding:0 14px}
+.br-b:hover,.br-b:focus-visible,.br-go:focus-visible{border-color:var(--accent);outline:none}
+.br-url{flex:1;min-width:0}
+.br-url input{width:100%;min-height:32px;font:500 13px "Geist Mono",monospace;color:#fff;background:#0f1012;border:1px solid #2c2f33;border-radius:16px;padding:5px 12px}
+.br-url input:focus-visible{outline:none;border-color:var(--accent)}
+.br-frame{flex:1;min-height:0;width:100%;border:0;background:#fff;color-scheme:light}
+.br-st{font:12px "Geist Mono",monospace;color:#8d9096;padding:4px 12px;background:#15171a;border-top:1px solid #000;min-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* the cluster view */
 .kv{padding:12px;color:#d7d9dc;font-size:13px;display:flex;flex-direction:column;gap:12px}
 .kv-bar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
 .kv-bar label{font:500 13px Geist,sans-serif;color:#c9ccd1;display:flex;gap:8px;align-items:center}
@@ -126,3 +150,42 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 #kv-log{margin:0;height:220px;overflow:auto;background:#0c0d0e;border:1px solid #1f2125;border-radius:6px;padding:8px;font:12px/1.45 "Geist Mono",monospace;color:#d7d9dc;white-space:pre-wrap;overflow-wrap:anywhere}
 #kv-log .t{color:#6c6f74}#kv-log .p{color:#7aa2ff}#kv-log .k{color:#e5b94a}
 #kv-log:focus-visible{outline:none;border-color:var(--accent)}
+
+/* the IDE layout: the tutorial on the left; the main pane (Editor, Cluster,
+   Browser) over the bottom pane (Terminal, Logs), with a splitter. Below
+   1100px everything stacks, each pane still tabbed. */
+.ide{padding:16px max(16px,env(safe-area-inset-right,0px)) 12px max(16px,env(safe-area-inset-left,0px));display:grid;gap:12px;grid-template-columns:minmax(0,1fr);grid-template-areas:"top" "main" "bottom" "side" "foot"}
+.ide-top{grid-area:top;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+.ide-top h1{font-size:clamp(20px,2.2vw,26px);margin:0}
+.ide-side{grid-area:side;display:flex;flex-direction:column;gap:12px}
+.ide-main{grid-area:main}.ide-bottom{grid-area:bottom}.ide .foot{grid-area:foot;margin:0}
+.ide-split{grid-area:split;display:none}
+.ide .pane{height:clamp(440px,70vh,680px)}
+.ide #pane-terminal,.ide #pane-logs{height:440px}
+.ide .body{flex:1;min-height:0;padding:8px 10px}
+.ide #term{min-height:0;height:100%}
+.ide-side .panel h2{font-size:15px}
+.ide-side details summary{font-weight:600;font-size:15px;cursor:pointer}
+.ide-side details[open] summary{margin-bottom:8px}
+.ide-side details p{font-size:14px;color:var(--muted);margin:0}
+.help{margin:0;padding-left:18px;font-size:14px;color:var(--muted);display:flex;flex-direction:column;gap:6px}
+.help code,.ide-side p code{font:13px "Geist Mono",monospace;color:var(--ink)}
+.cmds h3{font:600 13px Geist,sans-serif;margin:10px 0 0;color:var(--ink)}
+.cmds h3:first-child{margin-top:0}
+.cmds p{grid-column:1/-1;margin:-4px 0 2px;font-size:13px;color:var(--muted)}
+.cmds button{min-height:40px;padding:6px 9px;font-size:13px}
+.kv-logpane{flex:1;min-height:0;display:flex}
+.kv-logpane .kv-logs{flex:1;display:flex;flex-direction:column;border:0;background:none;padding:0}
+.kv-logpane #kv-log{flex:1;height:auto;min-height:0}
+@media(min-width:1100px){
+  .ide{height:100dvh;min-height:720px;gap:0 14px;grid-template-columns:minmax(280px,330px) minmax(0,1fr);grid-template-rows:auto minmax(0,var(--main,3fr)) 10px minmax(0,var(--bottom,2fr)) auto;grid-template-areas:"top top" "side main" "side split" "side bottom" "foot foot"}
+  .ide-top{padding-bottom:10px}
+  .ide-side{overflow:auto;padding-right:2px}
+  .ide-main,.ide-bottom{min-height:0}
+  .ide .pane,.ide #pane-terminal,.ide #pane-logs{height:auto;flex:1;min-height:0}
+  .ide-split{display:block;cursor:row-resize;position:relative;touch-action:none}
+  .ide-split::after{content:"";position:absolute;left:50%;top:3px;width:48px;height:4px;margin-left:-24px;border-radius:2px;background:var(--edge)}
+  .ide-split:hover::after,.ide-split:focus-visible::after{background:var(--accent)}
+  .ide-split:focus-visible{outline:none}
+  .ide .foot{padding-top:8px}
+}
