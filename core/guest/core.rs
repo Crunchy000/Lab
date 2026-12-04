@@ -39,6 +39,12 @@
 
 extern crate alloc;
 
+#[path = "../src/bundle.rs"]
+pub mod bundle;
+#[path = "../src/lms.rs"]
+pub mod lms;
+#[path = "../src/sha256.rs"]
+pub mod sha256;
 #[path = "../src/chunks.rs"]
 pub mod chunks;
 #[path = "../src/threads.rs"]
@@ -102,6 +108,21 @@ const APP_IMAGE: usize = 0x4700_0000;
 /// Process `k`'s image is at `APP_IMAGE + k * APP_IMAGE_STRIDE`.
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
 const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
+
+/// The public half of the release key (an HSS/LMS key): the only key whose
+/// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
+/// names (guest/build.rs); without it the core runs no bundles at all.
+const RELEASE_KEY: Option<[u8; bundle::KEY]> = include!(concat!(env!("OUT_DIR"), "/release_key.rs"));
+
+/// The most a signed bundle may ask for. A manifest over these is refused
+/// even when the signature is good.
+const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
+    max_heap_kib: 64 * 1024,
+    max_payload: APP_IMAGE_MAX as u32 - 4096,
+    port_lo: 1,
+    port_hi: 65535,
+};
+
 /// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
 const CMDLINE: usize = 0x46ff_0000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
@@ -525,6 +546,9 @@ struct Image {
     phnum: u64,
     image_end: u64,
     segs: Vec<Seg>,
+    /// Set when the image came in a signed bundle: what its manifest grants
+    /// (heap and ports), in place of the unsigned command line's.
+    grant: Option<bundle::Admitted>,
     /// Each page's final permission: each segment's pages as its flags say
     /// (a page two segments share gets the union), everything else unmapped.
     want: Vec<u8>,
@@ -551,11 +575,11 @@ fn cmd_word(k: usize, name: &str) -> Option<String> {
     text.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
 
-/// Is there an ELF image staged for process `k`?
+/// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 5) };
-    img.starts_with(b"\x7fELF\x02")
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 8) };
+    img.starts_with(b"\x7fELF\x02") || img == bundle::MAGIC
 }
 
 fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
@@ -565,8 +589,23 @@ fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
 /// Parse and check process `k`'s staged image.
 fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
+    let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
     let bad = |what: &str| format!("process {k}: {what}");
+    // A signed bundle: the verified check (`bundle::admit`) decides, and
+    // only the payload it vouches for is parsed as the ELF.
+    let (img, grant) = if slot.starts_with(&bundle::MAGIC) {
+        let Some(key) = RELEASE_KEY else { return Err(bad("bundle refused: this core has no release key")) };
+        match bundle::admit(slot, &key, BUNDLE_LIMITS) {
+            Ok(a) => {
+                println!("ok    bundle: process {k}: HSS/LMS signature valid for the release key; version {}, heap {} KiB, ports {:?}, {} bytes", a.version, a.heap_kib, a.ports, a.payload_len);
+                let img = slot.get(a.payload_at..a.payload_at.saturating_add(a.payload_len)).ok_or_else(|| bad("bundle payload outside its slot"))?;
+                (img, Some(a))
+            }
+            Err(why) => return Err(bad(&format!("bundle refused: {why:?}"))),
+        }
+    } else {
+        (slot, None)
+    };
     let u16_at = |o: usize| le::<2>(img, o).map(|b| u16::from_le_bytes(b) as usize).ok_or_else(|| bad("truncated ELF header"));
     let u32_at = |o: usize| le::<4>(img, o).map(u32::from_le_bytes).ok_or_else(|| bad("truncated program header"));
     let u64_at = |o: usize| le::<8>(img, o).map(u64::from_le_bytes).ok_or_else(|| bad("truncated program header"));
@@ -587,7 +626,7 @@ fn parse_image(k: usize) -> Result<Image, String> {
         let flags = u32_at(p.saturating_add(4))?;
         let (off, vaddr) = (u64_at(p.saturating_add(8))?, u64_at(p.saturating_add(16))?);
         let (filesz, memsz) = (u64_at(p.saturating_add(32))?, u64_at(p.saturating_add(40))?);
-        if !off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64) || filesz > memsz {
+        if !off.checked_add(filesz).is_some_and(|e| e <= img.len() as u64) || filesz > memsz {
             return Err(bad("segment outside the image"));
         }
         let end = match vaddr.checked_add(memsz) {
@@ -618,7 +657,7 @@ fn parse_image(k: usize) -> Result<Image, String> {
         }
         segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
     }
-    Ok(Image { img, entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end, segs, want })
+    Ok(Image { img, entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end, segs, grant, want })
 }
 
 /// Process `k`'s argv and, if given, the TCP ports it may bind
@@ -695,7 +734,10 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     install(k, 0, mmu::PAGES);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
-    let (args, ports) = cmdline(k);
+    let (args, mut ports) = cmdline(k);
+    if let Some(g) = &im.grant {
+        ports = Some(g.ports.clone()); // the signed manifest, not the command line
+    }
     let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
@@ -1466,9 +1508,15 @@ extern "C" fn guest_main() -> ! {
         fatal("the heap is too small to give each container its share");
     }
     for k in 0..nproc {
-        if let Some(kib) = heap_kib(k) {
+        let (kib, from) = match images.get(k).and_then(|im| im.grant.as_ref()) {
+            Some(g) => (Some(g.heap_kib as usize), "signed manifest"),
+            None => (heap_kib(k), "heap="),
+        };
+        if let Some(kib) = kib {
             if rt::limit(k, kib.saturating_mul(1024)) {
-                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (heap=)");
+                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap ({from})");
+            } else {
+                println!("core: process {k}: {kib} KiB ({from}) is more than its share; it keeps its share");
             }
         }
     }

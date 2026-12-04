@@ -64,6 +64,7 @@ def audit():
 
 
 def main():
+    only = os.environ.get("ONLY")
     ok, err = build()
     if not ok:
         sys.exit(f"the unmodified core does not build:\n{err}")
@@ -71,8 +72,10 @@ def main():
     if code != 0:
         sys.exit(f"the unmodified core fails the audit:\n{out}")
     print(f"baseline: {out.splitlines()[0]}")
-    missed = []
+    missed, ran = [], 0
     for rel, what, old, new in MUTANTS:
+        if only and only not in what:
+            continue
         path = os.path.join(ROOT, rel)
         src = open(path).read()
         if src.count(old) != 1:
@@ -85,13 +88,14 @@ def main():
             code, out = audit()
         finally:
             open(path, "w").write(src)
+        ran += 1
         caught = code != 0
         print(f"{'caught' if caught else 'MISSED'}  {rel}: {what}")
         if not caught:
             missed.append(what)
     if missed:
-        sys.exit(f"{len(missed)} of {len(MUTANTS)} planted panics were not caught")
-    print(f"all {len(MUTANTS)} planted panics caught")
+        sys.exit(f"{len(missed)} of {ran} planted panics were not caught")
+    print(f"all {ran} planted panics caught")
 
 
 if __name__ == "__main__":
