@@ -1,4 +1,0 @@
-[env]
-# The same libcrux code the core runs: portable only (guest/.cargo/config.toml).
-LIBCRUX_DISABLE_SIMD128 = "1"
-LIBCRUX_DISABLE_SIMD256 = "1"

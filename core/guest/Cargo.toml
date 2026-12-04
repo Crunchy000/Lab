@@ -49,11 +49,6 @@ fuzz-cov = ["fuzz"]
 # Must match the Verus release in ../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
-# The bundle check's one trusted primitive (src/bundle.rs, sig_verify):
-# ML-DSA-87 verification (FIPS 204, post-quantum) from Cryspen's libcrux,
-# whose arithmetic, NTT and encoding are verified in hax/F*. Portable code
-# only (no SIMD features). Must match tools/bundle.
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
 picoserve = { version = "0.21.0", default-features = false, features = ["alloc"] }
 
 [profile.dev]
@@ -71,11 +66,4 @@ debug = false
 # source line each site in the binary came from. See ASSURANCE.md, "No panics".
 [profile.release.package.virtio-blk-guest]
 overflow-checks = true
-debug = "line-tables-only"
-
-# Line tables for the signature library too, so the panic audit can name the
-# source line of each site in it (no code changes).
-[profile.release.package.libcrux-ml-dsa]
-debug = "line-tables-only"
-[profile.release.package.libcrux-sha3]
 debug = "line-tables-only"

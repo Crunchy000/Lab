@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Signed task bundles: the core runs a package only if the release key it
-# pins signed it (src/bundle.rs, verified; the signature is ML-DSA-87,
-# FIPS 204, from Cryspen's libcrux-ml-dsa). A fresh key is made for the
+# pins signed it (src/bundle.rs, verified; the signature is HSS/LMS,
+# RFC 8554, hash-only, checked by src/lms.rs, also verified). A fresh key is made for the
 # run and its public half built into the core (CORE_RELEASE_KEY). Then, each in its own boot:
 #   * a std program (linux/hello) in a signed bundle runs, with the heap and
 #     ports its signed manifest grants
@@ -26,7 +26,10 @@ kernel=target/bundle/aarch64-unknown-none/release/core
 elf=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 
+cp "$tmp/release.key" "$tmp/fresh.key"
 $tool sign "$tmp/release.key" "$elf" "$tmp/good.pkg" --version 7 --heap-kib 16384 --ports 8080,8443
+# HSS keys are stateful: signing must spend a one-time key and save that first.
+cmp -s "$tmp/release.key" "$tmp/fresh.key" && { echo "FAIL  signing did not advance the key file"; exit 1; }
 $tool sign "$tmp/other.key" "$elf" "$tmp/otherkey.pkg" --version 7 --heap-kib 16384 --ports 8080
 $tool sign "$tmp/release.key" "$elf" "$tmp/greedy.pkg" --version 7 --heap-kib 1048576 --ports 8080
 python3 - "$tmp" <<'PY'
@@ -50,7 +53,7 @@ boot() {
 }
 
 boot "$tmp/good.pkg"
-grep -aq "ok    bundle: process 0: ML-DSA-87 signature valid for the release key; version 7, heap 16384 KiB, ports \[8080, 8443\]" "$tmp/out.log" \
+grep -aq "ok    bundle: process 0: HSS/LMS signature valid for the release key; version 7, heap 16384 KiB, ports \[8080, 8443\]" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the signed bundle was not admitted"; exit 1; }
 grep -aq "heap: process 0 is limited to 16384 KiB of the core's heap (signed manifest)" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the manifest's heap was not applied"; exit 1; }

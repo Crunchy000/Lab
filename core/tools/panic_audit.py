@@ -30,14 +30,6 @@ to a primitive. Each site is put in one class:
             invariants (LIBRARY below), never instantiated with the core's
             own closures.
   heap      allocation failure (HEAP below).
-  boot      in code that only boot can run: no path reaches it from the
-            scheduler (`run`, which every trap returns to), a secondary core,
-            or any function whose address is taken (library ones included).
-            Such a panic stops the machine in `guest_main`, before the first
-            process has run (the panic handler powers off), like `fatal`: it
-            fails closed. Signed-bundle admission (`bundle::admit` and the
-            ML-DSA library under it) is boot-only, so its library's bounds
-            checks land here; a check that ran after boot would not.
   open      anything else: an unwrap, index, slice, assert, division or
             overflow in the core's unverified code that nothing has shown
             cannot fail. The core passes when there are none.
@@ -317,17 +309,7 @@ def sites_of(path):
                 work.append(t)
     fatal = [byaddr[a].name for a in seen if byaddr[a].name == "core::fatal"]
     run_found = any(byaddr[a].name == "core::run" for a in after)
-    # Boot-only code, for the `boot` class: not reachable after boot even
-    # counting every address-taken function, the library's too.
-    anytime = after | {a for a in taken if not byaddr[a].name.startswith(("guest_main", "_start"))}
-    seen_all, work = set(anytime), list(anytime)
-    while work:
-        for t in calls_out.get(work.pop(), ()):
-            if t not in seen_all:
-                seen_all.add(t)
-                work.append(t)
-    boot_only = {a for a in byaddr if a not in seen_all}
-    return sites, pointers, callsites, origins, (run_found, fatal, boot_only)
+    return sites, pointers, callsites, origins, (run_found, fatal)
 
 
 # ---------------------------------------------------- verified source lines --
@@ -451,7 +433,7 @@ def in_verified(loc, fn, vlines):
     return line in vlines.get(file, ())
 
 
-def classify(path, sites, callsites, origins, vlines, boot_only=frozenset()):
+def classify(path, sites, callsites, origins, vlines):
     """[(class, where, site, Fn, primitive, frames of each check)]."""
     need = sorted({o for site, _, _ in sites for o in origins[site]})
     fr = frames(path, need)
@@ -495,8 +477,6 @@ def classify(path, sites, callsites, origins, vlines, boot_only=frozenset()):
                 where = "vstd helper, called from " + ("verified code" if ok else "unverified code")
             else:
                 cls = "open"
-        if cls == "open" and f.addr in boot_only:
-            cls = "boot"        # only what nothing else shows safe
         out.append((cls, where, site, f, p, [l for frs in checks for l in frs[:6]]))
     return out
 
@@ -508,8 +488,8 @@ def main():
     if len(args) != 1:
         sys.exit(__doc__)
     path = args[0]
-    sites, pointers, callsites, origins, (run_found, fatal, boot_only) = sites_of(path)
-    rows = classify(path, sites, callsites, origins, verified_lines(), boot_only)
+    sites, pointers, callsites, origins, (run_found, fatal) = sites_of(path)
+    rows = classify(path, sites, callsites, origins, verified_lines())
     count = collections.Counter(r[0] for r in rows)
     if listing:
         for cls, where, site, f, p, frs in sorted(rows, key=lambda r: (r[0], r[1])):
@@ -521,7 +501,7 @@ def main():
                     print(f"           {loc}  ({fn[:80]})")
         for f in pointers:
             print(f"pointer  {f.name}: can panic and its address is taken")
-    print("panic sites: " + ", ".join(f"{count[c]} {c}" for c in ("verified", "library", "heap", "boot", "open"))
+    print("panic sites: " + ", ".join(f"{count[c]} {c}" for c in ("verified", "library", "heap", "open"))
           + f"; address-taken panicking functions: {len(pointers)}")
     if not run_found:
         print("FAIL: no `core::run` in the binary: is this the core?")
@@ -534,8 +514,7 @@ def main():
         print("FAIL: the core has panic sites nothing shows unreachable (--list shows them)")
         sys.exit(1)
     print("ok: every panic site in the core is proven unreachable by Verus, inside the "
-          "standard library's own invariants, an allocation failure, or boot-only (fails closed "
-          "before any process runs)")
+          "standard library's own invariants, or an allocation failure")
 
 
 if __name__ == "__main__":

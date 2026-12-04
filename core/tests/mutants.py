@@ -438,11 +438,15 @@ MUTANTS = [
      "    base + s * SEG + off\n", "    base + s * (SEG / 2) + off\n"),
     # ---- signed bundles: the core's admission check
     ("bundle.rs", "signature checked over the header only (payload can be swapped)",
-     "if !sig_verify(key, b, signed_len, signed_len) {", "if !sig_verify(key, b, HDR, signed_len) {"),
+     "if !sig_verify(key, b, signed_len, signed_len, s) {", "if !sig_verify(key, b, HDR, signed_len, s) {"),
     ("bundle.rs", "signature result ignored",
-     "if !sig_verify(key, b, signed_len, signed_len) {", "if !sig_verify(key, b, signed_len, signed_len) && false {"),
+     "if !sig_verify(key, b, signed_len, signed_len, s) {", "if !sig_verify(key, b, signed_len, signed_len, s) && false {"),
+    ("bundle.rs", "only part of the signature checked",
+     "if !sig_verify(key, b, signed_len, signed_len, s) {", "if !sig_verify(key, b, signed_len, signed_len, s / 2) {"),
     ("bundle.rs", "payload length not checked against the bytes (reads past the bundle)",
-     "if p > b.len() || at > b.len() - p || SIG > b.len() - p - at {", "if p > b.len() || at > b.len() - p {"),
+     "if p > b.len() || at > b.len() - p || s > b.len() - p - at {", "if p > b.len() || at > b.len() - p {"),
+    ("bundle.rs", "signature length not capped",
+     "|| s == 0 || s > MAX_SIG ||", "|| s == 0 ||"),
     ("bundle.rs", "port count not capped",
      "|| n > MAX_PORTS {", "{"),
     ("bundle.rs", "heap limit not enforced",
@@ -457,6 +461,25 @@ MUTANTS = [
      "payload_at: at, payload_len: p })", "payload_at: HDR, payload_len: p })"),
     ("bundle.rs", "ports read from the wrong offset",
      "let q = rd16(b, HDR + 2 * k);", "let q = rd16(b, HDR + 2 * k + 2);"),
+    # ---- the signature check itself (lms.rs, sha256.rs): proven total, so
+    # every length check it relies on is load-bearing. (What it computes is
+    # tested against RFC 8554's vectors in tools/bundle, not proven.)
+    ("lms.rs", "LMS signature length not checked exactly (path read past the signature)",
+     "    if len != 4 + ots_len + 4 + h * N {", "    if len < 4 + ots_len + 4 {"),
+    ("lms.rs", "leaf index not checked against the tree (node number overflows)",
+     "    if q >= leaves {", "    if false {"),
+    ("lms.rs", "signed public key not checked to fit (read past the HSS signature)",
+     "        if end - at - len < LMS_PK {", "        if end - at - len < 4 {"),
+    ("lms.rs", "a level's signature length trusted from its types without the bounds check",
+     "    if len > end - at {\n        return None;\n    }", ""),
+    ("lms.rs", "Winternitz chain runs one step past the top (loop never provably ends)",
+     "        while j < maxd\n", "        while j <= maxd\n"),
+    ("lms.rs", "HSS level count not capped",
+     "levels > MAX_LEVELS ||", ""),
+    ("sha256.rs", "message length not capped (the bit count overflows)",
+     "        if data.len() as u64 >= 0x2000_0000_0000_0000 - self.len {\n            return false;\n        }\n", ""),
+    ("sha256.rs", "block buffer filled past its end",
+     "if self.fill == 64 {", "if self.fill == 65 {"),
 ]
 
 def run(verus, src):

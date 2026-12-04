@@ -2,12 +2,13 @@
 //! handed to it before it runs anything from that package.
 //!
 //! A bundle is a task binary plus a manifest (version, memory, ports),
-//! signed offline by the release key with ML-DSA-87 (FIPS 204, the
-//! post-quantum lattice signature at NIST's highest level, category 5). The core pins the public
-//! half of that key; `admit` takes the raw bytes of a bundle, from wherever
-//! they came, and either refuses them or returns the manifest and where the
-//! binary lies. Nothing about the bytes is trusted: they may be truncated,
-//! oversized, crafted to overflow a length, or signed by someone else.
+//! signed offline by the release key with HSS/LMS (RFC 8554, NIST
+//! SP 800-208): a hash-based signature, post-quantum because it rests on
+//! nothing but SHA-256. The core pins the public half of that key; `admit`
+//! takes the raw bytes of a bundle, from wherever they came, and either
+//! refuses them or returns the manifest and where the binary lies. Nothing
+//! about the bytes is trusted: they may be truncated, oversized, crafted to
+//! overflow a length, or signed by someone else.
 //!
 //! Wire format (all integers little-endian):
 //!
@@ -18,37 +19,38 @@
 //!  20   2  nports             (u16; at most MAX_PORTS)
 //!  22   2  flags              (u16; must be 0)
 //!  24   4  payload_len        (u32)
-//!  28   4  reserved           (u32; must be 0)
+//!  28   4  sig_len            (u32; 1 ..= MAX_SIG)
 //!  32  2n  ports              (u16 each, strictly increasing)
 //!   .   p  payload            (the task's ELF image)
-//!   .  4627  ML-DSA-87 signature over every byte before it (context CONTEXT)
+//!   .   s  HSS signature over every byte before it
 //! ```
 //!
-//! Bytes after the signature are ignored (a staged image slot is larger than
-//! the bundle in it); they are never signed and never used.
+//! The signed message starts with the magic, so a release-key signature of
+//! anything that is not a bundle is never a bundle signature. Bytes after the
+//! signature are ignored (a staged image slot is larger than the bundle in
+//! it); they are never signed and never used.
 //!
 //! Proven, for every byte string, key and limits:
 //!
 //! * **Total.** `admit` never reads outside the bytes, never overflows and
-//!   never panics, whatever the header claims.
+//!   never panics, whatever the header claims. So is the signature check
+//!   (`lms.rs`, `sha256.rs`), down to the last hash round.
 //! * **Exact.** `admit` accepts the bytes *if and only if* they are
 //!   `admissible`: well formed, every manifest value inside the core's
 //!   limits, and the signature valid for the pinned key over exactly the
 //!   signed prefix (header, manifest and payload). One flipped bit in any
 //!   signed byte, a different key, or a signature over a different message
-//!   is refused, as far as ML-DSA itself refuses it.
+//!   is refused, as far as HSS itself refuses it.
 //! * **What is returned is what was signed.** The version, heap and ports in
 //!   the result are the values decoded from the signed bytes, and the
 //!   payload range is exactly the signed payload, inside the bytes.
 //!
-//! Trusted (`sig_verify`): the signature check itself, a call to Cryspen's
-//! `libcrux-ml-dsa` (`crate::mldsa_verify`), whose arithmetic, NTT and
-//! encoding are verified in hax/F*, outside this repo. Its contract only says
-//! it returns `sig_ok`, an uninterpreted predicate: the proofs hold for *any*
-//! behaviour of the primitive and say nothing about whether ML-DSA is
-//! unforgeable. That rests on the algorithm, the implementation and their
-//! reviews. Because the proofs never look inside it, swapping the primitive
-//! changes only `SIG`, `KEY` and the one trusted call.
+//! Assumed (`sig_verify`, one `assume`): that `lms::hss_verify` decides
+//! `sig_ok`, the RFC 8554 verification, here an uninterpreted predicate.
+//! The proofs of `admit` hold for *any* behaviour of it and say nothing
+//! about whether HSS is unforgeable. That `hss_verify` computes RFC 8554 is
+//! tested (the RFC's vectors, and an independent implementation in
+//! `tools/bundle`), not proven; that it is total and panic-free is proven.
 
 #![allow(unused_imports)]
 
@@ -58,34 +60,36 @@ use vstd::prelude::*;
 verus! {
 
 pub const HDR: usize = 32;
-/// ML-DSA-87 signature and public key sizes (FIPS 204, Table 2).
-pub const SIG: usize = 4627;
-pub const KEY: usize = 2592;
+/// An HSS public key (RFC 8554: levels, LMS type, LM-OTS type, I, T[1]).
+pub const KEY: usize = 60;
+/// The longest signature a bundle may carry: one HSS signature of up to 3
+/// levels at the largest parameters (W1, H25), or 6 at H10/W4.
+pub const MAX_SIG: usize = 32768;
 pub const MAX_PORTS: usize = 16;
 pub const MAGIC: [u8; 8] = [0x4c, 0x41, 0x42, 0x50, 0x4b, 0x47, 0x30, 0x31]; // "LABPKG01"
 
 // ------------------------------------------------------------ the primitive --
 
-/// ML-DSA-87 (FIPS 204, Algorithm 3, context `CONTEXT`) accepts `sig` as a
-/// signature of `msg` under the encoded public key `pk`.
-/// Uninterpreted: nothing is assumed about it.
+/// HSS verification (RFC 8554, section 6.3) accepts `sig` as a signature
+/// of `msg` under the public key `pk`. Uninterpreted: nothing is assumed
+/// about it.
 pub uninterp spec fn sig_ok(pk: Seq<u8>, msg: Seq<u8>, sig: Seq<u8>) -> bool;
 
-/// TRUSTED: is `b[sig_at .. sig_at + SIG]` a valid signature of `b[.. n]`
-/// under `pk`? The body only slices and calls the library.
-#[verifier::external_body]
-fn sig_verify(pk: &[u8; KEY], b: &[u8], n: usize, sig_at: usize) -> (r: bool)
+/// Is `b[sig_at .. sig_at + sig_len]` a valid signature of `b[.. n]` under
+/// `pk`? The call is checked like any other (its bounds are proven); only
+/// what it decides is assumed.
+fn sig_verify(pk: &[u8; KEY], b: &[u8], n: usize, sig_at: usize, sig_len: usize) -> (r: bool)
     requires
         n <= sig_at,
-        sig_at + SIG <= b@.len(),
+        sig_at + sig_len <= b@.len(),
     ensures
-        r == sig_ok(pk@, b@.subrange(0, n as int), b@.subrange(sig_at as int, sig_at + SIG)),
+        r == sig_ok(pk@, b@.subrange(0, n as int), b@.subrange(sig_at as int, sig_at + sig_len)),
 {
-    let sig: &[u8; SIG] = match b[sig_at..sig_at + SIG].try_into() {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    crate::mldsa_verify(pk, &b[..n], sig)
+    let _ = b.len(); // b@.len() <= usize::MAX
+    let r = crate::lms::hss_verify(pk, b, sig_at, sig_len, b, 0, n);
+    // TRUSTED: the one assumption about the primitive. See the module doc.
+    assume(r == sig_ok(pk@, b@.subrange(0, n as int), b@.subrange(sig_at as int, sig_at + sig_len)));
+    r
 }
 
 // ------------------------------------------------------------------- spec --
@@ -108,14 +112,15 @@ pub open spec fn payload_at(b: Seq<u8>) -> int { HDR + 2 * nports(b) }
 /// Length of the signed part: header, ports and payload.
 pub open spec fn signed_len(b: Seq<u8>) -> int { payload_at(b) + plen(b) }
 pub open spec fn port(b: Seq<u8>, i: int) -> int { u16_at(b, HDR + 2 * i) }
+pub open spec fn slen(b: Seq<u8>) -> int { u32_at(b, 28) }
 
 pub open spec fn well_formed(b: Seq<u8>) -> bool {
     &&& b.len() >= HDR
     &&& forall|i: int| 0 <= i < 8 ==> #[trigger] b[i] == MAGIC[i]
     &&& u16_at(b, 22) == 0
-    &&& u32_at(b, 28) == 0
+    &&& 0 < slen(b) <= MAX_SIG
     &&& nports(b) <= MAX_PORTS
-    &&& signed_len(b) + SIG <= b.len()
+    &&& signed_len(b) + slen(b) <= b.len()
 }
 
 /// What the core will grant a bundled task, at most.
@@ -136,7 +141,7 @@ pub open spec fn within(b: Seq<u8>, lim: Limits) -> bool {
 }
 
 pub open spec fn signed(b: Seq<u8>) -> Seq<u8> { b.subrange(0, signed_len(b)) }
-pub open spec fn signature(b: Seq<u8>) -> Seq<u8> { b.subrange(signed_len(b), signed_len(b) + SIG) }
+pub open spec fn signature(b: Seq<u8>) -> Seq<u8> { b.subrange(signed_len(b), signed_len(b) + slen(b)) }
 
 /// The bytes are a bundle the core will run: well formed, inside the limits,
 /// and signed by `key`.
@@ -208,7 +213,7 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
             &&& forall|i: int| 0 <= i < a.ports@.len() ==> a.ports@[i] as int == #[trigger] port(b@, i)
             &&& a.payload_at as int == payload_at(b@)
             &&& a.payload_len as int == plen(b@)
-            &&& a.payload_at + a.payload_len + SIG <= b@.len()
+            &&& a.payload_at + a.payload_len + slen(b@) <= b@.len()
         },
 {
     // ---- structure: only lengths, so that the signature check knows its message
@@ -230,20 +235,21 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
     }
     let n = rd16(b, 20) as usize;
     let p = rd32(b, 24) as usize;
-    if rd16(b, 22) != 0 || rd32(b, 28) != 0 || n > MAX_PORTS {
+    let s = rd32(b, 28) as usize;
+    if rd16(b, 22) != 0 || s == 0 || s > MAX_SIG || n > MAX_PORTS {
         return Err(Reject::Malformed);
     }
     // No overflow: n <= 16, p < 2^32, and usize is 64 bits on every target.
     assert(p <= u32::MAX);
     let at = HDR + 2 * n;
-    if p > b.len() || at > b.len() - p || SIG > b.len() - p - at {
+    if p > b.len() || at > b.len() - p || s > b.len() - p - at {
         return Err(Reject::Malformed);
     }
     let signed_len = at + p;
     assert(well_formed(b@));
 
     // ---- the signature, over everything before it
-    if !sig_verify(key, b, signed_len, signed_len) {
+    if !sig_verify(key, b, signed_len, signed_len, s) {
         return Err(Reject::BadSignature);
     }
 
@@ -287,7 +293,3 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
 }
 
 } // verus!
-
-/// The FIPS 204 context string every bundle signature is made under, so a
-/// release-key signature for anything else is never a bundle signature.
-pub const CONTEXT: &[u8] = b"lab-core task bundle v1";

@@ -148,8 +148,9 @@ jobs:
   bundle:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # Signed task bundles: the verified admit with the real ML-DSA-87 check
-    # on the host, then the arm core refusing every tampered bundle at boot.
+    # Signed task bundles: the verified admit and HSS/LMS check on the host
+    # (RFC 8554 vectors, an independent signer), then the arm core refusing
+    # every tampered bundle at boot.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -159,11 +160,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: admit against ML-DSA-87 (every bit flip, truncation, other key, over-limit)
+      - name: HSS/LMS against RFC 8554 and hbs-lms; admit (every bit flip, truncation, other key, over-limit)
         run: cd tools/bundle && cargo test --release -q
       - name: Only bundles signed by the pinned key boot (aarch64)
         run: guest/bundle.sh
-      - name: Panic audit of a core with a release key (the ML-DSA library linked in)
+      - name: Panic audit of a core with a release key (the signature check linked in)
         run: |
           pip install capstone z3-solver
           python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core

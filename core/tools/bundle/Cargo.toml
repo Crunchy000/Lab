@@ -6,15 +6,18 @@ publish = false
 
 # Host tool for signed task bundles (src/bundle.rs): makes a release key,
 # signs a task's ELF and manifest into a bundle, and checks a bundle with the
-# same verified `admit` the core runs. `cargo test` runs `admit` against the
-# real ML-DSA-87 primitive (Cryspen libcrux-ml-dsa): signed bundles in, every tampered,
-# truncated, re-keyed or over-limit one out.
+# same verified `admit` (and the same verified HSS/LMS check, src/lms.rs)
+# the core runs. `cargo test` checks that check against RFC 8554's own test
+# vectors and against an independent implementation (hbs-lms, which also
+# signs here), and runs signed, tampered, truncated, re-keyed and over-limit
+# bundles through `admit`.
 
 [dependencies]
 # Must match ../../guest/Cargo.toml (and the Verus release in ../get-verus.sh).
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
+# The signer only (stateful HSS/LMS, RFC 8554). The core never links it.
+hbs-lms = { version = "=0.2.0-alpha.1", default-features = false }
 
 [dev-dependencies]
-# An independent ML-DSA implementation, only to cross-check libcrux in tests.
-ml-dsa = { version = "=0.1.2", default-features = false }
+# An independent SHA-256, only to cross-check src/sha256.rs in tests.
+sha2 = { version = "0.10", default-features = false }

@@ -41,6 +41,10 @@ extern crate alloc;
 
 #[path = "../src/bundle.rs"]
 pub mod bundle;
+#[path = "../src/lms.rs"]
+pub mod lms;
+#[path = "../src/sha256.rs"]
+pub mod sha256;
 #[path = "../src/chunks.rs"]
 pub mod chunks;
 #[path = "../src/threads.rs"]
@@ -105,7 +109,7 @@ const APP_IMAGE: usize = 0x4700_0000;
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
 const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
 
-/// The public half of the release key (ML-DSA-87): the only key whose
+/// The public half of the release key (an HSS/LMS key): the only key whose
 /// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
 /// names (guest/build.rs); without it the core runs no bundles at all.
 const RELEASE_KEY: Option<[u8; bundle::KEY]> = include!(concat!(env!("OUT_DIR"), "/release_key.rs"));
@@ -119,16 +123,6 @@ const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
     port_hi: 65535,
 };
 
-/// The bundle check's one trusted call (`bundle::sig_verify`): ML-DSA-87
-/// verification (FIPS 204, Algorithm 3, context `bundle::CONTEXT`) by
-/// Cryspen's `libcrux-ml-dsa` (portable code; its field arithmetic, NTT and
-/// encoding are verified in hax/F*, the rest is not).
-pub fn mldsa_verify(pk: &[u8; bundle::KEY], msg: &[u8], sig: &[u8; bundle::SIG]) -> bool {
-    use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
-    let pk = MLDSA87VerificationKey::new(*pk);
-    let sig = MLDSA87Signature::new(*sig);
-    verify(&pk, msg, bundle::CONTEXT, &sig).is_ok()
-}
 /// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
 const CMDLINE: usize = 0x46ff_0000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
@@ -603,7 +597,7 @@ fn parse_image(k: usize) -> Result<Image, String> {
         let Some(key) = RELEASE_KEY else { return Err(bad("bundle refused: this core has no release key")) };
         match bundle::admit(slot, &key, BUNDLE_LIMITS) {
             Ok(a) => {
-                println!("ok    bundle: process {k}: ML-DSA-87 signature valid for the release key; version {}, heap {} KiB, ports {:?}, {} bytes", a.version, a.heap_kib, a.ports, a.payload_len);
+                println!("ok    bundle: process {k}: HSS/LMS signature valid for the release key; version {}, heap {} KiB, ports {:?}, {} bytes", a.version, a.heap_kib, a.ports, a.payload_len);
                 let img = slot.get(a.payload_at..a.payload_at.saturating_add(a.payload_len)).ok_or_else(|| bad("bundle payload outside its slot"))?;
                 (img, Some(a))
             }
