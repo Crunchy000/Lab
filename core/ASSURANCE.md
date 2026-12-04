@@ -52,10 +52,12 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Disk limits.** A container's writable overlay never holds more than 16 MiB in all, no file is longer than 8 MiB, and files plus directories never number more than 128 (on arm a container's heap share, about 11.5 MiB, is the tighter bound in practice: past it the container is restarted, below), whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
+| **Tenant envelopes: LOAD stays inside the caller's tenant.** The gate for a control task's LOAD answers true exactly when the caller is its tenant's control task, the target is a workload (not a control task or `netd`) of the same tenant, the target is not the caller, and the target runs from an image slot no other process uses. So a load never reaches another tenant's process (`lemma_other_tenant_untouchable`, `lemma_load_within_tenant`) and the slot it rewrites is the target's alone (`lemma_slot_exclusive`). The table has no call that changes it after boot. The rest of the target's envelope (region, ports, heap share) lives in the verified chunk, port and heap tables, which LOAD only uses through a restart of the target | `src/envelope.rs`: `Envelopes::may_load_exec`, `may_load` |
+| **ELF images are checked without panics, at boot and for LOAD.** For every byte string, `elf::check` never reads outside the bytes, overflows or panics; every segment it returns has its file bytes inside the image, is no larger in the file than in memory, lies inside the app window, does not ask for write and execute, and has exactly the permission its flags ask for; the entry point is in the window; at most 16 segments. This replaces the unverified header parse the core used at boot | `src/elf.rs`: `check`, `plan_ok` |
 | **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature check's verdict is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is HSS/LMS's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
 | **The signature check is total.** HSS/LMS verification (RFC 8554, SHA-256, every LM-OTS and LMS type, 1 to 8 levels) and the SHA-256 under it, both written here: for every public key, message and signature, no index is out of bounds, no arithmetic overflows, nothing panics, and every loop ends (at most 8 levels, 25 path nodes, 265 chains of at most 255 steps). Every length is checked exactly before it is used. That they compute RFC 8554 and FIPS 180-4 is tested, not proven (below) | `src/lms.rs`: `hss_verify`; `src/sha256.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 213 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 226 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -63,7 +65,8 @@ trusted past the frame, a fragment allowed to overwrite one that arrived, a
 `netd` sending from another container's port, a file growing past its cap, a
 heap reserve block past its segment, a bundle signature checked over the
 header only, a bundle port outside its range, an LMS signature length not
-checked exactly, a Winternitz chain one step too long, ...). Verus must reject every one, and
+checked exactly, a Winternitz chain one step too long, a LOAD let into
+another tenant's process, an ELF segment outside the window, ...). Verus must reject every one, and
 does.
 
 ## No panics after boot (`tools/panic_audit.py`, on the linked binary)
@@ -394,6 +397,7 @@ counters build. The fuzzer itself makes about 1,500 calls per second with the
 checks (decoding only the descriptors written since the last check) and 1,700
 without.
 | **Only signed bundles run.** A fresh HSS/LMS release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs. Signing advances the stateful key file | `guest/bundle.sh` |
+| **A tenant's control task updates only its own tenant.** A control task holding tenant 1's HSS/LMS key (checking signatures at EL0 with the same verified `lms.rs`, not in the core) loads `job v2` into tenant 1's workload, which restarts with it while tenant 2's workload keeps running `job v1`. An update signed by another key is refused by the control task. Correctly signed updates for tenant 2's workload, for the control task itself and for `netd` are passed to the core and refused by it (EPERM); a correctly signed image with a segment outside the window is refused by the core (ENOEXEC); an older version is refused by the control task. Both workloads run throughout and the core reports no failure | `guest/control.sh` |
 | The signature check computes RFC 8554: both of the RFC's HSS test vectors (Appendix F) verify, and each is refused with any bit of its key or message flipped, a bit of any signature byte flipped, or the signature cut or extended. Against an independent implementation (Fraunhofer AISEC's `hbs-lms`, which signs): every LM-OTS type at heights 5 and 10, one and two levels, its signatures verify here and both refuse the same corrupted ones. SHA-256 matches FIPS 180-4's examples and the `sha2` crate for every length to 1000 bytes, whole and in pieces | `tools/bundle` (`cargo test`) |
 | `admit` with the real check on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, another bundle's signature, lying length fields (payload, ports, signature), signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
@@ -415,7 +419,20 @@ without.
   copied or restored key file, two signers) would break the scheme; keep one
   key file, offline. The default key (2 levels, height 10, Winternitz 4)
   makes about a million signatures of 5076 bytes. Rollback (the manifest's
-  `version` against a monotonic counter) is not checked yet.
+  `version` against a monotonic counter) is not checked yet. Updates while
+  the machine runs do not reach the core's check: a tenant's control task
+  checks its own updates at EL0, with its own key and its own copy of
+  `lms.rs` (`guest/linux/control`), and the core's LOAD call never checks a
+  signature (`src/envelope.rs`).
+* **Per-tenant control, what is not yet covered.** The LOAD glue in
+  `guest/core.rs` (copy, slot write, restart) is unverified; its gate and
+  ELF check are verified, and the panic audit covers it. Which process is a
+  control task, and each process's tenant, come from the command line
+  (`role=control`, `tenant=T`), not yet from a signed manifest. The control
+  task's rollback counter is in memory only. Its channel is a small signed
+  message over TCP, not gRPC. The envelope has no CPU share yet: the
+  scheduler is round robin over threads. A tenant's signing key is stateful
+  HSS/LMS, like the release key: the tenant must keep one key file.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.

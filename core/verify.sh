@@ -62,6 +62,9 @@ guest/h3.sh
 echo '== signed task bundles: only what the release key signed boots =='
 guest/bundle.sh
 
+echo '== per-tenant control: a control task loads only its tenant-signed updates, only into its own tenant =='
+guest/control.sh
+
 echo '== threads: clone, futex, condvar, barriers, sleeps under the verified thread table =='
 guest/threads.sh
 
