@@ -2,7 +2,7 @@
 // (https://kubernetes.io/docs/reference/kubectl/): the common commands and
 // flags, and output shaped like the real one. Page JavaScript, not verified.
 import { loadAll, dump } from "../yaml.js";
-import { KINDS, kindOf, resourceName, matches, WORKERS } from "./cluster.js";
+import { KINDS, kindOf, resourceName, matches, WORKERS, toB64, fromB64 } from "./cluster.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -41,6 +41,7 @@ const restarts = (p, now) => {
 };
 const svcPorts = (s) => s.spec.ports.map((p) => `${p.port}${p.nodePort ? ":" + p.nodePort : ""}/${p.protocol ?? "TCP"}`).join(",");
 const sel = (o) => Object.entries(o ?? {}).map(([k, v]) => `${k}=${v}`).join(",");
+const modes = (m) => (m ?? []).map((a) => ({ ReadWriteOnce: "RWO", ReadOnlyMany: "ROX", ReadWriteMany: "RWX", ReadWriteOncePod: "RWOP" }[a] ?? a)).join(",");
 const cond = (o, t) => o.status?.conditions?.find((c) => c.type === t)?.status ?? "Unknown";
 
 // Columns per kind: (o, wide, now) -> [header, row].
@@ -53,6 +54,10 @@ const COLS = {
   Namespace: (o, w, now) => [["NAME", "STATUS", "AGE"], [o.metadata.name, o.status.phase, age(o.metadata.creationTimestamp, now)]],
   Node: (o, w, now) => [["NAME", "STATUS", "ROLES", "AGE", "VERSION", ...(w ? ["INTERNAL-IP", "EXTERNAL-IP", "OS-IMAGE", "KERNEL-VERSION", "CONTAINER-RUNTIME"] : [])], [o.metadata.name, "Ready" + (o.spec.unschedulable ? ",SchedulingDisabled" : ""), "node-role.kubernetes.io/control-plane" in (o.metadata.labels ?? {}) ? "control-plane" : "<none>", age(o.metadata.creationTimestamp, now), o.status.nodeInfo.kubeletVersion, ...(w ? [o.status.addresses[0].address, "<none>", o.status.nodeInfo.osImage, "wasm32", o.status.nodeInfo.containerRuntimeVersion] : [])]],
   ConfigMap: (o, w, now) => [["NAME", "DATA", "AGE"], [o.metadata.name, Object.keys(o.data ?? {}).length, age(o.metadata.creationTimestamp, now)]],
+  Secret: (o, w, now) => [["NAME", "TYPE", "DATA", "AGE"], [o.metadata.name, o.type, Object.keys(o.data ?? {}).length, age(o.metadata.creationTimestamp, now)]],
+  PersistentVolumeClaim: (o, w, now) => [["NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "AGE", ...(w ? ["VOLUMEMODE"] : [])], [o.metadata.name, o.metadata.deletionTimestamp ? "Terminating" : o.status.phase, o.spec.volumeName ?? "", o.status.capacity?.storage ?? "", modes(o.status.accessModes), o.spec.storageClassName ?? "", "<unset>", age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.volumeMode] : [])]],
+  PersistentVolume: (o, w, now) => [["NAME", "CAPACITY", "ACCESS MODES", "RECLAIM POLICY", "STATUS", "CLAIM", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "REASON", "AGE", ...(w ? ["VOLUMEMODE"] : [])], [o.metadata.name, o.spec.capacity.storage, modes(o.spec.accessModes), o.spec.persistentVolumeReclaimPolicy, o.metadata.deletionTimestamp ? "Terminating" : o.status.phase, o.spec.claimRef ? `${o.spec.claimRef.namespace}/${o.spec.claimRef.name}` : "", o.spec.storageClassName ?? "", "<unset>", "", age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.volumeMode] : [])]],
+  StorageClass: (o, w, now) => [["NAME", "PROVISIONER", "RECLAIMPOLICY", "VOLUMEBINDINGMODE", "ALLOWVOLUMEEXPANSION", "AGE"], [o.metadata.name + (o.metadata.annotations?.["storageclass.kubernetes.io/is-default-class"] === "true" ? " (default)" : ""), o.provisioner, o.reclaimPolicy, o.volumeBindingMode, String(!!o.allowVolumeExpansion), age(o.metadata.creationTimestamp, now)]],
   Event: (o, w, now) => [["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], [age(o.lastTimestamp, now), o.type, o.reason, `${o.involvedObject.kind.toLowerCase()}/${o.involvedObject.name}`, o.message]],
   GatewayClass: (o, w, now) => [["NAME", "CONTROLLER", "ACCEPTED", "AGE"], [o.metadata.name, o.spec.controllerName, "True", age(o.metadata.creationTimestamp, now)]],
   Gateway: (o, w, now) => [["NAME", "CLASS", "ADDRESS", "PROGRAMMED", "AGE"], [o.metadata.name, o.spec.gatewayClassName, o.status?.addresses?.[0]?.value ?? "", cond(o, "Programmed"), age(o.metadata.creationTimestamp, now)]],
@@ -76,7 +81,7 @@ function jsonpath(o, tmpl) {
 }
 
 // Parse flags: { _: positional, f: { name: value | true | [values] }, dash: args after -- }.
-const VALUE_FLAGS = new Set(["n", "namespace", "o", "output", "f", "filename", "l", "selector", "c", "container", "image", "replicas", "port", "target-port", "type", "name", "tail", "env", "labels", "restart", "timeout", "for", "from-literal", "to-revision", "protocol", "context", "cluster", "user", "field-selector", "since"]);
+const VALUE_FLAGS = new Set(["n", "namespace", "o", "output", "f", "filename", "l", "selector", "c", "container", "image", "replicas", "port", "target-port", "type", "name", "tail", "env", "labels", "restart", "timeout", "for", "from-literal", "from-file", "from-env-file", "to-revision", "protocol", "context", "cluster", "user", "field-selector", "since"]);
 // `stopAfter`: positional arguments after which the rest is taken as is
 // (docker run IMAGE CMD...: flags after the image belong to the command).
 export function flags(args, valueFlags = VALUE_FLAGS, stopAfter = Infinity) {
@@ -91,7 +96,7 @@ export function flags(args, valueFlags = VALUE_FLAGS, stopAfter = Infinity) {
       let [, k, v] = m;
       if (v === undefined && valueFlags.has(k) && i + 1 < args.length) v = args[++i];
       if (v === undefined) v = true;
-      if (f[k] !== undefined && (k === "f" || k === "filename" || k === "env" || k === "from-literal" || k === "e" || k === "t" || k === "tag" || k === "build-arg")) f[k] = [].concat(f[k], v);
+      if (f[k] !== undefined && (k === "f" || k === "filename" || k === "env" || k === "from-literal" || k === "from-file" || k === "from-env-file" || k === "e" || k === "t" || k === "tag" || k === "build-arg")) f[k] = [].concat(f[k], v);
       else f[k] = v;
       continue;
     }
@@ -140,7 +145,7 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
   const objName = (x) => `${resourceName(x.kind).replace(/^(\w+?)s(\.|$)/, (m, a, b) => a + (a.endsWith("s") ? "" : "") + b).replace(/^endpoint(\.|$)/, "endpoints$1")}/${x.metadata.name}`;
   // kubectl's "deployment.apps/hello" form.
   const ref = (x) => {
-    const sing = { Namespace: "namespace", Node: "node", Pod: "pod", Service: "service", Endpoints: "endpoints", ConfigMap: "configmap", Event: "event", Deployment: "deployment.apps", ReplicaSet: "replicaset.apps", GatewayClass: "gatewayclass.gateway.networking.k8s.io", Gateway: "gateway.gateway.networking.k8s.io", HTTPRoute: "httproute.gateway.networking.k8s.io" }[x.kind];
+    const sing = { Namespace: "namespace", Node: "node", Pod: "pod", Service: "service", Endpoints: "endpoints", ConfigMap: "configmap", Secret: "secret", PersistentVolumeClaim: "persistentvolumeclaim", PersistentVolume: "persistentvolume", StorageClass: "storageclass.storage.k8s.io", Event: "event", Deployment: "deployment.apps", ReplicaSet: "replicaset.apps", GatewayClass: "gatewayclass.gateway.networking.k8s.io", Gateway: "gateway.gateway.networking.k8s.io", HTTPRoute: "httproute.gateway.networking.k8s.io" }[x.kind];
     return `${sing}/${x.metadata.name}`;
   };
 
@@ -270,10 +275,30 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
         kv("Ready", s?.ready ? "True" : "False", 4);
         kv("Restart Count", s?.restartCount ?? 0, 4);
         const env = c.env ?? [];
-        if (env.length) { L.push("    Environment:"); for (const v of env) L.push(`      ${v.name}:  ${"value" in v ? v.value : "<set from " + Object.keys(v.valueFrom ?? {})[0] + ">"}`); }
+        for (const ef of c.envFrom ?? []) { const r = ef.configMapRef ?? ef.secretRef; if (r) kv("Environment Variables from", "", 4), L.push(`      ${r.name}  ${ef.configMapRef ? "ConfigMap" : "Secret"}  Optional: ${!!r.optional}`); }
+        const from = (v) => {
+          const vf = v.valueFrom ?? {};
+          if (vf.secretKeyRef) return `<set to the key '${vf.secretKeyRef.key}' in secret '${vf.secretKeyRef.name}'>  Optional: ${!!vf.secretKeyRef.optional}`;
+          if (vf.configMapKeyRef) return `<set to the key '${vf.configMapKeyRef.key}' of config map '${vf.configMapKeyRef.name}'>  Optional: ${!!vf.configMapKeyRef.optional}`;
+          if (vf.fieldRef) return ` (v1:${vf.fieldRef.fieldPath})`;
+          return "<set>";
+        };
+        if (env.length) { L.push("    Environment:"); for (const v of env) L.push(`      ${v.name}:  ${"value" in v ? v.value : from(v)}`); }
+        const mounts = c.volumeMounts ?? [];
+        L.push(`    Mounts:${mounts.length ? "" : "            <none>"}`);
+        for (const m of mounts) L.push(`      ${m.mountPath} from ${m.name} (${m.readOnly ? "ro" : "rw"}${m.subPath ? `,path="${m.subPath}"` : ""})`);
       }
       L.push("Conditions:", "  Type              Status");
       for (const c of x.status.conditions ?? []) L.push(`  ${c.type.padEnd(18)}${c.status}`);
+      const vols = x.spec.volumes ?? [];
+      L.push(`Volumes:${vols.length ? "" : "            <none>"}`);
+      for (const v of vols) {
+        L.push(`  ${v.name}:`);
+        if (v.configMap) { kv("Type", "ConfigMap (a volume populated by a ConfigMap)", 4); kv("Name", v.configMap.name, 4); kv("Optional", String(!!v.configMap.optional), 4); }
+        else if (v.secret) { kv("Type", "Secret (a volume populated by a Secret)", 4); kv("SecretName", v.secret.secretName, 4); kv("Optional", String(!!v.secret.optional), 4); }
+        else if (v.persistentVolumeClaim) { kv("Type", "PersistentVolumeClaim (a reference to a PersistentVolumeClaim in the same namespace)", 4); kv("ClaimName", v.persistentVolumeClaim.claimName, 4); kv("ReadOnly", String(!!v.persistentVolumeClaim.readOnly), 4); }
+        else if (v.emptyDir) { kv("Type", "EmptyDir (a temporary directory that shares a pod's lifetime)", 4); }
+      }
     } else if (x.kind === "Deployment") {
       kv("CreationTimestamp", new Date(x.metadata.creationTimestamp).toUTCString());
       labels("Labels", x.metadata.labels);
@@ -305,6 +330,37 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
       const ep = cluster.get("Endpoints", x.metadata.namespace, x.metadata.name);
       kv("Endpoints", (ep?.subsets ?? []).flatMap((s) => (s.addresses ?? []).flatMap((a) => s.ports.map((p) => `${a.ip}:${p.port}`))).join(",") || "<none>");
       kv("DNS name", `${x.metadata.name}.${x.metadata.namespace}.svc.cluster.local`);
+    } else if (x.kind === "ConfigMap" || x.kind === "Secret") {
+      labels("Labels", x.metadata.labels);
+      labels("Annotations", x.metadata.annotations);
+      if (x.kind === "Secret") { L.push("", `Type:  ${x.type}`, "", "Data", "===="); for (const [k, v] of Object.entries(x.data ?? {})) L.push(`${k}:  ${fromB64(v).length} bytes`); L.push(""); }
+      else { L.push("", "Data", "===="); for (const [k, v] of Object.entries(x.data ?? {})) L.push(`${k}:`, "----", String(v).replace(/\n$/, ""), ""); L.push("", "BinaryData", "====", ""); }
+    } else if (x.kind === "PersistentVolumeClaim") {
+      kv("StorageClass", x.spec.storageClassName ?? "");
+      kv("Status", x.metadata.deletionTimestamp ? "Terminating (lasts until the pods using it are gone)" : x.status.phase);
+      kv("Volume", x.spec.volumeName ?? "");
+      labels("Labels", x.metadata.labels);
+      kv("Finalizers", "[kubernetes.io/pvc-protection]");
+      kv("Capacity", x.status.capacity?.storage ?? "");
+      kv("Access Modes", modes(x.status.accessModes));
+      kv("VolumeMode", x.spec.volumeMode);
+      const used = x.spec.volumeName && cluster.volumeUsage(x.spec.volumeName);
+      if (used) kv("Data", `${used.files} file${used.files === 1 ? "" : "s"}, ${used.bytes} bytes (in the page; lost on reload)`);
+      const users = cluster.list("Pod", x.metadata.namespace).filter((p) => (p.spec.volumes ?? []).some((v) => v.persistentVolumeClaim?.claimName === x.metadata.name));
+      kv("Used By", users.map((p) => p.metadata.name).join(", ") || "<none>");
+    } else if (x.kind === "PersistentVolume") {
+      labels("Labels", x.metadata.labels);
+      labels("Annotations", x.metadata.annotations);
+      kv("Finalizers", "[kubernetes.io/pv-protection]");
+      kv("StorageClass", x.spec.storageClassName ?? "");
+      kv("Status", x.status.phase);
+      kv("Claim", x.spec.claimRef ? `${x.spec.claimRef.namespace}/${x.spec.claimRef.name}` : "");
+      kv("Reclaim Policy", x.spec.persistentVolumeReclaimPolicy);
+      kv("Access Modes", modes(x.spec.accessModes));
+      kv("VolumeMode", x.spec.volumeMode);
+      kv("Capacity", x.spec.capacity.storage);
+      const used = cluster.volumeUsage(x.metadata.name);
+      if (used) kv("Data", `${used.files} file${used.files === 1 ? "" : "s"}, ${used.bytes} bytes (in the page; lost on reload)`);
     } else {
       labels("Labels", x.metadata.labels);
       labels("Annotations", x.metadata.annotations);
@@ -373,12 +429,35 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
         const c = { name: String(f.image).split("/").pop().split(":")[0].replace(/[^a-z0-9-]/g, "-"), image: f.image, ...(f.port ? { ports: [{ containerPort: +f.port }] } : {}), ...(dash ? { command: dash } : {}) };
         return result(cluster.apply({ apiVersion: "apps/v1", kind: "Deployment", metadata: { name, labels: { app: name } }, spec: { replicas: +(f.replicas ?? 1), selector: { matchLabels: { app: name } }, template: { metadata: { labels: { app: name } }, spec: { containers: [c] } } } }, { namespace: nsOf(f), mode: "create" }));
       }
-      if (k === "ConfigMap") {
+      if (k === "ConfigMap" || k === "Secret") {
+        let nm = name;
+        if (k === "Secret") {
+          if (a[1] !== "generic") throw new Error(`error: the lab's "kubectl create secret" makes generic secrets: kubectl create secret generic NAME --from-literal=KEY=VALUE [--from-file=[KEY=]PATH]`);
+          nm = a[2];
+        }
+        if (!nm) throw new Error(`error: exactly one NAME is required`);
         const data = {};
-        for (const l of [].concat(f["from-literal"] ?? [])) { const i = l.indexOf("="); data[l.slice(0, i)] = l.slice(i + 1); }
-        return result(cluster.apply({ apiVersion: "v1", kind: "ConfigMap", metadata: { name }, data }, { namespace: nsOf(f), mode: "create" }));
+        for (const l of [].concat(f["from-literal"] ?? [])) { const i = l.indexOf("="); if (i < 1) throw new Error(`error: invalid literal source ${l}, expected key=value`); data[l.slice(0, i)] = enc.encode(l.slice(i + 1)); }
+        for (const src of [].concat(f["from-file"] ?? [])) {
+          const i = src.indexOf("=");
+          const [key, path] = i > 0 ? [src.slice(0, i), src.slice(i + 1)] : [String(src).split("/").pop(), src];
+          const entries = await io.list(path);
+          const files = entries === null ? [[key, path]] : entries.filter((x) => !x.dir && !x.path.slice(path.replace(/\/$/, "").length + 1).includes("/")).map((x) => [x.path.split("/").pop(), x.path]);
+          for (const [kk, pth] of files) { const d = await io.read(pth); if (d == null) throw new Error(`error: error reading ${pth}: no such file or directory`); data[kk] = d; }
+        }
+        for (const src of [].concat(f["from-env-file"] ?? [])) {
+          const d = await io.read(src);
+          if (d == null) throw new Error(`error: error reading ${src}: no such file or directory`);
+          for (const l of dec.decode(d).split("\n")) { const t = l.trim(); if (!t || t.startsWith("#")) continue; const i = t.indexOf("="); if (i > 0) data[t.slice(0, i)] = enc.encode(t.slice(i + 1)); }
+        }
+        for (const kk of Object.keys(data)) if (!/^[-._a-zA-Z0-9]+$/.test(kk)) throw new Error(`error: "${kk}" is not a valid key name for a ${k}: a valid key must consist of alphanumeric characters, '-', '_' or '.'`);
+        const body = k === "Secret"
+          ? { apiVersion: "v1", kind: "Secret", metadata: { name: nm }, type: f.type ?? "Opaque", data: Object.fromEntries(Object.entries(data).map(([kk, v]) => [kk, toB64(v)])) }
+          : { apiVersion: "v1", kind: "ConfigMap", metadata: { name: nm }, data: Object.fromEntries(Object.entries(data).map(([kk, v]) => [kk, dec.decode(v)])) };
+        if (f["dry-run"]) { o((f.o ?? f.output) === "yaml" ? dump(body, { lineWidth: -1 }) : `${ref(body)} created (dry run)\n`); return; }
+        return result(cluster.apply(body, { namespace: nsOf(f), mode: "create" }));
       }
-      throw new Error(`error: the lab's "kubectl create" makes namespace, deployment and configmap (or use -f FILE)`);
+      throw new Error(`error: the lab's "kubectl create" makes namespace, deployment, configmap and secret generic (or use -f FILE)`);
     },
     run(a, f, stdin, dash) {
       const name = a[0];
@@ -566,6 +645,7 @@ Deploy: apply -f FILE|DIR|-, rollout status|restart|undo|history, scale, wait
 Debug: logs [-f] [--tail N], exec POD -- CMD, label
 Cluster: cordon, uncordon, drain, config set-context --current --namespace=NS, api-resources, version
 Flags: -n NS, -A, -o wide|yaml|json|name|jsonpath=..., -l k=v, --show-labels
+Config: create configmap|secret generic NAME --from-literal=K=V --from-file=[K=]PATH --from-env-file=F
 Kinds: ${Object.values(KINDS).map((v) => v.plural).join(", ")}
 `;
 

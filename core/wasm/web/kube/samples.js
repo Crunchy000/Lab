@@ -397,6 +397,215 @@ spec:
           port: 80
 `;
 
+const APP_GUESTBOOK = `# guestbook: a ConfigMap, a Secret and a PersistentVolumeClaim at work.
+#
+# * GREETING comes from the ConfigMap guestbook-config (envFrom), fixed when
+#   the container starts.
+# * /etc/guestbook/theme.css is a file from the same ConfigMap (a volume):
+#   edit the ConfigMap and the next request has the new file.
+# * ADMIN_TOKEN comes from the Secret guestbook-admin (secretKeyRef); you
+#   make it with kubectl create secret, so it is not in the YAML.
+# * Entries go to /data/entries.txt on the claim guestbook-data, so they
+#   survive the pod being deleted or the deployment being rolled out.
+import html, os, sys, urllib.parse
+
+GREETING = os.environ.get("GREETING", "Hello")
+TOKEN = os.environ.get("ADMIN_TOKEN", "")
+POD = os.environ.get("HOSTNAME", "?")
+DATA = "/data/entries.txt"
+
+
+def entries():
+    try:
+        with open(DATA) as f:
+            return [l.rstrip("\\n") for l in f if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def theme():
+    try:
+        with open("/etc/guestbook/theme.css") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def page(note=""):
+    items = "".join(f"<li>{html.escape(e)}</li>" for e in reversed(entries())) or "<li><em>No entries yet.</em></li>"
+    return (f'<!doctype html><html><head><meta charset="utf-8"><title>guestbook</title>'
+            f'<style>{theme()}</style></head><body><main>'
+            f'<h1>{html.escape(GREETING)}, visitor!</h1>'
+            f'<p class="meta">pod {POD}, {len(entries())} entries on the volume, admin token {"set" if TOKEN else "missing"}</p>'
+            f'{note}<form method="post" action="/sign"><input name="text" maxlength="200" placeholder="Leave a message" required> '
+            f'<button>Sign</button></form><ul>{items}</ul>'
+            f'<form method="post" action="/clear"><input name="token" type="password" placeholder="admin token"> <button>Clear all</button></form>'
+            f'</main></body></html>\\n')
+
+
+def respond(status, ctype, body, extra=""):
+    print(f"Status: {status}\\nContent-Type: {ctype}\\n{extra}\\n{body}", end="")
+
+
+method = os.environ.get("REQUEST_METHOD", "GET")
+path = os.environ.get("PATH_INFO") or "/"
+form = {}
+if method == "POST":
+    raw = sys.stdin.read(int(os.environ.get("CONTENT_LENGTH") or 0))
+    form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+if path == "/healthz":
+    respond(200, "text/plain", "ok\\n")
+elif path == "/api":
+    import json
+    respond(200, "application/json", json.dumps({"greeting": GREETING, "pod": POD, "entries": entries()}))
+elif path == "/sign" and method == "POST":
+    text = " ".join(form.get("text", "").split())[:200]
+    if text:
+        os.makedirs("/data", exist_ok=True)
+        with open(DATA, "a") as f:
+            f.write(text + "\\n")
+    respond(303, "text/plain", "signed\\n", "Location: /\\n")
+elif path == "/clear" and method == "POST":
+    if TOKEN and form.get("token") == TOKEN:
+        open(DATA, "w").close()
+        respond(303, "text/plain", "cleared\\n", "Location: /\\n")
+    else:
+        respond(403, "text/html; charset=utf-8", page('<p class="err">Wrong admin token.</p>'))
+elif path == "/":
+    respond(200, "text/html; charset=utf-8", page())
+else:
+    respond(404, "text/plain", f"{path}: not found\\n")
+print(f"{method} {path}", file=sys.stderr)
+`;
+
+const DOCKERFILE_GUESTBOOK = `FROM python:3.12
+WORKDIR /app
+COPY app.py .
+EXPOSE 8080
+CMD ["python", "app.py"]
+`;
+
+const GUESTBOOK_YAML = `# guestbook: configuration in a ConfigMap, a password in a Secret, data on a
+# PersistentVolumeClaim. Make the Secret first (it is not in this file):
+#   kubectl create secret generic guestbook-admin -n demo --from-literal=token=s3cret
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guestbook-config
+  namespace: demo
+data:
+  GREETING: Welcome
+  theme.css: |
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #1d2330 }
+    main { max-width: 34rem; margin: 2.5rem auto; padding: 1.5rem 1.75rem; background: #fff; border-radius: 14px; border-top: 8px solid darkorange }
+    h1 { margin: 0 } .meta { color: #667; font-size: 14px } .err { color: #b00 }
+    input, button { font: inherit; padding: .3rem .6rem } li { margin: .25rem 0 }
+---
+# Storage that outlives the pod: the default StorageClass ("standard")
+# makes a PersistentVolume for it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: guestbook-data
+  namespace: demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guestbook
+  namespace: demo
+  labels:
+    app: guestbook
+spec:
+  replicas: 1
+  # ReadWriteOnce: stop the old pod before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: guestbook
+  template:
+    metadata:
+      labels:
+        app: guestbook
+    spec:
+      containers:
+        - name: web
+          image: registry.lab/guestbook:v1
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: guestbook-config
+          env:
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: guestbook-admin
+                  key: token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/guestbook
+              readOnly: true
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+      volumes:
+        - name: config
+          configMap:
+            name: guestbook-config
+            items:
+              - key: theme.css
+                path: theme.css
+        - name: data
+          persistentVolumeClaim:
+            claimName: guestbook-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guestbook
+  namespace: demo
+spec:
+  selector:
+    app: guestbook
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: guestbook
+  namespace: demo
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames:
+    - guestbook.lab.test
+  rules:
+    - backendRefs:
+        - name: guestbook
+          port: 80
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -424,6 +633,21 @@ A Flask app, with pip (packages come from PyPI; pure-Python ones only):
 
 pip works in the terminal too: pip install requests, then python.
 
+Configuration, secrets and storage (a guestbook):
+
+  kubectl create secret generic guestbook-admin -n demo --from-literal=token=s3cret
+  docker build -t registry.lab/guestbook:v1 k8s/guestbook
+  docker push registry.lab/guestbook:v1
+  kubectl apply -f k8s/guestbook/k8s.yaml
+  browse http://guestbook.lab.test/      (sign it a few times)
+  kubectl delete pod -n demo -l app=guestbook    (the entries stay: they are on the claim)
+  kubectl get pvc,pv -n demo
+  kubectl get secret guestbook-admin -n demo -o jsonpath='{.data.token}' | base64 -d
+
+Edit theme.css in the ConfigMap (kubectl apply after editing the file) and
+reload: mounted files follow the ConfigMap; env (GREETING) changes only
+when the pod restarts (kubectl rollout restart deploy/guestbook -n demo).
+
 Then try: kubectl scale deploy/hello-py -n demo --replicas=5,
 kubectl logs deploy/hello-py -n demo, kubectl drain lab-worker2,
 editing app.py, building :v2 and kubectl set image, kubectl rollout undo.
@@ -447,5 +671,8 @@ export const SAMPLE_FILES = {
   "k8s/hello-flask/requirements.txt": "flask>=3\n",
   "k8s/hello-flask/Dockerfile": DOCKERFILE_FLASK,
   "k8s/hello-flask/k8s.yaml": FLASK_YAML,
+  "k8s/guestbook/app.py": APP_GUESTBOOK,
+  "k8s/guestbook/Dockerfile": DOCKERFILE_GUESTBOOK,
+  "k8s/guestbook/k8s.yaml": GUESTBOOK_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/manifests"];
