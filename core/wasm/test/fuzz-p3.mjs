@@ -14,7 +14,7 @@ import { loadCore } from "../web/core.js";
 
 const bytes = readFileSync(process.argv[2] ?? "web/core.wasm");
 const iters = +(process.argv[3] ?? 20000);
-let seed = BigInt(process.argv[4] ?? 0x5eed);
+let seed = BigInt(process.argv[4] ?? 0x5eed) || 1n;
 const rnd = () => { seed ^= seed << 13n; seed &= (1n << 64n) - 1n; seed ^= seed >> 7n; seed ^= seed << 17n; seed &= (1n << 64n) - 1n; return Number(seed & 0xffffffffn); };
 const pick = (a) => a[rnd() % a.length];
 

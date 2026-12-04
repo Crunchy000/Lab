@@ -33,7 +33,11 @@ node test/prebuilt.mjs web/core.wasm web/python.p3b web/ruby.p3b > /dev/null
 echo "prebuilt python and ruby: PASS"
 node test/kube.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
 echo "kubernetes lab (docker build, registry, kubectl, services, gateway): PASS"
-node test/fuzz-p3.mjs web/core.wasm 20000 > /dev/null
+# FUZZ_SEED: a different sequence of calls (CI passes a random one); the
+# default is fixed, so a local run repeats the same calls.
+seed="${FUZZ_SEED:-24301}"
+echo "p3 host fuzz: seed $seed (replay: node test/fuzz-p3.mjs web/core.wasm 20000 $seed)"
+node test/fuzz-p3.mjs web/core.wasm 20000 "$seed" > /dev/null
 echo "p3 host fuzz (20000 calls): PASS"
 if [[ "${1:-}" == serve ]]; then
   cd web && python3 -m http.server 8000
