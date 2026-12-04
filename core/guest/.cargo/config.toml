@@ -1,2 +1,8 @@
 [build]
 target = "aarch64-unknown-none"
+
+[env]
+# libcrux turns on its NEON code on every aarch64 build. Only its portable
+# code is in the part verified upstream (hax/F*), so the core builds that.
+LIBCRUX_DISABLE_SIMD128 = "1"
+LIBCRUX_DISABLE_SIMD256 = "1"

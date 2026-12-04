@@ -72,3 +72,10 @@ debug = false
 [profile.release.package.virtio-blk-guest]
 overflow-checks = true
 debug = "line-tables-only"
+
+# Line tables for the signature library too, so the panic audit can name the
+# source line of each site in it (no code changes).
+[profile.release.package.libcrux-ml-dsa]
+debug = "line-tables-only"
+[profile.release.package.libcrux-sha3]
+debug = "line-tables-only"

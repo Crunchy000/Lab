@@ -163,6 +163,10 @@ jobs:
         run: cd tools/bundle && cargo test --release -q
       - name: Only bundles signed by the pinned key boot (aarch64)
         run: guest/bundle.sh
+      - name: Panic audit of a core with a release key (the ML-DSA library linked in)
+        run: |
+          pip install capstone z3-solver
+          python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core
 
   tlb:
     needs: changes

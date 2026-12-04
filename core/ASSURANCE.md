@@ -91,6 +91,7 @@ and reads which source line it came from. Each one must be:
 | verified | 322 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
 | heap | 110 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| boot | 0 (41 with a release key) | in code no path reaches after boot: not from the scheduler, a secondary core, or any address-taken function (the library's included). Such a panic powers the machine off in `guest_main` before any process has run, like `fatal`: it fails closed. Today these are only the bounds checks inside the ML-DSA library (`libcrux-ml-dsa`, `libcrux-sha3`) under signed-bundle admission, which runs once at boot; a core built without a release key does not link it. A planted mutant that makes the check reachable after boot is caught (`tests/panic_mutants.py`) |
 | open | **0** | anything else; one open site fails the check |
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -398,24 +399,26 @@ without.
 
 * **The signature primitive.** Bundle admission (`src/bundle.rs`) is proven
   around an uninterpreted `sig_ok`; the check itself is ML-DSA-87 (FIPS 204,
-  post-quantum, NIST category 5) from Cryspen's `libcrux-ml-dsa` 0.0.12
-  (portable code), called by `mldsa_verify` in `guest/core.rs`. Upstream,
-  its field arithmetic, NTT and encoding are verified in hax/F*; those
-  proofs are not re-checked here, and the rest of the crate (sampling,
-  hashing glue, the verify routine itself) has no proof. That ML-DSA is
-  unforgeable is assumed. Here the primitive is cross-checked against an
-  independent implementation (RustCrypto `ml-dsa`: same keys from the same
-  seed, each verifies the other's signatures) and by round trips and
-  tampering (above). The crate is pre-release (0.0.x). It is not panic-free
-  by the audit: a core built with a release key has 50 panic sites nothing
-  shows unreachable, all inside `libcrux-ml-dsa` and `libcrux-sha3`.
-  Bundles are checked only at boot, so such a panic would stop the machine
-  before anything runs (it fails closed); the audit in CI builds the core
-  without a key, where this code is not linked. Admitting bundles while the
-  machine runs needs that closed first. When SymCrypt's verified Rust
-  ML-DSA is released it can replace this call; nothing else changes.
-  Rollback (the manifest's `version` against a monotonic counter) is not
-  checked yet.
+  post-quantum, NIST category 5) from Cryspen's `libcrux-ml-dsa` 0.0.12,
+  called by `mldsa_verify` in `guest/core.rs`. The core builds its portable
+  code only (`guest/.cargo/config.toml`: libcrux otherwise turns on its NEON
+  code on every aarch64 build, which is outside its verified part).
+  Upstream, the portable field arithmetic, NTT and encoding of ML-DSA, and
+  the portable SHA-3, are verified in hax/F*; those proofs are not re-checked
+  here, and the rest of the ML-DSA crate (sampling, decoding, the verify
+  routine itself) has no proof. That ML-DSA is unforgeable is assumed. Here
+  the primitive is cross-checked against an independent implementation
+  (RustCrypto `ml-dsa`: same keys from the same seed, each verifies the
+  other's signatures) and by round trips and tampering (above). The crate is
+  pre-release (0.0.x). **Panics:** its 41 remaining panic sites (bounds
+  checks) are not shown unreachable; the audit shows each is reachable only
+  at boot, where a panic powers the machine off before any process runs
+  (class `boot`, above), and CI runs the audit on a core with a release key.
+  Admitting bundles while the machine runs would make them reachable after
+  boot, and the audit would then fail until each is proven unreachable.
+  When SymCrypt's verified Rust ML-DSA is released it can replace this
+  call; nothing else changes. Rollback (the manifest's `version` against a
+  monotonic counter) is not checked yet.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.
