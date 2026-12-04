@@ -606,6 +606,32 @@ spec:
           port: 80
 `;
 
+const PDB_YAML = `# Disruption budgets: how many of an app's pods a planned disruption (kubectl
+# drain, which evicts pods) may take down at once. They don't stop a node
+# from crashing; they make maintenance wait for replacements.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hello-py
+  namespace: demo
+spec:
+  minAvailable: 2          # of hello-py's 3 replicas: one may go at a time
+  selector:
+    matchLabels:
+      app: hello-py
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hello-rb
+  namespace: demo
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: hello-rb
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -648,9 +674,34 @@ Edit theme.css in the ConfigMap (kubectl apply after editing the file) and
 reload: mounted files follow the ConfigMap; env (GREETING) changes only
 when the pod restarts (kubectl rollout restart deploy/guestbook -n demo).
 
+Worker resets. Planned maintenance: drain the node (its pods are evicted,
+as far as their PodDisruptionBudgets allow, and start elsewhere), reboot
+it, and let pods back on:
+
+  kubectl apply -f k8s/resilience        (budgets for hello-py and hello-rb)
+  kubectl get pdb -n demo
+  kubectl drain lab-worker2
+  docker restart lab-worker2             (kind runs each node as a container)
+  kubectl uncordon lab-worker2
+
+Unplanned: stop the node the guestbook runs on, without draining it.
+
+  kubectl get pods -n demo -o wide       (find the guestbook's node)
+  docker stop lab-worker2
+  kubectl get nodes                      (NotReady once the node misses its heartbeats)
+  kubectl get pods -n demo -o wide       (evicted after 20 s; Terminating until the node returns)
+  kubectl describe pod -n demo -l app=guestbook  (Multi-Attach: its volume is still on the lost node)
+  docker start lab-worker2
+
+The lab's clock is faster than a real cluster's: NotReady after 8 s (40 s),
+eviction 20 s after that (tolerationSeconds 300), the volume force-detached
+15 s after its pod is deleted (6 minutes). Pods that set their own
+tolerationSeconds keep it. kubectl delete pod NAME --force --grace-period=0
+removes a pod stuck Terminating on a lost node; so does
+kubectl taint nodes lab-worker2 node.kubernetes.io/out-of-service=nodeshutdown:NoExecute.
+
 Then try: kubectl scale deploy/hello-py -n demo --replicas=5,
-kubectl logs deploy/hello-py -n demo, kubectl drain lab-worker2,
-editing app.py, building :v2 and kubectl set image, kubectl rollout undo.
+kubectl logs deploy/hello-py -n demo, editing app.py, building :v2 and kubectl set image, kubectl rollout undo.
 
 The cluster has three worker nodes, each a verified core in its own Web
 Worker. Every container process is a WASI task on one of them; a server
@@ -674,5 +725,6 @@ export const SAMPLE_FILES = {
   "k8s/guestbook/app.py": APP_GUESTBOOK,
   "k8s/guestbook/Dockerfile": DOCKERFILE_GUESTBOOK,
   "k8s/guestbook/k8s.yaml": GUESTBOOK_YAML,
+  "k8s/resilience/pdb.yaml": PDB_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/manifests"];

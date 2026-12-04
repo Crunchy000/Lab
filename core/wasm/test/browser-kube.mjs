@@ -147,6 +147,24 @@ const r3 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=6
 report(r.code === 0 && r3.code === 0 && before === 5, "tap delete pod: its deployment replaces it", r.out + r3.out);
 await tap("get pods");
 
+// A worker crashes (docker stop): its Web Worker is terminated, the cluster
+// view shows the core stopped and then NotReady; docker start brings it back
+// and its pods run again in a fresh worker.
+await page.locator("#tab-cluster").click();
+r = await cmd("docker stop lab-worker3");
+await page.waitForTimeout(400);
+let card = await lab(() => [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.className + " | " + [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent.replace(/\s+/g, " "));
+report(r.code === 0 && /down/.test(card) && /core stopped/.test(card), "docker stop lab-worker3: the cluster view shows its core stopped", card);
+await page.waitForFunction(() => /NotReady/.test([...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent ?? ""), null, { timeout: 15_000 }).catch(() => {});
+card = await lab(() => [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent.replace(/\s+/g, " "));
+report(/NotReady/.test(card) && /unreachable:NoExecute/.test(card), "…then NotReady, tainted unreachable", card);
+if (process.argv[2]) await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-node-down.png") });
+r = await cmd("docker start lab-worker3");
+await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
+r = await cmd("kubectl get nodes");
+const onW3 = await lab(() => window.__lab.cluster.list("Pod", "demo").filter((p) => p.spec.nodeName === "lab-worker3" && !p.metadata.deletionTimestamp).map((p) => window.__lab.cluster.container(p)?.state));
+report(!/NotReady/.test(r.out) && onW3.every((s) => s?.running), "docker start: Ready, and its pods run again in a new worker", r.out + JSON.stringify(onW3));
+
 // pip in the terminal, then the package in python there.
 await type("pip install labhello", 60_000);
 await type("python -c 'import labhello; print(labhello.GREETING)' > pip-out.txt", 60_000);

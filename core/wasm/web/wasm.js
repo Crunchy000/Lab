@@ -37,7 +37,7 @@ kubernetes lab (k8s/README.txt has a walkthrough):
   docker | podman | buildah   build -t registry.lab/NAME:TAG DIR, images, push,
                               run [-d -p 8080:8080], ps, logs, exec, rm
   kubectl                     apply -f, get, describe, logs, exec, scale, set image,
-                              rollout status|undo|restart, delete, drain, wait...
+                              rollout status|undo|restart, delete, drain, taint, wait...
   yamllint FILE|DIR           YAML syntax and style, and Kubernetes manifest checks
                               (also as you type a .yaml file in the editor)
   curl | http                 to services (NAME.NS), pod IPs, NodePorts, gateway
@@ -52,6 +52,8 @@ editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
 `;
 // The command buttons: [command, label, what it does]. A tap types the
 // command into the terminal and runs it. A function is resolved at tap time.
+const guestbookNode = () => window.__lab?.cluster.list("Pod", "demo").find((p) => p.metadata.labels?.app === "guestbook" && !p.metadata.deletionTimestamp && p.spec.nodeName)?.spec.nodeName ?? "lab-worker2";
+const downNode = () => ["lab-worker", "lab-worker2", "lab-worker3"].find((n) => window.__lab?.cluster.isDown(n));
 const firstPod = () => window.__lab?.cluster.list("Pod", "demo").find((p) => !p.metadata.deletionTimestamp)?.metadata.name;
 const CMDS = [
   { step: "1. Build and push", text: "docker build each app from its Dockerfile (FROM python, FROM ruby) and push it to the lab registry." },
@@ -84,7 +86,21 @@ const CMDS = [
   ["kubectl delete pod -n demo -l app=guestbook", "kill its pod", "a new pod, same entries: they are on the claim"],
   ["kubectl get pvc,pv -n demo", "get pvc,pv", "the claim and the volume made for it"],
   ["kubectl get secret guestbook-admin -n demo -o jsonpath='{.data.token}' | base64 -d", "read the secret", "base64 is an encoding, not encryption"],
-  { step: "7. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
+  { step: "7. Maintain a node (planned)", text: "Drain a worker: its pods are evicted, never more at once than their PodDisruptionBudgets allow, and start on the others. Reboot it, then let pods back on." },
+  ["kubectl apply -f k8s/resilience", "apply budgets", "PodDisruptionBudgets for hello-py and hello-rb"],
+  ["kubectl get pdb -n demo", "get pdb", "how many pods each may lose at once"],
+  ["kubectl drain lab-worker2 --delete-emptydir-data", "drain", "cordon, then evict its pods"],
+  ["kubectl get pods -n demo -o wide", "get pods", "nothing left on lab-worker2"],
+  ["docker restart lab-worker2", "reboot it", "kind runs each node as a container"],
+  ["kubectl uncordon lab-worker2", "uncordon", "new pods may land on it again"],
+  { step: "8. Lose a node (unplanned)", text: "Stop the guestbook's node with no warning. Watch the Cluster tab: NotReady after 8 s, its pods evicted 20 s later (a real cluster: 40 s and 5 min), the guestbook waits for its volume, then comes back elsewhere with its entries." },
+  [() => `docker stop ${guestbookNode()}`, "crash its node", "the node the guestbook runs on"],
+  ["kubectl get nodes", "get nodes", "NotReady once its heartbeats stop"],
+  ["kubectl get pods -n demo -o wide", "get pods", "Terminating on the lost node, replacements elsewhere"],
+  ["kubectl describe pod -n demo -l app=guestbook", "describe guestbook", "Multi-Attach: its volume is still on the lost node"],
+  ["kubectl get events -n demo", "get events", "NodeNotReady, TaintManagerEviction, FailedAttachVolume"],
+  [() => `docker start ${downNode() ?? "lab-worker2"}`, "bring it back", "Ready again; it deletes the pods it held"],
+  { step: "9. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
   [() => (firstPod() ? `kubectl delete pod ${firstPod()} -n demo` : "kubectl get pods -n demo"), "delete pod", "the deployment replaces it"],
   ["kubectl delete namespace demo", "delete namespace", "remove everything in demo"],
 ];

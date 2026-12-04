@@ -29,6 +29,7 @@ const SPEC = {
   Gateway: ["gatewayClassName", "listeners", "addresses", "infrastructure"],
   HTTPRoute: ["parentRefs", "hostnames", "rules"],
   PersistentVolumeClaim: ["accessModes", "resources", "storageClassName", "volumeName", "volumeMode", "selector", "dataSource", "dataSourceRef", "volumeAttributesClassName"],
+  PodDisruptionBudget: ["selector", "minAvailable", "maxUnavailable", "unhealthyPodEvictionPolicy"],
   PersistentVolume: ["capacity", "accessModes", "persistentVolumeReclaimPolicy", "storageClassName", "volumeMode", "claimRef", "mountOptions", "nodeAffinity", "hostPath", "local", "csi", "nfs"],
 };
 const TOP_OF = {
@@ -313,6 +314,28 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
       else if (/^\d+(\.\d+)?(k|M|G|T|P)?$/.test(String(q)) && typeof q !== "number") { if (/[MGT]$/.test(q)) warn(qp, "storage", `${q} is a decimal size (powers of 1000); you probably mean ${q}i`); }
       else if (typeof q === "number") warn(qp, "storage", `${q} is bytes; write a size like 1Gi`);
       if (o.kind === "PersistentVolumeClaim" && s.storageClassName === "") warn(["spec", "storageClassName"], "storage", `storageClassName "" turns off provisioning: the claim waits for a PersistentVolume made by hand (omit it for the default class, "standard")`);
+    }
+    if (o.kind === "PodDisruptionBudget") {
+      const sel = s.selector?.matchLabels;
+      if (!isMap(sel) || !Object.keys(sel).length) err(["spec"], "budget", "a PodDisruptionBudget needs selector.matchLabels: the labels of the pods it protects");
+      const ns = o.metadata.namespace ?? "default";
+      const deps = objects.filter((x) => isMap(x.v) && ["Deployment", "ReplicaSet"].includes(x.v.kind) && (x.v.metadata?.namespace ?? "default") === ns);
+      const mine = isMap(sel) ? deps.filter((x) => Object.entries(sel).every(([k, w]) => x.v.spec?.template?.metadata?.labels?.[k] === w)) : [];
+      if (isMap(sel) && deps.length && !mine.length) warn(["spec", "selector", "matchLabels"], "budget", `no Deployment in this file has pods labelled ${Object.entries(sel).map(([k, w]) => `${k}=${w}`).join(",")}: the budget protects nothing`);
+      const has = ["minAvailable", "maxUnavailable"].filter((k) => k in s);
+      if (has.length !== 1) err(["spec"], "budget", has.length ? "set minAvailable or maxUnavailable, not both" : "a PodDisruptionBudget needs minAvailable or maxUnavailable");
+      else {
+        const f = has[0], v = s[f];
+        if (!(Number.isInteger(v) && v >= 0) && !(typeof v === "string" && /^\d+%$/.test(v))) err(["spec", f], "budget", `${f} is a whole number or a percentage like "50%"${typeof v === "string" && /^\d+$/.test(v) ? ": unquote it" : ""}`);
+        else if (isMap(sel)) {
+          for (const x of mine) {
+            const n = x.v.spec.replicas ?? 1;
+            const pct = (q) => (typeof q === "string" ? Math.ceil((n * parseInt(q, 10)) / 100) : q);
+            const allowed = f === "minAvailable" ? n - pct(v) : pct(v);
+            if (allowed < 1) warn(["spec", f], "budget", `with ${n} replica${n === 1 ? "" : "s"} in ${x.v.kind} "${x.v.metadata?.name}", ${f}: ${v} allows no disruption: kubectl drain will wait forever on its pods${n === 1 ? " (run 2 replicas)" : ""}`);
+          }
+        }
+      }
     }
     if (o.kind === "Gateway") {
       if (typeof s.gatewayClassName !== "string" || !s.gatewayClassName) err(["spec"], "gateway", "a Gateway needs gatewayClassName (the lab's class is \"lab\")");

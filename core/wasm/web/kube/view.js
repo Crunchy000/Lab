@@ -92,10 +92,18 @@ export function makeClusterView(root, lab, { run, open = null, logsRoot = null }
           <span class="kv-pn">${esc(p.metadata.name)}</span>
           <span class="kv-pm">${esc(st)}${cs?.restartCount ? ` · ${cs.restartCount} restart${cs.restartCount > 1 ? "s" : ""}` : ""} · ${esc(p.status.podIP ?? "no IP")}${ns ? "" : ` · ${esc(p.metadata.namespace)}`}</span></button>`;
       }).join("");
-      return `<div class="kv-node${n.spec.unschedulable ? " cordoned" : ""}">
-        <div class="kv-nh"><b>${w}</b><span>${n.status.addresses[0].address}${n.spec.unschedulable ? " · cordoned" : ""}</span></div>
+      // The node's state: Ready, NotReady (the control plane lost it),
+      // its core stopped (docker stop), cordoned, tainted.
+      const ready = n.status.conditions.find((c) => c.type === "Ready")?.status === "True";
+      const isDown = cluster.isDown?.(w);
+      const taints = (n.spec.taints ?? []).map((x) => `${x.key.replace(/^node\.kubernetes\.io\//, "")}:${x.effect}`);
+      const state = [ready ? "Ready" : "NotReady", ...(n.spec.unschedulable ? ["cordoned"] : []), ...taints];
+      const foot = isDown ? `core stopped · <code>docker start ${w}</code>${ready ? " · the control plane has not noticed yet" : ""}` : "one core in a Web Worker";
+      return `<div class="kv-node${n.spec.unschedulable ? " cordoned" : ""}${ready ? "" : " notready"}${isDown ? " down" : ""}">
+        <div class="kv-nh"><b>${w}</b><span>${n.status.addresses[0].address}</span></div>
+        <div class="kv-ns${ready ? "" : " bad"}">${esc(state.join(" · "))}</div>
         <div class="kv-pods">${chips || `<span class="kv-empty">no pods</span>`}</div>
-        <div class="kv-nf">one core in a Web Worker</div></div>`;
+        <div class="kv-nf">${foot}</div></div>`;
     }).join("");
     const unsched = pods.filter((p) => !p.spec.nodeName);
     if (unsched.length) $("kv-nodes").insertAdjacentHTML("beforeend", `<div class="kv-node pending"><div class="kv-nh"><b>Pending</b><span>not scheduled</span></div><div class="kv-pods">${unsched.map((p) => `<button type="button" class="kv-pod wait" data-cmd="kubectl describe pod ${esc(p.metadata.name)}${nsFlag(p)}"><span class="kv-pn">${esc(p.metadata.name)}</span><span class="kv-pm">Pending</span></button>`).join("")}</div></div>`);
