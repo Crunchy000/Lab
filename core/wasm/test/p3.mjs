@@ -172,5 +172,37 @@ await check("cat ../../notes/a.txt", "first line");
   Object.assign(core.guestHost, saved);
   core.current = cur;
 }
+// A descriptor or stream on a deleted file reaches no other file, though
+// the store hands the deleted file's number to the next file created.
+{
+  const k = core.exports;
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const saved = { ...core.guestHost }, cur = core.current;
+  core.current = { exports: { memory: mem } };
+  core.guestHost.guest_size = () => mem.buffer.byteLength;
+  core.guestHost.guest_read_into = (s, l, d) => new Uint8Array(k.memory.buffer, d, l).set(new Uint8Array(mem.buffer, s, l));
+  core.guestHost.guest_write_from = (d, s, l) => new Uint8Array(mem.buffer, d, l).set(new Uint8Array(k.memory.buffer, s, l));
+  let top = 8192;
+  core.guestHost.guest_alloc = (align, size) => { top = Math.ceil(top / align) * align; const p = top; top += size; return p; };
+  const te = new TextEncoder(), dv = new DataView(mem.buffer), u8 = new Uint8Array(mem.buffer);
+  const put = (bytes) => { const p = k.scratch(bytes.length); new Uint8Array(k.memory.buffer, p, bytes.length).set(bytes); };
+  const file = (name, data) => { const n = te.encode(name), d = te.encode(data); const b = new Uint8Array(4 + n.length + d.length); new DataView(b.buffer).setUint32(0, n.length, true); b.set(n, 4); b.set(d, 4 + n.length); return b; };
+  put(new Uint8Array(4)); k.p3_begin();
+  put(file("a.txt", "AAAA")); k.fs_put(0);
+  k.p3_filesystem_preopens__get_directories(0);
+  const dir = dv.getUint32(dv.getUint32(0, true), true);
+  u8.set(te.encode("a.txt"), 2000);
+  k.p3_filesystem_types__descriptor_open_at(dir, 0, 2000, 5, 0, 0, 100);
+  const fd = dv.getUint32(104, true);
+  k.p3_filesystem_types__descriptor_unlink_file_at(dir, 2000, 5, 200);
+  put(file("b.txt", "BBBB")); k.fs_put(0);
+  k.p3_filesystem_types__descriptor_read_via_stream(fd, 0n, 300);
+  k.p3_stream_read(0, dv.getUint32(300, true), 400, 16);
+  const got = new TextDecoder().decode(u8.slice(400, 404));
+  report(u8[100] === 0 && fd > 0 && got !== "BBBB" && k.p3_trap() === 0, "a descriptor on a deleted file cannot read the file created after it", `open tag ${u8[100]}, fd ${fd}, read ${JSON.stringify(got)}`);
+  k.p3_end();
+  Object.assign(core.guestHost, saved);
+  core.current = cur;
+}
 console.log(bad ? `FAIL (${bad})` : "PASS");
 process.exit(bad ? 1 : 0);

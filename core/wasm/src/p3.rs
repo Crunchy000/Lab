@@ -306,6 +306,32 @@ impl Run {
         self.put(ptr, &v.to_le_bytes())
     }
 
+    /// File `id` has left the store, which hands the lowest free number to
+    /// the next file created: point every descriptor and stream on it at no
+    /// file, so none of them can read or write whichever file gets `id` next
+    /// (the store refuses a number it does not hold).
+    fn forget_file(&mut self, id: usize) {
+        for i in 0..self.table.len() {
+            if let Some(Slot { h: H::Desc(Desc::File { id: f, .. }), .. }) = self.table.get_mut(i) {
+                if *f == id {
+                    *f = usize::MAX;
+                }
+            }
+        }
+        for s in self.streams.iter_mut().flatten() {
+            if let Some(Source::File { id: f, .. }) = &mut s.source {
+                if *f == id {
+                    *f = usize::MAX;
+                }
+            }
+            if let Some(Sink::File { id: f, .. }) = &mut s.sink {
+                if *f == id {
+                    *f = usize::MAX;
+                }
+            }
+        }
+    }
+
     /// Allocate `data` in the task and copy it there; its pointer.
     fn alloc_copy(&mut self, align: u32, data: &[u8]) -> u32 {
         let Ok(len) = u32::try_from(data.len()) else {
@@ -1729,6 +1755,7 @@ pub extern "C" fn p3_filesystem_types__descriptor_rename_at(h: u32, ptr: u32, le
                 (Node::File(id), Node::File(_)) => {
                     remove_at(&mut mm.names, t);
                     mm.store.remove(id);
+                    run.forget_file(id);
                 }
                 (Node::Dir, _) => return Err(E_IS_DIRECTORY),
                 _ => return Err(E_NOT_DIRECTORY),
@@ -1762,6 +1789,7 @@ pub extern "C" fn p3_filesystem_types__descriptor_unlink_file_at(h: u32, ptr: u3
             let mm = m();
             remove_at(&mut mm.names, k);
             mm.store.remove(id);
+            run.forget_file(id);
             mm.dirty = true;
             Ok(())
         }
