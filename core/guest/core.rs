@@ -120,16 +120,14 @@ const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
 };
 
 /// The bundle check's one trusted call (`bundle::sig_verify`): ML-DSA-87
-/// verification (FIPS 204, Algorithm 3, context `bundle::CONTEXT`) by the
-/// RustCrypto `ml-dsa` crate. A signature whose encoding is malformed is
-/// refused before any arithmetic.
+/// verification (FIPS 204, Algorithm 3, context `bundle::CONTEXT`) by
+/// Cryspen's `libcrux-ml-dsa` (portable code; its field arithmetic, NTT and
+/// encoding are verified in hax/F*, the rest is not).
 pub fn mldsa_verify(pk: &[u8; bundle::KEY], msg: &[u8], sig: &[u8; bundle::SIG]) -> bool {
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, VerifyingKey};
-    let (Ok(pk), Ok(sig)) = (EncodedVerifyingKey::<MlDsa87>::try_from(&pk[..]), EncodedSignature::<MlDsa87>::try_from(&sig[..])) else {
-        return false;
-    };
-    let Some(sig) = Signature::<MlDsa87>::decode(&sig) else { return false };
-    VerifyingKey::<MlDsa87>::decode(&pk).verify_with_context(msg, bundle::CONTEXT, &sig)
+    use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
+    let pk = MLDSA87VerificationKey::new(*pk);
+    let sig = MLDSA87Signature::new(*sig);
+    verify(&pk, msg, bundle::CONTEXT, &sig).is_ok()
 }
 /// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
 const CMDLINE: usize = 0x46ff_0000;

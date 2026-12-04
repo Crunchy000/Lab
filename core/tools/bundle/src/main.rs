@@ -13,33 +13,41 @@ extern crate alloc;
 #[allow(dead_code)]
 mod bundle;
 
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Seed, Signature, VerifyingKey};
+use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
 use std::{fs, process::exit};
 
-type SigningKey = ml_dsa::SigningKey<MlDsa87>;
+type SigningKey = MLDSA87KeyPair;
 
 /// The trusted primitive behind `bundle::sig_verify`, exactly as the core
 /// links it (guest/core.rs).
 pub fn mldsa_verify(pk: &[u8; bundle::KEY], msg: &[u8], sig: &[u8; bundle::SIG]) -> bool {
-    let (Ok(pk), Ok(sig)) = (EncodedVerifyingKey::<MlDsa87>::try_from(&pk[..]), EncodedSignature::<MlDsa87>::try_from(&sig[..])) else {
-        return false;
-    };
-    let Some(sig) = Signature::<MlDsa87>::decode(&sig) else { return false };
-    VerifyingKey::<MlDsa87>::decode(&pk).verify_with_context(msg, bundle::CONTEXT, &sig)
+    let pk = MLDSA87VerificationKey::new(*pk);
+    let sig = MLDSA87Signature::new(*sig);
+    ml_dsa_87::verify(&pk, msg, bundle::CONTEXT, &sig).is_ok()
 }
 
 fn public(k: &SigningKey) -> [u8; bundle::KEY] {
-    let enc = k.expanded_key().verifying_key().encode();
-    let mut out = [0u8; bundle::KEY];
-    out.copy_from_slice(&enc);
-    out
+    *k.verification_key.as_ref()
 }
 
+/// The key pair from its 32-byte seed (FIPS 204 KeyGen_internal, xi).
 fn from_seed(seed: [u8; 32]) -> SigningKey {
-    SigningKey::from_seed(&Seed::from(seed))
+    ml_dsa_87::generate_key_pair(seed)
 }
 
-/// The limits the core grants a bundled task (guest/core.rs, `BUNDLE_LIMITS`).
+fn urandom<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    let mut f = fs::File::open("/dev/urandom").unwrap_or_else(|_| die("no /dev/urandom"));
+    std::io::Read::read_exact(&mut f, &mut b).unwrap_or_else(|_| die("short read from /dev/urandom"));
+    b
+}
+
+/// Sign `msg` under `ctx` (hedged: fresh randomness each time, FIPS 204's default).
+fn sign_msg(key: &SigningKey, msg: &[u8], ctx: &[u8]) -> Vec<u8> {
+    let sig = ml_dsa_87::sign(&key.signing_key, msg, ctx, urandom()).unwrap_or_else(|_| die("ML-DSA signing failed"));
+    sig.as_ref().to_vec()
+}
+
 pub const LIMITS: bundle::Limits = bundle::Limits { max_heap_kib: 64 * 1024, max_payload: 4 << 20, port_lo: 1, port_hi: 65535 };
 
 pub struct Manifest {
@@ -67,9 +75,8 @@ pub fn unsigned(m: &Manifest, payload: &[u8]) -> Vec<u8> {
 
 pub fn sign(key: &SigningKey, m: &Manifest, payload: &[u8]) -> Vec<u8> {
     let mut b = unsigned(m, payload);
-    // Deterministic signing (FIPS 204 allows it): the signer is offline.
-    let sig = key.expanded_key().sign_deterministic(&b, bundle::CONTEXT).expect("ML-DSA signing failed");
-    b.extend_from_slice(&sig.encode());
+    let sig = sign_msg(key, &b, bundle::CONTEXT);
+    b.extend_from_slice(&sig);
     b
 }
 
@@ -87,9 +94,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("keygen") if a.len() == 2 => {
-            let mut seed = [0u8; 32];
-            let mut f = fs::File::open("/dev/urandom").unwrap_or_else(|_| die("no /dev/urandom"));
-            std::io::Read::read_exact(&mut f, &mut seed).unwrap_or_else(|_| die("short read from /dev/urandom"));
+            let seed: [u8; 32] = urandom();
             let k = from_seed(seed);
             fs::write(&a[1], seed).unwrap_or_else(|e| die(&e.to_string()));
             fs::write(format!("{}.pub", a[1]), public(&k)).unwrap_or_else(|e| die(&e.to_string()));
@@ -192,8 +197,8 @@ mod tests {
         // The release key's signature over the same bytes, for another purpose.
         let k = key(7);
         let mut b = unsigned(&Manifest { version: 1, heap_kib: 1, ports: vec![] }, b"x");
-        let sig = k.expanded_key().sign_deterministic(&b, b"something else").unwrap();
-        b.extend_from_slice(&sig.encode());
+        let sig = sign_msg(&k, &b, b"something else");
+        b.extend_from_slice(&sig);
         assert!(matches!(admit(&b, &pk(&k), LIMITS), Err(Reject::BadSignature)));
     }
 
@@ -247,6 +252,33 @@ mod tests {
                 v[20..32].fill(0);
             }
             assert!(admit(&v, &pk, LIMITS).is_err());
+        }
+    }
+
+    /// libcrux against an independent implementation (RustCrypto ml-dsa):
+    /// the same seed gives the same public key (FIPS 204 KeyGen is
+    /// deterministic), and each verifies the other's signatures.
+    #[test]
+    fn agrees_with_an_independent_implementation() {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Seed, Signature, VerifyingKey};
+        for n in 0..4u8 {
+            let seed = [n.wrapping_mul(37) ^ 0x5a; 32];
+            let ours = from_seed(seed);
+            let theirs = ml_dsa::SigningKey::<MlDsa87>::from_seed(&Seed::from(seed));
+            let their_pk = theirs.expanded_key().verifying_key().encode();
+            assert_eq!(&their_pk[..], &pk(&ours)[..], "public keys differ for seed {n}");
+            let msg = unsigned(&Manifest { version: n as u64, heap_kib: 1, ports: vec![] }, b"payload");
+            // ours signs, theirs verifies
+            let sig = sign_msg(&ours, &msg, bundle::CONTEXT);
+            let vk = VerifyingKey::<MlDsa87>::decode(&EncodedVerifyingKey::<MlDsa87>::try_from(&their_pk[..]).unwrap());
+            let s = Signature::<MlDsa87>::decode(&EncodedSignature::<MlDsa87>::try_from(&sig[..]).unwrap()).unwrap();
+            assert!(vk.verify_with_context(&msg, bundle::CONTEXT, &s));
+            // theirs signs, ours verifies (and refuses a flipped bit)
+            let mut sig2: [u8; bundle::SIG] = [0; bundle::SIG];
+            sig2.copy_from_slice(&theirs.expanded_key().sign_deterministic(&msg, bundle::CONTEXT).unwrap().encode());
+            assert!(mldsa_verify(&pk(&ours), &msg, &sig2));
+            sig2[100] ^= 1;
+            assert!(!mldsa_verify(&pk(&ours), &msg, &sig2));
         }
     }
 }

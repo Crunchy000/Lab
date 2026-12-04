@@ -41,8 +41,9 @@
 //!   the result are the values decoded from the signed bytes, and the
 //!   payload range is exactly the signed payload, inside the bytes.
 //!
-//! Trusted (`sig_verify`): the signature check itself, a call to the
-//! RustCrypto `ml-dsa` crate (`crate::mldsa_verify`). Its contract only says
+//! Trusted (`sig_verify`): the signature check itself, a call to Cryspen's
+//! `libcrux-ml-dsa` (`crate::mldsa_verify`), whose arithmetic, NTT and
+//! encoding are verified in hax/F*, outside this repo. Its contract only says
 //! it returns `sig_ok`, an uninterpreted predicate: the proofs hold for *any*
 //! behaviour of the primitive and say nothing about whether ML-DSA is
 //! unforgeable. That rests on the algorithm, the implementation and their

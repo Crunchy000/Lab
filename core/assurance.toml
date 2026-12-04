@@ -313,9 +313,9 @@ relies = ["mldsa"]
 [[component]]
 id = "mldsa"
 layer = "core"
-name = "ML-DSA-87 signature check (RustCrypto ml-dsa)"
+name = "ML-DSA-87 signature check (libcrux-ml-dsa; math verified in F* upstream)"
 status = "trusted"
-evidence = "uninterpreted in the proofs; tested by tools/bundle and guest/bundle.sh"
+evidence = "uninterpreted in the proofs; cross-checked against RustCrypto ml-dsa in tools/bundle; guest/bundle.sh"
 files = ["guest/core.rs"]
 
 

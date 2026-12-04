@@ -45,7 +45,7 @@ pub fn zero_phys(_pa: u64, _len: u64) -> bool {
 
 /// The bundle check's one trusted call (`bundle::sig_verify`). The host
 /// test binary links no crypto and admits no bundles, so it refuses every
-/// signature; the guest core calls the `ml-dsa` crate (`guest/core.rs`).
+/// signature; the guest core calls `libcrux-ml-dsa` (`guest/core.rs`).
 pub fn mldsa_verify(_pk: &[u8; bundle::KEY], _msg: &[u8], _sig: &[u8; bundle::SIG]) -> bool {
     false
 }

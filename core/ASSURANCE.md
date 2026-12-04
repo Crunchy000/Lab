@@ -392,24 +392,30 @@ counters build. The fuzzer itself makes about 1,500 calls per second with the
 checks (decoding only the descriptors written since the last check) and 1,700
 without.
 | **Only signed bundles run.** A fresh ML-DSA-87 release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs | `guest/bundle.sh` |
-| `admit` with the real ML-DSA-87 primitive on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, the release key's signature made under another context, lying length fields, signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
+| `admit` with the real ML-DSA-87 primitive on the host (and libcrux agreeing with an independent implementation): a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, the release key's signature made under another context, lying length fields, signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
 ## Trusted (not proven)
 
 * **The signature primitive.** Bundle admission (`src/bundle.rs`) is proven
   around an uninterpreted `sig_ok`; the check itself is ML-DSA-87 (FIPS 204,
-  post-quantum, NIST category 5) from the RustCrypto `ml-dsa` crate 0.1.2,
-  called by `mldsa_verify` in `guest/core.rs`. That ML-DSA is unforgeable,
-  and that this implementation computes it, are assumed; it is tested here
-  only by round trips and tampering (above). The crate is young and, as far
-  as this repo knows, not independently audited. Its own code is not
-  panic-free by the audit: a core built with a release key has 47 panic
-  sites nothing shows unreachable, all inside `ml-dsa`, `hybrid-array`,
-  `module-lattice` and `keccak`. Bundles are checked only at boot, so such a
-  panic would stop the machine before anything runs (it fails closed); the
-  audit in CI builds the core without a key, where this code is not linked.
-  Admitting bundles while the machine runs needs that closed first. Rollback
-  (the manifest's `version` against a monotonic counter) is not checked yet.
+  post-quantum, NIST category 5) from Cryspen's `libcrux-ml-dsa` 0.0.12
+  (portable code), called by `mldsa_verify` in `guest/core.rs`. Upstream,
+  its field arithmetic, NTT and encoding are verified in hax/F*; those
+  proofs are not re-checked here, and the rest of the crate (sampling,
+  hashing glue, the verify routine itself) has no proof. That ML-DSA is
+  unforgeable is assumed. Here the primitive is cross-checked against an
+  independent implementation (RustCrypto `ml-dsa`: same keys from the same
+  seed, each verifies the other's signatures) and by round trips and
+  tampering (above). The crate is pre-release (0.0.x). It is not panic-free
+  by the audit: a core built with a release key has 50 panic sites nothing
+  shows unreachable, all inside `libcrux-ml-dsa` and `libcrux-sha3`.
+  Bundles are checked only at boot, so such a panic would stop the machine
+  before anything runs (it fails closed); the audit in CI builds the core
+  without a key, where this code is not linked. Admitting bundles while the
+  machine runs needs that closed first. When SymCrypt's verified Rust
+  ML-DSA is released it can replace this call; nothing else changes.
+  Rollback (the manifest's `version` against a monotonic counter) is not
+  checked yet.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.

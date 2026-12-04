@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Signed task bundles: the core runs a package only if the release key it
 # pins signed it (src/bundle.rs, verified; the signature is ML-DSA-87,
-# FIPS 204, from the RustCrypto ml-dsa crate). A fresh key is made for the
+# FIPS 204, from Cryspen's libcrux-ml-dsa). A fresh key is made for the
 # run and its public half built into the core (CORE_RELEASE_KEY). Then, each in its own boot:
 #   * a std program (linux/hello) in a signed bundle runs, with the heap and
 #     ports its signed manifest grants

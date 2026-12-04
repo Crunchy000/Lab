@@ -7,10 +7,14 @@ publish = false
 # Host tool for signed task bundles (src/bundle.rs): makes a release key,
 # signs a task's ELF and manifest into a bundle, and checks a bundle with the
 # same verified `admit` the core runs. `cargo test` runs `admit` against the
-# real ML-DSA-87 primitive (RustCrypto ml-dsa): signed bundles in, every tampered,
+# real ML-DSA-87 primitive (Cryspen libcrux-ml-dsa): signed bundles in, every tampered,
 # truncated, re-keyed or over-limit one out.
 
 [dependencies]
 # Must match ../../guest/Cargo.toml (and the Verus release in ../get-verus.sh).
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
+
+[dev-dependencies]
+# An independent ML-DSA implementation, only to cross-check libcrux in tests.
 ml-dsa = { version = "=0.1.2", default-features = false }
