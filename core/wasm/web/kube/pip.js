@@ -14,10 +14,24 @@
 // support), then precompiled in a Python task: a .pyc beside every .py, so a
 // request does not compile Flask again every time.
 
-export const SITE = "/usr/lib/python3.12/site-packages";
+// Not under /usr: this CPython's own files are mounted over /usr, which hides
+// the disk's /usr from it.
+export const SITE = "/lib/python3.12/site-packages";
 export const PY_VERSION = "3.12.0";
 const INDEX = "https://pypi.org/pypi";
 const enc = new TextEncoder(), dec = new TextDecoder();
+
+// How pip reaches PyPI (tests put a stand-in index here).
+export const pipConfig = { fetch: (...a) => globalThis.fetch(...a) };
+
+// The pip arguments of a command line, or null: pip, pip3, pip3.12,
+// python -m pip, python3 -m pip.
+export function pipArgs(argv) {
+  const b = String(argv[0] ?? "").split("/").pop();
+  if (/^pip(3(\.\d+)?)?$/.test(b)) return argv.slice(1);
+  if (/^python(3(\.\d+)?)?$/.test(b) && argv[1] === "-m" && argv[2] === "pip") return argv.slice(3);
+  return null;
+}
 
 // The path hook, for a Python whose sitecustomize is not the lab's own (the
 // demo terminal); the base image's /etc/lab/sitecustomize.py does the same.
@@ -308,7 +322,7 @@ async function wheelFromSdist(name, version, buf) {
 // pip's resolver, newest first: `reqs` (requirement strings) -> the wheels to
 // install, [{ name, version, file, data, fromSource, namespaces }].
 // `installed`: normalized name -> version already there.
-export async function resolve(reqs, { fetch = globalThis.fetch, log = () => {}, installed = new Map(), noDeps = false, upgrade = false } = {}) {
+export async function resolve(reqs, { fetch = pipConfig.fetch, log = () => {}, installed = new Map(), noDeps = false, upgrade = false } = {}) {
   const want = new Map();   // normalized name -> { name, specs: [], extras: Set, from }
   const chosen = new Map(); // normalized name -> result
   const queue = [];
@@ -403,7 +417,7 @@ export async function resolve(reqs, { fetch = globalThis.fetch, log = () => {}, 
 // `pip ARGS` against a disk: `io` = { list(dir) -> [{ path, dir }]|null,
 // read(path) -> bytes|null, put(path, data) -> err, rm(path), python(argv) ->
 // { code, stdout, stderr } }. Returns { code, out, err }.
-export async function pipCommand(args, io, { fetch = globalThis.fetch } = {}) {
+export async function pipCommand(args, io, { fetch = pipConfig.fetch } = {}) {
   let out = "", err = "";
   const log = (l) => { out += l + "\n"; };
   const sub = args.find((a) => !a.startsWith("-"));
@@ -443,6 +457,7 @@ export async function pipCommand(args, io, { fetch = globalThis.fetch } = {}) {
       if (!wheels.length) return { code: 0, out: quiet ? "" : out, err };
       log(`Installing collected packages: ${wheels.map((w) => w.name).join(", ")}`);
       const paths = [];
+      if (io.mkdir) await io.mkdir(SITE);
       for (const w of wheels) {
         const old = have.get(normalize(w.name));
         if (old) await io.rm(old.path);

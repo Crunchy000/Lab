@@ -10,6 +10,7 @@ import { compileP3 } from "./p3.js";
 import { workerNode } from "./kube/node.js";
 import { makeLab } from "./kube/cli.js";
 import { diskIo, SAMPLE_FILES, SAMPLE_DIRS } from "./kube/samples.js";
+import { SITE_HOOK, pipArgs, pipCommand } from "./kube/pip.js";
 import { makeClusterView } from "./kube/view.js";
 import { makeBrowser } from "./kube/browser.js";
 import { lintYaml } from "./kube/lint.js";
@@ -68,7 +69,12 @@ const CMDS = [
   ["kubectl get gateway,httproute -n demo", "get gw", "the gateway and its routes"],
   ["kubectl get deployment -n demo", "get deployment", "ready replicas"],
   ["kubectl get nodes -o wide", "get nodes", "three workers, each a core"],
-  { step: "5. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
+  { step: "5. Add Flask with pip", text: "pip fetches Flask and what it needs from PyPI, through this page, and installs pure-Python wheels into the image." },
+  ["docker build -t registry.lab/hello-flask:v1 k8s/hello-flask", "build flask", "RUN pip install -r requirements.txt"],
+  ["docker push registry.lab/hello-flask:v1", "push flask", "to the lab registry"],
+  ["kubectl apply -f k8s/hello-flask/k8s.yaml", "deploy flask", "its own name: hello-flask.lab.test"],
+  ["browse http://hello-flask.lab.test/", "browse flask", "the Flask app (about a second a request)"],
+  { step: "6. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
   [() => (firstPod() ? `kubectl delete pod ${firstPod()} -n demo` : "kubectl get pods -n demo"), "delete pod", "the deployment replaces it"],
   ["kubectl delete namespace demo", "delete namespace", "remove everything in demo"],
 ];
@@ -374,7 +380,9 @@ try {
     }
     const extra = PROGRAMS[argv[0]]?.args ?? [];
     t.disk = sh.disk;
-    const r = await t.exec([argv[0], ...extra, ...argv.slice(1)], stdin, lim);
+    // Python finds pip's wheels through /etc/lab/sitecustomize.py.
+    const opts = argv[0] === "python" ? { env: { PYTHONPATH: "/etc/lab", HOME: "/", PYTHONUNBUFFERED: "1" } } : {};
+    const r = await t.exec([argv[0], ...extra, ...argv.slice(1)], stdin, lim, opts);
     sh.disk = t.disk;
     return r;
   };
@@ -399,7 +407,22 @@ try {
     io: { read: async (p) => { rbox.disk = sh.disk; return io.read(p); }, list: async (p) => { rbox.disk = sh.disk; return io.list(p); }, put: (p, d) => sh.put(p, d, false) },
   });
   const shellExec = sh.exec;
+  // pip in the terminal: wheels on this disk (see kube/pip.js).
+  const pipIo = {
+    ...diskIo((argv) => shellExec(argv)),
+    put: (p, d) => sh.put(p, d, false),
+    rm: (p) => shellExec(["rm", p]),
+    mkdir: (d) => shellExec(["mkdir", "-p", d]),
+    hook: async () => { await shellExec(["mkdir", "-p", "/etc/lab"]); await sh.put("/etc/lab/sitecustomize.py", new TextEncoder().encode(SITE_HOOK), false); },
+    python: (argv) => shellExec(argv, new Uint8Array(), { timeMs: 60_000 }),
+  };
   sh.exec = async (argv, stdin, lim) => {
+    const pa = pipArgs(argv);
+    if (pa) {
+      const r = await pipCommand(pa, pipIo);
+      const e = new TextEncoder();
+      return { code: r.code, stdout: e.encode(r.out), stderr: e.encode(r.err), disk: sh.disk };
+    }
     const k = lab.commands[argv[0]];
     if (!k) return shellExec(argv, stdin, lim);
     const r = await k(argv.slice(1), stdin ?? new Uint8Array());
@@ -408,10 +431,14 @@ try {
   sh.run = makeShell(sh.exec, sh.put).run;
   // The sample apps and manifests, the first time.
   rbox.disk = sh.disk;
-  if ((await rbox.exec(["cat", "k8s/README.txt"])).code !== 0) {
+  // A sample directory added since (hello-flask) is written once too.
+  const fresh = (await rbox.exec(["cat", "k8s/README.txt"])).code !== 0;
+  const missing = [];
+  for (const d of SAMPLE_DIRS) if (fresh || (await rbox.exec(["ls", d])).code !== 0) missing.push(d);
+  if (missing.length) {
     sh.disk = rbox.disk;
-    await sh.exec(["mkdir", "-p", ...SAMPLE_DIRS]);
-    for (const [p, c] of Object.entries(SAMPLE_FILES)) await sh.put(p, new TextEncoder().encode(c));
+    await sh.exec(["mkdir", "-p", ...missing]);
+    for (const [p, c] of Object.entries(SAMPLE_FILES)) if (fresh || missing.some((d) => p.startsWith(d + "/"))) await sh.put(p, new TextEncoder().encode(c));
     saved = sh.disk; diskPut(saved ?? new Uint8Array());
   }
   browser = makeBrowser(document.getElementById("browser"), lab);

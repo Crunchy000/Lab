@@ -32,7 +32,8 @@ echo "wasm task test (WASI 0.2 and 0.1): PASS"
 node test/prebuilt.mjs web/core.wasm web/python.p3b web/ruby.p3b > /dev/null
 echo "prebuilt python and ruby: PASS"
 node test/kube.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
-echo "kubernetes lab (docker build, registry, kubectl, services, gateway): PASS"
+node test/pip.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b > /dev/null
+echo "kubernetes lab (docker build, registry, kubectl, services, gateway, pip): PASS"
 # Fuzzing runs nightly (core-nightly.yml, a new random seed each night);
 # FUZZ_P3=0 skips it here (per-PR CI). FUZZ_SEED picks the calls; the
 # default is fixed, so a local run repeats the same calls.

@@ -71,8 +71,9 @@ export async function makeTasks(coreBytes, comp, { limits = DEFAULT_LIMITS, jspi
   const self = {
     disk: null,
     host,
-    async exec(argv, stdin = new Uint8Array(), lim = limits) {
-      const r = await host.run(argv, { stdin, disk: self.disk, limits: lim, jspi });
+    // `opts`: { env, cwd } for the task (optional).
+    async exec(argv, stdin = new Uint8Array(), lim = limits, { env = null, cwd = null } = {}) {
+      const r = await host.run(argv, { stdin, disk: self.disk, limits: lim, jspi, env, cwd });
       self.disk = r.disk;
       return r;
     },
@@ -131,8 +132,8 @@ export async function workerTasks(coreBytes, bundleBytes, { limits = DEFAULT_LIM
   await ready;
   const self = {
     disk: null,
-    async exec(argv, stdin = new Uint8Array(), lim = limits) {
-      const r = await send({ op: "run", argv, stdin, disk: self.disk, limits: lim }, lim.service ? Infinity : lim.timeMs ?? limits.timeMs);
+    async exec(argv, stdin = new Uint8Array(), lim = limits, { env = null, cwd = null } = {}) {
+      const r = await send({ op: "run", argv, stdin, disk: self.disk, limits: lim, env, cwd }, lim.service ? Infinity : lim.timeMs ?? limits.timeMs);
       self.disk = r.disk;
       return r;
     },

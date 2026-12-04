@@ -63,6 +63,20 @@ function futCode(e) {
   return -1;
 }
 
+// refuel() -> i64 that calls the import `e.s` (plain JS) while the global
+// `e.g` is set, and `e.y` (suspending) otherwise:
+//   (import "e" "s" (func $s (result i64))) (import "e" "y" (func $y (result i64)))
+//   (import "e" "g" (global $g (mut i32)))
+//   (func (export "refuel") (result i64) (if (result i64) (global.get $g) (then (call $s)) (else (call $y))))
+const REFUEL = new WebAssembly.Module(new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e,
+  0x02, 0x14, 0x03, 0x01, 0x65, 0x01, 0x73, 0x00, 0x00, 0x01, 0x65, 0x01, 0x79, 0x00, 0x00, 0x01, 0x65, 0x01, 0x67, 0x03, 0x7f, 0x01,
+  0x03, 0x02, 0x01, 0x00,
+  0x07, 0x0a, 0x01, 0x06, 0x72, 0x65, 0x66, 0x75, 0x65, 0x6c, 0x00, 0x02,
+  0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x23, 0x00, 0x04, 0x7e, 0x10, 0x00, 0x05, 0x10, 0x01, 0x0b, 0x0b,
+]));
+
 export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
   const k = core.exports, { plan, modules } = comp;
 
@@ -91,7 +105,9 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     const c = core.current, ra = c.realloc;
     if (!ra) return 0;
     c.inAlloc = true;
-    try { return ra(0, 0, align, size) >>> 0; } finally { c.inAlloc = false; }
+    const ns = c.noSuspend, was = ns?.value;
+    if (ns) ns.value = 1;
+    try { return ra(0, 0, align, size) >>> 0; } finally { c.inAlloc = false; if (ns) ns.value = was; }
   };
 
   // limits.timeMs: a lambda task's wall-clock limit (checked at each call it
@@ -133,7 +149,7 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
     // Thread 1 is the task's main thread; `storage` is its two context slots
     // (wasi-libc keeps the stack pointer and TLS base there).
     const main = { idx: 1, storage: [0, 0], state: "running", started: true, resume: null };
-    return { id, gen, disk, exports: { memory: null }, realloc: null, threads: new Map([[1, main]]), cur: 1, fail: null };
+    return { id, gen, disk, exports: { memory: null }, realloc: null, threads: new Map([[1, main]]), cur: 1, fail: null, noSuspend: null };
   }
 
   // The cooperative scheduler of one task. One thread runs at a time; a
@@ -369,7 +385,13 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
       // table entries are filled after the main module): resolve on call.
       if (f.alias) {
         if (insts[f.alias[0]]) return (funcs[i] = item(plan.coreFuncs, i));
-        return (...a) => item(plan.coreFuncs, i)(...a);
+        // A JS frame on the stack: JSPI cannot suspend through it, so the
+        // fuel counter does not yield while one is (see `refuel`).
+        return (...a) => {
+          const ns = c.noSuspend, was = ns?.value;
+          if (ns) ns.value = 1;
+          try { return item(plan.coreFuncs, i)(...a); } finally { if (ns) ns.value = was; }
+        };
       }
       return (funcs[i] = canon(f));
     }
@@ -389,12 +411,20 @@ export function makeP3(core, comp, defaults = { timeMs: 10_000 }) {
       check();
       return FUEL;
     };
+    // JSPI refuses to suspend through a JS frame, even when the import
+    // returns at once: so while the task runs below one (its realloc, which
+    // the core calls from JS; a late-bound alias) the counter calls a plain
+    // JS refuel instead. The choice is made in wasm (REFUEL), by a flag.
     const refuel = suspendable
-      ? new WebAssembly.Suspending(() => {
-        refuelSync();
-        if (core.nowMs() - lastYield < 10) return FUEL;
-        return new Promise((res) => setTimeout(res, 0)).then(() => { lastYield = core.nowMs(); return refuelSync(); });
-      })
+      ? new WebAssembly.Instance(REFUEL, { e: {
+        g: (c.noSuspend = new WebAssembly.Global({ value: "i32", mutable: true }, 0)),
+        s: refuelSync,
+        y: new WebAssembly.Suspending(() => {
+          refuelSync();
+          if (core.nowMs() - lastYield < 10) return FUEL;
+          return new Promise((res) => setTimeout(res, 0)).then(() => { lastYield = core.nowMs(); return refuelSync(); });
+        }),
+      } }).exports.refuel
       : refuelSync;
     const fuel = { refuel };
     return { insts, space, fuel, run: () => func(plan.run) };

@@ -13,7 +13,7 @@ onmessage = async ({ data: m }) => {
       r = true;
     } else if (m.op === "run") {
       // Not awaited: several tasks run at once, each reply when it ends.
-      host.run(m.argv, { stdin: m.stdin, disk: m.disk, limits: m.limits })
+      host.run(m.argv, { stdin: m.stdin, disk: m.disk, limits: m.limits, env: m.env ?? null, cwd: m.cwd ?? null })
         .then((r) => postMessage({ id: m.id, r }), (e) => postMessage({ id: m.id, err: String(e && e.message || e) }));
       return;
     } else if (m.op === "put") {

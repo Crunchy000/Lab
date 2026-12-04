@@ -22,7 +22,12 @@ const srv = createServer((q, s) => {
 });
 await new Promise((r) => srv.listen(0, r));
 const browser = await chromium.launch();
+// A stand-in PyPI for `pip install` in the terminal (no network in tests).
+const { zip } = await import("../web/kube/pip.js");
+const labWheel = Buffer.from(await zip([{ name: "labhello/__init__.py", data: new TextEncoder().encode("GREETING = 'hi from a wheel'\n") }, { name: "labhello-1.0.dist-info/METADATA", data: new TextEncoder().encode("Metadata-Version: 2.1\nName: labhello\nVersion: 1.0\n\n") }]));
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+await page.route("https://pypi.org/pypi/labhello/json", (r) => r.fulfill({ contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify({ info: { name: "labhello" }, releases: { "1.0": [{ filename: "labhello-1.0-py3-none-any.whl", packagetype: "bdist_wheel", url: "https://files.pythonhosted.org/labhello-1.0-py3-none-any.whl", size: labWheel.length, digests: {}, yanked: false }] } }) }));
+await page.route("https://files.pythonhosted.org/labhello-1.0-py3-none-any.whl", (r) => r.fulfill({ contentType: "application/octet-stream", headers: { "access-control-allow-origin": "*" }, body: labWheel }));
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
 await page.goto(`http://localhost:${srv.address().port}/`);
@@ -141,6 +146,13 @@ r = await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
 const r3 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=60s");
 report(r.code === 0 && r3.code === 0 && before === 5, "tap delete pod: its deployment replaces it", r.out + r3.out);
 await tap("get pods");
+
+// pip in the terminal, then the package in python there.
+await type("pip install labhello", 60_000);
+await type("python -c 'import labhello; print(labhello.GREETING)' > pip-out.txt", 60_000);
+await type("edit pip-out.txt");
+const piped = await lab(() => window.__demo.editor.text);
+report(piped.trim() === "hi from a wheel", "pip install in the terminal (a stand-in PyPI), then import it in python", piped);
 if (process.argv[2]) {
   await page.screenshot({ path: process.argv[2] });
   await page.locator("#tab-browser").click();

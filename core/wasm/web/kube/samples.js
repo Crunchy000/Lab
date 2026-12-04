@@ -278,6 +278,125 @@ spec:
           port: 80
 `;
 
+const APP_FLASK = `# hello-flask: a Flask app, installed with pip when the image is built.
+#
+# pip in the lab fetches Flask and what it needs from PyPI (the page does
+# the download) and installs each as a wheel the Python imports from. In
+# the lab each request runs this file once (CGI); under real Docker it
+# runs Flask's own server.
+import os
+from flask import Flask, jsonify, render_template_string, request
+
+app = Flask(__name__)
+POD = os.environ.get("HOSTNAME", "?")
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>hello-flask</title>
+<style>body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #1d2330 }
+main { max-width: 34rem; margin: 3rem auto; padding: 0 1rem }
+.card { background: #fff; border-radius: 14px; padding: 1.5rem 1.75rem; border-top: 8px solid seagreen }
+input, button { font: inherit; padding: .3rem .6rem }</style></head>
+<body><main><div class="card"><h1>Hello, {{ name }}!</h1>
+<p>Flask {{ version }} on pod {{ pod }}, installed from PyPI by pip in the lab.</p>
+<form><input name="name" placeholder="your name" value="{{ name }}"> <button>Say hello</button></form>
+<p><a href="/api?name={{ name }}">/api</a></p></div></main></body></html>
+"""
+
+
+@app.route("/")
+def index():
+    from importlib.metadata import version
+    return render_template_string(PAGE, name=request.args.get("name", "world"), pod=POD, version=version("flask"))
+
+
+@app.route("/api")
+def api():
+    return jsonify(app="hello-flask", pod=POD, name=request.args.get("name", "world"))
+
+
+@app.route("/healthz")
+def healthz():
+    return "ok\\n"
+
+
+if __name__ == "__main__":
+    if "GATEWAY_INTERFACE" in os.environ:
+        from wsgiref.handlers import CGIHandler
+        CGIHandler().run(app)
+    else:
+        app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+`;
+
+const DOCKERFILE_FLASK = `FROM python:3.12
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app.py .
+EXPOSE 8080
+CMD ["python", "app.py"]
+`;
+
+const FLASK_YAML = `# hello-flask: its own name on the Gateway (k8s/manifests/gateway.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-flask
+  namespace: demo
+  labels:
+    app: hello-flask
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hello-flask
+  template:
+    metadata:
+      labels:
+        app: hello-flask
+    spec:
+      containers:
+        - name: web
+          image: registry.lab/hello-flask:v1
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-flask
+  namespace: demo
+spec:
+  selector:
+    app: hello-flask
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: hello-flask
+  namespace: demo
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames:
+    - hello-flask.lab.test
+  rules:
+    - backendRefs:
+        - name: hello-flask
+          port: 80
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -295,6 +414,15 @@ Build the images, push them to the lab registry, deploy, and call them:
   curl -v http://hello-rb.lab.test/api
 
 Or open http://hello-py.lab.test/ in the Browser tab.
+
+A Flask app, with pip (packages come from PyPI; pure-Python ones only):
+
+  docker build -t registry.lab/hello-flask:v1 k8s/hello-flask
+  docker push registry.lab/hello-flask:v1
+  kubectl apply -f k8s/hello-flask/k8s.yaml
+  browse http://hello-flask.lab.test/
+
+pip works in the terminal too: pip install requests, then python.
 
 Then try: kubectl scale deploy/hello-py -n demo --replicas=5,
 kubectl logs deploy/hello-py -n demo, kubectl drain lab-worker2,
@@ -315,5 +443,9 @@ export const SAMPLE_FILES = {
   "k8s/manifests/hello-py.yaml": deploy("hello-py", 3, "blue"),
   "k8s/manifests/hello-rb.yaml": deploy("hello-rb", 2, "red"),
   "k8s/manifests/gateway.yaml": GATEWAY,
+  "k8s/hello-flask/app.py": APP_FLASK,
+  "k8s/hello-flask/requirements.txt": "flask>=3\n",
+  "k8s/hello-flask/Dockerfile": DOCKERFILE_FLASK,
+  "k8s/hello-flask/k8s.yaml": FLASK_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/manifests"];
