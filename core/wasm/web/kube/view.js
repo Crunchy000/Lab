@@ -7,7 +7,7 @@ import { WORKERS } from "./cluster.js";
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 const tone = (st) => (/Running/.test(st) ? "ok" : /Pending|ContainerCreating|Terminating/.test(st) ? "wait" : /Completed|Succeeded/.test(st) ? "done" : "bad");
 
-export function makeClusterView(root, lab, { run }) {
+export function makeClusterView(root, lab, { run, open = null, logsRoot = null }) {
   const { cluster, engine } = lab;
   root.innerHTML = `
     <div class="kv-bar">
@@ -20,17 +20,20 @@ export function makeClusterView(root, lab, { run }) {
       <section><h3>Services</h3><div id="kv-svc"></div></section>
       <section><h3>Gateways and routes</h3><div id="kv-gw"></div></section>
       <section><h3>Registry <code>registry.lab</code></h3><div id="kv-reg"></div></section>
-    </div>
-    <section class="kv-logs">
-      <div class="kv-lh"><h3>Pod logs</h3><label><span class="sr">Pod</span><select id="kv-logpod"></select></label><span class="kv-sum">what the containers write to stderr, as <code>kubectl logs</code> shows it</span></div>
+    </div>`;
+  const LOGS = `<section class="kv-logs">
+      <div class="kv-lh"><h3>Pod logs</h3><label><span class="sr">Pod</span><select id="kv-logpod"></select></label><span class="kv-sum">what the containers write to stderr, as <code>kubectl logs</code> shows it; the Cluster tab's namespace filter applies</span></div>
       <pre id="kv-log" tabindex="0" aria-live="off"></pre>
     </section>`;
-  const $ = (id) => root.querySelector("#" + id);
+  if (logsRoot) logsRoot.innerHTML = LOGS; else root.insertAdjacentHTML("beforeend", LOGS);
+  const $ = (id) => root.querySelector("#" + id) ?? logsRoot?.querySelector("#" + id);
   const nsSel = $("kv-ns");
   let ns = "";
   try { ns = localStorage.getItem("kv-ns") ?? ""; } catch {}
   nsSel.addEventListener("change", () => { ns = nsSel.value; try { localStorage.setItem("kv-ns", ns); } catch {} draw(); drawLogs(true); });
   root.addEventListener("click", (e) => {
+    const o = e.target.closest("[data-open]");
+    if (o && open) { e.preventDefault(); open(o.dataset.open); return; }
     const b = e.target.closest("[data-cmd]");
     if (b) run(b.dataset.cmd);
   });
@@ -116,7 +119,7 @@ export function makeClusterView(root, lab, { run }) {
     const rRows = routes.map((r) => {
       const acc = r.status?.parents?.every((p) => p.conditions.every((c) => c.status === "True"));
       const rules = (r.spec.rules ?? []).map((ru) => `${esc((ru.matches ?? [{ path: { value: "/" } }]).map((m) => m.path?.value ?? "/").join(" "))} → ${esc((ru.backendRefs ?? []).map((b) => b.name).join(", "))}`).join("<br>");
-      return `<tr data-cmd="kubectl describe httproute ${esc(r.metadata.name)}${nsFlag(r)}"><td>${ns ? "" : `<i>${esc(r.metadata.namespace)}/</i>`}${esc(r.metadata.name)}</td><td><code>${esc((r.spec.hostnames ?? ["*"]).join(", "))}</code></td><td>${rules}</td><td class="${acc ? "ok" : "bad"}">${acc ? "accepted" : esc(r.status?.parents?.flatMap((p) => p.conditions.filter((c) => c.status !== "True").map((c) => c.reason)).join(", ") || "pending")}</td></tr>`;
+      return `<tr data-cmd="kubectl describe httproute ${esc(r.metadata.name)}${nsFlag(r)}"><td>${ns ? "" : `<i>${esc(r.metadata.namespace)}/</i>`}${esc(r.metadata.name)}</td><td>${(r.spec.hostnames ?? ["*"]).map((h) => (open && !h.includes("*") ? `<a href="http://${esc(h)}/" data-open="http://${esc(h)}/" title="open in the Browser tab"><code>${esc(h)}</code></a>` : `<code>${esc(h)}</code>`)).join(", ")}</td><td>${rules}</td><td class="${acc ? "ok" : "bad"}">${acc ? "accepted" : esc(r.status?.parents?.flatMap((p) => p.conditions.filter((c) => c.status !== "True").map((c) => c.reason)).join(", ") || "pending")}</td></tr>`;
     });
     $("kv-gw").innerHTML = tbl(["name", "address / hosts", "rules", "status"], [...gwRows, ...rRows]) || empty("none");
 

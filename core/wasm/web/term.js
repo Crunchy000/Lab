@@ -14,7 +14,7 @@ export function makeConsole(termEl, onKey) {
     t.focus();
     const fit = () => {
       const cell = t._core?._renderService?.dimensions?.css?.cell;
-      if (!cell || !cell.width) return;
+      if (!cell || !cell.width || !termEl.clientWidth) return;
       const cols = Math.max(30, Math.floor(termEl.clientWidth / cell.width));
       const rows = Math.max(12, Math.floor(termEl.clientHeight / cell.height));
       if (cols !== t.cols || rows !== t.rows) t.resize(cols, rows);
@@ -76,6 +76,8 @@ export async function diskPut(bytes) {
 export function wireCommands(box, list, run) {
   const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
   box.innerHTML = list.map((e, i) => {
+    // { step, text }: a heading between groups of buttons.
+    if (e.step) return `<h3>${esc(e.step)}</h3>${e.text ? `<p>${esc(e.text)}</p>` : ""}`;
     const [c, label, d] = e.length > 2 ? e : [e[0], null, e[1]];
     const name = label ?? (c.length > 20 ? c.split(" ")[0] + " …" : c);
     return `<button type="button" data-i="${i}"${typeof c === "string" ? ` title="${esc(c)}"` : ""}>${esc(name)}<span>${esc(d)}</span></button>`;

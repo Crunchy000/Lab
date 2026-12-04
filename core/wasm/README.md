@@ -190,8 +190,22 @@ disk the first time the page runs (`k8s/README.txt` walks through them).
   docker push registry.lab/hello-py:v1
   kubectl apply -f k8s/manifests                            # Namespace, Deployments, Services, Gateway, HTTPRoute
   curl http://hello-py.demo/api                             # service DNS name -> a pod -> one task
-  curl -v http://hello.lab.test/rb                          # Gateway -> HTTPRoute -> service -> pod
+  curl -v http://hello-rb.lab.test/                         # Gateway -> HTTPRoute -> service -> pod
+  browse http://hello-py.lab.test/                          # the same, as a page in the Browser tab
 ```
+
+**The page.** The tutorial sits on the left. The main pane has tabs for
+the Editor, the live Cluster view and a Browser; the bottom pane has the
+Terminal and the pod Logs, with a splitter between them. Below 1100 px the
+panes stack. The Browser (`web/kube/browser.js`) sends its requests through
+the same in-page network as `curl`, with `Accept: text/html`, so the sample
+apps answer it with an HTML page and curl with plain text. A page is shown
+in an `<iframe sandbox="allow-scripts allow-forms">` (no
+`allow-same-origin`, so an opaque origin that cannot touch the demo page,
+its storage or the core), with a Content-Security-Policy that allows no
+network at all. Its stylesheets, images and scripts are fetched through the
+lab and inlined; links and forms are posted back as plain URLs, and a
+script that navigates the frame elsewhere is put back.
 
 **What is real.** Every container process is a task on a core, under the
 same checks as any other task. Each worker node (`lab-worker`,
@@ -317,5 +331,5 @@ its namespace filter).
 | `test/p3.mjs` | Headless task checks under Node |
 | `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |
 | `test/browser.mjs`, `test/browser/` | Task checks that need a browser (threads) |
-| `web/kube/` | The Kubernetes lab: `node.js` / `node-worker.js` (a node: a core in a worker), `runtime.js` (containers, CGI), `image.js` (images, Dockerfile builder, registry), `cluster.js` (control plane and kubelet), `net.js` (names and routing), `kubectl.js`, `cli.js` (docker, curl, http), `samples.js`, `view.js` (the live cluster view) |
+| `web/kube/` | The Kubernetes lab: `node.js` / `node-worker.js` (a node: a core in a worker), `runtime.js` (containers, CGI), `image.js` (images, Dockerfile builder, registry), `cluster.js` (control plane and kubelet), `net.js` (names and routing), `kubectl.js`, `cli.js` (docker, curl, http), `samples.js`, `view.js` (the live cluster view and logs), `browser.js` (the Browser tab) |
 | `test/kube.mjs`, `test/browser-kube.mjs` | The Kubernetes lab under Node and in the demo page |
