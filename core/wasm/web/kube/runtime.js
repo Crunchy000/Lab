@@ -15,6 +15,8 @@
 // in the base image (/etc/lab) changes directory (PYTHONPATH sitecustomize,
 // RUBYOPT -r), so the program's own relative paths work too.
 import { makeShell } from "../core.js";
+import { SITE_HOOK, pipArgs, pipCommand } from "./pip.js";
+import { diskIo } from "./samples.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -42,7 +44,7 @@ export const BASES = {
   scratch: { programs: [], tags: [], env: {}, cmd: [], about: "empty" },
 };
 
-const SITE_PY = "# lab runtime: start in WORKDIR (the WASI libc starts in /).\nimport os\nos.chdir(os.environ.get('PWD') or '/')\n";
+const SITE_PY = "# lab runtime: start in WORKDIR (the WASI libc starts in /).\nimport os\nos.chdir(os.environ.get('PWD') or '/')\n" + SITE_HOOK;
 const CHDIR_RB = "# lab runtime: start in WORKDIR (the WASI libc starts in /).\nDir.chdir(ENV['PWD'] || '/')\n";
 
 // The files of a base image, as a disk image: a few directories, an
@@ -104,6 +106,8 @@ export function makeContainer({ node, image, disk = image.disk, env = {}, workdi
       if (!argv.length) return { code: 127, stdout: new Uint8Array(), stderr: enc.encode("no command given (the image has no CMD or ENTRYPOINT)\n"), disk: self.disk };
       const b0 = String(argv[0]).split("/").pop();
       if ((b0 === "sh" || b0 === "bash") && argv[1] === "-c") return self.shell(argv[2] ?? "", stdin, limits, extraEnv);
+      const pa = pipArgs(argv);
+      if (pa && cfg.programs.includes("python")) return self.pip(pa, limits);
       const prog = programOf(argv[0]);
       if (!prog || !cfg.programs.includes(prog)) {
         return { code: 127, stdout: new Uint8Array(), stderr: enc.encode(`exec: "${argv[0]}": executable file not found in $PATH\n`), disk: self.disk };
@@ -122,6 +126,21 @@ export function makeContainer({ node, image, disk = image.disk, env = {}, workdi
       const r = await node.put(self.disk, abs(wd, path), data, append);
       if (!r.err) self.disk = r.disk;
       return r.err;
+    },
+    // pip, run here (see pip.js): PyPI is fetched by the page; the wheels
+    // are written to the container's disk and precompiled in a Python task.
+    async pip(args, limits) {
+      const run = (argv, lim = limits) => self.exec(argv, new Uint8Array(), lim);
+      const io = {
+        ...diskIo((argv) => run(argv)),
+        read: (p) => diskIo((argv) => run(argv)).read(abs(wd, p)),
+        put: (p, d) => self.put(p, d, false),
+        rm: (p) => run(["rm", "-f", p]),
+        mkdir: (d) => run(["mkdir", "-p", d]),
+        python: (argv) => run(argv, { ...limits, timeMs: Math.max(limits.timeMs ?? 0, 60_000) }),
+      };
+      const r = await pipCommand(args, io);
+      return { code: r.code, stdout: enc.encode(r.out), stderr: enc.encode(r.err), disk: self.disk };
     },
     // `sh -c LINE`: `;` and `&&` lists over the demo shell's pipes and redirects.
     async shell(line, stdin, limits, extraEnv) {
