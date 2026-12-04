@@ -4,7 +4,7 @@
 // HTTPie's docs: the common flags, output shaped like the real tools. Page
 // JavaScript, not verified; every container they start is a wasm task.
 import { makeEngine, parseRef, REGISTRY } from "./image.js";
-import { makeCluster } from "./cluster.js";
+import { makeCluster, WORKERS, CONTROL_PLANE } from "./cluster.js";
 import { makeNet } from "./net.js";
 import { lintYaml, report } from "./lint.js";
 import { makeKubectl, table, age, flags } from "./kubectl.js";
@@ -27,6 +27,8 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
   const config = { namespace: "default" };
   const kubectl = makeKubectl({ cluster, io, now, config });
   let cseq = 0;
+  const nodeStopped = new Map();
+  const nodeId = (n) => [...n].reduce((h, ch) => ((h * 31 + ch.charCodeAt(0)) >>> 0), 7).toString(16).padStart(8, "0") + "c0de";
 
   // ------------------------------------------------------------ docker --
   async function docker(args, stdin, prog = "docker") {
@@ -38,7 +40,7 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
     const name = prog;
     switch (cmd) {
       case undefined: case "help":
-        return res(0, `Usage: ${name} COMMAND (the lab's ${name}: images are wasm programs and a disk image of files)\n\nbuild [-t NAME[:TAG]] [-f Dockerfile] [--build-arg K=V] [--target STAGE] DIR\nimages, tag SRC DST, push REF, pull REF, rmi REF, history REF, inspect REF\nrun [--rm] [-d] [-p HOST:CTR] [-e K=V] [--name N] [-w DIR] [--entrypoint CMD] IMAGE [CMD...]\nps [-a], logs NAME, exec NAME CMD..., stop NAME, rm [-f] NAME\n\nBase images: ${Object.keys(BASES).filter((b) => b !== "scratch").join(", ")}, scratch. Registry: ${REGISTRY}\n`);
+        return res(0, `Usage: ${name} COMMAND (the lab's ${name}: images are wasm programs and a disk image of files)\n\nbuild [-t NAME[:TAG]] [-f Dockerfile] [--build-arg K=V] [--target STAGE] DIR\nimages, tag SRC DST, push REF, pull REF, rmi REF, history REF, inspect REF\nrun [--rm] [-d] [-p HOST:CTR] [-e K=V] [--name N] [-w DIR] [--entrypoint CMD] IMAGE [CMD...]\nps [-a], logs NAME, exec NAME CMD..., stop NAME, rm [-f] NAME\nstop|kill|start|restart lab-worker2: a node of the cluster (kind runs each node as a container)\n\nBase images: ${Object.keys(BASES).filter((b) => b !== "scratch").join(", ")}, scratch. Registry: ${REGISTRY}\n`);
       case "version": return res(0, `Client: lab ${name} 1.0 (page JavaScript)\nServer: lab engine; containers are WASI tasks on the verified core\n`);
       case "build": {
         const dir = rest[0];
@@ -99,6 +101,9 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
       case "run": return run(rest, f, dash, stdin);
       case "ps": {
         const rows = [["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"]];
+        // The cluster's nodes, as kind runs them: one container per node.
+        const boot = cluster.get("Node", null, CONTROL_PLANE).metadata.creationTimestamp;
+        for (const n of [CONTROL_PLANE, ...WORKERS]) if (f.a || f.all || !cluster.isDown(n)) rows.push([nodeId(n), "kindest/node:v1.34.0-lab", '"/usr/local/bin/entr…"', age(boot, now()) + " ago", cluster.isDown(n) ? `Exited (137) ${age(new Date(nodeStopped.get(n) ?? now()).toISOString(), now())} ago` : `Up ${age(boot, now())}`, n === CONTROL_PLANE ? "127.0.0.1:6443->6443/tcp" : "", n]);
         for (const c of containers.values()) if (f.a || f.all || c.state.Running) rows.push([c.id.slice(0, 12), c.ref, JSON.stringify(c.argv.join(" ")).slice(0, 22), age(c.created, now()) + " ago", c.state.Running ? `Up ${age(c.created, now())}` : `Exited (${c.state.ExitCode}) ${age(c.state.FinishedAt, now())} ago`, c.port ? `0.0.0.0:${c.hostPort}->${c.port}/tcp` : "", c.name]);
         return res(0, table(rows));
       }
@@ -109,9 +114,31 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
         const r = await c.ct.exec(rest.slice(1).concat(dash ?? []), stdin);
         return { code: r.code, stdout: r.stdout, stderr: r.stderr };
       }
+      // A node of the cluster (kind's node containers): stop or kill it to
+      // see a node fail; start or restart brings it back.
+      case "start": case "restart": {
+        let out = "", err = "";
+        for (const n of rest) {
+          if (!WORKERS.includes(n)) { err += n === CONTROL_PLANE ? `Error response from daemon: the lab keeps ${n} running (it is this page)\n` : findC(n) ? `Error response from daemon: the lab's containers can't be restarted; docker run it again\n` : `Error response from daemon: No such container: ${n}\n`; continue; }
+          const r = cmd === "start" ? cluster.nodeUp(n) : await cluster.nodeRestart(n);
+          if (r.error && cmd === "start" && !cluster.isDown(n)) { out += n + "\n"; continue; }
+          if (r.error) { err += `Error response from daemon: ${r.error}\n`; continue; }
+          nodeStopped.delete(n);
+          out += n + "\n";
+        }
+        return res(err ? 1 : 0, out, err);
+      }
       case "stop": case "kill": case "rm": {
         let out = "", err = "";
         for (const n of rest) {
+          if ((cmd === "stop" || cmd === "kill") && (WORKERS.includes(n) || n === CONTROL_PLANE)) {
+            if (n === CONTROL_PLANE) { err += `Error response from daemon: the lab keeps ${n} running (it is this page); stop a worker instead\n`; continue; }
+            const r = cluster.nodeDown(n);
+            if (r.error && !cluster.isDown(n)) { err += `Error response from daemon: ${r.error}\n`; continue; }
+            if (!r.error) nodeStopped.set(n, now());
+            out += n + "\n";
+            continue;
+          }
           const c = findC(n);
           if (!c) { err += `Error response from daemon: No such container: ${n}\n`; continue; }
           if (cmd === "rm" && c.state.Running && !f.f && !f.force) { err += `Error response from daemon: cannot remove container "/${c.name}": container is running: stop the container before removing or force remove\n`; continue; }
@@ -123,7 +150,7 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
         return res(err ? 1 : 0, out, err);
       }
       case "info": return res(0, `Containers: ${containers.size}\nImages: ${engine.images.size}\nServer Version: lab\nOperating System: Lab wasm core (verified isolation core in the browser)\nRegistry: ${REGISTRY}\n`);
-      default: return res(1, "", `${name}: '${cmd}' is not a ${name} command (the lab has build, images, tag, push, pull, rmi, history, inspect, run, ps, logs, exec, stop, rm)\n`);
+      default: return res(1, "", `${name}: '${cmd}' is not a ${name} command (the lab has build, images, tag, push, pull, rmi, history, inspect, run, ps, logs, exec, stop, kill, start, restart, rm)\n`);
     }
   }
   const findC = (n) => containers.get(n) ?? [...containers.values()].find((c) => c.name === n || c.id.startsWith(n));

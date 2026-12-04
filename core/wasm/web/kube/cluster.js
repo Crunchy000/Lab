@@ -29,6 +29,7 @@ export const KINDS = {
   PersistentVolume: { plural: "persistentvolumes", short: ["pv", "persistentvolume"], cluster: true, api: ["v1"] },
   StorageClass: { plural: "storageclasses", short: ["sc", "storageclass"], cluster: true, api: ["storage.k8s.io/v1"] },
   Event: { plural: "events", short: ["ev", "event"], api: ["v1"] },
+  PodDisruptionBudget: { plural: "poddisruptionbudgets", short: ["pdb", "poddisruptionbudget"], api: ["policy/v1"] },
   Deployment: { plural: "deployments", short: ["deploy", "deployment"], api: ["apps/v1"] },
   ReplicaSet: { plural: "replicasets", short: ["rs", "replicaset"], api: ["apps/v1"] },
   GatewayClass: { plural: "gatewayclasses", short: ["gc", "gatewayclass"], cluster: true, api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
@@ -38,7 +39,7 @@ export const KINDS = {
 const GROUP = (k) => { const a = KINDS[k].api[0]; return a.includes("/") ? a.split("/")[0] : ""; };
 export const resourceName = (kind) => KINDS[kind].plural + (GROUP(kind) ? "." + GROUP(kind) : "");
 export function kindOf(word) {
-  const w = String(word).toLowerCase().replace(/\.(apps|gateway\.networking\.k8s\.io|storage\.k8s\.io)$/, "");
+  const w = String(word).toLowerCase().replace(/\.(apps|policy|gateway\.networking\.k8s\.io|storage\.k8s\.io)$/, "");
   for (const [k, v] of Object.entries(KINDS)) if (v.plural === w || v.short.includes(w) || k.toLowerCase() === w) return k;
   return null;
 }
@@ -65,6 +66,22 @@ export const toB64 = (s) => { const b = typeof s === "string" ? enc.encode(s) : 
 const claimsOf = (p) => (p.spec.volumes ?? []).filter((v) => v.persistentVolumeClaim?.claimName).map((v) => v.persistentVolumeClaim.claimName);
 
 export const WORKERS = ["lab-worker", "lab-worker2", "lab-worker3"];
+// Node failure timings, shorter than a real cluster's so a lesson fits in a
+// minute: a node that stops posting status is NotReady (Unknown) after
+// NODE_GRACE_MS (node-monitor-grace-period, 40 s in Kubernetes); a pod
+// tolerates node.kubernetes.io/unreachable for DEFAULT_TOLERATION_S before
+// it is evicted (the DefaultTolerationSeconds admission plugin: 300 s); a
+// ReadWriteOnce volume is force-detached from a lost node DETACH_MS after its
+// pod was deleted (the attach/detach controller's maxWaitForUnmountDuration:
+// 6 minutes).
+export const NODE_GRACE_MS = 8000, DEFAULT_TOLERATION_S = 20, DETACH_MS = 15000;
+const UNREACHABLE = "node.kubernetes.io/unreachable", NOT_READY = "node.kubernetes.io/not-ready", OUT_OF_SERVICE = "node.kubernetes.io/out-of-service";
+// Does the pod tolerate the taint?
+export function tolerates(p, taint) {
+  return (p.spec.tolerations ?? []).some((t) => (t.operator === "Exists" ? !t.key || t.key === taint.key : t.key === taint.key && (t.value ?? "") === (taint.value ?? "")) && (!t.effect || t.effect === taint.effect));
+}
+// "50%" of n (rounded up) or a number.
+const intOrPct = (v, n) => (typeof v === "string" && v.endsWith("%") ? Math.ceil((n * parseInt(v, 10)) / 100) : Number(v));
 export const CONTROL_PLANE = "lab-control-plane";
 
 // `runners`: { [workerName]: node runner (node.js) }. `forkRunner(name)`
@@ -80,6 +97,10 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
   // Volume contents: "pv:NAME" (a persistent volume) or "empty:POD-UID:NAME"
   // (an emptyDir) -> Map(path -> bytes, or null for a directory).
   const volumes = new Map();
+  // Worker nodes that are down: name -> { since, marked } (marked: when the
+  // node controller saw it stop posting status). `carry`: a pod's restart
+  // counts kept across its node's restart.
+  const down = new Map(), carry = new Map();
 
   const key = (kind, ns, name) => `${kind}/${KINDS[kind].cluster ? "" : ns}/${name}`;
   const get = (kind, ns, name) => objs.get(key(kind, ns, name)) ?? null;
@@ -106,7 +127,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
   }
 
   // ------------------------------------------------------------ events --
-  function event(o, type, reason, message) {
+  function event(o, type, reason, message, from = null) {
     const ns = o.metadata.namespace ?? "default";
     const name = `${o.metadata.name}.${hash(reason + message + o.metadata.uid)}`;
     const t = iso(now());
@@ -114,7 +135,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     if (ev) { ev.count++; ev.lastTimestamp = t; save(ev); return; }
     const e = obj("Event", name, ns);
     delete e.spec; delete e.status;
-    Object.assign(e, { involvedObject: { kind: o.kind, name: o.metadata.name, namespace: o.metadata.namespace, uid: o.metadata.uid }, type, reason, message, count: 1, firstTimestamp: t, lastTimestamp: t, source: { component: reason === "Scheduled" ? "default-scheduler" : o.kind === "Pod" ? "kubelet" : `${o.kind.toLowerCase()}-controller` } });
+    Object.assign(e, { involvedObject: { kind: o.kind, name: o.metadata.name, namespace: o.metadata.namespace, uid: o.metadata.uid }, type, reason, message, count: 1, firstTimestamp: t, lastTimestamp: t, source: { component: from ?? (reason === "Scheduled" ? "default-scheduler" : o.kind === "Pod" ? "kubelet" : `${o.kind.toLowerCase()}-controller`) } });
     save(e);
     const evs = list("Event");
     if (evs.length > 400) for (const x of evs.slice(0, evs.length - 400)) objs.delete(key("Event", x.metadata.namespace, x.metadata.name));
@@ -217,6 +238,13 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       if (!(quantity(o.spec?.capacity?.storage) > 0)) return `PersistentVolume "${name}" is invalid: spec.capacity: Required value (storage, such as 1Gi)`;
       if (!o.spec.accessModes?.length) return `PersistentVolume "${name}" is invalid: spec.accessModes: Required value`;
     }
+    if (kind === "PodDisruptionBudget") {
+      const sp = o.spec ?? {};
+      if (!sp.selector?.matchLabels || !Object.keys(sp.selector.matchLabels).length) return `PodDisruptionBudget.policy "${name}" is invalid: spec.selector: Required value (the lab takes matchLabels)`;
+      if (("minAvailable" in sp) === ("maxUnavailable" in sp)) return `PodDisruptionBudget.policy "${name}" is invalid: spec: Invalid value: ${"minAvailable" in sp ? "minAvailable and maxUnavailable cannot be both set" : "one of minAvailable or maxUnavailable is required"}`;
+      const v = sp.minAvailable ?? sp.maxUnavailable, f = "minAvailable" in sp ? "minAvailable" : "maxUnavailable";
+      if (!(Number.isInteger(v) && v >= 0) && !(typeof v === "string" && /^(\d|[1-9]\d|100)%$/.test(v))) return `PodDisruptionBudget.policy "${name}" is invalid: spec.${f}: Invalid value: ${JSON.stringify(v)}: must be a non-negative integer or a percentage like "50%"`;
+    }
     if (kind === "Gateway" && !o.spec?.gatewayClassName) return `Gateway "${name}" is invalid: spec.gatewayClassName: Required value`;
     if (kind === "Gateway" && !(o.spec?.listeners?.length)) return `Gateway "${name}" is invalid: spec.listeners: Required value`;
     return null;
@@ -236,7 +264,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     const cur = get(kind, ns, o.metadata.name);
     if (cur && mode === "create") return { error: `${resourceName(kind)} "${o.metadata.name}" already exists` };
     if (cur) {
-      if (kind === "Pod" && JSON.stringify(stripPod(o.spec)) !== JSON.stringify(stripPod(cur.spec))) return { error: `Pod "${cur.metadata.name}" is invalid: spec: Forbidden: pod updates may not change fields other than spec.containers[*].image (delete and re-create the pod)` };
+      if (kind === "Pod" && JSON.stringify(stripPod(defaults("Pod", o.spec))) !== JSON.stringify(stripPod(cur.spec))) return { error: `Pod "${cur.metadata.name}" is invalid: spec: Forbidden: pod updates may not change fields other than spec.containers[*].image (delete and re-create the pod)` };
       if (kind === "Secret" && o.type && o.type !== cur.type) return { error: `Secret "${cur.metadata.name}" is invalid: type: Invalid value: "${o.type}": field is immutable` };
       if (kind === "PersistentVolumeClaim") {
         const want = { ...cur.spec, resources: o.spec.resources };
@@ -296,7 +324,13 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       s.type ??= "ClusterIP";
       s.ports = s.ports.map((p) => ({ protocol: "TCP", ...p, targetPort: p.targetPort ?? p.port }));
     }
-    if (kind === "Pod") s.restartPolicy ??= "Always";
+    if (kind === "Pod") {
+      s.restartPolicy ??= "Always";
+      // DefaultTolerationSeconds: how long the pod stays bound to a node
+      // that is NotReady or unreachable before it is evicted.
+      const tol = (s.tolerations ??= []);
+      for (const k of [NOT_READY, UNREACHABLE]) if (!tol.some((t) => (t.key === k || (!t.key && t.operator === "Exists")) && (!t.effect || t.effect === "NoExecute"))) tol.push({ key: k, operator: "Exists", effect: "NoExecute", tolerationSeconds: DEFAULT_TOLERATION_S });
+    }
     if (kind === "PersistentVolumeClaim") {
       if (s.storageClassName === undefined) { const d = list("StorageClass").find((c) => c.metadata.annotations?.["storageclass.kubernetes.io/is-default-class"] === "true"); if (d) s.storageClassName = d.metadata.name; }
       s.volumeMode ??= "Filesystem";
@@ -307,7 +341,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
 
   // Delete: returns { error } or { obj }. Pods go through Terminating;
   // deleting a namespace deletes everything in it.
-  function del(kind, ns, name) {
+  function del(kind, ns, name, { force = false } = {}) {
     const o = get(kind, KINDS[kind].cluster ? null : ns, name);
     if (!o) return { error: `${resourceName(kind)} "${name}" not found` };
     if (kind === "Node") return { error: `the lab's nodes cannot be deleted (cordon or drain them instead)` };
@@ -323,12 +357,20 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       }
       return { obj: o };
     }
+    // --force --grace-period=0: gone from the API at once, whether or not
+    // its node confirmed (the containers of a lost node may still run).
+    if (kind === "Pod" && force) {
+      stopPod(o);
+      forget(o);
+      return { obj: o };
+    }
     if (kind === "Pod" || kind === "Namespace") {
       if (!o.metadata.deletionTimestamp) {
         o.metadata.deletionTimestamp = iso(now());
         o.metadata.deletionGracePeriodSeconds = 1;
         if (kind === "Namespace") { o.status.phase = "Terminating"; for (const x of [...objs.values()]) if (x.metadata.namespace === name) del(x.kind, name, x.metadata.name); }
-        if (kind === "Pod") { stopPod(o); event(o, "Normal", "Killing", `Stopping container${o.spec.containers.length > 1 ? "s" : ""} ${o.spec.containers.map((c) => c.name).join(", ")}`); }
+        if (kind === "Pod" && down.has(o.spec.nodeName)) o.metadata.deletionGracePeriodSeconds = 30;
+        else if (kind === "Pod") { stopPod(o); event(o, "Normal", "Killing", `Stopping container${o.spec.containers.length > 1 ? "s" : ""} ${o.spec.containers.map((c) => c.name).join(", ")}`); }
         save(o);
       }
       return { obj: o };
@@ -348,7 +390,8 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       for (const rs of list("ReplicaSet")) syncReplicaSet(rs);
       for (const c of list("PersistentVolumeClaim")) bindClaim(c);
       for (const p of list("Pod")) schedule(p);
-      for (const p of list("Pod")) if (p.spec.nodeName && !p.metadata.deletionTimestamp && !kubelet.has(p.metadata.uid)) startPod(p);
+      for (const p of list("Pod")) if (p.spec.nodeName && !p.metadata.deletionTimestamp && !kubelet.has(p.metadata.uid) && !down.has(p.spec.nodeName)) startPod(p);
+      for (const b of list("PodDisruptionBudget")) pdbStatus(b);
       for (const s of list("Service")) syncEndpoints(s);
       for (const g of list("Gateway")) syncGateway(g);
       for (const r of list("HTTPRoute")) syncRoute(r);
@@ -359,10 +402,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
   // Timed work: terminating pods and namespaces, back-off restarts.
   const tick = setInterval(() => {
     const t = now();
-    for (const p of list("Pod")) if (p.metadata.deletionTimestamp && t - Date.parse(p.metadata.deletionTimestamp) >= 1000) {
-      remove(p); kubelet.delete(p.metadata.uid);
-      for (const k of [...volumes.keys()]) if (k.startsWith(`empty:${p.metadata.uid}:`)) volumes.delete(k);
-    }
+    // A pod on a lost node stays Terminating: no kubelet confirms it stopped.
+    for (const p of list("Pod")) if (p.metadata.deletionTimestamp && !down.has(p.spec.nodeName) && t - Date.parse(p.metadata.deletionTimestamp) >= 1000) forget(p);
+    nodeController(t);
     for (const n of list("Namespace")) if (n.metadata.deletionTimestamp && ![...objs.values()].some((x) => x.metadata.namespace === n.metadata.name && x.kind !== "Event")) {
       for (const e of list("Event", n.metadata.name)) objs.delete(key("Event", e.metadata.namespace, e.metadata.name));
       remove(n);
@@ -370,6 +412,142 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     for (const [u, ks] of kubelet) for (const c of ks.containers) if (c.backoffUntil && t >= c.backoffUntil) { c.backoffUntil = 0; track(runContainer(ks, c)); }
     releaseStorage();
   }, 250);
+
+  function forget(p) {
+    remove(p); kubelet.delete(p.metadata.uid); carry.delete(p.metadata.uid);
+    for (const k of [...volumes.keys()]) if (k.startsWith(`empty:${p.metadata.uid}:`)) volumes.delete(k);
+  }
+
+  // ------------------------------------------------------------- nodes --
+  // A worker going down (the lab's `docker stop lab-worker2`, as with kind):
+  // its core's worker is terminated and its containers stop with it. The
+  // control plane only learns of it when the node stops posting status.
+  function nodeDown(n) {
+    const node = WORKERS.includes(n) && get("Node", null, n);
+    if (!node) return { error: `${n} is not a worker node (the lab's are ${WORKERS.join(", ")})` };
+    if (down.has(n)) return { error: `${n} is not running` };
+    down.set(n, { since: now(), marked: 0 });
+    for (const ks of kubelet.values()) if (ks.node === n && !ks.stopped) {
+      ks.stopped = true;
+      for (const c of ks.containers) { if (c.proc && c.proc !== ks.runner) c.proc.terminate(); addLogs(c, enc.encode(`[lab] node ${n} went down; this container stopped with it\n`)); }
+    }
+    runners[n]?.terminate?.();
+    poke();
+    return { obj: node };
+  }
+  // A worker coming back: its kubelet posts Ready again, finishes deleting
+  // the pods that were deleted while it was away, and restarts the others'
+  // containers (in a new sandbox: new pod IP, restart count + 1).
+  function nodeUp(n) {
+    const node = WORKERS.includes(n) && get("Node", null, n);
+    if (!node) return { error: `${n} is not a worker node (the lab's are ${WORKERS.join(", ")})` };
+    if (!down.has(n)) return { error: `${n} is already running` };
+    down.delete(n);
+    node.status.conditions = [{ type: "Ready", status: "True", reason: "KubeletReady", message: "kubelet is posting ready status; one core in a Web Worker", lastTransitionTime: iso(now()) }];
+    node.spec.taints = (node.spec.taints ?? []).filter((x) => x.key !== UNREACHABLE && x.key !== NOT_READY);
+    if (!node.spec.taints.length) delete node.spec.taints;
+    save(node);
+    event(node, "Normal", "Starting", "Starting kubelet.", "kubelet");
+    event(node, "Normal", "NodeReady", `Node ${n} status is now: NodeReady`, "kubelet");
+    for (const p of list("Pod").filter((x) => x.spec.nodeName === n)) {
+      const ks = kubelet.get(p.metadata.uid);
+      if (p.metadata.deletionTimestamp) { forget(p); continue; }
+      if (ks) { carry.set(p.metadata.uid, ks.containers.map((c) => c.restarts + 1)); kubelet.delete(p.metadata.uid); event(p, "Normal", "SandboxChanged", "Pod sandbox changed, it will be killed and re-created."); }
+    }
+    poke();
+    return { obj: node };
+  }
+  // The node lifecycle controller and the taint eviction controller.
+  function nodeController(t) {
+    for (const [n, d] of down) {
+      if (d.marked || t - d.since < NODE_GRACE_MS) continue;
+      d.marked = t;
+      const node = get("Node", null, n);
+      node.status.conditions = [{ type: "Ready", status: "Unknown", reason: "NodeStatusUnknown", message: "Kubelet stopped posting node status.", lastTransitionTime: iso(t) }];
+      node.spec.taints = [...(node.spec.taints ?? []).filter((x) => x.key !== UNREACHABLE), { key: UNREACHABLE, effect: "NoSchedule", timeAdded: iso(t) }, { key: UNREACHABLE, effect: "NoExecute", timeAdded: iso(t) }];
+      save(node);
+      event(node, "Normal", "NodeNotReady", `Node ${n} status is now: NodeNotReady`, "node-controller");
+      for (const p of list("Pod").filter((x) => x.spec.nodeName === n && live(x))) {
+        p.status.conditions = (p.status.conditions ?? []).map((c) => (c.type === "Ready" || c.type === "ContainersReady" ? { ...c, status: "False" } : c));
+        for (const c of p.status.containerStatuses ?? []) c.ready = false;
+        save(p);
+        event(p, "Warning", "NodeNotReady", "Node is not ready", "node-controller");
+      }
+    }
+    // NoExecute taints evict the pods that do not tolerate them (for as long
+    // as their tolerationSeconds, if they say).
+    for (const n of WORKERS) {
+      const node = get("Node", null, n);
+      for (const taint of (node.spec.taints ?? []).filter((x) => x.effect === "NoExecute")) {
+        const added = Date.parse(taint.timeAdded ?? node.metadata.creationTimestamp);
+        for (const p of list("Pod").filter((x) => x.spec.nodeName === n)) {
+          // out-of-service on a lost node: its pods are force-deleted.
+          if (taint.key === OUT_OF_SERVICE && down.has(n)) { if (!tolerates(p, taint)) { event(p, "Normal", "TaintManagerEviction", `Deleting Pod ${p.metadata.namespace}/${p.metadata.name}: node ${n} is out of service`, "taint-eviction-controller"); forget(p); } continue; }
+          if (!live(p)) continue;
+          const tol = (p.spec.tolerations ?? []).find((x) => tolerates({ spec: { tolerations: [x] } }, taint));
+          if (tol && tol.tolerationSeconds === undefined) continue;
+          if (tol && t - added < tol.tolerationSeconds * 1000) continue;
+          event(p, "Normal", "TaintManagerEviction", `Marking for deletion Pod ${p.metadata.namespace}/${p.metadata.name}`, "taint-eviction-controller");
+          p.status.conditions = [...(p.status.conditions ?? []).filter((c) => c.type !== "DisruptionTarget"), { type: "DisruptionTarget", status: "True", reason: "DeletionByTaintManager", message: `Taint manager: deleting due to NoExecute taint ${taint.key}` }];
+          del("Pod", p.metadata.namespace, p.metadata.name);
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------- disruption budgets --
+  function pdbStatus(b) {
+    const pods = list("Pod", b.metadata.namespace).filter((p) => matches(b.spec.selector.matchLabels, p.metadata.labels) && live(p));
+    // Expected pods: the replicas their controllers want.
+    const owners = new Map();
+    let expected = 0;
+    for (const p of pods) {
+      const r = p.metadata.ownerReferences?.[0];
+      const rs = r && get(r.kind, p.metadata.namespace, r.name);
+      if (rs) owners.set(rs.metadata.uid, rs.spec.replicas); else expected++;
+    }
+    for (const n of owners.values()) expected += n;
+    const healthy = pods.filter(isReady).length;
+    const desired = "minAvailable" in b.spec ? intOrPct(b.spec.minAvailable, expected) : Math.max(0, expected - intOrPct(b.spec.maxUnavailable, expected));
+    const allowed = Math.max(0, healthy - desired);
+    const s = { observedGeneration: b.metadata.generation ?? 1, currentHealthy: healthy, desiredHealthy: desired, expectedPods: expected, disruptionsAllowed: allowed, conditions: [{ type: "DisruptionAllowed", status: allowed > 0 ? "True" : "False", reason: allowed > 0 ? "SufficientPods" : "InsufficientPods" }] };
+    if (JSON.stringify(s) !== JSON.stringify(b.status)) { b.status = s; save(b); }
+    return s;
+  }
+  // The Eviction API (what kubectl drain uses): a delete that a
+  // PodDisruptionBudget can refuse. { obj } or { error, budget }.
+  function evict(ns, name) {
+    const p = get("Pod", ns, name);
+    if (!p) return { error: `pods "${name}" not found` };
+    if (p.metadata.deletionTimestamp) return { obj: p };
+    for (const b of list("PodDisruptionBudget", ns).filter((x) => matches(x.spec.selector.matchLabels, p.metadata.labels))) {
+      const s = pdbStatus(b);
+      // A pod that is not ready may go while the budget is met.
+      if (isReady(p) ? s.disruptionsAllowed < 1 : s.currentHealthy < s.desiredHealthy) {
+        event(b, "Warning", "CannotEvict", `Cannot evict pod ${name}: it would violate the disruption budget (${s.currentHealthy} healthy, ${s.desiredHealthy} needed)`, "eviction");
+        return { error: "Cannot evict pod as it would violate the pod's disruption budget.", budget: b };
+      }
+    }
+    event(p, "Normal", "Evicted", "Evicted by the Eviction API (kubectl drain)", "eviction");
+    del("Pod", ns, name);
+    for (const b of list("PodDisruptionBudget", ns)) pdbStatus(b);
+    return { obj: p };
+  }
+
+  // A ReadWriteOnce volume still attached to a lost node: the pod waits
+  // (Multi-Attach) until its old pod is gone or DETACH_MS after it was
+  // deleted, when the volume is force-detached.
+  function attachBlock(p) {
+    for (const name of claimsOf(p)) {
+      const c = get("PersistentVolumeClaim", p.metadata.namespace, name);
+      if (!c?.status.accessModes?.some((a) => a === "ReadWriteOnce" || a === "ReadWriteOncePod")) continue;
+      const old = list("Pod", p.metadata.namespace).find((x) => x !== p && x.spec.nodeName && x.spec.nodeName !== p.spec.nodeName && down.has(x.spec.nodeName) && claimsOf(x).includes(name));
+      if (!old) continue;
+      if (old.metadata.deletionTimestamp && now() - Date.parse(old.metadata.deletionTimestamp) >= DETACH_MS) continue;
+      return { claim: c, msg: `Multi-Attach error for volume "${c.spec.volumeName}" Volume is already exclusively attached to one node (${old.spec.nodeName}, pod ${old.metadata.name}) and can't be attached to another` };
+    }
+    return null;
+  }
 
   const owned = (kind, owner) => list(kind, owner.metadata.namespace).filter((x) => x.metadata.ownerReferences?.some((r) => r.uid === owner.metadata.uid));
   const ownerRef = (o) => [{ apiVersion: o.apiVersion, kind: o.kind, name: o.metadata.name, uid: o.metadata.uid, controller: true, blockOwnerDeletion: true }];
@@ -527,14 +705,26 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
         return;
       }
       if (c.status.accessModes?.some((a) => a === "ReadWriteOnce" || a === "ReadWriteOncePod")) {
-        const user = list("Pod", p.metadata.namespace).find((x) => x !== p && live(x) && x.spec.nodeName && claimsOf(x).includes(name));
+        const user = list("Pod", p.metadata.namespace).find((x) => x !== p && live(x) && x.spec.nodeName && !down.has(x.spec.nodeName) && claimsOf(x).includes(name));
         if (user) only = user.spec.nodeName;
       }
     }
-    const nodes = WORKERS.map((n) => get("Node", null, n)).filter((n) => !n.spec.unschedulable && (!p.spec.nodeSelector || matches(p.spec.nodeSelector, n.metadata.labels)) && (!only || n.metadata.name === only));
+    // Why each worker can't take the pod (null: it can).
+    const whyNot = (n) => {
+      if (n.spec.unschedulable) return "were unschedulable";
+      if (p.spec.nodeSelector && !matches(p.spec.nodeSelector, n.metadata.labels)) return "didn't match Pod's node affinity/selector";
+      const taint = (n.spec.taints ?? []).find((x) => (x.effect === "NoSchedule" || x.effect === "NoExecute") && !tolerates(p, x));
+      if (taint) return `had untolerated taint {${taint.key}: ${taint.value ?? ""}}`;
+      if (only && n.metadata.name !== only) return "had volume node affinity conflict";
+      return null;
+    };
+    const workers = WORKERS.map((n) => get("Node", null, n));
+    const nodes = workers.filter((n) => !whyNot(n));
     if (!nodes.length) {
-      const why = `0/${WORKERS.length + 1} nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, ${WORKERS.length} node(s) ${p.spec.nodeSelector ? "didn't match Pod's node affinity/selector" : "were unschedulable"}.`;
-      if (!p.status.conditions?.some((c) => c.type === "PodScheduled")) { p.status.conditions = [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: why }]; save(p); event(p, "Warning", "FailedScheduling", why); }
+      const counts = new Map([["had untolerated taint {node-role.kubernetes.io/control-plane: }", 1]]);
+      for (const n of workers) counts.set(whyNot(n), (counts.get(whyNot(n)) ?? 0) + 1);
+      const why = `0/${WORKERS.length + 1} nodes are available: ${[...counts].map(([r, k]) => `${k} node(s) ${r}`).join(", ")}.`;
+      if (p.status.conditions?.find((c) => c.type === "PodScheduled")?.message !== why) { p.status.conditions = [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: why }]; save(p); event(p, "Warning", "FailedScheduling", why); }
       return;
     }
     const load = (n) => list("Pod").filter((x) => x.spec.nodeName === n.metadata.name && live(x)).length;
@@ -556,7 +746,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     p.status.podIP = `10.244.${i}.${podIp[node]++}`;
     p.status.podIPs = [{ ip: p.status.podIP }];
     p.status.startTime = iso(now());
-    const ks = { pod: p, node, runner: runners[node], containers: p.spec.containers.map((c) => ({ spec: c, state: { waiting: { reason: "ContainerCreating" } }, restarts: 0, ready: false, logs: [], ports: [] })), stopped: false };
+    const kept = carry.get(p.metadata.uid) ?? [];
+    carry.delete(p.metadata.uid);
+    const ks = { pod: p, node, runner: runners[node], containers: p.spec.containers.map((c, i) => ({ spec: c, state: { waiting: { reason: "ContainerCreating" } }, restarts: kept[i] ?? 0, ready: false, logs: [], ports: [] })), stopped: false };
     kubelet.set(p.metadata.uid, ks);
     podStatus(ks);
     for (const c of ks.containers) track(pullAndRun(ks, c));
@@ -678,6 +870,16 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       c.backoffUntil = now() + 5000;
       return;
     }
+    const blocked = attachBlock(p);
+    if (blocked) {
+      c.state = { waiting: { reason: "ContainerCreating" } };
+      if (!ks.attachFailed) event(p, "Warning", "FailedAttachVolume", blocked.msg, "attachdetach-controller");
+      ks.attachFailed = blocked.claim.spec.volumeName;
+      podStatus(ks);
+      c.backoffUntil = now() + 1000;
+      return;
+    }
+    if (ks.attachFailed) { event(p, "Normal", "SuccessfulAttachVolume", `AttachVolume.Attach succeeded for volume "${ks.attachFailed}"`, "attachdetach-controller"); ks.attachFailed = null; }
     try { mounts = mountsFor(p, c.spec); } catch (e) {
       c.state = { waiting: { reason: "ContainerCreating" } };
       event(p, "Warning", "FailedMount", e.message);
@@ -838,7 +1040,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     for (;;) {
       if (timer || dirty) await new Promise((r) => setTimeout(r, 0));
       if (ops.size) await Promise.race([Promise.allSettled([...ops]), new Promise((r) => setTimeout(r, 200))]);
-      const busy = dirty || timer || ops.size || list("Pod").some((p) => p.metadata.deletionTimestamp) || list("Namespace").some((n) => n.metadata.deletionTimestamp);
+      const busy = dirty || timer || ops.size || list("Pod").some((p) => p.metadata.deletionTimestamp && !down.has(p.spec.nodeName)) || list("Namespace").some((n) => n.metadata.deletionTimestamp);
       if (!busy) return true;
       if (now() > end) return false;
       await new Promise((r) => setTimeout(r, 50));
@@ -847,7 +1049,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
 
   boot();
   return {
-    get, list, apply, del, save, event, settle, serveAt, routeParents, isReady, kubelet, KINDS,
+    get, list, apply, del, save, event, settle, evict, nodeDown, nodeUp, isDown: (n) => down.has(n),
+    // `docker restart`: down, then up again a moment later.
+    async nodeRestart(n, ms = 1500) { const r = nodeDown(n); if (r.error) return r; await new Promise((res) => setTimeout(res, ms)); return nodeUp(n); }, serveAt, routeParents, isReady, kubelet, KINDS,
     logs(p, container) {
       const ks = kubelet.get(p.metadata.uid);
       const c = ks?.containers.find((x) => !container || x.spec.name === container);

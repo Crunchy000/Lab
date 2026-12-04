@@ -116,6 +116,10 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .kv-nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
 .kv-node{background:#15171a;border:1px solid #2a2d31;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px;min-height:110px}
 .kv-node.cordoned{border-style:dashed;opacity:.8}
+.kv-node.notready{border-color:#6b2a2a}
+.kv-node.down{background:repeating-linear-gradient(135deg,#15171a 0 10px,#1a1416 10px 20px)}
+.kv-ns{font:11px "Geist Mono",monospace;color:#8d9096;margin-top:-4px;overflow-wrap:anywhere}.kv .kv-ns.bad{color:#f2994a}
+.kv-nf code{font-size:11px}
 .kv-node.pending{border-color:#5a4a14}
 .kv-nh{display:flex;justify-content:space-between;gap:8px;font:12px "Geist Mono",monospace;color:#8d9096}
 .kv-nh b{color:#fff;font-weight:600}
