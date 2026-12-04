@@ -1,0 +1,25 @@
+[package]
+name = "control"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A tenant's control task (src/main.rs) and two small workloads it loads
+# (src/bin/job-v1.rs, job-v2.rs). See guest/control.sh.
+
+[workspace]
+
+[[bin]]
+name = "control"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+# The tenant's signature check runs here, at EL0 in the tenant's own
+# envelope, not in the core: the same verified HSS/LMS check as the core's
+# boot check (src/lms.rs, src/sha256.rs), so no crypto library at all.
+# Must match ../../Cargo.toml (and the Verus release in tools/get-verus.sh).
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

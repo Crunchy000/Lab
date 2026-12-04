@@ -12,6 +12,7 @@ flowchart TB
     direction TB
       apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
       netd["netd: TCP (smoltcp), one per container"]:::contained
+      control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
       tls["TLS (rustls)"]:::contained
   end
   subgraph core["Isolation core, EL1"]
@@ -63,6 +64,8 @@ flowchart TB
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
+      envelope["Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads"]:::proven
+      elf["ELF check (boot and LOAD): in bounds, in the window, W^X, no panic"]:::proven
       lms["HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum"]:::proven
     end
   end
@@ -97,6 +100,7 @@ flowchart TB
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; ICMP, IP fragments, ARP, TCP routing |
+| Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
@@ -127,6 +131,8 @@ flowchart TB
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
 | Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
+| Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable; guest/control.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer |
+| ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
 | Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |

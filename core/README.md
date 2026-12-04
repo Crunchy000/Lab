@@ -47,6 +47,8 @@ only read the other side's half:
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
 | `src/bundle.rs` | ~260 | **Verified** signed task bundles: admitted exactly when signed by the pinned release key over every signed byte and inside the core's limits; never reads outside the bytes |
 | `src/lms.rs`, `src/sha256.rs` | ~450, ~240 | **Verified total** post-quantum signature check, HSS/LMS (RFC 8554) over SHA-256: no out-of-bounds read, overflow, panic or unbounded loop for any key or signature; correctness tested against the RFC's vectors |
+| `src/envelope.rs` | ~240 | **Verified** tenant envelopes: the LOAD gate lets only a tenant's control task load, only into that tenant's own workloads, only into an image slot no other process uses; fixed at boot |
+| `src/elf.rs` | ~230 | **Verified** ELF check, at boot and for LOAD: never reads outside the image, every segment inside the bytes and the app window, no write+execute segment, entry in the window |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
@@ -56,7 +58,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 213 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 226 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -129,7 +131,7 @@ Result: `verified: 593  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 213 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 226 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -187,6 +189,8 @@ Verus to reject each one with a verification error:
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
 | network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
 | disk | a file growing past 4 MiB, a write or truncate past the 8 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
+| tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a `netd` or a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
+| ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
 
 ## Running in VMs
 
@@ -769,6 +773,52 @@ core keep running (`netd.sh` makes it crash every 4 s under load). With one `net
 routes each TCP frame to the `netd` of the container that owns the destination
 port (verified header parse, verified port table), so a crash or compromise of
 one container's TCP stack cannot reach another's (`containers.sh`).
+
+## Per-tenant control (`guest/linux/control`, `guest/control.sh`)
+
+A tenant can update its own programs while the machine runs, without the
+core checking anyone's signature after boot. Each tenant may have one
+**control task** (`role=control` on its command line; the tenant is
+`tenant=T` as for lambda pools). It is an ordinary EL0 process holding the
+tenant's own public key (built in from `TENANT_KEY`), and it checks the
+tenant's updates itself, with the same verified HSS/LMS check as the core's
+boot check (`src/lms.rs`, compiled into the task), but inside the tenant's
+envelope, so any bug in it, or in the tenant's key handling, is that
+tenant's problem only. The core offers it one
+call, **LOAD** (`0x1200`, `svc #0`: target process, image, length), and
+checks only two things, both verified:
+
+* the caller may load into the target (`src/envelope.rs`): the caller is its
+  tenant's control task, the target is one of that tenant's workloads (not
+  a control task, not a `netd`), and the target runs from an image slot no
+  other process shares. The table is fixed at boot.
+* the image is a program that fits (`src/elf.rs`): every segment inside the
+  bytes and inside the app window, none both writable and executable, the
+  entry point in the window. The core copies the image out of the caller
+  first and checks the copy.
+
+The image then goes into the target's slot and the target restarts from it
+(its memory wiped through the verified chunk table, as on any restart),
+with the same envelope it booted with: its region, its ports (a signed
+manifest's stay), its heap share. A later crash reloads the new program.
+Creating tenants and changing envelopes stays at boot (signed bundles, above).
+
+The channel is a first step in place of gRPC: one TCP connection per
+update, a 4-byte length and a signed update (`LABUPD01`, version, target,
+program, then an HSS/LMS signature by the tenant's stateful key; `bundle update`
+makes one), answered with one line. The control task refuses a version that
+is not newer than the last it loaded into that target (in memory only, so a
+restarted control task forgets it).
+
+`guest/control.sh` boots a control task for tenant 1, a workload of tenant 1
+and one of tenant 2 (both `job v1`), and `netd`. From the host: an update to
+`job v2` signed by tenant 1's key for its workload loads, and only that
+workload changes; an update signed by another key is refused by the control
+task; correctly signed updates aimed at tenant 2's workload, at the control
+task itself and at `netd` are passed on by the control task and refused by
+the core (EPERM); a correctly signed image with a segment below the window
+is refused by the core (ENOEXEC); an older version is refused. Both
+workloads keep running throughout.
 
 ## Fuzzing (`guest/fuzz.sh`, `fuzz/run.sh`)
 

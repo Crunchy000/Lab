@@ -3,6 +3,9 @@
 //!   bundle keygen KEY                 new HSS/LMS release key: KEY (secret, stateful) and KEY.pub (public key, 60 bytes)
 //!   bundle sign KEY ELF OUT [--version N] [--heap-kib K] [--ports A,B,..]
 //!   bundle check PUB FILE             run the core's own `admit` on FILE
+//!   bundle update KEY ELF OUT --target P [--version N]
+//!                                     a tenant's program update for its control task
+//!                                     (guest/linux/control), signed by the tenant's (HSS/LMS) key
 //!
 //! The signer is an offline tool: keep KEY off the device. The core only
 //! ever holds the public half (`CORE_RELEASE_KEY`, see guest/build.rs).
@@ -99,6 +102,21 @@ pub fn sign(key: &mut SigningKey, m: &Manifest, payload: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A tenant's signed program update (guest/linux/control): load `payload`
+/// into process `target`. The signed bytes start with their own magic, so a
+/// signature over a bundle ("LABPKG01") is never one over an update.
+pub fn update(key: &mut SigningKey, version: u64, target: u32, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"LABUPD01");
+    b.extend_from_slice(&version.to_le_bytes());
+    b.extend_from_slice(&target.to_le_bytes());
+    b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    b.extend_from_slice(payload);
+    let sig = sign_msg(key, &b);
+    b.extend_from_slice(&sig);
+    b
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("bundle: {msg}");
     exit(2)
@@ -150,7 +168,26 @@ fn main() {
                 }
             }
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--ports A,B] | check PUB FILE"),
+        Some("update") if a.len() >= 4 => {
+            let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
+            let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
+            let elf = fs::read(&a[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let (mut version, mut target) = (1u64, None);
+            let mut rest = a[4..].iter();
+            while let Some(flag) = rest.next() {
+                let v = rest.next().unwrap_or_else(|| die("flag without a value"));
+                match flag.as_str() {
+                    "--version" => version = v.parse().unwrap_or_else(|_| die("bad --version")),
+                    "--target" => target = Some(v.parse().unwrap_or_else(|_| die("bad --target"))),
+                    _ => die("unknown flag"),
+                }
+            }
+            let target = target.unwrap_or_else(|| die("update needs --target"));
+            let b = update(&mut key, version, target, &elf);
+            save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
+            fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N]"),
     }
 }
 
