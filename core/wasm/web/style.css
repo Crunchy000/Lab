@@ -163,7 +163,7 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .ide .pane{height:clamp(440px,70vh,680px)}
 .ide #pane-terminal,.ide #pane-logs{height:440px}
 .ide .body{flex:1;min-height:0;padding:8px 10px}
-.ide #term{min-height:0;height:100%}
+.ide #term{min-height:0;height:100%;overflow:hidden}
 .ide-side .panel h2{font-size:15px}
 .ide-side details summary{font-weight:600;font-size:15px;cursor:pointer}
 .ide-side details[open] summary{margin-bottom:8px}
@@ -178,7 +178,7 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .kv-logpane .kv-logs{flex:1;display:flex;flex-direction:column;border:0;background:none;padding:0}
 .kv-logpane #kv-log{flex:1;height:auto;min-height:0}
 @media(min-width:1100px){
-  .ide{height:100dvh;min-height:720px;gap:0 14px;grid-template-columns:minmax(280px,330px) minmax(0,1fr);grid-template-rows:auto minmax(0,var(--main,3fr)) 10px minmax(0,var(--bottom,2fr)) auto;grid-template-areas:"top top" "side main" "side split" "side bottom" "foot foot"}
+  .ide{height:100dvh;min-height:560px;gap:0 14px;grid-template-columns:minmax(280px,330px) minmax(0,1fr);grid-template-rows:auto minmax(0,var(--main,3fr)) 10px minmax(240px,var(--bottom,2fr)) auto;grid-template-areas:"top top" "side main" "side split" "side bottom" "foot foot"}
   .ide-top{padding-bottom:10px}
   .ide-side{overflow:auto;padding-right:2px}
   .ide-main,.ide-bottom{min-height:0}
