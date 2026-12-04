@@ -6,6 +6,7 @@
 import { makeEngine, parseRef, REGISTRY } from "./image.js";
 import { makeCluster } from "./cluster.js";
 import { makeNet } from "./net.js";
+import { lintYaml, report } from "./lint.js";
 import { makeKubectl, table, age, flags } from "./kubectl.js";
 import { makeContainer, cgiRequest, REASONS, BASES } from "./runtime.js";
 
@@ -279,6 +280,30 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
     return fail({ code: 47, msg: "Maximum (5) redirects followed" });
   }
 
+  // yamllint FILE|DIR...: syntax, style and Kubernetes checks (lint.js).
+  // Exit 1 if any file has an error (or, with --strict, a warning).
+  async function yamllint(args) {
+    const strict = args.includes("--strict") || args.includes("-s");
+    const paths = args.filter((a) => !a.startsWith("-"));
+    if (args.includes("--help") || args.includes("-h") || !paths.length) return res(paths.length ? 0 : 2, "", "usage: yamllint [--strict] FILE_OR_DIR...\n  YAML syntax and style, and Kubernetes manifest checks: fields, names,\n  selectors against pod labels, ports, values that must be strings.\n");
+    let out = "", errs = "", bad = 0, files = 0, problems = 0;
+    for (const p of paths) {
+      const entries = await io.list(p);
+      const list = entries ? entries.filter((x) => !x.dir && /\.ya?ml$/.test(x.path)).map((x) => x.path).sort() : [p];
+      for (const f of list) {
+        const d = await io.read(f);
+        if (d == null) { errs += `yamllint: ${f}: no such file\n`; bad = 1; continue; }
+        files++;
+        const found = lintYaml(dec.decode(d));
+        problems += found.length;
+        if (found.some((x) => x.severity === "error" || strict)) bad = 1;
+        out += report(f.replace(/^\//, ""), found);
+        if (found.length) out += "\n";
+      }
+    }
+    return res(bad, out + (files ? `${files} file${files === 1 ? "" : "s"} checked, ${problems ? `${problems} problem${problems === 1 ? "" : "s"}` : "no problems"}\n` : ""), errs);
+  }
+
   return {
     engine, cluster, net, config, containers,
     commands: {
@@ -288,6 +313,7 @@ export function makeLab({ runners, buildNode, forkRunner = null, io, now = () =>
       kubectl,
       k: kubectl,
       curl,
+      yamllint,
       http,
     },
     onEngineChange(f2) { engineListeners.add(f2); const off = engine.onChange(f2); return () => { engineListeners.delete(f2); off(); }; },

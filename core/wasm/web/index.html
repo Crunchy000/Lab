@@ -30,6 +30,7 @@
         <li><code>browse URL</code> opens a page served in the cluster in the Browser tab: <code>http://hello-py.lab.test/</code>, <code>http://hello-rb.lab.test/</code> or a service such as <code>http://hello-py.demo/</code>.</li>
         <li>The Cluster tab is live: click a pod or a row for <code>kubectl describe</code>, a route's hostname to open it.</li>
         <li>The Logs tab shows what the pods write to stderr, for all of them or one.</li>
+        <li><code>yamllint FILE</code> checks a manifest; a <code>.yaml</code> file open in the Editor is checked as you type.</li>
         <li><code>k8s/README.txt</code> has the walkthrough, and more to try.</li>
       </ul>
     </details>
@@ -53,7 +54,7 @@
         <span class="edbtns"><button type="button" id="ed-save">Save</button><button type="button" id="ed-run" class="run">Run ▶</button></span>
       </div>
       <div id="ed" class="edbody"></div>
-      <div class="statusbar"><span id="ed-st">loading the editor…</span><span>Ctrl/⌘-Enter runs · pick a file, or <code>edit f.py</code></span></div>
+      <div class="statusbar"><span id="ed-st">loading the editor…</span><span id="ed-lint" hidden></span><span>Ctrl/⌘-Enter runs · pick a file, or <code>edit f.py</code></span></div>
     </div>
     <div class="pane" id="pane-cluster" role="tabpanel" aria-labelledby="tab-cluster" hidden>
       <div class="kv" id="kube"><p class="kv-empty">starting the cluster…</p></div>
