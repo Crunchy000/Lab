@@ -22,6 +22,8 @@ panic = "abort"
 [workspace]
 
 [dependencies]
+# ripgrep, vendored as a library (rg/: ripgrep 16.0.0's crates/core).
+rg = { path = "rg" }
 uu_base64 = "=0.13.0"
 uu_basename = "=0.13.0"
 uu_cat = "=0.13.0"

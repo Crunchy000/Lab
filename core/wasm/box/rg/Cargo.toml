@@ -1,0 +1,27 @@
+[package]
+# ripgrep 16.0.0's crates/core (the `rg` program) as a library for rbox's
+# `rg` applet. MIT or Unlicense (COPYING). See ../README.md for the changes.
+name = "rg"
+version = "16.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+test = false
+
+[dependencies]
+anyhow = "1.0.75"
+bstr = "1.7.0"
+grep = "0.4.2"
+ignore = "0.4.35"
+lexopt = "0.3.0"
+log = "0.4.5"
+serde_json = "1.0.23"
+termcolor = "1.4.0"
+textwrap = { version = "0.16.0", default-features = false }
+
+[features]
+# Upstream has PCRE2 behind this; not built for rbox.
+pcre2 = []

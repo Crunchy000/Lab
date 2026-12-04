@@ -1,4 +1,5 @@
-//! rbox: a busybox-style multicall binary from uutils coreutils, built for
+//! rbox: a busybox-style multicall binary from uutils coreutils (and
+//! ripgrep, as `rg`), built for
 //! wasm32-wasip3 (see p3.sh). `rbox APPLET ARGS...` (or argv[0] = APPLET) runs one
 //! utility. Everything it does to the outside world goes through WASI 0.3
 //! imports, which the browser core answers. Each run is one task.
@@ -44,6 +45,7 @@ const APPLETS: &[(&str, Main)] = &[
     ("wc", |a| uu_wc::uumain(a)),
     ("yes", |a| uu_yes::uumain(a)),
     ("uname", |a| uu_uname::uumain(a)),
+    ("rg", |a| rg::uumain(a)),
 ];
 
 fn main() {

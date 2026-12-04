@@ -48,6 +48,17 @@ await check("cat c.txt", /No such file/, "err");
 await check("rmdir notes", /rmdir/, "err");
 await check("ls -l notes", /a\.txt/);
 await check("uname -a", /./);
+// ripgrep (rg), vendored in box/rg: a directory walk, flags, stdin.
+await check("rg --version", "ripgrep 16.0.0");
+await check("mkdir -p src/sub", "");
+await check("echo 'def hello(): pass' > src/a.py", "");
+await check("echo 'puts :hello' > src/sub/b.rb", "");
+await check("rg -n hello src", /src\/a\.py:1:def hello/);
+await check("rg -l hello src", /src\/sub\/b\.rb/);
+await check("rg -c hello -t py src", "src/a.py:1");
+await check("rg --files src", /src\/sub\/b\.rb/);
+await check("cat src/a.py | rg -o 'h\\w+'", "hello");
+await check("rg -i HELLO src/a.py", "def hello");
 // Paths go through the verified policy::normalize: `..` at the root stays
 // at the root, so no name reaches outside the task's files.
 await check("echo top > ../../../top.txt", "");

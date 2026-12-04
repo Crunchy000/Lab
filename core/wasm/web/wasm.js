@@ -29,6 +29,7 @@ every pointer it is handed.
 applets: base64 basename cat comm cp cut date dirname echo expr factor false
   fold head ls mkdir mv nl od paste printf pwd rm rmdir seq sort tac tail
   tee touch tr true uniq wc yes uname
+  rg (ripgrep 16): rg PATTERN [PATH], rg -n -i -l -c -t py, cat f | rg x
 interpreters (prebuilt WASI 0.1 builds, about 25 MB each, fetched on first use):
   python   CPython 3.12 with its standard library: python -c '...', python f.py
   ruby     CRuby 3.4, no standard library: ruby -e '...', ruby f.rb
@@ -44,7 +45,7 @@ kubernetes lab (k8s/README.txt has a walkthrough):
   three worker nodes, each a core in its own Web Worker; a server container
   runs its command once per request (CGI), a process container as one task.
 shell: pipes (a | b), redirects (< > >>), 'quotes', ';', history (up/down).
-built in: help, clear, edit FILE (opens FILE in the Editor tab),
+built in: help, clear (or cls), edit FILE (opens FILE in the Editor tab),
   browse URL (opens a page served in the cluster in the Browser tab).
 editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
   runs it here: .py with python, .rb with ruby, .sh line by line.
@@ -180,7 +181,7 @@ function splitSemis(l) {
 async function runLine(l) {
   const t = l.trim();
   if (t === "help") con.write(nl(HELP));
-  else if (t === "clear") con.clear();
+  else if (t === "clear" || t === "cls") con.clear();
   else if (/^edit(\s|$)/.test(t)) await editFile(t.slice(4).trim());
   else if (/^browse(\s|$)/.test(t)) await browse(t.slice(6).trim());
   else if (t) {
