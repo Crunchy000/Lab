@@ -117,3 +117,12 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
 .kv-empty code{font:12px "Geist Mono",monospace;color:#c9ccd1}
 .cmds h3{grid-column:1/-1;font:600 13px Geist,sans-serif;margin:6px 0 0;color:var(--muted)}
 @media(max-width:600px){.kv-nodes,.kv-grid{grid-template-columns:minmax(0,1fr)}}
+.kv-logs{background:#15171a;border:1px solid #2a2d31;border-radius:8px;padding:8px}
+.kv-lh{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;margin-bottom:6px}
+.kv-lh h3{font:600 13px Geist,sans-serif;color:#fff;margin:0}
+.kv-lh select{font:500 12px "Geist Mono",monospace;color:#fff;background:#0f1012;border:1px solid #2c2f33;border-radius:6px;padding:4px 6px;min-height:30px;max-width:100%}
+.kv-lh select:focus-visible{outline:none;border-color:var(--accent)}
+.kv-lh code{font:inherit;color:#c9ccd1}
+#kv-log{margin:0;height:220px;overflow:auto;background:#0c0d0e;border:1px solid #1f2125;border-radius:6px;padding:8px;font:12px/1.45 "Geist Mono",monospace;color:#d7d9dc;white-space:pre-wrap;overflow-wrap:anywhere}
+#kv-log .t{color:#6c6f74}#kv-log .p{color:#7aa2ff}#kv-log .k{color:#e5b94a}
+#kv-log:focus-visible{outline:none;border-color:var(--accent)}
