@@ -30,6 +30,8 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **UDP/IP in the core.** Whatever bytes arrive from the wire, the parser never reads outside the frame; the payload it returns lies inside both the frame and the packet's own claimed length (lying length fields, short frames and too-small header lengths are refused); an accepted frame has a valid IPv4 header checksum, is not a fragment, is UDP and is addressed to us; the ports it reports are the ones in the bytes. The builder produces frames with exactly the requested length, ports, IP total length and payload | `src/udp.rs`: `parse`, `build`, `sum_words` |
 | **ICMP and IP fragments.** Echo requests for us get a reply that returns exactly the request's data to the sender (and nothing is answered unless header and ICMP checksums are valid); port-unreachable messages quote only the offending header and 8 bytes; fragment reassembly writes only inside its fixed buffer whatever offsets and lengths are claimed, never overwrites a block already received (first fragment wins, so a later overlapping fragment cannot rewrite accepted data), and calls a datagram complete exactly when every block is there; fragmentation produces pieces at multiples of 8 that tile the payload, only the last without more-fragments | `src/ip.rs`: `parse_ip`, `echo_reply`, `port_unreachable`, `Reasm::add`, `frag_at` |
 | **ARP and TCP routing.** An ARP request for our address is answered from bytes proven to be inside the frame; a TCP frame is routed by a destination port read from bytes proven to be inside a whole (unfragmented) packet with a valid IPv4 header and a TCP header that fits, so a frame reaches only the TCP server of the process that owns the port | `src/ip.rs`: `parse_arp`, `arp_reply`, `parse_tcp_route` |
+| **Outgoing TCP only where allowed.** A process opens a TCP connection only to an address and port on its `out=` list (none without one), from a local port in the ephemeral range (49152 and up) that nobody held, now held by it until the socket is gone; no one else's port changes | `policy.rs`: `dest_allowed`, `PortTable::claim_ephemeral` |
+| **Edge proxy routing (TLS passthrough, ECH).** For every byte string a client sends, the edge proxy's ClientHello parse never panics, reads outside its input or wraps, and buffers at most one TLS record; a server name it reads lies inside the record and inside the ClientHello, after its fixed fields, and is a valid host name of at most 253 bytes; an ECH `config_id` (RFC 9849) is the byte at its place in an outer `encrypted_client_hello` extension whose fields fill it exactly. The pool it picks depends only on the server name and ECH fields read (`selects`): the (outer name, `config_id`) rule, else the name rule, else the default; at most one pool per input, since the rule table never holds a (name, `config_id`) twice; an inner-type ECH extension on the wire is refused. The proxy holds no ECH key and decrypts nothing | `src/edge.rs`: `client_hello`, `Rules` (`add`, `lookup`, `lemma_one_pool`), `select`, `decide`, `lemma_selects_functional` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 | **Many tasks per core, each under its own page tables.** The started cores are one pool: any core runs any task's threads, one after another. At any time at most one thread is on a core (running, or killed there and not yet reaped), and every thread on a core is a thread of the task whose page tables that core has installed (invariant `own_space`). A core's tables change only through `install`, and only when no thread is on it; `dispatch` puts a ready thread only on a core holding its own task's tables. With the page-table proofs (a task's tables reach only its own region, `lemma_no_cross_process`), a task never reaches the memory of another task on the same core, before or after it. Each task draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `own_space` and `one_per_core`, `install`, `dispatch`, `lemma_runs_in_own_space`, `lemma_shared_core`, `spawn_in` |
 | **Futex isolation.** A futex wake or requeue changes only threads of the calling container that wait on exactly that address, and wakes at most the number asked (when it wakes fewer, none is left waiting there); every other thread, in this container or another, is untouched. Every container's window is at the same virtual address, so without this a wake in one container could wake another's | `threads.rs`: `wake`, `requeue` |
@@ -53,13 +55,14 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 193 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 203 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
 trusted past the frame, a fragment allowed to overwrite one that arrived, a
 `netd` sending from another container's port, a file growing past its cap, a
-heap reserve block past its segment, ...). Verus must reject every one, and
+heap reserve block past its segment, a `config_id` read from the wrong offset,
+an outgoing destination checked by port only, ...). Verus must reject every one, and
 does.
 
 ## No panics after boot (`tools/panic_audit.py`, on the linked binary)
@@ -295,6 +298,7 @@ The browser build has the same two guarantees, checked the same way.
 | Unmapping a page on one core stops a thread of the same container that is reading it on another core: its next read faults (the unmap's TLB invalidation is broadcast) and the container is restarted | `QEMU_SMP=4 guest/threads.sh` |
 | A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
+| **Edge proxy, TLS passthrough by name and ECH `config_id`.** Through one port of the `edge` tenant, with real ECH (Go's crypto/tls client and backends on the host): ECH with config 7 reaches backend A and config 9 backend B under the same public name, each backend decrypting the inner ClientHello and the client checking the certificate for the inner name; a plain name reaches its own backend; a name with no rule, plain text, an inner-type ECH extension and two `server_name` extensions are refused; a dead pool member is marked down by the health check and its pool still answers; a stopped backend is marked down, then up when it is back; a pool member not on `out=` is never connected to (the host listener sees nothing); 24 ECH connections at once each reach the backend holding their key | `guest/edge.sh` (nightly) |
 
 ## Fuzzed (`guest/fuzz.sh`, `fuzz/run.sh`)
 
@@ -391,6 +395,15 @@ checks (decoding only the descriptors written since the last check) and 1,700
 without.
 
 ## Trusted (not proven)
+
+* **The edge proxy's forwarding** (`guest/linux/edge`): copying bytes between
+  client and backend, which healthy member of a pool gets a connection, and
+  the health checks. It runs as an ordinary tenant at EL0 (contained), and it
+  only ever sees TLS ciphertext: a bug in it can misdeliver or drop
+  connections, not read them. Its routing decision is proven (above).
+  Outgoing TCP's wiring in the core (`tcp_connect` in `guest/netstack.rs`,
+  `connect` in `guest/sock.rs`) is unverified glue around the verified
+  allow-list and port checks.
 
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not

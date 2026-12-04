@@ -436,6 +436,27 @@ MUTANTS = [
      "        if self.live[s] > 0 {\n            self.live[s] = self.live[s] - 1;", "        if self.live[0] > 0 {\n            self.live[0] = self.live[0] - 1;"),
     ("heap.rs", "segments laid out overlapping",
      "    base + s * SEG + off\n", "    base + s * (SEG / 2) + off\n"),
+    ("policy.rs", "outgoing destination checked by port only (any address with an allowed port)",
+     "        if allowed[k] == want {\n", "        if allowed[k] % 65536 == want % 65536 {\n"),
+    ("policy.rs", "outgoing connection's local port taken from below the ephemeral range (a listening port)",
+     "let mut port: u16 = if start >= EPHEMERAL { start } else { EPHEMERAL };", "let mut port: u16 = start;"),
+    # ---- edge proxy front (edge.rs): ClientHello fields and the routing decision
+    ("edge.rs", "server name length not checked against the name list (name read outside its extension)",
+     "if q + 3 + nlen > list_end || nlen == 0 || nlen > MAX_NAME {", "if nlen == 0 || nlen > MAX_NAME || q + 3 + nlen > m.len() {"),
+    ("edge.rs", "ClientHello length not checked against its record",
+     "    if hs_end > rec_end {\n        return Hello::Bad;", "    if hs_end > m.len() {\n        return Hello::Bad;"),
+    ("edge.rs", "config_id read from the wrong offset of the ECH extension",
+     "let config_id = m[body + 5];", "let config_id = m[body + 4];"),
+    ("edge.rs", "ECH payload length not required to fill the extension",
+     "if plen < 1 || enc_end + 2 + plen != body + blen {", "if plen < 1 || enc_end + 2 + plen > body + blen {"),
+    ("edge.rs", "an inner ECH ClientHello on the wire is routed like a plain one",
+     "        Ech::Inner => return None,\n", "        Ech::Inner => ANY,\n"),
+    ("edge.rs", "ECH rule skipped: (name, config_id) falls through to the name rule",
+     "        if cid != ANY {\n            if let Some(p)", "        if false {\n            if let Some(p)"),
+    ("edge.rs", "names compared case-sensitively against the lower-case table",
+     "if a[i] != low(m[start + i]) {", "if a[i] != m[start + i] {"),
+    ("edge.rs", "a second rule for the same (name, config_id) accepted",
+     "if self.lookup(name, 0, name.len(), cid).is_some() {", "if false {"),
 ]
 
 

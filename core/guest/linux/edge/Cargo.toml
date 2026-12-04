@@ -1,0 +1,20 @@
+[package]
+name = "edge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The edge proxy: TLS passthrough routed by server name and ECH config_id.
+# The ClientHello parse and the routing decision are ../../../src/edge.rs,
+# verified with Verus and compiled here unchanged (ghost code erased).
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+# Must match ../../Cargo.toml and ../../../tools/get-verus.sh.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }

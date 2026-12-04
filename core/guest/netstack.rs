@@ -13,7 +13,7 @@
 //!
 //! Messages are little-endian. Core to netd: 1 Hello{mac}, 2 Frame{bytes},
 //! 3 New{id}, 4 Listen{id,port}, 5 Close{id}, 6 Abort{id}, 7 TxData{id,bytes},
-//! 8 RxCredit{id,n}. Netd to core: 1 Frame{bytes}, 2 State{id,state,lport,
+//! 8 RxCredit{id,n}, 9 Connect{id,lport,rip,rport}. Netd to core: 1 Frame{bytes}, 2 State{id,state,lport,
 //! rip,rport}, 3 RxData{id,bytes}, 4 TxAck{id,n}.
 
 use alloc::collections::VecDeque;
@@ -29,7 +29,7 @@ use crate::udp;
 
 /// Hard cap on sockets (including ones still closing): an app cannot use up
 /// the core's memory by opening sockets.
-pub const MAX_SOCKETS: usize = 32;
+pub const MAX_SOCKETS: usize = 160;
 /// Per-direction TCP buffer.
 pub const BUF: usize = 16 * 1024;
 /// Frames waiting for netd.
@@ -100,6 +100,8 @@ pub struct NetStack {
     /// Which tenant each process belongs to (verified: fixed once set, and a
     /// socket passes only within a tenant).
     tenants: Tenants,
+    /// Where the next search for an ephemeral port starts.
+    next_eph: u16,
 }
 
 /// A lambda task's port and the listening sockets the core keeps for it
@@ -130,6 +132,7 @@ impl NetStack {
             last_icmp_us: 0,
             lambdas: Vec::new(),
             tenants: Tenants::new(Vec::new()),
+            next_eph: crate::policy::EPHEMERAL,
         }
     }
 
@@ -181,7 +184,10 @@ impl NetStack {
         for i in 0..self.socks.len() {
             let drop_it = self.socks.get_any(i).is_some_and(|s| s.closing && matches!(s.state, State::Closed | State::TimeWait));
             if drop_it {
-                self.socks.remove(i);
+                let owner = self.socks.tag(i).map(|t| t.owner);
+                if let (Some(s), Some(o)) = (self.socks.remove(i), owner) {
+                    self.release_eph(&s, o);
+                }
             }
         }
     }
@@ -284,6 +290,9 @@ impl NetStack {
             NetdMsg::State { id, st, lport, rip, rport } => {
                 let Some(s) = self.sock_by_id(id, link) else { return };
                 if let Some(st) = State::from_u8(st) {
+                    if st == State::Established {
+                        s.connecting = false;
+                    }
                     s.state = st;
                 }
                 s.local_port = lport;
@@ -747,9 +756,49 @@ impl NetStack {
     fn discard(&mut self, h: usize) {
         let Some(tag) = self.socks.tag(h) else { return };
         if let Some(mut s) = self.socks.remove(h) {
+            self.release_eph(&s, tag.owner);
             let Some(nd) = self.netds.get_mut(tag.link as usize) else { return };
             nd.inbox.extend(core::mem::take(&mut s.out));
             nd.inbox.push_back(msg_id(6, s.id));
+        }
+    }
+
+    /// An outgoing TCP connection for process `owner` to `to`: only to a
+    /// destination on its `out=` list `allowed` (verified
+    /// `policy::dest_allowed`), from a fresh local port in the ephemeral range
+    /// (verified `PortTable::claim_ephemeral`), held until the socket is gone.
+    /// Its socket handle, or a negative errno.
+    pub fn tcp_connect(&mut self, owner: u8, to: ([u8; 4], u16), allowed: &[u64]) -> Result<usize, i64> {
+        if !crate::policy::dest_allowed(allowed, u32::from_be_bytes(to.0), to.1) {
+            return Err(-13); // EACCES: not on its list
+        }
+        if self.netd_for(owner).is_none() {
+            return Err(-100); // ENETDOWN: no TCP server for it
+        }
+        let Some(lport) = self.ports.claim_ephemeral(owner, self.next_eph) else { return Err(-99) }; // EADDRNOTAVAIL
+        self.next_eph = lport.checked_add(1).unwrap_or(crate::policy::EPHEMERAL);
+        let Some(h) = self.tcp_new(owner) else {
+            self.ports.release(lport, owner);
+            return Err(-12); // ENOMEM
+        };
+        let Some(s) = self.socks.get_mut(h, owner) else { return Err(-12) };
+        s.state = State::SynSent;
+        s.local_port = lport;
+        s.remote = Some(to);
+        s.eph = lport;
+        s.connecting = true;
+        let mut m = msg_id(9, s.id);
+        m.extend_from_slice(&lport.to_le_bytes());
+        m.extend_from_slice(&to.0);
+        m.extend_from_slice(&to.1.to_le_bytes());
+        s.out.push(m);
+        Ok(h)
+    }
+
+    /// A socket is gone: the ephemeral port its outgoing connection held goes back.
+    fn release_eph(&mut self, s: &TcpSock, owner: u8) {
+        if s.eph != 0 {
+            self.ports.release(s.eph, owner);
         }
     }
 
@@ -816,15 +865,27 @@ pub struct TcpSock {
     tx_free: usize,
     closing: bool,
     out: Vec<Vec<u8>>,
+    /// The ephemeral port an outgoing connection holds (0: none).
+    eph: u16,
+    /// An outgoing connection not yet established.
+    connecting: bool,
 }
 
 impl TcpSock {
     fn new(id: u32) -> TcpSock {
-        TcpSock { id, state: State::Closed, local_port: 0, remote: None, rx: VecDeque::new(), tx_free: BUF, closing: false, out: Vec::new() }
+        TcpSock { id, state: State::Closed, local_port: 0, remote: None, rx: VecDeque::new(), tx_free: BUF, closing: false, out: Vec::new(), eph: 0, connecting: false }
     }
 
     pub fn state(&self) -> State {
         self.state
+    }
+    /// An outgoing connection that ended before it was established.
+    pub fn refused(&self) -> bool {
+        self.connecting && matches!(self.state, State::Closed | State::TimeWait)
+    }
+    /// It was opened by `connect`.
+    pub fn was_connect(&self) -> bool {
+        self.eph != 0
     }
     pub fn recv_queue(&self) -> usize {
         self.rx.len()

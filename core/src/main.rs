@@ -17,6 +17,7 @@ pub mod ip;
 pub mod mmu;
 pub mod net;
 pub mod policy;
+pub mod edge;
 pub mod netown;
 pub mod files;
 pub mod pages;

@@ -92,10 +92,11 @@ pub struct Proc {
 
 impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
-    /// it may bind.
-    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, owner: u8) -> Proc {
+    /// it may bind; `outs` the only destinations it may connect to (none if
+    /// unset); `conns` its cap on open connections, if not the default.
+    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, owner), args }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner), args }
     }
 
     /// What a process holds between its end and its restart: nothing of its
@@ -254,7 +255,7 @@ impl Proc {
             206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
-            209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
+            209 => self.fds.getsockopt(net, a[0] as i64, a[1], a[2], a[3], a[4]),
             210 => self.fds.shutdown(net, a[0] as i64, a[1]),
             211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),

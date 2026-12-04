@@ -7,7 +7,7 @@
 //!
 //! Messages, little-endian. From the core: 1 Hello{mac}, 2 Frame{bytes},
 //! 3 New{id}, 4 Listen{id,port}, 5 Close{id}, 6 Abort{id}, 7 TxData{id,bytes},
-//! 8 RxCredit{id,n}. To the core: 1 Frame{bytes}, 2 State{id,state,lport,rip,
+//! 8 RxCredit{id,n}, 9 Connect{id,lport,rip,rport}. To the core: 1 Frame{bytes}, 2 State{id,state,lport,rip,
 //! rport}, 3 RxData{id,bytes}, 4 TxAck{id,n}.
 
 use std::collections::{HashMap, VecDeque};
@@ -153,6 +153,16 @@ fn main() {
                         let port = u16::from_le_bytes([body[4], body[5]]);
                         s.lport = port;
                         let _ = sockets.get_mut::<tcp::Socket>(s.h).listen(port);
+                    }
+                }
+                9 if body.len() >= 12 => {
+                    // An outgoing connection, from the local port the core claimed for it.
+                    if let (Some(s), Some(i)) = (id_of(body).and_then(|i| socks.get_mut(&i)), iface.as_mut()) {
+                        let lport = u16::from_le_bytes([body[4], body[5]]);
+                        let rip = Ipv4Address::new(body[6], body[7], body[8], body[9]);
+                        let rport = u16::from_le_bytes([body[10], body[11]]);
+                        s.lport = lport;
+                        let _ = sockets.get_mut::<tcp::Socket>(s.h).connect(i.context(), (IpAddress::Ipv4(rip), rport), lport);
                     }
                 }
                 5 => {
