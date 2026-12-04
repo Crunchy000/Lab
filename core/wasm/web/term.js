@@ -15,8 +15,10 @@ export function makeConsole(termEl, onKey) {
     const fit = () => {
       const cell = t._core?._renderService?.dimensions?.css?.cell;
       if (!cell || !cell.width || !termEl.clientWidth) return;
-      const cols = Math.max(30, Math.floor(termEl.clientWidth / cell.width));
-      const rows = Math.max(12, Math.floor(termEl.clientHeight / cell.height));
+      // Only as many rows as fit: a floor here made the terminal taller than
+      // its pane on short screens, over the status bar.
+      const cols = Math.max(20, Math.floor(termEl.clientWidth / cell.width));
+      const rows = Math.max(2, Math.floor(termEl.clientHeight / cell.height));
       if (cols !== t.cols || rows !== t.rows) t.resize(cols, rows);
     };
     const ro = new ResizeObserver(fit);
