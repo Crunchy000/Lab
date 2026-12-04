@@ -502,11 +502,15 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     c.backoffUntil = now() + wait;
     podStatus(ks);
   }
+  // A container's log: [time, line, seq]; seq orders lines across pods.
+  let logSeq = 0;
+  const logListeners = new Set();
   function addLogs(c, bytes) {
     if (!bytes?.length) return;
     const t = iso(now());
-    for (const l of dec.decode(bytes).replace(/\n$/, "").split("\n")) c.logs.push([t, l]);
+    for (const l of dec.decode(bytes).replace(/\n$/, "").split("\n")) c.logs.push([t, l, ++logSeq]);
     if (c.logs.length > 2000) c.logs.splice(0, c.logs.length - 2000);
+    for (const f of logListeners) f(c);
   }
   function podStatus(ks) {
     const p = ks.pod;
@@ -615,6 +619,8 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     },
     container(p, name) { const ks = kubelet.get(p.metadata.uid); return ks?.containers.find((x) => !name || x.spec.name === name) ?? null; },
     onChange(f) { listeners.add(f); return () => listeners.delete(f); },
+    // Called with a container's kubelet state when its log grows.
+    onLog(f) { logListeners.add(f); return () => logListeners.delete(f); },
     stop() { clearInterval(tick); clearTimeout(timer); for (const ks of kubelet.values()) ks.stopped = true; },
     templateHash: (t) => hash(JSON.stringify(t)),
   };

@@ -20,16 +20,46 @@ export function makeClusterView(root, lab, { run }) {
       <section><h3>Services</h3><div id="kv-svc"></div></section>
       <section><h3>Gateways and routes</h3><div id="kv-gw"></div></section>
       <section><h3>Registry <code>registry.lab</code></h3><div id="kv-reg"></div></section>
-    </div>`;
+    </div>
+    <section class="kv-logs">
+      <div class="kv-lh"><h3>Pod logs</h3><label><span class="sr">Pod</span><select id="kv-logpod"></select></label><span class="kv-sum">what the containers write to stderr, as <code>kubectl logs</code> shows it</span></div>
+      <pre id="kv-log" tabindex="0" aria-live="off"></pre>
+    </section>`;
   const $ = (id) => root.querySelector("#" + id);
   const nsSel = $("kv-ns");
   let ns = "";
   try { ns = localStorage.getItem("kv-ns") ?? ""; } catch {}
-  nsSel.addEventListener("change", () => { ns = nsSel.value; try { localStorage.setItem("kv-ns", ns); } catch {} draw(); });
+  nsSel.addEventListener("change", () => { ns = nsSel.value; try { localStorage.setItem("kv-ns", ns); } catch {} draw(); drawLogs(true); });
   root.addEventListener("click", (e) => {
     const b = e.target.closest("[data-cmd]");
     if (b) run(b.dataset.cmd);
   });
+
+  const logSel = $("kv-logpod"), logEl = $("kv-log");
+  let logPod = "";
+  logSel.addEventListener("change", () => { logPod = logSel.value; drawLogs(true); });
+
+  // The log pane: one pod, or every pod in the namespace filter, merged in
+  // the order the lines arrived; the last 400 lines. Follows the end unless
+  // scrolled up.
+  function drawLogs(jump = false) {
+    const pods = cluster.list("Pod").filter(inNs).sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
+    const key = (p) => `${p.metadata.namespace}/${p.metadata.name}`;
+    if (logPod && !pods.some((p) => key(p) === logPod)) logPod = "";
+    const opts = `<option value="">all pods${ns ? " in " + esc(ns) : ""}</option>` + pods.map((p) => `<option value="${esc(key(p))}" ${key(p) === logPod ? "selected" : ""}>${esc(ns ? p.metadata.name : key(p))}</option>`).join("");
+    if (logSel.innerHTML !== opts) logSel.innerHTML = opts;
+    const lines = [];
+    for (const p of pods) {
+      if (logPod && key(p) !== logPod) continue;
+      const ks = cluster.kubelet.get(p.metadata.uid);
+      for (const c of ks?.containers ?? []) for (const [t, l, n] of c.logs) lines.push([n, t, p.metadata.name, l]);
+    }
+    lines.sort((a, b) => a[0] - b[0]);
+    const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;
+    const html = lines.slice(-400).map(([, t, pod, l]) => `<span class="t">${t.slice(11, 19)}</span> ${logPod ? "" : `<span class="p">${esc(pod)}</span> `}${/^\[kubelet\]/.test(l) ? `<span class="k">${esc(l)}</span>` : esc(l)}`).join("\n");
+    logEl.innerHTML = html || `<span class="t">no log lines yet: curl an app, or deploy one</span>`;
+    if (atEnd || jump) logEl.scrollTop = logEl.scrollHeight;
+  }
 
   const inNs = (o) => !ns || o.metadata.namespace === ns;
   const nsFlag = (o) => (o.metadata.namespace ? ` -n ${o.metadata.namespace}` : "");
@@ -95,10 +125,12 @@ export function makeClusterView(root, lab, { run }) {
   }
 
   let raf = 0;
-  const later = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); };
+  const later = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); drawLogs(); }); };
   cluster.onChange(later);
+  cluster.onLog(later);
   lab.onEngineChange(later);
   setInterval(later, 5000);
   draw();
+  drawLogs();
   return { draw };
 }

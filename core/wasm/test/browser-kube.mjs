@@ -77,6 +77,14 @@ report(!/ticker/.test(r.out), "kubectl delete stops it (its worker is terminated
 await page.waitForTimeout(300);
 const view = await lab(() => ({ chips: document.querySelectorAll(".kv-pod").length, deps: document.querySelectorAll("#kv-deploy tbody tr").length, svcs: document.querySelector("#kv-svc").textContent, gw: document.querySelector("#kv-gw").textContent, reg: document.querySelector("#kv-reg").textContent }));
 report(view.chips === 5 && view.deps === 2 && /hello-py/.test(view.svcs) && /lab-gateway/.test(view.gw) && /accepted/.test(view.gw) && /hello-rb/.test(view.reg), "the cluster view: 5 pods, 2 deployments, services, gateway, registry", JSON.stringify(view));
+await page.waitForTimeout(200);
+const logs = await lab(() => document.querySelector("#kv-log").textContent);
+const onePod = await lab(() => [...document.querySelectorAll("#kv-logpod option")].map((o) => o.value).find((v) => v.includes("hello-rb")));
+await page.selectOption("#kv-logpod", onePod);
+await page.waitForTimeout(100);
+const oneLog = await lab(() => document.querySelector("#kv-log").textContent);
+report(/hello-py-\S+ GET \/api 200/.test(logs) && /GET \/healthz 200/.test(oneLog) && !/hello-py/.test(oneLog), "the log pane: every pod's lines, and one pod's from the dropdown", logs.slice(-300) + "\n---\n" + oneLog.slice(-300));
+await page.selectOption("#kv-logpod", "");
 await page.selectOption("#kv-ns", "kube-system");
 const sys = await lab(() => document.querySelectorAll(".kv-pod").length);
 await page.selectOption("#kv-ns", "demo");
