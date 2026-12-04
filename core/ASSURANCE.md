@@ -52,14 +52,16 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Disk limits.** A container's writable overlay never holds more than 16 MiB in all, no file is longer than 8 MiB, and files plus directories never number more than 128 (on arm a container's heap share, about 11.5 MiB, is the tighter bound in practice: past it the container is restarted, below), whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
+| **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature primitive is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is ML-DSA's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 193 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 203 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
 trusted past the frame, a fragment allowed to overwrite one that arrived, a
 `netd` sending from another container's port, a file growing past its cap, a
-heap reserve block past its segment, ...). Verus must reject every one, and
+heap reserve block past its segment, a bundle signature checked over the
+header only, a bundle port outside its range, ...). Verus must reject every one, and
 does.
 
 ## No panics after boot (`tools/panic_audit.py`, on the linked binary)
@@ -389,9 +391,25 @@ with counters 920. `QEMU_SMP=4` `web.sh` and `containers.sh` pass on the
 counters build. The fuzzer itself makes about 1,500 calls per second with the
 checks (decoding only the descriptors written since the last check) and 1,700
 without.
+| **Only signed bundles run.** A fresh ML-DSA-87 release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs | `guest/bundle.sh` |
+| `admit` with the real ML-DSA-87 primitive on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, the release key's signature made under another context, lying length fields, signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
 ## Trusted (not proven)
 
+* **The signature primitive.** Bundle admission (`src/bundle.rs`) is proven
+  around an uninterpreted `sig_ok`; the check itself is ML-DSA-87 (FIPS 204,
+  post-quantum, NIST category 5) from the RustCrypto `ml-dsa` crate 0.1.2,
+  called by `mldsa_verify` in `guest/core.rs`. That ML-DSA is unforgeable,
+  and that this implementation computes it, are assumed; it is tested here
+  only by round trips and tampering (above). The crate is young and, as far
+  as this repo knows, not independently audited. Its own code is not
+  panic-free by the audit: a core built with a release key has 47 panic
+  sites nothing shows unreachable, all inside `ml-dsa`, `hybrid-array`,
+  `module-lattice` and `keccak`. Bundles are checked only at boot, so such a
+  panic would stop the machine before anything runs (it fails closed); the
+  audit in CI builds the core without a key, where this code is not linked.
+  Admitting bundles while the machine runs needs that closed first. Rollback
+  (the manifest's `version` against a monotonic counter) is not checked yet.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.

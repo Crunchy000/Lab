@@ -299,7 +299,24 @@ status = "tested"
 evidence = "bit-flip self-test at every boot"
 files = ["src/udp.rs"]
 
+[[component]]
+id = "bundle"
+layer = "core"
+name = "Signed task bundles: admitted iff signed by the pinned key and inside the limits"
+status = "proven"
+evidence = "src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test)"
+files = ["src/bundle.rs", "guest/bundle.sh", "tools/bundle"]
+relies = ["mldsa"]
+
 # ---- Core: trusted ---------------------------------------------------------
+
+[[component]]
+id = "mldsa"
+layer = "core"
+name = "ML-DSA-87 signature check (RustCrypto ml-dsa)"
+status = "trusted"
+evidence = "uninterpreted in the proofs; tested by tools/bundle and guest/bundle.sh"
+files = ["guest/core.rs"]
 
 
 [[component]]

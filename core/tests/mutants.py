@@ -436,8 +436,28 @@ MUTANTS = [
      "        if self.live[s] > 0 {\n            self.live[s] = self.live[s] - 1;", "        if self.live[0] > 0 {\n            self.live[0] = self.live[0] - 1;"),
     ("heap.rs", "segments laid out overlapping",
      "    base + s * SEG + off\n", "    base + s * (SEG / 2) + off\n"),
+    # ---- signed bundles: the core's admission check
+    ("bundle.rs", "signature checked over the header only (payload can be swapped)",
+     "if !sig_verify(key, b, signed_len, signed_len) {", "if !sig_verify(key, b, HDR, signed_len) {"),
+    ("bundle.rs", "signature result ignored",
+     "if !sig_verify(key, b, signed_len, signed_len) {", "if !sig_verify(key, b, signed_len, signed_len) && false {"),
+    ("bundle.rs", "payload length not checked against the bytes (reads past the bundle)",
+     "if p > b.len() || at > b.len() - p || SIG > b.len() - p - at {", "if p > b.len() || at > b.len() - p {"),
+    ("bundle.rs", "port count not capped",
+     "|| n > MAX_PORTS {", "{"),
+    ("bundle.rs", "heap limit not enforced",
+     "heap_kib == 0 || heap_kib > lim.max_heap_kib ||", "heap_kib == 0 ||"),
+    ("bundle.rs", "a port outside the allowed range granted",
+     "if q < lim.port_lo || q > lim.port_hi {", "if q < lim.port_lo {"),
+    ("bundle.rs", "duplicate ports accepted",
+     "if k > 0 && q <= ports[k - 1] {", "if k > 0 && q < ports[k - 1] {"),
+    ("bundle.rs", "magic not checked",
+     "        if b[i] != MAGIC[i] {", "        if b[i] != MAGIC[i] && false {"),
+    ("bundle.rs", "payload returned from the wrong offset",
+     "payload_at: at, payload_len: p })", "payload_at: HDR, payload_len: p })"),
+    ("bundle.rs", "ports read from the wrong offset",
+     "let q = rd16(b, HDR + 2 * k);", "let q = rd16(b, HDR + 2 * k + 2);"),
 ]
-
 
 def run(verus, src):
     p = subprocess.run([verus, str(src / "main.rs"), "--output-json"],

@@ -19,6 +19,7 @@ flowchart TB
     subgraph core_trusted["Trusted (assumed)"]
       direction LR
       ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
+      mldsa["ML-DSA-87 signature check (RustCrypto ml-dsa)"]:::trusted
       memglue["Space for the memory syscalls (set_pages, page_perm, copies)"]:::trusted
       zerophys["zero_phys (the memset behind a wipe)"]:::trusted
       sched["Scheduler"]:::trusted
@@ -62,6 +63,7 @@ flowchart TB
       threads["Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
+      bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
     end
   end
   subgraph base["Hardware and reference models"]
@@ -124,6 +126,8 @@ flowchart TB
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
+| Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | ML-DSA-87 signature check (RustCrypto ml-dsa) |
+| ML-DSA-87 signature check (RustCrypto ml-dsa) | trusted | uninterpreted in the proofs; tested by tools/bundle and guest/bundle.sh |  |
 | Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |

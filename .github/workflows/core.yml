@@ -145,6 +145,25 @@ jobs:
       - name: No panic reachable after boot, except where proven or an allocation failure
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
 
+  bundle:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # Signed task bundles: the verified admit with the real ML-DSA-87 check
+    # on the host, then the arm core refusing every tampered bundle at boot.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: admit against ML-DSA-87 (every bit flip, truncation, other key, over-limit)
+        run: cd tools/bundle && cargo test --release -q
+      - name: Only bundles signed by the pinned key boot (aarch64)
+        run: guest/bundle.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

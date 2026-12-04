@@ -1,0 +1,16 @@
+[package]
+name = "bundle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host tool for signed task bundles (src/bundle.rs): makes a release key,
+# signs a task's ELF and manifest into a bundle, and checks a bundle with the
+# same verified `admit` the core runs. `cargo test` runs `admit` against the
+# real ML-DSA-87 primitive (RustCrypto ml-dsa): signed bundles in, every tampered,
+# truncated, re-keyed or over-limit one out.
+
+[dependencies]
+# Must match ../../guest/Cargo.toml (and the Verus release in ../get-verus.sh).
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "=0.1.2", default-features = false }

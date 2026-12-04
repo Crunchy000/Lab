@@ -59,6 +59,9 @@ guest/uring.sh
 echo '== HTTP/3 (quinn + h3) at EL0 over the UDP rings =='
 guest/h3.sh
 
+echo '== signed task bundles: only what the release key signed boots =='
+guest/bundle.sh
+
 echo '== threads: clone, futex, condvar, barriers, sleeps under the verified thread table =='
 guest/threads.sh
 

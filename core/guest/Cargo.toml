@@ -49,6 +49,9 @@ fuzz-cov = ["fuzz"]
 # Must match the Verus release in ../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+# The bundle check's one trusted primitive (src/bundle.rs, sig_verify):
+# ML-DSA-87 verification (FIPS 204, post-quantum). Must match tools/bundle.
+ml-dsa = { version = "=0.1.2", default-features = false }
 picoserve = { version = "0.21.0", default-features = false, features = ["alloc"] }
 
 [profile.dev]
