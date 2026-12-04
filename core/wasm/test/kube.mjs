@@ -55,6 +55,16 @@ report(r.code === 0 && r2.out === "BUILT\n", "RUN steps are tasks; their files s
 r = await run("docker build -t bad k8s/nothere");
 report(r.code !== 0 && /no such file/.test(r.err), "docker build without a Dockerfile fails", r.err);
 
+// yamllint.
+r = await run("yamllint k8s/manifests");
+report(r.code === 0 && /4 files checked, no problems/.test(r.out), "yamllint: the sample manifests are clean", r.out + r.err);
+await sh.put("k8s/bad.yaml", enc.encode("apiVersion: v1\nkind: Deployment\nmetadata:\n  name: Bad_Name\nspec:\n  replica: 2\n  selector:\n    matchLabels:\n      app: a\n  template:\n    metadata:\n      labels:\n        app: b\n    spec:\n      containers:\n        - name: web\n          image: registry.lab/x:v1\n          env:\n            - name: PORT\n              value: 8080\n---\nkind: Service\napiVersion: v1\nmetadata:\n  name: s\nspec:\n  ports:\n    - port: 80\n   bad: 1\n"));
+r = await run("yamllint k8s/bad.yaml");
+r.out = r.out.replace(/\x1b\[\d+m/g, "");
+report(r.code === 1 && /1:1 .*Deployment is in apiVersion apps\/v1/.test(r.out) && /4:3 .*not a valid name/.test(r.out) && /6:3 .*unknown field "replica".*did you mean "replicas"/.test(r.out) && /12:7 .*selector wants app=a/.test(r.out) && /20:15 .*env values are strings/.test(r.out) && /29:\d+ .*error .*\(syntax\)/.test(r.out),
+  "yamllint: api version, name, unknown field, selector against labels, a number where a string is needed, a syntax error in the second document", r.out + r.err);
+await sh.exec(["rm", "k8s/bad.yaml"]);
+
 // Deploy before pushing: ErrImagePull.
 r = await run("kubectl apply -f k8s/manifests");
 report(r.code === 0 && /namespace\/demo created/.test(r.out) && /deployment\.apps\/hello-py created/.test(r.out) && /httproute\.gateway\.networking\.k8s\.io\/hello-rb created/.test(r.out), "kubectl apply -f DIR (multi-document YAML)", r.out + r.err);

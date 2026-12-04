@@ -189,3 +189,5 @@ h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacin
   .ide-split:focus-visible{outline:none}
   .ide .foot{padding-top:8px}
 }
+#ed-lint{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;flex:1 1 200px}
+#ed-lint.bad{color:#ff7a70}#ed-lint.warn{color:#e5b94a}#ed-lint.good{color:#5fd38a}

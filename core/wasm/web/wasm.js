@@ -12,6 +12,7 @@ import { makeLab } from "./kube/cli.js";
 import { diskIo, SAMPLE_FILES, SAMPLE_DIRS } from "./kube/samples.js";
 import { makeClusterView } from "./kube/view.js";
 import { makeBrowser } from "./kube/browser.js";
+import { lintYaml } from "./kube/lint.js";
 import { WORKERS } from "./kube/cluster.js";
 
 const st = (id, html) => { const e = document.getElementById(id); e.replaceChildren(); e.append(...html); };
@@ -35,6 +36,8 @@ kubernetes lab (k8s/README.txt has a walkthrough):
                               run [-d -p 8080:8080], ps, logs, exec, rm
   kubectl                     apply -f, get, describe, logs, exec, scale, set image,
                               rollout status|undo|restart, delete, drain, wait...
+  yamllint FILE|DIR           YAML syntax and style, and Kubernetes manifest checks
+                              (also as you type a .yaml file in the editor)
   curl | http                 to services (NAME.NS), pod IPs, NodePorts, gateway
                               hostnames, localhost ports from docker run -p
   three worker nodes, each a core in its own Web Worker; a server container
@@ -52,6 +55,7 @@ const CMDS = [
   { step: "1. Build and push", text: "docker build each app from its Dockerfile (FROM python, FROM ruby) and push it to the lab registry." },
   ["docker build -t registry.lab/hello-py:v1 k8s/hello-py; docker push registry.lab/hello-py:v1; docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1", "build", "build both apps, push to the registry"],
   { step: "2. Deploy", text: "A namespace, two deployments with services, and a Gateway with a route per app. Watch the Cluster tab." },
+  ["yamllint k8s/manifests", "yamllint", "check the manifests first"],
   ["kubectl apply -f k8s/manifests", "kubectl apply", "namespace, deployments, services, gateway"],
   ["kubectl get pods -n demo -o wide", "get pods", "pods, their IPs and nodes"],
   { step: "3. Open the apps", text: "Each app has its own name on the gateway. Reload to land on another pod." },
@@ -319,6 +323,17 @@ import("./editor.js").then(({ makeEditor }) => {
     doc: SAMPLE, lang: "python",
     onRun: (run = true) => (run ? runFile() : saveFile()),
     onChange: () => { if (!edDirty) { edDirty = true; edStatus(`${cleanName()} · not saved`); } },
+    // YAML is linted as you type: marks in the gutter, a count in the status bar.
+    lint: (text, lang) => (lang === "yaml" ? lintYaml(text) : null),
+    onLint: (found) => {
+      const el = document.getElementById("ed-lint");
+      el.hidden = !found;
+      if (!found) return;
+      const e = found.filter((p) => p.severity === "error").length, w = found.length - e;
+      el.className = e ? "bad" : w ? "warn" : "good";
+      el.textContent = found.length ? `yamllint: ${[e && `${e} error${e === 1 ? "" : "s"}`, w && `${w} warning${w === 1 ? "" : "s"}`].filter(Boolean).join(", ")} · line ${found[0].line}: ${found[0].message}` : "yamllint: no problems";
+      el.title = found.map((p) => `${p.line}:${p.col} ${p.severity} ${p.message}`).join("\n");
+    },
   });
   edStatus("hello.py · not saved");
   edName.addEventListener("change", () => { ed.setLang(langOf(cleanName())); });

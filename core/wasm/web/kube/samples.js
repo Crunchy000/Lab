@@ -287,6 +287,7 @@ Build the images, push them to the lab registry, deploy, and call them:
   docker push registry.lab/hello-py:v1
   docker build -t registry.lab/hello-rb:v1 k8s/hello-rb
   docker push registry.lab/hello-rb:v1
+  yamllint k8s/manifests
   kubectl apply -f k8s/manifests
   kubectl get pods -n demo -o wide
   curl http://hello-py.demo/api

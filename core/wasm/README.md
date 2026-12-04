@@ -188,6 +188,7 @@ disk the first time the page runs (`k8s/README.txt` walks through them).
 ```
   docker build -t registry.lab/hello-py:v1 k8s/hello-py    # FROM python:3.12, WORKDIR, COPY, ENV, EXPOSE, CMD
   docker push registry.lab/hello-py:v1
+  yamllint k8s/manifests                                    # YAML syntax and style, and manifest mistakes
   kubectl apply -f k8s/manifests                            # Namespace, Deployments, Services, Gateway, HTTPRoute
   curl http://hello-py.demo/api                             # service DNS name -> a pod -> one task
   curl -v http://hello-rb.lab.test/                         # Gateway -> HTTPRoute -> service -> pod
@@ -331,5 +332,5 @@ its namespace filter).
 | `test/p3.mjs` | Headless task checks under Node |
 | `test/fuzz-p3.mjs` | Random calls into the p3 host; the core must never trap |
 | `test/browser.mjs`, `test/browser/` | Task checks that need a browser (threads) |
-| `web/kube/` | The Kubernetes lab: `node.js` / `node-worker.js` (a node: a core in a worker), `runtime.js` (containers, CGI), `image.js` (images, Dockerfile builder, registry), `cluster.js` (control plane and kubelet), `net.js` (names and routing), `kubectl.js`, `cli.js` (docker, curl, http), `samples.js`, `view.js` (the live cluster view and logs), `browser.js` (the Browser tab) |
+| `web/kube/` | The Kubernetes lab: `node.js` / `node-worker.js` (a node: a core in a worker), `runtime.js` (containers, CGI), `image.js` (images, Dockerfile builder, registry), `cluster.js` (control plane and kubelet), `net.js` (names and routing), `kubectl.js`, `cli.js` (docker, curl, http), `samples.js`, `view.js` (the live cluster view and logs), `browser.js` (the Browser tab), `lint.js` (`yamllint`, and the editor's YAML checks) |
 | `test/kube.mjs`, `test/browser-kube.mjs` | The Kubernetes lab under Node and in the demo page |

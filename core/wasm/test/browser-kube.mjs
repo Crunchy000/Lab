@@ -49,6 +49,15 @@ async function tap(label) {
   await page.locator("#cmds button", { hasText: label }).first().click();
   await page.waitForFunction(() => !window.__demo.busy, null, { timeout: 120_000 });
 }
+// The editor lints YAML as you type.
+await type("edit k8s/manifests/hello-py.yaml");
+await page.waitForFunction(() => /no problems/.test(document.querySelector("#ed-lint").textContent), null, { timeout: 15_000 });
+await lab(() => { const e = window.__demo.editor; e.set(e.text.replace("replicas: 3", "replica: three").replace("app: hello-py\n  template", "app: other\n  template"), "yaml"); });
+await page.waitForFunction(() => /error/.test(document.querySelector("#ed-lint").textContent), null, { timeout: 15_000 }).catch(() => {});
+const lint = await lab(() => ({ st: document.querySelector("#ed-lint").title, marks: document.querySelectorAll(".cm-lint-marker").length }));
+report(/unknown field "replica"/.test(lint.st) && /selector wants app=other/.test(lint.st) && lint.marks >= 2, "the editor lints YAML as you type: marks in the gutter, problems in the status bar", JSON.stringify(lint));
+if (process.argv[2]) await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-lint.png") });
+await tap("yamllint");
 await tap("build");
 report(await lab(() => window.__lab.engine.catalog().join(",")) === "hello-py,hello-rb", "tap build: both apps built and pushed to the registry");
 await tap("kubectl apply");
