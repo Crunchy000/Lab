@@ -3,8 +3,11 @@ name: core
 # The slow checks (planted-bug run, TCP server crash soak) run nightly in
 # core-nightly.yml.
 
+# Once per change: on pull requests, and on pushes to main (a push to a PR
+# branch is already covered by its pull_request run).
 on:
   push:
+    branches: [main]
     paths:
       - "core/**"
       - ".github/workflows/core.yml"
@@ -14,7 +17,37 @@ on:
       - ".github/workflows/core.yml"
   workflow_dispatch:
 
+# A newer push to the same PR cancels the run still going.
+concurrency:
+  group: core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    # Does this change touch anything the aarch64 core's proofs or assembly
+    # checks depend on? Changes only to the browser demo's page, its tests,
+    # its editor bundle or Markdown skip those jobs; pushes to main always
+    # run everything.
+    # If this job fails or times out, the arm jobs still run (fail-safe).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      arm: ${{ steps.diff.outputs.arm }}
+    steps:
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then echo "arm=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          files="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
+          echo "$files"
+          other="$(echo "$files" | grep -vE '^core/wasm/(web|test|editor)/|\.md$' || true)"
+          if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm and tlb"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
+
   diagram:
     # ASSURANCE-DIAGRAM.md must match assurance.toml, and every file it names must exist.
     runs-on: ubuntu-24.04
@@ -45,8 +78,8 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
-      - name: Build and smoke-test (WASI 0.3 tasks)
-        run: ./build.sh
+      - name: Build and smoke-test (WASI 0.3 tasks; the p3 fuzz is nightly)
+        run: FUZZ_P3=0 ./build.sh
       - name: In a browser (JSPI), cooperative threads
         run: |
           npm install --no-save --prefix /tmp/pw playwright@1.63.0
@@ -62,6 +95,8 @@ jobs:
           python3 ../tools/wasm_panic_audit.py target/wasm32-unknown-unknown/release/core_wasm.wasm
 
   verify:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -89,6 +124,8 @@ jobs:
         run: ./verify.sh --host
 
   asm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The EL0 entry/exit assembly and the panic audit, checked on the linked
     # core binary.
     runs-on: ubuntu-24.04
@@ -109,6 +146,8 @@ jobs:
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
 
   tlb:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The cross-core TLB shootdown, checked against Arm's VMSA memory model.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -142,33 +181,3 @@ jobs:
         run: |
           export HERD="$GITHUB_WORKSPACE/herd-tree/_build/default/herd/herd.exe" HERD_LIBDIR="$GITHUB_WORKSPACE/herd-tree/herd/libdir"
           python3 tests/tlb_litmus.py --mutants --keep litmus-out
-
-  fuzz:
-    # Short fuzzing on every PR: the host targets for the verified parsers and
-    # tables, then system calls from inside a container against the fuzz
-    # build of the core, with a second container as a canary. Longer runs,
-    # 4 cores and the uninstrumented replay are nightly (core-nightly.yml).
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: core
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: Host fuzz targets (30 s each)
-        run: FUZZ_SECS=30 fuzz/run.sh
-      - name: One container using up its heap share is restarted alone; the others keep serving
-        run: guest/heap.sh
-      - name: A Linux process cannot reach the raw device through the native ABI
-        run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
-      - name: System-call fuzzing inside a container, canary container alongside (2 min)
-        run: FUZZ_SECS=120 guest/fuzz.sh
-      - name: Keep the crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-artifacts
-          path: core/fuzz/artifacts
-          if-no-files-found: ignore

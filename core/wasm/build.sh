@@ -33,8 +33,15 @@ node test/prebuilt.mjs web/core.wasm web/python.p3b web/ruby.p3b > /dev/null
 echo "prebuilt python and ruby: PASS"
 node test/kube.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
 echo "kubernetes lab (docker build, registry, kubectl, services, gateway): PASS"
-node test/fuzz-p3.mjs web/core.wasm 20000 > /dev/null
-echo "p3 host fuzz (20000 calls): PASS"
+# Fuzzing runs nightly (core-nightly.yml, a new random seed each night);
+# FUZZ_P3=0 skips it here (per-PR CI). FUZZ_SEED picks the calls; the
+# default is fixed, so a local run repeats the same calls.
+if [[ "${FUZZ_P3:-1}" != 0 ]]; then
+  seed="${FUZZ_SEED:-24301}" calls="${FUZZ_CALLS:-20000}"
+  echo "p3 host fuzz: seed $seed (replay: node test/fuzz-p3.mjs web/core.wasm $calls $seed)"
+  node test/fuzz-p3.mjs web/core.wasm "$calls" "$seed" > /dev/null
+  echo "p3 host fuzz ($calls calls): PASS"
+fi
 if [[ "${1:-}" == serve ]]; then
   cd web && python3 -m http.server 8000
 fi

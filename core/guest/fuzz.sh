@@ -16,6 +16,9 @@
 #   FUZZ_CHECKS=0 ...                          invariant checks off
 #   FUZZ_REPLAY=corpus.txt ...                 replay a corpus (e.g. on FUZZ_COV=0)
 #   FUZZ_DUMP=corpus.txt ...                   save the corpus at the end
+#   FUZZ_CORPUS=corpus.txt ...                 start from a saved corpus, then keep fuzzing
+#   FUZZ_EDGES=edges.txt ...                   save each coverage counter's address and
+#                                              whether it was hit (for tools/fuzz_coverage.py)
 #   FUZZ_PROBE=1 ...                           instead of fuzzing: may a Linux process take
 #                                              the canary's frames or spoof through svc #1?
 #   FUZZ_TRACE=1 ...                           print every call (to find what stopped a run)
@@ -49,7 +52,13 @@ args="secs=$secs seed=$seed"
 [[ "${FUZZ_CHECKS:-1}" == 0 ]] && args+=" checks=0"
 [[ -n "${FUZZ_DUMP:-}" ]] && args+=" dump"
 [[ -n "${FUZZ_TRACE:-}" ]] && args+=" trace"
+[[ -n "${FUZZ_EDGES:-}" ]] && args+=" edges"
 [[ -n "${FUZZ_PROBE:-}" ]] && args+=" probe-native"
+if [[ -n "${FUZZ_CORPUS:-}" && -s "${FUZZ_CORPUS}" ]]; then
+  mkdir -p "$tmp/root/fuzz"
+  cp "$FUZZ_CORPUS" "$tmp/root/fuzz/start"
+  args+=" corpus=/fuzz/start"
+fi
 if [[ -n "${FUZZ_REPLAY:-}" ]]; then
   mkdir -p "$tmp/root/fuzz"
   cp "$FUZZ_REPLAY" "$tmp/root/fuzz/corpus"
@@ -149,10 +158,15 @@ PY
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 
-grep -a "^fuzz\|^core: \|FUZZ\|panicked" "$log" | grep -v "^fuzz-corpus" | tail -"${FUZZ_TAIL:-40}" || true
+grep -a "^fuzz\|^core: \|FUZZ\|panicked" "$log" | grep -v "^fuzz-corpus\|^fuzz-edge" | tail -"${FUZZ_TAIL:-40}" || true
 if [[ -n "${FUZZ_DUMP:-}" ]]; then
   grep -a "^fuzz-corpus " "$log" | cut -d' ' -f2 > "$FUZZ_DUMP" || true
   echo "corpus: $(wc -l < "$FUZZ_DUMP") programs saved to $FUZZ_DUMP"
+fi
+if [[ -n "${FUZZ_EDGES:-}" ]]; then
+  grep -a "^fuzz-edge " "$log" | cut -d' ' -f2- > "$FUZZ_EDGES" || true
+  echo "edges: $(grep -c ' 1$' "$FUZZ_EDGES" || true) of $(wc -l < "$FUZZ_EDGES") hit, saved to $FUZZ_EDGES"
+  cp "$kernel" "$FUZZ_EDGES.elf"
 fi
 grep -aq "FUZZ VIOLATION" "$log" && { echo "FAIL  an invariant of the core was violated"; status=1; }
 grep -aq "core fault\|panicked at" "$log" && { echo "FAIL  the core itself faulted or panicked"; status=1; }

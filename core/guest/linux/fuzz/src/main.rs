@@ -731,6 +731,10 @@ fn main() {
     let checks = arg("checks").as_deref() != Some("0");
     let dump = args.iter().any(|a| a == "dump");
     let replay = arg("replay");
+    // Start from a saved corpus (an earlier run's dump), then keep fuzzing.
+    let start = arg("corpus");
+    // At the end, print every coverage counter's address and whether it was hit.
+    let edges_out = args.iter().any(|a| a == "edges");
 
     let ncov = svc0(FUZZ_CTL, [checks as u64 | 2, 0, 0, 0, 0, 0]);
     if ncov < 0 {
@@ -803,15 +807,18 @@ fn main() {
         return;
     }
 
-    if let Some(path) = replay {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let progs: Vec<Prog> = text
-            .lines()
+    let load = |path: &str| -> Vec<Prog> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
             .filter_map(|l| {
                 let b = unhex(l.trim());
                 dec_prog(&b, &mut 0)
             })
-            .collect();
+            .collect()
+    };
+
+    if let Some(path) = replay {
+        let progs = load(&path);
         println!("fuzz: replaying {} programs from {path}", progs.len());
         assert!(!progs.is_empty(), "fuzz: nothing to replay");
         let mut rounds = 0;
@@ -829,6 +836,19 @@ fn main() {
         report(&f, t0.elapsed().as_secs());
         println!("fuzz: done: replayed the corpus {rounds} times, no violation");
         return;
+    }
+
+    if let Some(path) = start {
+        // Each saved program runs once; the ones that still reach something
+        // new for this build seed the corpus.
+        let progs = load(&path);
+        let n = progs.len();
+        for p in progs {
+            if f.run(&p) && f.corpus.len() < 4000 {
+                f.corpus.push(p);
+            }
+        }
+        println!("fuzz: started from {n} saved programs: corpus {}, edges {}/{}", f.corpus.len(), f.nedges, f.ncov);
     }
 
     while t0.elapsed().as_secs() < secs {
@@ -881,6 +901,13 @@ fn main() {
         }
         for (a, (hit, all)) in by {
             println!("fuzz: coverage {a:#x}: {hit}/{all} edges");
+        }
+        if edges_out {
+            // For tools/fuzz_coverage.py, which maps them to source.
+            for i in 0..ncov {
+                let pc = svc0(FUZZ_PC, [i as u64, 0, 0, 0, 0, 0]) as u64;
+                println!("fuzz-edge {pc:x} {}", f.edges[i] as u8);
+            }
         }
     }
     println!("fuzz: done: {} programs, {} calls, {} edges of {}, no violation", f.execs, f.calls, f.nedges, ncov);

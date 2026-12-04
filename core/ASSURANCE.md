@@ -252,7 +252,7 @@ The browser build has the same two guarantees, checked the same way.
 * **Fuzzed.** `test/fuzz-p3.mjs` drives every task-reachable `p3_*` and `p2_*` export
   with random handles, pointers and task ids (live and ended), several
   tasks live at once; 500,000 calls over five seeds found no
-  trap in the core (CI runs 20,000 each build).
+  trap in the core (CI runs 200,000 with a new seed each night).
 * **The same model on arm.** The arm core runs many tasks per core too
   (each a process with its own page tables): a proven invariant of the
   thread table says every thread on a core is under its own task's tables,
@@ -300,6 +300,14 @@ The browser build has the same two guarantees, checked the same way.
 
 Fuzzing looks for what the proofs do not cover: the unverified glue around
 them, and specs that are weaker than the claims above.
+
+All of it runs nightly (`core-nightly.yml`), not on pull requests. Each night
+starts from the corpora the last night saved, and `tools/fuzz_coverage.py`
+reports how far they reach: source lines and functions of the verified
+modules for the host targets (`fuzz/coverage.sh`, LLVM source coverage), and
+edges of the fuzz build of the core per source file for the system-call
+fuzzer (`FUZZ_EDGES`), with the change since the last night and the
+functions never reached. It is in the nightly run's job summary.
 
 | What | How | Oracle |
 |---|---|---|
