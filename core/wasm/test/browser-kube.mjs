@@ -44,11 +44,14 @@ const cmd = (line) => lab(async (l) => {
 }, line);
 
 const t0 = Date.now();
-await type("docker build -t registry.lab/hello-py:v1 k8s/hello-py");
-await type("docker push registry.lab/hello-py:v1");
-await type("docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1");
-report(await lab(() => window.__lab.engine.catalog().join(",")) === "hello-py,hello-rb", "typed: docker build and push, both in the registry");
-await type("kubectl apply -f k8s/manifests");
+// Tap a command button and wait for the prompt.
+async function tap(label) {
+  await page.locator("#cmds button", { hasText: label }).first().click();
+  await page.waitForFunction(() => !window.__demo.busy, null, { timeout: 120_000 });
+}
+await tap("build");
+report(await lab(() => window.__lab.engine.catalog().join(",")) === "hello-py,hello-rb", "tap build: both apps built and pushed to the registry");
+await tap("kubectl apply");
 let r = await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=90s");
 const r2 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=90s");
 report(r.code === 0 && r2.code === 0, "kubectl apply, then both deployments roll out (python and ruby fetched by the node workers)", r.out + r.err + r2.out + r2.err);
@@ -78,7 +81,12 @@ await page.selectOption("#kv-ns", "kube-system");
 const sys = await lab(() => document.querySelectorAll(".kv-pod").length);
 await page.selectOption("#kv-ns", "demo");
 report(sys === 0, "the namespace filter");
-await type("kubectl get pods -n demo");
+const before = await lab(() => window.__lab.cluster.list("Pod", "demo").length);
+await tap("delete pod");
+r = await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
+const r3 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=60s");
+report(r.code === 0 && r3.code === 0 && before === 5, "tap delete pod: its deployment replaces it", r.out + r3.out);
+await tap("get pods");
 if (process.argv[2]) {
   await page.locator(".kube").scrollIntoViewIfNeeded();
   await page.screenshot({ path: process.argv[2], fullPage: true });

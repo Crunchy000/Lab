@@ -43,24 +43,20 @@ built in: help, clear, edit FILE (opens FILE in the editor below).
 editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
   runs it here: .py with python, .rb with ruby, .sh line by line.
 `;
+// The command buttons: [command, label, what it does]. A tap types the
+// command into the terminal and runs it. A function is resolved at tap time.
+const firstPod = () => window.__lab?.cluster.list("Pod", "demo").find((p) => !p.metadata.deletionTimestamp)?.metadata.name;
 const CMDS = [
-  ["cat k8s/hello-py/Dockerfile", "a Python app's Dockerfile"],
-  ["docker build -t registry.lab/hello-py:v1 k8s/hello-py", "build it (each step a task)"],
-  ["docker push registry.lab/hello-py:v1", "push to the lab registry"],
-  ["docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1", "the same for Ruby"],
-  ["kubectl apply -f k8s/manifests", "namespace, deployments, services, gateway"],
-  ["kubectl get pods -n demo -o wide", "pods on three nodes"],
-  ["curl http://hello-py.demo/api", "call a service"],
-  ["curl -v http://hello.lab.test/rb", "through the Gateway"],
-  ["kubectl scale deploy/hello-py -n demo --replicas=5", "scale out"],
-  ["kubectl logs deploy/hello-py -n demo", "the app's log"],
-  ["help", "what's here"],
-  ["seq 1 20 | sort -rn | head -n 5", "a pipeline"],
-  ["factor 2026 9973 65537", "arithmetic"],
-  ["python -c 'import sys; print(sys.version)'", "CPython 3.12 (WASI 0.1)"],
-  ["echo 'print(sum(i*i for i in range(100)))' > sq.py", "write a script"],
-  ["python sq.py", "run it"],
-  ["ruby -e 'puts (1..10).map { _1 ** 2 }.sum'", "CRuby 3.4 (WASI 0.1)"],
+  ["docker build -t registry.lab/hello-py:v1 k8s/hello-py; docker push registry.lab/hello-py:v1; docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1", "build", "build both apps, push to the registry"],
+  ["kubectl apply -f k8s/manifests", "kubectl apply", "namespace, deployments, services, gateway"],
+  ["kubectl get pods -n demo -o wide", "get pods", "pods, their IPs and nodes"],
+  ["kubectl get svc -n demo", "get svc", "services and cluster IPs"],
+  ["kubectl get gateway,httproute -n demo", "get gw", "the gateway and its routes"],
+  ["kubectl get deployment -n demo", "get deployment", "ready replicas"],
+  ["kubectl get nodes -o wide", "get nodes", "three workers, each a core"],
+  ["kubectl logs deploy/hello-py -n demo", "get log", "the Python app's log"],
+  [() => (firstPod() ? `kubectl delete pod ${firstPod()} -n demo` : "kubectl get pods -n demo"), "delete pod", "the deployment replaces it"],
+  ["kubectl delete namespace demo", "delete namespace", "remove everything in demo"],
 ];
 // Interpreters: argv[0] -> bundle and the arguments it always gets.
 const PROGRAMS = { python: { file: "python.p3b" }, ruby: { file: "ruby.p3b", args: ["--disable-gems"] } };
