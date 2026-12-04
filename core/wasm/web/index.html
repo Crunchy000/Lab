@@ -20,7 +20,7 @@
     </div>
     <details class="panel" open>
       <summary>What this is</summary>
-      <p>rbox is 35 Rust coreutils in one binary, compiled to a WASI 0.3 component and run natively by your browser, beside prebuilt CPython and CRuby. They have no kernel of their own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. New: a Kubernetes lab. <code>docker build</code> a Python or Ruby app, push it to the lab registry and <code>kubectl apply</code> it to a three-node cluster, then open it in the Browser tab. The control plane is page JavaScript; every container process is a real task on a node's core.</p>
+      <p>rbox is 35 Rust coreutils and ripgrep in one binary, compiled to a WASI 0.3 component and run natively by your browser, beside prebuilt CPython and CRuby. They have no kernel of their own: every WASI call goes to the isolation core from Lab, whose pointer checks and file store are formally verified with Verus. Each command is a short task: a fresh sandboxed instance with a fixed memory budget and a time limit. New: a Kubernetes lab. <code>docker build</code> a Python or Ruby app, push it to the lab registry and <code>kubectl apply</code> it to a three-node cluster, then open it in the Browser tab. The control plane is page JavaScript; every container process is a real task on a node's core.</p>
     </details>
     <details class="panel">
       <summary>Help</summary>

@@ -52,8 +52,9 @@ See [../README.md](../README.md).
 ```
 
 * **A task is a wasm program.** `box/` is rbox: 35 [uutils
-  coreutils](https://github.com/uutils/coreutils) applets in one multicall
-  binary built for `wasm32-wasip3`. The browser runs each command natively
+  coreutils](https://github.com/uutils/coreutils) applets and
+  [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`, vendored in
+  `box/rg/`) in one multicall binary built for `wasm32-wasip3`. The browser runs each command natively
   as its own set of WebAssembly instances; the core answers its WASI calls.
 * **What keeps a task out of the core:** the wasm engine. Its memory is a
   separate linear memory and it cannot name the core's. This is not one of

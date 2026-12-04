@@ -20,7 +20,7 @@ import { diskIo } from "./samples.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
-export const APPLETS = "base64 basename cat comm cp cut date dirname echo expr factor false fold head ls mkdir mv nl od paste printf pwd rm rmdir seq sort tac tail tee touch tr true uniq wc yes uname".split(" ");
+export const APPLETS = "base64 basename cat comm cp cut date dirname echo expr factor false fold head ls mkdir mv nl od paste printf pwd rm rmdir seq sort tac tail tee touch tr true uniq wc yes uname rg".split(" ");
 // Applets whose non-option arguments are paths (resolved against WORKDIR).
 const PATH_APPLETS = new Set("base64 cat comm cp cut fold head ls mkdir mv nl od paste rm rmdir sort tac tail tee touch uniq wc".split(" "));
 // Extra arguments a program always gets.
@@ -39,7 +39,7 @@ export function programOf(cmd) {
 export const BASES = {
   python: { programs: ["python", "rbox"], tags: ["3.12", "3.12-wasi", "latest"], env: { PYTHONUNBUFFERED: "1", PYTHONDONTWRITEBYTECODE: "1", PYTHON_VERSION: "3.12.0" }, cmd: ["python3"], about: "CPython 3.12 (WASI 0.1, with its standard library) and rbox's coreutils" },
   ruby: { programs: ["ruby", "rbox"], tags: ["3.4", "latest"], env: { RUBY_VERSION: "3.4" }, cmd: ["ruby", "-e", "puts RUBY_DESCRIPTION"], about: "CRuby 3.4 (WASI 0.1, no standard library) and rbox's coreutils" },
-  rbox: { programs: ["rbox"], tags: ["latest"], env: {}, cmd: ["uname", "-a"], about: "rbox: 35 coreutils applets (WASI 0.3)" },
+  rbox: { programs: ["rbox"], tags: ["latest"], env: {}, cmd: ["uname", "-a"], about: "rbox: 35 coreutils applets and ripgrep (WASI 0.3)" },
   busybox: { programs: ["rbox"], tags: ["latest"], env: {}, cmd: ["uname", "-a"], about: "an alias of rbox" },
   scratch: { programs: [], tags: [], env: {}, cmd: [], about: "empty" },
 };
