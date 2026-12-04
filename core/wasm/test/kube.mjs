@@ -12,6 +12,7 @@ import { inlineNode } from "../web/kube/node.js";
 import { makeLab } from "../web/kube/cli.js";
 import { diskIo, SAMPLE_FILES, SAMPLE_DIRS } from "../web/kube/samples.js";
 import { WORKERS } from "../web/kube/cluster.js";
+import { makeContainer, cgiRequest, baseDisk } from "../web/kube/runtime.js";
 
 const [coreP, rboxP, pyP, rbP] = process.argv.slice(2).length ? process.argv.slice(2) : ["web/core.wasm", "web/rbox-p3.p3b", "web/python.p3b", "web/ruby.p3b"];
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -196,6 +197,20 @@ r = await run("kubectl delete namespace demo");
 await lab.cluster.settle();
 r = await run("kubectl get pods -n demo");
 report(/No resources found/.test(r.err) && !lab.cluster.get("Namespace", null, "demo"), "kubectl delete namespace removes everything in it", r.out + r.err);
+
+// Each request to a server runs on a throwaway copy of the container's
+// disk: a file one request writes is gone for the next caller. A path with
+// a bad %-escape is a 400, not a crash.
+{
+  const node = runners[WORKERS[0]];
+  const ct = makeContainer({ node, image: { config: { programs: ["rbox"], env: {}, workdir: "/" }, disk: await baseDisk(node, "rbox") } });
+  const script = ["sh", "-c", "cat /tmp/seen; echo hit >> /tmp/seen; printf 'Content-Type: text/plain\\n\\nok\\n'"];
+  const req = { method: "GET", url: "http://app/", headers: [] };
+  const r1 = await cgiRequest(ct, script, req), r2 = await cgiRequest(ct, script, req);
+  report(r1.status === 200 && r2.status === 200 && !/hit/.test(dec.decode(r2.body)), "a CGI request sees no file an earlier request wrote", dec.decode(r2.body) + dec.decode(r2.stderr ?? new Uint8Array()));
+  const r3 = await cgiRequest(ct, script, { ...req, url: "http://app/%E0%A4" });
+  report(r3.status === 400, "a path with a bad %-escape gets 400", String(r3.status));
+}
 
 lab.stop();
 console.log(`${((performance.now() - t0) / 1000).toFixed(1)} s`);

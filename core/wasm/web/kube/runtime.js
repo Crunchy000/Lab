@@ -101,6 +101,12 @@ export function makeContainer({ node, image, disk = image.disk, env = {}, workdi
   const self = {
     disk,
     node,
+    // A throwaway copy on the same disk: what it changes is never kept.
+    // Each request to a server runs on one, so no request sees files an
+    // earlier one wrote (like the arm core's lambda tasks).
+    fork() {
+      return makeContainer({ node: self.node, image, disk: self.disk, env, workdir, hostname });
+    },
     // Run argv; `extraEnv` (a request's CGI variables) is added to the environment.
     async exec(argv, stdin = new Uint8Array(), limits = { timeMs: 10_000 }, extraEnv = {}) {
       if (!argv.length) return { code: 127, stdout: new Uint8Array(), stderr: enc.encode("no command given (the image has no CMD or ENTRYPOINT)\n"), disk: self.disk };
@@ -186,9 +192,14 @@ export const REASONS = { 200: "OK", 201: "Created", 204: "No Content", 301: "Mov
 export async function cgiRequest(container, argv, req, { serverName = "localhost", serverPort = 80, remoteAddr = "10.244.0.1" } = {}) {
   const u = new URL(req.url);
   const body = req.body ?? new Uint8Array();
+  // A path with a bad %-escape (`/%E0`) is the client's error, not a crash.
+  let pathInfo;
+  try { pathInfo = decodeURIComponent(u.pathname); } catch {
+    return { status: 400, headers: [["content-type", "text/plain"]], body: enc.encode("400 Bad Request: the path has an invalid %-escape\n"), stderr: new Uint8Array(), code: 0, ms: 0 };
+  }
   const env = {
     GATEWAY_INTERFACE: "CGI/1.1", SERVER_PROTOCOL: "HTTP/1.1", SERVER_SOFTWARE: "lab-kubelet/1",
-    REQUEST_METHOD: req.method, SCRIPT_NAME: "", PATH_INFO: decodeURIComponent(u.pathname),
+    REQUEST_METHOD: req.method, SCRIPT_NAME: "", PATH_INFO: pathInfo,
     QUERY_STRING: u.search.replace(/^\?/, ""), REQUEST_URI: u.pathname + u.search,
     SERVER_NAME: serverName, SERVER_PORT: String(serverPort), REMOTE_ADDR: remoteAddr,
   };
@@ -199,7 +210,7 @@ export async function cgiRequest(container, argv, req, { serverName = "localhost
     else if (n !== "content-length") env["HTTP_" + n.toUpperCase().replace(/-/g, "_")] = v;
   }
   const t0 = performance.now();
-  const r = await container.exec(argv, body, { timeMs: 10_000 }, env);
+  const r = await container.fork().exec(argv, body, { timeMs: 10_000 }, env);
   const ms = performance.now() - t0;
   const res = parseCgi(r.stdout);
   if (r.code !== 0 || !res) {
