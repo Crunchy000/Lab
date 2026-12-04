@@ -70,6 +70,8 @@ flowchart TB
       threads["Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
+      bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
+      lms["HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum"]:::proven
     end
   end
   subgraph base["Hardware and reference models"]
@@ -134,6 +136,8 @@ flowchart TB
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
+| Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
+| HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
 | Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |

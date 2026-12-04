@@ -9,4 +9,21 @@ fn main() {
     println!("cargo:rerun-if-changed=link-{arch}.ld");
     println!("cargo:rerun-if-changed=../src");
     println!("cargo:rerun-if-changed=arch");
+
+    // The release key the core pins (guest/core.rs, RELEASE_KEY): the path
+    // of an HSS/LMS public key (60 bytes, `bundle keygen` writes it), or
+    // unset for a core that runs no signed bundles.
+    println!("cargo:rerun-if-env-changed=CORE_RELEASE_KEY");
+    let key = match std::env::var("CORE_RELEASE_KEY") {
+        Ok(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            let bytes = std::fs::read(&path).expect("CORE_RELEASE_KEY: cannot read the key file");
+            assert!(bytes.len() == 60, "CORE_RELEASE_KEY must name a 60-byte HSS/LMS public key");
+            let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+            format!("Some([{}])", list.join(","))
+        }
+        Err(_) => String::from("None"),
+    };
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/release_key.rs"), key).unwrap();
 }

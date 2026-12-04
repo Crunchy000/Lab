@@ -217,18 +217,6 @@ fn main() {
                 },
                 None => ([0; 4], 0),
             };
-            let cur = (state_num(t.state()), s.lport, rip, rport);
-            if !s.reported || cur != s.last {
-                let mut m = vec![2u8];
-                m.extend_from_slice(&id.to_le_bytes());
-                m.push(cur.0);
-                m.extend_from_slice(&cur.1.to_le_bytes());
-                m.extend_from_slice(&cur.2);
-                m.extend_from_slice(&cur.3.to_le_bytes());
-                send(&m);
-                s.last = cur;
-                s.reported = true;
-            }
             while s.credit > 0 && t.recv_queue() > 0 {
                 let want = s.credit.min(t.recv_queue()).min(8192);
                 let mut v = vec![0u8; want];
@@ -241,6 +229,22 @@ fn main() {
                 m.extend_from_slice(&v[..k]);
                 send(&m);
                 s.credit -= k;
+            }
+            let cur = (state_num(t.state()), s.lport, rip, rport);
+            // Received bytes go to the core before a state that says the peer
+            // has finished sending, so the core never reports the end of the
+            // stream ahead of data still on its way.
+            let held = t.recv_queue() > 0 && matches!(t.state(), State::CloseWait | State::LastAck | State::Closing | State::TimeWait | State::Closed);
+            if (!s.reported || cur != s.last) && !held {
+                let mut m = vec![2u8];
+                m.extend_from_slice(&id.to_le_bytes());
+                m.push(cur.0);
+                m.extend_from_slice(&cur.1.to_le_bytes());
+                m.extend_from_slice(&cur.2);
+                m.extend_from_slice(&cur.3.to_le_bytes());
+                send(&m);
+                s.last = cur;
+                s.reported = true;
             }
             let q = t.send_queue();
             if q < s.sendq {

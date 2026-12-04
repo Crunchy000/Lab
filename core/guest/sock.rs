@@ -173,10 +173,11 @@ impl Fds {
     }
 
     /// `conns`: its cap on open connections, if not the default; a listener
-    /// then keeps a quarter of that ready (4 to 16).
+    /// then keeps half of that ready (4 to 32): a connection arriving when
+    /// none is ready is reset.
     pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8) -> Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
-        let backlog = if conns.is_some() { (max_streams / 4).clamp(BACKLOG, 16) } else { BACKLOG };
+        let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 32) } else { BACKLOG };
         Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, allowed_out, max_streams, backlog, waiting: None, rings: Vec::new() }
     }
 
@@ -537,8 +538,8 @@ impl Fds {
                         poll(net); // window update
                         return k as i64;
                     }
-                    if !s.may_recv() {
-                        return 0; // end of stream
+                    if !s.may_recv() && !matches!(s.state(), State::SynSent | State::SynReceived) {
+                        return 0; // end of stream (a connection still opening is not)
                     }
                     *seen_rq = 0;
                 }
@@ -1114,7 +1115,9 @@ impl Fds {
             (Kind::Stream { h, seen_rq, out_armed, hup_seen }, Some(n)) => {
                 let s = n.tcp(*h, owner);
                 let rq = s.recv_queue();
-                let eof = !s.may_recv();
+                // An outgoing connection still being set up is not at its end of stream yet.
+                let opening = matches!(s.state(), State::SynSent | State::SynReceived);
+                let eof = !s.may_recv() && !opening;
                 let dead = matches!(s.state(), State::Closed | State::TimeWait);
                 let can_out = s.may_send() && s.can_send();
                 if (rq > 0 || eof) && (!et || rq > *seen_rq || (eof && !*hup_seen)) {

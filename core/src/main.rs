@@ -12,6 +12,9 @@
 extern crate alloc;
 
 pub mod blk;
+pub mod bundle;
+pub mod sha256;
+pub mod lms;
 pub mod hw;
 pub mod ip;
 pub mod mmu;

@@ -138,6 +138,9 @@ async fn route(c: &mut TcpStream, conf: &Conf) -> Option<(Vec<u8>, u16)> {
             _ => return None,
         };
         buf.extend_from_slice(&chunk[..n]);
+        if debug() {
+            println!("edge: read {n}, have {}", buf.len());
+        }
     }
 }
 
@@ -173,7 +176,10 @@ async fn serve(mut c: TcpStream, conf: Rc<Conf>) {
     if b.write_all(&hello).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut c, &mut b).await;
+    let r = tokio::io::copy_bidirectional(&mut c, &mut b).await;
+    if debug() {
+        println!("edge: done {r:?}");
+    }
 }
 
 async fn health(conf: Rc<Conf>) {
@@ -194,6 +200,12 @@ async fn health(conf: Rc<Conf>) {
     }
 }
 
+/// `/etc/edge.debug` present: log each step of each connection.
+fn debug() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::path::Path::new("/etc/edge.debug").exists())
+}
+
 fn main() {
     let text = std::fs::read_to_string("/etc/edge.conf").unwrap_or_default();
     let conf = match parse_conf(&text) {
@@ -210,7 +222,10 @@ fn main() {
         println!("edge: listening on {}, {} pools", conf.listen, conf.pools.len());
         tokio::task::spawn_local(health(conf.clone()));
         loop {
-            let Ok((c, _)) = l.accept().await else { continue };
+            let Ok((c, peer)) = l.accept().await else { continue };
+            if debug() {
+                println!("edge: accepted {peer}");
+            }
             tokio::task::spawn_local(serve(c, conf.clone()));
         }
     });

@@ -165,6 +165,16 @@ if (process.argv[2]) {
   await page.waitForTimeout(300);
   await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-phone.png"), fullPage: true });
 }
+// A short laptop screen: the terminal fits its pane, above the status bar.
+await page.setViewportSize({ width: 1280, height: 600 });
+await page.locator("#tab-terminal").click();
+await page.waitForTimeout(400);
+const fits = await lab(() => {
+  const scr = (document.querySelector("#term .xterm-screen") ?? document.querySelector("#term")).getBoundingClientRect();
+  const sb = document.querySelector("#pane-terminal .statusbar").getBoundingClientRect();
+  return { screen: scr.bottom, status: sb.top, page: document.documentElement.scrollHeight };
+});
+report(fits.screen <= fits.status + 0.5 && fits.page <= 600, "1280x600: the terminal stops above its status bar, no page scroll", JSON.stringify(fits));
 report(!errors.length, "no page errors", errors.join("\n"));
 console.log(`${((Date.now() - t0) / 1000).toFixed(1)} s`);
 await browser.close();

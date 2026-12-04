@@ -45,6 +45,8 @@ only read the other side's half:
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
+| `src/bundle.rs` | ~260 | **Verified** signed task bundles: admitted exactly when signed by the pinned release key over every signed byte and inside the core's limits; never reads outside the bytes |
+| `src/lms.rs`, `src/sha256.rs` | ~450, ~240 | **Verified total** post-quantum signature check, HSS/LMS (RFC 8554) over SHA-256: no out-of-bounds read, overflow, panic or unbounded loop for any key or signature; correctness tested against the RFC's vectors |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
@@ -54,7 +56,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 203 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 223 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -123,11 +125,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 523  errors: 0`.
+Result: `verified: 593  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 203 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 223 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |

@@ -90,6 +90,8 @@ def dial(name, cid=None):
     return r.stdout.strip()
 
 def serial():
+    if not os.path.exists(log):
+        return ""  # QEMU has not opened it yet
     return open(log, "rb").read().decode("utf-8", "replace")
 
 def wait_log(text, secs=60):
