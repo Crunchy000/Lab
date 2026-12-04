@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
-const web = join(here, "..", "web");
+const web = process.env.WEB_DIR ?? join(here, "..", "web");
 const types = { ".wasm": "application/wasm", ".js": "text/javascript", ".html": "text/html", ".css": "text/css" };
 const { chromium } = createRequire(import.meta.url)("playwright");
 const srv = createServer((q, s) => {
