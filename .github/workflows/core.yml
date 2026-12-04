@@ -24,10 +24,10 @@ concurrency:
 
 jobs:
   changes:
-    # Does this change touch anything the aarch64 core's proofs, assembly
-    # checks or fuzzers depend on? Changes only to the browser demo's page,
-    # its tests, its editor bundle or Markdown skip those jobs; pushes to
-    # main always run everything.
+    # Does this change touch anything the aarch64 core's proofs or assembly
+    # checks depend on? Changes only to the browser demo's page, its tests,
+    # its editor bundle or Markdown skip those jobs; pushes to main always
+    # run everything.
     # If this job fails or times out, the arm jobs still run (fail-safe).
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -46,7 +46,7 @@ jobs:
           files="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
           echo "$files"
           other="$(echo "$files" | grep -vE '^core/wasm/(web|test|editor)/|\.md$' || true)"
-          if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm, tlb and fuzz"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm and tlb"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
 
   diagram:
     # ASSURANCE-DIAGRAM.md must match assurance.toml, and every file it names must exist.
@@ -78,8 +78,8 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
-      - name: Build and smoke-test (WASI 0.3 tasks), the p3 host fuzz with a fresh seed
-        run: FUZZ_SEED=$((RANDOM * 32768 + RANDOM + 1)) ./build.sh
+      - name: Build and smoke-test (WASI 0.3 tasks; the p3 fuzz is nightly)
+        run: FUZZ_P3=0 ./build.sh
       - name: In a browser (JSPI), cooperative threads
         run: |
           npm install --no-save --prefix /tmp/pw playwright@1.63.0
@@ -181,47 +181,3 @@ jobs:
         run: |
           export HERD="$GITHUB_WORKSPACE/herd-tree/_build/default/herd/herd.exe" HERD_LIBDIR="$GITHUB_WORKSPACE/herd-tree/herd/libdir"
           python3 tests/tlb_litmus.py --mutants --keep litmus-out
-
-  fuzz:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # Short fuzzing on every PR: the host targets for the verified parsers and
-    # tables, then system calls from inside a container against the fuzz
-    # build of the core, with a second container as a canary. Longer runs,
-    # 4 cores and the uninstrumented replay are nightly (core-nightly.yml).
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: core
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: Restore the fuzz corpus (each run starts where the last one stopped)
-        uses: actions/cache/restore@v4
-        with:
-          path: core/fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
-      - name: Host fuzz targets (30 s each)
-        run: FUZZ_SECS=30 fuzz/run.sh
-      - name: Save the fuzz corpus
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: core/fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-      - name: One container using up its heap share is restarted alone; the others keep serving
-        run: guest/heap.sh
-      - name: A Linux process cannot reach the raw device through the native ABI
-        run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
-      - name: System-call fuzzing inside a container, canary container alongside (2 min)
-        run: FUZZ_SECS=120 guest/fuzz.sh
-      - name: Keep the crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-artifacts
-          path: core/fuzz/artifacts
-          if-no-files-found: ignore

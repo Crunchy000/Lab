@@ -1,7 +1,8 @@
 name: core nightly
 
 # What does not run on every pull request: every planted bug must still be
-# rejected, and every guest test (aarch64 VMs under QEMU).
+# rejected, every guest test (aarch64 VMs under QEMU), and all the fuzzing,
+# with a coverage report of how far the fuzz corpora reach.
 
 on:
   schedule:
@@ -122,32 +123,95 @@ jobs:
         run: QEMU_SMP=4 guest/threads.sh
 
   fuzz:
-    # Longer fuzzing: host targets, system calls on 1 and 4 cores, and the
-    # saved corpus replayed on a fuzz build with no coverage counters and the
-    # checks off (timing as close to production as the fuzz calls allow).
+    # All fuzzing is here, nightly (none on pull requests). Each night starts
+    # from the corpora the last night saved, so coverage builds up; the
+    # coverage report (job summary and the fuzz-nightly artifact) says how far
+    # the corpora reach into the core and what changed since the last night.
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     defaults:
       run:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: Install QEMU, and LLVM for mapping coverage to source
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm llvm
+      - name: Restore the corpora and the coverage history
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            core/fuzz/corpus
+            core/fuzz/state
+          key: fuzz-nightly-${{ github.run_id }}
+          restore-keys: fuzz-nightly-
       - name: Host fuzz targets (4 min each)
         run: FUZZ_SECS=240 fuzz/run.sh
-      - name: System-call fuzzing, one core (10 min), corpus saved
-        run: FUZZ_SECS=600 FUZZ_DUMP=/tmp/corpus.txt guest/fuzz.sh
+      - name: A Linux process cannot reach the raw device through the native ABI
+        if: ${{ !cancelled() }}
+        run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
+      - name: One container using up its heap share is restarted alone; the others keep serving
+        if: ${{ !cancelled() }}
+        run: guest/heap.sh
+      - name: System-call fuzzing, one core (10 min), from the saved corpus
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p fuzz/state
+          FUZZ_SECS=600 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" FUZZ_DUMP=/tmp/corpus.txt \
+            FUZZ_EDGES=/tmp/edges.txt guest/fuzz.sh
+          # Keep it for tomorrow only if it is not smaller than what it started from.
+          if [ "$(wc -l < /tmp/corpus.txt)" -ge "$(cat fuzz/state/guest-corpus.txt 2>/dev/null | wc -l)" ]; then
+            cp /tmp/corpus.txt fuzz/state/guest-corpus.txt
+          fi
       - name: System-call fuzzing, four cores (5 min)
-        run: QEMU_SMP=4 FUZZ_SECS=300 guest/fuzz.sh
+        if: ${{ !cancelled() }}
+        run: QEMU_SMP=4 FUZZ_SECS=300 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" guest/fuzz.sh
       - name: The corpus on four cores, no coverage counters, no checks (5 min)
-        run: FUZZ_COV=0 FUZZ_CHECKS=0 QEMU_SMP=4 FUZZ_REPLAY=/tmp/corpus.txt FUZZ_SECS=300 guest/fuzz.sh
-      - name: Keep the crashing inputs and the corpus
+        if: ${{ !cancelled() }}
+        run: FUZZ_COV=0 FUZZ_CHECKS=0 QEMU_SMP=4 FUZZ_REPLAY="$PWD/fuzz/state/guest-corpus.txt" FUZZ_SECS=300 guest/fuzz.sh
+      - name: Coverage report (what the corpora reach, and what changed since the last night)
+        if: ${{ !cancelled() }}
+        run: |
+          fuzz/coverage.sh /tmp/host-coverage.json
+          python3 tools/fuzz_coverage.py --host /tmp/host-coverage.json --guest /tmp/edges.txt \
+            --state fuzz/state --out /tmp/fuzz-coverage.md > /dev/null
+      - name: Save the corpora and the coverage history
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            core/fuzz/corpus
+            core/fuzz/state
+          key: fuzz-nightly-${{ github.run_id }}
+      - name: Keep the crashing inputs, the corpora and the coverage report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-nightly
           path: |
             core/fuzz/artifacts
-            /tmp/corpus.txt
+            core/fuzz/state
+            /tmp/fuzz-coverage.md
+            /tmp/host-coverage.json
+            /tmp/edges.txt
           if-no-files-found: ignore
+
+  p3-fuzz:
+    # The browser core's WASI 0.3 host calls (test/fuzz-p3.mjs), a new seed
+    # each night.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: core/wasm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: clang 23, for wasi-libc's cooperative threads (the p3/threads task)
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
+      - name: Build, then fuzz the p3 host calls (200000 calls, new seed; the log says how to replay it)
+        run: FUZZ_SEED=$((RANDOM * 32768 + RANDOM + 1)) FUZZ_CALLS=200000 ./build.sh
