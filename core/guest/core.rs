@@ -1801,6 +1801,10 @@ fn describe(esr: u64, elr: u64) -> String {
 extern "C" fn guest_main() -> ! {
     println!("core: verified isolation core, running inside the VM");
     println!("ok    clock: {}", arch::timer_init());
+    match arch::rtc_init() {
+        0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),
+        s => println!("ok    wall clock: PL031 real-time clock, {s} s since the epoch at boot"),
+    }
     if !has_image(0) {
         fatal("no ELF image staged for process 0");
     }

@@ -134,6 +134,35 @@ pub fn now_us() -> u64 {
     (cnt as u128 * 1_000_000 / frq.max(1) as u128) as u64
 }
 
+/// Microseconds from the Unix epoch to boot, from QEMU's PL031 real-time
+/// clock (`-M virt` has one at 0x0901_0000, set from the host's clock in
+/// UTC unless `-rtc` says otherwise); 0 until `rtc_init`, and if there is
+/// none.
+static BOOT_EPOCH_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Read the real-time clock once, at boot: its whole seconds, less the time
+/// since boot. Returns the seconds read (0: no clock).
+pub fn rtc_init() -> u64 {
+    // PL031: RTCDR (offset 0) is seconds since the epoch; the peripheral ID
+    // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for
+    // the clock.
+    let base = 0x0901_0000usize;
+    let id = unsafe { core::ptr::read_volatile((base + 0xfe0) as *const u32) } & 0xff;
+    if id != 0x31 {
+        return 0;
+    }
+    let secs = unsafe { core::ptr::read_volatile(base as *const u32) } as u64;
+    let at = secs.saturating_mul(1_000_000).saturating_sub(now_us());
+    BOOT_EPOCH_US.store(at, core::sync::atomic::Ordering::Relaxed);
+    secs
+}
+
+/// Microseconds since the Unix epoch (since boot if there is no real-time
+/// clock).
+pub fn wall_us() -> u64 {
+    BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
+}
+
 pub fn timer_init() -> alloc::string::String {
     let frq: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };

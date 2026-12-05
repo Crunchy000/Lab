@@ -3,6 +3,20 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// Wall-clock time: CLOCK_REALTIME (through `SystemTime`), gettimeofday
+/// and CLOCK_MONOTONIC, which must still count from boot.
+fn clock_probe() -> ! {
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let r = unsafe { libc::syscall(libc::SYS_gettimeofday, &mut tv as *mut libc::timeval, 0usize) };
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    println!("clock-probe: realtime {wall}");
+    println!("clock-probe: gettimeofday {r} {}", tv.tv_sec);
+    println!("clock-probe: monotonic {}", ts.tv_sec);
+    std::process::exit(0)
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
@@ -15,6 +29,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("memprobe") {
         mem_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("clock") {
+        clock_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("persist") {
         persist();
