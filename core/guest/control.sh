@@ -105,8 +105,10 @@ def send(name, t=60):
         try:
             s = socket.create_connection(("127.0.0.1", port), timeout=30)
             s.sendall(struct.pack("<I", len(msg)) + msg)
-            # No half-close before the answer: a FIN that arrives while the
-            # end of the data is still queued can cut it short (see the PR).
+            # Half-close at once, before the answer: the end of the data must
+            # still arrive whole ahead of the FIN (netd holds the end-of-stream
+            # state until its queued bytes have reached the core).
+            s.shutdown(socket.SHUT_WR)
             out = b""
             while True:
                 c = s.recv(4096)
