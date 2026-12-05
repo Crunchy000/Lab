@@ -58,7 +58,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 226 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 236 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -131,7 +131,7 @@ Result: `verified: 593  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 226 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 236 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -478,7 +478,7 @@ holds only file descriptors. Supported: TCP `socket`/`bind`/`listen`/`accept4`,
 triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
 `O_NONBLOCK` through `fcntl`, `ioctl(FIONBIO)` and `accept4` flags.
 
-* **Limits.** At most 32 sockets (including ones still closing) and 64
+* **Limits.** At most 160 sockets on the machine (including ones still closing), 12 open connections per process unless its command line says `conns=N` (at most 96), and 64
   descriptors per run; an app cannot use up the core's memory with them.
 * **Pointers.** The whole buffer is range-checked before any socket byte is
   consumed, so a bad pointer never loses data.
@@ -671,6 +671,48 @@ per run, so no key lives in the repository. ALPN offers `h2` and `http/1.1` on
 one port, which is what an AWS ALB needs to reach an HTTP/2 or gRPC target. TLS
 runs inside the isolated process: the core only moves bytes, and a bug in TLS
 harms only that process.
+
+## Edge proxy: TLS passthrough by name and ECH (`src/edge.rs`, `guest/edge.sh`)
+
+`edge` (`guest/linux/edge`) is an HAProxy-style TCP-mode front door: one
+port, each TLS connection sent to a backend pool by its server name or by its
+[Encrypted ClientHello](https://datatracker.ietf.org/doc/rfc9849/) `config_id`,
+without decrypting anything. It is an ordinary tenant with its own `netd`;
+other tenants keep their own ports.
+
+* **Routing.** It reads the outer ClientHello: the server name (with ECH,
+  the outer name, i.e. the config's `public_name`) and, if present, the ECH
+  extension's `config_id`, the one byte that says which ECH key the client
+  used. Rules, in order: (outer name, `config_id`) -> pool, else name -> pool,
+  else the default pool, else refuse. The backend that holds the ECH key
+  decrypts the inner ClientHello and terminates TLS; the proxy holds no key.
+  ECH has no "server id" field; `config_id` is the routable identifier, and a
+  distinct one per backend lets an observer tell backends apart (RFC 9849
+  §10.1), while names behind one backend still hide among each other.
+* **Proven** (`src/edge.rs`, compiled into the proxy unchanged): the parse is
+  total and in bounds on any bytes; what it reads is where TLS puts it; the
+  pool depends only on the name and ECH fields read, and is unique.
+* **Outgoing TCP.** The core now opens TCP connections for a process, but
+  only to the destinations on its `out=IP:PORT,...` list (verified
+  `policy::dest_allowed`), from an ephemeral port (verified
+  `PortTable::claim_ephemeral`). `conns=N` raises a process's connection cap.
+* **Pools and health checks.** A pool lists members, tried round robin; a
+  TCP-connect health check marks members down and up again. Not verified.
+
+```
+listen 8443
+pool a 10.0.2.2:9001 10.0.2.2:9011
+pool b 10.0.2.2:9002
+ech public.example 7 a
+ech public.example 9 b
+name plain.example b
+check 1000
+```
+
+`guest/edge.sh` runs it with real ECH (Go's `crypto/tls` client and
+backends on the host, `guest/edgetest`): two backends with different ECH keys
+under one public name, a plain backend, a dead pool member, a stopped and
+restarted backend, a member not on `out=`, 24 connections at once.
 
 ## UDP in the core (`src/udp.rs`, `guest/udp.sh`)
 

@@ -656,9 +656,31 @@ fn heap_kib(k: usize) -> Option<usize> {
     text.split_whitespace().find_map(|w| w.strip_prefix("heap=")?.parse().ok())
 }
 
-fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
+/// An `out=IP:PORT,...` word: the only destinations process `k` may open
+/// outgoing TCP connections to (none without it). Each as `policy::dest`.
+fn out_list(w: &str) -> Vec<u64> {
+    w.split(',')
+        .filter_map(|d| {
+            let (ip, port) = d.split_once(':')?;
+            let mut o = [0u8; 4];
+            let mut it = ip.split('.');
+            for b in o.iter_mut() {
+                *b = it.next()?.parse().ok()?;
+            }
+            if it.next().is_some() {
+                return None;
+            }
+            let port: u16 = port.parse().ok()?;
+            Some((u32::from_be_bytes(o) as u64) << 16 | port as u64)
+        })
+        .collect()
+}
+
+fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option<usize>) {
     let mut words: Vec<String> = Vec::new();
     let mut ports = None;
+    let mut outs = None;
+    let mut conns = None;
     if k < MAX_PROCS {
         let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
         let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok()).unwrap_or("");
@@ -666,6 +688,8 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
+                _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
+                _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
                 _ if w.starts_with("heap=") || w.starts_with("image=") => {} // read by `heap_kib`, `image_base`
                 _ => words.push(String::from(w)),
             }
@@ -675,7 +699,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
     if words.is_empty() {
         words.push(String::from("app"));
     }
-    (words, ports)
+    (words, ports, outs, conns)
 }
 
 /// Load process `k` (its address space must be the active one, with its
@@ -717,11 +741,11 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     install(k, 0, mmu::PAGES);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
-    let (args, mut ports) = cmdline(k);
+    let (args, mut ports, outs, conns) = cmdline(k);
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8);
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }

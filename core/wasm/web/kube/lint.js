@@ -24,11 +24,27 @@ const CONTAINER = ["name", "image", "command", "args", "env", "envFrom", "ports"
 const SPEC = {
   Deployment: ["replicas", "selector", "template", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused"],
   ReplicaSet: ["replicas", "selector", "template", "minReadySeconds"],
+  DaemonSet: ["selector", "template", "updateStrategy", "minReadySeconds", "revisionHistoryLimit"],
+  Job: ["template", "completions", "parallelism", "backoffLimit", "activeDeadlineSeconds", "ttlSecondsAfterFinished", "completionMode", "suspend", "selector", "manualSelector", "podFailurePolicy", "backoffLimitPerIndex", "maxFailedIndexes"],
+  CronJob: ["schedule", "jobTemplate", "concurrencyPolicy", "suspend", "successfulJobsHistoryLimit", "failedJobsHistoryLimit", "startingDeadlineSeconds", "timeZone"],
   Pod: POD_SPEC,
   Service: ["selector", "ports", "type", "clusterIP", "clusterIPs", "externalName", "sessionAffinity", "externalTrafficPolicy", "internalTrafficPolicy", "ipFamilies", "ipFamilyPolicy", "loadBalancerIP", "publishNotReadyAddresses", "externalIPs"],
   Gateway: ["gatewayClassName", "listeners", "addresses", "infrastructure"],
   HTTPRoute: ["parentRefs", "hostnames", "rules"],
+  PersistentVolumeClaim: ["accessModes", "resources", "storageClassName", "volumeName", "volumeMode", "selector", "dataSource", "dataSourceRef", "volumeAttributesClassName"],
+  PodDisruptionBudget: ["selector", "minAvailable", "maxUnavailable", "unhealthyPodEvictionPolicy"],
+  PersistentVolume: ["capacity", "accessModes", "persistentVolumeReclaimPolicy", "storageClassName", "volumeMode", "claimRef", "mountOptions", "nodeAffinity", "hostPath", "local", "csi", "nfs"],
 };
+const TOP_OF = {
+  ConfigMap: ["apiVersion", "kind", "metadata", "data", "binaryData", "immutable"],
+  Secret: ["apiVersion", "kind", "metadata", "data", "stringData", "type", "immutable"],
+  StorageClass: ["apiVersion", "kind", "metadata", "provisioner", "parameters", "reclaimPolicy", "volumeBindingMode", "allowVolumeExpansion", "mountOptions", "allowedTopologies"],
+};
+const VOLUME = ["name", "configMap", "secret", "persistentVolumeClaim", "emptyDir", "hostPath", "projected", "downwardAPI", "nfs", "csi", "ephemeral"];
+const MOUNT = ["name", "mountPath", "subPath", "readOnly", "subPathExpr", "mountPropagation", "recursiveReadOnly"];
+const ACCESS = ["ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"];
+const QTY = /^\d+(\.\d+)?(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$/;
+const KEY = /^[-._a-zA-Z0-9]+$/;
 
 // The line (from 0) where `path` starts in a block-style document, or the
 // closest enclosing line found. `lines` is the document; flow style, anchors
@@ -131,7 +147,7 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
       const close = Object.keys(kinds).find((k) => k.toLowerCase() === o.kind.toLowerCase());
       warn(["kind"], "kind", close ? `kind "${o.kind}" should be "${close}" (kinds are case-sensitive)` : `the lab has no kind "${o.kind}" (it has ${Object.keys(kinds).filter((k) => !["Event", "Endpoints", "Node"].includes(k)).join(", ")})`);
     } else if (typeof o.apiVersion === "string" && !K.api.includes(o.apiVersion)) err(["apiVersion"], "api-version", `${o.kind} is in apiVersion ${K.api[0]}, not ${o.apiVersion}`);
-    unknown(o, [], TOP, o.kind);
+    unknown(o, [], TOP_OF[o.kind] ?? TOP, o.kind);
     if (!isMap(o.metadata)) { err(["metadata"], "kubernetes", "metadata is missing"); continue; }
     unknown(o.metadata, ["metadata"], META, "metadata");
     const name = o.metadata.name;
@@ -150,6 +166,35 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
     const podSpec = (ps, path) => {
       if (!isMap(ps)) { err(path.slice(0, -1), "kubernetes", "the pod spec is missing"); return; }
       unknown(ps, path, POD_SPEC, "the pod spec");
+      const ns = o.metadata.namespace ?? "default";
+      const inFile = (kind, name) => objects.find((x) => isMap(x.v) && x.v.kind === kind && x.v.metadata?.name === name && (x.v.metadata?.namespace ?? "default") === ns);
+      // A ConfigMap or Secret this file defines: does it have the key?
+      const checkKey = (kind, name, key, p) => {
+        const x = inFile(kind, name);
+        if (!x || key == null) return;
+        const keys = [...Object.keys(x.v.data ?? {}), ...Object.keys(x.v.stringData ?? {})];
+        if (!keys.includes(key)) err(p, "reference", `${kind} "${name}" in this file has no key "${key}" (it has ${keys.join(", ") || "none"})`);
+      };
+      const vols = new Map();
+      if (ps.volumes != null && !Array.isArray(ps.volumes)) err([...path, "volumes"], "kubernetes", "volumes is a list");
+      (Array.isArray(ps.volumes) ? ps.volumes : []).forEach((v, j) => {
+        const p = [...path, "volumes", j];
+        if (!isMap(v) || typeof v.name !== "string" || !v.name) { err(p, "volume", "a volume needs a name"); return; }
+        if (vols.has(v.name)) err([...p, "name"], "volume", `two volumes are named "${v.name}"`);
+        vols.set(v.name, v);
+        unknown(v, p, VOLUME, "a volume");
+        const types = VOLUME.filter((k) => k !== "name" && k in v);
+        if (types.length !== 1) { err(p, "volume", types.length ? `volume "${v.name}" has ${types.join(" and ")}: one type per volume` : `volume "${v.name}" needs a type: configMap, secret, persistentVolumeClaim or emptyDir`); return; }
+        if (v.configMap && !v.configMap.name) err([...p, "configMap"], "volume", "configMap needs the ConfigMap's name");
+        if (v.secret && !v.secret.secretName) err([...p, "secret"], "volume", v.secret.name ? `a secret volume names its Secret with secretName, not name` : "secret needs secretName");
+        if (v.persistentVolumeClaim && !v.persistentVolumeClaim.claimName) err([...p, "persistentVolumeClaim"], "volume", "persistentVolumeClaim needs claimName");
+        for (const [t, k, n] of [["configMap", "ConfigMap", v.configMap?.name], ["secret", "Secret", v.secret?.secretName]]) (Array.isArray(v[t]?.items) ? v[t].items : []).forEach((it, m) => checkKey(k, n, it?.key, [...p, t, "items", m]));
+        if (v.persistentVolumeClaim?.claimName) {
+          const pvcs = objects.filter((x) => isMap(x.v) && x.v.kind === "PersistentVolumeClaim");
+          if (pvcs.length && !inFile("PersistentVolumeClaim", v.persistentVolumeClaim.claimName)) warn([...p, "persistentVolumeClaim", "claimName"], "reference", `no PersistentVolumeClaim "${v.persistentVolumeClaim.claimName}" in this file (it has ${pvcs.map((x) => x.v.metadata?.name).join(", ")})`);
+        }
+      });
+      const used = new Set();
       if (!Array.isArray(ps.containers) || !ps.containers.length) { err(path, "containers", "a pod needs at least one container"); return; }
       const seen = new Set();
       ps.containers.forEach((c, i) => {
@@ -173,22 +218,84 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
           if (!Array.isArray(c[f])) err([...p, f], "kubernetes", `${f} is a list of strings, one per word`);
           else c[f].forEach((a, j) => { if (typeof a !== "string") err([...p, f, j], "string-value", `${f} entries are strings: quote ${JSON.stringify(a)}`); });
         }
+        const mpaths = new Set();
+        if (c.volumeMounts != null && !Array.isArray(c.volumeMounts)) err([...p, "volumeMounts"], "kubernetes", "volumeMounts is a list");
+        (Array.isArray(c.volumeMounts) ? c.volumeMounts : []).forEach((m, j) => {
+          const q = [...p, "volumeMounts", j];
+          if (!isMap(m)) { err(q, "kubernetes", "a volume mount is a mapping"); return; }
+          unknown(m, q, MOUNT, "a volume mount");
+          if (!vols.has(m.name)) err(m.name ? [...q, "name"] : q, "volume", m.name ? `no volume named "${m.name}" in this pod${vols.size ? ` (it has ${[...vols.keys()].join(", ")})` : ": add it under volumes"}` : "a volume mount needs the volume's name");
+          else used.add(m.name);
+          if (typeof m.mountPath !== "string" || !m.mountPath.startsWith("/")) err(m.mountPath != null ? [...q, "mountPath"] : q, "volume", "mountPath must be an absolute path, such as /data");
+          else if (mpaths.has(m.mountPath)) err([...q, "mountPath"], "volume", `two mounts at ${m.mountPath}`);
+          else mpaths.add(m.mountPath);
+          const v = vols.get(m.name);
+          if (v && m.subPath && (v.configMap || v.secret)) checkKey(v.configMap ? "ConfigMap" : "Secret", v.configMap?.name ?? v.secret?.secretName, m.subPath, [...q, "subPath"]);
+          if (v && m.subPath && (v.configMap || v.secret)) warn([...q, "subPath"], "subpath", "a subPath mount is copied once at start: changes to the ConfigMap or Secret do not reach it");
+        });
+        for (const [j, ef] of (Array.isArray(c.envFrom) ? c.envFrom : []).entries()) {
+          if (!isMap(ef) || (!ef.configMapRef && !ef.secretRef)) err([...p, "envFrom", j], "env", "envFrom entries take configMapRef or secretRef");
+          else if (!(ef.configMapRef ?? ef.secretRef).name) err([...p, "envFrom", j], "env", "envFrom needs the name of the ConfigMap or Secret");
+        }
         if (c.env != null && !Array.isArray(c.env)) err([...p, "env"], "kubernetes", "env is a list of name and value");
         (Array.isArray(c.env) ? c.env : []).forEach((e, j) => {
           if (!isMap(e) || typeof e.name !== "string" || !e.name) { err([...p, "env", j], "env", "an env entry needs a name"); return; }
           if ("value" in e && typeof e.value !== "string") err([...p, "env", j, "value"], "string-value", `env values are strings: write "${e.value}" in quotes (kubectl rejects ${e.value === null ? "an empty value" : typeof e.value === "boolean" ? "a boolean" : "a number"} here)`);
           if ("value" in e && "valueFrom" in e) err([...p, "env", j], "env", `env "${e.name}" has both value and valueFrom`);
+          const r = e.valueFrom?.secretKeyRef ?? e.valueFrom?.configMapKeyRef;
+          if (r) {
+            const kind = e.valueFrom.secretKeyRef ? "Secret" : "ConfigMap";
+            if (!r.name || !r.key) err([...p, "env", j, "valueFrom"], "env", `${kind === "Secret" ? "secretKeyRef" : "configMapKeyRef"} needs name and key`);
+            else checkKey(kind, r.name, r.key, [...p, "env", j, "valueFrom"]);
+          }
         });
         for (const pr of ["readinessProbe", "livenessProbe", "startupProbe"]) {
           const port = c[pr]?.httpGet?.port ?? c[pr]?.tcpSocket?.port;
           if (typeof port === "string" && !ports.has(port)) err([...p, pr], "probe", `${pr} uses port "${port}", but the container has no port with that name`);
           if (isMap(c[pr]) && !c[pr].httpGet && !c[pr].tcpSocket && !c[pr].exec && !c[pr].grpc) err([...p, pr], "probe", `${pr} needs httpGet, tcpSocket or exec`);
+          if (isMap(c[pr]) && (c[pr].tcpSocket || c[pr].grpc)) warn([...p, pr], "probe", `the lab runs httpGet and exec probes; ${c[pr].tcpSocket ? "tcpSocket" : "grpc"} is not checked here`);
+        }
+        if (isMap(c.livenessProbe) && isMap(c.readinessProbe) && JSON.stringify(c.livenessProbe) === JSON.stringify(c.readinessProbe)) warn([...p, "livenessProbe"], "probe", "the liveness probe is the readiness probe: a pod that is only busy gets restarted, not just taken out of the Service; make liveness check that the process is alive, and give it a higher failureThreshold");
+        if (isMap(c.resources)) {
+          const r = c.resources;
+          unknown(r, [...p, "resources"], ["requests", "limits", "claims"], "resources");
+          for (const k of ["requests", "limits"]) if (isMap(r[k])) for (const [res, v] of Object.entries(r[k])) {
+            const at = [...p, "resources", k, res];
+            if (res === "cpu") { if (!/^\d+(\.\d+)?m?$/.test(String(v))) err(at, "resources", `cpu "${v}" is cores (0.5) or millicores (500m)`); else if (/^\d+$/.test(String(v)) && +v >= 16) warn(at, "resources", `cpu ${v} is ${v} whole cores; did you mean ${v}m?`); }
+            else if (res === "memory") { if (!QTY.test(String(v))) err(at, "resources", `memory "${v}" is not a size: write it like 128Mi`); else if (/^\d+$/.test(String(v))) warn(at, "resources", `memory ${v} is ${v} bytes; write a size like ${v}Mi`); else if (/[MG]$/.test(String(v))) warn(at, "resources", `${v} is a decimal size (powers of 1000); you probably mean ${v}i`); }
+            else if (!/^(ephemeral-storage|hugepages-|nvidia\.com\/|[a-z0-9.-]+\/)/.test(res)) warn(at, "resources", `"${res}" is not a resource the lab knows (cpu, memory)${suggest(res, ["cpu", "memory"])}`);
+          }
+          const bytes = (v) => { const m = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|k|M|G|T)?$/.exec(String(v)); return m ? +m[1] * ({ Ki: 1024, Mi: 1 << 20, Gi: 1 << 30, Ti: 2 ** 40, k: 1e3, M: 1e6, G: 1e9, T: 1e12 }[m[2]] ?? 1) : NaN; };
+          const milli = (v) => (/m$/.test(String(v)) ? parseFloat(v) : parseFloat(v) * 1000);
+          if (isMap(r.requests) && isMap(r.limits)) for (const [res, f] of [["cpu", milli], ["memory", bytes]]) if (r.requests[res] != null && r.limits[res] != null && f(r.requests[res]) > f(r.limits[res])) err([...p, "resources", "requests", res], "resources", `the ${res} request (${r.requests[res]}) is more than its limit (${r.limits[res]})`);
         }
       });
+      for (const [n] of vols) if (!used.has(n)) { const j = ps.volumes.findIndex((v) => v?.name === n); warn([...path, "volumes", j], "volume", `volume "${n}" is not mounted by any container`); }
     };
 
     if (o.kind === "Pod") podSpec(s, ["spec"]);
-    if (o.kind === "Deployment" || o.kind === "ReplicaSet") {
+    if (o.kind === "Job" || o.kind === "CronJob") {
+      const base = o.kind === "Job" ? ["spec"] : ["spec", "jobTemplate", "spec"];
+      const js = o.kind === "Job" ? s : s.jobTemplate?.spec;
+      if (o.kind === "CronJob") {
+        const f = typeof s.schedule === "string" ? s.schedule.trim().split(/\s+/) : [];
+        if (typeof s.schedule !== "string") err(["spec"], "cron", "a CronJob needs spec.schedule, such as \"*/5 * * * *\" (every 5 minutes)");
+        else if (!s.schedule.startsWith("@") && f.length !== 5) err(["spec", "schedule"], "cron", `"${s.schedule}" has ${f.length} fields; a schedule has 5: minute hour day-of-month month day-of-week${f.length === 6 ? " (no seconds field)" : ""}`);
+        if (!isMap(s.jobTemplate)) err(["spec"], "kubernetes", "a CronJob needs spec.jobTemplate");
+        if (s.concurrencyPolicy != null && !["Allow", "Forbid", "Replace"].includes(s.concurrencyPolicy)) err(["spec", "concurrencyPolicy"], "cron", `concurrencyPolicy is Allow, Forbid or Replace${suggest(String(s.concurrencyPolicy), ["Allow", "Forbid", "Replace"])}`);
+      }
+      if (isMap(js)) {
+        if (o.kind === "CronJob") unknown(js, base, SPEC.Job, "Job spec");
+        if (!isMap(js.template)) err(base, "kubernetes", "a Job needs a pod template (template)");
+        else {
+          const rp = js.template.spec?.restartPolicy;
+          if (rp !== "Never" && rp !== "OnFailure") err([...base, "template", "spec", ...(rp ? ["restartPolicy"] : [])], "job", rp ? `a Job's pods have restartPolicy Never or OnFailure, not ${rp}` : "a Job's pod template needs restartPolicy: Never or OnFailure (Always would never finish)");
+          for (const k of ["completions", "parallelism", "backoffLimit"]) if (js[k] != null && (!isInt(js[k]) || js[k] < 0)) err([...base, k], "job", `${k} is a whole number`);
+          podSpec(js.template.spec, [...base, "template", "spec"]);
+        }
+      }
+    }
+    if (o.kind === "Deployment" || o.kind === "ReplicaSet" || o.kind === "DaemonSet") {
       if (s.replicas != null && (!isInt(s.replicas) || s.replicas < 0)) err(["spec", "replicas"], "replicas", "replicas must be a whole number, 0 or more");
       const sel = s.selector?.matchLabels;
       if (!isMap(s.selector)) err(["spec"], "selector", `${o.kind} needs spec.selector`);
@@ -211,7 +318,7 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
         if (s.selector != null && !isMap(s.selector)) err(["spec", "selector"], "kubernetes", "selector is a mapping of labels");
         // Does anything in this file carry those labels?
         const ns = o.metadata.namespace ?? "default";
-        const templates = objects.flatMap((x) => (isMap(x.v) && (x.v.metadata?.namespace ?? "default") === ns ? (x.v.kind === "Pod" ? [{ labels: x.v.metadata?.labels, spec: x.v.spec }] : ["Deployment", "ReplicaSet"].includes(x.v.kind) ? [{ labels: x.v.spec?.template?.metadata?.labels, spec: x.v.spec?.template?.spec }] : []) : []));
+        const templates = objects.flatMap((x) => (isMap(x.v) && (x.v.metadata?.namespace ?? "default") === ns ? (x.v.kind === "Pod" ? [{ labels: x.v.metadata?.labels, spec: x.v.spec }] : ["Deployment", "ReplicaSet", "DaemonSet", "Job"].includes(x.v.kind) ? [{ labels: x.v.spec?.template?.metadata?.labels, spec: x.v.spec?.template?.spec }] : []) : []));
         if (isMap(s.selector) && Object.keys(s.selector).length && templates.length) {
           const hit = templates.filter((t) => Object.entries(s.selector).every(([k, v]) => t.labels?.[k] === v));
           if (!hit.length) warn(["spec", "selector"], "service", `no pod in this file has the labels ${Object.entries(s.selector).map(([k, v]) => `${k}=${v}`).join(",")}: the service would have no endpoints`);
@@ -219,6 +326,53 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
             const tp = isMap(pt) ? pt.targetPort : null;
             if (typeof tp === "string" && !hit.some((t) => (t.spec?.containers ?? []).some((c) => (c?.ports ?? []).some((p) => p?.name === tp)))) err(["spec", "ports", j, "targetPort"], "service", `targetPort "${tp}": the pods it selects have no port with that name`);
           });
+        }
+      }
+    }
+    if (o.kind === "ConfigMap" || o.kind === "Secret") {
+      for (const f of o.kind === "Secret" ? ["data", "stringData"] : ["data"]) {
+        if (o[f] == null) continue;
+        if (!isMap(o[f])) { err([f], "kubernetes", `${f} is a mapping of keys to values`); continue; }
+        for (const [k, v] of Object.entries(o[f])) {
+          if (!KEY.test(k)) err([f, k], "key", `"${k}" is not a valid key: letters, digits, "-", "_" and "."`);
+          if (typeof v !== "string") err([f, k], "string-value", `${f} values are strings: quote ${JSON.stringify(v)}`);
+          else if (o.kind === "Secret" && f === "data" && !(/^[A-Za-z0-9+/]*={0,2}$/.test(v.replace(/\s+/g, "")) && v.replace(/\s+/g, "").length % 4 === 0)) err([f, k], "base64", `Secret data is base64: put plain text under stringData instead (or encode it: echo -n VALUE | base64)`);
+        }
+      }
+      if (o.kind === "Secret" && o.stringData && o.data) for (const k of Object.keys(o.stringData)) if (k in o.data) warn(["stringData", k], "secret", `"${k}" is in data and stringData: stringData wins`);
+      if (o.kind === "Secret" && isMap(o.data) && Object.keys(o.data).length && !o.stringData) warn(["data"], "secret", "base64 is an encoding, not encryption: anyone who can read this file can read the secret; keep real secrets out of git");
+    }
+    if (o.kind === "PersistentVolumeClaim" || o.kind === "PersistentVolume") {
+      const am = s.accessModes;
+      if (!Array.isArray(am) || !am.length) err(["spec"], "storage", `${o.kind} needs accessModes, such as [ReadWriteOnce]`);
+      else am.forEach((a, j) => { if (!ACCESS.includes(a)) err(["spec", "accessModes", j], "storage", `"${a}" is not an access mode (${ACCESS.join(", ")})${suggest(String(a), ACCESS)}`); });
+      const q = o.kind === "PersistentVolumeClaim" ? s.resources?.requests?.storage : s.capacity?.storage;
+      const qp = o.kind === "PersistentVolumeClaim" ? ["spec", "resources", "requests", "storage"] : ["spec", "capacity", "storage"];
+      if (q == null) err(["spec"], "storage", o.kind === "PersistentVolumeClaim" ? "a claim needs spec.resources.requests.storage, such as 1Gi" : "a volume needs spec.capacity.storage, such as 1Gi");
+      else if (!QTY.test(String(q))) err(qp, "storage", `"${q}" is not a size: write it like 1Gi or 500Mi`);
+      else if (/^\d+(\.\d+)?(k|M|G|T|P)?$/.test(String(q)) && typeof q !== "number") { if (/[MGT]$/.test(q)) warn(qp, "storage", `${q} is a decimal size (powers of 1000); you probably mean ${q}i`); }
+      else if (typeof q === "number") warn(qp, "storage", `${q} is bytes; write a size like 1Gi`);
+      if (o.kind === "PersistentVolumeClaim" && s.storageClassName === "") warn(["spec", "storageClassName"], "storage", `storageClassName "" turns off provisioning: the claim waits for a PersistentVolume made by hand (omit it for the default class, "standard")`);
+    }
+    if (o.kind === "PodDisruptionBudget") {
+      const sel = s.selector?.matchLabels;
+      if (!isMap(sel) || !Object.keys(sel).length) err(["spec"], "budget", "a PodDisruptionBudget needs selector.matchLabels: the labels of the pods it protects");
+      const ns = o.metadata.namespace ?? "default";
+      const deps = objects.filter((x) => isMap(x.v) && ["Deployment", "ReplicaSet"].includes(x.v.kind) && (x.v.metadata?.namespace ?? "default") === ns);
+      const mine = isMap(sel) ? deps.filter((x) => Object.entries(sel).every(([k, w]) => x.v.spec?.template?.metadata?.labels?.[k] === w)) : [];
+      if (isMap(sel) && deps.length && !mine.length) warn(["spec", "selector", "matchLabels"], "budget", `no Deployment in this file has pods labelled ${Object.entries(sel).map(([k, w]) => `${k}=${w}`).join(",")}: the budget protects nothing`);
+      const has = ["minAvailable", "maxUnavailable"].filter((k) => k in s);
+      if (has.length !== 1) err(["spec"], "budget", has.length ? "set minAvailable or maxUnavailable, not both" : "a PodDisruptionBudget needs minAvailable or maxUnavailable");
+      else {
+        const f = has[0], v = s[f];
+        if (!(Number.isInteger(v) && v >= 0) && !(typeof v === "string" && /^\d+%$/.test(v))) err(["spec", f], "budget", `${f} is a whole number or a percentage like "50%"${typeof v === "string" && /^\d+$/.test(v) ? ": unquote it" : ""}`);
+        else if (isMap(sel)) {
+          for (const x of mine) {
+            const n = x.v.spec.replicas ?? 1;
+            const pct = (q) => (typeof q === "string" ? Math.ceil((n * parseInt(q, 10)) / 100) : q);
+            const allowed = f === "minAvailable" ? n - pct(v) : pct(v);
+            if (allowed < 1) warn(["spec", f], "budget", `with ${n} replica${n === 1 ? "" : "s"} in ${x.v.kind} "${x.v.metadata?.name}", ${f}: ${v} allows no disruption: kubectl drain will wait forever on its pods${n === 1 ? " (run 2 replicas)" : ""}`);
+          }
         }
       }
     }
