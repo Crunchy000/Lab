@@ -19,6 +19,10 @@
 //! name plain.example b                 # server name (with or without ECH) -> pool
 //! default b                            # anything else (omit to refuse)
 //! check 1000                           # health check period, ms (0: none)
+//! hello 5000                           # whole ClientHello must arrive within this, ms
+//! idle 300                             # a connection quiet both ways this long is closed, s (0: never)
+//! maxconn 30                           # client connections at once; more are closed at once (0: no limit)
+//! perclient 8                          # client connections at once from one address (0: no limit)
 //! ```
 //!
 //! Health checks are TCP connects; a member that refuses or times out is
@@ -31,12 +35,14 @@ extern crate alloc;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod edge;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -56,12 +62,26 @@ struct Conf {
     pools: Vec<Pool>,
     rules: edge::Rules,
     check_ms: u64,
+    /// The whole ClientHello must arrive within this (a client trickling
+    /// bytes cannot hold a slot).
+    hello_ms: u64,
+    /// Close a spliced connection with no bytes either way for this long (0: never).
+    idle_s: u64,
+    /// Client connections at once, and per client address (0: no limit).
+    maxconn: usize,
+    perclient: usize,
 }
 
 fn parse_conf(text: &str) -> Result<Conf, String> {
     let mut listen = 8443;
     let mut pools: Vec<Pool> = Vec::new();
     let mut check_ms = 1000;
+    let mut hello_ms = 5000;
+    let mut idle_s = 300;
+    // 0: no cap of its own. Set it below half the process's `conns=`: each
+    // client takes two connections (client and backend), and health checks one.
+    let mut maxconn = 0;
+    let mut perclient = 0;
     let mut rule_lines: Vec<(String, u16, String)> = Vec::new();
     let mut dflt: Option<String> = None;
     for (n, line) in text.lines().enumerate() {
@@ -72,6 +92,10 @@ fn parse_conf(text: &str) -> Result<Conf, String> {
             [] => {}
             ["listen", p] => listen = p.parse().map_err(|_| bad())?,
             ["check", ms] => check_ms = ms.parse().map_err(|_| bad())?,
+            ["hello", ms] => hello_ms = ms.parse().map_err(|_| bad())?,
+            ["idle", s] => idle_s = s.parse().map_err(|_| bad())?,
+            ["maxconn", n] => maxconn = n.parse().map_err(|_| bad())?,
+            ["perclient", n] => perclient = n.parse().map_err(|_| bad())?,
             ["pool", name, addrs @ ..] if !addrs.is_empty() => {
                 let members = addrs
                     .iter()
@@ -100,7 +124,7 @@ fn parse_conf(text: &str) -> Result<Conf, String> {
             return Err(format!("edge.conf: rule {host} {cid} refused (invalid or repeated)"));
         }
     }
-    Ok(Conf { listen, pools, rules, check_ms })
+    Ok(Conf { listen, pools, rules, check_ms, hello_ms, idle_s, maxconn, perclient })
 }
 
 fn describe(m: &[u8], f: &edge::Fields) -> String {
@@ -133,8 +157,8 @@ async fn route(c: &mut TcpStream, conf: &Conf) -> Option<(Vec<u8>, u16)> {
             edge::Pick::Wait => {}
         }
         let want = (edge::MAX_PEEK - buf.len()).min(chunk.len());
-        let n = match timeout(Duration::from_secs(5), c.read(&mut chunk[..want])).await {
-            Ok(Ok(n)) if n > 0 => n,
+        let n = match c.read(&mut chunk[..want]).await {
+            Ok(n) if n > 0 => n,
             _ => return None,
         };
         buf.extend_from_slice(&chunk[..n]);
@@ -168,7 +192,12 @@ async fn open(pool: &Pool) -> Option<TcpStream> {
 }
 
 async fn serve(mut c: TcpStream, conf: Rc<Conf>) {
-    let Some((hello, p)) = route(&mut c, &conf).await else { return };
+    let Ok(Some((hello, p))) = timeout(Duration::from_millis(conf.hello_ms), route(&mut c, &conf)).await else {
+        if debug() {
+            println!("edge: no routable ClientHello within {} ms", conf.hello_ms);
+        }
+        return;
+    };
     let Some(mut b) = open(&conf.pools[p as usize]).await else {
         println!("edge: pool {} has no healthy backend", conf.pools[p as usize].name);
         return;
@@ -176,9 +205,83 @@ async fn serve(mut c: TcpStream, conf: Rc<Conf>) {
     if b.write_all(&hello).await.is_err() {
         return;
     }
-    let r = tokio::io::copy_bidirectional(&mut c, &mut b).await;
-    if debug() {
-        println!("edge: done {r:?}");
+    let (cr, cw) = c.into_split();
+    let (br, bw) = b.into_split();
+    let last = Rc::new(Cell::new(Instant::now()));
+    let both = async { tokio::join!(pump(cr, bw, last.clone()), pump(br, cw, last.clone())) };
+    let idle = async {
+        if conf.idle_s == 0 {
+            return std::future::pending::<()>().await;
+        }
+        let limit = Duration::from_secs(conf.idle_s);
+        loop {
+            let quiet = last.get().elapsed();
+            if quiet >= limit {
+                return;
+            }
+            tokio::time::sleep(limit - quiet).await;
+        }
+    };
+    tokio::select! {
+        r = both => if debug() { println!("edge: done {r:?}") },
+        _ = idle => println!("edge: closed a connection idle for {} s", conf.idle_s),
+    }
+}
+
+/// Copy one way until end of stream, then pass the end on (half-close), noting
+/// when bytes last moved.
+async fn pump(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, last: Rc<Cell<Instant>>) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 16 << 10];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            w.shutdown().await?;
+            return Ok(total);
+        }
+        w.write_all(&buf[..n]).await?;
+        total += n as u64;
+        last.set(Instant::now());
+    }
+}
+
+/// Client connections open now, in all and per address.
+#[derive(Default)]
+struct Load {
+    all: usize,
+    per: HashMap<IpAddr, usize>,
+}
+
+/// Admit a client, or say why not. The slot is given back when the guard drops.
+fn admit(load: &Rc<RefCell<Load>>, conf: &Conf, ip: IpAddr) -> Result<Slot, &'static str> {
+    let mut l = load.borrow_mut();
+    if conf.maxconn != 0 && l.all >= conf.maxconn {
+        return Err("maxconn");
+    }
+    let mine = l.per.get(&ip).copied().unwrap_or(0);
+    if conf.perclient != 0 && mine >= conf.perclient {
+        return Err("perclient");
+    }
+    l.all += 1;
+    l.per.insert(ip, mine + 1);
+    Ok(Slot { load: load.clone(), ip })
+}
+
+struct Slot {
+    load: Rc<RefCell<Load>>,
+    ip: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut l = self.load.borrow_mut();
+        l.all = l.all.saturating_sub(1);
+        if let Some(n) = l.per.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                l.per.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -221,12 +324,29 @@ fn main() {
         let l = TcpListener::bind(("0.0.0.0", conf.listen)).await.expect("edge: listen");
         println!("edge: listening on {}, {} pools", conf.listen, conf.pools.len());
         tokio::task::spawn_local(health(conf.clone()));
+        let load = Rc::new(RefCell::new(Load::default()));
         loop {
-            let Ok((c, peer)) = l.accept().await else { continue };
+            let Ok((c, peer)) = l.accept().await else {
+                // Out of descriptors or connections: let one finish first.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
+            let slot = match admit(&load, &conf, peer.ip()) {
+                Ok(s) => s,
+                Err(why) => {
+                    println!("edge: refused {peer} ({why})");
+                    drop(c);
+                    continue;
+                }
+            };
             if debug() {
                 println!("edge: accepted {peer}");
             }
-            tokio::task::spawn_local(serve(c, conf.clone()));
+            let conf = conf.clone();
+            tokio::task::spawn_local(async move {
+                serve(c, conf).await;
+                drop(slot);
+            });
         }
     });
 }

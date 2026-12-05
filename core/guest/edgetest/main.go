@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -117,6 +118,9 @@ func serve(dir string, specs []string) {
 					}
 					st := t.ConnectionState()
 					fmt.Fprintf(c, "backend %s inner=%s ech=%v\n", name, st.ServerName, st.ECHAccepted)
+					// Then stay open, quiet, until the client closes (or the
+					// deadline): edge.sh checks the proxy's idle timeout.
+					io.Copy(io.Discard, c)
 				}()
 			}
 		}()

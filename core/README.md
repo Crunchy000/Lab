@@ -700,6 +700,13 @@ other tenants keep their own ports.
   `PortTable::claim_ephemeral`). `conns=N` raises a process's connection cap.
 * **Pools and health checks.** A pool lists members, tried round robin; a
   TCP-connect health check marks members down and up again. Not verified.
+* **Slow and idle clients.** `hello MS` is a deadline for the whole
+  ClientHello (default 5000), so a client trickling bytes cannot hold a slot;
+  `idle S` closes a spliced connection with nothing moving either way
+  (default 300); `maxconn N` and `perclient N` cap clients at once, in all and
+  per address, and close the rest at once (default no cap; keep `maxconn`
+  under half the process's `conns=`, since each client also takes a backend
+  connection).
 
 ```
 listen 8443
