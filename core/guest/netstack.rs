@@ -154,9 +154,13 @@ impl NetStack {
     /// header parse and the verified port table); the rest is dropped. Then
     /// give the TCP servers the commands the sockets have queued, and drop
     /// finished sockets.
-    pub fn poll(&mut self) {
+    /// True if anything happened: a frame arrived, a command went to a TCP
+    /// server, or a socket was dropped.
+    pub fn poll(&mut self) -> bool {
+        let mut busy = false;
         for _ in 0..64 {
             let Some(frame) = self.dev.recv_frame() else { break };
+            busy = true;
             if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
                 // Who has our address? We do (verified parse and reply). Replies go to the TCP servers.
                 self.learn(a.sender_ip, a.sender_mac);
@@ -189,6 +193,7 @@ impl NetStack {
             let Some(tag) = self.socks.tag(i) else { continue };
             let Some(s) = self.socks.get_any_mut(i) else { continue };
             let cmds = core::mem::take(&mut s.out);
+            busy |= !cmds.is_empty();
             if let Some(nd) = self.netds.get_mut(tag.link as usize) {
                 nd.inbox.extend(cmds);
             }
@@ -200,8 +205,10 @@ impl NetStack {
                 if let (Some(s), Some(o)) = (self.socks.remove(i), owner) {
                     self.release_eph(&s, o);
                 }
+                busy = true;
             }
         }
+        busy
     }
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {

@@ -861,8 +861,17 @@ struct Tinfo {
     deadline: u64,
     /// The wait is a sleep (no futex): a timeout is success, not ETIMEDOUT.
     sleeping: bool,
+    /// Its last call would have blocked (`TNext::Retry`) when the core's
+    /// progress count was this: it is not tried again until the count moves
+    /// or `retry_at` passes (`u64::MAX`: not parked on a retry).
+    retry_gen: u64,
+    retry_at: u64,
 }
-const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false };
+const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false, retry_gen: u64::MAX, retry_at: 0 };
+
+/// A thread whose call would block is tried again at least this often even
+/// when nothing seems to have changed (a safety net for a missed event).
+const RECHECK_US: u64 = 10_000;
 
 /// How a container ends once its last thread is off every core.
 enum End {
@@ -936,6 +945,10 @@ struct Core {
     /// Verified, fixed at boot: each process's tenant, role and image slot;
     /// the gate for LOAD (`envelope::Envelopes::may_load`).
     env: envelope::Envelopes,
+    /// Progress count: moves whenever a call finishes or the network does
+    /// something, so a thread whose call would block is only tried again
+    /// once something has happened that could unblock it.
+    progress: u64,
 }
 
 /// The one lock over the shared state (the device, the network stack, the
@@ -1038,6 +1051,7 @@ impl Core {
             let k = th.owner as usize;
             let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
+                threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => {}
                 threads::St::Ready => return Some(i),
                 threads::St::Waiting(_) if t.deadline <= now => {
                     let sleeping = t.sleeping;
@@ -1720,6 +1734,7 @@ extern "C" fn guest_main() -> ! {
             Some(e) => e,
             None => fatal("no envelope table"),
         },
+        progress: 0,
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -1882,6 +1897,16 @@ fn run(c: usize) -> ! {
             g.start_lambdas();
         }
         let Some(i) = g.pick(c, cur) else {
+            // Nothing to run: let the network move (the calls waiting on it
+            // are not being retried), and look again at once if it did.
+            let busy = match g.net.as_mut() {
+                Some(n) => rt::as_core(|| n.poll()),
+                None => false,
+            };
+            if busy {
+                g.progress = g.progress.wrapping_add(1);
+                continue;
+            }
             g.unlocked(|| {
                 nap(c);
                 irq_drain();
@@ -1897,6 +1922,9 @@ fn run(c: usize) -> ! {
         }
         yielded = None;
         cur = i;
+        if let Some(t) = g.tinfo.get_mut(i) {
+            t.retry_gen = u64::MAX;
+        }
         // The next thread to look at, round robin (i < MAX_THREADS).
         let after = (i + 1) % MAX_THREADS;
         let core = &mut *g;
@@ -2026,6 +2054,7 @@ fn run(c: usize) -> ! {
             continue;
         }
         if !matches!(next, TNext::Retry) {
+            core.progress = core.progress.wrapping_add(1);
             wake_others(c);
         }
         match next {
@@ -2045,6 +2074,12 @@ fn run(c: usize) -> ! {
                 let e = &mut ctx(i).elr;
                 *e = e.wrapping_sub(4);
                 core.threads.park(i, c);
+                let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline());
+                let progress = core.progress;
+                if let Some(t) = core.tinfo.get_mut(i) {
+                    t.retry_gen = progress;
+                    t.retry_at = arch::now_us().saturating_add(RECHECK_US).min(hint);
+                }
                 cur = after;
                 yielded = Some(i);
             }

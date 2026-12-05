@@ -197,6 +197,12 @@ impl Proc {
         self.fds.close_all(net);
     }
 
+    /// The latest time a call that would block must be tried again, even
+    /// if nothing has changed (an `epoll_wait` timeout; `u64::MAX`: none).
+    pub fn wait_deadline(&self) -> u64 {
+        self.fds.wait_deadline()
+    }
+
     pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
         let r: i64 = match n {
             // ---------------------------------------------------- process --

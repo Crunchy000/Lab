@@ -167,6 +167,11 @@ impl Fds {
         self.owner
     }
 
+    /// When a sleeping `epoll_wait` times out (`u64::MAX`: none asleep).
+    pub fn wait_deadline(&self) -> u64 {
+        self.waiting.unwrap_or(u64::MAX)
+    }
+
     pub fn allowed_ports(&self) -> Option<&[u16]> {
         self.allowed_ports.as_deref()
     }
