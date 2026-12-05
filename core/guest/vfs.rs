@@ -150,8 +150,11 @@ impl Vfs {
         }
     }
 
-    pub fn new() -> Vfs {
-        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::new() }
+    /// A fresh filesystem: the base image and an empty overlay that holds at
+    /// most `cap` bytes (the verified `Store::with_cap` clamps it to
+    /// `files::MAX_BYTES`).
+    pub fn new(cap: u64) -> Vfs {
+        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::with_cap(cap) }
     }
 
     fn is_gone(&self, path: &str) -> bool {

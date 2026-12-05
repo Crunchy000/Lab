@@ -551,6 +551,24 @@ fn cmd_word(k: usize, name: &str) -> Option<String> {
     text.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
 
+/// The most bytes process `k`'s writable overlay may hold.
+///
+/// Overlay files live in the process's share of the core's heap (4 KiB
+/// pieces, `src/pages.rs`), and running out of that share restarts the
+/// process and loses its state. So by default the overlay may fill three
+/// quarters of the share, leaving the rest for its sockets, descriptors and
+/// tables: a full disk is `ENOSPC`, as a program expects, not a restart.
+/// `disk=<KiB>` on the command line sets it explicitly (the operator's
+/// choice, which may overcommit the share). The verified store clamps
+/// either to `files::MAX_BYTES`.
+fn disk_cap(k: usize) -> u64 {
+    if let Some(kib) = cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
+        return kib.saturating_mul(1024);
+    }
+    let share = rt::arena_use().get(k).map_or(0, |a| a.1) as u64;
+    share / 4 * 3
+}
+
 /// Is there an ELF image staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
@@ -644,7 +662,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") => {} // read by `heap_kib`, `image_base`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") => {} // read by `heap_kib`, `image_base`, `disk_cap`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -696,7 +714,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, ports) = cmdline(k);
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8);
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8, disk_cap(k));
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
@@ -1471,6 +1489,8 @@ extern "C" fn guest_main() -> ! {
                 println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (heap=)");
             }
         }
+        let cap = disk_cap(k).min(files::MAX_BYTES);
+        println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
     }
     let shares = rt::arena_use();
     println!(

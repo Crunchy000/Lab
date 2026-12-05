@@ -161,8 +161,8 @@ impl Fds {
         Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, waiting: None, rings: Vec::new() }
     }
 
-    pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(), allowed_ports, waiting: None, rings: Vec::new() }
+    pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8, disk_cap: u64) -> Fds {
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, waiting: None, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).

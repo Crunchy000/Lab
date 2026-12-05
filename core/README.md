@@ -552,8 +552,10 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Overlay.** Created and changed files live in the core's heap. Writing a
   base file copies it up; deleting one leaves a whiteout. The overlay belongs
   to the per-run state, so **a restart gives the app a pristine image again**.
-* **Limits.** 128 files and directories, 8 MiB per file, 16 MiB in total;
-  beyond that, `ENOSPC`/`EFBIG`.
+* **Limits.** 128 files and directories, 8 MiB per file, and in total three
+  quarters of the container's share of the core's heap (where the files live),
+  at most 16 MiB; `disk=<KiB>` on the command line sets the total instead.
+  Beyond that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
 * **Paths** are resolved lexically against `/` and cannot climb above it.
   Path strings are read through the verified `read_user`.
 * **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,

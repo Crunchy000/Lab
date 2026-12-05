@@ -6,8 +6,9 @@
 //! numbers) can only go through the functions below. Proven, for every
 //! sequence of calls and every offset and length a container passes:
 //!
-//! * **Disk limits.** The overlay never holds more than `MAX_BYTES` bytes in
-//!   all, no file is ever longer than `MAX_FILE`, and files plus directories
+//! * **Disk limits.** The overlay never holds more than its cap in all
+//!   (`MAX_BYTES` at most; the core sets a smaller cap per container with
+//!   `with_cap`, so that the overlay fits in the container's heap share), no file is ever longer than `MAX_FILE`, and files plus directories
 //!   never number more than `MAX_ENTRIES`. The byte count the limit is
 //!   checked against is always exactly the sum of the files' lengths (it
 //!   cannot drift, so a container cannot free bytes it does not hold or grow
@@ -160,12 +161,15 @@ pub struct Store {
     f: Vec<Option<Pages>>,
     used: u64,
     dirs: u64,
+    /// Bytes this store may hold, at most `MAX_BYTES`.
+    cap: u64,
 }
 
 impl Store {
     pub closed spec fn wf(self) -> bool {
         &&& self.used as int == total(self.f@)
-        &&& self.used <= MAX_BYTES
+        &&& self.cap <= MAX_BYTES
+        &&& self.used <= self.cap
         &&& nlive(self.f@) + self.dirs <= MAX_ENTRIES
         &&& self.f@.len() <= MAX_ENTRIES
         &&& forall|i: int| 0 <= i < self.f@.len() ==> flen(#[trigger] self.f@[i]) <= MAX_FILE
@@ -178,6 +182,11 @@ impl Store {
 
     pub closed spec fn bytes(self) -> int {
         total(self.f@)
+    }
+
+    /// The most bytes this store will ever hold.
+    pub closed spec fn cap(self) -> int {
+        self.cap as int
     }
 
     pub closed spec fn entries(self) -> int {
@@ -197,7 +206,8 @@ impl Store {
         requires
             self.wf(),
         ensures
-            self.bytes() <= MAX_BYTES,
+            self.bytes() <= self.cap(),
+            self.cap() <= MAX_BYTES,
             self.entries() <= MAX_ENTRIES,
             forall|i: int| self.has(i) ==> #[trigger] self.content(i).len() <= MAX_FILE,
     {
@@ -211,8 +221,32 @@ impl Store {
             s.wf(),
             s.files().len() == 0,
             s.entries() == 0,
+            s.cap() == MAX_BYTES,
     {
-        Store { f: Vec::new(), used: 0, dirs: 0 }
+        Store { f: Vec::new(), used: 0, dirs: 0, cap: MAX_BYTES }
+    }
+
+    /// An empty store that holds at most `cap` bytes (and never more than
+    /// `MAX_BYTES`, whatever `cap` says).
+    pub fn with_cap(cap: u64) -> (s: Store)
+        ensures
+            s.wf(),
+            s.files().len() == 0,
+            s.entries() == 0,
+            s.cap() == if cap < MAX_BYTES { cap as int } else { MAX_BYTES as int },
+    {
+        let c = if cap < MAX_BYTES { cap } else { MAX_BYTES };
+        Store { f: Vec::new(), used: 0, dirs: 0, cap: c }
+    }
+
+    /// The store's cap in bytes.
+    pub fn cap_bytes(&self) -> (r: u64)
+        requires
+            self.wf(),
+        ensures
+            r == self.cap(),
+    {
+        self.cap
     }
 
     pub fn used(&self) -> (r: u64)
@@ -292,7 +326,7 @@ impl Store {
         if data.len() > MAX_FILE {
             return Err(EFBIG);
         }
-        if data.len() as u64 > MAX_BYTES - self.used {
+        if data.len() as u64 > self.cap - self.used {
             return Err(ENOSPC);
         }
         let v = Pages::from_slice(data);
@@ -421,7 +455,7 @@ impl Store {
 
     /// Write `data` at `off` in file `id`, growing it (zero-filled) if needed.
     /// Refused, changing nothing, if the file does not exist, the end is past
-    /// `MAX_FILE`, or growing it would go over `MAX_BYTES`.
+    /// `MAX_FILE`, or growing it would go over the store's cap.
     pub fn write(&mut self, id: usize, off: u64, data: &[u8]) -> (r: Result<usize, i64>)
         requires
             old(self).wf(),
@@ -456,7 +490,7 @@ impl Store {
             lemma_bounds(self.f@, id as int);
         }
         let grow: u64 = if end > old_len { (end - old_len) as u64 } else { 0 };
-        if grow > MAX_BYTES - self.used {
+        if grow > self.cap - self.used {
             return Err(ENOSPC);
         }
         let ghost s0 = self.f@;
@@ -552,7 +586,7 @@ impl Store {
         proof {
             lemma_bounds(self.f@, id as int);
         }
-        if n > old_len && (n - old_len) as u64 > MAX_BYTES - self.used {
+        if n > old_len && (n - old_len) as u64 > self.cap - self.used {
             return Err(ENOSPC);
         }
         let ghost s0 = self.f@;
