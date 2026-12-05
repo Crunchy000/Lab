@@ -24,6 +24,9 @@ const CONTAINER = ["name", "image", "command", "args", "env", "envFrom", "ports"
 const SPEC = {
   Deployment: ["replicas", "selector", "template", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused"],
   ReplicaSet: ["replicas", "selector", "template", "minReadySeconds"],
+  DaemonSet: ["selector", "template", "updateStrategy", "minReadySeconds", "revisionHistoryLimit"],
+  Job: ["template", "completions", "parallelism", "backoffLimit", "activeDeadlineSeconds", "ttlSecondsAfterFinished", "completionMode", "suspend", "selector", "manualSelector", "podFailurePolicy", "backoffLimitPerIndex", "maxFailedIndexes"],
+  CronJob: ["schedule", "jobTemplate", "concurrencyPolicy", "suspend", "successfulJobsHistoryLimit", "failedJobsHistoryLimit", "startingDeadlineSeconds", "timeZone"],
   Pod: POD_SPEC,
   Service: ["selector", "ports", "type", "clusterIP", "clusterIPs", "externalName", "sessionAffinity", "externalTrafficPolicy", "internalTrafficPolicy", "ipFamilies", "ipFamilyPolicy", "loadBalancerIP", "publishNotReadyAddresses", "externalIPs"],
   Gateway: ["gatewayClassName", "listeners", "addresses", "infrastructure"],
@@ -250,13 +253,49 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
           const port = c[pr]?.httpGet?.port ?? c[pr]?.tcpSocket?.port;
           if (typeof port === "string" && !ports.has(port)) err([...p, pr], "probe", `${pr} uses port "${port}", but the container has no port with that name`);
           if (isMap(c[pr]) && !c[pr].httpGet && !c[pr].tcpSocket && !c[pr].exec && !c[pr].grpc) err([...p, pr], "probe", `${pr} needs httpGet, tcpSocket or exec`);
+          if (isMap(c[pr]) && (c[pr].tcpSocket || c[pr].grpc)) warn([...p, pr], "probe", `the lab runs httpGet and exec probes; ${c[pr].tcpSocket ? "tcpSocket" : "grpc"} is not checked here`);
+        }
+        if (isMap(c.livenessProbe) && isMap(c.readinessProbe) && JSON.stringify(c.livenessProbe) === JSON.stringify(c.readinessProbe)) warn([...p, "livenessProbe"], "probe", "the liveness probe is the readiness probe: a pod that is only busy gets restarted, not just taken out of the Service; make liveness check that the process is alive, and give it a higher failureThreshold");
+        if (isMap(c.resources)) {
+          const r = c.resources;
+          unknown(r, [...p, "resources"], ["requests", "limits", "claims"], "resources");
+          for (const k of ["requests", "limits"]) if (isMap(r[k])) for (const [res, v] of Object.entries(r[k])) {
+            const at = [...p, "resources", k, res];
+            if (res === "cpu") { if (!/^\d+(\.\d+)?m?$/.test(String(v))) err(at, "resources", `cpu "${v}" is cores (0.5) or millicores (500m)`); else if (/^\d+$/.test(String(v)) && +v >= 16) warn(at, "resources", `cpu ${v} is ${v} whole cores; did you mean ${v}m?`); }
+            else if (res === "memory") { if (!QTY.test(String(v))) err(at, "resources", `memory "${v}" is not a size: write it like 128Mi`); else if (/^\d+$/.test(String(v))) warn(at, "resources", `memory ${v} is ${v} bytes; write a size like ${v}Mi`); else if (/[MG]$/.test(String(v))) warn(at, "resources", `${v} is a decimal size (powers of 1000); you probably mean ${v}i`); }
+            else if (!/^(ephemeral-storage|hugepages-|nvidia\.com\/|[a-z0-9.-]+\/)/.test(res)) warn(at, "resources", `"${res}" is not a resource the lab knows (cpu, memory)${suggest(res, ["cpu", "memory"])}`);
+          }
+          const bytes = (v) => { const m = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|k|M|G|T)?$/.exec(String(v)); return m ? +m[1] * ({ Ki: 1024, Mi: 1 << 20, Gi: 1 << 30, Ti: 2 ** 40, k: 1e3, M: 1e6, G: 1e9, T: 1e12 }[m[2]] ?? 1) : NaN; };
+          const milli = (v) => (/m$/.test(String(v)) ? parseFloat(v) : parseFloat(v) * 1000);
+          if (isMap(r.requests) && isMap(r.limits)) for (const [res, f] of [["cpu", milli], ["memory", bytes]]) if (r.requests[res] != null && r.limits[res] != null && f(r.requests[res]) > f(r.limits[res])) err([...p, "resources", "requests", res], "resources", `the ${res} request (${r.requests[res]}) is more than its limit (${r.limits[res]})`);
         }
       });
       for (const [n] of vols) if (!used.has(n)) { const j = ps.volumes.findIndex((v) => v?.name === n); warn([...path, "volumes", j], "volume", `volume "${n}" is not mounted by any container`); }
     };
 
     if (o.kind === "Pod") podSpec(s, ["spec"]);
-    if (o.kind === "Deployment" || o.kind === "ReplicaSet") {
+    if (o.kind === "Job" || o.kind === "CronJob") {
+      const base = o.kind === "Job" ? ["spec"] : ["spec", "jobTemplate", "spec"];
+      const js = o.kind === "Job" ? s : s.jobTemplate?.spec;
+      if (o.kind === "CronJob") {
+        const f = typeof s.schedule === "string" ? s.schedule.trim().split(/\s+/) : [];
+        if (typeof s.schedule !== "string") err(["spec"], "cron", "a CronJob needs spec.schedule, such as \"*/5 * * * *\" (every 5 minutes)");
+        else if (!s.schedule.startsWith("@") && f.length !== 5) err(["spec", "schedule"], "cron", `"${s.schedule}" has ${f.length} fields; a schedule has 5: minute hour day-of-month month day-of-week${f.length === 6 ? " (no seconds field)" : ""}`);
+        if (!isMap(s.jobTemplate)) err(["spec"], "kubernetes", "a CronJob needs spec.jobTemplate");
+        if (s.concurrencyPolicy != null && !["Allow", "Forbid", "Replace"].includes(s.concurrencyPolicy)) err(["spec", "concurrencyPolicy"], "cron", `concurrencyPolicy is Allow, Forbid or Replace${suggest(String(s.concurrencyPolicy), ["Allow", "Forbid", "Replace"])}`);
+      }
+      if (isMap(js)) {
+        if (o.kind === "CronJob") unknown(js, base, SPEC.Job, "Job spec");
+        if (!isMap(js.template)) err(base, "kubernetes", "a Job needs a pod template (template)");
+        else {
+          const rp = js.template.spec?.restartPolicy;
+          if (rp !== "Never" && rp !== "OnFailure") err([...base, "template", "spec", ...(rp ? ["restartPolicy"] : [])], "job", rp ? `a Job's pods have restartPolicy Never or OnFailure, not ${rp}` : "a Job's pod template needs restartPolicy: Never or OnFailure (Always would never finish)");
+          for (const k of ["completions", "parallelism", "backoffLimit"]) if (js[k] != null && (!isInt(js[k]) || js[k] < 0)) err([...base, k], "job", `${k} is a whole number`);
+          podSpec(js.template.spec, [...base, "template", "spec"]);
+        }
+      }
+    }
+    if (o.kind === "Deployment" || o.kind === "ReplicaSet" || o.kind === "DaemonSet") {
       if (s.replicas != null && (!isInt(s.replicas) || s.replicas < 0)) err(["spec", "replicas"], "replicas", "replicas must be a whole number, 0 or more");
       const sel = s.selector?.matchLabels;
       if (!isMap(s.selector)) err(["spec"], "selector", `${o.kind} needs spec.selector`);
@@ -279,7 +318,7 @@ export function lintYaml(text, { kinds = KINDS } = {}) {
         if (s.selector != null && !isMap(s.selector)) err(["spec", "selector"], "kubernetes", "selector is a mapping of labels");
         // Does anything in this file carry those labels?
         const ns = o.metadata.namespace ?? "default";
-        const templates = objects.flatMap((x) => (isMap(x.v) && (x.v.metadata?.namespace ?? "default") === ns ? (x.v.kind === "Pod" ? [{ labels: x.v.metadata?.labels, spec: x.v.spec }] : ["Deployment", "ReplicaSet"].includes(x.v.kind) ? [{ labels: x.v.spec?.template?.metadata?.labels, spec: x.v.spec?.template?.spec }] : []) : []));
+        const templates = objects.flatMap((x) => (isMap(x.v) && (x.v.metadata?.namespace ?? "default") === ns ? (x.v.kind === "Pod" ? [{ labels: x.v.metadata?.labels, spec: x.v.spec }] : ["Deployment", "ReplicaSet", "DaemonSet", "Job"].includes(x.v.kind) ? [{ labels: x.v.spec?.template?.metadata?.labels, spec: x.v.spec?.template?.spec }] : []) : []));
         if (isMap(s.selector) && Object.keys(s.selector).length && templates.length) {
           const hit = templates.filter((t) => Object.entries(s.selector).every(([k, v]) => t.labels?.[k] === v));
           if (!hit.length) warn(["spec", "selector"], "service", `no pod in this file has the labels ${Object.entries(s.selector).map(([k, v]) => `${k}=${v}`).join(",")}: the service would have no endpoints`);

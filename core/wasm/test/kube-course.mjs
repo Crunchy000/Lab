@@ -21,7 +21,9 @@ const compiled = {};
 const bundles = (n) => (compiled[n] ??= compileP3(readFileSync(files[n])));
 const sh = await makeTasks(coreModule, await bundles("rbox"));
 const runners = Object.fromEntries(WORKERS.map((w) => [w, inlineNode(w, coreModule, bundles)]));
-const lab = makeLab({ runners, buildNode: inlineNode("build", coreModule, bundles), io: diskIo((a) => sh.exec(a)) });
+// The cluster's clock can be moved on (a CronJob's next minute).
+let skew = 0;
+const lab = makeLab({ runners, buildNode: inlineNode("build", coreModule, bundles), io: diskIo((a) => sh.exec(a)), now: () => Date.now() + skew });
 const t0 = Date.now();
 
 let bad = 0;
@@ -46,6 +48,7 @@ async function run(line) {
 const runAll = async (s) => { for (const p of s.split(";").map((x) => x.trim()).filter(Boolean)) await run(p); };
 const stage = (id) => STAGES.find((s) => s.id === id);
 const mem = {};
+let y, y0;
 // A stage's checks, with its watch, latched as the course does.
 const met = {};
 function checks(id) {
@@ -129,8 +132,80 @@ checks("crash");
 await press("crash", "bring it back");
 await expectDone("crash", 10_000);
 
+// Health checks: readiness takes a pod out, liveness restarts one.
+await press("health", "build health", "deploy health");
+await run("kubectl rollout status deploy/health -n demo --timeout=60s");
+checks("health");
+await press("health", "not ready");
+l = await until("health", 8000).then(() => checks("health"));
+report(l[1].startsWith("✓"), "stage health: a failing readiness probe takes the pod out of the Service", l.join("\n") + (await run("kubectl get endpoints health -n demo -o yaml")).out);
+let d = await run("kubectl describe pod -n demo -l app=health");
+report(/Readiness probe failed: HTTP probe failed with statuscode: 503/.test(d.out) && /Readiness:\s+http-get http:\/\/:http\/ready .*period=2s #success=1 #failure=1/.test(d.out), "describe: the readiness probe and its Unhealthy event", d.out);
+await press("health", "ready again");
+await press("health", "break it");
+await expectDone("health", 30_000);
+d = await run("kubectl describe pod -n demo -l app=health");
+report(/Liveness probe failed: HTTP probe failed with statuscode: 500/.test(d.out) && /Container web failed liveness probe, will be restarted/.test(d.out) && /Last State:\s+Terminated/.test(d.out), "describe: Unhealthy, Killing, and the last state", d.out);
+await run("kubectl delete deploy health -n demo");
+
+// Requests: a pod that doesn't fit stays Pending; a smaller request fits.
+await press("resources", "deploy hog");
+await lab.cluster.settle(3000);
+l = checks("resources");
+d = await run("kubectl describe pod -n demo -l app=hog");
+report(l[0].startsWith("✓") && /FailedScheduling.*0\/4 nodes are available: 1 node\(s\) had untolerated taint \{node-role.kubernetes.io\/control-plane: \}, 3 Insufficient memory/.test(d.out) && /QoS Class:\s+Burstable/.test(d.out), "stage resources: Pending with Insufficient memory; QoS Burstable (cpu request below its limit)", l.join("\n") + d.out.slice(-1500));
+d = await run("kubectl describe node lab-worker");
+report(/memory\s+1500Mi \(73%\)/.test(d.out) && /cpu\s+250m \(13%\)/.test(d.out), "describe node: what is reserved on it", d.out);
+await sh.put("k8s/resources/hog.yaml", enc.encode(SAMPLE_FILES["k8s/resources/hog.yaml"].replaceAll("memory: 1500Mi", "memory: 400Mi")));
+await press("resources", "apply again");
+await run("kubectl rollout status deploy/hog -n demo --timeout=60s");
+await expectDone("resources");
+await press("resources", "clean up");
+
+// Jobs: completions, a backoff limit, a CronJob.
+await press("jobs", "apply jobs");
+let w = await run("kubectl wait --for=condition=complete job/pi -n demo --timeout=60s");
+report(w.code === 0, "kubectl wait: job pi complete", w.out);
+w = await run("kubectl get jobs -n demo");
+report(/pi\s+Complete\s+3\/3/.test(w.out), "kubectl get jobs: pi Complete 3/3", w.out);
+w = await run("kubectl logs job/pi -n demo");
+report(w.out.includes("pi = 3.14159265358979323846264338327950288419716939937510"), "kubectl logs job/pi: 50 places", w.out);
+w = await run("kubectl wait --for=condition=failed job/fails -n demo --timeout=60s");
+d = await run("kubectl describe job fails -n demo");
+report(w.code === 0 && /BackoffLimitExceeded/.test(d.out) && /0 Active \(0 Ready\) \/ 0 Succeeded \/ 3 Failed/.test(d.out), "job fails: three failed pods, then BackoffLimitExceeded", w.out + d.out);
+skew += 60_000;
+await new Promise((r) => setTimeout(r, 1500));
+w = await run("kubectl get cronjob -n demo");
+report(/tick\s+\*\/1 \* \* \* \*\s+<none>\s+False\s+\d\s+\d+s/.test(w.out), "the CronJob scheduled a Job at the minute", w.out);
+await press("jobs", "run tick now");
+await expectDone("jobs", 30_000);
+await run("kubectl wait --for=condition=complete job/tick-now -n demo --timeout=30s");
+d = await run("kubectl get jobs -n demo");
+report(/tick-now\s+Complete\s+1\/1/.test(d.out) && /tick-\d+\s+Complete/.test(d.out), "kubectl create job --from=cronjob: and the scheduled one", d.out);
+await run("kubectl delete cronjob tick -n demo");
+
+// DaemonSets: one per node; a NoExecute taint; a toleration.
+await press("daemonset", "apply");
+await lab.cluster.settle(3000);
+l = checks("daemonset");
+d = await run("kubectl get ds -n demo");
+report(l[0].startsWith("✓") && /node-agent\s+3\s+3\s+3\s+3\s+3\s+<none>/.test(d.out), "stage daemonset: a pod on every worker", d.out + l.join("\n"));
+d = await run("kubectl drain lab-worker --timeout=5s");
+report(d.code === 1 && /cannot delete DaemonSet-managed Pods \(use --ignore-daemonsets to ignore\): demo\/node-agent-/.test(d.out + d.err), "drain refuses DaemonSet pods without --ignore-daemonsets", d.out + d.err);
+await run("kubectl uncordon lab-worker");
+await press("daemonset", "taint");
+await lab.cluster.settle(2000);
+checks("daemonset");
+await sh.put("k8s/daemonset/k8s.yaml", enc.encode(SAMPLE_FILES["k8s/daemonset/k8s.yaml"].replace(/      # tolerations:\n((?:      #.*\n)+)/, (m) => m.replace(/      # /g, "      "))));
+y0 = await run("yamllint k8s/daemonset");
+report(y0.code === 0 && /tolerations:\n\s+- key: dedicated/.test((await run("cat k8s/daemonset/k8s.yaml")).out), "the toleration uncommented", y0.out);
+await press("daemonset", "apply again");
+await expectDone("daemonset", 20_000);
+await press("daemonset", "untaint");
+await run("kubectl delete ds node-agent -n demo");
+
 // The challenge: broken as shipped; fixed, it answers.
-let y = await run("yamllint k8s/broken");
+y = await run("yamllint k8s/broken");
 report(/app=hellofix/.test(y.out) && /no port 8080/.test(y.out), "stage fix: yamllint points at two of the four mistakes", y.out);
 await press("fix", "apply it");
 await new Promise((r) => setTimeout(r, 4000));

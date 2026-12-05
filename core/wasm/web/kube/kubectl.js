@@ -2,7 +2,7 @@
 // (https://kubernetes.io/docs/reference/kubectl/): the common commands and
 // flags, and output shaped like the real one. Page JavaScript, not verified.
 import { loadAll, dump } from "../yaml.js";
-import { KINDS, kindOf, resourceName, matches, WORKERS, toB64, fromB64 } from "./cluster.js";
+import { KINDS, kindOf, resourceName, matches, WORKERS, toB64, fromB64, podRequests, cpuMilli, quantity } from "./cluster.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -58,6 +58,15 @@ const COLS = {
   PersistentVolumeClaim: (o, w, now) => [["NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "AGE", ...(w ? ["VOLUMEMODE"] : [])], [o.metadata.name, o.metadata.deletionTimestamp ? "Terminating" : o.status.phase, o.spec.volumeName ?? "", o.status.capacity?.storage ?? "", modes(o.status.accessModes), o.spec.storageClassName ?? "", "<unset>", age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.volumeMode] : [])]],
   PersistentVolume: (o, w, now) => [["NAME", "CAPACITY", "ACCESS MODES", "RECLAIM POLICY", "STATUS", "CLAIM", "STORAGECLASS", "VOLUMEATTRIBUTESCLASS", "REASON", "AGE", ...(w ? ["VOLUMEMODE"] : [])], [o.metadata.name, o.spec.capacity.storage, modes(o.spec.accessModes), o.spec.persistentVolumeReclaimPolicy, o.metadata.deletionTimestamp ? "Terminating" : o.status.phase, o.spec.claimRef ? `${o.spec.claimRef.namespace}/${o.spec.claimRef.name}` : "", o.spec.storageClassName ?? "", "<unset>", "", age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.volumeMode] : [])]],
   StorageClass: (o, w, now) => [["NAME", "PROVISIONER", "RECLAIMPOLICY", "VOLUMEBINDINGMODE", "ALLOWVOLUMEEXPANSION", "AGE"], [o.metadata.name + (o.metadata.annotations?.["storageclass.kubernetes.io/is-default-class"] === "true" ? " (default)" : ""), o.provisioner, o.reclaimPolicy, o.volumeBindingMode, String(!!o.allowVolumeExpansion), age(o.metadata.creationTimestamp, now)]],
+  DaemonSet: (o, w, now) => [["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "NODE SELECTOR", "AGE", ...(w ? ["CONTAINERS", "IMAGES", "SELECTOR"] : [])], [o.metadata.name, o.status?.desiredNumberScheduled ?? 0, o.status?.currentNumberScheduled ?? 0, o.status?.numberReady ?? 0, o.status?.updatedNumberScheduled ?? 0, o.status?.numberAvailable ?? 0, sel(o.spec.template.spec.nodeSelector) || "<none>", age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.template.spec.containers.map((c) => c.name).join(","), o.spec.template.spec.containers.map((c) => c.image).join(","), sel(o.spec.selector.matchLabels)] : [])]],
+  Job: (o, w, now) => {
+    const c = (t) => o.status?.conditions?.some((x) => x.type === t && x.status === "True");
+    const st = c("Complete") ? "Complete" : c("Failed") ? "Failed" : o.spec.suspend ? "Suspended" : "Running";
+    const end = o.status?.completionTime ? Date.parse(o.status.completionTime) : now;
+    const dur = o.status?.startTime ? age(new Date(Date.parse(o.status.startTime) - (end - now)).toISOString(), now) : "";
+    return [["NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE", ...(w ? ["CONTAINERS", "IMAGES", "SELECTOR"] : [])], [o.metadata.name, st, `${o.status?.succeeded ?? 0}/${o.spec.completions}`, dur, age(o.metadata.creationTimestamp, now), ...(w ? [o.spec.template.spec.containers.map((x) => x.name).join(","), o.spec.template.spec.containers.map((x) => x.image).join(","), sel(o.spec.selector?.matchLabels)] : [])]];
+  },
+  CronJob: (o, w, now) => [["NAME", "SCHEDULE", "TIMEZONE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"], [o.metadata.name, o.spec.schedule, o.spec.timeZone ?? "<none>", o.spec.suspend ? "True" : "False", o.status?.active?.length ?? 0, o.status?.lastScheduleTime ? age(o.status.lastScheduleTime, now) : "<none>", age(o.metadata.creationTimestamp, now)]],
   PodDisruptionBudget: (o, w, now) => [["NAME", "MIN AVAILABLE", "MAX UNAVAILABLE", "ALLOWED DISRUPTIONS", "AGE"], [o.metadata.name, o.spec.minAvailable ?? "N/A", o.spec.maxUnavailable ?? "N/A", o.status?.disruptionsAllowed ?? 0, age(o.metadata.creationTimestamp, now)]],
   Event: (o, w, now) => [["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], [age(o.lastTimestamp, now), o.type, o.reason, `${o.involvedObject.kind.toLowerCase()}/${o.involvedObject.name}`, o.message]],
   GatewayClass: (o, w, now) => [["NAME", "CONTROLLER", "ACCEPTED", "AGE"], [o.metadata.name, o.spec.controllerName, "True", age(o.metadata.creationTimestamp, now)]],
@@ -82,7 +91,7 @@ function jsonpath(o, tmpl) {
 }
 
 // Parse flags: { _: positional, f: { name: value | true | [values] }, dash: args after -- }.
-const VALUE_FLAGS = new Set(["n", "namespace", "o", "output", "f", "filename", "l", "selector", "c", "container", "image", "replicas", "port", "target-port", "type", "name", "tail", "env", "labels", "restart", "timeout", "for", "from-literal", "from-file", "from-env-file", "to-revision", "protocol", "grace-period", "context", "cluster", "user", "field-selector", "since"]);
+const VALUE_FLAGS = new Set(["n", "namespace", "o", "output", "f", "filename", "l", "selector", "c", "container", "image", "replicas", "port", "target-port", "type", "name", "tail", "env", "labels", "restart", "timeout", "for", "from-literal", "from-file", "from-env-file", "to-revision", "protocol", "grace-period", "schedule", "from", "context", "cluster", "user", "field-selector", "since"]);
 // `stopAfter`: positional arguments after which the rest is taken as is
 // (docker run IMAGE CMD...: flags after the image belong to the command).
 export function flags(args, valueFlags = VALUE_FLAGS, stopAfter = Infinity) {
@@ -146,7 +155,7 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
   const objName = (x) => `${resourceName(x.kind).replace(/^(\w+?)s(\.|$)/, (m, a, b) => a + (a.endsWith("s") ? "" : "") + b).replace(/^endpoint(\.|$)/, "endpoints$1")}/${x.metadata.name}`;
   // kubectl's "deployment.apps/hello" form.
   const ref = (x) => {
-    const sing = { Namespace: "namespace", Node: "node", Pod: "pod", Service: "service", Endpoints: "endpoints", ConfigMap: "configmap", Secret: "secret", PersistentVolumeClaim: "persistentvolumeclaim", PersistentVolume: "persistentvolume", StorageClass: "storageclass.storage.k8s.io", PodDisruptionBudget: "poddisruptionbudget.policy", Event: "event", Deployment: "deployment.apps", ReplicaSet: "replicaset.apps", GatewayClass: "gatewayclass.gateway.networking.k8s.io", Gateway: "gateway.gateway.networking.k8s.io", HTTPRoute: "httproute.gateway.networking.k8s.io" }[x.kind];
+    const sing = { Namespace: "namespace", Node: "node", Pod: "pod", Service: "service", Endpoints: "endpoints", ConfigMap: "configmap", Secret: "secret", PersistentVolumeClaim: "persistentvolumeclaim", PersistentVolume: "persistentvolume", StorageClass: "storageclass.storage.k8s.io", PodDisruptionBudget: "poddisruptionbudget.policy", Event: "event", Deployment: "deployment.apps", ReplicaSet: "replicaset.apps", DaemonSet: "daemonset.apps", Job: "job.batch", CronJob: "cronjob.batch", GatewayClass: "gatewayclass.gateway.networking.k8s.io", Gateway: "gateway.gateway.networking.k8s.io", HTTPRoute: "httproute.gateway.networking.k8s.io" }[x.kind];
     return `${sing}/${x.metadata.name}`;
   };
 
@@ -243,7 +252,7 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
   }
   function describeOne(x, t) {
     const L = [];
-    const kv = (k, v, ind = 0) => L.push(`${" ".repeat(ind)}${(k + ":").padEnd(Math.max(0, 18 - ind))}${v ?? "<none>"}`);
+    const kv = (k, v, ind = 0) => L.push(`${" ".repeat(ind)}${(k ? k + ":" : "").padEnd(Math.max(0, 18 - ind))}${v ?? "<none>"}`);
     const labels = (k, m, ind = 0) => { const es = Object.entries(m ?? {}); if (!es.length) kv(k, "<none>", ind); else es.forEach(([a, b], i) => kv(i ? "" : k, `${a}=${b}`, ind)); };
     kv("Name", x.metadata.name);
     if (x.metadata.namespace) kv("Namespace", x.metadata.namespace);
@@ -275,6 +284,9 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
         if (s?.lastState?.terminated) { kv("Last State", "Terminated", 4); kv("Reason", s.lastState.terminated.reason, 6); kv("Exit Code", s.lastState.terminated.exitCode, 6); }
         kv("Ready", s?.ready ? "True" : "False", 4);
         kv("Restart Count", s?.restartCount ?? 0, 4);
+        for (const [k, m] of [["Limits", c.resources?.limits], ["Requests", c.resources?.requests]]) if (m && Object.keys(m).length) { L.push(`    ${k}:`); for (const [r, v] of Object.entries(m)) kv(r, v, 6); }
+        const probe = (k, pr) => { if (!pr) return; const how = pr.httpGet ? `http-get http://:${pr.httpGet.port}${pr.httpGet.path ?? "/"}` : `exec ${JSON.stringify(pr.exec?.command ?? [])}`; kv(k, `${how} delay=${pr.initialDelaySeconds ?? 0}s timeout=${pr.timeoutSeconds ?? 1}s period=${pr.periodSeconds ?? 10}s #success=${pr.successThreshold ?? 1} #failure=${pr.failureThreshold ?? 3}`, 4); };
+        probe("Liveness", c.livenessProbe); probe("Readiness", c.readinessProbe);
         const env = c.env ?? [];
         for (const ef of c.envFrom ?? []) { const r = ef.configMapRef ?? ef.secretRef; if (r) kv("Environment Variables from", "", 4), L.push(`      ${r.name}  ${ef.configMapRef ? "ConfigMap" : "Secret"}  Optional: ${!!r.optional}`); }
         const from = (v) => {
@@ -291,6 +303,11 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
       }
       L.push("Conditions:", "  Type              Status");
       for (const c of x.status.conditions ?? []) L.push(`  ${c.type.padEnd(18)}${c.status}`);
+      // QoS: Guaranteed (limits = requests for every container), BestEffort (none), else Burstable.
+      const cs = x.spec.containers, has = (c, k) => Object.keys(c.resources?.[k] ?? {}).length;
+      kv("QoS Class", cs.every((c) => !has(c, "requests") && !has(c, "limits")) ? "BestEffort" : cs.every((c) => ["cpu", "memory"].every((r) => c.resources?.limits?.[r] && (c.resources?.requests?.[r] ?? c.resources.limits[r]) === c.resources.limits[r])) ? "Guaranteed" : "Burstable");
+      const tol = x.spec.tolerations ?? [];
+      tol.forEach((t, i) => kv(i ? "" : "Tolerations", `${t.key ?? ""}${t.operator === "Exists" ? "" : "=" + (t.value ?? "")}${t.effect ? ":" + t.effect : ""}${t.operator === "Exists" && t.key ? " op=Exists" : ""}${t.tolerationSeconds != null ? ` for ${t.tolerationSeconds}s` : ""}`));
       const vols = x.spec.volumes ?? [];
       L.push(`Volumes:${vols.length ? "" : "            <none>"}`);
       for (const v of vols) {
@@ -363,9 +380,39 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
       L.push("Capacity:"); for (const [k, v] of Object.entries(x.status.capacity)) kv(k, v, 2);
       L.push("System Info:"); kv("Kubelet Version", x.status.nodeInfo.kubeletVersion, 2); kv("Container Runtime Version", x.status.nodeInfo.containerRuntimeVersion, 2);
       if (cluster.isDown?.(x.metadata.name)) L.push(`Lab:               the node's core is stopped (docker start ${x.metadata.name} brings it back)`);
+      L.push("Allocatable:"); for (const [k, v] of Object.entries(x.status.allocatable ?? x.status.capacity)) kv(k, v, 2);
       const pods = cluster.list("Pod").filter((p) => p.spec.nodeName === x.metadata.name);
+      const running = pods.filter((p) => !p.metadata.deletionTimestamp && !["Succeeded", "Failed"].includes(p.status.phase));
+      const req = running.map((p) => podRequests(p.spec)).reduce((a, b) => ({ cpu: a.cpu + b.cpu, mem: a.mem + b.mem }), { cpu: 0, mem: 0 });
+      const alloc = x.status.allocatable ?? x.status.capacity;
+      const mib = (b) => (b % (1 << 30) === 0 && b ? `${b / (1 << 30)}Gi` : `${Math.round(b / (1 << 20))}Mi`);
+      L.push("Allocated resources:", "  (Total requests of the pods on this node; the scheduler places a pod only where its requests fit.)", "  Resource           Requests", "  --------           --------");
+      L.push(`  cpu                ${req.cpu}m (${Math.round((100 * req.cpu) / cpuMilli(alloc.cpu))}%)`);
+      L.push(`  memory             ${mib(req.mem)} (${Math.round((100 * req.mem) / quantity(alloc.memory))}%)`);
       L.push(`Non-terminated Pods:          (${pods.filter((p) => !p.metadata.deletionTimestamp).length} in total)`);
       if (pods.length) L.push(table([["  Namespace", "Name", "Status", "Age"], ["  ---------", "----", "------", "---"], ...pods.map((p) => ["  " + p.metadata.namespace, p.metadata.name, podPhase(p), age(p.metadata.creationTimestamp, t)])]).trimEnd());
+    } else if (x.kind === "Job") {
+      kv("Selector", sel(x.spec.selector?.matchLabels));
+      labels("Labels", x.metadata.labels);
+      kv("Controlled By", x.metadata.ownerReferences?.[0] ? `${x.metadata.ownerReferences[0].kind}/${x.metadata.ownerReferences[0].name}` : "<none>");
+      kv("Parallelism", x.spec.parallelism); kv("Completions", x.spec.completions); kv("Backoff Limit", x.spec.backoffLimit);
+      kv("Start Time", x.status?.startTime ? new Date(x.status.startTime).toUTCString() : "<none>");
+      if (x.status?.completionTime) kv("Completed At", new Date(x.status.completionTime).toUTCString());
+      kv("Pods Statuses", `${x.status?.active ?? 0} Active (${x.status?.ready ?? 0} Ready) / ${x.status?.succeeded ?? 0} Succeeded / ${x.status?.failed ?? 0} Failed`);
+      L.push("Pod Template:"); for (const c of x.spec.template.spec.containers) { L.push(`   ${c.name}:`); kv("Image", c.image, 4); if (c.command) kv("Command", JSON.stringify(c.command), 4); }
+      kv("Restart Policy", x.spec.template.spec.restartPolicy);
+    } else if (x.kind === "DaemonSet") {
+      kv("Selector", sel(x.spec.selector.matchLabels));
+      kv("Node-Selector", sel(x.spec.template.spec.nodeSelector) || "<none>");
+      labels("Labels", x.metadata.labels);
+      kv("Desired Number of Nodes Scheduled", x.status?.desiredNumberScheduled ?? 0);
+      kv("Current Number of Nodes Scheduled", x.status?.currentNumberScheduled ?? 0);
+      kv("Number of Nodes Scheduled with Up-to-date Pods", x.status?.updatedNumberScheduled ?? 0);
+      kv("Number of Nodes Scheduled with Available Pods", x.status?.numberAvailable ?? 0);
+      kv("Number of Nodes Misscheduled", x.status?.numberMisscheduled ?? 0);
+      const tol = x.spec.template.spec.tolerations ?? [];
+      tol.forEach((t, i) => kv(i ? "" : "Tolerations", `${t.key ?? "<all>"}${t.operator === "Exists" ? "" : "=" + (t.value ?? "")}${t.effect ? ":" + t.effect : ""}`));
+      L.push("Pod Template:"); for (const c of x.spec.template.spec.containers) { L.push(`   ${c.name}:`); kv("Image", c.image, 4); }
     } else if (x.kind === "PodDisruptionBudget") {
       if ("minAvailable" in x.spec) kv("Min available", x.spec.minAvailable); else kv("Max unavailable", x.spec.maxUnavailable);
       kv("Selector", sel(x.spec.selector.matchLabels));
@@ -480,7 +527,24 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
         if (f["dry-run"]) { o((f.o ?? f.output) === "yaml" ? dump(body, { lineWidth: -1 }) : `${ref(body)} created (dry run)\n`); return; }
         return result(cluster.apply(body, { namespace: nsOf(f), mode: "create" }));
       }
-      throw new Error(`error: the lab's "kubectl create" makes namespace, deployment, configmap and secret generic (or use -f FILE)`);
+      if (k === "Job" || k === "CronJob") {
+        if (!name) throw new Error("error: exactly one NAME is required");
+        let spec;
+        if (k === "Job" && f.from) {
+          const [fk, fn] = String(f.from).split("/");
+          const cj = kindOf(fk) === "CronJob" && cluster.get("CronJob", nsOf(f), fn);
+          if (!cj) throw new Error(`error: from must be an existing cronjob: cronjobs.batch "${fn}" not found`);
+          const r = cluster.apply({ apiVersion: "batch/v1", kind: "Job", metadata: { name, labels: cj.spec.jobTemplate.metadata?.labels, annotations: { "cronjob.kubernetes.io/instantiate": "manual" } }, spec: structuredClone(cj.spec.jobTemplate.spec) }, { namespace: nsOf(f), mode: "create" });
+          if (r.obj) { r.obj.metadata.ownerReferences = [{ apiVersion: "batch/v1", kind: "CronJob", name: cj.metadata.name, uid: cj.metadata.uid, controller: true }]; cluster.save(r.obj); }
+          return result(r);
+        }
+        if (!f.image) throw new Error("error: required flag(s) \"image\" not set");
+        const pod = { spec: { containers: [{ name, image: f.image, ...(dash ? { command: dash } : {}) }], restartPolicy: f.restart ?? (k === "Job" ? "Never" : "OnFailure") } };
+        if (k === "Job") spec = { template: pod };
+        else { if (!f.schedule) throw new Error("error: required flag(s) \"schedule\" not set"); spec = { schedule: f.schedule, jobTemplate: { metadata: { name }, spec: { template: pod } } }; }
+        return result(cluster.apply({ apiVersion: "batch/v1", kind: k, metadata: { name }, spec }, { namespace: nsOf(f), mode: "create" }));
+      }
+      throw new Error(`error: the lab's "kubectl create" makes namespace, deployment, job, cronjob, configmap and secret generic (or use -f FILE)`);
     },
     run(a, f, stdin, dash) {
       const name = a[0];
@@ -637,13 +701,17 @@ export function makeKubectl({ cluster, io, now = () => Date.now(), config }) {
       if (x.spec.unschedulable) o(`node/${n} already cordoned\n`); else { node(n, true); o(`node/${n} cordoned\n`); }
       const timeout = f.timeout ?? "60s", end = now() + dur(timeout);
       const id = (p) => `${p.metadata.namespace}/${p.metadata.name}`;
-      const pods = cluster.list("Pod").filter((p) => p.spec.nodeName === n && !p.metadata.deletionTimestamp);
+      const all = cluster.list("Pod").filter((p) => p.spec.nodeName === n && !p.metadata.deletionTimestamp);
+      const daemons = all.filter((p) => p.metadata.ownerReferences?.[0]?.kind === "DaemonSet");
+      const pods = all.filter((p) => !daemons.includes(p) && !["Succeeded", "Failed"].includes(p.status.phase));
       const bad = [];
+      if (daemons.length && !f["ignore-daemonsets"]) bad.push(`cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): ${daemons.map(id).join(", ")}`);
       const unmanaged = pods.filter((p) => !p.metadata.ownerReferences);
       const local = pods.filter((p) => (p.spec.volumes ?? []).some((v) => v.emptyDir));
       if (unmanaged.length && !f.force) bad.push(`cannot delete Pods that declare no controller (use --force to override): ${unmanaged.map(id).join(", ")}`);
       if (local.length && !f["delete-emptydir-data"]) bad.push(`cannot delete Pods with local storage (use --delete-emptydir-data to override): ${local.map(id).join(", ")}`);
       if (bad.length) { e(`error: unable to drain node "${n}" due to error: [${bad.join(", ")}], continuing command...\nThere are pending nodes to be drained:\n ${n}\n${bad.join("\n")}`); return; }
+      if (daemons.length) err.push(`Warning: ignoring DaemonSet-managed Pods: ${daemons.map(id).join(", ")}\n`);
       if (unmanaged.length) err.push(`Warning: deleting Pods that declare no controller: ${unmanaged.map(id).join(", ")}\n`);
       if (local.length) err.push(`Warning: deleting Pods with local storage (emptyDir; its data goes with the pod): ${local.map(id).join(", ")}\n`);
       const left = new Set(pods), evicted = [];
