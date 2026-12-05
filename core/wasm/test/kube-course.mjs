@@ -184,25 +184,35 @@ d = await run("kubectl get jobs -n demo");
 report(/tick-now\s+Complete\s+1\/1/.test(d.out) && /tick-\d+\s+Complete/.test(d.out), "kubectl create job --from=cronjob: and the scheduled one", d.out);
 await run("kubectl delete cronjob tick -n demo");
 
-// DaemonSets: one per node; a NoExecute taint; a toleration.
-await press("daemonset", "apply");
-await lab.cluster.settle(3000);
-l = checks("daemonset");
-d = await run("kubectl get ds -n demo");
-report(l[0].startsWith("✓") && /node-agent\s+3\s+3\s+3\s+3\s+3\s+<none>/.test(d.out), "stage daemonset: a pod on every worker", d.out + l.join("\n"));
-d = await run("kubectl drain lab-worker --timeout=5s");
-report(d.code === 1 && /cannot delete DaemonSet-managed Pods \(use --ignore-daemonsets to ignore\): demo\/node-agent-/.test(d.out + d.err), "drain refuses DaemonSet pods without --ignore-daemonsets", d.out + d.err);
-await run("kubectl uncordon lab-worker");
-await press("daemonset", "taint");
+// Labels: select, relabel a pod out of its Service, place a DaemonSet.
+l = checks("labels");
+report(l.slice(1).every((x) => x.startsWith("○")), "stage labels: no relabelled pod or agent before the work", l.join("\n"));
+await press("labels", "show labels", "select");
+const out = c.pods("hello-py")[0].metadata.name;
+await press("labels", "relabel a pod");
+await lab.cluster.settle(500);
+report(!lab.cluster.get("Pod", "demo", out).metadata.ownerReferences, "the relabelled pod has no owner", JSON.stringify(lab.cluster.get("Pod", "demo", out).metadata));
+await run("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
 await lab.cluster.settle(2000);
-checks("daemonset");
-await sh.put("k8s/daemonset/k8s.yaml", enc.encode(SAMPLE_FILES["k8s/daemonset/k8s.yaml"].replace(/      # tolerations:\n((?:      #.*\n)+)/, (m) => m.replace(/      # /g, "      "))));
-y0 = await run("yamllint k8s/daemonset");
-report(y0.code === 0 && /tolerations:\n\s+- key: dedicated/.test((await run("cat k8s/daemonset/k8s.yaml")).out), "the toleration uncommented", y0.out);
-await press("daemonset", "apply again");
-await expectDone("daemonset", 20_000);
-await press("daemonset", "untaint");
-await run("kubectl delete ds node-agent -n demo");
+d = await run("kubectl get endpoints hello-py -n demo -o yaml");
+const ip = lab.cluster.get("Pod", "demo", out).status.podIP;
+report(c.pods("hello-py").length === 3 && ip && !d.out.includes(ip), "hello-py replaced it, and its endpoints left it out", d.out);
+await press("labels", "apply agent");
+await lab.cluster.settle(1500);
+d = await run("kubectl get ds cache-agent -n demo");
+report(/cache-agent\s+0\s+0\s+0\s+0\s+0\s+disk=ssd/.test(d.out), "cache-agent: no node has disk=ssd yet", d.out);
+await press("labels", "label a node");
+await expectDone("labels", 20_000);
+d = await run("kubectl get pods -n demo -l app=cache-agent -o wide");
+report(/lab-worker2/.test(d.out) && d.out.trim().split("\n").length === 2, "one agent, on lab-worker2", d.out);
+d = await run("kubectl drain lab-worker2 --timeout=5s");
+report(d.code === 1 && /cannot delete DaemonSet-managed Pods \(use --ignore-daemonsets to ignore\): demo\/cache-agent-/.test(d.out), "drain refuses DaemonSet pods without --ignore-daemonsets", d.out);
+await run("kubectl uncordon lab-worker2");
+await run("kubectl label node lab-worker2 disk-");
+await lab.cluster.settle(1500);
+report(!c.pods("cache-agent").length, "the label removed, the agent goes", (await run("kubectl get pods -n demo -l app=cache-agent")).out);
+await press("labels", "clean up");
+await run("kubectl delete ds cache-agent -n demo");
 
 // The challenge: broken as shipped; fixed, it answers.
 y = await run("yamllint k8s/broken");

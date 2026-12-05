@@ -384,35 +384,40 @@ export const STAGES = [
     ],
   },
   {
-    id: "daemonset",
-    title: "DaemonSets, taints and tolerations",
+    id: "labels",
+    title: "Labels and selectors",
     lesson: [
-      "Some pods belong on every node: log shippers, metrics agents, network plugins. A **DaemonSet** runs one pod per node that fits (its `nodeSelector`, the node's taints) and adds one when a node joins. Its pods even stay on cordoned nodes; `kubectl drain` needs `--ignore-daemonsets` to leave them.",
-      "A **taint** marks a node: `NoSchedule` keeps new pods off, `NoExecute` also evicts the ones there. A pod runs on a tainted node only if it has a matching **toleration**. That's how nodes are reserved for some workloads (`dedicated=batch`), and how the control plane keeps ordinary pods off itself.",
+      "**Labels** are `key=value` tags on any object, and a **selector** picks objects by them. Nothing keeps a list of \"the pods of hello-py\": its ReplicaSet counts the pods that match `app=hello-py`, and its Service sends requests to the ready pods that match. `kubectl -l` uses the same selectors: `app=hello-py`, `app!=hello-py`, or just `app` for any pod that has the label.",
+      "So changing a pod's labels moves it. Relabel one of hello-py's pods and its ReplicaSet lets it go and starts a replacement, and the Service stops sending it requests, but the pod keeps running: a way to take a misbehaving pod out of service and look at it. Nodes have labels too (`kubernetes.io/hostname`, `kubernetes.io/os`), and a pod's `nodeSelector` limits it to nodes that have them. A **DaemonSet** runs one pod on every node its selector allows, and follows the labels as they change.",
     ],
-    goal: "Run an agent on every node, taint a node so it's evicted, then tolerate the taint.",
-    ready: (c) => (c.pushed("hello-py", "v1") && c.cluster.get("Namespace", null, "demo") ? true : "the hello-py image"),
-    setup: BUILD + "; kubectl apply -f k8s/manifests/00-namespace.yaml",
-    watch(c, m) {
-      const ds = c.cluster.get("DaemonSet", "demo", "node-agent");
-      const tainted = c.workers().filter((n) => (n.spec.taints ?? []).some((t) => t.key === "dedicated" && t.effect === "NoExecute"));
-      if (ds && tainted.length && (ds.status?.desiredNumberScheduled ?? 3) < 3) m.evicted = true;
-      if (m.evicted && tainted.length && ds?.status?.desiredNumberScheduled === 3 && ds.status.numberReady === 3) m.tolerated = true;
-    },
+    goal: "Select pods by label, take a pod out of its Service, and place a DaemonSet with node labels.",
+    ready: needApps,
+    setup: `${BUILD}; ${DEPLOY}`,
     checks: [
-      { text: "node-agent runs a ready pod on all 3 workers", ok: (c) => { const s = c.cluster.get("DaemonSet", "demo", "node-agent")?.status; return s?.desiredNumberScheduled === 3 && s.numberReady === 3; } },
-      { text: "a dedicated=batch:NoExecute taint pushed it off a node", ok: (c, m) => !!m.evicted },
-      { text: "with a toleration it runs on the tainted node again", ok: (c, m) => !!m.tolerated },
+      { text: "you selected objects by label (kubectl ... -l)", ok: (c) => c.ran(/^kubectl\b.*(\s-l\s*\S|\s--selector[= ]\S)/) },
+      { text: "a hello-py pod was relabelled out, and hello-py replaced it", ok: (c) => c.cluster.list("Pod", "demo").some((p) => p.metadata.name.startsWith("hello-py-") && p.metadata.labels?.app !== "hello-py" && !p.metadata.ownerReferences && !p.metadata.deletionTimestamp) && c.available("hello-py") },
+      {
+        text: "cache-agent runs on the disk=ssd nodes (one or two) and nowhere else",
+        ok(c) {
+          const ds = c.cluster.get("DaemonSet", "demo", "cache-agent");
+          const ssd = c.workers().filter((n) => n.metadata.labels?.disk === "ssd").map((n) => n.metadata.name).sort();
+          const on = c.pods("cache-agent").filter((p) => c.cluster.isReady(p)).map((p) => p.spec.nodeName).sort();
+          return !!ds && ssd.length >= 1 && ssd.length < 3 && JSON.stringify(on) === JSON.stringify(ssd);
+        },
+      },
     ],
     cmds: [
-      ["kubectl apply -f k8s/daemonset/k8s.yaml", "apply", "the node-agent DaemonSet"],
-      ["kubectl get ds,pods -n demo -l app=node-agent -o wide", "get ds", "one pod per node"],
-      ["kubectl taint nodes lab-worker3 dedicated=batch:NoExecute", "taint", "reserve lab-worker3"],
-      ["edit k8s/daemonset/k8s.yaml", "edit", "uncomment the toleration, save"],
-      ["kubectl apply -f k8s/daemonset/k8s.yaml", "apply again", "with the toleration"],
-      ["kubectl describe node lab-worker3", "describe node", "Taints"],
-      ["kubectl taint nodes lab-worker3 dedicated=batch:NoExecute-", "untaint", "remove the taint"],
+      ["kubectl get pods -n demo --show-labels", "show labels", "every pod's labels"],
+      ["kubectl get pods,endpoints -n demo -l app=hello-py -o wide", "select", "hello-py's pods and its Service's endpoints"],
+      [(c) => `kubectl label pod ${firstPod(c) ?? "POD"} -n demo app=debug --overwrite`, "relabel a pod", "take it out of hello-py"],
+      ["kubectl get pods -n demo -l app=debug", "get debug pod", "still running, no owner"],
+      ["kubectl apply -f k8s/labels/k8s.yaml", "apply agent", "a DaemonSet with nodeSelector disk=ssd"],
+      ["kubectl get ds cache-agent -n demo", "get ds", "0 nodes match, so no pods yet"],
+      ["kubectl label node lab-worker2 disk=ssd", "label a node", "lab-worker2 has an SSD"],
+      ["kubectl get pods -n demo -l app=cache-agent -o wide", "get agents", "which nodes they run on"],
+      ["kubectl delete pod -n demo -l app=debug", "clean up", "delete the debug pod"],
     ],
+    hints: ["Labelled every worker? Take the label off one: `kubectl label node lab-worker3 disk-` and its agent pod goes."],
   },
   {
     id: "fix",

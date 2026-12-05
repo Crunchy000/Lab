@@ -807,6 +807,13 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
   }
 
   function syncReplicaSet(rs) {
+    // A pod relabelled out of the selector is let go: it keeps running,
+    // without an owner, and a replacement starts.
+    for (const p of owned("Pod", rs)) if (!matches(rs.spec.selector?.matchLabels ?? {}, p.metadata.labels)) {
+      p.metadata.ownerReferences = p.metadata.ownerReferences.filter((r) => r.uid !== rs.metadata.uid);
+      if (!p.metadata.ownerReferences.length) delete p.metadata.ownerReferences;
+      save(p);
+    }
     const pods = owned("Pod", rs).filter(live);
     const want = rs.spec.replicas ?? 1;
     for (let i = pods.length; i < want; i++) {

@@ -948,6 +948,34 @@ spec:
                   fieldPath: spec.nodeName
 `;
 
+const LABELS_YAML = `# cache-agent: a DaemonSet that only runs on nodes with fast disks.
+# Its nodeSelector picks nodes by label, so it runs nowhere until a node
+# has one: kubectl label node lab-worker2 disk=ssd
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cache-agent
+  namespace: demo
+  labels:
+    app: cache-agent
+spec:
+  selector:
+    matchLabels:
+      app: cache-agent
+  template:
+    metadata:
+      labels:
+        app: cache-agent
+    spec:
+      nodeSelector:
+        disk: ssd
+      containers:
+        - name: agent
+          image: registry.lab/hello-py:v1
+          ports:
+            - containerPort: 8080
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -1021,6 +1049,7 @@ More (the course in the side panel walks through each):
   k8s/health      liveness and readiness probes (kubectl exec ... touch /tmp/broken)
   k8s/resources   requests: a pod that doesn't fit stays Pending
   k8s/jobs        a Job, a Job that fails its backoff limit, a CronJob
+  k8s/labels      a DaemonSet that picks its nodes by label (kubectl label node ...)
   k8s/daemonset   one pod per node; kubectl taint nodes lab-worker3 dedicated=batch:NoExecute
   k8s/broken      a broken app to fix: make http://fix.lab.test/ answer
 
@@ -1057,5 +1086,6 @@ export const SAMPLE_FILES = {
   "k8s/resources/hog.yaml": HOG_YAML,
   "k8s/jobs/k8s.yaml": JOBS_YAML,
   "k8s/daemonset/k8s.yaml": DAEMONSET_YAML,
+  "k8s/labels/k8s.yaml": LABELS_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/broken", "k8s/health", "k8s/resources", "k8s/jobs", "k8s/daemonset", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/broken", "k8s/health", "k8s/resources", "k8s/jobs", "k8s/daemonset", "k8s/labels", "k8s/manifests"];
