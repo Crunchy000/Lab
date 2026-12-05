@@ -478,7 +478,7 @@ holds only file descriptors. Supported: TCP `socket`/`bind`/`listen`/`accept4`,
 triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
 `O_NONBLOCK` through `fcntl`, `ioctl(FIONBIO)` and `accept4` flags.
 
-* **Limits.** At most 160 sockets on the machine (including ones still closing), 12 open connections per process unless its command line says `conns=N` (at most 96), and 64
+* **Limits.** At most 1024 sockets on the machine (including ones still closing), 12 open connections per process unless its command line says `conns=N` (at most 480; the core says at boot when `conns=` could fill the process's heap share with socket buffers), and 1024
   descriptors per run; an app cannot use up the core's memory with them.
 * **Pointers.** The whole buffer is range-checked before any socket byte is
   consumed, so a bad pointer never loses data.
@@ -788,7 +788,7 @@ smallest wins, so no process can raise its tenant's cap.
 
 * `tenant_tcp=N`: TCP socket records in the core across the tenant
   (listeners' ready sockets, connections, and ones opening or closing; each
-  takes one of the machine's 160 slots). Past it, `accept`, `connect` and
+  takes one of the machine's 1024 slots). Past it, `accept`, `connect` and
   `listen` fail with `EMFILE`/`ENOMEM`.
 * `tenant_udp=N`: UDP sockets across the tenant; past it, `EMFILE`.
 * `tenant_heap=<KiB>`: split evenly among the tenant's processes, each

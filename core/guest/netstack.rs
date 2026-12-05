@@ -29,11 +29,11 @@ use crate::udp;
 
 /// Hard cap on sockets (including ones still closing): an app cannot use up
 /// the core's memory by opening sockets.
-pub const MAX_SOCKETS: usize = 160;
+pub const MAX_SOCKETS: usize = 1024;
 /// Per-direction TCP buffer.
 pub const BUF: usize = 16 * 1024;
 /// Frames waiting for netd.
-const INBOX_FRAMES: usize = 64;
+const INBOX_FRAMES: usize = 256;
 /// QEMU user networking: this guest is 10.0.2.15, the gateway 10.0.2.2.
 pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
 

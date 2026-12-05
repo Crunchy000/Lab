@@ -1677,6 +1677,20 @@ extern "C" fn guest_main() -> ! {
         }
         let cap = disk_cap(k).min(files::MAX_BYTES);
         println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
+        // A connection's buffers in the core (up to netstack::BUF each way)
+        // come from the process's heap share: say so when `conns=` could
+        // fill it, since filling it restarts the process.
+        if let Some(c) = cmd_word(k, "conns=").and_then(|v| v.parse::<usize>().ok()) {
+            let need = c.min(sock::MAX_CONNS).saturating_mul(2 * netstack::BUF);
+            let share = rt::arena_use().get(k).map_or(0, |a| a.1);
+            if need > share {
+                println!(
+                    "core: process {k}: conns={c} could hold {} KiB of socket buffers in the core, more than its {} KiB heap share; give it fewer conns or more heap",
+                    need >> 10,
+                    share >> 10
+                );
+            }
+        }
     }
     let shares = rt::arena_use();
     println!(

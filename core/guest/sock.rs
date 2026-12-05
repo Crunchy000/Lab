@@ -60,7 +60,7 @@ const EPOLLRDHUP: u32 = 0x2000;
 const EPOLLET: u32 = 1 << 31;
 
 const O_NONBLOCK: u64 = 0x800;
-const MAX_FDS: usize = 64;
+const MAX_FDS: usize = 1024;
 
 /// Most bytes one file read or write copies through the core's heap.
 const IO_CHUNK: u64 = 64 * 1024;
@@ -68,7 +68,7 @@ const BACKLOG: usize = 4;
 /// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`),
 /// unless its command line gives another (`conns=N`, at most `MAX_CONNS`).
 const MAX_STREAMS: usize = 12;
-pub const MAX_CONNS: usize = 96;
+pub const MAX_CONNS: usize = 480;
 const IO_MAX: u64 = 1 << 20;
 
 #[derive(Clone, Copy)]
@@ -115,6 +115,10 @@ pub struct Fds {
     owner: u8,
     /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
     waiting: Option<u64>,
+    /// Where the next `epoll_wait` starts its scan of the interest list, so
+    /// that with more ready descriptors than fit in one call, the ones late
+    /// in the list are not passed over every time.
+    epoll_next: usize,
     /// Registered UDP rings, by the core's UDP socket handle.
     rings: Vec<RingState>,
 }
@@ -169,16 +173,16 @@ impl Fds {
 
     /// No descriptors and an empty filesystem (a stopped process).
     pub fn stopped(owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), max_streams: MAX_STREAMS, backlog: BACKLOG, waiting: None, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), max_streams: MAX_STREAMS, backlog: BACKLOG, waiting: None, epoll_next: 0, rings: Vec::new() }
     }
 
     /// `conns`: its cap on open connections, if not the default; a listener
-    /// then keeps half of that ready (4 to 32): a connection arriving when
+    /// then keeps half of that ready (4 to 128): a connection arriving when
     /// none is ready is reset.
     pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
-        let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 32) } else { BACKLOG };
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, allowed_out, max_streams, backlog, waiting: None, rings: Vec::new() }
+        let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, allowed_out, max_streams, backlog, waiting: None, epoll_next: 0, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -1185,7 +1189,7 @@ impl Fds {
         if max == 0 || max > i32::MAX as u64 {
             return -EINVAL;
         }
-        let max = max.min(64); // fewer than asked for is always allowed
+        let max = max.min(256); // fewer than asked for is always allowed
         if !crate::user_can(evp, max.saturating_mul(16), true) {
             return -EFAULT;
         }
@@ -1203,15 +1207,20 @@ impl Fds {
                 None => return -EBADF,
             };
             let mut out: Vec<u8> = Vec::new();
-            for it in ints {
+            // Start where the last full call stopped (round robin).
+            let start = if ints.is_empty() { 0 } else { self.epoll_next % ints.len() };
+            let mut scanned = 0usize;
+            for it in ints.iter().skip(start).chain(ints.iter().take(start)) {
                 if out.len() as u64 >= max.saturating_mul(16) {
                     break;
                 }
-                let m = self.report(net, it);
+                scanned = scanned.saturating_add(1);
+                let m = self.report(net, *it);
                 if m != 0 {
                     abi::push_epoll_event(&mut out, m, it.data);
                 }
             }
+            self.epoll_next = start.saturating_add(scanned);
             if !out.is_empty() {
                 self.waiting = None;
                 return if sys::write_user(crate::cur_pm(), evp, out.len() as u64, &out) { (out.len() / 16) as i64 } else { -EFAULT };
