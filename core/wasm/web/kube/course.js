@@ -151,7 +151,7 @@ export const STAGES = [
     id: "heal",
     title: "Self-healing and scaling",
     lesson: [
-      "A ReplicaSet keeps counting: if a pod goes away (deleted, or its node fails), it makes a new one, and the scheduler places it. You never repair a pod; you let it be replaced. That is why pods are cattle, not pets, and why state belongs elsewhere (stage 8).",
+      "A ReplicaSet keeps counting: if a pod goes away (deleted, or its node fails), it makes a new one, and the scheduler places it. You never repair a pod; you let it be replaced. That is why pods are cattle, not pets, and why state belongs elsewhere (see Config, secrets and storage).",
       "Scaling is changing one number. `kubectl scale` sets `replicas`; the ReplicaSet adds or removes pods to match, and the Service starts or stops sending them requests as they become ready.",
     ],
     goal: "Delete a pod and watch it come back; scale hello-py to 5 replicas.",
@@ -202,29 +202,6 @@ export const STAGES = [
       ["kubectl get pods -n demo -l app=hello-py", "get pods", "ErrImagePull; the old pods still serve"],
       ["kubectl rollout history deploy/hello-py -n demo", "history", "the revisions"],
       ["kubectl rollout undo deploy/hello-py -n demo", "rollout undo", "back to the last good revision"],
-    ],
-  },
-  {
-    id: "pip",
-    title: "Dependencies: Flask with pip",
-    lesson: [
-      "Real apps need libraries. A Dockerfile installs them at build time (`RUN pip install -r requirements.txt`), so they are baked into the image and every pod starts with exactly the same versions.",
-      "In this lab pip fetches pure-Python wheels from PyPI through this page and writes them into the image's files. Building takes a moment the first time.",
-    ],
-    goal: "Build the Flask app with its dependencies, deploy it, and open it.",
-    ready: (c) => !!c.dep("hello-py") || "the demo namespace and its Gateway",
-    setup: `${BUILD}; ${DEPLOY}`,
-    checks: [
-      { text: "registry.lab/hello-flask:v1 is in the registry", ok: (c) => c.pushed("hello-flask", "v1") },
-      { text: "hello-flask: 2 of 2 pods ready", ok: (c) => c.available("hello-flask") },
-      { text: "hello-flask answered at hello-flask.lab.test", ok: (c) => c.hit(/^http:\/\/hello-flask\.lab\.test/) },
-    ],
-    cmds: [
-      ["edit k8s/hello-flask/Dockerfile", "read Dockerfile", "RUN pip install -r requirements.txt"],
-      ["docker build -t registry.lab/hello-flask:v1 k8s/hello-flask", "build flask", "fetch Flask from PyPI into the image"],
-      ["docker push registry.lab/hello-flask:v1", "push flask", "to the lab registry"],
-      ["kubectl apply -f k8s/hello-flask/k8s.yaml", "deploy flask", "its own name: hello-flask.lab.test"],
-      ["browse http://hello-flask.lab.test/", "browse flask", "the Flask app (about a second a request)"],
     ],
   },
   {
