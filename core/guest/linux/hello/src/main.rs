@@ -68,10 +68,23 @@ fn main() {
     fs::remove_file("/tmp/a.txt").unwrap();
     assert!(fs::read("/tmp/a.txt").is_err());
     // limits: a file over the per-file cap, and a flood of files, are refused
-    let big = fs::write("/tmp/big", vec![1u8; 5 << 20]);
-    assert!(big.is_err(), "5 MiB file accepted");
+    // The per-file cap is 8 MiB (src/files.rs `MAX_FILE`). Probe it at the
+    // boundary with a length and a one-byte write, so the test spends none of
+    // the container's heap share on file contents.
+    {
+        use std::os::unix::fs::FileExt;
+        const MAX_FILE: u64 = 8 << 20;
+        let f = fs::File::create("/tmp/big").unwrap();
+        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 8 MiB accepted (set_len)");
+        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 8 MiB accepted (write past the cap)");
+        f.set_len(MAX_FILE).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), MAX_FILE);
+        drop(f);
+        fs::remove_file("/tmp/big").unwrap();
+    }
     let mut refused = 0;
-    for i in 0..100 {
+    // 128 files and directories at most (src/files.rs `MAX_ENTRIES`)
+    for i in 0..200 {
         if fs::write(format!("/tmp/f{i}"), b"x").is_err() {
             refused += 1;
         }
@@ -84,7 +97,7 @@ fn main() {
     // 64 KiB per call), and growing, shrinking and deleting a 4 MiB file over
     // and over must not leak: before the fix, each round left about 8 MiB of
     // the core's 64 MiB heap behind and the machine stopped within 8 rounds.
-    for i in 0..100 {
+    for i in 0..200 {
         let _ = fs::remove_file(format!("/tmp/f{i}"));
     }
     let huge = vec![7u8; 8 << 20];
@@ -108,7 +121,7 @@ fn main() {
 
 /// `hello fill`: write files until the filesystem refuses, then delete them
 /// and start over, forever. Under a small `heap=` share the core runs out of
-/// this container's share long before the 8 MiB overlay limit (guest/heap.sh).
+/// this container's share long before the 16 MiB overlay limit (guest/heap.sh).
 fn fill() -> ! {
     let chunk = vec![0x5au8; 256 << 10];
     println!("fill: writing files until something gives");

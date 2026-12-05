@@ -184,7 +184,7 @@ Verus to reject each one with a verification error:
 | rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
 | network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
-| disk | a file growing past 4 MiB, a write or truncate past the 8 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
+| disk | a file growing past 8 MiB, a write or truncate past the 16 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 
 ## Running in VMs
 
@@ -552,7 +552,7 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Overlay.** Created and changed files live in the core's heap. Writing a
   base file copies it up; deleting one leaves a whiteout. The overlay belongs
   to the per-run state, so **a restart gives the app a pristine image again**.
-* **Limits.** 64 files and directories, 4 MiB per file, 8 MiB in total;
+* **Limits.** 128 files and directories, 8 MiB per file, 16 MiB in total;
   beyond that, `ENOSPC`/`EFBIG`.
 * **Paths** are resolved lexically against `/` and cannot climb above it.
   Path strings are read through the verified `read_user`.
