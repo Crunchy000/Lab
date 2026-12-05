@@ -60,7 +60,7 @@ flowchart TB
       vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
       abi["Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound"]:::proven
       virtio["Virtqueues, virtio init, blk/net/rng drivers"]:::proven
-      policy["Filesystem paths, caps, descriptors, ports"]:::proven
+      policy["Filesystem paths, tenant secrets, caps, descriptors, ports"]:::proven
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
       netdmsg["netd message gate (no spoofing)"]:::proven
@@ -111,14 +111,14 @@ flowchart TB
 | Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
-| Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
+| Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
-| Filesystem paths, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
 | netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
@@ -135,7 +135,7 @@ flowchart TB
 | No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
-| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
+| Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |

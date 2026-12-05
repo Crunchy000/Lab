@@ -184,10 +184,10 @@ impl Fds {
     /// `conns`: its cap on open connections, if not the default; a listener
     /// then keeps half of that ready (4 to 128): a connection arriving when
     /// none is ready is reset.
-    pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Fds {
+    pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
         let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
-        let mut vfs = Vfs::new(disk_cap);
+        let mut vfs = Vfs::new(disk_cap, tenant);
         // A persistent volume: /data as it was last synced.
         if let Some(saved) = crate::vol::load(owner as usize) {
             if !vfs.mount_data(&saved) {

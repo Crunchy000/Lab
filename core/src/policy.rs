@@ -680,4 +680,121 @@ pub fn normalize(p: &[u8]) -> (r: Vec<u8>)
     out
 }
 
+// ------------------------------------------------------- tenant secrets --
+
+/// `/secrets/`: the base image's directory of per-tenant secrets.
+pub spec const SECRETS_SPEC: Seq<u8> = seq![47u8, 115, 101, 99, 114, 101, 116, 115, 47];
+pub const SECRETS_LEN: usize = 9;
+
+/// `s` lies in `p` from index `at` on.
+pub open spec fn at(p: Seq<u8>, s: Seq<u8>, at: int) -> bool {
+    &&& 0 <= at
+    &&& at + s.len() <= p.len()
+    &&& forall|i: int| 0 <= i < s.len() ==> p[at + i] == s[i]
+}
+
+/// `p` names something under `/secrets/` (a tenant's directory or inside it).
+pub open spec fn under_secrets(p: Seq<u8>) -> bool {
+    at(p, SECRETS_SPEC, 0)
+}
+
+/// A tenant whose name is `own` may see `p`: everything outside `/secrets/`,
+/// and under it only its own directory `/secrets/<own>` and what is inside.
+pub open spec fn visible_spec(p: Seq<u8>, own: Seq<u8>) -> bool {
+    !under_secrets(p) || (
+        at(p, own, 9)
+        && (p.len() == 9 + own.len() || p[9 + own.len() as int] == 47u8)
+    )
+}
+
+/// Whether the tenant named `own` (non-empty, no `/`) may see the base
+/// image's `p`. Proven exact: true if and only if `visible_spec`. So a
+/// tenant never sees another tenant's secrets, whatever the two names are
+/// (`lemma_secrets_apart`).
+pub fn visible(p: &[u8], own: &[u8]) -> (r: bool)
+    requires
+        own@.len() > 0,
+    ensures
+        r == visible_spec(p@, own@),
+{
+    let pre: [u8; 9] = [47u8, 115, 101, 99, 114, 101, 116, 115, 47];
+    proof {
+        assert(pre@ =~= SECRETS_SPEC);
+    }
+    if p.len() < SECRETS_LEN {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < SECRETS_LEN
+        invariant
+            i <= SECRETS_LEN,
+            p@.len() >= 9,
+            pre@ == SECRETS_SPEC,
+            forall|j: int| 0 <= j < i ==> p@[j] == SECRETS_SPEC[j],
+        decreases SECRETS_LEN - i,
+    {
+        if p[i] != pre[i] {
+            assert(p@[i as int] != SECRETS_SPEC[i as int]);
+            assert(!under_secrets(p@));
+            return true;
+        }
+        i += 1;
+    }
+    assert(under_secrets(p@));
+    let n = own.len();
+    assert(p@.len() < 9 + n ==> !at(p@, own@, 9));
+    if p.len() - SECRETS_LEN < n {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < n
+        invariant
+            j <= n,
+            n == own@.len(),
+            p@.len() >= 9 + n,
+            under_secrets(p@),
+            forall|m: int| 0 <= m < j ==> p@[9 + m] == own@[m],
+        decreases n - j,
+    {
+        if p[SECRETS_LEN + j] != own[j] {
+            assert(p@[9 + j as int] != own@[j as int]);
+            assert(!at(p@, own@, 9));
+            return false;
+        }
+        j += 1;
+    }
+    assert(at(p@, own@, 9));
+    p.len() == SECRETS_LEN + n || p[SECRETS_LEN + n] == 47
+}
+
+/// Two tenants with different names never both see one path inside
+/// `/secrets/<name>/`: a secret is visible to its own tenant only.
+pub proof fn lemma_secrets_apart(p: Seq<u8>, a: Seq<u8>, b: Seq<u8>)
+    requires
+        a.len() > 0,
+        b.len() > 0,
+        forall|i: int| 0 <= i < a.len() ==> a[i] != 47u8,
+        forall|i: int| 0 <= i < b.len() ==> b[i] != 47u8,
+        a != b,
+        under_secrets(p),
+        visible_spec(p, a),
+        visible_spec(p, b),
+    ensures
+        false,
+{
+    if a.len() < b.len() {
+        // `b` continues where `a` ends, so `p[9 + a.len()]` is both `/` and a byte of `b`.
+        assert(p[9 + a.len() as int] == b[a.len() as int]);
+    } else if b.len() < a.len() {
+        assert(p[9 + b.len() as int] == a[b.len() as int]);
+    } else {
+        assert(a =~= b) by {
+            assert forall|i: int| 0 <= i < a.len() implies a[i] == b[i] by {
+                assert(p[9 + i] == a[i]);
+                assert(p[9 + i] == b[i]);
+            }
+        }
+    }
+}
+
 } // verus!

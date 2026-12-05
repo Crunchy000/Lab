@@ -163,6 +163,9 @@ jobs:
       - name: A tenant's processes together stay inside its caps; another tenant keeps its own
         if: ${{ !cancelled() }}
         run: guest/tenants.sh
+      - name: Environment files load; a tenant sees only its own secrets
+        if: ${{ !cancelled() }}
+        run: guest/secrets.sh
       - name: 300 connections at once on one process
         if: ${{ !cancelled() }}
         run: guest/conns.sh

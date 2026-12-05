@@ -10,6 +10,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("tenant") {
         tenant_probe();
     }
+    if std::env::args().nth(1).as_deref() == Some("secrets") {
+        secrets_probe();
+    }
     if std::env::args().nth(1).as_deref() == Some("persist") {
         persist();
     }
@@ -146,6 +149,27 @@ fn fill() -> ! {
 /// `hello tenant NAME PORT,PORT,...`: take UDP sockets, TCP listeners on the
 /// given ports and 64 KiB files until each is refused, report how many it
 /// got, then hold them (guest/tenants.sh checks the totals per tenant).
+/// `hello secrets NAME T OTHER`: print the environment it was given, read
+/// its own tenant's secret and try another tenant's, then exit.
+fn secrets_probe() -> ! {
+    let a: Vec<String> = std::env::args().collect();
+    let (name, own, other) = (&a[2], &a[3], &a[4]);
+    let mut vars: Vec<(String, String)> = std::env::vars().collect();
+    vars.sort();
+    let total: usize = vars.iter().map(|(k, v)| k.len() + v.len() + 1).sum();
+    for (k, v) in vars.iter().filter(|(k, _)| !k.starts_with("BIG")) {
+        println!("secrets-probe {name}: env {k}={v}");
+    }
+    println!("secrets-probe {name}: {} variables, {total} bytes", vars.len());
+    let read = |p: &str| std::fs::read_to_string(p).map(|s| s.trim().to_string()).map_err(|e| e.raw_os_error().unwrap_or(0));
+    println!("secrets-probe {name}: own {:?}", read(&format!("/secrets/{own}/db")));
+    println!("secrets-probe {name}: other {:?}", read(&format!("/secrets/{other}/db")));
+    let mut seen: Vec<String> = std::fs::read_dir("/secrets").map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    seen.sort();
+    println!("secrets-probe {name}: listing {seen:?}");
+    std::process::exit(0)
+}
+
 fn tenant_probe() -> ! {
     let args: Vec<String> = std::env::args().collect();
     let name = args.get(2).cloned().unwrap_or_default();

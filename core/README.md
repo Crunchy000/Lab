@@ -58,7 +58,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 236 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 247 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -127,11 +127,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 593  errors: 0`.
+Result: `verified: 682  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 236 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 247 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -800,6 +800,30 @@ connections at once, and is refused when it offers only `h2`. With
 `QEMU_SMP=4`, the ring thread and the server run on two cores of the
 pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
+
+## Environment variables and tenant secrets (`guest/secrets.sh`)
+
+* **Environment.** `env=PATH` on a process's command line (several may be
+  given, applied in order; a later name replaces an earlier one) loads
+  `KEY=VALUE` lines from a file in the base image into the program's
+  `environ`. Blank lines and lines starting with `#` are skipped; values are
+  taken as written (no quoting). At most 256 KiB in all, strings and pointers
+  together, on the program's 1 MiB stack; a file over that, or one with a
+  line without `=`, is not loaded and the core says why (never a value).
+  The file is read through the process's own view of the base image, so a
+  tenant can only name files it can see.
+* **Secrets.** Everything under `/secrets/<T>/` in the base image belongs to
+  tenant `T` (its number, `tenant=T`). Every other process sees no such
+  directory: it is dropped from that process's view when the view is built,
+  so `stat`, `open`, `readdir` and `env=` all agree it does not exist.
+  Verified (`policy::visible`): a path is visible exactly when it is outside
+  `/secrets/` or its next component is the tenant's own name, so two
+  tenants never share one (`lemma_secrets_apart`), with three planted bugs.
+  A tenant's own files are still plain files to it: a secret is as safe as
+  the tenant's process.
+* **Command lines** are read up to their whole 4 KiB slot (512 bytes before).
+* **Not done.** Secrets are fixed when the base image is staged at boot
+  (no rotation while running), and are not encrypted at rest in the image.
 
 ## Per-tenant caps (`guest/tenants.sh`)
 
