@@ -696,6 +696,258 @@ spec:
           port: 8080
 `;
 
+// The course's health-check stage: an app whose health you can break.
+const APP_HEALTH = `# health: liveness and readiness, by hand.
+#
+# /healthz answers 500 while /tmp/broken exists (the liveness probe's path):
+#   kubectl exec POD -n demo -- touch /tmp/broken
+# The kubelet restarts the container, which starts again from its image,
+# without the file: restarting fixed it.
+# /ready answers 503 while /tmp/not-ready exists (the readiness probe's path):
+# the pod is taken out of its Service until the file goes:
+#   kubectl exec POD -n demo -- touch /tmp/not-ready
+#   kubectl exec POD -n demo -- rm /tmp/not-ready
+import os
+
+POD = os.environ.get("HOSTNAME", "?")
+path = os.environ.get("PATH_INFO") or "/"
+broken, busy = os.path.exists("/tmp/broken"), os.path.exists("/tmp/not-ready")
+
+
+def respond(status, body, ctype="text/plain"):
+    print(f"Status: {status}\\nContent-Type: {ctype}\\n\\n{body}", end="")
+
+
+if path == "/healthz":
+    respond(500 if broken else 200, "broken\\n" if broken else "ok\\n")
+elif path == "/ready":
+    respond(503 if busy else 200, "not ready\\n" if busy else "ready\\n")
+elif path == "/":
+    respond(200, f"<!doctype html><title>health</title><h1>health</h1><p>pod {POD}: "
+            f"{'broken (liveness fails)' if broken else 'alive'}, {'not ready' if busy else 'ready'}</p>\\n", "text/html")
+else:
+    respond(404, "not found\\n")
+`;
+
+const DOCKERFILE_HEALTH = `FROM python:3.12
+WORKDIR /app
+COPY app.py .
+EXPOSE 8080
+CMD ["python", "app.py"]
+`;
+
+const HEALTH_YAML = `# health: two pods with a liveness and a readiness probe.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: health
+  namespace: demo
+  labels:
+    app: health
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: health
+  template:
+    metadata:
+      labels:
+        app: health
+    spec:
+      containers:
+        - name: web
+          image: registry.lab/health:v1
+          ports:
+            - name: http
+              containerPort: 8080
+          # Is the process alive? If not (twice in a row), restart it.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 2
+          # Can it take requests now? If not, take it out of the Service.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: health
+  namespace: demo
+  labels:
+    app: health
+spec:
+  selector:
+    app: health
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: health
+  namespace: demo
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames:
+    - health.lab.test
+  rules:
+    - backendRefs:
+        - name: health
+          port: 80
+`;
+
+// Requests: what the scheduler reserves on a node for each pod. Each lab
+// node has 2 CPUs and 2Gi; four pods asking 1500Mi don't fit three nodes.
+const HOG_YAML = `# hog: each pod asks for 1500Mi of memory. The scheduler only places a pod
+# on a node with that much left unreserved (kubectl describe node shows it).
+# Lower the request (say 400Mi) and apply again.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hog
+  namespace: demo
+  labels:
+    app: hog
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: hog
+  template:
+    metadata:
+      labels:
+        app: hog
+    spec:
+      containers:
+        - name: web
+          image: registry.lab/hello-py:v1
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1500Mi
+            limits:
+              cpu: 500m
+              memory: 1500Mi
+`;
+
+const JOBS_YAML = `# Jobs run pods to completion; CronJobs make Jobs on a schedule.
+# pi: three pods, two at a time, each prints pi to 50 places.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pi
+  namespace: demo
+spec:
+  completions: 3
+  parallelism: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: pi
+          image: python:3.12
+          command:
+            - python
+            - -c
+            - |
+              def arccot(x, unity):
+                  total = term = unity // x
+                  n, sign = 3, -1
+                  while term:
+                      term //= x * x
+                      total += sign * (term // n)
+                      n, sign = n + 2, -sign
+                  return total
+              u = 10 ** 60
+              pi = 4 * (4 * arccot(5, u) - arccot(239, u))
+              s = str(pi)
+              print("pi = " + s[0] + "." + s[1:51])
+---
+# fails: exits 1 every time; after backoffLimit retries the Job fails.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fails
+  namespace: demo
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: fail
+          image: python:3.12
+          command: ["python", "-c", "import sys; print('something went wrong', file=sys.stderr); sys.exit(1)"]
+---
+# tick: a Job every minute (times are UTC).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tick
+  namespace: demo
+spec:
+  schedule: "*/1 * * * *"
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: tick
+              image: python:3.12
+              command: ["python", "-c", "import time; print('tick at', time.strftime('%H:%M:%S'))"]
+`;
+
+// A DaemonSet: one pod per node, for node agents (logs, metrics).
+const DAEMONSET_YAML = `# node-agent: one pod on every worker node.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  namespace: demo
+  labels:
+    app: node-agent
+spec:
+  selector:
+    matchLabels:
+      app: node-agent
+  template:
+    metadata:
+      labels:
+        app: node-agent
+    spec:
+      # A node tainted dedicated=batch:NoExecute evicts pods that don't
+      # tolerate it. To keep the agent there too, uncomment:
+      # tolerations:
+      #   - key: dedicated
+      #     operator: Equal
+      #     value: batch
+      #     effect: NoExecute
+      containers:
+        - name: agent
+          image: registry.lab/hello-py:v1
+          ports:
+            - containerPort: 8080
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -764,6 +1016,14 @@ tolerationSeconds keep it. kubectl delete pod NAME --force --grace-period=0
 removes a pod stuck Terminating on a lost node; so does
 kubectl taint nodes lab-worker2 node.kubernetes.io/out-of-service=nodeshutdown:NoExecute.
 
+More (the course in the side panel walks through each):
+
+  k8s/health      liveness and readiness probes (kubectl exec ... touch /tmp/broken)
+  k8s/resources   requests: a pod that doesn't fit stays Pending
+  k8s/jobs        a Job, a Job that fails its backoff limit, a CronJob
+  k8s/daemonset   one pod per node; kubectl taint nodes lab-worker3 dedicated=batch:NoExecute
+  k8s/broken      a broken app to fix: make http://fix.lab.test/ answer
+
 Then try: kubectl scale deploy/hello-py -n demo --replicas=5,
 kubectl logs deploy/hello-py -n demo, editing app.py, building :v2 and kubectl set image, kubectl rollout undo.
 
@@ -791,5 +1051,11 @@ export const SAMPLE_FILES = {
   "k8s/guestbook/k8s.yaml": GUESTBOOK_YAML,
   "k8s/resilience/pdb.yaml": PDB_YAML,
   "k8s/broken/k8s.yaml": BROKEN_YAML,
+  "k8s/health/app.py": APP_HEALTH,
+  "k8s/health/Dockerfile": DOCKERFILE_HEALTH,
+  "k8s/health/k8s.yaml": HEALTH_YAML,
+  "k8s/resources/hog.yaml": HOG_YAML,
+  "k8s/jobs/k8s.yaml": JOBS_YAML,
+  "k8s/daemonset/k8s.yaml": DAEMONSET_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/broken", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/broken", "k8s/health", "k8s/resources", "k8s/jobs", "k8s/daemonset", "k8s/manifests"];

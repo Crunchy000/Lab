@@ -272,7 +272,7 @@ export const STAGES = [
     ready: needApps,
     setup: `${BUILD}; ${DEPLOY}`,
     watch(c, m) {
-      for (const n of c.workers()) if (n.spec.unschedulable && !c.cluster.list("Pod", "demo").some((p) => p.spec.nodeName === n.metadata.name)) m.drained = n.metadata.name;
+      for (const n of c.workers()) if (n.spec.unschedulable && !c.cluster.list("Pod", "demo").some((p) => p.spec.nodeName === n.metadata.name && p.metadata.ownerReferences?.[0]?.kind !== "DaemonSet" && !["Succeeded", "Failed"].includes(p.status.phase))) m.drained = n.metadata.name;
       if (m.drained && c.ran(/^docker restart\b/)) m.rebooted = true;
     },
     checks: [
@@ -319,6 +319,122 @@ export const STAGES = [
       ["kubectl describe pod -n demo -l app=guestbook", "describe guestbook", "Multi-Attach: its volume is still on the lost node"],
       ["kubectl get events -n demo", "get events", "NodeNotReady, TaintManagerEviction, FailedAttachVolume"],
       [(c) => `docker start ${downNode(c) ?? "lab-worker2"}`, "bring it back", "Ready again; it deletes the pods it held"],
+    ],
+  },
+  {
+    id: "health",
+    title: "Health checks: liveness and readiness",
+    lesson: [
+      "A running process isn't necessarily a working one. The kubelet asks each container, every `periodSeconds`, with **probes**. A **readiness** probe asks \"can you take requests now?\": after `failureThreshold` failures the pod is taken out of its Services' endpoints (it keeps running), and put back when it answers again. A **liveness** probe asks \"are you alive?\": failures make the kubelet kill the container and start it again.",
+      "Restarting starts the container from its image, so it fixes what a fresh start fixes (a stuck process, a bad file in the container) and nothing else. Make liveness checks cheap and forgiving: a liveness probe that fails when the app is merely busy turns load into restarts.",
+      "The health app's `/healthz` fails while `/tmp/broken` exists and `/ready` while `/tmp/not-ready` does; `kubectl exec` makes the files.",
+    ],
+    goal: "Take a pod out of its Service with readiness, put it back, and have liveness restart a broken one.",
+    ready: (c) => (c.cluster.get("Gateway", "demo", "lab-gateway") ? true : "the demo namespace and its Gateway"),
+    setup: `${BUILD}; ${DEPLOY}`,
+    watch(c, m) {
+      const ep = c.cluster.get("Endpoints", "demo", "health");
+      if (ep?.subsets?.some((x) => x.notReadyAddresses?.length) && c.pods("health").some((p) => p.status.containerStatuses?.[0]?.state?.running)) m.outOfService = true;
+      if (m.outOfService && c.available("health")) m.back = true;
+      if (c.pods("health").some((p) => (p.status.containerStatuses?.[0]?.restartCount ?? 0) > 0 && p.status.containerStatuses[0].lastState?.terminated?.exitCode === 137)) m.restarted = true;
+    },
+    checks: [
+      { text: "health: 2 of 2 pods ready", ok: (c) => c.available("health") },
+      { text: "a failing readiness probe took a running pod out of the Service", ok: (c, m) => !!m.outOfService },
+      { text: "…and it was put back once ready", ok: (c, m) => !!m.back },
+      { text: "a failing liveness probe restarted a container", ok: (c, m) => !!m.restarted && c.available("health") },
+    ],
+    cmds: [
+      ["docker build -t registry.lab/health:v1 k8s/health; docker push registry.lab/health:v1", "build health", "build and push the health app"],
+      ["kubectl apply -f k8s/health/k8s.yaml", "deploy health", "two pods with both probes"],
+      [(c) => `kubectl exec ${c.pods("health")[0]?.metadata.name ?? "POD"} -n demo -- touch /tmp/not-ready`, "not ready", "its /ready now fails"],
+      ["kubectl get endpoints health -n demo -o wide", "endpoints", "one address fewer"],
+      [(c) => `kubectl exec ${c.pods("health")[0]?.metadata.name ?? "POD"} -n demo -- rm /tmp/not-ready`, "ready again", "back in the Service"],
+      [(c) => `kubectl exec ${c.pods("health")[0]?.metadata.name ?? "POD"} -n demo -- touch /tmp/broken`, "break it", "its /healthz now fails"],
+      ["kubectl get pods -n demo -l app=health", "get pods", "RESTARTS goes up"],
+      ["kubectl describe pod -n demo -l app=health", "describe", "Unhealthy and Killing events"],
+    ],
+  },
+  {
+    id: "resources",
+    title: "Resource requests and scheduling",
+    lesson: [
+      "Each container can say what it needs. **Requests** (`cpu: 250m`, `memory: 128Mi`) are what the scheduler reserves: a pod only goes to a node with that much left unreserved, otherwise it stays **Pending** with `Insufficient memory`. **Limits** are a ceiling at run time: a container over its memory limit is killed (OOMKilled), over its cpu limit slowed.",
+      "Requests set the **QoS class** too: Guaranteed (requests equal limits), Burstable, or BestEffort (none), which decides who goes first when a node runs short. Each lab node has 2 CPUs and 2Gi; the lab schedules by requests but does not enforce limits at run time.",
+    ],
+    goal: "Ask for more memory than the cluster has, find out why a pod is Pending, and fix the request.",
+    ready: (c) => (c.pushed("hello-py", "v1") ? true : "the hello-py image"),
+    setup: BUILD,
+    watch(c, m) {
+      if (c.pods("hog").some((p) => /Insufficient (memory|cpu)/.test(p.status.conditions?.find((x) => x.type === "PodScheduled")?.message ?? ""))) m.pending = true;
+    },
+    checks: [
+      { text: "a hog pod was Pending: Insufficient memory", ok: (c, m) => !!m.pending },
+      { text: "with a smaller request, all 4 hog pods run", ok: (c, m) => m.pending && c.available("hog") && c.dep("hog").spec.replicas === 4 },
+    ],
+    cmds: [
+      ["kubectl apply -f k8s/resources/hog.yaml", "deploy hog", "4 pods asking 1500Mi each"],
+      ["kubectl get pods -n demo -l app=hog -o wide", "get pods", "one stays Pending"],
+      ["kubectl describe pod -n demo -l app=hog", "describe", "FailedScheduling: Insufficient memory"],
+      ["kubectl describe node lab-worker", "describe node", "Allocated resources"],
+      ["edit k8s/resources/hog.yaml", "edit", "lower the memory request, save"],
+      ["kubectl apply -f k8s/resources/hog.yaml", "apply again", "a rollout with the new request"],
+      ["kubectl delete deploy hog -n demo", "clean up", "give the memory back"],
+    ],
+  },
+  {
+    id: "jobs",
+    title: "Jobs and CronJobs",
+    lesson: [
+      "Not everything is a server. A **Job** runs pods until a number of them succeed (`completions`, `parallelism` at a time); a pod that fails is replaced, up to `backoffLimit` times, then the Job fails. Its pods use `restartPolicy: Never` or `OnFailure`, never Always. Finished pods stay, so you can read their logs.",
+      "A **CronJob** makes a Job on a schedule (`*/1 * * * *`: every minute), keeps the last few, and can refuse to overlap (`concurrencyPolicy: Forbid`). `kubectl create job --from=cronjob/NAME` runs one now.",
+    ],
+    goal: "Run a Job to completion, see one fail its backoff limit, and have a CronJob run.",
+    ready: (c) => (c.cluster.get("Namespace", null, "demo") ? true : "the demo namespace"),
+    setup: "kubectl apply -f k8s/manifests/00-namespace.yaml",
+    checks: [
+      { text: "Job pi: 3 of 3 completions", ok: (c) => c.cluster.get("Job", "demo", "pi")?.status?.conditions?.some((x) => x.type === "Complete" && x.status === "True") },
+      { text: "Job fails: failed after its backoff limit", ok: (c) => c.cluster.get("Job", "demo", "fails")?.status?.conditions?.some((x) => x.type === "Failed" && x.status === "True") },
+      { text: "the CronJob tick made a Job that completed", ok: (c) => c.cluster.list("Job", "demo").some((j) => j.metadata.ownerReferences?.[0]?.kind === "CronJob" && j.status?.conditions?.some((x) => x.type === "Complete" && x.status === "True")) },
+    ],
+    cmds: [
+      ["kubectl apply -f k8s/jobs/k8s.yaml", "apply jobs", "pi, fails, and the CronJob tick"],
+      ["kubectl get jobs,pods -n demo", "get jobs", "COMPLETIONS, Completed pods"],
+      ["kubectl logs job/pi -n demo", "logs", "what pi printed"],
+      ["kubectl describe job fails -n demo", "describe fails", "BackoffLimitExceeded"],
+      ["kubectl get cronjob -n demo", "get cronjob", "LAST SCHEDULE"],
+      ["kubectl create job tick-now -n demo --from=cronjob/tick", "run tick now", "a Job from the CronJob's template"],
+    ],
+  },
+  {
+    id: "daemonset",
+    title: "DaemonSets, taints and tolerations",
+    lesson: [
+      "Some pods belong on every node: log shippers, metrics agents, network plugins. A **DaemonSet** runs one pod per node that fits (its `nodeSelector`, the node's taints) and adds one when a node joins. Its pods even stay on cordoned nodes; `kubectl drain` needs `--ignore-daemonsets` to leave them.",
+      "A **taint** marks a node: `NoSchedule` keeps new pods off, `NoExecute` also evicts the ones there. A pod runs on a tainted node only if it has a matching **toleration**. That's how nodes are reserved for some workloads (`dedicated=batch`), and how the control plane keeps ordinary pods off itself.",
+    ],
+    goal: "Run an agent on every node, taint a node so it's evicted, then tolerate the taint.",
+    ready: (c) => (c.pushed("hello-py", "v1") && c.cluster.get("Namespace", null, "demo") ? true : "the hello-py image"),
+    setup: BUILD + "; kubectl apply -f k8s/manifests/00-namespace.yaml",
+    watch(c, m) {
+      const ds = c.cluster.get("DaemonSet", "demo", "node-agent");
+      const tainted = c.workers().filter((n) => (n.spec.taints ?? []).some((t) => t.key === "dedicated" && t.effect === "NoExecute"));
+      if (ds && tainted.length && (ds.status?.desiredNumberScheduled ?? 3) < 3) m.evicted = true;
+      if (m.evicted && tainted.length && ds?.status?.desiredNumberScheduled === 3 && ds.status.numberReady === 3) m.tolerated = true;
+    },
+    checks: [
+      { text: "node-agent runs a ready pod on all 3 workers", ok: (c) => { const s = c.cluster.get("DaemonSet", "demo", "node-agent")?.status; return s?.desiredNumberScheduled === 3 && s.numberReady === 3; } },
+      { text: "a dedicated=batch:NoExecute taint pushed it off a node", ok: (c, m) => !!m.evicted },
+      { text: "with a toleration it runs on the tainted node again", ok: (c, m) => !!m.tolerated },
+    ],
+    cmds: [
+      ["kubectl apply -f k8s/daemonset/k8s.yaml", "apply", "the node-agent DaemonSet"],
+      ["kubectl get ds,pods -n demo -l app=node-agent -o wide", "get ds", "one pod per node"],
+      ["kubectl taint nodes lab-worker3 dedicated=batch:NoExecute", "taint", "reserve lab-worker3"],
+      ["edit k8s/daemonset/k8s.yaml", "edit", "uncomment the toleration, save"],
+      ["kubectl apply -f k8s/daemonset/k8s.yaml", "apply again", "with the toleration"],
+      ["kubectl describe node lab-worker3", "describe node", "Taints"],
+      ["kubectl taint nodes lab-worker3 dedicated=batch:NoExecute-", "untaint", "remove the taint"],
     ],
   },
   {

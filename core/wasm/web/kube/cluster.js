@@ -32,6 +32,9 @@ export const KINDS = {
   PodDisruptionBudget: { plural: "poddisruptionbudgets", short: ["pdb", "poddisruptionbudget"], api: ["policy/v1"] },
   Deployment: { plural: "deployments", short: ["deploy", "deployment"], api: ["apps/v1"] },
   ReplicaSet: { plural: "replicasets", short: ["rs", "replicaset"], api: ["apps/v1"] },
+  DaemonSet: { plural: "daemonsets", short: ["ds", "daemonset"], api: ["apps/v1"] },
+  Job: { plural: "jobs", short: ["job"], api: ["batch/v1"] },
+  CronJob: { plural: "cronjobs", short: ["cj", "cronjob"], api: ["batch/v1"] },
   GatewayClass: { plural: "gatewayclasses", short: ["gc", "gatewayclass"], cluster: true, api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
   Gateway: { plural: "gateways", short: ["gtw", "gateway"], api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
   HTTPRoute: { plural: "httproutes", short: ["httproute"], api: ["gateway.networking.k8s.io/v1", "gateway.networking.k8s.io/v1beta1"] },
@@ -39,7 +42,7 @@ export const KINDS = {
 const GROUP = (k) => { const a = KINDS[k].api[0]; return a.includes("/") ? a.split("/")[0] : ""; };
 export const resourceName = (kind) => KINDS[kind].plural + (GROUP(kind) ? "." + GROUP(kind) : "");
 export function kindOf(word) {
-  const w = String(word).toLowerCase().replace(/\.(apps|policy|gateway\.networking\.k8s\.io|storage\.k8s\.io)$/, "");
+  const w = String(word).toLowerCase().replace(/\.(apps|batch|policy|gateway\.networking\.k8s\.io|storage\.k8s\.io)$/, "");
   for (const [k, v] of Object.entries(KINDS)) if (v.plural === w || v.short.includes(w) || k.toLowerCase() === w) return k;
   return null;
 }
@@ -80,7 +83,38 @@ const UNREACHABLE = "node.kubernetes.io/unreachable", NOT_READY = "node.kubernet
 export function tolerates(p, taint) {
   return (p.spec.tolerations ?? []).some((t) => (t.operator === "Exists" ? !t.key || t.key === taint.key : t.key === taint.key && (t.value ?? "") === (taint.value ?? "")) && (!t.effect || t.effect === taint.effect));
 }
+const kindHasPods = (k) => ["Pod", "Deployment", "ReplicaSet", "DaemonSet", "Job", "CronJob"].includes(k);
 // "50%" of n (rounded up) or a number.
+// A pod template's spec, wherever the kind keeps it.
+export const podSpecOf = (kind, o) => (kind === "Pod" ? o.spec : kind === "CronJob" ? o.spec?.jobTemplate?.spec?.template?.spec : ["Deployment", "ReplicaSet", "DaemonSet", "Job"].includes(kind) ? o.spec?.template?.spec : null);
+// Resource quantities: cpu in millicores ("250m", "0.5", 1), memory in bytes.
+export const cpuMilli = (v) => { if (v == null) return 0; const m = /^(\d+(?:\.\d+)?)(m)?$/.exec(String(v).trim()); return m ? (m[2] ? +m[1] : +m[1] * 1000) : NaN; };
+// A pod's requests: the sum over its containers.
+export function podRequests(spec) {
+  let cpu = 0, mem = 0;
+  for (const c of spec?.containers ?? []) { const r = c.resources?.requests ?? c.resources?.limits ?? {}; cpu += cpuMilli(r.cpu) || 0; mem += quantity(r.memory) || 0; }
+  return { cpu, mem };
+}
+// Cron: "m h dom mon dow" (numbers, *, */n, a-b, a,b) or @hourly and friends.
+const CRON_AT = { "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *" };
+export function cronParse(expr) {
+  const f = (CRON_AT[String(expr).trim()] ?? String(expr ?? "")).trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const R = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+  const sets = [];
+  for (let i = 0; i < 5; i++) {
+    const set = new Set();
+    for (const part of f[i].split(",")) {
+      const m = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(part);
+      if (!m) return null;
+      const lo = m[1] === "*" ? R[i][0] : +m[1], hi = m[2] ? +m[2] : m[1] === "*" || m[3] ? R[i][1] : lo, step = m[3] ? +m[3] : 1;
+      if (lo < R[i][0] || hi > R[i][1] || lo > hi || step < 1) return null;
+      for (let v = lo; v <= hi; v += step) set.add(i === 4 && v === 7 ? 0 : v);
+    }
+    sets.push(set);
+  }
+  return (d) => sets[0].has(d.getUTCMinutes()) && sets[1].has(d.getUTCHours()) && sets[2].has(d.getUTCDate()) && sets[3].has(d.getUTCMonth() + 1) && sets[4].has(d.getUTCDay());
+}
 const intOrPct = (v, n) => (typeof v === "string" && v.endsWith("%") ? Math.ceil((n * parseInt(v, 10)) / 100) : Number(v));
 export const CONTROL_PLANE = "lab-control-plane";
 
@@ -101,6 +135,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
   // node controller saw it stop posting status). `carry`: a pod's restart
   // counts kept across its node's restart.
   const down = new Map(), carry = new Map();
+  // Controller bookkeeping kept out of objects' status: a Job's next retry
+  // time, the jobs a CronJob has seen finish.
+  const retryAt = new Map(), cronSeen = new Map();
 
   const key = (kind, ns, name) => `${kind}/${KINDS[kind].cluster ? "" : ns}/${name}`;
   const get = (kind, ns, name) => objs.get(key(kind, ns, name)) ?? null;
@@ -153,7 +190,8 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       o.status = {
         addresses: [{ type: "InternalIP", address: `172.18.0.${i + 2}` }, { type: "Hostname", address: n }],
         conditions: [{ type: "Ready", status: "True", reason: "KubeletReady", message: cp ? "control plane (page JavaScript)" : "kubelet is posting ready status; one core in a Web Worker" }],
-        capacity: { cpu: "1", memory: "256Mi", pods: "110" },
+        capacity: { cpu: "2", memory: "2Gi", pods: "110" },
+        allocatable: { cpu: "2", memory: "2Gi", pods: "110" },
         nodeInfo: { kubeletVersion: "v1.34.0-lab", containerRuntimeVersion: "lab://tasks-on-the-verified-core", operatingSystem: "wasi", architecture: "wasm32", osImage: "Lab wasm core" },
       };
       save(o);
@@ -183,15 +221,23 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     const name = o.metadata?.name;
     if (!name) return `${kind}: metadata.name: Required value`;
     if (!DNS1123.test(name) || name.length > 63) return `${kind} "${name}" is invalid: metadata.name: a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character`;
-    const containers = kind === "Pod" ? o.spec?.containers : ["Deployment", "ReplicaSet"].includes(kind) ? o.spec?.template?.spec?.containers : null;
-    if (containers !== null) {
-      if (!Array.isArray(containers) || !containers.length) return `${kind} "${name}" is invalid: spec${kind === "Pod" ? "" : ".template.spec"}.containers: Required value`;
+    if (kind === "CronJob") {
+      if (!o.spec?.schedule || !cronParse(o.spec.schedule)) return `CronJob.batch "${name}" is invalid: spec.schedule: Invalid value: ${JSON.stringify(o.spec?.schedule ?? "")}: a cron schedule is 5 fields, minute hour day-of-month month day-of-week (such as "*/1 * * * *")`;
+      if (!o.spec.jobTemplate?.spec?.template) return `CronJob.batch "${name}" is invalid: spec.jobTemplate.spec.template: Required value`;
+    }
+    const containers = kindHasPods(kind) ? podSpecOf(kind, o)?.containers ?? null : null;
+    if (kindHasPods(kind)) {
+      const where = kind === "Pod" ? "spec" : kind === "CronJob" ? "spec.jobTemplate.spec.template.spec" : "spec.template.spec";
+      if (!Array.isArray(containers) || !containers.length) return `${kind} "${name}" is invalid: ${where}.containers: Required value`;
+      if ((kind === "Job" || kind === "CronJob") && !["Never", "OnFailure"].includes(podSpecOf(kind, o).restartPolicy)) return `${kind}.batch "${name}" is invalid: ${where}.restartPolicy: Required value: valid values: "OnFailure", "Never"`;
+      for (const c of containers) for (const [k, v] of Object.entries({ ...c.resources?.requests, ...c.resources?.limits })) if ((k === "cpu" && !(cpuMilli(v) >= 0)) || (k === "memory" && !(quantity(v) >= 0))) return `${kind} "${name}" is invalid: ${where}.containers[${c.name}].resources: Invalid value: ${JSON.stringify(v)}: ${k === "cpu" ? "cpu is cores (0.5) or millicores (500m)" : "memory is a size such as 128Mi"}`;
+      for (const c of containers) for (const k of ["livenessProbe", "readinessProbe", "startupProbe"]) if (c[k] && !c[k].httpGet && !c[k].exec) return `${kind} "${name}" is invalid: ${where}.containers[${c.name}].${k}: Invalid value: the lab's probes are httpGet or exec`;
       for (const c of containers) {
         if (!c.name) return `${kind} "${name}" is invalid: containers.name: Required value`;
         if (!c.image) return `${kind} "${name}" is invalid: containers[${c.name}].image: Required value`;
       }
     }
-    if (kind === "Deployment" || kind === "ReplicaSet") {
+    if (kind === "Deployment" || kind === "ReplicaSet" || kind === "DaemonSet") {
       const sel = o.spec?.selector?.matchLabels;
       if (!sel) return `${kind}.apps "${name}" is invalid: spec.selector: Required value`;
       if (!matches(sel, o.spec.template?.metadata?.labels)) return `${kind}.apps "${name}" is invalid: spec.template.metadata.labels: Invalid value: ${JSON.stringify(o.spec.template?.metadata?.labels ?? {})}: \`selector\` does not match template \`labels\``;
@@ -201,7 +247,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       for (const p of o.spec.ports) if (!(p.port > 0 && p.port < 65536)) return `Service "${name}" is invalid: spec.ports.port: Invalid value: ${p.port}`;
       if (o.spec.type && !["ClusterIP", "NodePort", "LoadBalancer"].includes(o.spec.type)) return `Service "${name}" is invalid: spec.type: Unsupported value: "${o.spec.type}" (the lab has ClusterIP, NodePort, LoadBalancer)`;
     }
-    const podSpec = kind === "Pod" ? o.spec : ["Deployment", "ReplicaSet"].includes(kind) ? o.spec?.template?.spec : null;
+    const podSpec = podSpecOf(kind, o);
     if (podSpec) {
       const vols = new Map();
       for (const v of podSpec.volumes ?? []) {
@@ -280,6 +326,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       if (kind === "ConfigMap") cur.data = o.data ?? {};
       else if (kind === "Secret") cur.data = secretData(o);
       else if (kind === "StorageClass") Object.assign(cur, { provisioner: o.provisioner, reclaimPolicy: o.reclaimPolicy ?? "Delete", volumeBindingMode: o.volumeBindingMode ?? "Immediate", allowVolumeExpansion: !!o.allowVolumeExpansion });
+      else if (kind === "Job") { if (JSON.stringify(o.spec.template?.spec) !== JSON.stringify(cur.spec.template.spec)) return { error: `Job.batch "${cur.metadata.name}" is invalid: spec.template: Invalid value: field is immutable` }; cur.spec = { ...defaults(kind, o.spec), selector: cur.spec.selector, template: cur.spec.template }; }
       else if (o.spec) cur.spec = defaults(kind, o.spec);
       const after = JSON.stringify([cur.spec, cur.metadata.labels ?? {}, cur.metadata.annotations ?? {}, cur.data ?? null]);
       if (before === after) return { action: "unchanged", obj: cur };
@@ -302,8 +349,15 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       if (n.spec.type === "LoadBalancer") n.status = { loadBalancer: { ingress: [{ ip: `172.18.255.${gwIp++}` }] } };
     }
     if (kind === "Pod") n.status = { phase: "Pending", conditions: [] };
+    if (kind === "Job") jobSelector(n);
     save(n);
     return { action: "created", obj: n };
+  }
+  // A Job selects its pods by its uid, as the API server sets it.
+  function jobSelector(j) {
+    const u = j.metadata.uid;
+    j.spec.selector = { matchLabels: { "batch.kubernetes.io/controller-uid": u } };
+    j.spec.template = { ...j.spec.template, metadata: { ...j.spec.template.metadata, labels: { ...j.spec.template.metadata?.labels, "batch.kubernetes.io/controller-uid": u, "batch.kubernetes.io/job-name": j.metadata.name, "controller-uid": u, "job-name": j.metadata.name } } };
   }
   // A Secret's data: base64 strings; stringData (plain text) is folded in.
   function secretData(o) {
@@ -320,6 +374,13 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       s.strategy ??= { type: "RollingUpdate", rollingUpdate: { maxSurge: "25%", maxUnavailable: "25%" } };
       s.revisionHistoryLimit ??= 10;
     }
+    if (kind === "Job") {
+      s.completions ??= 1; s.parallelism ??= 1; s.backoffLimit ??= 6; s.completionMode ??= "NonIndexed";
+    }
+    if (kind === "CronJob") {
+      s.concurrencyPolicy ??= "Allow"; s.suspend ??= false; s.successfulJobsHistoryLimit ??= 3; s.failedJobsHistoryLimit ??= 1;
+    }
+    if (kind === "DaemonSet") s.updateStrategy ??= { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 1, maxSurge: 0 } };
     if (kind === "Service") {
       s.type ??= "ClusterIP";
       s.ports = s.ports.map((p) => ({ protocol: "TCP", ...p, targetPort: p.targetPort ?? p.port }));
@@ -388,6 +449,8 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       const before = rv;
       for (const d of list("Deployment")) syncDeployment(d);
       for (const rs of list("ReplicaSet")) syncReplicaSet(rs);
+      for (const ds of list("DaemonSet")) syncDaemonSet(ds);
+      for (const j of list("Job")) syncJob(j);
       for (const c of list("PersistentVolumeClaim")) bindClaim(c);
       for (const p of list("Pod")) schedule(p);
       for (const p of list("Pod")) if (p.spec.nodeName && !p.metadata.deletionTimestamp && !kubelet.has(p.metadata.uid) && !down.has(p.spec.nodeName)) startPod(p);
@@ -410,6 +473,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       remove(n);
     }
     for (const [u, ks] of kubelet) for (const c of ks.containers) if (c.backoffUntil && t >= c.backoffUntil) { c.backoffUntil = 0; track(runContainer(ks, c)); }
+    for (const ks of kubelet.values()) if (!ks.stopped) for (const c of ks.containers) if (c.probeAt && t >= c.probeAt && !c.probing && c.state.running && c.ct) track(probe(ks, c));
+    for (const cj of list("CronJob")) syncCronJob(cj, t);
+    for (const [u, at] of retryAt) if (t >= at) { retryAt.delete(u); poke(); }
     releaseStorage();
   }, 250);
 
@@ -620,6 +686,126 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     if (JSON.stringify(s) !== JSON.stringify(d.status)) { d.status = s; save(d); }
   }
 
+  // ----------------------------------------------------- daemon sets --
+  // One pod per worker that the pods may run on (nodeSelector, taints).
+  // Its pods tolerate what a node's trouble brings (not-ready, unreachable,
+  // unschedulable), so a cordoned or drained node keeps them.
+  const DS_TOLERATIONS = [NOT_READY, UNREACHABLE].map((key) => ({ key, operator: "Exists", effect: "NoExecute" })).concat([{ key: "node.kubernetes.io/unschedulable", operator: "Exists", effect: "NoSchedule" }]);
+  function syncDaemonSet(ds) {
+    const tmpl = { ...ds.spec.template.spec, tolerations: [...(ds.spec.template.spec.tolerations ?? []), ...DS_TOLERATIONS] };
+    const hashNow = hash(JSON.stringify(ds.spec.template));
+    const fits = (n) => (!tmpl.nodeSelector || matches(tmpl.nodeSelector, n.metadata.labels)) && !(n.spec.taints ?? []).some((x) => (x.effect === "NoSchedule" || x.effect === "NoExecute") && !tolerates({ spec: tmpl }, x));
+    const nodes = WORKERS.map((w) => get("Node", null, w)).filter(fits).map((n) => n.metadata.name);
+    const pods = owned("Pod", ds).filter(live);
+    let unavailable = pods.filter((p) => !isReady(p)).length;
+    for (const n of nodes) {
+      const mine = pods.filter((p) => p.spec.nodeName === n);
+      if (!mine.length) {
+        const p = obj("Pod", `${ds.metadata.name}-${rand(5)}`, ds.metadata.namespace, defaults("Pod", structuredClone(tmpl)));
+        p.spec.nodeName = n;
+        p.metadata.labels = { ...ds.spec.template.metadata?.labels, "controller-revision-hash": hashNow };
+        p.metadata.ownerReferences = ownerRef(ds);
+        p.status = { phase: "Pending", conditions: [{ type: "PodScheduled", status: "True" }] };
+        save(p);
+        event(ds, "Normal", "SuccessfulCreate", `Created pod: ${p.metadata.name}`);
+        continue;
+      }
+      // A rolling update: replace an outdated pod while few enough are down.
+      const old = mine.find((p) => p.metadata.labels?.["controller-revision-hash"] !== hashNow);
+      if (old && unavailable < intOrPct(ds.spec.updateStrategy?.rollingUpdate?.maxUnavailable ?? 1, nodes.length) && ds.spec.updateStrategy?.type !== "OnDelete") {
+        unavailable++;
+        del("Pod", old.metadata.namespace, old.metadata.name);
+        event(ds, "Normal", "SuccessfulDelete", `Deleted pod: ${old.metadata.name}`);
+      }
+    }
+    for (const p of pods.filter((x) => !nodes.includes(x.spec.nodeName))) { del("Pod", p.metadata.namespace, p.metadata.name); event(ds, "Normal", "SuccessfulDelete", `Deleted pod: ${p.metadata.name} (it no longer fits its node)`); }
+    const all = owned("Pod", ds).filter(live);
+    const s = { desiredNumberScheduled: nodes.length, currentNumberScheduled: all.filter((p) => nodes.includes(p.spec.nodeName)).length, numberMisscheduled: all.filter((p) => !nodes.includes(p.spec.nodeName)).length, numberReady: all.filter(isReady).length, updatedNumberScheduled: all.filter((p) => p.metadata.labels?.["controller-revision-hash"] === hashNow).length, numberAvailable: all.filter(isReady).length, observedGeneration: ds.metadata.generation ?? 1 };
+    s.numberUnavailable = Math.max(0, s.desiredNumberScheduled - s.numberAvailable);
+    if (JSON.stringify(s) !== JSON.stringify(ds.status)) { ds.status = s; save(ds); }
+  }
+
+  // -------------------------------------------------------------- jobs --
+  // Run pods to completion: `completions` successes, `parallelism` at a
+  // time; more than `backoffLimit` failures (failed pods, or restarts with
+  // OnFailure) fails the Job. A failed pod is retried after a back-off.
+  function syncJob(j) {
+    const cond = (t) => j.status?.conditions?.some((c) => c.type === t && c.status === "True");
+    const pods = owned("Pod", j);
+    const succeeded = pods.filter((p) => p.status.phase === "Succeeded").length;
+    const failed = pods.filter((p) => p.status.phase === "Failed").length + pods.reduce((a, p) => a + (p.spec.restartPolicy === "OnFailure" ? (p.status.containerStatuses ?? []).reduce((x, c) => x + (c.restartCount ?? 0), 0) : 0), 0);
+    const active = pods.filter((p) => live(p) && !["Succeeded", "Failed"].includes(p.status.phase));
+    const s = { ...(j.status ?? {}) };
+    s.startTime ??= iso(now());
+    if (!cond("Complete") && !cond("Failed")) {
+      if (failed > j.spec.backoffLimit) {
+        s.conditions = [{ type: "FailureTarget", status: "True", reason: "BackoffLimitExceeded", message: "Job has reached the specified backoff limit" }, { type: "Failed", status: "True", reason: "BackoffLimitExceeded", message: "Job has reached the specified backoff limit", lastTransitionTime: iso(now()) }];
+        for (const p of active) del("Pod", p.metadata.namespace, p.metadata.name);
+        event(j, "Warning", "BackoffLimitExceeded", "Job has reached the specified backoff limit", "job-controller");
+      } else if (succeeded >= j.spec.completions) {
+        s.conditions = [{ type: "SuccessCriteriaMet", status: "True", reason: "CompletionsReached", message: "Reached expected number of succeeded pods" }, { type: "Complete", status: "True", reason: "CompletionsReached", message: "Reached expected number of succeeded pods", lastTransitionTime: iso(now()) }];
+        s.completionTime = iso(now());
+        event(j, "Normal", "Completed", "Job completed", "job-controller");
+      } else if (!j.spec.suspend && !retryAt.has(j.metadata.uid)) {
+        const want = Math.min(j.spec.parallelism, j.spec.completions - succeeded) - active.length;
+        // A failure since the last pod: wait before the next (10 s, doubling, in a real cluster; 1 s here).
+        if (want > 0 && failed > (s.failed ?? 0)) retryAt.set(j.metadata.uid, now() + Math.min(8000, 1000 * 2 ** Math.max(0, failed - 1)));
+        else for (let i = 0; i < want; i++) {
+          const p = obj("Pod", `${j.metadata.name}-${rand(5)}`, j.metadata.namespace, defaults("Pod", structuredClone(j.spec.template.spec)));
+          p.metadata.labels = { ...j.spec.template.metadata?.labels };
+          p.metadata.ownerReferences = ownerRef(j);
+          p.status = { phase: "Pending", conditions: [] };
+          save(p);
+          event(j, "Normal", "SuccessfulCreate", `Created pod: ${p.metadata.name}`, "job-controller");
+        }
+      }
+    }
+    const nowActive = owned("Pod", j).filter((p) => live(p) && !["Succeeded", "Failed"].includes(p.status.phase));
+    Object.assign(s, { active: nowActive.length, ready: nowActive.filter(isReady).length, succeeded, failed, terminating: owned("Pod", j).filter((p) => !live(p)).length });
+    if (!s.active) delete s.active;
+    if (JSON.stringify(s) !== JSON.stringify(j.status)) { j.status = s; save(j); }
+  }
+  // CronJobs: a Job at each scheduled minute (UTC), checked every tick.
+  function syncCronJob(cj, t) {
+    const match = cronParse(cj.spec.schedule);
+    if (!match) return;
+    const jobs = owned("Job", cj);
+    const finished = (j) => j.status?.conditions?.find((c) => (c.type === "Complete" || c.type === "Failed") && c.status === "True")?.type;
+    const active = jobs.filter((j) => !finished(j));
+    const minute = Math.floor(t / 60000) * 60000;
+    const last = Date.parse(cj.status?.lastScheduleTime ?? cj.metadata.creationTimestamp);
+    let due = null;
+    for (let m = minute; m > last && m > minute - 100 * 60000; m -= 60000) if (match(new Date(m))) { due = m; break; }
+    const s = { ...(cj.status ?? {}) };
+    const seen = cronSeen.get(cj.metadata.uid) ?? new Set();
+    cronSeen.set(cj.metadata.uid, seen);
+    for (const j of jobs) if (finished(j) && !seen.has(j.metadata.uid)) {
+      event(cj, "Normal", "SawCompletedJob", `Saw completed job: ${j.metadata.name}, condition: ${finished(j)}`, "cronjob-controller");
+      seen.add(j.metadata.uid);
+      if (finished(j) === "Complete") s.lastSuccessfulTime = j.status.completionTime;
+    }
+    if (due !== null && !cj.spec.suspend && (cj.spec.startingDeadlineSeconds == null || t - due <= cj.spec.startingDeadlineSeconds * 1000)) {
+      s.lastScheduleTime = iso(due);
+      if (cj.spec.concurrencyPolicy === "Forbid" && active.length) event(cj, "Normal", "JobAlreadyActive", "Not starting job because prior execution is running and concurrency policy is Forbid", "cronjob-controller");
+      else {
+        if (cj.spec.concurrencyPolicy === "Replace") for (const j of active) { del("Job", j.metadata.namespace, j.metadata.name); event(cj, "Normal", "SuccessfulDelete", `Deleted job ${j.metadata.name}`, "cronjob-controller"); }
+        const name = `${cj.metadata.name}-${Math.floor(due / 60000)}`;
+        if (!get("Job", cj.metadata.namespace, name)) {
+          const r = apply({ apiVersion: "batch/v1", kind: "Job", metadata: { name, namespace: cj.metadata.namespace, labels: cj.spec.jobTemplate.metadata?.labels, annotations: { "cronjob.kubernetes.io/instantiate": "", "batch.kubernetes.io/cronjob-scheduled-timestamp": iso(due) } }, spec: structuredClone(cj.spec.jobTemplate.spec) }, { namespace: cj.metadata.namespace, mode: "create" });
+          if (r.obj) { r.obj.metadata.ownerReferences = ownerRef(cj); save(r.obj); event(cj, "Normal", "SuccessfulCreate", `Created job ${name}`, "cronjob-controller"); }
+        }
+      }
+    }
+    // History limits.
+    for (const [type, keep] of [["Complete", cj.spec.successfulJobsHistoryLimit], ["Failed", cj.spec.failedJobsHistoryLimit]]) {
+      const done = owned("Job", cj).filter((j) => finished(j) === type).sort((a, b) => a.metadata.creationTimestamp.localeCompare(b.metadata.creationTimestamp));
+      for (const j of done.slice(0, Math.max(0, done.length - keep))) { del("Job", j.metadata.namespace, j.metadata.name); event(cj, "Normal", "SuccessfulDelete", `Deleted job ${j.metadata.name}`, "cronjob-controller"); }
+    }
+    s.active = owned("Job", cj).filter((j) => !finished(j)).map((j) => ({ kind: "Job", namespace: j.metadata.namespace, name: j.metadata.name, uid: j.metadata.uid }));
+    if (!s.active.length) delete s.active;
+    if (JSON.stringify(s) !== JSON.stringify(cj.status)) { cj.status = s; save(cj); }
+  }
+
   function syncReplicaSet(rs) {
     const pods = owned("Pod", rs).filter(live);
     const want = rs.spec.replicas ?? 1;
@@ -715,6 +901,13 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
       if (p.spec.nodeSelector && !matches(p.spec.nodeSelector, n.metadata.labels)) return "didn't match Pod's node affinity/selector";
       const taint = (n.spec.taints ?? []).find((x) => (x.effect === "NoSchedule" || x.effect === "NoExecute") && !tolerates(p, x));
       if (taint) return `had untolerated taint {${taint.key}: ${taint.value ?? ""}}`;
+      // Requests must fit what the node has left.
+      const want = podRequests(p.spec);
+      if (want.cpu || want.mem) {
+        const used = list("Pod").filter((x) => x !== p && x.spec.nodeName === n.metadata.name && live(x) && !["Succeeded", "Failed"].includes(x.status.phase)).map((x) => podRequests(x.spec)).reduce((a, b) => ({ cpu: a.cpu + b.cpu, mem: a.mem + b.mem }), { cpu: 0, mem: 0 });
+        if (want.cpu && used.cpu + want.cpu > cpuMilli(n.status.allocatable.cpu)) return "Insufficient cpu";
+        if (want.mem && used.mem + want.mem > quantity(n.status.allocatable.memory)) return "Insufficient memory";
+      }
       if (only && n.metadata.name !== only) return "had volume node affinity conflict";
       return null;
     };
@@ -723,7 +916,7 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     if (!nodes.length) {
       const counts = new Map([["had untolerated taint {node-role.kubernetes.io/control-plane: }", 1]]);
       for (const n of workers) counts.set(whyNot(n), (counts.get(whyNot(n)) ?? 0) + 1);
-      const why = `0/${WORKERS.length + 1} nodes are available: ${[...counts].map(([r, k]) => `${k} node(s) ${r}`).join(", ")}.`;
+      const why = `0/${WORKERS.length + 1} nodes are available: ${[...counts].map(([r, k]) => (r.startsWith("Insufficient") ? `${k} ${r}` : `${k} node(s) ${r}`)).join(", ")}. preemption: 0/${WORKERS.length + 1} nodes are available: ${WORKERS.length + 1} Preemption is not helpful for scheduling.`;
       if (p.status.conditions?.find((c) => c.type === "PodScheduled")?.message !== why) { p.status.conditions = [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: why }]; save(p); event(p, "Warning", "FailedScheduling", why); }
       return;
     }
@@ -913,6 +1106,9 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
         return exited(ks, c, res.code || 1, started);
       }
       c.ready = true;
+      c.fails = { liveness: 0, readiness: 0 };
+      const pr = c.spec.livenessProbe ?? c.spec.readinessProbe;
+      c.probeAt = pr ? now() + 1000 * Math.max(1, pr.initialDelaySeconds ?? 0, c.spec.livenessProbe && c.spec.readinessProbe ? Math.min(c.spec.livenessProbe.periodSeconds ?? 10, c.spec.readinessProbe.periodSeconds ?? 10) : pr.periodSeconds ?? 10) : 0;
       podStatus(ks);
       return;
     }
@@ -925,6 +1121,55 @@ export function makeCluster({ engine, runners, forkRunner = null, now = () => Da
     if (ks.stopped) return;
     addLogs(c, r.stdout); addLogs(c, r.stderr);
     exited(ks, c, r.code, started);
+  }
+  // The kubelet's probes, every periodSeconds: readiness takes a container
+  // out of its Services' endpoints after failureThreshold failures (and puts
+  // it back on a success); liveness restarts it. httpGet runs one request,
+  // exec a command in the container.
+  async function probe(ks, c) {
+    c.probing = true;
+    const p = ks.pod;
+    try {
+      for (const kind of ["liveness", "readiness"]) {
+        const pr = c.spec[kind + "Probe"];
+        if (!pr || ks.stopped || !c.ct) continue;
+        let ok, why;
+        if (pr.exec) {
+          const r = await c.ct.exec(pr.exec.command ?? [], new Uint8Array(), { timeMs: 1000 * (pr.timeoutSeconds ?? 5) });
+          ok = r.code === 0;
+          why = `command ${JSON.stringify((pr.exec.command ?? []).join(" "))} exited with ${r.code}: ${dec.decode(r.stdout).trim() || dec.decode(r.stderr).trim()}`;
+        } else {
+          const port = typeof pr.httpGet.port === "number" ? pr.httpGet.port : (c.spec.ports ?? []).find((x) => x.name === pr.httpGet.port)?.containerPort ?? c.ports[0];
+          const url = `http://${p.status.podIP}:${port}${pr.httpGet.path ?? "/"}`;
+          const res = await cgiRequest(c.ct, c.argv, { method: "GET", url, headers: [["user-agent", "kube-probe/1.34"], ["host", `${p.status.podIP}:${port}`]] }, { serverName: p.status.podIP, serverPort: port, remoteAddr: p.status.hostIP });
+          ok = !res.failed && res.status >= 200 && res.status < 400;
+          why = res.failed ? `Get "${url}": ${dec.decode(res.body).trim()}` : `HTTP probe failed with statuscode: ${res.status}`;
+        }
+        if (ks.stopped) return;
+        const k = kind === "liveness" ? "Liveness" : "Readiness";
+        if (ok) {
+          c.fails[kind] = 0;
+          if (kind === "readiness" && !c.ready) { c.ready = true; podStatus(ks); }
+          continue;
+        }
+        c.fails[kind]++;
+        event(p, "Warning", "Unhealthy", `${k} probe failed: ${why}`);
+        if (c.fails[kind] < (pr.failureThreshold ?? 3)) continue;
+        if (kind === "readiness") { if (c.ready) { c.ready = false; podStatus(ks); } continue; }
+        // Liveness: kill the container; it starts again from its image.
+        event(p, "Normal", "Killing", `Container ${c.spec.name} failed liveness probe, will be restarted`);
+        c.last = { terminated: { exitCode: 137, reason: "Error", startedAt: c.state.running?.startedAt, finishedAt: iso(now()) } };
+        c.restarts++;
+        c.ready = false; c.ct = null; c.probeAt = 0;
+        c.state = { waiting: { reason: "ContainerCreating" } };
+        podStatus(ks);
+        track(runContainer(ks, c));
+        return;
+      }
+    } finally {
+      c.probing = false;
+      if (c.probeAt) c.probeAt = now() + 1000 * Math.min(...["livenessProbe", "readinessProbe"].map((k) => c.spec[k]?.periodSeconds ?? (c.spec[k] ? 10 : Infinity)));
+    }
   }
   function exited(ks, c, code, started) {
     const p = ks.pod;
