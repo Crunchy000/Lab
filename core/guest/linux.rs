@@ -121,7 +121,7 @@ impl Proc {
         let raw = self.fds.vfs.read(&path, 0, st.size as usize).ok_or("unreadable")?;
         let text = core::str::from_utf8(&raw).map_err(|_| "not UTF-8")?;
         let mut env = self.env.clone();
-        let mut n = 0;
+        let mut n: usize = 0;
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with('#') {
@@ -133,10 +133,10 @@ impl Proc {
             }
             env.retain(|e| e.split_once('=').map(|(k, _)| k) != Some(key));
             env.push(String::from(line));
-            n += 1;
+            n = n.saturating_add(1);
         }
         // Each variable is its bytes, a NUL and an 8-byte pointer.
-        let size: usize = env.iter().map(|e| e.len() + 9).sum();
+        let size = env.iter().fold(0usize, |t, e| t.saturating_add(e.len()).saturating_add(9));
         if size > ENV_MAX {
             return Err("the environment would be over its limit (256 KiB)");
         }
