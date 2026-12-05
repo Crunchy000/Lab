@@ -1,7 +1,7 @@
 //! Signed task bundles, from the host side.
 //!
 //!   bundle keygen KEY                 new HSS/LMS release key: KEY (secret, stateful) and KEY.pub (public key, 60 bytes)
-//!   bundle sign KEY ELF OUT [--version N] [--heap-kib K] [--ports A,B,..]
+//!   bundle sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B,..]
 //!   bundle check PUB FILE             run the core's own `admit` on FILE
 //!   bundle update KEY ELF OUT --target P [--version N]
 //!                                     a tenant's program update for its control task
@@ -61,11 +61,13 @@ fn sign_msg(key: &mut SigningKey, msg: &[u8]) -> Vec<u8> {
     sig.as_ref().to_vec()
 }
 
-pub const LIMITS: bundle::Limits = bundle::Limits { max_heap_kib: 64 * 1024, max_payload: 4 << 20, port_lo: 1, port_hi: 65535 };
+pub const LIMITS: bundle::Limits = bundle::Limits { max_heap_kib: 64 * 1024, max_mem_units: 14, max_payload: 4 << 20, port_lo: 1, port_hi: 65535 };
 
 pub struct Manifest {
     pub version: u64,
     pub heap_kib: u32,
+    /// 64 MiB units of memory (0: the core's default of one).
+    pub mem_units: u16,
     pub ports: Vec<u16>,
 }
 
@@ -77,7 +79,7 @@ pub fn unsigned(m: &Manifest, payload: &[u8], sig_len: usize) -> Vec<u8> {
     b.extend_from_slice(&m.version.to_le_bytes());
     b.extend_from_slice(&m.heap_kib.to_le_bytes());
     b.extend_from_slice(&(m.ports.len() as u16).to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&m.mem_units.to_le_bytes());
     b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     b.extend_from_slice(&(sig_len as u32).to_le_bytes());
     for p in &m.ports {
@@ -142,13 +144,14 @@ fn main() {
             let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
             let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
             let elf = fs::read(&a[2]).unwrap_or_else(|e| die(&e.to_string()));
-            let mut m = Manifest { version: 1, heap_kib: 16 * 1024, ports: Vec::new() };
+            let mut m = Manifest { version: 1, heap_kib: 16 * 1024, mem_units: 0, ports: Vec::new() };
             let mut rest = a[4..].iter();
             while let Some(flag) = rest.next() {
                 let v = rest.next().unwrap_or_else(|| die("flag without a value"));
                 match flag.as_str() {
                     "--version" => m.version = v.parse().unwrap_or_else(|_| die("bad --version")),
                     "--heap-kib" => m.heap_kib = v.parse().unwrap_or_else(|_| die("bad --heap-kib")),
+                    "--mem-mib" => m.mem_units = v.parse::<u16>().map(|mib| mib.div_ceil(64)).unwrap_or_else(|_| die("bad --mem-mib")),
                     "--ports" => m.ports = v.split(',').map(|p| p.parse().unwrap_or_else(|_| die("bad --ports"))).collect(),
                     _ => die("unknown flag"),
                 }
@@ -161,7 +164,7 @@ fn main() {
             let pk: [u8; bundle::KEY] = fs::read(&a[1]).ok().and_then(|v| v.try_into().ok()).unwrap_or_else(|| die("public key must be 60 bytes"));
             let b = fs::read(&a[2]).unwrap_or_else(|e| die(&e.to_string()));
             match bundle::admit(&b, &pk, LIMITS) {
-                Ok(ad) => println!("admitted: version {} heap {} KiB ports {:?} payload {} bytes", ad.version, ad.heap_kib, ad.ports, ad.payload_len),
+                Ok(ad) => println!("admitted: version {} heap {} KiB memory {} units ports {:?} payload {} bytes", ad.version, ad.heap_kib, ad.mem_units, ad.ports, ad.payload_len),
                 Err(why) => {
                     println!("refused: {why:?}");
                     exit(1)
@@ -187,7 +190,7 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N]"),
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N]"),
     }
 }
 
@@ -214,7 +217,7 @@ mod tests {
 
     fn sample() -> (Vec<u8>, [u8; bundle::KEY], Vec<u8>) {
         let payload: Vec<u8> = (0..97u8).collect();
-        let (b, pk) = signed(7, &Manifest { version: 42, heap_kib: 2048, ports: vec![80, 443, 8080] }, &payload);
+        let (b, pk) = signed(7, &Manifest { version: 42, heap_kib: 2048, mem_units: 0, ports: vec![80, 443, 8080] }, &payload);
         (b, pk, payload)
     }
 
@@ -281,7 +284,7 @@ mod tests {
     fn a_signature_of_another_bundle_is_refused() {
         // Two bundles of the same shape: the release key's signature of one
         // does not admit the other.
-        let m = |v| Manifest { version: v, heap_kib: 1, ports: vec![] };
+        let m = |v| Manifest { version: v, heap_kib: 1, mem_units: 0, ports: vec![] };
         let (a, pk) = signed(7, &m(1), b"x");
         let (b, _) = signed(7, &m(2), b"x");
         let n = a.len() - 5076;
@@ -294,20 +297,21 @@ mod tests {
     #[test]
     fn signed_but_over_limits_is_refused() {
         let over = [
-            Manifest { version: 1, heap_kib: LIMITS.max_heap_kib + 1, ports: vec![] },
-            Manifest { version: 1, heap_kib: 0, ports: vec![] },
-            Manifest { version: 1, heap_kib: 1, ports: vec![0] },
-            Manifest { version: 1, heap_kib: 1, ports: vec![80, 80] },
-            Manifest { version: 1, heap_kib: 1, ports: vec![443, 80] },
+            Manifest { version: 1, heap_kib: LIMITS.max_heap_kib + 1, mem_units: 0, ports: vec![] },
+            Manifest { version: 1, heap_kib: 0, mem_units: 0, ports: vec![] },
+            Manifest { version: 1, heap_kib: 1, mem_units: LIMITS.max_mem_units + 1, ports: vec![] },
+            Manifest { version: 1, heap_kib: 1, mem_units: 0, ports: vec![0] },
+            Manifest { version: 1, heap_kib: 1, mem_units: 0, ports: vec![80, 80] },
+            Manifest { version: 1, heap_kib: 1, mem_units: 0, ports: vec![443, 80] },
         ];
         for m in over {
             let (b, pk) = signed(7, &m, b"x");
             assert!(matches!(admit(&b, &pk, LIMITS), Err(Reject::OverLimits)), "{:?}", m.ports);
         }
         let ports17: Vec<u16> = (1..=17).collect();
-        let (b, pk) = signed(7, &Manifest { version: 1, heap_kib: 1, ports: ports17 }, b"x");
+        let (b, pk) = signed(7, &Manifest { version: 1, heap_kib: 1, mem_units: 0, ports: ports17 }, b"x");
         assert!(matches!(admit(&b, &pk, LIMITS), Err(Reject::Malformed)));
-        let (b, pk) = signed(7, &Manifest { version: 1, heap_kib: 1, ports: vec![] }, b"");
+        let (b, pk) = signed(7, &Manifest { version: 1, heap_kib: 1, mem_units: 0, ports: vec![] }, b"");
         assert!(matches!(admit(&b, &pk, LIMITS), Err(Reject::OverLimits)));
     }
 

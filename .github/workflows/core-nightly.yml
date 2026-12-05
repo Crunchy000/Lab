@@ -163,6 +163,9 @@ jobs:
       - name: A tenant's processes together stay inside its caps; another tenant keeps its own
         if: ${{ !cancelled() }}
         run: guest/tenants.sh
+      - name: A process gets the memory it asks for, within its tenant's cap and the machine's RAM
+        if: ${{ !cancelled() }}
+        run: guest/memory.sh
       - name: Environment files load; a tenant sees only its own secrets
         if: ${{ !cancelled() }}
         run: guest/secrets.sh

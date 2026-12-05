@@ -71,7 +71,7 @@ impl GuestMem {
             self.pms.clear();
             let mut w = 0u64;
             while w.saturating_mul(WIN) < size as u64 {
-                let pages = ((size as u64).saturating_sub(w.saturating_mul(WIN)) / 4096).min(mmu::PAGES);
+                let pages = ((size as u64).saturating_sub(w.saturating_mul(WIN)) / 4096).min(mmu::UNIT_PAGES);
                 self.pms.push(window_map(pages));
                 w = w.saturating_add(1);
             }
@@ -116,10 +116,10 @@ impl GuestMem {
     }
 }
 
-/// A page map with pages `[0, pages)` read-write (`pages <= PAGES`).
+/// A page map with pages `[0, pages)` read-write (`pages <= UNIT_PAGES`, one unit).
 #[inline(never)]
 fn window_map(pages: u64) -> PageMap {
-    let mut pm = PageMap::new(mmu::APP_PHYS0);
+    let mut pm = PageMap::new(mmu::unit_bases(0, 1));
     pm.set(0, pages, mmu::P_RW);
     pm
 }

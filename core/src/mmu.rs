@@ -4,14 +4,17 @@
 //! `walk` is a model of what the MMU does with a virtual address: read the
 //! level-1 descriptor, follow it to our level-2 table or take it as a 1 GiB
 //! block, inside the app window follow the level-2 table descriptor to one of
-//! the process's 32 level-3 tables, and decode the permission bits.
+//! the process's level-3 tables (32 per 64 MiB unit), and decode the
+//! permission bits.
 //! `isolated` is the policy:
 //!
-//! * everything outside the app window is identity mapped (`pa == va`)
-//! * the app window (`APP_START..APP_END`, the same virtual addresses in
-//!   every process) maps to *that process's own* physical region
-//!   (`pb + (va - APP_START)`), page by page; processes get disjoint regions
-//! * the app (EL0) can read, write or execute **only** inside the app window
+//! * everything outside the process's window is identity mapped (`pa == va`)
+//!   or faults
+//! * the window (`APP_START..win_end(n)` for a process of `n` units, 1 to
+//!   14, starting at the same virtual address in every process) maps unit
+//!   `u` of the window to *that process's own* unit `pbs[u]` of physical
+//!   memory, page by page; processes get disjoint units
+//! * the app (EL0) can read, write or execute **only** inside its window
 //! * no app page is both writable and executable (W^X)
 //! * the app region is never executable by the core (no ret2user)
 //! * device memory (virtio, GIC, UART) is never accessible to the app and never executable
@@ -24,9 +27,9 @@
 //! `lemma_isolated` proves the policy for every one of the 2^32 virtual
 //! addresses; `lemma_page` proves each app page is exactly what the map says
 //! (unmapped pages fault); `lemma_range` lifts that to a whole buffer, which
-//! is what the syscall boundary (`sys.rs`) relies on; `lemma_procs_disjoint`
-//! and `lemma_no_cross_process` prove that tables built for different
-//! processes can never reach each other's memory. The trusted assumption is
+//! is what the syscall boundary (`sys.rs`) relies on; `plan_units`,
+//! `lemma_ranges_apart` and `lemma_no_cross_process` prove that tables built
+//! for different processes can never reach each other's memory. The trusted assumption is
 //! that the hardware walk matches `walk` (Arm ARM D8.3, block, table and page
 //! descriptor formats) and that the core installs exactly these tables where
 //! TTBR0 points (and invalidates the TLB when a page changes).
@@ -36,6 +39,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+
 verus! {
 
 // ---------------------------------------------------------------- layout --
@@ -43,32 +47,55 @@ verus! {
 /// Core region: image, DMA buffers, core heap, staged app image.
 pub const CORE_START: u64 = 0x4000_0000;
 pub const CORE_END: u64 = 0x4800_0000;
-/// App region: the only memory EL0 can touch.
+/// The app window starts here in every process; it is `n` units long for a
+/// process of `n` units (`win_end`), at most up to `APP_END`. The only
+/// memory EL0 can touch.
 pub const APP_START: u64 = 0x4800_0000;
-pub const APP_END: u64 = 0x4c00_0000;
+pub const APP_END: u64 = 0x8000_0000;
 
 /// Level-2 block index (2 MiB each) of the regions inside the 1 GiB at 0x4000_0000.
 pub const CORE_BLOCKS: u64 = 64;  // 0x4000_0000 .. 0x4800_0000
 pub const APP_FIRST: u64 = 64;  // 0x4800_0000
-pub const APP_LAST: u64 = 96;  // 0x4c00_0000 (exclusive)
 
-/// Physical memory of the processes: process `k` owns
-/// `[APP_PHYS0 + k * APP_SIZE, + APP_SIZE)`. Process 0 is where the single
-/// app used to live, so its virtual and physical addresses coincide.
+/// Process memory comes in units of `APP_SIZE` (64 MiB) of physical memory,
+/// each 64 MiB aligned. A process of `n` units sees them one after the other
+/// in its window: unit `u` backs `[APP_START + u * APP_SIZE, + APP_SIZE)`.
+/// The units need not be next to each other in physical memory.
 pub const APP_PHYS0: u64 = 0x4800_0000;
 pub const APP_SIZE: u64 = 0x0400_0000;
+/// The most units one process may have: its window then fills the rest of
+/// the 1 GiB at 0x4000_0000 (896 MiB).
+pub const MAX_UNITS: u64 = 14;
+/// The most units in the machine: every 64 MiB from `APP_PHYS0` up to the
+/// 4 GiB the tables can address (2.875 GiB).
+pub const TOTAL_UNITS: u64 = 46;
 pub const MAX_PROCS: u64 = 16;
 
-/// `pb` is a legal physical base for a process region: 64 MiB aligned, above
-/// the core's memory, and inside the 4 GiB the tables can address.
+/// 4 KiB pages per unit, and the bytes of level-3 tables that hold them
+/// (32 tables of 512 descriptors).
+pub const UNIT_PAGES: u64 = 16384;
+pub const UNIT_L3_TABLES: u64 = 32;
+pub const UNIT_L3_BYTES: u64 = 0x2_0000;
+
+/// `pb` is a legal physical base for a unit: 64 MiB aligned, above the
+/// core's memory, and inside the 4 GiB the tables can address.
 pub open spec fn region_ok(pb: u64) -> bool {
     &&& pb & 0x3ff_ffff == 0
     &&& CORE_END <= pb
     &&& pb + APP_SIZE <= 0x1_0000_0000
 }
 
-/// Physical base of process `k`.
-pub open spec fn proc_pb(k: nat) -> nat { (APP_PHYS0 + k * APP_SIZE) as nat }
+/// Every unit of a process is legal, and it has 1 to `MAX_UNITS` of them.
+pub open spec fn units_ok(pbs: Seq<u64>) -> bool {
+    &&& 1 <= pbs.len() <= MAX_UNITS
+    &&& forall|u: int| 0 <= u < pbs.len() ==> #[trigger] region_ok(pbs[u])
+}
+
+/// Physical base of unit number `u` of the machine.
+pub open spec fn unit_pb(u: nat) -> nat { (APP_PHYS0 + u * APP_SIZE) as nat }
+
+/// The end of the window of a process of `n` units.
+pub open spec fn win_end(n: nat) -> nat { (APP_START + n * APP_SIZE) as nat }
 
 // ----------------------------------------------------- descriptor format --
 
@@ -148,10 +175,6 @@ pub const P_R: u8 = 1;
 pub const P_RW: u8 = 2;
 pub const P_RX: u8 = 3;
 
-/// 4 KiB pages in the app window, and the level-3 tables that hold them.
-pub const PAGES: u64 = 16384;
-pub const L3_TABLES: u64 = 32;
-pub const L3_BYTES: u64 = 0x2_0000;
 
 pub open spec fn valid(d: u64) -> bool { d & 1 == 1 }
 pub open spec fn is_block(d: u64) -> bool { d & 3 == 1 }
@@ -194,10 +217,10 @@ pub open spec fn access(d: u64, pa: u64) -> Access {
 }
 
 /// Level 3: `t` is the address a level-2 table descriptor points at. It must
-/// be one of our 32 level-3 tables (at `l3_addr`, 4 KiB apart), whose
-/// entries are `l3[m * 512 ..]` for table `m`.
+/// be one of our level-3 tables (at `l3_addr`, 4 KiB apart, as many as `l3`
+/// holds), whose entries are `l3[m * 512 ..]` for table `m`.
 pub open spec fn walk3(l3: Seq<u64>, l3_addr: u64, t: u64, va: u64) -> Walk {
-    if l3_addr <= t && t < l3_addr + L3_BYTES && ((t - l3_addr) as u64) & 0xfff == 0 {
+    if l3_addr <= t && t < l3_addr + l3.len() * 8 && ((t - l3_addr) as u64) & 0xfff == 0 {
         let m = ((t - l3_addr) as u64) >> 12u64;
         let f = l3[(m * 512 + ((va >> 12u64) & 0x1ffu64)) as int];
         if !valid(f) {
@@ -235,19 +258,27 @@ pub open spec fn walk(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3
     }
 }
 
+
+/// Anywhere a process window may reach (the largest window).
 pub open spec fn in_app(va: u64) -> bool { APP_START <= va < APP_END }
+/// Inside the window of a process of `n` units.
+pub open spec fn in_win(va: u64, n: nat) -> bool { APP_START <= va && va < win_end(n) }
 pub open spec fn in_core(va: u64) -> bool { CORE_START <= va < CORE_END }
 
-/// The isolation policy for one virtual address.
-pub open spec fn isolated(w: Walk, va: u64, pb: u64) -> bool {
+/// Which unit of the window `va` is in (meaningful for `in_app(va)`).
+pub open spec fn unit_of(va: u64) -> int { (((va - APP_START) as u64) >> 26u64) as int }
+
+/// The isolation policy for one virtual address, for a process whose units
+/// are `pbs`.
+pub open spec fn isolated(w: Walk, va: u64, pbs: Seq<u64>) -> bool {
     match w {
         Walk::Wild => false,
         Walk::Fault => !in_core(va),
         Walk::Map(a) => {
-            &&& in_app(va) ==> a.pa == (pb | (va & 0x3ff_ffffu64))
-            &&& !in_app(va) ==> a.pa == va
-            &&& (a.el0_read || a.el0_write || a.el0_exec) ==> in_app(va) && !a.device
-            &&& in_app(va) ==> !a.el1_exec
+            &&& in_win(va, pbs.len()) ==> a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
+            &&& !in_win(va, pbs.len()) ==> a.pa == va
+            &&& (a.el0_read || a.el0_write || a.el0_exec) ==> in_win(va, pbs.len()) && !a.device
+            &&& in_win(va, pbs.len()) ==> !a.el1_exec
             &&& !(a.el0_write && a.el0_exec)
             &&& a.device ==> !a.el0_exec && !a.el1_exec
         },
@@ -261,26 +292,28 @@ pub open spec fn block_base(j: u64) -> u64 { 0x4000_0000u64 | (j << 21u64) }
 /// Which app page `va` is in (meaningful for `in_app(va)`).
 pub open spec fn page_of(va: u64) -> int { (va >> 12u64) as int - 0x48000 }
 
-/// Physical address of app page `i` of a process whose region starts at `pb`.
-pub open spec fn page_pa(pb: u64, i: u64) -> u64 { pb | (i << 12u64) }
+/// Physical address of app page `i` of a process with units `pbs`: page
+/// `i & 0x3fff` of unit `i >> 14`.
+pub open spec fn page_pa(pbs: Seq<u64>, i: u64) -> u64 { pbs[(i >> 14u64) as int] | ((i & 0x3fffu64) << 12u64) }
 
 /// The level-3 descriptor for app page `i` with permission `p`.
-pub open spec fn pte(pb: u64, i: u64, p: u8) -> u64 {
+pub open spec fn pte(pbs: Seq<u64>, i: u64, p: u8) -> u64 {
     if p == P_R {
-        page_pa(pb, i) | PG_R
+        page_pa(pbs, i) | PG_R
     } else if p == P_RW {
-        page_pa(pb, i) | PG_RW
+        page_pa(pbs, i) | PG_RW
     } else if p == P_RX {
-        page_pa(pb, i) | PG_RX
+        page_pa(pbs, i) | PG_RX
     } else {
         0
     }
 }
 
-/// What `build` puts in level-2 entry `j`: a table pointer to level-3 table
-/// `j - APP_FIRST` in the app window, a block in the core region, else nothing.
-pub open spec fn l2_entry(l3_addr: u64, j: u64) -> u64 {
-    if APP_FIRST <= j < APP_LAST {
+/// What `build` puts in level-2 entry `j` for a window of `n` units: a
+/// table pointer to level-3 table `j - APP_FIRST` inside the window, a
+/// block in the core region, else nothing.
+pub open spec fn l2_entry(l3_addr: u64, j: u64, n: nat) -> u64 {
+    if APP_FIRST <= j < APP_FIRST + n * UNIT_L3_TABLES {
         (l3_addr + ((j - APP_FIRST) as u64) * 4096) as u64 | 3
     } else if j < CORE_BLOCKS {
         block_base(j) | CORE_FLAGS
@@ -295,33 +328,36 @@ pub open spec fn tables_ok(
     l2_addr: u64,
     l3: Seq<u64>,
     l3_addr: u64,
-    pb: u64,
+    pbs: Seq<u64>,
     perm: Seq<u8>,
 ) -> bool {
+    &&& units_ok(pbs)
     &&& l1.len() == 4
     &&& l2.len() == 512
-    &&& l3.len() == PAGES
-    &&& perm.len() == PAGES
+    &&& l3.len() == pbs.len() * UNIT_PAGES
+    &&& perm.len() == pbs.len() * UNIT_PAGES
     &&& l2_addr & 0xfff == 0
     &&& l2_addr < 0x1_0000_0000
     &&& l3_addr & 0xfff == 0
-    &&& l3_addr + L3_BYTES <= 0x1_0000_0000
+    &&& l3_addr + pbs.len() * UNIT_L3_BYTES <= 0x1_0000_0000
     &&& l1[0] == DEV_BLOCK
     &&& l1[1] == l2_addr | 3
     &&& l1[2] == 0
     &&& l1[3] == 0
-    &&& forall|j: int| 0 <= j < 512 ==> #[trigger] l2[j] == l2_entry(l3_addr, j as u64)
-    &&& forall|i: int| 0 <= i < PAGES ==> #[trigger] l3[i] == pte(pb, i as u64, perm[i])
+    &&& forall|j: int| 0 <= j < 512 ==> #[trigger] l2[j] == l2_entry(l3_addr, j as u64, pbs.len())
+    &&& forall|i: int| 0 <= i < l3.len() ==> #[trigger] l3[i] == pte(pbs, i as u64, perm[i])
 }
 
 /// Build the level-1 table (4 entries) and the level-2 table (512 entries)
-/// that the core installs at `l2_addr`; level 3 comes from the `PageMap`.
-pub fn build(l2_addr: u64, l3_addr: u64) -> (r: (Vec<u64>, Vec<u64>))
+/// that the core installs at `l2_addr`, for a window of `n` units whose
+/// level-3 tables are at `l3_addr`; level 3 comes from the `PageMap`.
+pub fn build(l2_addr: u64, l3_addr: u64, n: u64) -> (r: (Vec<u64>, Vec<u64>))
     requires
         l2_addr & 0xfff == 0,
         l2_addr < 0x1_0000_0000,
         l3_addr & 0xfff == 0,
-        l3_addr + L3_BYTES <= 0x1_0000_0000,
+        1 <= n <= MAX_UNITS,
+        l3_addr + n * UNIT_L3_BYTES <= 0x1_0000_0000,
     ensures
         r.0@.len() == 4,
         r.1@.len() == 512,
@@ -329,19 +365,28 @@ pub fn build(l2_addr: u64, l3_addr: u64) -> (r: (Vec<u64>, Vec<u64>))
         r.0@[1] == l2_addr | 3,
         r.0@[2] == 0,
         r.0@[3] == 0,
-        forall|j: int| 0 <= j < 512 ==> #[trigger] r.1@[j] == l2_entry(l3_addr, j as u64),
+        forall|j: int| 0 <= j < 512 ==> #[trigger] r.1@[j] == l2_entry(l3_addr, j as u64, n as nat),
 {
     let mut l2: Vec<u64> = Vec::new();
     let mut j: u64 = 0;
+    let last = APP_FIRST + n * UNIT_L3_TABLES;
     while j < 512
         invariant
             j <= 512,
             l2@.len() == j,
-            l3_addr + L3_BYTES <= 0x1_0000_0000,
-            forall|k: int| 0 <= k < j ==> #[trigger] l2@[k] == l2_entry(l3_addr, k as u64),
+            1 <= n <= MAX_UNITS,
+            last == APP_FIRST + n * UNIT_L3_TABLES,
+            l3_addr + n * UNIT_L3_BYTES <= 0x1_0000_0000,
+            forall|k: int| 0 <= k < j ==> #[trigger] l2@[k] == l2_entry(l3_addr, k as u64, n as nat),
         decreases 512 - j,
     {
-        let e = if APP_FIRST <= j && j < APP_LAST {
+        let e = if APP_FIRST <= j && j < last {
+            proof {
+                assert((j - APP_FIRST) * 4096 < n * UNIT_L3_BYTES) by (nonlinear_arith)
+                    requires
+                        j - APP_FIRST < n * 32,
+                ;
+            }
             (l3_addr + (j - APP_FIRST) * 4096) | 3
         } else if j < CORE_BLOCKS {
             (0x4000_0000u64 | (j << 21u64)) | CORE_FLAGS
@@ -362,9 +407,9 @@ pub fn build(l2_addr: u64, l3_addr: u64) -> (r: (Vec<u64>, Vec<u64>))
 // ------------------------------------------------------------- page map --
 
 /// The app window of one process, page by page, with the level-3
-/// descriptors that say the same thing.
+/// descriptors that say the same thing, and the units behind it.
 pub struct PageMap {
-    pub pb: u64,
+    pub pbs: Vec<u64>,
     pub perm: Vec<u8>,
     pub l3: Vec<u64>,
 }
@@ -381,52 +426,88 @@ pub open spec fn pages_ok(perm: Seq<u8>, addr: u64, len: u64, write: bool) -> bo
 
 impl PageMap {
     pub open spec fn wf(self) -> bool {
-        &&& region_ok(self.pb)
-        &&& self.perm@.len() == PAGES
-        &&& self.l3@.len() == PAGES
-        &&& forall|i: int| 0 <= i < PAGES ==> #[trigger] self.perm@[i] <= P_RX
-        &&& forall|i: int| 0 <= i < PAGES ==> #[trigger] self.l3@[i] == pte(self.pb, i as u64, self.perm@[i])
+        &&& units_ok(self.pbs@)
+        &&& self.perm@.len() == self.pbs@.len() * UNIT_PAGES
+        &&& self.l3@.len() == self.pbs@.len() * UNIT_PAGES
+        &&& forall|i: int| 0 <= i < self.perm@.len() ==> #[trigger] self.perm@[i] <= P_RX
+        &&& forall|i: int| 0 <= i < self.l3@.len() ==> #[trigger] self.l3@[i] == pte(self.pbs@, i as u64, self.perm@[i])
     }
 
-    /// Process region `pb`, nothing mapped.
-    pub fn new(pb: u64) -> (m: PageMap)
+    /// Pages in the window.
+    pub open spec fn pages(self) -> nat { (self.pbs@.len() * UNIT_PAGES) as nat }
+
+    /// The end of the window.
+    pub open spec fn end(self) -> nat { win_end(self.pbs@.len()) }
+
+    /// A process whose units are `pbs`, nothing mapped.
+    pub fn new(pbs: Vec<u64>) -> (m: PageMap)
         requires
-            region_ok(pb),
+            units_ok(pbs@),
         ensures
             m.wf(),
-            m.pb == pb,
-            forall|i: int| 0 <= i < PAGES ==> #[trigger] m.perm@[i] == P_NONE,
+            m.pbs@ == pbs@,
+            forall|i: int| 0 <= i < m.pages() ==> #[trigger] m.perm@[i] == P_NONE,
     {
+        let total = pbs.len() as u64 * UNIT_PAGES;
         let mut perm: Vec<u8> = Vec::new();
         let mut l3: Vec<u64> = Vec::new();
         let mut i: u64 = 0;
-        while i < PAGES
+        while i < total
             invariant
-                i <= PAGES,
+                i <= total,
+                total == pbs@.len() * UNIT_PAGES,
                 perm@.len() == i,
                 l3@.len() == i,
                 forall|k: int| 0 <= k < i ==> #[trigger] perm@[k] == P_NONE,
-                forall|k: int| 0 <= k < i ==> #[trigger] l3@[k] == pte(pb, k as u64, perm@[k]),
-            decreases PAGES - i,
+                forall|k: int| 0 <= k < i ==> #[trigger] l3@[k] == pte(pbs@, k as u64, perm@[k]),
+            decreases total - i,
         {
             perm.push(P_NONE);
             l3.push(0);
             i = i + 1;
         }
-        PageMap { pb, perm, l3 }
+        PageMap { pbs, perm, l3 }
+    }
+
+    /// Pages in the window.
+    pub fn n_pages(&self) -> (r: u64)
+        requires
+            self.wf(),
+        ensures
+            r == self.pages(),
+    {
+        self.pbs.len() as u64 * UNIT_PAGES
+    }
+
+    /// The end of the window.
+    pub fn window_end(&self) -> (r: u64)
+        requires
+            self.wf(),
+        ensures
+            r == self.end(),
+            r <= APP_END,
+    {
+        APP_START + self.pbs.len() as u64 * APP_SIZE
     }
 
     /// The descriptor for page `i` with permission `p`.
-    pub fn pte_of(pb: u64, i: u64, p: u8) -> (r: u64)
+    pub fn pte_of(pbs: &Vec<u64>, i: u64, p: u8) -> (r: u64)
+        requires
+            units_ok(pbs@),
+            i < pbs@.len() * UNIT_PAGES,
         ensures
-            r == pte(pb, i, p),
+            r == pte(pbs@, i, p),
     {
+        proof {
+            lemma_unit_index(i, pbs@.len());
+        }
+        let a = pbs[(i >> 14u64) as usize] | ((i & 0x3fffu64) << 12u64);
         if p == P_R {
-            pb | (i << 12u64) | PG_R
+            a | PG_R
         } else if p == P_RW {
-            pb | (i << 12u64) | PG_RW
+            a | PG_RW
         } else if p == P_RX {
-            pb | (i << 12u64) | PG_RX
+            a | PG_RX
         } else {
             0
         }
@@ -438,26 +519,26 @@ impl PageMap {
     pub fn set(&mut self, lo: u64, hi: u64, p: u8)
         requires
             old(self).wf(),
-            lo <= hi <= PAGES,
+            lo <= hi <= old(self).pages(),
             p <= P_RX,
         ensures
             final(self).wf(),
-            final(self).pb == old(self).pb,
+            final(self).pbs@ == old(self).pbs@,
             forall|i: int| lo <= i < hi ==> #[trigger] final(self).perm@[i] == p,
-            forall|i: int| 0 <= i < PAGES && !(lo <= i < hi) ==> #[trigger] final(self).perm@[i] == old(self).perm@[i],
+            forall|i: int| 0 <= i < old(self).pages() && !(lo <= i < hi) ==> #[trigger] final(self).perm@[i] == old(self).perm@[i],
     {
         let mut i = lo;
         while i < hi
             invariant
-                lo <= i <= hi <= PAGES,
+                lo <= i <= hi <= old(self).pages(),
                 p <= P_RX,
                 self.wf(),
-                self.pb == old(self).pb,
+                self.pbs@ == old(self).pbs@,
                 forall|k: int| lo <= k < i ==> #[trigger] self.perm@[k] == p,
-                forall|k: int| 0 <= k < PAGES && !(lo <= k < i) ==> #[trigger] self.perm@[k] == old(self).perm@[k],
+                forall|k: int| 0 <= k < old(self).pages() && !(lo <= k < i) ==> #[trigger] self.perm@[k] == old(self).perm@[k],
             decreases hi - i,
         {
-            let e = PageMap::pte_of(self.pb, i, p);
+            let e = PageMap::pte_of(&self.pbs, i, p);
             self.perm.set(i as usize, p);
             self.l3.set(i as usize, e);
             i = i + 1;
@@ -468,7 +549,7 @@ impl PageMap {
     pub fn get(&self, i: u64) -> (r: u8)
         requires
             self.wf(),
-            i < PAGES,
+            i < self.pages(),
         ensures
             r == self.perm@[i as int],
     {
@@ -481,16 +562,17 @@ impl PageMap {
         requires
             self.wf(),
         ensures
-            r == (APP_START <= addr && addr + len <= APP_END && pages_ok(self.perm@, addr, len, write)),
+            r == (APP_START <= addr && addr + len <= self.end() && pages_ok(self.perm@, addr, len, write)),
     {
-        if !(addr >= APP_START && len <= APP_END - APP_START && addr <= APP_END - len) {
+        let end = self.window_end();
+        if !(addr >= APP_START && len <= end - APP_START && addr <= end - len) {
             return false;
         }
         if len == 0 {
             return true;
         }
         proof {
-            lemma_pages_in_window(addr, len);
+            lemma_pages_in_window(addr, len, self.pbs@.len());
         }
         let first = (addr >> 12u64) - 0x48000;
         let last = ((addr + len - 1) >> 12u64) - 0x48000;
@@ -498,10 +580,10 @@ impl PageMap {
         while i <= last
             invariant
                 first <= i,
-                last < PAGES,
+                last < self.pages(),
                 len > 0,
                 APP_START <= addr,
-                addr + len <= APP_END,
+                addr + len <= self.end(),
                 first == page_of(addr),
                 last == page_of((addr + len - 1) as u64),
                 self.wf(),
@@ -564,46 +646,6 @@ proof fn lemma_table(a: u64)
     ;
 }
 
-/// Inside the 1 GiB at 0x4000_0000: the level-2 index of `va`, and which
-/// region `va` is in, in terms of that index.
-proof fn lemma_index(va: u64)
-    requires
-        va >> 30u64 == 1,
-    ensures
-        ((va >> 21u64) & 0x1ffu64) < 512,
-        block_base((va >> 21u64) & 0x1ffu64) | (va & 0x1f_ffffu64) == va,
-        block_base((va >> 21u64) & 0x1ffu64) & 0x1f_ffff == 0,
-        block_base((va >> 21u64) & 0x1ffu64) < 0x1_0000_0000,
-        in_app(va) <==> (APP_FIRST <= ((va >> 21u64) & 0x1ffu64) < APP_LAST),
-        in_core(va) <==> ((va >> 21u64) & 0x1ffu64) < CORE_BLOCKS,
-{
-    let j = (va >> 21u64) & 0x1ffu64;
-    assert(j < 512) by (bit_vector)
-        requires
-            j == (va >> 21u64) & 0x1ffu64,
-    ;
-    assert((0x4000_0000u64 | (j << 21u64)) | (va & 0x1f_ffffu64) == va) by (bit_vector)
-        requires
-            j == (va >> 21u64) & 0x1ffu64,
-            va >> 30u64 == 1,
-    ;
-    assert((0x4000_0000u64 | (j << 21u64)) & 0x1f_ffff == 0 && (0x4000_0000u64 | (j << 21u64))
-        < 0x1_0000_0000) by (bit_vector)
-        requires
-            j < 512,
-    ;
-    assert((0x4800_0000u64 <= va && va < 0x4c00_0000u64) <==> (64 <= j && j < 96)) by (bit_vector)
-        requires
-            j == (va >> 21u64) & 0x1ffu64,
-            va >> 30u64 == 1,
-    ;
-    assert((0x4000_0000u64 <= va && va < 0x4800_0000u64) <==> j < 64) by (bit_vector)
-        requires
-            j == (va >> 21u64) & 0x1ffu64,
-            va >> 30u64 == 1,
-    ;
-}
-
 proof fn lemma_core_block(b: u64)
     requires
         b & 0x1f_ffff == 0,
@@ -626,101 +668,193 @@ proof fn lemma_core_block(b: u64)
 }
 
 
+/// Page `i` of a window of `n` units is in unit `i >> 14 < n`.
+proof fn lemma_unit_index(i: u64, n: nat)
+    requires
+        i < n * UNIT_PAGES,
+        n <= MAX_UNITS,
+    ensures
+        (i >> 14u64) < n,
+{
+    let x = i >> 14u64;
+    assert(x * 16384 <= i) by (bit_vector)
+        requires
+            x == i >> 14u64,
+    ;
+}
+
+/// Inside the 1 GiB at 0x4000_0000: the level-2 index of `va`, and which
+/// region `va` is in, in terms of that index.
+proof fn lemma_index(va: u64, n: nat)
+    requires
+        va >> 30u64 == 1,
+        n <= MAX_UNITS,
+    ensures
+        ((va >> 21u64) & 0x1ffu64) < 512,
+        block_base((va >> 21u64) & 0x1ffu64) | (va & 0x1f_ffffu64) == va,
+        block_base((va >> 21u64) & 0x1ffu64) & 0x1f_ffff == 0,
+        block_base((va >> 21u64) & 0x1ffu64) < 0x1_0000_0000,
+        in_app(va) <==> APP_FIRST <= ((va >> 21u64) & 0x1ffu64),
+        in_win(va, n) <==> (APP_FIRST <= ((va >> 21u64) & 0x1ffu64) < APP_FIRST + n * UNIT_L3_TABLES),
+        in_core(va) <==> ((va >> 21u64) & 0x1ffu64) < CORE_BLOCKS,
+{
+    let j = (va >> 21u64) & 0x1ffu64;
+    assert(j < 512) by (bit_vector)
+        requires
+            j == (va >> 21u64) & 0x1ffu64,
+    ;
+    assert((0x4000_0000u64 | (j << 21u64)) | (va & 0x1f_ffffu64) == va) by (bit_vector)
+        requires
+            j == (va >> 21u64) & 0x1ffu64,
+            va >> 30u64 == 1,
+    ;
+    assert((0x4000_0000u64 | (j << 21u64)) & 0x1f_ffff == 0 && (0x4000_0000u64 | (j << 21u64))
+        < 0x1_0000_0000) by (bit_vector)
+        requires
+            j < 512,
+    ;
+    assert(j * 0x20_0000 + 0x4000_0000 <= va && va < j * 0x20_0000 + 0x4020_0000) by (bit_vector)
+        requires
+            j == (va >> 21u64) & 0x1ffu64,
+            va >> 30u64 == 1,
+    ;
+    assert(va < 0x8000_0000u64) by (bit_vector)
+        requires
+            va >> 30u64 == 1,
+    ;
+}
+
+/// Where an address inside a window of `n` units lies: its page, and the
+/// unit and the page of that unit it is in.
+proof fn lemma_win_page(va: u64, n: nat)
+    requires
+        in_win(va, n),
+        n <= MAX_UNITS,
+    ensures
+        va >> 30u64 == 1,
+        in_app(va),
+        0 <= page_of(va) < n * UNIT_PAGES,
+        0 <= unit_of(va) < n,
+        (page_of(va) as u64) >> 14u64 == unit_of(va) as u64,
+        (page_of(va) as u64) & 0x3fffu64 == (va >> 12u64) & 0x3fffu64,
+{
+    assert(va < 0x8000_0000u64);
+    assert(va >> 30u64 == 1 && (va >> 12u64) >= 0x48000u64) by (bit_vector)
+        requires
+            0x4800_0000u64 <= va && va < 0x8000_0000u64,
+    ;
+    let x = va >> 12u64;
+    assert(x * 4096 <= va) by (bit_vector)
+        requires
+            x == va >> 12u64,
+    ;
+    let i = (x - 0x48000u64) as u64;
+    let u = ((va - APP_START) as u64) >> 26u64;
+    assert(u * 0x400_0000 <= va - 0x4800_0000u64 && i >> 14u64 == u && i & 0x3fffu64 == x & 0x3fffu64)
+        by (bit_vector)
+        requires
+            x == va >> 12u64,
+            i == x - 0x48000u64,
+            u == ((va - 0x4800_0000u64) as u64) >> 26u64,
+            0x4800_0000u64 <= va && va < 0x8000_0000u64,
+    ;
+}
+
 /// The pages a non-empty buffer inside the window touches are app pages.
-proof fn lemma_pages_in_window(addr: u64, len: u64)
+proof fn lemma_pages_in_window(addr: u64, len: u64, n: nat)
     requires
         APP_START <= addr,
-        addr + len <= APP_END,
+        addr + len <= win_end(n),
         len > 0,
+        n <= MAX_UNITS,
     ensures
         (addr >> 12u64) >= 0x48000,
         ((addr + len - 1) as u64 >> 12u64) >= (addr >> 12u64),
         page_of(addr) == (addr >> 12u64) - 0x48000,
         page_of((addr + len - 1) as u64) == (((addr + len - 1) as u64) >> 12u64) - 0x48000,
-        page_of((addr + len - 1) as u64) < PAGES,
+        page_of((addr + len - 1) as u64) < n * UNIT_PAGES,
 {
     let e = (addr + len - 1) as u64;
-    assert((addr >> 12u64) >= 0x48000 && (e >> 12u64) >= (addr >> 12u64) && (e >> 12u64) < 0x4c000)
+    lemma_win_page(e, n);
+    assert((addr >> 12u64) >= 0x48000 && (e >> 12u64) >= (addr >> 12u64))
         by (bit_vector)
         requires
             0x4800_0000u64 <= addr,
             addr <= e,
-            e < 0x4c00_0000u64,
     ;
 }
 
-/// Index arithmetic for an app address: its level-2 entry is a table pointer
-/// to level-3 table `m`, and the level-3 entry the walk reads is page `page_of(va)`.
-proof fn lemma_app_index(l3_addr: u64, va: u64)
+/// Index arithmetic for an address in the window: its level-2 entry is a
+/// table pointer to level-3 table `m`, and the level-3 entry the walk reads
+/// is page `page_of(va)`.
+proof fn lemma_app_index(l3_addr: u64, va: u64, n: nat)
     requires
         l3_addr & 0xfff == 0,
-        l3_addr + L3_BYTES <= 0x1_0000_0000,
-        in_app(va),
+        1 <= n <= MAX_UNITS,
+        l3_addr + n * UNIT_L3_BYTES <= 0x1_0000_0000,
+        in_win(va, n),
     ensures
         va >> 30u64 == 1,
-        APP_FIRST <= ((va >> 21u64) & 0x1ffu64) < APP_LAST,
+        APP_FIRST <= ((va >> 21u64) & 0x1ffu64) < APP_FIRST + n * UNIT_L3_TABLES,
         ({
             let j = (va >> 21u64) & 0x1ffu64;
             let t = (l3_addr + ((j - APP_FIRST) as u64) * 4096) as u64;
             &&& (t | 3) & 1 == 1
             &&& (t | 3) & 3 == 3
             &&& (t | 3) & TBL == t
-            &&& l3_addr <= t < l3_addr + L3_BYTES
+            &&& l3_addr <= t < l3_addr + (n * UNIT_PAGES) * 8
             &&& ((t - l3_addr) as u64) & 0xfff == 0
             &&& ((((t - l3_addr) as u64) >> 12u64) * 512 + ((va >> 12u64) & 0x1ffu64)) as int == page_of(va)
         }),
-        0 <= page_of(va) < PAGES,
+        0 <= page_of(va) < n * UNIT_PAGES,
 {
+    lemma_win_page(va, n);
+    lemma_index(va, n);
     let j = (va >> 21u64) & 0x1ffu64;
-    assert(va >> 30u64 == 1 && 64 <= j && j < 96) by (bit_vector)
-        requires
-            j == (va >> 21u64) & 0x1ffu64,
-            0x4800_0000u64 <= va && va < 0x4c00_0000u64,
-    ;
     let m = (j - 64) as u64;
     let t = (l3_addr + m * 4096) as u64;
-    assert(m < 32);
+    assert(m < 448);
     assert(m * 4096 == m << 12u64) by (bit_vector)
         requires
-            m < 32,
+            m < 448,
     ;
     assert((t | 3) & 1 == 1 && (t | 3) & 3 == 3 && (t | 3) & 0x0000_ffff_ffff_f000u64 == t
-        && l3_addr <= t && t < l3_addr + 0x2_0000u64 && ((t - l3_addr) as u64) & 0xfff == 0
+        && l3_addr <= t && ((t - l3_addr) as u64) & 0xfff == 0
         && ((t - l3_addr) as u64) >> 12u64 == m) by (bit_vector)
         requires
             t == l3_addr + (m << 12u64),
-            m < 32,
+            m < 448,
             l3_addr & 0xfff == 0,
-            l3_addr + 0x2_0000u64 <= 0x1_0000_0000u64,
+            l3_addr < 0x1_0000_0000u64,
     ;
-    assert((m << 9u64) + ((va >> 12u64) & 0x1ffu64) == (va >> 12u64) - 0x48000u64
-        && (va >> 12u64) >= 0x48000u64 && (va >> 12u64) - 0x48000u64 < 16384) by (bit_vector)
+    assert((m << 9u64) + ((va >> 12u64) & 0x1ffu64) == (va >> 12u64) - 0x48000u64) by (bit_vector)
         requires
             j == (va >> 21u64) & 0x1ffu64,
             m == j - 64,
-            0x4800_0000u64 <= va && va < 0x4c00_0000u64,
+            0x4800_0000u64 <= va && va < 0x8000_0000u64,
     ;
     assert(m * 512 == m << 9u64) by (bit_vector)
         requires
-            m < 32,
+            m < 448,
     ;
 }
 
 /// An app page's descriptor: where it points and which bits it has.
-proof fn lemma_pte(pb: u64, va: u64, p: u8)
+proof fn lemma_pte(pbs: Seq<u64>, va: u64, p: u8)
     requires
-        region_ok(pb),
-        in_app(va),
+        units_ok(pbs),
+        in_win(va, pbs.len()),
         p <= P_RX,
     ensures
-        0 <= page_of(va) < PAGES,
+        0 <= page_of(va) < pbs.len() * UNIT_PAGES,
+        0 <= unit_of(va) < pbs.len(),
         ({
-            let f = pte(pb, page_of(va) as u64, p);
+            let f = pte(pbs, page_of(va) as u64, p);
             &&& (p == P_NONE) ==> f & 1 == 0
             &&& (p != P_NONE) ==> {
                 &&& f & 1 == 1
                 &&& f & 3 == 3
-                &&& (f & TBL) | (va & 0xfffu64) == (pb | (va & 0x3ff_ffffu64))
+                &&& (f & TBL) | (va & 0xfffu64) == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
                 &&& f & 0x40 == 0x40
                 &&& f & 0x1c != 0
                 &&& f & 0x0020_0000_0000_0000 != 0
@@ -728,22 +862,21 @@ proof fn lemma_pte(pb: u64, va: u64, p: u8)
                 &&& (f & 0x0040_0000_0000_0000 != 0) == (p != P_RX)
             }
         }),
-        pb <= (pb | (va & 0x3ff_ffffu64)) < pb + APP_SIZE,
+        pbs[unit_of(va)] <= (pbs[unit_of(va)] | (va & 0x3ff_ffffu64)) < pbs[unit_of(va)] + APP_SIZE,
 {
-    let i = ((va >> 12u64) - 0x48000u64) as u64;
-    assert((va >> 12u64) >= 0x48000u64 && (va >> 12u64) - 0x48000u64 < 16384) by (bit_vector)
-        requires
-            0x4800_0000u64 <= va && va < 0x4c00_0000u64,
-    ;
-    assert(page_of(va) as u64 == i);
-    let a = pb | (i << 12u64);
+    lemma_win_page(va, pbs.len());
+    let i = page_of(va) as u64;
+    let pb = pbs[unit_of(va)];
+    assert(region_ok(pb));
+    let l = i & 0x3fffu64;
+    let a = pb | (l << 12u64);
+    assert(page_pa(pbs, i) == a);
     assert(a & 0xfff == 0 && a < 0x1_0000_0000u64 && a | (va & 0xfffu64) == (pb | (va & 0x3ff_ffffu64))
         && pb <= (pb | (va & 0x3ff_ffffu64)) && (pb | (va & 0x3ff_ffffu64)) < pb + 0x0400_0000u64)
         by (bit_vector)
         requires
-            a == pb | (i << 12u64),
-            i == (va >> 12u64) - 0x48000u64,
-            0x4800_0000u64 <= va && va < 0x4c00_0000u64,
+            a == pb | (l << 12u64),
+            l == (va >> 12u64) & 0x3fffu64,
             pb & 0x3ff_ffff == 0,
             pb + 0x0400_0000u64 <= 0x1_0000_0000u64,
     ;
@@ -772,19 +905,19 @@ proof fn lemma_pte(pb: u64, va: u64, p: u8)
 }
 
 /// **Each app page is exactly what the page map says**: unmapped pages
-/// fault; mapped pages land on that page of the process's own region with
+/// fault; mapped pages land on that page of the process's own unit with
 /// the map's permissions, never writable and executable at once.
-pub proof fn lemma_page(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pb: u64, perm: Seq<u8>, va: u64)
+pub proof fn lemma_page(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, perm: Seq<u8>, va: u64)
     requires
-        tables_ok(l1, l2, l2_addr, l3, l3_addr, pb, perm),
-        region_ok(pb),
-        forall|i: int| 0 <= i < PAGES ==> #[trigger] perm[i] <= P_RX,
-        in_app(va),
+        tables_ok(l1, l2, l2_addr, l3, l3_addr, pbs, perm),
+        forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX,
+        in_win(va, pbs.len()),
     ensures
-        0 <= page_of(va) < PAGES,
+        0 <= page_of(va) < pbs.len() * UNIT_PAGES,
+        0 <= unit_of(va) < pbs.len(),
         perm[page_of(va)] == P_NONE ==> walk(l1, l2, l2_addr, l3, l3_addr, va) is Fault,
         perm[page_of(va)] != P_NONE ==> (walk(l1, l2, l2_addr, l3, l3_addr, va) matches Walk::Map(a) && {
-            &&& a.pa == (pb | (va & 0x3ff_ffffu64))
+            &&& a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
             &&& a.el0_read
             &&& a.el0_write == (perm[page_of(va)] == P_RW)
             &&& a.el0_exec == (perm[page_of(va)] == P_RX)
@@ -792,25 +925,24 @@ pub proof fn lemma_page(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, 
             &&& !a.device
         }),
 {
-    lemma_app_index(l3_addr, va);
+    lemma_app_index(l3_addr, va, pbs.len());
     lemma_table(l2_addr);
     let j = (va >> 21u64) & 0x1ffu64;
-    assert(l2[j as int] == l2_entry(l3_addr, j));
+    assert(l2[j as int] == l2_entry(l3_addr, j, pbs.len()));
     let i = page_of(va);
-    assert(l3[i] == pte(pb, i as u64, perm[i]));
-    lemma_pte(pb, va, perm[i]);
+    assert(l3[i] == pte(pbs, i as u64, perm[i]));
+    lemma_pte(pbs, va, perm[i]);
 }
 
 /// **The isolation theorem**: with these tables, every one of the 2^32
 /// virtual addresses satisfies the policy, whatever the page map says.
-pub proof fn lemma_isolated(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pb: u64, perm: Seq<u8>, va: u64)
+pub proof fn lemma_isolated(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, perm: Seq<u8>, va: u64)
     requires
-        tables_ok(l1, l2, l2_addr, l3, l3_addr, pb, perm),
-        region_ok(pb),
-        forall|i: int| 0 <= i < PAGES ==> #[trigger] perm[i] <= P_RX,
+        tables_ok(l1, l2, l2_addr, l3, l3_addr, pbs, perm),
+        forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX,
         va < 0x1_0000_0000,
     ensures
-        isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pb),
+        isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pbs),
 {
     let i = va >> 30u64;
     assert(i < 4) by (bit_vector)
@@ -818,17 +950,18 @@ pub proof fn lemma_isolated(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u6
             i == va >> 30u64,
             va < 0x1_0000_0000,
     ;
-    if in_app(va) {
-        lemma_page(l1, l2, l2_addr, l3, l3_addr, pb, perm, va);
+    if in_win(va, pbs.len()) {
+        lemma_page(l1, l2, l2_addr, l3, l3_addr, pbs, perm, va);
         assert(!in_core(va));
     } else if i == 0 {
         lemma_dev(va);
+        assert(!in_win(va, pbs.len()));
     } else if i == 1 {
         lemma_table(l2_addr);
-        lemma_index(va);
+        lemma_index(va, pbs.len());
         let j = (va >> 21u64) & 0x1ffu64;
         let b = block_base(j);
-        assert(l2[j as int] == l2_entry(l3_addr, j));
+        assert(l2[j as int] == l2_entry(l3_addr, j, pbs.len()));
         if j < CORE_BLOCKS {
             lemma_core_block(b);
         } else {
@@ -844,40 +977,38 @@ pub proof fn lemma_isolated(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u6
     }
 }
 
-/// Every address the app can reach is in the app region, and the core
-/// region is closed to it.
-pub proof fn lemma_app_reach(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pb: u64, perm: Seq<u8>)
+/// Every address the app can reach is in its window, and the core region
+/// is closed to it.
+pub proof fn lemma_app_reach(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, perm: Seq<u8>)
     requires
-        tables_ok(l1, l2, l2_addr, l3, l3_addr, pb, perm),
-        region_ok(pb),
-        forall|i: int| 0 <= i < PAGES ==> #[trigger] perm[i] <= P_RX,
+        tables_ok(l1, l2, l2_addr, l3, l3_addr, pbs, perm),
+        forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX,
     ensures
         forall|va: u64|
-            va < 0x1_0000_0000 ==> #[trigger] isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pb),
+            va < 0x1_0000_0000 ==> #[trigger] isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pbs),
 {
-    assert forall|va: u64| va < 0x1_0000_0000 implies #[trigger] isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pb) by {
-        lemma_isolated(l1, l2, l2_addr, l3, l3_addr, pb, perm, va);
+    assert forall|va: u64| va < 0x1_0000_0000 implies #[trigger] isolated(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pbs) by {
+        lemma_isolated(l1, l2, l2_addr, l3, l3_addr, pbs, perm, va);
     }
 }
 
 /// **A checked buffer is one the app could touch itself**: if the page map
 /// allows `[addr, addr + len)` (as `PageMap::range_ok` checks before every
 /// copy), then every byte of it is mapped for the app, readable, and
-/// writable when `write` was asked, in the process's own region. So a
+/// writable when `write` was asked, in the process's own units. So a
 /// syscall never makes the core do more than the app could (no confused
 /// deputy).
-pub proof fn lemma_range(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pb: u64, perm: Seq<u8>, addr: u64, len: u64, write: bool, va: u64)
+pub proof fn lemma_range(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, perm: Seq<u8>, addr: u64, len: u64, write: bool, va: u64)
     requires
-        tables_ok(l1, l2, l2_addr, l3, l3_addr, pb, perm),
-        region_ok(pb),
-        forall|i: int| 0 <= i < PAGES ==> #[trigger] perm[i] <= P_RX,
+        tables_ok(l1, l2, l2_addr, l3, l3_addr, pbs, perm),
+        forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX,
         APP_START <= addr,
-        addr + len <= APP_END,
+        addr + len <= win_end(pbs.len()),
         pages_ok(perm, addr, len, write),
         addr <= va < addr + len,
     ensures
         walk(l1, l2, l2_addr, l3, l3_addr, va) matches Walk::Map(a) && a.el0_read && (write ==> a.el0_write)
-            && a.pa == (pb | (va & 0x3ff_ffffu64)),
+            && a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64)),
 {
     let e = (addr + len - 1) as u64;
     assert((va >> 12u64) >= (addr >> 12u64) && (va >> 12u64) <= (e >> 12u64)) by (bit_vector)
@@ -886,72 +1017,150 @@ pub proof fn lemma_range(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>,
             va <= e,
     ;
     assert(allows(perm[page_of(va)], write));
-    lemma_page(l1, l2, l2_addr, l3, l3_addr, pb, perm, va);
+    lemma_page(l1, l2, l2_addr, l3, l3_addr, pbs, perm, va);
 }
 
 // ----------------------------------------------------- several processes --
 
-/// The regions of two different processes never overlap.
-pub proof fn lemma_procs_disjoint(k: nat, m: nat)
-    requires
-        k != m,
-    ensures
-        proc_pb(k) + APP_SIZE <= proc_pb(m) || proc_pb(m) + APP_SIZE <= proc_pb(k),
-{
-    if k < m {
-        assert(m * APP_SIZE >= (k + 1) * APP_SIZE) by (nonlinear_arith)
-            requires
-                m >= k + 1,
-        ;
-    } else {
-        assert(k * APP_SIZE >= (m + 1) * APP_SIZE) by (nonlinear_arith)
-            requires
-                k >= m + 1,
-        ;
-    }
+/// No unit of one process is a unit of the other.
+pub open spec fn units_apart(a: Seq<u64>, b: Seq<u64>) -> bool {
+    forall|u: int, v: int| 0 <= u < a.len() && 0 <= v < b.len() ==> #[trigger] a[u] != #[trigger] b[v]
 }
 
-/// Process `k`'s region is a legal region as long as `k < MAX_PROCS`.
-pub proof fn lemma_proc_region_ok(k: nat)
+/// Unit `u` of the machine is a legal unit.
+pub proof fn lemma_unit_region_ok(u: nat)
     requires
-        k < MAX_PROCS,
+        u < TOTAL_UNITS,
     ensures
-        region_ok(proc_pb(k) as u64),
+        region_ok(unit_pb(u) as u64),
 {
-    assert(k * APP_SIZE <= (MAX_PROCS - 1) * APP_SIZE) by (nonlinear_arith)
-        requires
-            k <= MAX_PROCS - 1,
-    ;
-    let pb = proc_pb(k) as u64;
+    let pb = unit_pb(u) as u64;
     assert(pb % 0x0400_0000 == 0) by (nonlinear_arith)
         requires
-            pb == APP_PHYS0 + k * APP_SIZE,
+            pb == APP_PHYS0 + u * APP_SIZE,
     ;
     assert(pb & 0x3ff_ffff == pb % 0x0400_0000) by (bit_vector);
 }
 
-/// Physical base of process `k`'s region, the one `build` is given.
-pub fn proc_base(k: u64) -> (r: u64)
+/// The units `[first, first + n)` of the machine, as a process's units.
+pub fn unit_bases(first: u64, n: u64) -> (r: Vec<u64>)
     requires
-        k < MAX_PROCS,
+        1 <= n <= MAX_UNITS,
+        first + n <= TOTAL_UNITS,
     ensures
-        r == proc_pb(k as nat),
-        region_ok(r),
+        r@.len() == n,
+        forall|u: int| 0 <= u < n ==> #[trigger] r@[u] == unit_pb((first + u) as nat),
+        units_ok(r@),
 {
-    proof {
-        lemma_proc_region_ok(k as nat);
-        assert(k * APP_SIZE <= (MAX_PROCS - 1) * APP_SIZE) by (nonlinear_arith)
-            requires
-                k <= MAX_PROCS - 1,
-        ;
+    let mut r: Vec<u64> = Vec::new();
+    let mut u: u64 = 0;
+    while u < n
+        invariant
+            u <= n <= MAX_UNITS,
+            first + n <= TOTAL_UNITS,
+            r@.len() == u,
+            forall|k: int| 0 <= k < u ==> #[trigger] r@[k] == unit_pb((first + k) as nat),
+            forall|k: int| 0 <= k < u ==> #[trigger] region_ok(r@[k]),
+        decreases n - u,
+    {
+        proof {
+            lemma_unit_region_ok((first + u) as nat);
+        }
+        r.push(APP_PHYS0 + (first + u) * APP_SIZE);
+        u = u + 1;
     }
-    APP_PHYS0 + k * APP_SIZE
+    r
 }
 
-/// **No process can reach another's memory.** With the tables of process
-/// `p` (physical base `proc_pb(p)`), anything EL0 can read, write or execute
-/// lies inside `p`'s own region; so it is never inside the region of another
-/// process `q`, and never in the core's memory or the device window.
+/// Processes given disjoint ranges of the machine's units share no unit.
+pub proof fn lemma_ranges_apart(a: Seq<u64>, fa: nat, b: Seq<u64>, fb: nat)
+    requires
+        forall|u: int| 0 <= u < a.len() ==> #[trigger] a[u] == unit_pb((fa + u) as nat),
+        forall|v: int| 0 <= v < b.len() ==> #[trigger] b[v] == unit_pb((fb + v) as nat),
+        fa + a.len() <= fb || fb + b.len() <= fa,
+    ensures
+        units_apart(a, b),
+{
+    assert forall|u: int, v: int| 0 <= u < a.len() && 0 <= v < b.len() implies #[trigger] a[u] != #[trigger] b[v] by {
+        assert(fa + u != fb + v);
+        assert(unit_pb((fa + u) as nat) != unit_pb((fb + v) as nat)) by (nonlinear_arith)
+            requires
+                fa + u != fb + v,
+                fa + u >= 0,
+                fb + v >= 0,
+        ;
+    }
+}
+
+/// The machine's units, handed out in order: process `k` of `sizes` gets
+/// `sizes[k]` units starting at `r[k]`. `None` if a size is outside
+/// `1..=MAX_UNITS` or they do not all fit in `limit` (at most `TOTAL_UNITS`,
+/// the units the machine's RAM holds). Proven: every range fits and no two
+/// overlap, so with `unit_bases` and `lemma_ranges_apart` no two processes
+/// share a unit.
+pub fn plan_units(sizes: &Vec<u64>, limit: u64) -> (r: Option<Vec<u64>>)
+    requires
+        limit <= TOTAL_UNITS,
+    ensures
+        r matches Some(f) ==> {
+            &&& f@.len() == sizes@.len()
+            &&& forall|k: int| 0 <= k < f@.len() ==> 1 <= #[trigger] sizes@[k] <= MAX_UNITS
+            &&& forall|k: int| 0 <= k < f@.len() ==> #[trigger] f@[k] + sizes@[k] <= limit
+            &&& forall|k: int, m: int| 0 <= k < m < f@.len() ==> #[trigger] f@[k] + sizes@[k] <= #[trigger] f@[m]
+        },
+{
+    let mut f: Vec<u64> = Vec::new();
+    let mut next: u64 = 0;
+    let mut k: usize = 0;
+    while k < sizes.len()
+        invariant
+            k <= sizes@.len(),
+            f@.len() == k,
+            next <= limit <= TOTAL_UNITS,
+            forall|i: int| 0 <= i < k ==> 1 <= #[trigger] sizes@[i] <= MAX_UNITS,
+            forall|i: int| 0 <= i < k ==> #[trigger] f@[i] + sizes@[i] <= next,
+            forall|i: int, m: int| 0 <= i < m < k ==> #[trigger] f@[i] + sizes@[i] <= #[trigger] f@[m],
+        decreases sizes@.len() - k,
+    {
+        let n = sizes[k];
+        if n < 1 || n > MAX_UNITS || n > limit - next {
+            return None;
+        }
+        f.push(next);
+        next = next + n;
+        k = k + 1;
+    }
+    Some(f)
+}
+
+/// Two 64 MiB-aligned units that share an address are the same unit.
+proof fn lemma_same_unit(p: u64, q: u64, pa: u64)
+    requires
+        p & 0x3ff_ffff == 0,
+        q & 0x3ff_ffff == 0,
+        p <= pa < p + APP_SIZE,
+        q <= pa < q + APP_SIZE,
+        p + APP_SIZE <= 0x1_0000_0000,
+        q + APP_SIZE <= 0x1_0000_0000,
+    ensures
+        p == q,
+{
+    assert(p == q) by (bit_vector)
+        requires
+            p & 0x3ff_ffff == 0,
+            q & 0x3ff_ffff == 0,
+            p <= pa && pa < p + 0x0400_0000u64,
+            q <= pa && pa < q + 0x0400_0000u64,
+            p + 0x0400_0000u64 <= 0x1_0000_0000u64,
+            q + 0x0400_0000u64 <= 0x1_0000_0000u64,
+    ;
+}
+
+/// **No process can reach another's memory.** With the tables of a process
+/// whose units are `p`, anything EL0 can read, write or execute lies inside
+/// one of `p`'s own units; so it is never inside a unit of another process
+/// whose units `q` are apart from `p`'s, and never in the core's memory or
+/// the device window.
 pub proof fn lemma_no_cross_process(
     l1: Seq<u64>,
     l2: Seq<u64>,
@@ -959,27 +1168,36 @@ pub proof fn lemma_no_cross_process(
     l3: Seq<u64>,
     l3_addr: u64,
     perm: Seq<u8>,
-    p: nat,
-    q: nat,
+    p: Seq<u64>,
+    q: Seq<u64>,
     va: u64,
 )
     requires
-        p < MAX_PROCS,
-        q < MAX_PROCS,
-        p != q,
-        tables_ok(l1, l2, l2_addr, l3, l3_addr, proc_pb(p) as u64, perm),
-        forall|i: int| 0 <= i < PAGES ==> #[trigger] perm[i] <= P_RX,
+        tables_ok(l1, l2, l2_addr, l3, l3_addr, p, perm),
+        units_ok(q),
+        units_apart(p, q),
+        forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX,
         va < 0x1_0000_0000,
     ensures
         walk(l1, l2, l2_addr, l3, l3_addr, va) matches Walk::Map(a) ==> ((a.el0_read || a.el0_write || a.el0_exec)
-            ==> (proc_pb(p) <= a.pa < proc_pb(p) + APP_SIZE && !(proc_pb(q) <= a.pa < proc_pb(q)
-            + APP_SIZE) && !(CORE_START <= a.pa < CORE_END) && !a.device)),
+            ==> (0 <= unit_of(va) < p.len() && p[unit_of(va)] <= a.pa < p[unit_of(va)] + APP_SIZE
+            && (forall|v: int| 0 <= v < q.len() ==> !(#[trigger] q[v] <= a.pa < q[v] + APP_SIZE))
+            && !(CORE_START <= a.pa < CORE_END) && !a.device)),
 {
-    lemma_proc_region_ok(p);
-    lemma_procs_disjoint(p, q);
-    lemma_isolated(l1, l2, l2_addr, l3, l3_addr, proc_pb(p) as u64, perm, va);
-    if walk(l1, l2, l2_addr, l3, l3_addr, va) matches Walk::Map(a) && (a.el0_read || a.el0_write || a.el0_exec) {
-        lemma_pte(proc_pb(p) as u64, va, P_R);
+    lemma_isolated(l1, l2, l2_addr, l3, l3_addr, p, perm, va);
+    if let Walk::Map(a) = walk(l1, l2, l2_addr, l3, l3_addr, va) {
+      if a.el0_read || a.el0_write || a.el0_exec {
+        lemma_pte(p, va, P_R);
+        let pb = p[unit_of(va)];
+        assert(region_ok(pb));
+        assert forall|v: int| 0 <= v < q.len() implies !(#[trigger] q[v] <= a.pa < q[v] + APP_SIZE) by {
+            assert(region_ok(q[v]));
+            if q[v] <= a.pa && a.pa < q[v] + APP_SIZE {
+                lemma_same_unit(pb, q[v], a.pa);
+                assert(p[unit_of(va)] != q[v]);
+            }
+        }
+      }
     }
 }
 

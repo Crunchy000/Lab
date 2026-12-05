@@ -17,7 +17,7 @@
 //!   8   8  version            (u64; for a rollback counter, not checked here)
 //!  16   4  heap_kib           (u32; the task's share of the core's heap)
 //!  20   2  nports             (u16; at most MAX_PORTS)
-//!  22   2  flags              (u16; must be 0)
+//!  22   2  mem_units          (u16; 64 MiB units of memory, 0 = the default one)
 //!  24   4  payload_len        (u32)
 //!  28   4  sig_len            (u32; 1 ..= MAX_SIG)
 //!  32  2n  ports              (u16 each, strictly increasing)
@@ -41,7 +41,7 @@
 //!   signed prefix (header, manifest and payload). One flipped bit in any
 //!   signed byte, a different key, or a signature over a different message
 //!   is refused, as far as HSS itself refuses it.
-//! * **What is returned is what was signed.** The version, heap and ports in
+//! * **What is returned is what was signed.** The version, heap, memory and ports in
 //!   the result are the values decoded from the signed bytes, and the
 //!   payload range is exactly the signed payload, inside the bytes.
 //!
@@ -117,7 +117,6 @@ pub open spec fn slen(b: Seq<u8>) -> int { u32_at(b, 28) }
 pub open spec fn well_formed(b: Seq<u8>) -> bool {
     &&& b.len() >= HDR
     &&& forall|i: int| 0 <= i < 8 ==> #[trigger] b[i] == MAGIC[i]
-    &&& u16_at(b, 22) == 0
     &&& 0 < slen(b) <= MAX_SIG
     &&& nports(b) <= MAX_PORTS
     &&& signed_len(b) + slen(b) <= b.len()
@@ -127,6 +126,8 @@ pub open spec fn well_formed(b: Seq<u8>) -> bool {
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub max_heap_kib: u32,
+    /// The most 64 MiB memory units a bundle may ask for.
+    pub max_mem_units: u16,
     pub max_payload: u32,
     /// The ports a bundle may ask for: `port_lo ..= port_hi`.
     pub port_lo: u16,
@@ -135,6 +136,7 @@ pub struct Limits {
 
 pub open spec fn within(b: Seq<u8>, lim: Limits) -> bool {
     &&& 0 < u32_at(b, 16) <= lim.max_heap_kib
+    &&& u16_at(b, 22) <= lim.max_mem_units
     &&& 0 < plen(b) <= lim.max_payload
     &&& forall|i: int| 0 <= i < nports(b) ==> lim.port_lo <= #[trigger] port(b, i) <= lim.port_hi
     &&& forall|i: int| #![trigger port(b, i), port(b, i + 1)] 0 <= i < nports(b) - 1 ==> port(b, i) < port(b, i + 1)
@@ -156,6 +158,8 @@ pub open spec fn admissible(b: Seq<u8>, key: Seq<u8>, lim: Limits) -> bool {
 pub struct Admitted {
     pub version: u64,
     pub heap_kib: u32,
+    /// 64 MiB units of memory it asks for (0: the core's default).
+    pub mem_units: u16,
     /// The only ports the task may bind, strictly increasing.
     pub ports: Vec<u16>,
     /// The task's binary is `b[payload_at .. payload_at + payload_len]`.
@@ -165,7 +169,7 @@ pub struct Admitted {
 
 #[derive(Debug)]
 pub enum Reject {
-    /// Too short, wrong magic, nonzero reserved fields, too many ports, or
+    /// Too short, wrong magic, too many ports, or
     /// lengths that do not fit in the bytes.
     Malformed,
     /// The signature is not the pinned key's signature of these bytes.
@@ -209,6 +213,7 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
         r matches Ok(a) ==> {
             &&& a.version as int == u64_at(b@, 8)
             &&& a.heap_kib as int == u32_at(b@, 16)
+            &&& a.mem_units as int == u16_at(b@, 22)
             &&& a.ports@.len() == nports(b@)
             &&& forall|i: int| 0 <= i < a.ports@.len() ==> a.ports@[i] as int == #[trigger] port(b@, i)
             &&& a.payload_at as int == payload_at(b@)
@@ -236,7 +241,7 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
     let n = rd16(b, 20) as usize;
     let p = rd32(b, 24) as usize;
     let s = rd32(b, 28) as usize;
-    if rd16(b, 22) != 0 || s == 0 || s > MAX_SIG || n > MAX_PORTS {
+    if s == 0 || s > MAX_SIG || n > MAX_PORTS {
         return Err(Reject::Malformed);
     }
     // No overflow: n <= 16, p < 2^32, and usize is 64 bits on every target.
@@ -255,7 +260,8 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
 
     // ---- the manifest: authentic now, but still checked against the limits
     let heap_kib = rd32(b, 16);
-    if heap_kib == 0 || heap_kib > lim.max_heap_kib || p == 0 || p > lim.max_payload as usize {
+    let mem_units = rd16(b, 22);
+    if heap_kib == 0 || heap_kib > lim.max_heap_kib || mem_units > lim.max_mem_units || p == 0 || p > lim.max_payload as usize {
         return Err(Reject::OverLimits);
     }
     let mut ports: Vec<u16> = Vec::new();
@@ -289,7 +295,7 @@ pub fn admit(b: &[u8], key: &[u8; KEY], lim: Limits) -> (r: Result<Admitted, Rej
         ports.push(q);
         k += 1;
     }
-    Ok(Admitted { version: rd64(b, 8), heap_kib, ports, payload_at: at, payload_len: p })
+    Ok(Admitted { version: rd64(b, 8), heap_kib, mem_units, ports, payload_at: at, payload_len: p })
 }
 
 } // verus!

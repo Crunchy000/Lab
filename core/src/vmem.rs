@@ -19,7 +19,7 @@
 //!   and the index it computes cannot wrap.
 //! * **mmap and mremap hand out only the mmap area,** and only pages that no
 //!   live mapping holds: the returned range lies inside
-//!   `[MMAP_START, MMAP_LIMIT)` and every page of it was free in the
+//!   `[MMAP_START, limit)` and every page of it was free in the
 //!   `reserved` map before the call and is reserved after it.
 //! * **brk stays in the brk heap** `[brk_start, BRK_LIMIT]`.
 //!
@@ -44,6 +44,13 @@ pub const PAGE: u64 = 4096;
 ///   0x4900_0000  brk heap  .. 0x4a00_0000
 ///   0x4a00_0000  mmap area .. 0x4be0_0000
 ///   0x4bef_f000  stack     .. 0x4bff_f000 (grows down)
+///   0x4c00_0000  more mmap area, up to the end of the window, for a
+///                process of more than one 64 MiB unit
+///
+/// A process of one unit has the mmap area `[MMAP_START, MMAP_LIMIT)`. A
+/// larger one's area runs on to the end of its window, `[MMAP_START, limit)`,
+/// and the pages from `MMAP_LIMIT` to `HIGH_START` (a guard gap, the stack
+/// and its top guard page) start reserved, so nothing is handed out there.
 pub const BRK_BASE_MIN: u64 = 0x4900_0000;
 pub const BRK_LIMIT: u64 = 0x4a00_0000;
 pub const MMAP_START: u64 = 0x4a00_0000;
@@ -51,8 +58,13 @@ pub const MMAP_LIMIT: u64 = 0x4be0_0000;
 pub const STACK_TOP: u64 = 0x4bff_f000;
 /// The stack is mapped read-write from here to `STACK_TOP` (1 MiB).
 pub const STACK_BOTTOM: u64 = 0x4bef_f000;
-/// Pages in the mmap area.
+/// Pages in the mmap area of a one-unit process.
 pub const MMAP_PAGES: usize = 7680;
+/// Where the second unit of a window starts: a larger process's mmap area
+/// continues here, above the stack.
+pub const HIGH_START: u64 = 0x4c00_0000;
+/// Slots of the mmap area below `HIGH_START`.
+pub const LOW_SLOTS: usize = 8192;
 
 pub const EACCES: i64 = 13;
 pub const ENOMEM: i64 = 12;
@@ -81,13 +93,19 @@ pub open spec fn pages_in_window(addr: u64, len: u64) -> bool {
     &&& in_window(addr, len)
 }
 
-/// `[addr, addr + len)` is whole pages inside the mmap area.
-pub open spec fn in_area(addr: int, len: int) -> bool {
+/// `[addr, addr + len)` is whole pages inside an mmap area ending at `limit`.
+pub open spec fn in_area(addr: int, len: int, limit: int) -> bool {
     &&& addr % PAGE as int == 0
     &&& len % PAGE as int == 0
     &&& 0 <= len
     &&& MMAP_START <= addr
-    &&& addr + len <= MMAP_LIMIT
+    &&& addr + len <= limit
+}
+
+/// A legal end of the mmap area: `MMAP_LIMIT` for a one-unit process, else
+/// the end of its window (above `HIGH_START`, a whole page, inside `APP_END`).
+pub open spec fn limit_ok(limit: u64) -> bool {
+    limit == MMAP_LIMIT || (HIGH_START < limit <= APP_END && limit % PAGE == 0)
 }
 
 /// The `reserved` index of the mmap-area page at `addr`.
@@ -189,23 +207,26 @@ pub fn prot_perm(prot: u64) -> (r: Option<u8>)
 /// Is `[addr, addr + len)` page-aligned and inside the mmap area? Ordered so
 /// that nothing wraps: an address above the area used to make
 /// `MMAP_LIMIT - addr` wrap and pass a huge range (found by fuzz.sh).
-pub fn in_mmap_area(addr: u64, len: u64) -> (r: bool)
+pub fn in_mmap_area(addr: u64, len: u64, limit: u64) -> (r: bool)
+    requires
+        MMAP_START <= limit,
     ensures
-        r == in_area(addr as int, len as int),
+        r == in_area(addr as int, len as int, limit as int),
 {
-    addr % PAGE == 0 && len % PAGE == 0 && addr >= MMAP_START && addr <= MMAP_LIMIT && len
-        <= MMAP_LIMIT - addr
+    addr % PAGE == 0 && len % PAGE == 0 && addr >= MMAP_START && addr <= limit && len
+        <= limit - addr
 }
 
 /// The `reserved` indices of `[addr, addr + len)` in the mmap area: the first
 /// one and how many.
-fn slots(addr: u64, len: u64) -> (r: (usize, usize))
+fn slots(addr: u64, len: u64, limit: u64) -> (r: (usize, usize))
     requires
-        in_area(addr as int, len as int),
+        in_area(addr as int, len as int, limit as int),
+        limit <= APP_END,
     ensures
         r.0 == slot_of(addr as int),
         r.1 == len / PAGE,
-        r.0 + r.1 <= MMAP_PAGES,
+        r.0 + r.1 <= (limit - MMAP_START) / PAGE as int,
         forall|a: int|
             addr <= a < addr + len && a % PAGE as int == 0 ==> r.0 <= #[trigger] slot_of(a) < r.0
                 + r.1,
@@ -214,6 +235,10 @@ fn slots(addr: u64, len: u64) -> (r: (usize, usize))
     assert((off + len) / 4096 == off / 4096 + len / 4096) by {
         assert(off % 4096 == 0);
     }
+    assert((off + len) / 4096 <= (limit - MMAP_START) / 4096) by (nonlinear_arith)
+        requires
+            off + len <= limit - MMAP_START,
+    ;
     assert forall|a: int|
         addr <= a < addr + len && a % PAGE as int == 0 implies (off / 4096) as int <= #[trigger] slot_of(
         a,
@@ -229,6 +254,8 @@ fn slots(addr: u64, len: u64) -> (r: (usize, usize))
 pub struct Mm {
     brk_start: u64,
     brk: u64,
+    /// The end of the mmap area (`limit_ok`).
+    limit: u64,
     /// Pages of the mmap area handed out by `mmap` (whatever their
     /// permission, `PROT_NONE` included), so they are not handed out twice.
     reserved: Vec<bool>,
@@ -236,7 +263,8 @@ pub struct Mm {
 
 impl Mm {
     pub closed spec fn wf(self) -> bool {
-        &&& self.reserved@.len() == MMAP_PAGES
+        &&& limit_ok(self.limit)
+        &&& self.reserved@.len() == (self.limit - MMAP_START) / PAGE as int
         &&& BRK_BASE_MIN <= self.brk_start <= self.brk <= BRK_LIMIT
         &&& self.brk_start % PAGE == 0
     }
@@ -249,45 +277,72 @@ impl Mm {
         self.brk
     }
 
+    /// The end of the mmap area.
+    pub closed spec fn limit_view(self) -> u64 {
+        self.limit
+    }
+
+    /// Slots in the mmap area.
+    pub closed spec fn slots_view(self) -> int {
+        self.reserved@.len() as int
+    }
+
     /// The heap starts at the first page after the image (and not below
     /// `BRK_BASE_MIN`); an image reaching past the heap leaves it empty.
-    pub fn new(image_end: u64) -> (m: Mm)
+    /// `win_end` is the end of the process's window: past `HIGH_START` the
+    /// mmap area runs on to it (the stack's pages stay reserved).
+    pub fn new(image_end: u64, win_end: u64) -> (m: Mm)
         ensures
             m.wf(),
+            win_end <= HIGH_START || win_end > APP_END || win_end % PAGE != 0 ==> m.limit_view() == MMAP_LIMIT,
+            HIGH_START < win_end <= APP_END && win_end % PAGE == 0 ==> m.limit_view() == win_end,
             forall|i: int| 0 <= i < MMAP_PAGES ==> !#[trigger] m.reserved_at(i),
+            forall|i: int| LOW_SLOTS <= i < m.slots_view() ==> !#[trigger] m.reserved_at(i),
+            m.limit_view() != MMAP_LIMIT ==> forall|i: int| MMAP_PAGES <= i < LOW_SLOTS ==> #[trigger] m.reserved_at(i),
     {
         let s = match page_up(image_end) {
             Some(v) if v <= BRK_BASE_MIN => BRK_BASE_MIN,
             Some(v) if v <= BRK_LIMIT => v,
             _ => BRK_LIMIT,
         };
-        Mm { brk_start: s, brk: s, reserved: vec_false(MMAP_PAGES) }
+        if win_end <= HIGH_START || win_end > APP_END || win_end % PAGE != 0 {
+            return Mm { brk_start: s, brk: s, limit: MMAP_LIMIT, reserved: vec_false(MMAP_PAGES) };
+        }
+        let n = ((win_end - MMAP_START) / PAGE) as usize;
+        let mut m = Mm { brk_start: s, brk: s, limit: win_end, reserved: vec_false(n) };
+        // The guard gap, the stack and its top guard page are not mmap area.
+        m.mark(MMAP_PAGES, LOW_SLOTS - MMAP_PAGES, true);
+        m
     }
 
     /// Mark `n` pages from slot `i` reserved (`v`) or free (`!v`).
     fn mark(&mut self, i: usize, n: usize, v: bool)
         requires
             old(self).wf(),
-            i + n <= MMAP_PAGES,
+            i + n <= old(self).reserved@.len(),
         ensures
             final(self).wf(),
             final(self).brk_start == old(self).brk_start,
             final(self).brk == old(self).brk,
+            final(self).limit == old(self).limit,
+            final(self).reserved@.len() == old(self).reserved@.len(),
             forall|j: int| i <= j < i + n ==> #[trigger] final(self).reserved@[j] == v,
             forall|j: int|
-                0 <= j < MMAP_PAGES && !(i <= j < i + n) ==> #[trigger] final(self).reserved@[j]
+                0 <= j < old(self).reserved@.len() && !(i <= j < i + n) ==> #[trigger] final(self).reserved@[j]
                     == old(self).reserved@[j],
     {
         let mut k = i;
         while k < i + n
             invariant
-                i <= k <= i + n <= MMAP_PAGES,
+                i <= k <= i + n <= old(self).reserved@.len(),
                 self.wf(),
                 self.brk_start == old(self).brk_start,
                 self.brk == old(self).brk,
+                self.limit == old(self).limit,
+                self.reserved@.len() == old(self).reserved@.len(),
                 forall|j: int| i <= j < k ==> #[trigger] self.reserved@[j] == v,
                 forall|j: int|
-                    0 <= j < MMAP_PAGES && !(i <= j < k) ==> #[trigger] self.reserved@[j]
+                    0 <= j < old(self).reserved@.len() && !(i <= j < k) ==> #[trigger] self.reserved@[j]
                         == old(self).reserved@[j],
             decreases i + n - k,
         {
@@ -300,14 +355,14 @@ impl Mm {
     fn all(&self, i: usize, n: usize, v: bool) -> (r: bool)
         requires
             self.wf(),
-            i + n <= MMAP_PAGES,
+            i + n <= self.reserved@.len(),
         ensures
             r == forall|j: int| i <= j < i + n ==> #[trigger] self.reserved@[j] == v,
     {
         let mut k = i;
         while k < i + n
             invariant
-                i <= k <= i + n <= MMAP_PAGES,
+                i <= k <= i + n <= self.reserved@.len(),
                 self.wf(),
                 forall|j: int| i <= j < k ==> #[trigger] self.reserved@[j] == v,
             decreases i + n - k,
@@ -325,22 +380,24 @@ impl Mm {
         requires
             self.wf(),
         ensures
-            r matches Some(i) ==> 0 < n && i + n <= MMAP_PAGES && forall|j: int|
+            r matches Some(i) ==> 0 < n && i + n <= self.reserved@.len() && forall|j: int|
                 i <= j < i + n ==> !#[trigger] self.reserved@[j],
     {
-        if n == 0 || n > MMAP_PAGES {
+        let total = self.reserved.len();
+        if n == 0 || n > total {
             return None;
         }
         let mut run: usize = 0;
         let mut i: usize = 0;
-        while i < MMAP_PAGES
+        while i < total
             invariant
                 self.wf(),
-                0 < n <= MMAP_PAGES,
-                run <= i <= MMAP_PAGES,
+                total == self.reserved@.len(),
+                0 < n <= total,
+                run <= i <= total,
                 run < n,
                 forall|j: int| i - run <= j < i ==> !#[trigger] self.reserved@[j],
-            decreases MMAP_PAGES - i,
+            decreases total - i,
         {
             if self.reserved[i] {
                 run = 0;
@@ -380,7 +437,9 @@ impl Mm {
         ensures
             final(self).wf(),
             r == final(self).brk_view(),
-            forall|i: int| 0 <= i < MMAP_PAGES ==> #[trigger] final(self).reserved_at(i) == old(self).reserved_at(i),
+            final(self).limit_view() == old(self).limit_view(),
+            final(self).slots_view() == old(self).slots_view(),
+            forall|i: int| 0 <= i < old(self).slots_view() ==> #[trigger] final(self).reserved_at(i) == old(self).reserved_at(i),
     {
         if addr < self.brk_start || addr > BRK_LIMIT {
             return self.brk as i64;
@@ -422,8 +481,9 @@ impl Mm {
         ensures
             final(self).wf(),
             final(self).brk_view() == old(self).brk_view(),
+            final(self).limit_view() == old(self).limit_view(),
             r >= 0 ==> {
-                &&& in_area(r as int, (len + (PAGE - 1)) as int / PAGE as int * PAGE as int)
+                &&& in_area(r as int, (len + (PAGE - 1)) as int / PAGE as int * PAGE as int, old(self).limit_view() as int)
                 &&& forall|a: int|
                     r <= a < r + len && a % PAGE as int == 0 ==> {
                         &&& !old(self).reserved_at(#[trigger] slot_of(a))
@@ -441,7 +501,7 @@ impl Mm {
             Some(p) => p,
             None => return -EACCES,
         };
-        if len > MMAP_LIMIT - MMAP_START {
+        if len > self.limit - MMAP_START {
             return -ENOMEM;
         }
         let len = match page_up(len) {
@@ -453,6 +513,12 @@ impl Mm {
             Some(i) => i,
             None => return -ENOMEM,
         };
+        proof {
+            assert(i * 4096 + n * 4096 <= self.limit - MMAP_START) by (nonlinear_arith)
+                requires
+                    i + n <= (self.limit - MMAP_START) / 4096,
+            ;
+        }
         let addr = MMAP_START + i as u64 * PAGE;
         assert(len == n * 4096);
         assert(slot_of(addr as int) == i);
@@ -472,16 +538,17 @@ impl Mm {
         ensures
             final(self).wf(),
             final(self).brk_view() == old(self).brk_view(),
+            final(self).limit_view() == old(self).limit_view(),
     {
         let len = match page_up(len) {
             Some(v) => v,
             None => return -EINVAL,
         };
-        if len == 0 || !in_mmap_area(addr, len) {
+        if len == 0 || !in_mmap_area(addr, len, self.limit) {
             return -EINVAL;
         }
         s.set_pages(addr, len, P_NONE);
-        let (i, n) = slots(addr, len);
+        let (i, n) = slots(addr, len, self.limit);
         self.mark(i, n, false);
         0
     }
@@ -515,8 +582,8 @@ impl Mm {
             decreases n - k,
         {
             let a = addr + k * PAGE;
-            let ours = in_mmap_area(a, PAGE) && {
-                let (i, _) = slots(a, PAGE);
+            let ours = in_mmap_area(a, PAGE, self.limit) && {
+                let (i, _) = slots(a, PAGE, self.limit);
                 self.reserved[i]
             };
             if !ours && s.page_perm(a) == P_NONE {
@@ -569,7 +636,8 @@ impl Mm {
         ensures
             final(self).wf(),
             final(self).brk_view() == old(self).brk_view(),
-            r >= 0 ==> in_area(r as int, (new_len + (PAGE - 1)) as int / PAGE as int * PAGE as int),
+            final(self).limit_view() == old(self).limit_view(),
+            r >= 0 ==> in_area(r as int, (new_len + (PAGE - 1)) as int / PAGE as int * PAGE as int, old(self).limit_view() as int),
     {
         let old_len = match page_up(old_len) {
             Some(v) => v,
@@ -581,10 +649,10 @@ impl Mm {
             None => return -EINVAL,
         };
         assert(new_len == (new_len_in + (PAGE - 1)) as int / PAGE as int * PAGE as int);
-        if old_len == 0 || new_len == 0 || !in_mmap_area(old_addr, old_len) {
+        if old_len == 0 || new_len == 0 || !in_mmap_area(old_addr, old_len, self.limit) {
             return -EINVAL;
         }
-        let (oi, on) = slots(old_addr, old_len);
+        let (oi, on) = slots(old_addr, old_len, self.limit);
         if !self.all(oi, on, true) {
             return -EINVAL;
         }
@@ -600,8 +668,8 @@ impl Mm {
         }
         // Grow in place if the pages after it are free.
         let extra = new_len - old_len;
-        if in_mmap_area(old_addr + old_len, extra) {
-            let (i, n) = slots(old_addr + old_len, extra);
+        if in_mmap_area(old_addr + old_len, extra, self.limit) {
+            let (i, n) = slots(old_addr + old_len, extra, self.limit);
             if self.all(i, n, false) && Self::map_zeroed(s, old_addr + old_len, extra, perm) {
                 self.mark(i, n, true);
                 return old_addr as i64;
@@ -611,7 +679,7 @@ impl Mm {
             return -ENOMEM;
         }
         // Move: a new mapping, the old contents copied over, the old one unmapped.
-        if new_len > MMAP_LIMIT - MMAP_START {
+        if new_len > self.limit - MMAP_START {
             return -ENOMEM;
         }
         let n = (new_len / PAGE) as usize;
@@ -619,6 +687,12 @@ impl Mm {
             Some(i) => i,
             None => return -ENOMEM,
         };
+        proof {
+            assert(i * 4096 + n * 4096 <= self.limit - MMAP_START) by (nonlinear_arith)
+                requires
+                    i + n <= (self.limit - MMAP_START) / 4096,
+            ;
+        }
         let new = MMAP_START + i as u64 * PAGE;
         assert(new_len == n * 4096);
         if !Self::map_zeroed(s, new, new_len, P_RW) {
@@ -629,8 +703,9 @@ impl Mm {
         while off < old_len
             invariant
                 off <= old_len < new_len,
-                in_area(old_addr as int, old_len as int),
-                in_area(new as int, new_len as int),
+                in_area(old_addr as int, old_len as int, self.limit as int),
+                in_area(new as int, new_len as int, self.limit as int),
+                self.limit <= APP_END,
             decreases old_len - off,
         {
             let c = if old_len - off < COPY_CHUNK { old_len - off } else { COPY_CHUNK };
