@@ -88,21 +88,66 @@ pub struct Proc {
     seen_unknown: Vec<u64>,
     fds: Fds,
     args: Vec<String>,
+    /// The environment (`KEY=VALUE` each), from its `env=` files.
+    env: Vec<String>,
 }
+
+/// The most bytes a process's environment may take on its stack, strings
+/// and pointers together (the stack is 1 MiB; Linux allows a quarter of it).
+pub const ENV_MAX: usize = 256 * 1024;
 
 impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind; `outs` the only destinations it may connect to (none if
     /// unset); `conns` its cap on open connections, if not the default.
-    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Proc {
+    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, disk_cap), args }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new() }
+    }
+
+    /// Add the variables of the environment file `path` (one `KEY=VALUE`
+    /// per line; blank lines and lines starting with `#` are skipped; a
+    /// later `KEY` replaces an earlier one), read through this process's
+    /// own view of the base image, so a tenant can name only its own
+    /// `/secrets/<T>/` files. `Err` says why nothing was added: the file is
+    /// not there, a line has no `=`, or the whole environment would be over
+    /// `ENV_MAX`.
+    pub fn load_env(&mut self, path: &str) -> Result<usize, &'static str> {
+        let path = crate::vfs::normalize(path);
+        let st = self.fds.vfs.stat(&path).ok_or("no such file")?;
+        if st.dir || st.size as usize > ENV_MAX {
+            return Err("not a file, or over the environment limit");
+        }
+        let raw = self.fds.vfs.read(&path, 0, st.size as usize).ok_or("unreadable")?;
+        let text = core::str::from_utf8(&raw).map_err(|_| "not UTF-8")?;
+        let mut env = self.env.clone();
+        let mut n = 0;
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, _) = line.split_once('=').ok_or("a line without '='")?;
+            if key.is_empty() || line.contains('\0') {
+                return Err("an empty name or a NUL byte");
+            }
+            env.retain(|e| e.split_once('=').map(|(k, _)| k) != Some(key));
+            env.push(String::from(line));
+            n += 1;
+        }
+        // Each variable is its bytes, a NUL and an 8-byte pointer.
+        let size: usize = env.iter().map(|e| e.len() + 9).sum();
+        if size > ENV_MAX {
+            return Err("the environment would be over its limit (256 KiB)");
+        }
+        self.env = env;
+        Ok(n)
     }
 
     /// What a process holds between its end and its restart: nothing of its
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
-        Proc { is_netd: false, mm: crate::vmem::Mm::new(0), rng: 1, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new() }
+        Proc { is_netd: false, mm: crate::vmem::Mm::new(0), rng: 1, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new() }
     }
 
     /// The value of an argument written `name=value` (the container manager's
@@ -141,8 +186,9 @@ impl Proc {
 
     /// The initial stack for a static musl program (argc, argv, envp, auxv),
     /// built through the verified `write_user`. Returns the initial SP, or
-    /// `None` if it does not fit in the stack (the arguments are at most 512
-    /// bytes of staged text, so it always fits).
+    /// `None` if it does not fit in the stack (the arguments are at most 4
+    /// KiB of staged text and the environment at most `ENV_MAX`, so it
+    /// always fits in the 1 MiB stack).
     pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64) -> Option<u64> {
         let mut top = STACK_TOP;
         let put = |bytes: &[u8], top: &mut u64| -> Option<u64> {
@@ -158,6 +204,13 @@ impl Proc {
             argv.push(put(&b, &mut top)?);
         }
         argv.reverse();
+        let mut envp: Vec<u64> = Vec::new();
+        for e in self.env.iter().rev() {
+            let mut b = e.clone().into_bytes();
+            b.push(0);
+            envp.push(put(&b, &mut top)?);
+        }
+        envp.reverse();
         top &= !0xf;
         let auxv: [(u64, u64); 8] = [
             (3, phdr),     // AT_PHDR
@@ -172,6 +225,7 @@ impl Proc {
         let mut words: Vec<u64> = alloc::vec![argv.len() as u64];
         words.extend(&argv);
         words.push(0); // argv NULL
+        words.extend(&envp);
         words.push(0); // envp NULL
         for (k, v) in auxv {
             words.push(k);

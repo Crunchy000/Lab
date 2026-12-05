@@ -144,6 +144,12 @@ MUTANTS = [
     ("tasks.rs", "starting a task resets another slot's generation",
      "            let gen = self.g[i];\n            self.v.set(i, Some(x));", "            let gen = self.g[i];\n            self.v.set(i, Some(x));\n            if i > 0 { self.g.set(0, 0); }"),
     # ---- resource policy: budgets, ports, fds, paths (policy.rs)
+    ("policy.rs", "another tenant's secret is visible: the tenant name is compared as a prefix only",
+     "    p.len() == SECRETS_LEN + n || p[SECRETS_LEN + n] == 47\n}", "    true\n}"),
+    ("policy.rs", "a path under /secrets/ is visible to any tenant once its name differs",
+     "            assert(!at(p@, own@, 9));\n            return false;", "            return true;"),
+    ("policy.rs", "/secret (no trailing slash) prefix check stops one byte early",
+     "    while i < SECRETS_LEN\n", "    while i < SECRETS_LEN - 1\n"),
     ("policy.rs", "budget grants a reservation larger than what is left",
      "if self.used <= self.cap && n <= self.cap - self.used {", "if self.used <= self.cap && n <= self.cap {"),
     ("policy.rs", "budget give-back can underflow (frees more than was taken)",

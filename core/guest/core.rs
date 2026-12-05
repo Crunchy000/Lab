@@ -132,8 +132,10 @@ const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
     port_hi: 65535,
 };
 
-/// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
+/// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * CMDLINE_MAX`.
 const CMDLINE: usize = 0x46ff_0000;
+/// Each command line's slot: 4 KiB (16 of them end at the image slots).
+const CMDLINE_MAX: usize = 0x1000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
 /// CPU time at EL0 without a syscall before a process counts as hung.
 const WATCHDOG_US: u64 = 3_000_000;
@@ -574,14 +576,25 @@ fn image_slot(k: usize) -> Option<usize> {
     (slot < IMAGE_SLOTS).then_some(slot)
 }
 
-/// The value of `name...` on process `k`'s staged command line.
-fn cmd_word(k: usize, name: &str) -> Option<String> {
+/// Process `k`'s staged command line: text up to the first NUL, at most
+/// `CMDLINE_MAX` bytes (its whole slot).
+fn cmd_text(k: usize) -> Option<&'static str> {
     if k >= MAX_PROCS {
         return None;
     }
-    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
-    let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok())?;
-    text.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
+    // SAFETY: QEMU's loader (or zeroed RAM) backs each 4 KiB slot; the core only reads it.
+    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * CMDLINE_MAX) as *const u8, CMDLINE_MAX) };
+    raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok())
+}
+
+/// The value of `name...` on process `k`'s staged command line.
+fn cmd_word(k: usize, name: &str) -> Option<String> {
+    cmd_text(k)?.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
+}
+
+/// Every value of `name...` on process `k`'s command line, in order.
+fn cmd_words(k: usize, name: &str) -> Vec<String> {
+    cmd_text(k).map_or(Vec::new(), |t| t.split_whitespace().filter_map(|w| w.strip_prefix(name)).map(String::from).collect())
 }
 
 /// The most bytes process `k`'s writable overlay may hold.
@@ -709,12 +722,7 @@ fn plan_of(img: &[u8]) -> Result<(elf::Plan, Vec<u8>), String> {
 /// A `heap=<KiB>` on process `k`'s command line: a smaller share of the
 /// core's heap than the even split.
 fn heap_kib(k: usize) -> Option<usize> {
-    if k >= MAX_PROCS {
-        return None;
-    }
-    let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
-    let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok())?;
-    text.split_whitespace().find_map(|w| w.strip_prefix("heap=")?.parse().ok())
+    cmd_word(k, "heap=")?.parse().ok()
 }
 
 /// An `out=IP:PORT,...` word: the only destinations process `k` may open
@@ -742,16 +750,14 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
     let mut ports = None;
     let mut outs = None;
     let mut conns = None;
-    if k < MAX_PROCS {
-        let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
-        let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok()).unwrap_or("");
+    if let Some(text) = cmd_text(k) {
         let mut first = true;
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -806,7 +812,14 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, disk_cap(k));
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+    for path in cmd_words(k, "env=") {
+        // The names only, never the values: they may be secrets.
+        match proc.load_env(&path) {
+            Ok(n) => println!("core: process {k}: {n} environment variables from {path}"),
+            Err(why) => println!("core: process {k}: environment file {path} not loaded: {why}"),
+        }
+    }
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }

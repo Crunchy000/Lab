@@ -13,6 +13,11 @@
 //!   `ENOSPC`/`EFBIG`; the app cannot use up the core's memory. The overlay's
 //!   bytes, and the limits, live in the verified `files::Store` (proven: the
 //!   limits always hold, reads and writes stay inside the file).
+//! * **Secrets.** `/secrets/<T>/` in the base image belongs to tenant `T`
+//!   (its number): every other process sees no such directory, as if the
+//!   archive did not hold it. The decision is the verified
+//!   `policy::visible`; the parse below drops what it refuses, so no later
+//!   lookup, listing or copy-up can reach it.
 //! * **Paths** are resolved lexically against `/` by the verified
 //!   `policy::normalize`, which can never produce a path above the root:
 //!   there is nothing to escape to.
@@ -92,7 +97,10 @@ fn octal(b: &[u8]) -> usize {
 }
 
 impl Base {
-    fn parse() -> Base {
+    /// The archive as tenant `tenant` sees it: without any other tenant's
+    /// `/secrets/<T>`.
+    fn parse(tenant: u8) -> Base {
+        let own = alloc::format!("{tenant}");
         let a = archive();
         let mut base = Base { files: BTreeMap::new(), dirs: BTreeSet::new() };
         base.dirs.insert(String::from("/"));
@@ -107,6 +115,10 @@ impl Base {
             let data = off + 512;
             if data.checked_add(size).map_or(true, |e| e > a.len()) {
                 break; // truncated archive
+            }
+            if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {
+                off = data + (size + 511) / 512 * 512;
+                continue; // another tenant's secret: not in this view
             }
             match h[156] {
                 b'0' | 0 => {
@@ -158,9 +170,9 @@ impl Vfs {
 
     /// A fresh filesystem: the base image and an empty overlay that holds at
     /// most `cap` bytes (the verified `Store::with_cap` clamps it to
-    /// `files::MAX_BYTES`).
-    pub fn new(cap: u64) -> Vfs {
-        Vfs { base: Base::parse(), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::with_cap(cap) }
+    /// `files::MAX_BYTES`), as tenant `tenant` sees it.
+    pub fn new(cap: u64, tenant: u8) -> Vfs {
+        Vfs { base: Base::parse(tenant), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::with_cap(cap) }
     }
 
     fn is_gone(&self, path: &str) -> bool {

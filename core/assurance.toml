@@ -137,9 +137,9 @@ relies = ["qemu", "entropy"]
 [[component]]
 id = "policy"
 layer = "core"
-name = "Filesystem paths, caps, descriptors, ports"
+name = "Filesystem paths, tenant secrets, caps, descriptors, ports"
 status = "proven"
-evidence = "src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed"
+evidence = "src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets)"
 files = ["src/policy.rs"]
 relies = ["glue"]
 
@@ -289,8 +289,8 @@ id = "glue"
 layer = "core"
 name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
 status = "tested"
-evidence = "guest/linux.sh, web.sh, procs.sh; planted bugs; syscall fuzzing (guest/fuzz.sh)"
-files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh"]
+evidence = "guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh)"
+files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh", "guest/secrets.sh"]
 relies = ["usercopy", "vmem", "abi"]
 
 [[component]]
