@@ -50,6 +50,12 @@ guest/web.sh
 echo "== isolation core: two isolated processes, one attacked (aarch64) =="
 guest/procs.sh
 
+echo '== persistent volume: /data survives crashes and reboots, a corrupt copy falls back =='
+guest/persist.sh
+
+echo '== per-tenant caps: two processes of one tenant share its sockets, disk and heap =='
+guest/tenants.sh
+
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 

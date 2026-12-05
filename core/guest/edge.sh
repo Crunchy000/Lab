@@ -20,7 +20,10 @@
 #     down, and up again when it is back;
 #   * a pool member not on the `out=` list is never connected to (the core
 #     refuses, and the host listener sees nothing);
-#   * 24 ECH connections at once all reach the right backend.
+#   * 24 ECH connections at once all reach the right backend;
+#   * a client that trickles its ClientHello is closed at the `hello`
+#     deadline, a spliced connection quiet both ways is closed after `idle`,
+#     and clients past `maxconn` are closed at once.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -48,6 +51,9 @@ ech public.example 9 b
 name public.example a
 name plain.example c
 name stray.example stray
+hello 8000
+idle 4
+maxconn 24
 EOF
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 # $pstray is deliberately not on the out= list.
@@ -161,6 +167,62 @@ with concurrent.futures.ThreadPoolExecutor(24) as ex:
 bad = [r for i, r in enumerate(res) if not r.startswith(f"backend {'A' if i % 2 else 'B'} inner=secret-{'a' if i % 2 else 'b'}.example ech=true")]
 assert not bad, bad
 print("ok    24 ECH connections at once, each at the backend holding its key")
+
+# A client trickling its ClientHello a byte at a time is closed at the
+# `hello` deadline (8 s), however steadily it sends.
+import socket, ssl
+s = socket.create_connection(("127.0.0.1", front), timeout=10)
+t0 = time.time()
+closed = None
+for b in hello([(0, sni(b"plain.example"))]):
+    try:
+        s.sendall(bytes([b]))
+        s.settimeout(0.3)
+        if s.recv(1) == b"":
+            closed = time.time() - t0
+            break
+    except socket.timeout:
+        pass
+    except OSError:
+        closed = time.time() - t0
+        break
+    if time.time() - t0 > 20:
+        break
+s.close()
+assert closed is not None and 7 <= closed <= 12, f"trickling client not closed at the 8 s deadline ({closed})"
+print(f"ok    a client trickling its ClientHello was closed after {closed:.1f} s (hello 8000)")
+
+# A spliced connection with nothing moving either way is closed after `idle` (4 s).
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("127.0.0.1", front), timeout=15), server_hostname="plain.example")
+# The backend answers at once, then says nothing more; read until the end.
+t0 = time.time()
+got = b"x"
+while got:
+    try:
+        got = t.recv(4096)
+    except (ssl.SSLError, OSError):
+        got = b""
+    if got:
+        t0 = time.time()
+quiet = time.time() - t0
+t.close()
+assert 3 <= quiet <= 10, f"idle connection not closed after 4 s ({quiet:.1f} s)"
+wait_log("closed a connection idle for 4 s")
+print(f"ok    a spliced connection quiet both ways was closed after {quiet:.1f} s (idle 4)")
+
+# Past `maxconn` (24), a client is closed at once (the edge logs why); the
+# ones before it wait for their ClientHello as usual.
+held = [socket.create_connection(("127.0.0.1", front), timeout=10) for _ in range(32)]
+end = time.time() + 20
+while time.time() < end and open(log, errors="replace").read().count("(maxconn)") < 1:
+    time.sleep(0.2)
+n = open(log, errors="replace").read().count("(maxconn)")
+for h in held:
+    h.close()
+assert 1 <= n <= 8, f"{n} of 32 clients refused for maxconn 24"
+print(f"ok    32 clients at once against maxconn 24: {n} refused at once")
+time.sleep(2.5)
 
 # Backend B goes away: the health check marks it down; back, and it is up again.
 subprocess.run(["pkill", "-f", f"edgetest serve {tmp}/keys"], check=False)

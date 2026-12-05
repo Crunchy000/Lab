@@ -94,9 +94,9 @@ impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind; `outs` the only destinations it may connect to (none if
     /// unset); `conns` its cap on open connections, if not the default.
-    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8) -> Proc {
+    pub fn new(image_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner), args }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, disk_cap), args }
     }
 
     /// What a process holds between its end and its restart: nothing of its
@@ -197,6 +197,12 @@ impl Proc {
         self.fds.close_all(net);
     }
 
+    /// The latest time a call that would block must be tried again, even
+    /// if nothing has changed (an `epoll_wait` timeout; `u64::MAX`: none).
+    pub fn wait_deadline(&self) -> u64 {
+        self.fds.wait_deadline()
+    }
+
     pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
         let r: i64 = match n {
             // ---------------------------------------------------- process --
@@ -271,7 +277,10 @@ impl Proc {
             35 => self.fds.unlinkat(a[1], a[2]),
             34 => self.fds.mkdirat(a[1]),
             46 => self.fds.ftruncate(a[0] as i64, a[1]),
-            82 | 83 => 0, // fsync, fdatasync: memory is the storage
+            // fsync, fdatasync, sync, syncfs: /data to the process's volume, if any
+            81 | 82 | 83 | 267 => self.fds.sync(),
+            38 => self.fds.renameat(a[1], a[3], 0),
+            276 => self.fds.renameat(a[1], a[3], a[4]),
             17 => self.fds.getcwd(a[0], a[1]),
             19 => self.fds.eventfd(a[0], a[1]),
             20 => self.fds.epoll_create(),

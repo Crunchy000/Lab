@@ -29,11 +29,11 @@ use crate::udp;
 
 /// Hard cap on sockets (including ones still closing): an app cannot use up
 /// the core's memory by opening sockets.
-pub const MAX_SOCKETS: usize = 160;
+pub const MAX_SOCKETS: usize = 1024;
 /// Per-direction TCP buffer.
 pub const BUF: usize = 16 * 1024;
 /// Frames waiting for netd.
-const INBOX_FRAMES: usize = 64;
+const INBOX_FRAMES: usize = 256;
 /// QEMU user networking: this guest is 10.0.2.15, the gateway 10.0.2.2.
 pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
 
@@ -102,6 +102,17 @@ pub struct NetStack {
     tenants: Tenants,
     /// Where the next search for an ephemeral port starts.
     next_eph: u16,
+    /// Per-tenant caps on TCP and UDP sockets, summed over all of a
+    /// tenant's processes (`tenant_tcp=`, `tenant_udp=`). A tenant
+    /// with no entry has only its processes' own caps.
+    tenant_caps: Vec<(u8, TenantCaps)>,
+}
+
+/// A tenant's caps on what its processes hold together.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TenantCaps {
+    pub tcp: Option<u64>,
+    pub udp: Option<u64>,
 }
 
 /// A lambda task's port and the listening sockets the core keeps for it
@@ -133,6 +144,7 @@ impl NetStack {
             lambdas: Vec::new(),
             tenants: Tenants::new(Vec::new()),
             next_eph: crate::policy::EPHEMERAL,
+            tenant_caps: Vec::new(),
         }
     }
 
@@ -142,9 +154,13 @@ impl NetStack {
     /// header parse and the verified port table); the rest is dropped. Then
     /// give the TCP servers the commands the sockets have queued, and drop
     /// finished sockets.
-    pub fn poll(&mut self) {
+    /// True if anything happened: a frame arrived, a command went to a TCP
+    /// server, or a socket was dropped.
+    pub fn poll(&mut self) -> bool {
+        let mut busy = false;
         for _ in 0..64 {
             let Some(frame) = self.dev.recv_frame() else { break };
+            busy = true;
             if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
                 // Who has our address? We do (verified parse and reply). Replies go to the TCP servers.
                 self.learn(a.sender_ip, a.sender_mac);
@@ -177,6 +193,7 @@ impl NetStack {
             let Some(tag) = self.socks.tag(i) else { continue };
             let Some(s) = self.socks.get_any_mut(i) else { continue };
             let cmds = core::mem::take(&mut s.out);
+            busy |= !cmds.is_empty();
             if let Some(nd) = self.netds.get_mut(tag.link as usize) {
                 nd.inbox.extend(cmds);
             }
@@ -188,8 +205,10 @@ impl NetStack {
                 if let (Some(s), Some(o)) = (self.socks.remove(i), owner) {
                     self.release_eph(&s, o);
                 }
+                busy = true;
             }
         }
+        busy
     }
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
@@ -393,6 +412,59 @@ impl NetStack {
         self.tenants = Tenants::new(of);
     }
 
+    /// Set the per-tenant caps once, at boot.
+    pub fn set_tenant_caps(&mut self, caps: Vec<(u8, TenantCaps)>) {
+        self.tenant_caps = caps;
+    }
+
+    fn caps_of(&self, owner: u8) -> Option<(u8, TenantCaps)> {
+        let t = self.tenants.tenant_of(owner)?;
+        self.tenant_caps.iter().find(|(u, _)| *u == t).copied()
+    }
+
+    /// TCP sockets in the core's table held by processes of tenant `t`:
+    /// listeners, their ready sockets, connections, and ones still opening
+    /// or closing. Each takes a slot of the machine's `MAX_SOCKETS` and core
+    /// memory, so this is what a tenant cap must bound.
+    fn tenant_tcp(&self, t: u8) -> u64 {
+        let mut n = 0u64;
+        for h in 0..self.socks.len() {
+            if self.socks.tag(h).is_some_and(|tag| self.tenants.tenant_of(tag.owner) == Some(t)) {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// UDP sockets held by processes of tenant `t`.
+    fn tenant_udp(&self, t: u8) -> u64 {
+        let mut n = 0u64;
+        for h in 0..self.udp.len() {
+            if self.udp.tag(h).is_some_and(|tag| self.tenants.tenant_of(tag.owner) == Some(t)) {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// May process `owner` have one more TCP socket without taking its
+    /// tenant over `tenant_tcp=`? (The verified `Budget` arithmetic.)
+    pub fn tenant_tcp_room(&self, owner: u8) -> bool {
+        match self.caps_of(owner) {
+            Some((t, TenantCaps { tcp: Some(cap), .. })) => crate::policy::Budget { cap, used: self.tenant_tcp(t) }.take(1),
+            _ => true,
+        }
+    }
+
+    /// May process `owner` open one more UDP socket without taking its tenant
+    /// over `tenant_udp=`?
+    pub fn tenant_udp_room(&self, owner: u8) -> bool {
+        match self.caps_of(owner) {
+            Some((t, TenantCaps { udp: Some(cap), .. })) => crate::policy::Budget { cap, used: self.tenant_udp(t) }.take(1),
+            _ => true,
+        }
+    }
+
     /// Hand the connection `h`, taken from the pool's listening process
     /// `from`, to the pool's copy `to`: only if both are the same tenant's
     /// (verified `Owned::pass_within`).
@@ -430,6 +502,9 @@ impl NetStack {
     // ------------------------------------------------------------- UDP ----
 
     pub fn udp_open(&mut self, owner: u8) -> Option<usize> {
+        if !self.tenant_udp_room(owner) {
+            return None; // its tenant's UDP sockets are used up (tenant_udp=)
+        }
         let sock = UdpSock { q: VecDeque::new(), bytes: Budget::new(UDP_QUEUE_BYTES), dropped: 0 };
         self.udp.open(owner, sock)
     }
@@ -724,6 +799,9 @@ impl NetStack {
     // ---------------------------------------------------------------- TCP --
 
     pub fn tcp_new(&mut self, owner: u8) -> Option<usize> {
+        if !self.tenant_tcp_room(owner) {
+            return None; // its tenant's sockets are used up (tenant_tcp=)
+        }
         let link = self.netd_for(owner)?;
         let id = self.next_id;
         let i = self.socks.insert(Tag { owner, link: link as u8, key: id }, TcpSock::new(id)).ok()?;

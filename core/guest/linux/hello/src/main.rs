@@ -7,6 +7,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
     }
+    if std::env::args().nth(1).as_deref() == Some("tenant") {
+        tenant_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("persist") {
+        persist();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -68,10 +74,23 @@ fn main() {
     fs::remove_file("/tmp/a.txt").unwrap();
     assert!(fs::read("/tmp/a.txt").is_err());
     // limits: a file over the per-file cap, and a flood of files, are refused
-    let big = fs::write("/tmp/big", vec![1u8; 5 << 20]);
-    assert!(big.is_err(), "5 MiB file accepted");
+    // The per-file cap is 8 MiB (src/files.rs `MAX_FILE`). Probe it at the
+    // boundary with a length and a one-byte write, so the test spends none of
+    // the container's heap share on file contents.
+    {
+        use std::os::unix::fs::FileExt;
+        const MAX_FILE: u64 = 8 << 20;
+        let f = fs::File::create("/tmp/big").unwrap();
+        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 8 MiB accepted (set_len)");
+        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 8 MiB accepted (write past the cap)");
+        f.set_len(MAX_FILE).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), MAX_FILE);
+        drop(f);
+        fs::remove_file("/tmp/big").unwrap();
+    }
     let mut refused = 0;
-    for i in 0..100 {
+    // 128 files and directories at most (src/files.rs `MAX_ENTRIES`)
+    for i in 0..200 {
         if fs::write(format!("/tmp/f{i}"), b"x").is_err() {
             refused += 1;
         }
@@ -84,7 +103,7 @@ fn main() {
     // 64 KiB per call), and growing, shrinking and deleting a 4 MiB file over
     // and over must not leak: before the fix, each round left about 8 MiB of
     // the core's 64 MiB heap behind and the machine stopped within 8 rounds.
-    for i in 0..100 {
+    for i in 0..200 {
         let _ = fs::remove_file(format!("/tmp/f{i}"));
     }
     let huge = vec![7u8; 8 << 20];
@@ -108,7 +127,7 @@ fn main() {
 
 /// `hello fill`: write files until the filesystem refuses, then delete them
 /// and start over, forever. Under a small `heap=` share the core runs out of
-/// this container's share long before the 8 MiB overlay limit (guest/heap.sh).
+/// this container's share long before the 16 MiB overlay limit (guest/heap.sh).
 fn fill() -> ! {
     let chunk = vec![0x5au8; 256 << 10];
     println!("fill: writing files until something gives");
@@ -122,4 +141,69 @@ fn fill() -> ! {
             let _ = std::fs::remove_file(format!("/f{i}"));
         }
     }
+}
+
+/// `hello tenant NAME PORT,PORT,...`: take UDP sockets, TCP listeners on the
+/// given ports and 64 KiB files until each is refused, report how many it
+/// got, then hold them (guest/tenants.sh checks the totals per tenant).
+fn tenant_probe() -> ! {
+    let args: Vec<String> = std::env::args().collect();
+    let name = args.get(2).cloned().unwrap_or_default();
+    let ports: Vec<u16> = args.get(3).map_or(Vec::new(), |l| l.split(',').filter_map(|p| p.parse().ok()).collect());
+    let mut udp = Vec::new();
+    while let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        udp.push(s);
+        if udp.len() >= 64 {
+            break;
+        }
+    }
+    let mut tcp = Vec::new();
+    for p in ports {
+        match std::net::TcpListener::bind(("0.0.0.0", p)) {
+            Ok(l) => tcp.push(l),
+            Err(_) => break,
+        }
+    }
+    let chunk = vec![0x5au8; 64 << 10];
+    let mut files = 0;
+    while files < 1024 && std::fs::write(format!("/t{files}"), &chunk).is_ok() {
+        files += 1;
+    }
+    println!("tenant-probe {name}: udp={} listeners={} disk={} KiB", udp.len(), tcp.len(), files * 64);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+/// `hello persist`: a counter in `/data`, the process's persistent volume
+/// (guest/persist.sh). Each start reads it, writes the next value to a
+/// temporary file, renames it over the counter and fsyncs. A file written
+/// without fsync must not survive a crash. On the first value of a boot it
+/// crashes on purpose (the core restarts it), on the second it exits.
+fn persist() -> ! {
+    use std::io::Write;
+    let n: u64 = std::fs::read_to_string("/data/count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let unsynced = std::fs::metadata("/data/unsynced").is_ok();
+    let dir = std::fs::read_to_string("/data/d/f").unwrap_or_default();
+    println!("persist: count={n} unsynced={unsynced} dir={dir:?}");
+    std::fs::create_dir_all("/data/d").unwrap();
+    std::fs::write("/data/d/f", b"kept").unwrap();
+    // Too big for the 64 KiB volume: the write fits in memory, the sync does not.
+    std::fs::write("/data/big", vec![1u8; 100 << 10]).unwrap();
+    let f = std::fs::File::open("/data/big").unwrap();
+    let e = f.sync_all().err().and_then(|e| e.raw_os_error());
+    println!("persist: sync with 100 KiB in a 64 KiB volume: errno {e:?}");
+    drop(f);
+    std::fs::remove_file("/data/big").unwrap();
+    let mut t = std::fs::File::create("/data/count.tmp").unwrap();
+    write!(t, "{}", n + 1).unwrap();
+    drop(t);
+    std::fs::rename("/data/count.tmp", "/data/count").unwrap();
+    std::fs::File::open("/data/count").unwrap().sync_all().unwrap();
+    println!("persist: saved count={}", n + 1);
+    std::fs::write("/data/unsynced", b"lost on a crash").unwrap();
+    if std::env::args().nth(2).as_deref() == Some("crash") && !std::path::Path::new("/tmp/again").exists() && n % 2 == 0 {
+        panic!("persist: crash on purpose after saving {}", n + 1);
+    }
+    std::process::exit(0)
 }

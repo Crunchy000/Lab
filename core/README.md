@@ -188,7 +188,7 @@ Verus to reject each one with a verification error:
 | rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
 | network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
-| disk | a file growing past 4 MiB, a write or truncate past the 8 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
+| disk | a file growing past 8 MiB, a write or truncate past the 16 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 | tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a `netd` or a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
 | ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
 
@@ -478,7 +478,7 @@ holds only file descriptors. Supported: TCP `socket`/`bind`/`listen`/`accept4`,
 triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
 `O_NONBLOCK` through `fcntl`, `ioctl(FIONBIO)` and `accept4` flags.
 
-* **Limits.** At most 160 sockets on the machine (including ones still closing), 12 open connections per process unless its command line says `conns=N` (at most 96), and 64
+* **Limits.** At most 1024 sockets on the machine (including ones still closing), 12 open connections per process unless its command line says `conns=N` (at most 480; the core says at boot when `conns=` could fill the process's heap share with socket buffers), and 1024
   descriptors per run; an app cannot use up the core's memory with them.
 * **Pointers.** The whole buffer is range-checked before any socket byte is
   consumed, so a bad pointer never loses data.
@@ -558,16 +558,36 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Overlay.** Created and changed files live in the core's heap. Writing a
   base file copies it up; deleting one leaves a whiteout. The overlay belongs
   to the per-run state, so **a restart gives the app a pristine image again**.
-* **Limits.** 64 files and directories, 4 MiB per file, 8 MiB in total;
-  beyond that, `ENOSPC`/`EFBIG`.
+* **Limits.** 128 files and directories, 8 MiB per file, and in total three
+  quarters of the container's share of the core's heap (where the files live),
+  at most 16 MiB; `disk=<KiB>` on the command line sets the total instead.
+  Beyond that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
 * **Paths** are resolved lexically against `/` and cannot climb above it.
   Path strings are read through the verified `read_user`.
 * **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,
   `/../../etc/motd`) and `guest/web.sh` (a counter in `/tmp` resets after a
   panic, a core read and a hang).
-* **Not done.** `rename`, symlinks, `mmap` of files, permissions, a writable
-  persistent volume. Open files are tracked by path, so deleting a file under
-  an open descriptor makes later reads fail rather than keeping the data.
+* **Rename.** `rename`/`renameat`/`renameat2` (no flags) move a file and
+  replace one at the target, so the write-a-temporary-then-rename pattern
+  works. A directory is not moved (`EXDEV`, so `mv` copies instead).
+* **Persistent volume (`guest/persist.sh`).** A process with `vol=<KiB>` gets
+  its own region of a virtio-blk disk, through the verified driver, and its
+  `/data` is loaded from it at every start. `fsync`, `fdatasync`, `sync` and
+  `syncfs` save the whole of `/data` and return once the device has it; a
+  crash loses only what was not synced. A save goes to the other of two
+  halves, payload first and header last, and a copy is used only if its
+  header is whole and its SHA-256 matches, so a torn or corrupt save falls
+  back to the previous one. Verified (`src/volume.rs`): regions are disjoint
+  and on the disk, halves stay inside their region and apart, and a header
+  is believed only if its payload fits its half. A sync bigger than the
+  volume is `ENOSPC`. Assumed: the disk is write-through (QEMU
+  `cache=writethrough`); the driver does not send cache flushes yet. A save
+  rewrites all of `/data` and holds the core's lock while the device works,
+  so keep volumes small (they also live in the process's heap share).
+* **Not done.** Symlinks, `mmap` of files, permissions, directory rename, a
+  volume shared by a tenant's processes, cache flushes. Open files are
+  tracked by path, so deleting or renaming a file under an open descriptor
+  makes later reads fail rather than keeping the data.
 
 ## Several isolated processes (`guest/core.rs`, `src/mmu.rs`)
 
@@ -596,6 +616,11 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
+  A blocked call is not retried in a loop: it waits until some other call
+  finishes or the network does something (a frame arrives, a command goes to
+  `netd`, a socket closes), or its own `epoll_wait` timeout passes, with a
+  10 ms recheck as a safety net. An idle core polls the network itself, so
+  many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
   process that spins is restarted without the others noticing. A fault, panic
   or hang restarts only that process; the others keep their memory and their
@@ -698,6 +723,13 @@ other tenants keep their own ports.
   `PortTable::claim_ephemeral`). `conns=N` raises a process's connection cap.
 * **Pools and health checks.** A pool lists members, tried round robin; a
   TCP-connect health check marks members down and up again. Not verified.
+* **Slow and idle clients.** `hello MS` is a deadline for the whole
+  ClientHello (default 5000), so a client trickling bytes cannot hold a slot;
+  `idle S` closes a spliced connection with nothing moving either way
+  (default 300); `maxconn N` and `perclient N` cap clients at once, in all and
+  per address, and close the rest at once (default no cap; keep `maxconn`
+  under half the process's `conns=`, since each client also takes a backend
+  connection).
 
 ```
 listen 8443
@@ -768,6 +800,30 @@ connections at once, and is refused when it offers only `h2`. With
 `QEMU_SMP=4`, the ring thread and the server run on two cores of the
 pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
+
+## Per-tenant caps (`guest/tenants.sh`)
+
+Every per-process limit above also has a tenant-wide form, so a tenant
+cannot multiply its share by running more processes (a lambda pool of 8
+copies gets 8 of everything per process). The operator sets them on the
+command lines of the tenant's processes; where several state one, the
+smallest wins, so no process can raise its tenant's cap.
+
+* `tenant_tcp=N`: TCP socket records in the core across the tenant
+  (listeners' ready sockets, connections, and ones opening or closing; each
+  takes one of the machine's 1024 slots). Past it, `accept`, `connect` and
+  `listen` fail with `EMFILE`/`ENOMEM`.
+* `tenant_udp=N`: UDP sockets across the tenant; past it, `EMFILE`.
+* `tenant_heap=<KiB>`: split evenly among the tenant's processes, each
+  getting the smaller of that part and its own share.
+* `tenant_disk=<KiB>`: split evenly the same way; each process's overlay
+  cap is the smaller of its part and its own cap.
+
+Socket caps are counted from the core's verified socket tables each time
+(nothing to drift), and the comparison is the verified `policy::Budget`. The
+heap and disk parts are fixed at boot, like tenants themselves. Memory is
+still 64 MiB per process, so a tenant's memory is its process count times
+that, set by the operator.
 
 ## Task classes: lambda and service (`guest/lambda.sh`)
 

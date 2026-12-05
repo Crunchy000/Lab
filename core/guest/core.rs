@@ -63,6 +63,10 @@ pub mod mmu;
 pub mod net;
 #[path = "../src/files.rs"]
 pub mod files;
+#[path = "../src/volume.rs"]
+pub mod volume;
+#[path = "../src/blk.rs"]
+pub mod blk;
 #[path = "../src/pages.rs"]
 pub mod pages;
 #[path = "../src/netown.rs"]
@@ -98,6 +102,7 @@ mod netstack;
 mod slots_ext;
 mod sock;
 mod vfs;
+mod vol;
 mod linux;
 #[cfg(feature = "fuzz")]
 mod fuzz;
@@ -579,6 +584,62 @@ fn cmd_word(k: usize, name: &str) -> Option<String> {
     text.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
 
+/// The most bytes process `k`'s writable overlay may hold.
+///
+/// Overlay files live in the process's share of the core's heap (4 KiB
+/// pieces, `src/pages.rs`), and running out of that share restarts the
+/// process and loses its state. So by default the overlay may fill three
+/// quarters of the share, leaving the rest for its sockets, descriptors and
+/// tables: a full disk is `ENOSPC`, as a program expects, not a restart.
+/// `disk=<KiB>` on the command line sets it explicitly (the operator's
+/// choice, which may overcommit the share). The verified store clamps
+/// either to `files::MAX_BYTES`.
+///
+/// A tenant's `tenant_disk=<KiB>` is split evenly among its processes, and
+/// each gets the smaller of that and its own cap.
+fn disk_cap(k: usize) -> u64 {
+    let own = match cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
+        Some(kib) => kib.saturating_mul(1024),
+        None => rt::arena_use().get(k).map_or(0, |a| a.1) as u64 / 4 * 3,
+    };
+    match tenant_split(k, "tenant_disk=") {
+        Some(kib) => own.min(kib.saturating_mul(1024)),
+        None => own,
+    }
+}
+
+/// Process `k`'s tenant: `tenant=T` on its command line, else its own number.
+fn tenant_of(k: usize) -> u8 {
+    cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8)
+}
+
+/// How many of the processes staged on the machine belong to tenant `t`.
+fn tenant_size(t: u8) -> u64 {
+    let mut n = 0u64;
+    for j in 0..MAX_PROCS {
+        if has_image(j) && tenant_of(j) == t {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// A tenant-wide cap `name<N>` (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
+/// `tenant_disk=`), from the operator's command lines: the smallest value any
+/// of the tenant's processes states, so no process can raise it.
+fn tenant_word(t: u8, name: &str) -> Option<u64> {
+    (0..MAX_PROCS)
+        .filter(|&j| has_image(j) && tenant_of(j) == t)
+        .filter_map(|j| cmd_word(j, name)?.parse::<u64>().ok())
+        .min()
+}
+
+/// Process `k`'s even part of its tenant's cap `name`.
+fn tenant_split(k: usize, name: &str) -> Option<u64> {
+    let t = tenant_of(k);
+    Some(tenant_word(t, name)? / tenant_size(t).max(1))
+}
+
 /// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
@@ -690,7 +751,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") => {} // read by `heap_kib`, `image_base`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -745,7 +806,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8);
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, disk_cap(k));
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
@@ -800,8 +861,17 @@ struct Tinfo {
     deadline: u64,
     /// The wait is a sleep (no futex): a timeout is success, not ETIMEDOUT.
     sleeping: bool,
+    /// Its last call would have blocked (`TNext::Retry`) when the core's
+    /// progress count was this: it is not tried again until the count moves
+    /// or `retry_at` passes (`u64::MAX`: not parked on a retry).
+    retry_gen: u64,
+    retry_at: u64,
 }
-const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false };
+const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false, retry_gen: u64::MAX, retry_at: 0 };
+
+/// A thread whose call would block is tried again at least this often even
+/// when nothing seems to have changed (a safety net for a missed event).
+const RECHECK_US: u64 = 10_000;
 
 /// How a container ends once its last thread is off every core.
 enum End {
@@ -875,6 +945,10 @@ struct Core {
     /// Verified, fixed at boot: each process's tenant, role and image slot;
     /// the gate for LOAD (`envelope::Envelopes::may_load`).
     env: envelope::Envelopes,
+    /// Progress count: moves whenever a call finishes or the network does
+    /// something, so a thread whose call would block is only tried again
+    /// once something has happened that could unblock it.
+    progress: u64,
 }
 
 /// The one lock over the shared state (the device, the network stack, the
@@ -977,6 +1051,7 @@ impl Core {
             let k = th.owner as usize;
             let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
+                threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => {}
                 threads::St::Ready => return Some(i),
                 threads::St::Waiting(_) if t.deadline <= now => {
                     let sleeping = t.sleeping;
@@ -1564,6 +1639,12 @@ extern "C" fn guest_main() -> ! {
         }
         Err(_) => fatal("virtio-net init failed"),
     };
+    let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
+    match vol::init(&mut alloc, &vols) {
+        Ok(what) => println!("ok    volumes: virtio-blk disk, {what}; each in its own region (verified layout), /data saved on fsync"),
+        Err(why) if vols.iter().any(|v| v.is_some()) => fatal(why),
+        Err(_) => {}
+    }
     if entropy::init(&mut alloc) {
         println!("ok    entropy: virtio-rng, getrandom is seeded by the host");
     } else {
@@ -1614,6 +1695,27 @@ extern "C" fn guest_main() -> ! {
                 println!("core: process {k}: {kib} KiB ({from}) is more than its share; it keeps its share");
             }
         }
+        if let Some(kib) = tenant_split(k, "tenant_heap=") {
+            if rt::limit(k, (kib as usize).saturating_mul(1024)) {
+                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (its part of tenant {}'s tenant_heap=)", tenant_of(k));
+            }
+        }
+        let cap = disk_cap(k).min(files::MAX_BYTES);
+        println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
+        // A connection's buffers in the core (up to netstack::BUF each way)
+        // come from the process's heap share: say so when `conns=` could
+        // fill it, since filling it restarts the process.
+        if let Some(c) = cmd_word(k, "conns=").and_then(|v| v.parse::<usize>().ok()) {
+            let need = c.min(sock::MAX_CONNS).saturating_mul(2 * netstack::BUF);
+            let share = rt::arena_use().get(k).map_or(0, |a| a.1);
+            if need > share {
+                println!(
+                    "core: process {k}: conns={c} could hold {} KiB of socket buffers in the core, more than its {} KiB heap share; give it fewer conns or more heap",
+                    need >> 10,
+                    share >> 10
+                );
+            }
+        }
     }
     let shares = rt::arena_use();
     println!(
@@ -1632,6 +1734,7 @@ extern "C" fn guest_main() -> ! {
             Some(e) => e,
             None => fatal("no envelope table"),
         },
+        progress: 0,
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -1714,8 +1817,26 @@ extern "C" fn guest_main() -> ! {
         Some(e) => e,
         None => fatal("envelope table"),
     };
+    // Per-tenant caps on sockets, summed over the tenant's processes.
+    let mut caps: Vec<(u8, netstack::TenantCaps)> = Vec::new();
+    for &t in &tenants {
+        if caps.iter().any(|(u, _)| *u == t) {
+            continue;
+        }
+        let c = netstack::TenantCaps { tcp: tenant_word(t, "tenant_tcp="), udp: tenant_word(t, "tenant_udp=") };
+        if c.tcp.is_some() || c.udp.is_some() {
+            println!(
+                "ok    tenant {t}: its {} processes hold at most {} TCP and {} UDP sockets together (tenant_tcp=, tenant_udp=)",
+                tenant_size(t),
+                c.tcp.map_or(String::from("any"), |v| format!("{v}")),
+                c.udp.map_or(String::from("any"), |v| format!("{v}"))
+            );
+            caps.push((t, c));
+        }
+    }
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
+        n.set_tenant_caps(caps);
     }
     println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
     println!("ok    smp: {ncores} core(s), one pool: any core runs any process's threads, each with its own page tables");
@@ -1776,6 +1897,16 @@ fn run(c: usize) -> ! {
             g.start_lambdas();
         }
         let Some(i) = g.pick(c, cur) else {
+            // Nothing to run: let the network move (the calls waiting on it
+            // are not being retried), and look again at once if it did.
+            let busy = match g.net.as_mut() {
+                Some(n) => rt::as_core(|| n.poll()),
+                None => false,
+            };
+            if busy {
+                g.progress = g.progress.wrapping_add(1);
+                continue;
+            }
             g.unlocked(|| {
                 nap(c);
                 irq_drain();
@@ -1791,6 +1922,9 @@ fn run(c: usize) -> ! {
         }
         yielded = None;
         cur = i;
+        if let Some(t) = g.tinfo.get_mut(i) {
+            t.retry_gen = u64::MAX;
+        }
         // The next thread to look at, round robin (i < MAX_THREADS).
         let after = (i + 1) % MAX_THREADS;
         let core = &mut *g;
@@ -1920,6 +2054,7 @@ fn run(c: usize) -> ! {
             continue;
         }
         if !matches!(next, TNext::Retry) {
+            core.progress = core.progress.wrapping_add(1);
             wake_others(c);
         }
         match next {
@@ -1939,6 +2074,12 @@ fn run(c: usize) -> ! {
                 let e = &mut ctx(i).elr;
                 *e = e.wrapping_sub(4);
                 core.threads.park(i, c);
+                let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline());
+                let progress = core.progress;
+                if let Some(t) = core.tinfo.get_mut(i) {
+                    t.retry_gen = progress;
+                    t.retry_at = arch::now_us().saturating_add(RECHECK_US).min(hint);
+                }
                 cur = after;
                 yielded = Some(i);
             }

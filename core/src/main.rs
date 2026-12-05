@@ -25,6 +25,7 @@ pub mod policy;
 pub mod edge;
 pub mod netown;
 pub mod files;
+pub mod volume;
 pub mod pages;
 pub mod heap;
 pub mod slots;
