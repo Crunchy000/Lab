@@ -447,7 +447,7 @@ built for `aarch64-unknown-linux-musl` (`guest/linux/hello`, static, loaded at
 allocator.
 
 * **Supported:** `brk`, anonymous `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`,
-  `write`/`writev`/`read` on the std fds, `clock_gettime`, `getrandom`, `futex`
+  `write`/`writev`/`read` on the std fds, `clock_gettime`, `gettimeofday`, `getrandom`, `futex`
   (single thread), `set_tid_address`, signals (accepted, never delivered),
   `ppoll` (std's startup check), `ioctl`/`fcntl`, `exit`/`exit_group`.
   Everything else returns `ENOSYS`, and the first use of each is logged.
@@ -906,6 +906,23 @@ heap) within 2 s of its start.
 * `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
   a `backoff=off` process restarts at once hundreds of times, and that a
   process crashing after 2.5 s never waits.
+
+## Wall-clock time (`guest/clock.sh`)
+
+QEMU's `-M virt` has a PL031 real-time clock at `0x0901_0000`, set from the
+host's clock (UTC) unless `-rtc base=` says otherwise. The core reads it once
+at boot (checking the peripheral ID, so a machine without one is not misread)
+and keeps the epoch time of boot:
+
+* `CLOCK_REALTIME` (and `_COARSE`) and `gettimeofday` are boot epoch plus the
+  generic timer since boot, so `SystemTime::now()`, TLS certificate checks
+  and log timestamps see real dates.
+* `CLOCK_MONOTONIC` and every other clock still count from boot, and never
+  jump.
+* No real-time clock: the core says so at boot, and `CLOCK_REALTIME` counts
+  from boot, as before.
+* **Not done.** No NTP: the time is the host's at boot, and drifts with the
+  generic timer. No `clock_settime`.
 
 ## Task classes: lambda and service (`guest/lambda.sh`)
 

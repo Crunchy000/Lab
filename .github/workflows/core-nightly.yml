@@ -169,6 +169,9 @@ jobs:
       - name: A process in a crash loop waits before each restart; others keep running
         if: ${{ !cancelled() }}
         run: guest/backoff.sh
+      - name: CLOCK_REALTIME and gettimeofday read the real-time clock; CLOCK_MONOTONIC counts from boot
+        if: ${{ !cancelled() }}
+        run: guest/clock.sh
       - name: Environment files load; a tenant sees only its own secrets
         if: ${{ !cancelled() }}
         run: guest/secrets.sh

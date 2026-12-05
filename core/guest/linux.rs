@@ -342,7 +342,8 @@ impl Proc {
             22 => self.fds.epoll_wait(net, a[0] as i64, a[1], a[2], a[3] as i32 as i64),
             73 => self.ppoll(a[0], a[1]),
             // ------------------------------------------------------- time --
-            113 => self.clock_gettime(a[1]),
+            113 => self.clock_gettime(a[0], a[1]),
+            169 => self.gettimeofday(a[0]),
             // ------------------------------------------------------ random --
             278 => self.getrandom(a[0], a[1]),
             // ------------------------------------------------------ misc ----
@@ -407,13 +408,28 @@ impl Proc {
 
     // -------------------------------------------------------------- time ---
 
-    fn clock_gettime(&mut self, tp: u64) -> i64 {
-        // No RTC: REALTIME and MONOTONIC both count from boot.
-        let us = arch::now_us();
+    fn clock_gettime(&mut self, clock: u64, tp: u64) -> i64 {
+        // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5) are wall-clock
+        // time, from the real-time clock read at boot; every other clock
+        // counts from boot.
+        let us = if clock == 0 || clock == 5 { arch::wall_us() } else { arch::now_us() };
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
         if sys::write_user(crate::cur_pm(), tp, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    /// gettimeofday(tv, tz): wall-clock seconds and microseconds; the time
+    /// zone (obsolete) is not written.
+    fn gettimeofday(&mut self, tv: u64) -> i64 {
+        if tv == 0 {
+            return 0;
+        }
+        let us = arch::wall_us();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        b[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+        if sys::write_user(crate::cur_pm(), tv, 16, &b) { 0 } else { -EFAULT }
     }
 
     fn getrandom(&mut self, buf: u64, len: u64) -> i64 {
