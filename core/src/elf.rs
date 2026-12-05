@@ -33,9 +33,13 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 
-use crate::mmu::{APP_END, APP_START, P_R, P_RW, P_RX};
+use crate::mmu::{APP_START, P_R, P_RW, P_RX};
 
 verus! {
+
+/// A program lies in the first 64 MiB unit of the window, which every
+/// process has (the rest of a larger window is mmap area).
+pub const APP_END: u64 = 0x4c00_0000;
 
 /// The largest image the check looks at (larger ones are refused): keeps
 /// every offset sum far from overflow.

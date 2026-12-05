@@ -1,10 +1,10 @@
 /* QEMU -M virt: RAM at 0x4000_0000 (DTB at its start). The guest image sits
-   at 0x4008_0000, DMA buffers at 0x4100_0000 (DmaAlloc::guest_ram), heap at
+   at 0x4010_0000 (below it, the 1 MiB QEMU gives the device tree), DMA buffers at 0x4100_0000 (DmaAlloc::guest_ram), heap at
    0x4200_0000..0x4800_0000. */
 ENTRY(_start)
 SECTIONS
 {
-    . = 0x40080000;
+    . = 0x40100000;
     .text : { KEEP(*(.text.boot)) *(.text .text.*) }
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     .data : ALIGN(16) { *(.data .data.*) }

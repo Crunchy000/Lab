@@ -13,6 +13,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("secrets") {
         secrets_probe();
     }
+    if std::env::args().nth(1).as_deref() == Some("memprobe") {
+        mem_probe();
+    }
     if std::env::args().nth(1).as_deref() == Some("persist") {
         persist();
     }
@@ -149,6 +152,37 @@ fn fill() -> ! {
 /// `hello tenant NAME PORT,PORT,...`: take UDP sockets, TCP listeners on the
 /// given ports and 64 KiB files until each is refused, report how many it
 /// got, then hold them (guest/tenants.sh checks the totals per tenant).
+/// `hello memprobe NAME MIB`: map MIB MiB of anonymous memory, write every
+/// page and read it back; then the same through the Rust allocator; then ask
+/// the core to read from just past the end of a one-unit window. Exit.
+fn mem_probe() -> ! {
+    let a: Vec<String> = std::env::args().collect();
+    let (name, mib): (&str, usize) = (&a[2], a[3].parse().unwrap());
+    let len = mib << 20;
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    if p == libc::MAP_FAILED {
+        println!("mem-probe {name}: mmap {mib} MiB refused (errno {:?})", std::io::Error::last_os_error().raw_os_error());
+    } else {
+        let s = unsafe { std::slice::from_raw_parts_mut(p as *mut u64, len / 8) };
+        for (i, w) in s.iter_mut().enumerate().step_by(512) {
+            *w = i as u64 ^ 0x5a5a;
+        }
+        let ok = s.iter().enumerate().step_by(512).all(|(i, &w)| w == i as u64 ^ 0x5a5a);
+        println!("mem-probe {name}: mmap {mib} MiB at {:#x}, every page written and read back: {ok}", p as usize);
+        // The core reads the app's buffer for it: so it must be able to
+        // reach the units past the first, through this process's tables.
+        let end = unsafe { (p as *const u8).add(len - 16) };
+        let r = unsafe { libc::write(1, end as *const _, 16) };
+        println!("\nmem-probe {name}: write from the end of the mapping: {r}");
+        unsafe { libc::munmap(p, len) };
+        let v: Vec<u8> = vec![7u8; len / 2];
+        println!("mem-probe {name}: a Vec of {} MiB: {}", mib / 2, v.iter().step_by(4096).all(|&b| b == 7));
+    }
+    let r = unsafe { libc::write(1, 0x4c00_0000 as *const _, 16) };
+    println!("mem-probe {name}: write from 0x4c000000: {r} errno {:?}", std::io::Error::last_os_error().raw_os_error());
+    std::process::exit(0)
+}
+
 /// `hello secrets NAME T OTHER`: print the environment it was given, read
 /// its own tenant's secret and try another tenant's, then exit.
 fn secrets_probe() -> ! {

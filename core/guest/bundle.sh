@@ -3,8 +3,8 @@
 # pins signed it (src/bundle.rs, verified; the signature is HSS/LMS,
 # RFC 8554, hash-only, checked by src/lms.rs, also verified). A fresh key is made for the
 # run and its public half built into the core (CORE_RELEASE_KEY). Then, each in its own boot:
-#   * a std program (linux/hello) in a signed bundle runs, with the heap and
-#     ports its signed manifest grants
+#   * a std program (linux/hello) in a signed bundle runs, with the heap,
+#     memory (192 MiB) and ports its signed manifest grants
 #   * the same bundle with one payload byte changed is refused at boot
 #   * the same bundle with one manifest byte changed is refused at boot
 #   * a bundle signed by another key is refused at boot
@@ -27,7 +27,7 @@ elf=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 
 cp "$tmp/release.key" "$tmp/fresh.key"
-$tool sign "$tmp/release.key" "$elf" "$tmp/good.pkg" --version 7 --heap-kib 16384 --ports 8080,8443
+$tool sign "$tmp/release.key" "$elf" "$tmp/good.pkg" --version 7 --heap-kib 16384 --mem-mib 192 --ports 8080,8443
 # HSS keys are stateful: signing must spend a one-time key and save that first.
 cmp -s "$tmp/release.key" "$tmp/fresh.key" && { echo "FAIL  signing did not advance the key file"; exit 1; }
 $tool sign "$tmp/other.key" "$elf" "$tmp/otherkey.pkg" --version 7 --heap-kib 16384 --ports 8080
@@ -44,7 +44,7 @@ PY
 $tool check "$pub" "$tmp/good.pkg"
 
 boot() {
-  timeout "${2:-20}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+  timeout "${2:-20}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 384M -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "$kernel" -global virtio-mmio.force-legacy=false \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
@@ -53,8 +53,10 @@ boot() {
 }
 
 boot "$tmp/good.pkg"
-grep -aq "ok    bundle: process 0: HSS/LMS signature valid for the release key; version 7, heap 16384 KiB, ports \[8080, 8443\]" "$tmp/out.log" \
+grep -aq "ok    bundle: process 0: HSS/LMS signature valid for the release key; version 7, heap 16384 KiB, memory 3 units, ports \[8080, 8443\]" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the signed bundle was not admitted"; exit 1; }
+grep -aq "memory: process 0 has 192 MiB (3 units, signed manifest)" "$tmp/out.log" \
+  || { cat "$tmp/out.log"; echo "FAIL  the signed manifest's memory was not granted"; exit 1; }
 grep -aq "heap: process 0 is limited to 16384 KiB of the core's heap (signed manifest)" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the manifest's heap was not applied"; exit 1; }
 # Only that it ran: whether linux/hello's own checks all pass is guest/linux.sh's job.

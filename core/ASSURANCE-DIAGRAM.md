@@ -112,7 +112,7 @@ flowchart TB
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
 | Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
-| Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
+| Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |

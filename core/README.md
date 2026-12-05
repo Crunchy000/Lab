@@ -58,7 +58,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 247 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 253 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -127,11 +127,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 682  errors: 0`.
+Result: `verified: 698  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 247 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 253 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -593,18 +593,22 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 
 The core runs up to sixteen programs at EL0, each in its own address space.
 
-* **Memory (verified).** Every process sees the same virtual window
-  (`0x4800_0000..0x4c00_0000`), but the window of process `k` maps its own
-  64 MiB of physical memory, `APP_PHYS0 + k * APP_SIZE`. Each process has its
-  own pair of page tables built by the verified `mmu::build(l2_addr, pb)`.
-  `lemma_isolated` proves, for every one of the 2^32 virtual addresses, that a
-  process reaches only its own region and nothing in the core or the device
-  window; `lemma_procs_disjoint` proves the regions of different processes do
-  not overlap; `lemma_no_cross_process` puts the two together: *with
-  process p's tables, nothing EL0 can read, write or execute lies in the
-  region of any other process q*. Three more planted bugs (a window that
-  ignores its region, overlapping regions, a misaligned base) are rejected,
-  40 in all. The core reaches a process's memory through that process's own
+* **Memory (verified).** A process has 1 to 14 *units* of 64 MiB (64 to
+  896 MiB). Every process's window starts at `0x4800_0000` and is as long
+  as its units; unit `u` of the window maps one 64 MiB-aligned unit of
+  physical memory, `pbs[u]`. Each process has its own page tables built by
+  the verified `mmu::build(l2_addr, l3_addr, n)`, with 32 level-3 tables
+  per unit. `lemma_isolated` proves, for every one of the 2^32 virtual
+  addresses, that a process reaches only its own units and nothing in the
+  core, the device window or past the end of its window;
+  `mmu::plan_units` gives each process its own range of the machine's units
+  and `lemma_ranges_apart` proves two processes never share one;
+  `lemma_no_cross_process` puts the two together: *with process p's tables,
+  nothing EL0 can read, write or execute lies in any unit of another process
+  q*. Planted bugs (a window that ignores its units, every page on the first
+  unit, a window end that is the largest one, level-2 pointers past the
+  process's tables, overlapping unit plans, a misaligned base) are
+  rejected. The core reaches a process's memory through that process's own
   tables (`activate(k)` switches `TTBR0`), so `sys.rs` is unchanged.
 * **Many per core (verified).** The started cores are one pool: any core
   runs any process's threads, so several processes share each core one
@@ -634,9 +638,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   image; neither can name the other's files.
 * **Setup.** Process `k`'s ELF is staged at `0x4700_0000 + k * 0x40_0000` and
   its command line (NUL-terminated text, optional leading `net=PORTS`) at
-  `0x46ff_0000 + k * 0x1000`. Each process needs 64 MiB of RAM at
-  `0x4800_0000 + k * 64 MiB`, so the machine needs 128 MiB for the core plus
-  64 MiB per process (`-m 512M` fits six, `-m 1152M` all sixteen). There are
+  `0x46ff_0000 + k * 0x1000`. The machine needs 128 MiB for the core plus
+  each process's memory (64 MiB unless it asks for more, `## Memory sizes`
+  below; `-m 512M` fits six of 64 MiB, `-m 1152M` all sixteen). There are
   four image slots of 4 MiB (`0x4700_0000 + j * 4 MiB`); a process whose
   command line says `image=J` runs the program staged in slot `J`, so copies
   of one program (a lambda pool) share one image. Each process gets an equal
@@ -846,8 +850,42 @@ smallest wins, so no process can raise its tenant's cap.
 Socket caps are counted from the core's verified socket tables each time
 (nothing to drift), and the comparison is the verified `policy::Budget`. The
 heap and disk parts are fixed at boot, like tenants themselves. Memory is
-still 64 MiB per process, so a tenant's memory is its process count times
-that, set by the operator.
+capped per tenant with `tenant_mem=` (below).
+
+## Memory sizes (`guest/memory.sh`)
+
+Each process has as much memory as it asks for, in units of 64 MiB, up to
+896 MiB (14 units):
+
+* **Asking.** A signed bundle's manifest says how many units (`mem_units`,
+  `bundle sign ... --mem-mib M`; the verified `bundle::admit` refuses more
+  than 14, and 0 means the default). Otherwise `mem=<MiB>` on the command
+  line, rounded up to whole units. Neither: 64 MiB, as before.
+* **Tenant cap.** `tenant_mem=<MiB>` on any of a tenant's command lines
+  (the smallest wins, as for the other tenant caps) caps the sum of its
+  processes' memory. A tenant over it stops the boot, saying what it asks
+  for; memory is never overcommitted.
+* **The machine.** The core reads the RAM size from the device tree QEMU
+  gives it, and lays the units out in order with the verified
+  `mmu::plan_units`. Asking for more than the RAM holds (past the core's
+  128 MiB) stops the boot and says what `-m` would fit. At most 2.875 GiB of
+  units in all (46), the 4 GiB the page tables address. The core's image
+  moved to `0x4010_0000` so the device tree fits below it.
+* **Inside a larger process.** The program, brk heap and stack stay in the
+  first unit, where they always were; the mmap area goes on from
+  `0x4c00_0000` to the end of the window (the verified `vmem::Mm` takes the
+  area's end per process, and reserves the stack's pages so mmap never
+  hands them out). So `malloc` of large blocks, and anything that maps
+  memory, gets the rest: `memory.sh` maps 400 MiB in a 512 MiB process and
+  writes every page, and has the core copy from its last unit; a 64 MiB
+  process is refused the same 400 MiB (`ENOMEM`) and cannot have the core
+  read past its window (`EFAULT`).
+* **Restarts.** A process's units are wiped through the verified chunk table
+  at boot and on every restart, as before; a larger process takes longer
+  to wipe.
+* **Not done.** Sizes are fixed at boot (no growing a running process).
+  Programs larger than 64 MiB are not supported (the program must fit the
+  first unit, and image slots are 4 MiB).
 
 ## Task classes: lambda and service (`guest/lambda.sh`)
 
@@ -870,8 +908,8 @@ any core of the pool, its own TCP ports and `netd`):
   is wiped and reloaded from the staged image after it. The socket passes
   only between processes of the same tenant (verified
   `netown::pass_within`; the tenant table is fixed at boot from the
-  operator's configuration). A copy is a whole process with its own 64 MiB,
-  so a pool of N copies needs 64 MiB of machine memory each, and the machine
+  operator's configuration). A copy is a whole process with its own memory
+  (64 MiB unless `mem=`), so a pool of N copies needs N times that, and the machine
   holds up to 16 processes. `guest/pool.sh` (`POOL=N`, 1 to 15 copies plus
   their `netd`): with 8 copies, 8 slow requests (1.5 s each) at once are
   answered in 1.7 s by 8 different copies, each fresh; then 8 at once and 60

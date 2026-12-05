@@ -127,6 +127,7 @@ const RELEASE_KEY: Option<[u8; bundle::KEY]> = include!(concat!(env!("OUT_DIR"),
 /// even when the signature is good.
 const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
     max_heap_kib: 64 * 1024,
+    max_mem_units: mmu::MAX_UNITS as u16,
     max_payload: APP_IMAGE_MAX as u32 - 4096,
     port_lo: 1,
     port_hi: 65535,
@@ -205,12 +206,23 @@ extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 
-/// One set of tables per process: level 1, level 2, and the 32 level-3
-/// tables of its app window (one per 2 MiB, contiguous).
+/// One set of tables per process: level 1, level 2, and the level-3 tables
+/// of its app window (32 per 64 MiB unit, one per 2 MiB, contiguous; made at
+/// boot from the core's heap, `build_tables`).
 static mut L1: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
 static mut L2: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
-static mut L3: [[Table; mmu::L3_TABLES as usize]; MAX_PROCS] =
-    [const { [const { Table([0; 512]) }; mmu::L3_TABLES as usize] }; MAX_PROCS];
+static mut L3: [u64; MAX_PROCS] = [0; MAX_PROCS];
+/// Each process's memory: its first unit of the machine and how many
+/// (`mmu::plan_units` at boot; fixed after).
+static mut UNITS: [(u64, u64); MAX_PROCS] = [(0, 0); MAX_PROCS];
+
+/// Process `k`'s units: (first unit of the machine, how many).
+fn units(k: usize) -> (u64, u64) {
+    if k >= MAX_PROCS {
+        return (0, 0);
+    }
+    unsafe { (*core::ptr::addr_of!(UNITS))[k % MAX_PROCS] }
+}
 /// Each process's page map (verified: it keeps the level-3 descriptors in
 /// step with the page permissions). Touched only by the core that process
 /// runs on, or by core 0 before the other cores are released.
@@ -227,8 +239,10 @@ fn l1_addr(k: usize) -> Option<u64> {
     (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L1[k % MAX_PROCS]) as u64 })
 }
 
+/// Process `k`'s level-3 tables, once `build_tables(k)` has made them.
 fn l3_addr(k: usize) -> Option<u64> {
-    (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L3[k % MAX_PROCS]) as u64 })
+    let a = if k < MAX_PROCS { unsafe { (*core::ptr::addr_of!(L3))[k % MAX_PROCS] } } else { 0 };
+    (a != 0).then_some(a)
 }
 
 /// Process `k`'s page map, once `build_tables(k)` has made it.
@@ -265,7 +279,7 @@ fn deny_all() -> &'static mmu::PageMap {
     if !p.is_null() {
         return unsafe { &*p };
     }
-    let m: &'static mmu::PageMap = alloc::boxed::Box::leak(alloc::boxed::Box::new(mmu::PageMap::new(mmu::proc_base(0))));
+    let m: &'static mmu::PageMap = alloc::boxed::Box::leak(alloc::boxed::Box::new(mmu::PageMap::new(mmu::unit_bases(0, 1))));
     NONE.store(m as *const mmu::PageMap as *mut mmu::PageMap, Ordering::Release);
     m
 }
@@ -280,7 +294,7 @@ pub fn user_can(addr: u64, len: u64, write: bool) -> bool {
 /// Trusted: these are the tables the walk reads.
 fn install(k: usize, lo: u64, hi: u64) {
     let Some(pm) = pm_of(k) else { return };
-    let hi = hi.min(mmu::PAGES);
+    let hi = hi.min(pm.n_pages());
     #[cfg(feature = "fuzz")]
     fuzz::dirty(k, lo, hi);
     let Some(t) = l3_addr(k) else { return };
@@ -295,7 +309,7 @@ fn install(k: usize, lo: u64, hi: u64) {
             tlb_inval_all();
         } else {
             for i in lo..hi {
-                // i < PAGES: the address is inside the window, far below 2^64.
+                // i < the window's pages: the address is inside it, far below 2^64.
                 tlb_inval_page(mmu::APP_START.wrapping_add(i.wrapping_mul(4096)) >> 12);
             }
         }
@@ -307,15 +321,17 @@ fn install(k: usize, lo: u64, hi: u64) {
 /// callers (`vmem.rs`, `Space::set_pages`) require it; anything else is
 /// ignored.
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
-    if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= mmu::APP_END
-        && len <= mmu::APP_END - addr && perm <= mmu::P_RX)
+    let k = active();
+    let Some(pm) = pm_of(k) else { return };
+    let end = pm.window_end();
+    if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= end
+        && len <= end - addr && perm <= mmu::P_RX)
     {
         return;
     }
-    let k = active();
-    // In the window: both fit, and hi <= PAGES.
-    let (lo, hi) = ((addr - mmu::APP_START) / 4096, (addr - mmu::APP_START + len) / 4096);
-    let Some(pm) = pm_of(k) else { return };
+    // In the window: both fit, and hi <= its pages (`PageMap::set`'s precondition).
+    // (Checked above: APP_START <= addr and addr + len <= end, so neither wraps.)
+    let (lo, hi) = ((addr.wrapping_sub(mmu::APP_START)) / 4096, (addr.wrapping_sub(mmu::APP_START).wrapping_add(len)) / 4096);
     pm.set(lo, hi, perm);
     install(k, lo, hi);
 }
@@ -324,7 +340,7 @@ pub fn set_pages(addr: u64, len: u64, perm: u8) {
 /// window; outside it, no page: `P_NONE`).
 pub fn page_perm(addr: u64) -> u8 {
     match addr.checked_sub(mmu::APP_START) {
-        Some(off) if off / 4096 < mmu::PAGES => cur_pm().get(off / 4096),
+        Some(off) if off / 4096 < cur_pm().n_pages() => cur_pm().get(off / 4096),
         _ => mmu::P_NONE,
     }
 }
@@ -333,16 +349,25 @@ pub fn page_perm(addr: u64) -> u8 {
 /// points at its own level-3 tables) and an empty page map: nothing of the
 /// window is mapped until the loader says so.
 fn build_tables(k: usize) {
-    let (Some(_), Some(l3)) = (l1_addr(k), l3_addr(k)) else { return };
+    let Some(_) = l1_addr(k) else { return };
     let k = k % MAX_PROCS;
+    let (first, n) = units(k);
+    if !(1..=mmu::MAX_UNITS).contains(&n) || first.saturating_add(n) > mmu::TOTAL_UNITS {
+        fatal("a process has no memory units");
+    }
+    // Its level-3 tables: 32 per unit, page-aligned, zeroed (every page
+    // faults until the loader maps it), kept for the life of the machine.
+    let tables: Vec<Table> = (0..n * mmu::UNIT_L3_TABLES).map(|_| Table([0; 512])).collect();
+    let l3 = alloc::boxed::Box::leak(tables.into_boxed_slice()).as_ptr() as u64;
+    unsafe { (*core::ptr::addr_of_mut!(L3))[k] = l3 };
     let l2_addr = unsafe { core::ptr::addr_of!(L2[k]) as u64 };
     // `mmu::build`'s precondition: page-aligned tables below 4 GiB. The
-    // linker places them so; checked here rather than assumed.
+    // linker and the allocator place them so; checked here rather than assumed.
     let below_4g = |a: u64, n: u64| a.checked_add(n).is_some_and(|e| e <= 0x1_0000_0000);
-    if l2_addr & 0xfff != 0 || !below_4g(l2_addr, 1) || l3 & 0xfff != 0 || !below_4g(l3, mmu::L3_BYTES) {
+    if l2_addr & 0xfff != 0 || !below_4g(l2_addr, 1) || l3 & 0xfff != 0 || !below_4g(l3, n * mmu::UNIT_L3_BYTES) {
         fatal("page tables are not page-aligned below 4 GiB");
     }
-    let (l1, l2) = mmu::build(l2_addr, l3);
+    let (l1, l2) = mmu::build(l2_addr, l3, n);
     unsafe {
         let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
         let t2 = &mut (*core::ptr::addr_of_mut!(L2[k])).0;
@@ -352,17 +377,18 @@ fn build_tables(k: usize) {
         for (d, s) in t2.iter_mut().zip(l2.iter()) {
             *d = *s;
         }
-        *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::proc_base(k as u64)));
+        *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::unit_bases(first, n)));
     }
-    install(k, 0, mmu::PAGES);
+    install(k, 0, n * mmu::UNIT_PAGES);
 }
 
 /// Before process `k`'s memory is wiped and its image loaded: map its whole
 /// window read-write (the wipe and the loader reach it through the window).
 fn open_window(k: usize) {
     let Some(pm) = pm_of(k) else { return };
-    pm.set(0, mmu::PAGES, mmu::P_RW);
-    install(k, 0, mmu::PAGES);
+    let n = pm.n_pages();
+    pm.set(0, n, mmu::P_RW);
+    install(k, 0, n);
 }
 
 /// Install the verified tables and turn the MMU on with process 0's tables.
@@ -384,17 +410,25 @@ fn mmu_on(nproc: usize) {
 /// whose window maps exactly its region.
 pub fn zero_phys(pa: u64, len: u64) -> bool {
     let Some(off) = pa.checked_sub(mmu::APP_PHYS0) else { return false };
-    let j = off / mmu::APP_SIZE;
+    let u = off / mmu::APP_SIZE;
     let inner = off % mmu::APP_SIZE;
-    if j >= MAX_PROCS as u64 || len > mmu::APP_SIZE - inner {
+    if len > mmu::APP_SIZE - inner {
         return false;
     }
+    // The process that has unit `u`, and which of its units it is.
+    let Some((k, i)) = (0..MAX_PROCS).find_map(|k| {
+        let (first, n) = units(k);
+        (n > 0 && first <= u && u - first < n).then(|| (k, u - first))
+    }) else {
+        return false;
+    };
     let prev = active();
-    if !activate(j as usize) {
+    if !activate(k) {
         return false;
     }
-    // The window starts at APP_START and maps the region from its base.
-    unsafe { core::ptr::write_bytes((mmu::APP_START + inner) as *mut u8, 0, len as usize) };
+    // Its window maps unit `i` at APP_START + i * APP_SIZE (i < 14: no wrap).
+    let at = mmu::APP_START.wrapping_add(i.wrapping_mul(mmu::APP_SIZE)).wrapping_add(inner);
+    unsafe { core::ptr::write_bytes(at as *mut u8, 0, len as usize) };
     if prev != usize::MAX {
         activate(prev);
     }
@@ -404,12 +438,14 @@ pub fn zero_phys(pa: u64, len: u64) -> bool {
 /// Process `k`'s memory region, as chunk numbers (none for a `k` that is not
 /// a process number).
 fn region_chunks(k: usize) -> core::ops::Range<usize> {
-    if k >= MAX_PROCS {
+    let (first, n) = units(k);
+    if n == 0 {
         return 0..0;
     }
-    // k < MAX_PROCS (16): no overflow anywhere here.
-    let first = (mmu::APP_PHYS0 + k as u64 * mmu::APP_SIZE) / chunks::CHUNK_BYTES;
-    first as usize..(first + mmu::APP_SIZE / chunks::CHUNK_BYTES) as usize
+    // first + n <= TOTAL_UNITS (46): no overflow anywhere here, and the
+    // units are next to each other, so their chunks are one range.
+    let c = mmu::APP_PHYS0.wrapping_add(first.wrapping_mul(mmu::APP_SIZE)) / chunks::CHUNK_BYTES;
+    c as usize..c.wrapping_add(n.wrapping_mul(mmu::APP_SIZE / chunks::CHUNK_BYTES)) as usize
 }
 
 /// Give process `k` its region's chunks through the verified table, which
@@ -653,6 +689,145 @@ fn tenant_split(k: usize, name: &str) -> Option<u64> {
     Some(tenant_word(t, name)? / tenant_size(t).max(1))
 }
 
+/// How many 64 MiB units process `k` asks for: its signed manifest's
+/// `mem_units` if it came in a bundle that sets it (the verified admit caps
+/// it at `MAX_UNITS`), else `mem=<MiB>` on its command line, rounded up to
+/// whole units; one if neither. An ask over the most one process may have
+/// (`mmu::MAX_UNITS`, 896 MiB) stops the boot.
+fn mem_units(k: usize, grant: Option<&bundle::Admitted>) -> u64 {
+    if let Some(n) = grant.map(|g| g.mem_units as u64).filter(|&n| n > 0) {
+        return n.min(mmu::MAX_UNITS);
+    }
+    let Some(mib) = cmd_word(k, "mem=").and_then(|v| v.parse::<u64>().ok()) else { return 1 };
+    let unit = mmu::APP_SIZE >> 20;
+    let n = mib.div_ceil(unit).max(1);
+    if n > mmu::MAX_UNITS {
+        fatal(&format!("process {k}: mem={mib} is more than one process may have ({} MiB)", mmu::MAX_UNITS.wrapping_mul(unit)));
+    }
+    n
+}
+
+/// The end of RAM, from the device tree QEMU puts at the start of RAM
+/// (`/memory@...`'s `reg`, two cells each for address and size). `None` if
+/// there is no device tree or no memory node in it.
+fn ram_end() -> Option<u64> {
+    // QEMU's device tree is at most 1 MiB, below the core's image.
+    let bytes: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
+    let be32 = |o: usize| -> Option<usize> { Some(u32::from_be_bytes(bytes.get(o..o.checked_add(4)?)?.try_into().ok()?) as usize) };
+    if be32(0)? != 0xd00d_feed {
+        return None;
+    }
+    let (total, st, strs) = (be32(4)?, be32(8)?, be32(12)?);
+    let bytes = bytes.get(..total)?;
+    let cstr = |o: usize| -> &[u8] {
+        let t = bytes.get(o..).unwrap_or(&[]);
+        t.get(..t.iter().position(|&c| c == 0).unwrap_or(t.len())).unwrap_or(&[])
+    };
+    let (mut o, mut in_mem, mut depth, mut mem_depth) = (st, false, 0usize, 0usize);
+    loop {
+        match be32(o)? {
+            1 => {
+                // FDT_BEGIN_NODE: a name, padded to 4 bytes.
+                let name = cstr(o.checked_add(4)?);
+                depth = depth.saturating_add(1);
+                if depth == 2 && name.starts_with(b"memory") {
+                    in_mem = true;
+                    mem_depth = depth;
+                }
+                o = o.checked_add(4)?.checked_add(name.len().checked_add(4)? / 4 * 4)?;
+            }
+            2 => {
+                // FDT_END_NODE
+                if in_mem && depth == mem_depth {
+                    in_mem = false;
+                }
+                depth = depth.saturating_sub(1);
+                o = o.checked_add(4)?;
+            }
+            3 => {
+                // FDT_PROP: length, name offset, value.
+                let (len, nameoff) = (be32(o.checked_add(4)?)?, be32(o.checked_add(8)?)?);
+                if in_mem && cstr(strs.checked_add(nameoff)?) == b"reg" && len >= 16 {
+                    let q = |i: usize| -> Option<u64> { Some((be32(o.checked_add(12 + i)?)? as u64) << 32 | be32(o.checked_add(16 + i)?)? as u64) };
+                    return q(0)?.checked_add(q(8)?);
+                }
+                o = o.checked_add(12)?.checked_add(len.div_ceil(4).checked_mul(4)?)?;
+            }
+            4 => o = o.checked_add(4)?, // FDT_NOP
+            _ => return None,
+        }
+    }
+}
+
+/// Give every process its memory units, at boot: as many as each asks
+/// (`mem_units`), within its tenant's `tenant_mem=<MiB>` if one is set, all
+/// within the RAM QEMU gave the machine. The layout is the verified
+/// `mmu::plan_units` (no two processes share a unit); anything that does not
+/// fit stops the boot with what it would need.
+fn plan_memory(images: &[Image]) {
+    let nproc = images.len();
+    let mut sizes: Vec<u64> = Vec::new();
+    for k in 0..nproc {
+        sizes.push(mem_units(k, images.get(k).and_then(|im| im.grant.as_ref())));
+    }
+    let unit = mmu::APP_SIZE >> 20;
+    for k in 0..nproc {
+        let t = tenant_of(k);
+        if let Some(cap) = tenant_word(t, "tenant_mem=") {
+            let used = tenant_mib(&sizes, t);
+            if used > cap {
+                fatal(&format!("tenant {t}: its processes ask for {used} MiB, more than its tenant_mem={cap}"));
+            }
+        }
+    }
+    let ram_units = match ram_end() {
+        Some(end) => end.saturating_sub(mmu::APP_PHYS0) / mmu::APP_SIZE,
+        None => {
+            println!("core: no memory size in the device tree; assuming room for one unit per process");
+            nproc as u64
+        }
+    };
+    let limit = ram_units.min(mmu::TOTAL_UNITS);
+    let Some(firsts) = mmu::plan_units(&sizes, limit) else {
+        let want = sizes.iter().fold(0u64, |a, &n| a.saturating_add(n));
+        fatal(&format!(
+            "the processes ask for {} MiB of memory units, the machine has room for {} MiB (QEMU -m {}M or more)",
+            want.saturating_mul(unit),
+            limit.saturating_mul(unit),
+            want.saturating_mul(unit).saturating_add(128)
+        ));
+    };
+    for k in 0..nproc.min(MAX_PROCS) {
+        let (Some(&first), Some(&n)) = (firsts.get(k), sizes.get(k)) else { continue };
+        unsafe { (*core::ptr::addr_of_mut!(UNITS))[k % MAX_PROCS] = (first, n) };
+        if n > 1 {
+            let from = if images.get(k).and_then(|im| im.grant.as_ref()).is_some_and(|g| g.mem_units > 0) { "signed manifest" } else { "mem=" };
+            println!("ok    memory: process {k} has {} MiB ({n} units, {from})", n.saturating_mul(unit));
+        }
+    }
+    // Once per tenant: at its first process that states tenant_mem=.
+    for k in 0..nproc {
+        let t = tenant_of(k);
+        if cmd_word(k, "tenant_mem=").is_none() || (0..k).any(|j| tenant_of(j) == t && cmd_word(j, "tenant_mem=").is_some()) {
+            continue;
+        }
+        let used = tenant_mib(&sizes, t);
+        println!("ok    memory: tenant {t} holds {used} MiB of its tenant_mem={} MiB", tenant_word(t, "tenant_mem=").unwrap_or(0));
+    }
+}
+
+/// The MiB tenant `t`'s processes ask for, of `sizes` (units per process).
+fn tenant_mib(sizes: &[u64], t: u8) -> u64 {
+    let unit = mmu::APP_SIZE >> 20;
+    let mut mib = 0u64;
+    for j in 0..sizes.len() {
+        if tenant_of(j) == t {
+            mib = mib.saturating_add(sizes.get(j).copied().unwrap_or(0).saturating_mul(unit));
+        }
+    }
+    mib
+}
+
 /// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
@@ -675,7 +850,7 @@ fn parse_image(k: usize) -> Result<Image, String> {
         let Some(key) = RELEASE_KEY else { return Err(bad("bundle refused: this core has no release key")) };
         match bundle::admit(slot, &key, BUNDLE_LIMITS) {
             Ok(a) => {
-                println!("ok    bundle: process {k}: HSS/LMS signature valid for the release key; version {}, heap {} KiB, ports {:?}, {} bytes", a.version, a.heap_kib, a.ports, a.payload_len);
+                println!("ok    bundle: process {k}: HSS/LMS signature valid for the release key; version {}, heap {} KiB, memory {} units, ports {:?}, {} bytes", a.version, a.heap_kib, a.mem_units, a.ports, a.payload_len);
                 let img = slot.get(a.payload_at..a.payload_at.saturating_add(a.payload_len)).ok_or_else(|| bad("bundle payload outside its slot"))?;
                 (img, Some(a))
             }
@@ -699,7 +874,7 @@ fn image_from(img: &'static [u8], grant: Option<bundle::Admitted>) -> Result<Ima
 /// The checked plan of an image, and each page's final permission.
 fn plan_of(img: &[u8]) -> Result<(elf::Plan, Vec<u8>), String> {
     let plan = elf::check(img).map_err(|why| format!("not a program this core loads ({why:?})"))?;
-    let mut want = alloc::vec![mmu::P_NONE; mmu::PAGES as usize];
+    let mut want = alloc::vec![mmu::P_NONE; mmu::UNIT_PAGES as usize];
     for s in &plan.segs {
         // elf::check: APP_START <= vaddr and vaddr + memsz <= APP_END.
         let lo = s.vaddr.saturating_sub(mmu::APP_START) / 4096;
@@ -757,7 +932,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -773,14 +948,15 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
 /// window open) and give it a fresh run: image, stack, brk and mmap state,
 /// empty overlay, no sockets. `None` if a segment or the stack could not be
 /// placed (the checks at boot mean it always can).
-// What `load_app` and `set_pages` rely on to keep `PageMap::set` inside its
-// contract (lo <= hi <= PAGES): the window is exactly PAGES pages and holds
-// the stack.
+// What `load_app` relies on to keep `PageMap::set` inside its contract
+// (lo <= hi <= the window's pages): a program and the stack lie in the first
+// unit, which every window has, and that unit is UNIT_PAGES pages.
 const _: () = assert!(
-    mmu::APP_END - mmu::APP_START == mmu::PAGES * 4096
+    elf::APP_END - mmu::APP_START == mmu::UNIT_PAGES * 4096
+        && mmu::APP_SIZE == mmu::UNIT_PAGES * 4096
         && mmu::APP_START <= linux::STACK_BOTTOM
         && linux::STACK_BOTTOM <= linux::STACK_TOP
-        && linux::STACK_TOP <= mmu::APP_END
+        && linux::STACK_TOP <= elf::APP_END
 );
 
 fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
@@ -794,10 +970,10 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // Then give every page its final permission, and the stack read-write.
     let pm = pm_of(k)?;
     let mut i = 0usize;
-    while i < im.want.len().min(mmu::PAGES as usize) {
+    while i < im.want.len().min(mmu::UNIT_PAGES as usize) {
         let p = im.want[i];
         let mut j = i + 1;
-        while j < im.want.len().min(mmu::PAGES as usize) && im.want[j] == p {
+        while j < im.want.len().min(mmu::UNIT_PAGES as usize) && im.want[j] == p {
             j += 1;
         }
         pm.set(i as u64, j as u64, p.min(mmu::P_RX));
@@ -805,14 +981,17 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
     pm.set(slo, shi, mmu::P_RW);
-    install(k, 0, mmu::PAGES);
+    // The rest of a larger window is mmap area: nothing there until mmap.
+    let all = pm.n_pages();
+    pm.set(mmu::UNIT_PAGES, all, mmu::P_NONE);
+    install(k, 0, all);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, mut ports, outs, conns) = cmdline(k);
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+    let mut proc = linux::Proc::new(im.image_end, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
     for path in cmd_words(k, "env=") {
         // The names only, never the values: they may be secrets.
         match proc.load_env(&path) {
@@ -1633,8 +1812,9 @@ extern "C" fn guest_main() -> ! {
             Err(why) => fatal(&why),
         }
     }
+    plan_memory(&images);
     mmu_on(nproc);
-    println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own {:#x}-byte region, page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE);
+    println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own memory units ({} MiB each), page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE >> 20);
     unsafe {
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
@@ -1851,7 +2031,7 @@ extern "C" fn guest_main() -> ! {
         n.set_tenants(tenants);
         n.set_tenant_caps(caps);
     }
-    println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
+    println!("ok    memory: each process's units came from the verified chunk table, wiped before they were handed over (again on every restart)");
     println!("ok    smp: {ncores} core(s), one pool: any core runs any process's threads, each with its own page tables");
     BKL.set(core);
     {

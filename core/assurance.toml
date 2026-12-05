@@ -86,7 +86,7 @@ id = "mmu"
 layer = "core"
 name = "Page tables: isolation, no cross-process reach"
 status = "proven"
-evidence = "src/mmu.rs: lemma_isolated, lemma_no_cross_process"
+evidence = "src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process)"
 files = ["src/mmu.rs"]
 relies = ["ttbr", "hwwalk"]
 

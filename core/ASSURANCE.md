@@ -12,9 +12,9 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 
 | Claim | Where |
 |---|---|
-| For every one of the 2^32 virtual addresses, a process's page tables let EL0 reach only that process's own physical region: nothing of the core, the devices or any other process | `src/mmu.rs`: `lemma_isolated`, `lemma_app_reach` |
-| The regions of two different processes never overlap, and every region lies above the core's memory and inside the addressable range | `lemma_procs_disjoint`, `lemma_proc_region_ok` |
-| **With process p's tables, nothing EL0 can read, write or execute is in the region of another process q, in the core, or in the device window** | `lemma_no_cross_process` |
+| For every one of the 2^32 virtual addresses, a process's page tables let EL0 reach only that process's own memory units (1 to 14 of 64 MiB, its window), and nothing past the end of its window: nothing of the core, the devices or any other process | `src/mmu.rs`: `lemma_isolated`, `lemma_app_reach` |
+| The boot's plan gives each process its own range of the machine's units, all inside the RAM and the addressable range; processes given different ranges share no unit, and every unit lies above the core's memory | `plan_units`, `unit_bases`, `lemma_ranges_apart`, `lemma_unit_region_ok` |
+| **With process p's tables, nothing EL0 can read, write or execute is in any unit of another process q, in the core, or in the device window** | `lemma_no_cross_process` |
 | The core never executes app memory (no return-to-user attacks), and device memory is never executable | `isolated` |
 | **Page map (W^X).** Inside its window each 4 KiB page is exactly what the process's page map says: unmapped pages fault; mapped pages land on that page of its own region with read-only, read-write or read-execute access; no page is ever writable and executable. Unmapping or changing a page always updates its level-3 descriptor | `src/mmu.rs`: `PageMap` (`wf`, `set`, `range_ok`), `lemma_page`, `lemma_isolated` |
 | Every pointer and length an app passes to the core is checked against its page map before the core touches memory: the core reads only pages the app can read and writes only pages the app can write; a length that wraps is refused; a buffer that runs into an unmapped or read-only page is refused | `src/sys.rs`: `read_user`, `write_user`, `clear_user`, `load_segment`; `PageMap::range_ok` |
@@ -61,7 +61,7 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature check's verdict is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is HSS/LMS's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
 | **The signature check is total.** HSS/LMS verification (RFC 8554, SHA-256, every LM-OTS and LMS type, 1 to 8 levels) and the SHA-256 under it, both written here: for every public key, message and signature, no index is out of bounds, no arithmetic overflows, nothing panics, and every loop ends (at most 8 levels, 25 path nodes, 265 chains of at most 255 steps). Every length is checked exactly before it is used. That they compute RFC 8554 and FIPS 180-4 is tested, not proven (below) | `src/lms.rs`: `hss_verify`; `src/sha256.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 247 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 253 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -465,8 +465,10 @@ without.
   above), only what each instruction does to registers and memory.
 * **Memory wipes.** `zero_phys` (the `memset` behind `Ram::zero`, reaching a
   process's region through the app window with that process's tables) is
-  trusted. Processes still have fixed 64 MiB regions; the chunk table hands
-  each region to its process (wiping it) at boot and again on every restart.
+  trusted. Processes have the memory units given at boot (`mem=`, a signed
+  manifest's `mem_units`); the chunk table hands each process its units
+  (wiping them) at boot and again on every restart. The RAM size the plan
+  is checked against comes from the device tree (unverified parse).
   Moving chunks between containers comes with the per-container page map.
 * **The system-call glue's logic.** The dispatch in `guest/linux.rs`, the
   socket and epoll state in `guest/sock.rs`, the thread calls in

@@ -204,7 +204,8 @@ pub fn dirty(k: usize, lo: u64, hi: u64) {
 /// Process `k`'s installed level-3 tables: what the hardware walks.
 fn installed_l3(k: usize) -> &'static [u64] {
     let a = crate::l3_addr(k).expect("fuzz build: a process number");
-    unsafe { core::slice::from_raw_parts(a as *const u64, mmu::PAGES as usize) }
+    let n = crate::units(k).1 * mmu::UNIT_PAGES;
+    unsafe { core::slice::from_raw_parts(a as *const u64, n as usize) }
 }
 
 /// Check process `k`'s installed level-3 tables, decoded independently of
@@ -218,11 +219,12 @@ fn check_pages(k: usize, full: bool) -> Result<(), String> {
     let d = unsafe { &mut (*core::ptr::addr_of_mut!(DIRTY))[k] };
     let ranges = match (full, d.take()) {
         (false, Some(v)) => v,
-        _ => alloc::vec![(0, mmu::PAGES)],
+        _ => alloc::vec![(0, crate::units(k).1 * mmu::UNIT_PAGES)],
     };
     *d = Some(Vec::new());
     let pm = crate::pm_of(k).expect("fuzz build: a process with a page map");
-    let pb = mmu::proc_base(k as u64);
+    // A process's units are next to each other: one region from the first.
+    let pb = mmu::APP_PHYS0 + crate::units(k).0 * mmu::APP_SIZE;
     let t = installed_l3(k);
     for (lo, hi) in ranges {
         for i in lo as usize..hi as usize {
@@ -276,7 +278,7 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<
 /// `mmu::build` made at boot.
 fn check_upper(k: usize) -> Result<(), String> {
     let l2_addr = unsafe { core::ptr::addr_of!(crate::L2[k]) as u64 };
-    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k).expect("fuzz build: a process number"));
+    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k).expect("fuzz build: a process number"), crate::units(k).1);
     let (t1, t2) = unsafe { (&(*core::ptr::addr_of!(crate::L1[k])).0, &(*core::ptr::addr_of!(crate::L2[k])).0) };
     if t1[..4] != l1[..] || t1[4..].iter().any(|&d| d != 0) {
         return Err(alloc::format!("process {k}: level-1 table changed since boot"));

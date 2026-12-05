@@ -28,6 +28,7 @@ pub open spec fn user_ok(addr: nat, len: nat) -> bool {
 /// The app may read (or, with `write`, write) all of `[addr, addr + len)`.
 pub open spec fn user_may(pm: PageMap, addr: u64, len: u64, write: bool) -> bool {
     &&& user_ok(addr as nat, len as nat)
+    &&& addr + len <= pm.end()
     &&& pages_ok(pm.perm@, addr, len, write)
 }
 
