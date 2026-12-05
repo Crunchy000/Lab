@@ -30,6 +30,8 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **UDP/IP in the core.** Whatever bytes arrive from the wire, the parser never reads outside the frame; the payload it returns lies inside both the frame and the packet's own claimed length (lying length fields, short frames and too-small header lengths are refused); an accepted frame has a valid IPv4 header checksum, is not a fragment, is UDP and is addressed to us; the ports it reports are the ones in the bytes. The builder produces frames with exactly the requested length, ports, IP total length and payload | `src/udp.rs`: `parse`, `build`, `sum_words` |
 | **ICMP and IP fragments.** Echo requests for us get a reply that returns exactly the request's data to the sender (and nothing is answered unless header and ICMP checksums are valid); port-unreachable messages quote only the offending header and 8 bytes; fragment reassembly writes only inside its fixed buffer whatever offsets and lengths are claimed, never overwrites a block already received (first fragment wins, so a later overlapping fragment cannot rewrite accepted data), and calls a datagram complete exactly when every block is there; fragmentation produces pieces at multiples of 8 that tile the payload, only the last without more-fragments | `src/ip.rs`: `parse_ip`, `echo_reply`, `port_unreachable`, `Reasm::add`, `frag_at` |
 | **ARP and TCP routing.** An ARP request for our address is answered from bytes proven to be inside the frame; a TCP frame is routed by a destination port read from bytes proven to be inside a whole (unfragmented) packet with a valid IPv4 header and a TCP header that fits, so a frame reaches only the TCP server of the process that owns the port | `src/ip.rs`: `parse_arp`, `arp_reply`, `parse_tcp_route` |
+| **Outgoing TCP only where allowed.** A process opens a TCP connection only to an address and port on its `out=` list (none without one), from a local port in the ephemeral range (49152 and up) that nobody held, now held by it until the socket is gone; no one else's port changes | `policy.rs`: `dest_allowed`, `PortTable::claim_ephemeral` |
+| **Edge proxy routing (TLS passthrough, ECH).** For every byte string a client sends, the edge proxy's ClientHello parse never panics, reads outside its input or wraps, and buffers at most one TLS record; a server name it reads lies inside the record and inside the ClientHello, after its fixed fields, and is a valid host name of at most 253 bytes; an ECH `config_id` (RFC 9849) is the byte at its place in an outer `encrypted_client_hello` extension whose fields fill it exactly. The pool it picks depends only on the server name and ECH fields read (`selects`): the (outer name, `config_id`) rule, else the name rule, else the default; at most one pool per input, since the rule table never holds a (name, `config_id`) twice; an inner-type ECH extension on the wire is refused. The proxy holds no ECH key and decrypts nothing | `src/edge.rs`: `client_hello`, `Rules` (`add`, `lookup`, `lemma_one_pool`), `select`, `decide`, `lemma_selects_functional` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
 | **Many tasks per core, each under its own page tables.** The started cores are one pool: any core runs any task's threads, one after another. At any time at most one thread is on a core (running, or killed there and not yet reaped), and every thread on a core is a thread of the task whose page tables that core has installed (invariant `own_space`). A core's tables change only through `install`, and only when no thread is on it; `dispatch` puts a ready thread only on a core holding its own task's tables. With the page-table proofs (a task's tables reach only its own region, `lemma_no_cross_process`), a task never reaches the memory of another task on the same core, before or after it. Each task draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `own_space` and `one_per_core`, `install`, `dispatch`, `lemma_runs_in_own_space`, `lemma_shared_core`, `spawn_in` |
 | **Futex isolation.** A futex wake or requeue changes only threads of the calling container that wait on exactly that address, and wakes at most the number asked (when it wakes fewer, none is left waiting there); every other thread, in this container or another, is untouched. Every container's window is at the same virtual address, so without this a wake in one container could wake another's | `threads.rs`: `wake`, `requeue` |
@@ -52,14 +54,22 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 | **Disk limits.** A container's writable overlay never holds more than its cap in all (at most 16 MiB; on arm the core sets it to three quarters of the container's heap share unless `disk=` says otherwise, so a full overlay is `ENOSPC` rather than a restart, `guest/heap.sh`), no file is longer than 8 MiB, and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
+| **Tenant envelopes: LOAD stays inside the caller's tenant.** The gate for a control task's LOAD answers true exactly when the caller is its tenant's control task, the target is a workload (not a control task or `netd`) of the same tenant, the target is not the caller, and the target runs from an image slot no other process uses. So a load never reaches another tenant's process (`lemma_other_tenant_untouchable`, `lemma_load_within_tenant`) and the slot it rewrites is the target's alone (`lemma_slot_exclusive`). The table has no call that changes it after boot. The rest of the target's envelope (region, ports, heap share) lives in the verified chunk, port and heap tables, which LOAD only uses through a restart of the target | `src/envelope.rs`: `Envelopes::may_load_exec`, `may_load` |
+| **ELF images are checked without panics, at boot and for LOAD.** For every byte string, `elf::check` never reads outside the bytes, overflows or panics; every segment it returns has its file bytes inside the image, is no larger in the file than in memory, lies inside the app window, does not ask for write and execute, and has exactly the permission its flags ask for; the entry point is in the window; at most 16 segments. This replaces the unverified header parse the core used at boot | `src/elf.rs`: `check`, `plan_ok` |
+| **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature check's verdict is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is HSS/LMS's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
+| **The signature check is total.** HSS/LMS verification (RFC 8554, SHA-256, every LM-OTS and LMS type, 1 to 8 levels) and the SHA-256 under it, both written here: for every public key, message and signature, no index is out of bounds, no arithmetic overflows, nothing panics, and every loop ends (at most 8 levels, 25 path nodes, 265 chains of at most 255 steps). Every length is checked exactly before it is used. That they compute RFC 8554 and FIPS 180-4 is tested, not proven (below) | `src/lms.rs`: `hss_verify`; `src/sha256.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 193 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 236 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
 trusted past the frame, a fragment allowed to overwrite one that arrived, a
 `netd` sending from another container's port, a file growing past its cap, a
-heap reserve block past its segment, ...). Verus must reject every one, and
+heap reserve block past its segment, a bundle signature checked over the
+header only, a bundle port outside its range, an LMS signature length not
+checked exactly, a Winternitz chain one step too long, a `config_id` read from
+the wrong offset, an outgoing destination checked by port only, a LOAD let into another
+tenant's process, an ELF segment outside the window, ...). Verus must reject every one, and
 does.
 
 ## No panics after boot (`tools/panic_audit.py`, on the linked binary)
@@ -86,9 +96,9 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 322 | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| verified | 326 (361 with a release key: the bundle check, SHA-256 and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 110 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| heap | 122 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -295,6 +305,7 @@ The browser build has the same two guarantees, checked the same way.
 | Unmapping a page on one core stops a thread of the same container that is reading it on another core: its next read faults (the unmap's TLB invalidation is broadcast) and the container is restarted | `QEMU_SMP=4 guest/threads.sh` |
 | A process's memory comes from the verified chunk table and is wiped before every run: a marker the web app leaves in its own memory is gone after a restart (and the test fails if the wipe is removed) | `guest/web.sh` |
 | The same server speaks TLS 1.3 and 1.2 with ALPN (`h2`, `http/1.1`) on one port, terminated inside the isolated process; a client checking the name rejects a wrong certificate | `guest/tls.sh` |
+| **Edge proxy, TLS passthrough by name and ECH `config_id`.** Through one port of the `edge` tenant, with real ECH (Go's crypto/tls client and backends on the host): ECH with config 7 reaches backend A and config 9 backend B under the same public name, each backend decrypting the inner ClientHello and the client checking the certificate for the inner name; a plain name reaches its own backend; a name with no rule, plain text, an inner-type ECH extension and two `server_name` extensions are refused; a dead pool member is marked down by the health check and its pool still answers; a stopped backend is marked down, then up when it is back; a pool member not on `out=` is never connected to (the host listener sees nothing); 24 ECH connections at once each reach the backend holding their key | `guest/edge.sh` (nightly) |
 
 ## Fuzzed (`guest/fuzz.sh`, `fuzz/run.sh`)
 
@@ -389,9 +400,52 @@ with counters 920. `QEMU_SMP=4` `web.sh` and `containers.sh` pass on the
 counters build. The fuzzer itself makes about 1,500 calls per second with the
 checks (decoding only the descriptors written since the last check) and 1,700
 without.
+| **Only signed bundles run.** A fresh HSS/LMS release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs. Signing advances the stateful key file | `guest/bundle.sh` |
+| **A tenant's control task updates only its own tenant.** A control task holding tenant 1's HSS/LMS key (checking signatures at EL0 with the same verified `lms.rs`, not in the core) loads `job v2` into tenant 1's workload, which restarts with it while tenant 2's workload keeps running `job v1`. An update signed by another key is refused by the control task. Correctly signed updates for tenant 2's workload, for the control task itself and for `netd` are passed to the core and refused by it (EPERM); a correctly signed image with a segment outside the window is refused by the core (ENOEXEC); an older version is refused by the control task. Both workloads run throughout and the core reports no failure | `guest/control.sh` |
+| The signature check computes RFC 8554: both of the RFC's HSS test vectors (Appendix F) verify, and each is refused with any bit of its key or message flipped, a bit of any signature byte flipped, or the signature cut or extended. Against an independent implementation (Fraunhofer AISEC's `hbs-lms`, which signs): every LM-OTS type at heights 5 and 10, one and two levels, its signatures verify here and both refuse the same corrupted ones. SHA-256 matches FIPS 180-4's examples and the `sha2` crate for every length to 1000 bytes, whole and in pieces | `tools/bundle` (`cargo test`) |
+| `admit` with the real check on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, another bundle's signature, lying length fields (payload, ports, signature), signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
 ## Trusted (not proven)
 
+* **The edge proxy's forwarding** (`guest/linux/edge`): copying bytes between
+  client and backend, which healthy member of a pool gets a connection, and
+  the health checks. It runs as an ordinary tenant at EL0 (contained), and it
+  only ever sees TLS ciphertext: a bug in it can misdeliver or drop
+  connections, not read them. Its routing decision is proven (above).
+  Outgoing TCP's wiring in the core (`tcp_connect` in `guest/netstack.rs`,
+  `connect` in `guest/sock.rs`) is unverified glue around the verified
+  allow-list and port checks.
+
+* **The signature check's verdict.** Bundle admission (`src/bundle.rs`) is
+  proven around an uninterpreted `sig_ok`, and one `assume` in `sig_verify`
+  says that `lms::hss_verify` decides it. `hss_verify` and the SHA-256 under
+  it are written here and proven total (above), so the core links no crypto
+  library and the panic audit needs no exceptions; that they compute
+  RFC 8554 and FIPS 180-4 is shown by the RFC's vectors and an independent
+  implementation (above), not proven. That HSS/LMS with SHA-256 is
+  unforgeable (NIST SP 800-208; it rests only on properties of SHA-256, so it
+  is post-quantum) is assumed. The comparison of the root with the key is
+  constant-time; the rest need not be (everything it handles is public).
+  **The signer** (`tools/bundle`, `hbs-lms` 0.2.0-alpha.1, pre-release) is
+  stateful: each signature spends a one-time key, and `sign` saves the
+  advanced key before it writes the bundle. Signing twice from one state (a
+  copied or restored key file, two signers) would break the scheme; keep one
+  key file, offline. The default key (2 levels, height 10, Winternitz 4)
+  makes about a million signatures of 5076 bytes. Rollback (the manifest's
+  `version` against a monotonic counter) is not checked yet. Updates while
+  the machine runs do not reach the core's check: a tenant's control task
+  checks its own updates at EL0, with its own key and its own copy of
+  `lms.rs` (`guest/linux/control`), and the core's LOAD call never checks a
+  signature (`src/envelope.rs`).
+* **Per-tenant control, what is not yet covered.** The LOAD glue in
+  `guest/core.rs` (copy, slot write, restart) is unverified; its gate and
+  ELF check are verified, and the panic audit covers it. Which process is a
+  control task, and each process's tenant, come from the command line
+  (`role=control`, `tenant=T`), not yet from a signed manifest. The control
+  task's rollback counter is in memory only. Its channel is a small signed
+  message over TCP, not gRPC. The envelope has no CPU share yet: the
+  scheduler is round robin over threads. A tenant's signing key is stateful
+  HSS/LMS, like the release key: the tenant must keep one key file.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.

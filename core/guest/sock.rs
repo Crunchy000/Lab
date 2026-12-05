@@ -46,6 +46,10 @@ const ENOMEM: i64 = 12;
 const EDESTADDRREQ: i64 = 89;
 const EMSGSIZE: i64 = 90;
 const EOPNOTSUPP: i64 = 95;
+const EINPROGRESS: i64 = 115;
+const EALREADY: i64 = 114;
+const EISCONN: i64 = 106;
+const ECONNREFUSED: i64 = 111;
 /// Per-process cap on UDP sockets (the machine-wide cap is `netstack::MAX_UDP`).
 const MAX_UDP_PER_PROC: usize = 4;
 
@@ -61,8 +65,10 @@ const MAX_FDS: usize = 64;
 /// Most bytes one file read or write copies through the core's heap.
 const IO_CHUNK: u64 = 64 * 1024;
 const BACKLOG: usize = 4;
-/// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`).
+/// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`),
+/// unless its command line gives another (`conns=N`, at most `MAX_CONNS`).
 const MAX_STREAMS: usize = 12;
+pub const MAX_CONNS: usize = 96;
 const IO_MAX: u64 = 1 << 20;
 
 #[derive(Clone, Copy)]
@@ -100,6 +106,11 @@ pub struct Fds {
     pub vfs: Vfs,
     /// If set, the only TCP ports this process may bind.
     allowed_ports: Option<Vec<u16>>,
+    /// The only destinations it may open TCP connections to (`out=`; as `policy::dest`).
+    allowed_out: Vec<u64>,
+    /// Its cap on open connections, and how many a listener keeps ready.
+    max_streams: usize,
+    backlog: usize,
     /// Which process this is: the key under which the machine-wide port table records its ports.
     owner: u8,
     /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
@@ -158,11 +169,16 @@ impl Fds {
 
     /// No descriptors and an empty filesystem (a stopped process).
     pub fn stopped(owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, waiting: None, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), max_streams: MAX_STREAMS, backlog: BACKLOG, waiting: None, rings: Vec::new() }
     }
 
-    pub fn new(allowed_ports: Option<Vec<u16>>, owner: u8, disk_cap: u64) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, waiting: None, rings: Vec::new() }
+    /// `conns`: its cap on open connections, if not the default; a listener
+    /// then keeps half of that ready (4 to 32): a connection arriving when
+    /// none is ready is reset.
+    pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Fds {
+        let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
+        let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 32) } else { BACKLOG };
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, allowed_out, max_streams, backlog, waiting: None, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -319,7 +335,7 @@ impl Fds {
             }
         }
         let mut backlog = Vec::new();
-        for _ in 0..BACKLOG {
+        for _ in 0..self.backlog {
             let Some(h) = n.tcp_new(self.owner) else {
                 for h in backlog {
                     n.discard_for(h, owner);
@@ -383,7 +399,7 @@ impl Fds {
                     return -EFAULT;
                 }
                 let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
-                if !(Budget { cap: MAX_STREAMS as u64, used: streams }).take(1) {
+                if !(Budget { cap: self.max_streams as u64, used: streams }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
                 }
                 let Some(spare) = n.tcp_new(self.owner) else { return -ENOMEM };
@@ -461,13 +477,20 @@ impl Fds {
         }
     }
 
-    /// getsockopt(SO_ERROR) is always "no error"; the rest is accepted and ignored.
-    pub fn getsockopt(&mut self, fd: i64, level: u64, opt: u64, val: u64, lenp: u64) -> i64 {
+    /// getsockopt(SO_ERROR) is "no error", or "refused" for an outgoing
+    /// connection that never got through; the rest is accepted and ignored.
+    pub fn getsockopt(&mut self, net: &mut Option<NetStack>, fd: i64, level: u64, opt: u64, val: u64, lenp: u64) -> i64 {
+        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
         if level == 1 && opt == 4 && val != 0 {
-            if !(sys::write_user(crate::cur_pm(), val, 4, &0u32.to_le_bytes()) && sys::write_user(crate::cur_pm(), lenp, 4, &4u32.to_le_bytes())) {
+            let refused = match (self.get(fd).map(|f| &f.kind), net.as_mut()) {
+                (Some(Kind::Stream { h, .. }), Some(n)) => n.tcp(*h, owner).refused(),
+                _ => false,
+            };
+            let err: u32 = if refused { ECONNREFUSED as u32 } else { 0 };
+            if !(sys::write_user(crate::cur_pm(), val, 4, &err.to_le_bytes()) && sys::write_user(crate::cur_pm(), lenp, 4, &4u32.to_le_bytes())) {
                 return -EFAULT;
             }
         }
@@ -515,8 +538,8 @@ impl Fds {
                         poll(net); // window update
                         return k as i64;
                     }
-                    if !s.may_recv() {
-                        return 0; // end of stream
+                    if !s.may_recv() && !matches!(s.state(), State::SynSent | State::SynReceived) {
+                        return 0; // end of stream (a connection still opening is not)
                     }
                     *seen_rq = 0;
                 }
@@ -851,13 +874,50 @@ impl Fds {
             Ok(t) => t,
             Err(e) => return e,
         };
-        match self.get(fd).map(|f| &mut f.kind) {
-            Some(Kind::Udp { peer, .. }) => {
+        let owner = self.owner;
+        let allowed = self.allowed_out.clone();
+        let max_streams = self.max_streams;
+        let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
+        let Some(f) = self.get(fd) else { return -EBADF };
+        let nonblock = f.nonblock;
+        match &mut f.kind {
+            Kind::Udp { peer, .. } => {
                 *peer = Some(to);
                 0
             }
-            Some(_) => -EOPNOTSUPP, // outgoing TCP is not implemented
-            None => -EBADF,
+            // Outgoing TCP: only to a destination on the process's `out=` list
+            // (verified `policy::dest_allowed`), from an ephemeral port
+            // (verified `PortTable::claim_ephemeral`).
+            Kind::Unbound { port: 0 } => {
+                let Some(n) = net.as_mut() else { return -ENETDOWN };
+                if !(Budget { cap: max_streams as u64, used: streams }).take(1) {
+                    return -EMFILE; // this process's share of the sockets is used up
+                }
+                match n.tcp_connect(owner, to, &allowed) {
+                    Ok(h) => {
+                        f.kind = Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false };
+                        poll(net);
+                        if nonblock { -EINPROGRESS } else { crate::linux::YIELD }
+                    }
+                    Err(e) => e,
+                }
+            }
+            Kind::Unbound { .. } => -EOPNOTSUPP, // bind, then connect: not supported
+            // A connect under way (a blocking one is retried here after YIELD).
+            Kind::Stream { h, .. } => {
+                let h = *h;
+                let Some(n) = net.as_mut() else { return -ENETDOWN };
+                let s = n.tcp(h, owner);
+                if s.refused() {
+                    return -ECONNREFUSED;
+                }
+                match s.state() {
+                    State::SynSent | State::SynReceived => if nonblock { -EALREADY } else { crate::linux::YIELD },
+                    _ if s.was_connect() && !nonblock => 0,
+                    _ => -EISCONN,
+                }
+            }
+            _ => -EOPNOTSUPP,
         }
     }
 
@@ -1055,7 +1115,9 @@ impl Fds {
             (Kind::Stream { h, seen_rq, out_armed, hup_seen }, Some(n)) => {
                 let s = n.tcp(*h, owner);
                 let rq = s.recv_queue();
-                let eof = !s.may_recv();
+                // An outgoing connection still being set up is not at its end of stream yet.
+                let opening = matches!(s.state(), State::SynSent | State::SynReceived);
+                let eof = !s.may_recv() && !opening;
                 let dead = matches!(s.state(), State::Closed | State::TimeWait);
                 let can_out = s.may_send() && s.can_send();
                 if (rq > 0 || eof) && (!et || rq > *seen_rq || (eof && !*hup_seen)) {

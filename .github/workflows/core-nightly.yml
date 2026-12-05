@@ -110,6 +110,14 @@ jobs:
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
         run: guest/tls.sh
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Edge proxy - TLS passthrough routed by server name and ECH config_id (Go ECH client and backends)
+        run: guest/edge.sh
+
       - name: One container using up its heap share is restarted alone (4 cores)
         run: QEMU_SMP=4 guest/heap.sh
 

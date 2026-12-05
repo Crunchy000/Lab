@@ -50,8 +50,13 @@ const cmd = (line) => lab(async (l) => {
 
 const t0 = Date.now();
 // Tap a command button and wait for the prompt.
-async function tap(label) {
-  await page.locator("#cmds button", { hasText: label }).first().click();
+// Tap a command button of a course stage (by id) and wait for the prompt.
+async function tap(label, stage) {
+  if (stage) {
+    const ok = await lab((id) => { const c = window.__demo.course; const i = c.stages.findIndex((s) => s.id === id); c.go(i); return c.at === i; }, stage);
+    if (!ok) report(false, `the course opens stage ${stage}`, await lab(() => window.__demo.course.done.join(",")));
+  }
+  await page.locator("#cmds button[data-act=cmd]", { hasText: label }).first().click();
   await page.waitForFunction(() => !window.__demo.busy, null, { timeout: 120_000 });
 }
 // The editor lints YAML as you type.
@@ -62,10 +67,17 @@ await page.waitForFunction(() => /error/.test(document.querySelector("#ed-lint")
 const lint = await lab(() => ({ st: document.querySelector("#ed-lint").title, marks: document.querySelectorAll(".cm-lint-marker").length }));
 report(/unknown field "replica"/.test(lint.st) && /selector wants app=other/.test(lint.st) && lint.marks >= 2, "the editor lints YAML as you type: marks in the gutter, problems in the status bar", JSON.stringify(lint));
 if (process.argv[2]) await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-lint.png") });
-await tap("yamllint");
-await tap("build");
+// The course: a stage, its goal, Next locked until the goal is met.
+const s1 = await lab(() => ({ title: document.querySelector(".cs-title")?.textContent, next: document.querySelector(".cs-next")?.disabled, locked: [...document.querySelectorAll(".cs-dot")].slice(1).every((d) => d.disabled), n: document.querySelectorAll(".cs-dot").length }));
+report(s1.title === "Build and push images" && s1.next === true && s1.locked && s1.n >= 11, "the course starts at stage 1, Next and later stages locked", JSON.stringify(s1));
+await tap("build", "build");
 report(await lab(() => window.__lab.engine.catalog().join(",")) === "hello-py,hello-rb", "tap build: both apps built and pushed to the registry");
-await tap("kubectl apply");
+await page.waitForFunction(() => document.querySelector(".cs-goal.met") && !document.querySelector(".cs-next").disabled, null, { timeout: 5000 }).catch(() => {});
+const s2 = await lab(() => ({ met: !!document.querySelector(".cs-goal.met"), ticks: document.querySelectorAll(".cs-goal li.ok").length, next: document.querySelector(".cs-next")?.textContent }));
+report(s2.met && s2.ticks === 2 && s2.next === "Next: Deploy with manifests", "the goal is detected from the registry: both checks met, Next unlocked", JSON.stringify(s2));
+await page.locator(".cs-next").click();
+await tap("yamllint", "deploy");
+await tap("kubectl apply", "deploy");
 let r = await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=90s");
 const r2 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=90s");
 report(r.code === 0 && r2.code === 0, "kubectl apply, then both deployments roll out (python and ruby fetched by the node workers)", r.out + r.err + r2.out + r2.err);
@@ -78,7 +90,7 @@ r = await cmd("curl -s http://hello-rb.lab.test/");
 report(/Hello from hello-rb/.test(r.out), "through the Gateway to Ruby, on its own hostname", r.out + r.err);
 
 // The browser tab: a page from a pod, in a sandboxed frame.
-await tap("browse hello-py");
+await tap("browse hello-py", "open");
 const fr = page.frameLocator(".br-frame");
 await fr.locator("h1").waitFor({ timeout: 30_000 });
 const shown = await lab(() => ({ tab: document.querySelector("#tab-browser").getAttribute("aria-selected"), doc: document.querySelector(".br-frame").srcdoc, sandbox: document.querySelector(".br-frame").getAttribute("sandbox"), st: document.querySelector(".br-st").textContent }));
@@ -141,11 +153,34 @@ const sys = await lab(() => document.querySelectorAll(".kv-pod").length);
 await page.selectOption("#kv-ns", "demo");
 report(sys === 0, "the namespace filter");
 const before = await lab(() => window.__lab.cluster.list("Pod", "demo").length);
-await tap("delete pod");
+// Stage "look": describe, logs and events; then "heal" opens.
+for (const b of ["describe pod", "get log", "get events"]) await tap(b, "look");
+await page.waitForTimeout(300);
+const done = await lab(() => window.__demo.course.done);
+report(["build", "deploy", "look"].every((x) => done.includes(x)) && done.includes("open") === true, "stages detected as done: build, deploy, open (Gateway, Service name), look", done.join(","));
+await tap("delete pod", "heal");
 r = await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
 const r3 = await cmd("kubectl rollout status deploy/hello-rb -n demo --timeout=60s");
 report(r.code === 0 && r3.code === 0 && before === 5, "tap delete pod: its deployment replaces it", r.out + r3.out);
-await tap("get pods");
+await tap("get pods", "heal");
+
+// A worker crashes (docker stop): its Web Worker is terminated, the cluster
+// view shows the core stopped and then NotReady; docker start brings it back
+// and its pods run again in a fresh worker.
+await page.locator("#tab-cluster").click();
+r = await cmd("docker stop lab-worker3");
+await page.waitForTimeout(400);
+let card = await lab(() => [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.className + " | " + [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent.replace(/\s+/g, " "));
+report(r.code === 0 && /down/.test(card) && /core stopped/.test(card), "docker stop lab-worker3: the cluster view shows its core stopped", card);
+await page.waitForFunction(() => /NotReady/.test([...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent ?? ""), null, { timeout: 15_000 }).catch(() => {});
+card = await lab(() => [...document.querySelectorAll(".kv-node")].find((n) => n.textContent.includes("lab-worker3"))?.textContent.replace(/\s+/g, " "));
+report(/NotReady/.test(card) && /unreachable:NoExecute/.test(card), "…then NotReady, tainted unreachable", card);
+if (process.argv[2]) await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-node-down.png") });
+r = await cmd("docker start lab-worker3");
+await cmd("kubectl rollout status deploy/hello-py -n demo --timeout=60s");
+r = await cmd("kubectl get nodes");
+const onW3 = await lab(() => window.__lab.cluster.list("Pod", "demo").filter((p) => p.spec.nodeName === "lab-worker3" && !p.metadata.deletionTimestamp).map((p) => window.__lab.cluster.container(p)?.state));
+report(!/NotReady/.test(r.out) && onW3.every((s) => s?.running), "docker start: Ready, and its pods run again in a new worker", r.out + JSON.stringify(onW3));
 
 // pip in the terminal, then the package in python there.
 await type("pip install labhello", 60_000);
@@ -165,6 +200,16 @@ if (process.argv[2]) {
   await page.waitForTimeout(300);
   await page.screenshot({ path: process.argv[2].replace(/(\.png)?$/, "-phone.png"), fullPage: true });
 }
+// A short laptop screen: the terminal fits its pane, above the status bar.
+await page.setViewportSize({ width: 1280, height: 600 });
+await page.locator("#tab-terminal").click();
+await page.waitForTimeout(400);
+const fits = await lab(() => {
+  const scr = (document.querySelector("#term .xterm-screen") ?? document.querySelector("#term")).getBoundingClientRect();
+  const sb = document.querySelector("#pane-terminal .statusbar").getBoundingClientRect();
+  return { screen: scr.bottom, status: sb.top, page: document.documentElement.scrollHeight };
+});
+report(fits.screen <= fits.status + 0.5 && fits.page <= 600, "1280x600: the terminal stops above its status bar, no page scroll", JSON.stringify(fits));
 report(!errors.length, "no page errors", errors.join("\n"));
 console.log(`${((Date.now() - t0) / 1000).toFixed(1)} s`);
 await browser.close();

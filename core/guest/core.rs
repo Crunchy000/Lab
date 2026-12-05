@@ -39,8 +39,18 @@
 
 extern crate alloc;
 
+#[path = "../src/bundle.rs"]
+pub mod bundle;
+#[path = "../src/lms.rs"]
+pub mod lms;
+#[path = "../src/sha256.rs"]
+pub mod sha256;
 #[path = "../src/chunks.rs"]
 pub mod chunks;
+#[path = "../src/elf.rs"]
+pub mod elf;
+#[path = "../src/envelope.rs"]
+pub mod envelope;
 #[path = "../src/threads.rs"]
 pub mod threads;
 #[path = "../src/uring.rs"]
@@ -102,6 +112,21 @@ const APP_IMAGE: usize = 0x4700_0000;
 /// Process `k`'s image is at `APP_IMAGE + k * APP_IMAGE_STRIDE`.
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
 const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
+
+/// The public half of the release key (an HSS/LMS key): the only key whose
+/// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
+/// names (guest/build.rs); without it the core runs no bundles at all.
+const RELEASE_KEY: Option<[u8; bundle::KEY]> = include!(concat!(env!("OUT_DIR"), "/release_key.rs"));
+
+/// The most a signed bundle may ask for. A manifest over these is refused
+/// even when the signature is good.
+const BUNDLE_LIMITS: bundle::Limits = bundle::Limits {
+    max_heap_kib: 64 * 1024,
+    max_payload: APP_IMAGE_MAX as u32 - 4096,
+    port_lo: 1,
+    port_hi: 65535,
+};
+
 /// Process `k`'s command line (NUL-terminated text) is at `CMDLINE + k * 0x1000`.
 const CMDLINE: usize = 0x46ff_0000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
@@ -504,12 +529,7 @@ fn wake_others(c: usize) {
 
 // ------------------------------------------------------------ app image --
 
-struct Seg {
-    vaddr: u64,
-    memsz: u64,
-    off: usize,
-    filesz: usize,
-}
+use elf::Seg;
 
 /// A staged ELF image, parsed and checked once at boot (unverified, but each
 /// segment still goes through the verified `sys::load_segment`, which
@@ -525,6 +545,9 @@ struct Image {
     phnum: u64,
     image_end: u64,
     segs: Vec<Seg>,
+    /// Set when the image came in a signed bundle: what its manifest grants
+    /// (heap and ports), in place of the unsigned command line's.
+    grant: Option<bundle::Admitted>,
     /// Each page's final permission: each segment's pages as its flags say
     /// (a page two segments share gets the union), everything else unmapped.
     want: Vec<u8>,
@@ -537,8 +560,13 @@ const IMAGE_SLOTS: usize = (mmu::APP_PHYS0 as usize - APP_IMAGE) / APP_IMAGE_STR
 /// process its `image=J` names (copies of one program, such as a lambda
 /// pool, share one staged image).
 fn image_base(k: usize) -> Option<usize> {
+    image_slot(k).and_then(|slot| slot.checked_mul(APP_IMAGE_STRIDE)?.checked_add(APP_IMAGE))
+}
+
+/// The number of the slot process `k` runs from (see `image_base`).
+fn image_slot(k: usize) -> Option<usize> {
     let slot = cmd_word(k, "image=").and_then(|j| j.parse::<usize>().ok()).unwrap_or(k);
-    (slot < IMAGE_SLOTS).then(|| APP_IMAGE + slot * APP_IMAGE_STRIDE)
+    (slot < IMAGE_SLOTS).then_some(slot)
 }
 
 /// The value of `name...` on process `k`'s staged command line.
@@ -569,11 +597,11 @@ fn disk_cap(k: usize) -> u64 {
     share / 4 * 3
 }
 
-/// Is there an ELF image staged for process `k`?
+/// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 5) };
-    img.starts_with(b"\x7fELF\x02")
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 8) };
+    img.starts_with(b"\x7fELF\x02") || img == bundle::MAGIC
 }
 
 fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
@@ -583,60 +611,54 @@ fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
 /// Parse and check process `k`'s staged image.
 fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
+    let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
     let bad = |what: &str| format!("process {k}: {what}");
-    let u16_at = |o: usize| le::<2>(img, o).map(|b| u16::from_le_bytes(b) as usize).ok_or_else(|| bad("truncated ELF header"));
-    let u32_at = |o: usize| le::<4>(img, o).map(u32::from_le_bytes).ok_or_else(|| bad("truncated program header"));
-    let u64_at = |o: usize| le::<8>(img, o).map(u64::from_le_bytes).ok_or_else(|| bad("truncated program header"));
-    if !img.starts_with(b"\x7fELF\x02") {
-        return Err(bad("no 64-bit ELF image staged"));
-    }
-    let entry = u64_at(0x18)?;
-    let (phoff, phsz, phnum) = (u64_at(0x20)? as usize, u16_at(0x36)?, u16_at(0x38)?);
-    let mut segs = Vec::new();
-    let mut phdr = 0;
-    let mut image_end = 0;
+    // A signed bundle: the verified check (`bundle::admit`) decides, and
+    // only the payload it vouches for is parsed as the ELF.
+    let (img, grant) = if slot.starts_with(&bundle::MAGIC) {
+        let Some(key) = RELEASE_KEY else { return Err(bad("bundle refused: this core has no release key")) };
+        match bundle::admit(slot, &key, BUNDLE_LIMITS) {
+            Ok(a) => {
+                println!("ok    bundle: process {k}: HSS/LMS signature valid for the release key; version {}, heap {} KiB, ports {:?}, {} bytes", a.version, a.heap_kib, a.ports, a.payload_len);
+                let img = slot.get(a.payload_at..a.payload_at.saturating_add(a.payload_len)).ok_or_else(|| bad("bundle payload outside its slot"))?;
+                (img, Some(a))
+            }
+            Err(why) => return Err(bad(&format!("bundle refused: {why:?}"))),
+        }
+    } else {
+        (slot, None)
+    };
+    image_from(img, grant).map_err(|why| bad(&why))
+}
+
+/// Check an image (verified: `elf::check`) and work out each page's final
+/// permission. The same check runs at boot and for a control task's LOAD,
+/// so nothing here may panic.
+fn image_from(img: &'static [u8], grant: Option<bundle::Admitted>) -> Result<Image, String> {
+    let (plan, want) = plan_of(img)?;
+    let elf::Plan { entry, phdr, phent, phnum, image_end, segs } = plan;
+    Ok(Image { img, entry, phdr, phent, phnum, image_end, segs, grant, want })
+}
+
+/// The checked plan of an image, and each page's final permission.
+fn plan_of(img: &[u8]) -> Result<(elf::Plan, Vec<u8>), String> {
+    let plan = elf::check(img).map_err(|why| format!("not a program this core loads ({why:?})"))?;
     let mut want = alloc::vec![mmu::P_NONE; mmu::PAGES as usize];
-    for i in 0..phnum {
-        let p = i.checked_mul(phsz).and_then(|o| o.checked_add(phoff)).ok_or_else(|| bad("program header outside the image"))?;
-        if u32_at(p)? != 1 {
-            continue; // not PT_LOAD
-        }
-        let flags = u32_at(p.saturating_add(4))?;
-        let (off, vaddr) = (u64_at(p.saturating_add(8))?, u64_at(p.saturating_add(16))?);
-        let (filesz, memsz) = (u64_at(p.saturating_add(32))?, u64_at(p.saturating_add(40))?);
-        if !off.checked_add(filesz).is_some_and(|e| e <= APP_IMAGE_MAX as u64) || filesz > memsz {
-            return Err(bad("segment outside the image"));
-        }
-        let end = match vaddr.checked_add(memsz) {
-            Some(e) if vaddr >= mmu::APP_START && e <= mmu::APP_END => e,
-            _ => return Err(format!("process {k}: segment at {vaddr:#x} is outside the app window")),
-        };
-        if off == 0 && phdr == 0 {
-            phdr = vaddr.saturating_add(phoff as u64);
-        }
-        image_end = image_end.max(end);
-        let p = match (flags & 2 != 0, flags & 1 != 0) {
-            (true, true) => return Err(format!("process {k}: segment at {vaddr:#x} is writable and executable (W^X)")),
-            (true, false) => mmu::P_RW,
-            (false, true) => mmu::P_RX,
-            (false, false) => mmu::P_R,
-        };
-        // Inside the window: lo <= hi <= PAGES.
-        let lo = (vaddr - mmu::APP_START) / 4096;
-        let hi = (end - mmu::APP_START).div_ceil(4096);
+    for s in &plan.segs {
+        // elf::check: APP_START <= vaddr and vaddr + memsz <= APP_END.
+        let lo = s.vaddr.saturating_sub(mmu::APP_START) / 4096;
+        let hi = s.vaddr.saturating_add(s.memsz).saturating_sub(mmu::APP_START).div_ceil(4096);
         for i in lo..hi {
             let Some(w) = want.get_mut(i as usize) else { break };
-            *w = match (*w, p) {
+            *w = match (*w, s.perm) {
                 (mmu::P_NONE, p) => p,
                 (a, b) if a == b => a,
                 (mmu::P_R, b) | (b, mmu::P_R) => b,
-                _ => return Err(format!("process {k}: page {:#x} would be writable and executable (W^X)", mmu::APP_START.wrapping_add(i.wrapping_mul(4096)))),
+                _ => return Err(format!("page {:#x} would be writable and executable (W^X)", mmu::APP_START.wrapping_add(i.wrapping_mul(4096)))),
             };
         }
-        segs.push(Seg { vaddr, memsz, off: off as usize, filesz: filesz as usize });
     }
-    Ok(Image { img, entry, phdr, phent: phsz as u64, phnum: phnum as u64, image_end, segs, want })
+    Ok((plan, want))
 }
 
 /// Process `k`'s argv and, if given, the TCP ports it may bind
@@ -652,9 +674,31 @@ fn heap_kib(k: usize) -> Option<usize> {
     text.split_whitespace().find_map(|w| w.strip_prefix("heap=")?.parse().ok())
 }
 
-fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
+/// An `out=IP:PORT,...` word: the only destinations process `k` may open
+/// outgoing TCP connections to (none without it). Each as `policy::dest`.
+fn out_list(w: &str) -> Vec<u64> {
+    w.split(',')
+        .filter_map(|d| {
+            let (ip, port) = d.split_once(':')?;
+            let mut o = [0u8; 4];
+            let mut it = ip.split('.');
+            for b in o.iter_mut() {
+                *b = it.next()?.parse().ok()?;
+            }
+            if it.next().is_some() {
+                return None;
+            }
+            let port: u16 = port.parse().ok()?;
+            Some((u32::from_be_bytes(o) as u64) << 16 | port as u64)
+        })
+        .collect()
+}
+
+fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option<usize>) {
     let mut words: Vec<String> = Vec::new();
     let mut ports = None;
+    let mut outs = None;
+    let mut conns = None;
     if k < MAX_PROCS {
         let raw = unsafe { core::slice::from_raw_parts((CMDLINE + k * 0x1000) as *const u8, 512) };
         let text = raw.split(|&c| c == 0).next().and_then(|t| core::str::from_utf8(t).ok()).unwrap_or("");
@@ -662,6 +706,8 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
+                _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
+                _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
                 _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") => {} // read by `heap_kib`, `image_base`, `disk_cap`
                 _ => words.push(String::from(w)),
             }
@@ -671,7 +717,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>) {
     if words.is_empty() {
         words.push(String::from("app"));
     }
-    (words, ports)
+    (words, ports, outs, conns)
 }
 
 /// Load process `k` (its address space must be the active one, with its
@@ -713,8 +759,11 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     install(k, 0, mmu::PAGES);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
-    let (args, ports) = cmdline(k);
-    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, k as u8, disk_cap(k));
+    let (args, mut ports, outs, conns) = cmdline(k);
+    if let Some(g) = &im.grant {
+        ports = Some(g.ports.clone()); // the signed manifest, not the command line
+    }
+    let mut proc = linux::Proc::new(im.image_end, arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, disk_cap(k));
     let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
@@ -727,6 +776,9 @@ mod nr {
     pub const RECV: u64 = 2;
     pub const SEND: u64 = 3;
     pub const INFO: u64 = 4;
+    /// LOAD(target, image, len), Linux ABI (`svc #0`): a control task puts
+    /// a new program into one of its own tenant's processes.
+    pub const LOAD: u64 = 0x1200;
 }
 const EFAULT: u64 = u64::MAX;
 
@@ -838,6 +890,9 @@ struct Core {
     /// only on a core holding its task's page tables, futex wakes only within a container.
     threads: threads::ThreadTable,
     tinfo: Vec<Tinfo>,
+    /// Verified, fixed at boot: each process's tenant, role and image slot;
+    /// the gate for LOAD (`envelope::Envelopes::may_load`).
+    env: envelope::Envelopes,
 }
 
 /// The one lock over the shared state (the device, the network stack, the
@@ -1268,6 +1323,7 @@ impl Core {
                 }
             }
             98 => self.futex(i, c, k, a),
+            nr::LOAD => self.load(k as usize, a),
             101 => self.sleep(i, c, a[0], false),
             115 => self.sleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
             _ => return None,
@@ -1363,6 +1419,87 @@ impl Core {
             }
             _ => err(linux::ENOSYS),
         }
+    }
+
+    /// LOAD(target, image, len) from process `k`: put the program `image`
+    /// (`len` bytes of `k`'s memory) into process `target` and restart it
+    /// with it. The core does not ask who made or signed the image: that is
+    /// the caller's business (a tenant's control task checks its tenant's
+    /// own signature at EL0). It checks only that
+    ///   * `k` may load into `target` (verified `envelope::may_load`: `k` is
+    ///     its tenant's control task, `target` a workload of the same tenant
+    ///     with a staged-image slot of its own), and
+    ///   * the image is a program that fits the target's window (verified
+    ///     `elf::check`, then the same W^X page check as at boot).
+    /// Then the image goes into `target`'s own slot, and `target` restarts
+    /// from it, with the envelope boot gave it: its region (wiped through
+    /// the verified chunk table, as on every restart), its ports and its
+    /// heap share. A restart after a crash reloads the new image too.
+    /// Returns 0, or -EPERM, -EFAULT, -E2BIG, -ENOEXEC.
+    fn load(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const E2BIG: i64 = 7;
+        const ENOEXEC: i64 = 8;
+        let (t, addr, len) = (a[0], a[1], a[2]);
+        let tgt = if t < MAX_PROCS as u64 { t as usize } else { usize::MAX };
+        if !self.env.may_load_exec(k, tgt) {
+            println!("core: process {k} may not load into process {t}: refused (verified gate: only its tenant's control task, only into that tenant's own workloads)");
+            return err(EPERM);
+        }
+        let Some(base) = image_base(tgt) else { return err(EPERM) };
+        if len == 0 || len > APP_IMAGE_MAX as u64 {
+            return err(E2BIG);
+        }
+        // Copy first, then check the copy: the caller's other threads
+        // cannot change what was checked. (From the caller's heap share.)
+        let Some(bytes) = sys::read_user(crate::cur_pm(), addr, len) else { return err(linux::EFAULT) };
+        let (plan, want) = match plan_of(&bytes) {
+            Ok(x) => x,
+            Err(why) => {
+                println!("core: process {k}: LOAD into process {tgt} refused: {why}");
+                return err(ENOEXEC);
+            }
+        };
+        // The slot is `tgt`'s alone (verified), and no EL0 task maps it.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
+        let img: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, bytes.len()) };
+        let n = bytes.len();
+        drop(bytes);
+        // The target keeps its envelope: a signed manifest's grant stays.
+        let grant = self.procs.get_mut(tgt).and_then(|p| p.image.grant.take());
+        // The plan was made from the copy, and the slot now holds the same bytes.
+        let elf::Plan { entry, phdr, phent, phnum, image_end, segs } = plan;
+        let image = Image { img, entry, phdr, phent, phnum, image_end, segs, grant, want };
+        let tenant = self.env.tenant(k).unwrap_or(0);
+        // The reason belongs to the core, not to either container's arena.
+        let prev = rt::op_begin(rt::CORE);
+        let why = format!("got a new program ({n} bytes) from tenant {tenant}'s control task (process {k})");
+        rt::op_end(prev);
+        // Its threads that are not on a core go now; any that are on one
+        // are marked dying there, and the last one off finishes the restart.
+        self.threads.kill(tgt as u8);
+        let quiet = self.threads.quiet(tgt as u8);
+        let Core { net, procs, chunks, .. } = self;
+        let Some(p) = procs.get_mut(tgt) else { return err(EPERM) };
+        p.image = image;
+        println!("ok    control: process {k} (tenant {tenant}'s control task) loaded a {n}-byte program into process {tgt}; it restarts with it, in the envelope boot gave it");
+        if quiet {
+            // Nothing of it is on a core (it was waiting or sleeping, exited,
+            // waits for a connection or for its heap): drop what it holds
+            // and load it afresh, as a restart does.
+            p.proc.teardown(net);
+            p.proc = linux::Proc::stopped(tgt as u8);
+            p.held = None;
+            p.done = false;
+            p.ending = None;
+            chunks.release_owner(tgt as u8);
+            p.heap_wait = true; // the scheduler reloads it (`retry_heap_waits`)
+            drop(why);
+        } else {
+            p.ending = Some(End::Restart(why));
+            kick_others();
+        }
+        TNext::Ret(0)
     }
 
     /// nanosleep / clock_nanosleep: wait on nothing until the time is up.
@@ -1484,9 +1621,15 @@ extern "C" fn guest_main() -> ! {
         fatal("the heap is too small to give each container its share");
     }
     for k in 0..nproc {
-        if let Some(kib) = heap_kib(k) {
+        let (kib, from) = match images.get(k).and_then(|im| im.grant.as_ref()) {
+            Some(g) => (Some(g.heap_kib as usize), "signed manifest"),
+            None => (heap_kib(k), "heap="),
+        };
+        if let Some(kib) = kib {
             if rt::limit(k, kib.saturating_mul(1024)) {
-                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (heap=)");
+                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap ({from})");
+            } else {
+                println!("core: process {k}: {kib} KiB ({from}) is more than its share; it keeps its share");
             }
         }
         let cap = disk_cap(k).min(files::MAX_BYTES);
@@ -1505,6 +1648,10 @@ extern "C" fn guest_main() -> ! {
         chunks,
         threads,
         tinfo,
+        env: match envelope::Envelopes::new(Vec::new(), Vec::new(), Vec::new()) {
+            Some(e) => e,
+            None => fatal("no envelope table"),
+        },
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -1562,6 +1709,31 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let tenants: Vec<u8> = core.procs.iter().map(|p| p.tenant).collect();
+    // The envelope table: who is whose control task, and the slot each
+    // process runs from. Fixed from here on.
+    let roles: Vec<envelope::Role> = core
+        .procs
+        .iter()
+        .map(|p| match (p.proc.is_netd, p.proc.arg("role")) {
+            (true, _) => envelope::Role::Netd,
+            (false, Some("control")) => envelope::Role::Control,
+            _ => envelope::Role::Workload,
+        })
+        .collect();
+    let slots: Vec<Option<u8>> = (0..core.procs.len()).map(|k| image_slot(k).map(|s| s as u8)).collect();
+    for (k, r) in roles.iter().enumerate() {
+        if matches!(r, envelope::Role::Control) {
+            let t = tenants.get(k).copied().unwrap_or(0);
+            let mine: Vec<usize> = (0..core.procs.len())
+                .filter(|&j| j != k && tenants.get(j) == Some(&t) && matches!(roles.get(j), Some(envelope::Role::Workload)))
+                .collect();
+            println!("ok    control: process {k} is tenant {t}'s control task; it may load programs into its tenant's processes {mine:?} and no others (verified gate)");
+        }
+    }
+    core.env = match envelope::Envelopes::new(tenants.clone(), roles, slots) {
+        Some(e) => e,
+        None => fatal("envelope table"),
+    };
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
     }

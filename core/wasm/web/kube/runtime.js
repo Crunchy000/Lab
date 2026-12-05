@@ -64,6 +64,90 @@ export async function baseDisk(node, base) {
   return disk;
 }
 
+// ------------------------------------------------------- disk images --
+
+// A disk image (the core's snapshot, see machine.rs): [kind u8 (0 file,
+// 1 directory)][name length u16][name, no leading /][length u32][data]...
+export function readDisk(bytes) {
+  const out = [];
+  if (!bytes) return out;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let i = 0;
+  while (i + 3 <= bytes.length) {
+    const dir = bytes[i] === 1, nl = v.getUint16(i + 1, true);
+    const name = dec.decode(bytes.subarray(i + 3, i + 3 + nl));
+    const len = v.getUint32(i + 3 + nl, true);
+    const at = i + 7 + nl;
+    out.push({ name, dir, data: dir ? null : bytes.subarray(at, at + len) });
+    i = at + len;
+  }
+  return out;
+}
+export function writeDisk(entries) {
+  const parts = entries.map((e) => {
+    const n = enc.encode(e.name), d = e.dir ? new Uint8Array() : e.data;
+    const b = new Uint8Array(7 + n.length + d.length), v = new DataView(b.buffer);
+    b[0] = e.dir ? 1 : 0; v.setUint16(1, n.length, true); b.set(n, 3); v.setUint32(3 + n.length, d.length, true); b.set(d, 7 + n.length);
+    return b;
+  });
+  const out = new Uint8Array(parts.reduce((a, b) => a + b.length, 0));
+  let o = 0;
+  for (const b of parts) { out.set(b, o); o += b.length; }
+  return out;
+}
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+// Volumes: before each task the runtime lays each mount's files over the
+// container's disk at its path; after it, a writable mount's changes go
+// back to the volume (so another pod, or the next one, sees them).
+// A mount: { path, file (one file, a subPath), load() -> Map(rel -> bytes,
+// or null for a directory) | bytes when `file`, save?({ put: Map, del: [] }) }.
+function overlay(disk, mounts) {
+  let es = readDisk(disk);
+  const seen = [];
+  const dirs = new Set(es.filter((e) => e.dir).map((e) => e.name));
+  const addDir = (d) => {
+    const parts = d.split("/");
+    for (let i = 1; i <= parts.length; i++) { const x = parts.slice(0, i).join("/"); if (x && !dirs.has(x)) { dirs.add(x); es.push({ name: x, dir: true, data: null }); } }
+  };
+  for (const m of mounts) {
+    const root = m.path.replace(/^\/+|\/+$/g, "");
+    if (m.file) {
+      es = es.filter((e) => e.name !== root);
+      const data = m.load();
+      if (root.includes("/")) addDir(root.slice(0, root.lastIndexOf("/")));
+      if (data) es.push({ name: root, dir: false, data });
+      seen.push(null);
+      continue;
+    }
+    es = es.filter((e) => e.name !== root && !e.name.startsWith(root + "/"));
+    for (const d of [...dirs]) if (d === root || d.startsWith(root + "/")) dirs.delete(d);
+    addDir(root);
+    const files = m.load();
+    for (const [rel, data] of files) {
+      if (data === null) addDir(`${root}/${rel}`);
+      else { if (rel.includes("/")) addDir(`${root}/${rel.slice(0, rel.lastIndexOf("/"))}`); es.push({ name: `${root}/${rel}`, dir: false, data }); }
+    }
+    seen.push(files);
+  }
+  // Directories first, parents before children.
+  es.sort((a, b) => (b.dir - a.dir) || (a.dir ? a.name.split("/").length - b.name.split("/").length : 0));
+  return { disk: writeDisk(es), seen };
+}
+function collect(disk, mounts, seen) {
+  const es = readDisk(disk);
+  mounts.forEach((m, i) => {
+    if (!m.save || m.file) return;
+    const root = m.path.replace(/^\/+|\/+$/g, "");
+    const now = new Map();
+    for (const e of es) if (e.name.startsWith(root + "/")) now.set(e.name.slice(root.length + 1), e.dir ? null : e.data);
+    const was = seen[i], put = new Map(), del = [];
+    for (const [k, v] of now) { const w = was.get(k); if (w === undefined || (v === null) !== (w === null) || (v && !same(v, w))) put.set(k, v && v.slice()); }
+    for (const k of was.keys()) if (!now.has(k)) del.push(k);
+    if (put.size || del.length) m.save({ put, del });
+  });
+}
+
 const abs = (wd, p) => (p.startsWith("/") ? p : (wd.replace(/\/+$/, "") + "/" + p).replace(/\/\.\//g, "/").replace(/\/\.$/, ""));
 
 // Resolve a command's path arguments against WORKDIR (see the top).
@@ -95,7 +179,7 @@ function resolveArgs(prog, argv, wd) {
 // own copy of the image's disk on `node`. `exec` runs one command as a task
 // (shell form `sh -c '...'` through the demo's small shell); the disk
 // changes it makes stay with the container.
-export function makeContainer({ node, image, disk = image.disk, env = {}, workdir = null, hostname = "localhost" }) {
+export function makeContainer({ node, image, disk = image.disk, env = {}, workdir = null, hostname = "localhost", mounts = [] }) {
   const cfg = image.config;
   const wd = workdir || cfg.workdir || "/";
   const self = {
@@ -103,9 +187,10 @@ export function makeContainer({ node, image, disk = image.disk, env = {}, workdi
     node,
     // A throwaway copy on the same disk: what it changes is never kept.
     // Each request to a server runs on one, so no request sees files an
-    // earlier one wrote (like the arm core's lambda tasks).
+    // earlier one wrote (like the arm core's lambda tasks). Volumes stay
+    // mounted: what a request writes to one is kept, as on a real server.
     fork() {
-      return makeContainer({ node: self.node, image, disk: self.disk, env, workdir, hostname });
+      return makeContainer({ node: self.node, image, disk: self.disk, env, workdir, hostname, mounts });
     },
     // Run argv; `extraEnv` (a request's CGI variables) is added to the environment.
     async exec(argv, stdin = new Uint8Array(), limits = { timeMs: 10_000 }, extraEnv = {}) {
@@ -124,8 +209,13 @@ export function makeContainer({ node, image, disk = image.disk, env = {}, workdi
       if (prog === "ruby") e.RUBYOPT = "-r/etc/lab/chdir.rb" + (e.RUBYOPT ? " " + e.RUBYOPT : "");
       const args = resolveArgs(prog, argv, wd);
       const head = prog === "rbox" ? [b0] : [prog, ...(BUNDLE_ARGS[prog] ?? [])];
-      const r = await node.run(prog, [...head, ...args.slice(1)], { stdin, disk: self.disk, env: e, limits });
-      if (!r.trapped) self.disk = r.disk;
+      let disk = self.disk, seen = null;
+      if (mounts.length) ({ disk, seen } = overlay(disk, mounts));
+      const r = await node.run(prog, [...head, ...args.slice(1)], { stdin, disk, env: e, limits });
+      if (!r.trapped) {
+        self.disk = r.disk;
+        if (mounts.length && r.disk) collect(r.disk, mounts, seen);
+      }
       return r;
     },
     async put(path, data, append) {

@@ -5,7 +5,8 @@
 // layer; each is fetched the first time it is used.
 import { workerTasks } from "./task.js";
 import { makeShell } from "./core.js";
-import { makeConsole, diskGet, diskPut, wireCommands, wireWipe } from "./term.js";
+import { makeConsole, diskGet, diskPut, wireWipe } from "./term.js";
+import { makeCourse } from "./kube/course.js";
 import { compileP3 } from "./p3.js";
 import { workerNode } from "./kube/node.js";
 import { makeLab } from "./kube/cli.js";
@@ -37,7 +38,7 @@ kubernetes lab (k8s/README.txt has a walkthrough):
   docker | podman | buildah   build -t registry.lab/NAME:TAG DIR, images, push,
                               run [-d -p 8080:8080], ps, logs, exec, rm
   kubectl                     apply -f, get, describe, logs, exec, scale, set image,
-                              rollout status|undo|restart, delete, drain, wait...
+                              rollout status|undo|restart, delete, drain, taint, wait...
   yamllint FILE|DIR           YAML syntax and style, and Kubernetes manifest checks
                               (also as you type a .yaml file in the editor)
   curl | http                 to services (NAME.NS), pod IPs, NodePorts, gateway
@@ -50,35 +51,6 @@ built in: help, clear (or cls), edit FILE (opens FILE in the Editor tab),
 editor: Save writes the file to the disk; Run (or Ctrl/Cmd-Enter) saves and
   runs it here: .py with python, .rb with ruby, .sh line by line.
 `;
-// The command buttons: [command, label, what it does]. A tap types the
-// command into the terminal and runs it. A function is resolved at tap time.
-const firstPod = () => window.__lab?.cluster.list("Pod", "demo").find((p) => !p.metadata.deletionTimestamp)?.metadata.name;
-const CMDS = [
-  { step: "1. Build and push", text: "docker build each app from its Dockerfile (FROM python, FROM ruby) and push it to the lab registry." },
-  ["docker build -t registry.lab/hello-py:v1 k8s/hello-py; docker push registry.lab/hello-py:v1; docker build -t registry.lab/hello-rb:v1 k8s/hello-rb; docker push registry.lab/hello-rb:v1", "build", "build both apps, push to the registry"],
-  { step: "2. Deploy", text: "A namespace, two deployments with services, and a Gateway with a route per app. Watch the Cluster tab." },
-  ["yamllint k8s/manifests", "yamllint", "check the manifests first"],
-  ["kubectl apply -f k8s/manifests", "kubectl apply", "namespace, deployments, services, gateway"],
-  ["kubectl get pods -n demo -o wide", "get pods", "pods, their IPs and nodes"],
-  { step: "3. Open the apps", text: "Each app has its own name on the gateway. Reload to land on another pod." },
-  ["browse http://hello-py.lab.test/", "browse hello-py", "the Python app in the Browser tab"],
-  ["browse http://hello-rb.lab.test/", "browse hello-rb", "the Ruby app in the Browser tab"],
-  ["curl -s http://hello-py.demo/api", "curl api", "the Python app's JSON, by service name"],
-  ["kubectl logs deploy/hello-py -n demo", "get log", "the Python app's log (or the Logs tab)"],
-  { step: "4. Look around" },
-  ["kubectl get svc -n demo", "get svc", "services and cluster IPs"],
-  ["kubectl get gateway,httproute -n demo", "get gw", "the gateway and its routes"],
-  ["kubectl get deployment -n demo", "get deployment", "ready replicas"],
-  ["kubectl get nodes -o wide", "get nodes", "three workers, each a core"],
-  { step: "5. Add Flask with pip", text: "pip fetches Flask and what it needs from PyPI, through this page, and installs pure-Python wheels into the image." },
-  ["docker build -t registry.lab/hello-flask:v1 k8s/hello-flask", "build flask", "RUN pip install -r requirements.txt"],
-  ["docker push registry.lab/hello-flask:v1", "push flask", "to the lab registry"],
-  ["kubectl apply -f k8s/hello-flask/k8s.yaml", "deploy flask", "its own name: hello-flask.lab.test"],
-  ["browse http://hello-flask.lab.test/", "browse flask", "the Flask app (about a second a request)"],
-  { step: "6. Break it", text: "Then edit k8s/hello-py/app.py, build :v2 and kubectl set image; k8s/README.txt has more." },
-  [() => (firstPod() ? `kubectl delete pod ${firstPod()} -n demo` : "kubectl get pods -n demo"), "delete pod", "the deployment replaces it"],
-  ["kubectl delete namespace demo", "delete namespace", "remove everything in demo"],
-];
 // Interpreters: argv[0] -> bundle and the arguments it always gets.
 const PROGRAMS = { python: { file: "python.p3b" }, ruby: { file: "ruby.p3b", args: ["--disable-gems"] } };
 
@@ -178,8 +150,10 @@ function splitSemis(l) {
   return out.filter((x) => x.trim());
 }
 
+let course = null;
 async function runLine(l) {
   const t = l.trim();
+  for (const part of splitSemis(t)) course?.note(part);
   if (t === "help") con.write(nl(HELP));
   else if (t === "clear" || t === "cls") con.clear();
   else if (/^edit(\s|$)/.test(t)) await editFile(t.slice(4).trim());
@@ -231,7 +205,6 @@ function typeCmd(cmd, focus = true) {
   line = cmd; con.write(cmd); key("\r");
   if (focus) con.focus();
 }
-wireCommands(document.getElementById("cmds"), CMDS, typeCmd);
 
 // ----------------------------------------------------------- editor --
 // CodeMirror (editor.js, bundled by build.sh). It reads and writes files
@@ -448,6 +421,8 @@ try {
   lab.cluster.onChange(() => { if (cur.main !== "cluster") dot("cluster", true); });
   lab.cluster.onLog(() => { if (cur.bottom !== "logs") dot("logs", true); });
   window.__lab = lab;
+  // The course: stages with lessons, goals checked against the cluster, Next.
+  course = makeCourse(document.getElementById("cmds"), lab, { run: (c) => typeCmd(c) });
   ready = true;
   const ms = (performance.now() - t0).toFixed(0);
   con.write(`\x1b[2mcore up, rbox compiled in ${ms} ms. Type help. New: a Kubernetes lab, see k8s/README.txt.\x1b[0m\r\n`);
@@ -459,4 +434,4 @@ try {
   st("st-main", [b("failed"), tx(" · " + e.message)]);
   con.write(`\r\n\x1b[31mcould not start: ${e.message}\x1b[0m\r\n`);
 }
-window.__demo = { key, showTab, get browser() { return browser; }, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; }, get dirty() { return edDirty; } };
+window.__demo = { key, showTab, get course() { return course; }, get browser() { return browser; }, get ready() { return ready; }, get busy() { return busy; }, get editor() { return ed; }, get dirty() { return edDirty; } };

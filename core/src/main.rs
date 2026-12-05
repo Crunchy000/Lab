@@ -12,11 +12,17 @@
 extern crate alloc;
 
 pub mod blk;
+pub mod bundle;
+pub mod sha256;
+pub mod lms;
+pub mod elf;
+pub mod envelope;
 pub mod hw;
 pub mod ip;
 pub mod mmu;
 pub mod net;
 pub mod policy;
+pub mod edge;
 pub mod netown;
 pub mod files;
 pub mod pages;
