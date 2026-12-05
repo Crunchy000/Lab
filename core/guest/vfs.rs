@@ -36,6 +36,12 @@ pub const EISDIR: i64 = 21;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const ENOTEMPTY: i64 = 39;
+pub const EXDEV: i64 = 18;
+pub const EINVAL: i64 = 22;
+
+/// Where a process's persistent volume appears (`guest/vol.rs`).
+pub const DATA: &str = "/data";
+const DATA_MAGIC: &[u8; 8] = b"LABDATA1";
 
 pub const O_WRONLY: u64 = 0x1;
 pub const O_RDWR: u64 = 0x2;
@@ -318,6 +324,115 @@ impl Vfs {
             self.gone.insert(String::from(path));
         }
         Ok(())
+    }
+
+    /// Rename the file `from` to `to`, replacing a file there. A directory
+    /// is not moved (`EXDEV`, which tells programs like `mv` to copy instead).
+    /// An open descriptor follows the name, not the file (files are tracked
+    /// by path).
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        let s = self.stat(from).ok_or(ENOENT)?;
+        if from == "/" || to == "/" {
+            return Err(EINVAL);
+        }
+        if s.dir {
+            return Err(EXDEV);
+        }
+        if from == to {
+            return Ok(());
+        }
+        match self.stat(parent(to)) {
+            Some(Stat { dir: true, .. }) => {}
+            Some(_) => return Err(ENOTDIR),
+            None => return Err(ENOENT),
+        }
+        if let Some(t) = self.stat(to) {
+            if t.dir {
+                return Err(EISDIR);
+            }
+        }
+        self.copy_up(from)?;
+        let id = self.over.remove(from).ok_or(ENOENT)?;
+        if self.base.files.contains_key(from) {
+            self.gone.insert(String::from(from));
+        }
+        if let Some(old) = self.over.insert(String::from(to), id) {
+            self.store.remove(old);
+        }
+        self.gone.remove(to);
+        Ok(())
+    }
+
+    /// The files and directories under `/data`, as bytes for the volume:
+    /// `LABDATA1`, then per entry its kind (0 file, 1 directory), name
+    /// length (u16), name, data length (u32) and data. Parents come before
+    /// their children (sorted names).
+    pub fn data_snapshot(&self) -> Vec<u8> {
+        let prefix = alloc::format!("{DATA}/");
+        let mut out = Vec::from(&DATA_MAGIC[..]);
+        let mut entries: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+        for d in self.odirs.iter().filter(|d| d.starts_with(prefix.as_str())) {
+            entries.insert(d.as_str(), None);
+        }
+        for (f, &id) in self.over.iter().filter(|(f, _)| f.starts_with(prefix.as_str())) {
+            entries.insert(f.as_str(), Some(id));
+        }
+        for (name, id) in entries {
+            let data = match id {
+                Some(id) => self.store.size(id).and_then(|n| self.store.read(id, 0, n)).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            out.push(id.is_none() as u8);
+            out.extend_from_slice(&(name.len().min(u16::MAX as usize) as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes().get(..name.len().min(u16::MAX as usize)).unwrap_or(&[]));
+            out.extend_from_slice(&(data.len().min(u32::MAX as usize) as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        out
+    }
+
+    /// Make `/data` and fill it from a saved snapshot (empty: a new volume).
+    /// False if the snapshot is malformed or does not fit; what fitted stays.
+    pub fn mount_data(&mut self, saved: &[u8]) -> bool {
+        if self.stat(DATA).is_none() {
+            if !self.store.add_dir() {
+                return false;
+            }
+            self.odirs.insert(String::from(DATA));
+        }
+        if saved.is_empty() {
+            return true;
+        }
+        let Some(mut rest) = saved.strip_prefix(&DATA_MAGIC[..]) else { return false };
+        let prefix = alloc::format!("{DATA}/");
+        while !rest.is_empty() {
+            let Some((&kind, r)) = rest.split_first() else { return false };
+            let Some((nl, r)) = r.split_first_chunk::<2>() else { return false };
+            let Some((name, r)) = r.split_at_checked(u16::from_le_bytes(*nl) as usize) else { return false };
+            let Some((dl, r)) = r.split_first_chunk::<4>() else { return false };
+            let Some((data, r)) = r.split_at_checked(u32::from_le_bytes(*dl) as usize) else { return false };
+            rest = r;
+            let Ok(name) = core::str::from_utf8(name) else { return false };
+            // Only names under /data, already normal (no `.`, `..` or `//`).
+            if !name.starts_with(prefix.as_str()) || normalize(name) != name {
+                return false;
+            }
+            let ok = match kind {
+                1 => self.mkdir(name).is_ok(),
+                0 => match self.store.create(data) {
+                    Ok(id) => {
+                        self.over.insert(String::from(name), id);
+                        true
+                    }
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// The directory's entries (name, is_dir), without `.` and `..`.

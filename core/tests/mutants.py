@@ -430,6 +430,17 @@ MUTANTS = [
      "d.set(start + k, data[k]);", "d.set(k, data[k]);"),
     ("files.rs", "a file copied in over MAX_FILE",
      "if data.len() > MAX_FILE {", "if false {"),
+    # ---- persistent volumes (volume.rs)
+    ("volume.rs", "a volume region allowed past the end of the disk",
+     "if s > capacity - next {", "if false {"),
+    ("volume.rs", "the next region starts inside the last one",
+     "next = next + s;", "next = next + s / 2;"),
+    ("volume.rs", "a header's payload length not checked against its half",
+     "if plen > room(n) {", "if false {"),
+    ("volume.rs", "a half that starts inside the header of the other",
+     "if h == 0 { Some((start, n)) } else { Some((start + n, n)) }", "if h == 0 { Some((start, n)) } else { Some((start + n - 1, n)) }"),
+    ("volume.rs", "a half with no room after its header",
+     "if n <= HDR_SECTORS || h > 1 {", "if n < HDR_SECTORS || h > 1 {"),
     # ---- heap reserve (heap.rs)
     ("heap.rs", "a spilled block allowed past the end of its segment",
      "if off > SEG || size > SEG - off {", "if off > SEG {"),

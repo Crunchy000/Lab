@@ -166,6 +166,9 @@ jobs:
       - name: 300 connections at once on one process
         if: ${{ !cancelled() }}
         run: guest/conns.sh
+      - name: A persistent volume survives crashes and reboots; a corrupt copy falls back
+        if: ${{ !cancelled() }}
+        run: guest/persist.sh
       - name: System-call fuzzing, one core (10 min), from the saved corpus
         if: ${{ !cancelled() }}
         run: |

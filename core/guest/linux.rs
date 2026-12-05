@@ -271,7 +271,10 @@ impl Proc {
             35 => self.fds.unlinkat(a[1], a[2]),
             34 => self.fds.mkdirat(a[1]),
             46 => self.fds.ftruncate(a[0] as i64, a[1]),
-            82 | 83 => 0, // fsync, fdatasync: memory is the storage
+            // fsync, fdatasync, sync, syncfs: /data to the process's volume, if any
+            81 | 82 | 83 | 267 => self.fds.sync(),
+            38 => self.fds.renameat(a[1], a[3], 0),
+            276 => self.fds.renameat(a[1], a[3], a[4]),
             17 => self.fds.getcwd(a[0], a[1]),
             19 => self.fds.eventfd(a[0], a[1]),
             20 => self.fds.epoll_create(),

@@ -10,6 +10,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("tenant") {
         tenant_probe();
     }
+    if std::env::args().nth(1).as_deref() == Some("persist") {
+        persist();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -170,4 +173,37 @@ fn tenant_probe() -> ! {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
+}
+
+/// `hello persist`: a counter in `/data`, the process's persistent volume
+/// (guest/persist.sh). Each start reads it, writes the next value to a
+/// temporary file, renames it over the counter and fsyncs. A file written
+/// without fsync must not survive a crash. On the first value of a boot it
+/// crashes on purpose (the core restarts it), on the second it exits.
+fn persist() -> ! {
+    use std::io::Write;
+    let n: u64 = std::fs::read_to_string("/data/count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let unsynced = std::fs::metadata("/data/unsynced").is_ok();
+    let dir = std::fs::read_to_string("/data/d/f").unwrap_or_default();
+    println!("persist: count={n} unsynced={unsynced} dir={dir:?}");
+    std::fs::create_dir_all("/data/d").unwrap();
+    std::fs::write("/data/d/f", b"kept").unwrap();
+    // Too big for the 64 KiB volume: the write fits in memory, the sync does not.
+    std::fs::write("/data/big", vec![1u8; 100 << 10]).unwrap();
+    let f = std::fs::File::open("/data/big").unwrap();
+    let e = f.sync_all().err().and_then(|e| e.raw_os_error());
+    println!("persist: sync with 100 KiB in a 64 KiB volume: errno {e:?}");
+    drop(f);
+    std::fs::remove_file("/data/big").unwrap();
+    let mut t = std::fs::File::create("/data/count.tmp").unwrap();
+    write!(t, "{}", n + 1).unwrap();
+    drop(t);
+    std::fs::rename("/data/count.tmp", "/data/count").unwrap();
+    std::fs::File::open("/data/count").unwrap().sync_all().unwrap();
+    println!("persist: saved count={}", n + 1);
+    std::fs::write("/data/unsynced", b"lost on a crash").unwrap();
+    if std::env::args().nth(2).as_deref() == Some("crash") && !std::path::Path::new("/tmp/again").exists() && n % 2 == 0 {
+        panic!("persist: crash on purpose after saving {}", n + 1);
+    }
+    std::process::exit(0)
 }

@@ -567,9 +567,27 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,
   `/../../etc/motd`) and `guest/web.sh` (a counter in `/tmp` resets after a
   panic, a core read and a hang).
-* **Not done.** `rename`, symlinks, `mmap` of files, permissions, a writable
-  persistent volume. Open files are tracked by path, so deleting a file under
-  an open descriptor makes later reads fail rather than keeping the data.
+* **Rename.** `rename`/`renameat`/`renameat2` (no flags) move a file and
+  replace one at the target, so the write-a-temporary-then-rename pattern
+  works. A directory is not moved (`EXDEV`, so `mv` copies instead).
+* **Persistent volume (`guest/persist.sh`).** A process with `vol=<KiB>` gets
+  its own region of a virtio-blk disk, through the verified driver, and its
+  `/data` is loaded from it at every start. `fsync`, `fdatasync`, `sync` and
+  `syncfs` save the whole of `/data` and return once the device has it; a
+  crash loses only what was not synced. A save goes to the other of two
+  halves, payload first and header last, and a copy is used only if its
+  header is whole and its SHA-256 matches, so a torn or corrupt save falls
+  back to the previous one. Verified (`src/volume.rs`): regions are disjoint
+  and on the disk, halves stay inside their region and apart, and a header
+  is believed only if its payload fits its half. A sync bigger than the
+  volume is `ENOSPC`. Assumed: the disk is write-through (QEMU
+  `cache=writethrough`); the driver does not send cache flushes yet. A save
+  rewrites all of `/data` and holds the core's lock while the device works,
+  so keep volumes small (they also live in the process's heap share).
+* **Not done.** Symlinks, `mmap` of files, permissions, directory rename, a
+  volume shared by a tenant's processes, cache flushes. Open files are
+  tracked by path, so deleting or renaming a file under an open descriptor
+  makes later reads fail rather than keeping the data.
 
 ## Several isolated processes (`guest/core.rs`, `src/mmu.rs`)
 

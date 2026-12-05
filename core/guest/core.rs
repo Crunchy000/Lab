@@ -63,6 +63,10 @@ pub mod mmu;
 pub mod net;
 #[path = "../src/files.rs"]
 pub mod files;
+#[path = "../src/volume.rs"]
+pub mod volume;
+#[path = "../src/blk.rs"]
+pub mod blk;
 #[path = "../src/pages.rs"]
 pub mod pages;
 #[path = "../src/netown.rs"]
@@ -98,6 +102,7 @@ mod netstack;
 mod slots_ext;
 mod sock;
 mod vfs;
+mod vol;
 mod linux;
 #[cfg(feature = "fuzz")]
 mod fuzz;
@@ -746,7 +751,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1620,6 +1625,12 @@ extern "C" fn guest_main() -> ! {
         }
         Err(_) => fatal("virtio-net init failed"),
     };
+    let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
+    match vol::init(&mut alloc, &vols) {
+        Ok(what) => println!("ok    volumes: virtio-blk disk, {what}; each in its own region (verified layout), /data saved on fsync"),
+        Err(why) if vols.iter().any(|v| v.is_some()) => fatal(why),
+        Err(_) => {}
+    }
     if entropy::init(&mut alloc) {
         println!("ok    entropy: virtio-rng, getrandom is seeded by the host");
     } else {

@@ -182,7 +182,14 @@ impl Fds {
     pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, disk_cap: u64) -> Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
         let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::new(disk_cap), allowed_ports, allowed_out, max_streams, backlog, waiting: None, epoll_next: 0, rings: Vec::new() }
+        let mut vfs = Vfs::new(disk_cap);
+        // A persistent volume: /data as it was last synced.
+        if let Some(saved) = crate::vol::load(owner as usize) {
+            if !vfs.mount_data(&saved) {
+                crate::println!("core: process {owner}: its volume's /data does not fit or is malformed; mounted what fitted");
+            }
+        }
+        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs, allowed_ports, allowed_out, max_streams, backlog, waiting: None, epoll_next: 0, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -1456,6 +1463,36 @@ impl Fds {
                 Ok(()) => 0,
                 Err(e) => e.wrapping_neg(),
             },
+            Err(e) => e,
+        }
+    }
+
+    /// renameat / renameat2 (no flags): rename a file within the filesystem.
+    pub fn renameat(&mut self, from: u64, to: u64, flags: u64) -> i64 {
+        if flags != 0 {
+            return -EINVAL;
+        }
+        let (f, t) = match (user_path(from), user_path(to)) {
+            (Ok(f), Ok(t)) => (f, t),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        match self.vfs.rename(&f, &t) {
+            Ok(()) => 0,
+            Err(e) => e.wrapping_neg(),
+        }
+    }
+
+    /// fsync, fdatasync, sync, syncfs: save `/data` to the process's volume
+    /// if it has one (`guest/vol.rs`), and return once the device has it.
+    /// Everything else lives in memory and has nothing to sync.
+    pub fn sync(&mut self) -> i64 {
+        let k = self.owner as usize;
+        if !crate::vol::has(k) {
+            return 0;
+        }
+        let snap = self.vfs.data_snapshot();
+        match crate::vol::save(k, &snap) {
+            Ok(()) => 0,
             Err(e) => e,
         }
     }
