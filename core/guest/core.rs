@@ -140,6 +140,25 @@ const CMDLINE_MAX: usize = 0x1000;
 const MAX_PROCS: usize = mmu::MAX_PROCS as usize;
 /// CPU time at EL0 without a syscall before a process counts as hung.
 const WATCHDOG_US: u64 = 3_000_000;
+
+/// Crash-loop backoff. A run that ends (crash, panic, watchdog, heap) within
+/// `QUICK_US` of its start is a quick crash; after `FREE_RESTARTS` of them
+/// in a row the core waits before each restart, 1 s doubling to
+/// `BACKOFF_MAX_US`. A run that lasts longer starts the count again.
+/// `backoff=off` on a command line restarts that process at once, always.
+const QUICK_US: u64 = 2_000_000;
+const FREE_RESTARTS: u32 = 3;
+const BACKOFF_BASE_US: u64 = 1_000_000;
+const BACKOFF_MAX_US: u64 = 60_000_000;
+
+/// How long to wait before restarting after `streak` quick crashes in a row.
+fn backoff_us(streak: u32) -> u64 {
+    if streak <= FREE_RESTARTS {
+        return 0;
+    }
+    let n = streak.saturating_sub(FREE_RESTARTS).saturating_sub(1).min(16);
+    BACKOFF_BASE_US.saturating_mul(1u64 << n).min(BACKOFF_MAX_US)
+}
 /// The core's own share of the heap after boot (on top of what boot used):
 /// its tables, messages and the work it does for no container in particular.
 const CORE_HEAP: usize = 4 << 20;
@@ -1117,6 +1136,15 @@ struct Process {
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
     heap_wait: bool,
+    /// When its current run started (µs since boot; 0: a new image, so the
+    /// next end does not count as a quick crash).
+    run_start: u64,
+    /// Quick crashes in a row (`backoff_us`).
+    streak: u32,
+    /// Backing off: restart it at this time (µs since boot).
+    retry_at: Option<u64>,
+    /// `backoff=off`: never wait.
+    no_backoff: bool,
     /// Fuzz build only: coverage and the last call (`fuzz.rs`).
     #[cfg(feature = "fuzz")]
     fz: fuzz::ProcFuzz,
@@ -1332,6 +1360,7 @@ impl Core {
         }
         if let Some(p) = self.procs.get_mut(k) {
             p.pid = tid(i);
+            p.run_start = arch::now_us().max(1);
         }
         true
     }
@@ -1345,7 +1374,20 @@ impl Core {
         let tag = self.tag(k);
         let Some(p) = self.procs.get_mut(k) else { return };
         p.restarts = p.restarts.saturating_add(1);
-        println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
+        let now = arch::now_us();
+        let quick = p.run_start != 0 && now.saturating_sub(p.run_start) < QUICK_US;
+        p.streak = if quick { p.streak.saturating_add(1) } else { 1 };
+        let wait = if p.no_backoff { 0 } else { backoff_us(p.streak) };
+        if wait == 0 {
+            println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
+        } else {
+            println!(
+                "core: {tag} {why}; crash loop ({} quick crashes in a row): restart #{} in {} ms",
+                p.streak,
+                p.restarts,
+                wait / 1000
+            );
+        }
         // The text is the core's, not the container's: keep it out of the
         // container's arena, which is reset for the next run.
         let prev = rt::op_begin(rt::CORE);
@@ -1358,7 +1400,27 @@ impl Core {
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
         self.chunks.release_owner(k as u8);
+        if wait != 0 {
+            // Its memory and heap are already back; the scheduler reloads it
+            // when the time comes (`retry_backoffs`).
+            if let Some(p) = self.procs.get_mut(k) {
+                p.retry_at = Some(now.saturating_add(wait));
+            }
+            return;
+        }
         self.reload(k);
+    }
+
+    /// Restart the processes whose backoff is over.
+    fn retry_backoffs(&mut self) {
+        let now = arch::now_us();
+        for k in 0..self.procs.len() {
+            let Some(p) = self.procs.get_mut(k) else { continue };
+            if p.retry_at.is_some_and(|t| now >= t) {
+                p.retry_at = None;
+                self.reload(k);
+            }
+        }
     }
 
     /// A lambda task served its connection and exited: everything of that
@@ -1731,6 +1793,8 @@ impl Core {
         let Core { net, procs, chunks, .. } = self;
         let Some(p) = procs.get_mut(tgt) else { return err(EPERM) };
         p.image = image;
+        p.streak = 0;
+        p.run_start = 0;
         println!("ok    control: process {k} (tenant {tenant}'s control task) loaded a {n}-byte program into process {tgt}; it restarts with it, in the envelope boot gave it");
         if quiet {
             // Nothing of it is on a core (it was waiting or sleeping, exited,
@@ -1741,6 +1805,8 @@ impl Core {
             p.held = None;
             p.done = false;
             p.ending = None;
+            // A new program: its old crash loop is over.
+            p.retry_at = None;
             chunks.release_owner(tgt as u8);
             p.heap_wait = true; // the scheduler reloads it (`retry_heap_waits`)
             drop(why);
@@ -1958,6 +2024,10 @@ extern "C" fn guest_main() -> ! {
             served: 0,
             done: false,
             heap_wait: false,
+            run_start: 0,
+            streak: 0,
+            retry_at: None,
+            no_backoff: cfg!(feature = "fuzz") || cmd_word(k, "backoff=").as_deref() == Some("off"),
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });
@@ -2085,6 +2155,9 @@ fn run(c: usize) -> ! {
     loop {
         if g.procs.iter().any(|p| p.heap_wait) {
             g.retry_heap_waits();
+        }
+        if g.procs.iter().any(|p| p.retry_at.is_some()) {
+            g.retry_backoffs();
         }
         if g.procs.iter().any(|p| p.held.is_some()) {
             g.start_lambdas();
