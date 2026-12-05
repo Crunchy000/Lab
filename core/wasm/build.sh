@@ -35,7 +35,8 @@ node test/kube.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /
 node test/pip.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b > /dev/null
 node test/kube-storage.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b > /dev/null
 node test/kube-nodes.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
-echo "kubernetes lab (docker build, registry, kubectl, services, gateway, pip, config and storage, node resets): PASS"
+node test/kube-course.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b > /dev/null
+echo "kubernetes lab (docker build, registry, kubectl, services, gateway, pip, config and storage, node resets, course): PASS"
 # Fuzzing runs nightly (core-nightly.yml, a new random seed each night);
 # FUZZ_P3=0 skips it here (per-PR CI). FUZZ_SEED picks the calls; the
 # default is fixed, so a local run repeats the same calls.

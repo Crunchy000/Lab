@@ -632,6 +632,70 @@ spec:
       app: hello-rb
 `;
 
+// The course's last stage: hello-py again as hello-fix, with four mistakes.
+const BROKEN_YAML = `# hello-fix: should answer at http://fix.lab.test/ (the course's last stage).
+# It doesn't. Find out why with kubectl get, describe, events and yamllint.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-fix
+  namespace: demo
+  labels:
+    app: hello-fix
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hello-fix
+  template:
+    metadata:
+      labels:
+        app: hello-fix
+    spec:
+      containers:
+        - name: web
+          image: registry.lab/hello-py:v1.0
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-fix
+  namespace: demo
+  labels:
+    app: hello-fix
+spec:
+  selector:
+    app: hellofix
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: hello-fix
+  namespace: demo
+  labels:
+    app: hello-fix
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames:
+    - fix.lab.test
+  rules:
+    - backendRefs:
+        - name: hello-fix
+          port: 8080
+`;
+
 const README = `The Kubernetes lab
 ==================
 
@@ -726,5 +790,6 @@ export const SAMPLE_FILES = {
   "k8s/guestbook/Dockerfile": DOCKERFILE_GUESTBOOK,
   "k8s/guestbook/k8s.yaml": GUESTBOOK_YAML,
   "k8s/resilience/pdb.yaml": PDB_YAML,
+  "k8s/broken/k8s.yaml": BROKEN_YAML,
 };
-export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/manifests"];
+export const SAMPLE_DIRS = ["k8s/hello-py", "k8s/hello-rb", "k8s/hello-flask", "k8s/guestbook", "k8s/resilience", "k8s/broken", "k8s/manifests"];
