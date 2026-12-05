@@ -142,7 +142,7 @@ pub fn first_free(used: &[bool]) -> (r: Option<usize>)
 
 // ---------------------------------------------------------------- ports --
 
-pub const MAX_PORTS: usize = 64;
+pub const MAX_PORTS: usize = 160;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Claim {
@@ -175,6 +175,37 @@ fn contains(list: &[u16], port: u16) -> (b: bool)
         decreases list.len() - k,
     {
         if list[k] == port {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The first port of the ephemeral range (RFC 6335): local ports of
+/// outgoing connections.
+pub const EPHEMERAL: u16 = 49152;
+
+/// A destination of an outgoing connection, as one number: address, port.
+pub open spec fn dest(ip: u32, port: u16) -> int {
+    ip as u64 * 65536 + port as u64
+}
+
+/// May a process whose outgoing allow-list is `allowed` connect to `ip`:`port`?
+pub fn dest_allowed(allowed: &[u64], ip: u32, port: u16) -> (b: bool)
+    ensures
+        b == exists|k: int| 0 <= k < allowed@.len() && allowed@[k] as int == dest(ip, port),
+{
+    let want = ip as u64 * 65536 + port as u64;
+    let mut k: usize = 0;
+    while k < allowed.len()
+        invariant
+            k <= allowed@.len(),
+            want as int == dest(ip, port),
+            forall|m: int| 0 <= m < k ==> allowed@[m] != want,
+        decreases allowed.len() - k,
+    {
+        if allowed[k] == want {
             return true;
         }
         k += 1;
@@ -322,6 +353,53 @@ impl PortTable {
             i += 1;
         }
         Grant::Full
+    }
+
+    /// An outgoing connection of `owner` needs a local port: the first free
+    /// one from `start` on in the ephemeral range (49152 and up, wrapping).
+    /// Ephemeral ports are outside any `net=` allow-list, which names the
+    /// ports a process may *listen* on. No one else's claim is touched.
+    pub fn claim_ephemeral(&mut self, owner: u8, start: u16) -> (r: Option<u16>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r matches Some(p) ==> p >= EPHEMERAL && final(self).held(p, owner) && !old(self).taken(p),
+            forall|p: u16, o: u8|
+                (r is None || p != r->Some_0) ==> (final(self).held(p, o) == old(self).held(p, o)),
+    {
+        let mut port: u16 = if start >= EPHEMERAL { start } else { EPHEMERAL };
+        let mut tries: u32 = 0;
+        let empty: [u16; 0] = [];
+        while tries < 16384
+            invariant
+                self.wf(),
+                port >= EPHEMERAL,
+                forall|p: u16, o: u8| self.held(p, o) == old(self).held(p, o),
+            decreases 16384 - tries,
+        {
+            let ghost before = *self;
+            match self.claim(port, owner, false, empty.as_slice()) {
+                Grant::Granted => {
+                    proof {
+                        if old(self).taken(port) {
+                            let i = choose|i: int| 0 <= i < old(self).e@.len() && old(self).e@[i] is Some
+                                && old(self).e@[i]->Some_0.port == port;
+                            let o = old(self).e@[i]->Some_0.owner;
+                            assert(old(self).held(port, o));
+                            assert(before.held(port, o));
+                            assert(before.taken(port));
+                        }
+                    }
+                    return Some(port);
+                },
+                Grant::Full => return None,
+                _ => {},
+            }
+            port = if port == 65535 { EPHEMERAL } else { port + 1 };
+            tries += 1;
+        }
+        None
     }
 
     /// `owner` gives `port` back. Only a claim by that owner is removed.
