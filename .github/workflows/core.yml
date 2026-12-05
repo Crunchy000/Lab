@@ -164,6 +164,8 @@ jobs:
         run: cd tools/bundle && cargo test --release -q
       - name: Only bundles signed by the pinned key boot (aarch64)
         run: guest/bundle.sh
+      - name: Per-tenant control - a control task loads only its tenant's signed updates, only into its own tenant (aarch64)
+        run: guest/control.sh
       - name: Panic audit of a core with a release key (the signature check linked in)
         run: |
           pip install capstone z3-solver

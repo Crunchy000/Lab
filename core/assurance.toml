@@ -46,6 +46,15 @@ files = ["guest/linux/netd", "guest/netd.sh"]
 relies = ["netdmsg", "netown", "ip"]
 
 [[component]]
+id = "control"
+layer = "el0"
+name = "Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"
+status = "contained"
+evidence = "guest/control.sh"
+files = ["guest/linux/control"]
+relies = ["envelope"]
+
+[[component]]
 id = "tls"
 layer = "el0"
 name = "TLS (rustls)"
@@ -324,6 +333,25 @@ status = "proven"
 evidence = "src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test)"
 files = ["src/bundle.rs", "guest/bundle.sh", "tools/bundle"]
 relies = ["lms"]
+
+[[component]]
+id = "envelope"
+layer = "core"
+name = "Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads"
+status = "proven"
+evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable; guest/control.sh"
+files = ["src/envelope.rs", "guest/control.sh"]
+relies = ["elf", "chunks"]
+
+[[component]]
+id = "elf"
+layer = "core"
+name = "ELF check (boot and LOAD): in bounds, in the window, W^X, no panic"
+status = "proven"
+evidence = "src/elf.rs: check; guest/control.sh"
+files = ["src/elf.rs"]
+relies = ["mmu", "usercopy"]
+
 
 [[component]]
 id = "lms"
