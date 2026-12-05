@@ -589,12 +589,44 @@ fn cmd_word(k: usize, name: &str) -> Option<String> {
 /// `disk=<KiB>` on the command line sets it explicitly (the operator's
 /// choice, which may overcommit the share). The verified store clamps
 /// either to `files::MAX_BYTES`.
+///
+/// A tenant's `tenant_disk=<KiB>` is split evenly among its processes, and
+/// each gets the smaller of that and its own cap.
 fn disk_cap(k: usize) -> u64 {
-    if let Some(kib) = cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
-        return kib.saturating_mul(1024);
+    let own = match cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
+        Some(kib) => kib.saturating_mul(1024),
+        None => rt::arena_use().get(k).map_or(0, |a| a.1) as u64 / 4 * 3,
+    };
+    match tenant_split(k, "tenant_disk=") {
+        Some(kib) => own.min(kib.saturating_mul(1024)),
+        None => own,
     }
-    let share = rt::arena_use().get(k).map_or(0, |a| a.1) as u64;
-    share / 4 * 3
+}
+
+/// Process `k`'s tenant: `tenant=T` on its command line, else its own number.
+fn tenant_of(k: usize) -> u8 {
+    cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8)
+}
+
+/// How many of the processes staged on the machine belong to tenant `t`.
+fn tenant_size(t: u8) -> u64 {
+    (0..MAX_PROCS).filter(|&j| has_image(j) && tenant_of(j) == t).count() as u64
+}
+
+/// A tenant-wide cap `name<N>` (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
+/// `tenant_disk=`), from the operator's command lines: the smallest value any
+/// of the tenant's processes states, so no process can raise it.
+fn tenant_word(t: u8, name: &str) -> Option<u64> {
+    (0..MAX_PROCS)
+        .filter(|&j| has_image(j) && tenant_of(j) == t)
+        .filter_map(|j| cmd_word(j, name)?.parse::<u64>().ok())
+        .min()
+}
+
+/// Process `k`'s even part of its tenant's cap `name`.
+fn tenant_split(k: usize, name: &str) -> Option<u64> {
+    let t = tenant_of(k);
+    Some(tenant_word(t, name)? / tenant_size(t).max(1))
 }
 
 /// Is there an ELF image, or a bundle, staged for process `k`?
@@ -708,7 +740,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") => {} // read by `heap_kib`, `image_base`, `disk_cap`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1632,6 +1664,11 @@ extern "C" fn guest_main() -> ! {
                 println!("core: process {k}: {kib} KiB ({from}) is more than its share; it keeps its share");
             }
         }
+        if let Some(kib) = tenant_split(k, "tenant_heap=") {
+            if rt::limit(k, (kib as usize).saturating_mul(1024)) {
+                println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (its part of tenant {}'s tenant_heap=)", tenant_of(k));
+            }
+        }
         let cap = disk_cap(k).min(files::MAX_BYTES);
         println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
     }
@@ -1734,8 +1771,26 @@ extern "C" fn guest_main() -> ! {
         Some(e) => e,
         None => fatal("envelope table"),
     };
+    // Per-tenant caps on sockets, summed over the tenant's processes.
+    let mut caps: Vec<(u8, netstack::TenantCaps)> = Vec::new();
+    for &t in &tenants {
+        if caps.iter().any(|(u, _)| *u == t) {
+            continue;
+        }
+        let c = netstack::TenantCaps { tcp: tenant_word(t, "tenant_tcp="), udp: tenant_word(t, "tenant_udp=") };
+        if c.tcp.is_some() || c.udp.is_some() {
+            println!(
+                "ok    tenant {t}: its {} processes hold at most {} TCP and {} UDP sockets together (tenant_tcp=, tenant_udp=)",
+                tenant_size(t),
+                c.tcp.map_or(String::from("any"), |v| format!("{v}")),
+                c.udp.map_or(String::from("any"), |v| format!("{v}"))
+            );
+            caps.push((t, c));
+        }
+    }
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
+        n.set_tenant_caps(caps);
     }
     println!("ok    memory: each process's {} MiB came from the verified chunk table, wiped before it was handed over (again on every restart)", mmu::APP_SIZE >> 20);
     println!("ok    smp: {ncores} core(s), one pool: any core runs any process's threads, each with its own page tables");

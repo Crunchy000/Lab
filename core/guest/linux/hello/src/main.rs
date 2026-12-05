@@ -7,6 +7,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
     }
+    if std::env::args().nth(1).as_deref() == Some("tenant") {
+        tenant_probe();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -134,5 +137,37 @@ fn fill() -> ! {
         for i in 0..n {
             let _ = std::fs::remove_file(format!("/f{i}"));
         }
+    }
+}
+
+/// `hello tenant NAME PORT,PORT,...`: take UDP sockets, TCP listeners on the
+/// given ports and 64 KiB files until each is refused, report how many it
+/// got, then hold them (guest/tenants.sh checks the totals per tenant).
+fn tenant_probe() -> ! {
+    let args: Vec<String> = std::env::args().collect();
+    let name = args.get(2).cloned().unwrap_or_default();
+    let ports: Vec<u16> = args.get(3).map_or(Vec::new(), |l| l.split(',').filter_map(|p| p.parse().ok()).collect());
+    let mut udp = Vec::new();
+    while let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        udp.push(s);
+        if udp.len() >= 64 {
+            break;
+        }
+    }
+    let mut tcp = Vec::new();
+    for p in ports {
+        match std::net::TcpListener::bind(("0.0.0.0", p)) {
+            Ok(l) => tcp.push(l),
+            Err(_) => break,
+        }
+    }
+    let chunk = vec![0x5au8; 64 << 10];
+    let mut files = 0;
+    while files < 1024 && std::fs::write(format!("/t{files}"), &chunk).is_ok() {
+        files += 1;
+    }
+    println!("tenant-probe {name}: udp={} listeners={} disk={} KiB", udp.len(), tcp.len(), files * 64);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }

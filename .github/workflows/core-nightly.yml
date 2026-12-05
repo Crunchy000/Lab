@@ -160,6 +160,9 @@ jobs:
       - name: One container using up its heap share is restarted alone; the others keep serving
         if: ${{ !cancelled() }}
         run: guest/heap.sh
+      - name: A tenant's processes together stay inside its caps; another tenant keeps its own
+        if: ${{ !cancelled() }}
+        run: guest/tenants.sh
       - name: System-call fuzzing, one core (10 min), from the saved corpus
         if: ${{ !cancelled() }}
         run: |

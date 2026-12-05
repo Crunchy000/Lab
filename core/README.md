@@ -771,6 +771,30 @@ connections at once, and is refused when it offers only `h2`. With
 pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
 
+## Per-tenant caps (`guest/tenants.sh`)
+
+Every per-process limit above also has a tenant-wide form, so a tenant
+cannot multiply its share by running more processes (a lambda pool of 8
+copies gets 8 of everything per process). The operator sets them on the
+command lines of the tenant's processes; where several state one, the
+smallest wins, so no process can raise its tenant's cap.
+
+* `tenant_tcp=N`: TCP socket records in the core across the tenant
+  (listeners' ready sockets, connections, and ones opening or closing; each
+  takes one of the machine's 160 slots). Past it, `accept`, `connect` and
+  `listen` fail with `EMFILE`/`ENOMEM`.
+* `tenant_udp=N`: UDP sockets across the tenant; past it, `EMFILE`.
+* `tenant_heap=<KiB>`: split evenly among the tenant's processes, each
+  getting the smaller of that part and its own share.
+* `tenant_disk=<KiB>`: split evenly the same way; each process's overlay
+  cap is the smaller of its part and its own cap.
+
+Socket caps are counted from the core's verified socket tables each time
+(nothing to drift), and the comparison is the verified `policy::Budget`. The
+heap and disk parts are fixed at boot, like tenants themselves. Memory is
+still 64 MiB per process, so a tenant's memory is its process count times
+that, set by the operator.
+
 ## Task classes: lambda and service (`guest/lambda.sh`)
 
 A process is one of two classes, on the same task model (own page tables,

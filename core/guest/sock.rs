@@ -252,6 +252,9 @@ impl Fds {
             if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine }).take(1) {
                 return -EMFILE;
             }
+            if !n.tenant_udp_room(self.owner) {
+                return -EMFILE; // its tenant's UDP sockets are used up (tenant_udp=)
+            }
             let Some(h) = n.udp_open(self.owner) else { return -ENOMEM };
             let fd = self.alloc(Kind::Udp { h, peer: None, seen: 0, out_armed: true }, ty & O_NONBLOCK != 0);
             if fd < 0 {
@@ -401,6 +404,9 @@ impl Fds {
                 let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
                 if !(Budget { cap: self.max_streams as u64, used: streams }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
+                }
+                if !n.tenant_tcp_room(self.owner) {
+                    return -EMFILE; // its tenant's TCP sockets are used up (tenant_tcp=)
                 }
                 let Some(spare) = n.tcp_new(self.owner) else { return -ENOMEM };
                 let h = match self.get(fd).map(|f| &mut f.kind) {
@@ -892,6 +898,9 @@ impl Fds {
                 let Some(n) = net.as_mut() else { return -ENETDOWN };
                 if !(Budget { cap: max_streams as u64, used: streams }).take(1) {
                     return -EMFILE; // this process's share of the sockets is used up
+                }
+                if !n.tenant_tcp_room(owner) {
+                    return -EMFILE; // its tenant's TCP sockets are used up (tenant_tcp=)
                 }
                 match n.tcp_connect(owner, to, &allowed) {
                     Ok(h) => {

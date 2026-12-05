@@ -538,6 +538,12 @@ without.
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
   ARP replies go to every `netd`; any other frame the verified code does not
   recognise is dropped.
+* **Per-tenant caps** (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
+  `tenant_disk=`): the comparison is the verified `policy::Budget`, the
+  counts come from the verified socket tables and the disk part ends up in
+  the verified `files::Store` cap; that the glue checks before every
+  `tcp_new` and `udp_open`, and splits the heap and disk evenly, is tested
+  (`guest/tenants.sh`), not proven.
 * The glue that calls the verified policy: that every file change and every
   port goes through `policy.rs`, and that the per-process stream and UDP
   counts are checked, is checked by tests and planted bugs, not proven. (The
