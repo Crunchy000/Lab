@@ -1,7 +1,7 @@
 // The Kubernetes course's goal checks, against a real lab cluster: each
 // stage's commands (as its buttons run them; `browse` as curl), then its
 // checks must all be met; a stage's checks are not met before its work is
-// done (pip stage: not here, it needs PyPI); and the troubleshooting stage's broken app answers once its four
+// done; and the troubleshooting stage's broken app answers once its four
 // mistakes are fixed.
 // Usage: node test/kube-course.mjs web/core.wasm web/rbox-p3.p3b web/python.p3b web/ruby.p3b
 import { readFileSync } from "node:fs";
