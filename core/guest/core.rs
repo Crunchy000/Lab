@@ -610,7 +610,13 @@ fn tenant_of(k: usize) -> u8 {
 
 /// How many of the processes staged on the machine belong to tenant `t`.
 fn tenant_size(t: u8) -> u64 {
-    (0..MAX_PROCS).filter(|&j| has_image(j) && tenant_of(j) == t).count() as u64
+    let mut n = 0u64;
+    for j in 0..MAX_PROCS {
+        if has_image(j) && tenant_of(j) == t {
+            n = n.saturating_add(1);
+        }
+    }
+    n
 }
 
 /// A tenant-wide cap `name<N>` (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
