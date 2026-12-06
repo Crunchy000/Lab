@@ -61,6 +61,7 @@ flowchart TB
       vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
       abi["Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound"]:::proven
       virtio["Virtqueues, virtio init, blk/net/rng drivers"]:::proven
+      nvme["NVMe queues, init and I/O commands (AWS Nitro disks)"]:::proven
       policy["Filesystem paths, tenant secrets, caps, descriptors, ports"]:::proven
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
@@ -119,6 +120,7 @@ flowchart TB
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
+| NVMe queues, init and I/O commands (AWS Nitro disks) | proven | src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ | QEMU virt hardware, coherent caches |
 | Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |

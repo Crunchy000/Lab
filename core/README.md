@@ -41,6 +41,7 @@ only read the other side's half:
 | `src/virtq.rs` | ~780 | **Verified** split virtqueue: descriptor allocation, chain building, publishing, completions |
 | `src/blk.rs` | ~310 | **Verified** virtio-blk: device initialization and request format |
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
+| `src/nvme.rs` | ~670 | **Verified** NVMe driver over generic PCI (the disk of an AWS Nitro instance): submission and completion queue pair, initialization order, Read/Write commands with PRPs covering exactly the caller's buffer |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
 | `src/threads.rs` | ~820 | **Verified** thread table on a pool of cores: one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
@@ -54,13 +55,13 @@ only read the other side's half:
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
-| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-mmio and virtio-pci register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; plus the `Bus` transports (guest, host qtest, unit-test model) |
+| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-mmio and virtio-pci register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; NVMe controller registers and queue memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
-| `tests/mutants.py` | | Plants 269 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 281 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -126,14 +127,31 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
   handed up always lies inside its buffer.
 * **Buffers round trip exactly once,** each on the queue it was posted on.
 
+**NVMe (`nvme.rs`)**, the disk on AWS Nitro, where there is no virtio
+
+* **No writes to memory the device is reading.** A submission queue entry
+  is locked from the tail doorbell that hands it over until its command's
+  completion is read, and `NvmeQ::write_sqe` requires an unlocked slot; the
+  command identifier is the slot. At most `size - 1` entries are the
+  controller's at once (NVMe §4.1.2), so a full queue never reads as empty.
+* **Exactly-once completion, untrusted completions.** Each command
+  completes once, with its own buffer; a completion naming a slot out of
+  range or not in flight is a `DeviceBug`, and the queue then stops.
+* **Every Read and Write the controller can see** (`io_ok`) is of namespace
+  1, inside it, a whole number of its blocks starting on one, with PRP1 and
+  PRP2 covering exactly the caller's page-aligned buffer of one or two
+  pages, and writes carry Force Unit Access.
+* **Initialization in order** (NVMe §3.5.1): disabled before the admin
+  queue is set, enabled only after.
+
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 701  errors: 0`.
+Result: `verified: 742  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 269 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 281 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |

@@ -36,7 +36,7 @@ boot() {
 want() { grep -aq "$1" "$tmp/out.log" || { echo "FAIL  $2"; tail -30 "$tmp/out.log"; exit 1; }; }
 
 boot crash
-want "ok    volumes: virtio-blk disk" "the core did not bring up the volume"
+want "ok    volumes: ${PERSIST_DISK:-virtio-blk} disk" "the core did not bring up the volume"
 want 'persist: count=0 unsynced=false dir=""' "boot 1 did not start from an empty volume"
 want "persist: sync with 100 KiB in a 64 KiB volume: errno Some(28)" "a sync bigger than the volume was not refused with ENOSPC"
 want "persist: crash on purpose after saving 1" "boot 1 did not crash"

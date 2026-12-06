@@ -16,6 +16,7 @@ mod mmu;
 mod net;
 mod netd_msg;
 mod netown;
+mod nvme;
 mod pages;
 mod pci;
 mod phy;

@@ -226,7 +226,8 @@ jobs:
     # BARs put in the memory window by the core, each queue with its own
     # MSI-X vector through the GICv2m frame. isolation.sh, web.sh on four
     # cores (an idle core woken by the receive queue's vector), netd.sh and
-    # persist.sh run unchanged through guest/qemu-pci.sh.
+    # persist.sh run unchanged through guest/qemu-pci.sh. Then the disk as
+    # an NVMe controller (nvme.sh).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -238,6 +239,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: The guest tests over virtio-net-pci, virtio-rng-pci and virtio-blk-pci with MSI-X
         run: guest/pci.sh
+      - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
+        run: guest/nvme.sh
 
   kvm:
     needs: changes
