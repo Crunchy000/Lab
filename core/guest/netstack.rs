@@ -333,6 +333,13 @@ impl NetStack {
         None
     }
 
+    /// When the TCP server `proc`'s wait for a message ends (`netd_recv`'s
+    /// timeout: its own TCP timers), if it is waiting; `u64::MAX` if not.
+    /// The scheduler retries it then, not only when something changes.
+    pub fn netd_deadline(&self, proc: u8) -> u64 {
+        self.netd_link(proc).and_then(|i| self.netds.get(i)).and_then(|nd| nd.wait).unwrap_or(u64::MAX)
+    }
+
     /// A message from the TCP server `proc`. It is untrusted: every id and
     /// length is checked, it can only touch sockets that are its own
     /// (verified `Owned::find_link_key`), and a frame goes on the wire only if

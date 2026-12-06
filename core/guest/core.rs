@@ -553,8 +553,8 @@ const WAKE_SGI: usize = 0;
 /// watched (`sleep`).
 const NAP_US: u64 = 500;
 /// How long a core with nothing to run sleeps at most, when nothing is due
-/// sooner. A safety net, like a parked call's 10 ms recheck: the events
-/// that make work wake it sooner.
+/// sooner. A safety net, like a parked call's recheck: the events that make
+/// work wake it sooner.
 const IDLE_US: u64 = RECHECK_US;
 
 fn w32(a: usize, v: u32) {
@@ -1458,7 +1458,12 @@ const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline:
 
 /// A thread whose call would block is tried again at least this often even
 /// when nothing seems to have changed (a safety net for a missed event).
-const RECHECK_US: u64 = 10_000;
+/// Every event that can unblock a call counts as progress (a call that
+/// returns, anything the network poll takes in), and a call with a
+/// deadline of its own gives it (`wait_deadline`, `netd_deadline`), so this
+/// is only ever the wait for an event that was missed. At 10 ms it woke an
+/// idle machine a hundred times a second per waiting process.
+const RECHECK_US: u64 = 100_000;
 
 /// How a container ends once its last thread is off every core.
 enum End {
@@ -3212,7 +3217,10 @@ fn run(c: usize) -> ! {
                 let e = &mut ctx(i).elr;
                 *e = e.wrapping_sub(4);
                 core.threads.park(i, c);
-                let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline());
+                // Its own deadline, if it has one: an epoll or entropy wait,
+                // or a TCP server's timers (its wait for a message ends then).
+                let netd_wait = core.net.as_ref().map_or(u64::MAX, |n| n.netd_deadline(k as u8));
+                let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline()).min(netd_wait);
                 // Parked until the progress count moves. If the network
                 // moved during this very call, the count it parks on is the
                 // one before: it is tried once more, after the others.
