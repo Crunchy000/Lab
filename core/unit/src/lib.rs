@@ -112,6 +112,10 @@ pub fn zero_phys(pa: u64, len: u64) -> bool {
     machine::zero_phys(pa, len)
 }
 
+/// The machine under the drivers, which `hw.rs`'s `Bus` reaches in these
+/// tests (`cfg(test)`).
+#[cfg(test)]
+pub mod device;
 #[cfg(test)]
 mod support;
 #[cfg(test)]

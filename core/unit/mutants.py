@@ -9,7 +9,9 @@ checking what it does, which coverage cannot show.
 
 Code the proofs take at its word (`external_body`) has no bugs in that list,
 because Verus could not reject them: its bugs are listed here, in TRUSTED,
-and only these tests stand between them and the core.
+and only these tests stand between them and the core. So are bugs in
+verified code that break a promise no spec states (UNSTATED): the proofs
+pass with them.
 
 usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
 
@@ -38,6 +40,8 @@ EXPECTED = {
     ("envelope.rs", "the gate's spec forgets the tenant"): SPEC_ONLY,
     ("envelope.rs", "LOGS: the gate's spec forgets the tenant"): SPEC_ONLY,
     ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region"): SPEC_ONLY,
+    ("virtq.rs", "descriptors recycled without unlocking (device may still be reading them)"):
+        "removes a call to `VqMem::reclaim`, which has no code (it moves the proof's record of what the device may read): the compiled core is the same",
 }
 
 
@@ -84,19 +88,111 @@ TRUSTED = [
      "if from < PIECE && backing().is_some_and(|b| (b.live)(*owner)) {", "if from < PIECE {"),
     ("pages.rs", "trusted: a file made from bytes holds them one byte late",
      "v.write_from(0, c);", "v.write_from(1, c);"),
+    # ---- hw.rs: the DMA allocator, the queue's memory and the virtio-mmio
+    # registers, which every proof of the drivers takes at its word
+    ("hw.rs", "trusted: DMA rounding wraps past 2^64 (an absurd alignment gives address 0)",
+     "let a = match self.next.checked_add(align - 1) {", "let a = match Some(self.next.wrapping_add(align - 1)) {"),
+    ("hw.rs", "trusted: DMA rounding goes down, onto the last buffer",
+     "Some(x) => x / align * align,", "Some(x) => (x - (align - 1)) / align * align,"),
+    ("hw.rs", "trusted: a DMA buffer may end one byte past the window",
+     "map_or(true, |e| e > self.end)", "map_or(true, |e| e > self.end + 1)"),
+    ("hw.rs", "trusted: the next DMA buffer starts inside the last",
+     "self.next = a + len as u64;", "self.next = a + len as u64 / 2;"),
+    ("hw.rs", "trusted: write_le32 writes past the buffer's end",
+     "if (off as u64).saturating_add(4) > self.len as u64 {", "if (off as u64).saturating_add(4) > self.len as u64 + 4 {"),
+    ("hw.rs", "trusted: write_le64 writes past the buffer's end",
+     "if (off as u64).saturating_add(8) > self.len as u64 {", "if off as u64 > self.len as u64 {"),
+    ("hw.rs", "trusted: write_at writes past the buffer's end",
+     "if (off as u64).saturating_add(src.len() as u64) > self.len as u64 {", "if off as u64 > self.len as u64 {"),
+    ("hw.rs", "trusted: read_range reads past the buffer's end",
+     "if (off as u64).saturating_add(n as u64) > self.len as u64 {", "if off as u64 > self.len as u64 {"),
+    ("hw.rs", "trusted: fill writes a source of any length",
+     "if src.len() != self.len as usize {", "if src.is_empty() {"),
+    ("hw.rs", "trusted: a descriptor's NEXT and WRITE flags swapped",
+     "let flags: u16 = (d.has_next as u16) | ((d.write as u16) << 1);", "let flags: u16 = (d.write as u16) | ((d.has_next as u16) << 1);"),
+    ("hw.rs", "trusted: descriptor i written over descriptor i + 1",
+     "bus.write(self.desc.wrapping_add(16 * i as u64), &b);", "bus.write(self.desc.wrapping_add(16 * (i as u64 + 1)), &b);"),
+    ("hw.rs", "trusted: an available ring entry written one slot along",
+     "bus.w16(self.avail.wrapping_add(4 + 2 * slot as u64), head);", "bus.w16(self.avail.wrapping_add(6 + 2 * slot as u64), head);"),
+    ("hw.rs", "trusted: avail.idx stored with no write barrier before it",
+     "        bus.wmb();\n        let idx = bus.r16(self.avail.wrapping_add(2));", "        let idx = bus.r16(self.avail.wrapping_add(2));"),
+    ("hw.rs", "trusted: avail.idx moved on by two",
+     "bus.w16(self.avail.wrapping_add(2), idx.wrapping_add(1));", "bus.w16(self.avail.wrapping_add(2), idx.wrapping_add(2));"),
+    ("hw.rs", "trusted: used.idx read from the used ring's flags",
+     "bus.r16(self.used.wrapping_add(2))", "bus.r16(self.used)"),
+    ("hw.rs", "trusted: a used element read with no read barrier after used.idx",
+     "        bus.rmb();\n        let b = bus.read(self.used.wrapping_add(4 + 8 * slot as u64), 8);", "        let b = bus.read(self.used.wrapping_add(4 + 8 * slot as u64), 8);"),
+    ("hw.rs", "trusted: a used element read without skipping flags and idx",
+     "let b = bus.read(self.used.wrapping_add(4 + 8 * slot as u64), 8);", "let b = bus.read(self.used.wrapping_add(8 * slot as u64), 8);"),
+    ("hw.rs", "trusted: a queue's memory is not zeroed",
+     "            bus.write(b.addr, &vec![0u8; b.len as usize]);", "            let _ = b;"),
+    ("hw.rs", "trusted: the used ring aligned to 2, not 4",
+     "let u = alloc.alloc(6 + 8 * n, 4)?;", "let u = alloc.alloc(6 + 8 * n, 2)?;"),
+    ("hw.rs", "trusted: the descriptor table aligned to 8, not 16",
+     "let d = alloc.alloc(16 * n, 16)?;", "let d = alloc.alloc(16 * n, 8)?;"),
+    ("hw.rs", "trusted: the available ring asks for interrupts",
+     "        bus.w16(a.addr, 1); // VIRTQ_AVAIL_F_NO_INTERRUPT", "        let _ = a.addr;"),
+    ("hw.rs", "trusted: reset does not wait for the device",
+     "while self.regs.status(bus) != 0 {", "while false && self.regs.status(bus) != 0 {"),
+    ("hw.rs", "trusted: a status bit replaces the ones before it",
+     "self.status |= bit;", "self.status = bit;"),
+    ("hw.rs", "trusted: FEATURES_OK taken as kept without reading it back",
+     "self.regs.status(bus) & FEATURES_OK != 0", "true"),
+    ("hw.rs", "trusted: only the low half of the offered features is read",
+     "let hi = self.regs.device_features(bus, 1) as u64;", "let hi = 0u64;"),
+    ("hw.rs", "trusted: the high half of the accepted features written to word 0",
+     "self.regs.driver_features(bus, 1, (f >> 32) as u32);", "self.regs.driver_features(bus, 0, (f >> 32) as u32);"),
+    ("hw.rs", "trusted: the queue's size is not written",
+     "        bus.w32(base.wrapping_add(0x38), size as u32);\n", ""),
+    ("hw.rs", "trusted: a queue is never made live",
+     "bus.w32(base.wrapping_add(0x44), 1);", "bus.w32(base.wrapping_add(0x44), 0);"),
+    ("hw.rs", "trusted: notify names queue 0 whatever the queue",
+     "bus.w32(self.base.wrapping_add(0x50), q as u32)", "bus.w32(self.base.wrapping_add(0x50), 0)"),
+    ("hw.rs", "trusted: the MAC address read one byte along",
+     "core::array::from_fn(|i| self.regs.config8(bus, i as u64))", "core::array::from_fn(|i| self.regs.config8(bus, i as u64 + 1))"),
+    ("hw.rs", "trusted: the capacity's high half read from its low half",
+     "((self.regs.config32(bus, 4) as u64) << 32)", "((self.regs.config32(bus, 0) as u64) << 32)"),
+    ("hw.rs", "trusted: a device of any version is taken",
+     "bus.r32(b + 4) == 2", "bus.r32(b + 4) != 0"),
+    ("hw.rs", "trusted: a device with the wrong magic is taken",
+     "bus.r32(b) == 0x7472_6976", "bus.r32(b) != 0"),
 ]
 
 
+# Bugs in verified code that verify: what each breaks is a promise the
+# documentation makes (README.md, "What nobody stated") and no `ensures`
+# states, so the proofs pass with it. Same form as TRUSTED.
+UNSTATED = [
+    ("virtq.rs", "unstated: the length the device wrote is not passed on",
+     "Poll::Done { head: h, token: slot.token, len }", "Poll::Done { head: h, token: slot.token, len: 0 }"),
+    ("blk.rs", "unstated: IOERR is reported as UNSUPP",
+     "} else if st[0] == 1 {\n                    Status::IoErr", "} else if st[0] == 1 {\n                    Status::Unsupported"),
+    ("blk.rs", "unstated: a status byte the specification does not define is reported as OK",
+     "} else if st[0] == 0 {", "} else if st[0] == 0 || st[0] > 2 {"),
+    ("blk.rs", "unstated: the device is not told of a request",
+     "                self.transport.notify(bus, 0);\n", ""),
+    ("blk.rs", "unstated: the capacity is not read from the device",
+     "let capacity = transport.blk_capacity(bus);", "let capacity = 0u64;"),
+    ("net.rs", "unstated: the device is not told of a receive buffer",
+     "                self.transport.notify(bus, RXQ);\n", ""),
+    ("net.rs", "unstated: a frame to send is announced on the receive queue",
+     "self.transport.notify(bus, TXQ);", "self.transport.notify(bus, RXQ);"),
+    ("net.rs", "unstated: the MAC address is not read from the device",
+     "let mac = transport.net_mac(bus);", "let mac = [0u8; 6];"),
+    ("rng.rs", "unstated: the device is not told of a request",
+     "                self.transport.notify(bus, REQUESTQ);\n", ""),
+]
+
 def planted():
-    """The MUTANTS list of ../tests/mutants.py, then TRUSTED above: (file,
-    description, old, new). The first is read as text, because that script
+    """The MUTANTS list of ../tests/mutants.py, then TRUSTED and UNSTATED
+    above: (file, description, old, new). The first is read as text, because that script
     runs Verus when it is imported."""
     src = (CORE / "tests" / "mutants.py").read_text()
     start = src.index("MUTANTS = [")
     end = src.index("\n]\n", start) + 2
     scope = {}
     exec(src[start:end], scope)
-    return scope["MUTANTS"] + TRUSTED
+    return scope["MUTANTS"] + TRUSTED + UNSTATED
 
 
 def has_tests(fname):

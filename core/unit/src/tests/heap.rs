@@ -4,17 +4,19 @@
 //! Proven (ASSURANCE.md): a segment hands out only addresses inside
 //! itself, each block aligned as asked and never overlapping a block still
 //! live in that segment; an allocation is refused exactly when it does not
-//! fit after the last block, counting the padding its alignment needs; a
-//! segment whose blocks are all freed starts over.
+//! fit after the last block, counting the padding its alignment needs, so
+//! room for its size and one byte less than its alignment is always enough;
+//! a segment whose blocks are all freed starts over.
 //!
 //! Added here: the same against blocks the test itself holds, the exact
 //! point at which a segment refuses, that an address of the reserve
-//! belongs to exactly one segment, and what "a whole call fits" means. The
-//! documentation says an empty segment serves any allocations whose sizes,
-//! each rounded up to its alignment, add up to `SEG`. That leaves out the
-//! padding between blocks and is not true (`alignment_padding_counts_against_the_segment`);
-//! what holds is that they are served when each size plus its alignment
-//! less one adds up to `SEG`.
+//! belongs to exactly one segment, and what "a whole call fits" means. Until
+//! December 2026 the documentation said an empty segment serves any
+//! allocations whose sizes, each rounded up to its alignment, add up to
+//! `SEG`, which leaves out the padding between blocks and is not true
+//! (`alignment_padding_counts_against_the_segment`). It now says what these
+//! tests check: they are served when each size plus its alignment less one
+//! adds up to `SEG`.
 
 use crate::heap::*;
 use crate::support::{cases, Rng};

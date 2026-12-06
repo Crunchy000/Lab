@@ -103,6 +103,23 @@ walker written from the Arm ARM (not from the proof's model of the walk)
 that translates every page of the 4 GiB address space through the tables the
 core builds.
 
+The virtio drivers are checked from below too. `hw.rs`, the trusted layer
+under them, sends every register access, every access to device memory and
+every barrier to `src/device.rs` when it is compiled for these tests (the
+same `cfg(test)` seam as `sys.rs`). That is a model of the machine: guest
+RAM, the 32 virtio-mmio slots of QEMU's `virt` board, and a block device, a
+network device, an entropy device and a device that takes any chain,
+written from the virtio 1.2 specification, not from the drivers. The
+devices do what the specification says a device does, and fault the driver
+for anything it says a driver must not do: registers touched out of order
+or at the wrong width, the initialisation sequence of §3.1.1 broken, a
+queue set up wrongly, a chain that loops or puts a readable buffer after a
+writable one, a write to anything the device holds, an index stored
+without its barrier. A test can make a device misbehave as well: offer
+other features or refuse them, take its time to reset, finish requests in
+any order or at any time, report any length or status, or write the used
+ring itself.
+
 ### Frames from the standards
 
 What comes off the network is checked against frames written from the
@@ -140,9 +157,13 @@ script with the reason no test can see it (today: three that change only the
 text of a spec, so the compiled core is the same).
 
 Trusted code has no bugs in that list, because Verus could not reject them.
-`./mutants.py` keeps its own list for it (`TRUSTED`, today the copy inside
-one piece in `pages.rs`) and plants those the same way: for that code these
-tests are the only check there is.
+`./mutants.py` keeps its own list for it (`TRUSTED`: the copy inside one
+piece in `pages.rs`, and `hw.rs`, the DMA allocator, the queue's memory and
+the virtio registers) and plants those the same way: for that code these
+tests are the only check there is. A third list, `UNSTATED`, holds bugs in
+verified code that the proofs let through because no `ensures` says what
+they break: a block driver that reports IOERR as UNSUPP, or never tells the
+device of a request, verifies.
 
 ## What checks what
 
@@ -173,8 +194,8 @@ work still to do.
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
 | `edge.rs` | where the edge proxy sends a TLS connection | none | yes |
 | `volume.rs` | where each persistent volume lies on the disk | none | yes |
-| `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (run against QEMU's devices by `../verify.sh --host` and the guests) | not yet |
-| `hw.rs` (trusted) | device memory and registers | none | not yet |
+| `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
+| `hw.rs` (trusted) | device memory and registers | none | yes, against `src/device.rs` |
 
 The glue in `../guest` (system calls, sockets, the file system view, the
 allocator) is unverified and does not build for the host; it is tested in
