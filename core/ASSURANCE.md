@@ -757,7 +757,12 @@ which modules have tests so far and the rules the tests are written by.
   one the device gave a made-up length, a queue the device lies about is
   fenced off and the other goes on, a frame sent is the bytes given, and
   the idle core's interrupt is asked for only while the receive queue
-  works.
+  works. Where there is no virtio-net card but an ENA (AWS Nitro), it
+  runs on the ENA model (`unit/src/device/ena.rs`): frames go both ways
+  intact through many passes of its rings, a frame split over buffers is
+  counted and its buffers posted again, and the card's events are drained;
+  the ENA is polled, so an idle core naps on a short timer instead of
+  waiting for its interrupt.
 * Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
   ARP replies go to every `netd`; any other frame the verified code does not

@@ -30,7 +30,7 @@ rough order. Tick an item when it lands.
   - [x] NVMe disk: verified queue pair and commands (`nvme.rs`), volumes on it (`guest/nvme.sh`)
   - [x] GICv3: distributor, redistributors, system-register CPU interface, affinity routing (`guest/gic.rs`, `guest/gic3.sh`)
   - [ ] GICv3 ITS for MSI-X
-  - [ ] ENA network card: verified admin, transmit and receive rings (`ena.rs`), tested against a model of the card (`unit/src/tests/ena.rs`); still to do: the guest's glue to run the network stack on it, and a run on an instance. The driver puts descriptors in host memory: the card's low-latency queue (LLQ), which AWS recommends on Nitro v4 and later for speed, is still to do
+  - [ ] ENA network card: verified admin, transmit and receive rings (`ena.rs`), tested against a model of the card (`unit/src/tests/ena.rs`); the core's network stack runs on it when there is no virtio-net card (`guest/phy.rs`, polled; `unit/src/tests/phy.rs`); still to do: a run on an instance. The driver puts descriptors in host memory: the card's low-latency queue (LLQ), which AWS recommends on Nitro v4 and later for speed, is still to do
   - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 

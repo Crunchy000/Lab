@@ -225,7 +225,7 @@ work still to do.
 | `hw.rs` (trusted) | device memory and registers over virtio-pci (BARs, capabilities, MSI-X); NVMe and ENA registers and queue memory; which interrupt controller the device tree names (`GicInfo`) | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
 | `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
-| `../guest/phy.rs` (glue) | the network device's receive and transmit buffers, and the idle core's interrupt | none | yes, against `src/device.rs` |
+| `../guest/phy.rs` (glue) | the network card's receive and transmit buffers, and the idle core's interrupt, on virtio-net or an ENA | none | yes, against `src/device.rs` and `src/device/ena.rs` |
 | `../guest/vfs.rs` (glue) | the file system a process sees: the base archive, the overlay, which secrets, `/data` snapshots | none | yes |
 
 The rest of the glue in `../guest` (system calls, sockets, the network

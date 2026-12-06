@@ -63,6 +63,8 @@ pub mod mmu;
 pub mod net;
 #[path = "../src/nvme.rs"]
 pub mod nvme;
+#[path = "../src/ena.rs"]
+pub mod ena;
 #[path = "../src/files.rs"]
 pub mod files;
 #[path = "../src/volume.rs"]
@@ -2781,7 +2783,7 @@ extern "C" fn guest_main() -> ! {
             println!("core: no network device; native RECV/SEND/INFO will fail");
             None
         }
-        Err(_) => fatal("virtio-net init failed"),
+        Err(_) => fatal("network card init failed"),
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
     match vol::init(&mut alloc, &vols) {
