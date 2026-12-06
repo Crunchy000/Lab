@@ -62,6 +62,7 @@ flowchart TB
       abi["Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound"]:::proven
       virtio["Virtqueues, virtio init, blk/net/rng drivers"]:::proven
       nvme["NVMe queues, init and I/O commands (AWS Nitro disks)"]:::proven
+      ena["ENA rings, init and descriptors (AWS Nitro network card)"]:::proven
       policy["Filesystem paths, tenant secrets, caps, descriptors, ports"]:::proven
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
@@ -85,6 +86,7 @@ flowchart TB
       armvmsa["Arm's VMSA memory model and herd7"]:::trusted
       sail["Arm Sail model and Isla"]:::trusted
       qemu["QEMU virt hardware, coherent caches"]:::trusted
+      enacard["The ENA card behaves as the Linux driver's headers describe (no QEMU model)"]:::trusted
       entropy["Host entropy pool"]:::trusted
       spec["Speculative side channels (out of scope)"]:::trusted
   end
@@ -121,6 +123,7 @@ flowchart TB
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | NVMe queues, init and I/O commands (AWS Nitro disks) | proven | src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ | QEMU virt hardware, coherent caches |
+| ENA rings, init and descriptors (AWS Nitro network card) | proven | src/ena.rs: Queue (submit, poll), EnaDev (init, tx_send, tx_poll, rx_post, rx_poll), tx_ok, rx_ok; hw.rs: EnaRegs, EnaQ | The ENA card behaves as the Linux driver's headers describe (no QEMU model) |
 | Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
@@ -156,5 +159,6 @@ flowchart TB
 | Arm's VMSA memory model and herd7 | trusted | herdtools7 pinned in core.yml |  |
 | Arm Sail model and Isla | trusted | pinned in the nightly workflow |  |
 | QEMU virt hardware, coherent caches | trusted |  |  |
+| The ENA card behaves as the Linux driver's headers describe (no QEMU model) | trusted |  |  |
 | Host entropy pool | trusted |  |  |
 | Speculative side channels (out of scope) | trusted |  |  |

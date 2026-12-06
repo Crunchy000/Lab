@@ -144,6 +144,15 @@ files = ["src/nvme.rs", "src/hw.rs"]
 relies = ["qemu"]
 
 [[component]]
+id = "ena"
+layer = "core"
+name = "ENA rings, init and descriptors (AWS Nitro network card)"
+status = "proven"
+evidence = "src/ena.rs: Queue (submit, poll), EnaDev (init, tx_send, tx_poll, rx_post, rx_poll), tx_ok, rx_ok; hw.rs: EnaRegs, EnaQ"
+files = ["src/ena.rs", "src/hw.rs"]
+relies = ["enacard"]
+
+[[component]]
 id = "policy"
 layer = "core"
 name = "Filesystem paths, tenant secrets, caps, descriptors, ports"
@@ -442,6 +451,12 @@ evidence = "pinned in the nightly workflow"
 id = "qemu"
 layer = "base"
 name = "QEMU virt hardware, coherent caches"
+status = "trusted"
+
+[[component]]
+id = "enacard"
+layer = "base"
+name = "The ENA card behaves as the Linux driver's headers describe (no QEMU model)"
 status = "trusted"
 
 [[component]]

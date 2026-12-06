@@ -2253,6 +2253,703 @@ impl NvmeRegs {
     }
 }
 
+// ------------------------------------------------------------------- ENA ---
+// An Elastic Network Adapter on bus 0: the network card of an AWS Nitro
+// instance. Its registers are in BAR0 (the layout of the Linux driver's
+// `ena_regs_defs.h`, `ena_admin_defs.h` and `ena_eth_io_defs.h`, which are
+// the interface's only public description: "ENA" below). Like the NVMe
+// controller it shares rings with the driver: the admin queue and its
+// completion queue, and for each I/O queue a submission queue of
+// descriptors the driver writes and a completion queue the device writes.
+// The ghost state is again what the device may read: the submission
+// entries handed over whose completion the driver has not yet read are
+// *locked*. Completions, and everything else the device writes, have no
+// spec. The driver uses host memory for its descriptors (placement policy
+// "host"), not the device's low-latency queue, and polls.
+
+verus! {
+
+/// Which ring an `EnaQ` is: the admin queue, or the submission queue of a
+/// transmit or a receive queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnaKind {
+    Admin,
+    Tx,
+    Rx,
+}
+
+/// One submission queue entry, as the driver builds it: an admin command
+/// (ENA `ena_admin_aq_entry`), or for a transmit or receive queue one
+/// buffer that is a whole packet and asks for a completion (ENA
+/// `ena_eth_io_tx_desc`, `ena_eth_io_rx_desc`). The command identifier or
+/// request id is not here: the queue sets it to the entry's slot, and the
+/// phase bit to the queue's pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnaSqe {
+    /// Get Feature (ENA_ADMIN_GET_FEATURE) `id`, its current value.
+    GetFeature { id: u8 },
+    /// Set Feature: the MTU (ENA_ADMIN_MTU), without the Ethernet header.
+    SetMtu { mtu: u32 },
+    /// Create a completion queue of `depth` entries of `words` 32-bit words
+    /// at `addr`, physically contiguous, with no MSI-X vector.
+    CreateCq { addr: u64, depth: u16, words: u8 },
+    /// Create a transmit (`tx`) or receive submission queue of `depth`
+    /// descriptors at `addr`, in host memory, physically contiguous, on
+    /// completion queue `cq`, a completion for each descriptor.
+    CreateSq { addr: u64, depth: u16, cq: u16, tx: bool },
+    /// One buffer of `len` bytes at `addr` (a receive buffer's length 0
+    /// would mean 64 KiB: never used).
+    Buf { addr: u64, len: u16 },
+}
+
+/// Addresses the descriptors can hold: 48 bits (ENA `buff_addr_hi`).
+pub const ENA_ADDR_LIMIT: u64 = 0x1_0000_0000_0000;
+
+/// The entries a queue of kind `k` may hold.
+pub open spec fn ena_sqe_ok(k: EnaKind, e: EnaSqe) -> bool {
+    match e {
+        EnaSqe::Buf { addr, len } => k != EnaKind::Admin && len > 0 && addr + len <= ENA_ADDR_LIMIT,
+        EnaSqe::CreateCq { addr, .. } => k == EnaKind::Admin && addr < ENA_ADDR_LIMIT,
+        EnaSqe::CreateSq { addr, .. } => k == EnaKind::Admin && addr < ENA_ADDR_LIMIT,
+        _ => k == EnaKind::Admin,
+    }
+}
+
+/// One completion, whatever the device wrote: the command identifier or
+/// request id it names, its status, and for a receive completion the
+/// packet's length and whether this buffer is its first and its last; for
+/// an admin completion the response's dwords 2 to 10.
+#[derive(Clone, Copy)]
+pub struct EnaCqe {
+    pub id: u16,
+    pub status: u8,
+    pub len: u16,
+    pub first: bool,
+    pub last: bool,
+    pub w: [u32; 9],
+}
+
+/// The device's state as far as initialization goes: reset (and ready),
+/// or with its admin queues set. Anything else is `Unknown`.
+pub ghost enum EnaPhase {
+    Unknown,
+    Reset,
+    Up,
+}
+
+/// Entries in each queue: the admin queue (as the Linux driver), and each
+/// I/O queue (a power of two; 256 descriptors of 16 bytes are one page).
+pub const ENA_ADMIN_Q: u16 = 32;
+pub const ENA_QMAX: u16 = 256;
+
+/// An ENA's registers (ENA `ena_regs_defs.h`), and the memory the device
+/// writes on its own: the readless register read responses and the
+/// asynchronous event notification queue.
+#[verifier::external_body]
+pub struct EnaRegs {
+    dev: PciDev,
+    base: u64,
+    len: u64,
+    /// Where the device writes register values (0: read registers
+    /// directly), and the last read's sequence number.
+    resp: u64,
+    seq: u16,
+    aenq: u64,
+    aenq_head: u16,
+    aenq_phase: bool,
+    timeout: u64,
+}
+
+impl EnaRegs {
+    pub uninterp spec fn phase(&self) -> EnaPhase;
+
+    /// Reset the device (ENA `ena_com_dev_reset`): it must be ready, then
+    /// DEV_CTL.DEV_RESET until DEV_STS shows the reset in progress, then
+    /// clear it until the reset is over, bounded by CAPS.RESET_TIMEOUT.
+    /// Its queues are gone.
+    #[verifier::external_body]
+    pub fn reset(&mut self, bus: &mut Bus) -> (ok: bool)
+        ensures
+            ok ==> final(self).phase() is Reset,
+            !ok ==> final(self).phase() is Unknown,
+    {
+        self.do_reset(bus)
+    }
+
+    /// Give the device the admin queue `q` and its completion queue, and
+    /// the event queue (ENA `ena_com_admin_init`): bases, depths and entry
+    /// sizes, then the event queue's head. Only after a reset, and with
+    /// the device ready.
+    #[verifier::external_body]
+    pub fn set_admin(&mut self, bus: &mut Bus, q: &EnaQ) -> (ok: bool)
+        requires
+            old(self).phase() is Reset,
+            q.kind() == EnaKind::Admin,
+        ensures
+            ok ==> final(self).phase() is Up,
+            !ok ==> final(self).phase() is Unknown,
+    {
+        self.do_set_admin(bus, q)
+    }
+
+    /// Read and drop the events the device has posted (link changes, keep
+    /// alives, warnings), and give it their entries back. How many.
+    #[verifier::external_body]
+    pub fn events(&mut self, bus: &mut Bus) -> (n: u32)
+        ensures
+            final(self).phase() == old(self).phase(),
+    {
+        self.aenq_drain(bus)
+    }
+
+    /// Which PCI device the card is.
+    #[verifier::external_body]
+    pub fn pci_slot(&self) -> (r: u8) {
+        self.dev.slot
+    }
+}
+
+/// The memory of one submission queue and its completion queue, and the
+/// submission queue's doorbell. The submission queue is written only by
+/// the driver and read by the device; the completion queue is written only
+/// by the device. The command identifier (admin) or request id (I/O) of
+/// each entry is its slot, so a completion names the slot it frees.
+#[verifier::external_body]
+pub struct EnaQ {
+    kind: EnaKind,
+    sq: u64,
+    cq: u64,
+    size: u16,
+    /// The slot of the next entry, the submissions so far (the doorbell
+    /// takes this free-running count), and the submission queue's phase.
+    tail: u16,
+    count: u16,
+    sq_phase: bool,
+    head: u16,
+    phase: bool,
+    db: u64,
+}
+
+impl EnaQ {
+    pub uninterp spec fn kind(&self) -> EnaKind;
+
+    pub uninterp spec fn size(&self) -> nat;
+
+    pub uninterp spec fn sq_addr(&self) -> u64;
+
+    pub uninterp spec fn cq_addr(&self) -> u64;
+
+    /// Device-visible submission queue entries, by slot.
+    pub uninterp spec fn sq(&self) -> Seq<EnaSqe>;
+
+    /// The slot the next published entry goes in.
+    pub uninterp spec fn tail(&self) -> nat;
+
+    /// Slots the device may read right now: published, and their command
+    /// not yet seen completed.
+    pub uninterp spec fn locked(&self) -> Set<nat>;
+
+    /// The id of the completion the driver read last, until reclaimed.
+    pub uninterp spec fn reported(&self) -> Option<nat>;
+
+    /// Whether the queue has its doorbell: the admin queue from the start,
+    /// an I/O queue once the device has created it.
+    pub uninterp spec fn live(&self) -> bool;
+
+    /// Allocate and zero a queue of kind `k` and `size` entries (a power of
+    /// two, at most `ENA_QMAX`), one page for each ring. The completion
+    /// queue's phase bits start at 0, so the first pass of new entries
+    /// carries 1.
+    #[verifier::external_body]
+    pub fn new(bus: &mut Bus, alloc: &mut DmaAlloc, regs: &EnaRegs, k: EnaKind, size: u16) -> (r: Option<EnaQ>)
+        requires
+            2 <= size <= ENA_QMAX,
+        ensures
+            r matches Some(q) ==> {
+                &&& q.kind() == k
+                &&& q.size() == size as nat
+                &&& q.sq().len() == size as nat
+                &&& q.tail() == 0
+                &&& q.locked() == Set::<nat>::empty()
+                &&& q.reported() is None
+                &&& q.live() == (k == EnaKind::Admin)
+            },
+    {
+        if !size.is_power_of_two() || size > ENA_QMAX || (k == EnaKind::Admin && (size as u64).wrapping_mul(64) > 4096) {
+            return None;
+        }
+        let sq = alloc.alloc(4096, 4096)?;
+        let cq = alloc.alloc(4096, 4096)?;
+        bus.write(sq.addr, &vec![0u8; 4096]);
+        bus.write(cq.addr, &vec![0u8; 4096]);
+        let db = if k == EnaKind::Admin { regs.base.wrapping_add(ena_reg::AQ_DB) } else { 0 };
+        Some(EnaQ { kind: k, sq: sq.addr, cq: cq.addr, size, tail: 0, count: 0, sq_phase: true, head: 0, phase: true, db })
+    }
+
+    #[verifier::external_body]
+    pub fn get_size(&self) -> (r: u16)
+        ensures
+            r as nat == self.size(),
+    {
+        self.size
+    }
+
+    #[verifier::external_body]
+    pub fn get_tail(&self) -> (r: u16)
+        ensures
+            r as nat == self.tail(),
+    {
+        self.tail
+    }
+
+    #[verifier::external_body]
+    pub fn get_sq_addr(&self) -> (r: u64)
+        ensures
+            r == self.sq_addr(),
+    {
+        self.sq
+    }
+
+    #[verifier::external_body]
+    pub fn get_cq_addr(&self) -> (r: u64)
+        ensures
+            r == self.cq_addr(),
+    {
+        self.cq
+    }
+
+    /// The device has created this I/O queue and says its doorbell is at
+    /// `off` in BAR0: the queue is live if that is inside the registers.
+    #[verifier::external_body]
+    pub fn set_doorbell(&mut self, regs: &EnaRegs, off: u32) -> (ok: bool)
+        ensures
+            ok ==> final(self).live(),
+            final(self).kind() == old(self).kind(),
+            final(self).size() == old(self).size(),
+            final(self).sq() == old(self).sq(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).locked() == old(self).locked(),
+            final(self).reported() == old(self).reported(),
+    {
+        let off = off as u64;
+        if self.kind == EnaKind::Admin || off % 4 != 0 || off.wrapping_add(4) > regs.len || off < ena_reg::FIRST_DB {
+            return false;
+        }
+        self.db = regs.base.wrapping_add(off);
+        true
+    }
+
+    /// Write the entry in `slot`, with id `slot` and the queue's phase.
+    /// Only while the device cannot read it.
+    #[verifier::external_body]
+    pub fn write_sqe(&mut self, bus: &mut Bus, slot: u16, e: EnaSqe)
+        requires
+            (slot as nat) < old(self).size(),
+            !old(self).locked().contains(slot as nat),
+            ena_sqe_ok(old(self).kind(), e),
+        ensures
+            final(self).sq() == old(self).sq().update(slot as int, e),
+            final(self).kind() == old(self).kind(),
+            final(self).size() == old(self).size(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).locked() == old(self).locked(),
+            final(self).reported() == old(self).reported(),
+            final(self).live() == old(self).live(),
+    {
+        if slot >= self.size {
+            return;
+        }
+        // The phase this slot's entry carries: the pass the tail is on if
+        // it is at or past the tail, else the next pass.
+        let phase = (self.sq_phase == (slot >= self.tail)) as u8;
+        let mut b = [0u8; 64];
+        let n = match self.kind {
+            EnaKind::Admin => {
+                b[0..2].copy_from_slice(&(slot & 0xfff).to_le_bytes());
+                b[3] = phase;
+                match e {
+                    EnaSqe::GetFeature { id } => {
+                        b[2] = ena_admin::GET_FEATURE;
+                        b[17] = id;
+                    }
+                    EnaSqe::SetMtu { mtu } => {
+                        b[2] = ena_admin::SET_FEATURE;
+                        b[17] = ena_admin::FEATURE_MTU;
+                        b[20..24].copy_from_slice(&mtu.to_le_bytes());
+                    }
+                    EnaSqe::CreateCq { addr, depth, words } => {
+                        b[2] = ena_admin::CREATE_CQ;
+                        b[4] = 1 << 5; // interrupt mode, with no vector: polled
+                        b[5] = words & 0x1f;
+                        b[6..8].copy_from_slice(&depth.to_le_bytes());
+                        b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+                        b[12..16].copy_from_slice(&(addr as u32).to_le_bytes());
+                        b[16..18].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+                    }
+                    EnaSqe::CreateSq { addr, depth, cq, tx } => {
+                        b[2] = ena_admin::CREATE_SQ;
+                        b[4] = if tx { 1 << 5 } else { 2 << 5 };
+                        b[6] = 1; // host placement, a completion for each descriptor
+                        b[7] = 1; // physically contiguous
+                        b[8..10].copy_from_slice(&cq.to_le_bytes());
+                        b[10..12].copy_from_slice(&depth.to_le_bytes());
+                        b[12..16].copy_from_slice(&(addr as u32).to_le_bytes());
+                        b[16..18].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+                    }
+                    EnaSqe::Buf { .. } => return,
+                }
+                64
+            }
+            EnaKind::Tx => {
+                let (addr, len) = match e {
+                    EnaSqe::Buf { addr, len } => (addr, len),
+                    _ => return,
+                };
+                let id = slot as u32;
+                let ctrl = len as u32 | (id >> 10 & 0x3f) << 16 | (phase as u32) << 24 | 1 << 26 | 1 << 27 | 1 << 28;
+                b[0..4].copy_from_slice(&ctrl.to_le_bytes());
+                b[4..8].copy_from_slice(&((id & 0x3ff) << 22).to_le_bytes());
+                b[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
+                b[12..14].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+                16
+            }
+            EnaKind::Rx => {
+                let (addr, len) = match e {
+                    EnaSqe::Buf { addr, len } => (addr, len),
+                    _ => return,
+                };
+                b[0..2].copy_from_slice(&len.to_le_bytes());
+                b[3] = phase | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5;
+                b[4..6].copy_from_slice(&slot.to_le_bytes());
+                b[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
+                b[12..14].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+                16
+            }
+        };
+        bus.write(self.sq.wrapping_add((slot as u64).wrapping_mul(n)), b.get(..n as usize).unwrap_or(&[]));
+    }
+
+    /// Move the tail past the entry at the tail and ring the doorbell with
+    /// the count of entries submitted: from here the device may read that
+    /// entry at any time, until its completion is read. At most `size - 1`
+    /// entries are ever the device's.
+    #[verifier::external_body]
+    pub fn publish(&mut self, bus: &mut Bus)
+        requires
+            old(self).live(),
+            !old(self).locked().contains(old(self).tail()),
+            old(self).locked().len() + 2 <= old(self).size(),
+        ensures
+            final(self).locked() == old(self).locked().insert(old(self).tail()),
+            final(self).tail() == (old(self).tail() + 1) % old(self).size(),
+            final(self).sq() == old(self).sq(),
+            final(self).kind() == old(self).kind(),
+            final(self).size() == old(self).size(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).reported() == old(self).reported(),
+            final(self).live() == old(self).live(),
+    {
+        let t = self.tail.wrapping_add(1);
+        if t >= self.size {
+            self.tail = 0;
+            self.sq_phase = !self.sq_phase;
+        } else {
+            self.tail = t;
+        }
+        self.count = self.count.wrapping_add(1);
+        // The entry must be visible before the doorbell.
+        bus.wmb();
+        bus.w32(self.db, self.count as u32);
+    }
+
+    /// The next completion, if the device has posted one: the entry at the
+    /// completion queue's head whose phase bit says it is new. Its contents
+    /// are whatever the device wrote; the only ghost effect is recording the
+    /// id it names. The head moves past it (the device needs no doorbell
+    /// for it: it never has more completions to post than entries locked).
+    #[verifier::external_body]
+    pub fn next_cqe(&mut self, bus: &mut Bus) -> (r: Option<EnaCqe>)
+        ensures
+            match r {
+                Some(c) => final(self).reported() == Some(c.id as nat),
+                None => final(self).reported() == old(self).reported(),
+            },
+            final(self).sq() == old(self).sq(),
+            final(self).kind() == old(self).kind(),
+            final(self).size() == old(self).size(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).locked() == old(self).locked(),
+            final(self).live() == old(self).live(),
+    {
+        let n: u64 = match self.kind {
+            EnaKind::Admin => 64,
+            EnaKind::Tx => 8,
+            EnaKind::Rx => 16,
+        };
+        let at = self.cq.wrapping_add((self.head as u64).wrapping_mul(n));
+        // The phase bit is bit 0 of byte 3 in all three layouts.
+        if (bus.r8(at.wrapping_add(3)) & 1 != 0) != self.phase {
+            return None;
+        }
+        // The rest of the entry only after its phase bit.
+        bus.rmb();
+        let b = bus.read(at, n as usize);
+        let byte = |k: usize| b.get(k).copied().unwrap_or(0);
+        let h16 = |k: usize| u16::from_le_bytes([byte(k), byte(k + 1)]);
+        let w32 = |k: usize| u32::from_le_bytes([byte(k), byte(k + 1), byte(k + 2), byte(k + 3)]);
+        let c = match self.kind {
+            EnaKind::Admin => EnaCqe { id: h16(0) & 0xfff, status: byte(2), len: 0, first: false, last: false, w: core::array::from_fn(|i| w32(8 + 4 * i)) },
+            EnaKind::Tx => EnaCqe { id: h16(0), status: byte(2), len: 0, first: false, last: false, w: [0; 9] },
+            EnaKind::Rx => {
+                let st = w32(0);
+                EnaCqe { id: h16(6), status: 0, len: h16(4), first: st >> 26 & 1 != 0, last: st >> 27 & 1 != 0, w: [0; 9] }
+            }
+        };
+        let h = self.head.wrapping_add(1);
+        if h >= self.size {
+            self.head = 0;
+            self.phase = !self.phase;
+        } else {
+            self.head = h;
+        }
+        Some(c)
+    }
+
+    /// Ghost-only (no code): the entry in slot `c` is complete, so the
+    /// device has fetched it and no longer reads it.
+    #[verifier::external_body]
+    #[inline(always)]
+    pub fn reclaim(&mut self, Ghost(c): Ghost<nat>)
+        requires
+            old(self).reported() == Some(c),
+        ensures
+            final(self).locked() == old(self).locked().remove(c),
+            final(self).reported() is None,
+            final(self).sq() == old(self).sq(),
+            final(self).kind() == old(self).kind(),
+            final(self).size() == old(self).size(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).live() == old(self).live(),
+    {
+    }
+}
+
+} // verus!
+
+/// ENA registers (ENA `ena_regs_defs.h`), by offset in BAR0.
+mod ena_reg {
+    pub const CAPS: u64 = 0x08;
+    pub const AQ_BASE_LO: u64 = 0x10;
+    pub const AQ_BASE_HI: u64 = 0x14;
+    pub const AQ_CAPS: u64 = 0x18;
+    pub const ACQ_BASE_LO: u64 = 0x20;
+    pub const ACQ_BASE_HI: u64 = 0x24;
+    pub const ACQ_CAPS: u64 = 0x28;
+    pub const AQ_DB: u64 = 0x2c;
+    pub const AENQ_CAPS: u64 = 0x34;
+    pub const AENQ_BASE_LO: u64 = 0x38;
+    pub const AENQ_BASE_HI: u64 = 0x3c;
+    pub const AENQ_HEAD_DB: u64 = 0x40;
+    pub const DEV_CTL: u64 = 0x54;
+    pub const DEV_STS: u64 = 0x58;
+    pub const MMIO_REG_READ: u64 = 0x5c;
+    pub const MMIO_RESP_LO: u64 = 0x60;
+    pub const MMIO_RESP_HI: u64 = 0x64;
+    /// The registers end here; I/O doorbells the device names must lie
+    /// past them.
+    pub const FIRST_DB: u64 = 0x100;
+    pub const STS_READY: u32 = 1;
+    pub const STS_RESETTING: u32 = 1 << 3;
+    pub const STS_FATAL: u32 = 1 << 5;
+}
+
+/// ENA admin opcodes and feature ids (ENA `ena_admin_defs.h`).
+mod ena_admin {
+    pub const CREATE_SQ: u8 = 1;
+    pub const CREATE_CQ: u8 = 3;
+    pub const GET_FEATURE: u8 = 8;
+    pub const SET_FEATURE: u8 = 9;
+    pub const FEATURE_MTU: u8 = 14;
+}
+
+/// Amazon's PCI vendor id, and the ENA's device ids (physical and virtual
+/// function, each with and without a low-latency queue BAR).
+const ENA_VENDOR: u16 = 0x1d0f;
+const ENA_DEVICES: [u16; 4] = [0x0ec2, 0x1ec2, 0xec20, 0xec21];
+/// Asynchronous event queue entries (as the Linux driver), 64 bytes each.
+const ENA_AENQ: u16 = 16;
+/// Register reads before a readless read counts as lost.
+const ENA_READ_POLLS: u32 = 1 << 20;
+
+impl EnaRegs {
+    /// The first ENA on bus 0, its memory decoding and bus mastering on
+    /// (INTx off: the driver polls), its registers in BAR0 inside its part
+    /// of the window, and the memory the device writes register values and
+    /// events to.
+    pub fn find(bus: &mut Bus, alloc: &mut DmaAlloc) -> Option<EnaRegs> {
+        let host = platform::pci_host()?;
+        Self::find_on(bus, &host, alloc)
+    }
+
+    pub fn find_on(bus: &mut Bus, host: &PciHost, alloc: &mut DmaAlloc) -> Option<EnaRegs> {
+        let dev = PciDev::find(bus, host, |_, d| d.vendor == ENA_VENDOR && ENA_DEVICES.contains(&d.device))?;
+        // Revision bit 0: registers read directly; else through memory
+        // (ENA `ENA_MMIO_DISABLE_REG_READ`).
+        let readless = dev.cfg_r8(bus, 0x08) & 1 == 0;
+        dev.enable(bus, true);
+        let base = dev.region(bus, 0, 0, ena_reg::FIRST_DB)?;
+        let mut len = ena_reg::FIRST_DB;
+        while len < 0x10_0000 && dev.region(bus, 0, 0, len.wrapping_mul(2)).is_some() {
+            len = len.wrapping_mul(2);
+        }
+        let resp = if readless {
+            let r = alloc.alloc(8, 8)?;
+            bus.write(r.addr, &[0; 8]);
+            r.addr
+        } else {
+            0
+        };
+        let aenq = alloc.alloc(ENA_AENQ as u32 * 64, 4096)?;
+        bus.write(aenq.addr, &vec![0u8; ENA_AENQ as usize * 64]);
+        Some(EnaRegs { dev, base, len, resp, seq: 0, aenq: aenq.addr, aenq_head: ENA_AENQ, aenq_phase: true, timeout: 1 << 24 })
+    }
+
+    fn reg(&self, off: u64) -> u64 {
+        self.base.wrapping_add(off)
+    }
+
+    /// Tell the device where register values go (again after a reset).
+    fn set_resp(&mut self, bus: &mut Bus) {
+        if self.resp != 0 {
+            bus.w32(self.reg(ena_reg::MMIO_RESP_LO), self.resp as u32);
+            bus.w32(self.reg(ena_reg::MMIO_RESP_HI), (self.resp >> 32) as u32);
+        }
+    }
+
+    /// A register's value (ENA `ena_com_reg_bar_read32`): read directly, or
+    /// asked for by writing its offset and a sequence number and waiting
+    /// for the device to write both back with the value. `None` if the
+    /// answer never comes or names another register.
+    fn r32(&mut self, bus: &mut Bus, off: u64) -> Option<u32> {
+        if self.resp == 0 {
+            return Some(bus.r32(self.reg(off)));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        bus.write(self.resp, &seq.wrapping_add(0xdead).to_le_bytes());
+        bus.wmb();
+        bus.w32(self.reg(ena_reg::MMIO_REG_READ), (off as u32) << 16 | seq as u32);
+        for _ in 0..ENA_READ_POLLS {
+            if bus.r16(self.resp) == seq {
+                bus.rmb();
+                let b = bus.read(self.resp, 8);
+                let at = |k: usize| b.get(k).copied().unwrap_or(0);
+                if u16::from_le_bytes([at(2), at(3)]) as u64 != off {
+                    return None;
+                }
+                return Some(u32::from_le_bytes([at(4), at(5), at(6), at(7)]));
+            }
+            bus.step();
+        }
+        None
+    }
+
+    /// Wait (bounded) until DEV_STS shows a reset in progress (`on`) or
+    /// not.
+    fn wait_reset(&mut self, bus: &mut Bus, on: bool, limit: u64) -> bool {
+        let mut n = 0u64;
+        loop {
+            let Some(s) = self.r32(bus, ena_reg::DEV_STS) else { return false };
+            if (s & ena_reg::STS_RESETTING != 0) == on {
+                return true;
+            }
+            n = n.wrapping_add(1);
+            if n > limit {
+                return false;
+            }
+            bus.step();
+        }
+    }
+
+    fn do_reset(&mut self, bus: &mut Bus) -> bool {
+        self.set_resp(bus);
+        let (Some(sts), Some(caps)) = (self.r32(bus, ena_reg::DEV_STS), self.r32(bus, ena_reg::CAPS)) else { return false };
+        // CAPS.RESET_TIMEOUT is in 100 ms units; the waits count register
+        // reads, each well over 10 ns, so 2^24 per unit is ample.
+        let units = (caps >> 1 & 0x1f) as u64;
+        if sts & ena_reg::STS_READY == 0 || sts & ena_reg::STS_FATAL != 0 || units == 0 {
+            return false;
+        }
+        let limit = units.wrapping_mul(self.timeout);
+        bus.w32(self.reg(ena_reg::DEV_CTL), 1);
+        self.set_resp(bus);
+        if !self.wait_reset(bus, true, limit) {
+            return false;
+        }
+        bus.w32(self.reg(ena_reg::DEV_CTL), 0);
+        self.wait_reset(bus, false, limit)
+    }
+
+    fn do_set_admin(&mut self, bus: &mut Bus, q: &EnaQ) -> bool {
+        match self.r32(bus, ena_reg::DEV_STS) {
+            Some(s) if s & ena_reg::STS_READY != 0 && s & ena_reg::STS_FATAL == 0 => {}
+            _ => return false,
+        }
+        let depth = q.size as u32;
+        bus.w32(self.reg(ena_reg::AQ_BASE_LO), q.sq as u32);
+        bus.w32(self.reg(ena_reg::AQ_BASE_HI), (q.sq >> 32) as u32);
+        bus.w32(self.reg(ena_reg::ACQ_BASE_LO), q.cq as u32);
+        bus.w32(self.reg(ena_reg::ACQ_BASE_HI), (q.cq >> 32) as u32);
+        bus.w32(self.reg(ena_reg::AQ_CAPS), depth | 64 << 16);
+        bus.w32(self.reg(ena_reg::ACQ_CAPS), depth | 64 << 16);
+        bus.w32(self.reg(ena_reg::AENQ_BASE_LO), self.aenq as u32);
+        bus.w32(self.reg(ena_reg::AENQ_BASE_HI), (self.aenq >> 32) as u32);
+        bus.w32(self.reg(ena_reg::AENQ_CAPS), ENA_AENQ as u32 | 64 << 16);
+        // Every event entry is the device's to fill.
+        self.aenq_head = ENA_AENQ;
+        self.aenq_phase = true;
+        bus.w32(self.reg(ena_reg::AENQ_HEAD_DB), self.aenq_head as u32);
+        true
+    }
+
+    fn aenq_drain(&mut self, bus: &mut Bus) -> u32 {
+        let mut n = 0u32;
+        while n < ENA_AENQ as u32 {
+            let at = self.aenq.wrapping_add(((self.aenq_head % ENA_AENQ) as u64).wrapping_mul(64));
+            if (bus.r8(at.wrapping_add(4)) & 1 != 0) != self.aenq_phase {
+                break;
+            }
+            self.aenq_head = self.aenq_head.wrapping_add(1);
+            if self.aenq_head % ENA_AENQ == 0 {
+                self.aenq_phase = !self.aenq_phase;
+            }
+            n = n.wrapping_add(1);
+        }
+        if n != 0 {
+            bus.w32(self.reg(ena_reg::AENQ_HEAD_DB), self.aenq_head as u32);
+        }
+        n
+    }
+
+    pub fn describe(&self) -> &'static str {
+        if self.resp != 0 { "ENA over PCI (polled, readless register reads)" } else { "ENA over PCI (polled)" }
+    }
+
+    /// Test-only: the base of the registers.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+}
+
 // ------------------------------------------------------------------ GIC ---
 
 /// The machine's interrupt controller, from its device tree: a GICv2

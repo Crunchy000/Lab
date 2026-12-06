@@ -22,6 +22,7 @@ pub mod ip;
 pub mod mmu;
 pub mod net;
 pub mod nvme;
+pub mod ena;
 pub mod policy;
 pub mod edge;
 pub mod netown;
