@@ -679,6 +679,61 @@ fn gic_clear(irq: usize) {
     w32(GICD + 0x280 + 4 * (irq / 32), 1u32 << (irq % 32));
 }
 
+/// Something changed in the shared state (`progress` moved): wake the
+/// napping cores that now have a thread to run, not all of them. A thread
+/// that is ready to run (a new one, one a futex or a timeout woke, one that
+/// was preempted) wakes the core it last ran on if that one naps, or else
+/// another napping core, which takes it over from the busy one. A thread
+/// parked until something changes wakes the core it last ran on if that one
+/// naps; a core that is awake looks at its own threads again in its next
+/// turn. So a request on a machine of several cores no longer wakes every
+/// sleeping core, each to take the lock and find nothing, and a process
+/// stays on its core. No wake-up is lost: a core counts as napping before
+/// it lets the lock go (`sleep`), and one that has not yet let it go sees
+/// the change in its own `pick`.
+fn wake_some(core: &Core, c: usize) {
+    let ncores = core.ncores.min(arch::MAX_CORES);
+    let mut asleep = 0u32;
+    for (j, n) in NAPPING.iter().enumerate().take(ncores) {
+        if j != c && n.load(Ordering::SeqCst) {
+            asleep |= 1 << j; // j < MAX_CORES = 8
+        }
+    }
+    if asleep == 0 {
+        return;
+    }
+    let mut wake = 0u32;
+    let mut more = 0usize;
+    let n = core.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
+    for i in 0..n {
+        let Some(th) = core.threads.get(i) else { continue };
+        if !matches!(th.st, threads::St::Ready) || core.cpu_spent(th.owner as usize) {
+            continue;
+        }
+        let Some(t) = core.tinfo.get(i) else { continue };
+        let own = 1u32 << (t.last_core % arch::MAX_CORES);
+        if t.retry_gen == u64::MAX {
+            if asleep & own != 0 && wake & own == 0 {
+                wake |= own;
+            } else {
+                more = more.saturating_add(1);
+            }
+        } else if t.retry_gen != core.progress {
+            wake |= own & asleep;
+        }
+    }
+    let mut spare = asleep & !wake;
+    while more > 0 && spare != 0 {
+        let low = spare & spare.wrapping_neg();
+        wake |= low;
+        spare &= !low;
+        more -= 1;
+    }
+    if wake != 0 {
+        w32(GICD + 0xf00, (wake << 16) | WAKE_SGI as u32);
+    }
+}
+
 /// Something changed in the shared state: wake every napping core but `c`.
 fn wake_others(c: usize) {
     let mut targets = 0u32;
@@ -1460,8 +1515,13 @@ struct Tinfo {
     /// or `retry_at` passes (`u64::MAX`: not parked on a retry).
     retry_gen: u64,
     retry_at: u64,
+    /// The core it last ran on (0 for a new thread). It goes back there
+    /// when it can (`pick`), and that core is the one woken for it
+    /// (`wake_some`) and the one that wakes for its timeouts (`next_due`).
+    last_core: usize,
 }
-const TINFO0: Tinfo = Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false, retry_gen: u64::MAX, retry_at: 0 };
+const TINFO0: Tinfo =
+    Tinfo { clear_tid: 0, cpu_us: 0, slice_start: 0, deadline: u64::MAX, sleeping: false, retry_gen: u64::MAX, retry_at: 0, last_core: 0 };
 
 /// A thread whose call would block is tried again at least this often even
 /// when nothing seems to have changed (a safety net for a missed event).
@@ -1684,6 +1744,12 @@ impl Core {
         if n == 0 {
             return None;
         }
+        // A thread that last ran on this core comes first; one that last ran
+        // on another is taken only when none here can run (the first such,
+        // in the same round-robin order). So a process stays on its core
+        // while that core has time for it, and a busy core's other threads
+        // still run on an idle one.
+        let mut other = None;
         for j in 0..n {
             let i = (from % n + j) % n;
             let Some(th) = self.threads.get(i) else { continue };
@@ -1692,20 +1758,40 @@ impl Core {
                 continue; // its tenant has used this window's CPU
             }
             let Some(t) = self.tinfo.get(i) else { continue };
-            match th.st {
-                threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => {}
-                threads::St::Ready => return Some(i),
-                threads::St::Waiting(_) if t.deadline <= now => {
-                    let sleeping = t.sleeping;
-                    if self.threads.timeout(i) {
-                        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
-                        return Some(i);
-                    }
-                }
-                _ => {}
+            let can = match th.st {
+                threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => false,
+                threads::St::Ready => true,
+                threads::St::Waiting(_) => t.deadline <= now,
+                _ => false,
+            };
+            if !can {
+                continue;
+            }
+            if t.last_core != c {
+                other = other.or(Some(i));
+                continue;
+            }
+            if self.take(i) {
+                return Some(i);
             }
         }
-        None
+        other.filter(|&i| self.take(i))
+    }
+
+    /// Make thread `i`, which `pick` found able to run, ready: a waiting
+    /// one whose deadline passed times out (a sleep with success, anything
+    /// else with ETIMEDOUT). False if the table refuses.
+    fn take(&mut self, i: usize) -> bool {
+        let Some(th) = self.threads.get(i) else { return false };
+        if !matches!(th.st, threads::St::Waiting(_)) {
+            return true;
+        }
+        let sleeping = self.tinfo.get(i).is_some_and(|t| t.sleeping);
+        if !self.threads.timeout(i) {
+            return false;
+        }
+        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
+        true
     }
 
     /// When the next thing `pick` could choose is due, if nothing happens
@@ -1714,8 +1800,8 @@ impl Core {
     /// that used its share, a container waiting for its heap reserve (looked
     /// at again after `NAP_US`). Everything else that makes work is an
     /// event that wakes a sleeping core: another core's progress
-    /// (`wake_others`) or the network card's interrupt (`sleep`).
-    fn next_due(&self, now: u64) -> u64 {
+    /// (`wake_some`) or the network card's interrupt (`sleep`).
+    fn next_due(&self, c: usize, now: u64) -> u64 {
         let mut due = u64::MAX;
         let n = self.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
         for i in 0..n {
@@ -1724,10 +1810,21 @@ impl Core {
                 continue; // the next window covers it
             }
             let Some(t) = self.tinfo.get(i) else { continue };
+            // A timeout or a recheck is this core's only for the threads
+            // that last ran here. One whose core is busy waits for that
+            // core's next turn, a tick at most, unless a core that wakes
+            // for something else takes it first (it then moves there).
+            // Waking every sleeping core for it too cost 2 to 10% of the
+            // requests a second on four cores.
+            let mine = t.last_core == c;
             match th.st {
-                threads::St::Ready if t.retry_gen == self.progress => due = due.min(t.retry_at),
+                threads::St::Ready if t.retry_gen == self.progress => {
+                    if mine {
+                        due = due.min(t.retry_at);
+                    }
+                }
                 threads::St::Ready => return now,
-                threads::St::Waiting(_) => due = due.min(t.deadline),
+                threads::St::Waiting(_) if mine => due = due.min(t.deadline),
                 _ => {}
             }
         }
@@ -2936,7 +3033,7 @@ fn irq_drain() {
 }
 
 /// Core `c` has nothing to run: sleep, lock released, until another core
-/// makes progress (`wake_others`) or a nap ends. A short nap (`NAP_US`)
+/// makes progress that gives it a thread to run (`wake_some`) or a nap ends. A short nap (`NAP_US`)
 /// when `short`, or while there is a network card that no core watches and
 /// another core is awake: idle cores then look at the card as often as
 /// before. Otherwise until the next thing here is due (`next_due`), at most
@@ -2952,7 +3049,7 @@ fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
     let last = (0..g.ncores).all(|i| i == c || NAPPING.get(i).is_some_and(|n| n.load(Ordering::SeqCst)));
     let watch = !short && last && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
     let long = !short && (watch || g.watcher.is_some() || g.net.is_none());
-    let until = if long { g.next_due(now).min(now.saturating_add(IDLE_US)) } else { now.saturating_add(NAP_US) };
+    let until = if long { g.next_due(c, now).min(now.saturating_add(IDLE_US)) } else { now.saturating_add(NAP_US) };
     if until <= now {
         return;
     }
@@ -3084,6 +3181,7 @@ fn run(c: usize) -> ! {
         // no thread reads another's.
         let checkin = core.tinfo.get_mut(i).map_or(0, |t| {
             t.slice_start = now;
+            t.last_core = c;
             now.saturating_add(vdso::CHECKIN_US.saturating_sub(t.cpu_us))
         });
         arch::set_checkin(checkin);
@@ -3210,7 +3308,7 @@ fn run(c: usize) -> ! {
         let moved = core.net.as_mut().is_some_and(|n| n.take_moved());
         if moved || !matches!(next, TNext::Retry) {
             core.progress = core.progress.wrapping_add(1);
-            wake_others(c);
+            wake_some(core, c);
         }
         match next {
             TNext::Ret(r) => {
