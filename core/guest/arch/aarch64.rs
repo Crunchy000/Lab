@@ -1,4 +1,5 @@
-//! aarch64 `-M virt` glue: boot, PL011 UART, semihosting exit.
+//! aarch64 `-M virt` glue: boot, PL011 UART, exit (semihosting under QEMU's
+//! emulation, PSCI under KVM), clock, cache maintenance.
 
 // ------------------------------------------------------------------ boot ----
 
@@ -118,23 +119,81 @@ pub const WHO: &str = "guest";
 pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 
 pub fn putc(b: u8) {
-    let dr = 0x0900_0000 as *mut u32; // PL011 data register
-    let fr = 0x0900_0018 as *const u32; // flags: bit 5 = TX FIFO full
+    let dr = 0x0900_0000; // PL011 data register
+    let fr = 0x0900_0018; // flags: bit 5 = TX FIFO full
     unsafe {
-        while core::ptr::read_volatile(fr) & (1 << 5) != 0 {}
-        core::ptr::write_volatile(dr, b as u32);
+        while crate::hw::mmio::r32(fr) & (1 << 5) != 0 {}
+        crate::hw::mmio::w32(dr, b as u32);
     }
 }
 
-/// Arm semihosting SYS_EXIT (AArch64 form: x1 points at a two-word block).
+/// Where the host asks for the PSCI exit: `kvm/qemu` (the QEMU wrapper for
+/// KVM) stages this word here with `-device loader`, in the last page of the
+/// megabyte below the image that QEMU leaves to the device tree (which is a
+/// few KiB). Nothing else writes it.
+const EXIT_MODE: usize = 0x400f_f000;
+/// "PSCI", little-endian.
+const EXIT_PSCI: u32 = 0x4943_5350;
+
+/// Stop the machine with `code` as QEMU's exit status.
+///
+/// Under QEMU's emulation (TCG) with `-semihosting-config enable=on`: Arm
+/// semihosting SYS_EXIT. Under KVM there is no semihosting (the `hlt` is an
+/// undefined instruction in the guest), so the wrapper stages `EXIT_PSCI`
+/// and the guest prints `=== exit <code>` on the console, then powers off
+/// with PSCI SYSTEM_OFF; the wrapper turns that line back into the status.
 pub fn exit(code: u64) -> ! {
-    let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
-    unsafe {
-        core::arch::asm!("hlt #0xf000", in("x0") 0x18u64, in("x1") &block as *const _ as u64);
+    if unsafe { crate::hw::mmio::r32(EXIT_MODE) } == EXIT_PSCI {
+        // No allocation: this may be the way out of an allocation failure.
+        let mut digits = [0u8; 20];
+        let (mut n, mut i) = (code, digits.len());
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 || i == 0 {
+                break;
+            }
+        }
+        for &b in b"\n=== exit ".iter().chain(digits[i..].iter()).chain(b"\n".iter()) {
+            putc(b);
+        }
+        // PL011: wait until the last byte has left the FIFO (FR.BUSY).
+        unsafe { while crate::hw::mmio::r32(0x0900_0018) & (1 << 3) != 0 {} }
+        unsafe {
+            core::arch::asm!("hvc #0", in("x0") 0x8400_0008u64, options(nostack)); // SYSTEM_OFF
+        }
+    } else {
+        let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
+        unsafe {
+            core::arch::asm!("hlt #0xf000", in("x0") 0x18u64, in("x1") &block as *const _ as u64);
+        }
     }
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Clean `[va, va + len)` from the data cache to the point of unification,
+/// where instruction fetches look: for code just written through the data
+/// cache, before `ic ialluis`. Every page of it must be mapped. Under QEMU's
+/// emulation this does nothing; on hardware whose CTR_EL0.IDC is 0 (a
+/// write-back L1 data cache the instruction side does not snoop), skipping
+/// it can run stale instructions.
+pub fn clean_dcache(va: u64, len: u64) {
+    let ctr: u64;
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    if ctr & (1 << 28) != 0 {
+        return; // IDC: data to instruction coherence needs no clean
+    }
+    let line = 4u64 << ((ctr >> 16) & 0xf); // DminLine: log2 of words
+    let mut a = va & !(line - 1);
+    let end = va.saturating_add(len);
+    while a < end {
+        unsafe { core::arch::asm!("dc cvau, {}", in(reg) a, options(nostack)) };
+        a = a.saturating_add(line);
+    }
+    unsafe { core::arch::asm!("dsb ish", options(nostack)) };
 }
 
 /// What turns a count of the generic timer into microseconds without a
@@ -200,11 +259,11 @@ pub fn rtc_init() -> u64 {
     // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for
     // the clock.
     let base = 0x0901_0000usize;
-    let id = unsafe { core::ptr::read_volatile((base + 0xfe0) as *const u32) } & 0xff;
+    let id = unsafe { crate::hw::mmio::r32(base + 0xfe0) } & 0xff;
     if id != 0x31 {
         return 0;
     }
-    let secs = unsafe { core::ptr::read_volatile(base as *const u32) } as u64;
+    let secs = unsafe { crate::hw::mmio::r32(base) } as u64;
     let at = secs.saturating_mul(1_000_000).saturating_sub(now_us());
     BOOT_EPOCH_US.store(at, core::sync::atomic::Ordering::Relaxed);
     secs

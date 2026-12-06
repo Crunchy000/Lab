@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# A drop-in for qemu-system-aarch64 that runs the guest tests under KVM, for
+# an arm64 host such as a Raspberry Pi 5 (kvm/README.md). Every guest script
+# starts QEMU as "${QEMU_AARCH64:-qemu-system-aarch64}", so:
+#
+#   QEMU_AARCH64=$PWD/core/guest/kvm/qemu core/guest/linux.sh
+#
+# It rewrites the scripts' TCG command line:
+#   -cpu <model>           -> -cpu host, plus -accel kvm
+#   -M virt[,...]          -> -M virt,gic-version=2[,...] (the Pi 5's GIC-400)
+#   -semihosting-config .. -> dropped (KVM has no semihosting), and instead
+#                             a word staged at 0x400f_f000 tells the guest to
+#                             leave with PSCI SYSTEM_OFF after printing
+#                             "=== exit <code>" (arch::exit)
+# and turns that line back into its own exit status, as semihosting did.
+#
+# KVM_ACCEL=tcg keeps QEMU's emulation but changes everything else the same
+# way, with -cpu cortex-a76 (the Pi 5's core): CI runs it, so the exit path
+# and the command lines are tested on every change without a Pi. The
+# default is kvm when /dev/kvm is usable on an arm64 host, tcg otherwise.
+set -uo pipefail
+real="${QEMU_REAL:-qemu-system-aarch64}"
+accel="${KVM_ACCEL:-}"
+if [[ -z $accel ]]; then
+  if [[ $(uname -m) == aarch64 && -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; else accel=tcg; fi
+fi
+case $accel in
+  kvm) cpu=host; extra=(-accel kvm) ;;
+  tcg) cpu="${KVM_TCG_CPU:-cortex-a76}"; extra=(-accel tcg) ;;
+  *) echo "kvm/qemu: KVM_ACCEL must be kvm or tcg, not $accel" >&2; exit 2 ;;
+esac
+
+args=() log="" cap="" tmp=""
+while (($#)); do
+  case $1 in
+    -cpu) args+=(-cpu "$cpu"); shift 2 ;;
+    -semihosting-config|-semihosting) [[ $1 == -semihosting ]] && shift || shift 2 ;;
+    -accel|-enable-kvm) [[ $1 == -accel ]] && shift 2 || shift ;;
+    -M|-machine)
+      m=$2
+      [[ $m == *gic-version=* ]] || m="${m%%,*},gic-version=2${m#"${m%%,*}"}"
+      args+=(-M "$m"); shift 2 ;;
+    -serial)
+      case $2 in
+        file:*) log="${2#file:}"; args+=(-serial "$2") ;;
+        stdio)
+          tmp="$(mktemp -d)"; cap="$tmp/serial"
+          args+=(-chardev "stdio,id=kvmserial,logfile=$cap" -serial chardev:kvmserial) ;;
+        *) echo "kvm/qemu: -serial $2 is not supported (file: or stdio)" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+[[ -n $log ]] || log="$cap"
+[[ -n $log ]] || { echo "kvm/qemu: no -serial file:... or -serial stdio: the exit status cannot be read" >&2; exit 2; }
+
+# Ask the guest for the PSCI exit (arch::EXIT_MODE, "PSCI").
+args+=(-device loader,addr=0x400ff000,data=0x49435350,data-len=4)
+
+"$real" "${extra[@]}" "${args[@]}" &
+pid=$!
+trap 'kill -TERM $pid 2>/dev/null' TERM INT HUP
+wait $pid; rc=$?
+# A signal interrupts the first wait; wait again for QEMU to finish.
+while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done
+if [[ $rc == 0 ]]; then
+  code=$(grep -a '^=== exit [0-9]*' "$log" 2>/dev/null | tail -1 | tr -dc '0-9')
+  if [[ -n $code ]]; then
+    rc=$code
+  else
+    echo "kvm/qemu: the guest powered off without an exit line" >&2
+    rc=1
+  fi
+fi
+[[ -n $tmp ]] && rm -rf "$tmp"
+exit $((rc > 255 ? 255 : rc))

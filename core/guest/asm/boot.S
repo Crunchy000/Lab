@@ -6,10 +6,22 @@ _start:
     mrs     x1, mpidr_el1
     and     x1, x1, #0xff
     cbnz    x1, 2f
+    // This core's number for `arch::core_id`. QEMU's emulation resets
+    // TPIDR_EL1 to 0, KVM to a poison value: set it before any Rust runs.
+    msr     tpidr_el1, xzr
     // Allow FP/SIMD at EL1 (compiled code may use it for copies).
     mov     x1, #(3 << 20)
     msr     cpacr_el1, x1
     isb
+    // MMU and caches on before the first store, with the boot map below and
+    // the same MAIR/TCR as every other table the core installs (the values
+    // are mmu::MAIR_EL1 and mmu::TCR_EL1, checked by tests/mmu_asm_proof.py).
+    // Nothing has been written yet with the caches off, so no stale line can
+    // hide a store. See BOOT_L1 for why this cannot wait.
+    ldr     x0, =BOOT_L1
+    mov     x1, #0xff00
+    ldr     x2, =0x803520
+    bl      mmu_enable           // proved routine: guest/asm/mmu.S
     ldr     x1, =__stack_top
     mov     sp, x1
     ldr     x1, =__bss_start
@@ -21,3 +33,43 @@ _start:
 3:  bl      guest_main
 2:  wfe
     b       2b
+
+// The boot map: an identity map with which every guest (the isolation core,
+// the blk test, the web server) runs from its first store. On real hardware
+// with the MMU off, every data access is Device memory and bypasses the
+// caches: a virtio device's host side (QEMU, under KVM) reads and writes
+// guest RAM through the caches, so rings written uncached are not what it
+// sees; exclusive loads and stores (every lock) on Device memory may never
+// succeed; and data written uncached can be shadowed by stale lines once the
+// caches are on. QEMU's own emulation (TCG) has no caches, so it never
+// showed. The tables are constants in the image: QEMU loads them, nothing
+// writes them.
+//
+//   level 1: [0] 0..1 GiB    Device-nGnRnE, EL1 only, never executable (mmu::DEV_BLOCK)
+//            [1] 1..2 GiB    -> BOOT_L2
+//            [2], [3]        invalid
+//   level 2: [j], j < 64     0x4000_0000 + j * 2 MiB, normal write-back, inner
+//                            shareable, EL1 read/write and execute (mmu::CORE_FLAGS):
+//                            the core region 0x4000_0000..0x4800_0000
+//            the rest        invalid (the app window is the isolation core's to map)
+//
+// These are exactly the descriptors mmu::build gives the same addresses, so
+// the isolation core moves to its own tables with ttbr_switch and no
+// translation it is using changes (tests/mmu_asm_proof.py checks the bytes).
+    .section .rodata.boot, "a"
+    .balign 4096
+    .global BOOT_L1
+BOOT_L1:
+    .quad   0x0060000000000401
+    .quad   BOOT_L2 + 3
+    .quad   0, 0
+    .fill   508, 8, 0
+    .balign 4096
+    .global BOOT_L2
+BOOT_L2:
+    .set    j, 0
+    .rept   64
+    .quad   0x0040000000000705 + 0x40000000 + (j << 21)
+    .set    j, j + 1
+    .endr
+    .fill   448, 8, 0

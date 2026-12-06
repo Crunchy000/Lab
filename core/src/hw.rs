@@ -785,10 +785,58 @@ impl Transport {
 // ------------------------------------------------- unverified plumbing ------
 // Plain Rust: invisible to (and not callable from) verified code.
 
-/// Guest transport: direct volatile access. Guest RAM and the virtio-mmio
-/// window are identity-mapped (the guest runs with the MMU off, so every access
-/// is Device-nGnRnE and strictly ordered; the barriers keep it correct with
-/// the MMU on as well).
+/// Device register access for a guest, one plain `ldr`/`str` each.
+///
+/// Under KVM an access to an emulated device traps to the host, which must
+/// decode it from the syndrome register alone. That works only for a single
+/// load or store of a general register with no writeback (ESR_EL2.ISV = 1).
+/// A volatile access in Rust may compile to a post-indexed `strb w8, [x9],
+/// #1` in a loop, or a pair, and KVM then stops the VM ("load/store
+/// instruction decoding not implemented"); QEMU's own emulation (TCG)
+/// decodes anything, so tests there never show it. Inline assembly fixes
+/// the instruction form.
+///
+/// Safety: `a` is a device register (or RAM) the caller may access with that
+/// width, naturally aligned.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub mod mmio {
+    #[inline(always)]
+    pub unsafe fn r32(a: usize) -> u32 {
+        let v: u32;
+        core::arch::asm!("ldr {v:w}, [{a}]", a = in(reg) a, v = out(reg) v, options(nostack, preserves_flags));
+        v
+    }
+    #[inline(always)]
+    pub unsafe fn r16(a: usize) -> u16 {
+        let v: u32;
+        core::arch::asm!("ldrh {v:w}, [{a}]", a = in(reg) a, v = out(reg) v, options(nostack, preserves_flags));
+        v as u16
+    }
+    #[inline(always)]
+    pub unsafe fn r8(a: usize) -> u8 {
+        let v: u32;
+        core::arch::asm!("ldrb {v:w}, [{a}]", a = in(reg) a, v = out(reg) v, options(nostack, preserves_flags));
+        v as u8
+    }
+    #[inline(always)]
+    pub unsafe fn w32(a: usize, v: u32) {
+        core::arch::asm!("str {v:w}, [{a}]", a = in(reg) a, v = in(reg) v, options(nostack, preserves_flags));
+    }
+    #[inline(always)]
+    pub unsafe fn w16(a: usize, v: u16) {
+        core::arch::asm!("strh {v:w}, [{a}]", a = in(reg) a, v = in(reg) v as u32, options(nostack, preserves_flags));
+    }
+    #[inline(always)]
+    pub unsafe fn w8(a: usize, v: u8) {
+        core::arch::asm!("strb {v:w}, [{a}]", a = in(reg) a, v = in(reg) v as u32, options(nostack, preserves_flags));
+    }
+}
+
+/// Guest transport. Guest RAM and the virtio-mmio window are
+/// identity-mapped: RAM as normal write-back memory, the registers as
+/// Device-nGnRnE (`guest/asm/boot.S` turns the MMU on before any Rust runs).
+/// Register accesses go through [`mmio`], so each is one plain load or store;
+/// the barriers order them against the rings in RAM.
 #[cfg(target_os = "none")]
 impl Bus {
     /// Safety: only one `Bus` may exist, and only in a guest that owns the
@@ -798,37 +846,37 @@ impl Bus {
     }
 
     pub fn r32(&mut self, a: u64) -> u32 {
-        unsafe { core::ptr::read_volatile(a as *const u32) }
+        unsafe { mmio::r32(a as usize) }
     }
 
     pub fn w32(&mut self, a: u64, v: u32) {
-        unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+        unsafe { mmio::w32(a as usize, v) }
     }
 
     pub fn r16(&mut self, a: u64) -> u16 {
-        unsafe { core::ptr::read_volatile(a as *const u16) }
+        unsafe { mmio::r16(a as usize) }
     }
 
     pub fn r8(&mut self, a: u64) -> u8 {
-        unsafe { core::ptr::read_volatile(a as *const u8) }
+        unsafe { mmio::r8(a as usize) }
     }
 
     pub fn w8(&mut self, a: u64, v: u8) {
-        unsafe { core::ptr::write_volatile(a as *mut u8, v) }
+        unsafe { mmio::w8(a as usize, v) }
     }
 
     pub fn w16(&mut self, a: u64, v: u16) {
-        unsafe { core::ptr::write_volatile(a as *mut u16, v) }
+        unsafe { mmio::w16(a as usize, v) }
     }
 
     pub fn write(&mut self, a: u64, data: &[u8]) {
         for (i, b) in data.iter().enumerate() {
-            unsafe { core::ptr::write_volatile(a.wrapping_add(i as u64) as *mut u8, *b) }
+            unsafe { mmio::w8(a.wrapping_add(i as u64) as usize, *b) }
         }
     }
 
     pub fn read(&mut self, a: u64, n: usize) -> Vec<u8> {
-        (0..n).map(|i| unsafe { core::ptr::read_volatile(a.wrapping_add(i as u64) as *const u8) }).collect()
+        (0..n).map(|i| unsafe { mmio::r8(a.wrapping_add(i as u64) as usize) }).collect()
     }
 
     pub fn step(&mut self) {
