@@ -10,9 +10,9 @@
 //!   device and is **read-only for the driver**. Its ghost state is the
 //!   device-visible descriptor table, the available ring, the published
 //!   `avail.idx`, and the set of descriptors the device may currently read.
-//! * [`Transport`]: a virtio device's registers, over virtio-mmio or
-//!   virtio-pci, with the device-status state machine of virtio 1.2 §3.1.1
-//!   as a ghost `Phase`. The specs do not depend on the transport.
+//! * [`Transport`]: a virtio-pci device's registers, with the device-status
+//!   state machine of virtio 1.2 §3.1.1 as a ghost `Phase`. The specs do
+//!   not depend on the transport.
 //! * [`DmaBuf`]: a buffer in device-visible memory with a ghost byte view.
 //!   It is not `Clone`, so it has exactly one owner, and lending it to the
 //!   device means moving it into the virtqueue.
@@ -24,7 +24,7 @@
 //! against it:
 //!
 //! * **In a VM guest** (`target_os = "none"`, see `guest/`): volatile loads and
-//!   stores to the virtio-mmio registers and guest RAM, with `dmb` barriers
+//!   stores to the PCI configuration space, device registers and guest RAM, with `dmb` barriers
 //!   around the index accesses.
 //! * **On the host** (tests): QEMU's qtest port, where every guest-memory and
 //!   MMIO access is a command on a socket, executed in program order.
@@ -33,8 +33,8 @@
 //!   virtio spec that a test can make misbehave. No other build has it.
 //!
 //! Address arithmetic here is `wrapping_add`: every address is a physical
-//! address in the low 4 GiB (guest RAM, a virtio-mmio slot, or the PCI
-//! configuration space, memory window and MSI frame below 1 GiB), and every
+//! address in the low 4 GiB (guest RAM, or the PCI configuration space,
+//! memory window and MSI frame below 1 GiB), and every
 //! offset added to one is below the size of the buffer, ring or register
 //! block it points into, so no sum comes near 2^64. Nothing in this file
 //! can panic (`tools/panic_audit.py`). The `DmaBuf` accessors also check
@@ -505,7 +505,7 @@ impl VqMem {
     }
 }
 
-// ----------------------------------------------------------- virtio-mmio ---
+// ------------------------------------------------------------- virtio ---
 
 /// Device status bits (virtio 1.2 §2.1).
 pub const ACKNOWLEDGE: u32 = 1;
@@ -561,12 +561,12 @@ pub open spec fn queues_needed(device_id: u32) -> nat {
     if device_id == NET_DEVICE { 2 } else { 1 }
 }
 
-/// A virtio device's transport registers: virtio-mmio version 2 (virtio 1.2
-/// §4.2.2) or virtio-pci (§4.1). The ghost state machine and the specs are
-/// transport-neutral; the register layouts (`Regs`) are outside `verus!`.
+/// A virtio device's transport registers: virtio-pci (virtio 1.2 §4.1). The
+/// ghost state machine and the specs are transport-neutral; the register
+/// layout (`Pci`) is outside `verus!`.
 #[verifier::external_body]
 pub struct Transport {
-    regs: Regs,
+    regs: Pci,
     status: u32,
     id: u32,
 }
@@ -739,7 +739,7 @@ impl Transport {
         ensures
             *final(self) == *old(self),
     {
-        self.regs.interrupt_ack(bus, 3);
+        self.regs.interrupt_ack(bus);
     }
 
     /// The device's interrupt for its first queue (a network card's
@@ -752,10 +752,9 @@ impl Transport {
 
     /// Queue `q`'s interrupt, as the interrupt controller numbers it (0: it
     /// has none), and whether it is edge-triggered (a PCI MSI-X message
-    /// through the GICv2m frame) rather than a level line (a virtio-mmio
-    /// slot, or PCI INTx). On virtio-mmio every queue shares the slot's
-    /// line; on virtio-pci with MSI-X each queue has its own vector, so
-    /// each can be sent to its own core. No spec on the values.
+    /// through the GICv2m frame) rather than a level line (PCI INTx, which
+    /// every queue of the device shares). With MSI-X each queue has its own
+    /// vector, so each can be sent to its own core. No spec on the values.
     #[verifier::external_body]
     pub fn queue_interrupt(&self, q: u16) -> (r: (u32, bool)) {
         self.regs.queue_interrupt(q)
@@ -832,7 +831,7 @@ pub mod mmio {
     }
 }
 
-/// Guest transport. Guest RAM and the virtio-mmio window are
+/// Guest transport. Guest RAM and the PCI device window are
 /// identity-mapped: RAM as normal write-back memory, the registers as
 /// Device-nGnRnE (`guest/asm/boot.S` turns the MMU on before any Rust runs).
 /// Register accesses go through [`mmio`], so each is one plain load or store;
@@ -840,7 +839,7 @@ pub mod mmio {
 #[cfg(target_os = "none")]
 impl Bus {
     /// Safety: only one `Bus` may exist, and only in a guest that owns the
-    /// virtio-mmio window and the DMA region.
+    /// PCI devices and the DMA region.
     pub unsafe fn guest() -> Bus {
         Bus { _private: () }
     }
@@ -912,7 +911,8 @@ impl Bus {
 /// Host transport: QEMU's qtest port.
 #[cfg(all(not(target_os = "none"), not(test)))]
 impl Bus {
-    /// Start QEMU (`-M virt`) with one virtio-blk-device backed by `disk`,
+    /// Start QEMU (`-M virt`, ECAM below 1 GiB) with one virtio-blk-pci
+    /// device backed by `disk`,
     /// and connect to its qtest socket. Uses the qtest accelerator (virtual
     /// clock) when this QEMU build has it; otherwise TCG with the CPU stopped
     /// (`-S`), where the device runs on QEMU's real-time event loop. Distro
@@ -925,13 +925,12 @@ impl Bus {
         let _ = std::fs::remove_file(sock);
         let l = UnixListener::bind(sock).expect("bind qtest socket");
         let mut child = Command::new(qemu)
-            .args(["-M", "virt"])
+            .args(["-M", "virt,highmem-ecam=off"])
             .args(accel)
             .args(["-display", "none", "-nodefaults"])
             .args(["-qtest", &format!("unix:{sock}"), "-qtest-log", "/dev/null"])
             .args(["-drive", &format!("if=none,id=d0,file={disk},format=raw")])
-            .args(["-device", "virtio-blk-device,drive=d0"])
-            .args(["-global", "virtio-mmio.force-legacy=false"])
+            .args(["-device", "virtio-blk-pci,drive=d0"])
             .stdin(Stdio::null())
             .spawn()
             .expect("start qemu");
@@ -1110,15 +1109,10 @@ impl Bus {
     pub fn quit(self) {}
 }
 
-/// Where the machine puts its virtio-mmio slots and which RAM this driver may
-/// use for DMA. The host qtest harness drives an aarch64 `virt` machine.
+/// Where the machine's PCI host is and which RAM this driver may use for
+/// DMA. The host qtest harness drives an aarch64 `virt` machine.
 mod platform {
-    /// QEMU `-M virt` (aarch64): 32 slots; RAM starts at 0x4000_0000.
-    pub const MMIO_BASE: u64 = 0x0a00_0000;
-    pub const MMIO_SLOTS: u64 = 32;
-    /// Slot i's interrupt line is shared peripheral interrupt 16 + i, which
-    /// the GIC numbers 48 + i.
-    pub const IRQ_BASE: u32 = 48;
+    /// QEMU `-M virt` (aarch64): RAM starts at 0x4000_0000.
     pub const DMA: (u64, u64) = (0x4100_0000, 0x4200_0000);
     /// PCI INTA..INTD of the root bus's device 0 are shared peripheral
     /// interrupts 3..6 (GIC 35..38), rotated by one for each device number
@@ -1142,10 +1136,11 @@ mod platform {
         crate::device::fdt().and_then(|f| super::PciHost::from_fdt(&f))
     }
 
-    /// The host qtest harness drives virtio-mmio devices only.
+    /// Under qtest QEMU puts no device tree in RAM: `-M
+    /// virt,highmem-ecam=off`'s host, as its device tree says.
     #[cfg(all(not(target_os = "none"), not(test)))]
     pub fn pci_host() -> Option<super::PciHost> {
-        None
+        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000) })
     }
 }
 
@@ -1153,70 +1148,6 @@ impl DmaAlloc {
     /// The 16 MiB of guest RAM reserved for DMA buffers.
     pub fn guest_ram() -> DmaAlloc {
         DmaAlloc { next: platform::DMA.0, end: platform::DMA.1 }
-    }
-}
-
-/// virtio-mmio v2 register block (virtio 1.2 §4.2.2).
-pub struct Mmio {
-    base: u64,
-}
-
-impl Mmio {
-    fn status(&self, bus: &mut Bus) -> u32 {
-        bus.r32(self.base.wrapping_add(0x70))
-    }
-
-    fn set_status(&self, bus: &mut Bus, v: u32) {
-        bus.w32(self.base.wrapping_add(0x70), v)
-    }
-
-    fn device_features(&self, bus: &mut Bus, sel: u32) -> u32 {
-        bus.w32(self.base.wrapping_add(0x14), sel);
-        bus.r32(self.base.wrapping_add(0x10))
-    }
-
-    fn driver_features(&self, bus: &mut Bus, sel: u32, v: u32) {
-        bus.w32(self.base.wrapping_add(0x24), sel);
-        bus.w32(self.base.wrapping_add(0x20), v);
-    }
-
-    fn queue_max(&self, bus: &mut Bus, q: u16) -> u32 {
-        bus.w32(self.base.wrapping_add(0x30), q as u32);
-        bus.r32(self.base.wrapping_add(0x34))
-    }
-
-    fn setup_queue(&mut self, bus: &mut Bus, q: u16, size: u16, desc: u64, avail: u64, used: u64) {
-        let base = self.base;
-        let w64 = |bus: &mut Bus, a: u64, v: u64| {
-            bus.w32(a, v as u32);
-            bus.w32(a.wrapping_add(4), (v >> 32) as u32);
-        };
-        bus.w32(base.wrapping_add(0x30), q as u32);
-        bus.w32(base.wrapping_add(0x38), size as u32);
-        w64(bus, base.wrapping_add(0x80), desc);
-        w64(bus, base.wrapping_add(0x90), avail);
-        w64(bus, base.wrapping_add(0xa0), used);
-        bus.w32(base.wrapping_add(0x44), 1);
-    }
-
-    fn notify(&self, bus: &mut Bus, q: u16) {
-        bus.w32(self.base.wrapping_add(0x50), q as u32)
-    }
-
-    fn interrupt_ack(&self, bus: &mut Bus, bits: u32) {
-        bus.w32(self.base.wrapping_add(0x64), bits)
-    }
-
-    fn config8(&self, bus: &mut Bus, off: u64) -> u8 {
-        bus.r8(self.base.wrapping_add(0x100).wrapping_add(off))
-    }
-
-    fn config32(&self, bus: &mut Bus, off: u64) -> u32 {
-        bus.r32(self.base.wrapping_add(0x100).wrapping_add(off))
-    }
-
-    fn queue_interrupt(&self, _q: u16) -> (u32, bool) {
-        (platform::IRQ_BASE.wrapping_add((self.base.wrapping_sub(platform::MMIO_BASE) / 0x200) as u32), false)
     }
 }
 
@@ -1245,10 +1176,13 @@ pub const PCI_SLOT_WINDOW: u64 = 0x0100_0000;
 /// Queues a virtio-pci device may have set up here (virtio-net: up to 7
 /// queue pairs and the control queue).
 pub const PCI_QUEUES: usize = 16;
-/// MSI-X vectors per device: queue q has vector q % 8 (or fewer, if the
-/// device's table is smaller), and device d's vectors are GICv2m's SPIs
-/// 8d .. 8d + 7, so devices 0 to 7 of bus 0 can have MSI-X on QEMU's 64.
-pub const PCI_VECTORS: u16 = 8;
+/// The most MSI-X vectors one device is given (a network card with 15
+/// queue pairs and its control queue needs 31). The GICv2m frame's SPIs
+/// (64 on QEMU) are handed out in order of device number: each device with
+/// an MSI-X capability is counted for as many as its table holds, up to
+/// this, whether or not it is used, so a device's numbers never depend on
+/// which devices were switched on before it.
+pub const PCI_VECTORS: u16 = 32;
 /// virtio-pci's "no vector" (§4.1.4.3).
 pub const NO_VECTOR: u16 = 0xffff;
 
@@ -1413,7 +1347,9 @@ pub struct PciDev {
 
 impl PciDev {
     /// Each endpoint (header type 0) on bus 0, function 0, in order of
-    /// device number, until `pick` takes one.
+    /// device number, until `pick` takes one. A device's number (it is
+    /// 00:`slot`.0) is its stable name: QEMU gives each `-device` its own,
+    /// in command-line order or as `addr=` says.
     pub fn find(bus: &mut Bus, host: &PciHost, mut pick: impl FnMut(&mut Bus, &PciDev) -> bool) -> Option<PciDev> {
         (0..32u8).find_map(|slot| {
             let cfg = host.cfg(slot);
@@ -1538,21 +1474,27 @@ impl PciDev {
     /// edge-triggered. Returns (first, how many); (0, 0) if the function or
     /// the host has no MSI-X, or its numbers are used up.
     pub fn msix(&self, bus: &mut Bus, host: &PciHost, want: u16) -> (u32, u16) {
-        let mut cap = None;
-        self.caps(bus, |bus, id, at| {
-            if id == CAP_MSIX && at <= 0xf4 {
-                let c = self.cfg.wrapping_add(at as u64);
-                cap = Some((c, (bus.r16(c.wrapping_add(2)) & 0x7ff).wrapping_add(1), bus.r32(c.wrapping_add(4))));
-                return false;
-            }
-            true
-        });
-        let (Some((cap, n, table)), Some(frame)) = (cap, host.msi) else { return (0, 0) };
+        let (Some((cap, n, table)), Some(frame)) = (self.msix_cap(bus), host.msi) else { return (0, 0) };
         let typer = bus.r32(frame.wrapping_add(V2M_TYPER));
         let (base, count) = ((typer >> 16) & 0x3ff, typer & 0x3ff);
+        // The frame's numbers before this device's: what the MSI-X devices
+        // at lower device numbers are counted for (`PCI_VECTORS`).
+        let mut before = 0u32;
+        for slot in 0..self.slot {
+            let cfg = host.cfg(slot);
+            let id = bus.r32(cfg);
+            if id as u16 == 0xffff || bus.r8(cfg.wrapping_add(PCI_HEADER)) & 0x7f != 0 {
+                continue;
+            }
+            let (win, win_end) = host.slot_window(slot);
+            let d = PciDev { cfg, slot, vendor: id as u16, device: (id >> 16) as u16, win, win_end };
+            if let Some((_, k, _)) = d.msix_cap(bus) {
+                before = before.wrapping_add(k.min(PCI_VECTORS) as u32);
+            }
+        }
         let nvec = n.min(want).min(PCI_VECTORS);
-        let first = base.wrapping_add(self.slot as u32 * PCI_VECTORS as u32);
-        let fits = nvec > 0 && (self.slot as u32 + 1) * PCI_VECTORS as u32 <= count && first + nvec as u32 <= 1020;
+        let first = base.wrapping_add(before);
+        let fits = nvec > 0 && before.saturating_add(nvec as u32) <= count && first.saturating_add(nvec as u32) <= 1020;
         let Some(t) = self.region(bus, (table & 7) as u8, table & !7, nvec as u64 * 16).filter(|_| fits) else { return (0, 0) };
         for v in 0..nvec {
             let e = t.wrapping_add(v as u64 * 16);
@@ -1564,6 +1506,21 @@ impl PciDev {
         let ctl = bus.r16(cap.wrapping_add(2));
         bus.w16(cap.wrapping_add(2), (ctl | 0x8000) & !0x4000); // enable, no function mask
         (first, nvec)
+    }
+
+    /// The MSI-X capability: its address, how many vectors its table holds,
+    /// and the table's BAR and offset (BIR in the low 3 bits).
+    fn msix_cap(&self, bus: &mut Bus) -> Option<(u64, u16, u32)> {
+        let mut cap = None;
+        self.caps(bus, |bus, id, at| {
+            if id == CAP_MSIX && at <= 0xf4 {
+                let c = self.cfg.wrapping_add(at as u64);
+                cap = Some((c, (bus.r16(c.wrapping_add(2)) & 0x7ff).wrapping_add(1), bus.r32(c.wrapping_add(4))));
+                return false;
+            }
+            true
+        });
+        cap
     }
 
     /// The INTx line's interrupt number (level-triggered), 0 if none.
@@ -1625,11 +1582,12 @@ mod common {
 }
 
 impl Pci {
-    /// The first virtio device of type `device_id` on bus 0 (§4.1.2.1:
-    /// device id 0x1040 + type, or a transitional 0x1000..0x103f whose
-    /// subsystem device id is the type), switched on, with its virtio
+    /// The `nth` (from 0) virtio device of type `device_id` on bus 0
+    /// (§4.1.2.1: device id 0x1040 + type, or a transitional 0x1000..0x103f
+    /// whose subsystem device id is the type), switched on, with its virtio
     /// structures found and its MSI-X vectors set up.
-    fn find(bus: &mut Bus, host: &PciHost, device_id: u32) -> Option<Pci> {
+    fn find(bus: &mut Bus, host: &PciHost, device_id: u32, nth: usize) -> Option<Pci> {
+        let mut seen = 0usize;
         let dev = PciDev::find(bus, host, |bus, d| {
             if d.vendor != VIRTIO_VENDOR {
                 return false;
@@ -1639,7 +1597,11 @@ impl Pci {
                 0x1000.. => d.cfg_r16(bus, PCI_SUBSYSTEM as u8) as u32,
                 _ => return false,
             };
-            ty == device_id
+            if ty != device_id {
+                return false;
+            }
+            seen = seen.wrapping_add(1);
+            seen > nth
         })?;
         // The BARs first: the MSI-X table is in one of them.
         dev.enable(bus, false);
@@ -1785,91 +1747,6 @@ impl Pci {
     }
 }
 
-/// A virtio device's registers, on either transport.
-pub enum Regs {
-    Mmio(Mmio),
-    Pci(Pci),
-}
-
-impl Regs {
-    fn status(&self, bus: &mut Bus) -> u32 {
-        match self {
-            Regs::Mmio(r) => r.status(bus),
-            Regs::Pci(r) => r.status(bus),
-        }
-    }
-
-    fn set_status(&self, bus: &mut Bus, v: u32) {
-        match self {
-            Regs::Mmio(r) => r.set_status(bus, v),
-            Regs::Pci(r) => r.set_status(bus, v),
-        }
-    }
-
-    fn device_features(&self, bus: &mut Bus, sel: u32) -> u32 {
-        match self {
-            Regs::Mmio(r) => r.device_features(bus, sel),
-            Regs::Pci(r) => r.device_features(bus, sel),
-        }
-    }
-
-    fn driver_features(&self, bus: &mut Bus, sel: u32, v: u32) {
-        match self {
-            Regs::Mmio(r) => r.driver_features(bus, sel, v),
-            Regs::Pci(r) => r.driver_features(bus, sel, v),
-        }
-    }
-
-    fn queue_max(&self, bus: &mut Bus, q: u16) -> u32 {
-        match self {
-            Regs::Mmio(r) => r.queue_max(bus, q),
-            Regs::Pci(r) => r.queue_max(bus, q),
-        }
-    }
-
-    fn setup_queue(&mut self, bus: &mut Bus, q: u16, size: u16, desc: u64, avail: u64, used: u64) {
-        match self {
-            Regs::Mmio(r) => r.setup_queue(bus, q, size, desc, avail, used),
-            Regs::Pci(r) => r.setup_queue(bus, q, size, desc, avail, used),
-        }
-    }
-
-    fn notify(&self, bus: &mut Bus, q: u16) {
-        match self {
-            Regs::Mmio(r) => r.notify(bus, q),
-            Regs::Pci(r) => r.notify(bus, q),
-        }
-    }
-
-    fn interrupt_ack(&self, bus: &mut Bus, bits: u32) {
-        match self {
-            Regs::Mmio(r) => r.interrupt_ack(bus, bits),
-            Regs::Pci(r) => r.interrupt_ack(bus),
-        }
-    }
-
-    fn config8(&self, bus: &mut Bus, off: u64) -> u8 {
-        match self {
-            Regs::Mmio(r) => r.config8(bus, off),
-            Regs::Pci(r) => r.config8(bus, off),
-        }
-    }
-
-    fn config32(&self, bus: &mut Bus, off: u64) -> u32 {
-        match self {
-            Regs::Mmio(r) => r.config32(bus, off),
-            Regs::Pci(r) => r.config32(bus, off),
-        }
-    }
-
-    fn queue_interrupt(&self, q: u16) -> (u32, bool) {
-        match self {
-            Regs::Mmio(r) => r.queue_interrupt(q),
-            Regs::Pci(r) => r.queue_interrupt(q),
-        }
-    }
-}
-
 impl Transport {
     pub fn find_blk(bus: &mut Bus) -> Option<Transport> {
         Self::find(bus, BLK_DEVICE)
@@ -1883,44 +1760,37 @@ impl Transport {
         Self::find(bus, RNG_DEVICE)
     }
 
-    /// Find a virtio device of type `device_id`: in the machine's
-    /// virtio-mmio slots first, then on its PCI bus, as Linux finds both.
+    /// Find a virtio device of type `device_id` on the machine's PCI bus:
+    /// the one with the lowest device number.
     pub fn find(bus: &mut Bus, device_id: u32) -> Option<Transport> {
-        Self::find_mmio(bus, device_id).or_else(|| {
-            let host = platform::pci_host()?;
-            Self::find_pci(bus, &host, device_id)
-        })
+        Self::find_nth(bus, device_id, 0)
     }
 
-    /// A virtio device of type `device_id` in the virtio-mmio slots.
-    pub fn find_mmio(bus: &mut Bus, device_id: u32) -> Option<Transport> {
-        (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE.wrapping_add(i.wrapping_mul(0x200))).find_map(|b| {
-            // magic "virt", version 2, device id
-            let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == device_id;
-            ok.then_some(Transport { regs: Regs::Mmio(Mmio { base: b }), status: 0, id: device_id })
-        })
+    /// The `nth` (from 0, by device number) virtio device of type
+    /// `device_id`; `None` once there are no more. Only the one found is
+    /// switched on.
+    pub fn find_nth(bus: &mut Bus, device_id: u32, nth: usize) -> Option<Transport> {
+        let host = platform::pci_host()?;
+        Pci::find(bus, &host, device_id, nth).map(|p| Transport { regs: p, status: 0, id: device_id })
     }
 
-    /// A virtio device of type `device_id` on bus 0 of the PCI host `host`.
+    /// The first virtio device of type `device_id` on bus 0 of `host`.
     pub fn find_pci(bus: &mut Bus, host: &PciHost, device_id: u32) -> Option<Transport> {
-        Pci::find(bus, host, device_id).map(|p| Transport { regs: Regs::Pci(p), status: 0, id: device_id })
+        Pci::find(bus, host, device_id, 0).map(|p| Transport { regs: p, status: 0, id: device_id })
     }
 
     pub fn describe(&self) -> &'static str {
-        match &self.regs {
-            Regs::Mmio(_) => "virtio-mmio v2",
-            Regs::Pci(p) if p.msi.1 > 0 => "virtio-pci (MSI-X)",
-            Regs::Pci(_) => "virtio-pci (INTx)",
+        if self.regs.msi.1 > 0 {
+            "virtio-pci (MSI-X)"
+        } else {
+            "virtio-pci (INTx)"
         }
     }
 
-    /// Where the device is: its virtio-mmio slot's address, or its PCI
-    /// device number on bus 0 (`None` for virtio-mmio).
-    pub fn pci_slot(&self) -> Option<u8> {
-        match &self.regs {
-            Regs::Mmio(_) => None,
-            Regs::Pci(p) => Some(p.dev.slot),
-        }
+    /// The device's number on bus 0 (it is 00:`slot`.0): a stable name to
+    /// give a device to a task by.
+    pub fn pci_slot(&self) -> u8 {
+        self.regs.dev.slot
     }
 }
 

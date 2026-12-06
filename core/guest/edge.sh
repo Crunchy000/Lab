@@ -71,7 +71,7 @@ while True:
     c, _ = s.accept(); open(sys.argv[2], "a").write("connected\n"); c.close()
 PY
 spid=$!
-timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$edge,addr=0x47000000,force-raw=on" \
@@ -79,9 +79,9 @@ timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 25
   -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$front-:8443" -device virtio-net-device,netdev=n0 &
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$front-:8443" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 trap 'kill $qpid $bpid $spid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
 

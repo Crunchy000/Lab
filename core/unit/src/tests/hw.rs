@@ -1,13 +1,13 @@
 //! `hw.rs`: the trusted boundary between the drivers and the machine. The
 //! proofs take every function here at its word (its spec), so these tests
 //! and the runs under QEMU (`../verify.sh --host`, the guests) are all that
-//! check it. They run it against `device.rs`: guest RAM and virtio-mmio
+//! check it. They run it against `device.rs`: guest RAM and virtio-pci
 //! devices written from the virtio 1.2 specification, which remember every
 //! access and fault the driver for anything the specification forbids.
 //!
 //! Proven: nothing; it is trusted. What the proofs assume of it is what is
 //! tested here: each operation does to memory and to the registers what its
-//! spec says (the layouts of §2.7 and the registers of §4.2.2, little-end
+//! spec says (the layouts of §2.7 and the structures of §4.1.4, little-end
 //! first) and nothing else; the DMA allocator hands out aligned buffers,
 //! inside its window, that never overlap; a DMA buffer's accessors do
 //! nothing outside the buffer even when a caller breaks their precondition,
@@ -15,8 +15,8 @@
 //!
 //! Added here: that the allocator gives a buffer whenever one fits; the
 //! ordering the specification asks for (a write barrier before `avail.idx`
-//! is stored, a read barrier before a used element is read); the discovery
-//! rules of §4.2.3.1.1; reset waiting for the device; the numbers (status
+//! is stored, a read barrier before a used element is read); which device
+//! is found (§4.1.2); reset waiting for the device; the numbers (status
 //! bits, feature bits, device types) against the specification's.
 //!
 //! Not pinned down: where in its window the allocator puts a buffer (only
@@ -355,29 +355,23 @@ fn the_used_ring_is_read_where_section_2_7_8_puts_it() {
     });
 }
 
-/// A device is found in the first slot holding a virtio-mmio version 2
-/// device of the type asked for. Slots with no device (id 0), a legacy
-/// device (version 1) or a wrong magic number are passed over, touching no
-/// register past the one that rules them out (§4.2.2.2, §4.2.3.1.1).
+/// A device is found at the lowest device number on the PCI bus holding a
+/// virtio device of the type asked for (§4.1.2); the others of its type are
+/// left alone.
 #[test]
-fn a_device_is_found_in_the_first_slot_that_is_a_version_2_device_of_its_type() {
+fn a_device_is_found_at_the_first_device_number_of_its_type() {
     let mut bus = machine();
-    let mut legacy = device::blk(1);
-    legacy.version = 1;
-    let mut bogus = device::blk(2);
-    bogus.magic = 0x7472_6977;
-    device::plug(3, legacy);
-    device::plug(4, bogus);
     device::plug(5, device::net([2, 0, 0, 0, 0, 5]));
     device::plug(7, device::blk(7));
     device::plug(9, device::blk(9));
     device::plug(31, device::rng());
     let mut t = Transport::find_blk(&mut bus).expect("a block device");
-    assert_eq!((t.get_device_id(), t.blk_capacity(&mut bus)), (BLK_DEVICE, 7), "the one in slot 7");
-    assert_eq!(t.describe(), "virtio-mmio v2");
+    assert_eq!((t.get_device_id(), t.blk_capacity(&mut bus)), (BLK_DEVICE, 7), "the one at 7");
+    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", 7));
+    assert!(!device::pci_bars(9).2, "the second disk was not switched on");
     let mut t = Transport::find_net(&mut bus).expect("a network device");
     assert_eq!(t.net_mac(&mut bus), [2, 0, 0, 0, 0, 5]);
-    assert!(Transport::find_rng(&mut bus).is_some(), "the last slot");
+    assert!(Transport::find_rng(&mut bus).is_some(), "the last device number");
     assert!(Transport::find(&mut bus, 9).is_none(), "no console");
     device::clean();
     device::fresh();
@@ -529,8 +523,8 @@ fn the_machine_faults_a_driver_that_breaks_the_specification() {
         ("a status bit cleared", found(&|b| {
             let mut t = negotiated(b, RNG_DEVICE);
             t.reset(b);
-            b.w32(device::MMIO_BASE + 0x70, ACKNOWLEDGE);
-            b.w32(device::MMIO_BASE + 0x70, DRIVER);
+            b.w8(device::common(0) + 0x14, ACKNOWLEDGE as u8);
+            b.w8(device::common(0) + 0x14, DRIVER as u8);
         })),
         ("a feature not offered", found(&|b| {
             let mut t = Transport::find(b, RNG_DEVICE).unwrap();
@@ -540,9 +534,9 @@ fn the_machine_faults_a_driver_that_breaks_the_specification() {
             t.set_features(b, F_VERSION_1 | 1);
             t.add_status(b, FEATURES_OK);
         })),
-        ("a 16-bit register read", found(&|b| {
+        ("a 16-bit read of the 8-bit device status", found(&|b| {
             Transport::find(b, RNG_DEVICE).unwrap();
-            b.r16(device::MMIO_BASE + 0x70);
+            b.r16(device::common(0) + 0x14);
         })),
         ("memory outside the window", found(&|b| b.write(DMA.end, &[1]))),
         ("a notification before DRIVER_OK", found(&|b| {

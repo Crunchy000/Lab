@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Linux side of the comparison: an Alpine 3.20 aarch64 VM (kernel
 # linux-virt 6.6, Docker from Alpine's packages) that boots under exactly the
-# QEMU command line the core boots under (`-M virt -cpu cortex-a57`, virtio-mmio,
+# QEMU command line the core boots under (`-M virt,highmem-ecam=off -cpu cortex-a57`, virtio-pci,
 # user-mode networking), plus one virtio-blk disk for its root filesystem.
 #
 # Output in out/: Image (the kernel), initramfs.cpio.gz (loads the disk
@@ -51,12 +51,12 @@ for app in web udp bench; do cp "$guest/linux/$app/target/aarch64-unknown-linux-
 echo bench > $root/etc/hostname
 printf 'root:x:0:0:root:/root:/bin/sh\n' > $root/etc/passwd
 
-# 3. initramfs: static busybox, the modules for virtio-mmio, virtio-blk and
+# 3. initramfs: static busybox, the modules for virtio-pci, virtio-blk and
 #    ext4, and an init that mounts the disk and switches to it.
 ir="$(mktemp -d)"
 mkdir -p "$ir"/{bin,proc,sys,dev,newroot,mods}
 cp $root/bin/busybox.static "$ir/bin/busybox"
-for m in drivers/virtio/virtio_mmio drivers/block/virtio_blk lib/crc16 crypto/crc32c_generic \
+for m in drivers/virtio/virtio_pci_legacy_dev drivers/virtio/virtio_pci_modern_dev drivers/virtio/virtio_pci drivers/block/virtio_blk lib/crc16 crypto/crc32c_generic \
          lib/libcrc32c fs/mbcache fs/jbd2/jbd2 fs/ext4/ext4; do
   f="$root/lib/modules/$kver/kernel/$m.ko.gz"
   [ -f "$f" ] && gunzip -c "$f" > "$ir/mods/$(basename "$m").ko"
@@ -65,7 +65,7 @@ cat > "$ir/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
-for m in virtio_mmio virtio_blk crc16 crc32c_generic libcrc32c mbcache jbd2 ext4; do
+for m in virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci virtio_blk crc16 crc32c_generic libcrc32c mbcache jbd2 ext4; do
   [ -f /mods/$m.ko ] && insmod /mods/$m.ko
 done
 i=0; while [ ! -b /dev/vda ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done

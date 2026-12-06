@@ -35,9 +35,10 @@ use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 const PORT: u16 = 80;
 const CONNS: usize = 8;
 const BIG: usize = 256 * 1024;
-/// virtio-mmio Status register of the network device on `-M virt` (QEMU
-/// gives the first virtio-mmio device the last of the 32 slots).
-const NET_STATUS_REG: usize = 0x0a00_3e70;
+/// The network card's PCI command register on `-M virt,highmem-ecam=off`
+/// (ECAM at 0x3f00_0000; the guest tests put it at device 2 of bus 0,
+/// after the entropy device): writing 0 cuts it off the bus.
+const NET_CMD_REG: usize = 0x3f01_0004;
 
 // ----------------------------------------------------------- network ------
 
@@ -393,8 +394,8 @@ pub fn serve(mut dev: phy::Phy) -> ! {
         .route(
             "/attack-device",
             get(|| async {
-                // Reset the virtio-net device behind the core's back.
-                unsafe { core::ptr::write_volatile(NET_STATUS_REG as *mut u32, 0) };
+                // Cut the network card off the bus behind the core's back.
+                unsafe { core::ptr::write_volatile(NET_CMD_REG as *mut u32, 0) };
                 "reset the network device\n"
             }),
         )

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the verified driver as a bare-metal aarch64 guest and run it in QEMU
-# -M virt (virtio-mmio, PL011, semihosting exit). The guest reads the disk,
+# -M virt,highmem-ecam=off (virtio-blk-pci, PL011, semihosting exit). The guest reads the disk,
 # rewrites it and checks it; afterwards this script checks the disk image
 # from the host.
 set -euo pipefail
@@ -18,10 +18,10 @@ open(sys.argv[1], "wb").write(bytes(((o * 31) ^ (o >> 9) ^ 0xA5) & 0xff for o in
 PY
 
 set +e
-timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 \
+timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 \
   -semihosting-config enable=on,target=native -m 256M -display none -nodefaults \
   -no-reboot -serial stdio -kernel "$elf" -drive "if=none,id=d0,file=$disk,format=raw" \
-  -device virtio-blk-device,drive=d0 -global virtio-mmio.force-legacy=false
+  -device virtio-blk-pci,drive=d0
 rc=$?
 set -e
 [[ $rc == 0 ]] || { echo "FAIL  guest exited with status $rc"; exit 1; }

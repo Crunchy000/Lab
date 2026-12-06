@@ -16,7 +16,7 @@ is the real test: send back `kvm-results/` (see step 6).
 |---|---|---|
 | Semihosting (`hlt #0xf000`) ended QEMU with an exit status | KVM has no semihosting: `hlt` is an undefined instruction | `kvm/qemu` adds a fw_cfg file, `opt/lab/psci-exit`. The guest prints `=== exit N` and powers off with PSCI `SYSTEM_OFF`, and the wrapper turns that line back into exit status N |
 | TCG has no caches, so running with the MMU off was harmless | With the MMU off every access is Device memory and bypasses the caches. QEMU's virtio devices access guest RAM through the caches, so rings written uncached are stale to them. Exclusive loads and stores (every lock) on Device memory may never succeed. Data written uncached can be hidden by stale cache lines | `_start` (`asm/boot.S`) turns the MMU and caches on before its first store, with a constant identity map, `BOOT_L1`. The blk test and the web server used to run with the MMU off the whole time. The isolation core now moves from the boot map to its own tables with `ttbr_switch`, and `tests/mmu_asm_proof.py` checks that the boot map is exactly `mmu::build`'s core region |
-| TCG decodes any load or store to a device | KVM must decode a trapped device access from the syndrome alone, which works only for one plain `ldr`/`str` with no writeback and no pair. Otherwise the VM stops with "load/store instruction decoding not implemented" | Every device register access (virtio-mmio, PCI config space and BARs, GIC, UART, RTC, fw_cfg) goes through `hw::mmio`, written as inline assembly |
+| TCG decodes any load or store to a device | KVM must decode a trapped device access from the syndrome alone, which works only for one plain `ldr`/`str` with no writeback and no pair. Otherwise the VM stops with "load/store instruction decoding not implemented" | Every device register access (PCI config space and BARs, GIC, UART, RTC, fw_cfg) goes through `hw::mmio`, written as inline assembly |
 | QEMU resets `TPIDR_EL1` to 0 | KVM resets it to a poison value, so core 0's `core_id()` was 6 until the secondaries started | `_start` sets it to 0 |
 | TCG has no instruction cache to go stale | App code is written through the data cache, so the instruction side may not see it | After each segment is loaded, `arch::clean_dcache` runs `dc cvau` over it (skipped when `CTR_EL0.IDC` is set), followed by the existing `ic ialluis` |
 
@@ -81,8 +81,7 @@ The script:
 
 1. Checks the host: arm64, a usable `/dev/kvm`, and the QEMU and Rust versions.
 2. Boots the blk guest once under KVM, and stops with QEMU's own error if that boot fails.
-3. Runs about 20 guest tests through `kvm/qemu` with the virtio-mmio devices, on 1 and on 4 cores.
-4. Runs `isolation.sh`, `web.sh`, `netd.sh` and `persist.sh` again over virtio-pci (`qemu-pci.sh`), with MSI-X through the GICv2m frame.
+3. Runs about 20 guest tests through `kvm/qemu`, on 1 and on 4 cores. The devices are virtio-pci, with MSI-X through the GICv2m frame.
 
 It writes one log per test and a `summary` to `kvm-results/`. These run the same way:
 
@@ -99,7 +98,7 @@ QEMU_AARCH64=$PWD/kvm/qemu ./linux.sh            # one script by hand
 * drops `-semihosting-config`
 * adds the fw_cfg file that asks the guest to exit with PSCI
 
-Set `QEMU_REAL` to have it run another QEMU or wrapper, such as `qemu-pci.sh`. With `KVM_ACCEL=tcg` it uses emulation with a Cortex-A76 instead, which is how CI runs it.
+Set `QEMU_REAL` to have it run another QEMU or wrapper. With `KVM_ACCEL=tcg` it uses emulation with a Cortex-A76 instead, which is how CI runs it.
 
 ## 6. What to send back
 

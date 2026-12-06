@@ -165,8 +165,7 @@ fn writes(log: &[Access]) -> Vec<(u64, usize)> {
 }
 
 fn registers(log: &[Access]) -> usize {
-    let regs = device::MMIO_BASE..device::MMIO_BASE + device::SLOTS as u64 * device::SLOT_SIZE;
-    log.iter().filter(|a| matches!(a, Access::Read { addr, .. } | Access::Write { addr, .. } if regs.contains(addr))).count()
+    log.iter().filter(|a| matches!(a, Access::Read { addr, .. } | Access::Write { addr, .. } if device::is_register(*addr))).count()
 }
 
 // ------------------------------------------------------------- examples --
