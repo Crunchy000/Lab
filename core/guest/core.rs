@@ -1533,14 +1533,20 @@ impl Core {
         self.threads.get(i).map(|t| t.owner as usize)
     }
 
-    /// The first thread core `c` may run, looking from slot `from`
-    /// round-robin: a ready one, or a waiting one whose time is up (made
-    /// ready here, with its timeout result).
-    fn pick(&mut self, c: usize, from: usize) -> Option<usize> {
-        let now = arch::now_us();
+    /// The first thread core `c` may run at time `now`, looking from slot
+    /// `from` round-robin: a ready one, or a waiting one whose time is up
+    /// (made ready here, with its timeout result).
+    fn pick(&mut self, c: usize, from: usize, now: u64) -> Option<usize> {
         self.cpu_window(now);
-        for j in 0..MAX_THREADS {
-            let i = (from % MAX_THREADS + j) % MAX_THREADS;
+        // Process k's threads are only ever in slots [k * PER_PROC,
+        // (k + 1) * PER_PROC) (`spawn_in`), so the slots past the last
+        // process are never used: no need to look at them on every call.
+        let n = self.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
+        if n == 0 {
+            return None;
+        }
+        for j in 0..n {
+            let i = (from % n + j) % n;
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
             if self.cpu_spent(k) {
@@ -2712,7 +2718,10 @@ fn run(c: usize) -> ! {
         if g.procs.iter().any(|p| p.held.is_some()) {
             g.start_lambdas();
         }
-        let Some(i) = g.pick(c, cur) else {
+        // One reading of the clock per turn: for the choice, and (nothing
+        // slow happens in between) as the start of the chosen thread's slice.
+        let mut now = arch::now_us();
+        let Some(i) = g.pick(c, cur, now) else {
             // Nothing to run: let the network move (the calls waiting on it
             // are not being retried), and look again at once if it did.
             let busy = match g.net.as_mut() {
@@ -2758,9 +2767,10 @@ fn run(c: usize) -> ! {
         if c != 0 && k < MAX_PROCS && !seen[k % MAX_PROCS] {
             seen[k % MAX_PROCS] = true;
             println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
+            now = arch::now_us(); // printing took a while
         }
         if let Some(t) = core.tinfo.get_mut(i) {
-            t.slice_start = arch::now_us();
+            t.slice_start = now;
         }
         let esr = g.unlocked(|| unsafe { run_user(ctx(i)) });
         let core = &mut *g;
@@ -2803,25 +2813,28 @@ fn run(c: usize) -> ! {
         if let Some(t) = core.tinfo.get_mut(i) {
             t.cpu_us = 0;
         }
-        let x = ctx(i).x;
-        let a = [x[0], x[1], x[2], x[3], x[4], x[5]];
+        // The call's number and arguments (not a copy of every register).
+        let (nr, a) = {
+            let x = &ctx(i).x;
+            (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
+        };
         // The call works for container k: what it allocates comes from k's
         // share of the heap (`rt::op_begin`, `src/heap.rs`).
         let prev = rt::op_begin(k);
         let next = if esr & 0xffff == 0 {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
-            if let Some(r) = core.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, x[8], a)) {
+            if let Some(r) = core.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
                 rt::op_end(prev);
                 ctx(i).x[0] = r as u64;
                 core.threads.park(i, c);
                 continue;
             }
-            let n = match core.thread_syscall(i, c, x[8], a) {
+            let n = match core.thread_syscall(i, c, nr, a) {
                 Some(n) => n,
                 None => {
                     let Core { net, procs, .. } = &mut *core;
-                    match procs.get_mut(k).map(|p| p.proc.syscall(net, x[8], a)) {
+                    match procs.get_mut(k).map(|p| p.proc.syscall(net, nr, a)) {
                         Some(linux::Out::Ret(r)) => TNext::Ret(r as u64),
                         Some(linux::Out::Exit(code)) => TNext::ExitGroup(code),
                         Some(linux::Out::Yield) => TNext::Retry,
@@ -2857,7 +2870,7 @@ fn run(c: usize) -> ! {
             let Core { net, procs, .. } = &mut *core;
             // Verified gate: the raw device only on a single-process machine.
             let sole = netown::device_call_allowed(procs.len());
-            match procs.get(k).map(|p| native_syscall(net, p, sole, x[8], [x[0], x[1], x[2]])) {
+            match procs.get(k).map(|p| native_syscall(net, p, sole, nr, [a[0], a[1], a[2]])) {
                 Some(Next::Resume(r)) => TNext::Ret(r),
                 Some(Next::Exit(code)) => TNext::ExitGroup(code),
                 None => TNext::Ret(EFAULT),
