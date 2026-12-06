@@ -127,23 +127,51 @@ pub fn putc(b: u8) {
     }
 }
 
-/// Where the host asks for the PSCI exit: `kvm/qemu` (the QEMU wrapper for
-/// KVM) stages this word here with `-device loader`, in the last page of the
-/// megabyte below the image that QEMU leaves to the device tree (which is a
-/// few KiB). Nothing else writes it.
-const EXIT_MODE: usize = 0x400f_f000;
-/// "PSCI", little-endian.
-const EXIT_PSCI: u32 = 0x4943_5350;
+/// QEMU's firmware configuration device on `-M virt` (data at +0, the
+/// big-endian 16-bit selector at +8).
+const FW_CFG: usize = 0x0902_0000;
+/// The fw_cfg file whose presence asks for the PSCI exit: `kvm/qemu` (the
+/// QEMU wrapper for KVM) adds it with `-fw_cfg name=opt/lab/psci-exit,...`.
+const PSCI_EXIT_FILE: &[u8] = b"opt/lab/psci-exit";
+
+/// Does the host ask for the PSCI exit? Looks the file up in fw_cfg's
+/// directory (selector 0x19: a big-endian count, then 64-byte entries:
+/// size, selector, reserved, a 56-byte NUL-padded name). Byte reads only,
+/// each one plain load (`hw::mmio`).
+fn psci_exit_wanted() -> bool {
+    use crate::hw::mmio;
+    unsafe {
+        mmio::w16(FW_CFG + 8, 0u16.to_be()); // signature
+        let sig = [0u8; 4].map(|_| mmio::r8(FW_CFG));
+        if &sig != b"QEMU" {
+            return false;
+        }
+        mmio::w16(FW_CFG + 8, 0x19u16.to_be()); // file directory
+        let n = u32::from_be_bytes([0u8; 4].map(|_| mmio::r8(FW_CFG)));
+        for _ in 0..n.min(256) {
+            let mut e = [0u8; 64];
+            for b in e.iter_mut() {
+                *b = mmio::r8(FW_CFG);
+            }
+            let name = &e[8..];
+            if name.starts_with(PSCI_EXIT_FILE) && name[PSCI_EXIT_FILE.len()] == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Stop the machine with `code` as QEMU's exit status.
 ///
 /// Under QEMU's emulation (TCG) with `-semihosting-config enable=on`: Arm
 /// semihosting SYS_EXIT. Under KVM there is no semihosting (the `hlt` is an
-/// undefined instruction in the guest), so the wrapper stages `EXIT_PSCI`
-/// and the guest prints `=== exit <code>` on the console, then powers off
-/// with PSCI SYSTEM_OFF; the wrapper turns that line back into the status.
+/// undefined instruction in the guest), so the wrapper adds the fw_cfg file
+/// `PSCI_EXIT_FILE`, and the guest prints `=== exit <code>` on the console,
+/// then powers off with PSCI SYSTEM_OFF; the wrapper turns that line back
+/// into the status.
 pub fn exit(code: u64) -> ! {
-    if unsafe { crate::hw::mmio::r32(EXIT_MODE) } == EXIT_PSCI {
+    if psci_exit_wanted() {
         // No allocation: this may be the way out of an allocation failure.
         let mut digits = [0u8; 20];
         let (mut n, mut i) = (code, digits.len());

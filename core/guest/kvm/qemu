@@ -9,9 +9,9 @@
 #   -cpu <model>           -> -cpu host, plus -accel kvm
 #   -M virt[,...]          -> -M virt,gic-version=2[,...] (the Pi 5's GIC-400)
 #   -semihosting-config .. -> dropped (KVM has no semihosting), and instead
-#                             a word staged at 0x400f_f000 tells the guest to
-#                             leave with PSCI SYSTEM_OFF after printing
-#                             "=== exit <code>" (arch::exit)
+#                             the fw_cfg file opt/lab/psci-exit tells the
+#                             guest to leave with PSCI SYSTEM_OFF after
+#                             printing "=== exit <code>" (arch::exit)
 # and turns that line back into its own exit status, as semihosting did.
 #
 # KVM_ACCEL=tcg keeps QEMU's emulation but changes everything else the same
@@ -55,8 +55,8 @@ done
 [[ -n $log ]] || log="$cap"
 [[ -n $log ]] || { echo "kvm/qemu: no -serial file:... or -serial stdio: the exit status cannot be read" >&2; exit 2; }
 
-# Ask the guest for the PSCI exit (arch::EXIT_MODE, "PSCI").
-args+=(-device loader,addr=0x400ff000,data=0x49435350,data-len=4)
+# Ask the guest for the PSCI exit (arch::PSCI_EXIT_FILE).
+args+=(-fw_cfg name=opt/lab/psci-exit,string=1)
 
 "$real" "${extra[@]}" "${args[@]}" &
 pid=$!
