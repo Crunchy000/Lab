@@ -1024,6 +1024,35 @@ with the same envelope it booted with: its region, its ports (a signed
 manifest's stay), its heap share. A later crash reloads the new program.
 Creating tenants and changing envelopes stays at boot (signed bundles, above).
 
+### Metrics and health
+
+A third call, **STATS** (`0x1202`: target process, buffer, length), gives a
+control task the state and counters of one of its tenant's processes, behind
+the same verified gate as LOGS: state (running, waiting to restart after a
+crash loop, waiting for heap, exited, idle lambda, stopped), restarts, quick
+crashes in a row, rollbacks, uptime of this run, CPU time (this run and since
+boot), memory, core heap in use and its share, log bytes, lambda connections
+served, and the tenant's CPU cap and how often it ran out.
+
+A connection to the control task that starts `STAT` is answered, after the
+same nonce and tenant-signed request as for logs (`bundle statreq KEY NONCE
+OUT`), with those numbers for every process of the tenant in the Prometheus
+text format, plus `lab_process_up`:
+
+```text
+lab_process_up{process="1"} 1
+lab_process_restarts_total{process="1"} 3
+lab_process_rollbacks_total{process="1"} 1
+lab_process_cpu_seconds_total{process="1"} 0.012
+lab_process_memory_bytes{process="1"} 67108864
+```
+
+So a tenant's monitoring polls one port for health and usage, and sees only
+its own processes. **Not done.** No unauthenticated scrape endpoint (a
+Prometheus server needs a small signing sidecar), no request or latency
+counters (the core does not parse HTTP), no machine-wide view for the
+operator beyond the console.
+
 ### Deploy rollback
 
 A program that came by LOAD is on trial. The core does not overwrite the

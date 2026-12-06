@@ -1061,7 +1061,14 @@ mod nr {
     /// LOGS(target, buf, len, cursor), Linux ABI: a control task reads one
     /// of its own tenant's processes' logs (`Core::logs`).
     pub const LOGS: u64 = 0x1201;
+    /// STATS(target, buf, len), Linux ABI: a control task reads the state
+    /// and counters of one of its own tenant's processes (`Core::stats`).
+    pub const STATS: u64 = 0x1202;
 }
+
+/// The fields of a STATS answer, 8 bytes each, little-endian, in order.
+/// New fields go at the end; a caller with a shorter buffer gets a prefix.
+pub const STATS_FIELDS: usize = 14;
 
 /// The bytes of log the core keeps per process.
 const LOG_BYTES: usize = 32 * 1024;
@@ -1814,6 +1821,7 @@ impl Core {
             98 => self.futex(i, c, k, a),
             nr::LOAD => self.load(k as usize, a),
             nr::LOGS => self.logs(k as usize, a),
+            nr::STATS => self.stats(k as usize, a),
             101 => self.sleep(i, c, a[0], false),
             115 => self.sleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
             _ => return None,
@@ -1956,6 +1964,78 @@ impl Core {
             return err(linux::EFAULT);
         }
         TNext::Ret(out.len() as u64)
+    }
+
+    /// STATS(target, buf, len) from process `k`: write process `target`'s
+    /// state and counters into `buf`, `STATS_FIELDS` words (or as many as
+    /// fit in `len`), and return the bytes written. The same gate as LOGS:
+    /// only the caller's tenant's control task, only that tenant's
+    /// processes (verified, `may_read_log_exec`).
+    ///
+    /// The words: state (0 running, 1 waiting to restart after a crash
+    /// loop, 2 waiting for heap, 3 exited, 4 a lambda waiting for a
+    /// connection, 5 stopped: could not be restarted), restarts, quick
+    /// crashes in a row, rollbacks, µs since this run started, CPU µs this
+    /// run, CPU µs since boot, memory bytes, heap bytes in use, heap share
+    /// bytes, log bytes written, lambda connections served, windows in
+    /// which its tenant ran out of CPU, the tenant's CPU cap in µs per
+    /// 100 ms window (0: none).
+    fn stats(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        let (t, buf, len) = (a[0], a[1], a[2]);
+        let tgt = if t < MAX_PROCS as u64 { t as usize } else { usize::MAX };
+        if !self.env.may_read_log_exec(k, tgt) {
+            println!("core: process {k} may not read process {t}'s state: refused (verified gate: only its tenant's control task, only that tenant's processes)");
+            return err(EPERM);
+        }
+        let Some(p) = self.procs.get(tgt) else { return err(EPERM) };
+        let now = arch::now_us();
+        let state = if p.retry_at.is_some() {
+            1
+        } else if p.heap_wait {
+            2
+        } else if p.done && p.last_fault.is_empty() {
+            3
+        } else if p.done {
+            5
+        } else if p.held.is_some() {
+            4
+        } else {
+            0
+        };
+        let up = if state == 0 && p.run_start != 0 { now.saturating_sub(p.run_start) } else { 0 };
+        let (heap_used, heap_share) = rt::arena_use().get(tgt).copied().unwrap_or((0, 0));
+        let cap = self.cpu_caps.iter().find(|c| c.tenant == p.tenant);
+        let log_total = unsafe { (*core::ptr::addr_of!(LOGS)).get(tgt).map_or(0, |l| l.total) };
+        let words: [u64; STATS_FIELDS] = [
+            state,
+            p.restarts,
+            p.streak as u64,
+            p.rollbacks,
+            up,
+            p.proc.cpu_us,
+            p.cpu_total_us,
+            units(tgt).1.saturating_mul(mmu::APP_SIZE),
+            heap_used as u64,
+            heap_share as u64,
+            log_total,
+            p.served,
+            cap.map_or(0, |c| c.throttled),
+            cap.map_or(0, |c| c.budget_us),
+        ];
+        let mut out = Vec::with_capacity(STATS_FIELDS.saturating_mul(8));
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        let n = (len as usize).min(out.len()) & !7;
+        if n == 0 {
+            return err(linux::EINVAL);
+        }
+        let Some(part) = out.get(..n) else { return err(linux::EINVAL) };
+        if !sys::write_user(cur_pm(), buf, n as u64, part) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(n as u64)
     }
 
     fn load(&mut self, k: usize, a: [u64; 6]) -> TNext {

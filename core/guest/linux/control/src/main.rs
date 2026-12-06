@@ -46,6 +46,12 @@
 //! `ok START NEXT\n` and the bytes from START up to NEXT (the cursor to ask
 //! from next time), or `refused: ...`.
 //!
+//! **Metrics and health.** A connection that starts with `STAT` works the
+//! same way (nonce, then a signed request under the magic `LABSTA01`) and
+//! is answered with `ok\n` and one line per metric and process of this
+//! tenant, in the Prometheus text format (`lab_process_up{process="1"} 1`),
+//! from the core's STATS call (the same verified gate as LOGS).
+//!
 //! The last version loaded into each target is kept in memory only: after
 //! this task restarts it accepts any version again (a rollback counter that
 //! survives restarts is follow-up work).
@@ -96,35 +102,126 @@ fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
     r
 }
 
-/// A log request: give a nonce, take a signed request over it, answer with
-/// the log.
-fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
+/// The core's STATS call.
+const SYS_STATS: u64 = 0x1202;
+const STAT_MAGIC: &[u8; 8] = b"LABSTA01";
+/// The words of a STATS answer this task knows, in order (`Core::stats`).
+const STAT_NAMES: [(&str, &str); 14] = [
+    ("lab_process_state", "0 running, 1 waiting to restart (crash loop), 2 waiting for heap, 3 exited, 4 lambda idle, 5 stopped"),
+    ("lab_process_restarts_total", "Restarts since boot"),
+    ("lab_process_quick_crashes", "Runs in a row that ended within 2 s"),
+    ("lab_process_rollbacks_total", "Times the core put the previous program back"),
+    ("lab_process_uptime_seconds", "Time since this run started"),
+    ("lab_process_run_cpu_seconds", "CPU time of this run"),
+    ("lab_process_cpu_seconds_total", "CPU time since boot"),
+    ("lab_process_memory_bytes", "Memory the process has"),
+    ("lab_process_heap_used_bytes", "Core heap in use for it (files, sockets, tables)"),
+    ("lab_process_heap_share_bytes", "Its share of the core heap"),
+    ("lab_process_log_bytes_total", "Bytes written to its log"),
+    ("lab_process_lambda_served_total", "Lambda connections served"),
+    ("lab_tenant_cpu_throttled_windows_total", "Windows in which the tenant used up its CPU cap"),
+    ("lab_tenant_cpu_cap_ratio", "The tenant's CPU cap in cores (0: none)"),
+];
+
+fn stats(target: u32, buf: &mut [u64; 14]) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_STATS,
+            inlateout("x0") target as u64 => r,
+            in("x1") buf.as_mut_ptr() as u64,
+            in("x2") 14u64 * 8,
+            options(nostack),
+        );
+    }
+    r
+}
+
+/// The tenant's metrics: one line per metric and process the core lets
+/// this task see.
+fn metrics() -> String {
+    let mut rows: Vec<(u32, [u64; 14], usize)> = Vec::new();
+    for p in 0..16u32 {
+        let mut w = [0u64; 14];
+        let r = stats(p, &mut w);
+        if r >= 8 {
+            rows.push((p, w, r as usize / 8));
+        }
+    }
+    let mut out = String::from("ok\n");
+    for (i, (name, help)) in STAT_NAMES.iter().enumerate() {
+        out.push_str(&format!("# HELP {name} {help}\n"));
+        for (p, w, n) in &rows {
+            if i >= *n {
+                continue;
+            }
+            let v = w[i];
+            let text = match i {
+                4 | 5 | 6 => format!("{:.3}", v as f64 / 1e6),
+                13 => format!("{:.2}", v as f64 / 100_000.0),
+                _ => v.to_string(),
+            };
+            out.push_str(&format!("{name}{{process=\"{p}\"}} {text}\n"));
+        }
+    }
+    // Health at a glance: a process is up if it is running or a lambda
+    // waiting for work.
+    out.push_str("# HELP lab_process_up 1 if the process is running (or an idle lambda)\n");
+    for (p, w, _) in &rows {
+        out.push_str(&format!("lab_process_up{{process=\"{p}\"}} {}\n", (w[0] == 0 || w[0] == 4) as u8));
+    }
+    out
+}
+
+/// A signed request over a fresh nonce, under `magic`: the request's 40
+/// bytes if the tenant signed it, or why not.
+fn signed_request(s: &mut TcpStream, key: &[u8; KEY], magic: &[u8; 8]) -> Result<Vec<u8>, Vec<u8>> {
     let mut nonce = [0u8; 16];
     if getrandom(&mut nonce).is_err() {
-        return b"refused: no randomness".to_vec();
+        return Err(b"refused: no randomness".to_vec());
     }
     if s.write_all(&nonce).is_err() {
-        return Vec::new();
+        return Err(Vec::new());
     }
     let mut len = [0u8; 4];
     if s.read_exact(&mut len).is_err() {
-        return b"refused: no length".to_vec();
+        return Err(b"refused: no length".to_vec());
     }
     let n = u32::from_le_bytes(len) as usize;
     if n < LOG_REQ + 4 || n > LOG_REQ + MAX_SIG {
-        return format!("refused: a {n}-byte log request is malformed").into_bytes();
+        return Err(format!("refused: a {n}-byte request is malformed").into_bytes());
     }
     let mut b = vec![0u8; n];
     if s.read_exact(&mut b).is_err() {
-        return b"refused: truncated".to_vec();
+        return Err(b"refused: truncated".to_vec());
     }
-    if &b[..8] != LOG_MAGIC || b[8..24] != nonce {
-        return b"refused: malformed or stale".to_vec();
+    if &b[..8] != magic || b[8..24] != nonce {
+        return Err(b"refused: malformed or stale".to_vec());
     }
     if !lms::hss_verify(key, &b, LOG_REQ, n - LOG_REQ, &b, 0, LOG_REQ) {
-        println!("control: refused a log request: not signed by this tenant's key");
-        return b"refused: bad signature".to_vec();
+        println!("control: refused a request: not signed by this tenant's key");
+        return Err(b"refused: bad signature".to_vec());
     }
+    b.truncate(LOG_REQ);
+    Ok(b)
+}
+
+/// A metrics request: nonce, signed request, the tenant's metrics.
+fn handle_stats(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
+    match signed_request(s, key, STAT_MAGIC) {
+        Ok(_) => metrics().into_bytes(),
+        Err(why) => why,
+    }
+}
+
+/// A log request: give a nonce, take a signed request over it, answer with
+/// the log.
+fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
+    let b = match signed_request(s, key, LOG_MAGIC) {
+        Ok(b) => b,
+        Err(why) => return why,
+    };
     let target = u32_at(&b, 24);
     let mut cursor = u64::from_le_bytes(b[32..40].try_into().unwrap_or([0; 8]));
     let mut start = None;
@@ -257,6 +354,9 @@ fn main() {
             let _ = s.write_all(b"refused: no length\n");
         } else if &head == b"LOG?" {
             let reply = handle_logs(&mut s, &key);
+            let _ = s.write_all(&reply);
+        } else if &head == b"STAT" {
+            let reply = handle_stats(&mut s, &key);
             let _ = s.write_all(&reply);
         } else {
             let reply = handle(&mut s, head, &key, &mut last);

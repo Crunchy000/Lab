@@ -123,8 +123,18 @@ pub fn update(key: &mut SigningKey, version: u64, target: u32, payload: &[u8]) -
 /// the control task's one-time `nonce`, the process, and the byte to start
 /// from. Its own magic, so it is never an update or a bundle.
 pub fn log_request(key: &mut SigningKey, nonce: &[u8; 16], target: u32, cursor: u64) -> Vec<u8> {
+    request(key, b"LABLOG01", nonce, target, cursor)
+}
+
+/// A tenant's signed request for its processes' state and counters: the
+/// same layout under its own magic, so neither request passes for the other.
+pub fn stats_request(key: &mut SigningKey, nonce: &[u8; 16]) -> Vec<u8> {
+    request(key, b"LABSTA01", nonce, 0, 0)
+}
+
+fn request(key: &mut SigningKey, magic: &[u8; 8], nonce: &[u8; 16], target: u32, cursor: u64) -> Vec<u8> {
     let mut b = Vec::new();
-    b.extend_from_slice(b"LABLOG01");
+    b.extend_from_slice(magic);
     b.extend_from_slice(nonce);
     b.extend_from_slice(&target.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -219,7 +229,19 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[5], b).unwrap_or_else(|e| die(&e.to_string()));
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT"),
+        Some("statreq") if a.len() == 4 => {
+            let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
+            let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
+            let nonce: [u8; 16] = (0..16)
+                .map(|i| a[2].get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                .collect::<Option<Vec<u8>>>()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_else(|| die("the nonce is 32 hex digits"));
+            let b = stats_request(&mut key, &nonce);
+            save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
+            fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT | statreq KEY NONCE_HEX OUT"),
     }
 }
 
