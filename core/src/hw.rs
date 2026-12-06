@@ -991,6 +991,12 @@ impl Bus {
         Bus { _private: () }
     }
 
+    /// What the guest's glue (`guest/vol.rs`, `guest/entropy.rs`) asks for;
+    /// in the unit tests it is the same model machine.
+    pub unsafe fn guest() -> Bus {
+        Bus { _private: () }
+    }
+
     pub fn r32(&mut self, a: u64) -> u32 {
         crate::device::r32(a)
     }

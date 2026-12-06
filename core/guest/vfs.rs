@@ -89,9 +89,17 @@ struct Base {
     dirs: BTreeSet<String>,
 }
 
+#[cfg(not(test))]
 fn archive() -> &'static [u8] {
     // SAFETY: QEMU's loader (or zeroed RAM) backs this range; the core only reads it.
     unsafe { core::slice::from_raw_parts(BASE_ADDR as *const u8, BASE_MAX) }
+}
+
+/// In the unit tests (`../unit`, the only build with `cfg(test)`), the
+/// archive the test staged in its model of the machine.
+#[cfg(test)]
+fn archive() -> &'static [u8] {
+    crate::device::base()
 }
 
 fn octal(b: &[u8]) -> usize {
@@ -212,14 +220,16 @@ impl Vfs {
         self.base.dirs.contains(path).then_some(Stat { dir: true, size: 0 })
     }
 
-    /// Up to `len` bytes of the file at offset `off`.
     /// Up to `len` bytes of the file at offset `off` (verified: exactly
     /// `[off, off + len)` cut at the end, whatever `off` and `len` are).
+    /// `None` unless `path` names a file now: a descriptor follows its name,
+    /// so a base file deleted since, or whose name is now a directory, is
+    /// not read through it.
     pub fn read(&self, path: &str, off: u64, len: usize) -> Option<Vec<u8>> {
         if let Some(&id) = self.over.get(path) {
             return self.store.read(id, off, len);
         }
-        if self.is_gone(path) {
+        if self.is_gone(path) || self.odirs.contains(path) {
             return None;
         }
         let data = self.base_bytes(path)?;
@@ -282,6 +292,16 @@ impl Vfs {
     fn copy_up(&mut self, path: &str) -> Result<(), i64> {
         if self.over.contains_key(path) {
             return Ok(());
+        }
+        // Only a base file that is there now. A write or truncate through a
+        // descriptor follows its name, and the name may have been deleted
+        // or renamed away since it was opened (or be a directory now): that
+        // does not bring the base file back. (It used to, with its original
+        // bytes; an overlay file in the same place was already refused.)
+        match self.stat(path) {
+            Some(Stat { dir: false, .. }) => {}
+            Some(_) => return Err(EISDIR),
+            None => return Err(ENOENT),
         }
         let data = self.base_bytes(path).ok_or(ENOENT)?;
         let id = self.store.create(data)?;

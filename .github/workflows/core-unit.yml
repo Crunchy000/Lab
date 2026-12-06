@@ -41,7 +41,8 @@ jobs:
         run: cargo test --lib
 
   coverage:
-    # Lines of core/src the host tests reach, per file, in the job summary.
+    # Lines of core/src, and of the guest glue built there, that the host
+    # tests reach, per file, in the job summary.
     # A report, not a gate: the tests above are what must pass.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -54,7 +55,7 @@ jobs:
         run: |
           ./coverage.sh --json coverage.json > coverage.md
           cat coverage.md
-          { echo "### Lines of core/src reached by the host unit tests"; echo; cat coverage.md; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Lines of core/src and of the glue reached by the host unit tests"; echo; cat coverage.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: core-unit-coverage
@@ -78,8 +79,11 @@ jobs:
 
   nightly:
     # The tests too slow for every pull request, and the planted bugs: each
-    # bug of core/tests/mutants.py (the list Verus must reject) is planted in
-    # turn and some unit test must fail.
+    # bug of core/tests/mutants.py (the list Verus must reject), and of
+    # unit/mutants.py's own lists (trusted code, unstated promises, the
+    # glue), is planted in turn and some unit test must fail. A run that
+    # takes memory without end is stopped (unit/mutants.py, MEMORY), so a
+    # bug cannot take the runner down with it.
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -34,6 +34,10 @@
 //! * and sends each device the requests its section allows (§5.2.6,
 //!   §5.1.6.2, §5.1.6.3, §5.4.6.1).
 //!
+//! It is also the machine under the guest's glue that builds here
+//! (`guest/vol.rs`, `entropy.rs`, `phy.rs`, `vfs.rs`): the same devices, and
+//! the window where QEMU's loader puts the base archive (`load_base`).
+//!
 //! A test can also make a device misbehave: offer other features or refuse
 //! them, offer small queues, take its time to reset, answer with any status
 //! or any length, hold requests and finish them in any order, or write the
@@ -41,7 +45,7 @@
 
 use crate::machine::Bytes;
 use crate::support::Rng;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
@@ -202,6 +206,8 @@ pub struct Blk {
     pub status: Option<u8>,
     /// Every request, in the order the device took them.
     pub requests: Vec<BlkReq>,
+    /// Every write the device did to the disk, in order: (sector, bytes).
+    pub written: Vec<(u64, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,7 +336,7 @@ pub fn blk(capacity: u64) -> Dev {
     config.extend(254u32.to_le_bytes()); // seg_max
     config.extend([0; 4]); // geometry
     config.extend(512u32.to_le_bytes()); // blk_size
-    dev(BLK, BLK_OFFERS, 1, config, Kind::Blk(Blk { disk: Bytes::default(), capacity, status: None, requests: Vec::new() }))
+    dev(BLK, BLK_OFFERS, 1, config, Kind::Blk(Blk { disk: Bytes::default(), capacity, status: None, requests: Vec::new(), written: Vec::new() }))
 }
 
 /// A virtio-net device with address `mac` and its link up (§5.1).
@@ -476,6 +482,8 @@ struct Machine {
     wrote_at: u64,
     wmb_at: u64,
     rmb_at: u64,
+    /// The window where QEMU's loader puts the base archive (`load_base`).
+    base: &'static [u8],
 }
 
 impl Machine {
@@ -490,6 +498,7 @@ impl Machine {
             wrote_at: 0,
             wmb_at: 0,
             rmb_at: 0,
+            base: &[],
         }
     }
 }
@@ -591,6 +600,40 @@ pub fn finish(slot: usize, q: usize, i: usize) {
         let (head, len) = m.slots[slot].as_mut().unwrap().queues[q].taken.remove(i);
         m.complete(slot, q, head, len);
     });
+}
+
+thread_local! {
+    /// This test thread's loader window and how much of it the last image
+    /// filled: `BASE_MAX` bytes, made zeroed the first time an image is
+    /// loaded and kept for the thread's later machines, which a random test
+    /// makes by the hundred (a new window for each took 1.3 GB a run).
+    static WINDOW: Cell<Option<(*mut u8, usize)>> = const { Cell::new(None) };
+}
+
+/// QEMU's loader puts `image` in the window where the core finds its base
+/// archive (`guest/vfs.rs`, `BASE_ADDR`), and the rest of the window reads
+/// as zeros, as RAM does. The window is the same memory at each load, as
+/// on the machine: the core reads it through `base` each time, and holds
+/// no slice of it across a load.
+pub fn load_base(image: &[u8]) {
+    let max = crate::vfs::BASE_MAX;
+    assert!(image.len() <= max, "the base window holds {max} bytes");
+    let (at, filled) = WINDOW.with(|w| w.get()).unwrap_or_else(|| (Box::leak(vec![0u8; max].into_boxed_slice()).as_mut_ptr(), 0));
+    // SAFETY: `at` is `max` bytes this thread leaked for the window, and
+    // both lengths are at most `max`.
+    let window: &'static [u8] = unsafe {
+        core::ptr::write_bytes(at, 0, filled);
+        core::ptr::copy_nonoverlapping(image.as_ptr(), at, image.len());
+        core::slice::from_raw_parts(at, max)
+    };
+    WINDOW.with(|w| w.set(Some((at, image.len()))));
+    with_m(|m| m.base = window);
+}
+
+/// The base archive window, as the core reads it (empty: nothing staged,
+/// which the core reads as an empty archive, as it does zeroed RAM).
+pub fn base() -> &'static [u8] {
+    with_m(|m| m.base)
 }
 
 /// A frame arrives for the network device in `slot`; it goes into the next
@@ -1397,6 +1440,7 @@ impl Machine {
                         (None, T_OUT) if read_only => (Vec::new(), S_IOERR),
                         (None, T_OUT) if fits => {
                             b.disk.write(at, &data[16..]);
+                            b.written.push((sector, data[16..].to_vec()));
                             (Vec::new(), S_OK)
                         }
                         (None, T_IN | T_OUT) => (Vec::new(), S_IOERR),

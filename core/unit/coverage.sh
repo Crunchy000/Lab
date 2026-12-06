@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Which lines of the core's own sources (../src) do the host tests execute?
-# Builds the unit tests with LLVM source coverage, runs them, and prints the
-# lines reached per source file. Ghost code is erased before the compiler
-# counts anything, so only lines that end up in the core are counted.
+# Which lines of the core's own sources (../src), and of the guest's glue
+# that builds here (../guest/vol.rs, entropy.rs, phy.rs, vfs.rs), do the
+# host tests execute? Builds the unit tests with LLVM source coverage, runs
+# them, and prints the lines reached per source file. Ghost code is erased
+# before the compiler counts anything, so only lines that end up in the core
+# are counted.
 #
 #   unit/coverage.sh               the table, as Markdown
 #   unit/coverage.sh --lines       also every line no test reaches
@@ -81,6 +83,7 @@ python3 - "$core" "$lines" "$json" "${suites[@]}" <<'PY'
 import json, os, re, sys
 core, show_lines, json_out, suites = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4:]
 src = os.path.join(core, "src") + os.sep
+glue = {os.path.join(core, "guest", f) for f in ("entropy.rs", "phy.rs", "vfs.rs", "vol.rs")}
 # file -> line -> [reached by some test, the source line]
 files = {}
 for suite in suites:
@@ -88,7 +91,7 @@ for suite in suites:
     for row in open(suite, errors="replace"):
         if row.startswith("/") and row.rstrip().endswith(":"):
             path = os.path.normpath(row.rstrip()[:-1])
-            name = path[len(core) + 1:] if path.startswith(src) else None
+            name = path[len(core) + 1:] if path.startswith(src) or path in glue else None
             continue
         m = re.match(r" *(\d+)\| *([0-9.]+[kMGTEPZY]?)\|(.*)", row)
         if name and m:
@@ -98,18 +101,22 @@ if not files:
     sys.exit("no line of ../src was counted: has llvm-cov's output changed?")
 print("| File | Lines reached | of | |")
 print("|---|---:|---:|---:|")
-total = [0, 0]
 report = {}
-for name in sorted(files):
-    hit = sum(1 for reached, _ in files[name].values() if reached)
-    n = len(files[name])
-    total[0] += hit
-    total[1] += n
-    report[name] = {"reached": hit, "lines": n, "missed": sorted(k for k, (reached, _) in files[name].items() if not reached)}
-    print(f"| {name} | {hit} | {n} | {100 * hit / n:.1f}% |")
-print(f"| **All** | {total[0]} | {total[1]} | {100 * total[0] / total[1]:.1f}% |")
+totals = {}
+for part, label in (("src/", "**All of src**"), ("guest/", "**All of the glue**")):
+    total = totals.setdefault(part, [0, 0])
+    for name in sorted(f for f in files if f.startswith(part)):
+        hit = sum(1 for reached, _ in files[name].values() if reached)
+        n = len(files[name])
+        total[0] += hit
+        total[1] += n
+        report[name] = {"reached": hit, "lines": n, "missed": sorted(k for k, (reached, _) in files[name].items() if not reached)}
+        print(f"| {name} | {hit} | {n} | {100 * hit / n:.1f}% |")
+    if total[1]:
+        print(f"| {label} | {total[0]} | {total[1]} | {100 * total[0] / total[1]:.1f}% |")
 if json_out:
-    json.dump({"reached": total[0], "lines": total[1], "files": report}, open(json_out, "w"), indent=1)
+    s, g = totals["src/"], totals["guest/"]
+    json.dump({"reached": s[0], "lines": s[1], "glue": {"reached": g[0], "lines": g[1]}, "files": report}, open(json_out, "w"), indent=1)
 if show_lines:
     print("\nLines no test reaches:\n")
     for name in sorted(files):

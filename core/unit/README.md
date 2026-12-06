@@ -2,12 +2,14 @@
 
 Ordinary `cargo test` tests of the modules in `../src`, compiled for the host
 exactly as the guest compiles them (plain rustc, ghost code erased), with no
-QEMU and no Verus. The whole suite runs in about a second.
+QEMU and no Verus, and of four files of the unverified glue in `../guest`
+that build here unchanged (volumes, entropy, network buffers, the file
+system view). The whole suite runs in about a second.
 
     cd core/unit
     cargo test                    # every test
     cargo test -- --ignored       # the slow ones (nightly in CI)
-    ./coverage.sh                 # lines of ../src the host tests reach, per file
+    ./coverage.sh                 # lines of ../src and of that glue the host tests reach, per file
     ./coverage.sh --lines         # ... and every line no test reaches
     ./mutants.py                  # do the tests catch the bugs planted for the proofs?
     ./mutants.py --list           # planted bugs per file, and which files have tests
@@ -120,6 +122,16 @@ other features or refuse them, take its time to reset, finish requests in
 any order or at any time, report any length or status, or write the used
 ring itself.
 
+The glue that builds here runs on the same machine, and asks it for a few
+things more. `src/arch.rs` is the guest's clock and console: the clock
+moves only when it is read, and the devices act at each reading, as QEMU's
+devices run beside a core that spins on the clock while it waits for them;
+the console keeps every line the core prints, so a test can say what the
+core told the operator. `device::load_base` puts a tar archive where QEMU's
+loader puts the base file system. The block device keeps a journal of
+every write it did, so a test can stop the machine after any write of a
+save, or part way through one, and start it again on what is left.
+
 ### Frames from the standards
 
 What comes off the network is checked against frames written from the
@@ -152,9 +164,17 @@ Coverage shows which lines ran, not whether anything looked at the result. So
 the tests are also run against the bugs `../tests/mutants.py` plants for the
 proofs: each bug is a one-line change to the sources, planted in a copy, and
 some unit test must fail. `./mutants.py` does this for every module that has
-tests here; a bug that survives fails the run unless it is listed in the
-script with the reason no test can see it (today: three that change only the
-text of a spec, so the compiled core is the same).
+tests here. A bug that makes a test run on without end, or take memory without
+end, is caught too: the run is stopped once it has taken twenty times as long
+as a run with no bug planted (and at least two minutes), or held twice the
+memory (and at least 4 GiB). (One bug in the path normaliser loops, growing a
+path forever; the first nightly run, before this check, lost its machine part
+way through the list, most likely to it.) A bug that survives fails the run
+unless it is listed in the script with the reason no test can see it (today:
+four that change only what the proofs see, so the compiled core is the same,
+and one in the glue that another guard makes harmless: a save that wrote its
+header first would still go to the half without the newest copy, and a torn
+copy would still fail its digest).
 
 Trusted code has no bugs in that list, because Verus could not reject them.
 `./mutants.py` keeps its own list for it (`TRUSTED`: the copy inside one
@@ -163,7 +183,10 @@ the virtio registers) and plants those the same way: for that code these
 tests are the only check there is. A third list, `UNSTATED`, holds bugs in
 verified code that the proofs let through because no `ensures` says what
 they break: a block driver that reports IOERR as UNSUPP, or never tells the
-device of a request, verifies.
+device of a request, verifies. A fourth, `GLUE`, holds bugs in the glue
+that builds here: a save over the half holding the newest copy, entropy
+bytes handed to two callers, a receive buffer never posted again, a
+deleted file that comes back.
 
 ## What checks what
 
@@ -196,11 +219,17 @@ work still to do.
 | `volume.rs` | where each persistent volume lies on the disk | none | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `hw.rs` (trusted) | device memory and registers | none | yes, against `src/device.rs` |
+| `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
+| `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
+| `../guest/phy.rs` (glue) | the network device's receive and transmit buffers, and the idle core's interrupt | none | yes, against `src/device.rs` |
+| `../guest/vfs.rs` (glue) | the file system a process sees: the base archive, the overlay, which secrets, `/data` snapshots | none | yes |
 
-The glue in `../guest` (system calls, sockets, the file system view, the
-allocator) is unverified and does not build for the host; it is tested in
-QEMU (`../guest/*.sh`) and by the system-call fuzzer. `../ASSURANCE.md` lists
-those tests and what each shows.
+The rest of the glue in `../guest` (system calls, sockets, the network
+stack, the scheduler, the allocator) is unverified and does not build for
+the host; it is tested in QEMU (`../guest/*.sh`) and by the system-call
+fuzzer. `../ASSURANCE.md` lists those tests and what each shows. The four
+files above build here because they ask the machine only for its devices,
+a clock, a console and the base archive, which this crate plays.
 
 ## In CI
 
