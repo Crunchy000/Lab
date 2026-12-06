@@ -25,6 +25,9 @@
 # loads, crashes three times, and the core puts v2 back on its own; b is
 # never disturbed; a's log says what happened; a later good update loads.
 #
+# And metrics: a signed request gets the state and counters of tenant 1's
+# processes only (up, restarts, rollbacks, CPU, memory), as Prometheus text.
+#
 # And logs: a request signed by the tenant's key over the control task's
 # nonce reads workload a's log (its v1 and v2 output and the core's line
 # about the new program), then only what is new; another tenant's process
@@ -179,17 +182,18 @@ def recv_all(s):
         if not c: return out
         out += c
 
-def log_req(target, cursor, key="tenant.key", replay=None):
+def log_req(target, cursor, key="tenant.key", replay=None, kind=b"LOG?", sign="logreq"):
     """Ask for process target's log; returns (answer line, text, the request sent)."""
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
-    s.sendall(b"LOG?")
+    s.sendall(kind)
     nonce = b""
     while len(nonce) < 16:
         c = s.recv(16 - len(nonce))
         if not c: raise SystemExit("FAIL  no nonce")
         nonce += c
     if replay is None:
-        subprocess.run([tool, "logreq", f"{d}/{key}", nonce.hex(), str(target), str(cursor), f"{d}/req"], check=True)
+        args = [str(target), str(cursor)] if sign == "logreq" else []
+        subprocess.run([tool, sign, f"{d}/{key}", nonce.hex(), *args, f"{d}/req"], check=True)
         req = open(f"{d}/req", "rb").read()
     else:
         req = replay
@@ -250,6 +254,30 @@ n1 = ticks("job v1 (a): tick")
 while ticks("job v1 (a): tick") < n1 + 2 and time.time() < end:
     time.sleep(0.5)
 need(ticks("job v1 (a): tick") >= n1 + 2, "and it runs")
+
+# Metrics and health.
+head, text, _ = log_req(0, 0, kind=b"STAT", sign="statreq")
+need(head == "ok", f"tenant-signed metrics request: {head}", text)
+m = {}
+for l in text.splitlines():
+    if l and not l.startswith("#"):
+        k, v = l.rsplit(" ", 1)
+        m[k] = float(v)
+procs = sorted({k.split('"')[1] for k in m})
+need(procs == ["0", "1"], f"metrics for tenant 1's processes only: {procs}", text)
+need(m['lab_process_up{process="0"}'] == 1 and m['lab_process_up{process="1"}'] == 1, "both are up")
+need(m['lab_process_rollbacks_total{process="1"}'] == 1 and m['lab_process_rollbacks_total{process="0"}'] == 0, "a's one rollback is counted")
+r1 = m['lab_process_restarts_total{process="1"}']
+need(r1 >= 3, f"and its restarts: {r1:.0f}")
+need(m['lab_process_memory_bytes{process="1"}'] == 64 << 20, "its memory is 64 MiB")
+need(0 < m['lab_process_uptime_seconds{process="1"}'] < 60 and m['lab_process_uptime_seconds{process="0"}'] > m['lab_process_uptime_seconds{process="1"}'],
+     "its uptime is since its last start; the control task's is longer")
+need(m['lab_process_cpu_seconds_total{process="0"}'] > 0 and m['lab_process_heap_used_bytes{process="0"}'] > 0 and m['lab_process_log_bytes_total{process="1"}'] > 0,
+     "CPU, heap and log counters are live")
+head, _, _ = log_req(0, 0, key="other.key", kind=b"STAT", sign="statreq")
+need(head == "refused: bad signature", f"metrics request signed by another key: {head}")
+head, _, _ = log_req(1, 0, kind=b"STAT", sign="logreq")
+need(head == "refused: malformed or stale", f"a signed log request is not a metrics request: {head}")
 assert "FAIL" not in serial(), "the core reported a failure"
 PY
 echo "ok    per-tenant control: only the tenant's own key's updates load, and only into that tenant's own processes"
