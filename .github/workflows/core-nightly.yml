@@ -263,6 +263,12 @@ jobs:
       - name: 300 connections at once on one process
         if: ${{ !cancelled() }}
         run: guest/conns.sh
+      - name: A burst of connections larger than the backlog waits for it; none is refused
+        if: ${{ !cancelled() }}
+        run: guest/burst.sh
+      - name: The same burst on four cores, where more than 256 messages wait for netd at once; every answer whole
+        if: ${{ !cancelled() }}
+        run: QEMU_SMP=4 guest/burst.sh
       - name: A persistent volume survives crashes and reboots; a corrupt copy falls back
         if: ${{ !cancelled() }}
         run: guest/persist.sh
