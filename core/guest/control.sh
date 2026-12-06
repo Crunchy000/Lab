@@ -21,6 +21,10 @@
 #     refuses it (ENOEXEC)
 #   * an older version (rollback): refused by the control task
 #
+# And rollback: a correctly signed program that panics at start (job-bad)
+# loads, crashes three times, and the core puts v2 back on its own; b is
+# never disturbed; a's log says what happened; a later good update loads.
+#
 # And logs: a request signed by the tenant's key over the control task's
 # nonce reads workload a's log (its v1 and v2 output and the core's line
 # about the new program), then only what is new; another tenant's process
@@ -63,6 +67,8 @@ $tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/self.upd" --target 0 --versio
 $tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/netd.upd" --target 3 --version 5
 $tool update "$tmp/tenant.key" "$tmp/outside.elf" "$tmp/outside.upd" --target 1 --version 6
 $tool update "$tmp/tenant.key" "$bin/job-v1" "$tmp/rollback.upd" --target 1 --version 1
+$tool update "$tmp/tenant.key" "$bin/job-bad" "$tmp/bad.upd" --target 1 --version 7
+$tool update "$tmp/tenant.key" "$bin/job-v1" "$tmp/v8.upd" --target 1 --version 8
 
 port="${CONTROL_PORT:-$((20000 + RANDOM % 20000))}"
 log="$tmp/serial.log"
@@ -218,6 +224,32 @@ head, _, _ = log_req(1, 0, key="other.key")
 need(head == "refused: bad signature", f"signed by another key: {head}")
 head, _, _ = log_req(1, 0, replay=req)
 need(head == "refused: malformed or stale", f"a replayed request: {head}")
+assert "FAIL" not in serial(), "the core reported a failure"
+
+# Deploy rollback.
+need("process 1's previous program stays in its slot" in serial(), "the core kept a's v1 beside v2 when v2 was loaded")
+a_v2, b_v1 = ticks("job v2 (a): tick"), ticks("job v1 (b): tick")
+expect("bad.upd", "ok: version 7 loaded into process 1", "a correctly signed release that panics at start")
+wait_for("rolled back to the previous program", 60)
+need(ticks("job bad (a): starting") == 3, "the bad release ran three times, then the core rolled back")
+wait_for("job v2 (a): tick 2", 30)
+end = time.time() + 30
+while ticks("job v2 (a): tick") < a_v2 + 3 and time.time() < end:
+    time.sleep(0.5)
+need(ticks("job v2 (a): tick") >= a_v2 + 3, "a runs v2 again, on its own")
+time.sleep(1.5)
+need(ticks("job bad (a): starting") == 3, "and the bad release did not come back")
+need(ticks("job v1 (b): tick") > b_v1 and "restarting" not in "".join(l for l in serial().splitlines() if "process 2" in l or "app[2]" in l),
+     "b (another tenant) ran on throughout")
+head, text, _ = log_req(1, nxt)
+need("rolled back to the previous program" in text and "job bad (a): this release is broken" in text,
+     "a's log says why: the bad release's panic and the rollback", text)
+expect("v8.upd", "ok: version 8 loaded into process 1", "a good release after the rollback")
+end = time.time() + 30
+n1 = ticks("job v1 (a): tick")
+while ticks("job v1 (a): tick") < n1 + 2 and time.time() < end:
+    time.sleep(0.5)
+need(ticks("job v1 (a): tick") >= n1 + 2, "and it runs")
 assert "FAIL" not in serial(), "the core reported a failure"
 PY
 echo "ok    per-tenant control: only the tenant's own key's updates load, and only into that tenant's own processes"

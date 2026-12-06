@@ -148,6 +148,13 @@ const WATCHDOG_US: u64 = 3_000_000;
 /// `backoff=off` on a command line restarts that process at once, always.
 const QUICK_US: u64 = 2_000_000;
 
+/// Deploy rollback. A program a control task loads is on trial: if it ends
+/// (crash, panic, hang) within `TRIAL_US` of its start `TRIAL_CRASHES` times
+/// in a row, the core puts the previous program back. A run that lasts
+/// longer ends the trial.
+const TRIAL_US: u64 = 10_000_000;
+const TRIAL_CRASHES: u32 = 3;
+
 /// CPU caps. `tenant_cpu=<percent>` on a tenant's command lines (the
 /// smallest wins) caps the CPU time its processes' threads use at EL0, all
 /// together, in percent of one core (so 50 is half a core, 200 two cores).
@@ -1202,6 +1209,15 @@ struct Process {
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
     heap_wait: bool,
+    /// The program it ran before the last LOAD, still in its image slot
+    /// beside the current one (`Core::load`), for a rollback.
+    prev_image: Option<Image>,
+    /// The current program came by LOAD and has not yet run for
+    /// `TRIAL_US`; and how often it has ended sooner, in a row.
+    trial: bool,
+    trial_crashes: u32,
+    /// Rollbacks since boot.
+    rollbacks: u64,
     /// CPU time at EL0 since boot, over all its runs (µs).
     cpu_total_us: u64,
     /// When its current run started (µs since boot; 0: a new image, so the
@@ -1504,8 +1520,34 @@ impl Core {
         let now = arch::now_us();
         let quick = p.run_start != 0 && now.saturating_sub(p.run_start) < QUICK_US;
         p.streak = if quick { p.streak.saturating_add(1) } else { 1 };
+        // A program on trial (it came by LOAD): count the runs that end
+        // early, and go back to the previous program after too many.
+        let mut rolled_back = false;
+        if p.trial && p.run_start != 0 {
+            if now.saturating_sub(p.run_start) < TRIAL_US {
+                p.trial_crashes = p.trial_crashes.saturating_add(1);
+            } else {
+                p.trial = false;
+            }
+            if p.trial && p.trial_crashes >= TRIAL_CRASHES {
+                p.trial = false;
+                if let Some(mut old) = p.prev_image.take() {
+                    // The envelope stays with the process, whichever program runs.
+                    old.grant = p.image.grant.take();
+                    p.image = old;
+                    p.rollbacks = p.rollbacks.saturating_add(1);
+                    p.streak = 0;
+                    rolled_back = true;
+                }
+            }
+        }
         let wait = if p.no_backoff { 0 } else { backoff_us(p.streak) };
-        if wait == 0 {
+        if rolled_back {
+            println!(
+                "core: {tag} {why}; its new program ended early {TRIAL_CRASHES} times in a row: rolled back to the previous program (restart #{})",
+                p.restarts
+            );
+        } else if wait == 0 {
             println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
         } else {
             println!(
@@ -1517,7 +1559,9 @@ impl Core {
         }
         proc_log(k, b"[core] ");
         proc_log(k, why.as_bytes());
-        if wait == 0 {
+        if rolled_back {
+            proc_log(k, b"; the new program ended early 3 times in a row: rolled back to the previous program\n");
+        } else if wait == 0 {
             proc_log(k, b"; restarting it\n");
         } else {
             proc_log(k, format!("; crash loop: restarting it in {} ms\n", wait / 1000).as_bytes());
@@ -1938,10 +1982,36 @@ impl Core {
                 return err(ENOEXEC);
             }
         };
-        // The slot is `tgt`'s alone (verified), and no EL0 task maps it.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
-        let img: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, bytes.len()) };
+        // The slot is `tgt`'s alone (verified), and no EL0 task maps it. It
+        // holds the running program; the new one goes beside it if there
+        // is room (after it, else before it), so the old one can come back
+        // (`restart`). Whatever was kept from an earlier LOAD is given up
+        // first: the new program may land on it.
         let n = bytes.len();
+        let (cur_off, cur_len) = match self.procs.get_mut(tgt) {
+            Some(p) => {
+                p.prev_image = None;
+                // What a load reads of the running program: its segments'
+                // bytes (a staged image's slice is its whole slot).
+                let used = p.image.segs.iter().map(|sg| sg.off.saturating_add(sg.filesz)).max().unwrap_or(0);
+                ((p.image.img.as_ptr() as usize).saturating_sub(base), used.min(p.image.img.len()))
+            }
+            None => return err(EPERM),
+        };
+        let after = cur_off.saturating_add(cur_len).saturating_add(4095) & !4095;
+        let (off, keep) = if after <= APP_IMAGE_MAX && n <= APP_IMAGE_MAX.saturating_sub(after) {
+            (after, true)
+        } else if n <= cur_off {
+            (0, true)
+        } else {
+            (0, false)
+        };
+        if off > APP_IMAGE_MAX || n > APP_IMAGE_MAX.saturating_sub(off) {
+            return err(E2BIG); // never: `n <= APP_IMAGE_MAX`, and `off` was chosen to fit
+        }
+        let at = base.saturating_add(off);
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, n) };
+        let img: &'static [u8] = unsafe { core::slice::from_raw_parts(at as *const u8, n) };
         drop(bytes);
         // The target keeps its envelope: a signed manifest's grant stays.
         let grant = self.procs.get_mut(tgt).and_then(|p| p.image.grant.take());
@@ -1959,10 +2029,18 @@ impl Core {
         let quiet = self.threads.quiet(tgt as u8);
         let Core { net, procs, chunks, .. } = self;
         let Some(p) = procs.get_mut(tgt) else { return err(EPERM) };
-        p.image = image;
+        let old = core::mem::replace(&mut p.image, image);
+        p.prev_image = keep.then_some(old);
+        p.trial = keep;
+        p.trial_crashes = 0;
         p.streak = 0;
         p.run_start = 0;
         println!("ok    control: process {k} (tenant {tenant}'s control task) loaded a {n}-byte program into process {tgt}; it restarts with it, in the envelope boot gave it");
+        if keep {
+            println!("ok    control: process {tgt}'s previous program stays in its slot: the core rolls back to it if the new one ends early {TRIAL_CRASHES} times in a row");
+        } else {
+            println!("core: process {tgt}'s image slot has no room to keep its previous program beside the new one: no rollback for this update");
+        }
         if quiet {
             // (Otherwise `restart` logs why, when its last thread is off.)
             proc_log(tgt, b"[core] ");
@@ -2201,6 +2279,10 @@ extern "C" fn guest_main() -> ! {
             served: 0,
             done: false,
             heap_wait: false,
+            prev_image: None,
+            trial: false,
+            trial_crashes: 0,
+            rollbacks: 0,
             cpu_total_us: 0,
             run_start: 0,
             streak: 0,

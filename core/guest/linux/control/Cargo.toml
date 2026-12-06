@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# A tenant's control task (src/main.rs) and two small workloads it loads
-# (src/bin/job-v1.rs, job-v2.rs). See guest/control.sh.
+# A tenant's control task (src/main.rs) and three small workloads it loads
+# (src/bin/job-v1.rs, job-v2.rs, and job-bad.rs, which panics at start).
+# See guest/control.sh.
 
 [workspace]
 
