@@ -27,9 +27,11 @@
 //!   whether a mapping with no access at all can move;
 //! * what `brk` does once the program has taken write access from its own
 //!   heap;
-//! * what a process of more than one unit gets when it unmaps, moves or
-//!   re-protects its own stack and the guards around it (a one-unit process
-//!   is refused; a larger one is not, and can only hurt itself).
+//! * what a process of more than one unit gets when it unmaps or moves its
+//!   own stack, or unmaps or maps (with `mprotect`) the guard pages around
+//!   it. A one-unit process is refused each of these, which is tested; a
+//!   larger one is not, and can only hurt itself. (Either may change the
+//!   permission of its stack, as on Linux.)
 
 use std::collections::{BTreeMap, BTreeSet};
 
