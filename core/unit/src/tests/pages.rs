@@ -6,8 +6,9 @@
 //! target `files` reaches it through the store.
 //!
 //! Added here: the type itself against a plain vector, at and around the
-//! piece boundaries; that a file cut short and grown again reads as zeros
-//! where it was cut; and the pieces kept in a process's own memory (the
+//! piece boundaries and the edges of the leaves its list of pieces is kept
+//! in; that a file cut short and grown again reads as zeros where it was
+//! cut; and the pieces kept in a process's own memory (the
 //! scratch disk, `Backing`): they are touched only while that process's
 //! address space is the active one, every block is given back exactly once,
 //! and whatever the process writes over them changes bytes and nothing else.
@@ -124,8 +125,8 @@ fn a_file_cut_short_and_grown_with_holes_reads_zeros_where_it_was_cut() {
 }
 
 /// A file longer than a test should fill, grown and used at its far end:
-/// length alone costs an entry in the list of pieces for every 4 KiB (a
-/// quarter of a million of them here), and no bytes.
+/// length alone costs a slot in the list of pieces for every `LEAF_BYTES`
+/// (512 of them here), and no bytes.
 #[test]
 fn a_very_long_file_of_holes_is_cheap() {
     let n: usize = 1 << 30;
@@ -485,6 +486,167 @@ mod in_the_processes_own_memory {
             assert_eq!(contents(&p), model);
             drop(p);
             assert_eq!(with(|m| (m.held(), m.bad_free)), (0, false));
+        });
+    }
+}
+
+// --------------------------------------------------- the list of pieces --
+
+/// The list of a file's pieces is kept in leaves, one for each
+/// `LEAF_BYTES` of the file and made only where something is written, so
+/// that no step of growing or writing a file asks the heap for more than a
+/// leaf and a piece, however long the file is. As one block per file the
+/// list was 1.5 MiB for a file over 128 MiB: more than a reserve segment of
+/// the core's heap, so a process with a large scratch disk stopped the
+/// machine by growing files of holes (`guest/hostile.sh`). Nothing a caller
+/// sees may depend on where a leaf ends, and that is what these check: the
+/// files here are holes with a few bytes written on, next to and a piece
+/// away from the first two edges.
+mod across_the_edges_of_the_list_of_pieces {
+    use crate::pages::{Pages, LEAF_BYTES, PIECE};
+    use crate::support::{cases, Rng};
+
+    /// Places on, next to and a piece away from each leaf edge below `len`,
+    /// and at the start and the end.
+    fn spots(len: usize) -> Vec<usize> {
+        let mut at = vec![0, 1, PIECE];
+        for edge in (LEAF_BYTES..=len + PIECE).step_by(LEAF_BYTES) {
+            for back in [PIECE + 1, PIECE, PIECE - 1, 2, 1] {
+                at.push(edge - back);
+            }
+            for on in [0, 1, 2, PIECE - 1, PIECE, PIECE + 1] {
+                at.push(edge + on);
+            }
+        }
+        for back in [PIECE + 1, PIECE, 2, 1] {
+            at.push(len.saturating_sub(back));
+        }
+        at.retain(|&i| i < len);
+        at.sort();
+        at.dedup();
+        at
+    }
+
+    /// The byte a test keeps at place `i`: never zero, different next door.
+    fn mark(i: usize) -> u8 {
+        (i % 251) as u8 + 1
+    }
+
+    #[test]
+    fn a_byte_is_kept_on_each_side_of_a_leaf_edge_and_nowhere_else() {
+        let len = 2 * LEAF_BYTES + 3 * PIECE;
+        let mut p = Pages::new();
+        p.grow(len);
+        for edge in [LEAF_BYTES, 2 * LEAF_BYTES] {
+            p.set(edge - 1, 0xa1);
+            p.set(edge, 0xb2);
+        }
+        for i in spots(len) {
+            let want = match i {
+                i if i == LEAF_BYTES - 1 || i == 2 * LEAF_BYTES - 1 => 0xa1,
+                i if i == LEAF_BYTES || i == 2 * LEAF_BYTES => 0xb2,
+                _ => 0,
+            };
+            assert_eq!(p.get(i), want, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn it_holds_the_bytes_it_was_given_across_a_leaf_edge() {
+        let mut data = vec![0u8; LEAF_BYTES + 2 * PIECE + 7];
+        for i in spots(data.len()) {
+            data[i] = mark(i);
+        }
+        let p = Pages::from_slice(&data);
+        assert_eq!(p.len(), data.len());
+        for i in spots(data.len()) {
+            assert_eq!(p.get(i), data[i], "byte {i}");
+        }
+    }
+
+    /// Cut on, next to or a piece away from a leaf edge, then grown back:
+    /// what was kept is intact and what was cut off does not come back,
+    /// whether the cut dropped part of a piece, whole pieces or whole
+    /// leaves.
+    #[test]
+    fn a_file_cut_near_a_leaf_edge_and_grown_again_reads_zeros_where_it_was_cut() {
+        let len = 2 * LEAF_BYTES + 3 * PIECE;
+        for cut in [0, 1, PIECE, LEAF_BYTES - PIECE - 1, LEAF_BYTES - 1, LEAF_BYTES, LEAF_BYTES + 1, LEAF_BYTES + PIECE, 2 * LEAF_BYTES - 1, 2 * LEAF_BYTES, 2 * LEAF_BYTES + 1] {
+            let mut p = Pages::new();
+            p.grow(len);
+            for i in spots(len) {
+                p.set(i, mark(i));
+            }
+            p.truncate(cut);
+            assert_eq!(p.len(), cut);
+            p.grow(len);
+            for i in spots(len) {
+                let want = if i < cut { mark(i) } else { 0 };
+                assert_eq!(p.get(i), want, "cut at {cut}: byte {i}");
+            }
+        }
+    }
+
+    /// Bytes pushed one at a time across a leaf edge land where they should.
+    #[test]
+    fn pushing_across_a_leaf_edge_keeps_every_byte() {
+        let mut p = Pages::new();
+        p.grow(LEAF_BYTES - 3);
+        for k in 0..8u8 {
+            p.push(k + 1);
+        }
+        assert_eq!(p.len(), LEAF_BYTES + 5);
+        for k in 0..8usize {
+            assert_eq!(p.get(LEAF_BYTES - 3 + k), k as u8 + 1, "pushed byte {k}");
+        }
+        assert_eq!(p.get(LEAF_BYTES - 4), 0);
+    }
+
+    /// Any mix of calls against a plain vector, with every length and
+    /// place drawn from around the leaf edges.
+    #[test]
+    fn it_agrees_with_a_plain_vector() {
+        let most = 2 * LEAF_BYTES + 3 * PIECE;
+        let edges = [0, PIECE as u64, LEAF_BYTES as u64, 2 * LEAF_BYTES as u64, most as u64];
+        cases(40, |r: &mut Rng| {
+            let mut p = Pages::new();
+            let mut model: Vec<u8> = Vec::new();
+            for step in 0..60 {
+                match r.below(5) {
+                    0 | 1 if !model.is_empty() => {
+                        // A few bytes around one place, zeros among them.
+                        let i = (r.near(&edges) as usize).min(model.len() - 1);
+                        for j in i..(i + 3).min(model.len()) {
+                            let b = if r.chance(1, 3) { 0 } else { mark(j ^ step) };
+                            p.set(j, b);
+                            model[j] = b;
+                        }
+                    }
+                    2 => {
+                        for _ in 0..r.below(6) {
+                            if model.len() < most {
+                                let b = if r.chance(1, 2) { 0 } else { r.u64() as u8 };
+                                p.push(b);
+                                model.push(b);
+                            }
+                        }
+                    }
+                    3 => {
+                        let n = (r.near(&edges) as usize).min(model.len());
+                        p.truncate(n);
+                        model.truncate(n);
+                    }
+                    _ => {
+                        let n = (r.near(&edges) as usize).min(most).max(model.len());
+                        p.grow(n);
+                        model.resize(n, 0);
+                    }
+                }
+                assert_eq!(p.len(), model.len());
+                for i in spots(model.len()) {
+                    assert_eq!(p.get(i), model[i], "step {step}: byte {i} of {}", model.len());
+                }
+            }
         });
     }
 }

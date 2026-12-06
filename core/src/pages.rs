@@ -10,10 +10,22 @@
 //! keeps what one system call can allocate small, which the heap budget
 //! (`heap.rs`) depends on.
 //!
+//! The table that says which piece is where is in pieces too: leaves of at
+//! most `LEAF` entries (12 KiB), each covering 2 MiB of the file, under a
+//! top table with one slot per leaf. A leaf is made, and grows, only when a
+//! piece in it is written, so a file of holes is a top table and nothing
+//! else. However long a file is (up to 1 GiB in a store with a scratch
+//! region), growing it allocates at most the top table (12 KiB) and a write
+//! at most a leaf and the pieces it touches. One flat table per file was
+//! 24 bytes per 4 KiB of length in a single block: 1.5 MiB for a file over
+//! 128 MiB, more than a reserve segment, which let a process with a large
+//! scratch disk stop the machine by growing files of holes
+//! (`guest/hostile.sh`).
+//!
 //! Trusted (`external_body`): the type is plain Rust, specified as the
 //! sequence of bytes it holds (`view`). Each operation is a few lines of
 //! index arithmetic; `fuzz/fuzz_targets/files.rs` compares the store built on
-//! it against a plain model.
+//! it against a plain model, across piece and leaf edges.
 
 #![allow(unused_imports)]
 
@@ -124,6 +136,57 @@ impl Drop for Piece {
     }
 }
 
+/// Pieces per leaf of a file's table: a leaf covers `LEAF * PIECE` bytes
+/// (2 MiB) and is at most `LEAF` entries (12 KiB).
+const LEAF: usize = 512;
+
+/// Bytes of a file one leaf covers (2 MiB).
+pub const LEAF_BYTES: usize = LEAF * PIECE;
+
+/// A leaf: entry `j` is piece `leaf * LEAF + j`; `None`, or past the leaf's
+/// end, is a piece of zeros. As long as its last written piece needs, never
+/// more than `LEAF`.
+type Leaf = Vec<Option<Piece>>;
+
+/// How many pieces hold `n` bytes.
+fn pieces_for(n: usize) -> usize {
+    n / PIECE + if n % PIECE == 0 { 0 } else { 1 }
+}
+
+/// How many leaves hold `pieces` pieces.
+fn leaves_for(pieces: usize) -> usize {
+    pieces / LEAF + if pieces % LEAF == 0 { 0 } else { 1 }
+}
+
+/// Piece `i` of the table `t`, if it is there (not a hole).
+fn piece_at(t: &[Leaf], i: usize) -> Option<&Piece> {
+    t.get(i / LEAF)?.get(i % LEAF)?.as_ref()
+}
+
+/// Piece `i` of the table `t`, if it is there (not a hole), to change.
+fn piece_at_mut(t: &mut [Leaf], i: usize) -> Option<&mut Piece> {
+    t.get_mut(i / LEAF)?.get_mut(i % LEAF)?.as_mut()
+}
+
+/// Piece `i` of the table `t`, made (of zeros) if it was a hole. `None` only
+/// if the table has no slot for its leaf: `i` is past the file's end.
+fn piece_made(t: &mut [Leaf], i: usize) -> Option<&mut Piece> {
+    let leaf = t.get_mut(i / LEAF)?;
+    let j = i % LEAF;
+    if leaf.len() <= j {
+        // To a power of two, at most `LEAF`: a small file keeps a small
+        // table, and no step is over a leaf.
+        let want = j.saturating_add(1).checked_next_power_of_two().unwrap_or(LEAF).min(LEAF);
+        leaf.reserve_exact(want.saturating_sub(leaf.len()));
+        leaf.resize_with(j.saturating_add(1), || None);
+    }
+    let slot = leaf.get_mut(j)?;
+    if slot.is_none() {
+        *slot = Some(Piece::new());
+    }
+    slot.as_mut()
+}
+
 verus! {
 
 /// Bytes per piece.
@@ -131,10 +194,13 @@ pub const PIECE: usize = 4096;
 
 #[verifier::external_body]
 pub struct Pages {
-    /// Piece `i` holds bytes `[i * PIECE, (i + 1) * PIECE)`; `None` is a
-    /// piece of zeros that takes no memory. A present piece is exactly
-    /// `PIECE` long, and its bytes at or past `n` are zero.
-    p: Vec<Option<Piece>>,
+    /// Piece `i` holds bytes `[i * PIECE, (i + 1) * PIECE)` and is entry
+    /// `i % LEAF` of leaf `i / LEAF`; a `None` entry, or one past its leaf's
+    /// end, is a piece of zeros that takes no memory. A present piece is
+    /// exactly `PIECE` long, and its bytes at or past `n` are zero. There
+    /// is one leaf slot per `LEAF` pieces of the length (an empty leaf
+    /// takes no memory either), and no piece at or past the length.
+    p: Vec<Leaf>,
     n: usize,
 }
 
@@ -163,19 +229,20 @@ impl Pages {
         ensures
             r@ == data@,
     {
-        let mut p = Vec::new();
+        let mut p: Vec<Leaf> = Vec::new();
+        p.resize_with(leaves_for(pieces_for(data.len())), Vec::new);
+        let mut i: usize = 0;
         for c in data.chunks(PIECE) {
-            if c.iter().all(|&b| b == 0) {
-                p.push(None);
-            } else {
-                let mut v = Piece::new();
-                for j in 0..c.len().min(PIECE) {
-                    if let Some(s) = c.get(j) {
-                        v.set(j, *s);
+            if !c.iter().all(|&b| b == 0) {
+                if let Some(v) = piece_made(&mut p, i) {
+                    for j in 0..c.len().min(PIECE) {
+                        if let Some(s) = c.get(j) {
+                            v.set(j, *s);
+                        }
                     }
                 }
-                p.push(Some(v));
             }
+            i = i.saturating_add(1);
         }
         Pages { p, n: data.len() }
     }
@@ -195,9 +262,9 @@ impl Pages {
         ensures
             r == self@[i as int],
     {
-        match self.p.get(i / PIECE) {
-            Some(Some(c)) => c.get(i % PIECE),
-            _ => 0,
+        match piece_at(&self.p, i / PIECE) {
+            Some(c) => c.get(i % PIECE),
+            None => 0,
         }
     }
 
@@ -208,14 +275,9 @@ impl Pages {
         ensures
             final(self)@ == old(self)@.update(i as int, b),
     {
-        let Some(slot) = self.p.get_mut(i / PIECE) else { return };
-        if slot.is_none() {
-            if b == 0 {
-                return;
-            }
-            *slot = Some(Piece::new());
-        }
-        if let Some(c) = slot.as_mut() {
+        // A zero into a hole leaves the hole.
+        let c = if b == 0 { piece_at_mut(&mut self.p, i / PIECE) } else { piece_made(&mut self.p, i / PIECE) };
+        if let Some(c) = c {
             c.set(i % PIECE, b);
         }
     }
@@ -226,9 +288,10 @@ impl Pages {
             final(self)@ == old(self)@.push(b),
     {
         let i = self.n;
-        if i % PIECE == 0 {
-            // A new piece: a hole until something non-zero goes in.
-            self.p.push(None);
+        if i % LEAF_BYTES == 0 {
+            // The first byte of a new leaf: empty (all holes) until
+            // something non-zero goes in.
+            self.p.push(Vec::new());
         }
         self.n = self.n.saturating_add(1);
         if b != 0 {
@@ -236,10 +299,11 @@ impl Pages {
         }
     }
 
-    /// Grow to `n` bytes with zeros, a piece at a time: the new pieces are
-    /// holes, so this takes time and memory for the piece table only, not
-    /// for the bytes (a file grown to 1 GiB is a quarter of a million
-    /// entries, not a thousand million pushes).
+    /// Grow to `n` bytes with zeros: the new pieces are holes, and so are
+    /// the new leaves, so this takes time and memory for the top table
+    /// only (a file grown to 1 GiB is 512 empty leaf slots, 12 KiB; not a
+    /// thousand million pushes, and not a quarter of a million entries in
+    /// one block).
     #[verifier::external_body]
     pub fn grow(&mut self, n: usize)
         requires
@@ -253,9 +317,9 @@ impl Pages {
             return;
         }
         // The rest of the last piece is zero already (the type's invariant).
-        let want = n / PIECE + if n % PIECE == 0 { 0 } else { 1 };
+        let want = leaves_for(pieces_for(n));
         while self.p.len() < want {
-            self.p.push(None);
+            self.p.push(Vec::new());
         }
         self.n = n;
     }
@@ -271,9 +335,14 @@ impl Pages {
             return;
         }
         let part = n % PIECE;
-        self.p.truncate(n / PIECE + if part == 0 { 0 } else { 1 });
+        let pieces = pieces_for(n);
+        self.p.truncate(leaves_for(pieces));
+        // In the last leaf kept, the pieces past the end go too.
+        if let Some(leaf) = self.p.last_mut() {
+            leaf.truncate(if pieces % LEAF == 0 { LEAF } else { pieces % LEAF });
+        }
         if part != 0 {
-            if let Some(Some(c)) = self.p.last_mut() {
+            if let Some(c) = piece_at_mut(&mut self.p, pieces.saturating_sub(1)) {
                 c.zero_from(part);
             }
         }

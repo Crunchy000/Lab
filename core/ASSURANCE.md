@@ -55,7 +55,7 @@ The design properties behind the proven claims, in plain words:
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
 | **Persistent volumes.** Each process's region of the disk lies on the disk and shares no sector with another's; the two halves of a region lie inside it and apart, each with room for its header; a header from the disk is believed only if it carries the magic and its own check and its payload fits in its half, so the payload read back is inside that process's region, whatever the disk holds | `src/volume.rs`: `Layout::new`, `region`, `lemma_disjoint`, `half`, `room`, `decode` (the SHA-256 self-check is named, not modelled); 5 mutants |
 | **Disk limits.** A container's writable overlay never holds more than its cap in all (16 MiB unless the core asks for more, and never over 1 GiB; on arm the core sets it to three quarters of the container's heap share, or what `disk=` says, at most 16 MiB, so a full overlay is `ENOSPC` rather than a restart, `guest/heap.sh`, or to its scratch region's size when it has one, `scratch=`), no file is longer than the store's own limit (8 MiB; 1 GiB in a store of more than 16 MiB), and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
-| **Tenant secrets.** A path in the base image under `/secrets/` is visible to a tenant exactly when its next component is that tenant's name, followed by `/` or the end; so two tenants with different names never both see a path inside `/secrets/<name>` (`lemma_secrets_apart`), however the names relate (one a prefix of the other included). The core drops every entry this refuses when it builds a process's view of the base image, so no later lookup, listing, copy-up or `env=` file can reach it (tested, `guest/secrets.sh`) | `src/policy.rs`: `visible`, `visible_spec`, `lemma_secrets_apart` |
+| **Tenant secrets.** A path in the base image under `/secrets/` is visible to a tenant exactly when its next component is that tenant's name, followed by `/` or the end; so two tenants with different names never both see a path inside `/secrets/<name>` (`lemma_secrets_apart`), however the names relate (one a prefix of the other included). The core drops every entry this refuses when it builds a process's view of the base image, so no later lookup, listing, copy-up or `env=` file can reach it (tested, `guest/secrets.sh`). Which tenant a process is comes from its command line; the boot stops rather than put a process in a tenant its command line does not name (unverified `check_tenants` in `guest/core.rs`, tested by the same script) | `src/policy.rs`: `visible`, `visible_spec`, `lemma_secrets_apart` |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 | **Tenant envelopes: LOAD stays inside the caller's tenant.** The gate for a control task's LOAD answers true exactly when the caller is its tenant's control task, the target is a workload (not a control task or `netd`) of the same tenant, the target is not the caller, and the target runs from an image slot no other process uses. So a load never reaches another tenant's process (`lemma_other_tenant_untouchable`, `lemma_load_within_tenant`) and the slot it rewrites is the target's alone (`lemma_slot_exclusive`). The table has no call that changes it after boot. The rest of the target's envelope (region, ports, heap share) lives in the verified chunk, port and heap tables, which LOAD only uses through a restart of the target. **Logs:** the gate for LOGS answers true exactly when the caller is its tenant's control task and the target is a process of the same tenant, so no process reads another tenant's output (`lemma_other_tenant_logs_unreadable`); the ring buffer that holds the bytes is unverified core code | `src/envelope.rs`: `Envelopes::may_load_exec`, `may_load`, `may_read_log_exec`, `may_read_log` |
@@ -100,12 +100,12 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 383 (409 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| verified | 386 (412 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 85 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
 | heap | 159 (157 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
-(Counts as of #90 with the `hostile.sh` fixes; the script prints the current
+(Counts as of #93 with the scratch-disk fixes; the script prints the current
 ones, and only the zero is enforced.)
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -181,7 +181,13 @@ and one for the core:
   a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a time, a raw
   frame 1,514 bytes). Overlay files are stored in 4 KiB pieces
   (`src/pages.rs`), and a piece of zeros takes no memory, so growing a file
-  to 4 MiB in one call allocates a few KiB. The allocator counts every
+  to 4 MiB in one call allocates a few KiB. The table that says which piece
+  is where is in pieces too: leaves of at most 12 KiB, each covering 2 MiB
+  of the file and made only where something is written, under a top table
+  of one slot per leaf, so growing a file to 1 GiB (possible on a scratch
+  disk) allocates 12 KiB. As one block per file the table was 1.5 MiB for a
+  file over 128 MiB, and a process with a 256 MiB scratch disk stopped the
+  machine by growing files of holes (`hostile.sh`). The allocator counts every
   byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
   and the fuzz build stops with a violation if any call goes over 1 MiB.
 * **The calls that need more can be refused.** Three buffers are as large
@@ -200,8 +206,10 @@ and one for the core:
   distinct unknown system calls, with one `fsync` of a 3 MiB `/data`, or
   with a LOAD from a control task whose share was full (found in the proof
   review, December 2026). `guest/hostile.sh` (per PR, and on 4 cores
-  nightly) runs each next to a web server that must keep answering, and
-  fails on the core as it was.
+  nightly) runs each, and the two scratch-disk cases (the piece table
+  above, and `mprotect` of the scratch region, **Scratch regions** below),
+  next to a web server that must keep answering, and fails on the core as
+  it was.
 * **Large blocks are reused.** Blocks over 64 KiB are freed into an
   address-ordered list where neighbours merge, and a free block at the top
   of a share returns to its bump pointer (`guest/rt.rs`). Before this such
@@ -429,7 +437,7 @@ with counters 920. `QEMU_SMP=4` `web.sh` and `containers.sh` pass on the
 counters build. The fuzzer itself makes about 1,500 calls per second with the
 checks (decoding only the descriptors written since the last check) and 1,700
 without.
-| **Only signed bundles run.** A fresh HSS/LMS release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs. Signing advances the stateful key file | `guest/bundle.sh` |
+| **Only signed bundles run.** A fresh HSS/LMS release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs. So is the program itself with no bundle around it, alone or as a second process beside a good bundle: a core with a release key starts nothing unsigned (before this check it started a plain program without looking for a signature). Signing advances the stateful key file | `guest/bundle.sh` |
 | **A tenant's control task updates only its own tenant.** A control task holding tenant 1's HSS/LMS key (checking signatures at EL0 with the same verified `lms.rs`, not in the core) loads `job v2` into tenant 1's workload, which restarts with it while tenant 2's workload keeps running `job v1`. An update signed by another key is refused by the control task. Correctly signed updates for tenant 2's workload, for the control task itself and for `netd` are passed to the core and refused by it (EPERM); a correctly signed image with a segment outside the window is refused by the core (ENOEXEC); an older version is refused by the control task. Both workloads run throughout and the core reports no failure | `guest/control.sh` |
 | The signature check computes RFC 8554: both of the RFC's HSS test vectors (Appendix F) verify, and each is refused with any bit of its key or message flipped, a bit of any signature byte flipped, or the signature cut or extended. Against an independent implementation (Fraunhofer AISEC's `hbs-lms`, which signs): every LM-OTS type at heights 5 and 10, one and two levels, its signatures verify here and both refuse the same corrupted ones. SHA-256 matches FIPS 180-4's examples and the `sha2` crate for every length to 1000 bytes, whole and in pieces | `tools/bundle` (`cargo test`) |
 | `admit` with the real check on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, another bundle's signature, lying length fields (payload, ports, signature), signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
@@ -487,7 +495,11 @@ the rules the tests are written by.
   `guest/core.rs` (copy, slot write, restart) is unverified; its gate and
   ELF check are verified, and the panic audit covers it. Which process is a
   control task, and each process's tenant, come from the command line
-  (`role=control`, `tenant=T`), not yet from a signed manifest. The control
+  (`role=control`, `tenant=T`), not yet from a signed manifest: whoever
+  can change a command line can move a signed program into another tenant.
+  (A process that names no tenant is a tenant of its own, numbered as the
+  process; the boot stops if another process names that number, or if a
+  `tenant=` is not a number from 0 to 255.) The control
   task's rollback counter is in memory only. Its channel is a small signed
   message over TCP, not gRPC. A tenant's CPU cap (`tenant_cpu=`) is a
   ceiling kept by unverified scheduler code; there are no shares. A tenant's signing key is stateful
@@ -500,6 +512,14 @@ the rules the tests are written by.
   touched only while their owner's address space is active. The disk limits
   are still proven; that a block holds what the file was given is not, and
   the process can overwrite its own blocks directly (`guest/scratch.sh`).
+  The core writes those blocks itself, at EL1, through the process's own
+  tables, so the region must stay mapped read-write for as long as the
+  process runs: a fault there is a fault in the core, which stops the
+  machine. The page-map glue (`set_pages`, `page_perm` in `guest/core.rs`)
+  therefore treats the region as outside the window: the process cannot
+  `mprotect` or unmap it (`ENOMEM`; one `mprotect` and one file write
+  stopped the machine before, `guest/hostile.sh`). This rests on that glue
+  and on `load_app` mapping the whole region, not on a proof.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish. The unit tests carry a second walker, written from the Arm ARM and

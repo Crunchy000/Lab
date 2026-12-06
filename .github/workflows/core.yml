@@ -150,7 +150,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # Signed task bundles: the verified admit and HSS/LMS check on the host
     # (RFC 8554 vectors, an independent signer), then the arm core refusing
-    # every tampered bundle at boot.
+    # every tampered bundle, and a program with no bundle around it, at
+    # boot. Then who may change what runs (control.sh), and which tenant a
+    # process is in (secrets.sh).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -162,10 +164,12 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: HSS/LMS against RFC 8554 and hbs-lms; admit (every bit flip, truncation, other key, over-limit)
         run: cd tools/bundle && cargo test --release -q
-      - name: Only bundles signed by the pinned key boot (aarch64)
+      - name: Only bundles signed by the pinned key boot, and no unsigned program (aarch64)
         run: guest/bundle.sh
       - name: Per-tenant control - a control task loads only its tenant's signed updates, only into its own tenant (aarch64)
         run: guest/control.sh
+      - name: A tenant sees only its own secrets; no process is in a tenant its command line does not name (aarch64)
+        run: guest/secrets.sh
       - name: Panic audit of a core with a release key (the signature check linked in)
         run: |
           pip install capstone z3-solver
@@ -190,7 +194,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: One container using up its heap share is restarted alone; the others keep serving
         run: guest/heap.sh
-      - name: Unknown system calls, a volume sync, a volume reload and LOAD cannot stop the machine
+      - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error
         run: guest/hostile.sh
 
   tlb:

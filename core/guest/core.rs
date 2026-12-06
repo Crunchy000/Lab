@@ -366,10 +366,17 @@ fn install(k: usize, lo: u64, hi: u64) {
 /// (`P_NONE` unmaps them). Page-aligned and inside the window: the verified
 /// callers (`vmem.rs`, `Space::set_pages`) require it; anything else is
 /// ignored.
+///
+/// A scratch region (`scratch=`) is not the process's to remap, so the
+/// window ends where it starts as far as this is concerned. The core writes
+/// file bytes there itself, at EL1, through the process's tables: a page of
+/// it made read-only or unmapped would be a fault in the core, which stops
+/// the machine (one `mprotect` and one file write did, `guest/hostile.sh`).
+/// The region stays as `load_app` mapped it, read-write, for the whole run.
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
     let k = active();
     let Some(pm) = pm_of(k) else { return };
-    let end = pm.window_end();
+    let end = pm.window_end().min(scratch_base(k));
     if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= end
         && len <= end - addr && perm <= mmu::P_RX)
     {
@@ -383,8 +390,13 @@ pub fn set_pages(addr: u64, len: u64, perm: u8) {
 }
 
 /// The current process's permission for the page holding `addr` (in the
-/// window; outside it, no page: `P_NONE`).
+/// window; outside it, no page: `P_NONE`). A page of its scratch region
+/// reads as not mapped: `mprotect` then refuses it (`ENOMEM`) and `madvise`
+/// leaves it alone, as `set_pages` would have.
 pub fn page_perm(addr: u64) -> u8 {
+    if addr >= scratch_base(active()) {
+        return mmu::P_NONE;
+    }
     match addr.checked_sub(mmu::APP_START) {
         Some(off) if off / 4096 < cur_pm().n_pages() => cur_pm().get(off / 4096),
         _ => mmu::P_NONE,
@@ -709,6 +721,36 @@ fn check_slots(nproc: usize) {
     }
 }
 
+/// Stop the boot if a tenant number is not what the operator wrote.
+///
+/// A tenant is the boundary for secrets (`/secrets/<tenant>/`), for the
+/// tenant-wide caps and for whom a control task may load a program into, and
+/// a process with no `tenant=` is a tenant of its own, numbered as the
+/// process. So two command lines can put a process in a tenant without
+/// either saying so: a `tenant=` that is not a number from 0 to 255 (it
+/// would mean the process's own number), and a process with no `tenant=`
+/// whose number another process names (the two would be one tenant).
+fn check_tenants(nproc: usize) {
+    for k in 0..nproc {
+        if let Some(w) = cmd_word(k, "tenant=") {
+            if w.parse::<u8>().is_err() {
+                fatal(&format!("process {k}: tenant={w} is not a number from 0 to 255"));
+            }
+        }
+    }
+    for k in 0..nproc {
+        if cmd_word(k, "tenant=").is_some() {
+            continue;
+        }
+        let named_by = (0..nproc).find(|&j| cmd_word(j, "tenant=").is_some() && tenant_of(j) as usize == k);
+        if let Some(j) = named_by {
+            fatal(&format!(
+                "process {k} names no tenant, so it is tenant {k}, and process {j} says tenant={k}: they would be one tenant without process {k}'s command line saying so (give it a tenant= of its own)"
+            ));
+        }
+    }
+}
+
 /// Process `k`'s staged command line: text up to the first NUL, at most
 /// `CMDLINE_MAX` bytes (its whole slot).
 fn cmd_text(k: usize) -> Option<&'static str> {
@@ -759,7 +801,8 @@ fn disk_cap(k: usize) -> u64 {
     }
 }
 
-/// Process `k`'s tenant: `tenant=T` on its command line, else its own number.
+/// Process `k`'s tenant: `tenant=T` on its command line, else its own number
+/// (which no other process names: `check_tenants`).
 fn tenant_of(k: usize) -> u8 {
     cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8)
 }
@@ -959,6 +1002,12 @@ fn parse_image(k: usize) -> Result<Image, String> {
             Err(why) => return Err(bad(&format!("bundle refused: {why:?}"))),
         }
     } else {
+        // A core with a release key runs at boot only what that key signed.
+        // A plain program in a slot is refused like a bundle with a bad
+        // signature: started, it would run without any signature at all.
+        if RELEASE_KEY.is_some() {
+            return Err(bad("refused: not a signed bundle, and this core starts only what its release key signed"));
+        }
         (slot, None)
     };
     image_from(img, grant).map_err(|why| bad(&why))
@@ -1163,6 +1212,12 @@ static mut SCRATCH: [Option<Scratch>; MAX_PROCS] = [const { None }; MAX_PROCS];
 /// The bytes of process `k`'s scratch region (`scratch=<MiB>`; 0: none).
 fn scratch_bytes(k: usize) -> u64 {
     cmd_word(k, "scratch=").and_then(|v| v.parse::<u64>().ok()).map_or(0, |mib| mib.saturating_mul(1 << 20))
+}
+
+/// Where process `k`'s scratch region starts in its window (`u64::MAX`: it
+/// has none). Fixed at boot (`plan_scratch`).
+fn scratch_base(k: usize) -> u64 {
+    unsafe { (*core::ptr::addr_of!(SCRATCH)).get(k).and_then(|s| s.as_ref()).map_or(u64::MAX, |s| s.base) }
 }
 
 /// Set up each process's scratch region (after `plan_memory`): it must
@@ -2423,6 +2478,7 @@ extern "C" fn guest_main() -> ! {
     }
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     check_slots(nproc);
+    check_tenants(nproc);
     for k in 0..MAX_PROCS {
         if let (Some(w), None) = (cmd_word(k, "slot="), slot_of(k)) {
             fatal(&format!("process {k}: slot={w} is not OFF+SIZE in whole MiB inside the {} MiB image area", APP_IMAGE_MAX >> 20));

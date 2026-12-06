@@ -356,7 +356,9 @@ data, and cannot see another tenant's secrets.
   cap (at most 16 MiB), no file is longer than 8 MiB, and files plus
   directories never number more than 128. The byte count the limit is
   checked against always equals the real total, so it cannot drift. A
-  refused request changes nothing.
+  refused request changes nothing. (With a scratch disk, below, the cap is
+  the scratch region's size and a file may be up to 1 GiB; the same proof
+  covers both.)
 * **Reads and writes stay in the file.** A read returns exactly the bytes
   asked for, cut at the end of the file. A write changes exactly those
   bytes of that one file. No offset or length, however large, overflows.
@@ -378,6 +380,17 @@ out as a class.
 not proven (whatever they do, the limits and bounds above hold). The order
 of a volume save and its checksum are tested. That each container is given
 its own store is trusted glue.
+
+The storage under a file (`src/pages.rs`: 4 KiB pieces and the table that
+finds them) is trusted and fuzzed against a plain model, not proven: the
+proofs above take "a file gives back the bytes it was given" as its
+specification. A process started with `scratch=` keeps those pieces in the
+top of its own memory instead of the core's heap, where it can overwrite
+them itself, so for such a process the specification holds only as far as
+the process leaves its own files alone. Nothing of another container is
+reachable that way: the blocks are in its own memory units (section 1).
+The core writes them at EL1, so the glue keeps that region mapped
+read-write whatever the process asks (section 12).
 
 ## 9. Limits cannot be exceeded or made to drift
 
@@ -453,9 +466,14 @@ tested (the RFC's own vectors and an independent implementation), not
 proven, and one stated assumption links the two. Which container is a
 control task, and its tenant, come from the machine's configuration. The
 proof is about bundles: that a core with a release key starts nothing else
-is a matter for the boot code and its test (`guest/bundle.sh`), and at this
-commit such a core still starts a plain, unsigned program image if one is
-staged instead of a bundle.
+is the boot code's doing and is tested, not proven (`guest/bundle.sh`: a
+plain, unsigned program image staged in place of a bundle is refused, alone
+or beside a good bundle). After boot the core checks no signatures: a
+tenant's control task, itself started from a signed bundle on such a core,
+checks its tenant's updates with the tenant's own key. A process's tenant
+is what its command line says; the boot stops rather than put a process in
+a tenant its command line does not name (`guest/secrets.sh`), but the
+command lines themselves are not signed.
 
 ## 11. Devices are not trusted
 
@@ -521,14 +539,20 @@ call does so is measured (tests print the peak, and the fuzz build fails
 above 1 MiB), not proven. It is the main thing this property rests on.
 The review behind this document found calls that did: a list of unknown
 system call numbers that grew without limit, the copy of `/data` a volume
-sync builds (and the one read back at a start), and the copy LOAD makes of
-a program. Each now ends in an error for the caller instead, and
-`guest/hostile.sh` runs them on every pull request next to a web server
-that must keep answering.
+sync builds (and the one read back at a start), the copy LOAD makes of a
+program, and the table of a very long file's pieces on a scratch disk.
+Each now ends in an error for the caller, or allocates in small steps,
+and `guest/hostile.sh` runs them on every pull request next to a web
+server that must keep answering.
 
 **Rests on.** The bound above. The standard library keeping its own
 invariants. The unverified glue meeting the preconditions of the verified
-functions it calls (the non-obvious ones are checked at run time).
+functions it calls (the non-obvious ones are checked at run time). The
+core never faulting on memory it touches itself: every pointer a container
+passes in is checked against its page map first, and the one region the
+core writes on its own account, a scratch disk's blocks in the process's
+memory, cannot be unmapped or protected by the process (the audit looks
+for panics, not faults, so this is glue and a test, `guest/hostile.sh`).
 
 ## 13. The edge proxy routes on what it read, and reads nothing it should not
 
