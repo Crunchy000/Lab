@@ -2,6 +2,7 @@
 
 mod abi;
 mod chunks;
+mod edge;
 mod elf;
 mod envelope;
 mod files;
