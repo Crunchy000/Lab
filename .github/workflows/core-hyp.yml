@@ -1,0 +1,45 @@
+name: core hyp spike
+# The hypervisor spike (core/hyp): Linux as a guest under our own EL2 code
+# on QEMU with virtualization=on, and two addresses it was not given.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/hyp/**"
+      - ".github/workflows/core-hyp.yml"
+  pull_request:
+    paths:
+      - "core/hyp/**"
+      - ".github/workflows/core-hyp.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: core-hyp-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core/hyp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm cpio
+      - name: Cache the pinned kernel and busybox packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            core/hyp/work/kernel.deb
+            core/hyp/work/busybox.deb
+          key: hyp-debs-${{ hashFiles('core/hyp/run.sh') }}
+      - name: Linux boots to a shell under the hypervisor; reads outside the guest stop it
+        run: ./run.sh
+      - name: The same on a Graviton 2 core model (Neoverse N1)
+        run: HYP_CPU=neoverse-n1 ./run.sh
