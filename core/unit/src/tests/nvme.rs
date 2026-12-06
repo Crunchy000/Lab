@@ -303,7 +303,7 @@ fn the_driver_touches_only_the_controllers_configuration_space_its_bar_and_dma()
             device::Access::Read { addr, .. } | device::Access::Write { addr, .. } => addr,
             _ => continue,
         };
-        let ok = (ECAM..ECAM + 0x10_0000).contains(&addr) || PCI_MEM.contains(&addr) || device::DMA.contains(&addr) || (device::MMIO_BASE..device::MMIO_BASE + 0x4000).contains(&addr);
+        let ok = (ECAM..ECAM + 0x10_0000).contains(&addr) || PCI_MEM.contains(&addr) || device::DMA.contains(&addr);
         assert!(ok, "touched {addr:#x}");
     }
     device::clean();
