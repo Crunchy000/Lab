@@ -14,6 +14,7 @@ verified code that break a promise no spec states (UNSTATED): the proofs
 pass with them.
 
 usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
+       PART=2/4 unit/mutants.py   (every fourth bug, from the second)
 
   FILE.rs   only the bugs planted in these files (default: every module that
             has unit tests, unit/src/tests/<module>.rs)
@@ -413,14 +414,21 @@ class Worker:
             # Start from a finished build, so the dependencies are compiled once.
             shutil.copytree(built, self.target)
         self.env = dict(os.environ, CARGO_TARGET_DIR=str(self.target))
-        self.limit, self.memory = 1800, None
-        t0 = time.time()
-        code, out, _ = self.test()
-        if code != 0:
-            raise RuntimeError(f"the unit tests must pass before any bug is planted:\n{out[-4000:]}")
+        self.limit, self.memory = 3600, None
+        for first in (True, False):
+            # The first run may build everything, dependencies included; the
+            # second is timed, a run as a planted bug makes it: the crate
+            # built again (its sources are newer), then the tests.
+            if not first:
+                lib = self.tree / "core" / "unit" / "src" / "lib.rs"
+                lib.write_text(lib.read_text())
+            t0 = time.time()
+            code, out, _ = self.test()
+            if code != 0:
+                raise RuntimeError(f"the unit tests must pass before any bug is planted:\n{out[-4000:]}")
         # A planted bug can make a loop endless, or make a test take memory
-        # without end: a test that runs far longer than the whole suite
-        # does, or holds far more memory, is a test that noticed.
+        # without end: a run that takes far longer than this one did, or
+        # holds far more memory, is a run in which a test noticed.
         self.limit = max(120, 20 * (time.time() - t0))
         self.memory = max(MEMORY, 2 * self.peak)
 
@@ -492,6 +500,14 @@ def main():
         sys.exit(f"no planted bugs in: {', '.join(unknown)}")
     chosen = [m for m in mutants if (m[0] in a.files if a.files else a.all or has_tests(m[0]))]
     left_out = sorted({m[0] for m in mutants} - {m[0] for m in chosen})
+    # PART=i/n: only every n-th bug, from the i-th (i from 1). One after
+    # another they no longer fit in one nightly job: it runs the parts side
+    # by side.
+    if os.environ.get("PART"):
+        i, n = (int(x) for x in os.environ["PART"].split("/"))
+        if not 1 <= i <= n:
+            sys.exit(f"PART={i}/{n}: the part is from 1 to {n}")
+        chosen = chosen[i - 1::n]
     for key in EXPECTED:
         if not any((m[0], m[1]) == key for m in mutants):
             print(f"note: EXPECTED lists a bug that ../tests/mutants.py no longer plants: {key[0]}: {key[1]}")
@@ -527,6 +543,8 @@ def main():
     except RuntimeError as e:
         sys.exit(str(e))
     workers = min(a.j, max(1, len(chosen)))
+    print(f"{len(chosen)} planted bugs, {workers} at a time; a run of the tests is stopped after "
+          f"{first.limit:.0f} s or {first.memory / 2**30:.1f} GiB", flush=True)
     threads = [threading.Thread(target=run, args=(first if n == 0 else None, n)) for n in range(workers)]
     for t in threads:
         t.start()

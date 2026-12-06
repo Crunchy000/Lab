@@ -237,4 +237,5 @@ a clock, a console and the base archive, which this crate plays.
 `core/`, the tests, the coverage table in the run's summary (a report, not a
 gate), and a build of the host fuzz targets in `../fuzz` (they run nightly;
 this keeps a changed interface from leaving one behind); nightly, the slow
-tests and the planted bugs.
+tests, and the planted bugs in four parts side by side (`PART=i/4
+./mutants.py`: every fourth bug, from the i-th).
