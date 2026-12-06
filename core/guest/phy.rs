@@ -1,20 +1,27 @@
-//! Unverified glue: the verified virtio-net driver (`../src/net.rs`) as a
-//! plain frame interface (`recv_frame`, `send_frame`). No TCP/IP code here;
+//! Unverified glue: the network card as a plain frame interface
+//! (`recv_frame`, `send_frame`), on the verified virtio-net driver
+//! (`../src/net.rs`) or, where there is no virtio-net card (AWS Nitro), the
+//! verified ENA driver (`../src/ena.rs`), which is polled: it has no
+//! interrupt to wake an idle core, so the core naps on a short timer. No TCP/IP code here;
 //! `phy_smoltcp.rs` adapts it to smoltcp for the standalone picoserve build.
 //!
 //! The driver's preconditions are erased in this plain-Rust build, so this
 //! file keeps them by construction: every buffer is `BUF_LEN` bytes (enough
-//! for header + full frame), frames handed to `tx_send` are at most
+//! for header + full frame, and an ENA's smallest receive buffer), frames handed to `tx_send` are at most
 //! FRAME_MAX bytes, and the device is only used after `init` succeeded.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::hw::{Bus, DmaAlloc, DmaBuf, Transport};
+use crate::ena::{self, EnaDev};
+use crate::hw::{Bus, DmaAlloc, DmaBuf, EnaRegs, Transport};
 use crate::net::{self, NetDev, Rx, FRAME_MAX, NET_HDR, NET_QSIZE, RX_MIN};
 
 const BUF_LEN: u32 = 1536;
 const TX_BUFS: usize = 32;
+/// Entries in each of an ENA's rings, and the receive buffers kept posted.
+const ENA_RING: u16 = 256;
+const ENA_RX_BUFS: usize = 128;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
@@ -24,9 +31,17 @@ pub struct Stats {
     pub device_faults: u64,
 }
 
+/// The card under the frame interface.
+enum Card {
+    Virtio(NetDev),
+    Ena(EnaDev),
+}
+
+/// The network card, virtio-net or ENA (the name is from when it was only
+/// virtio-net).
 pub struct VirtioNet {
     bus: Bus,
-    dev: NetDev,
+    dev: Card,
     /// Transmit buffers the device has given back.
     tx_free: Vec<DmaBuf>,
     pub stats: Stats,
@@ -36,21 +51,38 @@ pub struct VirtioNet {
 pub enum Err {
     NoDevice,
     Init(net::InitErr),
+    EnaInit(ena::InitErr),
     OutOfDmaMemory,
 }
 
 impl VirtioNet {
     pub fn new(mut bus: Bus, alloc: &mut DmaAlloc) -> Result<(VirtioNet, &'static str), Err> {
-        let t = Transport::find_net(&mut bus).ok_or(Err::NoDevice)?;
-        let what = t.describe();
-        let mut dev = NetDev::init(&mut bus, t, alloc).map_err(Err::Init)?;
-        // Fill the receive queue; keep the rest of the buffers for sending.
-        for _ in 0..NET_QSIZE {
-            let b = alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?;
-            if dev.rx_post(&mut bus, b).is_err() {
-                break;
+        let (dev, what) = match Transport::find_net(&mut bus) {
+            Some(t) => {
+                let what = t.describe();
+                let mut dev = NetDev::init(&mut bus, t, alloc).map_err(Err::Init)?;
+                // Fill the receive queue; keep the rest of the buffers for sending.
+                for _ in 0..NET_QSIZE {
+                    let b = alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?;
+                    if dev.rx_post(&mut bus, b).is_err() {
+                        break;
+                    }
+                }
+                (Card::Virtio(dev), what)
             }
-        }
+            None => {
+                let regs = EnaRegs::find(&mut bus, alloc).ok_or(Err::NoDevice)?;
+                let what = regs.describe();
+                let mut dev = EnaDev::init(&mut bus, regs, alloc, ENA_RING).map_err(Err::EnaInit)?;
+                for _ in 0..ENA_RX_BUFS {
+                    let b = alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?;
+                    if dev.rx_post(&mut bus, b).is_err() {
+                        break;
+                    }
+                }
+                (Card::Ena(dev), what)
+            }
+        };
         let mut tx_free = Vec::new();
         for _ in 0..TX_BUFS {
             tx_free.push(alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?);
@@ -60,7 +92,19 @@ impl VirtioNet {
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        self.dev.mac()
+        match &self.dev {
+            Card::Virtio(d) => d.mac(),
+            Card::Ena(d) => d.mac(),
+        }
+    }
+
+    /// Where a frame starts in a buffer: after virtio-net's header, or at
+    /// the start for an ENA.
+    fn hdr(&self) -> u32 {
+        match self.dev {
+            Card::Virtio(_) => NET_HDR,
+            Card::Ena(_) => 0,
+        }
     }
 
     pub fn tx_room(&mut self) -> usize {
@@ -69,34 +113,55 @@ impl VirtioNet {
     }
 
     pub fn reclaim_tx(&mut self) {
-        while let Some(b) = self.dev.tx_poll(&mut self.bus) {
+        loop {
+            let b = match &mut self.dev {
+                Card::Virtio(d) => d.tx_poll(&mut self.bus),
+                Card::Ena(d) => d.tx_poll(&mut self.bus),
+            };
+            let Some(b) = b else { break };
             self.tx_free.push(b);
+        }
+        // An ENA's events (link changes, keep-alives) are dropped here, so
+        // its event queue never fills.
+        if let Card::Ena(d) = &mut self.dev {
+            d.events(&mut self.bus);
         }
     }
 
     /// Ask the device to interrupt when a frame arrives (`on`), or not (how
     /// it starts). Never once its receive queue is fenced off.
     pub fn rx_interrupts(&mut self, on: bool) {
-        if !self.broken || !on {
-            self.dev.rx_interrupts(&mut self.bus, on);
+        if let Card::Virtio(d) = &mut self.dev {
+            if !self.broken || !on {
+                d.rx_interrupts(&mut self.bus, on);
+            }
         }
     }
 
     /// The device's interrupt has been seen: its line goes low.
     pub fn ack_interrupts(&mut self) {
-        self.dev.ack_interrupts(&mut self.bus);
+        if let Card::Virtio(d) = &mut self.dev {
+            d.ack_interrupts(&mut self.bus);
+        }
     }
 
     /// The GIC's number for the device's interrupt line.
+    /// (0: none, an ENA, which is polled.)
     pub fn interrupt_id(&self) -> u32 {
-        self.dev.interrupt_id()
+        match &self.dev {
+            Card::Virtio(d) => d.interrupt_id(),
+            Card::Ena(_) => 0,
+        }
     }
 
     /// The GIC's number for queue `q`'s interrupt (0: none), and whether it
     /// is edge-triggered (an MSI-X vector: virtio-pci gives each queue its
     /// own, which a core can be sent alone) or a level line.
     pub fn queue_interrupt(&self, q: u16) -> (u32, bool) {
-        self.dev.queue_interrupt(q)
+        match &self.dev {
+            Card::Virtio(d) => d.queue_interrupt(q),
+            Card::Ena(_) => (0, false),
+        }
     }
 
     /// One received frame, copied out of its DMA buffer; the buffer goes
@@ -106,17 +171,28 @@ impl VirtioNet {
             if self.broken {
                 return None;
             }
-            match self.dev.rx_poll(&mut self.bus) {
+            let hdr = self.hdr();
+            let r = match &mut self.dev {
+                Card::Virtio(d) => d.rx_poll(&mut self.bus),
+                Card::Ena(d) => match d.rx_poll(&mut self.bus) {
+                    ena::Rx::Empty => Rx::Empty,
+                    ena::Rx::Frame { buf, len } => Rx::Frame { buf, len },
+                    ena::Rx::BadLength { buf } => Rx::BadLength { buf },
+                    ena::Rx::DeviceBug => Rx::DeviceBug,
+                    ena::Rx::Broken => Rx::Broken,
+                },
+            };
+            match r {
                 Rx::Empty => return None,
                 Rx::Frame { mut buf, len } => {
-                    let frame = buf.read_range(&mut self.bus, NET_HDR, len);
-                    let _ = self.dev.rx_post(&mut self.bus, buf);
+                    let frame = buf.read_range(&mut self.bus, hdr, len);
+                    self.rx_post(buf);
                     self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1);
                     return Some(frame);
                 }
                 Rx::BadLength { buf } => {
                     self.stats.device_faults = self.stats.device_faults.wrapping_add(1);
-                    let _ = self.dev.rx_post(&mut self.bus, buf);
+                    self.rx_post(buf);
                 }
                 Rx::DeviceBug | Rx::Broken => {
                     self.stats.device_faults = self.stats.device_faults.wrapping_add(1);
@@ -125,6 +201,14 @@ impl VirtioNet {
                 }
             }
         }
+    }
+
+    /// Give a receive buffer back to the card.
+    fn rx_post(&mut self, buf: DmaBuf) {
+        let _ = match &mut self.dev {
+            Card::Virtio(d) => d.rx_post(&mut self.bus, buf).map(|_| ()),
+            Card::Ena(d) => d.rx_post(&mut self.bus, buf).map(|_| ()),
+        };
     }
 
     /// Send one frame; false if no transmit buffer is free or it is too long.
@@ -136,12 +220,17 @@ impl VirtioNet {
         let Some(mut buf) = self.tx_free.pop() else { return false };
         // `write_at`'s precondition, checked rather than assumed: the frame
         // fits after the header (every buffer here is BUF_LEN >= RX_MIN).
-        if (NET_HDR as usize).saturating_add(frame.len()) > buf.get_len() as usize {
+        let hdr = self.hdr();
+        if (hdr as usize).saturating_add(frame.len()) > buf.get_len() as usize {
             self.tx_free.push(buf);
             return false;
         }
-        buf.write_at(&mut self.bus, NET_HDR, frame);
-        match self.dev.tx_send(&mut self.bus, buf, frame.len() as u32) {
+        buf.write_at(&mut self.bus, hdr, frame);
+        let sent = match &mut self.dev {
+            Card::Virtio(d) => d.tx_send(&mut self.bus, buf, frame.len() as u32),
+            Card::Ena(d) => d.tx_send(&mut self.bus, buf, frame.len() as u32),
+        };
+        match sent {
             Ok(_) => {
                 self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);
                 true

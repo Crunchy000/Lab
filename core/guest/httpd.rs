@@ -15,6 +15,8 @@ extern crate alloc;
 pub mod hw;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/ena.rs"]
+pub mod ena;
 #[path = "../src/ip.rs"]
 pub mod ip;
 #[path = "../src/udp.rs"]
@@ -41,6 +43,7 @@ extern "C" fn guest_main() -> ! {
         Ok(d) => d,
         Err(phy::Err::NoDevice) => panic!("no virtio-net device"),
         Err(phy::Err::Init(_)) => panic!("virtio-net init failed"),
+        Err(phy::Err::EnaInit(_)) => panic!("ENA init failed"),
         Err(phy::Err::OutOfDmaMemory) => panic!("out of DMA memory"),
     };
     println!("ok    device up: {what} network device, MAC {}", smoltcp::wire::EthernetAddress(dev.mac()));

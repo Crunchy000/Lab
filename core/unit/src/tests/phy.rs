@@ -24,6 +24,12 @@
 //! within the buffer, would hand the core the tail of an earlier frame that
 //! used the same buffer.
 //!
+//! With no virtio-net card and an ENA (AWS Nitro), the same interface runs
+//! on the ENA of `device/ena.rs`: frames go both ways intact through many
+//! passes of its rings, a split frame is counted and its buffers posted
+//! again, the card's events are drained as frames are sent, and no
+//! interrupt is asked for (the ENA is polled).
+//!
 //! Not pinned down: how many buffers are kept for sending (at least one);
 //! what a frame of no bytes (a length of exactly the header) gives; what is
 //! counted for a lying transmit queue; the text said when a queue is fenced
@@ -48,6 +54,7 @@ fn shown(e: &phy::Err) -> &'static str {
         phy::Err::Init(InitErr::FeaturesRejected) => "Init(FeaturesRejected)",
         phy::Err::Init(InitErr::QueueTooSmall) => "Init(QueueTooSmall)",
         phy::Err::Init(InitErr::OutOfDmaMemory) => "Init(OutOfDmaMemory)",
+        phy::Err::EnaInit(_) => "EnaInit",
     }
 }
 
@@ -350,4 +357,77 @@ fn every_frame_delivered_is_received_once_and_every_frame_taken_is_sent() {
         assert_eq!(sent(), taken);
         device::clean();
     });
+}
+
+// ------------------------------------------------------------------ ENA --
+
+/// A machine with only an ENA, and the frame interface brought up on it.
+fn ena_nic() -> VirtioNet {
+    device::fresh();
+    arch::reset();
+    device::plug_ena(9, device::ena());
+    let mut alloc = DmaAlloc::guest_ram();
+    match VirtioNet::new(Bus::model(), &mut alloc) {
+        Ok((n, what)) => {
+            assert!(what.contains("ENA"), "came up on {what}");
+            n
+        }
+        Err(e) => panic!("the interface does not come up on an ENA: {}", shown(&e)),
+    }
+}
+
+#[test]
+fn on_an_ena_frames_go_both_ways_intact_and_no_interrupt_is_asked_for() {
+    cases(10, |r: &mut Rng| {
+        let mut n = ena_nic();
+        assert_eq!(n.mac(), [2, 0, 0, 0, 0, 1]);
+        assert_eq!(n.interrupt_id(), 0);
+        assert_eq!(n.queue_interrupt(RXQ).0, 0);
+        n.rx_interrupts(true);
+        n.ack_interrupts();
+        let mut want_sent = Vec::new();
+        // More frames than either ring has entries, both ways.
+        for i in 0..600u64 {
+            let len = 14 + r.below(FRAME_MAX as u64 - 13) as usize;
+            let f = frame(len, i);
+            if r.chance(1, 2) {
+                assert!(n.send_frame(&f), "a frame was not sent");
+                want_sent.push(f);
+            } else {
+                assert!(device::ena_receive(&f), "the card had no receive buffer");
+                assert_eq!(n.recv_frame(), Some(f));
+            }
+        }
+        n.reclaim_tx();
+        assert_eq!(device::with_ena(|e| std::mem::take(&mut e.sent)), want_sent);
+        assert_eq!(n.recv_frame(), None);
+        assert_eq!(n.stats.device_faults, 0);
+        device::clean();
+    });
+}
+
+#[test]
+fn on_an_ena_a_split_frame_is_counted_and_its_buffers_posted_again() {
+    let mut n = ena_nic();
+    let before = device::ena_rx_buffers();
+    device::with_ena(|e| e.lie = device::EnaLie::Split);
+    assert!(device::ena_receive(&frame(200, 1)));
+    assert_eq!(n.recv_frame(), None);
+    assert_eq!(n.stats.device_faults, 2);
+    assert_eq!(device::ena_rx_buffers(), before);
+    assert!(device::ena_receive(&frame(100, 2)));
+    assert_eq!(n.recv_frame(), Some(frame(100, 2)));
+    device::clean();
+}
+
+#[test]
+fn on_an_ena_events_are_drained_as_frames_are_sent() {
+    let mut n = ena_nic();
+    for round in 0..4 {
+        for _ in 0..10 {
+            assert!(device::ena_event(), "round {round}: the card's event queue is full");
+        }
+        assert!(n.send_frame(&frame(60, round)));
+    }
+    device::clean();
 }

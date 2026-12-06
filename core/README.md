@@ -359,7 +359,7 @@ reaches it through a host port forward.
 | Piece | Where | Verified? |
 |---|---|---|
 | Rings, virtio-net init, buffer formats | `src/virtq.rs`, `src/net.rs` | yes |
-| smoltcp `Device` over `NetDev`: a pool of 1536-byte DMA buffers, 64 posted for receive and 32 for transmit, frames copied in and out | `guest/phy.rs` | no |
+| smoltcp `Device` over `NetDev` (or `EnaDev` where there is no virtio-net card, as on AWS Nitro): a pool of 1536-byte DMA buffers, 64 posted for receive (128 on an ENA) and 32 for transmit, frames copied in and out | `guest/phy.rs` | no |
 | Executor: one task per listening socket (8), all polled in turn after each `Interface::poll`; no wakers needed | `guest/httpd.rs` | no |
 | picoserve `Socket` and `Timer` over smoltcp TCP sockets | `guest/httpd.rs` | no |
 | Clock: `cntvct_el0` | `guest/arch/` | no |

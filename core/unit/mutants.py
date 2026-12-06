@@ -271,6 +271,13 @@ UNSTATED = [
 # unverified code, which nothing but these tests and the guest tests in QEMU
 # checks. Same form as TRUSTED, with the file named from `core/`.
 GLUE = [
+    # ---- guest/phy.rs: the frame interface on an ENA
+    ("guest/phy.rs", "glue: an ENA's frames are read and written after a virtio-net header",
+     "            Card::Virtio(_) => NET_HDR,\n            Card::Ena(_) => 0,", "            Card::Virtio(_) => NET_HDR,\n            Card::Ena(_) => NET_HDR,"),
+    ("guest/phy.rs", "glue: an ENA's events are never drained",
+     "        if let Card::Ena(d) = &mut self.dev {\n            d.events(&mut self.bus);\n        }\n", ""),
+    ("guest/phy.rs", "glue: an ENA's receive buffers are not posted at the start",
+     "                for _ in 0..ENA_RX_BUFS {", "                for _ in 0..0 {"),
     # ---- guest/vol.rs: persistent volumes
     ("guest/vol.rs", "glue: a save writes its header before its payload",
      "    let mut sector = s.checked_add(volume::HDR_SECTORS).ok_or(-5i64)?;\n    for c in payload.chunks(CHUNK as usize) {\n        v.io(Kind::Write, sector, c).ok_or(-5i64)?; // EIO\n        sector = sector.checked_add(CHUNK as u64 / 512).ok_or(-5i64)?;\n    }\n    let mut d = crate::sha256::Sha256::new();\n    let _ = d.update(payload);\n    let hdr = volume::encode(seq, payload.len() as u64, &d.finish());\n    v.io(Kind::Write, s, &hdr).ok_or(-5i64)?;\n",
