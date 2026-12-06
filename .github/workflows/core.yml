@@ -243,6 +243,25 @@ jobs:
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
 
+  mmio:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The same verified drivers over virtio-mmio, Firecracker's transport:
+    # the guest tests through guest/qemu-mmio.sh, which swaps each
+    # virtio-pci device for its virtio-mmio twin; the core finds none on the
+    # PCI bus and takes the slots' (as Linux does).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: The attack suite, tokio on four cores, the persistent volume and getrandom over virtio-mmio
+        run: guest/mmio.sh
+
   kvm:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
