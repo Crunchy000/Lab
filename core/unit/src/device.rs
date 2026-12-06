@@ -48,6 +48,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
+mod nvme;
+pub use nvme::*;
+
 // ------------------------------------------------------------ the machine --
 
 /// Devices on bus 0 of QEMU's `-M virt` PCI host: device numbers 0 to 31.
@@ -484,6 +487,8 @@ struct Machine {
     /// and whether the machine has a PCI host at all (`fdt`).
     pci: Vec<Option<PciFn>>,
     pci_on: bool,
+    /// An NVMe controller on bus 0, and its device number.
+    nvme: Option<(usize, Nvme)>,
 }
 
 impl Machine {
@@ -493,6 +498,7 @@ impl Machine {
             slots: (0..SLOTS).map(|_| None).collect(),
             pci: (0..SLOTS).map(|_| None).collect(),
             pci_on: false,
+            nvme: None,
             faults: Vec::new(),
             watching: false,
             log: Vec::new(),
@@ -1089,6 +1095,7 @@ impl Machine {
                 }
             }
         }
+        faults.extend(self.nvme_ram(a, n as u64, false, at));
         for f in faults {
             self.fault(f);
         }
@@ -1137,6 +1144,7 @@ impl Machine {
                 }
             }
         }
+        faults.extend(self.nvme_ram(a, n, true, at));
         for f in faults {
             self.fault(f);
         }
@@ -1721,6 +1729,9 @@ impl Machine {
         }
         if (ECAM..ECAM + 0x10_0000).contains(&a) {
             let (d, func, off) = (((a - ECAM) >> 15) as usize, (a - ECAM) >> 12 & 7, (a - ECAM) & 0xfff);
+            if func == 0 && self.nvme.as_ref().is_some_and(|n| n.0 == d) {
+                return self.nvme_cfg(off, w, v);
+            }
             if func != 0 || self.pci[d].is_none() {
                 if v.is_some() {
                     self.fault(format!("wrote configuration space of an empty function at {a:#x}"));
@@ -1737,6 +1748,9 @@ impl Machine {
             return 0;
         }
         // The memory window: which device's BAR is it?
+        if let Some(off) = self.nvme_bar(a) {
+            return self.nvme_reg(off, w, v);
+        }
         for d in 0..SLOTS {
             let Some(f) = self.pci[d].as_ref() else { continue };
             let (b1, b4, on) = (f.bar1(), f.bar4(), f.command & 2 != 0);

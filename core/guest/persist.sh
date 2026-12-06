@@ -10,12 +10,18 @@
 #   boot 3: the corrupt copy is refused, the previous one is used: count 2.
 #
 # Also: a sync of more than the volume holds fails with ENOSPC, and the
-# disk outside the process's region is never written.
+# disk outside the process's region is never written. PERSIST_DISK=NVMe puts
+# the disk on an NVMe controller instead (nvme.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/hello && cargo build --release -q)
 hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+case "${PERSIST_DISK:-virtio-blk}" in
+  virtio-blk) disk=virtio-blk-pci ;;
+  NVMe) disk=nvme,serial=lab-nvme0 ;;
+  *) echo "PERSIST_DISK must be virtio-blk or NVMe"; exit 2 ;;
+esac
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
@@ -27,7 +33,7 @@ boot() {
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     \
-    -drive "file=$tmp/disk.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0 \
+    -drive "file=$tmp/disk.img,if=none,format=raw,id=d0,cache=writethrough" -device "$disk,drive=d0" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" > "$tmp/out.log" 2>&1 || true
@@ -36,7 +42,7 @@ boot() {
 want() { grep -aq "$1" "$tmp/out.log" || { echo "FAIL  $2"; tail -30 "$tmp/out.log"; exit 1; }; }
 
 boot crash
-want "ok    volumes: virtio-blk disk" "the core did not bring up the volume"
+want "ok    volumes: ${PERSIST_DISK:-virtio-blk} disk" "the core did not bring up the volume"
 want 'persist: count=0 unsynced=false dir=""' "boot 1 did not start from an empty volume"
 want "persist: sync with 100 KiB in a 64 KiB volume: errno Some(28)" "a sync bigger than the volume was not refused with ENOSPC"
 want "persist: crash on purpose after saving 1" "boot 1 did not crash"

@@ -46,6 +46,8 @@ EXPECTED = {
     ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region"): SPEC_ONLY,
     ("virtq.rs", "descriptors recycled without unlocking (device may still be reading them)"):
         "removes a call to `VqMem::reclaim`, which has no code (it moves the proof's record of what the device may read): the compiled core is the same",
+    ("nvme.rs", "slot recycled without unlocking it (the controller may still read the entry)"):
+        "removes a call to `NvmeQ::reclaim`, which has no code (it moves the proof's record of what the controller may read): the compiled core is the same",
     ("guest/vol.rs", "glue: a save writes its header before its payload"):
         "a save goes to the half not holding the newest copy, and a copy whose payload does not match its header's digest is passed over, so a save cut short leaves the copy before as the newest good one whatever the order of its writes",
 }
@@ -56,6 +58,19 @@ EXPECTED = {
 # assume these lines do what their specs say, so a bug here verifies; some
 # unit test must fail instead.
 TRUSTED = [
+    # ---- hw.rs: NVMe registers and queue memory (NvmeRegs, NvmeQ)
+    ("hw.rs", "trusted: NVMe tail doorbell written before the entry is visible",
+     "        // The entry must be visible before the doorbell (NVMe §4.1).\n        bus.wmb();\n", ""),
+    ("hw.rs", "trusted: NVMe completion phase tag not flipped when the queue wraps",
+     "            self.head = 0;\n            self.phase = !self.phase;", "            self.head = 0;"),
+    ("hw.rs", "trusted: NVMe completion queue head doorbell never written",
+     "        bus.w32(self.cq_db, self.head as u32);\n", ""),
+    ("hw.rs", "trusted: NVMe command identifier not set to the entry's slot",
+     "let dw0 = e.opcode as u32 | (slot as u32) << 16;", "let dw0 = e.opcode as u32;"),
+    ("hw.rs", "trusted: NVMe completion read before its phase tag is ordered",
+     "        // The rest of the entry only after its phase tag.\n        bus.rmb();\n", ""),
+    ("hw.rs", "trusted: NVMe controller enabled without waiting until it is ready",
+     "        bus.w32(self.reg(nvme_reg::CC), 4 << 20 | 6 << 16 | 1);\n        self.wait_ready(bus, true)", "        bus.w32(self.reg(nvme_reg::CC), 4 << 20 | 6 << 16 | 1);\n        true"),
     # ---- pages.rs: the copy inside one piece (read_piece, write_piece and
     # what they call), under the verified loops of `read` and `write`
     ("pages.rs", "trusted: a read starts at the start of its piece, not at its offset",

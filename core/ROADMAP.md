@@ -26,6 +26,11 @@ rough order. Tick an item when it lands.
 - [x] DNS for containers: `/etc/hosts`, `/etc/resolv.conf` (QEMU's forwarder), ephemeral UDP source ports for allow-listed containers (`guest/udp.sh`). DHCP still to do
 - [x] HTTP/3 (QUIC, h3) over the ring interface: quinn + h3 with rustls on the `ring` provider inside the container, its datagrams through the core's UDP rings from a thread of its own (`guest/h3.sh`). Still to do: GSO-style batches (several datagrams per send entry), IPv6
 - [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
+- [ ] Boot on AWS Graviton (Nitro), where devices are PCI with no virtio:
+  - [x] NVMe disk: verified queue pair and commands (`nvme.rs`), volumes on it (`guest/nvme.sh`)
+  - [ ] GICv3 with an ITS for MSI-X (QEMU `virt,gic-version=3`)
+  - [ ] ENA network card
+  - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
 ## Security items to resolve

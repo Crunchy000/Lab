@@ -226,8 +226,9 @@ jobs:
     # through the GICv2m frame. The web app attacked at EL0 (one attack
     # writes the card's PCI command register), and the tokio server on four
     # cores, where an idle core must be woken by the receive queue's vector.
+    # Then the disk as an NVMe controller (nvme.sh).
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: core
@@ -239,6 +240,8 @@ jobs:
         run: guest/isolation.sh
       - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
+      - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
+        run: guest/nvme.sh
 
   kvm:
     needs: changes

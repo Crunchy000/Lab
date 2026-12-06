@@ -1800,3 +1800,455 @@ impl VqMem {
         self.used
     }
 }
+
+// ------------------------------------------------------------------ NVMe ---
+// An NVMe controller on bus 0 (NVM Express Base Specification 2.0, "NVMe"
+// below): its registers in BAR0, and the memory of each submission and
+// completion queue pair it shares with the driver. As for the virtqueue,
+// the ghost state is what the device may read: the submission queue
+// entries the driver has handed over and not yet seen completed are
+// *locked*. The completion queue is the device's; what it says has no spec.
+
+verus! {
+
+/// One submission queue entry (NVMe §4.2), as the driver builds it. Its
+/// command identifier is not here: the queue sets it to the entry's slot.
+#[derive(Clone, Copy)]
+pub struct Sqe {
+    pub opcode: u8,
+    pub nsid: u32,
+    pub prp1: u64,
+    pub prp2: u64,
+    pub cdw10: u32,
+    pub cdw11: u32,
+    pub cdw12: u32,
+}
+
+/// One completion queue entry (NVMe §4.6), whatever the controller wrote:
+/// dword 0, the submission queue head, the command identifier, and the
+/// status field without its phase tag (bits 0..8 the status code, 8..11
+/// its type).
+#[derive(Clone, Copy)]
+pub struct Cqe {
+    pub dw0: u32,
+    pub sqhd: u16,
+    pub cid: u16,
+    pub status: u16,
+}
+
+/// The controller's state as far as initialization goes (NVMe §3.5.1):
+/// disabled, with the admin queue's addresses written, or enabled and
+/// ready. Anything else (a failed enable, a fatal status) is `Unknown`.
+pub ghost enum CtlPhase {
+    Unknown,
+    Off,
+    AdminSet,
+    On,
+}
+
+/// Entries in each queue this driver sets up: one 4 KiB page of submission
+/// queue entries (64 bytes each), so a queue is one contiguous page and its
+/// address is its only PRP (NVMe §4.1.3, physically contiguous).
+pub const NVME_QMAX: u16 = 64;
+
+/// An NVMe controller's registers (NVMe §3.1): capabilities, the
+/// controller configuration and status, the admin queue's attributes and
+/// addresses, and each queue's doorbells.
+#[verifier::external_body]
+pub struct NvmeRegs {
+    dev: PciDev,
+    base: u64,
+    len: u64,
+    dstrd: u32,
+    mqes: u16,
+    timeout: u64,
+}
+
+impl NvmeRegs {
+    pub uninterp spec fn phase(&self) -> CtlPhase;
+
+    /// Entries the controller allows in one queue (CAP.MQES + 1), and at
+    /// most `NVME_QMAX`: at least 2.
+    #[verifier::external_body]
+    pub fn max_entries(&self) -> (r: u16)
+        ensures
+            2 <= r <= NVME_QMAX,
+    {
+        (self.mqes as u32).saturating_add(1).clamp(2, NVME_QMAX as u32) as u16
+    }
+
+    /// CC.EN = 0, then wait (bounded by CAP.TO) for CSTS.RDY = 0: the
+    /// controller is reset and its queues are gone (NVMe §3.5.1).
+    #[verifier::external_body]
+    pub fn disable(&mut self, bus: &mut Bus) -> (ok: bool)
+        ensures
+            ok ==> final(self).phase() is Off,
+            !ok ==> final(self).phase() is Unknown,
+    {
+        let cc = bus.r32(self.reg(nvme_reg::CC));
+        bus.w32(self.reg(nvme_reg::CC), cc & !1);
+        self.wait_ready(bus, false)
+    }
+
+    /// AQA, ASQ and ACQ: the admin queue `q` (NVMe §3.5.1 step 2). Only
+    /// while the controller is off.
+    #[verifier::external_body]
+    pub fn set_admin(&mut self, bus: &mut Bus, q: &NvmeQ)
+        requires
+            old(self).phase() is Off,
+            q.qid() == 0,
+        ensures
+            final(self).phase() is AdminSet,
+    {
+        let n = (q.size as u32).wrapping_sub(1) & 0xfff;
+        bus.w32(self.reg(nvme_reg::AQA), n << 16 | n);
+        w64(bus, self.reg(nvme_reg::ASQ), q.sq);
+        w64(bus, self.reg(nvme_reg::ACQ), q.cq);
+    }
+
+    /// CC: the NVM command set, 4 KiB pages, round robin, 64-byte
+    /// submission and 16-byte completion entries, enabled; then wait
+    /// (bounded) for CSTS.RDY = 1. `false` if the controller does not get
+    /// ready or reports a fatal status (CSTS.CFS).
+    #[verifier::external_body]
+    pub fn enable(&mut self, bus: &mut Bus) -> (ok: bool)
+        requires
+            old(self).phase() is AdminSet,
+        ensures
+            ok ==> final(self).phase() is On,
+            !ok ==> final(self).phase() is Unknown,
+    {
+        bus.w32(self.reg(nvme_reg::INTMS), 0xffff_ffff); // polled: no interrupts
+        bus.w32(self.reg(nvme_reg::CC), 4 << 20 | 6 << 16 | 1);
+        self.wait_ready(bus, true)
+    }
+
+    /// Which PCI device the controller is.
+    #[verifier::external_body]
+    pub fn pci_slot(&self) -> (r: u8) {
+        self.dev.slot
+    }
+}
+
+/// The memory of one submission and completion queue pair (NVMe §3.3.1,
+/// §4.1, §4.6), and its two doorbells. The submission queue is written only
+/// by the driver and read by the device; the completion queue is written
+/// only by the device. The driver's command identifier is the entry's slot
+/// in the submission queue, so a completion names the slot it frees.
+#[verifier::external_body]
+pub struct NvmeQ {
+    sq: u64,
+    cq: u64,
+    size: u16,
+    qid: u16,
+    sq_db: u64,
+    cq_db: u64,
+    tail: u16,
+    head: u16,
+    phase: bool,
+}
+
+impl NvmeQ {
+    pub uninterp spec fn size(&self) -> nat;
+
+    pub uninterp spec fn qid(&self) -> u16;
+
+    /// The physical addresses of the two queues, for the commands that
+    /// create an I/O queue pair.
+    pub uninterp spec fn sq_addr(&self) -> u64;
+
+    pub uninterp spec fn cq_addr(&self) -> u64;
+
+    /// Device-visible submission queue entries, by slot.
+    pub uninterp spec fn sq(&self) -> Seq<Sqe>;
+
+    /// The slot the next published entry goes in (the driver's tail).
+    pub uninterp spec fn tail(&self) -> nat;
+
+    /// Slots the device may read right now: published, and their command
+    /// not yet seen completed.
+    pub uninterp spec fn locked(&self) -> Set<nat>;
+
+    /// The command identifier of the completion the driver read last, until
+    /// it is reclaimed.
+    pub uninterp spec fn reported(&self) -> Option<nat>;
+
+    /// Allocate and zero queue pair `qid` of `size` entries (one page
+    /// each), with doorbells from `regs`. The completion queue's phase tags
+    /// start at 0, so the first pass of new entries carries 1 (NVMe §4.6).
+    #[verifier::external_body]
+    pub fn new(bus: &mut Bus, alloc: &mut DmaAlloc, regs: &NvmeRegs, qid: u16, size: u16) -> (r: Option<NvmeQ>)
+        requires
+            2 <= size <= NVME_QMAX,
+        ensures
+            r matches Some(q) ==> {
+                &&& q.size() == size as nat
+                &&& q.qid() == qid
+                &&& q.sq().len() == size as nat
+                &&& q.tail() == 0
+                &&& q.locked() == Set::<nat>::empty()
+                &&& q.reported() is None
+            },
+    {
+        let sq = alloc.alloc(4096, 4096)?;
+        let cq = alloc.alloc(4096, 4096)?;
+        bus.write(sq.addr, &vec![0u8; 4096]);
+        bus.write(cq.addr, &vec![0u8; 4096]);
+        let (sq_db, cq_db) = regs.doorbells(qid)?;
+        Some(NvmeQ { sq: sq.addr, cq: cq.addr, size, qid, sq_db, cq_db, tail: 0, head: 0, phase: true })
+    }
+
+    #[verifier::external_body]
+    pub fn get_size(&self) -> (r: u16)
+        ensures
+            r as nat == self.size(),
+    {
+        self.size
+    }
+
+    #[verifier::external_body]
+    pub fn get_tail(&self) -> (r: u16)
+        ensures
+            r as nat == self.tail(),
+    {
+        self.tail
+    }
+
+    #[verifier::external_body]
+    pub fn get_sq_addr(&self) -> (r: u64)
+        ensures
+            r == self.sq_addr(),
+    {
+        self.sq
+    }
+
+    #[verifier::external_body]
+    pub fn get_cq_addr(&self) -> (r: u64)
+        ensures
+            r == self.cq_addr(),
+    {
+        self.cq
+    }
+
+    /// Write the entry in `slot`, with command identifier `slot`. Only
+    /// while the device cannot read it.
+    #[verifier::external_body]
+    pub fn write_sqe(&mut self, bus: &mut Bus, slot: u16, e: Sqe)
+        requires
+            (slot as nat) < old(self).size(),
+            !old(self).locked().contains(slot as nat),
+        ensures
+            final(self).sq() == old(self).sq().update(slot as int, e),
+            final(self).size() == old(self).size(),
+            final(self).qid() == old(self).qid(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).locked() == old(self).locked(),
+            final(self).reported() == old(self).reported(),
+    {
+        if slot >= self.size {
+            return;
+        }
+        let mut b = [0u8; 64];
+        let dw0 = e.opcode as u32 | (slot as u32) << 16;
+        b[0..4].copy_from_slice(&dw0.to_le_bytes());
+        b[4..8].copy_from_slice(&e.nsid.to_le_bytes());
+        b[24..32].copy_from_slice(&e.prp1.to_le_bytes());
+        b[32..40].copy_from_slice(&e.prp2.to_le_bytes());
+        b[40..44].copy_from_slice(&e.cdw10.to_le_bytes());
+        b[44..48].copy_from_slice(&e.cdw11.to_le_bytes());
+        b[48..52].copy_from_slice(&e.cdw12.to_le_bytes());
+        bus.write(self.sq.wrapping_add((slot as u64).wrapping_mul(64)), &b);
+    }
+
+    /// Move the tail past the entry at the tail and write the submission
+    /// queue's tail doorbell: from here the device may read that entry at
+    /// any time, until its completion is read. At most `size - 1` entries
+    /// are ever the device's (NVMe §4.1.2: one more would read as an
+    /// empty queue).
+    #[verifier::external_body]
+    pub fn publish(&mut self, bus: &mut Bus)
+        requires
+            !old(self).locked().contains(old(self).tail()),
+            old(self).locked().len() + 2 <= old(self).size(),
+        ensures
+            final(self).locked() == old(self).locked().insert(old(self).tail()),
+            final(self).tail() == (old(self).tail() + 1) % old(self).size(),
+            final(self).sq() == old(self).sq(),
+            final(self).size() == old(self).size(),
+            final(self).qid() == old(self).qid(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).reported() == old(self).reported(),
+    {
+        let t = self.tail.wrapping_add(1);
+        self.tail = if t >= self.size { 0 } else { t };
+        // The entry must be visible before the doorbell (NVMe §4.1).
+        bus.wmb();
+        bus.w32(self.sq_db, self.tail as u32);
+    }
+
+    /// The next completion, if the controller has posted one: the entry at
+    /// the completion queue's head whose phase tag says it is new (NVMe
+    /// §4.6). Its contents are whatever the device wrote; the only ghost
+    /// effect is recording the command identifier it names. The head
+    /// moves past it, and its doorbell is written, so the device may reuse
+    /// the entry.
+    #[verifier::external_body]
+    pub fn next_cqe(&mut self, bus: &mut Bus) -> (r: Option<Cqe>)
+        ensures
+            match r {
+                Some(c) => final(self).reported() == Some(c.cid as nat),
+                None => final(self).reported() == old(self).reported(),
+            },
+            final(self).sq() == old(self).sq(),
+            final(self).size() == old(self).size(),
+            final(self).qid() == old(self).qid(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+            final(self).locked() == old(self).locked(),
+    {
+        let at = self.cq.wrapping_add((self.head as u64).wrapping_mul(16));
+        let st = bus.r16(at.wrapping_add(14));
+        if (st & 1 != 0) != self.phase {
+            return None;
+        }
+        // The rest of the entry only after its phase tag.
+        bus.rmb();
+        let b = bus.read(at, 16);
+        let w = |k: usize| u32::from_le_bytes(core::array::from_fn(|j| b.get(k + j).copied().unwrap_or(0)));
+        let (dw0, dw2, dw3) = (w(0), w(8), w(12));
+        let h = self.head.wrapping_add(1);
+        if h >= self.size {
+            self.head = 0;
+            self.phase = !self.phase;
+        } else {
+            self.head = h;
+        }
+        bus.w32(self.cq_db, self.head as u32);
+        Some(Cqe { dw0, sqhd: dw2 as u16, cid: dw3 as u16, status: (dw3 >> 17) as u16 })
+    }
+
+    /// Ghost-only (no code): the command in slot `c` is complete, so the
+    /// device has fetched its entry and no longer reads it.
+    #[verifier::external_body]
+    #[inline(always)]
+    pub fn reclaim(&mut self, Ghost(c): Ghost<nat>)
+        requires
+            old(self).reported() == Some(c),
+        ensures
+            final(self).locked() == old(self).locked().remove(c),
+            final(self).reported() is None,
+            final(self).sq() == old(self).sq(),
+            final(self).size() == old(self).size(),
+            final(self).qid() == old(self).qid(),
+            final(self).sq_addr() == old(self).sq_addr(),
+            final(self).cq_addr() == old(self).cq_addr(),
+            final(self).tail() == old(self).tail(),
+    {
+    }
+}
+
+} // verus!
+
+/// NVMe controller registers (NVMe §3.1.4), by offset.
+mod nvme_reg {
+    pub const CAP: u64 = 0x00;
+    pub const INTMS: u64 = 0x0c;
+    pub const CC: u64 = 0x14;
+    pub const CSTS: u64 = 0x1c;
+    pub const AQA: u64 = 0x24;
+    pub const ASQ: u64 = 0x28;
+    pub const ACQ: u64 = 0x30;
+    pub const DOORBELLS: u64 = 0x1000;
+}
+
+/// PCI class code of an NVMe controller: mass storage, non-volatile
+/// memory, NVM Express (PCI Code and ID Assignment §1.1).
+const NVME_CLASS: u32 = 0x01_08_02;
+
+fn w64(bus: &mut Bus, a: u64, v: u64) {
+    bus.w32(a, v as u32);
+    bus.w32(a.wrapping_add(4), (v >> 32) as u32);
+}
+
+impl NvmeRegs {
+    /// The first NVMe controller on bus 0, its memory decoding and bus
+    /// mastering on (INTx off: the driver polls), with its registers in
+    /// BAR0 inside its part of the memory window.
+    pub fn find(bus: &mut Bus) -> Option<NvmeRegs> {
+        let host = platform::pci_host()?;
+        Self::find_on(bus, &host)
+    }
+
+    pub fn find_on(bus: &mut Bus, host: &PciHost) -> Option<NvmeRegs> {
+        let dev = PciDev::find(bus, host, |bus, d| d.cfg_r32(bus, 0x08) >> 8 == NVME_CLASS)?;
+        dev.enable(bus, true);
+        // The registers up to the admin queue's doorbells at least.
+        let base = dev.region(bus, 0, 0, nvme_reg::DOORBELLS + 8)?;
+        // As much of the BAR as lies in the window, for the doorbells.
+        let mut len = nvme_reg::DOORBELLS + 8;
+        while len < 0x10_0000 && dev.region(bus, 0, 0, len.wrapping_mul(2)).is_some() {
+            len = len.wrapping_mul(2);
+        }
+        let cap = bus.r32(base) as u64 | (bus.r32(base.wrapping_add(4)) as u64) << 32;
+        // The NVM command set, and 4 KiB pages (CAP.CSS bit 0, CAP.MPSMIN).
+        if cap >> 37 & 1 == 0 || cap >> 48 & 0xf != 0 {
+            return None;
+        }
+        Some(NvmeRegs {
+            dev,
+            base,
+            len,
+            dstrd: (cap >> 32 & 0xf) as u32,
+            mqes: cap as u16,
+            // CAP.TO is in 500 ms units; the waits count register reads,
+            // each well over 10 ns, so 2^26 per unit is ample.
+            timeout: (cap >> 24 & 0xff).wrapping_add(1) << 26,
+        })
+    }
+
+    fn reg(&self, off: u64) -> u64 {
+        self.base.wrapping_add(off)
+    }
+
+    /// Queue `qid`'s submission tail and completion head doorbells, if both
+    /// lie inside the registers.
+    fn doorbells(&self, qid: u16) -> Option<(u64, u64)> {
+        let stride = 4u64 << (self.dstrd & 0xf);
+        let sq = nvme_reg::DOORBELLS.checked_add((qid as u64).wrapping_mul(2).checked_mul(stride)?)?;
+        let cq = sq.checked_add(stride)?;
+        (cq.checked_add(4)? <= self.len).then(|| (self.reg(sq), self.reg(cq)))
+    }
+
+    /// Wait for CSTS.RDY to read `rdy`; `false` on a fatal status or when
+    /// the controller's own timeout has passed.
+    fn wait_ready(&mut self, bus: &mut Bus, rdy: bool) -> bool {
+        let mut n = 0u64;
+        loop {
+            let csts = bus.r32(self.reg(nvme_reg::CSTS));
+            if csts == 0xffff_ffff || csts & 2 != 0 {
+                return false;
+            }
+            if (csts & 1 != 0) == rdy {
+                return true;
+            }
+            n = n.wrapping_add(1);
+            if n > self.timeout {
+                return false;
+            }
+            bus.step();
+        }
+    }
+
+    pub fn describe(&self) -> &'static str {
+        "NVMe over PCI (polled)"
+    }
+
+    /// Test-only: the base of the registers.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+}

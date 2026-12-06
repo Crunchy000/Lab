@@ -19,8 +19,8 @@
 //! table outside its BAR) cannot make the driver touch anything outside the
 //! configuration space, its own part of the window or the GICv2m frame.
 //!
-//! Tested in QEMU: `guest/pci.sh` (the guest tests over virtio-net-pci,
-//! virtio-rng-pci and virtio-blk-pci, MSI-X waking idle cores).
+//! Tested in QEMU: every guest test (virtio-net-pci, virtio-rng-pci and
+//! virtio-blk-pci; MSI-X waking idle cores in `guest/web.sh`).
 //!
 //! Not pinned down: where in its part of the window a BAR goes; the order
 //! of the configuration writes; which vector a queue gets beyond "its own,
