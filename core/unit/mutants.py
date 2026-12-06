@@ -37,6 +37,7 @@ SPEC_ONLY = "changes only what the proof states (ghost code, erased before the c
 EXPECTED = {
     ("envelope.rs", "the gate's spec forgets the tenant"): SPEC_ONLY,
     ("envelope.rs", "LOGS: the gate's spec forgets the tenant"): SPEC_ONLY,
+    ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region"): SPEC_ONLY,
 }
 
 

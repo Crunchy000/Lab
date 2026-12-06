@@ -28,8 +28,10 @@ The proofs say what they say and no more. These tests are for what is left:
   test with a reference written independently shows the spec says what the
   documentation says. `normalize` is proven to return a canonical path, and
   tested to return the *same* path a plain resolver does.
-* **What nobody stated.** Which error a refusal gives and in what order, that
-  a refused request changes nothing visible, that a limit can be met exactly.
+* **What nobody stated.** That a good request is granted at all (a proof of
+  "every answer is safe" holds for a function that refuses everything),
+  which error a refusal gives, that a refused request changes nothing
+  visible, that a limit can be met exactly.
 * **What lies between modules.** Each module is verified alone and the glue
   between them is not, so the limits are tested for how they must fit
   together (`limits.rs`).
@@ -68,15 +70,38 @@ breaks them will sooner or later fail for a change that broke nothing.
    (`../ASSURANCE.md`, Preconditions, says how the glue meets each). What a
    function does outside them, or in cases the glue never produces, is not
    pinned down.
-7. **Random, and the same every time.** `support::cases(n, |r| ..)` runs
+7. **What no caller can rely on is left open.** Where `mmap` puts a mapping,
+   which complaint an image with two faults gets, what a bit Linux does not
+   define does: a test checks that the answer is one of the right ones (the
+   place is free and legal; the complaint is one the image deserves) and
+   does not pin down which. Each file lists at its top what it leaves open.
+   A model that copied the code's choices would fail the first time a
+   choice was made differently, and would say nothing when it was wrong.
+8. **Random, and the same every time.** `support::cases(n, |r| ..)` runs
    seeds `0..n` and names the failing seed. No dependencies beyond `vstd`.
-8. **Quick.** Anything over a second or so is `#[ignore]`d with its reason
+9. **Quick.** Anything over a second or so is `#[ignore]`d with its reason
    and runs nightly.
 
 Each file has the same three kinds of test: examples that state a rule,
 boundaries (each limit met exactly and passed by one, each refusal checked to
 have changed nothing), and one test that drives the module with random calls
 against a plain model and checks its invariants after every step.
+
+### The machine under the modules
+
+Two modules reach below themselves: `chunks.rs` wipes physical memory, and
+`sys.rs` copies to and from the memory of the process the core is serving.
+On the host both go to `src/machine.rs`, a memory of its own for each test
+thread that remembers every wipe and every access. So a test can say what a
+call touched as well as what it answered: a refused buffer must leave no
+access at all. `sys.rs` reaches it through three functions compiled only for
+these tests (`cfg(test)`, at the end of the file); every other host build
+keeps the `unreachable!` it had, and the guest is the same binary as before.
+
+The page tables are checked the same way from below: `tests/mmu.rs` has a
+walker written from the Arm ARM (not from the proof's model of the walk)
+that translates every page of the 4 GiB address space through the tables the
+core builds.
 
 ### When a test fails after a change
 
@@ -99,7 +124,7 @@ the tests are also run against the bugs `../tests/mutants.py` plants for the
 proofs: each bug is a one-line change to the sources, planted in a copy, and
 some unit test must fail. `./mutants.py` does this for every module that has
 tests here; a bug that survives fails the run unless it is listed in the
-script with the reason no test can see it (today: two that change only the
+script with the reason no test can see it (today: three that change only the
 text of a spec, so the compiled core is the same).
 
 Trusted code has no bugs in that list, because Verus could not reject them.
@@ -126,13 +151,13 @@ work still to do.
 | `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | yes |
 | `heap.rs` | each container's reserve of core heap | none | yes |
 | `envelope.rs` | who may load a program into whom, who may read whose logs | none | yes |
+| `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `page_map` (level 3 only) | yes |
+| `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | none | yes |
+| `elf.rs` | which program images load | none | yes |
+| `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | yes |
+| `uring.rs` | the UDP rings shared with a process | none | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | none | in `../tools/bundle` (where the signer is) |
 | `netd_msg.rs` | messages from a `netd` | `netd_msg` | not yet (reached through `netown.rs`) |
-| `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `page_map` | not yet |
-| `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap` | none | not yet |
-| `elf.rs` | which program images load | none | not yet |
-| `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | not yet |
-| `uring.rs` | the UDP rings shared with a process | none | not yet |
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | not yet |
 | `edge.rs` | where the edge proxy sends a TLS connection | none | not yet |
 | `volume.rs` | where each persistent volume lies on the disk | none | not yet |

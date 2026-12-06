@@ -451,12 +451,14 @@ without.
 Ordinary unit tests of the modules in `src/`, compiled for the host as the
 guest compiles them and run on every pull request in about a second
 (`core-unit.yml`). They check what the proofs leave: the code the proofs
-take at its word (`pages.rs`, the tables' `get_mut`), that each spec says
-what this document says (against a reference written independently in the
-test), which error a refusal gives and that it changed nothing, that every
-limit can be met exactly and not passed, and how the limits of separately
-verified modules fit together (`unit/src/tests/limits.rs`, the ledger of the
-core's limits). Nightly, `unit/mutants.py` runs them against the bugs planted
+take at its word (`pages.rs`, the tables' `get_mut`, the raw copies behind
+`sys.rs`, run there over a test memory that records every access), that a
+good request is granted and not only that a bad one is refused, that each
+spec says what this document says (against a reference written
+independently in the test), which error a refusal gives and that it changed
+nothing, that every limit can be met exactly and not passed, and how the
+limits of separately verified modules fit together
+(`unit/src/tests/limits.rs`, the ledger of the core's limits). Nightly, `unit/mutants.py` runs them against the bugs planted
 for the proofs: some test must fail for each. `unit/coverage.sh` reports the
 lines they reach. `unit/README.md` says which modules have tests so far and
 the rules the tests are written by.
@@ -524,7 +526,11 @@ the rules the tests are written by.
   and on `load_app` mapping the whole region, not on a proof.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
-  finish.
+  finish. The unit tests carry a second walker, written from the Arm ARM and
+  not from the model, and run it over the tables `mmu::build` and `PageMap`
+  produce for every page of the 4 GiB address space
+  (`unit/src/tests/mmu.rs`): two readings of the manual agree on these
+  tables, which is evidence about the model and none about the hardware.
 * **Page-map glue.** The memory system calls are verified (`vmem.rs`,
   above); the `Space` implementation they call (`Cur` in `guest/linux.rs`,
   forwarding to `set_pages`, `page_perm` and the verified `sys` copies) and

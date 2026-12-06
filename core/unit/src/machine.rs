@@ -1,13 +1,27 @@
 //! The machine under the core's modules, as far as they reach for one: the
-//! physical memory that `chunks.rs` wipes. Each test thread has its own, so
-//! tests cannot disturb one another.
+//! physical memory that `chunks.rs` wipes, and the memory of the process
+//! the core is serving, which `sys.rs` reads and writes once it has checked
+//! a buffer. Each test thread has its own, so tests cannot disturb one
+//! another.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Machine {
     wipes: Vec<(u64, u64)>,
     refuse_wipes: bool,
+    /// The memory of the process the core is serving.
+    bytes: Bytes,
+    touched: Vec<Touch>,
+}
+
+/// One access the core made to app memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touch {
+    pub write: bool,
+    pub addr: u64,
+    pub len: u64,
 }
 
 thread_local! {
@@ -36,4 +50,126 @@ pub fn take_wipes() -> Vec<(u64, u64)> {
 /// Refuse every wipe from now on (`true`), or allow them again (`false`).
 pub fn refuse_wipes(on: bool) {
     MACHINE.with(|m| m.borrow_mut().refuse_wipes = on);
+}
+
+// ------------------------------------------------------------ app memory --
+
+/// Memory as a program sees it: a byte at every address, zero until
+/// something else is written there.
+#[derive(Clone, Default)]
+pub struct Bytes {
+    pages: BTreeMap<u64, Box<[u8; 4096]>>,
+}
+
+impl Bytes {
+    pub fn write(&mut self, addr: u64, src: &[u8]) {
+        let mut done = 0;
+        while done < src.len() {
+            let a = addr + done as u64;
+            let (page, off) = (a / 4096, (a % 4096) as usize);
+            let n = (4096 - off).min(src.len() - done);
+            self.pages.entry(page).or_insert_with(|| Box::new([0; 4096]))[off..off + n].copy_from_slice(&src[done..done + n]);
+            done += n;
+        }
+    }
+
+    /// Zero `[addr, addr + len)`, however long.
+    pub fn zero(&mut self, addr: u64, len: u64) {
+        let end = addr as u128 + len as u128;
+        for (&page, bytes) in self.pages.range_mut(addr / 4096..) {
+            let base = page as u128 * 4096;
+            if base >= end {
+                break;
+            }
+            let from = (addr as u128).max(base) - base;
+            let to = end.min(base + 4096) - base;
+            bytes[from as usize..to as usize].fill(0);
+        }
+    }
+
+    pub fn read(&self, addr: u64, len: usize) -> Vec<u8> {
+        let mut v = vec![0; len];
+        let end = addr as u128 + len as u128;
+        for (&page, bytes) in self.pages.range(addr / 4096..) {
+            let base = page as u128 * 4096;
+            if base >= end {
+                break;
+            }
+            let from = (addr as u128).max(base);
+            let to = end.min(base + 4096);
+            v[(from - addr as u128) as usize..(to - addr as u128) as usize].copy_from_slice(&bytes[(from - base) as usize..(to - base) as usize]);
+        }
+        v
+    }
+
+    /// Is every byte zero?
+    pub fn is_empty(&self) -> bool {
+        self.pages.values().all(|p| p.iter().all(|&b| b == 0))
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Bytes) -> bool {
+        let zero = [0u8; 4096];
+        let page = |m: &Bytes, k: &u64| m.pages.get(k).map_or(zero, |p| **p);
+        self.pages.keys().chain(other.pages.keys()).all(|k| page(self, k) == page(other, k))
+    }
+}
+
+/// `sys.rs` reads app memory through this (its `raw::read`), after its
+/// checks. Every access is remembered for `take_touched`.
+pub fn raw_read(addr: u64, len: usize) -> Vec<u8> {
+    MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.touched.push(Touch { write: false, addr, len: len as u64 });
+        m.bytes.read(addr, len)
+    })
+}
+
+/// `sys.rs` writes app memory through this (its `raw::write`).
+pub fn raw_write(addr: u64, src: &[u8]) {
+    MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.touched.push(Touch { write: true, addr, len: src.len() as u64 });
+        m.bytes.write(addr, src);
+    })
+}
+
+/// `sys.rs` zeroes app memory through this (its `raw::zero`).
+pub fn raw_zero(addr: u64, len: usize) {
+    MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.touched.push(Touch { write: true, addr, len: len as u64 });
+        m.bytes.zero(addr, len as u64);
+    })
+}
+
+/// The program's own write to its memory (or the test's): not an access by
+/// the core, so it is not remembered.
+pub fn poke(addr: u64, src: &[u8]) {
+    MACHINE.with(|m| m.borrow_mut().bytes.write(addr, src));
+}
+
+/// The program's own read of its memory.
+pub fn peek(addr: u64, len: usize) -> Vec<u8> {
+    MACHINE.with(|m| m.borrow().bytes.read(addr, len))
+}
+
+/// Every access the core made to app memory since the last call, in order.
+pub fn take_touched() -> Vec<Touch> {
+    MACHINE.with(|m| std::mem::take(&mut m.borrow_mut().touched))
+}
+
+/// All of app memory as it is now.
+pub fn app_memory() -> Bytes {
+    MACHINE.with(|m| m.borrow().bytes.clone())
+}
+
+/// Start again with app memory all zeros and nothing remembered.
+pub fn fresh_app_memory() {
+    MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.bytes = Bytes::default();
+        m.touched.clear();
+    });
 }
