@@ -113,18 +113,34 @@ fn sparse() -> ! {
 /// SECS seconds; then say so and stay alive. With `backoff=off` on its command
 /// line every fault is a restart at once: the core wipes this container's
 /// memory and loads it again, on whichever core it was running on.
+///
+/// Every run leaves a marker at the far bottom of its 1 MiB stack, where
+/// nothing else reaches, and every run looks there first: memory is wiped
+/// before a run gets it, so the last run's marker must be gone.
 fn crash() -> ! {
+    const MARKER: u64 = 0x6d61_726b_6572_2121;
     let secs = num(2, 5);
+    let spot = (&secs as *const u64 as usize & !0xf_ffff) as *mut u64;
+    let found = unsafe { std::ptr::read_volatile(spot) };
+    if found != 0 {
+        println!("hostile crash: FAIL: this run found {found:#x} at {spot:p}, where the last run left its marker: its memory was not wiped");
+        idle()
+    }
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     if (ts.tv_sec as u64) < secs {
+        unsafe { std::ptr::write_volatile(spot, MARKER) };
+        if unsafe { std::ptr::read_volatile(spot) } != MARKER {
+            println!("hostile crash: FAIL: the marker did not stay at {spot:p}");
+            idle()
+        }
         // A sleep first, so that whichever core is free takes this thread up
         // again: the crashes are spread over the cores. Then a write to an
         // address no container has: the core ends this run there.
         std::thread::sleep(std::time::Duration::from_millis(1));
         unsafe { std::ptr::write_volatile(8 as *mut u8, 0) };
     }
-    println!("hostile crash: done, it crashed at every start until {secs} s after boot");
+    println!("hostile crash: done, it crashed at every start until {secs} s after boot, and no run found the marker of the one before");
     idle()
 }
 

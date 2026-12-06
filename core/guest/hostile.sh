@@ -42,8 +42,9 @@
 # The seventh was no call at all, only a crash on the wrong core:
 #
 #   crash    two containers fault at every start for 12 s (backoff=off)
-#            on four cores. A restart wipes the container's memory and
-#            loads it again, on the core the container was running on. The
+#            on four cores, each run leaving a marker in its memory that
+#            the next must not find. A restart wipes the container's memory
+#            and loads it again, on the core the container was running on. The
 #            cores after the first once ran on stacks linked 8 bytes off
 #            the 16 that AArch64 code is compiled for, and there the wipe
 #            of an odd-numbered process went to the wrong address: a fault
@@ -195,15 +196,19 @@ echo "ok    protect: a process cannot unmap its own scratch region under the cor
 
 # Processes 2 and 3 fault at every start until the machine has been up 12 s
 # and are restarted at once each time, while the web server answers. Process
-# 3 is the one that counts: it has an odd number.
-RESTARTS=yes run crash "hostile crash 12 backoff=off" "hostile crash 12 backoff=off" \
-  "hostile crash: done, it crashed at every start until 12 s after boot" -smp 4
+# 3 is the one that counts: it has an odd number, and two units of memory.
+# (A run that finds the marker of the one before says FAIL, which `run`
+# looks for.)
+RESTARTS=yes run crash "hostile crash 12 backoff=off" "mem=128 hostile crash 12 backoff=off" \
+  "hostile crash: done, it crashed at every start until 12 s after boot, and no run found the marker of the one before" -smp 4
 for k in 2 3; do
   n="$(grep -ac "^core: app\[$k\] .*; restarting it (restart #" "$LOG" || true)"
   [ "$n" -ge 10 ] || { echo "FAIL  crash: process $k was restarted $n times in 12 s, not 10 or more"; exit 1; }
   echo "ok    crash: process $k faulted at every start for 12 s and was restarted $n times"
 done
-echo "ok    crash: containers crashing on four cores are restarted there; the core did not fault"
+[ "$(grep -ac "hostile crash: done, .* no run found the marker" "$LOG")" = 2 ] \
+  || { echo "FAIL  crash: the two containers did not both say that every run found its memory wiped"; exit 1; }
+echo "ok    crash: containers crashing on four cores are restarted there, each run in wiped memory; the core did not fault"
 
 MEM=640M run sparse "mem=320 scratch=256 hostile sparse 255 12" "" "hostile sparse: done, 12 files grown to 255 MiB and cut back, 0 errors"
 echo "ok    sparse: twelve files of holes grown to 255 MiB and cut back on a 256 MiB scratch disk"
