@@ -100,12 +100,12 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 383 (409 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| verified | 386 (412 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 85 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
 | heap | 159 (157 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
-(Counts as of #90 with the `hostile.sh` fixes; the script prints the current
+(Counts as of #93 with the scratch-disk fixes; the script prints the current
 ones, and only the zero is enforced.)
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -181,7 +181,13 @@ and one for the core:
   a `netd` message 20,000 bytes, an `mremap` copy 64 KiB at a time, a raw
   frame 1,514 bytes). Overlay files are stored in 4 KiB pieces
   (`src/pages.rs`), and a piece of zeros takes no memory, so growing a file
-  to 4 MiB in one call allocates a few KiB. The allocator counts every
+  to 4 MiB in one call allocates a few KiB. The table that says which piece
+  is where is in pieces too: leaves of at most 12 KiB, each covering 2 MiB
+  of the file and made only where something is written, under a top table
+  of one slot per leaf, so growing a file to 1 GiB (possible on a scratch
+  disk) allocates 12 KiB. As one block per file the table was 1.5 MiB for a
+  file over 128 MiB, and a process with a 256 MiB scratch disk stopped the
+  machine by growing files of holes (`hostile.sh`). The allocator counts every
   byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
   and the fuzz build stops with a violation if any call goes over 1 MiB.
 * **The calls that need more can be refused.** Three buffers are as large
@@ -200,8 +206,10 @@ and one for the core:
   distinct unknown system calls, with one `fsync` of a 3 MiB `/data`, or
   with a LOAD from a control task whose share was full (found in the proof
   review, December 2026). `guest/hostile.sh` (per PR, and on 4 cores
-  nightly) runs each next to a web server that must keep answering, and
-  fails on the core as it was.
+  nightly) runs each, and the two scratch-disk cases (the piece table
+  above, and `mprotect` of the scratch region, **Scratch regions** below),
+  next to a web server that must keep answering, and fails on the core as
+  it was.
 * **Large blocks are reused.** Blocks over 64 KiB are freed into an
   address-ordered list where neighbours merge, and a free block at the top
   of a share returns to its bump pointer (`guest/rt.rs`). Before this such
@@ -498,6 +506,14 @@ the rules the tests are written by.
   touched only while their owner's address space is active. The disk limits
   are still proven; that a block holds what the file was given is not, and
   the process can overwrite its own blocks directly (`guest/scratch.sh`).
+  The core writes those blocks itself, at EL1, through the process's own
+  tables, so the region must stay mapped read-write for as long as the
+  process runs: a fault there is a fault in the core, which stops the
+  machine. The page-map glue (`set_pages`, `page_perm` in `guest/core.rs`)
+  therefore treats the region as outside the window: the process cannot
+  `mprotect` or unmap it (`ENOMEM`; one `mprotect` and one file write
+  stopped the machine before, `guest/hostile.sh`). This rests on that glue
+  and on `load_app` mapping the whole region, not on a proof.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish.

@@ -1,8 +1,8 @@
 //! The overlay store (`files::Store`) and the piece storage under it
 //! (`pages::Pages`, trusted) against a plain model, under random sequences
 //! of creates, reads, writes, truncates and removes. Offsets and lengths
-//! cluster around the 4 KiB piece edges, and runs of zeros (which pieces do
-//! not store) are common. Every result and every file's bytes must match the
+//! cluster around the 4 KiB piece edges and the 2 MiB edges of the piece
+//! table's leaves, and runs of zeros (which pieces do not store) are common. Every result and every file's bytes must match the
 //! model exactly, and the limits must hold.
 #![no_main]
 
@@ -11,7 +11,7 @@ use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
 
 fn off(i: &mut Input) -> u64 {
-    let base = [0u64, 4096, 8192, 65536, 1 << 20, 4 << 20, 8 << 20][i.below(7)];
+    let base = [0u64, 4096, 8192, 65536, 1 << 20, 2 << 20, 4 << 20, 8 << 20][i.below(8)];
     let d = i.u8() as i64 - 128;
     (base as i64 + d).max(0) as u64
 }

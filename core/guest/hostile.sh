@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One container cannot stop the machine: four ways it once could, each run
+# One container cannot stop the machine: six ways it once could, each run
 # next to a web server (with its own netd) that must keep answering.
 #
 # Running out of the core's heap is a restart of one container, not a stop,
@@ -23,9 +23,21 @@
 #   load     a tenant's control task fills its files, then passes LOAD a
 #            3 MiB program for its own tenant's workload. The copy was one
 #            allocation that could not fail. Now it can (ENOMEM).
+#   sparse   a process with a 256 MiB scratch disk grows files of holes to
+#            255 MiB and cuts them back. A file's table of pieces was one
+#            block, 24 bytes per 4 KiB of length: 1.5 MiB here, and kept
+#            when the file was cut. Now the table is in leaves of at most
+#            12 KiB, made only where something is written (src/pages.rs).
 #
-# Before the fixes each case ended in "memory allocation of N bytes failed"
-# and the machine stopped, the web server with it.
+# Before the fixes each of these ended in "memory allocation of N bytes
+# failed" and the machine stopped, the web server with it. The sixth way
+# was a fault in the core itself:
+#
+#   protect  a process with a scratch disk takes a page of its scratch
+#            region away from itself (mprotect, PROT_NONE) and writes a
+#            file. The core writes file bytes into that region at EL1, so
+#            it faulted. Now the region is not the process's to remap
+#            (ENOMEM), and the file is written.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -43,6 +55,7 @@ printf 'net=8080 web 8080\0' > "$tmp/cmd0"
 printf 'netd for=0\0' > "$tmp/cmd1"
 
 # run NAME "<process 2's command line>" "<process 3's, or empty>" "<line process 2 must print>" [qemu args...]
+# (MEM=<size> before it: the machine's RAM, 512M unless a case needs more.)
 run() {
   local name="$1" want="$4"
   printf '%s\0' "$2" > "$tmp/cmd2"
@@ -54,7 +67,8 @@ run() {
   shift 4
   local port="${HTTPD_PORT:-$((20000 + RANDOM % 10000))}"
   local log="$tmp/$name.log"
-  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  : > "$log" # there before QEMU opens it: the check below reads it at once
+  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "${MEM:-512M}" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$web,addr=0x47000000,force-raw=on" \
@@ -157,4 +171,13 @@ echo "ok    reload: a saved /data too large for the share at the next start is l
 
 run load "hostile load 3 3145728 role=control tenant=1" "hostile idle tenant=1" "hostile load: done, LOAD returned -1, errno 12"
 echo "ok    load: a control task with a full heap share gets ENOMEM for a 3 MiB program"
+# Process 2's window is 128 MiB from 0x48000000; its scratch region is the
+# top 32 MiB, from 0x4e000000.
+run protect "mem=128 scratch=32 hostile protect 4e000000" "" "hostile protect: done, wrote 1048576 bytes of files afterwards"
+grep -aq "hostile protect: mprotect(0x4e000000, 4096, PROT_NONE) returned -1, errno 12" "$LOG" \
+  || { grep -a "hostile protect" "$LOG"; echo "FAIL  protect: mprotect of a scratch page was not refused with ENOMEM"; exit 1; }
+echo "ok    protect: a process cannot unmap its own scratch region under the core (ENOMEM); its files are written"
+
+MEM=640M run sparse "mem=320 scratch=256 hostile sparse 255 12" "" "hostile sparse: done, 12 files grown to 255 MiB and cut back, 0 errors"
+echo "ok    sparse: twelve files of holes grown to 255 MiB and cut back on a 256 MiB scratch disk"
 echo "ok    one container could not stop the machine"

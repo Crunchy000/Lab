@@ -570,10 +570,13 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   becomes its scratch region, the overlay's 4 KiB blocks come from there
   (`pages::Backing`), and the disk is as large as the region, up to 832 MiB.
   Names, sizes and which block belongs to which file stay in the core's heap
-  (about 6 KiB per MiB of file), and so does the record of which blocks are
-  in use. The region is the process's own memory, mapped read-write in its
+  (about 6 KiB per MiB of file that has been written, in tables of at most
+  12 KiB each; holes cost nothing), and so does the record of which blocks
+  are in use. The region is the process's own memory, mapped read-write in its
   window above its mmap area, so the process can scribble on its own files'
-  bytes and nothing else; the core never trusts what a block holds. It is
+  bytes and nothing else; the core never trusts what a block holds. The
+  process cannot change the region's mapping, though (`mprotect` there is
+  `ENOMEM`): the core writes file bytes into it. It is
   wiped with the rest of the process's memory on every restart, as the
   overlay always was. In a disk of more than 16 MiB a file may be up to 1 GiB (8 MiB otherwise,
   as before), and growing one with zeros (`ftruncate`, or a write past its
