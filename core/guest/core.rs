@@ -341,6 +341,14 @@ pub fn user_can(addr: u64, len: u64, write: bool) -> bool {
 /// Copy process `k`'s level-3 descriptors for pages `[lo, hi)` from its page
 /// map into the installed tables, then drop stale translations on every core.
 /// Trusted: these are the tables the walk reads.
+///
+/// Only descriptors that change are written, and one broadcast invalidation
+/// covers them all when there is more than one. Under QEMU every broadcast
+/// invalidation stops every core, and a map or unmap changes about six pages
+/// (measured under HTTP load), so one per page made `mmap` and `munmap` take
+/// 400 us each on four cores against 10 to 20 us on one. Flushing the whole
+/// TLB costs little more than the pages themselves: each core already
+/// flushes its own at every switch between processes (`ttbr_switch`).
 fn install(k: usize, lo: u64, hi: u64) {
     let Some(pm) = pm_of(k) else { return };
     let hi = hi.min(pm.n_pages());
@@ -348,19 +356,24 @@ fn install(k: usize, lo: u64, hi: u64) {
     fuzz::dirty(k, lo, hi);
     let Some(t) = l3_addr(k) else { return };
     let t = t as *mut u64;
+    // How many descriptors changed, and the last one that did.
+    let (mut changed, mut last) = (0u64, 0u64);
     for i in lo..hi {
         // `pm.l3` has an entry per page of the window (`PageMap::wf`).
-        let Some(&d) = pm.l3.get(i as usize) else { return };
-        unsafe { core::ptr::write_volatile(t.add(i as usize), d) };
+        let Some(&d) = pm.l3.get(i as usize) else { break };
+        let p = unsafe { t.add(i as usize) };
+        if unsafe { core::ptr::read_volatile(p) } != d {
+            unsafe { core::ptr::write_volatile(p, d) };
+            changed = changed.saturating_add(1);
+            last = i;
+        }
     }
     unsafe {
-        if hi.saturating_sub(lo) > 64 {
-            tlb_inval_all();
-        } else {
-            for i in lo..hi {
-                // i < the window's pages: the address is inside it, far below 2^64.
-                tlb_inval_page(mmu::APP_START.wrapping_add(i.wrapping_mul(4096)) >> 12);
-            }
+        match changed {
+            0 => {}
+            // last < the window's pages: the address is inside it, far below 2^64.
+            1 => tlb_inval_page(mmu::APP_START.wrapping_add(last.wrapping_mul(4096)) >> 12),
+            _ => tlb_inval_all(),
         }
     }
 }
