@@ -7,7 +7,7 @@
 #
 # It rewrites the scripts' TCG command line:
 #   -cpu <model>           -> -cpu host, plus -accel kvm
-#   -M virt                -> also -machine gic-version=2 (the Pi 5's GIC-400)
+#   -M virt,...            -> also -machine gic-version=2 (the Pi 5's GIC-400)
 #   -semihosting-config .. -> dropped (KVM has no semihosting), and instead
 #                             the fw_cfg file opt/lab/psci-exit tells the
 #                             guest to leave with PSCI SYSTEM_OFF after
@@ -18,8 +18,7 @@
 # way, with -cpu cortex-a76 (the Pi 5's core): CI runs it, so the exit path
 # and the command lines are tested on every change without a Pi. The
 # default is kvm when /dev/kvm is usable on an arm64 host, tcg otherwise.
-# QEMU_REAL names the QEMU to run (for instance guest/qemu-pci.sh, for the
-# virtio-pci devices).
+# QEMU_REAL names the QEMU to run (another build, or another wrapper).
 set -uo pipefail
 real="${QEMU_REAL:-qemu-system-aarch64}"
 accel="${KVM_ACCEL:-}"

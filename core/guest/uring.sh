@@ -18,14 +18,14 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 
 boot() { # mode, host port, log
   printf 'net=9000 udp 9000 %s\0' "$1" > "$tmp/cmd-$1"
-  timeout 200 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout 200 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$3" -semihosting-config enable=on,target=native \
     -kernel target/aarch64-unknown-none/release/core \
     -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/cmd-$1,addr=0x46ff0000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
-    -global virtio-mmio.force-legacy=false \
-    -netdev "user,id=n0,hostfwd=udp:127.0.0.1:$2-:9000" -device virtio-net-device,netdev=n0 &
+    \
+    -netdev "user,id=n0,hostfwd=udp:127.0.0.1:$2-:9000" -device virtio-net-pci,romfile=,netdev=n0 &
 }
 
 client() { # port, what (full | rate)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot one benchmark VM. Every target gets the same QEMU machine: aarch64
-# `-M virt -cpu cortex-a57`, QEMU_MEM of RAM, QEMU_SMP cores, virtio-mmio,
-# virtio-rng and a virtio-net device on QEMU user-mode networking with the
+# `-M virt,highmem-ecam=off -cpu cortex-a57`, QEMU_MEM of RAM, QEMU_SMP cores, virtio-pci
+# (a virtio-rng and a virtio-net device on the PCI root bus) on QEMU user-mode networking with the
 # same host port forwards. Only the guest differs:
 #
 #   vm.sh core    APP   the isolation core, APP as its container(s)
@@ -28,11 +28,10 @@ mon=()
 [ -n "${MONITOR:-}" ] && mon=(-monitor "unix:$MONITOR,server,nowait")
 serial=(-serial stdio)
 [ -n "${SERIAL:-}" ] && serial=(-serial "file:$SERIAL")
-qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-cortex-a57}" -m "$mem" -smp "$smp" -display none
+qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-cortex-a57}" -m "$mem" -smp "$smp" -display none
       -nodefaults -no-reboot "${serial[@]}" "${mon[@]}" -semihosting-config enable=on,target=native
-      -global virtio-mmio.force-legacy=false
-      -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0
-      -netdev "user,id=n0$fwd" -device virtio-net-device,netdev=n0)
+      -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0
+      -netdev "user,id=n0$fwd" -device virtio-net-pci,romfile=,netdev=n0)
 
 case "$target" in
 core)
@@ -67,7 +66,7 @@ docker | process | linux)
   args="${BENCH_ARGS:-}"
   snap=(-snapshot); [ "$mode" = prep ] && snap=()
   "${qemu[@]}" -kernel "$out/Image" -initrd "$out/initramfs.cpio.gz" "${snap[@]}" \
-    -drive "if=none,id=d0,format=raw,file=$out/disk.img" -device virtio-blk-device,drive=d0 \
+    -drive "if=none,id=d0,format=raw,file=$out/disk.img" -device virtio-blk-pci,drive=d0 \
     -append "console=ttyAMA0 quiet loglevel=3 bench.mode=$mode bench.app=$app bench.n=$n bench.args=${args// /,}"
   ;;
 *) echo "unknown target $target"; exit 2 ;;

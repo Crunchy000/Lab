@@ -84,7 +84,7 @@ run() {
   local port="${HTTPD_PORT:-$(./port.sh)}"
   local log="$tmp/$name.log"
   : > "$log" # there before QEMU opens it: the check below reads it at once
-  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "${MEM:-512M}" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m "${MEM:-512M}" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$web,addr=0x47000000,force-raw=on" \
@@ -95,9 +95,9 @@ run() {
     -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
     -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
     "${extra[@]}" "$@" \
-    -global virtio-mmio.force-legacy=false \
-    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
+    \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
   qpid=$!
   # The web server must answer while process 2 does its worst, and go on
   # answering after process 2 has printed its last line.
@@ -164,12 +164,12 @@ echo "ok    unknown: 200,000 distinct unknown system calls; the core remembered 
 
 python3 -c "open('$tmp/small.img','wb').write(bytes(4 << 20))"
 run fsync-small "vol=1024 hostile fsync" "" "hostile fsync: done, errno 28" \
-  -drive "file=$tmp/small.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/small.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 echo "ok    fsync: a full /data that the 1 MiB volume cannot hold is refused (ENOSPC) before anything is built"
 
 python3 -c "open('$tmp/big.img','wb').write(bytes(40 << 20))"
 run fsync-big "vol=16384 hostile fsync" "" "hostile fsync: done, errno 12" \
-  -drive "file=$tmp/big.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/big.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 echo "ok    fsync: a full /data that its share of the core's heap cannot snapshot is refused (ENOMEM)"
 
 # A saved /data that the share cannot hold at the next start (here the
@@ -178,20 +178,20 @@ echo "ok    fsync: a full /data that its share of the core's heap cannot snapsho
 # read, and the copy is there again once the share can hold it.
 python3 -c "open('$tmp/reload.img','wb').write(bytes(40 << 20))"
 run reload-save "vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 0" \
-  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 run reload-small "heap=2048 vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 5" \
-  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 grep -aq "core: process 2: its volume could not be read" "$LOG" || { echo "FAIL  reload: the core did not say the volume could not be read"; exit 1; }
 # The same when the share can hold it but the process's disk limit cannot
 # (made smaller between boots): mounted whole or not at all. With the part
 # that fitted, the syncs of that run would save the part over the whole.
 run reload-disk "disk=512 vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 5" \
-  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 grep -aq "core: process 2: its volume's saved /data does not fit in its disk limit or is malformed; it runs without /data" "$LOG" \
   || { echo "FAIL  reload: the core did not say that the saved /data does not fit the disk limit"; exit 1; }
 grep -aq "hostile fsync: /data/fill0 held None at the start" "$LOG" || { echo "FAIL  reload: part of a saved /data was mounted under a smaller disk limit"; exit 1; }
 run reload-again "vol=8192 hostile fsync 3145728" "" "hostile fsync: /data/fill0 held Some(1048576) at the start" \
-  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0
 grep -aq "hostile fsync: /data held 3145728 bytes at the start" "$LOG" || { echo "FAIL  reload: the saved /data did not come back whole"; exit 1; }
 echo "ok    reload: a saved /data too large for the share or the disk limit at the next start is left alone (no /data, sync is EIO) and is back, whole, when it fits"
 

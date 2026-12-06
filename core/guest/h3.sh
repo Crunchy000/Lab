@@ -26,15 +26,15 @@ tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 printf 'net=4433 h3srv 4433\0' > "$tmp/cmd0"
 port="${H3_PORT:-$(./port.sh udp)}"
 log="$tmp/serial.log"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel target/aarch64-unknown-none/release/core \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-  -netdev "user,id=n0,hostfwd=udp:127.0.0.1:$port-:4433" -device virtio-net-device,netdev=n0 &
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -netdev "user,id=n0,hostfwd=udp:127.0.0.1:$port-:4433" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 

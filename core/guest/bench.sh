@@ -17,16 +17,16 @@ tmp="$(mktemp -d)"
 printf 'netd\0' > "$tmp/cmdn"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
-"${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+"${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$tmp/serial.log" -semihosting-config enable=on,target=native \
   -kernel "$kernel" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 python3 - "$port" "${BENCH_SECS:-20}" "${BENCH_CONNS:-1}" <<'PY'

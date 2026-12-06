@@ -23,7 +23,7 @@ printf 'hello crash A 0\0' > "$tmp/cmd0"
 printf 'image=0 hello crash B 0 backoff=off\0' > "$tmp/cmd1"
 printf 'image=0 hello crash C 2500\0' > "$tmp/cmd2"
 log="$tmp/serial.log"
-timeout 25 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+timeout 25 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
@@ -31,8 +31,8 @@ timeout 25 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 python3 - "$log" <<'PY'
 import sys
 text = open(sys.argv[1], errors="replace").read()

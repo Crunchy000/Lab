@@ -407,7 +407,7 @@ fn the_receive_queue_asks_for_an_interrupt_only_when_told() {
     }
     device::watch();
     dev.ack_interrupts(&mut bus);
-    assert_eq!(device::log(), vec![Access::Write { addr: device::MMIO_BASE + 0x64, len: 4 }], "one write to InterruptACK");
+    assert_eq!(device::log(), vec![Access::Read { addr: device::isr(0), len: 1 }], "one read of the ISR status");
 
     let buf = alloc.alloc(RX_MIN, 8).unwrap();
     let at = buf.get_addr();
