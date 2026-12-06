@@ -218,6 +218,27 @@ jobs:
       - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
         run: guest/backoff.sh
 
+  pci:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The core over virtio-pci instead of virtio-mmio: the network card,
+    # the entropy device and the disk found on QEMU's PCI root bus, their
+    # BARs put in the memory window by the core, each queue with its own
+    # MSI-X vector through the GICv2m frame. isolation.sh, web.sh on four
+    # cores (an idle core woken by the receive queue's vector), netd.sh and
+    # persist.sh run unchanged through guest/qemu-pci.sh.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: The guest tests over virtio-net-pci, virtio-rng-pci and virtio-blk-pci with MSI-X
+        run: guest/pci.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

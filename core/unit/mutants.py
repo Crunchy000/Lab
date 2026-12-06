@@ -168,6 +168,19 @@ TRUSTED = [
      "        bus.w16(self.avail, if on { 0 } else { 1 });\n        bus.mb();\n", "        bus.w16(self.avail, if on { 0 } else { 1 });\n        bus.wmb();\n"),
     ("hw.rs", "trusted: the interrupt is acknowledged at InterruptStatus",
      "bus.w32(self.base.wrapping_add(0x64), bits)", "bus.w32(self.base.wrapping_add(0x60), bits)"),
+    # ---- hw.rs: PCI and virtio-pci
+    ("hw.rs", "trusted: a PCI region may run past the device's part of the window",
+     "(self.win < self.win_end && at >= self.win && at.checked_add(len)? <= self.win_end)", "(self.win < self.win_end && at >= self.win)"),
+    ("hw.rs", "trusted: an MSI-X vector raises the next vector's interrupt",
+     "bus.w32(e.wrapping_add(8), first.wrapping_add(v as u32));", "bus.w32(e.wrapping_add(8), first.wrapping_add(v as u32 + 1));"),
+    ("hw.rs", "trusted: every queue gets MSI-X vector 0",
+     "bus.w16(c.wrapping_add(common::Q_MSIX), q % self.msi.1);", "bus.w16(c.wrapping_add(common::Q_MSIX), 0);"),
+    ("hw.rs", "trusted: virtio-pci's device status written 32 bits wide",
+     "        bus.w8(self.c(common::STATUS), v as u8)", "        bus.w32(self.c(common::STATUS), v)"),
+    ("hw.rs", "trusted: a notification address past the notify structure is used",
+     "*at = if off.checked_add(2).is_some_and(|e| e <= self.notify_len) {", "*at = if true {"),
+    ("hw.rs", "trusted: a virtio-pci queue is notified with index 0",
+     "            bus.w16(at, q);", "            bus.w16(at, 0);"),
 ]
 
 

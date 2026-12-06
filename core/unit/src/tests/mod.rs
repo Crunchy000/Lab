@@ -17,6 +17,7 @@ mod net;
 mod netd_msg;
 mod netown;
 mod pages;
+mod pci;
 mod phy;
 mod policy;
 mod rng;

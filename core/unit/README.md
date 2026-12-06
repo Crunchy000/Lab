@@ -109,7 +109,9 @@ The virtio drivers are checked from below too. `hw.rs`, the trusted layer
 under them, sends every register access, every access to device memory and
 every barrier to `src/device.rs` when it is compiled for these tests (the
 same `cfg(test)` seam as `sys.rs`). That is a model of the machine: guest
-RAM, the 32 virtio-mmio slots of QEMU's `virt` board, and a block device, a
+RAM, the 32 virtio-mmio slots of QEMU's `virt` board, its PCI host (bus 0's
+configuration space, the memory window and the GICv2m frame, with QEMU's
+virtio-pci layout around the same devices: `tests/pci.rs`), and a block device, a
 network device, an entropy device and a device that takes any chain,
 written from the virtio 1.2 specification, not from the drivers. The
 devices do what the specification says a device does, and fault the driver
@@ -218,7 +220,7 @@ work still to do.
 | `edge.rs` | where the edge proxy sends a TLS connection | none | yes |
 | `volume.rs` | where each persistent volume lies on the disk | none | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
-| `hw.rs` (trusted) | device memory and registers | none | yes, against `src/device.rs` |
+| `hw.rs` (trusted) | device memory and registers, over virtio-mmio and virtio-pci (BARs, capabilities, MSI-X) | none (virtio-pci also run against QEMU's devices by `../guest/pci.sh`) | yes, against `src/device.rs` |
 | `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
 | `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
 | `../guest/phy.rs` (glue) | the network device's receive and transmit buffers, and the idle core's interrupt | none | yes, against `src/device.rs` |
