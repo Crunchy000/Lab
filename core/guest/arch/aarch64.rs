@@ -154,7 +154,7 @@ fn psci_exit_wanted() -> bool {
                 *b = mmio::r8(FW_CFG);
             }
             let name = &e[8..];
-            if name.starts_with(PSCI_EXIT_FILE) && name[PSCI_EXIT_FILE.len()] == 0 {
+            if name.starts_with(PSCI_EXIT_FILE) && name.get(PSCI_EXIT_FILE.len()) == Some(&0) {
                 return true;
             }
         }
@@ -172,20 +172,27 @@ fn psci_exit_wanted() -> bool {
 /// into the status.
 pub fn exit(code: u64) -> ! {
     if psci_exit_wanted() {
-        // No allocation: this may be the way out of an allocation failure.
+        // No allocation (this may be the way out of an allocation failure),
+        // and no panic site: the digits least significant first.
         let mut digits = [0u8; 20];
-        let (mut n, mut i) = (code, digits.len());
+        let (mut n, mut len) = (code, 0usize);
         loop {
-            i -= 1;
-            digits[i] = b'0' + (n % 10) as u8;
+            if let Some(d) = digits.get_mut(len) {
+                *d = b'0' + (n % 10) as u8;
+            }
+            len = len.wrapping_add(1);
             n /= 10;
-            if n == 0 || i == 0 {
+            if n == 0 || len >= digits.len() {
                 break;
             }
         }
-        for &b in b"\n=== exit ".iter().chain(digits[i..].iter()).chain(b"\n".iter()) {
+        for &b in b"\n=== exit " {
             putc(b);
         }
+        for &d in digits.iter().take(len).rev() {
+            putc(d);
+        }
+        putc(b'\n');
         // PL011: wait until the last byte has left the FIFO (FR.BUSY).
         unsafe { while crate::hw::mmio::r32(0x0900_0018) & (1 << 3) != 0 {} }
         unsafe {

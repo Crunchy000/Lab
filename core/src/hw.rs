@@ -1570,7 +1570,9 @@ impl PciDev {
     pub fn intx(&self, bus: &mut Bus) -> u32 {
         let pin = self.cfg_r8(bus, PCI_PIN as u8);
         if (1..=4).contains(&pin) {
-            platform::PCI_INTX.wrapping_add((self.slot as u32 + pin as u32 - 1) % 4)
+            // 1 <= pin <= 4 and slot < 32: no wrap; written so the compiler
+            // need not see that (tools/panic_audit.py)
+            platform::PCI_INTX.wrapping_add((self.slot as u32).wrapping_add(pin as u32).wrapping_sub(1) % 4)
         } else {
             0
         }

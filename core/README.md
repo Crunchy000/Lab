@@ -210,7 +210,7 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
-| aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`), or virtio-pci on the PCI root bus (`-M virt,highmem-ecam=off`) | PL011, semihosting | `dmb oshst` / `dmb oshld` |
+| aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`), or virtio-pci on the PCI root bus (`-M virt,highmem-ecam=off`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -218,7 +218,7 @@ spec, proof and ghost item erased (vstd with `default-features = false`), so
 the guest runs exactly the exec code Verus verified. Everything that differs
 the machine (boot, console, exit, clock) is outside the verified code:
 
-* `guest/arch/aarch64.rs`: entry at EL1, FP enabled, stack and BSS set up, PL011, semihosting exit, generic timer.
+* `guest/arch/aarch64.rs`: entry at EL1, FP enabled, MMU and caches on with an identity map before the first store (`asm/boot.S`), stack and BSS set up, PL011, exit by semihosting or (under KVM) PSCI, generic timer. Under KVM on a Raspberry Pi 5: [`guest/kvm/README.md`](guest/kvm/README.md).
 * `src/hw.rs`: `dmb` barriers, the machine's virtio-mmio window, PCI host (from the device tree) and DMA region, and the register layouts behind `Transport`.
 
 **Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state

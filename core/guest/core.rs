@@ -230,8 +230,8 @@ extern "C" {
     /// synchronous exception (syscall or fault), or `IRQ`.
     fn run_user(ctx: *mut Ctx) -> u64;
     static vectors: u8;
-    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py.
-    fn mmu_enable(ttbr: u64, mair: u64, tcr: u64);
+    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py
+    /// (`mmu_enable` is called from asm/boot.S and asm/secondary.S only).
     fn ttbr_switch(ttbr: u64);
     fn tlb_inval_page(page: u64);
     fn tlb_inval_all();
