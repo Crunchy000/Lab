@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# CPU accounting and per-tenant CPU caps. Four processes compute for 10 s:
+#   A  tenant 1, tenant_cpu=20: gets about 20% of the core
+#   B  tenant 2, no cap: gets what the others leave (about 60%)
+#   C, D  tenant 3, tenant_cpu=20: 20% between the two of them
+# Each says how much CPU time it got (CLOCK_PROCESS_CPUTIME_ID); the core's
+# own count must agree. One core, so the shares are of that core.
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo build --release --features isolation -q
+(cd linux/hello && cargo build --release -q)
+hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
+printf 'hello spin A 10 tenant=1 tenant_cpu=20\0' > "$tmp/cmd0"
+printf 'image=0 hello spin B 10 tenant=2\0' > "$tmp/cmd1"
+printf 'image=0 hello spin C 10 tenant=3 tenant_cpu=20\0' > "$tmp/cmd2"
+printf 'image=0 hello spin D 10 tenant=3\0' > "$tmp/cmd3"
+log="$tmp/serial.log"
+timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M -smp 1 -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+  -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
+  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
+  -global virtio-mmio.force-legacy=false \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+python3 - "$log" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+def need(cond, what):
+    if not cond:
+        print(text[-4000:])
+        sys.exit(f"FAIL  {what}")
+    print(f"ok    {what}")
+cpu, rounds = {}, {}
+for m in re.finditer(r"spin-probe (\w): cpu_ms (\d+) wall_ms (\d+) rounds (\d+)", text):
+    cpu[m[1]], rounds[m[1]] = int(m[2]), int(m[4])
+need(set(cpu) == set("ABCD"), f"all four finished: {cpu}")
+need("ok    cpu: tenant 1 may use 20% of one core" in text and "ok    cpu: tenant 3 may use 20% of one core" in text, "the core read both caps")
+need(1500 <= cpu["A"] <= 2600, f"A (tenant_cpu=20) got {cpu['A']} ms of 10 s")
+cd = cpu["C"] + cpu["D"]
+need(1500 <= cd <= 2600, f"C and D (one tenant, tenant_cpu=20) got {cpu['C']} + {cpu['D']} = {cd} ms between them")
+need(cpu["B"] >= 4500, f"B (no cap) got the rest: {cpu['B']} ms")
+need(rounds["B"] > 2 * rounds["A"], f"and did the work to match: {rounds['B']} rounds to A's {rounds['A']}")
+core = {int(m[1]): int(m[2]) for m in re.finditer(r"core: process (\d) \(tenant \d\) used (\d+) ms of CPU", text)}
+need(len(core) == 4 and all(abs(core[i] - cpu[n]) <= 150 for i, n in enumerate("ABCD")), f"the core's own count agrees: {core}")
+need("core: tenant 1 used its tenant_cpu= part" in text, "the core said when a tenant first ran out")
+need("tenant 2) used" in text and re.search(r"tenant 2\) used \d+ ms of CPU; its tenant ran out of CPU in 0 windows", text), "the uncapped tenant never ran out")
+print("cpu: all checks passed")
+PY

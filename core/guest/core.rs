@@ -147,6 +147,24 @@ const WATCHDOG_US: u64 = 3_000_000;
 /// `BACKOFF_MAX_US`. A run that lasts longer starts the count again.
 /// `backoff=off` on a command line restarts that process at once, always.
 const QUICK_US: u64 = 2_000_000;
+
+/// CPU caps. `tenant_cpu=<percent>` on a tenant's command lines (the
+/// smallest wins) caps the CPU time its processes' threads use at EL0, all
+/// together, in percent of one core (so 50 is half a core, 200 two cores).
+/// The time is counted per window of `CPU_WINDOW_US`; a tenant that has used
+/// its part of a window is not scheduled again until the next one.
+const CPU_WINDOW_US: u64 = 100_000;
+
+/// A tenant's CPU budget and what it has used.
+struct CpuCap {
+    tenant: u8,
+    /// µs of CPU per window.
+    budget_us: u64,
+    /// Used in window `Core::cpu_win`.
+    used_us: u64,
+    /// Windows in which it ran out.
+    throttled: u64,
+}
 const FREE_RESTARTS: u32 = 3;
 const BACKOFF_BASE_US: u64 = 1_000_000;
 const BACKOFF_MAX_US: u64 = 60_000_000;
@@ -1184,6 +1202,8 @@ struct Process {
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
     heap_wait: bool,
+    /// CPU time at EL0 since boot, over all its runs (µs).
+    cpu_total_us: u64,
     /// When its current run started (µs since boot; 0: a new image, so the
     /// next end does not count as a quick crash).
     run_start: u64,
@@ -1217,6 +1237,10 @@ struct Core {
     /// something, so a thread whose call would block is only tried again
     /// once something has happened that could unblock it.
     progress: u64,
+    /// The tenants with a `tenant_cpu=` cap, and the window their `used_us`
+    /// counts (`now / CPU_WINDOW_US`).
+    cpu_caps: Vec<CpuCap>,
+    cpu_win: u64,
 }
 
 /// The one lock over the shared state (the device, the network stack, the
@@ -1313,10 +1337,14 @@ impl Core {
     /// ready here, with its timeout result).
     fn pick(&mut self, c: usize, from: usize) -> Option<usize> {
         let now = arch::now_us();
+        self.cpu_window(now);
         for j in 0..MAX_THREADS {
             let i = (from % MAX_THREADS + j) % MAX_THREADS;
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
+            if self.cpu_spent(k) {
+                continue; // its tenant has used this window's CPU
+            }
             let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
                 threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => {}
@@ -1332,6 +1360,55 @@ impl Core {
             }
         }
         None
+    }
+
+    /// Start a new CPU window if `now` is in one: every tenant's count
+    /// starts again.
+    fn cpu_window(&mut self, now: u64) {
+        let w = now / CPU_WINDOW_US;
+        if w != self.cpu_win {
+            self.cpu_win = w;
+            for cap in self.cpu_caps.iter_mut() {
+                cap.used_us = 0;
+            }
+        }
+    }
+
+    /// Say how much CPU process `k` used, and how often its tenant ran out.
+    fn cpu_report(&self, k: usize) {
+        let Some(p) = self.procs.get(k) else { return };
+        let n = self.cpu_caps.iter().find(|cap| cap.tenant == p.tenant).map_or(0, |cap| cap.throttled);
+        println!("core: process {k} (tenant {}) used {} ms of CPU; its tenant ran out of CPU in {n} windows", p.tenant, p.cpu_total_us / 1000);
+    }
+
+    /// Has process `k`'s tenant used all its CPU for this window?
+    fn cpu_spent(&self, k: usize) -> bool {
+        let Some(t) = self.procs.get(k).map(|p| p.tenant) else { return false };
+        self.cpu_caps.iter().any(|cap| cap.tenant == t && cap.used_us >= cap.budget_us)
+    }
+
+    /// Process `k` ran for `us` at EL0 (ending at `now`): count it for the
+    /// process and against its tenant's cap.
+    fn cpu_charge(&mut self, k: usize, us: u64, now: u64) {
+        self.cpu_window(now);
+        let Some(p) = self.procs.get_mut(k) else { return };
+        p.proc.cpu_us = p.proc.cpu_us.saturating_add(us);
+        p.cpu_total_us = p.cpu_total_us.saturating_add(us);
+        let t = p.tenant;
+        for cap in self.cpu_caps.iter_mut().filter(|cap| cap.tenant == t) {
+            let was = cap.used_us >= cap.budget_us;
+            cap.used_us = cap.used_us.saturating_add(us);
+            if !was && cap.used_us >= cap.budget_us {
+                if cap.throttled == 0 {
+                    println!(
+                        "core: tenant {t} used its tenant_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
+                        CPU_WINDOW_US / 1000,
+                        cap.budget_us / 1000
+                    );
+                }
+                cap.throttled = cap.throttled.saturating_add(1);
+            }
+        }
     }
 
     /// Container `k` ends: none of its threads runs again. Those on other
@@ -1389,10 +1466,12 @@ impl Core {
                         rt::op_peak() >> 10,
                         rt::HEAP_SEG >> 10
                     );
+                    self.cpu_report(k);
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
                 }
                 println!("core: {tag} exited normally after {r} restarts");
+                self.cpu_report(k);
             }
             End::Exit(code) => self.restart(k, format!("panicked (exit code {code})")),
         }
@@ -2090,6 +2169,8 @@ extern "C" fn guest_main() -> ! {
             None => fatal("no envelope table"),
         },
         progress: 0,
+        cpu_caps: Vec::new(),
+        cpu_win: 0,
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -2120,6 +2201,7 @@ extern "C" fn guest_main() -> ! {
             served: 0,
             done: false,
             heap_wait: false,
+            cpu_total_us: 0,
             run_start: 0,
             streak: 0,
             retry_at: None,
@@ -2176,6 +2258,23 @@ extern "C" fn guest_main() -> ! {
         Some(e) => e,
         None => fatal("envelope table"),
     };
+    // Per-tenant CPU caps.
+    for &t in &tenants {
+        if core.cpu_caps.iter().any(|cap| cap.tenant == t) {
+            continue;
+        }
+        let Some(pct) = tenant_word(t, "tenant_cpu=") else { continue };
+        if pct == 0 {
+            fatal(&format!("tenant {t}: tenant_cpu=0 would never run it"));
+        }
+        let budget_us = pct.saturating_mul(CPU_WINDOW_US / 100);
+        core.cpu_caps.push(CpuCap { tenant: t, budget_us, used_us: 0, throttled: 0 });
+        println!(
+            "ok    cpu: tenant {t} may use {pct}% of one core ({} ms of every {} ms), all its processes together",
+            budget_us / 1000,
+            CPU_WINDOW_US / 1000
+        );
+    }
     // Per-tenant caps on sockets, summed over the tenant's processes.
     let mut caps: Vec<(u8, netstack::TenantCaps)> = Vec::new();
     for &t in &tenants {
@@ -2320,13 +2419,15 @@ fn run(c: usize) -> ! {
             continue;
         }
         let now = arch::now_us();
-        let cpu_us = match core.tinfo.get_mut(i) {
+        let (cpu_us, ran) = match core.tinfo.get_mut(i) {
             Some(t) => {
-                t.cpu_us = t.cpu_us.saturating_add(now.saturating_sub(t.slice_start));
-                t.cpu_us
+                let ran = now.saturating_sub(t.slice_start);
+                t.cpu_us = t.cpu_us.saturating_add(ran);
+                (t.cpu_us, ran)
             }
-            None => 0,
+            None => (0, 0),
         };
+        core.cpu_charge(k, ran, now);
         if esr == IRQ {
             if cpu_us > WATCHDOG_US {
                 core.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));

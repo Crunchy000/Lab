@@ -31,6 +31,28 @@ fn clock_probe() -> ! {
     std::process::exit(0)
 }
 
+/// `spin NAME SECS`: compute for SECS seconds of wall time, then say how
+/// much CPU time the process got (CLOCK_PROCESS_CPUTIME_ID) and how much
+/// work it did.
+fn spin_probe() -> ! {
+    let a: Vec<String> = std::env::args().collect();
+    let name = a.get(2).cloned().unwrap_or_default();
+    let secs: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let t0 = Instant::now();
+    let (mut x, mut rounds) = (0x9e37_79b9_7f4a_7c15u64, 0u64);
+    while t0.elapsed().as_secs() < secs {
+        for _ in 0..200_000 {
+            x = std::hint::black_box(x ^ (x << 13) ^ (x >> 7)).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        }
+        rounds += 1;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    let cpu = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+    println!("spin-probe {name}: cpu_ms {cpu} wall_ms {} rounds {rounds}", t0.elapsed().as_millis());
+    std::process::exit(0)
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
@@ -49,6 +71,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("clock") {
         clock_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("spin") {
+        spin_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("persist") {
         persist();

@@ -22,6 +22,7 @@ printf 'net=8004,8005,8006 image=0 hello tenant B 8004,8005,8006 tenant=1\0' > "
 printf 'net=8007,8008,8009 image=0 hello tenant C 8007,8008,8009 tenant=2\0' > "$tmp/cmd2"
 printf 'image=3 netd for=0,1,2\0' > "$tmp/cmd3"
 log="$tmp/serial.log"
+: > "$log" # the reader below may start before QEMU creates it
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
