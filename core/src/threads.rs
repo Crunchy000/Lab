@@ -13,6 +13,12 @@
 //! * **One thread per core.** At most one thread is on a core at any time
 //!   (running there, or killed while running and not yet reaped), by the
 //!   table's invariant, kept by every operation.
+//! * **Who is on each core.** The table keeps, per core, the thread on it
+//!   (`on`), and the invariant `on_ok` says that record is exact: it names a
+//!   thread only if that thread is on that core, and it is empty only if no
+//!   thread is. So `install` and `dispatch` decide "is this core free?" from
+//!   one entry instead of looking at every thread (they run on every system
+//!   call), and what they decide is what a full scan would have found.
 //! * **Own tables on a shared core.** Every thread on a core is a thread of
 //!   the task whose page tables that core has installed (invariant
 //!   `own_space`). `install` changes a core's tables only when no thread is
@@ -119,19 +125,143 @@ proof fn lemma_shrink(a: Seq<Thread>, b: Seq<Thread>, sp: Seq<Option<u8>>)
     }
 }
 
+/// `on` says exactly who is on each core: `on[c]` names the thread on core
+/// `c`, and is `None` only when no thread is on it.
+pub open spec fn on_ok(s: Seq<Thread>, on: Seq<Option<usize>>) -> bool {
+    forall|c: usize|
+        #![trigger on[c as int]]
+        (c as int) < on.len() ==> match on[c as int] {
+            Some(i) => (i as int) < s.len() && occ(s[i as int], c),
+            None => forall|k: int| 0 <= k < s.len() ==> !occ(#[trigger] s[k], c),
+        }
+}
+
+/// The threads changed, but none came onto a core or left one: the record of
+/// who is on each core still holds.
+proof fn lemma_same_cores(a: Seq<Thread>, b: Seq<Thread>, on: Seq<Option<usize>>)
+    requires
+        a.len() == b.len(),
+        on_ok(a, on),
+        forall|k: int, c: usize| 0 <= k < b.len() ==> (#[trigger] occ(b[k], c) <==> occ(a[k], c)),
+    ensures
+        on_ok(b, on),
+{
+    assert forall|c: usize| (c as int) < on.len() implies match #[trigger] on[c as int] {
+        Some(i) => (i as int) < b.len() && occ(b[i as int], c),
+        None => forall|k: int| 0 <= k < b.len() ==> !occ(#[trigger] b[k], c),
+    } by {
+        match on[c as int] {
+            Some(i) => {
+                assert(occ(a[i as int], c));
+            },
+            None => {
+                assert forall|k: int| 0 <= k < b.len() implies !occ(#[trigger] b[k], c) by {
+                    assert(!occ(a[k], c));
+                }
+            },
+        }
+    }
+}
+
+/// Thread `i` left core `c` and nothing else changed: with `on[c]` cleared,
+/// the record holds.
+proof fn lemma_left(a: Seq<Thread>, b: Seq<Thread>, on: Seq<Option<usize>>, i: int, c: usize)
+    requires
+        0 <= i < a.len(),
+        a.len() == b.len(),
+        (c as int) < on.len(),
+        one_per_core(a),
+        on_ok(a, on),
+        occ(a[i], c),
+        forall|d: usize| !occ(b[i], d),
+        forall|k: int| 0 <= k < a.len() && k != i ==> b[k] == a[k],
+    ensures
+        on_ok(b, on.update(c as int, None)),
+{
+    let on2 = on.update(c as int, None);
+    assert forall|d: usize| (d as int) < on2.len() implies match #[trigger] on2[d as int] {
+        Some(j) => (j as int) < b.len() && occ(b[j as int], d),
+        None => forall|k: int| 0 <= k < b.len() ==> !occ(#[trigger] b[k], d),
+    } by {
+        if d == c {
+            assert forall|k: int| 0 <= k < b.len() implies !occ(#[trigger] b[k], d) by {
+                if k != i {
+                    assert(occ(a[i], c));
+                    assert(!occ(a[k], c));
+                }
+            }
+        } else {
+            assert(on2[d as int] == on[d as int]);
+            match on[d as int] {
+                Some(j) => {
+                    assert(occ(a[j as int], d));
+                    assert(j as int != i);
+                },
+                None => {
+                    assert forall|k: int| 0 <= k < b.len() implies !occ(#[trigger] b[k], d) by {
+                        assert(!occ(a[k], d));
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Thread `i`, on no core, was put on core `c` and nothing else changed:
+/// with `on[c]` naming it, the record holds.
+proof fn lemma_arrived(a: Seq<Thread>, b: Seq<Thread>, on: Seq<Option<usize>>, i: usize, c: usize)
+    requires
+        (i as int) < a.len(),
+        a.len() == b.len(),
+        (c as int) < on.len(),
+        on_ok(a, on),
+        forall|d: usize| !occ(a[i as int], d),
+        b[i as int].st == St::Running(c),
+        forall|k: int| 0 <= k < a.len() && k != i ==> b[k] == a[k],
+    ensures
+        on_ok(b, on.update(c as int, Some(i))),
+{
+    let on2 = on.update(c as int, Some(i));
+    assert forall|d: usize| (d as int) < on2.len() implies match #[trigger] on2[d as int] {
+        Some(j) => (j as int) < b.len() && occ(b[j as int], d),
+        None => forall|k: int| 0 <= k < b.len() ==> !occ(#[trigger] b[k], d),
+    } by {
+        if d != c {
+            assert(on2[d as int] == on[d as int]);
+            match on[d as int] {
+                Some(j) => {
+                    assert(occ(a[j as int], d));
+                    assert(j != i);
+                },
+                None => {
+                    assert forall|k: int| 0 <= k < b.len() implies !occ(#[trigger] b[k], d) by {
+                        assert(!occ(a[k], d));
+                    }
+                },
+            }
+        }
+    }
+}
+
 pub struct ThreadTable {
     pub t: Vec<Thread>,
     /// Whose page tables each core has installed (`None`: no task's yet).
     /// Changed only by `install`.
     pub sp: Vec<Option<u8>>,
+    /// The thread on each core, if any: exact, by `on_ok`. Changed only where
+    /// a thread comes onto a core (`dispatch`) or leaves one (`park`, `wait`,
+    /// `exit`).
+    pub on: Vec<Option<usize>>,
 }
 
 impl ThreadTable {
     pub open spec fn wf(self) -> bool {
         &&& self.t@.len() == MAX_THREADS
         &&& self.sp@.len() == MAX_CORES
+        &&& self.on@.len() == MAX_CORES
         &&& one_per_core(self.t@)
         &&& own_space(self.t@, self.sp@)
+        &&& on_ok(self.t@, self.on@)
     }
 
     /// Slot `i` is a thread of container `o` (in any state but free).
@@ -171,9 +301,22 @@ impl ThreadTable {
             sp.push(None);
             c += 1;
         }
+        let mut on: Vec<Option<usize>> = Vec::new();
+        let mut c = 0;
+        while c < MAX_CORES
+            invariant
+                c <= MAX_CORES,
+                on@.len() == c,
+                forall|j: int| 0 <= j < c ==> on@[j] is None,
+            decreases MAX_CORES - c,
+        {
+            on.push(None);
+            c += 1;
+        }
         assert(one_per_core(t@));
         assert(own_space(t@, sp@));
-        ThreadTable { t, sp }
+        assert(on_ok(t@, on@));
+        ThreadTable { t, sp, on }
     }
 
     /// Slot `i`, if there is one.
@@ -226,7 +369,10 @@ impl ThreadTable {
             if matches!(self.t[i].st, St::Free) {
                 let ghost a = self.t@;
                 self.t.set(i, Thread { owner, st: St::Ready });
-                proof { lemma_shrink(a, self.t@, self.sp@); }
+                proof {
+                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_same_cores(a, self.t@, self.on@);
+                }
                 return Some(i);
             }
             i += 1;
@@ -250,25 +396,16 @@ impl ThreadTable {
         if c >= self.sp.len() {
             return false;
         }
-        let mut k = 0;
-        while k < self.t.len()
-            invariant
-                k <= self.t@.len(),
-                self.t@ == old(self).t@,
-                self.sp@ == old(self).sp@,
-                self.wf(),
-                forall|j: int| 0 <= j < k ==> !occ(#[trigger] self.t@[j], c),
-            decreases self.t.len() - k,
-        {
-            let busy = match self.t[k].st {
-                St::Running(x) | St::Dying(x) => x == c,
-                _ => false,
-            };
-            if busy {
-                return false;
-            }
-            k += 1;
+        // No thread is on `c` exactly when its entry of `on` is empty
+        // (`on_ok`): a running thread and a dying one both hold it.
+        let busy = match self.on[c] {
+            Some(_) => true,
+            None => false,
+        };
+        if busy {
+            return false;
         }
+        assert(self.on@[c as int] is None);
         let ghost a = self.sp@;
         self.sp.set(c, Some(o));
         proof {
@@ -308,29 +445,20 @@ impl ThreadTable {
         if self.sp[c] != Some(th.owner) {
             return false;
         }
-        let mut k = 0;
-        while k < self.t.len()
-            invariant
-                k <= self.t@.len(),
-                self.t@ == old(self).t@,
-                self.sp@ == old(self).sp@,
-                self.wf(),
-                forall|j: int| 0 <= j < k ==> !occ(#[trigger] self.t@[j], c),
-            decreases self.t.len() - k,
-        {
-            let on = match self.t[k].st {
-                St::Running(x) => x == c,
-                St::Dying(x) => x == c,
-                _ => false,
-            };
-            if on {
-                return false;
-            }
-            k += 1;
+        let taken = match self.on[c] {
+            Some(_) => true,
+            None => false,
+        };
+        if taken {
+            return false;
         }
+        assert(self.on@[c as int] is None);
         let ghost a = self.t@;
+        let ghost on0 = self.on@;
         self.t.set(i, Thread { owner: th.owner, st: St::Running(c) });
+        self.on.set(c, Some(i));
         proof {
+            lemma_arrived(a, self.t@, on0, i, c);
             let b = self.t@;
             assert forall|x: int, y: int, d: usize|
                 0 <= x < b.len() && 0 <= y < b.len() && x != y && occ(b[x], d) implies !occ(b[y], d) by {
@@ -410,8 +538,14 @@ impl ThreadTable {
             return false;
         }
         let ghost a = self.t@;
+        let ghost on0 = self.on@;
+        assert(occ(a[i as int], c));
         self.t.set(i, Thread { owner: th.owner, st: to });
-        proof { lemma_shrink(a, self.t@, self.sp@); }
+        self.on.set(c, None);
+        proof {
+            lemma_shrink(a, self.t@, self.sp@);
+            lemma_left(a, self.t@, on0, i as int, c);
+        }
         true
     }
 
@@ -436,7 +570,10 @@ impl ThreadTable {
         }
         let ghost a = self.t@;
         self.t.set(i, Thread { owner: th.owner, st: St::Ready });
-        proof { lemma_shrink(a, self.t@, self.sp@); }
+        proof {
+            lemma_shrink(a, self.t@, self.sp@);
+            lemma_same_cores(a, self.t@, self.on@);
+        }
         true
     }
 
@@ -466,8 +603,14 @@ impl ThreadTable {
             return false;
         }
         let ghost a = self.t@;
+        let ghost on0 = self.on@;
+        assert(occ(a[i as int], c));
         self.t.set(i, Thread { owner: th.owner, st: St::Free });
-        proof { lemma_shrink(a, self.t@, self.sp@); }
+        self.on.set(c, None);
+        proof {
+            lemma_shrink(a, self.t@, self.sp@);
+            lemma_left(a, self.t@, on0, i as int, c);
+        }
         true
     }
 
@@ -506,7 +649,10 @@ impl ThreadTable {
             if hit {
                 let ghost a = self.t@;
                 self.t.set(k, Thread { owner, st: St::Ready });
-                proof { lemma_shrink(a, self.t@, self.sp@); }
+                proof {
+                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_same_cores(a, self.t@, self.on@);
+                }
                 woke += 1;
             }
             k += 1;
@@ -547,7 +693,10 @@ impl ThreadTable {
             if hit {
                 let ghost a = self.t@;
                 self.t.set(k, Thread { owner, st: St::Waiting(to) });
-                proof { lemma_shrink(a, self.t@, self.sp@); }
+                proof {
+                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_same_cores(a, self.t@, self.on@);
+                }
                 moved += 1;
             }
             k += 1;
@@ -594,6 +743,7 @@ impl ThreadTable {
                 self.t.set(k, Thread { owner, st: to });
                 proof {
                     lemma_shrink(a, self.t@, self.sp@);
+                    lemma_same_cores(a, self.t@, self.on@);
                     assert(old(self).owns(k as int, owner));
                     assert(to is Dying || to is Free);
                     assert forall|j: int| 0 <= j <= k && #[trigger] self.owns(j, owner) implies self.t@[j].st is Dying by {

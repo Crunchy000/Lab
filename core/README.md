@@ -42,7 +42,7 @@ only read the other side's half:
 | `src/net.rs` | ~320 | **Verified** virtio-net: initialization with two queues, receive and transmit buffer format |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
-| `src/threads.rs` | ~640 | **Verified** thread table on a pool of cores: one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
+| `src/threads.rs` | ~820 | **Verified** thread table on a pool of cores: one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |

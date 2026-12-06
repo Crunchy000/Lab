@@ -207,7 +207,7 @@ id = "threads"
 layer = "core"
 name = "Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"
 status = "proven"
-evidence = "src/threads.rs: install, dispatch, invariant own_space, lemma_runs_in_own_space, wake, kill, quiet"
+evidence = "src/threads.rs: install, dispatch, invariants own_space and on_ok, lemma_runs_in_own_space, wake, kill, quiet"
 files = ["src/threads.rs"]
 relies = ["threadglue", "lock"]
 
