@@ -25,8 +25,10 @@
 //!
 //! Not pinned down: what the parse makes of fields it has no use for being
 //! malformed (a session id longer than 32 bytes, an odd number of cipher
-//! suite bytes, no compression method, another extension twice, bytes after
-//! the name list), and which of two equally bad answers it gives.
+//! suite bytes, no compression method, another extension twice), what it
+//! makes of entries after the first in the server name list and of bytes
+//! after the list (today it reads the first entry and ignores the rest),
+//! and which of two equally bad answers it gives.
 
 use crate::edge::*;
 use crate::support::{cases, Rng};
