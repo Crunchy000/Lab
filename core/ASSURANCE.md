@@ -209,7 +209,8 @@ and one for the core:
   nightly) runs each, and the two scratch-disk cases (the piece table
   above, and `mprotect` of the scratch region, **Scratch regions** below),
   next to a web server that must keep answering, and fails on the core as
-  it was.
+  it was. Its last case is no call at all: containers crashing on four
+  cores (**Every core's stack pointer** below).
 * **Large blocks are reused.** Blocks over 64 KiB are freed into an
   address-ordered list where neighbours merge, and a free block at the top
   of a share returns to its bump pointer (`guest/rt.rs`). Before this such
@@ -591,6 +592,24 @@ the rules the tests are written by.
   outside the lock, each touched only by the core its process runs on. Cache
   maintenance assumes QEMU's coherent model: on real hardware the I-cache and
   D-cache steps around loading an image would need another look.
+* **Every core's stack pointer is a multiple of 16**, which AArch64 code is
+  compiled to rely on (AAPCS64). By construction and a test, not a proof:
+  core 0's stack top is aligned by the linker script, the other cores' by
+  the type of `SEC_STACKS` and a `const` assertion beside it
+  (`guest/arch/aarch64.rs`), and the assembly moves the stack pointer only
+  by multiples of 16. Until December 2026 the other cores' stacks were an
+  array of bytes, which has no alignment of its own. For six merges the
+  linker put it 8 bytes off: compiled code on those cores then read the
+  wrong half of a 16-byte stack slot, and the wipe at the restart of an
+  odd-numbered process went to the wrong address, a fault in the core. One
+  container that crashed on a core other than the first stopped the
+  machine (found in the proof review). QEMU leaves out the architecture's
+  stack-alignment check, and no per-PR test ran on more than one core, so
+  nothing said so until a restart happened there. `guest/hostile.sh` now
+  restarts two crashing containers in a loop on four cores on every pull
+  request, next to the web server; it fails on a core whose other stacks
+  are moved 8 bytes. On hardware with `SCTLR_EL1.SA` set, a stack like that
+  faults at its first use.
 * **Watchdog under an oversubscribed host.** The watchdog counts time spent
   at EL0, measured on the wall clock; if the host deschedules a vCPU (more
   QEMU cores than host CPUs) that time is counted too. Under QEMU we run at

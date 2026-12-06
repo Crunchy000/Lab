@@ -109,6 +109,25 @@ fn sparse() -> ! {
     idle()
 }
 
+/// `crash SECS`: fault at once, at every start until the machine has been up
+/// SECS seconds; then say so and stay alive. With `backoff=off` on its command
+/// line every fault is a restart at once: the core wipes this container's
+/// memory and loads it again, on whichever core it was running on.
+fn crash() -> ! {
+    let secs = num(2, 5);
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if (ts.tv_sec as u64) < secs {
+        // A sleep first, so that whichever core is free takes this thread up
+        // again: the crashes are spread over the cores. Then a write to an
+        // address no container has: the core ends this run there.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        unsafe { std::ptr::write_volatile(8 as *mut u8, 0) };
+    }
+    println!("hostile crash: done, it crashed at every start until {secs} s after boot");
+    idle()
+}
+
 /// Stay alive, quietly (a control task's target, or after a mode is done).
 fn idle() -> ! {
     loop {
@@ -123,6 +142,7 @@ fn main() {
         Some("load") => load(),
         Some("protect") => protect(),
         Some("sparse") => sparse(),
+        Some("crash") => crash(),
         Some("idle") => idle(),
         other => {
             println!("hostile: no such mode {other:?}");

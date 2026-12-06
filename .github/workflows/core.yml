@@ -182,7 +182,9 @@ jobs:
     # core's heap is a restart of that container alone (heap.sh), and the
     # calls that once asked for more in one step than a share and its
     # reserve segment hold end in an error (hostile.sh). The panic audit
-    # cannot see these: it accepts every allocation-failure site.
+    # cannot see these: it accepts every allocation-failure site. Nor can
+    # it see a fault in the core: hostile.sh's last case restarts crashing
+    # containers on four cores, the one boot here on more than one core.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -194,7 +196,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: One container using up its heap share is restarted alone; the others keep serving
         run: guest/heap.sh
-      - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error
+      - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error; containers crashing on four cores are restarted there
         run: guest/hostile.sh
 
   tlb:

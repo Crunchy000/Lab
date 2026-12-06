@@ -59,7 +59,7 @@ guest/tenants.sh
 echo '== environment files and tenant secrets; tenant numbers nobody wrote stop the boot =='
 guest/secrets.sh
 
-echo '== one container cannot stop the machine: unknown system calls, a volume sync or reload, LOAD, a scratch disk =='
+echo '== one container cannot stop the machine: unknown system calls, a volume sync or reload, LOAD, a scratch disk, a crash on any of four cores =='
 guest/hostile.sh
 
 echo '== UDP through the verified UDP/IP layer, two processes =='
