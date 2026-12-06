@@ -56,6 +56,9 @@ guest/persist.sh
 echo '== per-tenant caps: two processes of one tenant share its sockets, disk and heap =='
 guest/tenants.sh
 
+echo '== one container cannot stop the machine: unknown system calls, a volume sync, a volume reload, LOAD =='
+guest/hostile.sh
+
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 

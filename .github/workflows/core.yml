@@ -171,6 +171,28 @@ jobs:
           pip install capstone z3-solver
           python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core
 
+  contain:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # One container cannot stop the machine. Using up its share of the
+    # core's heap is a restart of that container alone (heap.sh), and the
+    # calls that once asked for more in one step than a share and its
+    # reserve segment hold end in an error (hostile.sh). The panic audit
+    # cannot see these: it accepts every allocation-failure site.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: One container using up its heap share is restarted alone; the others keep serving
+        run: guest/heap.sh
+      - name: Unknown system calls, a volume sync, a volume reload and LOAD cannot stop the machine
+        run: guest/hostile.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

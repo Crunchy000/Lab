@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# One container cannot stop the machine: four ways it once could, each run
+# next to a web server (with its own netd) that must keep answering.
+#
+# Running out of the core's heap is a restart of one container, not a stop,
+# unless a single call asks for more than the caller's share and its 1 MiB
+# reserve segment hold (ASSURANCE.md, "The heap"). That no call does is
+# measured, not proven, and each of these did (linux/hostile):
+#
+#   unknown  200,000 distinct system call numbers the core does not know.
+#            The core kept every one, to report each once: the list grew
+#            until one doubling was 2 MiB. It now keeps 32.
+#   fsync    a process with a volume fills /data and calls fsync. The core
+#            built the whole snapshot (as large as /data) before it checked
+#            that the volume could hold it. Now the size is checked first
+#            (ENOSPC), and the one buffer may fail (ENOMEM).
+#   reload   the same buffer at the other end: a saved /data is read back
+#            at every start. If the share cannot hold it, the process now
+#            starts without /data and a sync says EIO (the copy is kept),
+#            where the read used to be an allocation that could not fail.
+#            (On the core as it was, the first boot of this case stops too:
+#            an ordinary fsync of 3 MiB.)
+#   load     a tenant's control task fills its files, then passes LOAD a
+#            3 MiB program for its own tenant's workload. The copy was one
+#            allocation that could not fail. Now it can (ENOMEM).
+#
+# Before the fixes each case ended in "memory allocation of N bytes failed"
+# and the machine stopped, the web server with it.
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo build --release --features isolation -q
+(cd linux/web && cargo build --release -q)
+(cd linux/netd && cargo build --release -q)
+(cd linux/hostile && cargo build --release -q)
+web=linux/web/target/aarch64-unknown-linux-musl/release/web
+netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
+hostile=linux/hostile/target/aarch64-unknown-linux-musl/release/hostile
+tmp="$(mktemp -d)"
+qpid=
+trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
+tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
+printf 'net=8080 web 8080\0' > "$tmp/cmd0"
+printf 'netd for=0\0' > "$tmp/cmd1"
+
+# run NAME "<process 2's command line>" "<process 3's, or empty>" "<line process 2 must print>" [qemu args...]
+run() {
+  local name="$1" want="$4"
+  printf '%s\0' "$2" > "$tmp/cmd2"
+  local extra=()
+  if [ -n "$3" ]; then
+    printf '%s\0' "$3" > "$tmp/cmd3"
+    extra+=(-device "loader,file=$hostile,addr=0x47c00000,force-raw=on" -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on")
+  fi
+  shift 4
+  local port="${HTTPD_PORT:-$((20000 + RANDOM % 10000))}"
+  local log="$tmp/$name.log"
+  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+    -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+    -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+    -device "loader,file=$web,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
+    -device "loader,file=$hostile,addr=0x47800000,force-raw=on" \
+    -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+    -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+    -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+    -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
+    "${extra[@]}" "$@" \
+    -global virtio-mmio.force-legacy=false \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
+  qpid=$!
+  # The web server must answer while process 2 does its worst, and go on
+  # answering after process 2 has printed its last line.
+  python3 - "$port" "$log" "$want" "$qpid" "$name" <<'PY' || { echo "--- serial log, last 30 lines"; grep -av "unsupported syscall" "$log" | tail -n 30; echo "FAIL  $name: the machine did not survive"; exit 1; }
+import http.client, os, sys, time
+port, log, want, qpid, name = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+def get():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+    try:
+        c.request("GET", "/")
+        r = c.getresponse()
+        return r.status == 200 and b"port: 8080" in r.read()
+    finally:
+        c.close()
+def text():
+    return open(log, errors="replace").read()
+def running():
+    try:
+        os.kill(qpid, 0)
+        return True
+    except OSError:
+        return False
+ok = fail = after = 0
+end = time.time() + 240
+while time.time() < end and after < 10:
+    if not running():
+        sys.exit(f"{name}: the machine stopped")
+    done = want in text()
+    try:
+        good = get()
+    except (OSError, http.client.HTTPException):
+        good = False
+    if good:
+        ok += 1
+        after += done
+    elif ok:
+        fail += 1          # only once it has answered at all: it takes a moment to come up
+    else:
+        time.sleep(0.2)
+assert want in text(), f"{name}: process 2 never printed {want!r}"
+assert after >= 10 and fail == 0, f"{name}: the web server answered {ok} requests ({after} after process 2 was done) and failed {fail}"
+print(f"ok    {name}: the web server answered {ok} requests, {after} of them after the attack was over, none failed")
+PY
+  kill $qpid 2>/dev/null || true
+  wait $qpid 2>/dev/null || true
+  qpid=
+  if grep -aq "FAIL\|panicked at\|allocation of" "$log"; then
+    grep -a "FAIL\|panicked at\|allocation of" "$log" | head -5
+    echo "FAIL  $name: the core stopped or failed"; exit 1
+  fi
+  # Each attack ends in an error for the caller: nothing is restarted.
+  if grep -aq "restarting it\|restart #" "$log"; then
+    grep -a "restarting it\|restart #" "$log" | head -5
+    echo "FAIL  $name: a container was restarted"; exit 1
+  fi
+  LOG="$log"
+}
+
+run unknown "heap=4096 hostile unknown 200000" "" "hostile unknown: done, 200000 distinct numbers tried"
+n="$(grep -ac "linux: unsupported syscall [0-9]* -> ENOSYS" "$LOG")"
+[ "$n" = 32 ] || { echo "FAIL  unknown: the core reported $n unsupported numbers, not 32"; exit 1; }
+echo "ok    unknown: 200,000 distinct unknown system calls; the core remembered and reported 32"
+
+python3 -c "open('$tmp/small.img','wb').write(bytes(4 << 20))"
+run fsync-small "vol=1024 hostile fsync" "" "hostile fsync: done, errno 28" \
+  -drive "file=$tmp/small.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+echo "ok    fsync: a full /data that the 1 MiB volume cannot hold is refused (ENOSPC) before anything is built"
+
+python3 -c "open('$tmp/big.img','wb').write(bytes(40 << 20))"
+run fsync-big "vol=16384 hostile fsync" "" "hostile fsync: done, errno 12" \
+  -drive "file=$tmp/big.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+echo "ok    fsync: a full /data that its share of the core's heap cannot snapshot is refused (ENOMEM)"
+
+# A saved /data that the share cannot hold at the next start (here the
+# share is made smaller between boots): the process runs without /data, a
+# sync is an error (EIO) rather than a save over the copy that could not be
+# read, and the copy is there again once the share can hold it.
+python3 -c "open('$tmp/reload.img','wb').write(bytes(40 << 20))"
+run reload-save "vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 0" \
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+run reload-small "heap=2048 vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 5" \
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+grep -aq "core: process 2: its volume could not be read" "$LOG" || { echo "FAIL  reload: the core did not say the volume could not be read"; exit 1; }
+run reload-again "vol=8192 hostile fsync 3145728" "" "hostile fsync: /data/fill0 held Some(1048576) at the start" \
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+echo "ok    reload: a saved /data too large for the share at the next start is left alone (no /data, sync is EIO) and is back when the share can hold it"
+
+run load "hostile load 3 3145728 role=control tenant=1" "hostile idle tenant=1" "hostile load: done, LOAD returned -1, errno 12"
+echo "ok    load: a control task with a full heap share gets ENOMEM for a 3 MiB program"
+echo "ok    one container could not stop the machine"

@@ -515,6 +515,12 @@ then that container alone is restarted.
 allocates more than its container's share plus the 1 MiB reserve. That no
 call does so is measured (tests print the peak, and the fuzz build fails
 above 1 MiB), not proven. It is the main thing this property rests on.
+The review behind this document found calls that did: a list of unknown
+system call numbers that grew without limit, the copy of `/data` a volume
+sync builds (and the one read back at a start), and the copy LOAD makes of
+a program. Each now ends in an error for the caller instead, and
+`guest/hostile.sh` runs them on every pull request next to a web server
+that must keep answering.
 
 **Rests on.** The bound above. The standard library keeping its own
 invariants. The unverified glue meeting the preconditions of the verified

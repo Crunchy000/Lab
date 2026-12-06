@@ -1492,10 +1492,23 @@ impl Fds {
     /// Everything else lives in memory and has nothing to sync.
     pub fn sync(&mut self) -> i64 {
         let k = self.owner as usize;
+        if crate::vol::down(k) {
+            // Its volume could not be read at this start, so nothing is
+            // saved over it: say so, rather than report a sync that did
+            // not happen.
+            return -5; // EIO
+        }
         if !crate::vol::has(k) {
             return 0;
         }
-        let snap = self.vfs.data_snapshot();
+        // More than the volume holds: refused before anything is built.
+        if self.vfs.data_snapshot_len() as u64 > crate::vol::room(k) {
+            return -crate::files::ENOSPC;
+        }
+        // One buffer the size of `/data`, from this process's share of the
+        // core's heap; ENOMEM, with nothing written, if the share cannot
+        // hold it.
+        let Some(snap) = self.vfs.data_snapshot() else { return -crate::linux::ENOMEM };
         match crate::vol::save(k, &snap) {
             Ok(()) => 0,
             Err(e) => e,

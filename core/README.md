@@ -599,7 +599,11 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   back to the previous one. Verified (`src/volume.rs`): regions are disjoint
   and on the disk, halves stay inside their region and apart, and a header
   is believed only if its payload fits its half. A sync bigger than the
-  volume is `ENOSPC`. Assumed: the disk is write-through (QEMU
+  volume is `ENOSPC`, and one whose copy of `/data` the process's heap share
+  cannot hold is `ENOMEM`: nothing is written either way. A process whose
+  saved `/data` cannot be read back at a start (the device failed, or its
+  heap share is now too small for it) runs without `/data` and its syncs
+  are `EIO`, so the copy is not written over (`guest/hostile.sh`). Assumed: the disk is write-through (QEMU
   `cache=writethrough`); the driver does not send cache flushes yet. A save
   rewrites all of `/data` and holds the core's lock while the device works,
   so keep volumes small (they also live in the process's heap share).
