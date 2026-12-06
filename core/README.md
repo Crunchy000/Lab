@@ -465,10 +465,9 @@ allocator.
   device registers, the DMA region, the core heap, a range past the end of app
   memory, a length that wraps): each is refused with `EFAULT`. The core logs a
   clean exit.
-* **Known gaps.** `getrandom` is a seeded generator, **not cryptographically
-  secure** (TLS needs a virtio-rng driver first). `read`/`write` handle only
-  the std fds and sockets; there are no files yet. The app region is
-  read/write/execute for EL0 (per-page permissions are not used). One thread.
+* **What this layer has gained since** has its own section below: files
+  (the container filesystem), threads, sockets, and `getrandom` from the
+  host's entropy device rather than a seeded generator (Entropy).
 
 ### Sockets, epoll and eventfd (`guest/netstack.rs`, `guest/sock.rs`)
 
@@ -697,9 +696,35 @@ before DRIVER_OK), every buffer the device can see is one device-writable
 descriptor covering exactly the caller's buffer, and the length the device
 reports is inside the buffer it came back in (a longer one is rejected). Three
 planted bugs are rejected (a device-readable buffer, a trusted length, DRIVER_OK
-before the queue). The glue in `guest/entropy.rs` is unverified. With no
-virtio-rng device (`-device virtio-rng-device`), `getrandom` falls back to a
-seeded generator and the core says it is **not cryptographically secure**.
+before the queue).
+
+The glue in `guest/entropy.rs` is unverified. It keeps the device's bytes in
+a pool of 512, asks for more ahead of need, and gives each byte to one
+caller. `getrandom` gives those bytes or none (`guest/entropy.sh`):
+
+* If the device has not answered, a plain call waits, as Linux does until its
+  pool is ready. The call is retried after the others have run, so only the
+  caller waits; the core looks for the answer for at most a millisecond with
+  its lock held, once per answer.
+* `GRND_NONBLOCK` gets `EAGAIN` instead, and a device that breaks its
+  protocol is `EIO`.
+* `GRND_INSECURE` asks for bytes at once whether or not they are good (Rust's
+  `HashMap` seeds): when the device has none ready it gets a seeded
+  generator's.
+* A process's 16 `AT_RANDOM` bytes (the C library's stack-protector seed)
+  are needed at its start, which cannot wait that way. If the device has not
+  answered within 20 ms the start goes ahead with the seeded generator's
+  bytes and the core says so.
+
+With no virtio-rng device at all (`-device virtio-rng-device`), `getrandom`
+is the seeded generator and the core says it is **not cryptographically
+secure**, at boot and when a process first asks.
+
+The device is shared: where the host limits its rate (`max-bytes=`,
+`period=`), one container that asks for a great deal makes the others wait.
+They wait; they are not given weaker bytes. A generator in the core, seeded
+from the device and stretched per container, would take that wait away and
+is not built.
 
 ## Resource policy: caps, ports, descriptors, paths (`src/policy.rs`)
 

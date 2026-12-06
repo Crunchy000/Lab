@@ -506,6 +506,14 @@ untrusted keeps a faulty or hostile device from corrupting the core.
 registers. Everything the driver proofs assume about hardware is written
 there.
 
+The proofs are about safety, not about what a device is good for. A device
+that is slow, or says nothing, is handled by unverified code around the
+drivers, and tested. For entropy that code matters to security: `getrandom`
+gives the device's bytes or waits for them, and never anything weaker
+because the device was slow (`guest/entropy.sh`; before the review behind
+this document, a device that was slow once left every process with a
+seeded generator). The quality of the bytes is the host's, and trusted.
+
 ## 12. The core does not crash
 
 **The guarantee.** Once the core has booted, nothing a container does (any
