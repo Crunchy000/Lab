@@ -345,7 +345,7 @@ fn a_request_outside_the_rules_is_refused_with_its_buffers_and_nothing_sent() {
     for a in device::log() {
         match a {
             Access::Write { addr, len } => assert!(addr >= hdr.0 && addr + len as u64 <= hdr.0 + hdr.1 as u64, "a refused request writes only its own header"),
-            Access::Read { .. } | Access::Wmb | Access::Rmb | Access::Step => {}
+            Access::Read { .. } | Access::Wmb | Access::Rmb | Access::Mb | Access::Step => {}
         }
     }
     assert_eq!(device::with(0, |d| d.holds(0).len()), QSIZE as usize / 3, "the device was given nothing more");

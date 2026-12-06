@@ -609,7 +609,8 @@ the rules the tests are written by.
   against Arm's Sail model (below).
 * **SMP mechanics.** The secondary-core start (PSCI, MMU bring-up in
   assembly), the spinlock, the sleep-and-wake of idle cores (WFI, a
-  physical-timer nap and a wake interrupt between cores) are tested, not
+  physical-timer nap, a wake interrupt between cores, and the network card's
+  interrupt, asked for by one sleeping core at a time) are tested, not
   proven, and not litmus-checked against Arm's memory model yet (the spinlock
   itself, its acquire/release ordering, is trusted). Which process a core may
   run is proven (above). That the one big lock is held whenever a core touches

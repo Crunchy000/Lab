@@ -113,6 +113,8 @@ grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
 grep -aq "data abort at 0x4be80000" "$log" || { echo "FAIL  read of an unmapped page not caught"; exit 1; }
 grep -aq "instruction abort at 0x4a" "$log" || { echo "FAIL  executing a writable page not caught (W^X)"; exit 1; }
 echo "ok    the core reported and restarted every fault"
+grep -aq "^core: idle: the network card's interrupt (GIC [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
+echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=$(( QEMU_SMP - 1 < 2 ? QEMU_SMP - 1 : 2 ))
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
