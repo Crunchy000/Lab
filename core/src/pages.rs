@@ -18,7 +18,111 @@
 #![allow(unused_imports)]
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use vstd::prelude::*;
+
+/// Where a piece's 4 KiB can live instead of the heap: the isolation core
+/// keeps a process's file data in that process's own memory (its scratch
+/// region), so a large scratch disk does not use the core's heap.
+///
+/// The memory is the process's own and it can write to it, so nothing here
+/// trusts what a block holds: a block is only ever read and written as file
+/// bytes, and which blocks are in use is the provider's own record, kept
+/// elsewhere. A block is reachable only while its owner's address space is
+/// the active one; `live` says so, and a piece that is not live reads as
+/// zeros and drops writes rather than touch another process's memory.
+pub struct Backing {
+    /// A zeroed block of `PIECE` bytes for the process running now, and
+    /// that process's number. `None`: there is none; use the heap.
+    pub alloc: fn() -> Option<(*mut u8, u8)>,
+    /// May `owner`'s blocks be touched now?
+    pub live: fn(u8) -> bool,
+    /// Give a block back. Never touches the block (any process may be active).
+    pub free: fn(*mut u8, u8),
+}
+
+static BACKING: AtomicPtr<Backing> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Take pieces from `b` from now on, when it has any (set once, at boot).
+pub fn set_backing(b: &'static Backing) {
+    BACKING.store(b as *const Backing as *mut Backing, Ordering::Release);
+}
+
+fn backing() -> Option<&'static Backing> {
+    // SAFETY: null, or the `&'static Backing` `set_backing` stored.
+    unsafe { BACKING.load(Ordering::Acquire).as_ref() }
+}
+
+/// One piece: `PIECE` bytes on the heap, or in a block from the `Backing`.
+enum Piece {
+    Heap(Vec<u8>),
+    Ext { at: *mut u8, owner: u8 },
+}
+
+// SAFETY: an `Ext` block is plain bytes owned by this piece alone (the
+// provider hands each block out once until it is freed), touched only
+// through `get`/`set`/`zero_from`, which check `live` first.
+unsafe impl Send for Piece {}
+unsafe impl Sync for Piece {}
+
+impl Piece {
+    /// A piece of zeros.
+    fn new() -> Piece {
+        if let Some((at, owner)) = backing().and_then(|b| (b.alloc)()) {
+            if !at.is_null() {
+                return Piece::Ext { at, owner };
+            }
+        }
+        Piece::Heap(alloc::vec![0u8; PIECE])
+    }
+
+    fn get(&self, j: usize) -> u8 {
+        match self {
+            Piece::Heap(v) => v.get(j).copied().unwrap_or(0),
+            Piece::Ext { at, owner } => {
+                if j < PIECE && backing().is_some_and(|b| (b.live)(*owner)) {
+                    // SAFETY: the block is `PIECE` bytes, mapped while its owner is live.
+                    unsafe { at.add(j).read_volatile() }
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, j: usize, x: u8) {
+        match self {
+            Piece::Heap(v) => {
+                if let Some(d) = v.get_mut(j) {
+                    *d = x;
+                }
+            }
+            Piece::Ext { at, owner } => {
+                if j < PIECE && backing().is_some_and(|b| (b.live)(*owner)) {
+                    // SAFETY: as in `get`.
+                    unsafe { at.add(j).write_volatile(x) }
+                }
+            }
+        }
+    }
+
+    /// Zero bytes `[from, PIECE)`.
+    fn zero_from(&mut self, from: usize) {
+        for j in from..PIECE {
+            self.set(j, 0);
+        }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if let Piece::Ext { at, owner } = self {
+            if let Some(b) = backing() {
+                (b.free)(*at, *owner);
+            }
+        }
+    }
+}
 
 verus! {
 
@@ -30,7 +134,7 @@ pub struct Pages {
     /// Piece `i` holds bytes `[i * PIECE, (i + 1) * PIECE)`; `None` is a
     /// piece of zeros that takes no memory. A present piece is exactly
     /// `PIECE` long, and its bytes at or past `n` are zero.
-    p: Vec<Option<Vec<u8>>>,
+    p: Vec<Option<Piece>>,
     n: usize,
 }
 
@@ -64,9 +168,11 @@ impl Pages {
             if c.iter().all(|&b| b == 0) {
                 p.push(None);
             } else {
-                let mut v = alloc::vec![0u8; PIECE];
-                for (d, s) in v.iter_mut().zip(c) {
-                    *d = *s;
+                let mut v = Piece::new();
+                for j in 0..c.len().min(PIECE) {
+                    if let Some(s) = c.get(j) {
+                        v.set(j, *s);
+                    }
                 }
                 p.push(Some(v));
             }
@@ -90,7 +196,7 @@ impl Pages {
             r == self@[i as int],
     {
         match self.p.get(i / PIECE) {
-            Some(Some(c)) => c.get(i % PIECE).copied().unwrap_or(0),
+            Some(Some(c)) => c.get(i % PIECE),
             _ => 0,
         }
     }
@@ -107,10 +213,10 @@ impl Pages {
             if b == 0 {
                 return;
             }
-            *slot = Some(alloc::vec![0u8; PIECE]);
+            *slot = Some(Piece::new());
         }
-        if let Some(x) = slot.as_mut().and_then(|c| c.get_mut(i % PIECE)) {
-            *x = b;
+        if let Some(c) = slot.as_mut() {
+            c.set(i % PIECE, b);
         }
     }
 
@@ -144,9 +250,7 @@ impl Pages {
         self.p.truncate(n / PIECE + if part == 0 { 0 } else { 1 });
         if part != 0 {
             if let Some(Some(c)) = self.p.last_mut() {
-                for x in c.iter_mut().skip(part) {
-                    *x = 0;
-                }
+                c.zero_from(part);
             }
         }
         self.n = n;

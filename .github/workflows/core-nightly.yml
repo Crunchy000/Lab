@@ -166,6 +166,9 @@ jobs:
       - name: A process gets the memory it asks for, within its tenant's cap and the machine's RAM
         if: ${{ !cancelled() }}
         run: guest/memory.sh
+      - name: A scratch disk in the process's own memory - 112 MiB of files, read back, reused
+        if: ${{ !cancelled() }}
+        run: guest/scratch.sh
       - name: Image slots of any size - a 9 MiB program, sixteen programs, overlapping slots refused
         if: ${{ !cancelled() }}
         run: guest/slots.sh

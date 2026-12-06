@@ -188,7 +188,7 @@ Verus to reject each one with a verification error:
 | rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
 | network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
-| disk | a file growing past 8 MiB, a write or truncate past the 16 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
+| disk | a file growing past the per-file limit, a write or truncate past the total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 | tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a `netd` or a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
 | ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
 
@@ -558,10 +558,26 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Overlay.** Created and changed files live in the core's heap. Writing a
   base file copies it up; deleting one leaves a whiteout. The overlay belongs
   to the per-run state, so **a restart gives the app a pristine image again**.
-* **Limits.** 128 files and directories, 8 MiB per file, and in total three
-  quarters of the container's share of the core's heap (where the files live),
-  at most 16 MiB; `disk=<KiB>` on the command line sets the total instead.
-  Beyond that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
+* **Limits.** 128 files and directories, and in total three quarters of the
+  container's share of the core's heap (where the files live), at most
+  16 MiB; `disk=<KiB>` on the command line sets the total instead. Beyond
+  that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
+* **A larger scratch disk (`scratch=<MiB>`, `guest/scratch.sh`).** The heap
+  is 64 MiB for the whole machine, so a heap-backed overlay is a few MiB.
+  `scratch=<MiB>` puts the files' bytes in the process's own memory instead:
+  the top of its window (so `mem=256 scratch=128` leaves the program 128 MiB)
+  becomes its scratch region, the overlay's 4 KiB blocks come from there
+  (`pages::Backing`), and the disk is as large as the region, up to 832 MiB.
+  Names, sizes and which block belongs to which file stay in the core's heap
+  (about 6 KiB per MiB of file), and so does the record of which blocks are
+  in use. The region is the process's own memory, mapped read-write in its
+  window above its mmap area, so the process can scribble on its own files'
+  bytes and nothing else; the core never trusts what a block holds. It is
+  wiped with the rest of the process's memory on every restart, as the
+  overlay always was. A file may be up to 1 GiB (was 8 MiB). `scratch.sh`
+  writes 112 MiB of files into a 128 MiB region and reads every byte back,
+  scribbles on the region, deletes and rewrites, while a process without one
+  gets `ENOSPC` at 12 MiB as before.
 * **Paths** are resolved lexically against `/` and cannot climb above it.
   Path strings are read through the verified `read_user`.
 * **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,
