@@ -2,6 +2,7 @@
 
 mod abi;
 mod chunks;
+mod elf;
 mod envelope;
 mod files;
 mod heap;
@@ -14,4 +15,5 @@ mod slots;
 mod sys;
 mod tasks;
 mod threads;
+mod uring;
 mod vmem;
