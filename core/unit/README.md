@@ -221,7 +221,7 @@ work still to do.
 | `hw.rs` (trusted) | device memory and registers | none | yes, against `src/device.rs` |
 | `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
 | `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
-| `../guest/phy.rs` (glue) | the network device's receive and transmit buffers | none | yes, against `src/device.rs` |
+| `../guest/phy.rs` (glue) | the network device's receive and transmit buffers, and the idle core's interrupt | none | yes, against `src/device.rs` |
 | `../guest/vfs.rs` (glue) | the file system a process sees: the base archive, the overlay, which secrets, `/data` snapshots | none | yes |
 
 The rest of the glue in `../guest` (system calls, sockets, the network

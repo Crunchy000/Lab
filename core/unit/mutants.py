@@ -161,6 +161,12 @@ TRUSTED = [
      "bus.r32(b + 4) == 2", "bus.r32(b + 4) != 0"),
     ("hw.rs", "trusted: a device with the wrong magic is taken",
      "bus.r32(b) == 0x7472_6976", "bus.r32(b) != 0"),
+    ("hw.rs", "trusted: asking for an interrupt stores the flag that declines one",
+     "bus.w16(self.avail, if on { 0 } else { 1 });", "bus.w16(self.avail, if on { 1 } else { 0 });"),
+    ("hw.rs", "trusted: the interrupt flag is not ordered before the next look at the used ring",
+     "        bus.w16(self.avail, if on { 0 } else { 1 });\n        bus.mb();\n", "        bus.w16(self.avail, if on { 0 } else { 1 });\n        bus.wmb();\n"),
+    ("hw.rs", "trusted: the interrupt is acknowledged at InterruptStatus",
+     "bus.w32(self.base.wrapping_add(0x64), bits)", "bus.w32(self.base.wrapping_add(0x60), bits)"),
 ]
 
 
@@ -282,6 +288,14 @@ GLUE = [
      "buf.write_at(&mut self.bus, NET_HDR, frame);", "buf.write_at(&mut self.bus, 0, frame);"),
     ("guest/phy.rs", "glue: the device is told the longest frame, not this one",
      "self.dev.tx_send(&mut self.bus, buf, frame.len() as u32)", "self.dev.tx_send(&mut self.bus, buf, FRAME_MAX)"),
+    ("guest/phy.rs", "glue: interrupts are asked for on a fenced-off receive queue",
+     "if !self.broken || !on {", "if true {"),
+    ("guest/phy.rs", "glue: a fenced-off receive queue cannot stop asking for interrupts",
+     "if !self.broken || !on {", "if !self.broken {"),
+    ("guest/phy.rs", "glue: an interrupt is never acknowledged",
+     "        self.dev.ack_interrupts(&mut self.bus);\n", ""),
+    ("guest/phy.rs", "glue: the interrupt line is the next slot's",
+     "        self.dev.interrupt_id()\n", "        self.dev.interrupt_id() + 1\n"),
     # ---- guest/vfs.rs: the file system view
     ("guest/vfs.rs", "glue: every tenant sees every secret",
      "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if false {"),

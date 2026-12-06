@@ -710,7 +710,9 @@ which modules have tests so far and the rules the tests are written by.
   `guest/phy.rs`, the network device's buffers under the stack, is tested
   there too: every receive buffer is posted again after each frame, even
   one the device gave a made-up length, a queue the device lies about is
-  fenced off and the other goes on, and a frame sent is the bytes given.
+  fenced off and the other goes on, a frame sent is the bytes given, and
+  the idle core's interrupt is asked for only while the receive queue
+  works.
 * Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
   ARP replies go to every `netd`; any other frame the verified code does not

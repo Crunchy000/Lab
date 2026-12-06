@@ -16,7 +16,8 @@
 //! gives buffers back; a length the device made up is counted and its
 //! buffer posted again; a receive queue the device lies about is fenced off
 //! and said so, and sending goes on; a transmit queue it lies about stops
-//! sending and nothing else.
+//! sending and nothing else; and the idle core's interrupt is asked for
+//! only while the receive queue works.
 //!
 //! What it trusts: the device (QEMU) to report the true length of what it
 //! received. A receive buffer is posted again as it is, so a longer length,
@@ -29,7 +30,7 @@
 //! off (only that something is said).
 
 use crate::arch;
-use crate::device::{self, Finish, When};
+use crate::device::{self, Access, Finish, When};
 use crate::hw::{Bus, DmaAlloc};
 use crate::net::{InitErr, FRAME_MAX, NET_HDR, NET_QSIZE, RXQ, TXQ};
 use crate::phy::{self, VirtioNet};
@@ -258,6 +259,42 @@ fn a_transmit_queue_the_device_lies_about_stops_sending_and_nothing_else() {
     let f = frame(80, 4);
     device::deliver(SLOT, &f);
     assert_eq!(n.recv_frame(), Some(f));
+    device::faults();
+}
+
+/// The idle core's wake-up. The interface asks the device for an interrupt
+/// when a frame arrives (the receive queue's `avail.flags` 0) and stops
+/// asking (1, as it starts), and an acknowledgement reaches the device
+/// (one write to InterruptACK). Once the receive queue is fenced off it
+/// never asks again, so a device that lied about that queue cannot keep a
+/// sleeping core's line raised; it can still stop asking. The line is the
+/// device's own: QEMU's virt board wires the virtio-mmio slots to SPIs
+/// from 16, which the GIC numbers from 32, so 48 plus the slot.
+#[test]
+fn interrupts_are_asked_for_only_while_the_receive_queue_works() {
+    let mut n = nic(When::Notified, Finish::InOrder);
+    let flags = || {
+        let avail = device::with(SLOT, |d| d.queue(RXQ as usize).2);
+        u16::from_le_bytes(device::peek(avail, 2).try_into().unwrap())
+    };
+    assert_eq!(flags(), 1, "it starts declining");
+    n.rx_interrupts(true);
+    assert_eq!(flags(), 0);
+    n.rx_interrupts(false);
+    assert_eq!(flags(), 1);
+    device::watch();
+    n.ack_interrupts();
+    let ack = device::MMIO_BASE + 0x200 * SLOT as u64 + 0x64;
+    assert_eq!(device::log(), vec![Access::Write { addr: ack, len: 4 }], "one write to InterruptACK");
+    assert_eq!(n.interrupt_id(), 48 + SLOT as u32);
+
+    n.rx_interrupts(true);
+    lie(RXQ);
+    assert_eq!(n.recv_frame(), None);
+    n.rx_interrupts(false);
+    assert_eq!(flags(), 1, "it stops asking once the queue is fenced off");
+    n.rx_interrupts(true);
+    assert_eq!(flags(), 1, "and never asks again");
     device::faults();
 }
 
