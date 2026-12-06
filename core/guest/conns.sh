@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Many connections at once. One tokio + hyper server with conns=400 and its
-# own netd; from the host, 300 keep-alive connections are opened together,
-# each sends a request, and every one must be answered, then each sends a
-# second request on the same connection. The core's limits used to be 64
-# descriptors and 96 connections per process and 160 sockets on the machine.
+# own netd; from the host, 300 keep-alive connections are opened, 5 ms
+# apart, and held open together; each sends a request, and every one must
+# be answered, then each sends a second request on the same connection. The
+# core's limits used to be 64 descriptors and 96 connections per process and
+# 160 sockets on the machine.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -62,6 +63,13 @@ socks = []
 t0 = time.time()
 for i in range(N):
     socks.append(socket.create_connection(("127.0.0.1", port), timeout=30))
+    # QEMU's user network takes the host's connections from a listening
+    # socket with a backlog of 1: the host holds at most two that QEMU has
+    # not accepted yet and drops the next SYN, which is sent again only after
+    # a second. Back to back, about one connection in three waited that
+    # second (80 to 110 s for the 300, set by how soon the host wakes QEMU,
+    # not by the core). 5 ms apart, none waits and the 300 open in 1.6 s.
+    time.sleep(0.005)
 for s in socks: ask(s)
 ok = sum(1 for s in socks if (answer(s) or b"").endswith(b"200 OK"))
 t1 = time.time()
