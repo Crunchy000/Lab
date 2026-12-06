@@ -75,8 +75,9 @@ const KEY: usize = lms::HSS_PK;
 const MAX_SIG: usize = 64 << 10;
 const HDR: usize = 24;
 const MAGIC: &[u8; 8] = b"LABUPD01";
-/// The largest update taken (the core's LOAD takes at most a 4 MiB image).
-const MAX_MSG: usize = HDR + (4 << 20) + MAX_SIG;
+/// The largest update taken (the core's LOAD takes at most the target's
+/// image slot, and the largest slot is 16 MiB).
+const MAX_MSG: usize = HDR + (16 << 20) + MAX_SIG;
 /// The core's LOAD call (Linux ABI, `svc #0`).
 const SYS_LOAD: u64 = 0x1200;
 /// The core's LOGS call.

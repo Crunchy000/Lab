@@ -53,6 +53,26 @@ fn spin_probe() -> ! {
     std::process::exit(0)
 }
 
+/// A marker `guest/slots.sh` rewrites in each staged copy of this program,
+/// so every copy can say which one it is.
+#[used]
+static SLOT_MARKER: [u8; 22] = *b"slot-marker:unpatched!";
+
+#[cfg(feature = "big")]
+static BIG: &[u8] = include_bytes!(env!("BIG_BLOB"));
+#[cfg(not(feature = "big"))]
+static BIG: &[u8] = &[];
+
+/// `slot NAME`: which staged copy this is, and a checksum of the data
+/// linked in (the `big` feature), read from start to end.
+fn slot_probe() -> ! {
+    let name = std::env::args().nth(2).unwrap_or_default();
+    let marker = std::hint::black_box(&SLOT_MARKER);
+    let sum = BIG.iter().fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
+    println!("slot-probe {name}: {} blob {} bytes checksum {sum}", String::from_utf8_lossy(&marker[..]), BIG.len());
+    std::process::exit(0)
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
@@ -71,6 +91,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("clock") {
         clock_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("slot") {
+        slot_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("spin") {
         spin_probe();

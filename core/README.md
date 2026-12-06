@@ -643,7 +643,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   below; `-m 512M` fits six of 64 MiB, `-m 1152M` all sixteen). There are
   four image slots of 4 MiB (`0x4700_0000 + j * 4 MiB`); a process whose
   command line says `image=J` runs the program staged in slot `J`, so copies
-  of one program (a lambda pool) share one image. Each process gets an equal
+  of one program (a lambda pool) share one image. `slot=OFF+SIZE` gives a
+  process any part of the 16 MiB image area instead (`## Image slots`
+  below). Each process gets an equal
   share of the core's heap, split among the processes actually running.
 * **Test (`guest/procs.sh`).** Two copies of the tokio + hyper server. From
   the host: the same static variable at the same address holds different
@@ -884,8 +886,8 @@ Each process has as much memory as it asks for, in units of 64 MiB, up to
   at boot and on every restart, as before; a larger process takes longer
   to wipe.
 * **Not done.** Sizes are fixed at boot (no growing a running process).
-  Programs larger than 64 MiB are not supported (the program must fit the
-  first unit, and image slots are 4 MiB).
+  Programs larger than 16 MiB are not supported (the staged-image area is
+  16 MiB, `## Image slots`; and a program must fit its first unit).
 
 ## Crash-loop backoff (`guest/backoff.sh`)
 
@@ -906,6 +908,37 @@ heap) within 2 s of its start.
 * `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
   a `backoff=off` process restarts at once hundreds of times, and that a
   process crashing after 2.5 s never waits.
+
+## Image slots (`guest/slots.sh`)
+
+Programs are staged in the 16 MiB below the app regions
+(`0x4700_0000..0x4800_0000`). By default that is four fixed slots of 4 MiB,
+so a program could be at most 4 MiB and a machine could hold four different
+programs (more processes had to share one with `image=J`).
+
+`slot=OFF+SIZE` on a process's command line (whole MiB, inside the area)
+gives it any part of the area as its slot, staged at `0x4700_0000 + OFF MiB`:
+
+* **Bigger programs.** `slot=0+12` holds a program of up to 12 MiB; one
+  slot can be the whole 16 MiB. A signed bundle may be as large as its slot.
+* **More programs.** Sixteen processes with `slot=K+1` each run their own
+  program (the process limit is still sixteen).
+* **Sharing.** Processes that state the same slot share the program, as
+  with `image=J`. Slots that overlap without being the same stop the boot:
+  the verified LOAD gate lets a control task rewrite a slot only when no
+  other process runs from it, and that is only sound if different slots
+  never share bytes.
+* **Updates.** LOAD takes a program up to the target's slot size, and keeps
+  the previous one beside it for rollback when both fit, so a slot twice
+  the program's size keeps rollback working.
+* `slots.sh` runs a 9 MiB program from a 12 MiB slot (it reads all its data
+  back) beside a small one in a 1 MiB slot, then sixteen marked copies of a
+  program from sixteen 1 MiB slots, and checks that overlapping slots stop
+  the boot.
+* **Not done.** The area is still 16 MiB in all, inside the core's 128 MiB:
+  a larger one means moving the boundary between the core and the app
+  regions, which is in the verified page-table layout (`src/mmu.rs`). More
+  than sixteen processes likewise (the verified tables are sized for 16).
 
 ## CPU accounting and caps (`guest/cpu.sh`)
 
@@ -1056,7 +1089,8 @@ operator beyond the console.
 
 A program that came by LOAD is on trial. The core does not overwrite the
 running program: the new one goes beside it in the target's image slot (the
-slot is 4 MiB; a program is typically well under 1 MiB), and the old one
+slot is 4 MiB unless `slot=` says otherwise; a program is typically well
+under 1 MiB), and the old one
 stays there. If the new program ends (panic, fault, hang) within 10 s of its
 start three times in a row, the core puts the previous program back on its
 own, says so on the console and in the process's log
