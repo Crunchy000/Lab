@@ -3,7 +3,8 @@
 **Try it:** `./demo.sh` runs the proofs, a real tokio + hyper server at EL0
 answering HTTP/1.1 and HTTP/2, and two isolated processes with one attacked.
 [ASSURANCE.md](ASSURANCE.md) says what is proven, what is tested and what is
-trusted.
+trusted, and [PROVEN.md](PROVEN.md) explains the proven design properties in
+plain words.
 **In the browser:** [`wasm/`](wasm/README.md) builds the verified pointer
 checks and file store for WebAssembly and uses them as the WASI 0.3 host of
 native wasm tasks in a web page.
@@ -939,6 +940,49 @@ gives it any part of the area as its slot, staged at `0x4700_0000 + OFF MiB`:
   a larger one means moving the boundary between the core and the app
   regions, which is in the verified page-table layout (`src/mmu.rs`). More
   than sixteen processes likewise (the verified tables are sized for 16).
+
+## CPU accounting and caps (`guest/cpu.sh`)
+
+The scheduler counts the time each thread spends at EL0, per process.
+
+* **Accounting.** `CLOCK_PROCESS_CPUTIME_ID` (and the thread clock) return
+  the CPU time this run of the process has used, so a program can measure
+  itself. When a process exits the core prints its total over all runs.
+* **Caps.** `tenant_cpu=<percent>` on any of a tenant's command lines (the
+  smallest wins) caps its processes' CPU time, all together, in percent of
+  one core: 50 is half a core, 200 two cores. Time is counted in windows of
+  100 ms; a tenant that has used its part of a window is not scheduled
+  again until the next one, and the core says so the first time. No cap:
+  round robin with everyone else, as before.
+* `cpu.sh` runs four spinning processes on one core for 10 s: a tenant
+  capped at 20% gets 2.0 s, two processes sharing another 20% cap get 1.0 s
+  each, and the uncapped one gets the rest (5.8 s); the core's own count
+  agrees with each process's clock to within a few ms.
+* **Not done.** A cap is a ceiling, not a reservation: there are no shares
+  or priorities, and an uncapped tenant can still take what is free. Time in
+  the core on a process's behalf (its system calls) is not counted. A slice
+  can overrun a window by one tick (10 ms). This is scheduler code in
+  `guest/core.rs`, not verified.
+
+## Crash-loop backoff (`guest/backoff.sh`)
+
+A process that crashes at start would otherwise be restarted as fast as the
+core can wipe and load it, spending the machine on a program that cannot
+run. So the core counts quick crashes: a run that ends (fault, panic, hang,
+heap) within 2 s of its start.
+
+* The first three quick crashes in a row restart at once, as before. After
+  that the core waits before each restart, 1 s doubling to 60 s, and says so:
+  `crash loop (4 quick crashes in a row): restart #4 in 1000 ms`.
+* While it waits the process holds nothing: its memory is wiped and back in
+  the chunk table and its heap share is free; the other processes run on.
+* A run that lasts 2 s or more starts the count again. A new program from a
+  control task does too.
+* `backoff=off` on a process's command line restarts it at once, always (the
+  fuzz build sets this for every process).
+* `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
+  a `backoff=off` process restarts at once hundreds of times, and that a
+  process crashing after 2.5 s never waits.
 
 ## CPU accounting and caps (`guest/cpu.sh`)
 
