@@ -469,6 +469,27 @@ allocator.
   writable and executable page is refused with `EACCES`. Every pointer an
   app passes goes through `read_user`/`write_user`/`clear_user`, which check
   it against the map.
+* **Clocks without a system call (vDSO).** Every process gets one more page
+  (`guest/vdso.rs`), read-only and executable, at `0x4be4_0000`, alone in the
+  gap between its mmap area and its stack, and its address as
+  `AT_SYSINFO_EHDR`. It is a small ELF shared object with
+  `__kernel_clock_gettime`, which musl (and Go's runtime and glibc) call
+  instead of the system call. It answers the clocks Linux's own vDSO answers
+  (realtime, monotonic, and their raw, coarse and boottime variants) from the
+  generic timer at EL0, with the core's own arithmetic, so it and the system
+  call agree to the microsecond. Under QEMU a read costs about 100 ns instead
+  of about 1.8 µs, and clock reads had been a third of the system calls a web
+  request cost. The CPU-time clocks are still the system call. So is any read
+  once the thread has run 100 ms at EL0 since its last system call: before
+  every turn the core puts that moment in `TPIDRRO_EL0`, which EL0 can read
+  and not write, so the watchdog (a system call every 3 s of CPU time) still
+  sees a thread that reads the clock as alive. The page is the process's own:
+  its code runs at EL0 with the process's permissions, and the two numbers in
+  it (the timer's multiplier and the boot's wall-clock time) are ones the
+  process could work out itself. `guest/clock.sh` checks that it is there,
+  agrees with the system call for every clock it answers, and is cheaper;
+  `guest/cpu.sh` runs programs that read only the clock for seconds of CPU
+  time.
 * **Test (`guest/linux.sh`).** The program builds a `HashMap` and a large
   `Vec`, then asks the core to touch memory it must not (the core's code,
   device registers, the DMA region, the core heap, a range past the end of app
@@ -681,7 +702,8 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
-  process that spins is restarted without the others noticing. A fault, panic
+  process that spins is restarted without the others noticing (a read of the
+  vDSO's clock makes a system call at least every 100 ms of CPU time). A fault, panic
   or hang restarts only that process; the others keep their memory and their
   connections.
 * **Network.** One TCP/IP stack in the core, one owner per TCP port: binding

@@ -43,14 +43,16 @@ pub const PAGE: u64 = 4096;
 ///   0x4800_0000  image (musl static ELF, loaded here by the core)
 ///   0x4900_0000  brk heap  .. 0x4a00_0000
 ///   0x4a00_0000  mmap area .. 0x4be0_0000
+///   0x4be4_0000  vDSO, one page (guest/vdso.rs), alone in the guard gap
 ///   0x4bef_f000  stack     .. 0x4bff_f000 (grows down)
 ///   0x4c00_0000  more mmap area, up to the end of the window, for a
 ///                process of more than one 64 MiB unit
 ///
 /// A process of one unit has the mmap area `[MMAP_START, MMAP_LIMIT)`. A
 /// larger one's area runs on to the end of its window, `[MMAP_START, limit)`,
-/// and the pages from `MMAP_LIMIT` to `HIGH_START` (a guard gap, the stack
-/// and its top guard page) start reserved, so nothing is handed out there.
+/// and the pages from `MMAP_LIMIT` to `HIGH_START` (a guard gap with the vDSO
+/// in it, the stack and its top guard page) start reserved, so nothing is
+/// handed out there.
 pub const BRK_BASE_MIN: u64 = 0x4900_0000;
 pub const BRK_LIMIT: u64 = 0x4a00_0000;
 pub const MMAP_START: u64 = 0x4a00_0000;
@@ -58,6 +60,13 @@ pub const MMAP_LIMIT: u64 = 0x4be0_0000;
 pub const STACK_TOP: u64 = 0x4bff_f000;
 /// The stack is mapped read-write from here to `STACK_TOP` (1 MiB).
 pub const STACK_BOTTOM: u64 = 0x4bef_f000;
+/// The vDSO's page (read-only and executable), a quarter of the way up the
+/// guard gap between the mmap area and the stack, so there are unmapped
+/// pages on either side of it (the web test reads the middle of the gap,
+/// `0x4be8_0000`, as a page that is never mapped). mmap does not hand it
+/// out: it is above a one-unit process's area, and reserved in a larger
+/// one's (which may munmap it, as it may its stack: its own memory).
+pub const VDSO: u64 = 0x4be4_0000;
 /// Pages in the mmap area of a one-unit process.
 pub const MMAP_PAGES: usize = 7680;
 /// Where the second unit of a window starts: a larger process's mmap area

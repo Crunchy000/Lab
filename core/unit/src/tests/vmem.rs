@@ -479,6 +479,7 @@ fn munmap_takes_whole_pages_of_the_mmap_area_and_nothing_else() {
         (MMAP_LIMIT + PAGE, u64::MAX - MMAP_LIMIT, "above the area, with a length that wraps the check"),
         (MMAP_LIMIT - PAGE, 2 * PAGE, "a range that ends above the area"),
         (STACK_BOTTOM, PAGE, "the stack"),
+        (VDSO, PAGE, "the vDSO's page"),
         (APP_START, PAGE, "the program"),
         (BRK_BASE_MIN, PAGE, "the heap"),
         (a, u64::MAX, "a length that wraps when rounded"),

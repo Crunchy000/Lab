@@ -140,7 +140,11 @@ fn the_parts_of_a_process_window_follow_each_other() {
     assert!(vmem::BRK_BASE_MIN < vmem::BRK_LIMIT);
     assert!(vmem::BRK_LIMIT <= vmem::MMAP_START, "the heap ends before the mmap area");
     assert!(vmem::MMAP_START < vmem::MMAP_LIMIT);
-    assert!(vmem::MMAP_LIMIT < vmem::STACK_BOTTOM, "a gap no mapping fills, between the mmap area and the stack");
+    assert!(vmem::MMAP_LIMIT < vmem::STACK_BOTTOM, "a gap mmap never fills, between the mmap area and the stack");
+    assert!(
+        vmem::MMAP_LIMIT < vmem::VDSO && vmem::VDSO + vmem::PAGE < vmem::STACK_BOTTOM,
+        "the vDSO's page is inside the gap, with unmapped pages on either side of it"
+    );
     assert!(vmem::STACK_BOTTOM < vmem::STACK_TOP);
     assert!(vmem::STACK_TOP < vmem::HIGH_START, "and a gap above the stack");
 
@@ -150,6 +154,7 @@ fn the_parts_of_a_process_window_follow_each_other() {
         ("MMAP_START", vmem::MMAP_START),
         ("MMAP_LIMIT", vmem::MMAP_LIMIT),
         ("STACK_BOTTOM", vmem::STACK_BOTTOM),
+        ("VDSO", vmem::VDSO),
         ("STACK_TOP", vmem::STACK_TOP),
         ("HIGH_START", vmem::HIGH_START),
     ] {

@@ -3,6 +3,8 @@
 # CLOCK_REALTIME and gettimeofday are seconds since the Unix epoch (within a
 # few seconds of the host's clock), while CLOCK_MONOTONIC still counts from
 # boot. A second boot with `-rtc base=2001-02-03` must report that date.
+# The clocks are read through the vDSO (guest/vdso.rs), which must agree
+# with the system call and be cheaper than it.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -51,6 +53,12 @@ g = va.get("gettimeofday", ["-1", "0"])
 need(g[0] == "0" and abs(int(g[1]) - wall) <= 2, "gettimeofday agrees with CLOCK_REALTIME", a)
 mono = int(va.get("monotonic", ["-1"])[0])
 need(0 <= mono < 60, f"CLOCK_MONOTONIC still counts from boot ({mono} s)", a)
+need(va.get("vdso") == ["0x4be40000"], "the core gave the program its vDSO (AT_SYSINFO_EHDR, at vmem::VDSO)", a)
+need(va.get("ordered") == ["3000", "of", "3000"], "for every clock the vDSO answers, a read through it, one by the system call and another through it never go backwards", a)
+cpu = [int(x) for x in va.get("cputime", ["0", "0"])]
+need(0 < cpu[0] <= cpu[1], f"CLOCK_PROCESS_CPUTIME_ID still counts through libc, which makes the system call for it ({cpu[0]} ns, then {cpu[1]})", a)
+cost = [int(x) for x in va.get("cost_ns", ["0", "0"])]
+need(0 < 2 * cost[0] <= cost[1], f"a clock read through the vDSO costs {cost[0]} ns, by the system call {cost[1]} ns", a)
 b, vb = probe(f"{d}/b.log")
 want = 981173106  # 2001-02-03T04:05:06Z
 wb = int(vb.get("realtime", ["0"])[0])

@@ -318,6 +318,15 @@ evidence = "guest/procs.sh, web.sh"
 files = ["guest/core.rs"]
 
 [[component]]
+id = "vdso"
+layer = "core"
+name = "vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own)"
+status = "tested"
+evidence = "guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in)"
+files = ["guest/vdso.rs", "guest/asm/vdso.S", "guest/clock.sh", "guest/cpu.sh"]
+relies = ["usercopy", "mmu"]
+
+[[component]]
 id = "checksum"
 layer = "core"
 name = "Checksum algorithm"

@@ -216,6 +216,24 @@ pub fn wall_us() -> u64 {
     BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
 }
 
+/// What a process's own clock (the vDSO, `vdso.rs`) needs to tell the time
+/// exactly as `now_us` and `wall_us` do: `US_MULT` and the boot's
+/// microseconds since the epoch. None for a timer of 1 MHz or slower,
+/// which divides instead: every clock read is then a system call.
+pub fn clock_params() -> Option<(u64, u64)> {
+    match us_mult() {
+        0 => None,
+        m => Some((m, BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed))),
+    }
+}
+
+/// Tell the thread about to run when it is next due to make a system call
+/// (microseconds since boot): TPIDRRO_EL0, which EL0 reads and cannot
+/// write. The vDSO's clock makes the system call from then on (`vdso.rs`).
+pub fn set_checkin(us: u64) {
+    unsafe { core::arch::asm!("msr tpidrro_el0, {}", in(reg) us, options(nomem, nostack)) };
+}
+
 pub fn timer_init() -> alloc::string::String {
     let frq: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };

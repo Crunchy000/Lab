@@ -53,7 +53,8 @@ struct State {
 /// A spare spot in this process's memory (the far bottom of its 1 MiB
 /// stack, which a request never reaches), and the marker `/plant` leaves there.
 const RESIDUE_AT: usize = 0x4bf0_0000;
-/// Between the mmap area and the stack: never mapped.
+/// Between the mmap area and the stack: never mapped (the vDSO's page is
+/// lower in the same gap, at `vmem::VDSO`).
 const UNMAPPED: usize = 0x4be8_0000;
 
 /// The page map from the inside: partial munmap, mprotect, W^X, and the core
