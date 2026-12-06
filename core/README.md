@@ -3,7 +3,8 @@
 **Try it:** `./demo.sh` runs the proofs, a real tokio + hyper server at EL0
 answering HTTP/1.1 and HTTP/2, and two isolated processes with one attacked.
 [ASSURANCE.md](ASSURANCE.md) says what is proven, what is tested and what is
-trusted.
+trusted, and [PROVEN.md](PROVEN.md) explains the proven design properties in
+plain words.
 **In the browser:** [`wasm/`](wasm/README.md) builds the verified pointer
 checks and file store for WebAssembly and uses them as the WASI 0.3 host of
 native wasm tasks in a web page.
