@@ -1,0 +1,23 @@
+[package]
+name = "hyp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A feasibility spike, not yet part of the core: a minimal EL2 hypervisor
+# that runs one Linux guest under stage-2 translation on QEMU -M virt
+# (virtualization=on, GICv3). See README.md.
+
+[[bin]]
+name = "hyp"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = false
