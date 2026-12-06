@@ -57,7 +57,7 @@ only read the other side's half:
 | `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci register layout behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; NVMe controller registers and queue memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
-| `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
+| `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
 | `tests/mutants.py` | | Plants 281 bugs and requires Verus to reject each one |

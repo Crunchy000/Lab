@@ -2252,3 +2252,105 @@ impl NvmeRegs {
         self.base
     }
 }
+
+// ------------------------------------------------------------------ GIC ---
+
+/// The machine's interrupt controller, from its device tree: a GICv2
+/// (`arm,cortex-a15-gic`, `arm,gic-400`: distributor and CPU interface) or
+/// a GICv3 (`arm,gic-v3`: distributor and the first redistributor region,
+/// and its ITS, `arm,gic-v3-its`, if it has one). Every address below
+/// `PCI_LIMIT`, or the controller is not used (`None`). Reads nothing
+/// outside `fdt`, for any bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GicInfo {
+    pub v3: bool,
+    pub dist: u64,
+    /// GICv2: the CPU interface. GICv3: the redistributors, and their size.
+    pub cpu: u64,
+    pub cpu_len: u64,
+    pub its: Option<u64>,
+}
+
+impl GicInfo {
+    pub fn from_fdt(fdt: &[u8]) -> Option<GicInfo> {
+        let mut gic: Option<GicInfo> = None;
+        let mut its = None;
+        fdt_each(fdt, |compat, reg| {
+            let v3 = compatible(compat, b"arm,gic-v3");
+            let v2 = compatible(compat, b"arm,cortex-a15-gic") || compatible(compat, b"arm,gic-400");
+            if (v2 || v3) && gic.is_none() {
+                if let (Some(d), Some(dl), Some(c), Some(cl)) = (be64(reg, 0), be64(reg, 8), be64(reg, 16), be64(reg, 24)) {
+                    let below = |a: u64, l: u64| a.checked_add(l).is_some_and(|e| e <= PCI_LIMIT);
+                    if dl >= 0x1_0000 && below(d, dl) && cl >= 0x2000 && below(c, cl) {
+                        gic = Some(GicInfo { v3, dist: d, cpu: c, cpu_len: cl, its: None });
+                    }
+                }
+            }
+            if compatible(compat, b"arm,gic-v3-its") && its.is_none() {
+                its = be64(reg, 0).filter(|&a| a.checked_add(0x2_0000).is_some_and(|e| e <= PCI_LIMIT));
+            }
+        })?;
+        let mut g = gic?;
+        if g.v3 {
+            g.its = its;
+        }
+        Some(g)
+    }
+}
+
+/// Call `f(compatible, reg)` for each node of a flattened device tree, in
+/// order. `None` if the tree is malformed before its end.
+fn fdt_each(fdt: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<()> {
+    if be32(fdt, 0)? != 0xd00d_feed {
+        return None;
+    }
+    let total = be32(fdt, 4)? as usize;
+    let fdt = fdt.get(..total)?;
+    let (st, strs) = (be32(fdt, 8)? as usize, be32(fdt, 12)? as usize);
+    let name_at = |o: usize| -> &[u8] {
+        let t = fdt.get(o..).unwrap_or(&[]);
+        t.get(..t.iter().position(|&c| c == 0).unwrap_or(t.len())).unwrap_or(&[])
+    };
+    let mut cur: Option<(&[u8], &[u8])> = None;
+    let mut o = st;
+    loop {
+        let tok = be32(fdt, o)?;
+        if tok == 1 || tok == 2 || tok == 9 {
+            if let Some((c, reg)) = cur.take() {
+                f(c, reg);
+            }
+        }
+        match tok {
+            1 => {
+                cur = Some((&[], &[]));
+                let n = name_at(o.checked_add(4)?).len();
+                o = o.checked_add(4)?.checked_add(n.checked_add(4)? / 4 * 4)?;
+            }
+            2 | 4 => o = o.checked_add(4)?,
+            3 => {
+                let (len, nameoff) = (be32(fdt, o.checked_add(4)?)? as usize, be32(fdt, o.checked_add(8)?)? as usize);
+                let at = o.checked_add(12)?;
+                let val = fdt.get(at..at.checked_add(len)?)?;
+                if let Some((c, reg)) = cur.as_mut() {
+                    match name_at(strs.checked_add(nameoff)?) {
+                        b"compatible" => *c = val,
+                        b"reg" => *reg = val,
+                        _ => {}
+                    }
+                }
+                o = at.checked_add(len.checked_add(3)? / 4 * 4)?;
+            }
+            9 => return Some(()),
+            _ => return None,
+        }
+    }
+}
+
+/// The machine's interrupt controller (see `GicInfo`), from the device
+/// tree QEMU puts at the start of RAM.
+#[cfg(target_os = "none")]
+pub fn gic_info() -> Option<GicInfo> {
+    // SAFETY: as for `platform::pci_host`.
+    let fdt: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
+    GicInfo::from_fdt(fdt)
+}

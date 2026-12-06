@@ -221,7 +221,7 @@ work still to do.
 | `volume.rs` | where each persistent volume lies on the disk | none | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `nvme.rs` | the NVMe driver (AWS Nitro disks) | none (also run against QEMU's NVMe controller by `../guest/nvme.sh`) | yes, against `src/device/nvme.rs` |
-| `hw.rs` (trusted) | device memory and registers over virtio-pci (BARs, capabilities, MSI-X) | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
+| `hw.rs` (trusted) | device memory and registers over virtio-pci (BARs, capabilities, MSI-X); which interrupt controller the device tree names (`GicInfo`) | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
 | `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
 | `../guest/phy.rs` (glue) | the network device's receive and transmit buffers, and the idle core's interrupt | none | yes, against `src/device.rs` |

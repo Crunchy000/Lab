@@ -28,7 +28,8 @@ rough order. Tick an item when it lands.
 - [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
 - [ ] Boot on AWS Graviton (Nitro), where devices are PCI with no virtio:
   - [x] NVMe disk: verified queue pair and commands (`nvme.rs`), volumes on it (`guest/nvme.sh`)
-  - [ ] GICv3 with an ITS for MSI-X (QEMU `virt,gic-version=3`)
+  - [x] GICv3: distributor, redistributors, system-register CPU interface, affinity routing (`guest/gic.rs`, `guest/gic3.sh`)
+  - [ ] GICv3 ITS for MSI-X
   - [ ] ENA network card
   - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
