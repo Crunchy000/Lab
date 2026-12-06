@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot the picoserve guest (httpd.rs) on aarch64 -M virt with a virtio-net
+# Boot the picoserve guest (httpd.rs) on aarch64 -M virt,highmem-ecam=off with a virtio-net
 # device on QEMU user networking, then talk HTTP to it from the host.
 # Checks: the index page, 20 keep-alive requests on one connection, 8
 # parallel connections, a 256 KiB download, then GET /quit, which makes the
@@ -13,9 +13,9 @@ what="aarch64"
 
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
-qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57
-      -semihosting-config enable=on,target=native -global virtio-mmio.force-legacy=false
-      -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-device,netdev=n0
+qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57
+      -semihosting-config enable=on,target=native
+      -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,romfile=,netdev=n0
       -m 256M -display none -nodefaults -no-reboot -serial "file:$log" -kernel "$elf")
 ok=0
 

@@ -27,7 +27,7 @@ printf 'heap=2048 disk=16384 hello fill\0' > "$tmp/cmd2"
 printf 'heap=2048 image=2 hello fill\0' > "$tmp/cmd3"
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$web,addr=0x47000000,force-raw=on" \
@@ -38,9 +38,9 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 51
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
   -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-device,netdev=n0 &
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 

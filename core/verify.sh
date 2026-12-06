@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify all proofs, then run the driver against QEMU's virtio-blk device:
 # from the host over qtest, then inside an aarch64 VM guest (QEMU -M virt,
-# virtio-mmio); then serve HTTP with picoserve over the verified virtio-net
+# virtio-pci); then serve HTTP with picoserve over the verified virtio-net
 # driver, and attack it under the verified isolation core.
 #   ./verify.sh            verify + host test + all guests
 #   ./verify.sh --verify   proofs only
@@ -32,7 +32,7 @@ echo "== testing against QEMU virtio-blk (qemu-system-aarch64 -M virt, qtest) ==
 ./target/virtio-blk-test
 [[ "${1:-}" == "--host" ]] && exit 0
 
-echo "== testing inside an aarch64 VM guest (QEMU -M virt) =="
+echo "== testing inside an aarch64 VM guest (QEMU -M virt,highmem-ecam=off) =="
 guest/run.sh
 
 echo "== picoserve over virtio-net inside an aarch64 VM guest =="

@@ -1,6 +1,7 @@
 //! The machine under the drivers (`hw.rs`, `virtq.rs`, `blk.rs`, `net.rs`,
-//! `rng.rs`): guest RAM and the 32 virtio-mmio slots of QEMU's `-M virt`,
-//! with a block device, a network device and an entropy device written from
+//! `rng.rs`): guest RAM and the PCI host of QEMU's `-M virt` (bus 0's
+//! configuration space, the memory window, the GICv2m frame; below), with
+//! a block device, a network device and an entropy device written from
 //! the virtio 1.2 specification (the section numbers below are its), not
 //! from the drivers, and for the queue's own tests a device of no defined
 //! type that takes any chain. `hw.rs`'s `Bus` comes here when it is
@@ -10,16 +11,14 @@
 //! check the driver against what it says a driver must do. A breach is a
 //! fault; `clean` fails a test that caused one. The driver
 //!
-//! * touches nothing but its DMA window and the registers of the slots, 32
-//!   bits at a time for the control registers (§4.2.2.2);
-//! * looks at a slot's MagicValue and Version before anything else, and at
-//!   nothing else of a slot whose device id is 0 (§4.2.3.1.1);
+//! * touches nothing but its DMA window and the PCI host (the rules of
+//!   the PCI bus section below);
 //! * initialises step by step (§3.1.1): reset, ACKNOWLEDGE, DRIVER, its
 //!   features (only offered ones, §2.2.1), FEATURES_OK, then its queues,
 //!   then DRIVER_OK; it never clears a status bit (§2.1.1) and notifies no
 //!   queue before DRIVER_OK;
-//! * sets a queue up while it is not live (§4.2.2.2), with a power-of-two
-//!   size no larger than QueueNumMax, its three areas aligned as §2.7 says,
+//! * sets a queue up while it is not live, with a power-of-two size no
+//!   larger than the device's largest, its three areas aligned as §2.7 says,
 //!   zeroed and in its DMA window;
 //! * hands the device only well-formed chains (§2.7.4.2, §2.7.5): inside
 //!   the table, no loop, no longer than the queue, device-readable parts
@@ -54,11 +53,8 @@ pub use nvme::*;
 
 // ------------------------------------------------------------ the machine --
 
-/// QEMU's `-M virt` (hw/arm/virt.c): 32 virtio-mmio transports of 0x200
-/// bytes from 0x0a00_0000.
-pub const MMIO_BASE: u64 = 0x0a00_0000;
+/// Devices on bus 0 of QEMU's `-M virt` PCI host: device numbers 0 to 31.
 pub const SLOTS: usize = 32;
-pub const SLOT_SIZE: u64 = 0x200;
 /// The RAM the drivers may hand to devices (`DmaAlloc::guest_ram`).
 pub const DMA: Range<u64> = 0x4100_0000..0x4200_0000;
 
@@ -67,7 +63,7 @@ pub const DMA: Range<u64> = 0x4100_0000..0x4200_0000;
 pub const NET: u32 = 1;
 pub const BLK: u32 = 2;
 pub const RNG: u32 = 4;
-pub const ECHO: u32 = 0xffff;
+pub const ECHO: u32 = 63;
 
 /// Device status bits (§2.1).
 pub const ACKNOWLEDGE: u32 = 1;
@@ -487,7 +483,7 @@ struct Machine {
     rmb_at: u64,
     /// The window where QEMU's loader puts the base archive (`load_base`).
     base: &'static [u8],
-    /// The PCI side of each device on bus 0 (its `Dev` is `slots[PCI + d]`),
+    /// The PCI side of each device on bus 0 (its `Dev` is `slots[d]`),
     /// and whether the machine has a PCI host at all (`fdt`).
     pci: Vec<Option<PciFn>>,
     pci_on: bool,
@@ -499,8 +495,8 @@ impl Machine {
     fn new() -> Machine {
         Machine {
             ram: Bytes::default(),
-            slots: (0..SLOTS + PCI_SLOTS).map(|_| None).collect(),
-            pci: (0..PCI_SLOTS).map(|_| None).collect(),
+            slots: (0..SLOTS).map(|_| None).collect(),
+            pci: (0..SLOTS).map(|_| None).collect(),
             pci_on: false,
             nvme: None,
             faults: Vec::new(),
@@ -535,11 +531,6 @@ fn overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     n > 0 && m > 0 && (a as u128) < b as u128 + m as u128 && (b as u128) < a as u128 + n as u128
 }
 
-fn slot_of(a: u64) -> Option<(usize, u64)> {
-    let end = MMIO_BASE + SLOTS as u64 * SLOT_SIZE;
-    (MMIO_BASE..end).contains(&a).then(|| (((a - MMIO_BASE) / SLOT_SIZE) as usize, (a - MMIO_BASE) % SLOT_SIZE))
-}
-
 // ------------------------------------------------- what the tests call --
 
 /// A machine of its own for this thread: no devices, RAM all zeros, no
@@ -548,9 +539,15 @@ pub fn fresh() {
     with_m(|m| *m = Machine::new());
 }
 
-/// Put `dev` in virtio-mmio slot `slot`.
-pub fn plug(slot: usize, dev: Dev) {
-    with_m(|m| m.slots[slot] = Some(dev));
+/// Put `dev` on the PCI bus as device number `slot` (00:slot.0).
+pub fn plug(slot: usize, mut dev: Dev) {
+    dev.checked = 3; // virtio-pci has no MagicValue: nothing to check first
+    let queues = dev.queues.len();
+    with_m(|m| {
+        m.pci_on = true;
+        m.slots[slot] = Some(dev);
+        m.pci[slot] = Some(PciFn::new(queues));
+    });
 }
 
 /// Look at or change the device in `slot`.
@@ -688,7 +685,7 @@ pub fn w8(a: u64, v: u8) {
 
 pub fn write(a: u64, data: &[u8]) {
     with_m(|m| {
-        if slot_of(a).is_some() {
+        if m.pci_on && pci_space(a) {
             m.fault(format!("a bulk write of {} bytes to device registers at {a:#x}", data.len()));
         } else {
             m.ram_write(a, data);
@@ -698,7 +695,7 @@ pub fn write(a: u64, data: &[u8]) {
 
 pub fn read(a: u64, n: usize) -> Vec<u8> {
     with_m(|m| {
-        if slot_of(a).is_some() {
+        if m.pci_on && pci_space(a) {
             m.fault(format!("a bulk read of {n} bytes from device registers at {a:#x}"));
             vec![0; n]
         } else {
@@ -758,33 +755,30 @@ impl Machine {
     }
 
     fn load(&mut self, a: u64, w: u32) -> u64 {
-        match slot_of(a) {
-            Some((s, off)) => self.reg_read(s, off, w),
-            None if self.pci_on && pci_space(a) => self.pci_access(a, w, None),
-            None => le(&self.ram_read(a, w as usize)),
+        if self.pci_on && pci_space(a) {
+            self.pci_access(a, w, None)
+        } else {
+            le(&self.ram_read(a, w as usize))
         }
     }
 
     fn store(&mut self, a: u64, w: u32, v: u64) {
-        match slot_of(a) {
-            Some((s, off)) => self.reg_write(s, off, w, v),
-            None if self.pci_on && pci_space(a) => {
-                self.pci_access(a, w, Some(v));
-            }
-            None => self.ram_write(a, &v.to_le_bytes()[..w as usize]),
+        if self.pci_on && pci_space(a) {
+            self.pci_access(a, w, Some(v));
+        } else {
+            self.ram_write(a, &v.to_le_bytes()[..w as usize]);
         }
     }
 
     // --------------------------------------------------------- registers --
+    // Each device's registers are played here as virtio-mmio's (§4.2.2),
+    // which name each register of the transport-neutral device once: the
+    // PCI bus section below turns each virtio-pci field into the register
+    // it stands for, and only it reaches these.
 
-    fn reg_read(&mut self, s: usize, off: u64, w: u32) -> u64 {
-        self.tick();
-        self.remember(Access::Read { addr: MMIO_BASE + s as u64 * SLOT_SIZE + off, len: w as usize });
-        self.reg_read_at(s, off, w)
-    }
-
-    /// A read of virtio-mmio register `off` of the device in `slots[s]`, or
-    /// of the virtio-pci field `pci_access` turned into it.
+    /// The virtio register a virtio-pci field stands for (`virtio_pci`):
+    /// virtio-mmio's register `off` (§4.2.2), which names each register of
+    /// the transport-neutral device once, of the device in `slots[s]`.
     fn reg_read_at(&mut self, s: usize, off: u64, w: u32) -> u64 {
         let mut faults = Vec::new();
         let v = match self.slots[s].as_mut() {
@@ -864,12 +858,6 @@ impl Machine {
             self.fault(format!("slot {s}: {f}"));
         }
         v
-    }
-
-    fn reg_write(&mut self, s: usize, off: u64, w: u32, v: u64) {
-        self.tick();
-        self.remember(Access::Write { addr: MMIO_BASE + s as u64 * SLOT_SIZE + off, len: w as usize });
-        self.reg_write_at(s, off, w, v)
     }
 
     fn reg_write_at(&mut self, s: usize, off: u64, w: u32, v: u64) {
@@ -1321,6 +1309,10 @@ impl Machine {
     }
 
     // ------------------------------------------------------- the device --
+    // (Each device's registers are played as virtio-mmio's (§4.2.2), which
+    // name each register of the transport-neutral device once; the PCI bus
+    // section below turns each virtio-pci field into the register it stands
+    // for. Only `virtio_pci` reaches them.)
 
     fn step(&mut self) {
         self.tick();
@@ -1567,7 +1559,7 @@ fn order_fault(d: &Dev, off: u64) -> Option<String> {
 // QEMU's `-M virt,highmem-ecam=off` PCI host, as far as the drivers use it:
 // bus 0's configuration space (ECAM), the 32-bit memory window, and the
 // GICv2m frame MSIs are written to. A device on the bus is a `Dev` above
-// (its virtio side, `slots[PCI + d]`) with QEMU's virtio-pci layout around
+// (its virtio side, `slots[d]`) with QEMU's virtio-pci layout around
 // it (`PciFn`): BAR1 the MSI-X table, BAR4 (64-bit) the common
 // configuration at 0, the ISR at 0x1000, the device configuration at
 // 0x2000 and the notifications at 0x3000, four bytes a queue. Each
@@ -1595,9 +1587,6 @@ pub const V2M: u64 = 0x0802_0000;
 /// The frame's SPIs: GIC interrupt numbers 80 to 143.
 pub const V2M_BASE: u32 = 80;
 pub const V2M_COUNT: u32 = 64;
-/// `slots[PCI + d]` is the virtio side of device `d` on bus 0.
-pub const PCI: usize = SLOTS;
-pub const PCI_SLOTS: usize = 32;
 pub const NO_VECTOR: u16 = 0xffff;
 
 /// The device tree QEMU gives `-M virt,highmem-ecam=off` (`dumpdtb`, packed),
@@ -1683,18 +1672,6 @@ fn pci_space(a: u64) -> bool {
     (ECAM..ECAM + 0x10_0000).contains(&a) || PCI_MEM.contains(&a) || (V2M..V2M + 0x1000).contains(&a)
 }
 
-/// Put `dev` on the PCI bus as device `d` (function 0); the machine has a
-/// PCI host from now on.
-pub fn plug_pci(d: usize, mut dev: Dev) {
-    dev.checked = 3; // virtio-pci has no MagicValue
-    let queues = dev.queues.len();
-    with_m(|m| {
-        m.pci_on = true;
-        m.slots[PCI + d] = Some(dev);
-        m.pci[d] = Some(PciFn::new(queues));
-    });
-}
-
 /// A machine with a PCI host and no device on it yet.
 pub fn pci_host() {
     with_m(|m| m.pci_on = true);
@@ -1774,7 +1751,7 @@ impl Machine {
         if let Some(off) = self.nvme_bar(a) {
             return self.nvme_reg(off, w, v);
         }
-        for d in 0..PCI_SLOTS {
+        for d in 0..SLOTS {
             let Some(f) = self.pci[d].as_ref() else { continue };
             let (b1, b4, on) = (f.bar1(), f.bar4(), f.command & 2 != 0);
             let hit = if b1 != 0 && (b1..b1 + BAR1_SIZE).contains(&a) {
@@ -1797,7 +1774,7 @@ impl Machine {
 
     fn cfg_access(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
         let f = self.pci[d].as_mut().unwrap();
-        let dev = self.slots[PCI + d].as_ref().unwrap();
+        let dev = self.slots[d].as_ref().unwrap();
         let Some(v) = v else {
             let mut c = [0u8; 256];
             let did: u16 = if f.transitional { 0x1000 + dev.id as u16 - 1 } else { 0x1040 + dev.id as u16 };
@@ -1891,7 +1868,7 @@ impl Machine {
     /// BAR4: the virtio structures, each field played by the virtio-mmio
     /// register it stands for.
     fn virtio_pci(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
-        let s = PCI + d;
+        let s = d;
         let fault = |m: &mut Machine, what: String| m.fault(format!("PCI device {d}: {what}"));
         match off {
             0..0x1000 => {
@@ -2013,4 +1990,20 @@ impl Machine {
 /// hold one)? Only then is a 64-bit BAR's address complete.
 fn f_hi_written(m: &Machine, d: usize) -> bool {
     m.pci[d].as_ref().is_some_and(|f| f.bars[5] != 0xffff_ffff)
+}
+
+/// Device `d`'s common configuration and ISR status, where the driver put
+/// BAR4.
+pub fn common(d: usize) -> u64 {
+    pci_bars(d).1
+}
+
+pub fn isr(d: usize) -> u64 {
+    pci_bars(d).1 + 0x1000
+}
+
+/// Is `a` a device register (PCI configuration space, a BAR, the GICv2m
+/// frame) rather than RAM?
+pub fn is_register(a: u64) -> bool {
+    pci_space(a)
 }

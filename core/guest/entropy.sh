@@ -38,15 +38,15 @@ log="$tmp/serial.log"
 # boot SECONDS "<command line>" [the entropy device's properties | none]
 boot() {
   printf '%s\0' "$2" > "$tmp/cmd0"
-  local rng=(-object rng-random,id=rng0,filename=/dev/urandom -device "virtio-rng-device,rng=rng0${3:+,$3}")
+  local rng=(-object rng-random,id=rng0,filename=/dev/urandom -device "virtio-rng-pci,rng=rng0${3:+,$3}")
   if [ "${3:-}" = none ]; then rng=(); fi
-  timeout "$1" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout "$1" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-    -global virtio-mmio.force-legacy=false "${rng[@]}" || true
+    "${rng[@]}" || true
 }
 need() { # a line the log must hold, what it shows
   grep -aqF "$1" "$log" || { cat "$log"; echo "FAIL  $2 (no line: $1)"; exit 1; }

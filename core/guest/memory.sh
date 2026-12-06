@@ -17,15 +17,15 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 boot() { # boot MEM LOG CMD0 CMD1
   printf '%s\0' "$3" > "$tmp/cmd0"
   printf '%s\0' "$4" > "$tmp/cmd1"
-  timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "$1" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m "$1" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$2" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
     -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
-    -global virtio-mmio.force-legacy=false \
-    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+    \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 }
 boot 768M "$tmp/a.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=600" "image=0 hello memprobe B 400 tenant=2"
 boot 768M "$tmp/b.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=256" "image=0 hello memprobe B 400 tenant=2"

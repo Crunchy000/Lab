@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot the isolation core (core.rs) with the web app (app.rs) at EL0 on
-# aarch64 `-M virt`, then attack the app from the host and check that the
+# aarch64 `-M virt,highmem-ecam=off`, then attack the app from the host and check that the
 # core contains every attack:
 #   * the app asks the core to read/write memory it may not: refused (EFAULT)
 #   * the app panics, reads core memory and scribbles on the DMA region,
@@ -15,13 +15,13 @@ port="${HTTPD_PORT:-$(./port.sh)}"
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
 
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M \
   -display none -nodefaults -no-reboot -serial "file:$log" \
   -semihosting-config enable=on,target=native \
   -kernel "$rel/core" -device "loader,file=$rel/app,addr=0x47000000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-device,netdev=n0 &
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
 
@@ -58,7 +58,7 @@ print("".join("        " + l + "\n" for l in out.splitlines()), end="")
 attacks = [
     ("/panic", "panicked"),
     ("/attack", "data abort at 0x40080000"),
-    ("/attack-device", "data abort at 0xa003e70"),
+    ("/attack-device", "data abort at 0x3f010004"),
     ("/hang", "hung"),
 ]
 for n, (path, fault) in enumerate(attacks, 1):

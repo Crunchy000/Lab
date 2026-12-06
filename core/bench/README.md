@@ -82,7 +82,7 @@ What this says, under emulation:
 ## Setup and fairness
 
 * **Same machine.** `vm.sh` gives every target the same QEMU command line:
-  `-M virt -accel tcg -cpu cortex-a57 -m 512M -smp N`, virtio-mmio, virtio-rng,
+  `-M virt,highmem-ecam=off -accel tcg -cpu cortex-a57 -m 512M -smp N`, virtio-pci, virtio-rng,
   and one virtio-net device on QEMU user-mode networking with the same host
   port forwards. Linux also gets a virtio-blk disk for its root filesystem
   (booted `-snapshot`, so every run starts from the same disk). The core keeps

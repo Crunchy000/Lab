@@ -19,7 +19,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 run() { # cmdline, log, seconds
   printf '%s\0' "$1" > "$tmp/cmd"
-  timeout "$3" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout "$3" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$2" -semihosting-config enable=on,target=native \
     -kernel target/aarch64-unknown-none/release/core \
     -device "loader,file=$elf,addr=0x47000000,force-raw=on" \

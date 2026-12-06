@@ -356,7 +356,7 @@ impl NetDev {
 
     /// Queue `q`'s interrupt (0: none) and whether it is edge-triggered (an
     /// MSI-X vector of its own on virtio-pci) or a level line shared by the
-    /// device's queues (virtio-mmio, PCI INTx).
+    /// device's queues (PCI INTx).
     pub fn queue_interrupt(&self, q: u16) -> (u32, bool) {
         self.transport.queue_interrupt(q)
     }

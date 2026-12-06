@@ -28,12 +28,12 @@ for k in range(16):
 PY
 qemu() { # qemu MEM LOG [loader args...]
   local mem="$1" log="$2"; shift 2
-  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "$mem" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m "$mem" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" "$@" \
-    -global virtio-mmio.force-legacy=false \
-    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+    \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 }
 cmd() { printf '%s\0' "$2" > "$tmp/cmd$1"; echo "-device loader,file=$tmp/cmd$1,addr=$(printf '0x%x' $((0x46ff0000 + $1 * 0x1000))),force-raw=on"; }
 
