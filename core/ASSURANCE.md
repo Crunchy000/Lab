@@ -203,7 +203,17 @@ and one for the core:
   LOAD and the sync return `ENOMEM` and nothing has changed (a sync larger
   than the volume is `ENOSPC` before anything is built); a process whose
   saved `/data` cannot be read back starts without `/data`, and its syncs
-  return `EIO` rather than write over the copy. The list of unsupported
+  return `EIO` rather than write over the copy. The same holds when the
+  copy is read but does not fit the process's disk limit (`disk=` made
+  smaller) or is not a snapshot this core reads: it is mounted whole or not
+  at all. Until December 2026 the part that fitted was mounted, and that
+  run's syncs saved the part over the whole (found in the proof review).
+  One case is left to the general rule that a boot stops when a process's
+  start does not fit its share: a copy that fits the share once but not
+  twice (the share made smaller, or more containers sharing the heap) is
+  read, and the store's own copy of it is then an allocation that cannot
+  fail. The machine stops at that boot with the allocator's message, not
+  the core's, and the saved copy is untouched. The list of unsupported
   system call numbers the core has reported for a process stops at 32.
   Before this each was an allocation that could not fail, larger than a
   reserve segment, and one container could stop the machine: with 200,000

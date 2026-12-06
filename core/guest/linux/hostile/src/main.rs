@@ -54,6 +54,8 @@ fn unknown() -> ! {
 fn fsync() -> ! {
     let held = std::fs::metadata("/data/fill0").map(|m| m.len()).ok();
     println!("hostile fsync: /data/fill0 held {held:?} at the start");
+    let all: u64 = (0..120).map_while(|f| std::fs::metadata(format!("/data/fill{f}")).ok()).map(|m| m.len()).sum();
+    println!("hostile fsync: /data held {all} bytes at the start");
     let total = fill("/data", arg(2).and_then(|s| s.parse().ok()));
     println!("hostile fsync: /data holds {total} bytes; syncing");
     let r = std::fs::File::open("/data/fill0").or_else(|_| std::fs::File::create("/probe")).and_then(|f| f.sync_all());

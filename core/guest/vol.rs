@@ -90,10 +90,22 @@ pub fn has(k: usize) -> bool {
     vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false))
 }
 
-/// Process `k` has a volume whose saved copy could not be read at its last
-/// start (see `load`): it has no `/data` this run and nothing is saved.
+/// Process `k` has a volume whose saved copy could not be read or used at
+/// its last start (see `load`, `refuse`): it has no `/data` this run and
+/// nothing is saved.
 pub fn down(k: usize) -> bool {
     vol().is_some_and(|v| v.down.get(k).copied().unwrap_or(false))
+}
+
+/// Process `k`'s saved copy was read but cannot be used whole: it does not
+/// fit in the process's disk limit, or is not a snapshot this core can read.
+/// As when it cannot be read at all (`load`), the process has no `/data`
+/// this run and nothing is saved: a `/data` with part of the copy, or an
+/// empty one, would be written over the whole copy at the next syncs.
+pub fn refuse(k: usize) {
+    if let Some(d) = vol().and_then(|v| v.down.get_mut(k)) {
+        *d = true;
+    }
 }
 
 /// Bytes process `k`'s volume holds at most.
