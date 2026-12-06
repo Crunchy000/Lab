@@ -92,6 +92,13 @@ impl VirtioNet {
         self.dev.interrupt_id()
     }
 
+    /// The GIC's number for queue `q`'s interrupt (0: none), and whether it
+    /// is edge-triggered (an MSI-X vector: virtio-pci gives each queue its
+    /// own, which a core can be sent alone) or a level line.
+    pub fn queue_interrupt(&self, q: u16) -> (u32, bool) {
+        self.dev.queue_interrupt(q)
+    }
+
     /// One received frame, copied out of its DMA buffer; the buffer goes
     /// straight back to the device.
     pub fn recv_frame(&mut self) -> Option<Vec<u8>> {

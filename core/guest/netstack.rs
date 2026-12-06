@@ -253,6 +253,12 @@ impl NetStack {
         self.dev.interrupt_id()
     }
 
+    /// The GIC's number for queue `q`'s interrupt (0: none), and whether it
+    /// is edge-triggered (an MSI-X vector) or a level line.
+    pub fn queue_interrupt(&self, q: u16) -> (u32, bool) {
+        self.dev.queue_interrupt(q)
+    }
+
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
         let Some(nd) = self.netds.get_mut(i) else { return };
         if nd.frames >= INBOX_FRAMES {

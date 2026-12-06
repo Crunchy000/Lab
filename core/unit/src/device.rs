@@ -484,13 +484,19 @@ struct Machine {
     rmb_at: u64,
     /// The window where QEMU's loader puts the base archive (`load_base`).
     base: &'static [u8],
+    /// The PCI side of each device on bus 0 (its `Dev` is `slots[PCI + d]`),
+    /// and whether the machine has a PCI host at all (`fdt`).
+    pci: Vec<Option<PciFn>>,
+    pci_on: bool,
 }
 
 impl Machine {
     fn new() -> Machine {
         Machine {
             ram: Bytes::default(),
-            slots: (0..SLOTS).map(|_| None).collect(),
+            slots: (0..SLOTS + PCI_SLOTS).map(|_| None).collect(),
+            pci: (0..PCI_SLOTS).map(|_| None).collect(),
+            pci_on: false,
             faults: Vec::new(),
             watching: false,
             log: Vec::new(),
@@ -748,6 +754,7 @@ impl Machine {
     fn load(&mut self, a: u64, w: u32) -> u64 {
         match slot_of(a) {
             Some((s, off)) => self.reg_read(s, off, w),
+            None if self.pci_on && pci_space(a) => self.pci_access(a, w, None),
             None => le(&self.ram_read(a, w as usize)),
         }
     }
@@ -755,6 +762,9 @@ impl Machine {
     fn store(&mut self, a: u64, w: u32, v: u64) {
         match slot_of(a) {
             Some((s, off)) => self.reg_write(s, off, w, v),
+            None if self.pci_on && pci_space(a) => {
+                self.pci_access(a, w, Some(v));
+            }
             None => self.ram_write(a, &v.to_le_bytes()[..w as usize]),
         }
     }
@@ -764,6 +774,12 @@ impl Machine {
     fn reg_read(&mut self, s: usize, off: u64, w: u32) -> u64 {
         self.tick();
         self.remember(Access::Read { addr: MMIO_BASE + s as u64 * SLOT_SIZE + off, len: w as usize });
+        self.reg_read_at(s, off, w)
+    }
+
+    /// A read of virtio-mmio register `off` of the device in `slots[s]`, or
+    /// of the virtio-pci field `pci_access` turned into it.
+    fn reg_read_at(&mut self, s: usize, off: u64, w: u32) -> u64 {
         let mut faults = Vec::new();
         let v = match self.slots[s].as_mut() {
             // An unpopulated transport: "virt", version 2, device id 0.
@@ -847,6 +863,10 @@ impl Machine {
     fn reg_write(&mut self, s: usize, off: u64, w: u32, v: u64) {
         self.tick();
         self.remember(Access::Write { addr: MMIO_BASE + s as u64 * SLOT_SIZE + off, len: w as usize });
+        self.reg_write_at(s, off, w, v)
+    }
+
+    fn reg_write_at(&mut self, s: usize, off: u64, w: u32, v: u64) {
         let Some(d) = self.slots[s].as_mut() else {
             self.fault(format!("slot {s}: wrote {off:#x} of a transport with device id 0 (§4.2.3.1.1)"));
             return;
@@ -1297,7 +1317,7 @@ impl Machine {
     fn step(&mut self) {
         self.tick();
         self.remember(Access::Step);
-        for s in 0..SLOTS {
+        for s in 0..self.slots.len() {
             let Some(d) = self.slots[s].as_mut() else { continue };
             for qi in 0..d.queues.len() {
                 let d = self.slots[s].as_mut().unwrap();
@@ -1532,4 +1552,451 @@ fn order_fault(d: &Dev, off: u64) -> Option<String> {
         return Some(format!("touched {off:#x} of a device of version {} (§4.2.2.2)", d.version));
     }
     None
+}
+
+// ------------------------------------------------------------- PCI bus --
+//
+// QEMU's `-M virt,highmem-ecam=off` PCI host, as far as the drivers use it:
+// bus 0's configuration space (ECAM), the 32-bit memory window, and the
+// GICv2m frame MSIs are written to. A device on the bus is a `Dev` above
+// (its virtio side, `slots[PCI + d]`) with QEMU's virtio-pci layout around
+// it (`PciFn`): BAR1 the MSI-X table, BAR4 (64-bit) the common
+// configuration at 0, the ISR at 0x1000, the device configuration at
+// 0x2000 and the notifications at 0x3000, four bytes a queue. Each
+// virtio-pci field is played by the virtio-mmio register it stands for, so
+// every rule above holds on this transport too. Added here, from PCI 3.0
+// and virtio 1.2 §4.1: the driver
+//
+// * touches only bus 0's configuration space, a BAR of a device while that
+//   device decodes memory, and the GICv2m frame's MSI_TYPER, each with an
+//   aligned access of a width the field has (§4.1.3.1);
+// * moves a BAR only while its device decodes no memory (§6.2.5.1), and
+//   puts it inside the memory window;
+// * writes only the fields a driver may (§4.1.4.3.2: never 0 to
+//   queue_enable), and to a queue's notification address only its index
+//   (§4.1.5.2);
+// * points each MSI-X vector it uses at the GICv2m frame, with one of the
+//   frame's interrupt numbers as its data (`pci_interrupt` says what the
+//   device would raise).
+
+/// Bus 0's configuration space, the memory window and the GICv2m frame of
+/// `-M virt,highmem-ecam=off`, as its device tree (`dtb/virt.dtb`) says.
+pub const ECAM: u64 = 0x3f00_0000;
+pub const PCI_MEM: Range<u64> = 0x1000_0000..0x3eff_0000;
+pub const V2M: u64 = 0x0802_0000;
+/// The frame's SPIs: GIC interrupt numbers 80 to 143.
+pub const V2M_BASE: u32 = 80;
+pub const V2M_COUNT: u32 = 64;
+/// `slots[PCI + d]` is the virtio side of device `d` on bus 0.
+pub const PCI: usize = SLOTS;
+pub const PCI_SLOTS: usize = 32;
+pub const NO_VECTOR: u16 = 0xffff;
+
+/// The device tree QEMU gives `-M virt,highmem-ecam=off` (`dumpdtb`, packed),
+/// and the default machine's, whose ECAM is above 256 GiB.
+pub const VIRT_DTB: &[u8] = include_bytes!("dtb/virt.dtb");
+pub const VIRT_HIGHMEM_DTB: &[u8] = include_bytes!("dtb/virt-highmem-ecam.dtb");
+
+const BAR1_SIZE: u64 = 0x1000;
+const BAR4_SIZE: u64 = 0x4000;
+
+/// Ways a test can make a device's PCI side lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciLie {
+    None,
+    /// The common configuration's capability points 16 MiB past BAR4.
+    CommonOutside,
+    /// The capability list loops before the notification capability.
+    CapLoop,
+    /// Every queue's notify_off is past the notification structure.
+    NotifyOffOutside,
+    /// The MSI-X table is said to be 16 MiB into BAR1.
+    TableOutside,
+}
+
+pub struct PciFn {
+    /// Device id 0x1000 + (type - 1) with the type in the subsystem id,
+    /// and a legacy I/O BAR0 (QEMU's default), rather than 0x1040 + type.
+    pub transitional: bool,
+    /// Has an MSI-X capability, with this many vectors.
+    pub msix: bool,
+    pub vectors: u16,
+    /// queue_msix_vector reads back NO_VECTOR whatever is written.
+    pub refuse_vectors: bool,
+    pub lie: PciLie,
+    command: u16,
+    bars: [u32; 6],
+    msix_ctl: u16,
+    table: Vec<[u32; 4]>,
+    q_vector: Vec<u16>,
+    config_vector: u16,
+}
+
+impl PciFn {
+    fn new(queues: usize) -> PciFn {
+        PciFn {
+            transitional: false,
+            msix: true,
+            vectors: 4,
+            refuse_vectors: false,
+            lie: PciLie::None,
+            command: 0,
+            bars: [0; 6],
+            msix_ctl: 0,
+            table: vec![[0, 0, 0, 1]; 64],
+            q_vector: vec![NO_VECTOR; queues],
+            config_vector: NO_VECTOR,
+        }
+    }
+
+    fn bar1(&self) -> u64 {
+        (self.bars[1] & !0xfff) as u64
+    }
+
+    fn bar4(&self) -> u64 {
+        (self.bars[5] as u64) << 32 | (self.bars[4] & !0xf) as u64
+    }
+
+    /// The BAR registers as read: the address bits the driver wrote, and the
+    /// type bits (BAR0 I/O when transitional, BAR1 32-bit memory, BAR4/5 one
+    /// 64-bit prefetchable memory BAR).
+    fn bar_reg(&self, i: usize) -> u32 {
+        match i {
+            0 if self.transitional => self.bars[0] & !0x1f | 1,
+            1 => self.bars[1] & !(BAR1_SIZE as u32 - 1),
+            4 => self.bars[4] & !(BAR4_SIZE as u32 - 1) | 0xc,
+            5 => self.bars[5],
+            _ => 0,
+        }
+    }
+}
+
+fn pci_space(a: u64) -> bool {
+    (ECAM..ECAM + 0x10_0000).contains(&a) || PCI_MEM.contains(&a) || (V2M..V2M + 0x1000).contains(&a)
+}
+
+/// Put `dev` on the PCI bus as device `d` (function 0); the machine has a
+/// PCI host from now on.
+pub fn plug_pci(d: usize, mut dev: Dev) {
+    dev.checked = 3; // virtio-pci has no MagicValue
+    let queues = dev.queues.len();
+    with_m(|m| {
+        m.pci_on = true;
+        m.slots[PCI + d] = Some(dev);
+        m.pci[d] = Some(PciFn::new(queues));
+    });
+}
+
+/// A machine with a PCI host and no device on it yet.
+pub fn pci_host() {
+    with_m(|m| m.pci_on = true);
+}
+
+/// Look at or change device `d`'s PCI side.
+pub fn with_pci<R>(d: usize, f: impl FnOnce(&mut PciFn) -> R) -> R {
+    with_m(|m| f(m.pci[d].as_mut().expect("no PCI device there")))
+}
+
+/// The device tree the machine was booted with: QEMU's for
+/// `highmem-ecam=off` if it has a PCI host, none otherwise.
+pub fn fdt() -> Option<Vec<u8>> {
+    with_m(|m| m.pci_on.then(|| VIRT_DTB.to_vec()))
+}
+
+/// Where device `d`'s BAR1 (MSI-X table) and BAR4 (virtio structures) are,
+/// as the driver put them, and whether it decodes memory.
+pub fn pci_bars(d: usize) -> (u64, u64, bool) {
+    with_pci(d, |f| (f.bar1(), f.bar4(), f.command & 2 != 0))
+}
+
+/// The interrupt device `d` raises for queue `q`: its MSI-X vector's
+/// message, as (GIC interrupt number, edge-triggered), if it is enabled,
+/// unmasked and written to the GICv2m frame; else its INTx line (INTA),
+/// level, unless the driver turned INTx off. `None`: no interrupt.
+pub fn pci_interrupt(d: usize, q: usize) -> Option<(u32, bool)> {
+    with_m(|m| {
+        let f = m.pci[d].as_ref()?;
+        if f.msix && f.msix_ctl & 0x8000 != 0 {
+            if f.msix_ctl & 0x4000 != 0 {
+                return None;
+            }
+            let v = *f.q_vector.get(q)?;
+            let e = f.table.get(v as usize)?;
+            let ok = e[0] as u64 == V2M + 0x40 && e[1] == 0 && e[3] & 1 == 0 && (V2M_BASE..V2M_BASE + V2M_COUNT).contains(&e[2]);
+            return ok.then_some((e[2], true));
+        }
+        (f.command & (1 << 10) == 0).then_some((35 + (d as u32 % 4), false))
+    })
+}
+
+impl Machine {
+    /// An access to the PCI host's configuration space, memory window or
+    /// GICv2m frame: a read (`v` None) or a write of `v`.
+    fn pci_access(&mut self, a: u64, w: u32, v: Option<u64>) -> u64 {
+        self.tick();
+        self.remember(match v {
+            None => Access::Read { addr: a, len: w as usize },
+            Some(_) => Access::Write { addr: a, len: w as usize },
+        });
+        if a % w as u64 != 0 {
+            self.fault(format!("a {w}-byte access to PCI space at {a:#x}, not aligned"));
+            return 0;
+        }
+        if (ECAM..ECAM + 0x10_0000).contains(&a) {
+            let (d, func, off) = (((a - ECAM) >> 15) as usize, (a - ECAM) >> 12 & 7, (a - ECAM) & 0xfff);
+            if func != 0 || self.pci[d].is_none() {
+                if v.is_some() {
+                    self.fault(format!("wrote configuration space of an empty function at {a:#x}"));
+                }
+                return if w == 4 { 0xffff_ffff } else { (1 << (8 * w)) - 1 };
+            }
+            return self.cfg_access(d, off, w, v);
+        }
+        if (V2M..V2M + 0x1000).contains(&a) {
+            if a == V2M + 8 && w == 4 && v.is_none() {
+                return ((V2M_BASE << 16) | V2M_COUNT) as u64;
+            }
+            self.fault(format!("touched GICv2m register {:#x}; a driver only reads MSI_TYPER (the devices write MSI_SETSPI)", a - V2M));
+            return 0;
+        }
+        // The memory window: which device's BAR is it?
+        for d in 0..PCI_SLOTS {
+            let Some(f) = self.pci[d].as_ref() else { continue };
+            let (b1, b4, on) = (f.bar1(), f.bar4(), f.command & 2 != 0);
+            let hit = if b1 != 0 && (b1..b1 + BAR1_SIZE).contains(&a) {
+                Some((1, a - b1))
+            } else if b4 != 0 && (b4..b4 + BAR4_SIZE).contains(&a) {
+                Some((4, a - b4))
+            } else {
+                None
+            };
+            let Some((bar, off)) = hit else { continue };
+            if !on {
+                self.fault(format!("PCI device {d}: touched BAR{bar} at {a:#x} while it decodes no memory"));
+                return 0;
+            }
+            return if bar == 1 { self.msix_table(d, off, w, v) } else { self.virtio_pci(d, off, w, v) };
+        }
+        self.fault(format!("touched {a:#x} in the PCI memory window, where no device's BAR is"));
+        0
+    }
+
+    fn cfg_access(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
+        let f = self.pci[d].as_mut().unwrap();
+        let dev = self.slots[PCI + d].as_ref().unwrap();
+        let Some(v) = v else {
+            let mut c = [0u8; 256];
+            let did: u16 = if f.transitional { 0x1000 + dev.id as u16 - 1 } else { 0x1040 + dev.id as u16 };
+            c[0..2].copy_from_slice(&0x1af4u16.to_le_bytes());
+            c[2..4].copy_from_slice(&did.to_le_bytes());
+            c[4..6].copy_from_slice(&f.command.to_le_bytes());
+            c[6..8].copy_from_slice(&0x10u16.to_le_bytes()); // capability list
+            c[8] = 1; // revision
+            c[0x0e] = 0; // header type 0
+            for i in 0..6 {
+                c[0x10 + 4 * i..0x14 + 4 * i].copy_from_slice(&f.bar_reg(i).to_le_bytes());
+            }
+            c[0x2c..0x2e].copy_from_slice(&0x1af4u16.to_le_bytes());
+            c[0x2e..0x30].copy_from_slice(&(dev.id as u16).to_le_bytes());
+            c[0x3d] = 1; // INTA
+            let lie = f.lie;
+            c[0x34] = if f.msix { 0x40 } else { 0x50 };
+            if f.msix {
+                let table_off: u32 = if lie == PciLie::TableOutside { 0x0100_0000 } else { 0 };
+                c[0x40] = 0x11;
+                c[0x41] = 0x50;
+                c[0x42..0x44].copy_from_slice(&(f.msix_ctl & 0xc000 | (f.vectors - 1)).to_le_bytes());
+                c[0x44..0x48].copy_from_slice(&(table_off | 1).to_le_bytes());
+                c[0x48..0x4c].copy_from_slice(&(0x800u32 | 1).to_le_bytes());
+            }
+            let common_off: u32 = if lie == PciLie::CommonOutside { 0x0100_0000 } else { 0 };
+            let caps: [(usize, u8, u8, u32); 4] = [(0x50, 1, 0x60, common_off), (0x60, 3, 0x70, 0x1000), (0x70, 4, if lie == PciLie::CapLoop { 0x50 } else { 0x80 }, 0x2000), (0x80, 2, 0, 0x3000)];
+            for (at, ty, next, o) in caps {
+                c[at] = 9;
+                c[at + 1] = next;
+                c[at + 2] = if ty == 2 { 20 } else { 16 };
+                c[at + 3] = ty;
+                c[at + 4] = 4; // BAR4
+                c[at + 8..at + 12].copy_from_slice(&o.to_le_bytes());
+                c[at + 12..at + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            }
+            c[0x90..0x94].copy_from_slice(&4u32.to_le_bytes()); // notify_off_multiplier
+            return le(&c[off as usize..off as usize + w as usize]);
+        };
+        match (off, w) {
+            (0x04, 2) => f.command = v as u16 & 0x0406,
+            (0x10..=0x24, 4) => {
+                let i = (off as usize - 0x10) / 4;
+                if f.command & 2 != 0 {
+                    self.fault(format!("PCI device {d}: moved BAR{i} while it decodes memory (PCI 3.0 §6.2.5.1)"));
+                    return 0;
+                }
+                f.bars[i] = v as u32;
+                let (b1, b4) = (f.bar1(), f.bar4());
+                let bad = [(b1, BAR1_SIZE, 1, i == 1), (b4, BAR4_SIZE, 4, i == 4 || i == 5)]
+                    .into_iter()
+                    .filter(|&(b, n, _, this)| this && b != 0 && v as u32 != 0xffff_ffff && (b < PCI_MEM.start || b + n > PCI_MEM.end))
+                    .map(|(b, _, bar, _)| format!("PCI device {d}: put BAR{bar} at {b:#x}, outside the memory window"))
+                    .collect::<Vec<_>>();
+                for b in bad {
+                    // A 64-bit BAR's low half is written before its high half:
+                    // only a complete address outside the window counts.
+                    if i != 4 || f_hi_written(self, d) {
+                        self.fault(b);
+                    }
+                }
+            }
+            (0x42, 2) if f.msix => f.msix_ctl = v as u16 & 0xc000,
+            _ => self.fault(format!("PCI device {d}: a {w}-byte write of configuration register {off:#x}, which no driver here writes")),
+        }
+        0
+    }
+
+    fn msix_table(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
+        let f = self.pci[d].as_mut().unwrap();
+        if off >= 0x800 {
+            if v.is_some() {
+                self.fault(format!("PCI device {d}: wrote the MSI-X pending bits"));
+            }
+            return 0;
+        }
+        if w != 4 || off >= 16 * f.vectors as u64 {
+            self.fault(format!("PCI device {d}: a {w}-byte access to MSI-X table offset {off:#x} (32 bits, inside the table)"));
+            return 0;
+        }
+        let (e, i) = ((off / 16) as usize, (off % 16 / 4) as usize);
+        match v {
+            Some(v) => {
+                f.table[e][i] = v as u32;
+                0
+            }
+            None => f.table[e][i] as u64,
+        }
+    }
+
+    /// BAR4: the virtio structures, each field played by the virtio-mmio
+    /// register it stands for.
+    fn virtio_pci(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
+        let s = PCI + d;
+        let fault = |m: &mut Machine, what: String| m.fault(format!("PCI device {d}: {what}"));
+        match off {
+            0..0x1000 => {
+                // §4.1.4.3: (offset, width, mmio register it stands for).
+                const FIELDS: [(u64, u32, u64); 22] = [
+                    (0x00, 4, 0x014),
+                    (0x04, 4, 0x010),
+                    (0x08, 4, 0x024),
+                    (0x0c, 4, 0x020),
+                    (0x10, 2, 0),
+                    (0x12, 2, 0),
+                    (0x14, 1, 0x070),
+                    (0x15, 1, 0),
+                    (0x16, 2, 0x030),
+                    (0x18, 2, 0x038),
+                    (0x1a, 2, 0),
+                    (0x1c, 2, 0x044),
+                    (0x1e, 2, 0),
+                    (0x20, 4, 0x080),
+                    (0x24, 4, 0x084),
+                    (0x28, 4, 0x090),
+                    (0x2c, 4, 0x094),
+                    (0x30, 4, 0x0a0),
+                    (0x34, 4, 0x0a4),
+                    (0x38, 2, 0),
+                    (0x3a, 2, 0),
+                    (0x3c, 4, 0),
+                ];
+                let Some(&(_, fw, reg)) = FIELDS.iter().find(|f| f.0 == off) else {
+                    fault(self, format!("touched common configuration byte {off:#x}, which starts no field"));
+                    return 0;
+                };
+                if fw != w {
+                    fault(self, format!("a {w}-byte access to the {fw}-byte common configuration field at {off:#x} (§4.1.3.1)"));
+                    return 0;
+                }
+                let dev = self.slots[s].as_mut().unwrap();
+                let qi = dev.queue_sel as usize;
+                match (off, v) {
+                    (0x00, None) => dev.dev_sel.unwrap_or(0) as u64,
+                    (0x08, None) => dev.drv_sel.unwrap_or(0) as u64,
+                    (0x10, None) => self.pci[d].as_ref().unwrap().config_vector as u64,
+                    (0x10, Some(v)) => {
+                        self.pci[d].as_mut().unwrap().config_vector = v as u16;
+                        0
+                    }
+                    (0x12, None) => dev.queues.len() as u64,
+                    (0x15, None) => 0,
+                    (0x16, None) => dev.queue_sel as u64,
+                    (0x18, None) => match dev.queues.get(qi) {
+                        Some(q) if q.set & 1 != 0 => q.num as u64,
+                        _ => dev.queue_max.get(qi).copied().unwrap_or(0) as u64,
+                    },
+                    (0x1a, None) => self.pci[d].as_ref().unwrap().q_vector.get(qi).copied().unwrap_or(NO_VECTOR) as u64,
+                    (0x1a, Some(v)) => {
+                        let f = self.pci[d].as_mut().unwrap();
+                        let took = if f.refuse_vectors || !f.msix || (v as u16 >= f.vectors && v as u16 != NO_VECTOR) { NO_VECTOR } else { v as u16 };
+                        match f.q_vector.get_mut(qi) {
+                            Some(x) => *x = took,
+                            None => fault(self, format!("set the MSI-X vector of queue {qi}, which the device does not have")),
+                        }
+                        0
+                    }
+                    (0x1c, Some(0)) => {
+                        fault(self, "wrote 0 to queue_enable (§4.1.4.3.2)".to_string());
+                        0
+                    }
+                    (0x1e, None) => {
+                        let lie = self.pci[d].as_ref().unwrap().lie;
+                        if lie == PciLie::NotifyOffOutside {
+                            0x4000
+                        } else {
+                            qi as u64
+                        }
+                    }
+                    (_, None) if reg != 0 && reg != 0x038 => self.reg_read_at(s, reg, 4),
+                    (_, Some(v)) if reg != 0 => {
+                        self.reg_write_at(s, reg, 4, v);
+                        0
+                    }
+                    (_, None) => {
+                        fault(self, format!("read common configuration field {off:#x}, which no driver here reads"));
+                        0
+                    }
+                    (_, Some(_)) => {
+                        fault(self, format!("wrote read-only common configuration field {off:#x} (§4.1.4.3.2)"));
+                        0
+                    }
+                }
+            }
+            0x1000..0x2000 => {
+                if off != 0x1000 || w != 1 || v.is_some() {
+                    fault(self, format!("a {w}-byte {} of ISR byte {:#x}: the ISR status is one byte, read only (§4.1.4.5)", if v.is_some() { "write" } else { "read" }, off - 0x1000));
+                }
+                0
+            }
+            0x2000..0x3000 => {
+                if v.is_some() {
+                    fault(self, "wrote the device configuration; none of these drivers does".to_string());
+                    return 0;
+                }
+                self.reg_read_at(s, 0x100 + off - 0x2000, w)
+            }
+            _ => {
+                let q = (off - 0x3000) / 4;
+                match v {
+                    Some(v) if w == 2 && off % 4 == 0 && v == q => {
+                        self.reg_write_at(s, 0x050, 4, v);
+                    }
+                    _ => fault(self, format!("a {w}-byte access at notification offset {:#x}: a driver writes a queue's 16-bit index to its own address (§4.1.5.2)", off - 0x3000)),
+                }
+                0
+            }
+        }
+    }
+}
+
+/// Has the driver written BAR4's high half since the low one (or does it
+/// hold one)? Only then is a 64-bit BAR's address complete.
+fn f_hi_written(m: &Machine, d: usize) -> bool {
+    m.pci[d].as_ref().is_some_and(|f| f.bars[5] != 0xffff_ffff)
 }

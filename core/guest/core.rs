@@ -638,12 +638,16 @@ fn gic_lines() -> usize {
 }
 
 /// Set up shared peripheral interrupt `irq`, a device's line: level
-/// triggered, so a line raised before it is enabled is seen once it is;
-/// disabled and sent to no core until a core asks for it (`gic_watch`).
-fn gic_spi_init(irq: usize) {
+/// triggered, so a line raised before it is enabled is seen once it is; or,
+/// for an MSI (`edge`: a write to the GICv2m frame, a pulse with no line
+/// that stays high), edge triggered, so one that comes while it is disabled
+/// is kept pending until it is enabled. Disabled and sent to no core until
+/// a core asks for it (`gic_watch`).
+fn gic_spi_init(irq: usize, edge: bool) {
     let irq = irq & 0x3ff; // GIC interrupt numbers are below 1024
     let cfg = GICD + 0xc00 + 4 * (irq / 16);
-    w32(cfg, r32(cfg) & !(2u32 << (2 * (irq % 16))));
+    let bit = 2u32 << (2 * (irq % 16));
+    w32(cfg, if edge { r32(cfg) | bit } else { r32(cfg) & !bit });
     unsafe { core::ptr::write_volatile((GICD + 0x400 + irq) as *mut u8, 0x80) };
     gic_watch(irq, None);
 }
@@ -2728,10 +2732,14 @@ extern "C" fn guest_main() -> ! {
         rt::HEAP_SEG >> 10
     );
     // The network card's interrupt wakes an idle core (`sleep`).
-    let net_irq = net.as_ref().map(|n| n.interrupt_id() as usize).filter(|&i| (32..gic_lines().min(1020)).contains(&i));
-    if let Some(irq) = net_irq {
-        gic_spi_init(irq);
-        println!("ok    idle: the last core to fall asleep is woken by the network card's interrupt (GIC {irq}), not a 0.5 ms timer");
+    // Its receive queue's interrupt: the virtio-mmio slot's line, or on
+    // virtio-pci the queue's own MSI-X vector (or the INTx line).
+    let net_int = net.as_ref().map(|n| n.queue_interrupt(net::RXQ));
+    let net_irq = net_int.map(|(i, _)| i as usize).filter(|&i| (32..gic_lines().min(1020)).contains(&i));
+    if let (Some(irq), Some((_, edge))) = (net_irq, net_int) {
+        gic_spi_init(irq, edge);
+        let how = if edge { "MSI-X vector" } else { "interrupt" };
+        println!("ok    idle: the last core to fall asleep is woken by the network card's {how} (GIC {irq}), not a 0.5 ms timer");
     }
     let mut core = Core {
         net,
