@@ -366,10 +366,17 @@ fn install(k: usize, lo: u64, hi: u64) {
 /// (`P_NONE` unmaps them). Page-aligned and inside the window: the verified
 /// callers (`vmem.rs`, `Space::set_pages`) require it; anything else is
 /// ignored.
+///
+/// A scratch region (`scratch=`) is not the process's to remap, so the
+/// window ends where it starts as far as this is concerned. The core writes
+/// file bytes there itself, at EL1, through the process's tables: a page of
+/// it made read-only or unmapped would be a fault in the core, which stops
+/// the machine (one `mprotect` and one file write did, `guest/hostile.sh`).
+/// The region stays as `load_app` mapped it, read-write, for the whole run.
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
     let k = active();
     let Some(pm) = pm_of(k) else { return };
-    let end = pm.window_end();
+    let end = pm.window_end().min(scratch_base(k));
     if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= end
         && len <= end - addr && perm <= mmu::P_RX)
     {
@@ -383,8 +390,13 @@ pub fn set_pages(addr: u64, len: u64, perm: u8) {
 }
 
 /// The current process's permission for the page holding `addr` (in the
-/// window; outside it, no page: `P_NONE`).
+/// window; outside it, no page: `P_NONE`). A page of its scratch region
+/// reads as not mapped: `mprotect` then refuses it (`ENOMEM`) and `madvise`
+/// leaves it alone, as `set_pages` would have.
 pub fn page_perm(addr: u64) -> u8 {
+    if addr >= scratch_base(active()) {
+        return mmu::P_NONE;
+    }
     match addr.checked_sub(mmu::APP_START) {
         Some(off) if off / 4096 < cur_pm().n_pages() => cur_pm().get(off / 4096),
         _ => mmu::P_NONE,
@@ -1163,6 +1175,12 @@ static mut SCRATCH: [Option<Scratch>; MAX_PROCS] = [const { None }; MAX_PROCS];
 /// The bytes of process `k`'s scratch region (`scratch=<MiB>`; 0: none).
 fn scratch_bytes(k: usize) -> u64 {
     cmd_word(k, "scratch=").and_then(|v| v.parse::<u64>().ok()).map_or(0, |mib| mib.saturating_mul(1 << 20))
+}
+
+/// Where process `k`'s scratch region starts in its window (`u64::MAX`: it
+/// has none). Fixed at boot (`plan_scratch`).
+fn scratch_base(k: usize) -> u64 {
+    unsafe { (*core::ptr::addr_of!(SCRATCH)).get(k).and_then(|s| s.as_ref()).map_or(u64::MAX, |s| s.base) }
 }
 
 /// Set up each process's scratch region (after `plan_memory`): it must

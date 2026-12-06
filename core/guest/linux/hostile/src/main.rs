@@ -76,6 +76,39 @@ fn load() -> ! {
     idle()
 }
 
+/// `protect ADDR`: this process has a scratch region (`scratch=`) that
+/// starts at ADDR (hex): the core keeps its files' bytes there, in the
+/// process's own memory. Take the first page away from itself, then write a
+/// file, which makes the core touch that page.
+fn protect() -> ! {
+    let addr = arg(2).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+    let r = unsafe { libc::mprotect(addr as *mut libc::c_void, 4096, libc::PROT_NONE) };
+    let e = if r == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) };
+    println!("hostile protect: mprotect({addr:#x}, 4096, PROT_NONE) returned {r}, errno {e}");
+    let total = fill("", Some(1 << 20));
+    println!("hostile protect: done, wrote {total} bytes of files afterwards");
+    idle()
+}
+
+/// `sparse MIB FILES`: grow a file to MIB MiB of zeros and cut it back to
+/// nothing, FILES files over. The bytes are holes and take no memory, but
+/// the core keeps a table of each file's pieces.
+fn sparse() -> ! {
+    let (mib, files) = (num(2, 255), num(3, 12));
+    let mut errs = 0;
+    for f in 0..files {
+        let Ok(file) = std::fs::File::create(format!("/sparse{f}")) else {
+            errs += 1;
+            continue;
+        };
+        if file.set_len(mib << 20).is_err() || file.set_len(0).is_err() {
+            errs += 1;
+        }
+    }
+    println!("hostile sparse: done, {files} files grown to {mib} MiB and cut back, {errs} errors");
+    idle()
+}
+
 /// Stay alive, quietly (a control task's target, or after a mode is done).
 fn idle() -> ! {
     loop {
@@ -88,6 +121,8 @@ fn main() {
         Some("unknown") => unknown(),
         Some("fsync") => fsync(),
         Some("load") => load(),
+        Some("protect") => protect(),
+        Some("sparse") => sparse(),
         Some("idle") => idle(),
         other => {
             println!("hostile: no such mode {other:?}");
