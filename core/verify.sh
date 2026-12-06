@@ -62,6 +62,9 @@ guest/secrets.sh
 echo '== one container cannot stop the machine: unknown system calls, a volume sync or reload, LOAD, a scratch disk, a crash on any of four cores =='
 guest/hostile.sh
 
+echo '== getrandom: bytes from the entropy device or a wait, never weaker ones =='
+guest/entropy.sh
+
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 

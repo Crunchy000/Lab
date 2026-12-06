@@ -30,6 +30,7 @@ use crate::sock::Fds;
 use crate::{abi, arch, sys};
 
 pub const ENOENT: i64 = 2;
+pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
@@ -92,6 +93,10 @@ pub struct Proc {
     /// The brk heap and the mmap area (verified, `vmem.rs`).
     mm: crate::vmem::Mm,
     rng: u64,
+    /// When a `getrandom` that is waiting for the entropy device should be
+    /// tried again (0: none is waiting, or the device has been silent long
+    /// enough for the scheduler's usual pace to do).
+    rand_retry: u64,
     seen_unknown: Vec<u64>,
     fds: Fds,
     args: Vec<String>,
@@ -112,7 +117,7 @@ impl Proc {
     /// unset); `conns` its cap on open connections, if not the default.
     pub fn new(image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -157,7 +162,7 @@ impl Proc {
     /// What a process holds between its end and its restart: nothing of its
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
-        Proc { is_netd: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
+        Proc { is_netd: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
     }
 
     /// The value of an argument written `name=value` (the container manager's
@@ -176,13 +181,33 @@ impl Proc {
         self.args.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='))
     }
 
-    fn next_rand(&mut self) -> u64 {
-        // Real entropy when the machine has a virtio-rng device.
-        let mut b = [0u8; 8];
-        if crate::entropy::fill(&mut b) {
-            return u64::from_le_bytes(b);
+    /// The 16 `AT_RANDOM` bytes of a start (the C library seeds its stack
+    /// protector from them): from the entropy device. A start cannot be
+    /// retried as a call can, so if the device does not answer within
+    /// `START_WAIT_US` the bytes come from the seeded generator, and the core
+    /// says so. `getrandom` never does that (below).
+    fn start_random(&mut self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        match crate::entropy::fill(&mut b, crate::entropy::START_WAIT_US) {
+            crate::entropy::Fill::Done => return b,
+            crate::entropy::Fill::NoDevice => {} // said once, at boot
+            crate::entropy::Fill::NotYet | crate::entropy::Fill::Failed => crate::println!(
+                "core: process {}: the entropy device did not answer at its start; its AT_RANDOM bytes (the stack protector's seed) are NOT cryptographically secure",
+                self.fds.owner()
+            ),
         }
-        self.splitmix()
+        self.weak(&mut b);
+        b
+    }
+
+    /// Bytes from the seeded generator. NOT cryptographically secure.
+    fn weak(&mut self, out: &mut [u8]) {
+        for c in out.chunks_mut(8) {
+            let r = self.splitmix().to_le_bytes();
+            for (d, s) in c.iter_mut().zip(r.iter()) {
+                *d = *s;
+            }
+        }
     }
 
     fn splitmix(&mut self) -> u64 {
@@ -205,7 +230,7 @@ impl Proc {
             *top = top.checked_sub(bytes.len() as u64).filter(|&t| t >= STACK_BOTTOM)?;
             sys::write_user(crate::cur_pm(), *top, bytes.len() as u64, bytes).then_some(*top)
         };
-        let random = (self.next_rand() as u128 | (self.next_rand() as u128) << 64).to_le_bytes();
+        let random = self.start_random();
         let at_random = put(&random, &mut top)?;
         let mut argv: Vec<u64> = Vec::new();
         for a in self.args.iter().rev() {
@@ -264,7 +289,11 @@ impl Proc {
     /// The latest time a call that would block must be tried again, even
     /// if nothing has changed (an `epoll_wait` timeout; `u64::MAX`: none).
     pub fn wait_deadline(&self) -> u64 {
-        self.fds.wait_deadline()
+        let d = self.fds.wait_deadline();
+        // A `getrandom` waiting for a request the entropy device has only
+        // just been given: the answer is usually there within a millisecond.
+        // (A time that has passed is no hint.)
+        if self.rand_retry > arch::now_us() { d.min(self.rand_retry) } else { d }
     }
 
     pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
@@ -355,7 +384,7 @@ impl Proc {
             113 => self.clock_gettime(a[0], a[1]),
             169 => self.gettimeofday(a[0]),
             // ------------------------------------------------------ random --
-            278 => self.getrandom(a[0], a[1]),
+            278 => self.getrandom(a[0], a[1], a[2]),
             // ------------------------------------------------------ misc ----
             134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
             167 => 0,             // prctl
@@ -453,24 +482,44 @@ impl Proc {
         if sys::write_user(crate::cur_pm(), tv, 16, &b) { 0 } else { -EFAULT }
     }
 
-    fn getrandom(&mut self, buf: u64, len: u64) -> i64 {
-        let len = len.min(256);
+    /// `getrandom`: at most 256 bytes a call, from the entropy device, each
+    /// byte given to one caller.
+    ///
+    /// When the device has not answered, the caller gets no bytes from
+    /// anywhere else. It waits (the call is retried after the others have
+    /// run, as Linux blocks until its pool is ready), or with
+    /// `GRND_NONBLOCK` gets `EAGAIN`. A device that broke its protocol is
+    /// `EIO`. Only a caller that passed `GRND_INSECURE`, which asks for
+    /// bytes at once whether or not they are good, gets the seeded
+    /// generator's instead. On a machine with no entropy device at all,
+    /// every caller does, and the core says so (at boot, and once per run of
+    /// each process that asks).
+    fn getrandom(&mut self, buf: u64, len: u64, flags: u64) -> i64 {
+        const GRND_NONBLOCK: u64 = 1;
+        const GRND_INSECURE: u64 = 4;
+        let len = len.min(crate::entropy::MAX_FILL as u64);
         if !crate::user_can(buf, len, true) {
             return -EFAULT;
         }
         let mut v = alloc::vec![0u8; len as usize];
-        if !crate::entropy::fill(&mut v) {
-            // No virtio-rng: a seeded generator, NOT cryptographically secure.
-            for c in v.chunks_mut(8) {
-                let r = self.splitmix().to_le_bytes();
-                c.copy_from_slice(&r[..c.len()]);
+        match crate::entropy::fill(&mut v, crate::entropy::CALL_WAIT_US) {
+            crate::entropy::Fill::Done => {}
+            crate::entropy::Fill::NoDevice => {
+                self.weak(&mut v);
+                // (The notice shares the list of reported numbers: it may take
+                // the one slot past `UNKNOWN_LOGGED`.)
+                if self.seen_unknown.len() <= UNKNOWN_LOGGED && !self.seen_unknown.contains(&278) {
+                    self.seen_unknown.push(278);
+                    crate::println!("linux: getrandom without virtio-rng is NOT cryptographically secure");
+                }
             }
-            // (The notice shares the list of reported numbers: it may take
-            // the one slot past `UNKNOWN_LOGGED`.)
-            if self.seen_unknown.len() <= UNKNOWN_LOGGED && !self.seen_unknown.contains(&278) {
-                self.seen_unknown.push(278);
-                crate::println!("linux: getrandom without virtio-rng is NOT cryptographically secure");
+            crate::entropy::Fill::NotYet | crate::entropy::Fill::Failed if flags & GRND_INSECURE != 0 => self.weak(&mut v),
+            crate::entropy::Fill::NotYet if flags & GRND_NONBLOCK != 0 => return -EAGAIN,
+            crate::entropy::Fill::NotYet => {
+                self.rand_retry = crate::entropy::retry_us().map_or(0, |us| arch::now_us().saturating_add(us));
+                return YIELD;
             }
+            crate::entropy::Fill::Failed => return -EIO,
         }
         if sys::write_user(crate::cur_pm(), buf, len, &v) { len as i64 } else { -EFAULT }
     }

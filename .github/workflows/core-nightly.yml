@@ -124,6 +124,9 @@ jobs:
       - name: Unknown system calls, a volume sync or reload, LOAD, a scratch disk and a crash on any core cannot stop the machine (4 cores)
         run: QEMU_SMP=4 guest/hostile.sh
 
+      - name: getrandom gives the entropy device's bytes or waits for them (4 cores)
+        run: QEMU_SMP=4 guest/entropy.sh
+
       - name: Pool of 4 cores - web app and netd, each with its own page tables
         run: QEMU_SMP=4 guest/web.sh
 

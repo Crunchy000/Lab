@@ -100,12 +100,12 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 386 (412 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| verified | 387 (413 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
 | library | 85 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 159 (157 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| heap | 159 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
-(Counts as of #93 with the scratch-disk fixes; the script prints the current
+(Counts as of #100 and with the entropy pool; the script prints the current
 ones, and only the zero is enforced.)
 
 The boot-time stops (a bad image, a failed self-test, page tables not
@@ -666,5 +666,14 @@ the rules the tests are written by.
 * **Side channels.** Speculative execution (Spectre-style) is outside the
   proofs.
 * **Entropy.** The bytes come from the host's pool through the verified
-  driver; the pool itself is trusted. Without a virtio-rng device `getrandom`
-  is not cryptographically secure, and the core says so.
+  driver; the pool itself is trusted. The glue that hands them out
+  (`guest/entropy.rs`) is unverified and tested (`guest/entropy.sh`):
+  `getrandom` gives the device's bytes, each to one caller, or waits for
+  them (`EAGAIN` with `GRND_NONBLOCK`), and never gives a slow device's
+  callers anything else. (Until the proof review of December 2026 a device
+  that once took over a second to answer was given up on for good, and
+  every process then got a seeded generator's bytes.) Two cases are not the
+  device's bytes, and the core says so each time: a process's `AT_RANDOM`
+  bytes when the device has not answered within 20 ms of its start, and
+  everything on a machine without a virtio-rng device. A caller that passes
+  `GRND_INSECURE` asks for no more than the seeded generator.

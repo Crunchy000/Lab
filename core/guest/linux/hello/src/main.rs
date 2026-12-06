@@ -233,9 +233,121 @@ fn odd_offsets() -> std::io::Result<String> {
     Ok(format!("{steps} reads, writes and truncates, {bad} differences"))
 }
 
+/// `entropy slow|none|many` (guest/entropy.sh): what `getrandom` gives when
+/// the entropy device hands out a little at a time, when the machine has
+/// none, and when it is as fast as usual.
+fn entropy_probe() -> ! {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const GRND_NONBLOCK: libc::c_uint = 1;
+    const GRND_INSECURE: libc::c_uint = 4;
+    fn get(buf: &mut [u8], flags: libc::c_uint) -> Result<usize, i32> {
+        let r = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut _, buf.len(), flags) };
+        if r < 0 {
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            Ok(r as usize)
+        }
+    }
+    fn fail(why: String) -> ! {
+        println!("entropy-probe: FAILED: {why}");
+        std::process::exit(1)
+    }
+    match std::env::args().nth(2).as_deref() {
+        // The device gives 64 bytes every two seconds (max-bytes=, period=).
+        Some("slow") => {
+            // Take what it has given so far, without waiting.
+            let mut small = [0u8; 16];
+            let mut real = 0usize;
+            for call in 0.. {
+                match get(&mut small, GRND_NONBLOCK) {
+                    Ok(n) => real += n,
+                    Err(libc::EAGAIN) => break,
+                    Err(e) => fail(format!("getrandom(GRND_NONBLOCK): errno {e}")),
+                }
+                if call == 200 {
+                    fail(format!("getrandom(GRND_NONBLOCK) gave {real} bytes at once and never EAGAIN: the device cannot have given that many"));
+                }
+            }
+            println!("entropy-probe: getrandom(GRND_NONBLOCK) is EAGAIN once the device has no more to give ({real} bytes first)");
+            // A caller that says any bytes will do is not kept waiting.
+            let t = Instant::now();
+            let mut any = [0u8; 32];
+            match get(&mut any, GRND_INSECURE) {
+                Ok(32) if t.elapsed().as_millis() < 1000 => println!("entropy-probe: getrandom(GRND_INSECURE) gave 32 bytes at once"),
+                r => fail(format!("getrandom(GRND_INSECURE): {r:?} after {} ms", t.elapsed().as_millis())),
+            }
+            // A plain call waits for the device, and only this thread waits.
+            static TICKS: AtomicU64 = AtomicU64::new(0);
+            std::thread::spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                TICKS.fetch_add(1, Ordering::Relaxed);
+            });
+            let t = Instant::now();
+            let mut key = [0u8; 128];
+            match get(&mut key, 0) {
+                Ok(128) => {}
+                r => fail(format!("getrandom of 128 bytes: {r:?}")),
+            }
+            let (ms, ticks) = (t.elapsed().as_millis(), TICKS.load(Ordering::Relaxed));
+            println!("entropy-probe: 128 bytes took {ms} ms; another thread ran {ticks} times meanwhile");
+            if ms < 1000 {
+                fail(format!("128 bytes after {ms} ms: the device gives 64 every 2 s, so they are not all its bytes"));
+            }
+            if ticks < 20 {
+                fail(format!("another thread ran only {ticks} times in {ms} ms: the wait held the core"));
+            }
+            if key.iter().all(|&b| b == 0) {
+                fail(String::from("128 zero bytes"));
+            }
+            println!("entropy-probe: a plain getrandom waited for the device, and only its own thread waited");
+        }
+        // No entropy device: the seeded generator, and the core says so.
+        Some("none") => {
+            let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+            match (get(&mut a, 0), get(&mut b, 0)) {
+                (Ok(64), Ok(64)) if a != b => println!("entropy-probe: with no device getrandom gave 64 bytes twice, not the same"),
+                r => fail(format!("getrandom with no device: {r:?}")),
+            }
+        }
+        // An ordinary device: many calls from two threads at once. No eight
+        // bytes may come out twice (each byte is given to one caller).
+        Some("many") => {
+            const CALLS: usize = 500;
+            let t = Instant::now();
+            let work = || {
+                let mut out = Vec::with_capacity(CALLS * 32);
+                let mut b = [0u8; 256];
+                for _ in 0..CALLS {
+                    match get(&mut b, 0) {
+                        Ok(256) => out.extend(b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()))),
+                        r => fail(format!("getrandom of 256 bytes: {r:?}")),
+                    }
+                }
+                out
+            };
+            let other = std::thread::spawn(work);
+            let mut all = work();
+            all.extend(other.join().unwrap());
+            let n = all.len();
+            all.sort_unstable();
+            all.dedup();
+            println!("entropy-probe: {} bytes in {} calls took {} ms", n * 8, 2 * CALLS, t.elapsed().as_millis());
+            if all.len() != n {
+                fail(format!("{} of {n} eight-byte pieces came out more than once", n - all.len()));
+            }
+            println!("entropy-probe: two threads took {} bytes at once and no eight of them came out twice", n * 8);
+        }
+        other => fail(format!("no such mode {other:?}")),
+    }
+    std::process::exit(0)
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
+    }
+    if std::env::args().nth(1).as_deref() == Some("entropy") {
+        entropy_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("tenant") {
         tenant_probe();
