@@ -695,6 +695,10 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
+  Each thread has a home core, the one it last ran on: a core runs its own
+  threads first and takes another core's only when none of its own can run.
+  So a server and the `netd` it talks to tend to share a core, and the other
+  threads of a busy core move to an idle one.
   A turn starts with a whole tick: the timer is set again whenever a core
   enters a thread other than the one it was running, so the time the core
   spent on another container in between (a restart wipes its memory) does
@@ -707,13 +711,19 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   a second when it has none), with a 100 ms recheck as a safety net. An idle
   core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
-  Then it sleeps (WFI) until another core makes progress or a nap ends.
+  Then it sleeps (WFI) until another core's progress gives it a thread to
+  run, or a nap ends. Progress wakes the home core of each thread it may
+  have unblocked, if that core sleeps; a thread that is ready to run while
+  its home core is busy wakes another sleeping core, which takes it over.
   While another core is busy and no core watches the network card, the nap
   is short (0.5 ms), so idle cores look at the card as often as before. The
   last core to fall asleep asks the card for an interrupt instead, so a
-  frame wakes it at once, and sleeps until the next timeout it knows of (at
-  most 100 ms) with the scheduler tick off; so does a core that falls asleep
-  while another watches, or on a machine with no network card. A nap that
+  frame wakes it at once, and sleeps until the next timeout of the threads
+  whose home it is (at most 100 ms) with the scheduler tick off; so does a
+  core that falls asleep while another watches, or on a machine with no
+  network card. A thread whose home core is busy when its timeout passes
+  waits for that core's next turn (a tick at most), unless a core that
+  wakes first takes it over. A nap that
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
