@@ -27,6 +27,25 @@
 //! The signed bytes start with their own magic, so a tenant-key signature
 //! over anything else (a bundle starts "LABPKG01") is never an update.
 //!
+//! **Logs.** A connection that starts with `LOG?` instead of a length asks
+//! for a process's log. The task answers with a fresh 16-byte nonce; the
+//! client sends a 4-byte length and then a request signed by the tenant's
+//! key over the nonce (so it cannot be replayed):
+//!
+//! ```text
+//!   0   8  magic "LABLOG01"
+//!   8  16  nonce    (the one this connection was given)
+//!  24   4  target   (u32; the process whose log to read)
+//!  28   4  reserved (0)
+//!  32   8  cursor   (u64; the log byte to start from, 0: the oldest kept)
+//!  40   .  HSS/LMS signature over the 40 bytes before it
+//! ```
+//!
+//! The task then reads the log with the core's LOGS call, which gives it
+//! only its own tenant's processes (verified gate), and answers
+//! `ok START NEXT\n` and the bytes from START up to NEXT (the cursor to ask
+//! from next time), or `refused: ...`.
+//!
 //! The last version loaded into each target is kept in memory only: after
 //! this task restarts it accepts any version again (a rollback counter that
 //! survives restarts is follow-up work).
@@ -54,6 +73,98 @@ const MAGIC: &[u8; 8] = b"LABUPD01";
 const MAX_MSG: usize = HDR + (4 << 20) + MAX_SIG;
 /// The core's LOAD call (Linux ABI, `svc #0`).
 const SYS_LOAD: u64 = 0x1200;
+/// The core's LOGS call.
+const SYS_LOGS: u64 = 0x1201;
+const LOG_MAGIC: &[u8; 8] = b"LABLOG01";
+const LOG_REQ: usize = 40;
+
+/// LOGS: up to `buf.len() - 8` bytes of process `target`'s log from
+/// `cursor`, after an 8-byte start. The byte count, or a negative errno.
+fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_LOGS,
+            inlateout("x0") target as u64 => r,
+            in("x1") buf.as_mut_ptr() as u64,
+            in("x2") buf.len() as u64,
+            in("x3") cursor,
+            options(nostack),
+        );
+    }
+    r
+}
+
+/// A log request: give a nonce, take a signed request over it, answer with
+/// the log.
+fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
+    let mut nonce = [0u8; 16];
+    if getrandom(&mut nonce).is_err() {
+        return b"refused: no randomness".to_vec();
+    }
+    if s.write_all(&nonce).is_err() {
+        return Vec::new();
+    }
+    let mut len = [0u8; 4];
+    if s.read_exact(&mut len).is_err() {
+        return b"refused: no length".to_vec();
+    }
+    let n = u32::from_le_bytes(len) as usize;
+    if n < LOG_REQ + 4 || n > LOG_REQ + MAX_SIG {
+        return format!("refused: a {n}-byte log request is malformed").into_bytes();
+    }
+    let mut b = vec![0u8; n];
+    if s.read_exact(&mut b).is_err() {
+        return b"refused: truncated".to_vec();
+    }
+    if &b[..8] != LOG_MAGIC || b[8..24] != nonce {
+        return b"refused: malformed or stale".to_vec();
+    }
+    if !lms::hss_verify(key, &b, LOG_REQ, n - LOG_REQ, &b, 0, LOG_REQ) {
+        println!("control: refused a log request: not signed by this tenant's key");
+        return b"refused: bad signature".to_vec();
+    }
+    let target = u32_at(&b, 24);
+    let mut cursor = u64::from_le_bytes(b[32..40].try_into().unwrap_or([0; 8]));
+    let mut start = None;
+    let mut text = Vec::new();
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        let r = logs(target, &mut buf, cursor);
+        if r < 8 {
+            if start.is_none() {
+                println!("control: the core refused process {target}'s log (errno {})", -r);
+                return format!("refused by the core: errno {}", -r).into_bytes();
+            }
+            break;
+        }
+        let at = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
+        let got = &buf[8..r as usize];
+        start.get_or_insert(at);
+        text.extend_from_slice(got);
+        cursor = at + got.len() as u64;
+        if got.is_empty() || text.len() >= 64 << 10 {
+            break;
+        }
+    }
+    let start = start.unwrap_or(cursor);
+    println!("control: sent process {target}'s log, bytes {start}..{cursor}");
+    let mut out = format!("ok {start} {cursor}\n").into_bytes();
+    out.extend_from_slice(&text);
+    out
+}
+
+fn getrandom(b: &mut [u8]) -> Result<(), ()> {
+    let r = unsafe { libc_getrandom(b.as_mut_ptr(), b.len()) };
+    if r == b.len() as i64 { Ok(()) } else { Err(()) }
+}
+
+unsafe fn libc_getrandom(p: *mut u8, n: usize) -> i64 {
+    let r: i64;
+    core::arch::asm!("svc #0", in("x8") 278u64, inlateout("x0") p as u64 => r, in("x1") n as u64, in("x2") 0u64, options(nostack));
+    r
+}
 
 fn load(target: u32, image: &[u8]) -> i64 {
     let r: i64;
@@ -75,11 +186,7 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 }
 
 /// One update: check it, load it, say what happened.
-fn handle(s: &mut TcpStream, key: &[u8; KEY], last: &mut [u64; 16]) -> String {
-    let mut len = [0u8; 4];
-    if s.read_exact(&mut len).is_err() {
-        return String::from("refused: no length");
-    }
+fn handle(s: &mut TcpStream, len: [u8; 4], key: &[u8; KEY], last: &mut [u64; 16]) -> String {
     let n = u32::from_le_bytes(len) as usize;
     if n < HDR + 4 || n > MAX_MSG {
         return format!("refused: a {n}-byte update is malformed");
@@ -145,9 +252,17 @@ fn main() {
     let mut last = [0u64; 16];
     for s in l.incoming() {
         let Ok(mut s) = s else { continue };
-        let reply = handle(&mut s, &key, &mut last);
-        let _ = s.write_all(reply.as_bytes());
-        let _ = s.write_all(b"\n");
+        let mut head = [0u8; 4];
+        if s.read_exact(&mut head).is_err() {
+            let _ = s.write_all(b"refused: no length\n");
+        } else if &head == b"LOG?" {
+            let reply = handle_logs(&mut s, &key);
+            let _ = s.write_all(&reply);
+        } else {
+            let reply = handle(&mut s, head, &key, &mut last);
+            let _ = s.write_all(reply.as_bytes());
+            let _ = s.write_all(b"\n");
+        }
         let _ = s.shutdown(Shutdown::Write);
         let mut buf = [0u8; 256];
         while let Ok(k) = s.read(&mut buf) {

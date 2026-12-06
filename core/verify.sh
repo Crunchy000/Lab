@@ -59,7 +59,7 @@ guest/tenants.sh
 echo '== UDP through the verified UDP/IP layer, two processes =='
 guest/udp.sh
 
-echo '== UDP over the core's rings (verified ring arithmetic) =='
+echo "== UDP over the core's rings (verified ring arithmetic) =="
 guest/uring.sh
 
 echo '== HTTP/3 (quinn + h3) at EL0 over the UDP rings =='

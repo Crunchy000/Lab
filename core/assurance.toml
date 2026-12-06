@@ -337,9 +337,9 @@ relies = ["lms"]
 [[component]]
 id = "envelope"
 layer = "core"
-name = "Tenant envelopes: LOAD only by a tenant's control task, only into its own workloads"
+name = "Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes"
 status = "proven"
-evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable; guest/control.sh"
+evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable; guest/control.sh"
 files = ["src/envelope.rs", "guest/control.sh"]
 relies = ["elf", "chunks"]
 
