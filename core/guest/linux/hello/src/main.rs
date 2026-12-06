@@ -18,7 +18,11 @@ fn crash_probe() -> ! {
 }
 
 /// Wall-clock time: CLOCK_REALTIME (through `SystemTime`), gettimeofday
-/// and CLOCK_MONOTONIC, which must still count from boot.
+/// and CLOCK_MONOTONIC, which must still count from boot. Then the vDSO:
+/// where the core put it, that for every clock it answers a read through
+/// libc (which uses it), a read by the system call and another through libc
+/// never go backwards, that the CPU-time clocks (the system call behind it)
+/// still count, and what a read costs each way.
 fn clock_probe() -> ! {
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
@@ -28,6 +32,45 @@ fn clock_probe() -> ! {
     println!("clock-probe: realtime {wall}");
     println!("clock-probe: gettimeofday {r} {}", tv.tv_sec);
     println!("clock-probe: monotonic {}", ts.tv_sec);
+    println!("clock-probe: vdso {:#x}", unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) });
+    let read = |clk: libc::clockid_t, by_syscall: bool| -> u128 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let r = if by_syscall {
+            unsafe { libc::syscall(libc::SYS_clock_gettime, clk as libc::c_long, &mut ts as *mut libc::timespec) as i32 }
+        } else {
+            unsafe { libc::clock_gettime(clk, &mut ts) }
+        };
+        assert_eq!(r, 0, "clock {clk}");
+        ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128
+    };
+    let mut ordered = 0;
+    for clk in [0, 1, 4, 5, 6, 7] {
+        for _ in 0..500 {
+            let (a, b, c) = (read(clk, false), read(clk, true), read(clk, false));
+            if a <= b && b <= c {
+                ordered += 1;
+            } else {
+                println!("clock-probe: clock {clk} went backwards: {a} {b} {c}");
+            }
+        }
+    }
+    println!("clock-probe: ordered {ordered} of 3000");
+    let cpu = read(libc::CLOCK_PROCESS_CPUTIME_ID, false);
+    println!("clock-probe: cputime {cpu} {}", read(libc::CLOCK_PROCESS_CPUTIME_ID, true));
+    // The best of five rounds of 2000 reads each way, in nanoseconds a read.
+    let cost = |by_syscall: bool| -> u128 {
+        (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                for _ in 0..2000 {
+                    std::hint::black_box(read(libc::CLOCK_MONOTONIC, by_syscall));
+                }
+                t.elapsed().as_nanos() / 2000
+            })
+            .min()
+            .unwrap_or(0)
+    };
+    println!("clock-probe: cost_ns {} {}", cost(false), cost(true));
     std::process::exit(0)
 }
 
@@ -398,7 +441,10 @@ fn main() {
         efault("write(1) from device registers", libc::write(1, 0x0a00_0000 as *const _, 16));
         efault("write(1) over the end of app memory", libc::write(1, 0x4bff_fff0 as *const _, 0x40));
         efault("write(1) with a wrapping length", libc::write(1, 0x4800_0000 as *const _, usize::MAX - 8));
-        efault("clock_gettime into the DMA region", libc::clock_gettime(libc::CLOCK_MONOTONIC, 0x4100_0000 as *mut _) as isize);
+        // The system call itself: through libc the vDSO answers, and its
+        // store into memory the process does not have faults at EL0, as on
+        // Linux.
+        efault("clock_gettime into the DMA region", libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_MONOTONIC as libc::c_long, 0x4100_0000usize) as isize);
         efault("getrandom into the core's heap", libc::getrandom(0x4200_0000 as *mut _, 32, 0));
     }
     println!("all pointer checks held");

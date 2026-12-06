@@ -97,6 +97,7 @@ mod arch;
 #[macro_use]
 mod rt;
 mod phy;
+mod vdso;
 mod entropy;
 mod netstack;
 mod slots_ext;
@@ -1181,6 +1182,9 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
             return None;
         }
     }
+    // And the vDSO, unless the program put something on its page itself.
+    let vdso = im.want.get(vdso::PAGE_INDEX as usize) == Some(&mmu::P_NONE)
+        && vdso::image().is_some_and(|page| sys::load_segment(crate::cur_pm(), vdso::ADDR, 4096, &page));
     // Then give every page its final permission, and the stack read-write.
     let pm = pm_of(k)?;
     let mut i = 0usize;
@@ -1195,6 +1199,9 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
     pm.set(slo, shi, mmu::P_RW);
+    if vdso {
+        pm.set(vdso::PAGE_INDEX, vdso::PAGE_INDEX + 1, mmu::P_RX);
+    }
     // The rest of a larger window is mmap area: nothing there until mmap.
     // Above it, the scratch region (if any) stays read-write: the core
     // keeps the overlay's bytes there.
@@ -1218,7 +1225,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
             Err(why) => println!("core: process {k}: environment file {path} not loaded: {why}"),
         }
     }
-    let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry)?;
+    let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
 
@@ -3071,9 +3078,15 @@ fn run(c: usize) -> ! {
             println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
             now = arch::now_us(); // printing took a while
         }
-        if let Some(t) = core.tinfo.get_mut(i) {
+        // When this turn starts, and when the thread's vDSO clock should
+        // make the system call instead, so that the watchdog sees a thread
+        // that reads the clock (`vdso::CHECKIN_US`). Written for every turn:
+        // no thread reads another's.
+        let checkin = core.tinfo.get_mut(i).map_or(0, |t| {
             t.slice_start = now;
-        }
+            now.saturating_add(vdso::CHECKIN_US.saturating_sub(t.cpu_us))
+        });
+        arch::set_checkin(checkin);
         if same_turn != Some(i) {
             turn_start();
         }

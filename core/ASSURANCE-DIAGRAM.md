@@ -40,6 +40,7 @@ flowchart TB
       smp["Secondary start (PSCI), spinlock, idle wake"]:::tested
       threadglue["Thread glue (clone, futex, scheduler loop)"]:::tested
       watchdog["Watchdog and process restart"]:::tested
+      vdso["vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own)"]:::tested
       checksum["Checksum algorithm"]:::tested
     end
     subgraph core_model["Checked in Arm's memory model (herd7, VMSA), every execution"]
@@ -139,6 +140,7 @@ flowchart TB
 | Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
+| vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own) | tested | guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in) | User pointer checks, ELF loading; Page tables: isolation, no cross-process reach |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
 | Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
 | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable; guest/control.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer |

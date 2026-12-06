@@ -224,7 +224,7 @@ impl Proc {
     /// `None` if it does not fit in the stack (the arguments are at most 4
     /// KiB of staged text and the environment at most `ENV_MAX`, so it
     /// always fits in the 1 MiB stack).
-    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64) -> Option<u64> {
+    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64, vdso: Option<u64>) -> Option<u64> {
         let mut top = STACK_TOP;
         let put = |bytes: &[u8], top: &mut u64| -> Option<u64> {
             *top = top.checked_sub(bytes.len() as u64).filter(|&t| t >= STACK_BOTTOM)?;
@@ -247,7 +247,7 @@ impl Proc {
         }
         envp.reverse();
         top &= !0xf;
-        let auxv: [(u64, u64); 8] = [
+        let mut auxv: Vec<(u64, u64)> = alloc::vec![
             (3, phdr),     // AT_PHDR
             (4, phent),    // AT_PHENT
             (5, phnum),    // AT_PHNUM
@@ -255,8 +255,11 @@ impl Proc {
             (9, entry),    // AT_ENTRY
             (23, 0),       // AT_SECURE
             (25, at_random), // AT_RANDOM
-            (0, 0),        // AT_NULL
         ];
+        if let Some(a) = vdso {
+            auxv.push((33, a)); // AT_SYSINFO_EHDR: the vDSO (vdso.rs)
+        }
+        auxv.push((0, 0)); // AT_NULL
         let mut words: Vec<u64> = alloc::vec![argv.len() as u64];
         words.extend(&argv);
         words.push(0); // argv NULL

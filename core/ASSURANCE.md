@@ -343,6 +343,7 @@ The browser build has the same two guarantees, checked the same way.
 | Bad pointers passed to the core, including a wrapping length, are refused with `EFAULT` | `guest/linux.sh`, `web.sh`, `procs.sh` |
 | A panic, a read of core memory, a read of another process's memory, and a hang are each contained: the core reports the fault, restarts only that process, and it serves again | `guest/web.sh`, `guest/procs.sh` |
 | A hung process is restarted by the CPU-time watchdog while the other keeps answering | `guest/procs.sh` |
+| **The vDSO tells the time without a system call, and the same time.** A program gets the page at `0x4be4_0000` as `AT_SYSINFO_EHDR`; for each of the six clocks it answers, a read through libc (which uses it), one by the system call and another through libc never go backwards (3000 of 3000); the CPU-time clocks still reach the core; a read through it costs about a twentieth of the system call. A program that reads only the clock while it computes for about 6 s of CPU is not taken for hung (and is, every 3 s, when the core never tells it to check in) | `guest/clock.sh`, `guest/cpu.sh` |
 | Two processes have separate memory (the same variable at the same address holds different values), separate overlay filesystems, and separate ports | `guest/procs.sh` |
 | A restart gives the process a pristine filesystem and no leftover sockets | `guest/web.sh` |
 | The filesystem refuses over-size files and floods, and a path cannot climb above the root | `guest/linux.sh` |
@@ -502,6 +503,18 @@ which modules have tests so far and the rules the tests are written by.
 
 ## Trusted (not proven)
 
+* **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
+  builds and the clock code in it are unverified, and outside the isolation
+  argument. The page is the process's own memory, mapped read-only and
+  executable in its own window (it may `mprotect` it, and change only its
+  own clock); the code runs at EL0 with the process's permissions, so a store
+  through a bad pointer faults there as any of its stores would; the two
+  numbers in it (the timer's multiplier and the boot's wall-clock time) are
+  ones the process could work out itself. What is trusted is that it tells
+  the time right, which `guest/clock.sh` checks against the system call. The
+  core writes `TPIDRRO_EL0` (the moment the running thread is due to make a
+  system call) before every turn of every thread, so no thread reads a value
+  written for another.
 * **The edge proxy's forwarding** (`guest/linux/edge`): copying bytes between
   client and backend, which healthy member of a pool gets a connection, and
   the health checks. It runs as an ordinary tenant at EL0 (contained), and it
