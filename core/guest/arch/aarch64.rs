@@ -6,11 +6,25 @@ core::arch::global_asm!(include_str!("../asm/boot.S"));
 
 // ------------------------------------------------------------------ SMP ----
 
-/// Stacks for the secondary cores (core 0 uses `__stack_top`).
 pub const MAX_CORES: usize = 8;
 const SEC_STACK: usize = 16 * 1024;
+/// Stacks for the secondary cores (core 0 uses `__stack_top`), 16 KiB each.
+///
+/// Aligned to 16 bytes, as AArch64 code takes its stack pointer to be
+/// (AAPCS64): compiled code picks stack slots with bit operations on SP that
+/// are right only then. A plain array of bytes has no alignment, so where
+/// it was linked decided whether every core but the first ran on a stack 8
+/// bytes off, and for a while it did. Wiping an odd-numbered process's
+/// memory at its restart then went to the wrong address, and the core
+/// faulted (`guest/hostile.sh`, the `crash` case, on four cores). QEMU does
+/// not check the alignment; hardware with `SCTLR_EL1.SA` set does.
+#[repr(C, align(16))]
+struct SecStacks([[u8; SEC_STACK]; MAX_CORES]);
 #[no_mangle]
-static mut SEC_STACKS: [[u8; SEC_STACK]; MAX_CORES] = [[0; SEC_STACK]; MAX_CORES];
+static mut SEC_STACKS: SecStacks = SecStacks([[0; SEC_STACK]; MAX_CORES]);
+// `_secondary` (asm/secondary.S) puts core n's stack pointer (n + 1) << 14
+// bytes after `SEC_STACKS`: aligned if the start and the size of a stack are.
+const _: () = assert!(SEC_STACK == 1 << 14 && core::mem::align_of::<SecStacks>() == 16);
 /// Set by each secondary core when it reaches Rust, to tell core 0.
 pub static CORE_UP: [core::sync::atomic::AtomicBool; MAX_CORES] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CORES];
 

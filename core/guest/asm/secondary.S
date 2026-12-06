@@ -17,7 +17,7 @@ _secondary:
     mov     x1, #0xff00          // MAIR_EL1 = mmu::MAIR_EL1 (checked by tests/mmu_asm_proof.py)
     ldr     x2, =0x803520        // TCR_EL1 = mmu::TCR_EL1 (likewise)
     bl      mmu_enable           // proved routine: guest/asm/mmu.S
-2:  ldr     x1, =SEC_STACKS
+2:  ldr     x1, =SEC_STACKS      // aligned to 16 by its type (arch/aarch64.rs)
     add     x2, x20, #1
     lsl     x2, x2, #14          // (n + 1) * 16 KiB: the top of this core's stack
     add     sp, x1, x2

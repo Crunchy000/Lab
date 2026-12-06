@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One container cannot stop the machine: six ways it once could, each run
+# One container cannot stop the machine: seven ways it once could, each run
 # next to a web server (with its own netd) that must keep answering.
 #
 # Running out of the core's heap is a restart of one container, not a stop,
@@ -38,6 +38,18 @@
 #            file. The core writes file bytes into that region at EL1, so
 #            it faulted. Now the region is not the process's to remap
 #            (ENOMEM), and the file is written.
+#
+# The seventh was no call at all, only a crash on the wrong core:
+#
+#   crash    two containers fault at every start for 12 s (backoff=off)
+#            on four cores. A restart wipes the container's memory and
+#            loads it again, on the core the container was running on. The
+#            cores after the first once ran on stacks linked 8 bytes off
+#            the 16 that AArch64 code is compiled for, and there the wipe
+#            of an odd-numbered process went to the wrong address: a fault
+#            in the core. Now the stacks are aligned by their type
+#            (arch/aarch64.rs). This case is on four cores whatever
+#            QEMU_SMP says; the rest of the per-PR run is on one.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -132,8 +144,9 @@ PY
     grep -a "FAIL\|panicked at\|allocation of" "$log" | head -5
     echo "FAIL  $name: the core stopped or failed"; exit 1
   fi
-  # Each attack ends in an error for the caller: nothing is restarted.
-  if grep -aq "restarting it\|restart #" "$log"; then
+  # Each attack ends in an error for the caller: nothing is restarted
+  # (RESTARTS=yes before the one case that is nothing but restarts).
+  if [ -z "${RESTARTS:-}" ] && grep -aq "restarting it\|restart #" "$log"; then
     grep -a "restarting it\|restart #" "$log" | head -5
     echo "FAIL  $name: a container was restarted"; exit 1
   fi
@@ -179,6 +192,18 @@ run protect "mem=128 scratch=32 hostile protect 4e000000" "" "hostile protect: d
 grep -aq "hostile protect: mprotect(0x4e000000, 4096, PROT_NONE) returned -1, errno 12" "$LOG" \
   || { grep -a "hostile protect" "$LOG"; echo "FAIL  protect: mprotect of a scratch page was not refused with ENOMEM"; exit 1; }
 echo "ok    protect: a process cannot unmap its own scratch region under the core (ENOMEM); its files are written"
+
+# Processes 2 and 3 fault at every start until the machine has been up 12 s
+# and are restarted at once each time, while the web server answers. Process
+# 3 is the one that counts: it has an odd number.
+RESTARTS=yes run crash "hostile crash 12 backoff=off" "hostile crash 12 backoff=off" \
+  "hostile crash: done, it crashed at every start until 12 s after boot" -smp 4
+for k in 2 3; do
+  n="$(grep -ac "^core: app\[$k\] .*; restarting it (restart #" "$LOG" || true)"
+  [ "$n" -ge 10 ] || { echo "FAIL  crash: process $k was restarted $n times in 12 s, not 10 or more"; exit 1; }
+  echo "ok    crash: process $k faulted at every start for 12 s and was restarted $n times"
+done
+echo "ok    crash: containers crashing on four cores are restarted there; the core did not fault"
 
 MEM=640M run sparse "mem=320 scratch=256 hostile sparse 255 12" "" "hostile sparse: done, 12 files grown to 255 MiB and cut back, 0 errors"
 echo "ok    sparse: twelve files of holes grown to 255 MiB and cut back on a 256 MiB scratch disk"

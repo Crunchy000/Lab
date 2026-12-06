@@ -556,6 +556,12 @@ passes in is checked against its page map first, and the one region the
 core writes on its own account, a scratch disk's blocks in the process's
 memory, cannot be unmapped or protected by the process (the audit looks
 for panics, not faults, so this is glue and a test, `guest/hostile.sh`).
+And the compiled code running under the conditions it was compiled for.
+The review found one that did not hold: the cores after the first ran on
+stacks the linker had placed 8 bytes out of alignment, and there a
+container that crashed stopped the machine with a fault in the core.
+Their alignment is now part of the stacks' type, and the same test
+restarts crashing containers on four cores.
 
 ## 13. The edge proxy routes on what it read, and reads nothing it should not
 
