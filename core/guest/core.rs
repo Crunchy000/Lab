@@ -2766,6 +2766,22 @@ extern "C" fn secondary(c: usize) -> ! {
     run(c)
 }
 
+/// Start a thread's turn on this core with a whole slice: acknowledge what
+/// is pending and set the tick a full period ahead.
+///
+/// The tick is this core's one preemption timer, and the core runs with
+/// interrupts masked, so a tick that falls due while the core works stays
+/// pending until a thread is entered and ends that thread's turn at once.
+/// That is right when the work was the thread's own call. It is wrong when
+/// the work was for another container: restarting one wipes its region, tens
+/// of milliseconds under QEMU, so on a one-core machine a container in a
+/// crash loop took every turn of the thread after it in the ring, which ran
+/// only by accident (seconds late: `guest/backoff.sh`, one core).
+fn turn_start() {
+    irq_drain();
+    tick_arm();
+}
+
 /// Acknowledge whatever woke an idle core that has no process to enter
 /// (with one, the pending interrupt is taken at EL0 instead).
 fn irq_drain() {
@@ -2794,9 +2810,13 @@ fn run(c: usize) -> ! {
         }
     };
     let mut cur = 0;
+    // The thread this core last ran, if its turn goes on: its call returned
+    // and nothing else has happened here since.
+    let mut going = None;
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
     loop {
+        let same_turn = going.take();
         if g.procs.iter().any(|p| p.heap_wait) {
             g.retry_heap_waits();
         }
@@ -2867,6 +2887,9 @@ fn run(c: usize) -> ! {
         if let Some(t) = core.tinfo.get_mut(i) {
             t.slice_start = now;
         }
+        if same_turn != Some(i) {
+            turn_start();
+        }
         let esr = g.unlocked(|| unsafe { run_user(ctx(i)) });
         let core = &mut *g;
         if esr == IRQ {
@@ -2923,6 +2946,7 @@ fn run(c: usize) -> ! {
                 rt::op_end(prev);
                 ctx(i).x[0] = r as u64;
                 core.threads.park(i, c);
+                going = Some(i);
                 continue;
             }
             let n = match core.thread_syscall(i, c, nr, a) {
@@ -2992,6 +3016,7 @@ fn run(c: usize) -> ! {
             TNext::Ret(r) => {
                 ctx(i).x[0] = r;
                 core.threads.park(i, c);
+                going = Some(i);
             }
             TNext::Yield(r) => {
                 ctx(i).x[0] = r;
