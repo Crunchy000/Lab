@@ -5,6 +5,7 @@ mod blk;
 mod chunks;
 mod edge;
 mod elf;
+mod ena;
 mod entropy;
 mod envelope;
 mod files;

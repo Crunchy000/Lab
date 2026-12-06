@@ -48,7 +48,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
+mod ena;
 mod nvme;
+pub use ena::*;
 pub use nvme::*;
 
 // ------------------------------------------------------------ the machine --
@@ -489,6 +491,8 @@ struct Machine {
     pci_on: bool,
     /// An NVMe controller on bus 0, and its device number.
     nvme: Option<(usize, Nvme)>,
+    /// An ENA on bus 0, and its device number.
+    ena: Option<(usize, Ena)>,
 }
 
 impl Machine {
@@ -499,6 +503,7 @@ impl Machine {
             pci: (0..SLOTS).map(|_| None).collect(),
             pci_on: false,
             nvme: None,
+            ena: None,
             faults: Vec::new(),
             watching: false,
             log: Vec::new(),
@@ -1096,6 +1101,7 @@ impl Machine {
             }
         }
         faults.extend(self.nvme_ram(a, n as u64, false, at));
+        faults.extend(self.ena_ram(a, n as u64, false, at));
         for f in faults {
             self.fault(f);
         }
@@ -1145,6 +1151,7 @@ impl Machine {
             }
         }
         faults.extend(self.nvme_ram(a, n, true, at));
+        faults.extend(self.ena_ram(a, n, true, at));
         for f in faults {
             self.fault(f);
         }
@@ -1732,6 +1739,9 @@ impl Machine {
             if func == 0 && self.nvme.as_ref().is_some_and(|n| n.0 == d) {
                 return self.nvme_cfg(off, w, v);
             }
+            if func == 0 && self.ena.as_ref().is_some_and(|e| e.0 == d) {
+                return self.ena_cfg(off, w, v);
+            }
             if func != 0 || self.pci[d].is_none() {
                 if v.is_some() {
                     self.fault(format!("wrote configuration space of an empty function at {a:#x}"));
@@ -1750,6 +1760,9 @@ impl Machine {
         // The memory window: which device's BAR is it?
         if let Some(off) = self.nvme_bar(a) {
             return self.nvme_reg(off, w, v);
+        }
+        if let Some(off) = self.ena_bar(a) {
+            return self.ena_reg(off, w, v);
         }
         for d in 0..SLOTS {
             let Some(f) = self.pci[d].as_ref() else { continue };

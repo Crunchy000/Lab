@@ -25,6 +25,7 @@ The design properties behind the proven claims, in plain words:
 | The virtio 1.2 initialisation sequence is followed in order; the device is only used after DRIVER_OK | `src/hw.rs`, `src/blk.rs`, `src/net.rs`, `src/rng.rs` |
 | The entropy device only ever writes inside the buffer it was given, and a length it makes up is rejected | `src/rng.rs` |
 | **NVMe queues are memory safe.** A submission queue entry is never written while the controller may read it (from its doorbell until its completion is read); at most `size - 1` entries are the controller's at once; each command completes exactly once with its own buffer; a completion naming a slot out of range or not in flight is refused and stops the queue. Every Read and Write the controller sees is of namespace 1, inside it, in whole blocks, with PRP1 and PRP2 covering exactly the caller's buffer, and every write has Force Unit Access. The controller is disabled before its admin queue is set and enabled only after | `src/nvme.rs`: `Queue::submit`, `Queue::poll`, `NvmeDev::submit`, `io_ok`, `NvmeDev::init` |
+| **ENA rings are memory safe.** On the AWS network card, a descriptor is never written while the card may read it (from its doorbell until its completion is read); at most `size - 1` are the card's at once; each buffer comes back exactly once, from the ring it was posted on; a completion naming a slot out of range or not in flight is refused and stops the ring. Every frame sent is one descriptor covering exactly the frame inside its buffer; every receive buffer is posted whole and holds a full frame; a received length is used only if it lies inside its buffer and the frame is whole. The card is reset before its admin queue is set, and a ring is used only once the card has named its doorbell | `src/ena.rs`: `Queue::submit`, `Queue::poll`, `EnaDev::tx_send`, `EnaDev::rx_post`, `EnaDev::rx_poll`, `tx_ok`, `rx_ok`, `EnaDev::init` |
 | **Paths.** Every path the filesystem sees is absolute, with no `.`, no `..` and no empty component, whatever the app sends (so it cannot name anything outside the one root, and `..` at the root stays there) | `src/policy.rs`: `normalize`, `canon` |
 | **Caps.** The overlay's byte and entry counts, a process's descriptors and streams, and the machine's sockets can never be pushed over their cap (no overflow, no underflow, a failed request changes nothing, give-backs are exact) | `policy.rs`: `Budget` |
 | **Descriptors.** Any number the app passes as a file descriptor either names a slot inside the table or is refused; allocation hands out the lowest free slot | `policy.rs`: `fd_index`, `first_free` |
@@ -64,7 +65,7 @@ The design properties behind the proven claims, in plain words:
 | **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature check's verdict is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is HSS/LMS's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
 | **The signature check is total.** HSS/LMS verification (RFC 8554, SHA-256, every LM-OTS and LMS type, 1 to 8 levels) and the SHA-256 under it, both written here: for every public key, message and signature, no index is out of bounds, no arithmetic overflows, nothing panics, and every loop ends (at most 8 levels, 25 path nodes, 265 chains of at most 255 steps). Every length is checked exactly before it is used. That they compute RFC 8554 and FIPS 180-4 is tested, not proven (below) | `src/lms.rs`: `hss_verify`; `src/sha256.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 281 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 294 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -498,7 +499,11 @@ the host is found from QEMU's own device tree, each queue's MSI-X
 vector is the interrupt the device raises, and a device that lies about
 its BARs or capabilities cannot make the driver touch anything outside
 bus 0's configuration space, its own part of the memory window and the
-GICv2m frame. Four files of the unverified glue build there too and run on the
+GICv2m frame. The NVMe and ENA drivers run against an NVMe controller
+and an ENA written from their published interfaces (`unit/src/device/`),
+which check each register access, queue entry, doorbell and barrier and
+can be made to lie; QEMU has no ENA, so that card is tested only there
+until the core runs on an instance. Four files of the unverified glue build there too and run on the
 same machine, with a clock and a console of the tests' own: the volumes
 (`guest/vol.rs`), entropy (`guest/entropy.rs`), the network device's
 buffers (`guest/phy.rs`) and the file system view (`guest/vfs.rs`); what
