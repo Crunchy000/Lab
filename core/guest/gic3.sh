@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The core with a GICv3 (`-M virt,gic-version=3`, through qemu-gic3.sh), as
+# on AWS Graviton, instead of QEMU's default GICv2. The core reads which
+# controller it has from the device tree and drives a GICv3 through its
+# system registers, each core's redistributor and affinity routing:
+#   * web.sh on four cores: the tick and nap timers, wake-up SGIs between
+#     cores, and the network card's interrupt routed to a sleeping core
+#   * hostile.sh: containers crashing on four cores, restarted there
+#   * threads.sh on four cores: a cross-core unmap (SGIs to stop threads)
+set -euo pipefail
+cd "$(dirname "$0")"
+export QEMU_AARCH64="$PWD/qemu-gic3.sh"
+out="$(mktemp)"
+trap 'rm -f "$out"' EXIT
+check() {
+  grep -aq "$1" "$out" || { echo "FAIL  $2"; exit 1; }
+  echo "ok    $2"
+}
+
+QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
+check "interrupts: GICv3" "web: the core drives a GICv3"
+check "smp: 4 core(s), one pool" "web: four cores started and joined the pool"
+grep -aE "the network card's interrupt \(GIC [0-9]+\) woke a sleeping core [1-9]" "$out" >/dev/null \
+  || { echo "FAIL  web: the network card's interrupt never woke a sleeping core through the GICv3"; exit 1; }
+echo "ok    web: the network card's interrupt, routed by affinity, woke sleeping cores"
+
+./hostile.sh 2>&1 | tee "$out"
+check "one container could not stop the machine" "hostile: crashing containers on four cores, with a GICv3"
+
+QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
+check "shootdown: unmapping on core 0 stopped a thread reading on core 1" "threads: a cross-core unmap, with a GICv3"
+echo "ok    the core runs on a GICv3: timers, SGIs between cores, a routed device interrupt"

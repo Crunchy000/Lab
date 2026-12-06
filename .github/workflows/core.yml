@@ -273,6 +273,25 @@ jobs:
       - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_REAL="$PWD/guest/qemu-pci.sh" QEMU_SMP=4 guest/web.sh
 
+  gic3:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The core with a GICv3 (QEMU gic-version=3), as on AWS Graviton: the
+    # tokio server on four cores (SGIs, timers, the network card's interrupt
+    # routed to a sleeping core), containers crashing on four cores, and a
+    # cross-core unmap.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: The guest tests on a GICv3
+        run: guest/gic3.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

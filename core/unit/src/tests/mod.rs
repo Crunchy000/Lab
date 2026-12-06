@@ -8,6 +8,7 @@ mod elf;
 mod entropy;
 mod envelope;
 mod files;
+mod gic;
 mod heap;
 mod hw;
 mod ip;

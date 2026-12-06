@@ -100,6 +100,7 @@ mod arch;
 mod rt;
 mod phy;
 mod vdso;
+mod gic;
 mod entropy;
 mod netstack;
 mod slots_ext;
@@ -552,10 +553,8 @@ fn fatal(why: &str) -> ! {
     arch::exit(1)
 }
 
-// ------------------------------------------------------ watchdog (GICv2) --
+// ------------------------------------------------- watchdog (GICv2/v3) --
 
-const GICD: usize = 0x0800_0000;
-const GICC: usize = 0x0801_0000;
 const VTIMER_IRQ: usize = 27;
 /// EL1 physical timer: the short nap of an idle core.
 const NAP_IRQ: usize = 30;
@@ -569,18 +568,6 @@ const NAP_US: u64 = 500;
 /// sooner. A safety net, like a parked call's recheck: the events that make
 /// work wake it sooner.
 const IDLE_US: u64 = RECHECK_US;
-
-// The GIC's registers, one plain load or store each (`hw::mmio`: under KVM
-// the distributor is emulated by the host kernel, which must decode them).
-fn w32(a: usize, v: u32) {
-    unsafe { hw::mmio::w32(a, v) }
-}
-fn r32(a: usize) -> u32 {
-    unsafe { hw::mmio::r32(a) }
-}
-fn w8(a: usize, v: u8) {
-    unsafe { hw::mmio::w8(a, v) }
-}
 
 /// Set this core's tick a whole period ahead.
 fn tick_arm() {
@@ -605,7 +592,8 @@ static TICK_DUE: [core::sync::atomic::AtomicU64; arch::MAX_CORES] =
     [const { core::sync::atomic::AtomicU64::new(0) }; arch::MAX_CORES];
 
 fn watchdog_init() {
-    w32(GICD, 1); // distributor on
+    gic::init();
+    println!("ok    interrupts: {}", gic::describe());
     gic_cpu_init();
 }
 
@@ -613,23 +601,19 @@ fn watchdog_init() {
 /// core, as are the CPU interface and the virtual timer.
 fn gic_cpu_init() {
     // Enable the tick (PPI 27), the nap timer (PPI 30) and the wake SGI.
-    w32(GICD + 0x100, (1 << VTIMER_IRQ) | (1 << NAP_IRQ) | (1 << WAKE_SGI));
-    for irq in [VTIMER_IRQ, NAP_IRQ, WAKE_SGI] {
-        w8(GICD + 0x400 + irq, 0x80);
-    }
-    w32(GICC + 0x4, 0xff); // priority mask: let everything through
-    w32(GICC, 1); // CPU interface on
+    gic::cpu_init(arch::core_id(), &[VTIMER_IRQ, NAP_IRQ, WAKE_SGI]);
     tick_arm();
 }
 
 fn irq_ack() {
-    let iar = r32(GICC + 0xc);
-    match (iar & 0x3ff) as usize {
+    let iar = gic::ack();
+    match gic::intid(iar) {
         VTIMER_IRQ => tick_arm(),
         NAP_IRQ => nap_stop(),
+        1020..=1023 => return, // spurious
         _ => {}
     }
-    w32(GICC + 0x10, iar);
+    gic::eoi(iar);
 }
 
 /// Cores asleep in `sleep`, to be woken when another core makes progress.
@@ -683,7 +667,7 @@ fn nap_long(us: u64) {
 
 /// How many interrupt numbers this GIC has (GICD_TYPER.ITLinesNumber).
 fn gic_lines() -> usize {
-    (((r32(GICD + 0x4) & 0x1f) as usize) + 1) * 32
+    gic::lines()
 }
 
 /// Set up shared peripheral interrupt `irq`, a device's line: level
@@ -693,33 +677,19 @@ fn gic_lines() -> usize {
 /// is kept pending until it is enabled. Disabled and sent to no core until
 /// a core asks for it (`gic_watch`).
 fn gic_spi_init(irq: usize, edge: bool) {
-    let irq = irq & 0x3ff; // GIC interrupt numbers are below 1024
-    let cfg = GICD + 0xc00 + 4 * (irq / 16);
-    let bit = 2u32 << (2 * (irq % 16));
-    w32(cfg, if edge { r32(cfg) | bit } else { r32(cfg) & !bit });
-    w8(GICD + 0x400 + irq, 0x80);
-    gic_watch(irq, None);
+    gic::spi_init(irq, edge);
 }
 
 /// Let `irq` reach core `c` alone (`Some`), or no core (`None`). The enable
 /// bit, not the target, is what keeps it off the rest of the time: a GIC
 /// with one core ignores the target and sends everything to that core.
 fn gic_watch(irq: usize, c: Option<usize>) {
-    let irq = irq & 0x3ff;
-    let (bit, to) = (1u32 << (irq % 32), c.map_or(0u8, |c| 1u8 << (c % 8)));
-    if c.is_none() {
-        w32(GICD + 0x180 + 4 * (irq / 32), bit); // disable first
-    }
-    w8(GICD + 0x800 + irq, to);
-    if c.is_some() {
-        w32(GICD + 0x100 + 4 * (irq / 32), bit); // then enable
-    }
+    gic::watch(irq, c);
 }
 
 /// Was `irq` raised (and not yet cleared)?
 fn gic_pending(irq: usize) -> bool {
-    let irq = irq & 0x3ff;
-    r32(GICD + 0x200 + 4 * (irq / 32)) & (1u32 << (irq % 32)) != 0
+    gic::pending(irq)
 }
 
 /// How often the network card's interrupt ended a core's sleep.
@@ -728,8 +698,7 @@ static NET_WAKES: AtomicUsize = AtomicUsize::new(0);
 /// Forget that `irq` was raised. Its line must be low already, or (level
 /// triggered) it is pending again at once.
 fn gic_clear(irq: usize) {
-    let irq = irq & 0x3ff;
-    w32(GICD + 0x280 + 4 * (irq / 32), 1u32 << (irq % 32));
+    gic::clear(irq);
 }
 
 /// Something changed in the shared state (`progress` moved): wake the
@@ -783,7 +752,7 @@ fn wake_some(core: &Core, c: usize) {
         more -= 1;
     }
     if wake != 0 {
-        w32(GICD + 0xf00, (wake << 16) | WAKE_SGI as u32);
+        gic::sgi(wake, WAKE_SGI);
     }
 }
 
@@ -796,7 +765,7 @@ fn wake_others(c: usize) {
         }
     }
     if targets != 0 {
-        w32(GICD + 0xf00, (targets << 16) | WAKE_SGI as u32);
+        gic::sgi(targets, WAKE_SGI);
     }
 }
 
@@ -1620,7 +1589,7 @@ fn tid(i: usize) -> u64 {
 /// Interrupt every other core: those running a thread at EL0 come back to
 /// the core (where one that was killed is reaped).
 fn kick_others() {
-    w32(GICD + 0xf00, (1 << 24) | WAKE_SGI as u32);
+    gic::sgi_others(WAKE_SGI);
 }
 
 struct Process {
@@ -3108,16 +3077,17 @@ fn turn_start(now: u64) {
 /// (with one, the pending interrupt is taken at EL0 instead).
 fn irq_drain() {
     loop {
-        let iar = r32(GICC + 0xc);
-        if iar & 0x3ff >= 1020 {
+        let iar = gic::ack();
+        let id = gic::intid(iar);
+        if (1020..=1023).contains(&id) {
             return; // spurious: nothing pending
         }
-        match (iar & 0x3ff) as usize {
+        match id {
             VTIMER_IRQ => tick_arm(),
             NAP_IRQ => nap_stop(),
             _ => {}
         }
-        w32(GICC + 0x10, iar);
+        gic::eoi(iar);
     }
 }
 
