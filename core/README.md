@@ -908,6 +908,29 @@ heap) within 2 s of its start.
   a `backoff=off` process restarts at once hundreds of times, and that a
   process crashing after 2.5 s never waits.
 
+## CPU accounting and caps (`guest/cpu.sh`)
+
+The scheduler counts the time each thread spends at EL0, per process.
+
+* **Accounting.** `CLOCK_PROCESS_CPUTIME_ID` (and the thread clock) return
+  the CPU time this run of the process has used, so a program can measure
+  itself. When a process exits the core prints its total over all runs.
+* **Caps.** `tenant_cpu=<percent>` on any of a tenant's command lines (the
+  smallest wins) caps its processes' CPU time, all together, in percent of
+  one core: 50 is half a core, 200 two cores. Time is counted in windows of
+  100 ms; a tenant that has used its part of a window is not scheduled
+  again until the next one, and the core says so the first time. No cap:
+  round robin with everyone else, as before.
+* `cpu.sh` runs four spinning processes on one core for 10 s: a tenant
+  capped at 20% gets 2.0 s, two processes sharing another 20% cap get 1.0 s
+  each, and the uncapped one gets the rest (5.8 s); the core's own count
+  agrees with each process's clock to within a few ms.
+* **Not done.** A cap is a ceiling, not a reservation: there are no shares
+  or priorities, and an uncapped tenant can still take what is free. Time in
+  the core on a process's behalf (its system calls) is not counted. A slice
+  can overrun a window by one tick (10 ms). This is scheduler code in
+  `guest/core.rs`, not verified.
+
 ## Wall-clock time (`guest/clock.sh`)
 
 QEMU's `-M virt` has a PL031 real-time clock at `0x0901_0000`, set from the

@@ -450,8 +450,8 @@ without.
   control task, and each process's tenant, come from the command line
   (`role=control`, `tenant=T`), not yet from a signed manifest. The control
   task's rollback counter is in memory only. Its channel is a small signed
-  message over TCP, not gRPC. The envelope has no CPU share yet: the
-  scheduler is round robin over threads. A tenant's signing key is stateful
+  message over TCP, not gRPC. A tenant's CPU cap (`tenant_cpu=`) is a
+  ceiling kept by unverified scheduler code; there are no shares. A tenant's signing key is stateful
   HSS/LMS, like the release key: the tenant must keep one key file.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
