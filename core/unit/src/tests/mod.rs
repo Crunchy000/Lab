@@ -5,6 +5,7 @@ mod envelope;
 mod files;
 mod heap;
 mod limits;
+mod mmu;
 mod netown;
 mod pages;
 mod policy;
