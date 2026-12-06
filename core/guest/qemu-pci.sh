@@ -3,6 +3,8 @@
 # virtio-pci twin on the PCI root bus, and the PCI configuration space
 # (ECAM) below 1 GiB where the core maps devices (`highmem-ecam=off`).
 # pci.sh runs the guest tests through it (QEMU_AARCH64=.../qemu-pci.sh).
+# With PCI_DISK=nvme the disk is an NVMe controller instead (nvme.sh), as on
+# an AWS Nitro instance.
 set -euo pipefail
 args=()
 for a in "$@"; do
@@ -10,7 +12,9 @@ for a in "$@"; do
     virt) a="virt,highmem-ecam=off" ;;
     virtio-net-device,*) a="virtio-net-pci,romfile=,${a#virtio-net-device,}" ;;
     virtio-rng-device,*) a="virtio-rng-pci,${a#virtio-rng-device,}" ;;
-    virtio-blk-device,*) a="virtio-blk-pci,${a#virtio-blk-device,}" ;;
+    virtio-blk-device,*)
+      if [[ "${PCI_DISK:-}" == nvme ]]; then a="nvme,serial=lab-nvme0,${a#virtio-blk-device,}"
+      else a="virtio-blk-pci,${a#virtio-blk-device,}"; fi ;;
   esac
   args+=("$a")
 done

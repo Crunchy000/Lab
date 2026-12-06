@@ -62,6 +62,9 @@ pub mod netd_msg;
 #[path = "../../src/netown.rs"]
 pub mod netown;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/nvme.rs"]
+pub mod nvme;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/pages.rs"]
 pub mod pages;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]

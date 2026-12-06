@@ -11,25 +11,40 @@
 //! copy whole. A copy is good when its header decodes and the payload's
 //! SHA-256 matches the header.
 //!
+//! The disk is a virtio-blk device or, where there is none (an AWS Nitro
+//! instance), the first namespace of an NVMe controller (verified
+//! `src/nvme.rs`).
+//!
 //! Durability: a write counts as done when the device completes it. The
-//! driver does not negotiate a cache flush yet, so the disk must be
-//! write-through (QEMU `cache=writethrough` or `directsync`).
+//! virtio-blk driver does not negotiate a cache flush yet, so that disk must
+//! be write-through (QEMU `cache=writethrough` or `directsync`); on NVMe
+//! every write is sent with Force Unit Access.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arch;
 use crate::blk::{BlkDev, Completion, Kind, Req, Status, SECTOR};
-use crate::hw::{Bus, DmaAlloc, Transport};
+use crate::hw::{Bus, DmaAlloc, NvmeRegs, Transport};
+use crate::nvme::{self, NvmeDev};
 use crate::volume::{self, Layout};
 
 const CHUNK: u32 = 8 * SECTOR; // 4 KiB per request
 const TIMEOUT_US: u64 = 5_000_000;
 
+/// The device the volumes are on.
+enum Disk {
+    Virtio(BlkDev),
+    Nvme(NvmeDev),
+}
+
 struct Vol {
     bus: Bus,
-    dev: BlkDev,
+    dev: Disk,
     req: Option<Req>,
+    /// The header and status buffers of `req` while an NVMe command holds
+    /// its data buffer (NVMe needs neither).
+    spare: Option<(crate::hw::DmaBuf, crate::hw::DmaBuf)>,
     layout: Layout,
     /// Per process: the newest good copy's half and sequence number.
     newest: Vec<Option<(u8, u64)>>,
@@ -57,8 +72,23 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>]) -> Result<alloc::string::
     }
     // SAFETY: this bus touches only the block device's registers.
     let mut bus = unsafe { Bus::guest() };
-    let t = Transport::find_blk(&mut bus).ok_or("no virtio-blk device")?;
-    let dev = BlkDev::init(&mut bus, t, alloc).map_err(|_| "virtio-blk init failed")?;
+    let (dev, what) = match Transport::find_blk(&mut bus) {
+        Some(t) => (Disk::Virtio(BlkDev::init(&mut bus, t, alloc).map_err(|_| "virtio-blk init failed")?), "virtio-blk disk"),
+        None => {
+            let r = NvmeRegs::find(&mut bus).ok_or("no virtio-blk device and no NVMe controller")?;
+            let d = NvmeDev::init(&mut bus, r, alloc).map_err(|e| match e {
+                nvme::InitErr::NotReady => "NVMe: the controller did not reset or come up",
+                nvme::InitErr::AdminFailed => "NVMe: an admin command failed",
+                nvme::InitErr::BadNamespace => "NVMe: namespace 1 is missing, or not 512 B to 4 KiB blocks without metadata",
+                nvme::InitErr::OutOfDmaMemory => "NVMe: no DMA memory",
+            })?;
+            // The volumes' 4 KiB requests start on any sector.
+            if d.block_size() != SECTOR as u64 {
+                return Err("NVMe: namespace 1's blocks are not 512 bytes");
+            }
+            (Disk::Nvme(d), "NVMe disk")
+        }
+    };
     let req = Req {
         hdr: alloc.alloc(16, 16).ok_or("no DMA memory")?,
         data: alloc.alloc(CHUNK, 4096).ok_or("no DMA memory")?,
@@ -78,11 +108,14 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>]) -> Result<alloc::string::
             None => slot_of.push(None),
         }
     }
-    let cap = dev.capacity();
+    let cap = match &dev {
+        Disk::Virtio(d) => d.capacity(),
+        Disk::Nvme(d) => d.capacity(),
+    };
     let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the volumes do not fit on the disk")?;
     let n = kib.len();
-    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), layout, newest: vec![None; n], slot_of, down: vec![false; n] }) };
-    Ok(alloc::format!("{} sectors, {} volume(s)", cap, sizes.len()))
+    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n] }) };
+    Ok(alloc::format!("{what}, {} sectors, {} volume(s)", cap, sizes.len()))
 }
 
 /// Process `k` has a volume.
@@ -136,28 +169,60 @@ impl Vol {
             }
             req.data.fill(&mut self.bus, &buf);
         }
-        if let Err(r) = self.dev.submit(&mut self.bus, kind, sector, req) {
-            self.req = Some(r);
-            return None;
+        match &mut self.dev {
+            Disk::Virtio(dev) => {
+                if let Err(r) = dev.submit(&mut self.bus, kind, sector, req) {
+                    self.req = Some(r);
+                    return None;
+                }
+            }
+            Disk::Nvme(dev) => {
+                let k = match kind {
+                    Kind::Read => nvme::Kind::Read,
+                    Kind::Write => nvme::Kind::Write,
+                };
+                let Req { hdr, data, status } = req;
+                if let Err(data) = dev.submit(&mut self.bus, k, sector, data) {
+                    self.req = Some(Req { hdr, data, status });
+                    return None;
+                }
+                // The header and status buffers stay here while the device
+                // holds the data buffer.
+                self.spare = Some((hdr, status));
+            }
         }
         let start = arch::now_us();
         loop {
-            match self.dev.poll(&mut self.bus) {
-                Completion::Empty => {
+            let done = match &mut self.dev {
+                Disk::Virtio(dev) => match dev.poll(&mut self.bus) {
+                    Completion::Empty => None,
+                    Completion::Done { ticket, status, .. } => Some((ticket.req, matches!(status, Status::Ok))),
+                    Completion::DeviceBug(_) | Completion::Broken => return None,
+                },
+                Disk::Nvme(dev) => match dev.poll(&mut self.bus) {
+                    nvme::Completion::Empty => None,
+                    nvme::Completion::Done { ticket, status, .. } => {
+                        let (hdr, st) = self.spare.take()?;
+                        Some((Req { hdr, data: ticket.data, status: st }, status == 0))
+                    }
+                    nvme::Completion::DeviceBug(_) | nvme::Completion::Broken => return None,
+                },
+            };
+            match done {
+                None => {
                     if arch::now_us().saturating_sub(start) > TIMEOUT_US {
                         return None; // the buffers stay with the device; the volume is gone
                     }
                     core::hint::spin_loop();
                 }
-                Completion::Done { mut ticket, status, .. } => {
+                Some((mut req, ok)) => {
                     let out = match kind {
-                        Kind::Read => ticket.req.data.read_all(&mut self.bus),
+                        Kind::Read => req.data.read_all(&mut self.bus),
                         Kind::Write => Vec::new(),
                     };
-                    self.req = Some(ticket.req);
-                    return matches!(status, Status::Ok).then_some(out);
+                    self.req = Some(req);
+                    return ok.then_some(out);
                 }
-                Completion::DeviceBug(_) | Completion::Broken => return None,
             }
         }
     }

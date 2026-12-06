@@ -135,6 +135,15 @@ files = ["src/virtq.rs", "src/hw.rs", "src/blk.rs", "src/net.rs", "src/rng.rs"]
 relies = ["qemu", "entropy"]
 
 [[component]]
+id = "nvme"
+layer = "core"
+name = "NVMe queues, init and I/O commands (AWS Nitro disks)"
+status = "proven"
+evidence = "src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ"
+files = ["src/nvme.rs", "src/hw.rs"]
+relies = ["qemu"]
+
+[[component]]
 id = "policy"
 layer = "core"
 name = "Filesystem paths, tenant secrets, caps, descriptors, ports"

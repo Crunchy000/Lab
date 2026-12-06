@@ -61,6 +61,8 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/net.rs"]
 pub mod net;
+#[path = "../src/nvme.rs"]
+pub mod nvme;
 #[path = "../src/files.rs"]
 pub mod files;
 #[path = "../src/volume.rs"]
@@ -2769,7 +2771,7 @@ extern "C" fn guest_main() -> ! {
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
     match vol::init(&mut alloc, &vols) {
-        Ok(what) => println!("ok    volumes: virtio-blk disk, {what}; each in its own region (verified layout), /data saved on fsync"),
+        Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync"),
         Err(why) if vols.iter().any(|v| v.is_some()) => fatal(why),
         Err(_) => {}
     }
