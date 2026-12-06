@@ -47,6 +47,8 @@ pub const EINVAL: i64 = 22;
 /// Where a process's persistent volume appears (`guest/vol.rs`).
 pub const DATA: &str = "/data";
 const DATA_MAGIC: &[u8; 8] = b"LABDATA1";
+/// The most of one file a step of `data_snapshot` copies (as a read does).
+const SNAP_PIECE: usize = 64 * 1024;
 
 pub const O_WRONLY: u64 = 0x1;
 pub const O_RDWR: u64 = 0x2;
@@ -379,9 +381,47 @@ impl Vfs {
     /// `LABDATA1`, then per entry its kind (0 file, 1 directory), name
     /// length (u16), name, data length (u32) and data. Parents come before
     /// their children (sorted names).
-    pub fn data_snapshot(&self) -> Vec<u8> {
+    ///
+    /// `None` if the heap cannot hold it. The snapshot is as large as `/data`
+    /// itself, which can be most of the process's share of the core's heap,
+    /// so its one buffer is asked for in a way that can fail and is filled
+    /// in `SNAP_PIECE` steps: no step of this allocates more than a piece.
+    /// (It used to grow a `Vec` file by whole file; a process with a full
+    /// `/data` then stopped the machine with one `fsync`, `guest/hostile.sh`.)
+    pub fn data_snapshot(&self) -> Option<Vec<u8>> {
+        let entries = self.data_entries();
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(self.snapshot_len(&entries)).ok()?;
+        out.extend_from_slice(&DATA_MAGIC[..]);
+        for (name, id) in entries {
+            let len = self.entry_len(id);
+            out.push(id.is_none() as u8);
+            out.extend_from_slice(&(name.len().min(u16::MAX as usize) as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes().get(..name.len().min(u16::MAX as usize)).unwrap_or(&[]));
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            let Some(id) = id else { continue };
+            let mut off = 0usize;
+            while off < len {
+                let piece = self.store.read(id, off as u64, len.saturating_sub(off).min(SNAP_PIECE))?;
+                if piece.is_empty() {
+                    return None; // not reached: `off` is inside the file
+                }
+                out.extend_from_slice(&piece);
+                off = off.saturating_add(piece.len());
+            }
+        }
+        Some(out)
+    }
+
+    /// How many bytes `data_snapshot` makes of `/data` as it is now, without
+    /// building it (so a sync larger than the volume is refused first).
+    pub fn data_snapshot_len(&self) -> usize {
+        self.snapshot_len(&self.data_entries())
+    }
+
+    /// What is under `/data`, by name: a file's number, `None` for a directory.
+    fn data_entries(&self) -> BTreeMap<&str, Option<usize>> {
         let prefix = alloc::format!("{DATA}/");
-        let mut out = Vec::from(&DATA_MAGIC[..]);
         let mut entries: BTreeMap<&str, Option<usize>> = BTreeMap::new();
         for d in self.odirs.iter().filter(|d| d.starts_with(prefix.as_str())) {
             entries.insert(d.as_str(), None);
@@ -389,18 +429,19 @@ impl Vfs {
         for (f, &id) in self.over.iter().filter(|(f, _)| f.starts_with(prefix.as_str())) {
             entries.insert(f.as_str(), Some(id));
         }
-        for (name, id) in entries {
-            let data = match id {
-                Some(id) => self.store.size(id).and_then(|n| self.store.read(id, 0, n)).unwrap_or_default(),
-                None => Vec::new(),
-            };
-            out.push(id.is_none() as u8);
-            out.extend_from_slice(&(name.len().min(u16::MAX as usize) as u16).to_le_bytes());
-            out.extend_from_slice(name.as_bytes().get(..name.len().min(u16::MAX as usize)).unwrap_or(&[]));
-            out.extend_from_slice(&(data.len().min(u32::MAX as usize) as u32).to_le_bytes());
-            out.extend_from_slice(&data);
-        }
-        out
+        entries
+    }
+
+    /// The data bytes a snapshot holds for an entry (none for a directory).
+    fn entry_len(&self, id: Option<usize>) -> usize {
+        id.and_then(|id| self.store.size(id)).unwrap_or(0).min(u32::MAX as usize)
+    }
+
+    fn snapshot_len(&self, entries: &BTreeMap<&str, Option<usize>>) -> usize {
+        entries.iter().fold(DATA_MAGIC.len(), |n, (name, &id)| {
+            // kind, name length, name, data length, data
+            n.saturating_add(1 + 2 + 4).saturating_add(name.len().min(u16::MAX as usize)).saturating_add(self.entry_len(id))
+        })
     }
 
     /// Make `/data` and fill it from a saved snapshot (empty: a new volume).

@@ -1961,6 +1961,34 @@ fn write_u32(addr: u64, v: u32) -> bool {
     abi::write_u32(cur_pm(), addr, v)
 }
 
+/// The most app memory one step of `read_user_large` copies.
+const COPY_PIECE: u64 = 64 * 1024;
+
+/// `len` bytes of the calling app's memory at `addr`, for a call that takes
+/// more than the heap is sure to have (LOAD: a whole program). The buffer is
+/// asked for in a way that can fail: if the caller's share of the core's
+/// heap cannot hold it the answer is ENOMEM, where an ordinary allocation of
+/// more than a reserve segment would stop the machine. It is then filled in
+/// pieces through the verified `sys::read_user` (EFAULT if the app could not
+/// read some of it itself).
+fn read_user_large(addr: u64, len: u64) -> Result<Vec<u8>, i64> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let Ok(want) = usize::try_from(len) else { return Err(linux::ENOMEM) };
+    if bytes.try_reserve_exact(want).is_err() {
+        return Err(linux::ENOMEM);
+    }
+    let mut off = 0u64;
+    while off < len {
+        let n = (len - off).min(COPY_PIECE);
+        let Some(at) = addr.checked_add(off) else { return Err(linux::EFAULT) };
+        let Some(piece) = sys::read_user(cur_pm(), at, n) else { return Err(linux::EFAULT) };
+        // Within the capacity reserved above: this does not allocate.
+        bytes.extend_from_slice(&piece);
+        off = off.saturating_add(n);
+    }
+    Ok(bytes)
+}
+
 /// A `struct timespec` in the app's memory, in microseconds (rounded up,
 /// saturating); verified decoding (`abi.rs`).
 fn read_ts(addr: u64) -> Result<u64, i64> {
@@ -2239,8 +2267,12 @@ impl Core {
             return err(E2BIG);
         }
         // Copy first, then check the copy: the caller's other threads
-        // cannot change what was checked. (From the caller's heap share.)
-        let Some(bytes) = sys::read_user(crate::cur_pm(), addr, len) else { return err(linux::EFAULT) };
+        // cannot change what was checked. (From the caller's heap share: if
+        // the share cannot hold it, ENOMEM, and nothing has changed.)
+        let bytes = match read_user_large(addr, len) {
+            Ok(b) => b,
+            Err(e) => return err(e),
+        };
         let (plan, want) = match plan_of(&bytes) {
             Ok(x) => x,
             Err(why) => {

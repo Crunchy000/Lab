@@ -35,6 +35,11 @@ struct Vol {
     newest: Vec<Option<(u8, u64)>>,
     /// Which process has which volume (index into `layout`).
     slot_of: Vec<Option<usize>>,
+    /// Per process: its volume holds a copy that could not be read at its
+    /// last start (the device failed, or its share of the heap could not
+    /// hold it). It runs without `/data` until its next start, so that
+    /// nothing is saved over that copy.
+    down: Vec<bool>,
 }
 
 static mut VOL: Option<Vol> = None;
@@ -76,13 +81,19 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>]) -> Result<alloc::string::
     let cap = dev.capacity();
     let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the volumes do not fit on the disk")?;
     let n = kib.len();
-    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), layout, newest: vec![None; n], slot_of }) };
+    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), layout, newest: vec![None; n], slot_of, down: vec![false; n] }) };
     Ok(alloc::format!("{} sectors, {} volume(s)", cap, sizes.len()))
 }
 
 /// Process `k` has a volume.
 pub fn has(k: usize) -> bool {
-    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some())
+    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false))
+}
+
+/// Process `k` has a volume whose saved copy could not be read at its last
+/// start (see `load`): it has no `/data` this run and nothing is saved.
+pub fn down(k: usize) -> bool {
+    vol().is_some_and(|v| v.down.get(k).copied().unwrap_or(false))
 }
 
 /// Bytes process `k`'s volume holds at most.
@@ -139,9 +150,15 @@ impl Vol {
         }
     }
 
-    /// `n` bytes from `sector` on, read 4 KiB at a time.
+    /// `n` bytes from `sector` on, read 4 KiB at a time. `None` if the device
+    /// fails or the heap cannot hold them: a saved payload can be most of a
+    /// process's share of the core's heap, so the buffer is asked for whole,
+    /// in a way that can fail, rather than grown.
     fn read(&mut self, sector: u64, n: u64) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        // Whole requests are appended and the tail cut off below.
+        let whole = usize::try_from(n).ok()?.checked_next_multiple_of(CHUNK as usize)?;
+        out.try_reserve_exact(whole).ok()?;
         let mut s = sector;
         while (out.len() as u64) < n {
             let b = self.io(Kind::Read, s, &[])?;
@@ -152,32 +169,81 @@ impl Vol {
         Some(out)
     }
 
-    /// The good copy in half `(s, n)`: (sequence number, payload).
-    fn copy_in(&mut self, s: u64, n: u64) -> Option<(u64, Vec<u8>)> {
-        let hdr = self.io(Kind::Read, s, &[])?;
-        let (seq, plen, digest) = volume::decode(&hdr, n.clamp(volume::HDR_SECTORS, volume::MAX_SECTORS))?;
-        let payload = self.read(s.checked_add(volume::HDR_SECTORS)?, plen)?;
+    /// The header of the copy in half `(s, n)`, if it holds a believable one
+    /// (verified `volume::decode`): sequence number, payload length, digest.
+    /// `Err` if the device could not be read.
+    fn header(&mut self, s: u64, n: u64) -> Result<Option<(u64, u64, [u8; 32])>, ()> {
+        let hdr = self.io(Kind::Read, s, &[]).ok_or(())?;
+        Ok(volume::decode(&hdr, n.clamp(volume::HDR_SECTORS, volume::MAX_SECTORS)))
+    }
+
+    /// The payload of the copy whose header is at `s`: `Ok(Some)` if its
+    /// SHA-256 matches the header, `Ok(None)` if it does not (a torn or
+    /// corrupted copy), `Err` if it could not be read at all.
+    fn payload(&mut self, s: u64, plen: u64, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, ()> {
+        let at = s.checked_add(volume::HDR_SECTORS).ok_or(())?;
+        let payload = self.read(at, plen).ok_or(())?;
         let mut h = crate::sha256::Sha256::new();
         let _ = h.update(&payload);
-        (h.finish() == digest).then_some((seq, payload))
+        Ok((h.finish() == *digest).then_some(payload))
     }
 }
 
 /// Process `k`'s saved `/data`, if it has a volume and a good copy is on it
 /// (`Some(empty)` for a new volume).
+///
+/// The headers are read first and the half that claims the newer copy is
+/// tried first, so only one payload is held at a time. A copy whose digest
+/// does not match is skipped (the other half then holds the last good one).
+/// A copy that cannot be read at all, because the device failed or the
+/// process's share of the heap cannot hold it, is not skipped: starting
+/// with an older or empty `/data` would let the next sync write over it.
+/// The process then has no `/data` this run (`None`, and `has` is false).
 pub fn load(k: usize) -> Option<Vec<u8>> {
     let v = vol()?;
+    if let Some(d) = v.down.get_mut(k) {
+        *d = false;
+    }
     let halves = v.halves(k)?;
-    let mut best: Option<(u8, u64, Vec<u8>)> = None;
+    let mut found: [Option<(u64, u64, [u8; 32])>; 2] = [None, None];
+    let mut failed = false;
     for (h, &(s, n)) in halves.iter().enumerate() {
-        if let Some((seq, p)) = v.copy_in(s, n) {
-            if best.as_ref().is_none_or(|b| seq > b.1) {
-                best = Some((h as u8, seq, p));
+        match v.header(s, n) {
+            Ok(x) => {
+                if let Some(f) = found.get_mut(h) {
+                    *f = x;
+                }
             }
+            Err(()) => failed = true,
+        }
+    }
+    let seq_of = |x: &Option<(u64, u64, [u8; 32])>| x.as_ref().map(|c| c.0);
+    let order: [usize; 2] = if seq_of(&found[1]) > seq_of(&found[0]) { [1, 0] } else { [0, 1] };
+    let mut good: Option<(u8, u64, Vec<u8>)> = None;
+    for h in order {
+        if failed {
+            break;
+        }
+        let (Some(&(seq, plen, digest)), Some(&(s, _))) = (found.get(h).and_then(|f| f.as_ref()), halves.get(h)) else { continue };
+        match v.payload(s, plen, &digest) {
+            Ok(Some(p)) => {
+                good = Some((h as u8, seq, p));
+                break;
+            }
+            Ok(None) => {}
+            Err(()) => failed = true,
         }
     }
     let slot = v.newest.get_mut(k)?;
-    match best {
+    if failed {
+        *slot = None;
+        if let Some(d) = v.down.get_mut(k) {
+            *d = true;
+        }
+        crate::println!("core: process {k}: its volume could not be read (the device failed, or its share of the core's heap cannot hold the saved /data); it runs without /data, and nothing will be saved over the volume, until its next start");
+        return None;
+    }
+    match good {
         Some((h, seq, p)) => {
             *slot = Some((h, seq));
             Some(p)

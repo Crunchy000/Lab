@@ -1,0 +1,17 @@
+[package]
+name = "hostile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A container that tries to stop the whole machine, one way per mode
+# (src/main.rs). See guest/hostile.sh.
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+libc = "0.2"

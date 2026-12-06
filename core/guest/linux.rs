@@ -78,6 +78,13 @@ pub enum Out {
 /// What a syscall returns internally to ask for `Out::Yield`.
 pub const YIELD: i64 = i64::MIN;
 
+/// How many distinct unsupported system call numbers one run of a process
+/// has reported on the console (each once). The list they are remembered in
+/// must stay small: without a cap a process could grow it one number at a
+/// time until one growth step asked for more than its heap share and its
+/// reserve segment hold, which stops the machine (`guest/hostile.sh`).
+const UNKNOWN_LOGGED: usize = 32;
+
 /// Per-run state of the Linux process: reset on every (re)start of the app.
 pub struct Proc {
     /// This process is the TCP server (`netd`): it may call the core's two netd calls.
@@ -354,9 +361,12 @@ impl Proc {
             167 => 0,             // prctl
             261 => -ENOSYS,       // prlimit64
             _ => {
-                if !self.seen_unknown.contains(&n) {
+                if self.seen_unknown.len() < UNKNOWN_LOGGED && !self.seen_unknown.contains(&n) {
                     self.seen_unknown.push(n);
                     crate::println!("linux: unsupported syscall {n} -> ENOSYS");
+                    if self.seen_unknown.len() == UNKNOWN_LOGGED {
+                        crate::println!("linux: no more unsupported syscalls of this process are reported until it restarts");
+                    }
                 }
                 -ENOSYS
             }
@@ -455,7 +465,9 @@ impl Proc {
                 let r = self.splitmix().to_le_bytes();
                 c.copy_from_slice(&r[..c.len()]);
             }
-            if !self.seen_unknown.contains(&278) {
+            // (The notice shares the list of reported numbers: it may take
+            // the one slot past `UNKNOWN_LOGGED`.)
+            if self.seen_unknown.len() <= UNKNOWN_LOGGED && !self.seen_unknown.contains(&278) {
                 self.seen_unknown.push(278);
                 crate::println!("linux: getrandom without virtio-rng is NOT cryptographically secure");
             }

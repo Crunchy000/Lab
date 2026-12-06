@@ -100,13 +100,13 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 374 (386 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
-| library | 84 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 154 (153 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| verified | 383 (409 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| library | 85 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
+| heap | 159 (157 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
 
-(Counts as of #82; the script prints the current ones, and only the zero is
-enforced.)
+(Counts as of #90 with the `hostile.sh` fixes; the script prints the current
+ones, and only the zero is enforced.)
 
 The boot-time stops (a bad image, a failed self-test, page tables not
 where the proofs need them) go through one function, `fatal`, and the script
@@ -184,6 +184,24 @@ and one for the core:
   to 4 MiB in one call allocates a few KiB. The allocator counts every
   byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
   and the fuzz build stops with a violation if any call goes over 1 MiB.
+* **The calls that need more can be refused.** Three buffers are as large
+  as the app's own data: the program a control task passes to LOAD (up to
+  the target's image slot), the snapshot of `/data` a sync writes to a
+  volume, and the saved `/data` read back at a start. Each is asked for
+  whole, in a way that can fail (`try_reserve_exact`), and filled 64 KiB
+  (the volume: 4 KiB) at a time. If the caller's share cannot hold it,
+  LOAD and the sync return `ENOMEM` and nothing has changed (a sync larger
+  than the volume is `ENOSPC` before anything is built); a process whose
+  saved `/data` cannot be read back starts without `/data`, and its syncs
+  return `EIO` rather than write over the copy. The list of unsupported
+  system call numbers the core has reported for a process stops at 32.
+  Before this each was an allocation that could not fail, larger than a
+  reserve segment, and one container could stop the machine: with 200,000
+  distinct unknown system calls, with one `fsync` of a 3 MiB `/data`, or
+  with a LOAD from a control task whose share was full (found in the proof
+  review, December 2026). `guest/hostile.sh` (per PR, and on 4 cores
+  nightly) runs each next to a web server that must keep answering, and
+  fails on the core as it was.
 * **Large blocks are reused.** Blocks over 64 KiB are freed into an
   address-ordered list where neighbours merge, and a free block at the top
   of a share returns to its bump pointer (`guest/rt.rs`). Before this such
@@ -192,7 +210,11 @@ and one for the core:
   plus an 8 MiB single write.
 
 Measured, not proven: that one call never allocates more than a segment
-beyond its share (above). Trusted: the arenas in `guest/rt.rs` (size
+beyond its share (above). Nothing checks it for code that is added later:
+the panic audit accepts every allocation-failure site (they are all the
+same panic), and the fuzzer reaches neither volumes nor control tasks, so
+a new call that grows a buffer with the app's data has to be found by
+reading or by a test like `hostile.sh`. Trusted: the arenas in `guest/rt.rs` (size
 classes, the large-block list), that every allocation while working for a
 container happens between `op_begin` and `op_end`, and `pages.rs` (plain
 index arithmetic, fuzzed against a model in `fuzz/fuzz_targets/files.rs`).

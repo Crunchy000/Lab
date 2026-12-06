@@ -121,6 +121,9 @@ jobs:
       - name: One container using up its heap share is restarted alone (4 cores)
         run: QEMU_SMP=4 guest/heap.sh
 
+      - name: Unknown system calls, a volume sync, a volume reload and LOAD cannot stop the machine (4 cores)
+        run: QEMU_SMP=4 guest/hostile.sh
+
       - name: Pool of 4 cores - web app and netd, each with its own page tables
         run: QEMU_SMP=4 guest/web.sh
 
