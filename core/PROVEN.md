@@ -644,6 +644,10 @@ tested, in rough order of how much rests on them:
 * **Liveness is not proven.** The proofs say the core does not crash and
   does not mix tenants. They do not say every request is served in bounded
   time. A watchdog restarts a container that hangs, and tests cover that.
+  The review found one way a container could hold up its neighbours: on a
+  one-core machine, a container restarting in a loop took the turn of the
+  thread scheduled after it, every time. That is fixed and tested; fairness
+  stays a tested property of the scheduler, not a proven one.
 * **Cryptography.** The strength of HSS/LMS and SHA-256 is assumed, and that
   the code computes them is tested.
 * **Side channels** such as speculative execution are outside the proofs.

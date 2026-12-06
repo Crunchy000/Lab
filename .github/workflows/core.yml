@@ -186,7 +186,9 @@ jobs:
     # it see a fault in the core: hostile.sh's last case restarts crashing
     # containers on four cores, the one boot here on more than one core.
     # And a slow entropy device makes its callers wait, not the machine,
-    # and never gets them weaker bytes (entropy.sh).
+    # and never gets them weaker bytes (entropy.sh). Nor can one container
+    # take the others' turns: beside one that restarts in a loop, on one
+    # core, the others start, restart and wake on time (backoff.sh).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -202,6 +204,8 @@ jobs:
         run: guest/hostile.sh
       - name: getrandom gives the entropy device's bytes or waits for them; a slow device costs only the caller
         run: guest/entropy.sh
+      - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
+        run: guest/backoff.sh
 
   tlb:
     needs: changes

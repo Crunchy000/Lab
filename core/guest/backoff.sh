@@ -4,6 +4,13 @@
 #   B panics at once but has backoff=off: restarted at once, every time.
 #   C panics after 2.5 s each run: never a quick crash, never waits.
 # Each run prints when it started (ms since boot); the gaps are checked.
+#
+# On one core this is also the check that B does not take the others' turns.
+# The core restarts B with interrupts masked (the wipe of its memory takes
+# longer than a tick under QEMU), so the tick is due when the next thread is
+# entered. When that ended the thread's turn at once, A and C ran only by
+# accident beside B: A's restarts took seconds and C's sleeps ended seconds
+# late, which the gaps below do not allow.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q

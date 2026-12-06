@@ -627,6 +627,25 @@ the rules the tests are written by.
   and on one that leaves a chunk unwiped, and S0 fails on the builds that had
   the fault. On hardware with `SCTLR_EL1.SA` set, a stack like that faults at
   its first use.
+* **A thread's turn is its own, but the core's own work is not preempted.**
+  Fairness between containers is the scheduler's (unverified, tested): round
+  robin, one tick (10 ms) a turn, and the tick is set again whenever a core
+  enters a thread other than the one it was running. Until December 2026 it
+  ran on from the turn before. The core works with interrupts masked, so a
+  tick that fell due while it restarted a container (the wipe of its region:
+  tens of milliseconds under QEMU) stayed pending and ended the next
+  thread's turn the moment it began. On one core, beside a container
+  restarting in a loop (`backoff=off`), the thread after it in the ring ran
+  only by accident: a restart that takes under 100 ms took 1.5 to 2.4 s, a
+  first start came almost 2 s late, and a 2.5 s sleep ended up to 6 s late
+  (found in the proof review; `guest/backoff.sh` on one core fails on a
+  core without the change). What remains: a restart's wipe and load run to
+  the end with the lock held, and time in the core is charged to nobody (the
+  CPU caps count time at EL0). On one core the others wait that long behind
+  every restart of a `backoff=off` container, and behind every connection to a
+  lambda task, which is wiped after each: under QEMU, 24 connections a
+  second to one held a neighbouring service to 34 requests a second, from
+  over 800.
 * **Watchdog under an oversubscribed host.** The watchdog counts time spent
   at EL0, measured on the wall clock; if the host deschedules a vCPU (more
   QEMU cores than host CPUs) that time is counted too. Under QEMU we run at

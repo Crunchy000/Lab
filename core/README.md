@@ -645,6 +645,10 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
+  A turn starts with a whole tick: the timer is set again whenever a core
+  enters a thread other than the one it was running, so the time the core
+  spent on another container in between (a restart wipes its memory) does
+  not come out of the next thread's turn.
   A blocked call is not retried in a loop: it waits until some other call
   finishes or the network does something (a frame arrives, a command goes to
   `netd`, a socket closes; whichever call's poll took it in, even one that
@@ -966,7 +970,9 @@ heap) within 2 s of its start.
   fuzz build sets this for every process).
 * `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
   a `backoff=off` process restarts at once hundreds of times, and that a
-  process crashing after 2.5 s never waits.
+  process crashing after 2.5 s never waits. On one core it is also the check
+  that a container restarting in a loop does not take the others' turns:
+  the other two start, restart and wake on time beside it.
 
 ## Image slots (`guest/slots.sh`)
 
