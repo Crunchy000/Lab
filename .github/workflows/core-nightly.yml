@@ -61,80 +61,128 @@ jobs:
           (cd isla && cargo build --release -q --bin isla-footprint)
 
       - name: Assembly semantics against Arm's Sail model (Isla)
+        # Isla assembles each instruction word it has no saved footprint for
+        # (aarch64-linux-gnu-as, from its configuration): the assembler has
+        # to be there whenever the checked code has a new instruction.
         run: |
-          sudo apt-get install -y -q libz3-dev
+          sudo apt-get install -y -q libz3-dev binutils-aarch64-linux-gnu
           T="$PWD/isla-tree"
           export ISLA="$T/isla/target/release/isla-footprint" ISLA_ARCH="$T/isla-snapshots/armv8p5.ir" ISLA_CONFIG="$T/isla/configs/armv8p5.toml"
           python3 tests/isla_check.py --selftest --cache "$T/footprints" guest/target/aarch64-unknown-none/release/core
           python3 tests/isla_check.py --cache "$T/footprints" guest/target/aarch64-unknown-none/release/core
 
+  guest:
+    # Every guest test, each in aarch64 VMs under QEMU: the ones no pull
+    # request runs, and the ones on four cores. A job of its own, and each
+    # step runs unless the job was cancelled, so that nothing else can hide
+    # them. They used to follow the proof checks in `slow`, whose Isla step
+    # failed in every run from the first (3 December 2026) until then: no
+    # guest test ran nightly, the four-core ones included, while a fault that
+    # only shows on more than one core was on main.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+
       - name: Guest test inside an aarch64 VM (QEMU -M virt)
+        if: ${{ !cancelled() }}
         run: guest/run.sh
 
       - name: picoserve over virtio-net, aarch64 VM
+        if: ${{ !cancelled() }}
         run: guest/httpd.sh
 
       - name: Isolation core, app at EL0 attacked from the host (aarch64)
+        if: ${{ !cancelled() }}
         run: guest/isolation.sh
 
       - name: Isolation core, a std program at EL0 through Linux-style syscalls
+        if: ${{ !cancelled() }}
         run: guest/linux.sh
 
       - name: Isolation core, a tokio HTTP server at EL0 attacked from the host
+        if: ${{ !cancelled() }}
         run: guest/web.sh
 
       - name: Isolation core, two isolated processes at EL0, one attacked
+        if: ${{ !cancelled() }}
         run: guest/procs.sh
 
       - name: UDP through the core's verified UDP/IP layer, two processes
+        if: ${{ !cancelled() }}
         run: guest/udp.sh
 
       - name: One TCP server per container, one crashing, the other unaffected
+        if: ${{ !cancelled() }}
         run: guest/containers.sh
 
       - name: Threads (clone, futex) under the verified thread table
+        if: ${{ !cancelled() }}
         run: guest/threads.sh
 
       - name: Task classes - a lambda task per connection, wiped after each, beside a service task
+        if: ${{ !cancelled() }}
         run: guest/lambda.sh
 
       - name: A lambda pool - eight copies of one tenant's lambda on one port
+        if: ${{ !cancelled() }}
         run: POOL=8 guest/pool.sh
 
       - name: UDP over the core's rings (verified ring arithmetic)
+        if: ${{ !cancelled() }}
         run: guest/uring.sh
 
       - name: HTTP/3 (quinn + h3, rustls on ring) at EL0 over the UDP rings
+        if: ${{ !cancelled() }}
         run: guest/h3.sh
 
       - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
+        if: ${{ !cancelled() }}
         run: guest/tls.sh
 
       - uses: actions/setup-go@v5
+        if: ${{ !cancelled() }}
         with:
           go-version: '1.24'
           cache: false
 
       - name: Edge proxy - TLS passthrough routed by server name and ECH config_id (Go ECH client and backends)
+        if: ${{ !cancelled() }}
         run: guest/edge.sh
 
       - name: One container using up its heap share is restarted alone (4 cores)
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/heap.sh
 
       - name: Unknown system calls, a volume sync or reload, LOAD, a scratch disk and a crash on any core cannot stop the machine (4 cores)
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/hostile.sh
 
       - name: getrandom gives the entropy device's bytes or waits for them (4 cores)
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/entropy.sh
 
       - name: Pool of 4 cores - web app and netd, each with its own page tables
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/web.sh
 
       - name: Pool of 4 cores - two containers, four processes sharing every core
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/containers.sh
 
       - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core
+        if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/threads.sh
+
+      - name: Three processes in crash loops are restarted on whichever core they ran on, with the right waits (4 cores)
+        if: ${{ !cancelled() }}
+        run: QEMU_SMP=4 guest/backoff.sh
 
   fuzz:
     # All fuzzing is here, nightly (none on pull requests). Each night starts

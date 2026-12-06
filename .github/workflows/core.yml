@@ -138,7 +138,7 @@ jobs:
       - run: pip install capstone z3-solver
       - name: Build the core
         run: cd guest && cargo build --release --features isolation --bin core -q
-      - name: Prove run_user, the trap save and the vectors
+      - name: Prove run_user, the trap save and the vectors; check that every core starts on an aligned stack
         run: python3 tests/asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: Prove the MMU enable, TTBR0 switch and TLB invalidation routines
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core

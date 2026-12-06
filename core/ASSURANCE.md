@@ -41,7 +41,7 @@ The design properties behind the proven claims, in plain words:
 | **Memory is exclusive.** RAM is split into 2 MiB chunks; each is owned by at most one container, a chunk is mapped only into its owner, and a container that ends frees exactly its own chunks. Fragmentation stays inside the container (no lending for now) | `chunks.rs`: `claim`, `claim_any`, `may_map`, `release_owner` |
 | **Zero on transfer.** A chunk is handed to a container only when its memory is all zeros at that moment; a released chunk is never treated as clean, so it is wiped before anyone gets it again. Memory is modelled as ghost state (`Ram::z`), and the one trusted step that makes a chunk zero is a `memset` (`zero_phys` in `guest/core.rs`) | `chunks.rs`: `grant`, `claim`, `claim_any`, invariant `wf` |
 | **The TCP server cannot spoof.** Every message from `netd` is parsed by verified code: never out of bounds; a frame goes on the wire only with our own source MAC and, for IPv4, our own address, or, for ARP, our own MAC and address as sender, so a compromised `netd` cannot impersonate another host or poison ARP | `netd_msg.rs`: `parse_netd` |
-| **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
+| **EL0 entry and exit.** For every saved context and every register value, `run_user` enters EL0 with exactly that context's registers (x0-x30, SP_EL0, PC, NZCV, FPCR, FPSR, q0-q31, TPIDR_EL0) and only NZCV from the saved SPSR (so it always lands in EL0t, AArch64, IRQs unmasked); a syscall, fault or IRQ saves every app register into its context and returns to the core with the core's callee-saved registers, stack pointer and FPCR as they were, writing nothing outside the context and its own frame; every other vector stops the machine. Checked on the machine code of the linked binary (decoded by Capstone, run symbolically, proved by Z3), not on the source; deleting any one of its 174 instructions is caught. All of it is proved for a stack pointer that is a multiple of 16 on entry, and the same script checks on the binary that the one every core starts with is (S0: the two addresses it is made from, and that each start-up stub sets it from its address in one instruction and nowhere else; moving either address 8 bytes or removing any of the 6 instructions is caught) | `tests/asm_proof.py` (PR CI; `--mutants` nightly), asm in `guest/asm/` |
 | **MMU enable, table switch, TLB invalidation.** `mmu_enable` writes exactly `MAIR_EL1`, `TCR_EL1` and `TTBR0_EL1` with the values Verus shows decode to what `mmu::walk` assumes (`lemma_sysregs`), then runs `dsb ish; tlbi vmalle1; dsb ish; isb` before the one write to `SCTLR_EL1`, which sets exactly M, C and I and clears exactly WXN and A. `ttbr_switch` writes `TTBR0_EL1` then flushes this core's TLB. `tlb_inval_page` and `tlb_inval_all` order the table stores before a broadcast invalidation and wait for it. Each returns to its caller, changes no register but the scratch `x3`, touches no memory. Core 0 and every secondary core call the same routine | `tests/mmu_asm_proof.py` (every instruction nopped in turn must fail the proof); `src/mmu.rs`: `lemma_sysregs` |
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
@@ -56,7 +56,7 @@ The design properties behind the proven claims, in plain words:
 | **Persistent volumes.** Each process's region of the disk lies on the disk and shares no sector with another's; the two halves of a region lie inside it and apart, each with room for its header; a header from the disk is believed only if it carries the magic and its own check and its payload fits in its half, so the payload read back is inside that process's region, whatever the disk holds | `src/volume.rs`: `Layout::new`, `region`, `lemma_disjoint`, `half`, `room`, `decode` (the SHA-256 self-check is named, not modelled); 5 mutants |
 | **Disk limits.** A container's writable overlay never holds more than its cap in all (16 MiB unless the core asks for more, and never over 1 GiB; on arm the core sets it to three quarters of the container's heap share, or what `disk=` says, at most 16 MiB, so a full overlay is `ENOSPC` rather than a restart, `guest/heap.sh`, or to its scratch region's size when it has one, `scratch=`), no file is longer than the store's own limit (8 MiB; 1 GiB in a store of more than 16 MiB), and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **Tenant secrets.** A path in the base image under `/secrets/` is visible to a tenant exactly when its next component is that tenant's name, followed by `/` or the end; so two tenants with different names never both see a path inside `/secrets/<name>` (`lemma_secrets_apart`), however the names relate (one a prefix of the other included). The core drops every entry this refuses when it builds a process's view of the base image, so no later lookup, listing, copy-up or `env=` file can reach it (tested, `guest/secrets.sh`). Which tenant a process is comes from its command line; the boot stops rather than put a process in a tenant its command line does not name (unverified `check_tenants` in `guest/core.rs`, tested by the same script) | `src/policy.rs`: `visible`, `visible_spec`, `lemma_secrets_apart` |
-| **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and an empty segment serves any allocations whose aligned sizes add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
+| **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and a block is refused exactly when it does not fit after what the segment has handed out since it was last empty, so an empty segment serves any allocations whose sizes, each with the padding its alignment can cost (one byte less than the alignment), add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
 | **Tenant envelopes: LOAD stays inside the caller's tenant.** The gate for a control task's LOAD answers true exactly when the caller is its tenant's control task, the target is a workload (not a control task or `netd`) of the same tenant, the target is not the caller, and the target runs from an image slot no other process uses. So a load never reaches another tenant's process (`lemma_other_tenant_untouchable`, `lemma_load_within_tenant`) and the slot it rewrites is the target's alone (`lemma_slot_exclusive`). The table has no call that changes it after boot. The rest of the target's envelope (region, ports, heap share) lives in the verified chunk, port and heap tables, which LOAD only uses through a restart of the target. **Logs:** the gate for LOGS answers true exactly when the caller is its tenant's control task and the target is a process of the same tenant, so no process reads another tenant's output (`lemma_other_tenant_logs_unreadable`); the ring buffer that holds the bytes is unverified core code | `src/envelope.rs`: `Envelopes::may_load_exec`, `may_load`, `may_read_log_exec`, `may_read_log` |
 | **ELF images are checked without panics, at boot and for LOAD.** For every byte string, `elf::check` never reads outside the bytes, overflows or panics; every segment it returns has its file bytes inside the image, is no larger in the file than in memory, lies inside the app window, does not ask for write and execute, and has exactly the permission its flags ask for; the entry point is in the window; at most 16 segments. This replaces the unverified header parse the core used at boot | `src/elf.rs`: `check`, `plan_ok` |
@@ -137,6 +137,7 @@ it, and the non-obvious ones are checked at run time rather than assumed:
 | `abi::rd64`, `uring::parse_sqe` | enough bytes | buffers come from `sys::read_user`, whose result has exactly the length asked (8, `SQE`) |
 | `ip::build_ip`, `frag_count`, `frag_at`, `udp::build` | payload within `MAX_IP_PAYLOAD` / `MAX_UDP_PAYLOAD`; `idx < nfrag` | checked in `udp_send` and on reassembly; `idx` runs over `0..frag_count` |
 | `heap::Reserve::alloc`, `seg_addr`, `seg_of` | segment below `SEGS`; size at least 1; alignment at most `SEG`; reserve below the top of memory | the context is clamped to `rt::CORE` (`SEGS - 1`); `size.max(1)`; checked against `SEG`; the reserve lies inside the 64 MiB heap |
+| `run_user` (assembly, proved on the binary) | stack pointer and context multiples of 16; the context not in the frame | every core starts on an aligned stack (S0 in `tests/asm_proof.py`, per PR), compiled code keeps it so (AAPCS64) and the proven exits give it back; `Ctx` is `align(16)`, a static, and the frame is on a core's stack |
 | `DmaBuf::read_range`, `write_at` | inside the buffer | the verified drivers' results bound received lengths; `send_frame` checks; the trusted accessors also refuse out-of-range offsets themselves |
 
 The glue never writes a verified type's fields directly (it only reads
@@ -173,8 +174,11 @@ and one for the core:
 * **Proven** (`src/heap.rs`, used by the allocator for every spilled
   block): segments never overlap and each block lies inside its segment,
   aligned, after every block still live there; an empty segment has its
-  whole 1 MiB free, so allocations from it succeed as long as their
-  (aligned) sizes add up to 1 MiB.
+  whole 1 MiB free, and a block is refused exactly when it does not fit
+  after the blocks before it. So allocations from an empty segment succeed
+  as long as their sizes, each with the padding its alignment can cost
+  (one byte less than the alignment), add up to 1 MiB. Padding counts: a
+  byte and then a page-aligned page take two pages, not 4097 bytes.
 * **What one call allocates is small.** App data is copied onto the heap in
   bounded pieces (a file read or write moves at most 64 KiB per call, the
   console 64 KiB, a UDP send 8 KiB, a TCP send at most the socket's 16 KiB,
@@ -593,23 +597,31 @@ the rules the tests are written by.
   maintenance assumes QEMU's coherent model: on real hardware the I-cache and
   D-cache steps around loading an image would need another look.
 * **Every core's stack pointer is a multiple of 16**, which AArch64 code is
-  compiled to rely on (AAPCS64). By construction and a test, not a proof:
-  core 0's stack top is aligned by the linker script, the other cores' by
-  the type of `SEC_STACKS` and a `const` assertion beside it
-  (`guest/arch/aarch64.rs`), and the assembly moves the stack pointer only
-  by multiples of 16. Until December 2026 the other cores' stacks were an
-  array of bytes, which has no alignment of its own. For six merges the
-  linker put it 8 bytes off: compiled code on those cores then read the
+  compiled to rely on (AAPCS64), and which the proof of the EL0 entry and
+  exit takes as given. Where it starts is checked on every pull request, on
+  the linked binary: `tests/asm_proof.py` (S0) reads the two addresses the
+  cores' first stack pointers are made from (`__stack_top` for core 0,
+  `SEC_STACKS` for the others) and the two start-up stubs, where one
+  instruction alone may name the stack pointer and must set it from that
+  address. That compiled code keeps it aligned from there is the compiler's
+  contract, trusted; the proven entry and exit give it back as they found it.
+  In the source, core 0's stack top is aligned by the linker script and the
+  other cores' by the type of `SEC_STACKS`, with a `const` assertion beside
+  it (`guest/arch/aarch64.rs`). Until December 2026 the other cores' stacks
+  were an array of bytes, which has no alignment of its own. For six merges
+  the linker put it 8 bytes off: compiled code on those cores then read the
   wrong half of a 16-byte stack slot, and the wipe at the restart of an
   odd-numbered process went to the wrong address, a fault in the core. One
-  container that crashed on a core other than the first stopped the
-  machine (found in the proof review). QEMU leaves out the architecture's
+  container that crashed on a core other than the first stopped the machine
+  (found in the proof review). QEMU leaves out the architecture's
   stack-alignment check, and no per-PR test ran on more than one core, so
   nothing said so until a restart happened there. `guest/hostile.sh` now
   restarts two crashing containers in a loop on four cores on every pull
-  request, next to the web server; it fails on a core whose other stacks
-  are moved 8 bytes. On hardware with `SCTLR_EL1.SA` set, a stack like that
-  faults at its first use.
+  request, next to the web server, each run leaving a marker that the next
+  must find wiped; it fails on a core whose other stacks are moved 8 bytes
+  and on one that leaves a chunk unwiped, and S0 fails on the builds that had
+  the fault. On hardware with `SCTLR_EL1.SA` set, a stack like that faults at
+  its first use.
 * **Watchdog under an oversubscribed host.** The watchdog counts time spent
   at EL0, measured on the wall clock; if the host deschedules a vCPU (more
   QEMU cores than host CPUs) that time is counted too. Under QEMU we run at

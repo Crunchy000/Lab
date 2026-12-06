@@ -179,8 +179,11 @@ time, and a container never sees what a previous owner left in it.
 **Why it matters.** Without it, secrets (keys, request bodies) could leak
 from one tenant to the next through reused memory.
 
-**Rests on.** The wipe itself is one `memset`, trusted to zero what it is
-told to. A test also plants a marker and checks it is gone after a restart.
+**Rests on.** The wipe itself is trusted to zero the chunk it is told to:
+it works out where the owner sees that chunk and calls one `memset`. Tests
+plant a marker and check it is gone after a restart, on one core and on
+four. (This is the step that went wrong on a misaligned stack, section 12:
+the address was worked out from the wrong container's numbers.)
 
 ## 4. A thread runs only under its own container's page tables
 
@@ -256,7 +259,9 @@ silently. Deleting any single instruction makes the proof fail.
 
 **Rests on.** Arm's published models, the disassembler and the solver. The
 proofs run with the MMU off, so address translation itself is covered by
-section 1, not here.
+section 1, not here. Entry and exit are proved for an aligned stack
+pointer: the same check confirms each core starts with one, and compiled
+code is trusted to keep it so.
 
 ## 6. Network traffic belongs to whoever holds the port
 
@@ -418,8 +423,9 @@ same slot twice.
 * **The heap reserve.** The core's own heap is split into one share per
   container plus a reserve of one 1 MiB segment each. Reserve segments are
   proven never to overlap, and an empty segment is proven to serve a full
-  1 MiB. This is what turns "a container used up its share of the core's
-  heap" into a restart of that one container (section 12).
+  1 MiB (of blocks and the padding their alignments need). This is what
+  turns "a container used up its share of the core's heap" into a restart
+  of that one container (section 12).
 
 **Why it matters.** Limits are what stop one tenant from starving the
 others. A limit that can be tricked is a denial of service.
@@ -568,8 +574,9 @@ And the compiled code running under the conditions it was compiled for.
 The review found one that did not hold: the cores after the first ran on
 stacks the linker had placed 8 bytes out of alignment, and there a
 container that crashed stopped the machine with a fault in the core.
-Their alignment is now part of the stacks' type, and the same test
-restarts crashing containers on four cores.
+Their alignment is now part of the stacks' type, the assembly proof
+checks on every build that each core starts on an aligned stack, and the
+same test restarts crashing containers on four cores.
 
 ## 13. The edge proxy routes on what it read, and reads nothing it should not
 

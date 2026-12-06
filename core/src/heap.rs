@@ -18,9 +18,13 @@
 //!   `[base + s * SEG, base + (s + 1) * SEG)`, each block inside it, aligned
 //!   as asked, and never overlapping a block still live in that segment.
 //! * **An empty segment has room for a whole call.** Once segment `s` is
-//!   empty, the allocations made from it until it is empty again succeed
-//!   whenever their sizes, each rounded up to its alignment, add up to at
-//!   most `SEG`.
+//!   empty its whole `SEG` is free, and a block is refused exactly when it
+//!   does not fit after what has been handed out since, at the next
+//!   multiple of its alignment. So the allocations made from it until it is
+//!   empty again succeed whenever their sizes, each with the padding its
+//!   alignment can cost (one byte less than the alignment), add up to at
+//!   most `SEG`. The padding counts: a byte and then a page-aligned page
+//!   take two pages.
 //!
 //! So the core can run out of heap only if a single call of one container
 //! allocates more than `SEG` (1 MiB) on top of what its own arena had left.
@@ -140,6 +144,12 @@ impl Reserve {
             final(self).wf(),
             r is None <==> round_up(old(self).used(s as int), align as int) + size > SEG,
             r is None ==> *final(self) == *old(self),
+            // Room for the block and the most padding its alignment can cost
+            // (one byte less than the alignment) is always enough, and a
+            // block never takes more than that: so the blocks of one call
+            // are all served from an empty segment when these add up to `SEG`.
+            old(self).used(s as int) + size + (align - 1) <= SEG ==> r is Some,
+            r is Some ==> final(self).used(s as int) <= old(self).used(s as int) + size + (align - 1),
             r matches Some(off) ==> {
                 &&& off as int == round_up(old(self).used(s as int), align as int)
                 &&& off % align == 0

@@ -32,11 +32,25 @@ exception), continuing the same symbolic run:
 Every other vector (an exception taken from EL1, FIQ, SError, AArch32)
 reaches `core_fault`, which stops the machine.
 
+All of this is proved for a stack pointer that is a multiple of 16 at
+run_user's first instruction, as AArch64 code is compiled to keep it:
+  S0. The stack pointer every core starts with is a multiple of 16: core 0
+      takes `__stack_top` (`_start`, guest/asm/boot.S), core n takes
+      `SEC_STACKS + ((n + 1) << 14)` (`_secondary`, guest/asm/secondary.S).
+      Checked on the binary: both addresses are multiples of 16, and in
+      each stub, up to its call into Rust, one instruction alone names the
+      stack pointer and sets it from that address in exactly that way.
+      From there compiled code keeps the alignment (AAPCS64, trusted with
+      the compiler), and X2 gives the stack pointer back as it was. The
+      other cores' stacks were once an array of bytes that the linker was
+      free to put 8 bytes off, and for a while did.
+
 Assumptions: the app cannot write the core's memory (that is what
 `lemma_no_cross_process` proves for its tables) and cannot change SP_EL1;
 VBAR_EL1 = `vectors` (set at boot in core.rs); IRQs are masked while the
 core runs; ctx and the frame do not overlap (ctx is a static, the frame
-is on the core's stack). The register state an EL0 program can change is
+is on the core's stack); ctx is a multiple of 16 (its type is aligned to
+16 in core.rs). The register state an EL0 program can change is
 taken to be x0..x30, SP_EL0, PC, PSTATE (NZCV, DIT, SSBS, TCO), the
 SIMD/FP registers, FPCR, FPSR and TPIDR_EL0 (the PMU, debug and SVE are
 not enabled for EL0).
@@ -48,6 +62,7 @@ model by tests/isla_check.py (nightly).
 a time, and require the proof to fail for every one (so no instruction is
 there for nothing, and the obligations are strong enough to notice).
 """
+import re
 import struct
 import sys
 
@@ -433,6 +448,68 @@ def prove(syms, fetch, quiet=False):
     return P.failed, entry
 
 
+# S0: (stub, the Rust function it calls, the one instruction that may name sp,
+# the address it starts from, the instructions between the load of that
+# address and it), as Capstone prints them.
+STUBS = (
+    ("_start", "guest_main", "mov sp, x1", "__stack_top", []),
+    ("_secondary", "secondary_main", "add sp, x1, x2", "SEC_STACKS", ["add x2, x20, #1", "lsl x2, x2, #0xe"]),
+)
+
+
+def stacks(syms, read, patch=None):
+    """S0: what is wrong with the stack pointers the cores start with (a
+    list, empty if nothing is). Returns that and the addresses of the
+    instructions it rests on. `patch`: an address to read as a nop."""
+    bad, used = [], []
+    for name in ("__stack_top", "SEC_STACKS"):
+        if name not in syms:
+            bad.append(f"S0 the binary has no symbol {name}")
+        elif syms[name] & 15:
+            bad.append(f"S0 {name} = {syms[name]:#x} is not a multiple of 16")
+    for stub, call, sets, base, between in STUBS:
+        if stub not in syms or call not in syms or base not in syms:
+            bad.append(f"S0 {stub}: a symbol is missing")
+            continue
+        # The stub, from its first instruction to its call into Rust.
+        code, a = [], syms[stub]
+        while len(code) < 64:
+            word = NOP if a == patch else struct.unpack("<I", read(a, 4))[0]
+            ins = list(MD.disasm(struct.pack("<I", word), a))
+            if len(ins) != 1:
+                break
+            text = f"{ins[0].mnemonic} {ins[0].op_str}".strip()
+            code.append((a, text))
+            if text == f"bl #{syms[call]:#x}":
+                break
+            a += 4
+        if not code or code[-1][1] != f"bl #{syms[call]:#x}":
+            bad.append(f"S0 {stub}: no call to {call} within 64 instructions")
+            continue
+        text = [t for _, t in code]
+        sp = [i for i, t in enumerate(text) if re.search(r"\bsp\b", t)]
+        if [text[i] for i in sp] != [sets]:
+            bad.append(f"S0 {stub}: the stack pointer is named by {[text[i] for i in sp]}, not by `{sets}` alone")
+            continue
+        # Just before it: the address loaded into x1 from the literal pool, then `between`.
+        first = sp[0] - len(between) - 1
+        m = re.fullmatch(r"ldr x1, #(0x[0-9a-f]+)", text[first]) if first >= 0 else None
+        if not m or text[first + 1:sp[0]] != between:
+            bad.append(f"S0 {stub}: `{sets}` does not follow a literal load into x1 and {between}")
+            continue
+        lit, = struct.unpack("<Q", read(int(m.group(1), 16), 8))
+        if lit != syms[base]:
+            bad.append(f"S0 {stub}: x1 is loaded with {lit:#x}, not {base} = {syms[base]:#x}")
+        # Nothing jumps into the middle of those instructions.
+        lo, hi = code[first][0], code[sp[0]][0]
+        for at, t in code:
+            m = re.search(r"#(0x[0-9a-f]+)$", t) if t.split()[0] in ("b", "cbz", "cbnz", "tbz", "tbnz") or t.startswith("b.") else None
+            if m and lo < int(m.group(1), 16) <= hi:
+                bad.append(f"S0 {stub}: {at:#x} `{t}` jumps past the load of {base}")
+        used += [at for at, _ in code[first:sp[0] + 1]]
+    return bad, used
+
+
 def checked_range(syms):
     """The instructions the proof covers: run_user .. back_to_core's ret,
     plus the vector table's first word of each entry."""
@@ -457,6 +534,8 @@ def main():
         return fetch
 
     failed, _ = prove(syms, fetcher())
+    bad, s0 = stacks(syms, read)
+    failed += bad
     if failed:
         print("asm proof FAILED:")
         for f in failed:
@@ -465,6 +544,8 @@ def main():
     n = checked_range(syms)
     print(f"asm proof: run_user, trap save, back_to_core and 16 vectors proved "
           f"({len(n)} instructions, E1-E3, X1-X3)")
+    print(f"asm proof: every core starts on a stack pointer that is a multiple of 16 "
+          f"(S0: __stack_top = {syms['__stack_top']:#x}, SEC_STACKS = {syms['SEC_STACKS']:#x})")
     if not mutants:
         return
     survived = []
@@ -479,6 +560,16 @@ def main():
         if not f:
             survived.append(f"{a:#x}: {decode(word, a)[0]}")
     print(f"asm mutants: {len(n) - len(survived)} of {len(n)} single-instruction nops rejected")
+    # S0: each of the two addresses moved 8 bytes, and each instruction it
+    # rests on replaced by a nop, must be noticed.
+    for name in ("__stack_top", "SEC_STACKS"):
+        if not stacks({**syms, name: syms[name] + 8}, read)[0]:
+            survived.append(f"S0: {name} moved 8 bytes")
+    for a in s0:
+        if not stacks(syms, read, a)[0]:
+            survived.append(f"S0: {a:#x} as a nop")
+    print(f"asm mutants: S0, 2 addresses moved and {len(s0)} instructions as nops, "
+          f"{'all rejected' if not any(x.startswith('S0') for x in survived) else 'NOT all rejected'}")
     if survived:
         print("not rejected:", *survived, sep="\n  ")
         sys.exit(1)
