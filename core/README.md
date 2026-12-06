@@ -887,6 +887,26 @@ Each process has as much memory as it asks for, in units of 64 MiB, up to
   Programs larger than 64 MiB are not supported (the program must fit the
   first unit, and image slots are 4 MiB).
 
+## Crash-loop backoff (`guest/backoff.sh`)
+
+A process that crashes at start would otherwise be restarted as fast as the
+core can wipe and load it, spending the machine on a program that cannot
+run. So the core counts quick crashes: a run that ends (fault, panic, hang,
+heap) within 2 s of its start.
+
+* The first three quick crashes in a row restart at once, as before. After
+  that the core waits before each restart, 1 s doubling to 60 s, and says so:
+  `crash loop (4 quick crashes in a row): restart #4 in 1000 ms`.
+* While it waits the process holds nothing: its memory is wiped and back in
+  the chunk table and its heap share is free; the other processes run on.
+* A run that lasts 2 s or more starts the count again. A new program from a
+  control task does too.
+* `backoff=off` on a process's command line restarts it at once, always (the
+  fuzz build sets this for every process).
+* `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
+  a `backoff=off` process restarts at once hundreds of times, and that a
+  process crashing after 2.5 s never waits.
+
 ## Wall-clock time (`guest/clock.sh`)
 
 QEMU's `-M virt` has a PL031 real-time clock at `0x0901_0000`, set from the

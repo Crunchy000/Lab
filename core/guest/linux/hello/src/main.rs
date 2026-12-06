@@ -3,6 +3,20 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// `crash NAME MS`: say when this run started (CLOCK_MONOTONIC, which
+/// counts from the machine's boot, not the process's), run for MS
+/// milliseconds, then panic, so the core restarts it.
+fn crash_probe() -> ! {
+    let a: Vec<String> = std::env::args().collect();
+    let name = a.get(2).cloned().unwrap_or_default();
+    let ms: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    println!("crash-probe {name}: start {}", ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000);
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    panic!("crash-probe {name}: crashing on purpose");
+}
+
 /// Wall-clock time: CLOCK_REALTIME (through `SystemTime`), gettimeofday
 /// and CLOCK_MONOTONIC, which must still count from boot.
 fn clock_probe() -> ! {
@@ -29,6 +43,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("memprobe") {
         mem_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("crash") {
+        crash_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("clock") {
         clock_probe();
