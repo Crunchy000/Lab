@@ -721,6 +721,36 @@ fn check_slots(nproc: usize) {
     }
 }
 
+/// Stop the boot if a tenant number is not what the operator wrote.
+///
+/// A tenant is the boundary for secrets (`/secrets/<tenant>/`), for the
+/// tenant-wide caps and for whom a control task may load a program into, and
+/// a process with no `tenant=` is a tenant of its own, numbered as the
+/// process. So two command lines can put a process in a tenant without
+/// either saying so: a `tenant=` that is not a number from 0 to 255 (it
+/// would mean the process's own number), and a process with no `tenant=`
+/// whose number another process names (the two would be one tenant).
+fn check_tenants(nproc: usize) {
+    for k in 0..nproc {
+        if let Some(w) = cmd_word(k, "tenant=") {
+            if w.parse::<u8>().is_err() {
+                fatal(&format!("process {k}: tenant={w} is not a number from 0 to 255"));
+            }
+        }
+    }
+    for k in 0..nproc {
+        if cmd_word(k, "tenant=").is_some() {
+            continue;
+        }
+        let named_by = (0..nproc).find(|&j| cmd_word(j, "tenant=").is_some() && tenant_of(j) as usize == k);
+        if let Some(j) = named_by {
+            fatal(&format!(
+                "process {k} names no tenant, so it is tenant {k}, and process {j} says tenant={k}: they would be one tenant without process {k}'s command line saying so (give it a tenant= of its own)"
+            ));
+        }
+    }
+}
+
 /// Process `k`'s staged command line: text up to the first NUL, at most
 /// `CMDLINE_MAX` bytes (its whole slot).
 fn cmd_text(k: usize) -> Option<&'static str> {
@@ -771,7 +801,8 @@ fn disk_cap(k: usize) -> u64 {
     }
 }
 
-/// Process `k`'s tenant: `tenant=T` on its command line, else its own number.
+/// Process `k`'s tenant: `tenant=T` on its command line, else its own number
+/// (which no other process names: `check_tenants`).
 fn tenant_of(k: usize) -> u8 {
     cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8)
 }
@@ -971,6 +1002,12 @@ fn parse_image(k: usize) -> Result<Image, String> {
             Err(why) => return Err(bad(&format!("bundle refused: {why:?}"))),
         }
     } else {
+        // A core with a release key runs at boot only what that key signed.
+        // A plain program in a slot is refused like a bundle with a bad
+        // signature: started, it would run without any signature at all.
+        if RELEASE_KEY.is_some() {
+            return Err(bad("refused: not a signed bundle, and this core starts only what its release key signed"));
+        }
         (slot, None)
     };
     image_from(img, grant).map_err(|why| bad(&why))
@@ -2441,6 +2478,7 @@ extern "C" fn guest_main() -> ! {
     }
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     check_slots(nproc);
+    check_tenants(nproc);
     for k in 0..MAX_PROCS {
         if let (Some(w), None) = (cmd_word(k, "slot="), slot_of(k)) {
             fatal(&format!("process {k}: slot={w} is not OFF+SIZE in whole MiB inside the {} MiB image area", APP_IMAGE_MAX >> 20));

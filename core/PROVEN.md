@@ -466,9 +466,14 @@ tested (the RFC's own vectors and an independent implementation), not
 proven, and one stated assumption links the two. Which container is a
 control task, and its tenant, come from the machine's configuration. The
 proof is about bundles: that a core with a release key starts nothing else
-is a matter for the boot code and its test (`guest/bundle.sh`), and at this
-commit such a core still starts a plain, unsigned program image if one is
-staged instead of a bundle.
+is the boot code's doing and is tested, not proven (`guest/bundle.sh`: a
+plain, unsigned program image staged in place of a bundle is refused, alone
+or beside a good bundle). After boot the core checks no signatures: a
+tenant's control task, itself started from a signed bundle on such a core,
+checks its tenant's updates with the tenant's own key. A process's tenant
+is what its command line says; the boot stops rather than put a process in
+a tenant its command line does not name (`guest/secrets.sh`), but the
+command lines themselves are not signed.
 
 ## 11. Devices are not trusted
 

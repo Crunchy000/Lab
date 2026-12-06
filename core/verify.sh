@@ -56,7 +56,10 @@ guest/persist.sh
 echo '== per-tenant caps: two processes of one tenant share its sockets, disk and heap =='
 guest/tenants.sh
 
-echo '== one container cannot stop the machine: unknown system calls, a volume sync, a volume reload, LOAD =='
+echo '== environment files and tenant secrets; tenant numbers nobody wrote stop the boot =='
+guest/secrets.sh
+
+echo '== one container cannot stop the machine: unknown system calls, a volume sync or reload, LOAD, a scratch disk =='
 guest/hostile.sh
 
 echo '== UDP through the verified UDP/IP layer, two processes =='
@@ -68,7 +71,7 @@ guest/uring.sh
 echo '== HTTP/3 (quinn + h3) at EL0 over the UDP rings =='
 guest/h3.sh
 
-echo '== signed task bundles: only what the release key signed boots =='
+echo '== signed task bundles: only what the release key signed boots, and nothing unsigned =='
 guest/bundle.sh
 
 echo '== per-tenant control: a control task loads only its tenant-signed updates, only into its own tenant =='

@@ -169,7 +169,9 @@ run reload-again "vol=8192 hostile fsync 3145728" "" "hostile fsync: /data/fill0
   -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
 echo "ok    reload: a saved /data too large for the share at the next start is left alone (no /data, sync is EIO) and is back when the share can hold it"
 
-run load "hostile load 3 3145728 role=control tenant=1" "hostile idle tenant=1" "hostile load: done, LOAD returned -1, errno 12"
+# (Tenant 5: a number no process here has by default. The web server and its
+# netd name no tenant, so they are tenants 0 and 1.)
+run load "hostile load 3 3145728 role=control tenant=5" "hostile idle tenant=5" "hostile load: done, LOAD returned -1, errno 12"
 echo "ok    load: a control task with a full heap share gets ENOMEM for a 3 MiB program"
 # Process 2's window is 128 MiB from 0x48000000; its scratch region is the
 # top 32 MiB, from 0x4e000000.
