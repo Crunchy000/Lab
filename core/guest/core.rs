@@ -2813,11 +2813,13 @@ fn run(c: usize) -> ! {
             // Nothing to run: let the network move (the calls waiting on it
             // are not being retried), and look again at once if it did.
             let busy = match g.net.as_mut() {
-                Some(n) => rt::as_core(|| n.poll()),
+                Some(n) => rt::as_core(|| n.poll()) | n.take_moved(),
                 None => false,
             };
             if busy {
                 g.progress = g.progress.wrapping_add(1);
+                // The thread that last found nothing may find something now.
+                yielded = None;
                 continue;
             }
             g.unlocked(|| {
@@ -2829,8 +2831,13 @@ fn run(c: usize) -> ! {
         if yielded == Some(i) {
             // It would block and nothing else here can run: sleep until
             // another core makes progress (or a short nap ends), then retry.
+            // The nap's own interrupt is acknowledged here, or the thread
+            // would be interrupted the moment it is entered.
             yielded = None;
-            g.unlocked(|| nap(c));
+            g.unlocked(|| {
+                nap(c);
+                irq_drain();
+            });
             continue;
         }
         yielded = None;
@@ -2972,7 +2979,12 @@ fn run(c: usize) -> ! {
             cur = after;
             continue;
         }
-        if !matches!(next, TNext::Retry) {
+        // A call polls the network on its way in. If that moved anything (a
+        // frame handed to a TCP server, a datagram queued for a process),
+        // the threads parked until something changes have work, whatever
+        // this call itself returned.
+        let moved = core.net.as_mut().is_some_and(|n| n.take_moved());
+        if moved || !matches!(next, TNext::Retry) {
             core.progress = core.progress.wrapping_add(1);
             wake_others(c);
         }
@@ -2994,13 +3006,16 @@ fn run(c: usize) -> ! {
                 *e = e.wrapping_sub(4);
                 core.threads.park(i, c);
                 let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline());
-                let progress = core.progress;
+                // Parked until the progress count moves. If the network
+                // moved during this very call, the count it parks on is the
+                // one before: it is tried once more, after the others.
+                let progress = if moved { core.progress.wrapping_sub(1) } else { core.progress };
                 if let Some(t) = core.tinfo.get_mut(i) {
                     t.retry_gen = progress;
                     t.retry_at = arch::now_us().saturating_add(RECHECK_US).min(hint);
                 }
                 cur = after;
-                yielded = Some(i);
+                yielded = if moved { None } else { Some(i) };
             }
             TNext::Block => cur = after,
             TNext::ExitThread(code) => {
