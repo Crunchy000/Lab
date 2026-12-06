@@ -7,6 +7,8 @@ under QEMU and checked from the host; "trusted" means assumed.
 
 The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md)
 (generated from `assurance.toml`; update it in the PR that changes a claim).
+The design properties behind the proven claims, in plain words:
+[PROVEN.md](PROVEN.md).
 
 ## Proven (Verus, `./verify.sh --verify`)
 
@@ -98,10 +100,13 @@ and reads which source line it came from. Each one must be:
 
 | Class | Count | Why it cannot fire |
 |---|---|---|
-| verified | 326 (361 with a release key: the bundle check, SHA-256 and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
-| library | 71 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
-| heap | 122 | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
+| verified | 374 (386 with a release key: the bundle check and LMS) | inside code Verus verified (`src/*.rs`, not `external_body`): Verus proved, for every input meeting the function's `requires`, that the index is in bounds, the sum does not overflow, the `unwrap` is of a `Some` |
+| library | 84 | inside the standard library's own `BTreeMap`, `VecDeque` and `format!` internals, guarding the library's own invariants (trusted, like the rest of `core`/`alloc`) |
+| heap | 154 (153 with a release key) | allocation failure: reached only if one call allocates more than a reserve segment beyond its container's share (**The heap**, below) |
 | open | **0** | anything else; one open site fails the check |
+
+(Counts as of #82; the script prints the current ones, and only the zero is
+enforced.)
 
 The boot-time stops (a bad image, a failed self-test, page tables not
 where the proofs need them) go through one function, `fatal`, and the script
