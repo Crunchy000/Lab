@@ -1024,6 +1024,26 @@ with the same envelope it booted with: its region, its ports (a signed
 manifest's stay), its heap share. A later crash reloads the new program.
 Creating tenants and changing envelopes stays at boot (signed bundles, above).
 
+### Deploy rollback
+
+A program that came by LOAD is on trial. The core does not overwrite the
+running program: the new one goes beside it in the target's image slot (the
+slot is 4 MiB; a program is typically well under 1 MiB), and the old one
+stays there. If the new program ends (panic, fault, hang) within 10 s of its
+start three times in a row, the core puts the previous program back on its
+own, says so on the console and in the process's log
+(`rolled back to the previous program`), and the process keeps its envelope.
+A run that lasts 10 s ends the trial. One step back only: the bad program
+is gone, and the next LOAD replaces what was kept.
+
+If the slot has no room for both programs the update still loads, without a
+rollback copy, and the core says so. A tenant can always go back by hand by
+signing the old program as a new version.
+
+`control.sh` loads a correctly signed program that panics at start: it runs
+three times, the core rolls back, the old version ticks on, the other
+tenant's process is never disturbed, and a later good update loads.
+
 ### Per-tenant logs
 
 Everything a process writes to stdout and stderr still goes to the machine's
