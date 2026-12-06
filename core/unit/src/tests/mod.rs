@@ -11,3 +11,4 @@ mod policy;
 mod slots;
 mod tasks;
 mod threads;
+mod vmem;
