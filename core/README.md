@@ -853,6 +853,13 @@ pool. `ring` has some C and assembly, built with clang
   tenants never share one (`lemma_secrets_apart`), with three planted bugs.
   A tenant's own files are still plain files to it: a secret is as safe as
   the tenant's process.
+* **Tenant numbers.** A process's tenant is the `tenant=T` on its command
+  line, a number from 0 to 255. A process that names none is a tenant of
+  its own, numbered as the process (process 3 is tenant 3). The machine
+  does not start if another process names that number, or if a `tenant=`
+  is not a number in range: in both cases a process would share a tenant's
+  secrets, caps and control task without its own command line saying so.
+  To put two processes in one tenant, write the same `tenant=T` on both.
 * **Command lines** are read up to their whole 4 KiB slot (512 bytes before).
 * **Not done.** Secrets are fixed when the base image is staged at boot
   (no rotation while running), and are not encrypted at rest in the image.

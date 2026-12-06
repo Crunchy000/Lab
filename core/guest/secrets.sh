@@ -6,6 +6,11 @@
 # other tenant's and lists /secrets. A third process, C (tenant 1), names
 # tenant 2's environment file and must start without it. A fourth, D, loads a
 # 200 KiB environment (under the 256 KiB limit) and E one over it.
+#
+# Then two boots that must not start, because a process would be in a tenant
+# nobody wrote on its command line (and would read that tenant's secrets): a
+# process with no tenant=, whose tenant is its own number, beside a process
+# that names that number; and a tenant= that is not a number from 0 to 255.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -73,3 +78,33 @@ need("one-s3cret" not in "\n".join(l for l in text.splitlines() if l.startswith(
      "the core never logs a value")
 PY
 echo "ok    environment variables and per-tenant secrets"
+
+unstarted() { # what, the core's reason, process 0's command line, process 1's
+  printf '%s\0' "$3" > "$tmp/t0"
+  printf '%s\0' "$4" > "$tmp/t1"
+  timeout 60 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+    -nodefaults -no-reboot -serial "file:$tmp/t.log" -semihosting-config enable=on,target=native \
+    -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+    -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+    -device "loader,file=$tmp/t0,addr=0x46ff0000,force-raw=on" \
+    -device "loader,file=$tmp/t1,addr=0x46ff1000,force-raw=on" \
+    -global virtio-mmio.force-legacy=false \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+  if grep -aq "secrets-probe" "$tmp/t.log"; then
+    grep -a "secrets-probe\|^FAIL" "$tmp/t.log"
+    echo "FAIL  $1: the machine started"
+    exit 1
+  fi
+  grep -aqF "FAIL  core: $2" "$tmp/t.log" || { cat "$tmp/t.log"; echo "FAIL  $1: the core did not stop with: $2"; exit 1; }
+  echo "ok    $1: the machine does not start"
+}
+# B is process 1 and names no tenant, so it would be tenant 1: A's tenant.
+unstarted "a process with no tenant=, whose number another process names" \
+  "process 1 names no tenant, so it is tenant 1, and process 0 says tenant=1" \
+  "hello secrets A 1 2 tenant=1 env=/secrets/1/env" "image=0 hello secrets B 1 2 env=/secrets/1/env"
+# 256 is not a tenant number. Read as "no tenant=", it would make B tenant 1 again.
+unstarted "a tenant= that is not a number from 0 to 255" \
+  "process 1: tenant=256 is not a number from 0 to 255" \
+  "hello secrets A 1 2 tenant=1 env=/secrets/1/env" "image=0 hello secrets B 1 2 tenant=256 env=/secrets/1/env"
+echo "ok    no process is in a tenant its command line does not name"

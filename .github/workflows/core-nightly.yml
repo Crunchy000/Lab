@@ -184,7 +184,7 @@ jobs:
       - name: CLOCK_REALTIME and gettimeofday read the real-time clock; CLOCK_MONOTONIC counts from boot
         if: ${{ !cancelled() }}
         run: guest/clock.sh
-      - name: Environment files load; a tenant sees only its own secrets
+      - name: Environment files load; a tenant sees only its own secrets; tenant numbers nobody wrote stop the boot
         if: ${{ !cancelled() }}
         run: guest/secrets.sh
       - name: 300 connections at once on one process
