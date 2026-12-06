@@ -116,7 +116,7 @@ mod fuzz;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
@@ -175,7 +175,7 @@ struct CpuCap {
     tenant: u8,
     /// µs of CPU per window.
     budget_us: u64,
-    /// Used in window `Core::cpu_win`.
+    /// Used in window `Sched::cpu_win`.
     used_us: u64,
     /// Windows in which it ran out.
     throttled: u64,
@@ -716,58 +716,11 @@ fn gic_clear(irq: usize) {
     gic::clear(irq);
 }
 
-/// Something changed in the shared state (`progress` moved): wake the
-/// napping cores that now have a thread to run, not all of them. A thread
-/// that is ready to run (a new one, one a futex or a timeout woke, one that
-/// was preempted) wakes the core it last ran on if that one naps, or else
-/// another napping core, which takes it over from the busy one. A thread
-/// parked until something changes wakes the core it last ran on if that one
-/// naps; a core that is awake looks at its own threads again in its next
-/// turn. So a request on a machine of several cores no longer wakes every
-/// sleeping core, each to take the lock and find nothing, and a process
-/// stays on its core. No wake-up is lost: a core counts as napping before
-/// it lets the lock go (`sleep`), and one that has not yet let it go sees
-/// the change in its own `pick`.
-fn wake_some(core: &Core, c: usize) {
-    let ncores = core.ncores.min(arch::MAX_CORES);
-    let mut asleep = 0u32;
-    for (j, n) in NAPPING.iter().enumerate().take(ncores) {
-        if j != c && n.load(Ordering::SeqCst) {
-            asleep |= 1 << j; // j < MAX_CORES = 8
-        }
-    }
-    if asleep == 0 {
-        return;
-    }
-    let mut wake = 0u32;
-    let mut more = 0usize;
-    let n = core.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
-    for i in 0..n {
-        let Some(th) = core.threads.get(i) else { continue };
-        if !matches!(th.st, threads::St::Ready) || core.cpu_spent(th.owner as usize) {
-            continue;
-        }
-        let Some(t) = core.tinfo.get(i) else { continue };
-        let own = 1u32 << (t.last_core % arch::MAX_CORES);
-        if t.retry_gen == u64::MAX {
-            if asleep & own != 0 && wake & own == 0 {
-                wake |= own;
-            } else {
-                more = more.saturating_add(1);
-            }
-        } else if t.retry_gen != core.progress {
-            wake |= own & asleep;
-        }
-    }
-    let mut spare = asleep & !wake;
-    while more > 0 && spare != 0 {
-        let low = spare & spare.wrapping_neg();
-        wake |= low;
-        spare &= !low;
-        more -= 1;
-    }
-    if wake != 0 {
-        gic::sgi(wake, WAKE_SGI);
+/// Wake the cores in `mask` (bit `j`: core `j`) from their naps: one GIC
+/// write, sent once `SCHED` is let go (`Sched::wake_mask` chose them).
+fn send_wake(mask: u32) {
+    if mask != 0 {
+        gic::sgi(mask, WAKE_SGI);
     }
 }
 
@@ -1639,8 +1592,6 @@ struct Process {
     trial_crashes: u32,
     /// Rollbacks since boot.
     rollbacks: u64,
-    /// CPU time at EL0 since boot, over all its runs (µs).
-    cpu_total_us: u64,
     /// When its current run started (µs since boot; 0: a new image, so the
     /// next end does not count as a quick crash).
     run_start: u64,
@@ -1655,7 +1606,8 @@ struct Process {
     fz: fuzz::ProcFuzz,
 }
 
-/// Everything the cores share. Held only under `BKL`.
+/// Everything the cores share but the scheduler's own state (`Sched`).
+/// Held only under `BKL`.
 struct Core {
     /// The network stack on the device, if QEMU gave us one.
     net: Option<netstack::NetStack>,
@@ -1663,21 +1615,9 @@ struct Core {
     /// Verified: which process owns which 2 MiB of memory; a chunk is handed
     /// over only once wiped.
     chunks: chunks::ChunkTable,
-    /// Verified: every thread's state and core; one thread per core, placed
-    /// only on a core holding its task's page tables, futex wakes only within a container.
-    threads: threads::ThreadTable,
-    tinfo: Vec<Tinfo>,
     /// Verified, fixed at boot: each process's tenant, role and image slot;
     /// the gate for LOAD (`envelope::Envelopes::may_load`).
     env: envelope::Envelopes,
-    /// Progress count: moves whenever a call finishes or the network does
-    /// something, so a thread whose call would block is only tried again
-    /// once something has happened that could unblock it.
-    progress: u64,
-    /// The tenants with a `tenant_cpu=` cap, and the window their `used_us`
-    /// counts (`now / CPU_WINDOW_US`).
-    cpu_caps: Vec<CpuCap>,
-    cpu_win: u64,
     /// The GIC's number for the network card's interrupt line (`None`: no
     /// card, or a number this GIC does not have; idle cores then look at
     /// the card on a short timer, `NAP_US`).
@@ -1685,16 +1625,331 @@ struct Core {
     /// The idle core that has asked the network card for an interrupt and
     /// sleeps until it comes, if any: one at a time (`sleep`).
     watcher: Option<usize>,
-    /// How many cores run (0 to this, minus one).
-    ncores: usize,
 }
 
-/// The one lock over the shared state (the device, the network stack, the
-/// filesystem, the process records). `Core` can only be reached through the
-/// guard `BKL.lock()` returns, so a core holds the lock whenever it touches
-/// shared state, and (`Guard::unlocked`) never while its process runs at EL0:
-/// the compiler enforces both.
+/// The lock over the shared state (the device, the network stack, the
+/// filesystem, the process records): a core holds it for a system call, for
+/// starting and ending containers, and to look at the network when it has
+/// nothing to run. `Core` can only be reached through the guard `BKL.lock()`
+/// returns, so a core holds the lock whenever it touches shared state, and
+/// never while its process runs at EL0: the compiler enforces both.
 static BKL: rt::Locked<Core> = rt::Locked::new();
+
+/// `BKL`, taken by the scheduler (`shared`). When the section ends it says
+/// whether the loop has lifecycle work (`CHORES`), so no section can leave
+/// that out of date.
+struct Shared(rt::Guard<'static, Core>);
+
+impl core::ops::Deref for Shared {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Shared {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.0
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.0.note_chores();
+    }
+}
+
+fn shared() -> Option<Shared> {
+    BKL.lock().map(Shared)
+}
+
+/// The scheduler's state: the verified thread table, each thread's timing,
+/// and the tenants' CPU caps. It has its own lock, `SCHED`, so a core
+/// chooses, enters, parks and preempts threads without waiting for a system
+/// call on another core, and a call that returns goes straight back to its
+/// thread (`run`). Lock order: `BKL`, then `SCHED`. A core that holds
+/// `SCHED` never waits for `BKL`, and code under `BKL` takes `SCHED` for a few
+/// lines at a time: no `Core` method holds it while it calls another.
+struct Sched {
+    /// Verified: every thread's state and core; one thread per core, placed
+    /// only on a core holding its task's page tables, futex wakes only within a container.
+    threads: threads::ThreadTable,
+    tinfo: Vec<Tinfo>,
+    /// The tenants with a `tenant_cpu=` cap, and the window their `used_us`
+    /// counts (`now / CPU_WINDOW_US`).
+    cpu_caps: Vec<CpuCap>,
+    cpu_win: u64,
+    /// Each process's tenant and its name in the log, fixed at boot.
+    tenant: Vec<u8>,
+    tags: Vec<String>,
+}
+
+static SCHED: rt::Locked<Sched> = rt::Locked::new();
+
+/// Progress count: moves whenever a call finishes or the network does
+/// something, so a thread whose call would block is only tried again once
+/// something has happened that could unblock it. It moves under `BKL`, in
+/// the same section as the change it counts, and a call that would block
+/// reads it in its own section, so the count a thread parks on never
+/// already includes the change it waits for.
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// How many cores run (0 to this, minus one). Set once at boot.
+static NCORES: AtomicUsize = AtomicUsize::new(1);
+
+/// Each process's CPU time at EL0 (µs): in its current run (what
+/// CLOCK_PROCESS_CPUTIME_ID reads), and since boot. Counted by the
+/// scheduler under `SCHED`, read under `BKL`.
+static PROC_CPU: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+static PROC_CPU_TOTAL: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+
+/// Process `k` starts a new run (or has none): its CPU clock is 0 again.
+fn new_run(k: usize) {
+    if let Some(a) = PROC_CPU.get(k) {
+        a.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Some container waits for the scheduler's lifecycle work (`Core::chores`):
+/// a restart after its backoff, its heap reserve, or a connection (a
+/// lambda). Set at the end of every section under `BKL` (`Shared`), read
+/// without it: a core takes `BKL` at the top of its loop only for such work.
+static CHORES: AtomicBool = AtomicBool::new(true);
+
+/// Never: the scheduler's state is set before any core runs `run`.
+fn halt() -> ! {
+    loop {
+        unsafe { core::arch::asm!("wfi") };
+    }
+}
+
+impl Sched {
+    /// Thread `i`'s container (`None`: `i` is not a thread slot).
+    fn owner(&self, i: usize) -> Option<usize> {
+        self.threads.get(i).map(|t| t.owner as usize)
+    }
+
+    /// Is thread `i` running on core `c` (and not dying there)?
+    fn runs_on(&self, i: usize, c: usize) -> bool {
+        self.threads.get(i).is_some_and(|t| matches!(t.st, threads::St::Running(x) if x == c))
+    }
+
+    /// The thread slots in use. Process k's threads are only ever in slots
+    /// [k * PER_PROC, (k + 1) * PER_PROC) (`spawn_in`), so the slots past
+    /// the last process are never used: no need to look at them.
+    fn slots(&self) -> usize {
+        self.tenant.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS)
+    }
+
+    /// The first thread core `c` may run at time `now`, looking from slot
+    /// `from` round-robin: a ready one, or a waiting one whose time is up
+    /// (made ready here, with its timeout result).
+    fn pick(&mut self, c: usize, from: usize, now: u64) -> Option<usize> {
+        self.cpu_window(now);
+        let n = self.slots();
+        if n == 0 {
+            return None;
+        }
+        let progress = PROGRESS.load(Ordering::SeqCst);
+        // A thread that last ran on this core comes first; one that last ran
+        // on another is taken only when none here can run (the first such,
+        // in the same round-robin order). So a process stays on its core
+        // while that core has time for it, and a busy core's other threads
+        // still run on an idle one.
+        let mut other = None;
+        for j in 0..n {
+            let i = (from % n + j) % n;
+            let Some(th) = self.threads.get(i) else { continue };
+            let k = th.owner as usize;
+            if self.cpu_spent(k) {
+                continue; // its tenant has used this window's CPU
+            }
+            let Some(t) = self.tinfo.get(i) else { continue };
+            let can = match th.st {
+                threads::St::Ready if t.retry_gen == progress && now < t.retry_at => false,
+                threads::St::Ready => true,
+                threads::St::Waiting(_) => t.deadline <= now,
+                _ => false,
+            };
+            if !can {
+                continue;
+            }
+            if t.last_core != c {
+                other = other.or(Some(i));
+                continue;
+            }
+            if self.take(i) {
+                return Some(i);
+            }
+        }
+        other.filter(|&i| self.take(i))
+    }
+
+    /// Make thread `i`, which `pick` found able to run, ready: a waiting
+    /// one whose deadline passed times out (a sleep with success, anything
+    /// else with ETIMEDOUT). False if the table refuses.
+    fn take(&mut self, i: usize) -> bool {
+        let Some(th) = self.threads.get(i) else { return false };
+        if !matches!(th.st, threads::St::Waiting(_)) {
+            return true;
+        }
+        let sleeping = self.tinfo.get(i).is_some_and(|t| t.sleeping);
+        if !self.threads.timeout(i) {
+            return false;
+        }
+        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
+        true
+    }
+
+    /// Thread `i` of container `k`, whose call just returned on core `c`
+    /// and which is still running there, goes on: `pick`, looking from `i`
+    /// once `i` was parked, would choose it first (it is ready and last ran
+    /// here), unless its tenant has used this window's CPU. So it is not
+    /// parked, chosen and placed again.
+    fn goes_on(&mut self, i: usize, c: usize, k: usize, now: u64) -> bool {
+        self.cpu_window(now);
+        self.runs_on(i, c) && !self.cpu_spent(k)
+    }
+
+    /// When the next thing `pick` could choose is due, if nothing happens
+    /// first: a waiting thread's timeout, a parked call's recheck, a new
+    /// CPU window for a tenant that used its share. (A container's restart
+    /// after its backoff, or one waiting for its heap reserve, is
+    /// `Core::due_procs`.) Everything else that makes work is an event
+    /// that wakes a sleeping core: another core's progress (`wake_mask`) or
+    /// the network card's interrupt (`sleep`).
+    fn next_due(&self, c: usize, now: u64) -> u64 {
+        let mut due = u64::MAX;
+        let progress = PROGRESS.load(Ordering::SeqCst);
+        for i in 0..self.slots() {
+            let Some(th) = self.threads.get(i) else { continue };
+            if self.cpu_spent(th.owner as usize) {
+                continue; // the next window covers it
+            }
+            let Some(t) = self.tinfo.get(i) else { continue };
+            // A timeout or a recheck is this core's only for the threads
+            // that last ran here. One whose core is busy waits for that
+            // core's next turn, a tick at most, unless a core that wakes
+            // for something else takes it first (it then moves there).
+            // Waking every sleeping core for it too cost 2 to 10% of the
+            // requests a second on four cores.
+            let mine = t.last_core == c;
+            match th.st {
+                threads::St::Ready if t.retry_gen == progress => {
+                    if mine {
+                        due = due.min(t.retry_at);
+                    }
+                }
+                threads::St::Ready => return now,
+                threads::St::Waiting(_) if mine => due = due.min(t.deadline),
+                _ => {}
+            }
+        }
+        if self.cpu_caps.iter().any(|cap| cap.used_us >= cap.budget_us) {
+            due = due.min((now / CPU_WINDOW_US).saturating_add(1).saturating_mul(CPU_WINDOW_US));
+        }
+        due
+    }
+
+    /// Something changed in the shared state (`PROGRESS` moved): the
+    /// napping cores that now have a thread to run, not all of them. A
+    /// thread that is ready to run (a new one, one a futex or a timeout
+    /// woke, one that was preempted) wakes the core it last ran on if that
+    /// one naps, or else another napping core, which takes it over from the
+    /// busy one. A thread parked until something changes wakes the core it
+    /// last ran on if that one naps; a core that is awake looks at its own
+    /// threads again in its next turn. So a request on a machine of several
+    /// cores no longer wakes every sleeping core, each to take a lock and
+    /// find nothing, and a process stays on its core. No wake-up is lost: a
+    /// core counts as napping before it looks for work for the last time
+    /// (`sleep`, `nap_short`), and the count moved before this looks at who
+    /// naps.
+    fn wake_mask(&self, c: usize) -> u32 {
+        let ncores = NCORES.load(Ordering::Relaxed).min(arch::MAX_CORES);
+        let mut asleep = 0u32;
+        for (j, n) in NAPPING.iter().enumerate().take(ncores) {
+            if j != c && n.load(Ordering::SeqCst) {
+                asleep |= 1 << j; // j < MAX_CORES = 8
+            }
+        }
+        if asleep == 0 {
+            return 0;
+        }
+        let progress = PROGRESS.load(Ordering::SeqCst);
+        let mut wake = 0u32;
+        let mut more = 0usize;
+        for i in 0..self.slots() {
+            let Some(th) = self.threads.get(i) else { continue };
+            if !matches!(th.st, threads::St::Ready) || self.cpu_spent(th.owner as usize) {
+                continue;
+            }
+            let Some(t) = self.tinfo.get(i) else { continue };
+            let own = 1u32 << (t.last_core % arch::MAX_CORES);
+            if t.retry_gen == u64::MAX {
+                if asleep & own != 0 && wake & own == 0 {
+                    wake |= own;
+                } else {
+                    more = more.saturating_add(1);
+                }
+            } else if t.retry_gen != progress {
+                wake |= own & asleep;
+            }
+        }
+        let mut spare = asleep & !wake;
+        while more > 0 && spare != 0 {
+            let low = spare & spare.wrapping_neg();
+            wake |= low;
+            spare &= !low;
+            more -= 1;
+        }
+        wake
+    }
+
+    /// Start a new CPU window if `now` is in one: every tenant's count
+    /// starts again.
+    fn cpu_window(&mut self, now: u64) {
+        let w = now / CPU_WINDOW_US;
+        if w != self.cpu_win {
+            self.cpu_win = w;
+            for cap in self.cpu_caps.iter_mut() {
+                cap.used_us = 0;
+            }
+        }
+    }
+
+    /// Has process `k`'s tenant used all its CPU for this window?
+    fn cpu_spent(&self, k: usize) -> bool {
+        let Some(&t) = self.tenant.get(k) else { return false };
+        self.cpu_caps.iter().any(|cap| cap.tenant == t && cap.used_us >= cap.budget_us)
+    }
+
+    /// Process `k` ran for `us` at EL0 (ending at `now`): count it for the
+    /// process and against its tenant's cap.
+    fn cpu_charge(&mut self, k: usize, us: u64, now: u64) {
+        self.cpu_window(now);
+        let Some(&t) = self.tenant.get(k) else { return };
+        if let Some(a) = PROC_CPU.get(k) {
+            a.fetch_add(us, Ordering::Relaxed);
+        }
+        if let Some(a) = PROC_CPU_TOTAL.get(k) {
+            a.fetch_add(us, Ordering::Relaxed);
+        }
+        for cap in self.cpu_caps.iter_mut().filter(|cap| cap.tenant == t) {
+            let was = cap.used_us >= cap.budget_us;
+            cap.used_us = cap.used_us.saturating_add(us);
+            if !was && cap.used_us >= cap.budget_us {
+                if cap.throttled == 0 {
+                    println!(
+                        "core: tenant {t} used its tenant_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
+                        CPU_WINDOW_US / 1000,
+                        cap.budget_us / 1000
+                    );
+                }
+                cap.throttled = cap.throttled.saturating_add(1);
+            }
+        }
+    }
+}
 
 enum Next {
     Resume(u64),
@@ -1712,7 +1967,7 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool,
         nr::RECV | nr::SEND | nr::INFO if !sole => EFAULT,
         nr::WRITE => match sys::read_user(crate::cur_pm(), a[0], a[1].min(4096)) {
             Some(bytes) => {
-                bytes.iter().copied().for_each(arch::putc);
+                rt::console(|| bytes.iter().copied().for_each(arch::putc));
                 bytes.len() as u64
             }
             None => EFAULT,
@@ -1773,110 +2028,10 @@ impl Core {
         if apps.next().is_some() && apps.next().is_none() { String::from("app") } else { format!("app[{k}]") }
     }
 
-    /// Thread `i`'s container (`None`: `i` is not a thread slot).
-    fn owner(&self, i: usize) -> Option<usize> {
-        self.threads.get(i).map(|t| t.owner as usize)
-    }
-
-    /// The first thread core `c` may run at time `now`, looking from slot
-    /// `from` round-robin: a ready one, or a waiting one whose time is up
-    /// (made ready here, with its timeout result).
-    fn pick(&mut self, c: usize, from: usize, now: u64) -> Option<usize> {
-        self.cpu_window(now);
-        // Process k's threads are only ever in slots [k * PER_PROC,
-        // (k + 1) * PER_PROC) (`spawn_in`), so the slots past the last
-        // process are never used: no need to look at them on every call.
-        let n = self.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
-        if n == 0 {
-            return None;
-        }
-        // A thread that last ran on this core comes first; one that last ran
-        // on another is taken only when none here can run (the first such,
-        // in the same round-robin order). So a process stays on its core
-        // while that core has time for it, and a busy core's other threads
-        // still run on an idle one.
-        let mut other = None;
-        for j in 0..n {
-            let i = (from % n + j) % n;
-            let Some(th) = self.threads.get(i) else { continue };
-            let k = th.owner as usize;
-            if self.cpu_spent(k) {
-                continue; // its tenant has used this window's CPU
-            }
-            let Some(t) = self.tinfo.get(i) else { continue };
-            let can = match th.st {
-                threads::St::Ready if t.retry_gen == self.progress && now < t.retry_at => false,
-                threads::St::Ready => true,
-                threads::St::Waiting(_) => t.deadline <= now,
-                _ => false,
-            };
-            if !can {
-                continue;
-            }
-            if t.last_core != c {
-                other = other.or(Some(i));
-                continue;
-            }
-            if self.take(i) {
-                return Some(i);
-            }
-        }
-        other.filter(|&i| self.take(i))
-    }
-
-    /// Make thread `i`, which `pick` found able to run, ready: a waiting
-    /// one whose deadline passed times out (a sleep with success, anything
-    /// else with ETIMEDOUT). False if the table refuses.
-    fn take(&mut self, i: usize) -> bool {
-        let Some(th) = self.threads.get(i) else { return false };
-        if !matches!(th.st, threads::St::Waiting(_)) {
-            return true;
-        }
-        let sleeping = self.tinfo.get(i).is_some_and(|t| t.sleeping);
-        if !self.threads.timeout(i) {
-            return false;
-        }
-        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
-        true
-    }
-
-    /// When the next thing `pick` could choose is due, if nothing happens
-    /// first: a waiting thread's timeout, a parked call's recheck, a
-    /// container's restart after its backoff, a new CPU window for a tenant
-    /// that used its share, a container waiting for its heap reserve (looked
-    /// at again after `NAP_US`). Everything else that makes work is an
-    /// event that wakes a sleeping core: another core's progress
-    /// (`wake_some`) or the network card's interrupt (`sleep`).
-    fn next_due(&self, c: usize, now: u64) -> u64 {
+    /// When the next container's restart after its backoff is due, or a
+    /// look at one waiting for its heap reserve (after `NAP_US`).
+    fn due_procs(&self, now: u64) -> u64 {
         let mut due = u64::MAX;
-        let n = self.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
-        for i in 0..n {
-            let Some(th) = self.threads.get(i) else { continue };
-            if self.cpu_spent(th.owner as usize) {
-                continue; // the next window covers it
-            }
-            let Some(t) = self.tinfo.get(i) else { continue };
-            // A timeout or a recheck is this core's only for the threads
-            // that last ran here. One whose core is busy waits for that
-            // core's next turn, a tick at most, unless a core that wakes
-            // for something else takes it first (it then moves there).
-            // Waking every sleeping core for it too cost 2 to 10% of the
-            // requests a second on four cores.
-            let mine = t.last_core == c;
-            match th.st {
-                threads::St::Ready if t.retry_gen == self.progress => {
-                    if mine {
-                        due = due.min(t.retry_at);
-                    }
-                }
-                threads::St::Ready => return now,
-                threads::St::Waiting(_) if mine => due = due.min(t.deadline),
-                _ => {}
-            }
-        }
-        if self.cpu_caps.iter().any(|cap| cap.used_us >= cap.budget_us) {
-            due = due.min((now / CPU_WINDOW_US).saturating_add(1).saturating_mul(CPU_WINDOW_US));
-        }
         for p in self.procs.iter() {
             if let Some(t) = p.retry_at {
                 due = due.min(t);
@@ -1888,59 +2043,20 @@ impl Core {
         due
     }
 
-    /// Start a new CPU window if `now` is in one: every tenant's count
-    /// starts again.
-    fn cpu_window(&mut self, now: u64) {
-        let w = now / CPU_WINDOW_US;
-        if w != self.cpu_win {
-            self.cpu_win = w;
-            for cap in self.cpu_caps.iter_mut() {
-                cap.used_us = 0;
-            }
-        }
-    }
-
     /// Say how much CPU process `k` used, and how often its tenant ran out.
     fn cpu_report(&self, k: usize) {
         let Some(p) = self.procs.get(k) else { return };
-        let n = self.cpu_caps.iter().find(|cap| cap.tenant == p.tenant).map_or(0, |cap| cap.throttled);
-        println!("core: process {k} (tenant {}) used {} ms of CPU; its tenant ran out of CPU in {n} windows", p.tenant, p.cpu_total_us / 1000);
-    }
-
-    /// Has process `k`'s tenant used all its CPU for this window?
-    fn cpu_spent(&self, k: usize) -> bool {
-        let Some(t) = self.procs.get(k).map(|p| p.tenant) else { return false };
-        self.cpu_caps.iter().any(|cap| cap.tenant == t && cap.used_us >= cap.budget_us)
-    }
-
-    /// Process `k` ran for `us` at EL0 (ending at `now`): count it for the
-    /// process and against its tenant's cap.
-    fn cpu_charge(&mut self, k: usize, us: u64, now: u64) {
-        self.cpu_window(now);
-        let Some(p) = self.procs.get_mut(k) else { return };
-        p.proc.cpu_us = p.proc.cpu_us.saturating_add(us);
-        p.cpu_total_us = p.cpu_total_us.saturating_add(us);
-        let t = p.tenant;
-        for cap in self.cpu_caps.iter_mut().filter(|cap| cap.tenant == t) {
-            let was = cap.used_us >= cap.budget_us;
-            cap.used_us = cap.used_us.saturating_add(us);
-            if !was && cap.used_us >= cap.budget_us {
-                if cap.throttled == 0 {
-                    println!(
-                        "core: tenant {t} used its tenant_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
-                        CPU_WINDOW_US / 1000,
-                        cap.budget_us / 1000
-                    );
-                }
-                cap.throttled = cap.throttled.saturating_add(1);
-            }
-        }
+        let n = SCHED.lock().map_or(0, |s| s.cpu_caps.iter().find(|cap| cap.tenant == p.tenant).map_or(0, |cap| cap.throttled));
+        let total = PROC_CPU_TOTAL.get(k).map_or(0, |a| a.load(Ordering::Relaxed));
+        println!("core: process {k} (tenant {}) used {} ms of CPU; its tenant ran out of CPU in {n} windows", p.tenant, total / 1000);
     }
 
     /// Container `k` ends: none of its threads runs again. Those on other
     /// cores are interrupted, and the last one off a core finishes the job.
     fn end_proc(&mut self, k: usize, end: End) {
-        self.threads.kill(k as u8);
+        if let Some(mut s) = SCHED.lock() {
+            s.threads.kill(k as u8);
+        }
         if let Some(p) = self.procs.get_mut(k) {
             if p.ending.is_none() {
                 p.ending = Some(end);
@@ -1954,11 +2070,15 @@ impl Core {
     /// only now may its memory be wiped or handed back. (If the table says
     /// `i` is not on `c`, which the callers rule out, nothing happens.)
     fn reap(&mut self, i: usize, c: usize, code: u64) {
-        let Some(k) = self.owner(i) else { return };
-        if !self.threads.exit(i, c) {
-            return;
-        }
-        if self.threads.quiet(k as u8) {
+        let (k, quiet) = {
+            let Some(mut s) = SCHED.lock() else { return };
+            let Some(k) = s.owner(i) else { return };
+            if !s.threads.exit(i, c) {
+                return;
+            }
+            (k, s.threads.quiet(k as u8))
+        };
+        if quiet {
             let end = self.procs.get_mut(k).and_then(|p| p.ending.take()).unwrap_or(End::Exit(code));
             self.finish(k, end);
         }
@@ -1967,9 +2087,21 @@ impl Core {
     /// Thread `i` on core `c` takes its whole container down (fault,
     /// watchdog, exit_group).
     fn fail(&mut self, i: usize, c: usize, end: End) {
-        let Some(k) = self.owner(i) else { return };
+        let Some(k) = SCHED.lock().and_then(|s| s.owner(i)) else { return };
         self.end_proc(k, end);
         self.reap(i, c, 0);
+    }
+
+    /// Thread `i` of container `k` exits on core `c` (its own call):
+    /// CLONE_CHILD_CLEARTID zeroes its tid word and wakes a joiner.
+    fn exit_thread(&mut self, i: usize, c: usize, k: usize, code: u64) {
+        let ct = SCHED.lock().and_then(|s| s.tinfo.get(i).map(|t| t.clear_tid)).unwrap_or(0);
+        if ct != 0 && ct % 4 == 0 && write_u32(ct, 0) {
+            if let Some(mut s) = SCHED.lock() {
+                s.threads.wake(k as u8, ct, 1);
+            }
+        }
+        self.reap(i, c, code);
     }
 
     /// Container `k` has no thread left anywhere.
@@ -2009,11 +2141,17 @@ impl Core {
     /// Start container `k`'s first thread with registers `c`. False if it
     /// has no free thread slot (it has none running, so it always has).
     fn first_thread(&mut self, k: usize, c: Ctx) -> bool {
-        let Some(i) = self.threads.spawn_in(k as u8) else { return false };
-        *ctx(i) = c;
-        if let Some(t) = self.tinfo.get_mut(i) {
-            *t = TINFO0;
-        }
+        let i = {
+            let Some(mut s) = SCHED.lock() else { return false };
+            let Some(i) = s.threads.spawn_in(k as u8) else { return false };
+            // Its registers and timing before `SCHED` goes: from then on
+            // any core may choose it.
+            *ctx(i) = c;
+            if let Some(t) = s.tinfo.get_mut(i) {
+                *t = TINFO0;
+            }
+            i
+        };
         if let Some(p) = self.procs.get_mut(k) {
             p.pid = tid(i);
             p.run_start = arch::now_us().max(1);
@@ -2088,6 +2226,7 @@ impl Core {
         p.proc.teardown(&mut self.net);
         // Its files, sockets and tables go back to the heap now.
         p.proc = linux::Proc::stopped(k as u8);
+        new_run(k);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
         self.chunks.release_owner(k as u8);
@@ -2122,6 +2261,7 @@ impl Core {
         p.served = p.served.saturating_add(1);
         p.proc.teardown(&mut self.net);
         p.proc = linux::Proc::stopped(k as u8);
+        new_run(k);
         self.chunks.release_owner(k as u8);
         self.reload(k);
     }
@@ -2182,6 +2322,28 @@ impl Core {
         }
     }
 
+    /// The scheduler's lifecycle work (`CHORES`): containers waiting for
+    /// their heap reserve, restarts whose backoff is over, lambdas waiting
+    /// for a connection.
+    fn chores(&mut self) {
+        if self.procs.iter().any(|p| p.heap_wait) {
+            self.retry_heap_waits();
+        }
+        if self.procs.iter().any(|p| p.retry_at.is_some()) {
+            self.retry_backoffs();
+        }
+        if self.procs.iter().any(|p| p.held.is_some()) {
+            self.start_lambdas();
+        }
+    }
+
+    /// Say whether the loop has lifecycle work (`CHORES`): at the end of
+    /// every section under `BKL` (`Shared`).
+    fn note_chores(&self) {
+        let any = self.procs.iter().any(|p| p.heap_wait || p.retry_at.is_some() || p.held.is_some());
+        CHORES.store(any, Ordering::Release);
+    }
+
     /// Load container `k` again and start it. Only once its reserve segment
     /// is empty (`rt::reserve_clear`): until then it waits (`heap_wait`, retried
     /// by the scheduler), so every run starts with a whole segment.
@@ -2228,11 +2390,13 @@ impl Core {
             Some((c, proc)) if p.lambda.is_some() => {
                 // A lambda waits for its next connection.
                 p.proc = proc;
+                new_run(k);
                 p.held = Some(c);
                 true
             }
             Some((c, proc)) => {
                 p.proc = proc;
+                new_run(k);
                 let ok = self.first_thread(k, c);
                 if !ok {
                     why = "no free thread slot";
@@ -2244,6 +2408,7 @@ impl Core {
         let Some(p) = self.procs.get_mut(k) else { return };
         if !started {
             p.proc = linux::Proc::stopped(k as u8);
+            new_run(k);
             println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
             p.done = true;
             self.chunks.release_owner(k as u8);
@@ -2328,16 +2493,20 @@ fn copy_ctx(p: &Ctx) -> Ctx {
 
 impl Core {
     /// The calls that are about threads, or that need to know which thread
-    /// is calling. Everything else goes to the Linux layer (`None`).
-    fn thread_syscall(&mut self, i: usize, c: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
-        let k = self.owner(i)? as u8;
+    /// is calling (thread `i` of container `k`, on core `c`). Everything
+    /// else goes to the Linux layer (`None`). Called under `BKL`; each takes
+    /// `SCHED` for the lines that change a thread.
+    fn thread_syscall(&mut self, i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
+        let k = u8::try_from(k).ok()?;
         Some(match n {
             220 => self.clone_thread(i, k, a),
             93 => TNext::ExitThread(a[0]),
             94 => TNext::ExitGroup(a[0]),
             96 => {
-                if let Some(t) = self.tinfo.get_mut(i) {
-                    t.clear_tid = a[0];
+                if let Some(mut s) = SCHED.lock() {
+                    if let Some(t) = s.tinfo.get_mut(i) {
+                        t.clear_tid = a[0];
+                    }
                 }
                 TNext::Ret(tid(i))
             }
@@ -2379,7 +2548,11 @@ impl Core {
         {
             return err(linux::EFAULT);
         }
-        let Some(j) = self.threads.spawn_in(k) else {
+        // The child is ready as soon as `spawn_in` returns: its registers, its
+        // timing and its tid words are all in place before `SCHED` goes and
+        // another core can choose it.
+        let Some(mut s) = SCHED.lock() else { return err(linux::EAGAIN) };
+        let Some(j) = s.threads.spawn_in(k) else {
             return err(linux::EAGAIN); // this container's thread slots are all in use
         };
         let mut child = copy_ctx(ctx(i));
@@ -2389,7 +2562,7 @@ impl Core {
             child.tpidr = a[3];
         }
         *ctx(j) = child;
-        if let Some(t) = self.tinfo.get_mut(j) {
+        if let Some(t) = s.tinfo.get_mut(j) {
             *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
         }
         if f & CLONE_PARENT_SETTID != 0 {
@@ -2398,6 +2571,7 @@ impl Core {
         if f & CLONE_CHILD_SETTID != 0 {
             write_u32(a[4], tid(j) as u32);
         }
+        drop(s);
         TNext::Ret(tid(j))
     }
 
@@ -2432,7 +2606,7 @@ impl Core {
                 }
             }
             // FUTEX_WAKE, FUTEX_WAKE_BITSET (every waiter matches any bitset).
-            1 | 10 => TNext::Ret(self.threads.wake(k, uaddr, count(a[2])) as u64),
+            1 | 10 => TNext::Ret(SCHED.lock().map_or(0, |mut s| s.threads.wake(k, uaddr, count(a[2]))) as u64),
             // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE.
             3 | 4 => {
                 if a[4] % 4 != 0 {
@@ -2445,8 +2619,9 @@ impl Core {
                         Some(_) => {}
                     }
                 }
-                let w = self.threads.wake(k, uaddr, count(a[2]));
-                let m = self.threads.requeue(k, uaddr, a[4], count(a[3]));
+                let Some(mut s) = SCHED.lock() else { return TNext::Ret(0) };
+                let w = s.threads.wake(k, uaddr, count(a[2]));
+                let m = s.threads.requeue(k, uaddr, a[4], count(a[3]));
                 TNext::Ret((w as u64).saturating_add(m as u64))
             }
             _ => err(linux::ENOSYS),
@@ -2539,7 +2714,8 @@ impl Core {
         };
         let up = if state == 0 && p.run_start != 0 { now.saturating_sub(p.run_start) } else { 0 };
         let (heap_used, heap_share) = rt::arena_use().get(tgt).copied().unwrap_or((0, 0));
-        let cap = self.cpu_caps.iter().find(|c| c.tenant == p.tenant);
+        let (throttled, budget) =
+            SCHED.lock().map_or((0, 0), |s| s.cpu_caps.iter().find(|c| c.tenant == p.tenant).map_or((0, 0), |c| (c.throttled, c.budget_us)));
         let log_total = unsafe { (*core::ptr::addr_of!(LOGS)).get(tgt).map_or(0, |l| l.total) };
         let words: [u64; STATS_FIELDS] = [
             state,
@@ -2547,15 +2723,15 @@ impl Core {
             p.streak as u64,
             p.rollbacks,
             up,
-            p.proc.cpu_us,
-            p.cpu_total_us,
+            PROC_CPU.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
+            PROC_CPU_TOTAL.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
             units(tgt).1.saturating_mul(mmu::APP_SIZE),
             heap_used as u64,
             heap_share as u64,
             log_total,
             p.served,
-            cap.map_or(0, |c| c.throttled),
-            cap.map_or(0, |c| c.budget_us),
+            throttled,
+            budget,
         ];
         let mut out = Vec::with_capacity(STATS_FIELDS.saturating_mul(8));
         for w in words {
@@ -2645,8 +2821,13 @@ impl Core {
         rt::op_end(prev);
         // Its threads that are not on a core go now; any that are on one
         // are marked dying there, and the last one off finishes the restart.
-        self.threads.kill(tgt as u8);
-        let quiet = self.threads.quiet(tgt as u8);
+        let quiet = match SCHED.lock() {
+            Some(mut s) => {
+                s.threads.kill(tgt as u8);
+                s.threads.quiet(tgt as u8)
+            }
+            None => false,
+        };
         let Core { net, procs, chunks, .. } = self;
         let Some(p) = procs.get_mut(tgt) else { return err(EPERM) };
         let old = core::mem::replace(&mut p.image, image);
@@ -2671,6 +2852,7 @@ impl Core {
             // and load it afresh, as a restart does.
             p.proc.teardown(net);
             p.proc = linux::Proc::stopped(tgt as u8);
+            new_run(tgt);
             p.held = None;
             p.done = false;
             p.ending = None;
@@ -2701,14 +2883,17 @@ impl Core {
     /// it is, since this is its system call; the call would then just
     /// return EAGAIN.)
     fn block(&mut self, i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext {
-        if !self.threads.wait(i, c, addr) {
+        let Some(mut s) = SCHED.lock() else { return err(linux::EAGAIN) };
+        // Its return value first: once it waits, another core may time it
+        // out (with a return value of its own) and run it.
+        ctx(i).x[0] = 0;
+        if !s.threads.wait(i, c, addr) {
             return err(linux::EAGAIN);
         }
-        if let Some(t) = self.tinfo.get_mut(i) {
+        if let Some(t) = s.tinfo.get_mut(i) {
             t.deadline = deadline;
             t.sleeping = sleeping;
         }
-        ctx(i).x[0] = 0;
         TNext::Block
     }
 }
@@ -2884,19 +3069,17 @@ extern "C" fn guest_main() -> ! {
         net,
         procs: Vec::new(),
         chunks,
-        threads,
-        tinfo,
         env: match envelope::Envelopes::new(Vec::new(), Vec::new(), Vec::new()) {
             Some(e) => e,
             None => fatal("no envelope table"),
         },
-        progress: 0,
-        cpu_caps: Vec::new(),
-        cpu_win: 0,
         net_irq,
         watcher: None,
-        ncores,
     };
+    // The scheduler's state, before the first thread is spawned; each
+    // process's tenant and name follow once they are all loaded.
+    SCHED.set(Sched { threads, tinfo, cpu_caps: Vec::new(), cpu_win: 0, tenant: Vec::new(), tags: Vec::new() });
+    NCORES.store(ncores, Ordering::Relaxed);
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
             fatal("no address space for a process");
@@ -2930,7 +3113,6 @@ extern "C" fn guest_main() -> ! {
             trial: false,
             trial_crashes: 0,
             rollbacks: 0,
-            cpu_total_us: 0,
             run_start: 0,
             streak: 0,
             retry_at: None,
@@ -2988,8 +3170,9 @@ extern "C" fn guest_main() -> ! {
         None => fatal("envelope table"),
     };
     // Per-tenant CPU caps.
+    let mut cpu_caps: Vec<CpuCap> = Vec::new();
     for &t in &tenants {
-        if core.cpu_caps.iter().any(|cap| cap.tenant == t) {
+        if cpu_caps.iter().any(|cap| cap.tenant == t) {
             continue;
         }
         let Some(pct) = tenant_word(t, "tenant_cpu=") else { continue };
@@ -2997,7 +3180,7 @@ extern "C" fn guest_main() -> ! {
             fatal(&format!("tenant {t}: tenant_cpu=0 would never run it"));
         }
         let budget_us = pct.saturating_mul(CPU_WINDOW_US / 100);
-        core.cpu_caps.push(CpuCap { tenant: t, budget_us, used_us: 0, throttled: 0 });
+        cpu_caps.push(CpuCap { tenant: t, budget_us, used_us: 0, throttled: 0 });
         println!(
             "ok    cpu: tenant {t} may use {pct}% of one core ({} ms of every {} ms), all its processes together",
             budget_us / 1000,
@@ -3020,6 +3203,11 @@ extern "C" fn guest_main() -> ! {
             );
             caps.push((t, c));
         }
+    }
+    if let Some(mut s) = SCHED.lock() {
+        s.cpu_caps = cpu_caps;
+        s.tenant = tenants.clone();
+        s.tags = (0..core.procs.len()).map(|k| core.tag(k)).collect();
     }
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
@@ -3106,24 +3294,49 @@ fn irq_drain() {
     }
 }
 
-/// Core `c` has nothing to run: sleep, lock released, until another core
-/// makes progress that gives it a thread to run (`wake_some`) or a nap ends. A short nap (`NAP_US`)
-/// when `short`, or while there is a network card that no core watches and
-/// another core is awake: idle cores then look at the card as often as
-/// before. Otherwise until the next thing here is due (`next_due`), at most
-/// `IDLE_US`, with the scheduler tick off: the last core to fall asleep
-/// asks the network card for an interrupt (one watcher at a time), so a
-/// frame wakes it at once. The core counts as napping before the lock is
-/// let go, so no progress made after the decision to sleep is missed. If a
-/// frame came in just as the watcher was about to sleep, it was taken in
-/// and counted as progress, and the core does not sleep.
-fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
+/// Core `c` has nothing to run: let the network move (the calls waiting on
+/// it are not being retried), and sleep if it did not (`sleep`).
+fn idle(c: usize) {
+    let Some(mut g) = shared() else { return };
+    let busy = match g.net.as_mut() {
+        Some(n) => rt::as_core(|| n.poll()) | n.take_moved(),
+        None => false,
+    };
+    if busy {
+        PROGRESS.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    sleep(g, c);
+}
+
+/// Core `c` has nothing to run and the network did not move: sleep, locks
+/// released, until another core makes progress that gives it a thread to
+/// run (`Sched::wake_mask`) or a nap ends. A short nap (`NAP_US`) while
+/// there is a network card that no core watches and another core is awake:
+/// idle cores then look at the card as often as before. Otherwise until
+/// the next thing here is due (`next_due`), at most `IDLE_US`, with the
+/// scheduler tick off: the last core to fall asleep asks the network card
+/// for an interrupt (one watcher at a time), so a frame wakes it at once.
+/// The decision and the mark that this core naps are made under `BKL`, so
+/// no progress (which moves under it) is missed: progress made before is
+/// seen by `next_due`, and progress made after sees the mark. If a frame
+/// came in just as the watcher was about to sleep, it was taken in and
+/// counted as progress, and the core does not sleep.
+fn sleep(mut g: Shared, c: usize) {
     let Some(me) = NAPPING.get(c) else { return };
     let now = arch::now_us();
-    let last = (0..g.ncores).all(|i| i == c || NAPPING.get(i).is_some_and(|n| n.load(Ordering::SeqCst)));
-    let watch = !short && last && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
-    let long = !short && (watch || g.watcher.is_some() || g.net.is_none());
-    let until = if long { g.next_due(c, now).min(now.saturating_add(IDLE_US)) } else { now.saturating_add(NAP_US) };
+    let ncores = NCORES.load(Ordering::Relaxed);
+    let last = (0..ncores).all(|i| i == c || NAPPING.get(i).is_some_and(|n| n.load(Ordering::SeqCst)));
+    let watch = last && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
+    let long = watch || g.watcher.is_some() || g.net.is_none();
+    // A thread that became able to run since this core last chose (another
+    // core's progress, made before this section) is due now: no sleep.
+    let threads = SCHED.lock().map_or(now, |s| s.next_due(c, now));
+    let until = if long {
+        g.due_procs(now).min(threads).min(now.saturating_add(IDLE_US))
+    } else {
+        threads.min(now.saturating_add(NAP_US))
+    };
     if until <= now {
         return;
     }
@@ -3133,7 +3346,7 @@ fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
         // that came before the card saw the request is found here.
         if !rt::as_core(|| n.watch()) {
             n.take_moved();
-            g.progress = g.progress.wrapping_add(1);
+            PROGRESS.fetch_add(1, Ordering::SeqCst);
             return;
         }
         gic_watch(irq, Some(c));
@@ -3142,26 +3355,26 @@ fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
     }
     let us = until.saturating_sub(now);
     me.store(true, Ordering::SeqCst);
-    g.unlocked(|| {
-        if long {
-            nap_long(us);
-        } else {
-            nap(us);
-        }
-        // Awake: no more wake-ups for this sleep, while it waits for the lock.
-        me.store(false, Ordering::SeqCst);
-        if let Some(irq) = watching {
-            // Off before anything is acknowledged: its line may still be high.
-            gic_watch(irq, None);
-        }
-        irq_drain();
-    });
+    drop(g);
+    if long {
+        nap_long(us);
+    } else {
+        nap(us);
+    }
+    // Awake: no more wake-ups for this sleep.
+    me.store(false, Ordering::SeqCst);
+    if let Some(irq) = watching {
+        // Off before anything is acknowledged: its line may still be high.
+        gic_watch(irq, None);
+    }
+    irq_drain();
     if let Some(irq) = watching {
         if gic_pending(irq) {
             NET_WAKES.fetch_add(1, Ordering::Relaxed);
         }
         // No more interrupts from the card, its line low, then nothing
         // pending: the line never reaches a core that is running a thread.
+        let Some(mut g) = shared() else { return };
         if let Some(n) = g.net.as_mut() {
             n.unwatch();
         }
@@ -3170,111 +3383,170 @@ fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
     }
 }
 
+/// The thread core `c` would run next would block at once, and nothing
+/// else here can run: nap until another core makes progress (a call that
+/// finishes, the network: `wake_mask`) or `NAP_US` passes. `seen` is the
+/// progress count when the core chose to nap: the core counts as napping
+/// before it looks at the count again, so progress made in between is not
+/// missed either.
+fn nap_short(c: usize, seen: u64) {
+    let Some(me) = NAPPING.get(c) else { return };
+    me.store(true, Ordering::SeqCst);
+    if PROGRESS.load(Ordering::SeqCst) == seen {
+        nap(NAP_US);
+    }
+    me.store(false, Ordering::SeqCst);
+    irq_drain();
+}
+
 /// Core `c`'s scheduler: run the threads placed on it, round robin, and
-/// handle their traps under the lock. Every change of a thread's state goes
-/// through the verified thread table.
+/// handle their traps. Every change of a thread's state goes through the
+/// verified thread table, under `SCHED`; a system call runs under `BKL`.
+/// Choosing, entering, parking and preempting a thread take only `SCHED`,
+/// so they never wait for a call on another core, and a call that returns
+/// goes straight back to its thread (`Sched::goes_on`).
 fn run(c: usize) -> ! {
-    let Some(mut g) = BKL.lock() else {
-        // Never: core 0 sets the shared state before it releases anyone.
-        loop {
-            unsafe { core::arch::asm!("wfi") };
-        }
-    };
     let mut cur = 0;
     // The thread this core last ran, if its turn goes on: its call returned
     // and nothing else has happened here since.
     let mut going = None;
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
+    // That thread and its container while it is still on this core: it was
+    // not parked, and goes on without being chosen and placed again unless
+    // `pick` would now choose another.
+    let mut resume: Option<(usize, usize)> = None;
+    // The cores to wake for the progress this core made, woken once
+    // `SCHED` is let go (a GIC write: slow under QEMU).
+    let mut wake = 0u32;
+    // `SCHED`, kept from the end of one trap to the choice of the next thread.
+    let mut held: Option<rt::Guard<'static, Sched>> = None;
     loop {
         let same_turn = going.take();
-        if g.procs.iter().any(|p| p.heap_wait) {
-            g.retry_heap_waits();
-        }
-        if g.procs.iter().any(|p| p.retry_at.is_some()) {
-            g.retry_backoffs();
-        }
-        if g.procs.iter().any(|p| p.held.is_some()) {
-            g.start_lambdas();
+        if CHORES.load(Ordering::Acquire) {
+            // `BKL` comes before `SCHED`.
+            drop(held.take());
+            send_wake(core::mem::take(&mut wake));
+            if let Some(mut g) = shared() {
+                g.chores();
+            }
         }
         // One reading of the clock per turn: for the choice, and (nothing
         // slow happens in between) as the start of the chosen thread's slice.
         let mut now = arch::now_us();
-        let Some(i) = g.pick(c, cur, now) else {
-            // Nothing to run: let the network move (the calls waiting on it
-            // are not being retried), and look again at once if it did.
-            let busy = match g.net.as_mut() {
-                Some(n) => rt::as_core(|| n.poll()) | n.take_moved(),
-                None => false,
-            };
-            if busy {
-                g.progress = g.progress.wrapping_add(1);
-                // The thread that last found nothing may find something now.
-                yielded = None;
+        let Some(mut s) = held.take().or_else(|| SCHED.lock()) else { halt() };
+        let mut chosen = None;
+        if let Some((i, k)) = resume.take() {
+            if s.goes_on(i, c, k, now) {
+                chosen = Some((i, k));
+            } else if !s.threads.park(i, c) {
+                // Its container ended (on another core) since its call
+                // returned: it is dying here.
+                drop(s);
+                send_wake(core::mem::take(&mut wake));
+                if let Some(mut g) = shared() {
+                    g.reap(i, c, 0);
+                }
+                cur = (i + 1) % MAX_THREADS;
                 continue;
             }
-            sleep(&mut g, c, false);
-            // It has slept: whatever last found nothing is tried at once.
-            yielded = None;
-            continue;
+        }
+        let (i, k) = match chosen {
+            Some(ik) => ik,
+            None => {
+                let Some(i) = s.pick(c, cur, now) else {
+                    drop(s);
+                    send_wake(core::mem::take(&mut wake));
+                    idle(c);
+                    // It looked at the network, or slept: whatever last
+                    // found nothing is tried at once.
+                    yielded = None;
+                    continue;
+                };
+                let progress = PROGRESS.load(Ordering::SeqCst);
+                if yielded == Some(i) && s.tinfo.get(i).is_some_and(|t| t.retry_gen == progress) {
+                    // It would block, its recheck is due, and nothing else here
+                    // can run: sleep until another core makes progress or a
+                    // short nap ends, then retry. (If progress was made since
+                    // it parked, which another core can do before this one
+                    // parks it, it is retried at once.)
+                    let seen_progress = progress;
+                    drop(s);
+                    send_wake(core::mem::take(&mut wake));
+                    yielded = None;
+                    nap_short(c, seen_progress);
+                    continue;
+                }
+                yielded = None;
+                cur = i;
+                if let Some(t) = s.tinfo.get_mut(i) {
+                    t.retry_gen = u64::MAX;
+                }
+                let Some(k) = s.owner(i) else { continue };
+                // Install its task's tables on this core (recorded in the verified
+                // table first, then TTBR0), then put it here: `dispatch` refuses a
+                // core whose tables are another task's.
+                if !s.threads.install(c, k as u8) || !activate(k) || !s.threads.dispatch(i, c) {
+                    // No thread is on this core between two of them, and `pick`
+                    // chose a ready one, so none of these refuses; if one did,
+                    // look further.
+                    cur = (i + 1) % MAX_THREADS;
+                    continue;
+                }
+                (i, k)
+            }
         };
-        if yielded == Some(i) {
-            // It would block and nothing else here can run: sleep until
-            // another core makes progress or a short nap ends, then retry.
-            yielded = None;
-            sleep(&mut g, c, true);
-            continue;
-        }
-        yielded = None;
-        cur = i;
-        if let Some(t) = g.tinfo.get_mut(i) {
-            t.retry_gen = u64::MAX;
-        }
         // The next thread to look at, round robin (i < MAX_THREADS).
         let after = (i + 1) % MAX_THREADS;
-        let core = &mut *g;
-        let Some(k) = core.owner(i) else { continue };
-        // Install its task's tables on this core (recorded in the verified
-        // table first, then TTBR0), then put it here: `dispatch` refuses a
-        // core whose tables are another task's.
-        if !core.threads.install(c, k as u8) || !activate(k) || !core.threads.dispatch(i, c) {
-            // No thread is on this core between two of them, and `pick`
-            // chose a ready one, so none of these refuses; if one did,
-            // look further.
-            cur = after;
-            continue;
-        }
         if c != 0 && k < MAX_PROCS && !seen[k % MAX_PROCS] {
             seen[k % MAX_PROCS] = true;
-            println!("ok    smp: core {c} runs {} (process {k}) at EL0 with its own page tables", core.tag(k));
+            let tag = s.tags.get(k).map_or("app", |t| t.as_str());
+            println!("ok    smp: core {c} runs {tag} (process {k}) at EL0 with its own page tables");
             now = arch::now_us(); // printing took a while
         }
         // When this turn starts, and when the thread's vDSO clock should
         // make the system call instead, so that the watchdog sees a thread
         // that reads the clock (`vdso::CHECKIN_US`). Written for every turn:
         // no thread reads another's.
-        let checkin = core.tinfo.get_mut(i).map_or(0, |t| {
+        let checkin = s.tinfo.get_mut(i).map_or(0, |t| {
             t.slice_start = now;
             t.last_core = c;
             now.saturating_add(vdso::CHECKIN_US.saturating_sub(t.cpu_us))
         });
+        drop(s);
+        send_wake(core::mem::take(&mut wake));
+        // Its own tables, whatever this core did since it placed it: a call
+        // may have loaded another container through that one's tables
+        // (`reload`). The same `k` was activated when it was placed, so this
+        // cannot refuse; if it did, the thread would not run here.
+        if !activate(k) {
+            if let Some(mut s) = SCHED.lock() {
+                s.threads.park(i, c);
+            }
+            cur = after;
+            continue;
+        }
         arch::set_checkin(checkin);
         if same_turn != Some(i) {
             turn_start(now);
         }
-        let esr = g.unlocked(|| unsafe { run_user(ctx(i)) });
-        let core = &mut *g;
+        let esr = unsafe { run_user(ctx(i)) };
         if esr == IRQ {
             irq_ack();
         }
-        if core.threads.get(i).is_some_and(|t| matches!(t.st, threads::St::Dying(_))) {
+        let now = arch::now_us();
+        // The trap, under `SCHED`.
+        let Some(mut s) = SCHED.lock() else { halt() };
+        if s.threads.get(i).is_some_and(|t| matches!(t.st, threads::St::Dying(_))) {
             // Its container ended (on another core) while it ran.
-            core.reap(i, c, 0);
+            drop(s);
+            if let Some(mut g) = shared() {
+                g.reap(i, c, 0);
+            }
             cur = after;
             continue;
         }
-        let now = arch::now_us();
-        let (cpu_us, ran) = match core.tinfo.get_mut(i) {
+        let (cpu_us, ran) = match s.tinfo.get_mut(i) {
             Some(t) => {
                 let ran = now.saturating_sub(t.slice_start);
                 t.cpu_us = t.cpu_us.saturating_add(ran);
@@ -3282,49 +3554,70 @@ fn run(c: usize) -> ! {
             }
             None => (0, 0),
         };
-        core.cpu_charge(k, ran, now);
+        s.cpu_charge(k, ran, now);
         if esr == IRQ {
-            if cpu_us > WATCHDOG_US {
-                core.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));
-            } else {
-                core.threads.park(i, c);
-            }
             cur = after; // preemption: round robin
+            if cpu_us > WATCHDOG_US {
+                drop(s);
+                if let Some(mut g) = shared() {
+                    g.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));
+                }
+            } else {
+                s.threads.park(i, c);
+                held = Some(s);
+            }
             continue;
         }
         if esr >> 26 != 0x15 {
+            drop(s);
             let why = describe(esr, ctx(i).elr);
-            core.fail(i, c, End::Restart(why));
+            if let Some(mut g) = shared() {
+                g.fail(i, c, End::Restart(why));
+            }
             cur = after;
             continue;
         }
-        // The immediate of `svc` picks the ABI: #0 is Linux (what musl
-        // emits), #1 is the core's own five calls.
-        if let Some(t) = core.tinfo.get_mut(i) {
+        if let Some(t) = s.tinfo.get_mut(i) {
             t.cpu_us = 0;
         }
+        drop(s);
+        // The immediate of `svc` picks the ABI: #0 is Linux (what musl
+        // emits), #1 is the core's own five calls.
         // The call's number and arguments (not a copy of every register).
         let (nr, a) = {
             let x = &ctx(i).x;
             (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
         };
+        // The call, under `BKL`.
+        let Some(mut g) = shared() else { halt() };
+        if g.procs.get(k).is_none_or(|p| p.ending.is_some()) {
+            // Its container ended (on another core) since it trapped: it is
+            // dying here, and its call is not made.
+            g.reap(i, c, 0);
+            cur = after;
+            continue;
+        }
+        // Its CPU time, for clock_gettime.
+        if let (Some(p), Some(t)) = (g.procs.get_mut(k), PROC_CPU.get(k)) {
+            p.proc.cpu_us = t.load(Ordering::Relaxed);
+        }
         // The call works for container k: what it allocates comes from k's
         // share of the heap (`rt::op_begin`, `src/heap.rs`).
         let prev = rt::op_begin(k);
         let next = if esr & 0xffff == 0 {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
-            if let Some(r) = core.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
+            if let Some(r) = g.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
                 rt::op_end(prev);
                 ctx(i).x[0] = r as u64;
-                core.threads.park(i, c);
+                resume = Some((i, k));
                 going = Some(i);
                 continue;
             }
-            let n = match core.thread_syscall(i, c, nr, a) {
+            let n = match g.thread_syscall(i, c, k, nr, a) {
                 Some(n) => n,
                 None => {
-                    let Core { net, procs, .. } = &mut *core;
+                    let Core { net, procs, .. } = &mut *g;
                     match procs.get_mut(k).map(|p| p.proc.syscall(net, nr, a)) {
                         Some(linux::Out::Ret(r)) => TNext::Ret(r as u64),
                         Some(linux::Out::Exit(code)) => TNext::ExitGroup(code),
@@ -3334,7 +3627,7 @@ fn run(c: usize) -> ! {
                 }
             };
             #[cfg(feature = "fuzz")]
-            let n = match core.procs.get_mut(k) {
+            let n = match g.procs.get_mut(k) {
                 None => n,
                 Some(p) => {
                     let f = &mut p.fz;
@@ -3344,8 +3637,10 @@ fn run(c: usize) -> ! {
                         TNext::Retry => n,
                         TNext::Block if f.on() => {
                             // A fuzzing thread's futex wait or sleep ends soon, whatever it asked.
-                            if let Some(t) = core.tinfo.get_mut(i) {
-                                t.deadline = t.deadline.min(arch::now_us().saturating_add(fuzz::BLOCK_US));
+                            if let Some(mut s) = SCHED.lock() {
+                                if let Some(t) = s.tinfo.get_mut(i) {
+                                    t.deadline = t.deadline.min(arch::now_us().saturating_add(fuzz::BLOCK_US));
+                                }
                             }
                             n
                         }
@@ -3358,7 +3653,7 @@ fn run(c: usize) -> ! {
             };
             n
         } else {
-            let Core { net, procs, .. } = &mut *core;
+            let Core { net, procs, .. } = &mut *g;
             // Verified gate: the raw device only on a single-process machine.
             let sole = netown::device_call_allowed(procs.len());
             match procs.get(k).map(|p| native_syscall(net, p, sole, nr, [a[0], a[1], a[2]])) {
@@ -3370,7 +3665,8 @@ fn run(c: usize) -> ! {
         if rt::op_end(prev) {
             // Its share ran out and the call finished on its reserve segment:
             // it ends now and restarts once that segment is free again.
-            core.fail(i, c, End::Restart(String::from("used up its share of the core's heap")));
+            g.fail(i, c, End::Restart(String::from("used up its share of the core's heap")));
+            drop(g);
             wake_others(c);
             cur = after;
             continue;
@@ -3378,22 +3674,66 @@ fn run(c: usize) -> ! {
         // A call polls the network on its way in. If that moved anything (a
         // frame handed to a TCP server, a datagram queued for a process),
         // the threads parked until something changes have work, whatever
-        // this call itself returned.
-        let moved = core.net.as_mut().is_some_and(|n| n.take_moved());
-        if moved || !matches!(next, TNext::Retry) {
-            core.progress = core.progress.wrapping_add(1);
-            wake_some(core, c);
+        // this call itself returned. The count moves here, in the same
+        // section as what the call did.
+        let moved = g.net.as_mut().is_some_and(|n| n.take_moved());
+        let progressed = moved || !matches!(next, TNext::Retry);
+        if progressed {
+            PROGRESS.fetch_add(1, Ordering::SeqCst);
         }
+        // A call that would block: the count it parks on (if the network
+        // moved during this very call, the one before, so it is tried once
+        // more, after the others), and its own deadline, if it has one: an
+        // epoll or entropy wait, or a TCP server's timers (its wait for a
+        // message ends then).
+        let parked_on = if matches!(next, TNext::Retry) {
+            let netd_wait = g.net.as_ref().map_or(u64::MAX, |n| n.netd_deadline(k as u8));
+            let hint = g.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline()).min(netd_wait);
+            let p = PROGRESS.load(Ordering::SeqCst);
+            (if moved { p.wrapping_sub(1) } else { p }, hint)
+        } else {
+            (u64::MAX, u64::MAX)
+        };
         match next {
+            TNext::ExitThread(code) => g.exit_thread(i, c, k, code),
+            TNext::ExitGroup(code) => g.fail(i, c, End::Exit(code)),
+            _ => {}
+        }
+        #[cfg(feature = "fuzz")]
+        if let Some(s) = SCHED.lock() {
+            fuzz::after_trap(&g, &s, k, i, c);
+        }
+        drop(g);
+        // After the call, under `SCHED`.
+        let Some(mut s) = SCHED.lock() else { halt() };
+        if progressed {
+            wake |= s.wake_mask(c);
+        }
+        cur = after;
+        match next {
+            // Gone, or waiting (and another core may already have woken it
+            // and be running it): this core is done with it.
+            TNext::ExitThread(_) | TNext::ExitGroup(_) | TNext::Block => {}
+            _ if !s.runs_on(i, c) => {
+                // Its container ended (on another core) during the call: it
+                // is dying here.
+                drop(s);
+                send_wake(core::mem::take(&mut wake));
+                if let Some(mut g) = shared() {
+                    g.reap(i, c, 0);
+                }
+                continue;
+            }
             TNext::Ret(r) => {
                 ctx(i).x[0] = r;
-                core.threads.park(i, c);
+                // Its turn goes on: it stays on this core.
+                resume = Some((i, k));
                 going = Some(i);
+                cur = i;
             }
             TNext::Yield(r) => {
                 ctx(i).x[0] = r;
-                core.threads.park(i, c);
-                cur = after;
+                s.threads.park(i, c);
             }
             TNext::Retry => {
                 // Would block: retry the same `svc` after the others have had
@@ -3401,38 +3741,15 @@ fn run(c: usize) -> ! {
                 // is at least 4.
                 let e = &mut ctx(i).elr;
                 *e = e.wrapping_sub(4);
-                core.threads.park(i, c);
-                // Its own deadline, if it has one: an epoll or entropy wait,
-                // or a TCP server's timers (its wait for a message ends then).
-                let netd_wait = core.net.as_ref().map_or(u64::MAX, |n| n.netd_deadline(k as u8));
-                let hint = core.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline()).min(netd_wait);
-                // Parked until the progress count moves. If the network
-                // moved during this very call, the count it parks on is the
-                // one before: it is tried once more, after the others.
-                let progress = if moved { core.progress.wrapping_sub(1) } else { core.progress };
-                if let Some(t) = core.tinfo.get_mut(i) {
-                    t.retry_gen = progress;
-                    t.retry_at = arch::now_us().saturating_add(RECHECK_US).min(hint);
+                s.threads.park(i, c);
+                // Parked until the progress count moves past the one it read.
+                if let Some(t) = s.tinfo.get_mut(i) {
+                    t.retry_gen = parked_on.0;
+                    t.retry_at = arch::now_us().saturating_add(RECHECK_US).min(parked_on.1);
                 }
-                cur = after;
                 yielded = if moved { None } else { Some(i) };
             }
-            TNext::Block => cur = after,
-            TNext::ExitThread(code) => {
-                // CLONE_CHILD_CLEARTID: zero the tid word and wake a joiner.
-                let ct = core.tinfo.get(i).map_or(0, |t| t.clear_tid);
-                if ct != 0 && ct % 4 == 0 && write_u32(ct, 0) {
-                    core.threads.wake(k as u8, ct, 1);
-                }
-                core.reap(i, c, code);
-                cur = after;
-            }
-            TNext::ExitGroup(code) => {
-                core.fail(i, c, End::Exit(code));
-                cur = after;
-            }
         }
-        #[cfg(feature = "fuzz")]
-        fuzz::after_trap(&*g, k, i, c);
+        held = Some(s);
     }
 }

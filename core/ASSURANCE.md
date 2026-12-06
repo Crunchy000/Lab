@@ -641,8 +641,10 @@ which modules have tests so far and the rules the tests are written by.
   through the verified table (above). Trusted: that the glue asks it at each
   step (dispatch before entering EL0, reap a dying thread when its core comes
   back, wipe or reload memory only when `quiet`), that a thread's saved
-  registers are touched only by the core it is on or under the lock, and
-  that the other cores are interrupted when a container is killed. A TLB
+  registers are touched only by the core it is on, or under the scheduler's
+  lock (`SCHED`) while no core runs it (a new thread's are in place before it
+  can be chosen, a timeout's return value before it runs), and that the
+  other cores are interrupted when a container is killed. A TLB
   invalidation after a page-map change is broadcast to every core (the
   routine is proven on the binary, and that it stops a thread already
   running on another core is checked in Arm's memory model, both above);
@@ -662,14 +664,25 @@ which modules have tests so far and the rules the tests are written by.
   interrupt, asked for by one sleeping core at a time) are tested, not
   proven, and not litmus-checked against Arm's memory model yet (the spinlock
   itself, its acquire/release ordering, is trusted). Which process a core may
-  run is proven (above). That the one big lock is held whenever a core touches
-  shared state, and never while its process runs at EL0, is enforced by the
-  compiler: the shared state is only reachable through the guard that
-  `BKL.lock()` returns (`rt::Locked`), and `Guard::unlocked`, the only way to
-  run without the lock, keeps the guard borrowed, so shared state cannot be
-  touched meanwhile. Only the two `unsafe` lines in `rt::Locked` are trusted.
-  The per-process register slots (`CTXS`) and per-core flags are deliberately
-  outside the lock, each touched only by the core its process runs on. Cache
+  run is proven (above). Two locks guard what the cores share: `BKL` the
+  devices, the network stack, the files and the process records, and `SCHED`
+  the scheduler's state (the verified thread table, each thread's timing, the
+  CPU caps). That a core holds the right one whenever it touches either is
+  enforced by the compiler: each is only reachable through the guard its
+  lock returns (`rt::Locked`). Only the two `unsafe` lines in `rt::Locked` are
+  trusted. Reviewed, not checked: that the scheduler lets both guards go
+  before it enters EL0 (`run`), and the lock order, `BKL` before `SCHED`: a
+  core that holds `SCHED` never waits for `BKL`, and code under `BKL` takes
+  `SCHED` for a few lines at a time, never across a call to another `Core`
+  method. The per-process register slots (`CTXS`) and per-core flags are
+  deliberately outside the locks, each touched only by the core its process
+  runs on (or under `SCHED`, above). Beside the locks are atomics: the
+  progress count, which moves under `BKL` in the same section as the change
+  it counts (so a thread that would block never parks on a count that
+  already includes what it waits for), each process's CPU time, and the flag
+  that says a container waits for the scheduler's lifecycle work. The
+  serial console has a lock of its own, a leaf (nothing else is taken while
+  it is held), so lines printed by two cores do not interleave. Cache
   maintenance assumes QEMU's coherent model: on real hardware the I-cache and
   D-cache steps around loading an image would need another look.
 * **Every core's stack pointer is a multiple of 16**, which AArch64 code is

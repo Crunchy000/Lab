@@ -554,6 +554,20 @@ pub fn arena_use() -> [(usize, usize); ARENAS] {
 
 pub struct Uart;
 
+/// The serial console, one writer at a time. The core's cores print under
+/// different locks (`BKL`, `SCHED`) or none, and a line written a byte at a
+/// time by two cores at once came out interleaved, mixed into a program's
+/// own output. A leaf lock: nothing else is taken while it is held.
+static CONSOLE: SpinLock = SpinLock::new();
+
+/// Run `f`, which writes to the console, as one piece of its output.
+pub fn console<R>(f: impl FnOnce() -> R) -> R {
+    CONSOLE.lock();
+    let r = f();
+    CONSOLE.unlock();
+    r
+}
+
 impl Write for Uart {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         s.bytes().for_each(arch::putc);
@@ -565,7 +579,9 @@ impl Write for Uart {
 macro_rules! println {
     ($($t:tt)*) => {{
         use core::fmt::Write as _;
-        let _ = writeln!($crate::rt::Uart, $($t)*);
+        $crate::rt::console(|| {
+            let _ = writeln!($crate::rt::Uart, $($t)*);
+        });
     }};
 }
 
