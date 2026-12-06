@@ -43,6 +43,9 @@ jobs:
 
   slow:
     # The checks on the linked binary that take too long for a pull request.
+    # Each step runs unless the job was cancelled: one that fails does not
+    # hide the next. (The planted panics were a step here until 6 December
+    # 2026; they run on every pull request now, in core.yml.)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -51,17 +54,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Build the core
+        run: cd guest && cargo build --release --features isolation --bin core -q
+
       - name: Assembly proof, every instruction mutated
+        if: ${{ !cancelled() }}
         run: |
           pip install capstone z3-solver
-          (cd guest && cargo build --release --features isolation --bin core -q)
           python3 tests/asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
           python3 tests/mmu_asm_proof.py --mutants guest/target/aarch64-unknown-none/release/core
 
-      - name: Panic audit, planted panics (each must be caught)
-        run: python3 tests/panic_mutants.py
-
       - name: Cache Isla and the Arm Sail model
+        if: ${{ !cancelled() }}
         id: isla-cache
         uses: actions/cache@v4
         with:
@@ -69,7 +73,7 @@ jobs:
           key: isla-e9b5d945-d8b31014
 
       - name: Build Isla (pinned)
-        if: steps.isla-cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.isla-cache.outputs.cache-hit != 'true' }}
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q libz3-dev
           mkdir isla-tree && cd isla-tree
@@ -78,6 +82,7 @@ jobs:
           (cd isla && cargo build --release -q --bin isla-footprint)
 
       - name: Assembly semantics against Arm's Sail model (Isla)
+        if: ${{ !cancelled() }}
         # Isla assembles each instruction word it has no saved footprint for
         # (aarch64-linux-gnu-as, from its configuration): the assembler has
         # to be there whenever the checked code has a new instruction.

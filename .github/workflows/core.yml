@@ -120,6 +120,11 @@ jobs:
       - name: Verify proofs
         run: ./verify.sh --verify
 
+      - name: Every planted bug still has its place in the source (the bugs themselves run nightly)
+        # A change to a line that a planted bug replaces has to update the
+        # bug with it. Without this the first to know is the nightly run.
+        run: python3 tests/mutants.py --places
+
       - name: Host test against QEMU's virtio-blk device (qtest)
         run: ./verify.sh --host
 
@@ -127,7 +132,11 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The EL0 entry/exit assembly and the panic audit, checked on the linked
-    # core binary.
+    # core binary; then the audit itself, which must catch each of ten
+    # panics planted in the source (about a minute). That last check ran
+    # nightly until two of its ten went stale with a change on 5 December
+    # 2026 and nothing said so: it names lines of the source, so the pull
+    # request that changes one of them is where it has to fail.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -144,6 +153,8 @@ jobs:
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: No panic reachable after boot, except where proven or an allocation failure
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
+      - name: The panic audit catches each of ten planted panics
+        run: python3 tests/panic_mutants.py
 
   bundle:
     needs: changes

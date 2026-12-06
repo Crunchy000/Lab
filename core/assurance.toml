@@ -261,7 +261,7 @@ id = "nopanic"
 layer = "core"
 name = "No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart)"
 status = "binary"
-evidence = "tools/panic_audit.py (PR CI); tests/panic_mutants.py (nightly); preconditions in ASSURANCE.md"
+evidence = "tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md"
 files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
 relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas"]
 

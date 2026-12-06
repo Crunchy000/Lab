@@ -266,8 +266,11 @@ the QEMU build has one, and otherwise TCG with the CPU stopped (`-S`), which is
 what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 
 CI is split while the foundations are still moving.
-`.github/workflows/core.yml` runs on every pull request: the proofs and
-the host test (a few minutes). `.github/workflows/core-nightly.yml` runs
+`.github/workflows/core.yml` runs on every pull request: the proofs, the
+host test, the checks on the linked binary with the panic audit's ten
+planted panics, and that every planted bug still has its place in the
+source (`tests/mutants.py --places`; a few minutes in all).
+`.github/workflows/core-nightly.yml` runs
 nightly and on demand: the mutation check (every planted bug must still be
 rejected; four jobs side by side, each with every fourth, `PART=i/4`), the
 slower checks on the linked binary, every guest test under QEMU (a job of
