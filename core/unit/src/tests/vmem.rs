@@ -222,8 +222,12 @@ fn mmap(m: &mut Mm, s: &mut Mem, len: u64, prot: u64) -> u64 {
 
 /// Map every page of the mmap area that is still free.
 fn take_the_rest(m: &mut Mm, s: &mut Mem) {
+    let mut taken = 0;
     for pages in [1024, 32, 1] {
-        while m.mmap(s, pages * PAGE, RW, ANON, NO_FD) > 0 {}
+        while m.mmap(s, pages * PAGE, RW, ANON, NO_FD) > 0 {
+            taken += pages;
+            assert!(taken * PAGE <= APP_END - MMAP_START, "the mmap area never runs out");
+        }
     }
 }
 
@@ -306,6 +310,13 @@ fn a_heap_that_cannot_be_zeroed_does_not_grow() {
     s.refuse_clear = true;
     assert_eq!(m.brk(&mut s, start + 2 * PAGE), start as i64, "the break stays");
     assert!(s.all(start, 2 * PAGE, |p| p == P_NONE), "and the pages are not left mapped unwiped");
+
+    // Nor inside a page it already has, where bytes it gave up may lie.
+    s.refuse_clear = false;
+    assert_eq!(m.brk(&mut s, start + 100), (start + 100) as i64);
+    s.refuse_clear = true;
+    assert_eq!(m.brk(&mut s, start + 200), (start + 100) as i64, "the break stays");
+    assert_eq!(m.brk(&mut s, start + 50), (start + 50) as i64, "shrinking wipes nothing, so it still works");
 }
 
 // ------------------------------------------------------------------ mmap --
@@ -420,7 +431,12 @@ fn an_unmapped_page_is_gone_and_reads_zero_when_it_is_handed_out_again() {
     assert_eq!((s.peek(a), s.peek(a + 4 * PAGE - 1)), (0x5a, 0x5a), "the pages that stay keep their bytes");
 
     // Take every free page of the area, the two given back among them.
-    while m.mmap(&mut s, PAGE, PROT_READ, ANON, NO_FD) > 0 {}
+    for taken in 0.. {
+        if m.mmap(&mut s, PAGE, PROT_READ, ANON, NO_FD) < 0 {
+            break;
+        }
+        assert!(taken * PAGE < MMAP_LIMIT - MMAP_START, "the mmap area never runs out");
+    }
     assert_eq!((s.at(a + PAGE), s.at(a + 2 * PAGE)), (P_R, P_R), "the two pages were handed out again");
     assert_eq!((s.peek(a + PAGE), s.peek(a + PAGE - 1)), (0, 0x5a), "wiped, and the page before them untouched");
 }
@@ -697,6 +713,7 @@ fn a_larger_process_gets_the_rest_of_its_window_but_never_its_stack() {
                 assert!(a >= MMAP_START && a + len <= end, "{a:#x}: inside its window");
                 assert!(a + len <= MMAP_LIMIT || a >= HIGH_START, "{a:#x}: in the gap, the stack or its guard page");
                 pages += len / PAGE;
+                assert!(pages * PAGE <= end - MMAP_START, "the mmap area never runs out");
             }
         }
         assert_eq!(pages * PAGE, (MMAP_LIMIT - MMAP_START) + (end - HIGH_START), "{units} units: every other page of the area was handed out");
