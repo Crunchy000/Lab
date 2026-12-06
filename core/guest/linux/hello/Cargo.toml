@@ -10,5 +10,10 @@ publish = false
 panic = "abort"
 opt-level = 2
 
+[features]
+# Link in the file named by BIG_BLOB, to make a program of any size
+# (guest/slots.sh).
+big = []
+
 [dependencies]
 libc = "0.2"

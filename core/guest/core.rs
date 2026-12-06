@@ -116,7 +116,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 const APP_IMAGE: usize = 0x4700_0000;
 /// Process `k`'s image is at `APP_IMAGE + k * APP_IMAGE_STRIDE`.
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
-const APP_IMAGE_MAX: usize = APP_IMAGE_STRIDE;
+/// The staged-image area: the 16 MiB below the app regions. The largest
+/// slot, and so the largest program, is all of it.
+const APP_IMAGE_MAX: usize = mmu::APP_PHYS0 as usize - APP_IMAGE;
 
 /// The public half of the release key (an HSS/LMS key): the only key whose
 /// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
@@ -640,20 +642,71 @@ struct Image {
     want: Vec<u8>,
 }
 
-/// Staged image slots: the 16 MiB below the app regions.
-const IMAGE_SLOTS: usize = (mmu::APP_PHYS0 as usize - APP_IMAGE) / APP_IMAGE_STRIDE;
+/// The fixed slots: four of 4 MiB, slot `J` at `APP_IMAGE + J * 4 MiB`.
+const IMAGE_SLOTS: usize = APP_IMAGE_MAX / APP_IMAGE_STRIDE;
 
-/// Where process `k`'s program is staged: its own slot, or the slot of the
-/// process its `image=J` names (copies of one program, such as a lambda
-/// pool, share one staged image).
-fn image_base(k: usize) -> Option<usize> {
-    image_slot(k).and_then(|slot| slot.checked_mul(APP_IMAGE_STRIDE)?.checked_add(APP_IMAGE))
+/// Process `k`'s slot in the staged-image area: where it starts (bytes
+/// from `APP_IMAGE`) and how long it is.
+///
+/// * `slot=OFF+SIZE` on its command line (whole MiB): any part of the
+///   16 MiB area, so one program of up to 16 MiB, or sixteen of 1 MiB.
+/// * `image=J`: fixed slot `J` (copies of one program, such as a lambda
+///   pool, share one staged image).
+/// * Neither: fixed slot `k`, for the first four processes.
+///
+/// Boot refuses slots that overlap without being the same (`check_slots`),
+/// so two processes share staged bytes only when they share a slot.
+fn slot_of(k: usize) -> Option<(usize, usize)> {
+    const MIB: usize = 1 << 20;
+    if let Some(w) = cmd_word(k, "slot=") {
+        let (off, size) = w.split_once('+')?;
+        let (off, size) = (off.parse::<usize>().ok()?, size.parse::<usize>().ok()?);
+        if size == 0 || off >= APP_IMAGE_MAX / MIB || size > APP_IMAGE_MAX / MIB - off {
+            return None;
+        }
+        return Some((off.checked_mul(MIB)?, size.checked_mul(MIB)?));
+    }
+    let slot = cmd_word(k, "image=").and_then(|j| j.parse::<usize>().ok()).unwrap_or(k);
+    (slot < IMAGE_SLOTS).then(|| (slot.saturating_mul(APP_IMAGE_STRIDE), APP_IMAGE_STRIDE))
 }
 
-/// The number of the slot process `k` runs from (see `image_base`).
+/// Where process `k`'s program is staged.
+fn image_base(k: usize) -> Option<usize> {
+    slot_of(k).and_then(|(off, _)| off.checked_add(APP_IMAGE))
+}
+
+/// The bytes of process `k`'s slot (0: it has none).
+fn slot_size(k: usize) -> usize {
+    slot_of(k).map_or(0, |(_, size)| size)
+}
+
+/// The name of the slot process `k` runs from, for the envelope table:
+/// its first MiB. Two processes have the same name exactly when they share
+/// a slot, once `check_slots` has passed.
 fn image_slot(k: usize) -> Option<usize> {
-    let slot = cmd_word(k, "image=").and_then(|j| j.parse::<usize>().ok()).unwrap_or(k);
-    (slot < IMAGE_SLOTS).then_some(slot)
+    slot_of(k).map(|(off, _)| off >> 20)
+}
+
+/// Stop the boot if two of the first `nproc` processes have slots that
+/// overlap without being the same slot: a LOAD into one would then rewrite
+/// part of the other's program.
+fn check_slots(nproc: usize) {
+    for a in 0..nproc {
+        for b in 0..a {
+            let (Some((ao, al)), Some((bo, bl))) = (slot_of(a), slot_of(b)) else { continue };
+            let same = ao == bo && al == bl;
+            let apart = ao.saturating_add(al) <= bo || bo.saturating_add(bl) <= ao;
+            if !same && !apart {
+                fatal(&format!(
+                    "processes {b} and {a}: their image slots overlap ({}+{} MiB and {}+{} MiB)",
+                    bo >> 20,
+                    bl >> 20,
+                    ao >> 20,
+                    al >> 20
+                ));
+            }
+        }
+    }
 }
 
 /// Process `k`'s staged command line: text up to the first NUL, at most
@@ -886,7 +939,7 @@ fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
 /// Parse and check process `k`'s staged image.
 fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
-    let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, APP_IMAGE_MAX) };
+    let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, slot_size(k)) };
     let bad = |what: &str| format!("process {k}: {what}");
     // A signed bundle: the verified check (`bundle::admit`) decides, and
     // only the payload it vouches for is parsed as the ELF.
@@ -976,7 +1029,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2049,7 +2102,9 @@ impl Core {
             return err(EPERM);
         }
         let Some(base) = image_base(tgt) else { return err(EPERM) };
-        if len == 0 || len > APP_IMAGE_MAX as u64 {
+        // Its slot's size: the room for the new program (and the old one).
+        let slot_len = slot_size(tgt);
+        if len == 0 || len > slot_len as u64 {
             return err(E2BIG);
         }
         // Copy first, then check the copy: the caller's other threads
@@ -2079,15 +2134,15 @@ impl Core {
             None => return err(EPERM),
         };
         let after = cur_off.saturating_add(cur_len).saturating_add(4095) & !4095;
-        let (off, keep) = if after <= APP_IMAGE_MAX && n <= APP_IMAGE_MAX.saturating_sub(after) {
+        let (off, keep) = if after <= slot_len && n <= slot_len.saturating_sub(after) {
             (after, true)
         } else if n <= cur_off {
             (0, true)
         } else {
             (0, false)
         };
-        if off > APP_IMAGE_MAX || n > APP_IMAGE_MAX.saturating_sub(off) {
-            return err(E2BIG); // never: `n <= APP_IMAGE_MAX`, and `off` was chosen to fit
+        if off > slot_len || n > slot_len.saturating_sub(off) {
+            return err(E2BIG); // never: `n <= slot_len`, and `off` was chosen to fit
         }
         let at = base.saturating_add(off);
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, n) };
@@ -2204,6 +2259,17 @@ extern "C" fn guest_main() -> ! {
         fatal("no ELF image staged for process 0");
     }
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
+    check_slots(nproc);
+    for k in 0..MAX_PROCS {
+        if let (Some(w), None) = (cmd_word(k, "slot="), slot_of(k)) {
+            fatal(&format!("process {k}: slot={w} is not OFF+SIZE in whole MiB inside the {} MiB image area", APP_IMAGE_MAX >> 20));
+        }
+    }
+    for k in 0..nproc {
+        if let (Some(_), Some((off, size))) = (cmd_word(k, "slot="), slot_of(k)) {
+            println!("ok    image: process {k} runs from its own slot, {} MiB at {:#x}", size >> 20, APP_IMAGE.saturating_add(off));
+        }
+    }
     let mut images = Vec::new();
     for k in 0..nproc {
         match parse_image(k) {
