@@ -31,8 +31,8 @@ use vstd::prelude::*;
 verus! {
 
 pub const MAX_ENTRIES: u64 = 128;
-pub const MAX_FILE: usize = 8 << 20;
-pub const MAX_BYTES: u64 = 16 << 20;
+pub const MAX_FILE: usize = 1 << 30;
+pub const MAX_BYTES: u64 = 1 << 30;
 
 pub const ENOSPC: i64 = 28;
 pub const EFBIG: i64 = 27;

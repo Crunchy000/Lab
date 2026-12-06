@@ -73,6 +73,96 @@ fn slot_probe() -> ! {
     std::process::exit(0)
 }
 
+/// `scratch NAME MIB [REGION_HEX]`: fill the overlay with 16 MiB files up
+/// to MIB (or until it is full), read every byte back, delete them, and
+/// write again. With REGION_HEX (the address of the process's own scratch
+/// region), also scribble over the region's first MiB and carry on.
+fn scratch_probe() -> ! {
+    use std::io::{Read, Write};
+    let a: Vec<String> = std::env::args().collect();
+    let name = a.get(2).cloned().unwrap_or_default();
+    let want: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
+    let region = a.get(4).and_then(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    const FILE: usize = 16 << 20;
+    const CHUNK: usize = 1 << 20;
+    let fill = |f: usize, c: usize, buf: &mut [u8]| {
+        let mut x = (f as u64) << 32 | c as u64 | 1;
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+    };
+    let _ = std::fs::create_dir_all("/tmp");
+    let mut buf = vec![0u8; CHUNK];
+    let (mut wrote, mut files, mut full) = (0usize, 0usize, None);
+    'fill: while wrote < want << 20 {
+        let mut f = match std::fs::File::create(format!("/tmp/s{files}")) {
+            Ok(f) => f,
+            Err(e) => {
+                full = Some(e.to_string());
+                break;
+            }
+        };
+        files += 1;
+        for c in 0..FILE / CHUNK {
+            if wrote >= want << 20 {
+                break;
+            }
+            fill(files - 1, c, &mut buf);
+            if let Err(e) = f.write_all(&buf) {
+                full = Some(format!("{:?}", e.raw_os_error()));
+                break 'fill;
+            }
+            wrote += CHUNK;
+        }
+    }
+    println!("scratch-probe {name}: wrote {} MiB in {files} files; stopped by {full:?}", wrote >> 20);
+    let (mut read, mut bad) = (0usize, 0usize);
+    let mut got = vec![0u8; CHUNK];
+    for i in 0..files {
+        let Ok(mut f) = std::fs::File::open(format!("/tmp/s{i}")) else { continue };
+        let mut c = 0;
+        while f.read_exact(&mut got).is_ok() {
+            fill(i, c, &mut buf);
+            bad += (got != buf) as usize;
+            read += CHUNK;
+            c += 1;
+        }
+    }
+    println!("scratch-probe {name}: read back {} MiB, {bad} bad chunks", read >> 20);
+    // The mmap area is the window less the scratch region: how much is left?
+    let mut left = 0usize;
+    let mut held = Vec::new();
+    loop {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), 16 << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if p == libc::MAP_FAILED {
+            break;
+        }
+        held.push(p);
+        left += 16;
+    }
+    for p in held {
+        unsafe { libc::munmap(p, 16 << 20) };
+    }
+    println!("scratch-probe {name}: mmap gave {left} MiB");
+    if let Some(at) = region {
+        // Its own memory: the core must not care what is in it.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xa5, 1 << 20) };
+        let n = std::fs::read("/tmp/s0").map(|v| v.len()).unwrap_or(0);
+        println!("scratch-probe {name}: scribbled over 1 MiB of the region; /tmp/s0 still reads {} MiB", n >> 20);
+    }
+    for i in 0..files {
+        let _ = std::fs::remove_file(format!("/tmp/s{i}"));
+    }
+    fill(99, 0, &mut buf);
+    let again = (0..8).all(|_| std::fs::OpenOptions::new().create(true).append(true).open("/tmp/again").and_then(|mut f| f.write_all(&buf)).is_ok());
+    let ok = std::fs::read("/tmp/again").map(|v| v.len() == 8 << 20 && v[..CHUNK] == buf[..]).unwrap_or(false);
+    println!("scratch-probe {name}: after deleting everything, wrote 8 MiB again: {again}, read back: {ok}");
+    std::process::exit(0)
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fill") {
         fill();
@@ -91,6 +181,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("clock") {
         clock_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("scratch") {
+        scratch_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("slot") {
         slot_probe();
@@ -162,17 +255,20 @@ fn main() {
     fs::remove_file("/tmp/a.txt").unwrap();
     assert!(fs::read("/tmp/a.txt").is_err());
     // limits: a file over the per-file cap, and a flood of files, are refused
-    // The per-file cap is 8 MiB (src/files.rs `MAX_FILE`). Probe it at the
-    // boundary with a length and a one-byte write, so the test spends none of
-    // the container's heap share on file contents.
+    // The per-file cap is 1 GiB (src/files.rs `MAX_FILE`), and a length
+    // counts against the disk's total whether or not it is written (this
+    // container's is a few MiB). Probe both with a length and a one-byte
+    // write, so the test spends none of the container's heap share on file
+    // contents.
     {
         use std::os::unix::fs::FileExt;
-        const MAX_FILE: u64 = 8 << 20;
+        const MAX_FILE: u64 = 1 << 30;
         let f = fs::File::create("/tmp/big").unwrap();
-        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 8 MiB accepted (set_len)");
-        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 8 MiB accepted (write past the cap)");
-        f.set_len(MAX_FILE).unwrap();
-        assert_eq!(f.metadata().unwrap().len(), MAX_FILE);
+        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 1 GiB accepted (set_len)");
+        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 1 GiB accepted (write past the cap)");
+        assert!(f.set_len(MAX_FILE).is_err(), "a file longer than the whole disk accepted (set_len)");
+        f.set_len(1 << 20).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 1 << 20);
         drop(f);
         fs::remove_file("/tmp/big").unwrap();
     }

@@ -746,7 +746,10 @@ fn cmd_words(k: usize, name: &str) -> Vec<String> {
 fn disk_cap(k: usize) -> u64 {
     let own = match cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
         Some(kib) => kib.saturating_mul(1024),
-        None => rt::arena_use().get(k).map_or(0, |a| a.1) as u64 / 4 * 3,
+        // With a scratch region, the files' bytes are there: it is the disk.
+        None if scratch_bytes(k) != 0 => scratch_bytes(k),
+        // In the heap: three quarters of its share, and never over 16 MiB.
+        None => (rt::arena_use().get(k).map_or(0, |a| a.1) as u64 / 4 * 3).min(16 << 20),
     };
     match tenant_split(k, "tenant_disk=") {
         Some(kib) => own.min(kib.saturating_mul(1024)),
@@ -1029,7 +1032,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1079,8 +1082,13 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
     pm.set(slo, shi, mmu::P_RW);
     // The rest of a larger window is mmap area: nothing there until mmap.
+    // Above it, the scratch region (if any) stays read-write: the core
+    // keeps the overlay's bytes there.
     let all = pm.n_pages();
-    pm.set(mmu::UNIT_PAGES, all, mmu::P_NONE);
+    let scratch = scratch_bytes(k).min(all.saturating_sub(mmu::UNIT_PAGES).saturating_mul(4096));
+    let scratch_lo = all.saturating_sub(scratch / 4096);
+    pm.set(mmu::UNIT_PAGES, scratch_lo, mmu::P_NONE);
+    pm.set(scratch_lo, all, mmu::P_RW);
     install(k, 0, all);
     // Inner-shareable: no core may run stale instructions from this region.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
@@ -1088,7 +1096,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+    let mut proc = linux::Proc::new(im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
     for path in cmd_words(k, "env=") {
         // The names only, never the values: they may be secrets.
         match proc.load_env(&path) {
@@ -1122,6 +1130,121 @@ mod nr {
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
 /// New fields go at the end; a caller with a shorter buffer gets a prefix.
 pub const STATS_FIELDS: usize = 14;
+
+// ---------------------------------------------------------- scratch disk --
+
+/// A process's scratch region: the top `scratch=<MiB>` of its window, in
+/// its own memory units. The bytes of its overlay files live there, in
+/// 4 KiB blocks, instead of in the core's heap (`pages::Backing`), so the
+/// scratch disk can be as large as the memory the process is given.
+///
+/// The region is mapped read-write in the process's window like the rest
+/// of its memory (the core reaches it through the window, as it does every
+/// byte of process memory), but lies above its mmap area, so `mmap` never
+/// hands it out. The process can scribble on it: those are its own files'
+/// bytes and nothing else. Which blocks are in use is recorded here, in the
+/// core's memory, and what the files are (names, sizes, which block is
+/// which) stays in the core's heap.
+struct Scratch {
+    /// The region's first address in the window, and its 4 KiB blocks.
+    base: u64,
+    blocks: usize,
+    /// One bit per block: in use.
+    used: Vec<u64>,
+    /// Where to look for a free block next.
+    hint: usize,
+}
+
+/// By process. Read and written only under the lock (`BKL`).
+static mut SCRATCH: [Option<Scratch>; MAX_PROCS] = [const { None }; MAX_PROCS];
+
+/// The bytes of process `k`'s scratch region (`scratch=<MiB>`; 0: none).
+fn scratch_bytes(k: usize) -> u64 {
+    cmd_word(k, "scratch=").and_then(|v| v.parse::<u64>().ok()).map_or(0, |mib| mib.saturating_mul(1 << 20))
+}
+
+/// Set up each process's scratch region (after `plan_memory`): it must
+/// leave the first unit, where the program, heap and stack are, alone.
+fn plan_scratch(nproc: usize) {
+    for k in 0..nproc.min(MAX_PROCS) {
+        let bytes = scratch_bytes(k);
+        if bytes == 0 {
+            continue;
+        }
+        let window = units(k).1.saturating_mul(mmu::APP_SIZE);
+        if bytes > window.saturating_sub(mmu::APP_SIZE) {
+            fatal(&format!(
+                "process {k}: scratch={} needs mem={} or more (the scratch region is in the process's own memory, above its first 64 MiB)",
+                bytes >> 20,
+                (bytes >> 20).saturating_add(64).div_ceil(64).saturating_mul(64)
+            ));
+        }
+        let blocks = (bytes / 4096) as usize;
+        let s = Scratch {
+            base: mmu::APP_START.saturating_add(window).saturating_sub(bytes),
+            blocks,
+            used: alloc::vec![0u64; blocks.div_ceil(64)],
+            hint: 0,
+        };
+        if let Some(slot) = unsafe { (*core::ptr::addr_of_mut!(SCRATCH)).get_mut(k) } {
+            *slot = Some(s);
+        }
+        println!(
+            "ok    scratch: process {k} keeps its files' bytes in {} MiB of its own memory (not in the core's heap); {} MiB of its window is left for the program",
+            bytes >> 20,
+            window.saturating_sub(bytes) >> 20
+        );
+    }
+}
+
+/// `pages::Backing::alloc`: a zeroed block from the running process's
+/// scratch region. Under the lock, in a system call of that process, so its
+/// window is the one mapped.
+fn scratch_alloc() -> Option<(*mut u8, u8)> {
+    let k = active();
+    let s = unsafe { (*core::ptr::addr_of_mut!(SCRATCH)).get_mut(k)?.as_mut()? };
+    let words = s.used.len();
+    for step in 0..words {
+        let w = (s.hint.wrapping_add(step)) % words.max(1);
+        let Some(bits) = s.used.get_mut(w) else { continue };
+        if *bits == u64::MAX {
+            continue;
+        }
+        let bit = (!*bits).trailing_zeros() as usize;
+        let i = w.saturating_mul(64).saturating_add(bit);
+        if i >= s.blocks {
+            continue;
+        }
+        *bits |= 1u64 << (bit % 64);
+        s.hint = w;
+        let at = s.base.saturating_add((i as u64).saturating_mul(4096)) as *mut u8;
+        // SAFETY: block `i` of the region, which `load_app` mapped read-write
+        // in `k`'s window, and `k`'s tables are the active ones.
+        unsafe { core::ptr::write_bytes(at, 0, 4096) };
+        return Some((at, k as u8));
+    }
+    None
+}
+
+/// `pages::Backing::live`: `owner`'s window is the one mapped on this core.
+fn scratch_live(owner: u8) -> bool {
+    active() == owner as usize
+}
+
+/// `pages::Backing::free`: the block is free again. Touches only the record.
+fn scratch_free(at: *mut u8, owner: u8) {
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(SCRATCH)).get_mut(owner as usize).and_then(|s| s.as_mut()) }) else { return };
+    let Some(off) = (at as u64).checked_sub(s.base) else { return };
+    let i = (off / 4096) as usize;
+    if i >= s.blocks {
+        return;
+    }
+    if let Some(bits) = s.used.get_mut(i / 64) {
+        *bits &= !(1u64 << (i % 64));
+    }
+}
+
+static SCRATCH_BACKING: pages::Backing = pages::Backing { alloc: scratch_alloc, live: scratch_live, free: scratch_free };
 
 /// The bytes of log the core keeps per process.
 const LOG_BYTES: usize = 32 * 1024;
@@ -2278,6 +2401,8 @@ extern "C" fn guest_main() -> ! {
         }
     }
     plan_memory(&images);
+    plan_scratch(nproc);
+    pages::set_backing(&SCRATCH_BACKING);
     mmu_on(nproc);
     println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own memory units ({} MiB each), page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE >> 20);
     unsafe {

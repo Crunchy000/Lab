@@ -189,7 +189,7 @@ Verus to reject each one with a verification error:
 | rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
 | network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
-| disk | a file growing past 8 MiB, a write or truncate past the 16 MiB total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
+| disk | a file growing past the per-file limit, a write or truncate past the total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 | tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a `netd` or a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
 | ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
 
@@ -559,10 +559,26 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
 * **Overlay.** Created and changed files live in the core's heap. Writing a
   base file copies it up; deleting one leaves a whiteout. The overlay belongs
   to the per-run state, so **a restart gives the app a pristine image again**.
-* **Limits.** 128 files and directories, 8 MiB per file, and in total three
-  quarters of the container's share of the core's heap (where the files live),
-  at most 16 MiB; `disk=<KiB>` on the command line sets the total instead.
-  Beyond that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
+* **Limits.** 128 files and directories, and in total three quarters of the
+  container's share of the core's heap (where the files live), at most
+  16 MiB; `disk=<KiB>` on the command line sets the total instead. Beyond
+  that, `ENOSPC`/`EFBIG`, so a full disk never restarts the container.
+* **A larger scratch disk (`scratch=<MiB>`, `guest/scratch.sh`).** The heap
+  is 64 MiB for the whole machine, so a heap-backed overlay is a few MiB.
+  `scratch=<MiB>` puts the files' bytes in the process's own memory instead:
+  the top of its window (so `mem=256 scratch=128` leaves the program 128 MiB)
+  becomes its scratch region, the overlay's 4 KiB blocks come from there
+  (`pages::Backing`), and the disk is as large as the region, up to 832 MiB.
+  Names, sizes and which block belongs to which file stay in the core's heap
+  (about 6 KiB per MiB of file), and so does the record of which blocks are
+  in use. The region is the process's own memory, mapped read-write in its
+  window above its mmap area, so the process can scribble on its own files'
+  bytes and nothing else; the core never trusts what a block holds. It is
+  wiped with the rest of the process's memory on every restart, as the
+  overlay always was. A file may be up to 1 GiB (was 8 MiB). `scratch.sh`
+  writes 112 MiB of files into a 128 MiB region and reads every byte back,
+  scribbles on the region, deletes and rewrites, while a process without one
+  gets `ENOSPC` at 12 MiB as before.
 * **Paths** are resolved lexically against `/` and cannot climb above it.
   Path strings are read through the verified `read_user`.
 * **Tests.** `guest/linux.sh` (std::fs round trip, copy-up, whiteout, limits,
@@ -940,49 +956,6 @@ gives it any part of the area as its slot, staged at `0x4700_0000 + OFF MiB`:
   a larger one means moving the boundary between the core and the app
   regions, which is in the verified page-table layout (`src/mmu.rs`). More
   than sixteen processes likewise (the verified tables are sized for 16).
-
-## CPU accounting and caps (`guest/cpu.sh`)
-
-The scheduler counts the time each thread spends at EL0, per process.
-
-* **Accounting.** `CLOCK_PROCESS_CPUTIME_ID` (and the thread clock) return
-  the CPU time this run of the process has used, so a program can measure
-  itself. When a process exits the core prints its total over all runs.
-* **Caps.** `tenant_cpu=<percent>` on any of a tenant's command lines (the
-  smallest wins) caps its processes' CPU time, all together, in percent of
-  one core: 50 is half a core, 200 two cores. Time is counted in windows of
-  100 ms; a tenant that has used its part of a window is not scheduled
-  again until the next one, and the core says so the first time. No cap:
-  round robin with everyone else, as before.
-* `cpu.sh` runs four spinning processes on one core for 10 s: a tenant
-  capped at 20% gets 2.0 s, two processes sharing another 20% cap get 1.0 s
-  each, and the uncapped one gets the rest (5.8 s); the core's own count
-  agrees with each process's clock to within a few ms.
-* **Not done.** A cap is a ceiling, not a reservation: there are no shares
-  or priorities, and an uncapped tenant can still take what is free. Time in
-  the core on a process's behalf (its system calls) is not counted. A slice
-  can overrun a window by one tick (10 ms). This is scheduler code in
-  `guest/core.rs`, not verified.
-
-## Crash-loop backoff (`guest/backoff.sh`)
-
-A process that crashes at start would otherwise be restarted as fast as the
-core can wipe and load it, spending the machine on a program that cannot
-run. So the core counts quick crashes: a run that ends (fault, panic, hang,
-heap) within 2 s of its start.
-
-* The first three quick crashes in a row restart at once, as before. After
-  that the core waits before each restart, 1 s doubling to 60 s, and says so:
-  `crash loop (4 quick crashes in a row): restart #4 in 1000 ms`.
-* While it waits the process holds nothing: its memory is wiped and back in
-  the chunk table and its heap share is free; the other processes run on.
-* A run that lasts 2 s or more starts the count again. A new program from a
-  control task does too.
-* `backoff=off` on a process's command line restarts it at once, always (the
-  fuzz build sets this for every process).
-* `backoff.sh` checks the waits (1, 2 and 4 s after three free restarts), that
-  a `backoff=off` process restarts at once hundreds of times, and that a
-  process crashing after 2.5 s never waits.
 
 ## CPU accounting and caps (`guest/cpu.sh`)
 
