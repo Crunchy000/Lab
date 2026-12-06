@@ -28,5 +28,7 @@ echo "ok    web: the network card's interrupt, routed by affinity, woke sleeping
 check "one container could not stop the machine" "hostile: crashing containers on four cores, with a GICv3"
 
 QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
-check "shootdown: unmapping on core 0 stopped a thread reading on core 1" "threads: a cross-core unmap, with a GICv3"
+grep -aE "ok    shootdown: unmapping on core [0-9]+ stopped a thread reading on core [0-9]+ at once" "$out" >/dev/null \
+  || { echo "FAIL  threads: a cross-core unmap, with a GICv3"; exit 1; }
+echo "ok    threads: a cross-core unmap, with a GICv3"
 echo "ok    the core runs on a GICv3: timers, SGIs between cores, a routed device interrupt"
