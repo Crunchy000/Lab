@@ -1,0 +1,395 @@
+//! `threads.rs`: which thread runs where, which task's page tables each
+//! core holds, and who may wake whom.
+//!
+//! Proven (ASSURANCE.md): at most one thread on a core; every thread on a
+//! core belongs to the task whose page tables that core holds; a core's
+//! tables change only with no thread on it; a task's threads come from its
+//! own `PER_PROC` slots; `wake` and `requeue` touch only the caller's threads
+//! waiting on exactly that address; after `kill` no thread of the task is
+//! ever dispatched again; `quiet` is exact.
+//!
+//! Added here: the same against a plain model of the scheduler's states,
+//! with the two isolation invariants checked after every step.
+
+use crate::support::{cases, Rng};
+use crate::threads::*;
+
+/// A thread's state, in a form that can be compared and printed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum S {
+    Free,
+    Ready,
+    Running(usize),
+    Waiting(u64),
+    Dying(usize),
+}
+
+fn state(t: &ThreadTable, i: usize) -> S {
+    match t.get(i).expect("a slot of the table").st {
+        St::Free => S::Free,
+        St::Ready => S::Ready,
+        St::Running(c) => S::Running(c),
+        St::Waiting(a) => S::Waiting(a),
+        St::Dying(c) => S::Dying(c),
+    }
+}
+
+/// A thread of `owner`, running on core `c` (which is given its tables).
+fn running(t: &mut ThreadTable, owner: u8, c: usize) -> usize {
+    let i = t.spawn_in(owner).expect("a free slot");
+    assert!(t.install(c, owner), "core {c} is free to take task {owner}'s tables");
+    assert!(t.dispatch(i, c));
+    i
+}
+
+/// A thread of `owner` waiting on `addr` (it ran on core `c` to get there).
+fn waiting(t: &mut ThreadTable, owner: u8, c: usize, addr: u64) -> usize {
+    let i = running(t, owner, c);
+    assert!(t.wait(i, c, addr));
+    i
+}
+
+// ------------------------------------------------------------------ slots --
+
+#[test]
+fn a_task_has_its_own_thread_slots_and_no_more() {
+    let mut t = ThreadTable::new();
+    let mine: Vec<usize> = (0..PER_PROC).map(|_| t.spawn_in(3).expect("a free slot")).collect();
+    assert_eq!(mine, (3 * PER_PROC..4 * PER_PROC).collect::<Vec<_>>(), "its own range, lowest first");
+    assert_eq!(t.spawn_in(3), None, "one thread more than PER_PROC");
+    // Another task's threads are not used up by it.
+    for owner in [0u8, 2, 4, (PROCS - 1) as u8] {
+        assert_eq!(t.spawn_in(owner), Some(owner as usize * PER_PROC), "task {owner}");
+    }
+    assert!(mine.iter().all(|&i| state(&t, i) == S::Ready));
+}
+
+#[test]
+fn a_task_that_does_not_exist_gets_no_thread() {
+    let mut t = ThreadTable::new();
+    for owner in [PROCS as u8, PROCS as u8 + 1, 255] {
+        assert_eq!(t.spawn_in(owner), None, "task {owner}");
+    }
+    assert!((0..MAX_THREADS).all(|i| state(&t, i) == S::Free));
+    assert!(t.get(MAX_THREADS).is_none(), "and there is no slot past the table");
+}
+
+/// A restart relies on this: the first thread of a task that has ended and
+/// been reaped is its first slot again.
+#[test]
+fn a_restarted_task_gets_its_first_thread_back() {
+    let mut t = ThreadTable::new();
+    let first = running(&mut t, 2, 0);
+    let _second = t.spawn_in(2).expect("a free slot");
+    t.kill(2);
+    assert!(t.exit(first, 0), "the core it ran on reaps it");
+    assert!(t.quiet(2));
+    assert_eq!(t.spawn_in(2), Some(first));
+}
+
+// ------------------------------------------------------------------ cores --
+
+/// The memory a thread can reach is whatever the page tables on its core
+/// map. So a thread is put only on a core that holds its own task's.
+#[test]
+fn a_thread_runs_only_on_a_core_holding_its_own_tasks_page_tables() {
+    let mut t = ThreadTable::new();
+    let i = t.spawn_in(1).expect("a free slot");
+    assert!(!t.dispatch(i, 0), "a core with no task's tables yet");
+    assert!(t.install(0, 2));
+    assert!(!t.dispatch(i, 0), "a core holding another task's tables");
+    assert_eq!(state(&t, i), S::Ready);
+    assert!(t.install(0, 1));
+    assert!(t.dispatch(i, 0));
+    assert_eq!(state(&t, i), S::Running(0));
+}
+
+#[test]
+fn a_core_runs_one_thread_at_a_time() {
+    let mut t = ThreadTable::new();
+    let a = running(&mut t, 1, 0);
+    let b = t.spawn_in(1).expect("a free slot");
+    assert!(!t.dispatch(b, 0), "a second thread, even of the same task");
+    assert!(!t.dispatch(a, 1), "and a running thread is not put on a second core");
+    assert!(t.install(1, 1));
+    assert!(t.dispatch(b, 1), "another core is free");
+    assert_eq!((state(&t, a), state(&t, b)), (S::Running(0), S::Running(1)));
+}
+
+/// With a thread on the core, new tables would be someone else's memory
+/// under that thread.
+#[test]
+fn a_cores_page_tables_change_only_when_no_thread_is_on_it() {
+    let mut t = ThreadTable::new();
+    let a = running(&mut t, 1, 0);
+    assert!(!t.install(0, 2), "a thread is running there");
+    assert!(t.install(1, 2), "another core is not affected");
+    assert!(t.park(a, 0));
+    assert!(t.install(0, 2), "once it has stepped off");
+    assert!(!t.dispatch(a, 0), "and now the core is not the old thread's any more");
+    // Killed while running: still on the core until the core reaps it.
+    let b = running(&mut t, 3, 2);
+    t.kill(3);
+    assert_eq!(state(&t, b), S::Dying(2));
+    assert!(!t.install(2, 4), "a dying thread is still there");
+    assert!(t.exit(b, 2));
+    assert!(t.install(2, 4));
+}
+
+#[test]
+fn a_core_that_does_not_exist_runs_nothing() {
+    let mut t = ThreadTable::new();
+    let i = t.spawn_in(1).expect("a free slot");
+    for c in [MAX_CORES, MAX_CORES + 1, usize::MAX] {
+        assert!(!t.install(c, 1), "core {c}");
+        assert!(!t.dispatch(i, c));
+    }
+    assert!(t.install(MAX_CORES - 1, 1) && t.dispatch(i, MAX_CORES - 1), "the last core that does exist");
+    for i in [MAX_THREADS, usize::MAX] {
+        assert!(!t.dispatch(i, 0) && !t.park(i, 0) && !t.wait(i, 0, 8) && !t.timeout(i) && !t.exit(i, 0), "thread {i}");
+    }
+}
+
+#[test]
+fn a_thread_leaves_only_the_core_it_is_on() {
+    let mut t = ThreadTable::new();
+    let a = running(&mut t, 1, 0);
+    assert!(!t.park(a, 1) && !t.wait(a, 1, 8) && !t.exit(a, 1), "it is on core 0, not core 1");
+    assert_eq!(state(&t, a), S::Running(0));
+    assert!(t.wait(a, 0, 8));
+    assert_eq!(state(&t, a), S::Waiting(8));
+    assert!(!t.park(a, 0) && !t.wait(a, 0, 16) && !t.exit(a, 0), "a thread that is not running steps off nothing");
+    assert_eq!(state(&t, a), S::Waiting(8));
+    assert!(t.timeout(a), "its timeout makes it ready");
+    assert_eq!(state(&t, a), S::Ready);
+    assert!(!t.timeout(a), "only a waiting thread times out");
+}
+
+// ------------------------------------------------------------------ futex --
+
+#[test]
+fn a_wake_reaches_only_the_callers_threads_waiting_on_that_address() {
+    let mut t = ThreadTable::new();
+    let mine = waiting(&mut t, 1, 0, 0x1000);
+    let mine_elsewhere = waiting(&mut t, 1, 0, 0x2000);
+    // The same number is another address in another task's address space.
+    let theirs = waiting(&mut t, 2, 0, 0x1000);
+    let mine_running = running(&mut t, 1, 0);
+
+    assert_eq!(t.wake(1, 0x1000, usize::MAX), 1);
+    assert_eq!(state(&t, mine), S::Ready);
+    assert_eq!(state(&t, mine_elsewhere), S::Waiting(0x2000));
+    assert_eq!(state(&t, theirs), S::Waiting(0x1000), "another task's thread is not woken");
+    assert_eq!(state(&t, mine_running), S::Running(0));
+    assert_eq!(t.wake(1, 0x1000, usize::MAX), 0, "nobody is left there");
+    assert_eq!(t.wake(3, 0x1000, usize::MAX), 0, "a task with no threads wakes nobody");
+}
+
+#[test]
+fn a_wake_wakes_at_most_as_many_as_asked() {
+    let mut t = ThreadTable::new();
+    let all: Vec<usize> = (0..5).map(|_| waiting(&mut t, 1, 0, 0x1000)).collect();
+    let still_waiting = |t: &ThreadTable| all.iter().filter(|&&i| state(t, i) == S::Waiting(0x1000)).count();
+    assert_eq!(t.wake(1, 0x1000, 0), 0);
+    assert_eq!(still_waiting(&t), 5);
+    assert_eq!(t.wake(1, 0x1000, 2), 2);
+    assert_eq!(still_waiting(&t), 3);
+    assert_eq!(t.wake(1, 0x1000, 10), 3, "fewer than asked: then none is left waiting");
+    assert_eq!(still_waiting(&t), 0);
+    assert!(all.iter().all(|&i| state(&t, i) == S::Ready));
+}
+
+#[test]
+fn a_requeue_moves_only_the_callers_waiters_and_at_most_as_many_as_asked() {
+    let mut t = ThreadTable::new();
+    let mine: Vec<usize> = (0..4).map(|_| waiting(&mut t, 1, 0, 0x1000)).collect();
+    let theirs = waiting(&mut t, 2, 0, 0x1000);
+    assert_eq!(t.requeue(1, 0x1000, 0x2000, 3), 3);
+    assert_eq!(mine.iter().filter(|&&i| state(&t, i) == S::Waiting(0x2000)).count(), 3);
+    assert_eq!(mine.iter().filter(|&&i| state(&t, i) == S::Waiting(0x1000)).count(), 1);
+    assert_eq!(state(&t, theirs), S::Waiting(0x1000));
+    assert_eq!(t.requeue(2, 0x2000, 0x3000, usize::MAX), 0, "another task cannot move them on");
+    assert_eq!(t.wake(1, 0x2000, usize::MAX), 3, "and they are woken at their new address");
+}
+
+// ------------------------------------------------------------------- kill --
+
+/// A task that is ending must never run again: its memory is about to be
+/// wiped and given to its next run.
+#[test]
+fn a_killed_tasks_threads_are_never_dispatched_again() {
+    let mut t = ThreadTable::new();
+    let on_core = running(&mut t, 1, 0);
+    let ready = t.spawn_in(1).expect("a free slot");
+    let asleep = waiting(&mut t, 1, 1, 0x1000);
+    let other = running(&mut t, 2, 2);
+    assert!(!t.quiet(1));
+
+    t.kill(1);
+    assert_eq!((state(&t, ready), state(&t, asleep)), (S::Free, S::Free));
+    assert_eq!(state(&t, on_core), S::Dying(0), "the one on a core stays there, marked");
+    assert_eq!(state(&t, other), S::Running(2), "another task's thread never noticed");
+    assert!(!t.quiet(1), "a thread still on a core: its memory must not be wiped yet");
+
+    // Nothing brings any of them back.
+    assert!(!t.park(on_core, 0) && !t.wait(on_core, 0, 8) && !t.timeout(on_core));
+    assert_eq!(t.wake(1, 0x1000, usize::MAX), 0);
+    assert!(t.install(1, 1));
+    for i in [on_core, ready, asleep] {
+        assert!(!t.dispatch(i, 1) && !t.dispatch(i, 0), "thread {i}");
+    }
+    assert!(!t.exit(on_core, 3), "only the core it is on reaps it");
+    assert!(t.exit(on_core, 0));
+    assert!(t.quiet(1), "now nothing of the task is left anywhere");
+    t.kill(1);
+    assert!(t.quiet(1) && !t.quiet(2), "killing a task with no threads changes nothing");
+}
+
+// ------------------------------------------------------------------ model --
+
+struct Model {
+    th: Vec<(u8, S)>,
+    tables: Vec<Option<u8>>,
+}
+
+impl Model {
+    fn on(&self, c: usize) -> bool {
+        self.th.iter().any(|&(_, s)| s == S::Running(c) || s == S::Dying(c))
+    }
+}
+
+/// Any mix of calls from any caller, on a few tasks, cores and addresses so
+/// that everything collides. After every call the table and the model
+/// agree, and the two invariants hold: one thread per core, and every
+/// thread on a core belongs to the task whose page tables that core holds.
+#[test]
+fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
+    cases(300, |r: &mut Rng| {
+        let mut t = ThreadTable::new();
+        let mut m = Model { th: vec![(0, S::Free); MAX_THREADS], tables: vec![None; MAX_CORES] };
+        let owners = [0u8, 1, 2, (PROCS - 1) as u8, PROCS as u8, 255];
+        let cores = [0usize, 1, 2, MAX_CORES - 1, MAX_CORES];
+        let addrs = [0u64, 0x1000, 0x2000];
+        for _ in 0..400 {
+            let owner = r.pick(&owners);
+            let c = r.pick(&cores);
+            let addr = r.pick(&addrs);
+            // A thread index that usually names a thread of one of the tasks.
+            let i = match r.below(8) {
+                0 => r.pick(&[MAX_THREADS, usize::MAX, 0]),
+                _ => r.pick(&[0usize, 1, 2, (PROCS - 1)]) * PER_PROC + r.below(4) as usize,
+            };
+            let th = m.th.get(i).copied();
+            match r.below(12) {
+                0 | 1 => {
+                    let lo = owner as usize * PER_PROC;
+                    let want = if (owner as usize) < PROCS { (lo..lo + PER_PROC).find(|&k| m.th[k].1 == S::Free) } else { None };
+                    assert_eq!(t.spawn_in(owner), want, "spawn_in({owner})");
+                    if let Some(k) = want {
+                        m.th[k] = (owner, S::Ready);
+                    }
+                }
+                2 => {
+                    let ok = c < MAX_CORES && !m.on(c);
+                    assert_eq!(t.install(c, owner), ok, "install({c}, {owner})");
+                    if ok {
+                        m.tables[c] = Some(owner);
+                    }
+                }
+                3 | 4 => {
+                    let ok = c < MAX_CORES && th.is_some_and(|(o, s)| s == S::Ready && m.tables[c] == Some(o)) && !m.on(c);
+                    assert_eq!(t.dispatch(i, c), ok, "dispatch({i}, {c})");
+                    if ok {
+                        m.th[i].1 = S::Running(c);
+                    }
+                }
+                5 => {
+                    let ok = th.is_some_and(|(_, s)| s == S::Running(c));
+                    assert_eq!(t.park(i, c), ok, "park({i}, {c})");
+                    if ok {
+                        m.th[i].1 = S::Ready;
+                    }
+                }
+                6 => {
+                    let ok = th.is_some_and(|(_, s)| s == S::Running(c));
+                    assert_eq!(t.wait(i, c, addr), ok, "wait({i}, {c})");
+                    if ok {
+                        m.th[i].1 = S::Waiting(addr);
+                    }
+                }
+                7 => {
+                    let ok = th.is_some_and(|(_, s)| matches!(s, S::Waiting(_)));
+                    assert_eq!(t.timeout(i), ok, "timeout({i})");
+                    if ok {
+                        m.th[i].1 = S::Ready;
+                    }
+                }
+                8 => {
+                    let ok = th.is_some_and(|(_, s)| s == S::Running(c) || s == S::Dying(c));
+                    assert_eq!(t.exit(i, c), ok, "exit({i}, {c})");
+                    if ok {
+                        m.th[i].1 = S::Free;
+                    }
+                }
+                9 => {
+                    let n = r.pick(&[0usize, 1, 2, usize::MAX]);
+                    let before: Vec<usize> = (0..MAX_THREADS).filter(|&k| m.th[k] == (owner, S::Waiting(addr))).collect();
+                    let woke = t.wake(owner, addr, n);
+                    assert_eq!(woke, before.len().min(n), "wake({owner}, {addr:#x}, {n})");
+                    // Which of them were woken is the table's choice; that they were waiters is not.
+                    let now_ready: Vec<usize> = before.iter().copied().filter(|&k| state(&t, k) == S::Ready).collect();
+                    assert_eq!(now_ready.len(), woke);
+                    for k in now_ready {
+                        m.th[k].1 = S::Ready;
+                    }
+                }
+                10 => {
+                    let to = r.pick(&addrs);
+                    let n = r.pick(&[0usize, 1, usize::MAX]);
+                    let before: Vec<usize> = (0..MAX_THREADS).filter(|&k| m.th[k] == (owner, S::Waiting(addr))).collect();
+                    let moved = t.requeue(owner, addr, to, n);
+                    if to == addr {
+                        assert!(moved <= before.len().min(n));
+                    } else {
+                        assert_eq!(moved, before.len().min(n), "requeue({owner}, {addr:#x}, {to:#x}, {n})");
+                        let now_there: Vec<usize> = before.iter().copied().filter(|&k| state(&t, k) == S::Waiting(to)).collect();
+                        assert_eq!(now_there.len(), moved);
+                        for k in now_there {
+                            m.th[k].1 = S::Waiting(to);
+                        }
+                    }
+                }
+                _ => {
+                    t.kill(owner);
+                    for e in m.th.iter_mut().filter(|e| e.0 == owner) {
+                        e.1 = match e.1 {
+                            S::Running(c) | S::Dying(c) => S::Dying(c),
+                            _ => S::Free,
+                        };
+                    }
+                }
+            }
+            // The table is what the model says it is.
+            for k in 0..MAX_THREADS {
+                assert_eq!(state(&t, k), m.th[k].1, "thread {k}");
+                if m.th[k].1 != S::Free {
+                    assert_eq!(t.get(k).expect("a slot").owner, m.th[k].0, "owner of thread {k}");
+                    assert_eq!(k / PER_PROC, m.th[k].0 as usize, "a thread outside its task's slots");
+                }
+            }
+            for o in owners {
+                assert_eq!(t.quiet(o), !m.th.iter().any(|&(w, s)| w == o && s != S::Free), "quiet({o})");
+            }
+            // The invariants, read from the table alone.
+            let mut on_core = vec![0usize; MAX_CORES];
+            for k in 0..MAX_THREADS {
+                if let S::Running(c) | S::Dying(c) = state(&t, k) {
+                    on_core[c] += 1;
+                    assert_eq!(t.sp[c], Some(t.get(k).expect("a slot").owner), "thread {k} is on core {c}, which holds another task's page tables");
+                }
+            }
+            assert!(on_core.iter().all(|&n| n <= 1), "two threads on one core");
+            assert_eq!(t.sp, m.tables, "a core's tables changed without install");
+        }
+    });
+}
