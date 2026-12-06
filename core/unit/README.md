@@ -102,6 +102,11 @@ tests here; a bug that survives fails the run unless it is listed in the
 script with the reason no test can see it (today: two that change only the
 text of a spec, so the compiled core is the same).
 
+Trusted code has no bugs in that list, because Verus could not reject them.
+`./mutants.py` keeps its own list for it (`TRUSTED`, today the copy inside
+one piece in `pages.rs`) and plants those the same way: for that code these
+tests are the only check there is.
+
 ## What checks what
 
 Everything in `../src` is verified by Verus except where marked trusted, and

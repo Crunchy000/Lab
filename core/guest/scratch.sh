@@ -3,7 +3,8 @@
 # its overlay files' bytes live in the top 128 MiB of its own window, not in
 # the core's heap. It writes 112 MiB of files, reads every byte back,
 # scribbles over part of the region (its own memory: the core must not care),
-# deletes everything and writes again. B has no scratch region: its overlay
+# deletes everything and writes again, then reads, writes and truncates at
+# odd offsets against a plain copy. B has no scratch region: its overlay
 # is in its heap share, as before, with its 8 MiB file limit (EFBIG).
 # Then a boot that must stop: scratch= larger than the memory above the
 # first unit.
@@ -54,6 +55,8 @@ need(g and int(g[1]) < 5000, f"growing a file with zeros is quick (holes, not by
 mb = re.search(r"wrote (\d+) MiB in \d+ files; stopped by Some", line("B", "wrote"))
 need(mb and int(mb[1]) < 32, f"B (no scratch region) is stopped by its small heap-backed limits (8 MiB a file): {line('B', 'wrote')}")
 need("0 bad chunks" in line("B", "read") and "wrote 8 MiB again: true, read back: true" in line("B", "after"), "B's files are intact too")
+need('odd offsets: Ok("3000 reads, writes and truncates, 0 differences")' in line("A", "odd"), f"A's reads, writes and truncates at odd offsets match a plain copy (blocks in its scratch region): {line('A', 'odd')}")
+need('odd offsets: Ok("3000 reads, writes and truncates, 0 differences")' in line("B", "odd"), f"and so do B's (blocks in the core's heap): {line('B', 'odd')}")
 need("restarting" not in a and "FAIL" not in a, "nothing was restarted")
 need("exited normally after 0 restarts" in a, "both exited normally")
 need("scratch=128 needs mem=192 or more" in b and "scratch-probe" not in b, "scratch= larger than the memory above the first unit stops the boot", b)

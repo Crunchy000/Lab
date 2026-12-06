@@ -63,7 +63,7 @@ The design properties behind the proven claims, in plain words:
 | **Signed task bundles.** For every byte string, key and limits, `admit` never reads outside the bytes, overflows or panics, and accepts the bytes *exactly* when they are well formed, every manifest value (heap, payload size, ports: in range, strictly increasing, at most 16) is inside the core's limits, and the signature verifies under the pinned release key over exactly the signed prefix (header, manifest and payload). What it returns (version, heap, ports, where the payload lies) is what those signed bytes say. The signature check's verdict is uninterpreted (Trusted, below), so this holds for any behaviour of it; that a forgery is infeasible is HSS/LMS's job, not the proof's | `src/bundle.rs`: `admit`, `admissible` |
 | **The signature check is total.** HSS/LMS verification (RFC 8554, SHA-256, every LM-OTS and LMS type, 1 to 8 levels) and the SHA-256 under it, both written here: for every public key, message and signature, no index is out of bounds, no arithmetic overflows, nothing panics, and every loop ends (at most 8 levels, 25 path nodes, 265 chains of at most 255 steps). Every length is checked exactly before it is used. That they compute RFC 8554 and FIPS 180-4 is tested, not proven (below) | `src/lms.rs`: `hss_verify`; `src/sha256.rs` |
 
-**Do the proofs say anything?** `tests/mutants.py` plants 258 realistic bugs,
+**Do the proofs say anything?** `tests/mutants.py` plants 269 realistic bugs,
 one at a time (an address above the mmap area wrapping a bounds check, the bug of #39; a window that ignores its region, overlapping regions, a missing
 range check, a descriptor freed twice, a port granted outside the allow-list,
 a `..` left in a path, a file allowed to grow past the cap, a UDP length
@@ -225,7 +225,11 @@ a new call that grows a buffer with the app's data has to be found by
 reading or by a test like `hostile.sh`. Trusted: the arenas in `guest/rt.rs` (size
 classes, the large-block list), that every allocation while working for a
 container happens between `op_begin` and `op_end`, and `pages.rs` (plain
-index arithmetic, fuzzed against a model in `fuzz/fuzz_targets/files.rs`).
+index arithmetic and the copy inside one piece, fuzzed against a model in
+`fuzz/fuzz_targets/files.rs` and unit-tested around every piece boundary
+for both kinds of piece in `unit/src/tests/pages.rs`, with bugs planted in
+it by `unit/mutants.py`; its `read` and `write`, which walk a range piece
+by piece, are verified).
 Work the core does for nobody in particular (its tables, messages) comes
 from its own share, sized at boot with 4 MiB to spare.
 

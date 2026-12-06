@@ -7,11 +7,14 @@
 //!
 //! Added here: the type itself against a plain vector, at and around the
 //! piece boundaries and the edges of the leaves its list of pieces is kept
-//! in; that a file cut short and grown again reads as zeros where it was
-//! cut; and the pieces kept in a process's own memory (the
-//! scratch disk, `Backing`): they are touched only while that process's
-//! address space is the active one, every block is given back exactly once,
-//! and whatever the process writes over them changes bytes and nothing else.
+//! in, a byte at a time and a range at a time (`read` and `write`, which
+//! copy whole pieces and are what the store uses); that a file cut short
+//! and grown again reads as zeros where it was cut; that zeros written over
+//! a hole take no memory; and the pieces kept in a process's own memory
+//! (the scratch disk, `Backing`): they are touched only while that
+//! process's address space is the active one, every block is given back
+//! exactly once, and whatever the process writes over them changes bytes
+//! and nothing else.
 
 use crate::pages::{Pages, PIECE};
 use crate::support::{cases, Rng};
@@ -196,6 +199,135 @@ fn it_agrees_with_a_plain_vector() {
     });
 }
 
+// ---------------------------------------------------- a range in one call --
+
+/// Positions in a file of `n` bytes: its ends, and on and next to the piece
+/// boundaries inside it.
+fn positions(n: usize) -> Vec<usize> {
+    let mut at: Vec<usize> = lengths().into_iter().chain([n.saturating_sub(1), n]).filter(|&x| x <= n).collect();
+    at.sort();
+    at.dedup();
+    at
+}
+
+/// A file of `n` random bytes whose second piece, if it has one, is zeros
+/// (a hole).
+fn with_a_hole(r: &mut Rng, n: usize) -> Vec<u8> {
+    let mut data = r.bytes(n);
+    if let Some(piece) = data.get_mut(PIECE..2 * PIECE) {
+        piece.fill(0);
+    }
+    data
+}
+
+/// `read` copies a range a piece at a time: it is the same bytes as asking
+/// for each one, wherever the range starts and ends (inside a piece, across
+/// several, over a hole, up to the last byte, or empty).
+#[test]
+fn a_range_read_in_one_call_is_the_bytes_between_its_ends() {
+    let mut r = Rng::new(5);
+    for n in lengths() {
+        let data = with_a_hole(&mut r, n);
+        let p = Pages::from_slice(&data);
+        for a in positions(n) {
+            for b in positions(n).into_iter().filter(|&b| a <= b) {
+                assert_eq!(p.read(a, b), data[a..b], "bytes {a}..{b} of {n}");
+            }
+        }
+    }
+}
+
+/// `write` copies a range a piece at a time: the bytes of the range are the
+/// ones given, every other byte is as it was, and the file is as long as it
+/// was.
+#[test]
+fn a_range_written_in_one_call_changes_those_bytes_and_no_others() {
+    let mut r = Rng::new(6);
+    for n in lengths() {
+        for at in positions(n) {
+            for len in lengths().into_iter().filter(|&len| at + len <= n) {
+                let mut model = with_a_hole(&mut r, n);
+                let mut p = Pages::from_slice(&model);
+                let data = r.bytes(len);
+                p.write(at, &data);
+                model[at..at + len].copy_from_slice(&data);
+                assert_eq!(p.len(), n);
+                assert_eq!(contents(&p), model, "{len} bytes written at {at} of {n}");
+            }
+        }
+    }
+}
+
+/// Zeros written over bytes are zeros afterwards (written over a hole they
+/// leave it a hole: `zeros_written_over_a_hole_take_no_block` below).
+#[test]
+fn zeros_written_over_a_range_read_back_as_zeros() {
+    let n = 3 * PIECE;
+    let mut p = Pages::from_slice(&vec![0xeeu8; n]);
+    p.write(PIECE - 3, &vec![0u8; PIECE + 6]);
+    let mut want = vec![0xeeu8; n];
+    want[PIECE - 3..2 * PIECE + 3].fill(0);
+    assert_eq!(p.read(0, n), want);
+    assert_eq!(contents(&p), want);
+}
+
+/// Any mix of calls, ranges and single bytes together, against a plain
+/// vector: the two ways of reading always agree with it and so with each
+/// other.
+#[test]
+fn ranges_and_single_bytes_agree_with_a_plain_vector() {
+    cases(300, |r: &mut Rng| {
+        let start = r.pick(&lengths());
+        let mut model: Vec<u8> = r.bytes(start).iter().map(|&b| if r.chance(3, 4) { 0 } else { b }).collect();
+        let mut p = Pages::from_slice(&model);
+        for _ in 0..60 {
+            let (at, len) = a_range(r, model.len());
+            match r.below(6) {
+                0 | 1 => {
+                    let data = some_bytes(r, len);
+                    p.write(at, &data);
+                    model[at..at + len].copy_from_slice(&data);
+                }
+                2 | 3 => assert_eq!(p.read(at, at + len), model[at..at + len], "bytes {at}..{} of {}", at + len, model.len()),
+                4 if !model.is_empty() => {
+                    let i = r.below(model.len() as u64) as usize;
+                    let b = if r.chance(1, 2) { 0 } else { r.u64() as u8 };
+                    p.set(i, b);
+                    model[i] = b;
+                }
+                _ => {
+                    let n = r.near(&[0, model.len() as u64, PIECE as u64, 2 * PIECE as u64]).min(6 * PIECE as u64) as usize;
+                    p.truncate(n);
+                    p.grow(n);
+                    model.resize(n, 0);
+                }
+            }
+            assert_eq!(p.len(), model.len());
+        }
+        assert_eq!(contents(&p), model);
+        assert_eq!(p.read(0, model.len()), model);
+    });
+}
+
+/// A range inside a file of `n` bytes, as (start, length): likely to start
+/// or end on a piece boundary or next to one, and often longer than a piece.
+fn a_range(r: &mut Rng, n: usize) -> (usize, usize) {
+    let edges = [0, PIECE as u64, 2 * PIECE as u64, 3 * PIECE as u64, n as u64];
+    let at = (r.near(&edges) % (n as u64 + 1)) as usize;
+    let len = (r.near(&[0, 1, PIECE as u64, 2 * PIECE as u64]) % (3 * PIECE as u64 + 1)) as usize;
+    (at, len.min(n - at))
+}
+
+/// `n` bytes: one time in three all zeros (which leave a hole a hole),
+/// otherwise random with zeros among them.
+fn some_bytes(r: &mut Rng, n: usize) -> Vec<u8> {
+    if r.chance(1, 3) {
+        vec![0; n]
+    } else {
+        r.bytes(n)
+    }
+}
+
 // ------------------------------------------------ a process's own memory --
 
 /// The scratch disk: a file's pieces live in blocks of the process's own
@@ -207,7 +339,7 @@ mod in_the_processes_own_memory {
     use std::cell::RefCell;
     use std::sync::Once;
 
-    use super::{contents, lengths};
+    use super::{a_range, contents, lengths, some_bytes};
     use crate::files::Store;
     use crate::pages::{set_backing, Backing, Pages, PIECE};
     use crate::support::{cases, Rng};
@@ -488,6 +620,103 @@ mod in_the_processes_own_memory {
             assert_eq!(with(|m| (m.held(), m.bad_free)), (0, false));
         });
     }
+
+    /// A range written in one call lands in the process's blocks, byte for
+    /// byte, and a range read in one call comes from them.
+    #[test]
+    fn a_range_written_in_one_call_is_kept_in_the_processes_blocks() {
+        machine(8, 3);
+        let mut p = Pages::new();
+        p.grow(3 * PIECE);
+        let data: Vec<u8> = Rng::new(9).bytes(PIECE + 200).iter().map(|b| b | 1).collect();
+        p.write(PIECE - 100, &data);
+        assert_eq!(with(|m| m.held()), 3, "the range touches three pieces");
+        let (first, second, third) = with(|m| (m.bytes(0), m.bytes(1), m.bytes(2)));
+        assert!(first[..PIECE - 100].iter().all(|&b| b == 0), "the block was zeros before the write");
+        assert_eq!(first[PIECE - 100..], data[..100]);
+        assert_eq!(second, data[100..100 + PIECE]);
+        assert_eq!(third[..100], data[100 + PIECE..]);
+        assert!(third[100..].iter().all(|&b| b == 0));
+        assert_eq!(p.read(PIECE - 100, 2 * PIECE + 100), data);
+        // What the process writes over a block is what the file then holds.
+        with(|m| m.scribble(1, 0x5a));
+        assert!(p.read(PIECE, 2 * PIECE).iter().all(|&b| b == 0x5a));
+    }
+
+    /// Zeros written over a hole leave it a hole: a block is taken for a
+    /// piece only when a byte that is not zero is written to it.
+    #[test]
+    fn zeros_written_over_a_hole_take_no_block() {
+        machine(8, 3);
+        let n = 4 * PIECE;
+        let mut p = Pages::new();
+        p.grow(n);
+        p.write(PIECE - 10, &vec![0u8; 2 * PIECE]);
+        assert_eq!(with(|m| m.held()), 0, "three pieces written with zeros: still holes");
+        // The last byte of one piece (zero), the first two of the next (7, 0).
+        p.write(2 * PIECE - 1, &[0, 7, 0]);
+        assert_eq!(with(|m| m.held()), 1, "only the piece that got a byte that is not zero");
+        let mut want = vec![0u8; n];
+        want[2 * PIECE] = 7;
+        assert_eq!(p.read(0, n), want);
+        assert_eq!(contents(&p), want);
+    }
+
+    /// As for single bytes: while another process runs, a range of the file
+    /// reads as zeros and a range written changes nothing.
+    #[test]
+    fn while_another_process_runs_a_range_is_neither_read_nor_written() {
+        machine(8, 3);
+        let data = a_file();
+        let mut p = Pages::from_slice(&data);
+        let before = with(|m| (m.bytes(0), m.bytes(1)));
+
+        run(4);
+        assert!(p.read(0, data.len()).iter().all(|&b| b == 0), "nothing is read: the file reads as zeros");
+        assert_eq!(p.read(PIECE - 7, PIECE + 7).len(), 14, "and a read is still as long as was asked");
+        p.write(5, &[0xaa; 100]);
+        p.write(2 * PIECE + 1, &[0xbb; 50]);
+        assert_eq!(with(|m| (m.bytes(0), m.bytes(1))), before, "nothing was written to the blocks");
+
+        run(3);
+        assert_eq!(p.read(0, data.len()), data, "and the file is as its process left it");
+    }
+
+    /// Any mix of calls with ranges, with too few blocks for everything
+    /// (so some pieces are on the heap and some in blocks): the bytes are
+    /// right wherever each piece lives, a block is held only for a piece
+    /// that was written, and every block comes back exactly once.
+    #[test]
+    fn ranges_agree_with_a_plain_vector_and_lose_no_block() {
+        cases(200, |r: &mut Rng| {
+            machine(r.below(6) as usize, 3);
+            let start = r.pick(&lengths());
+            let mut model: Vec<u8> = r.bytes(start).iter().map(|&b| if r.chance(1, 2) { 0 } else { b }).collect();
+            let mut p = Pages::from_slice(&model);
+            for _ in 0..40 {
+                let (at, len) = a_range(r, model.len());
+                match r.below(4) {
+                    0 | 1 => {
+                        let data = some_bytes(r, len);
+                        p.write(at, &data);
+                        model[at..at + len].copy_from_slice(&data);
+                    }
+                    2 => assert_eq!(p.read(at, at + len), model[at..at + len]),
+                    _ => {
+                        let n = r.below(model.len() as u64 + 2 * PIECE as u64) as usize;
+                        p.truncate(n);
+                        p.grow(n);
+                        model.resize(n, 0);
+                    }
+                }
+                assert!(with(|m| m.held()) <= model.len().div_ceil(PIECE), "never more blocks than pieces");
+            }
+            assert_eq!(contents(&p), model);
+            assert_eq!(p.read(0, model.len()), model);
+            drop(p);
+            assert_eq!(with(|m| (m.held(), m.bad_free)), (0, false));
+        });
+    }
 }
 
 // --------------------------------------------------- the list of pieces --
@@ -600,6 +829,37 @@ mod across_the_edges_of_the_list_of_pieces {
             assert_eq!(p.get(LEAF_BYTES - 3 + k), k as u8 + 1, "pushed byte {k}");
         }
         assert_eq!(p.get(LEAF_BYTES - 4), 0);
+    }
+
+    /// A range written and read in one call across a leaf edge: the bytes
+    /// land on both sides of the edge, the pieces around them stay holes
+    /// that read as zeros, and zeros written across the edge change nothing.
+    #[test]
+    fn a_range_is_written_and_read_across_a_leaf_edge() {
+        let len = 2 * LEAF_BYTES + 3 * PIECE;
+        for edge in [LEAF_BYTES, 2 * LEAF_BYTES] {
+            for (before, after) in [(1, 1), (5, PIECE + 9), (PIECE + 3, 2), (2 * PIECE, 2 * PIECE)] {
+                let mut p = Pages::new();
+                p.grow(len);
+                let at = edge - before;
+                let data: Vec<u8> = (at..edge + after).map(mark).collect();
+                p.write(at, &data);
+                assert_eq!(p.len(), len);
+                assert_eq!(p.read(at, edge + after), data, "{before} bytes before and {after} after the edge at {edge}");
+                // A piece on each side, read in one call with what was written.
+                let (from, to) = (at.saturating_sub(PIECE), (edge + after + PIECE).min(len));
+                let mut want = vec![0u8; to - from];
+                want[at - from..at - from + data.len()].copy_from_slice(&data);
+                assert_eq!(p.read(from, to), want);
+                for i in spots(len) {
+                    let want = if (at..edge + after).contains(&i) { mark(i) } else { 0 };
+                    assert_eq!(p.get(i), want, "byte {i}");
+                }
+                // Zeros over the same range, and over holes on both sides.
+                p.write(from, &vec![0u8; to - from]);
+                assert!(p.read(from, to).iter().all(|&b| b == 0));
+            }
+        }
     }
 
     /// Any mix of calls against a plain vector, with every length and

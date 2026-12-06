@@ -25,7 +25,11 @@
 //! Trusted (`external_body`): the type is plain Rust, specified as the
 //! sequence of bytes it holds (`view`). Each operation is a few lines of
 //! index arithmetic; `fuzz/fuzz_targets/files.rs` compares the store built on
-//! it against a plain model, across piece and leaf edges.
+//! it against a plain model, across piece and leaf edges, and
+//! `unit/src/tests/pages.rs` tests the type itself. `read` and `write`,
+//! which copy a range of the file a piece at a time, are verified: which
+//! bytes go to which piece is proven, and only the copy inside one piece
+//! (`read_piece`, `write_piece`) is trusted.
 
 #![allow(unused_imports)]
 
@@ -73,7 +77,8 @@ enum Piece {
 
 // SAFETY: an `Ext` block is plain bytes owned by this piece alone (the
 // provider hands each block out once until it is freed), touched only
-// through `get`/`set`/`zero_from`, which check `live` first.
+// through `get`/`set`/`read_into`/`write_from`/`zero_from`, which check
+// `live` first.
 unsafe impl Send for Piece {}
 unsafe impl Sync for Piece {}
 
@@ -118,10 +123,67 @@ impl Piece {
         }
     }
 
+    /// Copy bytes `[j, j + out.len())` of the piece into `out`, in one go.
+    /// `out` is left as it was if the range is not inside the piece, or the
+    /// piece is a block whose owner is not live (the callers pass zeros, as
+    /// `get` answers then).
+    fn read_into(&self, j: usize, out: &mut [u8]) {
+        let Some(end) = j.checked_add(out.len()) else { return };
+        match self {
+            Piece::Heap(v) => {
+                if let Some(s) = v.get(j..end) {
+                    for (d, s) in out.iter_mut().zip(s) {
+                        *d = *s;
+                    }
+                }
+            }
+            Piece::Ext { at, owner } => {
+                if end <= PIECE && backing().is_some_and(|b| (b.live)(*owner)) {
+                    // SAFETY: the block is `PIECE` bytes, mapped while its
+                    // owner is live, and `[j, end)` is inside it; `out` is
+                    // the core's own memory, so the two do not overlap.
+                    unsafe { core::ptr::copy_nonoverlapping(at.add(j) as *const u8, out.as_mut_ptr(), out.len()) }
+                }
+            }
+        }
+    }
+
+    /// Copy `data` over bytes `[j, j + data.len())` of the piece, in one go
+    /// (nothing if the range is not inside the piece, or the piece is a
+    /// block whose owner is not live, as `set` does nothing then).
+    fn write_from(&mut self, j: usize, data: &[u8]) {
+        let Some(end) = j.checked_add(data.len()) else { return };
+        match self {
+            Piece::Heap(v) => {
+                if let Some(d) = v.get_mut(j..end) {
+                    for (d, s) in d.iter_mut().zip(data) {
+                        *d = *s;
+                    }
+                }
+            }
+            Piece::Ext { at, owner } => {
+                if end <= PIECE && backing().is_some_and(|b| (b.live)(*owner)) {
+                    // SAFETY: as in `read_into`; `data` is the core's own memory.
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at.add(j), data.len()) }
+                }
+            }
+        }
+    }
+
     /// Zero bytes `[from, PIECE)`.
     fn zero_from(&mut self, from: usize) {
-        for j in from..PIECE {
-            self.set(j, 0);
+        match self {
+            Piece::Heap(v) => {
+                if let Some(d) = v.get_mut(from..) {
+                    d.fill(0);
+                }
+            }
+            Piece::Ext { at, owner } => {
+                if from < PIECE && backing().is_some_and(|b| (b.live)(*owner)) {
+                    // SAFETY: as in `read_into`: `[from, PIECE)` is inside the block.
+                    unsafe { core::ptr::write_bytes(at.add(from), 0, PIECE - from) }
+                }
+            }
         }
     }
 }
@@ -235,11 +297,7 @@ impl Pages {
         for c in data.chunks(PIECE) {
             if !c.iter().all(|&b| b == 0) {
                 if let Some(v) = piece_made(&mut p, i) {
-                    for j in 0..c.len().min(PIECE) {
-                        if let Some(s) = c.get(j) {
-                            v.set(j, *s);
-                        }
-                    }
+                    v.write_from(0, c);
                 }
             }
             i = i.saturating_add(1);
@@ -279,6 +337,125 @@ impl Pages {
         let c = if b == 0 { piece_at_mut(&mut self.p, i / PIECE) } else { piece_made(&mut self.p, i / PIECE) };
         if let Some(c) = c {
             c.set(i % PIECE, b);
+        }
+    }
+
+    /// Append bytes `[at, at + n)`, which lie inside one piece, to `out` (a
+    /// hole reads as zeros). Never inlined: a trusted body merged into a
+    /// verified caller would blur which source line each of the caller's
+    /// proven checks belongs to (the panic audits go by line).
+    #[verifier::external_body]
+    #[inline(never)]
+    fn read_piece(&self, at: usize, n: usize, out: &mut Vec<u8>)
+        requires
+            at + n <= self@.len(),
+            at % PIECE + n <= PIECE,
+        ensures
+            final(out)@ == old(out)@ + self@.subrange(at as int, at + n),
+    {
+        let j = at % PIECE;
+        let len = out.len();
+        match piece_at(&self.p, at / PIECE) {
+            Some(Piece::Heap(v)) => match v.get(j..j.saturating_add(n)) {
+                Some(s) => out.extend_from_slice(s),
+                None => out.resize(len.saturating_add(n), 0),
+            },
+            Some(c) => {
+                out.resize(len.saturating_add(n), 0);
+                if let Some(d) = out.get_mut(len..) {
+                    c.read_into(j, d);
+                }
+            }
+            None => out.resize(len.saturating_add(n), 0),
+        }
+    }
+
+    /// Write `data[from..from + n]` over bytes `[at, at + n)`, which lie
+    /// inside one piece. A piece that is a hole stays one when only zeros
+    /// are written to it. Never inlined, as `read_piece`.
+    #[verifier::external_body]
+    #[inline(never)]
+    fn write_piece(&mut self, at: usize, data: &[u8], from: usize, n: usize)
+        requires
+            at + n <= old(self)@.len(),
+            at % PIECE + n <= PIECE,
+            from + n <= data@.len(),
+        ensures
+            final(self)@.len() == old(self)@.len(),
+            forall|i: int| 0 <= i < final(self)@.len() ==> final(self)@[i] == (if at <= i < at + n { data@[from + i - at] } else { old(self)@[i] }),
+    {
+        // The preconditions, kept here too: nothing is ever written at or
+        // past the end (those bytes of the last piece stay zero).
+        if at.checked_add(n).is_none_or(|e| e > self.n) {
+            return;
+        }
+        let Some(src) = data.get(from..from.saturating_add(n)) else { return };
+        let i = at / PIECE;
+        // Zeros into a hole leave the hole.
+        if piece_at(&self.p, i).is_none() && src.iter().all(|&b| b == 0) {
+            return;
+        }
+        if let Some(c) = piece_made(&mut self.p, i) {
+            c.write_from(at % PIECE, src);
+        }
+    }
+
+    /// Bytes `[a, b)`, copied a piece at a time. Verified: only the copy
+    /// inside one piece (`read_piece`) is trusted.
+    pub fn read(&self, a: usize, b: usize) -> (r: Vec<u8>)
+        requires
+            a <= b <= self@.len(),
+        ensures
+            r@ == self@.subrange(a as int, b as int),
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(b - a);
+        let mut at = a;
+        while at < b
+            invariant
+                a <= at <= b <= self@.len(),
+                out@ == self@.subrange(a as int, at as int),
+            decreases b - at,
+        {
+            // The part of this piece that is asked for: at least one byte.
+            let j = at % PIECE;
+            let n = if PIECE - j < b - at { PIECE - j } else { b - at };
+            self.read_piece(at, n, &mut out);
+            proof {
+                assert(self@.subrange(a as int, at as int) + self@.subrange(at as int, at + n) =~= self@.subrange(a as int, at + n));
+            }
+            at = at + n;
+        }
+        out
+    }
+
+    /// Write `data` over bytes `[at, at + data.len())`, a piece at a time.
+    /// The file is already that long (`grow` first to write past its end).
+    /// Verified: only the copy inside one piece (`write_piece`) is trusted.
+    pub fn write(&mut self, at: usize, data: &[u8])
+        requires
+            at + data@.len() <= old(self)@.len(),
+        ensures
+            final(self)@.len() == old(self)@.len(),
+            forall|i: int| 0 <= i < final(self)@.len() ==> final(self)@[i] == (if at <= i < at + data@.len() { data@[i - at] } else { old(self)@[i] }),
+    {
+        // The length is a `usize`, so no position in the file overflows.
+        let _len = self.len();
+        let ghost before = self@;
+        let mut done: usize = 0;
+        while done < data.len()
+            invariant
+                done <= data@.len(),
+                at + data@.len() <= before.len() == _len,
+                self@.len() == before.len(),
+                forall|i: int| 0 <= i < self@.len() ==> self@[i] == (if at <= i < at + done { data@[i - at] } else { before[i] }),
+            decreases data@.len() - done,
+        {
+            // The part of `data` that goes into this piece: at least one byte.
+            let pos = at + done;
+            let j = pos % PIECE;
+            let n = if PIECE - j < data.len() - done { PIECE - j } else { data.len() - done };
+            self.write_piece(pos, data, done, n);
+            done = done + n;
         }
     }
 

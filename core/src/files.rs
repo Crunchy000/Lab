@@ -450,22 +450,7 @@ impl Store {
         match &self.f[id] {
             Some(d) => {
                 let (a, b) = span(off, len, d.len());
-                let mut out: Vec<u8> = Vec::new();
-                let mut k = a;
-                while k < b
-                    invariant
-                        a <= k <= b,
-                        b <= d@.len(),
-                        out@ == d@.subrange(a as int, k as int),
-                    decreases b - k,
-                {
-                    out.push(d.get(k));
-                    proof {
-                        assert(out@ =~= d@.subrange(a as int, k as int + 1));
-                    }
-                    k += 1;
-                }
-                Some(out)
+                Some(d.read(a, b))
             },
             None => None,
         }
@@ -524,20 +509,8 @@ impl Store {
         if d.len() < end {
             d.grow(end);
         }
-        let mut k: usize = 0;
         let ghost grown = d@;
-        while k < data.len()
-            invariant
-                start + data@.len() == end,
-                end <= d@.len(),
-                d@.len() == grown.len(),
-                k <= data@.len(),
-                forall|i: int| 0 <= i < d@.len() ==> d@[i] == (if start <= i < start + k { data@[i - start] } else { grown[i] }),
-            decreases data@.len() - k,
-        {
-            d.set(start + k, data[k]);
-            k += 1;
-        }
+        d.write(start, data);
         proof {
             let w = written(od, off as int, data@);
             assert(grown.len() == w.len());
