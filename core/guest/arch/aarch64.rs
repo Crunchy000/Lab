@@ -123,15 +123,54 @@ pub fn exit(code: u64) -> ! {
     }
 }
 
+/// What turns a count of the generic timer into microseconds without a
+/// division: `floor(10^6 * 2^64 / CNTFRQ_EL0)`, so that microseconds are the
+/// high 64 bits of `count * US_MULT`. 0 until first asked for, and for a
+/// timer of 1 MHz or slower (the value would not fit): then every reading
+/// divides instead.
+static US_MULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The generic timer's frequency. Set by firmware (QEMU: 62.5 MHz); never
+/// 0, but say so.
+fn timer_hz() -> u64 {
+    let frq: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };
+    frq.max(1)
+}
+
+/// `US_MULT`, worked out the first time (the frequency never changes, so
+/// every core that gets here first stores the same value).
+fn us_mult() -> u64 {
+    let m = US_MULT.load(core::sync::atomic::Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    let frq = timer_hz();
+    if frq <= 1_000_000 {
+        return 0;
+    }
+    // frq > 10^6, so the quotient is below 2^64.
+    let m = ((1_000_000u128 << 64) / frq as u128) as u64;
+    US_MULT.store(m, core::sync::atomic::Ordering::Relaxed);
+    m
+}
+
+/// Microseconds for a count of the generic timer. The same count always
+/// gives the same answer, and a later count never a smaller one (at most
+/// one microsecond under the exact quotient, since `US_MULT` is rounded
+/// down).
+pub fn count_us(cnt: u64) -> u64 {
+    match us_mult() {
+        0 => (cnt as u128 * 1_000_000 / timer_hz() as u128) as u64,
+        m => ((cnt as u128 * m as u128) >> 64) as u64,
+    }
+}
+
 /// Microseconds since boot, from the generic timer's virtual counter.
 pub fn now_us() -> u64 {
-    let (cnt, frq): (u64, u64);
-    unsafe {
-        core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack));
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
-    }
-    // CNTFRQ_EL0 is set by firmware (QEMU: 62.5 MHz); never 0, but say so.
-    (cnt as u128 * 1_000_000 / frq.max(1) as u128) as u64
+    let cnt: u64;
+    unsafe { core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack)) };
+    count_us(cnt)
 }
 
 /// Microseconds from the Unix epoch to boot, from QEMU's PL031 real-time

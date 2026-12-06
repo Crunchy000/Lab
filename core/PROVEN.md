@@ -196,6 +196,10 @@ its threads runs again.
   that core has installed. A core's tables change only when no thread is on
   it, and a thread is placed only on a core that already holds its
   container's tables (`own_space`, `one_per_core`, `install`, `dispatch`).
+  Both checks run on every system call, so the table keeps a record of which
+  thread is on each core and reads one entry of it rather than looking at
+  every thread. That record is proven exact (`on_ok`): it names a thread
+  only if that thread is on that core, and is empty only if no thread is.
   Together with section 1 this means a container on a shared core reaches
   none of the memory of the containers that ran there before or after it.
 * **Thread slots are per container.** Each container has its own 16 slots,
