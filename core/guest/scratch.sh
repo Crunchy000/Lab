@@ -4,7 +4,7 @@
 # the core's heap. It writes 112 MiB of files, reads every byte back,
 # scribbles over part of the region (its own memory: the core must not care),
 # deletes everything and writes again. B has no scratch region: its overlay
-# is in its heap share, as before, and fills up after a few MiB (ENOSPC).
+# is in its heap share, as before, with its 8 MiB file limit (EFBIG).
 # Then a boot that must stop: scratch= larger than the memory above the
 # first unit.
 set -euo pipefail
@@ -49,8 +49,10 @@ m = re.search(r"mmap gave (\d+) MiB", line("A", "mmap"))
 need(m and 64 <= int(m[1]) <= 96, f"A's mmap area is its 256 MiB window less the scratch region and the program's part: {line('A', 'mmap')}")
 need("scribbled over 1 MiB of the region; /tmp/s0 still reads 16 MiB" in line("A", "scribbled"), "A scribbled on its own scratch region; the core carried on")
 need("wrote 8 MiB again: true, read back: true" in line("A", "after"), "after deleting everything the blocks are used again")
+g = re.search(r"grew a file to 96 MiB and back 200 times: true, in (\d+) ms", line("A", "grew"))
+need(g and int(g[1]) < 5000, f"growing a file with zeros is quick (holes, not bytes): {line('A', 'grew')}")
 mb = re.search(r"wrote (\d+) MiB in \d+ files; stopped by Some", line("B", "wrote"))
-need(mb and int(mb[1]) < 32, f"B (no scratch region) filled its heap-backed overlay and got ENOSPC: {line('B', 'wrote')}")
+need(mb and int(mb[1]) < 32, f"B (no scratch region) is stopped by its small heap-backed limits (8 MiB a file): {line('B', 'wrote')}")
 need("0 bad chunks" in line("B", "read") and "wrote 8 MiB again: true, read back: true" in line("B", "after"), "B's files are intact too")
 need("restarting" not in a and "FAIL" not in a, "nothing was restarted")
 need("exited normally after 0 restarts" in a, "both exited normally")

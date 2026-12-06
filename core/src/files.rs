@@ -31,8 +31,13 @@ use vstd::prelude::*;
 verus! {
 
 pub const MAX_ENTRIES: u64 = 128;
-pub const MAX_FILE: usize = 1 << 30;
-pub const MAX_BYTES: u64 = 1 << 30;
+/// The most any store may hold, and the longest any file may be.
+pub const MAX_FILE: usize = 0x4000_0000;
+pub const MAX_BYTES: u64 = 0x4000_0000;
+/// A store of up to `SMALL_BYTES` (every store, unless `with_cap` is asked
+/// for more) holds files of at most `SMALL_FILE`.
+pub const SMALL_FILE: usize = 0x80_0000;
+pub const SMALL_BYTES: u64 = 0x100_0000;
 
 pub const ENOSPC: i64 = 28;
 pub const EFBIG: i64 = 27;
@@ -163,16 +168,24 @@ pub struct Store {
     dirs: u64,
     /// Bytes this store may hold, at most `MAX_BYTES`.
     cap: u64,
+    /// The longest a file may be, at most `MAX_FILE`.
+    max_file: usize,
 }
 
 impl Store {
     pub closed spec fn wf(self) -> bool {
         &&& self.used as int == total(self.f@)
         &&& self.cap <= MAX_BYTES
+        &&& self.max_file <= MAX_FILE
         &&& self.used <= self.cap
         &&& nlive(self.f@) + self.dirs <= MAX_ENTRIES
         &&& self.f@.len() <= MAX_ENTRIES
-        &&& forall|i: int| 0 <= i < self.f@.len() ==> flen(#[trigger] self.f@[i]) <= MAX_FILE
+        &&& forall|i: int| 0 <= i < self.f@.len() ==> flen(#[trigger] self.f@[i]) <= self.max_file
+    }
+
+    /// The longest a file in this store may be.
+    pub closed spec fn max_file(self) -> int {
+        self.max_file as int
     }
 
     /// The files' contents, by number (`None`: no such file).
@@ -209,10 +222,11 @@ impl Store {
             self.bytes() <= self.cap(),
             self.cap() <= MAX_BYTES,
             self.entries() <= MAX_ENTRIES,
-            forall|i: int| self.has(i) ==> #[trigger] self.content(i).len() <= MAX_FILE,
+            self.max_file() <= MAX_FILE,
+            forall|i: int| self.has(i) ==> #[trigger] self.content(i).len() <= self.max_file(),
     {
-        assert forall|i: int| self.has(i) implies #[trigger] self.content(i).len() <= MAX_FILE by {
-            assert(flen(self.f@[i]) <= MAX_FILE);
+        assert forall|i: int| self.has(i) implies #[trigger] self.content(i).len() <= self.max_file() by {
+            assert(flen(self.f@[i]) <= self.max_file);
         }
     }
 
@@ -221,22 +235,26 @@ impl Store {
             s.wf(),
             s.files().len() == 0,
             s.entries() == 0,
-            s.cap() == MAX_BYTES,
+            s.cap() == SMALL_BYTES,
+            s.max_file() == SMALL_FILE,
     {
-        Store { f: Vec::new(), used: 0, dirs: 0, cap: MAX_BYTES }
+        Store { f: Vec::new(), used: 0, dirs: 0, cap: SMALL_BYTES, max_file: SMALL_FILE }
     }
 
     /// An empty store that holds at most `cap` bytes (and never more than
-    /// `MAX_BYTES`, whatever `cap` says).
+    /// `MAX_BYTES`, whatever `cap` says). A store of more than `SMALL_BYTES`
+    /// may hold files up to `MAX_FILE`; a smaller one, up to `SMALL_FILE`.
     pub fn with_cap(cap: u64) -> (s: Store)
         ensures
             s.wf(),
             s.files().len() == 0,
             s.entries() == 0,
             s.cap() == if cap < MAX_BYTES { cap as int } else { MAX_BYTES as int },
+            s.max_file() == if cap > SMALL_BYTES { MAX_FILE as int } else { SMALL_FILE as int },
     {
         let c = if cap < MAX_BYTES { cap } else { MAX_BYTES };
-        Store { f: Vec::new(), used: 0, dirs: 0, cap: c }
+        let m = if cap > SMALL_BYTES { MAX_FILE } else { SMALL_FILE };
+        Store { f: Vec::new(), used: 0, dirs: 0, cap: c, max_file: m }
     }
 
     /// The store's cap in bytes.
@@ -323,7 +341,7 @@ impl Store {
         if !self.entry_room() {
             return Err(ENOSPC);
         }
-        if data.len() > MAX_FILE {
+        if data.len() > self.max_file {
             return Err(EFBIG);
         }
         if data.len() as u64 > self.cap - self.used {
@@ -388,7 +406,7 @@ impl Store {
             assert(self.f@[i as int] == nv);
         }
         proof {
-            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= MAX_FILE by {
+            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= self.max_file by {
                 if j != i as int {
                     assert(self.f@[j] == s0[j]);
                 }
@@ -477,7 +495,7 @@ impl Store {
         if id >= self.f.len() || self.f[id].is_none() {
             return Err(ENOENT);
         }
-        if off > MAX_FILE as u64 || data.len() > MAX_FILE - off as usize {
+        if off > self.max_file as u64 || data.len() > self.max_file - off as usize {
             return Err(EFBIG);
         }
         let start = off as usize;
@@ -502,15 +520,9 @@ impl Store {
             None => Pages::new(),
         };
         assert(d@ == od);
-        while d.len() < end
-            invariant
-                old_len == od.len(),
-                old_len <= d@.len() <= if end > old_len { end } else { old_len },
-                d@.subrange(0, old_len as int) == od,
-                forall|i: int| old_len <= i < d@.len() ==> d@[i] == 0u8,
-            decreases end - d@.len(),
-        {
-            d.push(0u8);
+        // A gap between the old end and `start` reads as zeros.
+        if d.len() < end {
+            d.grow(end);
         }
         let mut k: usize = 0;
         let ghost grown = d@;
@@ -544,7 +556,7 @@ impl Store {
         }
         self.used = self.used + grow;
         proof {
-            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= MAX_FILE by {
+            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= self.max_file by {
                 if j != id as int {
                     assert(self.f@[j] == s0[j]);
                 }
@@ -575,7 +587,7 @@ impl Store {
         if id >= self.f.len() || self.f[id].is_none() {
             return Err(ENOENT);
         }
-        if len > MAX_FILE as u64 {
+        if len > self.max_file as u64 {
             return Err(EFBIG);
         }
         let n = len as usize;
@@ -600,16 +612,7 @@ impl Store {
         if n <= old_len {
             d.truncate(n);
         } else {
-            while d.len() < n
-                invariant
-                    old_len == od.len(),
-                    old_len <= d@.len() <= n,
-                    d@.subrange(0, old_len as int) == od,
-                    forall|i: int| old_len <= i < d@.len() ==> d@[i] == 0u8,
-                decreases n - d@.len(),
-            {
-                d.push(0u8);
-            }
+            d.grow(n);
             proof {
                 assert forall|i: int| 0 <= i < old_len implies d@[i] == od[i] by {
                     assert(d@.subrange(0, old_len as int)[i] == od[i]);
@@ -634,7 +637,7 @@ impl Store {
             self.used = self.used - (old_len - n) as u64;
         }
         proof {
-            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= MAX_FILE by {
+            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= self.max_file by {
                 if j != id as int {
                     assert(self.f@[j] == s0[j]);
                 }
@@ -670,7 +673,7 @@ impl Store {
         self.f.set(id, None);
         self.used = self.used - n as u64;
         proof {
-            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= MAX_FILE by {
+            assert forall|j: int| 0 <= j < self.f@.len() implies flen(#[trigger] self.f@[j]) <= self.max_file by {
                 if j != id as int {
                     assert(self.f@[j] == s0[j]);
                 }
