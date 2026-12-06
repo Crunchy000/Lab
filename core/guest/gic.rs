@@ -227,8 +227,8 @@ pub fn lines() -> usize {
     ((r32(dist().wrapping_add(0x4)) & 0x1f) as usize + 1) * 32
 }
 
-/// Set up SPI `irq`: level or edge triggered, one priority, disabled and
-/// sent to no core until one asks (`watch`).
+/// Set up SPI `irq`: level or edge triggered, one priority, disabled until
+/// a core asks for it (`watch`).
 pub fn spi_init(irq: usize, edge: bool) {
     let irq = irq & 0x3ff;
     let d = dist();
@@ -239,28 +239,34 @@ pub fn spi_init(irq: usize, edge: bool) {
     watch(irq, None);
 }
 
-/// Let SPI `irq` reach core `c` alone (`Some`), or no core (`None`).
+/// Let SPI `irq` reach core `c` (`Some`), or no core (`None`). Only the
+/// enable bit keeps it off: `None` leaves its target as it was. QEMU's
+/// GICv2 records an edge that comes while an SPI is disabled as pending for
+/// the cores it targets at that moment, and for none if it targets none,
+/// so an MSI that came between a core asking the device for it and the GIC
+/// sending it there was lost: the core slept until its timer (up to 100
+/// ms, on every other request of one connection on two cores). A GICv3
+/// keeps one pending state, whatever the route.
 pub fn watch(irq: usize, c: Option<usize>) {
     let irq = irq & 0x3ff;
     let d = dist();
     let bit = 1u32 << (irq % 32);
-    if c.is_none() {
-        w32(d.wrapping_add(0x180 + 4 * (irq / 32)), bit); // disable first
+    let Some(c) = c else {
+        w32(d.wrapping_add(0x180 + 4 * (irq / 32)), bit); // disable
         if is_v3() {
             wait_rwp();
         }
-    }
+        return;
+    };
     if is_v3() {
-        let aff = c.and_then(|c| AFF.get(c)).map_or(0, |a| a.load(Ordering::Relaxed));
+        let aff = AFF.get(c).map_or(0, |a| a.load(Ordering::Relaxed));
         let r = d.wrapping_add(GICD_IROUTER + 8 * irq);
         w32(r, (aff & 0xff_ffff) as u32);
         w32(r.wrapping_add(4), (aff >> 32 & 0xff) as u32);
     } else {
-        w8(d.wrapping_add(0x800 + irq), c.map_or(0u8, |c| 1u8 << (c % 8)));
+        w8(d.wrapping_add(0x800 + irq), 1u8 << (c % 8));
     }
-    if c.is_some() {
-        w32(d.wrapping_add(0x100 + 4 * (irq / 32)), bit); // then enable
-    }
+    w32(d.wrapping_add(0x100 + 4 * (irq / 32)), bit); // then enable
 }
 
 /// Was SPI `irq` raised (and not yet cleared)?
