@@ -434,6 +434,21 @@ without.
 | The signature check computes RFC 8554: both of the RFC's HSS test vectors (Appendix F) verify, and each is refused with any bit of its key or message flipped, a bit of any signature byte flipped, or the signature cut or extended. Against an independent implementation (Fraunhofer AISEC's `hbs-lms`, which signs): every LM-OTS type at heights 5 and 10, one and two levels, its signatures verify here and both refuse the same corrupted ones. SHA-256 matches FIPS 180-4's examples and the `sha2` crate for every length to 1000 bytes, whole and in pieces | `tools/bundle` (`cargo test`) |
 | `admit` with the real check on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, another bundle's signature, lying length fields (payload, ports, signature), signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
+## Unit tested on the host (`unit/`, `cargo test`)
+
+Ordinary unit tests of the modules in `src/`, compiled for the host as the
+guest compiles them and run on every pull request in about a second
+(`core-unit.yml`). They check what the proofs leave: the code the proofs
+take at its word (`pages.rs`, the tables' `get_mut`), that each spec says
+what this document says (against a reference written independently in the
+test), which error a refusal gives and that it changed nothing, that every
+limit can be met exactly and not passed, and how the limits of separately
+verified modules fit together (`unit/src/tests/limits.rs`, the ledger of the
+core's limits). Nightly, `unit/mutants.py` runs them against the bugs planted
+for the proofs: some test must fail for each. `unit/coverage.sh` reports the
+lines they reach. `unit/README.md` says which modules have tests so far and
+the rules the tests are written by.
+
 ## Trusted (not proven)
 
 * **The edge proxy's forwarding** (`guest/linux/edge`): copying bytes between

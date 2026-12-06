@@ -1,0 +1,28 @@
+[package]
+name = "core-unit"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Unit tests for the core's own sources (`../src`), compiled for the host
+# exactly as the guest compiles them: plain rustc, ghost code erased. The
+# tests state what each module promises its callers (the security conditions
+# and limits in ../ASSURANCE.md and ../README.md) and check it through the
+# module's public interface only. See README.md.
+
+[dependencies]
+# Must match the Verus release in ../tools/get-verus.sh. Nothing else: the
+# tests bring their own references and their own random numbers.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc", "std"] }
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
+
+# The checks a debug build has, at a speed the exhaustive tests need.
+[profile.test]
+opt-level = 2
+debug = 1
+overflow-checks = true
+debug-assertions = true

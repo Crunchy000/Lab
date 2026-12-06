@@ -1,0 +1,118 @@
+//! Unit tests for the core: its verified and trusted modules (`../src`),
+//! compiled for the host exactly as the guest compiles them (plain rustc,
+//! ghost code erased), and checked through their public interfaces.
+//!
+//! The tests are in `tests/`, one file per module. Each says what the
+//! module promises its callers, in the words of `../ASSURANCE.md` and
+//! `../README.md`, and checks it against a reference written here: a table
+//! of cases from the standard, a plain model, or every input when there are
+//! few enough. None of them looks inside a module, so they hold for any
+//! implementation that keeps the promise. `README.md` has the map of what
+//! is covered by proofs, by fuzzing, by the tests under QEMU and by these.
+
+extern crate alloc;
+
+// ---------------------------------------------------- the core's sources --
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/abi.rs"]
+pub mod abi;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/blk.rs"]
+pub mod blk;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/bundle.rs"]
+pub mod bundle;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/chunks.rs"]
+pub mod chunks;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/edge.rs"]
+pub mod edge;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/elf.rs"]
+pub mod elf;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/envelope.rs"]
+pub mod envelope;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/files.rs"]
+pub mod files;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/heap.rs"]
+pub mod heap;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/hw.rs"]
+pub mod hw;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/ip.rs"]
+pub mod ip;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/lms.rs"]
+pub mod lms;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/mmu.rs"]
+pub mod mmu;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/net.rs"]
+pub mod net;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/netd_msg.rs"]
+pub mod netd_msg;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/netown.rs"]
+pub mod netown;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/pages.rs"]
+pub mod pages;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/policy.rs"]
+pub mod policy;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/rng.rs"]
+pub mod rng;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/sha256.rs"]
+pub mod sha256;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/slots.rs"]
+pub mod slots;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/sys.rs"]
+pub mod sys;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/tasks.rs"]
+pub mod tasks;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/threads.rs"]
+pub mod threads;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/udp.rs"]
+pub mod udp;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/uring.rs"]
+pub mod uring;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/virtq.rs"]
+pub mod virtq;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/vmem.rs"]
+pub mod vmem;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/volume.rs"]
+pub mod volume;
+
+// ------------------------------------- what the sources ask of this crate --
+
+pub mod machine;
+
+/// `chunks::Ram::zero` wipes a chunk of physical memory through this before
+/// the chunk changes owner. In the core it is a `memset`; here it is the
+/// test machine, which records each wipe and can refuse one.
+pub fn zero_phys(pa: u64, len: u64) -> bool {
+    machine::zero_phys(pa, len)
+}
+
+#[cfg(test)]
+mod support;
+#[cfg(test)]
+mod tests;
