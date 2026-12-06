@@ -420,7 +420,7 @@ impl Proc {
         let len = len.min(64 * 1024);
         match sys::read_user(crate::cur_pm(), buf, len) {
             Some(b) => {
-                b.iter().copied().for_each(arch::putc);
+                crate::rt::console(|| b.iter().copied().for_each(arch::putc));
                 crate::proc_log(self.fds.owner() as usize, &b);
                 b.len() as i64
             }

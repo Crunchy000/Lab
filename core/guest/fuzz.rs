@@ -289,7 +289,7 @@ fn check_upper(k: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn check_ownership(core: &crate::Core) -> Result<(), String> {
+fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), String> {
     let n = core.procs.len();
     for k in 0..n {
         if core.procs[k].done {
@@ -311,10 +311,10 @@ fn check_ownership(core: &crate::Core) -> Result<(), String> {
     for c in 0..arch::MAX_CORES {
         let mut on = 0;
         for i in 0..crate::MAX_THREADS {
-            let Some(t) = core.threads.get(i) else { continue };
+            let Some(t) = sched.threads.get(i) else { continue };
             if matches!(t.st, crate::threads::St::Running(x) | crate::threads::St::Dying(x) if x == c) {
                 on += 1;
-                if core.threads.sp.get(c).copied().flatten() != Some(t.owner) {
+                if sched.threads.sp.get(c).copied().flatten() != Some(t.owner) {
                     return Err(alloc::format!("thread {i} of process {} is on core {c} under another process's tables", t.owner));
                 }
             }
@@ -350,8 +350,8 @@ fn check_ownership(core: &crate::Core) -> Result<(), String> {
 }
 
 /// After a call of process `k`'s thread `i` on core `c` has been handled
-/// (lock held).
-pub fn after_trap(core: &crate::Core, k: usize, i: usize, c: usize) {
+/// (both locks held, so no other core runs `i` meanwhile).
+pub fn after_trap(core: &crate::Core, sched: &crate::Sched, k: usize, i: usize, c: usize) {
     if !CHECKS.load(Ordering::Relaxed) {
         return;
     }
@@ -363,6 +363,11 @@ pub fn after_trap(core: &crate::Core, k: usize, i: usize, c: usize) {
             if active != k {
                 return Err(alloc::format!("core {c} has process {active}'s tables installed after handling process {k}"));
             }
+        }
+        // Its registers only while it is still on this core: a thread that
+        // blocked may already be running on another.
+        let here = matches!(sched.threads.get(i).map(|t| t.st), Some(crate::threads::St::Running(x)) if x == c);
+        if !p.done && p.ending.is_none() && here {
             let spsr = crate::ctx(i).spsr;
             if spsr & !0xf000_0000 != 0 {
                 return Err(alloc::format!("process {k}'s thread {i} would resume with SPSR {spsr:#x} (only NZCV may be set)"));
@@ -386,7 +391,7 @@ pub fn after_trap(core: &crate::Core, k: usize, i: usize, c: usize) {
                 check_pages(j, true)?;
                 check_upper(j)?;
             }
-            check_ownership(core)?;
+            check_ownership(core, sched)?;
         }
         Ok(())
     })();

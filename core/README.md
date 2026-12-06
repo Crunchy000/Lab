@@ -746,6 +746,17 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   threads first and takes another core's only when none of its own can run.
   So a server and the `netd` it talks to tend to share a core, and the other
   threads of a busy core move to an idle one.
+  The scheduler has a lock of its own (`SCHED`: the verified thread table,
+  each thread's timing, the CPU caps), apart from the one over the devices,
+  the network stack, the files and the process records (`BKL`). Choosing,
+  entering, parking and preempting a thread take only the scheduler's, so
+  they never wait for a system call on another core; a call holds the other
+  lock for the call itself. A call that returns goes straight back to its
+  thread: the thread stays on its core, as the table records, and is not
+  parked, chosen and placed again unless another should now come first (its
+  tenant has used its CPU). Under QEMU on four cores this serves 26% more
+  requests a second than one lock did at 8 connections and 38% more at 16,
+  and a `getpid` costs 15% less on one core.
   A turn starts with at least three quarters of a tick: when a core enters
   a thread other than the one it was running, it sets the timer a whole
   period ahead if a quarter of one has passed since it last did, and a tick
