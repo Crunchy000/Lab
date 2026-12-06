@@ -580,14 +580,27 @@ fn w8(a: usize, v: u8) {
     unsafe { hw::mmio::w8(a, v) }
 }
 
+/// Set this core's tick a whole period ahead.
 fn tick_arm() {
+    let now = arch::now_us();
     let frq: u64;
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
         core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                          in(reg) frq / TICK_HZ, in(reg) 1u64);
     }
+    if let Some(due) = TICK_DUE.get(arch::core_id()) {
+        due.store(now.saturating_add(TICK_US), Ordering::Relaxed);
+    }
 }
+
+/// The tick's period.
+const TICK_US: u64 = 1_000_000 / TICK_HZ;
+
+/// When each core's tick falls due (`now_us`; 0 while it is off), as
+/// `tick_arm` last set it. Read by `turn_start` instead of the timer.
+static TICK_DUE: [core::sync::atomic::AtomicU64; arch::MAX_CORES] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; arch::MAX_CORES];
 
 fn watchdog_init() {
     w32(GICD, 1); // distributor on
@@ -611,7 +624,7 @@ fn irq_ack() {
     let iar = r32(GICC + 0xc);
     match (iar & 0x3ff) as usize {
         VTIMER_IRQ => tick_arm(),
-        NAP_IRQ => unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") },
+        NAP_IRQ => nap_stop(),
         _ => {}
     }
     w32(GICC + 0x10, iar);
@@ -619,6 +632,11 @@ fn irq_ack() {
 
 /// Cores asleep in `sleep`, to be woken when another core makes progress.
 static NAPPING: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
+
+/// Cores whose nap timer may still run: `nap` set it and nothing has
+/// stopped it since. A turn stops it only then (`turn_start`).
+static NAP_ARMED: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
     [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
 
 /// Sleep (WFI) for at most `us` microseconds: until the nap timer, or any
@@ -635,7 +653,18 @@ fn nap(us: u64) {
         // TVAL is a signed 32-bit count.
         let ticks = (frq / 1_000_000).saturating_mul(us).min(i32::MAX as u64);
         core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) ticks, in(reg) 1u64);
-        core::arch::asm!("dsb sy", "wfi");
+    }
+    if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
+        armed.store(true, Ordering::Relaxed);
+    }
+    unsafe { core::arch::asm!("dsb sy", "wfi") };
+}
+
+/// Stop this core's nap timer.
+fn nap_stop() {
+    unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") };
+    if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
+        armed.store(false, Ordering::Relaxed);
     }
 }
 
@@ -643,6 +672,9 @@ fn nap(us: u64) {
 /// no thread to preempt) and starts again on the way out.
 fn nap_long(us: u64) {
     unsafe { core::arch::asm!("msr cntv_ctl_el0, xzr") };
+    if let Some(due) = TICK_DUE.get(arch::core_id()) {
+        due.store(0, Ordering::Relaxed);
+    }
     nap(us);
     tick_arm();
 }
@@ -3028,8 +3060,11 @@ extern "C" fn secondary(c: usize) -> ! {
     run(c)
 }
 
-/// Start a thread's turn on this core with a whole slice: acknowledge what
-/// is pending, stop the nap timer, and set the tick a full period ahead.
+/// Start a thread's turn on this core (`now`, from `now_us`): stop the nap
+/// timer if a nap left it running, acknowledge what is pending (a tick that
+/// fell due while the core worked is set again a whole period ahead:
+/// `irq_drain`), and set the tick a whole period ahead again once a
+/// quarter of a period has gone by since it was last set.
 ///
 /// The tick is this core's one preemption timer, and the core runs with
 /// interrupts masked, so a tick that falls due while the core works stays
@@ -3041,10 +3076,30 @@ extern "C" fn secondary(c: usize) -> ! {
 /// only by accident (seconds late: `guest/backoff.sh`, one core). The nap
 /// timer of a nap that ended early would end the turn the same way (twice
 /// a request on four cores).
-fn turn_start() {
-    irq_drain();
-    unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") };
-    tick_arm();
+///
+/// Each is looked at before anything is written: whether an interrupt is
+/// pending is a read of the core's own ISR_EL1, whether the nap timer runs
+/// is `NAP_ARMED`, and when the tick falls due is `TICK_DUE`. Under QEMU
+/// every timer write and GIC access is emulated under QEMU's one big lock,
+/// and doing them at every switch made a futex handoff between two threads
+/// on one core 8 times slower (8 to 67 us a round trip). A busy core now
+/// sets its tick at most once every 2.5 ms instead of at every switch, and
+/// a thread still starts with at least three quarters of a period, so one
+/// that blocks within 7.5 ms is never preempted.
+fn turn_start(now: u64) {
+    let c = arch::core_id();
+    if NAP_ARMED.get(c).is_some_and(|armed| armed.load(Ordering::Relaxed)) {
+        nap_stop();
+    }
+    let isr: u64;
+    unsafe { core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
+    if isr & (1 << 7) != 0 {
+        irq_drain(); // ISR_EL1.I: an interrupt is pending at this core
+    }
+    let due = TICK_DUE.get(c).map_or(0, |d| d.load(Ordering::Relaxed));
+    if due < now.saturating_add(TICK_US - TICK_US / 4) {
+        tick_arm();
+    }
 }
 
 /// Acknowledge whatever woke an idle core that has no process to enter
@@ -3057,7 +3112,7 @@ fn irq_drain() {
         }
         match (iar & 0x3ff) as usize {
             VTIMER_IRQ => tick_arm(),
-            NAP_IRQ => unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") },
+            NAP_IRQ => nap_stop(),
             _ => {}
         }
         w32(GICC + 0x10, iar);
@@ -3218,7 +3273,7 @@ fn run(c: usize) -> ! {
         });
         arch::set_checkin(checkin);
         if same_turn != Some(i) {
-            turn_start();
+            turn_start(now);
         }
         let esr = g.unlocked(|| unsafe { run_user(ctx(i)) });
         let core = &mut *g;

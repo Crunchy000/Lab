@@ -699,10 +699,15 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   threads first and takes another core's only when none of its own can run.
   So a server and the `netd` it talks to tend to share a core, and the other
   threads of a busy core move to an idle one.
-  A turn starts with a whole tick: the timer is set again whenever a core
-  enters a thread other than the one it was running, so the time the core
-  spent on another container in between (a restart wipes its memory) does
-  not come out of the next thread's turn.
+  A turn starts with at least three quarters of a tick: when a core enters
+  a thread other than the one it was running, it sets the timer a whole
+  period ahead if a quarter of one has passed since it last did, and a tick
+  that fell due in between is set again in full, so the time the core spent
+  on another container (a restart wipes its memory) does not come out of
+  the next thread's turn. The core keeps the tick's due time itself and
+  reads its own pending-interrupt register, so a switch writes no timer and
+  touches no interrupt controller unless one needs it (under QEMU each such
+  access takes QEMU's one global lock).
   A blocked call is not retried in a loop: it waits until some other call
   finishes or the network does something (a frame arrives, a command goes to
   `netd`, a socket closes; whichever call's poll took it in, even one that
