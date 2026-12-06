@@ -648,8 +648,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
   A blocked call is not retried in a loop: it waits until some other call
   finishes or the network does something (a frame arrives, a command goes to
-  `netd`, a socket closes), or its own `epoll_wait` timeout passes, with a
-  10 ms recheck as a safety net. An idle core polls the network itself, so
+  `netd`, a socket closes; whichever call's poll took it in, even one that
+  then found nothing for itself), or its own `epoll_wait` timeout passes,
+  with a 10 ms recheck as a safety net. An idle core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
   process that spins is restarted without the others noticing. A fault, panic

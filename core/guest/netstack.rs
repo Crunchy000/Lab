@@ -106,6 +106,8 @@ pub struct NetStack {
     /// tenant's processes (`tenant_tcp=`, `tenant_udp=`). A tenant
     /// with no entry has only its processes' own caps.
     tenant_caps: Vec<(u8, TenantCaps)>,
+    /// A `poll` moved something since the scheduler last asked (`take_moved`).
+    moved: bool,
 }
 
 /// A tenant's caps on what its processes hold together.
@@ -145,6 +147,7 @@ impl NetStack {
             tenants: Tenants::new(Vec::new()),
             next_eph: crate::policy::EPHEMERAL,
             tenant_caps: Vec::new(),
+            moved: false,
         }
     }
 
@@ -208,7 +211,17 @@ impl NetStack {
                 busy = true;
             }
         }
+        self.moved |= busy;
         busy
+    }
+
+    /// Did a `poll` move anything since this was last asked? A system call
+    /// polls on its way in, whatever it then returns: a frame it handed to a
+    /// TCP server, or a datagram it queued for another process, is work for
+    /// a thread that is parked until something changes, and the scheduler
+    /// counts it as progress (`core.rs`, `run`).
+    pub fn take_moved(&mut self) -> bool {
+        core::mem::take(&mut self.moved)
     }
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
