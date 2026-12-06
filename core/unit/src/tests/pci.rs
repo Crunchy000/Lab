@@ -18,6 +18,7 @@
 //! list that loops, a notification address outside its structure, an MSI-X
 //! table outside its BAR) cannot make the driver touch anything outside the
 //! configuration space, its own part of the window or the GICv2m frame.
+//! The bus is looked at before the virtio-mmio slots (`mmio.rs`).
 //!
 //! Tested in QEMU: every guest test (virtio-net-pci, virtio-rng-pci and
 //! virtio-blk-pci; MSI-X waking idle cores in `guest/web.sh`).
@@ -154,7 +155,7 @@ fn the_disk_and_the_entropy_device_work_over_pci() {
     let mut bus = Bus::model();
     let mut alloc = DmaAlloc::guest_ram();
     let t = Transport::find_blk(&mut bus).expect("the disk is on the bus");
-    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", 3));
+    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", Some(3)));
     let mut disk = BlkDev::init(&mut bus, t, &mut alloc).ok().expect("the disk comes up");
     assert_eq!(disk.capacity(), 64);
     let data: Vec<u8> = (0..512u32).map(|i| (i * 7) as u8).collect();
@@ -178,7 +179,7 @@ fn the_disk_and_the_entropy_device_work_over_pci() {
         }
     }
     let t = Transport::find_rng(&mut bus).expect("the entropy device is on the bus");
-    assert_eq!(t.pci_slot(), 4);
+    assert_eq!(t.pci_slot(), Some(4));
     let mut rng = RngDev::init(&mut bus, t, &mut alloc).ok().expect("it comes up");
     assert!(rng.request(&mut bus, alloc.alloc(32, 1).unwrap()).is_ok());
     let got = loop {
@@ -200,17 +201,6 @@ fn a_transitional_device_is_found_by_its_subsystem_id() {
     let (_n, what) = nic_at(2, |f| f.transitional = true);
     assert_eq!(what, "virtio-pci (MSI-X)");
     device::clean();
-}
-
-/// A machine without a PCI host (no device tree) has no devices: nothing
-/// is probed.
-#[test]
-fn no_pci_host_no_devices() {
-    device::fresh();
-    let mut bus = Bus::model();
-    device::watch();
-    assert!(Transport::find_net(&mut bus).is_none());
-    assert!(device::log().is_empty(), "something was touched");
 }
 
 /// Finding a device again (as `scenario.rs` does) leaves its BARs where
@@ -279,7 +269,7 @@ fn a_device_with_no_numbers_left_uses_intx() {
         let t = Transport::find_nth(&mut bus, NET_DEVICE, nth).unwrap();
         got.push((t.pci_slot(), t.describe()));
     }
-    assert_eq!(got, vec![(1, "virtio-pci (MSI-X)"), (2, "virtio-pci (MSI-X)"), (3, "virtio-pci (INTx)")]);
+    assert_eq!(got, vec![(Some(1), "virtio-pci (MSI-X)"), (Some(2), "virtio-pci (MSI-X)"), (Some(3), "virtio-pci (INTx)")]);
     device::clean();
 }
 
@@ -293,9 +283,9 @@ fn every_device_of_a_type_is_found_in_turn() {
     device::plug(5, device::net(MAC));
     let mut bus = Bus::model();
     let t = Transport::find_nth(&mut bus, NET_DEVICE, 1).expect("the second card");
-    assert_eq!(t.pci_slot(), 5);
+    assert_eq!(t.pci_slot(), Some(5));
     assert!(!device::pci_bars(2).2, "the first card was switched on");
-    assert_eq!(Transport::find_nth(&mut bus, NET_DEVICE, 0).unwrap().pci_slot(), 2);
+    assert_eq!(Transport::find_nth(&mut bus, NET_DEVICE, 0).unwrap().pci_slot(), Some(2));
     assert!(Transport::find_nth(&mut bus, NET_DEVICE, 2).is_none());
     device::clean();
 }

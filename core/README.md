@@ -55,7 +55,7 @@ only read the other side's half:
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
-| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci register layout behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; NVMe controller registers and queue memory; ENA registers (readless register reads, reset, admin and event queues) and ring memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
+| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci and virtio-mmio register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; NVMe controller registers and queue memory; ENA registers (readless register reads, reset, admin and event queues) and ring memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
@@ -249,7 +249,7 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
-| aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
+| aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus, or virtio-mmio (32 slots at `0x0a00_0000`; `guest/mmio.sh`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -258,20 +258,25 @@ the guest runs exactly the exec code Verus verified. Everything that differs
 the machine (boot, console, exit, clock) is outside the verified code:
 
 * `guest/arch/aarch64.rs`: entry at EL1, FP enabled, MMU and caches on with an identity map before the first store (`asm/boot.S`), stack and BSS set up, PL011, exit by semihosting or (under KVM) PSCI, generic timer. Under KVM on a Raspberry Pi 5: [`guest/kvm/README.md`](guest/kvm/README.md).
-* `src/hw.rs`: `dmb` barriers, the machine's PCI host (from the device tree) and DMA region, and the register layouts behind `Transport`.
+* `src/hw.rs`: `dmb` barriers, the machine's PCI host (from the device tree), virtio-mmio window and DMA region, and the register layouts behind `Transport`.
 
 **Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state
 machine and the specs that `blk.rs` and `net.rs` are verified against. Behind
-it, `Pci` is a virtio-pci device's structures (§4.1); the specs are
-transport-neutral, so the verified drivers and queue do not depend on it.
-(Until December 2026 the devices were virtio-mmio; that transport is gone,
-and with it Firecracker as a target: Firecracker's PCI, `--enable-pci`,
-gives MSI-X only through a GICv3 ITS, and the core drives a GICv2.)
-`Transport::find` takes the first device of a type on bus 0 of the PCI
-host the device tree names, and `Transport::find_nth` the nth, in order of
-device number; a device's stable name is its device number
-(`Transport::pci_slot`, written 00:slot.0).
-The core puts each device's BARs in its own 16 MiB of the 32-bit
+it, `Regs` is a virtio-pci device's structures (§4.1) or a virtio-mmio
+version 2 register block (§4.2.2); the specs are transport-neutral, so the
+verified drivers and queue are the same over both. `Transport::find` looks
+on bus 0 of the PCI host the device tree names first, then in the
+virtio-mmio slots, as Linux finds both; `Transport::find_nth` takes the
+nth of a type, those on the bus by device number before those in the slots
+by slot. A device's stable name is its device number on the bus
+(`Transport::pci_slot`, written 00:slot.0) or its slot
+(`Transport::mmio_slot`). virtio-mmio is what Firecracker gives its guests
+by default; its PCI mode (`--enable-pci`) gives MSI-X on Arm only through a
+GICv3 ITS, which the core does not drive yet. A virtio-mmio device's queues
+share the slot's level-triggered line (GIC 48 + slot), so per-queue
+interrupts to separate cores need PCI. `guest/mmio.sh` runs guest tests
+with the virtio-mmio devices (through `guest/qemu-mmio.sh`).
+On PCI the core puts each device's BARs in its own 16 MiB of the 32-bit
 memory window (there is no firmware to), checks that every structure a
 capability names lies there, and points up to 32 MSI-X vectors at the
 GICv2m frame (QEMU's has 64 interrupts, from 80): queue q gets vector

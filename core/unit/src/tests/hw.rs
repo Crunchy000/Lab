@@ -367,7 +367,7 @@ fn a_device_is_found_at_the_first_device_number_of_its_type() {
     device::plug(31, device::rng());
     let mut t = Transport::find_blk(&mut bus).expect("a block device");
     assert_eq!((t.get_device_id(), t.blk_capacity(&mut bus)), (BLK_DEVICE, 7), "the one at 7");
-    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", 7));
+    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", Some(7)));
     assert!(!device::pci_bars(9).2, "the second disk was not switched on");
     let mut t = Transport::find_net(&mut bus).expect("a network device");
     assert_eq!(t.net_mac(&mut bus), [2, 0, 0, 0, 0, 5]);

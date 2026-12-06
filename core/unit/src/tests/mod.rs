@@ -14,6 +14,7 @@ mod heap;
 mod hw;
 mod ip;
 mod limits;
+mod mmio;
 mod mmu;
 mod net;
 mod netd_msg;
