@@ -69,7 +69,7 @@ printf 'net=9000,9001 fuzz %s\0' "$args" > "$tmp/cmd0"
 printf 'net=8081 web 8081\0' > "$tmp/cmd1"
 printf 'netd for=0\0' > "$tmp/cmd2"
 printf 'netd for=1\0' > "$tmp/cmd3"
-pb="${HTTPD_PORT_B:-$((30000 + RANDOM % 10000))}"
+pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
 echo "fuzz.sh: seed $seed, $secs s, coverage $cov, checks ${FUZZ_CHECKS:-1}${FUZZ_REPLAY:+, replaying $FUZZ_REPLAY}"
 timeout $((secs + 240)) "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \

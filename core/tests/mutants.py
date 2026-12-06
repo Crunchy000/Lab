@@ -4,6 +4,8 @@ every one with a verification error (not a compile error). If a mutant
 verifies, the proofs are not saying what we claim.
 
 usage: python3 tests/mutants.py /path/to/verus
+       PART=2/4 python3 tests/mutants.py /path/to/verus   (every fourth, from the second)
+       ONLY_FILE=heap.rs, ONLY="words of its description": fewer still
 """
 import json, os, shutil, subprocess, sys, tempfile, pathlib
 
@@ -615,14 +617,23 @@ def run(verus, src):
 def main():
     verus = sys.argv[1]
     root = pathlib.Path(__file__).resolve().parent.parent / "src"
+    # PART=i/n: only every n-th mutant, from the i-th (i from 1). Each mutant
+    # is a whole run of Verus, and all of them one after another no longer
+    # fit in one nightly job: the nightly runs the parts side by side.
+    part, parts = (int(x) for x in os.environ.get("PART", "1/1").split("/"))
+    assert 1 <= part <= parts, f"PART={part}/{parts}: want i/n with 1 <= i <= n"
     base = run(verus, root)
     assert base["success"], f"unmutated code must verify: {base}"
     failed = False
-    for fname, what, old, new in MUTANTS:
+    ran = 0
+    for idx, (fname, what, old, new) in enumerate(MUTANTS):
+        if idx % parts != part - 1:
+            continue
         if os.environ.get("ONLY") and os.environ["ONLY"] not in what:
             continue
         if os.environ.get("ONLY_FILE") and os.environ["ONLY_FILE"] != fname:
             continue
+        ran += 1
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d) / "src"
             shutil.copytree(root, d)
@@ -638,7 +649,8 @@ def main():
             else:
                 print(f"FAIL  mutant did not compile, so it tests nothing: {what}\n{r.get('compile_error','')}")
                 failed = True
-    print(f"{len(MUTANTS)} mutants, {'some survived' if failed else 'all rejected'}")
+    of = "" if parts == 1 else f" (part {part} of {parts}: {ran} of them)"
+    print(f"{len(MUTANTS)} mutants{of}, {'some survived' if failed else 'all rejected'}")
     sys.exit(1 if failed else 0)
 
 

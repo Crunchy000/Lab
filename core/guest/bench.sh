@@ -16,7 +16,7 @@ kernel="${CORE_KERNEL:-target/aarch64-unknown-none/release/core}"
 tmp="$(mktemp -d)"
 printf 'netd\0' > "$tmp/cmdn"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-port="${HTTPD_PORT:-$((20000 + RANDOM % 10000))}"
+port="${HTTPD_PORT:-$(./port.sh)}"
 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$tmp/serial.log" -semihosting-config enable=on,target=native \
   -kernel "$kernel" \

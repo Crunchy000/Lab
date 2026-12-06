@@ -25,7 +25,7 @@ printf 'image=1 netd for=%s\0' "$(seq -s, 0 $((n - 1)))" > "$tmp/cmd$n"
 mem=$((128 + 64 * (n + 1)))
 loaders=()
 for ((k = 0; k <= n; k++)); do loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on"); done
-pl="${LAMBDA_PORT:-$((20000 + RANDOM % 10000))}"
+pl="${LAMBDA_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "${mem}M" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \

@@ -25,7 +25,7 @@ printf 'net=8080 web 8080\0' > "$tmp/cmd0"
 printf 'netd for=0\0' > "$tmp/cmd1"
 printf 'heap=2048 disk=16384 hello fill\0' > "$tmp/cmd2"
 printf 'heap=2048 image=2 hello fill\0' > "$tmp/cmd3"
-port="${HTTPD_PORT:-$((20000 + RANDOM % 10000))}"
+port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \

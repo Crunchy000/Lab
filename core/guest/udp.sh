@@ -16,8 +16,8 @@ tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=9000,9001 udp 9000\0' > "$tmp/cmd0"
 printf 'net=9000,9001 udp 9001\0' > "$tmp/cmd1"
-port="${UDP_PORT:-$((20000 + RANDOM % 10000))}"
-portb="${UDP_PORT_B:-$((30000 + RANDOM % 10000))}"
+port="${UDP_PORT:-$(./port.sh udp)}"
+portb="${UDP_PORT_B:-$(./port.sh udp)}"
 log="$tmp/serial.log"
 timeout 200 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \

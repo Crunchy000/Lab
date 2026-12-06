@@ -10,9 +10,19 @@ on:
   workflow_dispatch:
 
 jobs:
-  slow:
+  mutants:
+    # Every planted bug must still be rejected by Verus. Each one is a whole
+    # run of the proofs, and one after another they no longer fit in a job:
+    # on 6 December 2026 the 269 of them took 43 minutes of the 45 that the
+    # job they shared with the checks below had, and it was cancelled before
+    # those were done. So four jobs side by side, each with every fourth
+    # (`PART`); more parts when these take too long again.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: core
@@ -25,14 +35,21 @@ jobs:
           path: core/.verus
           key: verus-${{ hashFiles('core/tools/get-verus.sh') }}
 
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-
       - name: Install Verus + its Rust toolchain
         run: echo "VERUS=$(tools/get-verus.sh)" >> "$GITHUB_ENV"
 
-      - name: Mutation check (every planted bug must be rejected)
-        run: python3 tests/mutants.py "$VERUS"
+      - name: Mutation check (every planted bug must be rejected), part ${{ matrix.part }} of 4
+        run: PART=${{ matrix.part }}/4 python3 tests/mutants.py "$VERUS"
+
+  slow:
+    # The checks on the linked binary that take too long for a pull request.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Assembly proof, every instruction mutated
         run: |
@@ -54,7 +71,7 @@ jobs:
       - name: Build Isla (pinned)
         if: steps.isla-cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get install -y -q libz3-dev
+          sudo apt-get update -q && sudo apt-get install -y -q libz3-dev
           mkdir isla-tree && cd isla-tree
           git clone -q https://github.com/rems-project/isla.git && git -C isla checkout -q e9b5d945394277656593a0d429466d7fa0a2b4b3
           git clone -q https://github.com/rems-project/isla-snapshots.git && git -C isla-snapshots checkout -q d8b31014643035a3b11071e56ef30001de3f52ab
@@ -65,7 +82,7 @@ jobs:
         # (aarch64-linux-gnu-as, from its configuration): the assembler has
         # to be there whenever the checked code has a new instruction.
         run: |
-          sudo apt-get install -y -q libz3-dev binutils-aarch64-linux-gnu
+          sudo apt-get update -q && sudo apt-get install -y -q libz3-dev binutils-aarch64-linux-gnu
           T="$PWD/isla-tree"
           export ISLA="$T/isla/target/release/isla-footprint" ISLA_ARCH="$T/isla-snapshots/armv8p5.ir" ISLA_CONFIG="$T/isla/configs/armv8p5.toml"
           python3 tests/isla_check.py --selftest --cache "$T/footprints" guest/target/aarch64-unknown-none/release/core
