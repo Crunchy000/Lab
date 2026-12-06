@@ -13,7 +13,7 @@ elf=linux/web/target/aarch64-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
 printf 'netd\0' > "$tmp/cmdn"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
+port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \

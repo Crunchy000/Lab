@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --target aarch64-unknown-none --features isolation -q
 rel=target/aarch64-unknown-none/release
-port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
+port="${HTTPD_PORT:-$(./port.sh)}"
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
 

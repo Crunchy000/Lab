@@ -269,8 +269,12 @@ CI is split while the foundations are still moving.
 `.github/workflows/core.yml` runs on every pull request: the proofs and
 the host test (a few minutes). `.github/workflows/core-nightly.yml` runs
 nightly and on demand: the mutation check (every planted bug must still be
-rejected) and every guest test under QEMU. `./verify.sh` runs everything
-locally. It uses the same pinned Verus weekly release as `verus-multicore`.
+rejected; four jobs side by side, each with every fourth, `PART=i/4`), the
+slower checks on the linked binary, every guest test under QEMU (a job of
+its own, where one failing test does not stop the rest) and the fuzzing.
+`./verify.sh` runs everything locally. It uses the same pinned Verus weekly
+release as `verus-multicore`. A guest test that forwards a host port asks
+the kernel for a free one (`guest/port.sh`).
 
 ## picoserve over the verified virtio-net driver
 

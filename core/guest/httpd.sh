@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release -q
 elf="target/aarch64-unknown-none/release/httpd"
-port="${HTTPD_PORT:-$((20000 + RANDOM % 20000))}"
+port="${HTTPD_PORT:-$(./port.sh)}"
 what="aarch64"
 
 tmp="$(mktemp -d)"

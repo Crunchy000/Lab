@@ -78,7 +78,7 @@ run() {
     extra+=(-device "loader,file=$hostile,addr=0x47c00000,force-raw=on" -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on")
   fi
   shift 4
-  local port="${HTTPD_PORT:-$((20000 + RANDOM % 10000))}"
+  local port="${HTTPD_PORT:-$(./port.sh)}"
   local log="$tmp/$name.log"
   : > "$log" # there before QEMU opens it: the check below reads it at once
   timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m "${MEM:-512M}" ${QEMU_SMP:+-smp $QEMU_SMP} -display none \

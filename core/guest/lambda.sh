@@ -25,8 +25,8 @@ printf 'net=8090 lambda=8090 lambda\0' > "$tmp/cmd0"
 printf 'netd for=0\0' > "$tmp/cmd1"
 printf 'net=8080 web 8080\0' > "$tmp/cmd2"
 printf 'netd for=2\0' > "$tmp/cmd3"
-pl="${LAMBDA_PORT:-$((20000 + RANDOM % 10000))}"
-ps="${SERVICE_PORT:-$((30000 + RANDOM % 10000))}"
+pl="${LAMBDA_PORT:-$(./port.sh)}"
+ps="${SERVICE_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \

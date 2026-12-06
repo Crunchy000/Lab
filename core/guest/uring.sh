@@ -95,7 +95,7 @@ except SystemExit:
 PY
 }
 
-pr="${UDP_PORT:-$((20000 + RANDOM % 10000))}"
+pr="${UDP_PORT:-$(./port.sh udp)}"
 boot ring "$pr" "$tmp/ring.log"
 qr=$!
 out=$(client "$pr" full) || { cat "$tmp/ring.log"; echo "$out"; exit 1; }
@@ -109,7 +109,7 @@ calls=$(echo "$out" | grep '^rate' | sed -n 's/.*ring calls: \([0-9]*\),.*/\1/p'
 dg=$(echo "$out" | sed -n 's/^rate [0-9]* datagrams: \([0-9]*\),.*/\1/p')
 echo "ok    ring server: $rr echoes/s, $dg datagrams in $calls ring calls"
 
-pp="${UDP_PORT_B:-$((30000 + RANDOM % 10000))}"
+pp="${UDP_PORT_B:-$(./port.sh udp)}"
 boot plain "$pp" "$tmp/plain.log"
 qp=$!
 out=$(client "$pp" rate) || { cat "$tmp/plain.log"; exit 1; }

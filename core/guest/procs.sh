@@ -17,8 +17,8 @@ printf 'netd\0' > "$tmp/cmdn"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=8080 web 8080\0' > "$tmp/cmd0"
 printf 'net=8081 web 8081\0' > "$tmp/cmd1"
-pa="${HTTPD_PORT_A:-$((20000 + RANDOM % 10000))}"
-pb="${HTTPD_PORT_B:-$((30000 + RANDOM % 10000))}"
+pa="${HTTPD_PORT_A:-$(./port.sh)}"
+pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
