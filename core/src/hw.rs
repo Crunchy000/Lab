@@ -341,7 +341,8 @@ impl VqMem {
     pub uninterp spec fn reported(&self) -> Set<nat>;
 
     /// Allocate and zero the three areas, with `avail.flags =
-    /// VIRTQ_AVAIL_F_NO_INTERRUPT` because this driver polls.
+    /// VIRTQ_AVAIL_F_NO_INTERRUPT` because this driver polls (a core asks
+    /// for an interrupt only while it sleeps: `set_interrupts`).
     #[verifier::external_body]
     pub fn new(bus: &mut Bus, alloc: &mut DmaAlloc, size: u16) -> (r: Option<VqMem>)
         requires
@@ -444,6 +445,22 @@ impl VqMem {
             *final(self) == *old(self),
     {
         bus.r16(self.used.wrapping_add(2))
+    }
+
+    /// Write `avail.flags`: ask the device for an interrupt when it returns
+    /// a buffer (`on`), or tell it none is needed (VIRTQ_AVAIL_F_NO_INTERRUPT,
+    /// how every queue starts). The flag is a hint (virtio 1.2 §2.7.7): the
+    /// device may interrupt or not whatever it says, no proof depends on it,
+    /// and so the model of the queue is as it was. The store is ordered
+    /// before any later load: a driver that turns interrupts on and then
+    /// looks at the used ring once more cannot miss a buffer.
+    #[verifier::external_body]
+    pub fn set_interrupts(&mut self, bus: &mut Bus, on: bool)
+        ensures
+            *final(self) == *old(self),
+    {
+        bus.w16(self.avail, if on { 0 } else { 1 });
+        bus.mb();
     }
 
     /// Read `used.ring[slot]` = (id, len). Any values at all; the only ghost
@@ -710,6 +727,26 @@ impl Transport {
         self.regs.notify(bus, q);
     }
 
+    /// InterruptACK: whatever the device raised its interrupt line for (a
+    /// returned buffer, a changed configuration) has been seen, so the line
+    /// is low until the next event.
+    #[verifier::external_body]
+    pub fn ack_interrupts(&mut self, bus: &mut Bus)
+        requires
+            old(self).phase() is Live,
+        ensures
+            *final(self) == *old(self),
+    {
+        self.regs.interrupt_ack(bus, 3);
+    }
+
+    /// The device's interrupt line, as the machine's interrupt controller
+    /// numbers it. Fixed by the machine: no spec on the value.
+    #[verifier::external_body]
+    pub fn interrupt_id(&self) -> (r: u32) {
+        platform::IRQ_BASE.wrapping_add((self.regs.base.wrapping_sub(platform::MMIO_BASE) / 0x200) as u32)
+    }
+
     /// virtio-net config `mac` (needs VIRTIO_NET_F_MAC). Device-controlled.
     #[verifier::external_body]
     pub fn net_mac(&mut self, bus: &mut Bus) -> (r: [u8; 6])
@@ -797,6 +834,15 @@ impl Bus {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("dmb oshld")
+        }
+    }
+
+    /// Order every earlier access before every later one (a store before a
+    /// later load included).
+    pub fn mb(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dmb osh")
         }
     }
 }
@@ -921,6 +967,8 @@ impl Bus {
 
     pub fn rmb(&mut self) {}
 
+    pub fn mb(&mut self) {}
+
     pub fn quit(self) {}
 }
 
@@ -993,6 +1041,10 @@ impl Bus {
         crate::device::rmb()
     }
 
+    pub fn mb(&mut self) {
+        crate::device::mb()
+    }
+
     pub fn quit(self) {}
 }
 
@@ -1002,6 +1054,9 @@ mod platform {
     /// QEMU `-M virt` (aarch64): 32 slots; RAM starts at 0x4000_0000.
     pub const MMIO_BASE: u64 = 0x0a00_0000;
     pub const MMIO_SLOTS: u64 = 32;
+    /// Slot i's interrupt line is shared peripheral interrupt 16 + i, which
+    /// the GIC numbers 48 + i.
+    pub const IRQ_BASE: u32 = 48;
     pub const DMA: (u64, u64) = (0x4100_0000, 0x4200_0000);
 }
 
@@ -1058,6 +1113,10 @@ impl Regs {
 
     fn notify(&self, bus: &mut Bus, q: u16) {
         bus.w32(self.base.wrapping_add(0x50), q as u32)
+    }
+
+    fn interrupt_ack(&self, bus: &mut Bus, bits: u32) {
+        bus.w32(self.base.wrapping_add(0x64), bits)
     }
 
     fn config8(&self, bus: &mut Bus, off: u64) -> u8 {

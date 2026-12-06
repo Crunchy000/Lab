@@ -548,8 +548,14 @@ const VTIMER_IRQ: usize = 27;
 const NAP_IRQ: usize = 30;
 /// Software interrupt one core sends another to end its nap early.
 const WAKE_SGI: usize = 0;
-/// How long an idle core sleeps at most before it looks again.
+/// How long a core sleeps when the thread it has would block at once
+/// (`run`), or when it has nothing to run and the network card is not
+/// watched (`sleep`).
 const NAP_US: u64 = 500;
+/// How long a core with nothing to run sleeps at most, when nothing is due
+/// sooner. A safety net, like a parked call's 10 ms recheck: the events
+/// that make work wake it sooner.
+const IDLE_US: u64 = RECHECK_US;
 
 fn w32(a: usize, v: u32) {
     unsafe { core::ptr::write_volatile(a as *mut u32, v) }
@@ -595,24 +601,81 @@ fn irq_ack() {
     w32(GICC + 0x10, iar);
 }
 
-/// Cores asleep in `nap`, to be woken when another core makes progress.
+/// Cores asleep in `sleep`, to be woken when another core makes progress.
 static NAPPING: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
     [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
 
-/// Sleep (WFI, lock not held) until another core wakes us, or `NAP_US`
-/// passes. The interrupt that ends the nap stays pending and is taken and
-/// acknowledged on the next entry to EL0, like any tick.
-fn nap(c: usize) {
+/// Sleep (WFI) for at most `us` microseconds: until the nap timer, or any
+/// interrupt this core would take, ends it. The interrupt stays pending for
+/// `irq_drain`. If something else ended the nap, the nap timer still runs:
+/// the next nap sets it again, and a thread's turn stops it (`turn_start`).
+/// (Stopping it here, after every nap, cost a quarter of the throughput on
+/// four cores under QEMU: the register write is emulated under QEMU's one
+/// big lock, and idle cores nap dozens of times a request.)
+fn nap(us: u64) {
     let frq: u64;
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
-        core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb",
-                         in(reg) (frq / 1_000_000).saturating_mul(NAP_US), in(reg) 1u64);
+        // TVAL is a signed 32-bit count.
+        let ticks = (frq / 1_000_000).saturating_mul(us).min(i32::MAX as u64);
+        core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) ticks, in(reg) 1u64);
+        core::arch::asm!("dsb sy", "wfi");
     }
-    let Some(me) = NAPPING.get(c) else { return };
-    me.store(true, Ordering::SeqCst);
-    unsafe { core::arch::asm!("dsb sy", "wfi") };
-    me.store(false, Ordering::SeqCst);
+}
+
+/// `nap`, for a long sleep: the scheduler tick is off meanwhile (there is
+/// no thread to preempt) and starts again on the way out.
+fn nap_long(us: u64) {
+    unsafe { core::arch::asm!("msr cntv_ctl_el0, xzr") };
+    nap(us);
+    tick_arm();
+}
+
+/// How many interrupt numbers this GIC has (GICD_TYPER.ITLinesNumber).
+fn gic_lines() -> usize {
+    (((r32(GICD + 0x4) & 0x1f) as usize) + 1) * 32
+}
+
+/// Set up shared peripheral interrupt `irq`, a device's line: level
+/// triggered, so a line raised before it is enabled is seen once it is;
+/// disabled and sent to no core until a core asks for it (`gic_watch`).
+fn gic_spi_init(irq: usize) {
+    let irq = irq & 0x3ff; // GIC interrupt numbers are below 1024
+    let cfg = GICD + 0xc00 + 4 * (irq / 16);
+    w32(cfg, r32(cfg) & !(2u32 << (2 * (irq % 16))));
+    unsafe { core::ptr::write_volatile((GICD + 0x400 + irq) as *mut u8, 0x80) };
+    gic_watch(irq, None);
+}
+
+/// Let `irq` reach core `c` alone (`Some`), or no core (`None`). The enable
+/// bit, not the target, is what keeps it off the rest of the time: a GIC
+/// with one core ignores the target and sends everything to that core.
+fn gic_watch(irq: usize, c: Option<usize>) {
+    let irq = irq & 0x3ff;
+    let (bit, to) = (1u32 << (irq % 32), c.map_or(0u8, |c| 1u8 << (c % 8)));
+    if c.is_none() {
+        w32(GICD + 0x180 + 4 * (irq / 32), bit); // disable first
+    }
+    unsafe { core::ptr::write_volatile((GICD + 0x800 + irq) as *mut u8, to) };
+    if c.is_some() {
+        w32(GICD + 0x100 + 4 * (irq / 32), bit); // then enable
+    }
+}
+
+/// Was `irq` raised (and not yet cleared)?
+fn gic_pending(irq: usize) -> bool {
+    let irq = irq & 0x3ff;
+    r32(GICD + 0x200 + 4 * (irq / 32)) & (1u32 << (irq % 32)) != 0
+}
+
+/// How often the network card's interrupt ended a core's sleep.
+static NET_WAKES: AtomicUsize = AtomicUsize::new(0);
+
+/// Forget that `irq` was raised. Its line must be low already, or (level
+/// triggered) it is pending again at once.
+fn gic_clear(irq: usize) {
+    let irq = irq & 0x3ff;
+    w32(GICD + 0x280 + 4 * (irq / 32), 1u32 << (irq % 32));
 }
 
 /// Something changed in the shared state: wake every napping core but `c`.
@@ -1497,6 +1560,15 @@ struct Core {
     /// counts (`now / CPU_WINDOW_US`).
     cpu_caps: Vec<CpuCap>,
     cpu_win: u64,
+    /// The GIC's number for the network card's interrupt line (`None`: no
+    /// card, or a number this GIC does not have; idle cores then look at
+    /// the card on a short timer, `NAP_US`).
+    net_irq: Option<usize>,
+    /// The idle core that has asked the network card for an interrupt and
+    /// sleeps until it comes, if any: one at a time (`sleep`).
+    watcher: Option<usize>,
+    /// How many cores run (0 to this, minus one).
+    ncores: usize,
 }
 
 /// The one lock over the shared state (the device, the network stack, the
@@ -1624,6 +1696,43 @@ impl Core {
         None
     }
 
+    /// When the next thing `pick` could choose is due, if nothing happens
+    /// first: a waiting thread's timeout, a parked call's recheck, a
+    /// container's restart after its backoff, a new CPU window for a tenant
+    /// that used its share, a container waiting for its heap reserve (looked
+    /// at again after `NAP_US`). Everything else that makes work is an
+    /// event that wakes a sleeping core: another core's progress
+    /// (`wake_others`) or the network card's interrupt (`sleep`).
+    fn next_due(&self, now: u64) -> u64 {
+        let mut due = u64::MAX;
+        let n = self.procs.len().saturating_mul(threads::PER_PROC).min(MAX_THREADS);
+        for i in 0..n {
+            let Some(th) = self.threads.get(i) else { continue };
+            if self.cpu_spent(th.owner as usize) {
+                continue; // the next window covers it
+            }
+            let Some(t) = self.tinfo.get(i) else { continue };
+            match th.st {
+                threads::St::Ready if t.retry_gen == self.progress => due = due.min(t.retry_at),
+                threads::St::Ready => return now,
+                threads::St::Waiting(_) => due = due.min(t.deadline),
+                _ => {}
+            }
+        }
+        if self.cpu_caps.iter().any(|cap| cap.used_us >= cap.budget_us) {
+            due = due.min((now / CPU_WINDOW_US).saturating_add(1).saturating_mul(CPU_WINDOW_US));
+        }
+        for p in self.procs.iter() {
+            if let Some(t) = p.retry_at {
+                due = due.min(t);
+            }
+            if p.heap_wait {
+                due = due.min(now.saturating_add(NAP_US));
+            }
+        }
+        due
+    }
+
     /// Start a new CPU window if `now` is in one: every tenant's count
     /// starts again.
     fn cpu_window(&mut self, now: u64) {
@@ -1729,6 +1838,9 @@ impl Core {
                         rt::HEAP_SEG >> 10
                     );
                     self.cpu_report(k);
+                    if let Some(irq) = self.net_irq {
+                        println!("core: idle: the network card's interrupt (GIC {irq}) woke a sleeping core {} times", NET_WAKES.load(Ordering::Relaxed));
+                    }
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
                 }
@@ -2603,6 +2715,12 @@ extern "C" fn guest_main() -> ! {
         shares[rt::CORE].1 >> 10,
         rt::HEAP_SEG >> 10
     );
+    // The network card's interrupt wakes an idle core (`sleep`).
+    let net_irq = net.as_ref().map(|n| n.interrupt_id() as usize).filter(|&i| (32..gic_lines().min(1020)).contains(&i));
+    if let Some(irq) = net_irq {
+        gic_spi_init(irq);
+        println!("ok    idle: the last core to fall asleep is woken by the network card's interrupt (GIC {irq}), not a 0.5 ms timer");
+    }
     let mut core = Core {
         net,
         procs: Vec::new(),
@@ -2616,6 +2734,9 @@ extern "C" fn guest_main() -> ! {
         progress: 0,
         cpu_caps: Vec::new(),
         cpu_win: 0,
+        net_irq,
+        watcher: None,
+        ncores,
     };
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
@@ -2767,7 +2888,7 @@ extern "C" fn secondary(c: usize) -> ! {
 }
 
 /// Start a thread's turn on this core with a whole slice: acknowledge what
-/// is pending and set the tick a full period ahead.
+/// is pending, stop the nap timer, and set the tick a full period ahead.
 ///
 /// The tick is this core's one preemption timer, and the core runs with
 /// interrupts masked, so a tick that falls due while the core works stays
@@ -2776,9 +2897,12 @@ extern "C" fn secondary(c: usize) -> ! {
 /// the work was for another container: restarting one wipes its region, tens
 /// of milliseconds under QEMU, so on a one-core machine a container in a
 /// crash loop took every turn of the thread after it in the ring, which ran
-/// only by accident (seconds late: `guest/backoff.sh`, one core).
+/// only by accident (seconds late: `guest/backoff.sh`, one core). The nap
+/// timer of a nap that ended early would end the turn the same way (twice
+/// a request on four cores).
 fn turn_start() {
     irq_drain();
+    unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") };
     tick_arm();
 }
 
@@ -2796,6 +2920,70 @@ fn irq_drain() {
             _ => {}
         }
         w32(GICC + 0x10, iar);
+    }
+}
+
+/// Core `c` has nothing to run: sleep, lock released, until another core
+/// makes progress (`wake_others`) or a nap ends. A short nap (`NAP_US`)
+/// when `short`, or while there is a network card that no core watches and
+/// another core is awake: idle cores then look at the card as often as
+/// before. Otherwise until the next thing here is due (`next_due`), at most
+/// `IDLE_US`, with the scheduler tick off: the last core to fall asleep
+/// asks the network card for an interrupt (one watcher at a time), so a
+/// frame wakes it at once. The core counts as napping before the lock is
+/// let go, so no progress made after the decision to sleep is missed. If a
+/// frame came in just as the watcher was about to sleep, it was taken in
+/// and counted as progress, and the core does not sleep.
+fn sleep(g: &mut rt::Guard<'_, Core>, c: usize, short: bool) {
+    let Some(me) = NAPPING.get(c) else { return };
+    let now = arch::now_us();
+    let last = (0..g.ncores).all(|i| i == c || NAPPING.get(i).is_some_and(|n| n.load(Ordering::SeqCst)));
+    let watch = !short && last && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
+    let long = !short && (watch || g.watcher.is_some() || g.net.is_none());
+    let until = if long { g.next_due(now).min(now.saturating_add(IDLE_US)) } else { now.saturating_add(NAP_US) };
+    if until <= now {
+        return;
+    }
+    let mut watching = None;
+    if let (true, Some(irq), Some(n)) = (watch, g.net_irq, g.net.as_mut()) {
+        // Ask the card for an interrupt, then look once more: a frame
+        // that came before the card saw the request is found here.
+        if !rt::as_core(|| n.watch()) {
+            n.take_moved();
+            g.progress = g.progress.wrapping_add(1);
+            return;
+        }
+        gic_watch(irq, Some(c));
+        g.watcher = Some(c);
+        watching = Some(irq);
+    }
+    let us = until.saturating_sub(now);
+    me.store(true, Ordering::SeqCst);
+    g.unlocked(|| {
+        if long {
+            nap_long(us);
+        } else {
+            nap(us);
+        }
+        // Awake: no more wake-ups for this sleep, while it waits for the lock.
+        me.store(false, Ordering::SeqCst);
+        if let Some(irq) = watching {
+            // Off before anything is acknowledged: its line may still be high.
+            gic_watch(irq, None);
+        }
+        irq_drain();
+    });
+    if let Some(irq) = watching {
+        if gic_pending(irq) {
+            NET_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        // No more interrupts from the card, its line low, then nothing
+        // pending: the line never reaches a core that is running a thread.
+        if let Some(n) = g.net.as_mut() {
+            n.unwatch();
+        }
+        gic_clear(irq);
+        g.watcher = None;
     }
 }
 
@@ -2842,22 +3030,16 @@ fn run(c: usize) -> ! {
                 yielded = None;
                 continue;
             }
-            g.unlocked(|| {
-                nap(c);
-                irq_drain();
-            });
+            sleep(&mut g, c, false);
+            // It has slept: whatever last found nothing is tried at once.
+            yielded = None;
             continue;
         };
         if yielded == Some(i) {
             // It would block and nothing else here can run: sleep until
-            // another core makes progress (or a short nap ends), then retry.
-            // The nap's own interrupt is acknowledged here, or the thread
-            // would be interrupted the moment it is entered.
+            // another core makes progress or a short nap ends, then retry.
             yielded = None;
-            g.unlocked(|| {
-                nap(c);
-                irq_drain();
-            });
+            sleep(&mut g, c, true);
             continue;
         }
         yielded = None;

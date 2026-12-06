@@ -224,6 +224,34 @@ impl NetStack {
         core::mem::take(&mut self.moved)
     }
 
+    /// A core is about to sleep with nothing to do: ask the card for an
+    /// interrupt when a frame arrives, then look once more, so a frame that
+    /// came before the card saw the request is not left waiting. True if
+    /// nothing came (the card will interrupt); false if something did: it
+    /// was taken in (`take_moved` says so) and the card is back to no
+    /// interrupts.
+    pub fn watch(&mut self) -> bool {
+        self.dev.ack_interrupts();
+        self.dev.rx_interrupts(true);
+        if self.poll() {
+            self.unwatch();
+            return false;
+        }
+        true
+    }
+
+    /// The sleep is over: no more interrupts from the card, and its line is
+    /// low until it is asked again.
+    pub fn unwatch(&mut self) {
+        self.dev.rx_interrupts(false);
+        self.dev.ack_interrupts();
+    }
+
+    /// The GIC's number for the card's interrupt line.
+    pub fn interrupt_id(&self) -> u32 {
+        self.dev.interrupt_id()
+    }
+
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
         let Some(nd) = self.netds.get_mut(i) else { return };
         if nd.frames >= INBOX_FRAMES {

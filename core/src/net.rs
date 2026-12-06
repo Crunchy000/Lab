@@ -317,6 +317,42 @@ impl NetDev {
             _ => None,
         }
     }
+
+    /// Ask the device to raise its interrupt when a frame arrives (`on`), or
+    /// not (how it starts). A hint to the device: what is pending, and what
+    /// the device sees of it, is as it was.
+    pub fn rx_interrupts(&mut self, bus: &mut Bus, on: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rx_pending() == old(self).rx_pending(),
+            final(self).tx_pending() == old(self).tx_pending(),
+            forall|h: nat| #[trigger] final(self).rx_view(h) == old(self).rx_view(h),
+            forall|h: nat| #[trigger] final(self).tx_view(h) == old(self).tx_view(h),
+    {
+        self.rx.set_interrupts(bus, on);
+    }
+
+    /// Tell the device its interrupt has been seen: the line stays low until
+    /// its next event.
+    pub fn ack_interrupts(&mut self, bus: &mut Bus)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rx_pending() == old(self).rx_pending(),
+            final(self).tx_pending() == old(self).tx_pending(),
+            forall|h: nat| #[trigger] final(self).rx_view(h) == old(self).rx_view(h),
+            forall|h: nat| #[trigger] final(self).tx_view(h) == old(self).tx_view(h),
+    {
+        self.transport.ack_interrupts(bus);
+    }
+
+    /// The interrupt controller's number for the device's interrupt line.
+    pub fn interrupt_id(&self) -> u32 {
+        self.transport.interrupt_id()
+    }
 }
 
 } // verus!

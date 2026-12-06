@@ -74,6 +74,24 @@ impl VirtioNet {
         }
     }
 
+    /// Ask the device to interrupt when a frame arrives (`on`), or not (how
+    /// it starts). Never once its receive queue is fenced off.
+    pub fn rx_interrupts(&mut self, on: bool) {
+        if !self.broken || !on {
+            self.dev.rx_interrupts(&mut self.bus, on);
+        }
+    }
+
+    /// The device's interrupt has been seen: its line goes low.
+    pub fn ack_interrupts(&mut self) {
+        self.dev.ack_interrupts(&mut self.bus);
+    }
+
+    /// The GIC's number for the device's interrupt line.
+    pub fn interrupt_id(&self) -> u32 {
+        self.dev.interrupt_id()
+    }
+
     /// One received frame, copied out of its DMA buffer; the buffer goes
     /// straight back to the device.
     pub fn recv_frame(&mut self) -> Option<Vec<u8>> {

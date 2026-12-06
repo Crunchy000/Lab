@@ -224,7 +224,9 @@ the machine (boot, console, exit, clock) is outside the verified code:
 machine and the specs that `blk.rs` and `net.rs` are verified against. Behind
 it, `Regs` is the virtio-mmio v2 register block. The specs are
 transport-neutral, which is how the archived x86_64 virtio-pci transport
-plugged in. The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
+plugged in. The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`); the core asks
+the network card for an interrupt only while an idle core sleeps, so that a
+frame wakes it.
 
 Each guest runs `src/scenario.rs`:
 
@@ -536,7 +538,9 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 
 * **aarch64 PCIe.** `virt` has a PCIe host (ECAM); the archived x86 PCI
   transport (`archive/x86_64/pci.rs`) would need an ECAM config accessor.
-* **Interrupts.** The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
+* **Interrupts.** The drivers poll (`VIRTQ_AVAIL_F_NO_INTERRUPT`). The network
+  card's interrupt only wakes a sleeping core; no handler runs for it, and
+  the disk and the transmit queue never interrupt.
 * **Verifying more of the network path.** `phy.rs` and the executor are
   small but unverified, and smoltcp and picoserve are trusted. A verified
   `phy.rs` would be the next step, since it is where the driver's erased
@@ -665,6 +669,15 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   then found nothing for itself), or its own `epoll_wait` timeout passes,
   with a 10 ms recheck as a safety net. An idle core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
+  Then it sleeps (WFI) until another core makes progress or a nap ends.
+  While another core is busy and no core watches the network card, the nap
+  is short (0.5 ms), so idle cores look at the card as often as before. The
+  last core to fall asleep asks the card for an interrupt instead, so a
+  frame wakes it at once, and sleeps until the next timeout it knows of (at
+  most 10 ms) with the scheduler tick off; so does a core that falls asleep
+  while another watches, or on a machine with no network card. A nap that
+  ended early leaves its timer running until the next nap or turn: a turn
+  stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
   process that spins is restarted without the others noticing. A fault, panic
   or hang restarts only that process; the others keep their memory and their
