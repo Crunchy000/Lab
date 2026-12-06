@@ -116,3 +116,5 @@ pub fn zero_phys(pa: u64, len: u64) -> bool {
 mod support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire;
