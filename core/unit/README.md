@@ -1,0 +1,146 @@
+# Unit tests of the core's sources
+
+Ordinary `cargo test` tests of the modules in `../src`, compiled for the host
+exactly as the guest compiles them (plain rustc, ghost code erased), with no
+QEMU and no Verus. The whole suite runs in about a second.
+
+    cd core/unit
+    cargo test                    # every test
+    cargo test -- --ignored       # the slow ones (nightly in CI)
+    ./coverage.sh                 # lines of ../src the host tests reach, per file
+    ./coverage.sh --lines         # ... and every line no test reaches
+    ./mutants.py                  # do the tests catch the bugs planted for the proofs?
+    ./mutants.py --list           # planted bugs per file, and which files have tests
+
+There is one file of tests per module, `src/tests/<module>.rs`. Each starts by
+saying what is proven about the module (see `../ASSURANCE.md`) and what the
+tests add. `src/tests/limits.rs` is the ledger of the core's limits.
+
+## Why, when the code is proven
+
+The proofs say what they say and no more. These tests are for what is left:
+
+* **Code the proofs take at its word.** `pages.rs` (a file's bytes, and the
+  scratch disk in a process's own memory) is trusted, not proven, and so are
+  the `get_mut` of every table, the chunk wipe, the raw copies in `sys.rs` and
+  all of `hw.rs`.
+* **Specs weaker than the claim.** A proof shows the code meets its spec; a
+  test with a reference written independently shows the spec says what the
+  documentation says. `normalize` is proven to return a canonical path, and
+  tested to return the *same* path a plain resolver does.
+* **What nobody stated.** Which error a refusal gives and in what order, that
+  a refused request changes nothing visible, that a limit can be met exactly.
+* **What lies between modules.** Each module is verified alone and the glue
+  between them is not, so the limits are tested for how they must fit
+  together (`limits.rs`).
+* **Running it at all.** A proof about a function nobody ever ran is a proof
+  about the spec. Every public function of a tested module is called here.
+
+They are also the quickest way to read what a module promises: the test names
+are the promises.
+
+## How the tests are written
+
+These rules are what keep the tests true while the design moves. A test that
+breaks them will sooner or later fail for a change that broke nothing.
+
+1. **Through the module's public functions only.** No test reaches into a
+   table. A rewrite that keeps the contract keeps every test.
+2. **A test is a sentence.** `an_ended_tasks_id_never_reaches_the_task_that_takes_its_slot`,
+   `no_spelling_of_a_path_reaches_another_tenants_secret`. If a design change
+   makes the sentence false, the test goes or is rewritten on purpose; if the
+   sentence is still true and the test fails, the change has a bug.
+3. **Limits by name, never by number.** `MAX_PORTS`, not `160`. A limit's
+   value appears in `limits.rs` and nowhere else, so a changed limit fails
+   one line there and nothing more.
+4. **Nothing as large as a limit, and no guessing how limits relate.** A
+   limit is met by asking for it, not by filling it: the longest file is
+   tested with a file of holes and with requests one byte too long. What a
+   request at a limit should get is worked out from the limits (see
+   `longest_file` and `answer` in `tests/files.rs`), not assumed. `MAX_FILE`
+   went from 8 MiB to 1 GiB in one PR; tests that filled a file to it, or
+   assumed two files of that size fit a store, would have had to be thrown away.
+5. **The reference is written here, plainly.** A `BTreeMap`, a `Vec`, the
+   rule as the documentation states it, or a standard (POSIX path
+   resolution). Never the Verus spec: it is erased, and it is what is being
+   checked.
+6. **Inside the function's `requires`.** Preconditions are the caller's duty
+   (`../ASSURANCE.md`, Preconditions, says how the glue meets each). What a
+   function does outside them, or in cases the glue never produces, is not
+   pinned down.
+7. **Random, and the same every time.** `support::cases(n, |r| ..)` runs
+   seeds `0..n` and names the failing seed. No dependencies beyond `vstd`.
+8. **Quick.** Anything over a second or so is `#[ignore]`d with its reason
+   and runs nightly.
+
+Each file has the same three kinds of test: examples that state a rule,
+boundaries (each limit met exactly and passed by one, each refusal checked to
+have changed nothing), and one test that drives the module with random calls
+against a plain model and checks its invariants after every step.
+
+### When a test fails after a change
+
+Decide which it is. If the contract changed on purpose, change the test's
+sentence and body together, and what `ASSURANCE.md` says. If a limit changed,
+its line in `tests/limits.rs` fails and says so: change that line (the other
+tests use the name and follow by themselves). Otherwise the change has a bug.
+
+### Adding a module
+
+Add its `#[path]` line to `src/lib.rs` if it is not there, write
+`src/tests/<module>.rs` starting with what is proven and what the tests add,
+then look at `./coverage.sh --lines` for the lines no test reaches and at
+`./mutants.py <module>.rs` for the planted bugs no test catches.
+
+## Do the tests check anything?
+
+Coverage shows which lines ran, not whether anything looked at the result. So
+the tests are also run against the bugs `../tests/mutants.py` plants for the
+proofs: each bug is a one-line change to the sources, planted in a copy, and
+some unit test must fail. `./mutants.py` does this for every module that has
+tests here; a bug that survives fails the run unless it is listed in the
+script with the reason no test can see it (today: two that change only the
+text of a spec, so the compiled core is the same).
+
+## What checks what
+
+Everything in `../src` is verified by Verus except where marked trusted, and
+the proofs have their own planted bugs (`./mutants.py --list` counts them per
+file). The unit tests reach the modules one at a time; "not yet" below is
+work still to do.
+
+| Module | It decides | Host fuzz target | Unit tests |
+|---|---|---|---|
+| `policy.rs` | byte and entry budgets, the TCP port table, outgoing allow-lists, path normalisation, which secrets a tenant sees | `paths`, `tables` | yes |
+| `slots.rs` | handle tables | `tables` | yes |
+| `tasks.rs` | task ids (slot and generation), never reused | none | yes |
+| `files.rs` | the overlay store and its limits | `files` | yes |
+| `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `files`, heap pieces only | yes |
+| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | not yet |
+| `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `tables` | not yet |
+| `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | not yet |
+| `heap.rs` | each container's reserve of core heap | none | not yet |
+| `envelope.rs` | who may load a program into whom, who may read whose logs | none | not yet |
+| `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | none | in `../tools/bundle` (where the signer is) |
+| `netd_msg.rs` | messages from a `netd` | `netd_msg` | not yet |
+| `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `page_map` | not yet |
+| `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap` | none | not yet |
+| `elf.rs` | which program images load | none | not yet |
+| `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | not yet |
+| `uring.rs` | the UDP rings shared with a process | none | not yet |
+| `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | not yet |
+| `edge.rs` | where the edge proxy sends a TLS connection | none | not yet |
+| `volume.rs` | where each persistent volume lies on the disk | none | not yet |
+| `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (run against QEMU's devices by `../verify.sh --host` and the guests) | not yet |
+| `hw.rs` (trusted) | device memory and registers | none | not yet |
+
+The glue in `../guest` (system calls, sockets, the file system view, the
+allocator) is unverified and does not build for the host; it is tested in
+QEMU (`../guest/*.sh`) and by the system-call fuzzer. `../ASSURANCE.md` lists
+those tests and what each shows.
+
+## In CI
+
+`.github/workflows/core-unit.yml`: on every pull request that touches
+`core/`, the tests, and the coverage table in the run's summary (a report, not
+a gate); nightly, the slow tests and the planted bugs.

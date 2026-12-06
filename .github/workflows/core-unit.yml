@@ -1,0 +1,91 @@
+name: core unit tests
+# Host unit tests of the core's own sources (core/unit).
+# Per pull request: the tests (seconds) and which lines they reach.
+# Nightly: the slow tests, and every planted bug the tests must catch.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - ".github/workflows/core-unit.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - ".github/workflows/core-unit.yml"
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+# A newer push to the same PR cancels the run still going.
+concurrency:
+  group: core-unit-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Every claim the unit tests make about the core's modules: who owns
+    # what, what is refused, every limit met exactly and passed by one.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core/unit
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: cargo test --lib
+
+  coverage:
+    # Lines of core/src the host tests reach, per file, in the job summary.
+    # A report, not a gate: the tests above are what must pass.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core/unit
+    steps:
+      - uses: actions/checkout@v4
+      - name: Coverage of core/src by the host tests
+        run: |
+          ./coverage.sh --json coverage.json > coverage.md
+          cat coverage.md
+          { echo "### Lines of core/src reached by the host unit tests"; echo; cat coverage.md; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-unit-coverage
+          path: |
+            core/unit/coverage.md
+            core/unit/coverage.json
+
+  nightly:
+    # The tests too slow for every pull request, and the planted bugs: each
+    # bug of core/tests/mutants.py (the list Verus must reject) is planted in
+    # turn and some unit test must fail.
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: core/unit
+    steps:
+      - uses: actions/checkout@v4
+      - name: Slow unit tests
+        run: cargo test --lib -- --ignored
+      - name: Planted bugs (each must fail a unit test)
+        run: |
+          set -o pipefail
+          python3 mutants.py | tee planted.txt
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### Planted bugs against the unit tests"
+            echo
+            echo '```'
+            grep -vE '^killed ' planted.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

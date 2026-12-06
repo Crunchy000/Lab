@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Do the unit tests catch real bugs?
+
+../tests/mutants.py lists realistic bugs, each a one-line change to the
+core's sources, that the proofs must reject. This plants the same bugs, one
+at a time, in a copy of the sources and runs the unit tests on it: some test
+must fail. A bug the tests let through is a line the tests execute without
+checking what it does, which coverage cannot show.
+
+usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
+
+  FILE.rs   only the bugs planted in these files (default: every module that
+            has unit tests, unit/src/tests/<module>.rs)
+  --all     also the modules that have no unit tests yet (their bugs survive)
+  --list    show how many bugs each file has and whether it has unit tests
+  -j N      plant N bugs at a time (default: half the processors)
+
+A bug is `killed` when a test fails (or never ends), `SURVIVED` when every
+test passes, and `expected` when it survives and is listed in EXPECTED below
+with the reason no unit test can see it. The exit status is 1 when a bug
+survives that is not expected. A survivor is first given to the slow tests
+of its module (`#[ignore]`), which the default run leaves out.
+"""
+import argparse, os, pathlib, queue, shutil, signal, subprocess, sys, threading, time
+
+UNIT = pathlib.Path(__file__).resolve().parent
+CORE = UNIT.parent
+
+# Bugs no unit test can catch, and why. Keyed by (file, description) as in
+# ../tests/mutants.py; an entry that no longer matches a planted bug is
+# reported, so this list cannot go stale unnoticed.
+SPEC_ONLY = "changes only what the proof states (ghost code, erased before the code is compiled): the compiled core is the same"
+EXPECTED = {
+    ("envelope.rs", "the gate's spec forgets the tenant"): SPEC_ONLY,
+    ("envelope.rs", "LOGS: the gate's spec forgets the tenant"): SPEC_ONLY,
+}
+
+
+def planted():
+    """The MUTANTS list of ../tests/mutants.py: (file, description, old, new).
+    Read as text, because that script runs Verus when it is imported."""
+    src = (CORE / "tests" / "mutants.py").read_text()
+    start = src.index("MUTANTS = [")
+    end = src.index("\n]\n", start) + 2
+    scope = {}
+    exec(src[start:end], scope)
+    return scope["MUTANTS"]
+
+
+def has_tests(fname):
+    return (UNIT / "src" / "tests" / fname).exists()
+
+
+class Worker:
+    """A private copy of the sources and its own build directory."""
+
+    def __init__(self, n, work, built=None):
+        self.tree = work / f"tree{n}"
+        self.target = work / f"target{n}"
+        if self.tree.exists():
+            shutil.rmtree(self.tree)
+        (self.tree / "core").mkdir(parents=True)
+        shutil.copytree(CORE / "src", self.tree / "core" / "src")
+        shutil.copytree(UNIT, self.tree / "core" / "unit", ignore=shutil.ignore_patterns("target"))
+        if built and not self.target.exists():
+            # Start from a finished build, so the dependencies are compiled once.
+            shutil.copytree(built, self.target)
+        self.env = dict(os.environ, CARGO_TARGET_DIR=str(self.target))
+        self.limit = 1800
+        t0 = time.time()
+        code, out = self.test()
+        if code != 0:
+            raise RuntimeError(f"the unit tests must pass before any bug is planted:\n{out[-4000:]}")
+        # A planted bug can make a loop endless: a test that runs far longer
+        # than the whole suite does is a test that noticed.
+        self.limit = max(120, 20 * (time.time() - t0))
+
+    def test(self, *args):
+        """Build and run the tests. Returns (exit code or None if it never ended, output)."""
+        p = subprocess.Popen(["cargo", "test", "-q", "--lib", "--", *args], cwd=self.tree / "core" / "unit", env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=self.limit)
+            return p.returncode, out
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, _ = p.communicate()
+            return None, out
+
+    def plant(self, fname, what, old, new):
+        f = self.tree / "core" / "src" / fname
+        text = f.read_text()
+        if text.count(old) != 1:
+            return "STALE", "its anchor is not in the source exactly once"
+        f.write_text(text.replace(old, new))
+        try:
+            code, out = self.test()
+            if code == 0:
+                # The slow tests of this module, which the default run skips.
+                code, out = self.test("--ignored", f"tests::{pathlib.Path(fname).stem}::")
+                if code == 0:
+                    return "SURVIVED", ""
+            if code is None:
+                return "killed", "a test never ended"
+            if "error: could not compile" in out:
+                return "NOBUILD", "does not compile without Verus, so it tests nothing here"
+            failed = [l.split()[1] for l in out.splitlines() if l.startswith("test ") and l.rstrip().endswith("FAILED")]
+            failed = failed or [l.strip() for l in out.splitlines() if l.strip().startswith("tests::")]
+            names = sorted({t.split()[0].split("::")[-1] for t in failed})
+            return "killed", f"{len(names)} tests, e.g. {names[0]}" if names else "the test program died"
+        finally:
+            f.write_text(text)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+
+    mutants = planted()
+    files = sorted({m[0] for m in mutants})
+    if a.list:
+        for f in files:
+            print(f"{sum(m[0] == f for m in mutants):4}  {f:14} {'unit tests' if has_tests(f) else 'no unit tests yet'}")
+        print(f"{len(mutants):4}  in all")
+        return 0
+    unknown = [f for f in a.files if f not in files]
+    if unknown:
+        sys.exit(f"no planted bugs in: {', '.join(unknown)}")
+    chosen = [m for m in mutants if (m[0] in a.files if a.files else a.all or has_tests(m[0]))]
+    left_out = sorted({m[0] for m in mutants} - {m[0] for m in chosen})
+    for key in EXPECTED:
+        if not any((m[0], m[1]) == key for m in mutants):
+            print(f"note: EXPECTED lists a bug that ../tests/mutants.py no longer plants: {key[0]}: {key[1]}")
+
+    work = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", UNIT / "target")) / "mutants"
+    work.mkdir(parents=True, exist_ok=True)
+    todo = queue.Queue()
+    for i, m in enumerate(chosen):
+        todo.put((i, m))
+    results = [None] * len(chosen)
+    lock = threading.Lock()
+    stopped = []
+
+    def run(w, n):
+        try:
+            w = w or Worker(n, work, built=first.target)
+            while True:
+                try:
+                    i, (fname, what, old, new) = todo.get_nowait()
+                except queue.Empty:
+                    return
+                verdict, detail = w.plant(fname, what, old, new)
+                if verdict == "SURVIVED" and (fname, what) in EXPECTED:
+                    verdict, detail = "expected", EXPECTED[(fname, what)]
+                results[i] = verdict
+                with lock:
+                    print(f"{verdict:9} {fname}: {what}" + (f"   [{detail}]" if detail else ""), flush=True)
+        except Exception as e:  # shown below; the other workers finish the list
+            stopped.append(e)
+
+    try:
+        first = Worker(0, work)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    workers = min(a.j, max(1, len(chosen)))
+    threads = [threading.Thread(target=run, args=(first if n == 0 else None, n)) for n in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if any(r is None for r in results):
+        sys.exit("stopped early: " + "; ".join(str(e) for e in stopped))
+
+    count = {v: results.count(v) for v in ("killed", "expected", "SURVIVED", "NOBUILD", "STALE")}
+    print(f"\n{len(chosen)} planted bugs: {count['killed']} killed, {count['SURVIVED']} survived, "
+          f"{count['expected']} expected to survive, {count['NOBUILD']} did not build, {count['STALE']} stale")
+    if left_out and not a.files:
+        n = sum(m[0] in left_out for m in mutants)
+        print(f"not run: {n} planted bugs in modules with no unit tests yet ({', '.join(f.removesuffix('.rs') for f in left_out)})")
+    return 1 if count["SURVIVED"] or count["STALE"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
