@@ -1084,7 +1084,8 @@ any core of the pool, its own TCP ports and `netd`):
   memory goes back to the verified chunk table and is wiped, its files and
   sockets are dropped, and a fresh copy is loaded to wait for the next
   connection. Connections that arrive meanwhile wait in the core's backlog
-  (8 listening sockets per port; more than that at once are refused).
+  (8 listening sockets per port; more than that at once wait for the
+  client's next try, as below).
 * **Lambda pool**: several lambda processes with the same `tenant=T` and
   the same `lambda=PORT` are one pool. The first holds the port and the
   core's listening sockets; each connection passes to an idle copy, which
@@ -1116,6 +1117,14 @@ core keep running (`netd.sh` makes it crash every 4 s under load). With one `net
 routes each TCP frame to the `netd` of the container that owns the destination
 port (verified header parse, verified port table), so a crash or compromise of
 one container's TCP stack cannot reach another's (`containers.sh`).
+
+A listener's connections wait in a backlog of listening sockets (half the
+process's connection cap, from 4 to 128). When a burst takes all of them,
+`netd` drops the next connection attempts instead of answering them with a
+reset, as Linux does when an accept queue is full, and each client sends
+its attempt again a moment later (`burst.sh`, on one core or four: 300 at
+once on a backlog of 128, every one answered in full, none refused). A
+port nobody listens on is still refused at once.
 
 ## Per-tenant control (`guest/linux/control`, `guest/control.sh`)
 

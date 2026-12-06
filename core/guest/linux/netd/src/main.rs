@@ -82,6 +82,75 @@ struct Sock {
     reported: bool,
     sendq: usize,
     closing: bool,
+    /// Put in Listen by the core: one of a listener's sockets.
+    listener: bool,
+    /// The app has read from it or written to it, so it is no longer
+    /// waiting in its listener's backlog.
+    used: bool,
+}
+
+/// A TCP connection attempt (SYN without ACK) in an Ethernet frame:
+/// (source address, source port, destination port).
+fn syn_of(f: &[u8]) -> Option<([u8; 4], u16, u16)> {
+    if f.get(12..14)? != [8, 0] || f.get(14)? >> 4 != 4 || *f.get(23)? != 6 {
+        return None;
+    }
+    let ihl = (f.get(14)? & 15) as usize * 4;
+    let frag = u16::from_be_bytes([*f.get(20)?, *f.get(21)?]) & 0x1fff;
+    let t = f.get(14 + ihl..)?;
+    if ihl < 20 || frag != 0 || t.len() < 20 || t[13] & 0x12 != 0x02 {
+        return None;
+    }
+    let src: [u8; 4] = f.get(26..30)?.try_into().ok()?;
+    Some((src, u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]])))
+}
+
+/// The connection attempts already queued for smoltcp in one batch of
+/// messages from the core. smoltcp sees them after the whole batch, so a
+/// listening socket the batch adds is there for every one of them.
+#[derive(Default)]
+struct Batch {
+    /// Per port: listening sockets the attempts queued so far have not taken.
+    free: HashMap<u16, usize>,
+    /// The attempts queued so far: (source address, source port, port).
+    syns: std::collections::HashSet<([u8; 4], u16, u16)>,
+}
+
+/// Should this connection attempt wait? When every listening socket of a
+/// port that is being listened on is taken, a SYN is dropped, as Linux
+/// drops it when a listener's accept queue is full: the client sends it
+/// again a moment later, when the app has accepted and the core has put
+/// listening sockets back. Given to smoltcp, it would be answered with a
+/// reset, which a client takes as the connection refused (so 300
+/// connections at once on a backlog of 128 lost 172). A port nobody
+/// listens on is still answered at once.
+///
+/// A SYN sent again for a connection already under way is dropped too: its
+/// socket sends its SYN-ACK again by itself. Given to smoltcp, the SYN
+/// could be taken by a free listening socket instead (smoltcp gives a SYN
+/// to the first socket that accepts it), making a second connection with
+/// the same addresses.
+fn must_wait(f: &[u8], socks: &HashMap<u32, Sock>, sockets: &SocketSet, batch: &mut Batch) -> bool {
+    let Some((ip, sport, port)) = syn_of(f) else { return false };
+    if !batch.syns.insert((ip, sport, port)) {
+        return true;
+    }
+    let mine = || socks.values().filter(move |s| s.listener && !s.closing && s.lport == port);
+    if mine().any(|s| {
+        let t = sockets.get::<tcp::Socket>(s.h);
+        matches!(t.state(), State::SynReceived | State::Established)
+            && t.remote_endpoint().is_some_and(|e| e.port == sport && matches!(e.addr, IpAddress::Ipv4(a) if a.octets() == ip))
+    }) {
+        return true;
+    }
+    let n = batch.free.entry(port).or_insert_with(|| mine().filter(|s| sockets.get::<tcp::Socket>(s.h).state() == State::Listen).count());
+    if *n > 0 {
+        *n -= 1;
+        return false;
+    }
+    // None free: wait if the port has a listener, all of whose sockets are
+    // taken (by this batch, or on their way to being accepted).
+    mine().any(|s| !s.used && matches!(sockets.get::<tcp::Socket>(s.h).state(), State::Listen | State::SynReceived | State::Established))
 }
 
 fn state_num(s: State) -> u8 {
@@ -123,10 +192,12 @@ fn main() {
         if crash_every.is_some_and(|ms| t0.elapsed().as_millis() as u64 > ms) {
             panic!("netd: planned crash");
         }
-        // Take every message that is waiting; the first call may sleep until `timeout`.
+        // Take the messages that are waiting, up to 256 before smoltcp runs;
+        // the first call may sleep until `timeout`.
         let mut n = recv(&mut buf, timeout);
         let mut got = 0;
-        while n > 0 && got < 256 {
+        let mut batch = Batch::default();
+        while n > 0 {
             got += 1;
             let m = &buf[..n as usize];
             let (kind, body) = (m[0], &m[1..]);
@@ -142,12 +213,13 @@ fn main() {
                     i.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2)).unwrap();
                     iface = Some(i);
                 }
+                2 if must_wait(body, &socks, &sockets, &mut batch) => {} // dropped: the client asks again
                 2 => dev.rx.push_back(body.to_vec()),
                 3 => {
                     if let Some(id) = id_of(body) {
                         let s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUF]), tcp::SocketBuffer::new(vec![0; BUF]));
                         let h = sockets.add(s);
-                        socks.insert(id, Sock { h, credit: BUF, lport: 0, last: (255, 0, [0; 4], 0), reported: false, sendq: 0, closing: false });
+                        socks.insert(id, Sock { h, credit: BUF, lport: 0, last: (255, 0, [0; 4], 0), reported: false, sendq: 0, closing: false, listener: false, used: false });
                     }
                 }
                 4 if body.len() >= 6 => {
@@ -155,7 +227,12 @@ fn main() {
                         let _ = id;
                         let port = u16::from_le_bytes([body[4], body[5]]);
                         s.lport = port;
-                        let _ = sockets.get_mut::<tcp::Socket>(s.h).listen(port);
+                        s.listener = true;
+                        if sockets.get_mut::<tcp::Socket>(s.h).listen(port).is_ok() {
+                            if let Some(n) = batch.free.get_mut(&port) {
+                                *n += 1;
+                            }
+                        }
                     }
                 }
                 9 if body.len() >= 12 => {
@@ -185,15 +262,24 @@ fn main() {
                         let t = sockets.get_mut::<tcp::Socket>(s.h);
                         let _ = t.send_slice(&body[4..]);
                         s.sendq = t.send_queue();
+                        s.used = true;
                     }
                 }
                 8 if body.len() >= 8 => {
                     if let Some(s) = id_of(body).and_then(|i| socks.get_mut(&i)) {
                         let k = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
                         s.credit = (s.credit + k).min(BUF);
+                        s.used = true;
                     }
                 }
                 _ => {}
+            }
+            // The next message is taken only if this round handles it: one
+            // taken and left in `buf` would be lost. (Until December 2026 one
+            // was lost each time 256 were waiting: a piece of a stream, a
+            // receive credit, a new socket, a close.)
+            if got == 256 {
+                break;
             }
             n = recv(&mut buf, 0);
         }

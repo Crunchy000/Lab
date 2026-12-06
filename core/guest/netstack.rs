@@ -126,7 +126,8 @@ struct Lambda {
 }
 
 /// Listening sockets the core keeps per lambda port: connections beyond
-/// these, all at once, are refused (the TCP server answers with a reset).
+/// these, all at once, wait for the client's next try (the TCP server drops
+/// their SYN while every listening socket of the port is taken).
 const LAMBDA_BACKLOG: usize = 8;
 
 impl NetStack {
