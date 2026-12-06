@@ -485,14 +485,18 @@ trusted `hw.rs` under them, run against a model of the machine written from
 the virtio 1.2 specification (`unit/src/device.rs`): its devices fault any
 register access, memory access or missing barrier the specification
 forbids a driver, and can be made to lie in every way the drivers must
-survive. Nightly, `unit/mutants.py` runs them against the bugs planted for
-the proofs, and against two lists of its own that the proofs cannot see:
-bugs in trusted code (`pages.rs`, `hw.rs`), and bugs in verified code that
-break a promise no spec states (a block driver that reports IOERR as
-UNSUPP, or never tells the device of a request, verifies). Some test must
-fail for each. `unit/coverage.sh` reports the
-lines they reach. `unit/README.md` says which modules have tests so far and
-the rules the tests are written by.
+survive. Four files of the unverified glue build there too and run on the
+same machine, with a clock and a console of the tests' own: the volumes
+(`guest/vol.rs`), entropy (`guest/entropy.rs`), the network device's
+buffers (`guest/phy.rs`) and the file system view (`guest/vfs.rs`); what
+their tests show is under Trusted, below. Nightly, `unit/mutants.py` runs
+the tests against the bugs planted for the proofs, and against three lists
+of its own that the proofs cannot see: bugs in trusted code (`pages.rs`,
+`hw.rs`), bugs in verified code that break a promise no spec states (a
+block driver that reports IOERR as UNSUPP, or never tells the device of a
+request, verifies), and bugs in that glue. Some test must fail for each.
+`unit/coverage.sh` reports the lines they reach. `unit/README.md` says
+which modules have tests so far and the rules the tests are written by.
 
 ## Trusted (not proven)
 
@@ -693,7 +697,19 @@ the rules the tests are written by.
   sends a `netd` frame only when `netd_egress` said yes, and that each
   container's `Vfs`, and so its `Store`, is its own. The map from file names
   to the store's file numbers, whiteouts and the directory tree are tested,
-  not proven; whatever they do, the limits and bounds above hold.
+  not proven; whatever they do, the limits and bounds above hold. On the
+  host (`unit/src/tests/vfs.rs`) `guest/vfs.rs` is driven by random mixes
+  of calls against a plain tree of names, over base archives spelled every
+  way ustar allows, and a tenant is checked to see its own secrets and no
+  other tenant's however the archive spells their names. That found that a
+  write or truncate through a descriptor opened before its base file was
+  deleted or renamed away brought the file back with its original bytes,
+  and that a read through one whose name had since become a directory
+  still read them; neither does now (December 2026).
+  `guest/phy.rs`, the network device's buffers under the stack, is tested
+  there too: every receive buffer is posted again after each frame, even
+  one the device gave a made-up length, a queue the device lies about is
+  fenced off and the other goes on, and a frame sent is the bytes given.
 * Reassembly keeps 4 datagrams of up to 8 KiB for 30 s; UDP finds peers'
   link addresses by listening, with QEMU's gateway as the fallback; IPv4 only;
   ARP replies go to every `netd`; any other frame the verified code does not
@@ -703,7 +719,18 @@ the rules the tests are written by.
   check of a payload, and the `/data` snapshot format are tested
   (`guest/persist.sh`: a crash, a reboot, a corrupted copy, a sync over the
   volume's size, nothing written outside the region), not proven. The disk
-  is assumed write-through.
+  is assumed write-through. On the host (`unit/src/tests/vol.rs`), against
+  a model disk that keeps a journal of its writes: a save cut short after
+  any of its writes, or part way through one, leaves a disk from which the
+  next start loads the copy before it or the new one; a copy with any byte
+  changed is passed over for the one before; and through random saves,
+  cuts and restarts no two processes' saves write the same sector. A
+  volume that could not be read at a start, or whose copy the core will
+  not use (`refuse`), is not saved over until its next start: `save`
+  itself refuses now (EIO), not only the `sync` that calls it. Which half a
+  save goes to and the digest check are what keep the copy before; the
+  order of the writes is a second guard (the planted bug that writes the
+  header first survives the tests for that reason).
 * **Per-tenant caps** (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
   `tenant_disk=`): the comparison is the verified `policy::Budget`, the
   counts come from the verified socket tables and the disk part ends up in
@@ -724,7 +751,9 @@ the rules the tests are written by.
   proofs.
 * **Entropy.** The bytes come from the host's pool through the verified
   driver; the pool itself is trusted. The glue that hands them out
-  (`guest/entropy.rs`) is unverified and tested (`guest/entropy.sh`):
+  (`guest/entropy.rs`) is unverified and tested (`guest/entropy.sh`, and on
+  the host `unit/src/tests/entropy.rs`, against a model device that can
+  stay silent, answer with nothing, make up a length or break its queue):
   `getrandom` gives the device's bytes, each to one caller, or waits for
   them (`EAGAIN` with `GRND_NONBLOCK`), and never gives a slow device's
   callers anything else. (Until the proof review of December 2026 a device

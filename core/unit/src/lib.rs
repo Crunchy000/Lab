@@ -116,9 +116,47 @@ pub fn zero_phys(pa: u64, len: u64) -> bool {
 /// tests (`cfg(test)`).
 #[cfg(test)]
 pub mod device;
+/// What the guest's glue asks of the machine besides its devices: a clock
+/// and a console.
+#[cfg(test)]
+pub mod arch;
 #[cfg(test)]
 mod support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod wire;
+
+// ---------------------------------------------------- the guest's glue --
+// Unverified code from `../guest` that builds here unchanged, with this
+// crate playing what it asks of the machine: the devices (`device`, through
+// `hw.rs`'s `Bus`), the base archive (`device::load_base`), the clock and
+// the console (`arch`).
+
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/entropy.rs"]
+pub mod entropy;
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/phy.rs"]
+pub mod phy;
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/vfs.rs"]
+pub mod vfs;
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/vol.rs"]
+pub mod vol;
+
+/// The glue's console, `crate::println!` as in the guest: each line goes to
+/// `arch::said`. It is defined after every module, so none of them picks
+/// it up in place of the standard `println!`.
+#[cfg(test)]
+#[macro_export]
+macro_rules! println {
+    ($($t:tt)*) => {
+        $crate::arch::say(::std::format!($($t)*))
+    };
+}

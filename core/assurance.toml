@@ -289,8 +289,8 @@ id = "glue"
 layer = "core"
 name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
 status = "tested"
-evidence = "guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh)"
-files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh", "guest/secrets.sh"]
+evidence = "guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs)"
+files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh", "guest/secrets.sh", "unit/src/tests/vfs.rs"]
 relies = ["usercopy", "vmem", "abi"]
 
 [[component]]

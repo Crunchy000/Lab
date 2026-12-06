@@ -272,6 +272,14 @@ pub fn load(k: usize) -> Option<Vec<u8>> {
 /// completed every write.
 pub fn save(k: usize, payload: &[u8]) -> Result<(), i64> {
     let v = vol().ok_or(-22i64)?; // EINVAL: no volume
+    // A volume whose copy could not be read at this start keeps it: with no
+    // newest copy known, a save would go to the first half with sequence
+    // number 1, over what may be the newest copy, and the next start would
+    // load the one before it. (`sock.rs` asks `down` first too, to answer
+    // EIO before building a snapshot.)
+    if v.down.get(k).copied().unwrap_or(false) {
+        return Err(-5); // EIO
+    }
     let halves = v.halves(k).ok_or(-22i64)?;
     let (h, seq) = match v.newest.get(k).copied().flatten() {
         Some((h, seq)) => (1 - h.min(1), seq.saturating_add(1)),

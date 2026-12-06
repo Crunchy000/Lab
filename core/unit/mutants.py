@@ -21,16 +21,19 @@ usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
   --list    show how many bugs each file has and whether it has unit tests
   -j N      plant N bugs at a time (default: half the processors)
 
-A bug is `killed` when a test fails (or never ends), `SURVIVED` when every
-test passes, and `expected` when it survives and is listed in EXPECTED below
-with the reason no unit test can see it. The exit status is 1 when a bug
-survives that is not expected. A survivor is first given to the slow tests
-of its module (`#[ignore]`), which the default run leaves out.
+A bug is `killed` when a test fails (or never ends, or takes memory without
+end), `SURVIVED` when every test passes, and `expected` when it survives
+and is listed in EXPECTED below with the reason no unit test can see it.
+The exit status is 1 when a bug survives that is not expected. A survivor
+is first given to the slow tests of its module (`#[ignore]`), which the
+default run leaves out.
 """
 import argparse, os, pathlib, queue, shutil, signal, subprocess, sys, threading, time
 
 UNIT = pathlib.Path(__file__).resolve().parent
 CORE = UNIT.parent
+# The guest's glue that src/lib.rs builds here.
+GLUE_FILES = ["entropy.rs", "phy.rs", "vfs.rs", "vol.rs"]
 
 # Bugs no unit test can catch, and why. Keyed by (file, description) as in
 # ../tests/mutants.py; an entry that no longer matches a planted bug is
@@ -42,6 +45,8 @@ EXPECTED = {
     ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region"): SPEC_ONLY,
     ("virtq.rs", "descriptors recycled without unlocking (device may still be reading them)"):
         "removes a call to `VqMem::reclaim`, which has no code (it moves the proof's record of what the device may read): the compiled core is the same",
+    ("guest/vol.rs", "glue: a save writes its header before its payload"):
+        "a save goes to the half not holding the newest copy, and a copy whose payload does not match its header's digest is passed over, so a save cut short leaves the copy before as the newest good one whatever the order of its writes",
 }
 
 
@@ -183,20 +188,194 @@ UNSTATED = [
      "                self.transport.notify(bus, REQUESTQ);\n", ""),
 ]
 
+# Bugs in the guest's glue that builds here (`../guest`, see src/lib.rs):
+# unverified code, which nothing but these tests and the guest tests in QEMU
+# checks. Same form as TRUSTED, with the file named from `core/`.
+GLUE = [
+    # ---- guest/vol.rs: persistent volumes
+    ("guest/vol.rs", "glue: a save writes its header before its payload",
+     "    let mut sector = s.checked_add(volume::HDR_SECTORS).ok_or(-5i64)?;\n    for c in payload.chunks(CHUNK as usize) {\n        v.io(Kind::Write, sector, c).ok_or(-5i64)?; // EIO\n        sector = sector.checked_add(CHUNK as u64 / 512).ok_or(-5i64)?;\n    }\n    let mut d = crate::sha256::Sha256::new();\n    let _ = d.update(payload);\n    let hdr = volume::encode(seq, payload.len() as u64, &d.finish());\n    v.io(Kind::Write, s, &hdr).ok_or(-5i64)?;\n",
+     "    let mut d = crate::sha256::Sha256::new();\n    let _ = d.update(payload);\n    let hdr = volume::encode(seq, payload.len() as u64, &d.finish());\n    v.io(Kind::Write, s, &hdr).ok_or(-5i64)?;\n    let mut sector = s.checked_add(volume::HDR_SECTORS).ok_or(-5i64)?;\n    for c in payload.chunks(CHUNK as usize) {\n        v.io(Kind::Write, sector, c).ok_or(-5i64)?; // EIO\n        sector = sector.checked_add(CHUNK as u64 / 512).ok_or(-5i64)?;\n    }\n"),
+    ("guest/vol.rs", "glue: a save goes to the half holding the newest copy",
+     "Some((h, seq)) => (1 - h.min(1), seq.saturating_add(1)),", "Some((h, seq)) => (h.min(1), seq.saturating_add(1)),"),
+    ("guest/vol.rs", "glue: a save does not advance the sequence number",
+     "Some((h, seq)) => (1 - h.min(1), seq.saturating_add(1)),", "Some((h, seq)) => (1 - h.min(1), seq),"),
+    ("guest/vol.rs", "glue: a save does not remember where the newest copy now is",
+     "        *x = Some((h, seq));\n", ""),
+    ("guest/vol.rs", "glue: both halves are the same sectors",
+     "Some([volume::half(s, n, 0)?, volume::half(s, n, 1)?])", "Some([volume::half(s, n, 0)?, volume::half(s, n, 0)?])"),
+    ("guest/vol.rs", "glue: every process has the first volume",
+     "let i = self.slot_of.get(k).copied().flatten()?;", "let i = self.slot_of.get(k).copied().flatten()?.min(0);"),
+    ("guest/vol.rs", "glue: a volume has no room for its header",
+     "div_ceil(CHUNK as u64).saturating_add(1).saturating_mul", "div_ceil(CHUNK as u64).saturating_mul"),
+    ("guest/vol.rs", "glue: room says one sector more than a save takes",
+     "    volume::room(n)\n}", "    volume::room(n) + 512\n}"),
+    ("guest/vol.rs", "glue: a payload over the room is not refused",
+     "if payload.len() as u64 > volume::room(n.min(volume::MAX_SECTORS)) {", "if false {"),
+    ("guest/vol.rs", "glue: a payload is believed without its digest",
+     "Ok((h.finish() == *digest).then_some(payload))", "Ok(Some(payload))"),
+    ("guest/vol.rs", "glue: the payload is read from the header's sector",
+     "let at = s.checked_add(volume::HDR_SECTORS).ok_or(())?;", "let at = s;"),
+    ("guest/vol.rs", "glue: a read keeps the padding of its last request",
+     "    out.truncate(n as usize);\n", ""),
+    ("guest/vol.rs", "glue: the half claiming the older copy is tried first",
+     "if seq_of(&found[1]) > seq_of(&found[0]) { [1, 0] } else { [0, 1] }", "if seq_of(&found[1]) > seq_of(&found[0]) { [0, 1] } else { [1, 0] }"),
+    ("guest/vol.rs", "glue: a request the disk failed counts as done",
+     "return matches!(status, Status::Ok).then_some(out);", "return Some(out);"),
+    ("guest/vol.rs", "glue: a request not finished at once is given up",
+     "if arch::now_us().saturating_sub(start) > TIMEOUT_US {", "if true {"),
+    ("guest/vol.rs", "glue: a volume that cannot be read loads as a new one",
+     "    let slot = v.newest.get_mut(k)?;\n    if failed {", "    let slot = v.newest.get_mut(k)?;\n    if false {"),
+    ("guest/vol.rs", "glue: a start that cannot read the volume does not keep it down",
+     "        if let Some(d) = v.down.get_mut(k) {\n            *d = true;\n        }", "        if let Some(d) = v.down.get_mut(k) {\n            *d = false;\n        }"),
+    ("guest/vol.rs", "glue: a start that can read the volume leaves it down",
+     "    if let Some(d) = v.down.get_mut(k) {\n        *d = false;\n    }\n    let halves", "    let halves"),
+    ("guest/vol.rs", "glue: a save goes over a volume that could not be read",
+     "    if v.down.get(k).copied().unwrap_or(false) {\n        return Err(-5); // EIO\n    }\n", ""),
+    ("guest/vol.rs", "glue: a copy the core will not use is not refused",
+     "vol().and_then(|v| v.down.get_mut(k)) {\n        *d = true;", "vol().and_then(|v| v.down.get_mut(k)) {\n        *d = false;"),
+    ("guest/vol.rs", "glue: refusing one process's copy refuses the next process's",
+     "vol().and_then(|v| v.down.get_mut(k))", "vol().and_then(|v| v.down.get_mut(k + 1))"),
+    # ---- guest/entropy.rs: getrandom's bytes
+    ("guest/entropy.rs", "glue: bytes given stay in the pool",
+     "            r.take(out);\n", "            out.copy_from_slice(&r.pool[..out.len()]);\n"),
+    ("guest/entropy.rs", "glue: a call is done with fewer bytes than it asked for",
+     "        if r.have >= out.len() {\n            r.take(out);", "        if r.have > 0 {\n            r.take(out);"),
+    ("guest/entropy.rs", "glue: an answer's bytes are not copied into the pool",
+     "                        *p = *b;", "                        *p = 0;"),
+    ("guest/entropy.rs", "glue: a made-up length is not a failure",
+     "                self.buf = Some(buf);\n                false", "                self.buf = Some(buf);\n                true"),
+    ("guest/entropy.rs", "glue: a broken queue is not remembered",
+     "            Entropy::DeviceBug | Entropy::Broken => {\n                self.broken = true;", "            Entropy::DeviceBug | Entropy::Broken => {\n                self.broken = false;"),
+    ("guest/entropy.rs", "glue: a call for more than MAX_FILL is taken",
+     "    if out.len() > MAX_FILL {\n        return Fill::Failed;\n    }\n", ""),
+    ("guest/entropy.rs", "glue: a caller waits on a request that is already old",
+     "if now.saturating_sub(start) >= wait_us || silent_for >= wait_us {", "if now.saturating_sub(start) >= wait_us {"),
+    ("guest/entropy.rs", "glue: a long silence is reported at every call",
+     "                r.said_silent = true;\n", ""),
+    ("guest/entropy.rs", "glue: a caller is told to retry soon however old the request",
+     "arch::now_us().saturating_sub(r.asked_at) < FRESH_US", "true"),
+    ("guest/entropy.rs", "glue: the device is not asked ahead of need",
+     "            r.ask(); // ahead of the next call\n", ""),
+    # ---- guest/phy.rs: frames in and out
+    ("guest/phy.rs", "glue: half the receive buffers are posted",
+     "for _ in 0..NET_QSIZE {", "for _ in 0..NET_QSIZE / 2 {"),
+    ("guest/phy.rs", "glue: a receive buffer is not given back",
+     "                    let _ = self.dev.rx_post(&mut self.bus, buf);\n                    self.stats.rx_frames", "                    self.stats.rx_frames"),
+    ("guest/phy.rs", "glue: a frame is read with the header before it",
+     "buf.read_range(&mut self.bus, NET_HDR, len)", "buf.read_range(&mut self.bus, 0, len)"),
+    ("guest/phy.rs", "glue: a buffer with a made-up length is not posted again",
+     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    let _ = self.dev.rx_post(&mut self.bus, buf);", "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);"),
+    ("guest/phy.rs", "glue: a made-up length is not counted",
+     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    let _ = self.dev.rx_post(&mut self.bus, buf);", "                    let _ = self.dev.rx_post(&mut self.bus, buf);"),
+    ("guest/phy.rs", "glue: a fenced-off receive queue is not said",
+     "                    crate::println!(\"net: device misbehaved, receive queue fenced off\");\n", ""),
+    ("guest/phy.rs", "glue: frames received are not counted",
+     "                    self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1);\n", ""),
+    ("guest/phy.rs", "glue: frames sent are not counted",
+     "                self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);\n", ""),
+    ("guest/phy.rs", "glue: a sent buffer is never taken back",
+     "        while let Some(b) = self.dev.tx_poll(&mut self.bus) {\n            self.tx_free.push(b);\n        }", "        while let Some(_b) = self.dev.tx_poll(&mut self.bus) {}"),
+    ("guest/phy.rs", "glue: a refused frame's buffer is lost",
+     "            Err(b) => {\n                self.tx_free.push(b);\n                false", "            Err(_b) => {\n                false"),
+    ("guest/phy.rs", "glue: a frame is written over the header",
+     "buf.write_at(&mut self.bus, NET_HDR, frame);", "buf.write_at(&mut self.bus, 0, frame);"),
+    ("guest/phy.rs", "glue: the device is told the longest frame, not this one",
+     "self.dev.tx_send(&mut self.bus, buf, frame.len() as u32)", "self.dev.tx_send(&mut self.bus, buf, FRAME_MAX)"),
+    # ---- guest/vfs.rs: the file system view
+    ("guest/vfs.rs", "glue: every tenant sees every secret",
+     "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if false {"),
+    ("guest/vfs.rs", "glue: secrets are told apart by the name as the archive spells it",
+     "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if !crate::policy::visible(full.as_bytes(), own.as_bytes()) {"),
+    ("guest/vfs.rs", "glue: the archive stops at the first hidden entry",
+     "                continue; // another tenant's secret: not in this view", "                break; // another tenant's secret: not in this view"),
+    ("guest/vfs.rs", "glue: a hidden entry's bytes are read as the next header",
+     "                off = data + (size + 511) / 512 * 512;\n                continue;", "                off = data;\n                continue;"),
+    ("guest/vfs.rs", "glue: the prefix field is ignored",
+     "let full = if prefix.is_empty() { n } else { alloc::format!(\"{prefix}/{n}\") };", "let full = n;"),
+    ("guest/vfs.rs", "glue: the size is read from the mode field",
+     "let size = octal(&h[124..136]);", "let size = octal(&h[100..112]);"),
+    ("guest/vfs.rs", "glue: a file's directories are not made",
+     "                    base.files.insert(path.clone(), (data, size));\n                    base.add_parents(&path);", "                    base.files.insert(path.clone(), (data, size));"),
+    ("guest/vfs.rs", "glue: removing a base file leaves no whiteout",
+     "        if self.base.files.contains_key(path) || self.base.dirs.contains(path) {\n            self.gone.insert(String::from(path));", "        if false {\n            self.gone.insert(String::from(path));"),
+    ("guest/vfs.rs", "glue: a base file renamed away is still under its old name",
+     "        if self.base.files.contains_key(from) {\n            self.gone.insert(String::from(from));\n        }\n", ""),
+    ("guest/vfs.rs", "glue: a directory with entries is removed",
+     "if dir && !self.list(path).is_empty() {", "if false {"),
+    ("guest/vfs.rs", "glue: a copy-up takes no bytes from the base",
+     "        let id = self.store.create(data)?;\n        self.over.insert(String::from(path), id);\n        Ok(())", "        let id = self.store.create(&[])?;\n        self.over.insert(String::from(path), id);\n        Ok(())"),
+    ("guest/vfs.rs", "glue: a descriptor brings a deleted base file back",
+     "        match self.stat(path) {\n            Some(Stat { dir: false, .. }) => {}\n            Some(_) => return Err(EISDIR),\n            None => return Err(ENOENT),\n        }\n        let data", "        let data"),
+    ("guest/vfs.rs", "glue: a descriptor reads a deleted base file under a new directory",
+     "if self.is_gone(path) || self.odirs.contains(path) {", "if self.is_gone(path) {"),
+    ("guest/vfs.rs", "glue: O_EXCL is ignored",
+     "if flags & O_CREAT != 0 && flags & O_EXCL != 0 {", "if false {"),
+    ("guest/vfs.rs", "glue: O_TRUNC is ignored",
+     "                    if flags & O_TRUNC != 0 {\n                        self.truncate(path, 0)?;", "                    if false {\n                        self.truncate(path, 0)?;"),
+    ("guest/vfs.rs", "glue: a directory is opened for writing",
+     "return if write { Err(EISDIR) } else { Ok(true) };", "return Ok(true);"),
+    ("guest/vfs.rs", "glue: a file is made where its directory is not",
+     "                match self.stat(parent(path)) {\n                    Some(Stat { dir: true, .. }) => {}\n                    Some(_) => return Err(ENOTDIR),\n                    None => return Err(ENOENT),\n                }\n                let id", "                let id"),
+    ("guest/vfs.rs", "glue: a directory is renamed",
+     "        if s.dir {\n            return Err(EXDEV);\n        }\n", ""),
+    ("guest/vfs.rs", "glue: a rename replaces a directory",
+     "            if t.dir {\n                return Err(EISDIR);\n            }", "            if false {\n                return Err(EISDIR);\n            }"),
+    ("guest/vfs.rs", "glue: a snapshot leaves out directories",
+     "            entries.insert(d.as_str(), None);\n", ""),
+    ("guest/vfs.rs", "glue: a snapshot is longer than its length says",
+     "n.saturating_add(1 + 2 + 4)", "n.saturating_add(1 + 2)"),
+    ("guest/vfs.rs", "glue: a snapshot names a path outside /data",
+     "if !name.starts_with(prefix.as_str()) || normalize(name) != name {", "if normalize(name) != name {"),
+    ("guest/vfs.rs", "glue: a snapshot names a path that is not normal",
+     "if !name.starts_with(prefix.as_str()) || normalize(name) != name {", "if !name.starts_with(prefix.as_str()) {"),
+]
+
 def planted():
-    """The MUTANTS list of ../tests/mutants.py, then TRUSTED and UNSTATED
-    above: (file, description, old, new). The first is read as text, because that script
-    runs Verus when it is imported."""
+    """The MUTANTS list of ../tests/mutants.py, then TRUSTED, UNSTATED and
+    GLUE above: (file, description, old, new). The first is read as text,
+    because that script runs Verus when it is imported."""
     src = (CORE / "tests" / "mutants.py").read_text()
     start = src.index("MUTANTS = [")
     end = src.index("\n]\n", start) + 2
     scope = {}
     exec(src[start:end], scope)
-    return scope["MUTANTS"] + TRUSTED + UNSTATED
+    return scope["MUTANTS"] + TRUSTED + UNSTATED + GLUE
 
 
 def has_tests(fname):
-    return (UNIT / "src" / "tests" / fname).exists()
+    return (UNIT / "src" / "tests" / pathlib.Path(fname).name).exists()
+
+
+# What a run of the tests may hold at most, at least: twice what the tests
+# hold with no bug planted, and never less than this. A planted bug that
+# makes a test take memory without end would otherwise stall the machine
+# (with swap) long before the time limit: the first nightly run in CI lost
+# its runner that way, part way through the list.
+MEMORY = 4 << 30
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def held(group):
+    """Bytes the processes of process group `group` hold in memory, from
+    /proc (Linux; 0 where there is none)."""
+    total = 0
+    for d in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    s = f.read()
+            except OSError:
+                continue
+            fields = s[s.rindex(")") + 2:].split()  # from field 3, the state
+            if int(fields[2]) == group:  # field 5, the process group
+                total += int(fields[21]) * PAGE  # field 24, pages resident
+    return total
+
+
+def source(root, fname):
+    """Where a bug's file is: `../src/<file>`, or `../guest/...` for the glue."""
+    return root / fname if fname.startswith("guest/") else root / "src" / fname
 
 
 class Worker:
@@ -213,46 +392,62 @@ class Worker:
         # bug that run planted, built after the originals were last changed.
         shutil.copytree(CORE / "src", self.tree / "core" / "src", copy_function=shutil.copy)
         shutil.copytree(UNIT, self.tree / "core" / "unit", copy_function=shutil.copy, ignore=shutil.ignore_patterns("target"))
+        (self.tree / "core" / "guest").mkdir()
+        for f in GLUE_FILES:
+            shutil.copy(CORE / "guest" / f, self.tree / "core" / "guest" / f)
         if built and not self.target.exists():
             # Start from a finished build, so the dependencies are compiled once.
             shutil.copytree(built, self.target)
         self.env = dict(os.environ, CARGO_TARGET_DIR=str(self.target))
-        self.limit = 1800
+        self.limit, self.memory = 1800, None
         t0 = time.time()
-        code, out = self.test()
+        code, out, _ = self.test()
         if code != 0:
             raise RuntimeError(f"the unit tests must pass before any bug is planted:\n{out[-4000:]}")
-        # A planted bug can make a loop endless: a test that runs far longer
-        # than the whole suite does is a test that noticed.
+        # A planted bug can make a loop endless, or make a test take memory
+        # without end: a test that runs far longer than the whole suite
+        # does, or holds far more memory, is a test that noticed.
         self.limit = max(120, 20 * (time.time() - t0))
+        self.memory = max(MEMORY, 2 * self.peak)
 
     def test(self, *args):
-        """Build and run the tests. Returns (exit code or None if it never ended, output)."""
+        """Build and run the tests. Returns (exit code, output, why they
+        were stopped); the exit code is None if they were stopped."""
         p = subprocess.Popen(["cargo", "test", "-q", "--lib", "--", *args], cwd=self.tree / "core" / "unit", env=self.env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
-            out, _ = p.communicate(timeout=self.limit)
-            return p.returncode, out
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            out, _ = p.communicate()
-            return None, out
+        out = []
+        reader = threading.Thread(target=lambda: out.append(p.stdout.read()))
+        reader.start()
+        end, why, self.peak = time.time() + self.limit, None, 0
+        while p.poll() is None:
+            self.peak = max(self.peak, held(p.pid))
+            if time.time() > end:
+                why = "a test never ended"
+            elif self.memory and self.peak > self.memory:
+                why = f"a test took more than {self.memory / 2**30:.1f} GiB of memory"
+            if why:
+                os.killpg(p.pid, signal.SIGKILL)
+                break
+            time.sleep(0.1)
+        p.wait()
+        reader.join()
+        return (None if why else p.returncode), "".join(out), why
 
     def plant(self, fname, what, old, new):
-        f = self.tree / "core" / "src" / fname
+        f = source(self.tree / "core", fname)
         text = f.read_text()
         if text.count(old) != 1:
             return "STALE", "its anchor is not in the source exactly once"
         f.write_text(text.replace(old, new))
         try:
-            code, out = self.test()
+            code, out, why = self.test()
             if code == 0:
                 # The slow tests of this module, which the default run skips.
-                code, out = self.test("--ignored", f"tests::{pathlib.Path(fname).stem}::")
+                code, out, why = self.test("--ignored", f"tests::{pathlib.Path(fname).stem}::")
                 if code == 0:
                     return "SURVIVED", ""
             if code is None:
-                return "killed", "a test never ended"
+                return "killed", why
             if "error: could not compile" in out:
                 return "NOBUILD", "does not compile without Verus, so it tests nothing here"
             failed = [l.split()[1] for l in out.splitlines() if l.startswith("test ") and l.rstrip().endswith("FAILED")]
