@@ -103,6 +103,18 @@ walker written from the Arm ARM (not from the proof's model of the walk)
 that translates every page of the 4 GiB address space through the tables the
 core builds.
 
+### Frames from the standards
+
+What comes off the network is checked against frames written from the
+standards, never read back through the code under test: `src/wire.rs` writes
+Ethernet, ARP, IPv4, ICMP, UDP and the start of TCP field by field, every
+length and checksum computed unless a test sets it wrong on purpose, and
+takes the core's answers apart the same way. `tests/edge.rs` does the same
+for a TLS ClientHello (RFC 8446, its server name, RFC 6066, and ECH, RFC
+9849). Where a standard prints an example it is used byte for byte: the
+checksum of RFC 1071, the ClientHello of RFC 8448. Each length a sender can
+lie about is made to lie, one at a time, and the frame must be refused.
+
 ### When a test fails after a change
 
 Decide which it is. If the contract changed on purpose, change the test's
@@ -157,10 +169,10 @@ work still to do.
 | `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | yes |
 | `uring.rs` | the UDP rings shared with a process | none | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | none | in `../tools/bundle` (where the signer is) |
-| `netd_msg.rs` | messages from a `netd` | `netd_msg` | not yet (reached through `netown.rs`) |
-| `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | not yet |
-| `edge.rs` | where the edge proxy sends a TLS connection | none | not yet |
-| `volume.rs` | where each persistent volume lies on the disk | none | not yet |
+| `netd_msg.rs` | messages from a `netd` | `netd_msg` | yes |
+| `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
+| `edge.rs` | where the edge proxy sends a TLS connection | none | yes |
+| `volume.rs` | where each persistent volume lies on the disk | none | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (run against QEMU's devices by `../verify.sh --host` and the guests) | not yet |
 | `hw.rs` (trusted) | device memory and registers | none | not yet |
 

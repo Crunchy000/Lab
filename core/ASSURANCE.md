@@ -463,8 +463,13 @@ spec says what this document says (against a reference written
 independently in the test), which error a refusal gives and that it changed
 nothing, that every limit can be met exactly and not passed, and how the
 limits of separately verified modules fit together
-(`unit/src/tests/limits.rs`, the ledger of the core's limits). Nightly, `unit/mutants.py` runs them against the bugs planted
-for the proofs: some test must fail for each. `unit/coverage.sh` reports the
+(`unit/src/tests/limits.rs`, the ledger of the core's limits). What the
+core reads off the network (`udp.rs`, `ip.rs`, `edge.rs`) is checked
+against frames written from the standards, with their published examples
+byte for byte (RFC 1071's checksum, RFC 8448's ClientHello) and every
+length a sender can lie about made to lie. Nightly, `unit/mutants.py` runs
+them against the bugs planted for the proofs: some test must fail for
+each. `unit/coverage.sh` reports the
 lines they reach. `unit/README.md` says which modules have tests so far and
 the rules the tests are written by.
 
