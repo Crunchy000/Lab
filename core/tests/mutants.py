@@ -6,6 +6,7 @@ verifies, the proofs are not saying what we claim.
 usage: python3 tests/mutants.py /path/to/verus
        PART=2/4 python3 tests/mutants.py /path/to/verus   (every fourth, from the second)
        ONLY_FILE=heap.rs, ONLY="words of its description": fewer still
+       python3 tests/mutants.py --places   (no Verus: is each bug's place still in the source?)
 """
 import json, os, shutil, subprocess, sys, tempfile, pathlib
 
@@ -614,9 +615,26 @@ def run(verus, src):
         return {"success": False, "errors": 0, "compile_error": p.stderr[-2000:]}
 
 
+def places(root):
+    """Is the text each bug replaces still in the source, exactly once? The
+    bugs themselves run nightly; this takes no Verus and runs on every pull
+    request, so that a change to a line a planted bug names updates the bug
+    with it instead of stopping the nightly run."""
+    bad = 0
+    for fname, what, old, _ in MUTANTS:
+        n = (root / fname).read_text().count(old)
+        if n != 1:
+            bad += 1
+            print(f"FAIL  {fname}: the text this bug replaces is there {n} times, not once; update the mutant: {what}")
+    print(f"{len(MUTANTS)} planted bugs, {f'{bad} without their place in the source' if bad else 'each with its place in the source'}")
+    sys.exit(1 if bad else 0)
+
+
 def main():
-    verus = sys.argv[1]
     root = pathlib.Path(__file__).resolve().parent.parent / "src"
+    if sys.argv[1:] == ["--places"]:
+        places(root)
+    verus = sys.argv[1]
     # PART=i/n: only every n-th mutant, from the i-th (i from 1). Each mutant
     # is a whole run of Verus, and all of them one after another no longer
     # fit in one nightly job: the nightly runs the parts side by side.

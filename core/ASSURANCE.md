@@ -148,8 +148,11 @@ of panic site that were removed (an unchecked index, a heap pointer that
 can wrap, a sum that can overflow, an errno negated without
 wrapping, a slice by an app's length, a `fatal` reachable from the scheduler,
 an `assert` in a trusted device step, ...), builds the core and runs the
-audit, which must fail; it catches all 10 (nightly). The audit runs on every
-pull request.
+audit, which must fail; it catches all 10. The audit and its planted panics
+run on every pull request: each planted panic names lines of the source, so
+the change that moves one of them has to move the panic with it. (They ran
+nightly until two of the ten went stale with a change on 5 December 2026,
+found in the proof review a day later.)
 
 **The heap.** The core's heap is one fixed 64 MiB area. It is split at
 boot (`rt::partition`) into one share per container (about 11.5 MiB

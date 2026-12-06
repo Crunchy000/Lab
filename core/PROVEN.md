@@ -612,9 +612,9 @@ that.
   granted outside the allow-list, a `..` left in a path, a fragment allowed
   to overwrite another, a signature checked over the header only, an update
   let into another tenant. Verus must reject every one, and does (nightly).
-  The same is done for the panic audit (10 planted panics), the assembly
-  proofs (each instruction deleted in turn) and the TLB check (each barrier
-  dropped in turn).
+  The same is done for the panic audit (10 planted panics, on every pull
+  request), the assembly proofs (each instruction deleted in turn) and the
+  TLB check (each barrier dropped in turn).
 * **Fuzzing with the invariants switched on.** A coverage-guided fuzzer
   runs inside a container and throws every system call at the core. After
   each call the core re-checks the proven invariants against its live state.
