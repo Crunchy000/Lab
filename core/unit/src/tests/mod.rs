@@ -1,24 +1,29 @@
 //! One file per module of the core, each stating what the module promises.
 
 mod abi;
+mod blk;
 mod chunks;
 mod edge;
 mod elf;
 mod envelope;
 mod files;
 mod heap;
+mod hw;
 mod ip;
 mod limits;
 mod mmu;
+mod net;
 mod netd_msg;
 mod netown;
 mod pages;
 mod policy;
+mod rng;
 mod slots;
 mod sys;
 mod tasks;
 mod threads;
 mod udp;
 mod uring;
+mod virtq;
 mod vmem;
 mod volume;

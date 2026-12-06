@@ -467,9 +467,17 @@ limits of separately verified modules fit together
 core reads off the network (`udp.rs`, `ip.rs`, `edge.rs`) is checked
 against frames written from the standards, with their published examples
 byte for byte (RFC 1071's checksum, RFC 8448's ClientHello) and every
-length a sender can lie about made to lie. Nightly, `unit/mutants.py` runs
-them against the bugs planted for the proofs: some test must fail for
-each. `unit/coverage.sh` reports the
+length a sender can lie about made to lie. The virtio drivers, and the
+trusted `hw.rs` under them, run against a model of the machine written from
+the virtio 1.2 specification (`unit/src/device.rs`): its devices fault any
+register access, memory access or missing barrier the specification
+forbids a driver, and can be made to lie in every way the drivers must
+survive. Nightly, `unit/mutants.py` runs them against the bugs planted for
+the proofs, and against two lists of its own that the proofs cannot see:
+bugs in trusted code (`pages.rs`, `hw.rs`), and bugs in verified code that
+break a promise no spec states (a block driver that reports IOERR as
+UNSUPP, or never tells the device of a request, verifies). Some test must
+fail for each. `unit/coverage.sh` reports the
 lines they reach. `unit/README.md` says which modules have tests so far and
 the rules the tests are written by.
 

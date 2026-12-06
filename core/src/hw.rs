@@ -27,6 +27,9 @@
 //!   around the index accesses.
 //! * **On the host** (tests): QEMU's qtest port, where every guest-memory and
 //!   MMIO access is a command on a socket, executed in program order.
+//! * **In the unit tests** (`../unit`, compiled with `cfg(test)`): a model of
+//!   the machine (`crate::device` there), with devices written from the
+//!   virtio spec that a test can make misbehave. No other build has it.
 //!
 //! Address arithmetic here is `wrapping_add`: every address is a physical
 //! address in the low 4 GiB (guest RAM, or a virtio-mmio slot), and every
@@ -109,13 +112,20 @@ pub open spec fn splice(s: Seq<u8>, off: int, t: Seq<u8>) -> Seq<u8> {
 
 /// Connection to the machine. Its raw accessors (in the plain-Rust `impl`s
 /// below, outside `verus!`) cannot be called from verified code.
-#[cfg(not(target_os = "none"))]
+#[cfg(all(not(target_os = "none"), not(test)))]
 #[verifier::external_body]
 pub struct Bus {
     r: BufReader<UnixStream>,
     w: UnixStream,
     child: Child,
     qtest_clock: bool,
+}
+
+/// In the unit tests the machine is a model of its own (`crate::device`).
+#[cfg(all(not(target_os = "none"), test))]
+#[verifier::external_body]
+pub struct Bus {
+    _private: (),
 }
 
 /// Inside the guest the bus is the CPU's own load/store path.
@@ -284,7 +294,12 @@ impl DmaAlloc {
                 &&& b.addr() % align == 0
             },
     {
-        let a = (self.next + align - 1) / align * align;
+        // Round up without wrapping: an alignment so large that the
+        // rounded address would pass 2^64 gets no buffer.
+        let a = match self.next.checked_add(align - 1) {
+            Some(x) => x / align * align,
+            None => return None,
+        };
         if a.checked_add(len as u64).map_or(true, |e| e > self.end) {
             return None;
         }
@@ -787,7 +802,7 @@ impl Bus {
 }
 
 /// Host transport: QEMU's qtest port.
-#[cfg(not(target_os = "none"))]
+#[cfg(all(not(target_os = "none"), not(test)))]
 impl Bus {
     /// Start QEMU (`-M virt`) with one virtio-blk-device backed by `disk`,
     /// and connect to its qtest socket. Uses the qtest accelerator (virtual
@@ -909,13 +924,70 @@ impl Bus {
     pub fn quit(self) {}
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(not(target_os = "none"), not(test)))]
 impl Drop for Bus {
     /// Never leave QEMU running, including when a test panics.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Unit-test transport (`../unit`): each access goes to the model machine of
+/// the calling thread, which plays the devices and remembers every access
+/// and barrier, so a test can check what the driver did as well as what it
+/// got.
+#[cfg(all(not(target_os = "none"), test))]
+impl Bus {
+    pub fn model() -> Bus {
+        Bus { _private: () }
+    }
+
+    pub fn r32(&mut self, a: u64) -> u32 {
+        crate::device::r32(a)
+    }
+
+    pub fn w32(&mut self, a: u64, v: u32) {
+        crate::device::w32(a, v)
+    }
+
+    pub fn r16(&mut self, a: u64) -> u16 {
+        crate::device::r16(a)
+    }
+
+    pub fn r8(&mut self, a: u64) -> u8 {
+        crate::device::r8(a)
+    }
+
+    pub fn w8(&mut self, a: u64, v: u8) {
+        crate::device::w8(a, v)
+    }
+
+    pub fn w16(&mut self, a: u64, v: u16) {
+        crate::device::w16(a, v)
+    }
+
+    pub fn write(&mut self, a: u64, data: &[u8]) {
+        crate::device::write(a, data)
+    }
+
+    pub fn read(&mut self, a: u64, n: usize) -> Vec<u8> {
+        crate::device::read(a, n)
+    }
+
+    pub fn step(&mut self) {
+        crate::device::step()
+    }
+
+    pub fn wmb(&mut self) {
+        crate::device::wmb()
+    }
+
+    pub fn rmb(&mut self) {
+        crate::device::rmb()
+    }
+
+    pub fn quit(self) {}
 }
 
 /// Where the machine puts its virtio-mmio slots and which RAM this driver may
