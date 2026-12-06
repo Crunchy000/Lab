@@ -104,6 +104,9 @@ fn id_of(m: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(m.get(0..4)?.try_into().ok()?))
 }
 
+/// The longest netd waits for a message when smoltcp has no timer running.
+const IDLE_WAIT_US: u64 = 1_000_000;
+
 fn main() {
     println!("netd: TCP server up (smoltcp), serving the core's sockets");
     // For the containment test: `netd crash-every=MS` makes it panic that often.
@@ -263,6 +266,14 @@ fn main() {
                 sockets.remove(s.h);
             }
         }
-        timeout = iface.poll_delay(now(), &sockets).map_or(10_000, |d| d.total_micros()).min(10_000);
+        // Sleep until smoltcp's next timer, or a second when it has none: a
+        // message (a frame, a socket's command) ends the wait at once. A
+        // planned crash is a timer too.
+        timeout = iface.poll_delay(now(), &sockets).map_or(IDLE_WAIT_US, |d| d.total_micros()).min(IDLE_WAIT_US);
+        if let Some(ms) = crash_every {
+            // The crash comes once more than `ms` whole milliseconds have passed.
+            let due = ms.saturating_add(1).saturating_mul(1000);
+            timeout = timeout.min(due.saturating_sub(t0.elapsed().as_micros() as u64).max(1));
+        }
     }
 }

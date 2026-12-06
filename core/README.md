@@ -666,15 +666,17 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   A blocked call is not retried in a loop: it waits until some other call
   finishes or the network does something (a frame arrives, a command goes to
   `netd`, a socket closes; whichever call's poll took it in, even one that
-  then found nothing for itself), or its own `epoll_wait` timeout passes,
-  with a 10 ms recheck as a safety net. An idle core polls the network itself, so
+  then found nothing for itself), or its own timeout passes (`epoll_wait`'s,
+  or `netd`'s next TCP timer: it waits for a message at most until then, and
+  a second when it has none), with a 100 ms recheck as a safety net. An idle
+  core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   Then it sleeps (WFI) until another core makes progress or a nap ends.
   While another core is busy and no core watches the network card, the nap
   is short (0.5 ms), so idle cores look at the card as often as before. The
   last core to fall asleep asks the card for an interrupt instead, so a
   frame wakes it at once, and sleeps until the next timeout it knows of (at
-  most 10 ms) with the scheduler tick off; so does a core that falls asleep
+  most 100 ms) with the scheduler tick off; so does a core that falls asleep
   while another watches, or on a machine with no network card. A nap that
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
