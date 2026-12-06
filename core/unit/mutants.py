@@ -208,7 +208,7 @@ TRUSTED = [
     ("hw.rs", "trusted: the capacity's high half read from its low half",
      "((self.regs.config32(bus, 4) as u64) << 32)", "((self.regs.config32(bus, 0) as u64) << 32)"),
     ("hw.rs", "trusted: a device of any type is taken",
-     "            if ty != device_id {", "            if false {"),
+     "            if Self::virtio_type(bus, d) != Some(device_id) {", "            if false {"),
     ("hw.rs", "trusted: the nth device of a type is always the first",
      "            seen > nth\n", "            seen > 0\n"),
     ("hw.rs", "trusted: MSI-X numbers do not count the devices before",
