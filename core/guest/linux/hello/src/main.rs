@@ -170,7 +170,67 @@ fn scratch_probe() -> ! {
     let again = (0..8).all(|_| std::fs::OpenOptions::new().create(true).append(true).open("/tmp/again").and_then(|mut f| f.write_all(&buf)).is_ok());
     let ok = std::fs::read("/tmp/again").map(|v| v.len() == 8 << 20 && v[..CHUNK] == buf[..]).unwrap_or(false);
     println!("scratch-probe {name}: after deleting everything, wrote 8 MiB again: {again}, read back: {ok}");
+    let _ = std::fs::remove_file("/tmp/again");
+    println!("scratch-probe {name}: odd offsets: {:?}", odd_offsets());
     std::process::exit(0)
+}
+
+/// Reads, writes and truncates at odd offsets and lengths (inside a 4 KiB
+/// block, across several, over holes and past the end), each checked
+/// against a plain copy of what the file must hold. The core copies file
+/// bytes a block at a time: this is where an off-by-one would show.
+fn odd_offsets() -> std::io::Result<String> {
+    use std::os::unix::fs::FileExt;
+    const SIZE: usize = 256 << 10;
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open("/tmp/odd")?;
+    let mut model: Vec<u8> = Vec::new();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let (mut steps, mut bad) = (0usize, 0usize);
+    for _ in 0..3000 {
+        let off = (next() % SIZE as u64) as usize;
+        let len = (1 + (next() % 20_000) as usize).min(SIZE - off);
+        match next() % 8 {
+            0 => {
+                // Shorter, or longer with a hole at the end.
+                let n = (next() % SIZE as u64) as usize;
+                f.set_len(n as u64)?;
+                model.resize(n, 0);
+            }
+            1..=4 => {
+                // Now and then zeros, which leave a hole a hole.
+                let zeros = next() % 8 == 0;
+                let data: Vec<u8> = (0..len).map(|_| if zeros { 0 } else { next() as u8 }).collect();
+                f.write_all_at(&data, off as u64)?;
+                if model.len() < off + len {
+                    model.resize(off + len, 0);
+                }
+                model[off..off + len].copy_from_slice(&data);
+            }
+            _ => {
+                let mut got = vec![0xeeu8; len];
+                let mut n = 0;
+                while n < len {
+                    match f.read_at(&mut got[n..], (off + n) as u64)? {
+                        0 => break,
+                        k => n += k,
+                    }
+                }
+                let want = model.get(off..).map_or(&[][..], |m| &m[..m.len().min(len)]);
+                bad += (got[..n] != *want) as usize;
+            }
+        }
+        steps += 1;
+    }
+    bad += (std::fs::read("/tmp/odd")? != model) as usize;
+    drop(f);
+    std::fs::remove_file("/tmp/odd")?;
+    Ok(format!("{steps} reads, writes and truncates, {bad} differences"))
 }
 
 fn main() {

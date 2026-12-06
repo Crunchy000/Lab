@@ -7,6 +7,10 @@ at a time, in a copy of the sources and runs the unit tests on it: some test
 must fail. A bug the tests let through is a line the tests execute without
 checking what it does, which coverage cannot show.
 
+Code the proofs take at its word (`external_body`) has no bugs in that list,
+because Verus could not reject them: its bugs are listed here, in TRUSTED,
+and only these tests stand between them and the core.
+
 usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
 
   FILE.rs   only the bugs planted in these files (default: every module that
@@ -36,15 +40,62 @@ EXPECTED = {
 }
 
 
+# Bugs in trusted code, in the form of ../tests/mutants.py: (file,
+# description, old, new), `old` in the source exactly once. The proofs
+# assume these lines do what their specs say, so a bug here verifies; some
+# unit test must fail instead.
+TRUSTED = [
+    # ---- pages.rs: the copy inside one piece (read_piece, write_piece and
+    # what they call), under the verified loops of `read` and `write`
+    ("pages.rs", "trusted: a read starts at the start of its piece, not at its offset",
+     "        let j = at % PIECE;\n        let len = out.len();", "        let j = at % PIECE - at % PIECE;\n        let len = out.len();"),
+    ("pages.rs", "trusted: a read of a hole gives no bytes",
+     "            None => out.resize(len.saturating_add(n), 0),\n        }\n    }", "            None => {}\n        }\n    }"),
+    ("pages.rs", "trusted: a read looks in the piece after",
+     "match piece_at(&self.p, at / PIECE) {\n            Some(Piece::Heap(v)) => match", "match piece_at(&self.p, at / PIECE + 1) {\n            Some(Piece::Heap(v)) => match"),
+    ("pages.rs", "trusted: a read of a heap piece starts at its first byte",
+     "match v.get(j..j.saturating_add(n)) {", "match v.get(0..n) {"),
+    ("pages.rs", "trusted: a read of a block starts at its first byte",
+     "copy_nonoverlapping(at.add(j) as *const u8, out.as_mut_ptr(), out.len())", "copy_nonoverlapping(at.add(0) as *const u8, out.as_mut_ptr(), out.len())"),
+    ("pages.rs", "trusted: a block is read while another process runs",
+     "                if end <= PIECE && backing().is_some_and(|b| (b.live)(*owner)) {\n                    // SAFETY: the block is", "                if end <= PIECE {\n                    // SAFETY: the block is"),
+    ("pages.rs", "trusted: zeros written to a hole take a piece",
+     "if piece_at(&self.p, i).is_none() && src.iter().all(|&b| b == 0) {", "if false {"),
+    ("pages.rs", "trusted: bytes written to a hole are dropped",
+     "if piece_at(&self.p, i).is_none() && src.iter().all(|&b| b == 0) {", "if piece_at(&self.p, i).is_none() {"),
+    ("pages.rs", "trusted: a write lands at the start of its piece, not at its offset",
+     "c.write_from(at % PIECE, src);", "c.write_from(0, src);"),
+    ("pages.rs", "trusted: a write takes the start of the data, not the part for this piece",
+     "data.get(from..from.saturating_add(n))", "data.get(0..n)"),
+    ("pages.rs", "trusted: a write goes to the piece after",
+     "        let i = at / PIECE;\n        // Zeros into a hole leave the hole.", "        let i = at / PIECE + 1;\n        // Zeros into a hole leave the hole."),
+    ("pages.rs", "trusted: a write to a heap piece starts at its first byte",
+     "if let Some(d) = v.get_mut(j..end) {", "if let Some(d) = v.get_mut(0..end - j) {"),
+    ("pages.rs", "trusted: a write to a block starts at its first byte",
+     "copy_nonoverlapping(data.as_ptr(), at.add(j), data.len())", "copy_nonoverlapping(data.as_ptr(), at.add(0), data.len())"),
+    ("pages.rs", "trusted: a block is written while another process runs",
+     "                if end <= PIECE && backing().is_some_and(|b| (b.live)(*owner)) {\n                    // SAFETY: as in `read_into`; `data`", "                if end <= PIECE {\n                    // SAFETY: as in `read_into`; `data`"),
+    ("pages.rs", "trusted: a heap piece cut short keeps the bytes that were cut off",
+     "                if let Some(d) = v.get_mut(from..) {\n                    d.fill(0);\n                }", "                let _ = (&v, from);"),
+    ("pages.rs", "trusted: a block cut short keeps the bytes that were cut off",
+     "unsafe { core::ptr::write_bytes(at.add(from), 0, PIECE - from) }", "{ let _ = at; }"),
+    ("pages.rs", "trusted: a block is zeroed while another process runs",
+     "if from < PIECE && backing().is_some_and(|b| (b.live)(*owner)) {", "if from < PIECE {"),
+    ("pages.rs", "trusted: a file made from bytes holds them one byte late",
+     "v.write_from(0, c);", "v.write_from(1, c);"),
+]
+
+
 def planted():
-    """The MUTANTS list of ../tests/mutants.py: (file, description, old, new).
-    Read as text, because that script runs Verus when it is imported."""
+    """The MUTANTS list of ../tests/mutants.py, then TRUSTED above: (file,
+    description, old, new). The first is read as text, because that script
+    runs Verus when it is imported."""
     src = (CORE / "tests" / "mutants.py").read_text()
     start = src.index("MUTANTS = [")
     end = src.index("\n]\n", start) + 2
     scope = {}
     exec(src[start:end], scope)
-    return scope["MUTANTS"]
+    return scope["MUTANTS"] + TRUSTED
 
 
 def has_tests(fname):

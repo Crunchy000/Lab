@@ -379,7 +379,10 @@ out as a class.
 **Rests on.** The map from names to files and the directory tree are tested,
 not proven (whatever they do, the limits and bounds above hold). The order
 of a volume save and its checksum are tested. That each container is given
-its own store is trusted glue.
+its own store is trusted glue. A file's bytes are kept in 4 KiB pieces
+(`src/pages.rs`): which bytes of a read or write go to which piece is
+proven, and that a piece holds what was copied into it is trusted and
+tested (fuzzing, unit tests, planted bugs).
 
 The storage under a file (`src/pages.rs`: 4 KiB pieces and the table that
 finds them) is trusted and fuzzed against a plain model, not proven: the
