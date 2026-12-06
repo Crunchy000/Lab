@@ -239,6 +239,37 @@ jobs:
       - name: The guest tests over virtio-net-pci, virtio-rng-pci and virtio-blk-pci with MSI-X
         run: guest/pci.sh
 
+  kvm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The command line the guest tests get on a Raspberry Pi 5 under KVM
+    # (guest/kvm/qemu), here under QEMU's emulation since CI has no arm64
+    # host with /dev/kvm: -cpu cortex-a76, GICv2, no semihosting, so every
+    # guest leaves by PSCI SYSTEM_OFF and an exit line the wrapper reads.
+    # Then the same over virtio-pci. What only real hardware shows (caches,
+    # the instruction forms KVM can decode) is in guest/kvm/README.md.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core
+    env:
+      KVM_ACCEL: tcg
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: The blk guest, the std program and the isolation core's attacks, as on the Pi 5 (exit status through PSCI)
+        run: |
+          export QEMU_AARCH64="$PWD/guest/kvm/qemu"
+          guest/run.sh
+          guest/linux.sh
+          guest/isolation.sh
+      - name: Threads and the TLB shootdown on four Cortex-A76 cores
+        run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/threads.sh
+      - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
+        run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_REAL="$PWD/guest/qemu-pci.sh" QEMU_SMP=4 guest/web.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

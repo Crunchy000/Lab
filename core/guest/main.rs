@@ -1,5 +1,5 @@
 //! The verified virtio-blk driver running as a bare-metal aarch64 VM guest
-//! (QEMU `-M virt`, virtio-mmio, PL011 UART, semihosting exit).
+//! (QEMU `-M virt`, virtio-mmio, PL011 UART, semihosting or PSCI exit).
 //!
 //! It runs the same device test as the host harness (`../src/scenario.rs`),
 //! but here every register and ring access is a real load or store from the

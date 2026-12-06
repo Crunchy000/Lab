@@ -230,8 +230,8 @@ extern "C" {
     /// synchronous exception (syscall or fault), or `IRQ`.
     fn run_user(ctx: *mut Ctx) -> u64;
     static vectors: u8;
-    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py.
-    fn mmu_enable(ttbr: u64, mair: u64, tcr: u64);
+    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py
+    /// (`mmu_enable` is called from asm/boot.S and asm/secondary.S only).
     fn ttbr_switch(ttbr: u64);
     fn tlb_inval_page(page: u64);
     fn tlb_inval_all();
@@ -450,15 +450,25 @@ fn open_window(k: usize) {
     install(k, 0, n);
 }
 
-/// Install the verified tables and turn the MMU on with process 0's tables.
+/// Install the verified tables and move core 0 onto process 0's tables.
 /// Trusted: the hardware walk is what `mmu::walk` models, and these are the
 /// tables TTBR0 points at.
+///
+/// The MMU is already on: `_start` (asm/boot.S) turned it on with
+/// `BOOT_L1`, an identity map of the device gigabyte and the core region
+/// whose descriptors are exactly the ones `mmu::build` puts there (checked
+/// on the binary by tests/mmu_asm_proof.py), and nothing at all of the app
+/// window. So the switch is `ttbr_switch`: while this core's TLB may still
+/// hold boot entries, every one of them is identical to the entry the new
+/// tables give the same address, and the app window had none to go stale.
 fn mmu_on(nproc: usize) {
     for k in 0..nproc {
         build_tables(k);
     }
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
-    unsafe { mmu_enable(l1, mmu::MAIR_EL1, mmu::TCR_EL1) };
+    // The table stores, visible to the walker before it may use them.
+    unsafe { core::arch::asm!("dsb ishst") };
+    unsafe { ttbr_switch(l1) };
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
@@ -558,11 +568,16 @@ const NAP_US: u64 = 500;
 /// work wake it sooner.
 const IDLE_US: u64 = RECHECK_US;
 
+// The GIC's registers, one plain load or store each (`hw::mmio`: under KVM
+// the distributor is emulated by the host kernel, which must decode them).
 fn w32(a: usize, v: u32) {
-    unsafe { core::ptr::write_volatile(a as *mut u32, v) }
+    unsafe { hw::mmio::w32(a, v) }
 }
 fn r32(a: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(a as *const u32) }
+    unsafe { hw::mmio::r32(a) }
+}
+fn w8(a: usize, v: u8) {
+    unsafe { hw::mmio::w8(a, v) }
 }
 
 fn tick_arm() {
@@ -585,7 +600,7 @@ fn gic_cpu_init() {
     // Enable the tick (PPI 27), the nap timer (PPI 30) and the wake SGI.
     w32(GICD + 0x100, (1 << VTIMER_IRQ) | (1 << NAP_IRQ) | (1 << WAKE_SGI));
     for irq in [VTIMER_IRQ, NAP_IRQ, WAKE_SGI] {
-        unsafe { core::ptr::write_volatile((GICD + 0x400 + irq) as *mut u8, 0x80) };
+        w8(GICD + 0x400 + irq, 0x80);
     }
     w32(GICC + 0x4, 0xff); // priority mask: let everything through
     w32(GICC, 1); // CPU interface on
@@ -648,7 +663,7 @@ fn gic_spi_init(irq: usize, edge: bool) {
     let cfg = GICD + 0xc00 + 4 * (irq / 16);
     let bit = 2u32 << (2 * (irq % 16));
     w32(cfg, if edge { r32(cfg) | bit } else { r32(cfg) & !bit });
-    unsafe { core::ptr::write_volatile((GICD + 0x400 + irq) as *mut u8, 0x80) };
+    w8(GICD + 0x400 + irq, 0x80);
     gic_watch(irq, None);
 }
 
@@ -661,7 +676,7 @@ fn gic_watch(irq: usize, c: Option<usize>) {
     if c.is_none() {
         w32(GICD + 0x180 + 4 * (irq / 32), bit); // disable first
     }
-    unsafe { core::ptr::write_volatile((GICD + 0x800 + irq) as *mut u8, to) };
+    w8(GICD + 0x800 + irq, to);
     if c.is_some() {
         w32(GICD + 0x100 + 4 * (irq / 32), bit); // then enable
     }
@@ -1240,10 +1255,16 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
         if !sys::load_segment(crate::cur_pm(), s.vaddr, s.memsz, bytes) {
             return None;
         }
+        // Mapped read-write in the open window: clean it to the point of
+        // unification, so that instruction fetches see what was written.
+        arch::clean_dcache(s.vaddr, s.memsz);
     }
     // And the vDSO, unless the program put something on its page itself.
     let vdso = im.want.get(vdso::PAGE_INDEX as usize) == Some(&mmu::P_NONE)
         && vdso::image().is_some_and(|page| sys::load_segment(crate::cur_pm(), vdso::ADDR, 4096, &page));
+    if vdso {
+        arch::clean_dcache(vdso::ADDR, 4096);
+    }
     // Then give every page its final permission, and the stack read-write.
     let pm = pm_of(k)?;
     let mut i = 0usize;
@@ -1271,6 +1292,9 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     pm.set(scratch_lo, all, mmu::P_RW);
     install(k, 0, all);
     // Inner-shareable: no core may run stale instructions from this region.
+    // The segments were written through the data cache (`arch::clean_dcache`
+    // above has pushed them out to where instruction fetches look);
+    // QEMU's own emulation has no caches and needs neither step.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
     let (args, mut ports, outs, conns) = cmdline(k);
     if let Some(g) = &im.grant {

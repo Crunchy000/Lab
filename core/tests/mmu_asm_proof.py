@@ -29,6 +29,15 @@ of every register. Proved for each routine:
 Each routine returns to its caller, changes no register other than the
 scratch x3, and writes no memory.
 
+Also checked, on the bytes of the binary and the source: the boot map.
+Every guest turns the MMU on in `_start` (guest/asm/boot.S), before its
+first store, with `BOOT_L1`: the first gigabyte as `mmu::DEV_BLOCK`, a table
+descriptor to `BOOT_L2`, and nothing else; `BOOT_L2` maps the core region
+(`mmu::CORE_BLOCKS` blocks of 2 MiB) exactly as `mmu::build` does
+(`0x4000_0000 + j * 2 MiB | mmu::CORE_FLAGS`) and nothing else. `_start`
+passes `mmu::MAIR_EL1` and `mmu::TCR_EL1`. So the isolation core's move to
+its own tables (`ttbr_switch` in `mmu_on`) changes no translation it uses.
+
 Not covered: the Rust that calls them (that the table stores come before the
 call, that the right table address is passed); the memory-model argument for
 why this sequence is enough on real hardware (Arm ARM D8.14, "TLB
@@ -61,6 +70,42 @@ def mmu_consts():
         m = re.search(r"pub const %s: u64 = (0x[0-9a-fA-F_]+);" % name, src)
         return int(m.group(1).replace("_", ""), 16)
     return c("SCTLR_SET"), c("SCTLR_CLR"), c("MAIR_EL1"), c("TCR_EL1")
+
+
+def map_consts():
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "mmu.rs")).read()
+    def c(name):
+        m = re.search(r"pub const %s: u64 = (0x[0-9a-fA-F_]+|[0-9]+);" % name, src)
+        return int(m.group(1).replace("_", ""), 0)
+    return c("DEV_BLOCK"), c("CORE_FLAGS"), c("CORE_BLOCKS")
+
+
+def boot_ok(syms, read, mair, tcr):
+    """What is wrong with the boot map and its use in `_start` (a list)."""
+    bad = []
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "guest", "asm", "boot.S")).read()
+    start = src.split("_start:", 1)[-1].split("guest_main", 1)[0]
+    m = re.search(r"mov\s+x1, #(0x[0-9a-fA-F]+)", start)
+    t = re.search(r"ldr\s+x2, =(0x[0-9a-fA-F]+)", start)
+    if not (m and t and int(m.group(1), 16) == mair and int(t.group(1), 16) == tcr
+            and re.search(r"ldr\s+x0, =BOOT_L1\s*\n\s*mov\s+x1, #0x[0-9a-fA-F]+\s*\n\s*ldr\s+x2, =0x[0-9a-fA-F]+\s*\n\s*bl\s+mmu_enable", start)):
+        bad.append("boot.S: _start does not call mmu_enable(BOOT_L1, mmu::MAIR_EL1, mmu::TCR_EL1)")
+    if re.search(r"\bstr|\bstp", start.split("bl      mmu_enable", 1)[0]):
+        bad.append("boot.S: _start stores to memory before the MMU is on")
+    if "BOOT_L1" not in syms or "BOOT_L2" not in syms:
+        return bad + ["the binary has no BOOT_L1 / BOOT_L2"]
+    l1a, l2a = syms["BOOT_L1"], syms["BOOT_L2"]
+    if l1a & 0xfff or l2a & 0xfff:
+        bad.append("BOOT_L1 / BOOT_L2 are not page-aligned")
+    l1 = struct.unpack("<512Q", read(l1a, 4096))
+    l2 = struct.unpack("<512Q", read(l2a, 4096))
+    dev, flags, blocks = map_consts()
+    if list(l1) != [dev, l2a | 3] + [0] * 510:
+        bad.append("BOOT_L1 is not [DEV_BLOCK, BOOT_L2 | 3, 0, ...]")
+    want = [(0x4000_0000 | (j << 21)) | flags if j < blocks else 0 for j in range(512)]
+    if list(l2) != want:
+        bad.append("BOOT_L2 differs from mmu::build's core-region entries")
+    return bad
 
 
 def secondary_consts_ok(mair, tcr):
@@ -152,11 +197,13 @@ class NoMem:
         raise A.Unsupported("memory write")
 
 
-def prove(syms, fetch):
+def prove(syms, fetch, read=None):
     P = Obl()
     SET, CLR, MAIR, TCR = mmu_consts()
     if not secondary_consts_ok(MAIR, TCR):
         P.failed.append("secondary.S: does not call mmu_enable with mmu::MAIR_EL1 and mmu::TCR_EL1")
+    if read is not None:
+        P.failed += boot_ok(syms, read, MAIR, TCR)
     for name in ROUTINES:
         if name not in syms:
             P.failed.append(f"{name}: not in the binary")
@@ -227,7 +274,7 @@ def main():
             return cache[pc]
         return fetch
 
-    failed = prove(syms, fetcher())
+    failed = prove(syms, fetcher(), read)
     if failed:
         print("mmu asm proof FAILED:")
         for f in failed:
