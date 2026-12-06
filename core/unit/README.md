@@ -116,13 +116,13 @@ work still to do.
 | `tasks.rs` | task ids (slot and generation), never reused | none | yes |
 | `files.rs` | the overlay store and its limits | `files` | yes |
 | `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `files`, heap pieces only | yes |
-| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | not yet |
-| `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `tables` | not yet |
-| `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | not yet |
-| `heap.rs` | each container's reserve of core heap | none | not yet |
-| `envelope.rs` | who may load a program into whom, who may read whose logs | none | not yet |
+| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | yes |
+| `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `tables` | yes |
+| `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | yes |
+| `heap.rs` | each container's reserve of core heap | none | yes |
+| `envelope.rs` | who may load a program into whom, who may read whose logs | none | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | none | in `../tools/bundle` (where the signer is) |
-| `netd_msg.rs` | messages from a `netd` | `netd_msg` | not yet |
+| `netd_msg.rs` | messages from a `netd` | `netd_msg` | not yet (reached through `netown.rs`) |
 | `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `page_map` | not yet |
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap` | none | not yet |
 | `elf.rs` | which program images load | none | not yet |
@@ -142,5 +142,7 @@ those tests and what each shows.
 ## In CI
 
 `.github/workflows/core-unit.yml`: on every pull request that touches
-`core/`, the tests, and the coverage table in the run's summary (a report, not
-a gate); nightly, the slow tests and the planted bugs.
+`core/`, the tests, the coverage table in the run's summary (a report, not a
+gate), and a build of the host fuzz targets in `../fuzz` (they run nightly;
+this keeps a changed interface from leaving one behind); nightly, the slow
+tests and the planted bugs.

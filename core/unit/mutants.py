@@ -60,8 +60,11 @@ class Worker:
         if self.tree.exists():
             shutil.rmtree(self.tree)
         (self.tree / "core").mkdir(parents=True)
-        shutil.copytree(CORE / "src", self.tree / "core" / "src")
-        shutil.copytree(UNIT, self.tree / "core" / "unit", ignore=shutil.ignore_patterns("target"))
+        # Copies dated now, not as the originals: cargo decides what to rebuild
+        # by date, and a build directory left by an earlier run holds the last
+        # bug that run planted, built after the originals were last changed.
+        shutil.copytree(CORE / "src", self.tree / "core" / "src", copy_function=shutil.copy)
+        shutil.copytree(UNIT, self.tree / "core" / "unit", copy_function=shutil.copy, ignore=shutil.ignore_patterns("target"))
         if built and not self.target.exists():
             # Start from a finished build, so the dependencies are compiled once.
             shutil.copytree(built, self.target)

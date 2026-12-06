@@ -1,6 +1,7 @@
 name: core unit tests
 # Host unit tests of the core's own sources (core/unit).
-# Per pull request: the tests (seconds) and which lines they reach.
+# Per pull request: the tests (seconds), which lines they reach, and that
+# the host fuzz targets still build.
 # Nightly: the slow tests, and every planted bug the tests must catch.
 
 on:
@@ -60,6 +61,20 @@ jobs:
           path: |
             core/unit/coverage.md
             core/unit/coverage.json
+
+  fuzz-build:
+    # The host fuzz targets (core/fuzz) run nightly. Here they only have to
+    # still build, so a change to a module's interface cannot leave its fuzz
+    # target behind until the night finds out (page_map, after #80).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core/fuzz
+    steps:
+      - uses: actions/checkout@v4
+      - name: The host fuzz targets build
+        run: cargo check --bins
 
   nightly:
     # The tests too slow for every pull request, and the planted bugs: each
