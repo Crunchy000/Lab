@@ -20,7 +20,9 @@
 //! `FRAME_MAX` or longer than its buffer, a full queue) gives the buffer
 //! back and sends nothing; each length a device can lie with, at the edges;
 //! that the two queues are apart, so a device that breaks one leaves the
-//! other working; and each way initialisation can be turned down.
+//! other working; each way initialisation can be turned down; and that
+//! asking for an interrupt stores the receive queue's flag alone, with a
+//! full barrier after it.
 //!
 //! Left to the callers: what a received frame holds. Its length is checked
 //! only against its buffer, so a buffer longer than `RX_MIN` can come back
@@ -375,6 +377,50 @@ fn each_queue_holds_net_qsize_buffers_and_refuses_the_next() {
     }
     for q in [RXQ, TXQ] {
         assert_eq!(device::with(0, |d| d.holds(q as usize).len()), NET_QSIZE as usize, "queue {q} was given nothing more");
+    }
+    device::clean();
+}
+
+/// The idle core's wake-up (`rx_interrupts`, `ack_interrupts`). Only the
+/// receive queue's `avail.flags` changes: 0 asks the device for an
+/// interrupt, VIRTQ_AVAIL_F_NO_INTERRUPT declines (§2.7.7), and both queues
+/// start declining. Each change is one 16-bit store followed by a full
+/// barrier, so the flag is out before the driver looks at the used ring
+/// again (a store, then a load: a write barrier would not order them). An
+/// acknowledgement is one write to InterruptACK (§4.2.2). Frames arrive
+/// whatever the flag says.
+#[test]
+fn the_receive_queue_asks_for_an_interrupt_only_when_told() {
+    let mut r = Rng::new(9);
+    let (mut bus, mut dev, mut alloc) = nic(When::Asked, Finish::InOrder);
+    let avail = |q: u16| device::with(0, |d| d.queue(q as usize).2);
+    let flags = |q: u16| {
+        let b = device::peek(avail(q), 2);
+        u16::from_le_bytes([b[0], b[1]])
+    };
+    assert_eq!((flags(RXQ), flags(TXQ)), (1, 1), "both queues start declining interrupts");
+    for on in [true, false, true] {
+        device::watch();
+        dev.rx_interrupts(&mut bus, on);
+        assert_eq!(device::log(), vec![Access::Write { addr: avail(RXQ), len: 2 }, Access::Mb], "one store of avail.flags, then a full barrier");
+        assert_eq!((flags(RXQ), flags(TXQ)), (if on { 0 } else { 1 }, 1), "the receive queue's flag alone");
+    }
+    device::watch();
+    dev.ack_interrupts(&mut bus);
+    assert_eq!(device::log(), vec![Access::Write { addr: device::MMIO_BASE + 0x64, len: 4 }], "one write to InterruptACK");
+
+    let buf = alloc.alloc(RX_MIN, 8).unwrap();
+    let at = buf.get_addr();
+    dev.rx_post(&mut bus, buf).ok().expect("room in the receive queue");
+    let f = frame(&mut r, 60);
+    device::deliver(0, &f);
+    device::serve(0, RXQ as usize);
+    match dev.rx_poll(&mut bus) {
+        Rx::Frame { mut buf, len } => {
+            assert_eq!((buf.get_addr(), len as usize), (at, f.len()), "a frame arrives with interrupts asked for");
+            assert_eq!(buf.read_range(&mut bus, NET_HDR, len), f);
+        }
+        x => panic!("{}", shown(&x)),
     }
     device::clean();
 }

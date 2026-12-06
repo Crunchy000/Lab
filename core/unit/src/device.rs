@@ -117,6 +117,9 @@ pub enum Access {
     Write { addr: u64, len: usize },
     Wmb,
     Rmb,
+    /// A full barrier: orders loads and stores, including a store before a
+    /// load (which neither `Wmb` nor `Rmb` does).
+    Mb,
     Step,
 }
 
@@ -666,6 +669,16 @@ pub fn rmb() {
         let at = m.tick();
         m.rmb_at = at;
         m.remember(Access::Rmb);
+    });
+}
+
+/// A full barrier is a write barrier and a read barrier at once.
+pub fn mb() {
+    with_m(|m| {
+        let at = m.tick();
+        m.wmb_at = at;
+        m.rmb_at = at;
+        m.remember(Access::Mb);
     });
 }
 

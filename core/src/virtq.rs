@@ -312,6 +312,20 @@ impl<T> VirtQueue<T> {
         &self.mem
     }
 
+    /// Ask the device to interrupt when it returns a buffer on this queue
+    /// (`on`), or not. A hint to the device: the queue is as it was.
+    pub fn set_interrupts(&mut self, bus: &mut Bus, on: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).qsize() == old(self).qsize(),
+            final(self).pending() == old(self).pending(),
+            forall|h: nat| #[trigger] final(self).device_view(h) == old(self).device_view(h),
+    {
+        self.mem.set_interrupts(bus, on);
+    }
+
     /// Hand a chain of buffers to the device. `Err(token)` if the queue does
     /// not have enough free descriptors (or is broken). Does not notify.
     pub fn submit(&mut self, bus: &mut Bus, bufs: &Vec<Buf>, token: T) -> (r: Result<u16, T>)
