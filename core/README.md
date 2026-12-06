@@ -12,8 +12,7 @@ native wasm tasks in a web page.
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
 virtual machines** (QEMU `-M virt`) and drive QEMU's real devices over
-**virtio-mmio** or **virtio-pci** (with an MSI-X vector per queue, through
-the GICv2m frame). The same verified source is built once with Verus for the
+**virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame). The same verified source is built once with Verus for the
 proofs and once as a bare-metal guest. (x86_64 support is
 [archived](archive/x86_64/README.md).)
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
@@ -54,7 +53,7 @@ only read the other side's half:
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
-| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-mmio and virtio-pci register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; plus the `Bus` transports (guest, host qtest, unit-test model) |
+| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci register layout behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; plus the `Bus` transports (guest, host qtest, unit-test model) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
@@ -210,7 +209,7 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
-| aarch64 | QEMU `-M virt` | virtio-mmio (32 slots at `0x0a00_0000`), or virtio-pci on the PCI root bus (`-M virt,highmem-ecam=off`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
+| aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -219,33 +218,41 @@ the guest runs exactly the exec code Verus verified. Everything that differs
 the machine (boot, console, exit, clock) is outside the verified code:
 
 * `guest/arch/aarch64.rs`: entry at EL1, FP enabled, MMU and caches on with an identity map before the first store (`asm/boot.S`), stack and BSS set up, PL011, exit by semihosting or (under KVM) PSCI, generic timer. Under KVM on a Raspberry Pi 5: [`guest/kvm/README.md`](guest/kvm/README.md).
-* `src/hw.rs`: `dmb` barriers, the machine's virtio-mmio window, PCI host (from the device tree) and DMA region, and the register layouts behind `Transport`.
+* `src/hw.rs`: `dmb` barriers, the machine's PCI host (from the device tree) and DMA region, and the register layouts behind `Transport`.
 
 **Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state
 machine and the specs that `blk.rs` and `net.rs` are verified against. Behind
-it, `Regs` is the virtio-mmio v2 register block or a virtio-pci device's
-structures (§4.1); the specs are transport-neutral, so the verified drivers
-and queue are the same over both. `Transport::find` looks in the
-virtio-mmio slots first, then on bus 0 of the PCI host the device tree
-names (as Linux finds both; Firecracker's devices are virtio-mmio). On
-PCI the core puts each device's BARs in its own 16 MiB of the 32-bit
+it, `Pci` is a virtio-pci device's structures (§4.1); the specs are
+transport-neutral, so the verified drivers and queue do not depend on it.
+(Until December 2026 the devices were virtio-mmio; that transport is gone,
+and with it Firecracker as a target: Firecracker's PCI, `--enable-pci`,
+gives MSI-X only through a GICv3 ITS, and the core drives a GICv2.)
+`Transport::find` takes the first device of a type on bus 0 of the PCI
+host the device tree names, and `Transport::find_nth` the nth, in order of
+device number; a device's stable name is its device number
+(`Transport::pci_slot`, written 00:slot.0).
+The core puts each device's BARs in its own 16 MiB of the 32-bit
 memory window (there is no firmware to), checks that every structure a
-capability names lies there, and points up to 8 MSI-X vectors at the
-GICv2m frame: queue q gets vector q, its own GIC interrupt (edge-triggered),
+capability names lies there, and points up to 32 MSI-X vectors at the
+GICv2m frame (QEMU's has 64 interrupts, from 80): queue q gets vector
+q mod the vectors it got, its own GIC interrupt (edge-triggered),
 so each queue's interrupt can be sent to its own core
-(`Transport::queue_interrupt`); without MSI-X the queues share the INTx
-line. The PCI part (`PciHost`, `PciDev`) knows nothing of virtio, so other
+(`Transport::queue_interrupt`). The frame's interrupts are handed out by
+device number, each MSI-X device counted for its table (up to 32), so a
+device's numbers do not depend on which is switched on first; a device
+for which too few are left, or without MSI-X, has its queues share the
+INTx line. The PCI part (`PciHost`, `PciDev`) knows nothing of virtio, so other
 PCI devices can be built on it. QEMU must put ECAM below 1 GiB, where the
-core maps devices: `-M virt,highmem-ecam=off` (`guest/pci.sh` runs the
-guest tests that way, through `guest/qemu-pci.sh`). Multiqueue (one
-receive/transmit pair per core) is not negotiated yet: the transport has
-room for 16 queues and their vectors. The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`); the core asks
+core maps devices: `-M virt,highmem-ecam=off`, which every guest test
+passes. Multiqueue (one
+receive/transmit pair per core) is not negotiated yet: 32 vectors cover
+15 queue pairs and the control queue, one each. The driver polls (`VIRTQ_AVAIL_F_NO_INTERRUPT`); the core asks
 the network card for an interrupt only while an idle core sleeps, so that a
 frame wakes it.
 
 Each guest runs `src/scenario.rs`:
 
-1. finds the device by scanning the virtio-mmio slots, initializes it, and
+1. finds the device on the PCI bus, initializes it, and
    checks the capacity
 2. checks that out-of-range requests are refused before the device sees them
 3. reads the whole 2 MiB disk with 5 requests in flight (5 × 3 descriptors in
@@ -261,7 +268,7 @@ disk image holds what the guest wrote:
 
 ```
 guest: verified virtio-blk driver, running inside the VM
-ok    device up: virtio-mmio v2 block device, 4096 sectors, queue size 16
+ok    device up: virtio-pci (MSI-X) block device, 4096 sectors, queue size 16
 ok    out-of-range requests refused
 ok    read all 4096 sectors, 5 requests in flight, matches image
 ok    wrote all sectors and read them back
@@ -349,7 +356,7 @@ ok    256 KiB download intact (7803 KiB/s under TCG)
 ok    device faults caught: 0
 guest: picoserve on the verified virtio-net driver, running inside the VM
 ok    clock: generic timer at 62 MHz
-ok    device up: virtio-mmio v2 network device, MAC 52-54-00-12-34-56
+ok    device up: virtio-pci (MSI-X) network device, MAC 52-54-00-12-34-56
 ok    listening on 10.0.2.15:80 (8 connections at a time)
 guest: shutting down after 32 requests (283 frames in, 263 out, 0 device faults)
 ok    picoserve served HTTP from the aarch64 guest, which then shut down cleanly

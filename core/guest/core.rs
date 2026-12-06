@@ -2853,8 +2853,8 @@ extern "C" fn guest_main() -> ! {
         rt::HEAP_SEG >> 10
     );
     // The network card's interrupt wakes an idle core (`sleep`).
-    // Its receive queue's interrupt: the virtio-mmio slot's line, or on
-    // virtio-pci the queue's own MSI-X vector (or the INTx line).
+    // Its receive queue's interrupt: the queue's own MSI-X vector, or the
+    // device's INTx line.
     let net_int = net.as_ref().map(|n| n.queue_interrupt(net::RXQ));
     let net_irq = net_int.map(|(i, _)| i as usize).filter(|&i| (32..gic_lines().min(1020)).contains(&i));
     if let (Some(irq), Some((_, edge))) = (net_irq, net_int) {

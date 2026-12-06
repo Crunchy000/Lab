@@ -23,11 +23,11 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 python3 -c "open('$tmp/disk.img','wb').write(b'\xa5' * (1 << 20))"
 boot() {
   printf 'vol=64 hello persist %s\0' "$1" > "$tmp/cmd0"
-  timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+  timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-    -global virtio-mmio.force-legacy=false \
-    -drive "file=$tmp/disk.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0 \
+    \
+    -drive "file=$tmp/disk.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0 \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" > "$tmp/out.log" 2>&1 || true

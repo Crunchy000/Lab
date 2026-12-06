@@ -1,17 +1,16 @@
-//! `hw.rs`, virtio-pci: the trusted PCI transport under the same verified
+//! `hw.rs`, virtio-pci: the trusted PCI transport under the verified
 //! drivers, run against `device.rs`'s PCI bus (QEMU's `-M virt` host, its
 //! GICv2m frame and QEMU's virtio-pci layout around the model devices).
 //!
-//! Proven: nothing; it is trusted, like the virtio-mmio registers. The
-//! drivers' proofs do not depend on the transport: the specs of
-//! `Transport` are the same for both.
+//! Proven: nothing; it is trusted, like the rest of `hw.rs`. The
+//! drivers' proofs do not depend on the transport.
 //!
 //! Tested here: the host is found from QEMU's own device tree, and only
 //! when everything it needs is below 1 GiB; no device tree makes the
 //! parser read outside it or panic. A device on the bus is found by its
 //! virtio device id (modern or transitional), its BARs are put in its own
 //! part of the memory window, and the network, block and entropy drivers
-//! work over it as over virtio-mmio, with every rule of the virtio and PCI
+//! work over it, with every rule of the virtio and PCI
 //! specifications that `device.rs` checks. Each queue gets its own MSI-X
 //! vector, edge-triggered, and the interrupt the transport reports for a
 //! queue is the one the device raises; without MSI-X it is the INTx line,
@@ -19,7 +18,6 @@
 //! list that loops, a notification address outside its structure, an MSI-X
 //! table outside its BAR) cannot make the driver touch anything outside the
 //! configuration space, its own part of the window or the GICv2m frame.
-//! virtio-mmio is still looked at first.
 //!
 //! Tested in QEMU: `guest/pci.sh` (the guest tests over virtio-net-pci,
 //! virtio-rng-pci and virtio-blk-pci, MSI-X waking idle cores).
@@ -29,7 +27,7 @@
 //! while there are enough".
 
 use crate::blk::{BlkDev, Completion, Kind, Req, Status};
-use crate::device::{self, PciLie, ECAM, PCI, PCI_MEM, V2M, V2M_BASE};
+use crate::device::{self, PciLie, ECAM, PCI_MEM, V2M, V2M_BASE};
 use crate::hw::*;
 use crate::net::{RXQ, TXQ};
 use crate::phy::{self, VirtioNet};
@@ -46,7 +44,7 @@ fn host() -> PciHost {
 /// `change` first), and the frame interface brought up on it.
 fn nic_at(d: usize, change: impl FnOnce(&mut device::PciFn)) -> (VirtioNet, &'static str) {
     device::fresh();
-    device::plug_pci(d, device::net(MAC));
+    device::plug(d, device::net(MAC));
     device::with_pci(d, change);
     match VirtioNet::new(Bus::model(), &mut DmaAlloc::guest_ram()) {
         Ok(n) => n,
@@ -54,13 +52,11 @@ fn nic_at(d: usize, change: impl FnOnce(&mut device::PciFn)) -> (VirtioNet, &'st
     }
 }
 
-/// Is `a` in the places a driver may touch: the virtio-mmio slots (looked
-/// at first), bus 0's configuration space, device `d`'s part of the window,
-/// the GICv2m frame, or the DMA window?
+/// Is `a` in the places a driver may touch: bus 0's configuration space,
+/// device `d`'s part of the window, the GICv2m frame, or the DMA window?
 fn allowed(a: u64, d: u8) -> bool {
     let (s, e) = host().slot_window(d);
-    let mmio = device::MMIO_BASE..device::MMIO_BASE + device::SLOTS as u64 * device::SLOT_SIZE;
-    mmio.contains(&a) || (ECAM..ECAM + 0x10_0000).contains(&a) || (s..e).contains(&a) || (V2M..V2M + 0x1000).contains(&a) || device::DMA.contains(&a)
+    (ECAM..ECAM + 0x10_0000).contains(&a) || (s..e).contains(&a) || (V2M..V2M + 0x1000).contains(&a) || device::DMA.contains(&a)
 }
 
 fn addr(a: &device::Access) -> Option<u64> {
@@ -120,7 +116,7 @@ fn no_device_tree_makes_the_parser_panic_or_reach_past_1_gib() {
 // ---------------------------------------------------------- the drivers --
 
 /// The network card comes up over virtio-pci with MSI-X, breaking no rule
-/// of either specification, and frames go both ways as over virtio-mmio.
+/// of either specification, and frames go both ways.
 #[test]
 fn the_network_card_comes_up_over_pci_and_moves_frames() {
     for d in [1, 2, 7] {
@@ -135,13 +131,13 @@ fn the_network_card_comes_up_over_pci_and_moves_frames() {
         for i in 0..200 {
             let k = 14 + r.below(1500) as usize;
             let f = r.bytes(k);
-            device::deliver(PCI + d, &f);
+            device::deliver(d, &f);
             assert_eq!(n.recv_frame().as_deref(), Some(&f[..]), "frame {i} in");
             let k = 14 + r.below(1500) as usize;
             let g = r.bytes(k);
             assert!(n.send_frame(&g));
             device::step();
-            assert_eq!(device::with(PCI + d, |x| x.net().sent.last().cloned()), Some(g), "frame {i} out");
+            assert_eq!(device::with(d, |x| x.net().sent.last().cloned()), Some(g), "frame {i} out");
         }
         assert_eq!(n.stats.device_faults, 0);
         device::clean();
@@ -153,12 +149,12 @@ fn the_network_card_comes_up_over_pci_and_moves_frames() {
 #[test]
 fn the_disk_and_the_entropy_device_work_over_pci() {
     device::fresh();
-    device::plug_pci(3, device::blk(64));
-    device::plug_pci(4, device::rng());
+    device::plug(3, device::blk(64));
+    device::plug(4, device::rng());
     let mut bus = Bus::model();
     let mut alloc = DmaAlloc::guest_ram();
     let t = Transport::find_blk(&mut bus).expect("the disk is on the bus");
-    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", Some(3)));
+    assert_eq!((t.describe(), t.pci_slot()), ("virtio-pci (MSI-X)", 3));
     let mut disk = BlkDev::init(&mut bus, t, &mut alloc).ok().expect("the disk comes up");
     assert_eq!(disk.capacity(), 64);
     let data: Vec<u8> = (0..512u32).map(|i| (i * 7) as u8).collect();
@@ -182,7 +178,7 @@ fn the_disk_and_the_entropy_device_work_over_pci() {
         }
     }
     let t = Transport::find_rng(&mut bus).expect("the entropy device is on the bus");
-    assert_eq!(t.pci_slot(), Some(4));
+    assert_eq!(t.pci_slot(), 4);
     let mut rng = RngDev::init(&mut bus, t, &mut alloc).ok().expect("it comes up");
     assert!(rng.request(&mut bus, alloc.alloc(32, 1).unwrap()).is_ok());
     let got = loop {
@@ -206,21 +202,15 @@ fn a_transitional_device_is_found_by_its_subsystem_id() {
     device::clean();
 }
 
-/// virtio-mmio is looked at first: with a network card in a virtio-mmio
-/// slot and one on the PCI bus, the slot's is used and the bus's is not
-/// touched; with only the bus's, it is.
+/// A machine without a PCI host (no device tree) has no devices: nothing
+/// is probed.
 #[test]
-fn virtio_mmio_is_looked_at_first() {
+fn no_pci_host_no_devices() {
     device::fresh();
-    device::plug(5, device::net(MAC));
-    device::plug_pci(2, device::net(MAC));
     let mut bus = Bus::model();
-    let t = Transport::find_net(&mut bus).unwrap();
-    assert_eq!((t.describe(), t.pci_slot()), ("virtio-mmio v2", None));
-    assert!(!device::pci_bars(2).2, "the PCI card was switched on");
-    device::fresh();
-    let t = Transport::find_net(&mut bus);
-    assert!(t.is_none(), "no card, no PCI host");
+    device::watch();
+    assert!(Transport::find_net(&mut bus).is_none());
+    assert!(device::log().is_empty(), "something was touched");
 }
 
 /// Finding a device again (as `scenario.rs` does) leaves its BARs where
@@ -228,7 +218,7 @@ fn virtio_mmio_is_looked_at_first() {
 #[test]
 fn finding_a_device_again_does_not_move_its_bars() {
     device::fresh();
-    device::plug_pci(2, device::blk(8));
+    device::plug(2, device::blk(8));
     let mut bus = Bus::model();
     let _a = Transport::find_blk(&mut bus).unwrap();
     let first = device::pci_bars(2);
@@ -240,28 +230,74 @@ fn finding_a_device_again_does_not_move_its_bars() {
 // ---------------------------------------------------------- interrupts --
 
 /// Each queue has an MSI-X vector of its own, edge-triggered, and the
-/// interrupt the transport reports for it is the one the device raises:
-/// GICv2m numbers 8d .. 8d + 7 for device d, so two devices never share one.
+/// interrupt the transport reports for it is the one the device raises.
+/// GICv2m's numbers are handed out by device number, each MSI-X device
+/// counted for its table (up to `PCI_VECTORS`), so two devices never share
+/// one, and a device's numbers are the same whichever is switched on first.
 #[test]
 fn each_queue_has_its_own_msix_vector_the_one_the_device_raises() {
+    for rng_first in [true, false] {
+        device::fresh();
+        device::plug(1, device::rng());
+        device::plug(2, device::net(MAC));
+        let mut bus = Bus::model();
+        let mut alloc = DmaAlloc::guest_ram();
+        let rng = |bus: &mut Bus, alloc: &mut DmaAlloc| {
+            let t = Transport::find_rng(bus).unwrap();
+            RngDev::init(bus, t, alloc).ok().unwrap()
+        };
+        let r = if rng_first { Some(rng(&mut bus, &mut alloc)) } else { None };
+        let (n, _) = VirtioNet::new(Bus::model(), &mut alloc).ok().unwrap();
+        let r = r.unwrap_or_else(|| rng(&mut bus, &mut alloc));
+        device::clean();
+        // The entropy device's table holds 4: 80 to 83 are its, 84 on the card's.
+        let rx = n.queue_interrupt(RXQ);
+        let tx = n.queue_interrupt(TXQ);
+        assert_eq!(rx, (V2M_BASE + 4, true));
+        assert_eq!(tx, (V2M_BASE + 5, true));
+        assert_eq!(n.interrupt_id(), rx.0, "the card's interrupt is its receive queue's");
+        assert_eq!(device::pci_interrupt(2, RXQ as usize), Some(rx));
+        assert_eq!(device::pci_interrupt(2, TXQ as usize), Some(tx));
+        assert_eq!(device::pci_interrupt(1, 0), Some((V2M_BASE, true)), "the entropy device's");
+        drop(r);
+    }
+}
+
+/// A device whose table holds more vectors than the frame has left gets
+/// none, and its queues share its INTx line; the devices before it keep
+/// theirs. A table larger than `PCI_VECTORS` is counted as that many.
+#[test]
+fn a_device_with_no_numbers_left_uses_intx() {
     device::fresh();
-    device::plug_pci(1, device::rng());
-    device::plug_pci(2, device::net(MAC));
+    for d in [1, 2, 3] {
+        device::plug(d, device::net(MAC));
+        device::with_pci(d, |f| f.vectors = 40);
+    }
     let mut bus = Bus::model();
-    let mut alloc = DmaAlloc::guest_ram();
-    let t = Transport::find_rng(&mut bus).unwrap();
-    let r = RngDev::init(&mut bus, t, &mut alloc).ok().unwrap();
-    let (n, _) = VirtioNet::new(Bus::model(), &mut alloc).ok().unwrap();
+    let mut got = Vec::new();
+    for nth in 0..3 {
+        let t = Transport::find_nth(&mut bus, NET_DEVICE, nth).unwrap();
+        got.push((t.pci_slot(), t.describe()));
+    }
+    assert_eq!(got, vec![(1, "virtio-pci (MSI-X)"), (2, "virtio-pci (MSI-X)"), (3, "virtio-pci (INTx)")]);
     device::clean();
-    let rx = n.queue_interrupt(RXQ);
-    let tx = n.queue_interrupt(TXQ);
-    assert_eq!(rx, (V2M_BASE + 16, true));
-    assert_eq!(tx, (V2M_BASE + 17, true));
-    assert_eq!(n.interrupt_id(), rx.0, "the card's interrupt is its receive queue's");
-    assert_eq!(device::pci_interrupt(2, RXQ as usize), Some(rx));
-    assert_eq!(device::pci_interrupt(2, TXQ as usize), Some(tx));
-    assert_eq!(device::pci_interrupt(1, 0), Some((V2M_BASE + 8, true)), "the entropy device's");
-    drop(r);
+}
+
+/// Every device of one type is found, in order of device number, and only
+/// the one asked for is switched on; past the last there is none.
+#[test]
+fn every_device_of_a_type_is_found_in_turn() {
+    device::fresh();
+    device::plug(2, device::net(MAC));
+    device::plug(3, device::blk(4));
+    device::plug(5, device::net(MAC));
+    let mut bus = Bus::model();
+    let t = Transport::find_nth(&mut bus, NET_DEVICE, 1).expect("the second card");
+    assert_eq!(t.pci_slot(), 5);
+    assert!(!device::pci_bars(2).2, "the first card was switched on");
+    assert_eq!(Transport::find_nth(&mut bus, NET_DEVICE, 0).unwrap().pci_slot(), 2);
+    assert!(Transport::find_nth(&mut bus, NET_DEVICE, 2).is_none());
+    device::clean();
 }
 
 /// Without MSI-X (no capability, or a table outside its BAR) the queues
@@ -297,7 +333,7 @@ fn without_msix_the_queues_share_the_intx_line() {
 fn a_lying_device_cannot_point_the_driver_elsewhere() {
     for (lie, comes_up) in [(PciLie::CommonOutside, false), (PciLie::CapLoop, false), (PciLie::NotifyOffOutside, true), (PciLie::TableOutside, true)] {
         device::fresh();
-        device::plug_pci(2, device::net(MAC));
+        device::plug(2, device::net(MAC));
         device::with_pci(2, |f| f.lie = lie);
         device::watch();
         match VirtioNet::new(Bus::model(), &mut DmaAlloc::guest_ram()) {

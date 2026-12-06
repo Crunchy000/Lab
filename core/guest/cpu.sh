@@ -18,7 +18,7 @@ printf 'image=0 hello spin B 10 tenant=2\0' > "$tmp/cmd1"
 printf 'image=0 hello spin C 10 tenant=3 tenant_cpu=20\0' > "$tmp/cmd2"
 printf 'image=0 hello spin D 10 tenant=3\0' > "$tmp/cmd3"
 log="$tmp/serial.log"
-timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M -smp 1 -display none \
+timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp 1 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
@@ -27,8 +27,8 @@ timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 51
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
   -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 python3 - "$log" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="replace").read()

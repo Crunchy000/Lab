@@ -60,7 +60,7 @@ fn nic(when: When, finish: Finish) -> VirtioNet {
     (d.when, d.finish) = (when, finish);
     device::plug(SLOT, d);
     let (nic, what) = VirtioNet::new(Bus::model(), &mut DmaAlloc::guest_ram()).ok().expect("the device comes up");
-    assert_eq!(what, "virtio-mmio v2");
+    assert_eq!(what, "virtio-pci (MSI-X)");
     device::clean();
     nic
 }
@@ -265,11 +265,11 @@ fn a_transmit_queue_the_device_lies_about_stops_sending_and_nothing_else() {
 /// The idle core's wake-up. The interface asks the device for an interrupt
 /// when a frame arrives (the receive queue's `avail.flags` 0) and stops
 /// asking (1, as it starts), and an acknowledgement reaches the device
-/// (one write to InterruptACK). Once the receive queue is fenced off it
+/// (one read of the ISR status). Once the receive queue is fenced off it
 /// never asks again, so a device that lied about that queue cannot keep a
 /// sleeping core's line raised; it can still stop asking. The line is the
-/// device's own: QEMU's virt board wires the virtio-mmio slots to SPIs
-/// from 16, which the GIC numbers from 32, so 48 plus the slot.
+/// receive queue's own MSI-X vector: GICv2m's first interrupt (80), the
+/// card being the only device.
 #[test]
 fn interrupts_are_asked_for_only_while_the_receive_queue_works() {
     let mut n = nic(When::Notified, Finish::InOrder);
@@ -284,9 +284,8 @@ fn interrupts_are_asked_for_only_while_the_receive_queue_works() {
     assert_eq!(flags(), 1);
     device::watch();
     n.ack_interrupts();
-    let ack = device::MMIO_BASE + 0x200 * SLOT as u64 + 0x64;
-    assert_eq!(device::log(), vec![Access::Write { addr: ack, len: 4 }], "one write to InterruptACK");
-    assert_eq!(n.interrupt_id(), 48 + SLOT as u32);
+    assert_eq!(device::log(), vec![Access::Read { addr: device::isr(SLOT), len: 1 }], "one read of the ISR status");
+    assert_eq!(n.interrupt_id(), device::V2M_BASE, "the receive queue's MSI-X vector, the frame's first");
 
     n.rx_interrupts(true);
     lie(RXQ);

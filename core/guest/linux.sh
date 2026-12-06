@@ -12,11 +12,11 @@ elf=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 256M -display none \
+timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M -display none \
   -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -global virtio-mmio.force-legacy=false \
-  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
+  \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" | tee "$tmp/out.log"
 grep -aq "hello from std: 1000 entries" "$tmp/out.log" || { echo "FAIL  no hello from the std program"; exit 1; }

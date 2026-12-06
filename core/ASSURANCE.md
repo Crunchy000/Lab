@@ -340,7 +340,7 @@ The browser build has the same two guarantees, checked the same way.
 | Claim | Script |
 |---|---|
 | A tokio + hyper server runs unmodified at EL0 and speaks HTTP/1.1 and HTTP/2 (h2c) on one port; a 256 KiB download is byte-identical over both | `guest/web.sh` |
-| **virtio-pci beside virtio-mmio.** With QEMU's virtio-net-pci, virtio-rng-pci and virtio-blk-pci on the PCI root bus instead of the virtio-mmio devices, the core finds them (virtio-mmio first, then bus 0, as Linux does), puts their BARs in the PCI memory window and gives each queue its own MSI-X vector through the GICv2m frame; the attack suite, the tokio server on four cores (an idle core woken by the receive queue's MSI-X vector), `netd` under load and the persistent volume all pass unchanged | `guest/pci.sh` |
+| **The devices are virtio-pci.** QEMU's virtio-net-pci, virtio-rng-pci and virtio-blk-pci on the PCI root bus: the core finds them on bus 0, puts their BARs in the PCI memory window and gives each queue its own MSI-X vector through the GICv2m frame; an idle core is woken by the network card's receive-queue vector; an app writing the card's PCI command register faults and is restarted | every guest test; `QEMU_SMP=4 guest/web.sh`, `guest/isolation.sh` |
 | Bad pointers passed to the core, including a wrapping length, are refused with `EFAULT` | `guest/linux.sh`, `web.sh`, `procs.sh` |
 | A panic, a read of core memory, a read of another process's memory, and a hang are each contained: the core reports the fault, restarts only that process, and it serves again | `guest/web.sh`, `guest/procs.sh` |
 | A hung process is restarted by the CPU-time watchdog while the other keeps answering | `guest/procs.sh` |
@@ -489,10 +489,9 @@ trusted `hw.rs` under them, run against a model of the machine written from
 the virtio 1.2 specification (`unit/src/device.rs`): its devices fault any
 register access, memory access or missing barrier the specification
 forbids a driver, and can be made to lie in every way the drivers must
-survive. The machine has a PCI bus too (QEMU's `-M virt` host, its GICv2m
-frame and QEMU's virtio-pci layout around the same devices,
-`unit/src/tests/pci.rs`): the host is found from QEMU's own device tree,
-the drivers work over virtio-pci as over virtio-mmio, each queue's MSI-X
+survive. The devices sit on a PCI bus (QEMU's `-M virt` host, its GICv2m
+frame and QEMU's virtio-pci layout around them, `unit/src/tests/pci.rs`):
+the host is found from QEMU's own device tree, each queue's MSI-X
 vector is the interrupt the device raises, and a device that lies about
 its BARs or capabilities cannot make the driver touch anything outside
 bus 0's configuration space, its own part of the memory window and the
@@ -512,19 +511,19 @@ which modules have tests so far and the rules the tests are written by.
 ## Trusted (not proven)
 
 * **The device registers** (`src/hw.rs`, outside `verus!`): how each
-  operation of `Transport` reaches the device, over virtio-mmio or
-  virtio-pci, and the generic PCI code under virtio-pci (bus 0's
-  configuration space, BAR placement, the capability walk, MSI-X through
-  the GICv2m frame, the device tree's PCI host). The proofs take each
-  operation at its spec, which is the same for both transports. The PCI
+  operation of `Transport` reaches the device over virtio-pci, and the
+  generic PCI code under it (bus 0's configuration space, BAR placement,
+  the capability walk, MSI-X through the GICv2m frame, the device tree's
+  PCI host). The proofs take each operation at its spec, which does not
+  depend on the transport. The PCI
   code reaches only bus 0's configuration space, the device's own 16 MiB
   of the memory window (every structure, table and notification address a
   device names is checked to lie there) and the GICv2m frame, all below
   1 GiB, so a device that lies cannot point it at RAM or another device;
   that, and that each queue's interrupt is the one the device raises, is
-  what `unit/src/tests/pci.rs` and `guest/pci.sh` check. QEMU's ECAM must
-  be below 1 GiB (`-M virt,highmem-ecam=off`); with the default, the PCI
-  bus is not used.
+  what `unit/src/tests/pci.rs` and the guest tests check. QEMU's ECAM must
+  be below 1 GiB (`-M virt,highmem-ecam=off`); with the default, the core
+  finds no devices.
 
 * **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
   builds and the clock code in it are unverified, and outside the isolation

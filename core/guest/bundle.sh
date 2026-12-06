@@ -50,10 +50,10 @@ PY
 $tool check "$pub" "$tmp/good.pkg"
 
 boot() { # process 0's image, then process 1's if there is to be one
-  timeout 20 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 384M -display none \
+  timeout 20 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 384M -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
-    -kernel "$kernel" -global virtio-mmio.force-legacy=false \
-    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
+    -kernel "$kernel" \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
     -device "loader,file=$1,addr=0x47000000,force-raw=on" \
     ${2:+-device "loader,file=$2,addr=0x47400000,force-raw=on"} \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" > "$tmp/out.log" 2>&1 || true

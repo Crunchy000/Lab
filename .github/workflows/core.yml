@@ -218,17 +218,16 @@ jobs:
       - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
         run: guest/backoff.sh
 
-  pci:
+  net:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # The core over virtio-pci instead of virtio-mmio: the network card,
-    # the entropy device and the disk found on QEMU's PCI root bus, their
-    # BARs put in the memory window by the core, each queue with its own
-    # MSI-X vector through the GICv2m frame. isolation.sh, web.sh on four
-    # cores (an idle core woken by the receive queue's vector), netd.sh and
-    # persist.sh run unchanged through guest/qemu-pci.sh.
+    # The network card on the PCI bus: found on bus 0, its BARs put in the
+    # memory window by the core, each queue with its own MSI-X vector
+    # through the GICv2m frame. The web app attacked at EL0 (one attack
+    # writes the card's PCI command register), and the tokio server on four
+    # cores, where an idle core must be woken by the receive queue's vector.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: core
@@ -236,8 +235,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The guest tests over virtio-net-pci, virtio-rng-pci and virtio-blk-pci with MSI-X
-        run: guest/pci.sh
+      - name: The web app at EL0 over virtio-net-pci, attacked from the host
+        run: guest/isolation.sh
+      - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
+        run: QEMU_SMP=4 guest/web.sh
 
   kvm:
     needs: changes
@@ -268,7 +269,7 @@ jobs:
       - name: Threads and the TLB shootdown on four Cortex-A76 cores
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/threads.sh
       - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
-        run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_REAL="$PWD/guest/qemu-pci.sh" QEMU_SMP=4 guest/web.sh
+        run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/web.sh
 
   tlb:
     needs: changes

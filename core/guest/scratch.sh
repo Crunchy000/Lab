@@ -19,15 +19,15 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 boot() { # boot LOG CMD0 CMD1
   printf '%s\0' "$2" > "$tmp/cmd0"
   printf '%s\0' "$3" > "$tmp/cmd1"
-  timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$1" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
     -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
-    -global virtio-mmio.force-legacy=false \
-    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 || true
+    \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 }
 # A's window is 256 MiB from 0x48000000; its scratch region is the top 128 MiB.
 boot "$tmp/a.log" "hello scratch A 112 0x50000000 mem=256 scratch=128" "image=0 hello scratch B 112"
