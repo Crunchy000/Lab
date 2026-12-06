@@ -59,7 +59,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 256 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 258 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -132,7 +132,7 @@ Result: `verified: 701  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 256 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 258 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -575,7 +575,9 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   window above its mmap area, so the process can scribble on its own files'
   bytes and nothing else; the core never trusts what a block holds. It is
   wiped with the rest of the process's memory on every restart, as the
-  overlay always was. A file may be up to 1 GiB (was 8 MiB). `scratch.sh`
+  overlay always was. In a disk of more than 16 MiB a file may be up to 1 GiB (8 MiB otherwise,
+  as before), and growing one with zeros (`ftruncate`, or a write past its
+  end) adds holes a piece at a time, not bytes. `scratch.sh`
   writes 112 MiB of files into a 128 MiB region and reads every byte back,
   scribbles on the region, deletes and rewrites, while a process without one
   gets `ENOSPC` at 12 MiB as before.

@@ -156,6 +156,16 @@ fn scratch_probe() -> ! {
     for i in 0..files {
         let _ = std::fs::remove_file(format!("/tmp/s{i}"));
     }
+    // Growing a file with zeros must not cost a step per byte: the core
+    // does it under its one lock.
+    if let Ok(f) = std::fs::File::create("/tmp/sparse") {
+        let t = Instant::now();
+        let big = (want as u64).min(96) << 20;
+        let ok = (0..200).all(|_| f.set_len(big).is_ok() && f.set_len(0).is_ok());
+        println!("scratch-probe {name}: grew a file to {} MiB and back 200 times: {ok}, in {} ms", big >> 20, t.elapsed().as_millis());
+        drop(f);
+        let _ = std::fs::remove_file("/tmp/sparse");
+    }
     fill(99, 0, &mut buf);
     let again = (0..8).all(|_| std::fs::OpenOptions::new().create(true).append(true).open("/tmp/again").and_then(|mut f| f.write_all(&buf)).is_ok());
     let ok = std::fs::read("/tmp/again").map(|v| v.len() == 8 << 20 && v[..CHUNK] == buf[..]).unwrap_or(false);
@@ -255,20 +265,18 @@ fn main() {
     fs::remove_file("/tmp/a.txt").unwrap();
     assert!(fs::read("/tmp/a.txt").is_err());
     // limits: a file over the per-file cap, and a flood of files, are refused
-    // The per-file cap is 1 GiB (src/files.rs `MAX_FILE`), and a length
-    // counts against the disk's total whether or not it is written (this
-    // container's is a few MiB). Probe both with a length and a one-byte
+    // The per-file cap is 8 MiB for a disk in the heap (src/files.rs
+    // `SMALL_FILE`). Probe it at the boundary with a length and a one-byte
     // write, so the test spends none of the container's heap share on file
     // contents.
     {
         use std::os::unix::fs::FileExt;
-        const MAX_FILE: u64 = 1 << 30;
+        const MAX_FILE: u64 = 8 << 20;
         let f = fs::File::create("/tmp/big").unwrap();
-        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 1 GiB accepted (set_len)");
-        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 1 GiB accepted (write past the cap)");
-        assert!(f.set_len(MAX_FILE).is_err(), "a file longer than the whole disk accepted (set_len)");
-        f.set_len(1 << 20).unwrap();
-        assert_eq!(f.metadata().unwrap().len(), 1 << 20);
+        assert!(f.set_len(MAX_FILE + 1).is_err(), "a file longer than 8 MiB accepted (set_len)");
+        assert!(f.write_at(b"x", MAX_FILE).is_err(), "a file longer than 8 MiB accepted (write past the cap)");
+        f.set_len(MAX_FILE).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), MAX_FILE);
         drop(f);
         fs::remove_file("/tmp/big").unwrap();
     }

@@ -423,7 +423,7 @@ MUTANTS = [
      "let off: usize = 15 + (m[15] & 0x0f) as usize * 4;", "let off: usize = 35;"),
     # ---- overlay storage (files.rs)
     ("files.rs", "a file allowed to grow past MAX_FILE by a write",
-     "if off > MAX_FILE as u64 || data.len() > MAX_FILE - off as usize {", "if off > MAX_FILE as u64 {"),
+     "if off > self.max_file as u64 || data.len() > self.max_file - off as usize {", "if off > self.max_file as u64 {"),
     ("files.rs", "a write grows a file past the byte limit",
      "if grow > self.cap - self.used {", "if false {"),
     ("files.rs", "a write checked against MAX_BYTES instead of the store's cap",
@@ -445,7 +445,11 @@ MUTANTS = [
     ("files.rs", "a write lands at the start of the file instead of at its offset",
      "d.set(start + k, data[k]);", "d.set(k, data[k]);"),
     ("files.rs", "a file copied in over MAX_FILE",
-     "if data.len() > MAX_FILE {", "if false {"),
+     "if data.len() > self.max_file {", "if false {"),
+    ("files.rs", "a small store takes files up to MAX_FILE (the 8 MiB limit lost)",
+     "let m = if cap > SMALL_BYTES { MAX_FILE } else { SMALL_FILE };", "let m = MAX_FILE;"),
+    ("files.rs", "truncate checks the length against MAX_FILE, not the store's own limit",
+     "if len > self.max_file as u64 {", "if len > MAX_FILE as u64 {"),
     # ---- persistent volumes (volume.rs)
     ("volume.rs", "a volume region allowed past the end of the disk",
      "if s > capacity - next {", "if false {"),

@@ -236,6 +236,30 @@ impl Pages {
         }
     }
 
+    /// Grow to `n` bytes with zeros, a piece at a time: the new pieces are
+    /// holes, so this takes time and memory for the piece table only, not
+    /// for the bytes (a file grown to 1 GiB is a quarter of a million
+    /// entries, not a thousand million pushes).
+    #[verifier::external_body]
+    pub fn grow(&mut self, n: usize)
+        requires
+            old(self)@.len() <= n,
+        ensures
+            final(self)@.len() == n,
+            final(self)@.subrange(0, old(self)@.len() as int) == old(self)@,
+            forall|i: int| old(self)@.len() <= i < n ==> final(self)@[i] == 0u8,
+    {
+        if n <= self.n {
+            return;
+        }
+        // The rest of the last piece is zero already (the type's invariant).
+        let want = n / PIECE + if n % PIECE == 0 { 0 } else { 1 };
+        while self.p.len() < want {
+            self.p.push(None);
+        }
+        self.n = n;
+    }
+
     /// Keep the first `n` bytes (all of them if there are fewer); pieces
     /// past the end are freed, and the rest of the last one is zeroed.
     #[verifier::external_body]

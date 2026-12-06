@@ -745,7 +745,9 @@ fn cmd_words(k: usize, name: &str) -> Vec<String> {
 /// each gets the smaller of that and its own cap.
 fn disk_cap(k: usize) -> u64 {
     let own = match cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
-        Some(kib) => kib.saturating_mul(1024),
+        // In the heap (no scratch region): never over 16 MiB, as before.
+        Some(kib) if scratch_bytes(k) == 0 => kib.saturating_mul(1024).min(files::SMALL_BYTES),
+        Some(kib) => kib.saturating_mul(1024).min(scratch_bytes(k)),
         // With a scratch region, the files' bytes are there: it is the disk.
         None if scratch_bytes(k) != 0 => scratch_bytes(k),
         // In the heap: three quarters of its share, and never over 16 MiB.
