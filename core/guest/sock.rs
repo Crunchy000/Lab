@@ -188,10 +188,15 @@ impl Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
         let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
         let mut vfs = Vfs::new(disk_cap, tenant);
-        // A persistent volume: /data as it was last synced.
+        // A persistent volume: /data as it was last synced, whole or not at
+        // all. With part of it (its disk limit was made smaller than what is
+        // saved) or none (a snapshot this core cannot read), the next syncs
+        // would write that over the saved copy.
         if let Some(saved) = crate::vol::load(owner as usize) {
             if !vfs.mount_data(&saved) {
-                crate::println!("core: process {owner}: its volume's /data does not fit or is malformed; mounted what fitted");
+                vfs = Vfs::new(disk_cap, tenant);
+                crate::vol::refuse(owner as usize);
+                crate::println!("core: process {owner}: its volume's saved /data does not fit in its disk limit or is malformed; it runs without /data, and nothing will be saved over the volume, until its next start");
             }
         }
         Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs, allowed_ports, allowed_out, max_streams, backlog, waiting: None, epoll_next: 0, rings: Vec::new() }
@@ -1493,9 +1498,9 @@ impl Fds {
     pub fn sync(&mut self) -> i64 {
         let k = self.owner as usize;
         if crate::vol::down(k) {
-            // Its volume could not be read at this start, so nothing is
-            // saved over it: say so, rather than report a sync that did
-            // not happen.
+            // Its volume could not be read, or used whole, at this start,
+            // so nothing is saved over it: say so, rather than report a
+            // sync that did not happen.
             return -5; // EIO
         }
         if !crate::vol::has(k) {

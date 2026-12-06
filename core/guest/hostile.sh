@@ -19,7 +19,10 @@
 #            starts without /data and a sync says EIO (the copy is kept),
 #            where the read used to be an allocation that could not fail.
 #            (On the core as it was, the first boot of this case stops too:
-#            an ordinary fsync of 3 MiB.)
+#            an ordinary fsync of 3 MiB.) The same when the share can hold
+#            it and the process's disk limit cannot (disk= made smaller):
+#            the part that fitted used to be mounted, and that run's syncs
+#            saved the part over the whole.
 #   load     a tenant's control task fills its files, then passes LOAD a
 #            3 MiB program for its own tenant's workload. The copy was one
 #            allocation that could not fail. Now it can (ENOMEM).
@@ -179,9 +182,18 @@ run reload-save "vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 
 run reload-small "heap=2048 vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 5" \
   -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
 grep -aq "core: process 2: its volume could not be read" "$LOG" || { echo "FAIL  reload: the core did not say the volume could not be read"; exit 1; }
+# The same when the share can hold it but the process's disk limit cannot
+# (made smaller between boots): mounted whole or not at all. With the part
+# that fitted, the syncs of that run would save the part over the whole.
+run reload-disk "disk=512 vol=8192 hostile fsync 3145728" "" "hostile fsync: done, errno 5" \
+  -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
+grep -aq "core: process 2: its volume's saved /data does not fit in its disk limit or is malformed; it runs without /data" "$LOG" \
+  || { echo "FAIL  reload: the core did not say that the saved /data does not fit the disk limit"; exit 1; }
+grep -aq "hostile fsync: /data/fill0 held None at the start" "$LOG" || { echo "FAIL  reload: part of a saved /data was mounted under a smaller disk limit"; exit 1; }
 run reload-again "vol=8192 hostile fsync 3145728" "" "hostile fsync: /data/fill0 held Some(1048576) at the start" \
   -drive "file=$tmp/reload.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-device,drive=d0
-echo "ok    reload: a saved /data too large for the share at the next start is left alone (no /data, sync is EIO) and is back when the share can hold it"
+grep -aq "hostile fsync: /data held 3145728 bytes at the start" "$LOG" || { echo "FAIL  reload: the saved /data did not come back whole"; exit 1; }
+echo "ok    reload: a saved /data too large for the share or the disk limit at the next start is left alone (no /data, sync is EIO) and is back, whole, when it fits"
 
 # (Tenant 5: a number no process here has by default. The web server and its
 # netd name no tenant, so they are tenants 0 and 1.)
