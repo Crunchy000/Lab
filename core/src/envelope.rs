@@ -35,6 +35,11 @@
 //!   except to end `t`'s run and start it again (`chunks::release_owner`
 //!   and `claim` for `t` only, both verified to leave every other owner's
 //!   chunks untouched).
+//! * **Logs stay inside the tenant.** The core keeps each process's
+//!   output; LOGS hands process `t`'s to process `c` exactly when
+//!   `may_read_log(c, t)`: `c` is its tenant's control task and `t` is any
+//!   process of the same tenant (`lemma_log_within_tenant`,
+//!   `lemma_other_tenant_logs_unreadable`).
 //! * **Fixed after boot.** The fields are private and every method takes
 //!   `&self`: no call can move a process to another tenant, make it a
 //!   control task, or give it another slot.
@@ -97,6 +102,14 @@ impl Envelopes {
         &&& forall|j: int| 0 <= j < self.len() && j != t ==> #[trigger] self.slot_of(j) != self.slot_of(t)
     }
 
+    /// May process `c` read process `t`'s log?
+    pub open spec fn may_read_log(self, c: int, t: int) -> bool {
+        &&& 0 <= c < self.len()
+        &&& 0 <= t < self.len()
+        &&& self.role_of(c) is Control
+        &&& self.tenant_of(t) == self.tenant_of(c)
+    }
+
     /// The table, from boot: process `k` is `tenant[k]`'s, in role `role[k]`,
     /// running from slot `slot[k]`. `None` if the lengths differ.
     pub fn new(tenant: Vec<u8>, role: Vec<Role>, slot: Vec<Option<u8>>) -> (r: Option<Envelopes>)
@@ -144,6 +157,17 @@ impl Envelopes {
             r matches Some(x) ==> x == self.tenant_of(p as int),
     {
         if p < self.tenant.len() { Some(self.tenant[p]) } else { None }
+    }
+
+    /// The gate for LOGS: exactly `may_read_log`.
+    pub fn may_read_log_exec(&self, c: usize, t: usize) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.may_read_log(c as int, t as int),
+    {
+        let n = self.tenant.len();
+        c < n && t < n && matches!(self.role[c], Role::Control) && self.tenant[c] == self.tenant[t]
     }
 
     /// The gate for LOAD: exactly `may_load`.
@@ -205,6 +229,27 @@ pub proof fn lemma_slot_exclusive(e: Envelopes, c: int, t: int, j: int)
         j != t,
     ensures
         e.slot_of(j) != e.slot_of(t),
+{
+}
+
+/// A log read never leaves the caller's tenant, and only a control task reads.
+pub proof fn lemma_log_within_tenant(e: Envelopes, c: int, t: int)
+    requires
+        e.may_read_log(c, t),
+    ensures
+        e.tenant_of(t) == e.tenant_of(c),
+        e.role_of(c) is Control,
+{
+}
+
+/// No process, of any role, reads another tenant's logs.
+pub proof fn lemma_other_tenant_logs_unreadable(e: Envelopes, c: int, t: int)
+    requires
+        0 <= c < e.len(),
+        0 <= t < e.len(),
+        e.tenant_of(c) != e.tenant_of(t),
+    ensures
+        !e.may_read_log(c, t),
 {
 }
 

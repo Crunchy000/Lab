@@ -119,6 +119,21 @@ pub fn update(key: &mut SigningKey, version: u64, target: u32, payload: &[u8]) -
     b
 }
 
+/// A tenant's signed request for a process's log (guest/linux/control):
+/// the control task's one-time `nonce`, the process, and the byte to start
+/// from. Its own magic, so it is never an update or a bundle.
+pub fn log_request(key: &mut SigningKey, nonce: &[u8; 16], target: u32, cursor: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"LABLOG01");
+    b.extend_from_slice(nonce);
+    b.extend_from_slice(&target.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&cursor.to_le_bytes());
+    let sig = sign_msg(key, &b);
+    b.extend_from_slice(&sig);
+    b
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("bundle: {msg}");
     exit(2)
@@ -190,7 +205,21 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N]"),
+        Some("logreq") if a.len() == 6 => {
+            let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
+            let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
+            let nonce: [u8; 16] = (0..16)
+                .map(|i| a[2].get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                .collect::<Option<Vec<u8>>>()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_else(|| die("the nonce is 32 hex digits"));
+            let target = a[3].parse().unwrap_or_else(|_| die("bad target"));
+            let cursor = a[4].parse().unwrap_or_else(|_| die("bad cursor"));
+            let b = log_request(&mut key, &nonce, target, cursor);
+            save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
+            fs::write(&a[5], b).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT"),
     }
 }
 

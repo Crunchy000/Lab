@@ -549,6 +549,12 @@ MUTANTS = [
      "            if j != t && self.slot[j] == s {", "            if j != t && self.slot[j] == s && false {"),
     ("envelope.rs", "the gate's spec forgets the tenant",
      "        &&& self.tenant_of(c) == self.tenant_of(t)\n", ""),
+    ("envelope.rs", "LOGS: a control task may read another tenant's log",
+     "matches!(self.role[c], Role::Control) && self.tenant[c] == self.tenant[t]", "matches!(self.role[c], Role::Control)"),
+    ("envelope.rs", "LOGS: any process may read its tenant's logs, not only the control task",
+     "c < n && t < n && matches!(self.role[c], Role::Control) &&", "c < n && t < n &&"),
+    ("envelope.rs", "LOGS: the gate's spec forgets the tenant",
+     "        &&& self.tenant_of(t) == self.tenant_of(c)\n", ""),
     # ---- ELF check: what LOAD reads from a tenant's image
     ("elf.rs", "segment file range not checked against the image (reads past it)",
      "if off > n as u64 || filesz > n as u64 - off {", "if off > n as u64 {"),

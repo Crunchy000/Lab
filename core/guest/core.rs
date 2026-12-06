@@ -1033,6 +1033,54 @@ mod nr {
     /// LOAD(target, image, len), Linux ABI (`svc #0`): a control task puts
     /// a new program into one of its own tenant's processes.
     pub const LOAD: u64 = 0x1200;
+    /// LOGS(target, buf, len, cursor), Linux ABI: a control task reads one
+    /// of its own tenant's processes' logs (`Core::logs`).
+    pub const LOGS: u64 = 0x1201;
+}
+
+/// The bytes of log the core keeps per process.
+const LOG_BYTES: usize = 32 * 1024;
+
+/// A process's log: the last `LOG_BYTES` of what it wrote to stdout and
+/// stderr, and the core's lines about it (each restart and why). `total`
+/// counts every byte ever written, so a reader's cursor names a byte for
+/// good: what has scrolled out is skipped, never repeated. It survives the
+/// process's restarts (that is when it is most wanted).
+struct Log {
+    buf: [u8; LOG_BYTES],
+    total: u64,
+}
+
+/// The logs, by process. Written and read only under the lock (`BKL`): from
+/// the write calls, from restarts and from LOGS.
+static mut LOGS: [Log; MAX_PROCS] = [const { Log { buf: [0; LOG_BYTES], total: 0 } }; MAX_PROCS];
+
+/// Append `b` to process `k`'s log. Only under the lock.
+pub fn proc_log(k: usize, b: &[u8]) {
+    let Some(l) = (unsafe { (*core::ptr::addr_of_mut!(LOGS)).get_mut(k) }) else { return };
+    for &c in b {
+        if let Some(d) = l.buf.get_mut((l.total % LOG_BYTES as u64) as usize) {
+            *d = c;
+        }
+        l.total = l.total.wrapping_add(1);
+    }
+}
+
+/// Up to `max` bytes of process `k`'s log from byte `cursor` (or from the
+/// oldest byte still kept, if that is later): where they start, and them.
+/// Only under the lock.
+fn log_read(k: usize, cursor: u64, max: usize) -> (u64, Vec<u8>) {
+    let Some(l) = (unsafe { (*core::ptr::addr_of!(LOGS)).get(k) }) else { return (cursor, Vec::new()) };
+    let first = l.total.saturating_sub(LOG_BYTES as u64);
+    let start = cursor.max(first).min(l.total);
+    let n = (l.total.saturating_sub(start) as usize).min(max);
+    let mut v = Vec::with_capacity(n);
+    let mut at = start;
+    for _ in 0..n {
+        v.push(l.buf.get((at % LOG_BYTES as u64) as usize).copied().unwrap_or(0));
+        at = at.wrapping_add(1);
+    }
+    (start, v)
 }
 const EFAULT: u64 = u64::MAX;
 
@@ -1388,6 +1436,13 @@ impl Core {
                 wait / 1000
             );
         }
+        proc_log(k, b"[core] ");
+        proc_log(k, why.as_bytes());
+        if wait == 0 {
+            proc_log(k, b"; restarting it\n");
+        } else {
+            proc_log(k, format!("; crash loop: restarting it in {} ms\n", wait / 1000).as_bytes());
+        }
         // The text is the core's, not the container's: keep it out of the
         // container's arena, which is reset for the next run.
         let prev = rt::op_begin(rt::CORE);
@@ -1635,6 +1690,7 @@ impl Core {
             }
             98 => self.futex(i, c, k, a),
             nr::LOAD => self.load(k as usize, a),
+            nr::LOGS => self.logs(k as usize, a),
             101 => self.sleep(i, c, a[0], false),
             115 => self.sleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
             _ => return None,
@@ -1747,6 +1803,38 @@ impl Core {
     /// the verified chunk table, as on every restart), its ports and its
     /// heap share. A restart after a crash reloads the new image too.
     /// Returns 0, or -EPERM, -EFAULT, -E2BIG, -ENOEXEC.
+    /// LOGS(target, buf, len, cursor) from process `k`: copy process
+    /// `target`'s log from byte `cursor` into `buf`, as an 8-byte
+    /// little-endian start (the cursor of the first byte given: later than
+    /// asked if those bytes have scrolled out) and then up to `len - 8`
+    /// bytes. Returns how many bytes it wrote, 8 when there is nothing new.
+    /// Only for the caller's tenant's control task, and only for that
+    /// tenant's processes (verified gate, `may_read_log_exec`).
+    fn logs(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        let (t, buf, len, cursor) = (a[0], a[1], a[2], a[3]);
+        let tgt = if t < MAX_PROCS as u64 { t as usize } else { usize::MAX };
+        if !self.env.may_read_log_exec(k, tgt) {
+            println!("core: process {k} may not read process {t}'s log: refused (verified gate: only its tenant's control task, only that tenant's processes)");
+            return err(EPERM);
+        }
+        if len < 8 {
+            return err(linux::EINVAL);
+        }
+        if !user_can(buf, len, true) {
+            return err(linux::EFAULT);
+        }
+        let max = (len.saturating_sub(8)).min(LOG_BYTES as u64) as usize;
+        let (start, bytes) = log_read(tgt, cursor, max);
+        let mut out = Vec::with_capacity(bytes.len().saturating_add(8));
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&bytes);
+        if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(out.len() as u64)
+    }
+
     fn load(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         const E2BIG: i64 = 7;
@@ -1797,6 +1885,10 @@ impl Core {
         p.run_start = 0;
         println!("ok    control: process {k} (tenant {tenant}'s control task) loaded a {n}-byte program into process {tgt}; it restarts with it, in the envelope boot gave it");
         if quiet {
+            // (Otherwise `restart` logs why, when its last thread is off.)
+            proc_log(tgt, b"[core] ");
+            proc_log(tgt, why.as_bytes());
+            proc_log(tgt, b"\n");
             // Nothing of it is on a core (it was waiting or sleeping, exited,
             // waits for a connection or for its heap): drop what it holds
             // and load it afresh, as a restart does.

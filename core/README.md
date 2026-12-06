@@ -48,7 +48,7 @@ only read the other side's half:
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
 | `src/bundle.rs` | ~260 | **Verified** signed task bundles: admitted exactly when signed by the pinned release key over every signed byte and inside the core's limits; never reads outside the bytes |
 | `src/lms.rs`, `src/sha256.rs` | ~450, ~240 | **Verified total** post-quantum signature check, HSS/LMS (RFC 8554) over SHA-256: no out-of-bounds read, overflow, panic or unbounded loop for any key or signature; correctness tested against the RFC's vectors |
-| `src/envelope.rs` | ~240 | **Verified** tenant envelopes: the LOAD gate lets only a tenant's control task load, only into that tenant's own workloads, only into an image slot no other process uses; fixed at boot |
+| `src/envelope.rs` | ~240 | **Verified** tenant envelopes: the LOAD gate lets only a tenant's control task load, only into that tenant's own workloads, only into an image slot no other process uses; the LOGS gate lets only that control task read logs, only its own tenant's; fixed at boot |
 | `src/elf.rs` | ~230 | **Verified** ELF check, at boot and for LOAD: never reads outside the image, every segment inside the bytes and the app window, no write+execute segment, entry in the window |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
@@ -59,7 +59,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~170 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model |
-| `tests/mutants.py` | | Plants 253 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 256 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -128,11 +128,11 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 698  errors: 0`.
+Result: `verified: 701  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 253 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 256 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -1000,6 +1000,33 @@ The image then goes into the target's slot and the target restarts from it
 with the same envelope it booted with: its region, its ports (a signed
 manifest's stay), its heap share. A later crash reloads the new program.
 Creating tenants and changing envelopes stays at boot (signed bundles, above).
+
+### Per-tenant logs
+
+Everything a process writes to stdout and stderr still goes to the machine's
+console, and the core now also keeps the last 32 KiB of it per process, with
+its own lines about that process (`[core] data abort at ...; restarting it`).
+The log survives the process's restarts, which is when it is wanted.
+
+A tenant reads its logs through its control task. The core offers the task a
+second call, **LOGS** (`0x1201`: target process, buffer, length, cursor), and
+the verified gate (`envelope::may_read_log_exec`) answers yes exactly when
+the caller is its tenant's control task and the target is a process of the
+same tenant; so no process reads another tenant's output
+(`lemma_other_tenant_logs_unreadable`). A cursor counts bytes since boot:
+ask again from the one returned and you get only what is new, and what has
+scrolled out is skipped, never repeated.
+
+On the wire, a connection to the control task that starts `LOG?` gets a
+fresh 16-byte nonce; the client answers with a request signed by the
+tenant's key over that nonce (`bundle logreq KEY NONCE TARGET CURSOR OUT`),
+so only the tenant reads its logs and a captured request cannot be replayed.
+`control.sh` reads a workload's log across an update, then only the new
+part, and checks that another tenant's process (refused by the core),
+another key and a replayed request (refused by the task) give nothing.
+
+**Not done.** Logs are in memory only (lost at power-off) and not
+timestamped line by line; there is no streaming, a client polls.
 
 The channel is a first step in place of gRPC: one TCP connection per
 update, a 4-byte length and a signed update (`LABUPD01`, version, target,

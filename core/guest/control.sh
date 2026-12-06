@@ -20,6 +20,12 @@
 #   * a correctly signed image with a segment outside the window: the core
 #     refuses it (ENOEXEC)
 #   * an older version (rollback): refused by the control task
+#
+# And logs: a request signed by the tenant's key over the control task's
+# nonce reads workload a's log (its v1 and v2 output and the core's line
+# about the new program), then only what is new; another tenant's process
+# is refused by the core (verified gate), another key and a replayed
+# request by the control task.
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp="$(mktemp -d)"
@@ -78,9 +84,9 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt -cpu cortex-a57 -m 51
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; [ -n "${SHOW_LOG:-}" ] && cat "$log"; rm -rf "$tmp"' EXIT
 
-python3 - "$port" "$tmp" "$log" <<'PY'
-import socket, struct, sys, time
-port, d, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+python3 - "$port" "$tmp" "$log" "$tool" <<'PY'
+import socket, struct, subprocess, sys, time
+port, d, log, tool = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 
 def serial():
     try:
@@ -159,5 +165,59 @@ assert ticks("job v2 (a): tick") > a2 and ticks("job v1 (b): tick") > b2, "a wor
 assert "job v2 (b)" not in serial() and "job v1 (a): tick" not in serial()[serial().index("loaded a "):]
 assert "FAIL" not in serial(), "the core reported a failure"
 print("ok    after every refusal: a still runs v2, b still runs v1, the core reported nothing wrong")
+
+def recv_all(s):
+    out = b""
+    while True:
+        c = s.recv(65536)
+        if not c: return out
+        out += c
+
+def log_req(target, cursor, key="tenant.key", replay=None):
+    """Ask for process target's log; returns (answer line, text, the request sent)."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=30)
+    s.sendall(b"LOG?")
+    nonce = b""
+    while len(nonce) < 16:
+        c = s.recv(16 - len(nonce))
+        if not c: raise SystemExit("FAIL  no nonce")
+        nonce += c
+    if replay is None:
+        subprocess.run([tool, "logreq", f"{d}/{key}", nonce.hex(), str(target), str(cursor), f"{d}/req"], check=True)
+        req = open(f"{d}/req", "rb").read()
+    else:
+        req = replay
+    s.sendall(struct.pack("<I", len(req)) + req)
+    s.shutdown(socket.SHUT_WR)
+    out = recv_all(s)
+    s.close()
+    head, _, text = out.partition(b"\n")
+    return head.decode(), text.decode("utf-8", "replace"), req
+
+def need(cond, what, extra=""):
+    if not cond:
+        print(serial()[-3000:]); print(extra[-2000:]); raise SystemExit(f"FAIL  {what}")
+    print(f"ok    {what}")
+
+head, text, req = log_req(1, 0)
+need(head.startswith("ok 0 "), f"tenant-signed log request for its workload a: {head}", text)
+need("job v1 (a): tick 1" in text and "job v2 (a): tick" in text, "a's log holds its v1 and v2 output", text)
+need("[core] got a new program" in text, "and the core's line about its new program", text)
+need("(b)" not in text, "and nothing of b's", text)
+nxt = int(head.split()[2])
+time.sleep(2.5)
+head2, text2, _ = log_req(1, nxt)
+need(head2.startswith(f"ok {nxt} ") and "job v2 (a): tick" in text2 and "job v1" not in text2,
+     f"from the cursor it gave, only what is new: {head2}", text2)
+head, text, _ = log_req(0, 0)
+need(head.startswith("ok ") and "control: listening on port 7000" in text, "the control task's own log", text)
+head, _, _ = log_req(2, 0)
+need(head == "refused by the core: errno 1", f"another tenant's process: {head}")
+wait_for("core: process 0 may not read process 2's log")
+head, _, _ = log_req(1, 0, key="other.key")
+need(head == "refused: bad signature", f"signed by another key: {head}")
+head, _, _ = log_req(1, 0, replay=req)
+need(head == "refused: malformed or stale", f"a replayed request: {head}")
+assert "FAIL" not in serial(), "the core reported a failure"
 PY
 echo "ok    per-tenant control: only the tenant's own key's updates load, and only into that tenant's own processes"
