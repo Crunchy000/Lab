@@ -110,6 +110,7 @@ mod sock;
 mod vfs;
 mod vol;
 mod linux;
+mod vm;
 #[cfg(feature = "fuzz")]
 mod fuzz;
 
@@ -243,6 +244,7 @@ extern "C" {
 }
 
 core::arch::global_asm!(include_str!("asm/el0.S"));
+core::arch::global_asm!(include_str!("asm/vcpu.S"));
 
 /// An exception taken from the core itself (EL1): a bug in the core, not
 /// something an app or a device can cause (the panic audit shows the core
@@ -570,8 +572,12 @@ fn fatal(why: &str) -> ! {
 
 // ------------------------------------------------- watchdog (GICv2/v3) --
 
-/// The tick: the EL1 virtual timer (`arch::vtimer_start`).
-const VTIMER_IRQ: usize = 27;
+/// The tick (`arch::vtimer_start`): PPI 27 at EL1, 26 at EL2.
+fn tick_irq() -> usize {
+    arch::tick_irq()
+}
+/// At EL2, a guest's virtual timer: it ends the guest's run (`vm.rs`).
+const GUEST_VTIMER_IRQ: usize = 27;
 /// The EL1 physical timer: the short nap of an idle core.
 const NAP_IRQ: usize = 30;
 /// Software interrupt one core sends another to end its nap early.
@@ -615,15 +621,20 @@ fn watchdog_init() {
 /// This core's side of the GIC: PPI enables and priorities are banked per
 /// core, as are the CPU interface and the virtual timer.
 fn gic_cpu_init() {
-    // Enable the tick (PPI 27), the nap timer (PPI 30) and the wake SGI.
-    gic::cpu_init(arch::core_id(), &[VTIMER_IRQ, NAP_IRQ, WAKE_SGI]);
+    // Enable the tick, the nap timer (PPI 30) and the wake SGI; at EL2
+    // also the guests' virtual timer.
+    if arch::at_el2() {
+        gic::cpu_init(arch::core_id(), &[tick_irq(), NAP_IRQ, WAKE_SGI, GUEST_VTIMER_IRQ]);
+    } else {
+        gic::cpu_init(arch::core_id(), &[tick_irq(), NAP_IRQ, WAKE_SGI]);
+    }
     tick_arm();
 }
 
 fn irq_ack() {
     let iar = gic::ack();
     match gic::intid(iar) {
-        VTIMER_IRQ => tick_arm(),
+        i if i == tick_irq() => tick_arm(),
         NAP_IRQ => nap_stop(),
         1020..=1023 => return, // spurious
         _ => {}
@@ -1086,8 +1097,8 @@ fn tenant_mib(sizes: &[u64], t: u8) -> u64 {
 /// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 8) };
-    img.starts_with(b"\x7fELF\x02") || img == bundle::MAGIC
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, 64) };
+    img.starts_with(b"\x7fELF\x02") || img.get(..8) == Some(&bundle::MAGIC[..]) || vm::is_linux_image(img)
 }
 
 fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
@@ -1099,6 +1110,15 @@ fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
     let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, slot_size(k)) };
     let bad = |what: &str| format!("process {k}: {what}");
+    // A VM's Linux kernel: copied whole into the guest's RAM at each start
+    // (`vm::load`), nothing to parse here.
+    if cmd_word(k, "vm=").is_some() {
+        if !vm::is_linux_image(slot) {
+            return Err(bad("vm= but its slot holds no arm64 Linux Image"));
+        }
+        vm::mark(k, true).map_err(|why| bad(why))?;
+        return Ok(Image { img: slot, entry: vm::RAM_IPA, phdr: 0, phent: 0, phnum: 0, image_end: mmu::APP_START, segs: Vec::new(), grant: None, want: Vec::new() });
+    }
     // A signed bundle: the verified check (`bundle::admit`) decides, and
     // only the payload it vouches for is parsed as the ELF.
     let (img, grant) = if slot.starts_with(&bundle::MAGIC) {
@@ -1193,7 +1213,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1221,6 +1241,17 @@ const _: () = assert!(
 );
 
 fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
+    if vm::is_vm(k) {
+        // Its whole window is its RAM, open read-write (`open_window`).
+        let pm = pm_of(k)?;
+        let ram = pm.n_pages().saturating_mul(4096);
+        let (first, _) = units(k);
+        let pa = mmu::APP_PHYS0.wrapping_add(first.wrapping_mul(mmu::APP_SIZE));
+        let c = vm::load(k, im.img, mmu::APP_START, pa, ram)?;
+        let (args, ports, outs, conns) = cmdline(k);
+        let proc = linux::Proc::new(mmu::APP_START, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+        return Some((c, proc));
+    }
     // The window is open read-write here (`open_window`): place the segments.
     for s in &im.segs {
         let bytes = im.img.get(s.off..s.off.checked_add(s.filesz)?)?;
@@ -3270,7 +3301,11 @@ extern "C" fn guest_main() -> ! {
             fatal("a process's start does not fit its share of the heap");
         }
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
-        println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
+        if vm::is_vm(k) {
+            println!("ok    process {k} is a VM: its kernel runs at EL1 under stage-2 translation onto its own memory units, entry IPA {:#x}", c.elr);
+        } else {
+            println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
+        }
         let is_netd = proc.is_netd;
         core.procs.push(Process {
             image,
@@ -3478,7 +3513,7 @@ fn irq_drain() {
             return; // spurious: nothing pending
         }
         match id {
-            VTIMER_IRQ => tick_arm(),
+            i if i == tick_irq() => tick_arm(),
             NAP_IRQ => nap_stop(),
             _ => {}
         }
@@ -3742,7 +3777,7 @@ fn run(c: usize) -> ! {
         if same_turn != Some(i) {
             turn_start(now);
         }
-        let esr = unsafe { run_user(ctx(i)) };
+        let esr = if vm::is_vm(k) { vm::run(k, ctx(i)) } else { unsafe { run_user(ctx(i)) } };
         if esr == IRQ {
             irq_ack();
         }
@@ -3769,7 +3804,8 @@ fn run(c: usize) -> ! {
         s.cpu_charge(k, ran, now);
         if esr == IRQ {
             cur = after; // preemption: round robin
-            if cpu_us > WATCHDOG_US {
+            // A vCPU makes no system calls: it is never hung by this measure.
+            if cpu_us > WATCHDOG_US && !vm::is_vm(k) {
                 drop(s);
                 if let Some(mut g) = shared() {
                     g.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));
