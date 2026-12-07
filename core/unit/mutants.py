@@ -13,13 +13,16 @@ and only these tests stand between them and the core. So are bugs in
 verified code that break a promise no spec states (UNSTATED): the proofs
 pass with them.
 
-usage: unit/mutants.py [-j N] [--all] [--list] [FILE.rs ...]
+usage: unit/mutants.py [-j N] [--all] [--list] [--places] [FILE.rs ...]
        PART=2/4 unit/mutants.py   (every fourth bug, from the second)
 
   FILE.rs   only the bugs planted in these files (default: every module that
             has unit tests, unit/src/tests/<module>.rs)
   --all     also the modules that have no unit tests yet (their bugs survive)
   --list    show how many bugs each file has and whether it has unit tests
+  --places  only check that the text each bug replaces is in the source
+            exactly once (no build, no tests: it runs on every pull request,
+            so a change that moves a bug's line updates the bug with it)
   -j N      plant N bugs at a time (default: half the processors)
 
 A bug is `killed` when a test fails (or never ends, or takes memory without
@@ -64,7 +67,8 @@ TRUSTED = [
     ("hw.rs", "trusted: NVMe tail doorbell written before the entry is visible",
      "        // The entry must be visible before the doorbell (NVMe §4.1).\n        bus.wmb();\n", ""),
     ("hw.rs", "trusted: NVMe completion phase tag not flipped when the queue wraps",
-     "            self.head = 0;\n            self.phase = !self.phase;", "            self.head = 0;"),
+     "        let (dw0, dw2, dw3) = (w(0), w(8), w(12));\n        let h = self.head.wrapping_add(1);\n        if h >= self.size {\n            self.head = 0;\n            self.phase = !self.phase;",
+     "        let (dw0, dw2, dw3) = (w(0), w(8), w(12));\n        let h = self.head.wrapping_add(1);\n        if h >= self.size {\n            self.head = 0;"),
     ("hw.rs", "trusted: NVMe completion queue head doorbell never written",
      "        bus.w32(self.cq_db, self.head as u32);\n", ""),
     ("hw.rs", "trusted: NVMe command identifier not set to the entry's slot",
@@ -328,7 +332,7 @@ GLUE = [
     ("guest/vol.rs", "glue: the half claiming the older copy is tried first",
      "if seq_of(&found[1]) > seq_of(&found[0]) { [1, 0] } else { [0, 1] }", "if seq_of(&found[1]) > seq_of(&found[0]) { [0, 1] } else { [1, 0] }"),
     ("guest/vol.rs", "glue: a request the disk failed counts as done",
-     "return matches!(status, Status::Ok).then_some(out);", "return Some(out);"),
+     "return ok.then_some(out);", "return Some(out);"),
     ("guest/vol.rs", "glue: a request not finished at once is given up",
      "if arch::now_us().saturating_sub(start) > TIMEOUT_US {", "if true {"),
     ("guest/vol.rs", "glue: a volume that cannot be read loads as a new one",
@@ -368,13 +372,13 @@ GLUE = [
     ("guest/phy.rs", "glue: half the receive buffers are posted",
      "for _ in 0..NET_QSIZE {", "for _ in 0..NET_QSIZE / 2 {"),
     ("guest/phy.rs", "glue: a receive buffer is not given back",
-     "                    let _ = self.dev.rx_post(&mut self.bus, buf);\n                    self.stats.rx_frames", "                    self.stats.rx_frames"),
+     "                    self.rx_post(buf);\n                    self.stats.rx_frames", "                    self.stats.rx_frames"),
     ("guest/phy.rs", "glue: a frame is read with the header before it",
-     "buf.read_range(&mut self.bus, NET_HDR, len)", "buf.read_range(&mut self.bus, 0, len)"),
+     "buf.read_range(&mut self.bus, hdr, len)", "buf.read_range(&mut self.bus, 0, len)"),
     ("guest/phy.rs", "glue: a buffer with a made-up length is not posted again",
-     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    let _ = self.dev.rx_post(&mut self.bus, buf);", "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);"),
+     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    self.rx_post(buf);", "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);"),
     ("guest/phy.rs", "glue: a made-up length is not counted",
-     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    let _ = self.dev.rx_post(&mut self.bus, buf);", "                    let _ = self.dev.rx_post(&mut self.bus, buf);"),
+     "                    self.stats.device_faults = self.stats.device_faults.wrapping_add(1);\n                    self.rx_post(buf);", "                    self.rx_post(buf);"),
     ("guest/phy.rs", "glue: a fenced-off receive queue is not said",
      "                    crate::println!(\"net: device misbehaved, receive queue fenced off\");\n", ""),
     ("guest/phy.rs", "glue: frames received are not counted",
@@ -382,21 +386,21 @@ GLUE = [
     ("guest/phy.rs", "glue: frames sent are not counted",
      "                self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);\n", ""),
     ("guest/phy.rs", "glue: a sent buffer is never taken back",
-     "        while let Some(b) = self.dev.tx_poll(&mut self.bus) {\n            self.tx_free.push(b);\n        }", "        while let Some(_b) = self.dev.tx_poll(&mut self.bus) {}"),
+     "            let Some(b) = b else { break };\n            self.tx_free.push(b);", "            let Some(_b) = b else { break };"),
     ("guest/phy.rs", "glue: a refused frame's buffer is lost",
      "            Err(b) => {\n                self.tx_free.push(b);\n                false", "            Err(_b) => {\n                false"),
     ("guest/phy.rs", "glue: a frame is written over the header",
-     "buf.write_at(&mut self.bus, NET_HDR, frame);", "buf.write_at(&mut self.bus, 0, frame);"),
+     "buf.write_at(&mut self.bus, hdr, frame);", "buf.write_at(&mut self.bus, 0, frame);"),
     ("guest/phy.rs", "glue: the device is told the longest frame, not this one",
-     "self.dev.tx_send(&mut self.bus, buf, frame.len() as u32)", "self.dev.tx_send(&mut self.bus, buf, FRAME_MAX)"),
+     "Card::Virtio(d) => d.tx_send(&mut self.bus, buf, frame.len() as u32),", "Card::Virtio(d) => d.tx_send(&mut self.bus, buf, FRAME_MAX),"),
     ("guest/phy.rs", "glue: interrupts are asked for on a fenced-off receive queue",
      "if !self.broken || !on {", "if true {"),
     ("guest/phy.rs", "glue: a fenced-off receive queue cannot stop asking for interrupts",
      "if !self.broken || !on {", "if !self.broken {"),
     ("guest/phy.rs", "glue: an interrupt is never acknowledged",
-     "        self.dev.ack_interrupts(&mut self.bus);\n", ""),
+     "            d.ack_interrupts(&mut self.bus);\n", ""),
     ("guest/phy.rs", "glue: the interrupt line is the next slot's",
-     "        self.dev.interrupt_id()\n", "        self.dev.interrupt_id() + 1\n"),
+     "            Card::Virtio(d) => d.interrupt_id(),\n", "            Card::Virtio(d) => d.interrupt_id() + 1,\n"),
     # ---- guest/vfs.rs: the file system view
     ("guest/vfs.rs", "glue: every tenant sees every secret",
      "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if false {"),
@@ -586,9 +590,19 @@ def main():
     ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--places", action="store_true")
     a = ap.parse_args()
 
     mutants = planted()
+    if a.places:
+        bad = 0
+        for fname, what, old, _ in mutants:
+            n = source(CORE, fname).read_text().count(old)
+            if n != 1:
+                bad += 1
+                print(f"FAIL  {fname}: the text this bug replaces is there {n} times, not once; update the bug: {what}")
+        print(f"{len(mutants)} planted bugs, {f'{bad} without their place in the source' if bad else 'each with its place in the source'}")
+        return 1 if bad else 0
     files = sorted({m[0] for m in mutants})
     if a.list:
         for f in files:

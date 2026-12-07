@@ -39,6 +39,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unit tests
         run: cargo test --lib
+      - name: Every planted bug still has its place in the source (the bugs themselves run nightly)
+        run: python3 mutants.py --places
 
   coverage:
     # Lines of core/src, and of the guest glue built there, that the host
