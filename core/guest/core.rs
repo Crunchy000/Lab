@@ -61,6 +61,8 @@ pub mod hw;
 pub mod mmu;
 #[path = "../src/stage2.rs"]
 pub mod stage2;
+#[path = "../src/vdev.rs"]
+pub mod vdev;
 #[path = "../src/net.rs"]
 pub mod net;
 #[path = "../src/nvme.rs"]
