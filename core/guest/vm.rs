@@ -44,7 +44,7 @@
 use crate::{arch, gic, mmu, Ctx, IRQ, MAX_PROCS};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 macro_rules! rd {
     ($r:literal) => {{
@@ -71,7 +71,14 @@ const DTB_MAX: usize = 0x1_0000;
 const GICD: u64 = 0x0800_0000;
 const GICD_LEN: u64 = 0x1_0000;
 const GICR: u64 = 0x080a_0000;
-const GICR_LEN: u64 = 0x2_0000;
+/// One redistributor frame (RD and SGI pages) per vCPU, `MAX_VCPUS` of
+/// them trapped; the device tree lists the guest's own.
+const GICR_FRAME: u64 = 0x2_0000;
+const GICR_LEN: u64 = GICR_FRAME * MAX_VCPUS as u64;
+/// vCPUs a VM may have (`vcpus=`, default 1).
+pub const MAX_VCPUS: usize = 4;
+/// A vCPU slot with no thread: off.
+const NONE: usize = usize::MAX;
 const UART: u64 = 0x0900_0000;
 const UART_LEN: u64 = 0x1000;
 /// The guest's virtio-mmio devices: the console, the disk and the network
@@ -87,6 +94,14 @@ const VTIMER: u32 = 27;
 /// Process `k` is a VM (set once at boot, from its command line).
 static IS_VM: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
 static VCPU: [AtomicPtr<Vcpu>; MAX_PROCS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_PROCS];
+/// Each VM's lock: its devices, its virtual GIC and which threads are its
+/// vCPUs (`Vcpu`) are changed only under it. Order: a VM's lock, then
+/// `BKL` (its disk and network card) or `SCHED` (starting and kicking
+/// vCPUs); nothing takes it while holding either.
+static LOCK: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+/// Each VM's vCPUs' own state (`Cpu`), touched only by the thread that is
+/// that vCPU, but for its `sgi_in`.
+static CPUS: [[AtomicPtr<Cpu>; MAX_VCPUS]; MAX_PROCS] = [const { [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_VCPUS] }; MAX_PROCS];
 
 pub fn is_vm(k: usize) -> bool {
     IS_VM.get(k).is_some_and(|v| v.load(Ordering::Relaxed))
@@ -121,7 +136,8 @@ struct Table([u64; 512]);
 /// `save_el1` and `load_el1` move them.
 const N_EL1: usize = 21;
 
-struct Vcpu {
+/// One vCPU's own state while it is not running: its thread's, alone.
+struct Cpu {
     el1: [u64; N_EL1],
     lr: [u64; 4],
     vmcr: u64,
@@ -133,8 +149,44 @@ struct Vcpu {
     tctl: u64,
     tctl_hw: u64,
     tcval: u64,
-    /// Interrupts (INTID < 96) waiting for a list register.
-    pend: u128,
+    /// SGIs and PPIs waiting for a list register.
+    pend: u32,
+    /// SGIs other vCPUs sent it, taken into `pend` at its next entry.
+    sgi_in: AtomicU32,
+}
+
+impl Cpu {
+    const fn new() -> Cpu {
+        Cpu { el1: [0; N_EL1], lr: [0; 4], vmcr: 0, ap0: 0, ap1: 0, tctl: 0, tctl_hw: 0, tcval: 0, pend: 0, sgi_in: AtomicU32::new(0) }
+    }
+
+    /// As at reset: MMU and caches off, nothing pending.
+    fn reset(&mut self) {
+        *self = Cpu::new();
+        self.el1[0] = 0x30d0_0800; // SCTLR_EL1: RES1 bits, MMU and caches off
+    }
+}
+
+/// Process `k`'s vCPU `n`, if it was made.
+fn cpu(k: usize, n: usize) -> Option<&'static mut Cpu> {
+    let p = CPUS.get(k)?.get(n)?.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *p })
+    }
+}
+
+/// A VM: what its vCPUs share. Reached through `lock` while it runs.
+struct Vcpu {
+    /// SPIs (INTID 32 + bit) waiting for vCPU 0, which takes them all.
+    spi: u64,
+    /// Each vCPU's redistributor: its SGIs' and PPIs' enables, groups and
+    /// priorities (bank 0 of a `VGic`).
+    rd: [VGic; MAX_VCPUS],
+    /// How many vCPUs, and the thread that is each (`NONE`: off).
+    ncpu: usize,
+    thread: [usize; MAX_VCPUS],
     /// The guest's RAM, as the core reaches it (through the process's
     /// window): how many bytes.
     ram: u64,
@@ -169,15 +221,10 @@ fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
         return Some(v);
     }
     let v = Box::new(Vcpu {
-        el1: [0; N_EL1],
-        lr: [0; 4],
-        vmcr: 0,
-        ap0: 0,
-        ap1: 0,
-        tctl: 0,
-        tctl_hw: 0,
-        tcval: 0,
-        pend: 0,
+        spi: 0,
+        rd: [const { VGic::new() }; MAX_VCPUS],
+        ncpu: 1,
+        thread: [NONE; MAX_VCPUS],
         ram: 0,
         console: Virtio::new(DEV_CONSOLE),
         blk: None,
@@ -193,6 +240,44 @@ fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
     let p = Box::into_raw(v);
     VCPU.get(k)?.store(p, Ordering::Release);
     Some(unsafe { &mut *p })
+}
+
+/// VM `k`, under its lock (released when the guard goes).
+struct Locked(&'static mut Vcpu, usize);
+
+impl core::ops::Deref for Locked {
+    type Target = Vcpu;
+    fn deref(&self) -> &Vcpu {
+        self.0
+    }
+}
+
+impl core::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut Vcpu {
+        self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        if let Some(l) = LOCK.get(self.1) {
+            l.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn lock(k: usize) -> Option<Locked> {
+    let l = LOCK.get(k)?;
+    while l.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    match vcpu(k) {
+        Some(v) => Some(Locked(v, k)),
+        None => {
+            l.store(false, Ordering::Release);
+            None
+        }
+    }
 }
 
 // -------------------------------------------------------------- start ---
@@ -219,23 +304,28 @@ pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx>
     let dst = unsafe { core::slice::from_raw_parts_mut(window.wrapping_add(KERNEL_OFF) as *mut u8, size as usize) };
     copy(dst, img.get(..size as usize)?);
     let dtb = unsafe { core::slice::from_raw_parts_mut(window.wrapping_add(DTB_OFF) as *mut u8, DTB_MAX) };
-    let n = device_tree(k, dtb, ram)?;
+    let ncpu = crate::cmd_word(k, "vcpus=").and_then(|w| w.parse::<usize>().ok()).unwrap_or(1).clamp(1, MAX_VCPUS);
+    let n = device_tree(k, dtb, ram, ncpu)?;
     // The guest starts with its MMU and caches off: what was written here
     // through the core's caches must be in memory (the point of coherency).
     clean_to_poc(window.wrapping_add(DTB_OFF), n as u64);
     clean_to_poc(window.wrapping_add(KERNEL_OFF), size);
 
+    // Every vCPU's state, made on the first start (charged to its heap
+    // share) and reset on each; vCPU 0 starts, the others wait for CPU_ON.
+    for n in 0..ncpu {
+        let slot = CPUS.get(k)?.get(n)?;
+        if slot.load(Ordering::Acquire).is_null() {
+            slot.store(Box::into_raw(Box::new(Cpu::new())), Ordering::Release);
+        }
+        cpu(k, n)?.reset();
+    }
+    // Its threads of any last run are gone: nothing else touches it now.
     let v = new_vcpu(k)?;
-    v.el1 = [0; N_EL1];
-    v.el1[0] = 0x30d0_0800; // SCTLR_EL1: RES1 bits, MMU and caches off
-    v.lr = [0; 4];
-    v.vmcr = 0;
-    v.ap0 = 0;
-    v.ap1 = 0;
-    v.tctl = 0;
-    v.tctl_hw = 0;
-    v.tcval = 0;
-    v.pend = 0;
+    v.spi = 0;
+    v.rd = [const { VGic::new() }; MAX_VCPUS];
+    v.ncpu = ncpu;
+    v.thread = [NONE; MAX_VCPUS];
     v.ram = ram;
     v.console = Virtio::new(DEV_CONSOLE);
     v.blk = crate::vol::raw_sectors(k).map(Virtio::blk);
@@ -320,26 +410,47 @@ const CNTHCTL_GUEST: u64 = 0b11 | 1 << 10;
 /// interrupt that is not the guest's own (`IRQ`: preemption, a device, a
 /// wake), a fault (its ESR, not an SVC: the process is restarted), or
 /// SYSTEM_OFF (an SVC with `exit_group(0)` in its registers).
-pub fn run(k: usize, ctx: &mut Ctx) -> u64 {
-    let Some(v) = vcpu(k) else { return 0 };
+pub fn run(k: usize, i: usize, ctx: &mut Ctx) -> u64 {
+    // Which vCPU thread `i` is: the one recorded for it (CPU_ON records it
+    // under the lock before the thread can run), or vCPU 0 for the VM's
+    // first thread.
+    let (n, vttbr) = {
+        let Some(mut g) = lock(k) else { return 0 };
+        let n = match g.thread.iter().position(|&t| t == i) {
+            Some(n) => n,
+            None if g.thread.first() == Some(&NONE) => {
+                if let Some(t) = g.thread.first_mut() {
+                    *t = i;
+                }
+                0
+            }
+            None => return 0,
+        };
+        (n, vttbr(&g))
+    };
+    let Some(c) = cpu(k, n) else { return 0 };
     loop {
         // Only EL1h, EL1t or EL0t, AArch64: never EL2.
         let mode = ctx.spsr & 0x1f;
         if !matches!(mode, 0x5 | 0x4 | 0x0) {
             return 0;
         }
-        // Frames for the guest's ports: into its receive queue, at most
-        // every millisecond (each takes the core's lock).
-        if v.net.is_some() {
-            let now = arch::now_us();
-            if now.wrapping_sub(v.rx_at) >= 1000 {
-                v.rx_at = now;
-                net_rx(v);
+        {
+            let Some(mut g) = lock(k) else { return 0 };
+            // Frames for the guest's ports: into its receive queue, at most
+            // every millisecond (each takes the core's lock), on vCPU 0.
+            if n == 0 && g.net.is_some() {
+                let now = arch::now_us();
+                if now.wrapping_sub(g.rx_at) >= 1000 {
+                    g.rx_at = now;
+                    net_rx(&mut g);
+                }
             }
+            deliver(&mut g, c, n);
         }
-        let host_tpidr = enter(v);
+        let host_tpidr = enter(c, vttbr, n);
         let esr = unsafe { run_vcpu(ctx as *mut Ctx) };
-        leave(v, host_tpidr);
+        leave(c, host_tpidr);
         if esr == IRQ {
             // The guest's own timer: masked now (`leave`); handed to the
             // guest on the next entry. Anything else is the scheduler's.
@@ -352,35 +463,52 @@ pub fn run(k: usize, ctx: &mut Ctx) -> u64 {
             }
             return IRQ;
         }
+        let Some(mut g) = lock(k) else { return 0 };
+        let mut kick = 0u32; // vCPUs to interrupt, once the lock is dropped
         match esr >> 26 {
             0x16 => {
                 // HVC (ELR is past it already): PSCI.
-                if psci(v, ctx) {
-                    ctx.x[8] = 94; // exit_group
-                    ctx.x[0] = 0;
-                    return 0x15 << 26;
+                match psci(&mut g, k, n, ctx) {
+                    Psci::Go => {}
+                    Psci::SystemOff => {
+                        ctx.x[8] = 94; // exit_group
+                        ctx.x[0] = 0;
+                        return 0x15 << 26;
+                    }
+                    Psci::CpuOff => {
+                        ctx.x[8] = 93; // exit: this thread
+                        ctx.x[0] = 0;
+                        return 0x15 << 26;
+                    }
                 }
             }
             0x17 => {
                 ctx.x[0] = u64::MAX; // SMC: NOT_SUPPORTED
                 ctx.elr = ctx.elr.wrapping_add(4);
             }
-            0x24 if mmio(v, ctx, esr) => ctx.elr = ctx.elr.wrapping_add(4),
+            0x24 if mmio(&mut g, n, ctx, esr, &mut kick) => ctx.elr = ctx.elr.wrapping_add(4),
             0x24 | 0x20 => {
                 let ipa = (rd!("hpfar_el2") & 0xff_ffff_fff0).wrapping_shl(8) | (rd!("far_el1") & 0xfff);
                 println!("core: vm{k}: an access at IPA {ipa:#x}, which it was not given (pc {:#x}): stopped", ctx.elr);
                 return esr;
             }
-            0x18 if sysreg(v, ctx, esr) => ctx.elr = ctx.elr.wrapping_add(4),
+            0x18 if sysreg(&mut g, k, n, c, ctx, esr, &mut kick) => ctx.elr = ctx.elr.wrapping_add(4),
             0x01 => ctx.elr = ctx.elr.wrapping_add(4), // WFI/WFE, if trapped
             _ => return esr,
+        }
+        let threads = g.thread;
+        drop(g);
+        for (t, &j) in threads.iter().enumerate() {
+            if kick & 1u32.wrapping_shl(t as u32) != 0 && j != NONE {
+                crate::kick_thread(j);
+            }
         }
     }
 }
 
 /// Put the guest's state in the hardware. Returns the core's TPIDR_EL1
 /// (its core number), which the guest's replaces until `leave`.
-fn enter(v: &mut Vcpu) -> u64 {
+fn enter(v: &mut Cpu, vttbr: u64, n: usize) -> u64 {
     let host_tpidr = rd!("tpidr_el1");
     let e = v.el1;
     // The EL1 registers by their _EL12 names (VHE).
@@ -407,8 +535,7 @@ fn enter(v: &mut Vcpu) -> u64 {
     wr!("csselr_el1", e[19]);
     wr!("tpidrro_el0", e[20]);
     // The timer: the guest's own, masked while its interrupt waits in a
-    // list register; and the interrupts waiting for one.
-    deliver(v);
+    // list register (`deliver`, just before).
     wr!("S3_5_C14_C3_2", v.tcval); // CNTV_CVAL_EL02
     wr!("S3_5_C14_C3_1", v.tctl_hw); // CNTV_CTL_EL02
     // The virtual CPU interface.
@@ -420,18 +547,18 @@ fn enter(v: &mut Vcpu) -> u64 {
     wr!("S3_4_C12_C9_0", v.ap1); // ICH_AP1R0_EL2
     wr!("S3_4_C12_C11_7", v.vmcr); // ICH_VMCR_EL2
     wr!("S3_4_C12_C11_0", 1); // ICH_HCR_EL2.En
-    // Stage 2 and identity: vCPU 0 is affinity 0.0.0.0.
+    // Stage 2 and identity: vCPU n is affinity 0.0.0.n.
     wr!("vtcr_el2", VTCR);
-    wr!("vttbr_el2", vttbr(v));
+    wr!("vttbr_el2", vttbr);
     wr!("vpidr_el2", rd!("midr_el1"));
-    wr!("vmpidr_el2", 0x8000_0000);
+    wr!("vmpidr_el2", 0x8000_0000 | (n as u64 & 0xff));
     wr!("cnthctl_el2", CNTHCTL_GUEST);
     wr!("hcr_el2", HCR_GUEST);
     unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
     host_tpidr
 }
 
-fn leave(v: &mut Vcpu, host_tpidr: u64) {
+fn leave(v: &mut Cpu, host_tpidr: u64) {
     wr!("hcr_el2", HCR_HOST);
     wr!("cnthctl_el2", CNTHCTL_HOST);
     unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
@@ -480,61 +607,118 @@ fn n_lr() -> usize {
     ((rd!("S3_4_C12_C11_1") & 0x1f) as usize).wrapping_add(1).min(4) // ICH_VTR_EL2
 }
 
-/// The timer's level and the waiting interrupts, into free list registers.
-fn deliver(v: &mut Vcpu) {
+/// vCPU `n`'s timer level and the interrupts waiting for it (its SGIs and
+/// PPIs; the SPIs too, on vCPU 0), into free list registers.
+fn deliver(v: &mut Vcpu, c: &mut Cpu, n: usize) {
     // Is the guest's timer interrupt asserted (enabled, not masked by the
     // guest, compare value reached)?
     let now = rd!("cntvct_el0");
-    let fired = v.tctl & 0b11 == 0b01 && now >= v.tcval;
-    let in_lr = |v: &Vcpu, id: u32| v.lr.iter().take(n_lr()).any(|&l| l >> 62 != 0 && (l & 0xffff_ffff) as u32 == id);
-    if fired && !in_lr(v, VTIMER) {
-        v.pend |= 1u128 << VTIMER;
+    let fired = c.tctl & 0b11 == 0b01 && now >= c.tcval;
+    let in_lr = |c: &Cpu, id: u32| c.lr.iter().take(n_lr()).any(|&l| l >> 62 != 0 && (l & 0xffff_ffff) as u32 == id);
+    c.pend |= c.sgi_in.swap(0, Ordering::AcqRel);
+    if fired && !in_lr(c, VTIMER) {
+        c.pend |= 1u32 << VTIMER;
     }
+    let Some(rd) = v.rd.get(n) else { return };
     for id in 0..LINES as u32 {
-        if v.pend & 1u128.wrapping_shl(id) == 0 || !v.vgic.enabled(id) || in_lr(v, id) {
+        let (waiting, gic) = if id < 32 { (c.pend & 1u32.wrapping_shl(id) != 0, rd) } else { (n == 0 && v.spi & 1u64.wrapping_shl(id.wrapping_sub(32)) != 0, &v.vgic) };
+        if !waiting || !gic.enabled(id) || in_lr(c, id) {
             continue;
         }
-        let prio = v.vgic.prio(id) as u64;
-        let Some(slot) = v.lr.iter_mut().take(n_lr()).find(|l| **l >> 62 == 0) else { break };
+        let prio = gic.prio(id) as u64;
+        let Some(slot) = c.lr.iter_mut().take(n_lr()).find(|l| **l >> 62 == 0) else { break };
         // Pending, group 1, its priority, its INTID (no HW link: the core
         // keeps the physical side, the timer masked meanwhile).
         *slot = 1u64 << 62 | 1 << 60 | prio << 48 | id as u64;
-        v.pend &= !1u128.wrapping_shl(id);
+        if id < 32 {
+            c.pend &= !1u32.wrapping_shl(id);
+        } else {
+            v.spi &= !1u64.wrapping_shl(id.wrapping_sub(32));
+        }
     }
     // Masked in the hardware while its interrupt is in a list register.
-    v.tctl_hw = if in_lr(v, VTIMER) { v.tctl | 0b10 } else { v.tctl };
+    c.tctl_hw = if in_lr(c, VTIMER) { c.tctl | 0b10 } else { c.tctl };
 }
 
 // --------------------------------------------------------------- PSCI ---
 
-/// PSCI 1.0 (DEN0022) for the guest. True for SYSTEM_OFF or SYSTEM_RESET:
-/// the VM ends.
-fn psci(v: &mut Vcpu, ctx: &mut Ctx) -> bool {
+enum Psci {
+    /// Back to the guest, with the answer in x0.
+    Go,
+    /// SYSTEM_OFF or SYSTEM_RESET: the VM ends.
+    SystemOff,
+    /// CPU_OFF: this vCPU's thread ends.
+    CpuOff,
+}
+
+/// PSCI 1.0 (DEN0022) for vCPU `n` of VM `k`.
+fn psci(v: &mut Vcpu, k: usize, n: usize, ctx: &mut Ctx) -> Psci {
     const VERSION: u32 = 0x8400_0000;
+    const CPU_OFF: u32 = 0x8400_0002;
+    const CPU_ON: u32 = 0xc400_0003;
+    const AFFINITY_INFO: u32 = 0xc400_0004;
     const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
     const SYSTEM_OFF: u32 = 0x8400_0008;
     const SYSTEM_RESET: u32 = 0x8400_0009;
     const FEATURES: u32 = 0x8400_000a;
-    const NOT_SUPPORTED: u64 = u64::MAX;
-    let _ = v;
+    const NOT_SUPPORTED: u64 = -1i64 as u64;
+    const INVALID_PARAMETERS: u64 = -2i64 as u64;
+    const ALREADY_ON: u64 = -4i64 as u64;
+    const INTERNAL_FAILURE: u64 = -6i64 as u64;
+    // A vCPU by its MPIDR: affinity 0.0.0.t, t below the VM's count.
+    let target = |mpidr: u64| -> Option<usize> { (mpidr & 0xff_00ff_ff00 == 0 && ((mpidr & 0xff) as usize) < v.ncpu).then_some((mpidr & 0xff) as usize) };
     ctx.x[0] = match ctx.x[0] as u32 {
         VERSION => 0x1_0000,
         FEATURES => match ctx.x[1] as u32 {
-            VERSION | MIGRATE_INFO_TYPE | SYSTEM_OFF | SYSTEM_RESET | FEATURES => 0,
+            VERSION | CPU_OFF | CPU_ON | AFFINITY_INFO | MIGRATE_INFO_TYPE | SYSTEM_OFF | SYSTEM_RESET | FEATURES => 0,
             _ => NOT_SUPPORTED,
         },
         MIGRATE_INFO_TYPE => 2,
-        SYSTEM_OFF | SYSTEM_RESET => return true,
+        SYSTEM_OFF | SYSTEM_RESET => return Psci::SystemOff,
+        CPU_OFF => {
+            if let Some(t) = v.thread.get_mut(n) {
+                *t = NONE;
+            }
+            return Psci::CpuOff;
+        }
+        AFFINITY_INFO => match target(ctx.x[1]) {
+            Some(t) if ctx.x[2] == 0 => (v.thread.get(t) == Some(&NONE)) as u64, // 0 on, 1 off
+            _ => INVALID_PARAMETERS,
+        },
+        CPU_ON => match target(ctx.x[1]) {
+            None => INVALID_PARAMETERS,
+            Some(t) if v.thread.get(t) != Some(&NONE) => ALREADY_ON,
+            Some(t) => match cpu(k, t) {
+                None => INTERNAL_FAILURE,
+                Some(c) => {
+                    // Off, so no thread touches it: reset it, then its
+                    // thread, recorded before the lock goes (`run`).
+                    c.reset();
+                    let mut first = Ctx { x: [0; 31], sp: 0, elr: ctx.x[2], spsr: 0x3c5, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 };
+                    first.x[0] = ctx.x[3];
+                    match crate::spawn_vcpu(k, first) {
+                        Some(j) => {
+                            if let Some(s) = v.thread.get_mut(t) {
+                                *s = j;
+                            }
+                            0
+                        }
+                        None => INTERNAL_FAILURE, // its container's thread slots are all in use
+                    }
+                }
+            },
+        },
         _ => NOT_SUPPORTED,
     };
-    false
+    Psci::Go
 }
 
 // ----------------------------------------------------- system registers --
 
-/// A trapped system register access (ESR EC 0x18). Only the SGI registers
-/// are handled: a write sends the SGI to the vCPU if it names it.
-fn sysreg(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
+/// A trapped system register access (ESR EC 0x18) by vCPU `n`. Only the
+/// SGI registers are handled: a write sends the SGI to each vCPU it names
+/// (to the others: into their `sgi_in`, and they are kicked).
+fn sysreg(v: &mut Vcpu, k: usize, n: usize, c: &mut Cpu, ctx: &mut Ctx, esr: u64, kick: &mut u32) -> bool {
     let iss = esr & 0x1ff_ffff;
     let read = iss & 1 != 0;
     let rt = ((iss >> 5) & 0x1f) as usize;
@@ -545,10 +729,28 @@ fn sysreg(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
     }
     let val = if rt == 31 { 0 } else { ctx.x.get(rt).copied().unwrap_or(0) };
     let id = ((val >> 24) & 0xf) as u32;
-    let irm = val >> 40 & 1 != 0; // to every PE but the sender: none here
-    let aff = val & 0x00ff_00ff_0000 | (val >> 48 & 0xff) << 40;
-    if !irm && aff == 0 && val & 1 != 0 {
-        v.pend |= 1u128.wrapping_shl(id);
+    let all = (1u32.wrapping_shl(v.ncpu as u32)).wrapping_sub(1);
+    // IRM: every vCPU but the sender. Else the target list, if the rest of
+    // the affinity (Aff1-3, RS) names our only cluster.
+    let targets = if val >> 40 & 1 != 0 {
+        all & !1u32.wrapping_shl(n as u32)
+    } else if val & 0x00ff_f0ff_00ff_0000 == 0 {
+        (val & 0xffff) as u32 & all
+    } else {
+        0
+    };
+    for t in 0..v.ncpu {
+        if targets & 1u32.wrapping_shl(t as u32) == 0 {
+            continue;
+        }
+        if t == n {
+            c.pend |= 1u32.wrapping_shl(id);
+        } else if v.thread.get(t).is_some_and(|&j| j != NONE) {
+            if let Some(o) = cpu(k, t) {
+                o.sgi_in.fetch_or(1u32.wrapping_shl(id), Ordering::AcqRel);
+                *kick |= 1u32.wrapping_shl(t as u32);
+            }
+        }
     }
     true
 }
@@ -558,7 +760,7 @@ fn sysreg(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
 /// A guest access with no stage-2 mapping (ESR EC 0x24): the GIC or the
 /// UART, emulated. False for anything else, or one the syndrome does not
 /// describe (no ISV).
-fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
+fn mmio(v: &mut Vcpu, n: usize, ctx: &mut Ctx, esr: u64, kick: &mut u32) -> bool {
     let iss = esr & 0x1ff_ffff;
     if iss & 1 << 24 == 0 {
         return false;
@@ -573,7 +775,14 @@ fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
     let r = if (GICD..GICD.wrapping_add(GICD_LEN)).contains(&ipa) {
         v.vgic.dist(ipa.wrapping_sub(GICD), w, size)
     } else if (GICR..GICR.wrapping_add(GICR_LEN)).contains(&ipa) {
-        v.vgic.redist(ipa.wrapping_sub(GICR), w, size)
+        // vCPU f's frame (any vCPU may read another's), or nothing.
+        let off = ipa.wrapping_sub(GICR);
+        let f = (off / GICR_FRAME) as usize;
+        let last = f.wrapping_add(1) == v.ncpu;
+        match v.rd.get_mut(f) {
+            Some(rd) if f < v.ncpu => rd.redist(off % GICR_FRAME, w, size, f, last),
+            _ => 0,
+        }
     } else if (UART..UART.wrapping_add(UART_LEN)).contains(&ipa) {
         v.uart.access(v.k, ipa.wrapping_sub(UART), w)
     } else if (VIRTIO..VIRTIO.wrapping_add(3 * VIRTIO_LEN)).contains(&ipa) {
@@ -589,7 +798,10 @@ fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
             Some(dev) => {
                 let (r, raise) = dev.access(v.k, &mem, off % VIRTIO_LEN, w);
                 if raise {
-                    v.pend |= 1u128.wrapping_shl(VIRTIO_IRQ.wrapping_add(i as u32));
+                    v.spi |= 1u64.wrapping_shl(VIRTIO_IRQ.wrapping_sub(32).wrapping_add(i as u32));
+                    if n != 0 {
+                        *kick |= 1; // SPIs go to vCPU 0
+                    }
                 }
                 // The guest gave the card receive buffers: fill them now.
                 if i == 2 && write && off % VIRTIO_LEN == 0x50 && val == 0 {
@@ -678,13 +890,15 @@ impl VGic {
         }
     }
 
-    fn redist(&mut self, off: u64, write: Option<u64>, size: u32) -> u64 {
+    /// Redistributor frame of vCPU `n` (`last`: the VM's last).
+    fn redist(&mut self, off: u64, write: Option<u64>, size: u32, n: usize, last: bool) -> u64 {
         const SGI: usize = 0x1_0000;
         let off = off as usize;
         match off {
             0x0000 => 0,                                         // CTLR
             0x0004 => 0x43b,                                     // IIDR
-            0x0008 => 1 << 4,                                    // TYPER: last, processor 0, affinity 0
+            // TYPER: affinity 0.0.0.n, processor n, Last.
+            0x0008 => (n as u64 & 0xff) << 32 | (n as u64 & 0xffff) << 8 | (last as u64) << 4,
             0x0014 => 0,                                         // WAKER: awake
             0xffe8 => 0x3b,                                      // PIDR2
             o if o == SGI + 0x080 => self.bits(Bits::Group, 0, write, false),
@@ -816,7 +1030,7 @@ impl Uart {
 /// The guest's device tree, into `out`: its length, None if it did not
 /// fit. Written here rather than copied, so it names exactly what the
 /// guest is given.
-fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
+fn device_tree(k: usize, out: &mut [u8], ram: u64, ncpu: usize) -> Option<usize> {
     let mut args = alloc::string::String::from("console=ttyS0 earlycon=uart8250,mmio32,0x9000000 rdinit=/init");
     for w in crate::cmd_words(k, "vmarg=") {
         args.push(' ');
@@ -841,12 +1055,14 @@ fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
     f.begin("cpus");
     f.cells("#address-cells", &[1]);
     f.cells("#size-cells", &[0]);
-    f.begin("cpu@0");
-    f.strs("device_type", &["cpu"]);
-    f.strs("compatible", &["arm,armv8"]);
-    f.cells("reg", &[0]);
-    f.strs("enable-method", &["psci"]);
-    f.end();
+    for n in 0..ncpu {
+        f.begin(&alloc::format!("cpu@{n}"));
+        f.strs("device_type", &["cpu"]);
+        f.strs("compatible", &["arm,armv8"]);
+        f.cells("reg", &[n as u32]);
+        f.strs("enable-method", &["psci"]);
+        f.end();
+    }
     f.end();
     f.begin("psci");
     f.strs("compatible", &["arm,psci-1.0", "arm,psci-0.2"]);
@@ -857,7 +1073,7 @@ fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
     f.cells("#interrupt-cells", &[3]);
     f.prop("interrupt-controller", &[]);
     f.cells("#redistributor-regions", &[1]);
-    f.cells("reg", &[0, GICD as u32, 0, GICD_LEN as u32, 0, GICR as u32, 0, GICR_LEN as u32]);
+    f.cells("reg", &[0, GICD as u32, 0, GICD_LEN as u32, 0, GICR as u32, 0, GICR_FRAME.wrapping_mul(ncpu as u64) as u32]);
     f.cells("phandle", &[1]);
     f.end();
     f.begin("timer");
@@ -1684,7 +1900,7 @@ fn net_rx(v: &mut Vcpu) {
         dev.isr |= 1;
     }
     if used_any {
-        v.pend |= 1u128.wrapping_shl(VIRTIO_IRQ.wrapping_add(2));
+        v.spi |= 1u64.wrapping_shl(VIRTIO_IRQ.wrapping_sub(32).wrapping_add(2));
     }
 }
 

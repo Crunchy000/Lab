@@ -1213,7 +1213,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2569,6 +2569,36 @@ impl Core {
     }
 }
 
+/// A new thread of VM `k`, a vCPU the guest started (PSCI CPU_ON), with
+/// registers `c`: as `clone_thread` makes one, ready before `SCHED` goes.
+/// Its thread index, or `None` if the container's slots are all in use.
+pub(crate) fn spawn_vcpu(k: usize, c: Ctx) -> Option<usize> {
+    let mut s = SCHED.lock()?;
+    let home = s.new_home(k);
+    let j = s.threads.spawn_in(k as u8)?;
+    *ctx(j) = c;
+    if let Some(t) = s.tinfo.get_mut(j) {
+        *t = Tinfo { home, ..TINFO0 };
+    }
+    drop(s);
+    wake_others(arch::core_id());
+    Some(j)
+}
+
+/// Thread `j` (a vCPU) has an interrupt waiting: if it is running on
+/// another core, interrupt that core, so the vCPU comes out and takes it.
+pub(crate) fn kick_thread(j: usize) {
+    let c = SCHED.lock().and_then(|s| match s.threads.get(j).map(|t| t.st) {
+        Some(threads::St::Running(c)) => Some(c),
+        _ => None,
+    });
+    if let Some(c) = c {
+        if c != arch::core_id() && c < arch::MAX_CORES {
+            gic::sgi(1 << c, WAKE_SGI);
+        }
+    }
+}
+
 /// VM `k` (re)started: if its process has ports (`net=`), the guest is its
 /// own TCP server. It is started as a `netd` serving its own process and
 /// holds each of those ports from now on, so the verified rules for a
@@ -3805,7 +3835,7 @@ fn run(c: usize) -> ! {
         if same_turn != Some(i) {
             turn_start(now);
         }
-        let esr = if vm::is_vm(k) { vm::run(k, ctx(i)) } else { unsafe { run_user(ctx(i)) } };
+        let esr = if vm::is_vm(k) { vm::run(k, i, ctx(i)) } else { unsafe { run_user(ctx(i)) } };
         if esr == IRQ {
             irq_ack();
         }

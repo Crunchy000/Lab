@@ -34,9 +34,10 @@ rough order. Tick an item when it lands.
   - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
 - [ ] Virtual machines (design: `hyp/README.md`; the spike, `hyp/run.sh`, boots Linux to a shell under its own EL2 code):
   - [x] The core runs at EL2 with VHE where it is started there and the CPU has it, at EL1 otherwise (`guest/asm/el2.S`, `guest/el2.sh`)
-  - [x] A VM is a process, its vCPU a thread: world switch, stage 2 onto its own memory units, the virtual GICv3 and timer, PSCI, a 16550 console (`guest/vm.rs`, `guest/vm.sh`). Still to do: the stage-2 confinement proof, `run_vcpu` in `tests/asm_proof.py`, SMP guests, a Linux distribution kernel (needs virtio-mmio or virtio-pci backends)
+  - [x] A VM is a process, its vCPU a thread: world switch, stage 2 onto its own memory units, the virtual GICv3 and timer, PSCI, a 16550 console (`guest/vm.rs`, `guest/vm.sh`). Still to do: the stage-2 confinement proof, `run_vcpu` in `tests/asm_proof.py`, a Linux distribution kernel
   - [ ] virtio backends for guests: the virtio-mmio transport and a console are done (`Virtio` in `guest/vm.rs`; the device walks the guest's rings as untrusted input, and a ring outside the guest's RAM stops the device, not the guest: `guest/vm.sh`). And a disk: a VM's `/dev/vda` is its process's volume (`vol=<KiB>`), raw, in 4 KiB blocks, and lasts from run to run. And a network card: a VM with ports (`net=`) is its own TCP server, a `netd` serving its own process, so the verified `netd` rules decide what reaches it (TCP to its ports, ARP replies) and what it may send (ARP, TCP from its ports, as the core's MAC and address). Still to do: UDP, and outgoing connections (the guest's ephemeral ports are not held)
-  - [ ] SMP guests; per-tenant VMs
+  - [x] SMP guests: up to four vCPUs (`vcpus=`), each a thread of the VM's process, started by the guest with PSCI CPU_ON; virtual SGIs between them (the core running the target is interrupted), SPIs to vCPU 0; shared devices and the virtual distributor under a per-VM lock (`guest/vm.sh`: two vCPUs on two cores, four on one core beside a spinning process)
+  - [ ] Per-tenant VMs
   - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
