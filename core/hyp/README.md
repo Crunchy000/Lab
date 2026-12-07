@@ -130,7 +130,7 @@ per core: unlike the network path, the GPU does the heavy work itself.
    proof, one VM with one vCPU; an emulated console so the core keeps its
    UART. Done except the proof: `guest/vm.rs`, checked by `guest/vm.sh`.
 4. **SMP guests** (PSCI CPU_ON, virtual SGIs: done), virtio-net and virtio-blk
-   backends; per-tenant VMs. Started: the virtio-mmio transport and a
+   backends; per-tenant VMs (done: each VM is a process, in its tenant). Started: the virtio-mmio transport and a
    console backend (`Virtio` in `guest/vm.rs`), then a disk onto the
    process's volume, then a network card onto the process's ports (the
    guest is its own `netd`).
