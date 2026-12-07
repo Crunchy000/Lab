@@ -16,6 +16,7 @@ core="$(dirname "$here")"
 test="${1:-threads}"
 out="${2:-$core/pi5/out}"
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"   # absolute: the build runs in guest/
 
 objcopy=""
 for c in llvm-objcopy rust-objcopy; do command -v "$c" >/dev/null && { objcopy=$c; break; }; done
