@@ -503,6 +503,9 @@ struct Machine {
     pci_on: bool,
     /// The GICv3 machine (`gic-version=3`): an ITS where the GICv2m frame was.
     its: bool,
+    /// Booted through UEFI: firmware left ACPI tables (`acpi_blob`), not a
+    /// device tree, at the start of RAM.
+    acpi: bool,
     /// An NVMe controller on bus 0, and its device number.
     nvme: Option<(usize, Nvme)>,
     /// An ENA on bus 0, and its device number.
@@ -517,6 +520,7 @@ impl Machine {
             pci: (0..SLOTS).map(|_| None).collect(),
             pci_on: false,
             its: false,
+            acpi: false,
             nvme: None,
             ena: None,
             faults: Vec::new(),
@@ -1746,7 +1750,35 @@ pub fn gicv3() {
 /// `highmem-ecam=off` (or with `gic-version=3`) if it has a PCI host, none
 /// otherwise.
 pub fn fdt() -> Option<Vec<u8>> {
-    with_m(|m| m.pci_on.then(|| if m.its { VIRT_GICV3_DTB } else { VIRT_DTB }.to_vec()))
+    with_m(|m| {
+        m.pci_on.then(|| match (m.acpi, m.its) {
+            (true, true) => acpi_blob(VIRT_GICV3_ACPI),
+            (true, false) => acpi_blob(VIRT_GICV2_ACPI),
+            (false, true) => VIRT_GICV3_DTB.to_vec(),
+            (false, false) => VIRT_DTB.to_vec(),
+        })
+    })
+}
+
+/// QEMU's ACPI tables for the same two machines (`-M virt,highmem-ecam=off`
+/// with `gic-version=2` or `3`), as its firmware (UEFI) gets them, one
+/// after another (`unit/acpi-tables.py`).
+pub const VIRT_GICV2_ACPI: &[u8] = include_bytes!("acpi/virt-gicv2.acpi");
+pub const VIRT_GICV3_ACPI: &[u8] = include_bytes!("acpi/virt-gicv3.acpi");
+
+/// Tables in the blob the UEFI entry leaves at the start of RAM
+/// (`hw::ACPI_MAGIC`).
+pub fn acpi_blob(tables: &[u8]) -> Vec<u8> {
+    let mut b = crate::hw::ACPI_MAGIC.to_vec();
+    b.extend_from_slice(&(16 + tables.len() as u32).to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(tables);
+    b
+}
+
+/// Make the machine one booted through UEFI, described by ACPI tables.
+pub fn acpi() {
+    with_m(|m| m.acpi = true);
 }
 
 /// Where device `d`'s BAR1 (MSI-X table) and BAR4 (virtio structures) are,

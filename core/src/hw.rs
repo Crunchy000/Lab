@@ -1137,20 +1137,20 @@ mod platform {
         // SAFETY: guest RAM from 0x4000_0000 is identity-mapped and readable
         // in every guest here, and nothing writes the device tree's MiB.
         let fdt: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
-        super::PciHost::from_fdt(fdt)
+        super::PciHost::from_firmware(fdt)
     }
 
     /// The unit tests' model machine says whether it has a PCI host.
     #[cfg(all(not(target_os = "none"), test))]
     pub fn pci_host() -> Option<super::PciHost> {
-        crate::device::fdt().and_then(|f| super::PciHost::from_fdt(&f))
+        crate::device::fdt().and_then(|f| super::PciHost::from_firmware(&f))
     }
 
     /// Under qtest QEMU puts no device tree in RAM: `-M
     /// virt,highmem-ecam=off`'s host, as its device tree says.
     #[cfg(all(not(target_os = "none"), not(test)))]
     pub fn pci_host() -> Option<super::PciHost> {
-        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None })
+        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None, its_ids: 0 })
     }
 }
 
@@ -1240,6 +1240,10 @@ pub struct PciHost {
     pub mem_end: u64,
     pub msi: Option<u64>,
     pub its: Option<u64>,
+    /// The ITS device id of requester id 0 on bus 0: a device's is this
+    /// plus its requester id. 0 from a device tree (QEMU's `msi-map` is
+    /// the identity); from ACPI, what the IORT maps bus 0 to.
+    pub its_ids: u32,
 }
 
 /// Everything the PCI transport touches is below 1 GiB: the device window
@@ -1298,6 +1302,15 @@ fn compatible(p: &[u8], what: &[u8]) -> bool {
 }
 
 impl PciHost {
+    /// The PCI host from what firmware left at the start of RAM: a
+    /// flattened device tree (`from_fdt`) or ACPI tables (`from_acpi`).
+    pub fn from_firmware(b: &[u8]) -> Option<PciHost> {
+        match Acpi::from_blob(b) {
+            Some(a) => PciHost::from_acpi(&a),
+            None => PciHost::from_fdt(b),
+        }
+    }
+
     /// The PCI host bridge in a flattened device tree: its `reg` (ECAM, two
     /// address and two size cells), the first 32-bit memory range of its
     /// `ranges` (3 PCI address cells, 2 CPU address cells, 2 size cells),
@@ -1377,7 +1390,7 @@ impl PciHost {
         }
         let msi = msi.filter(|&m| m.checked_add(0x1000).is_some_and(|e| e <= PCI_LIMIT));
         let its = its.filter(|&m| m.checked_add(0x2_0000).is_some_and(|e| e <= PCI_LIMIT));
-        Some(PciHost { ecam, mem, mem_end, msi, its })
+        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: 0 })
     }
 
     /// The configuration space of device `slot` (function 0) on bus 0.
@@ -3232,6 +3245,15 @@ pub struct GicInfo {
 }
 
 impl GicInfo {
+    /// The controller from what firmware left at the start of RAM: a
+    /// flattened device tree or ACPI tables (`from_acpi`).
+    pub fn from_firmware(b: &[u8]) -> Option<GicInfo> {
+        match Acpi::from_blob(b) {
+            Some(a) => GicInfo::from_acpi(&a),
+            None => GicInfo::from_fdt(b),
+        }
+    }
+
     pub fn from_fdt(fdt: &[u8]) -> Option<GicInfo> {
         let mut gic: Option<GicInfo> = None;
         let mut its = None;
@@ -3312,5 +3334,306 @@ fn fdt_each(fdt: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<()> {
 pub fn gic_info() -> Option<GicInfo> {
     // SAFETY: as for `platform::pci_host`.
     let fdt: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
-    GicInfo::from_fdt(fdt)
+    GicInfo::from_firmware(fdt)
+}
+
+/// The machine's PCI host (see `PciHost`), as the transports find it.
+pub fn pci_host() -> Option<PciHost> {
+    platform::pci_host()
+}
+
+// ----------------------------------------------------------------- ACPI ---
+//
+// A machine booted through UEFI (AWS Graviton) describes itself in ACPI
+// tables, not a device tree. The UEFI entry copies the tables the core
+// reads into the core's own memory, where QEMU puts a device tree: the
+// blob below. Each is read here as untrusted bytes: every offset is
+// checked, nothing outside the blob is read, and a table whose checksum
+// does not add up is not used. ACPI 6.5: MADT §5.2.12, MCFG (PCI Firmware
+// 3.3 §4.1.2), the DSDT's PCI host bridge `_CRS` (§6.2.2, §6.4); the IORT
+// (Arm DEN 0049).
+
+/// The blob: `ACPI_MAGIC`, its length (u32, little-endian, the 16-byte
+/// header included), 4 bytes reserved, then whole ACPI tables back to back.
+pub const ACPI_MAGIC: [u8; 8] = *b"LABACPI1";
+const ACPI_HDR: usize = 16;
+
+fn rd16(b: &[u8], o: usize) -> Option<u16> {
+    let w = b.get(o..o.checked_add(2)?)?;
+    Some(u16::from_le_bytes([*w.first()?, *w.get(1)?]))
+}
+fn rd32(b: &[u8], o: usize) -> Option<u32> {
+    Some(rd16(b, o)? as u32 | (rd16(b, o.checked_add(2)?)? as u32) << 16)
+}
+fn rd64(b: &[u8], o: usize) -> Option<u64> {
+    Some(rd32(b, o)? as u64 | (rd32(b, o.checked_add(4)?)? as u64) << 32)
+}
+
+/// The ACPI tables in a blob.
+#[derive(Clone, Copy)]
+pub struct Acpi<'a> {
+    tables: &'a [u8],
+}
+
+impl<'a> Acpi<'a> {
+    /// The tables, if `b` starts with a blob (whose length fits in `b`).
+    pub fn from_blob(b: &'a [u8]) -> Option<Acpi<'a>> {
+        if b.get(..8)? != ACPI_MAGIC {
+            return None;
+        }
+        let len = rd32(b, 8)? as usize;
+        Some(Acpi { tables: b.get(ACPI_HDR..len)? })
+    }
+
+    /// The first table with this signature whose length fits in the blob
+    /// and whose bytes sum to 0 (mod 256).
+    pub fn table(&self, sig: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut o = 0usize;
+        while let Some(len) = rd32(self.tables, o.checked_add(4)?) {
+            let len = len as usize;
+            if len < 36 {
+                return None;
+            }
+            let t = self.tables.get(o..o.checked_add(len)?)?;
+            if t.get(..4)? == sig && t.iter().fold(0u8, |a, &x| a.wrapping_add(x)) == 0 {
+                return Some(t);
+            }
+            o = o.checked_add(len)?;
+        }
+        None
+    }
+
+    /// Call `f(type, entry)` for each interrupt controller structure of the
+    /// MADT (`APIC`), each whole.
+    fn madt_each(&self, mut f: impl FnMut(u8, &'a [u8])) -> Option<()> {
+        let t = self.table(b"APIC")?;
+        let mut o = 44usize;
+        while o < t.len() {
+            let (ty, len) = (*t.get(o)?, *t.get(o.checked_add(1)?)? as usize);
+            if len < 2 {
+                return None;
+            }
+            f(ty, t.get(o..o.checked_add(len)?)?);
+            o = o.checked_add(len)?;
+        }
+        Some(())
+    }
+
+    /// Each enabled core's MPIDR affinity, from the MADT's GICC structures,
+    /// in their order (the boot core's first, as the specification asks).
+    pub fn cpus(&self, mut f: impl FnMut(u64)) {
+        let _ = self.madt_each(|ty, e| {
+            if ty == 0xb {
+                if let (Some(flags), Some(mpidr)) = (rd32(e, 12), rd64(e, 68)) {
+                    if flags & 1 != 0 {
+                        f(mpidr & 0xff_00ff_ffff);
+                    }
+                }
+            }
+        });
+    }
+
+    /// The ECAM of PCI segment 0's bus 0 (MCFG): (base, buses).
+    fn ecam(&self) -> Option<(u64, u64)> {
+        let t = self.table(b"MCFG")?;
+        let mut o = 44usize;
+        while let Some(base) = rd64(t, o) {
+            let seg = rd16(t, o.checked_add(8)?)?;
+            let (start, end) = (*t.get(o.checked_add(10)?)?, *t.get(o.checked_add(11)?)?);
+            if seg == 0 && start == 0 && end >= start {
+                return Some((base, end as u64 + 1));
+            }
+            o = o.checked_add(16)?;
+        }
+        None
+    }
+
+    /// The 32-bit memory window of the PCI host bridge: the first memory
+    /// range of the first `_CRS` in the DSDT that is a static buffer (`Name
+    /// (_CRS, ResourceTemplate () {...})`) and names a bus number range.
+    /// A host bridge whose `_CRS` is a method is not found: reading it
+    /// would take an AML interpreter.
+    fn pci_window(&self) -> Option<(u64, u64)> {
+        let t = self.table(b"DSDT")?;
+        let mut o = 36usize;
+        while o < t.len() {
+            if t.get(o..o.checked_add(6)?)? == b"\x08_CRS\x11" {
+                if let Some(w) = crs_window(t, o.checked_add(6)?) {
+                    return Some(w);
+                }
+            }
+            o = o.checked_add(1)?;
+        }
+        None
+    }
+
+    /// The ITS device id that requester id 0 of segment 0 maps to (IORT):
+    /// the root complex node of segment 0, its mapping that holds requester
+    /// ids 0 to 255, followed (through at most four nodes, an SMMU's
+    /// included) until it names an ITS group.
+    fn its_ids(&self) -> Option<u32> {
+        let t = self.table(b"IORT")?;
+        let (n, first) = (rd32(t, 36)?, rd32(t, 40)? as usize);
+        let mut o = first;
+        let mut rc = None;
+        for _ in 0..n.min(256) {
+            let (ty, len) = (*t.get(o)?, rd16(t, o.checked_add(1)?)? as usize);
+            if ty == 2 && rd32(t, o.checked_add(28)?)? == 0 {
+                rc = Some(o);
+                break;
+            }
+            o = o.checked_add(len.max(1))?;
+        }
+        let (mut node, mut id, mut span) = (rc?, 0u32, 256u32);
+        for _ in 0..4 {
+            let (count, at) = (rd32(t, node.checked_add(8)?)?, rd32(t, node.checked_add(12)?)? as usize);
+            let mut next = None;
+            for i in 0..count.min(256) {
+                let m = node.checked_add(at)?.checked_add(i as usize * 20)?;
+                let (inp, num, out, to) = (rd32(t, m)?, rd32(t, m.checked_add(4)?)?, rd32(t, m.checked_add(8)?)?, rd32(t, m.checked_add(12)?)?);
+                let flags = rd32(t, m.checked_add(16)?)?;
+                // Single mappings (bit 0) are for the node itself, not its devices.
+                if flags & 1 == 0 && id >= inp && (id - inp) as u64 + span as u64 - 1 <= num as u64 {
+                    next = Some((to as usize, out.checked_add(id - inp)?));
+                    break;
+                }
+            }
+            let (to, out) = next?;
+            if *t.get(to)? == 0 {
+                return Some(out); // an ITS group
+            }
+            (node, id, span) = (to, out, span);
+        }
+        None
+    }
+}
+
+/// The first memory range of a `_CRS` buffer at `o` (just past BufferOp)
+/// that also names a bus number range: (start, end), below `PCI_LIMIT`,
+/// with no translation.
+fn crs_window(t: &[u8], o: usize) -> Option<(u64, u64)> {
+    // PkgLength (§20.2.4): the top two bits of the first byte say how many
+    // bytes follow it.
+    let lead = *t.get(o)?;
+    let follow = (lead >> 6) as usize;
+    let mut len = if follow == 0 { (lead & 0x3f) as usize } else { (lead & 0xf) as usize };
+    for i in 0..follow {
+        len |= (*t.get(o.checked_add(1 + i)?)? as usize) << (4 + 8 * i);
+    }
+    let body = t.get(o.checked_add(1 + follow)?..o.checked_add(len)?)?;
+    // BufferSize: a ByteConst, WordConst or DWordConst, then the bytes.
+    let (size, mut p) = match *body.first()? {
+        0x0a => (*body.get(1)? as usize, 2usize),
+        0x0b => (rd16(body, 1)? as usize, 3),
+        0x0c => (rd32(body, 1)? as usize, 5),
+        _ => return None,
+    };
+    let rt = body.get(p..p.checked_add(size)?.min(body.len()))?;
+    p = 0;
+    let (mut bus, mut mem) = (false, None);
+    while p < rt.len() {
+        let tag = *rt.get(p)?;
+        if tag & 0x80 == 0 {
+            if tag >> 3 == 0xf {
+                break; // End Tag
+            }
+            p = p.checked_add(1 + (tag & 7) as usize)?;
+            continue;
+        }
+        let len = rd16(rt, p.checked_add(1)?)? as usize;
+        let d = rt.get(p..p.checked_add(3 + len)?)?;
+        let field = |w: usize, i: usize| -> Option<u64> {
+            let at = 6usize.checked_add(w.checked_mul(i)?)?;
+            match w {
+                2 => rd16(d, at).map(u64::from),
+                4 => rd32(d, at).map(u64::from),
+                _ => rd64(d, at),
+            }
+        };
+        let w = match tag {
+            0x88 => Some(2), // Word Address Space
+            0x87 => Some(4), // DWord
+            0x8a => Some(8), // QWord
+            _ => None,
+        };
+        if let Some(w) = w {
+            // granularity, minimum, maximum, translation offset, length
+            let (kind, min, max, tra) = (*d.get(3)?, field(w, 1)?, field(w, 2)?, field(w, 3)?);
+            if kind == 2 {
+                bus = true;
+            }
+            if kind == 0 && mem.is_none() && tra == 0 && min < max && max < PCI_LIMIT {
+                mem = Some((min, max + 1));
+            }
+        }
+        p = p.checked_add(3 + len)?;
+    }
+    if bus { mem } else { None }
+}
+
+impl GicInfo {
+    /// The controller in the MADT: its distributor (GICD, with the version
+    /// it states, or a GICv3 if it states none and there are
+    /// redistributors), the first GICR region or else the first enabled
+    /// core's redistributor (GICC.GICR base), the first ITS; on a GICv2 the
+    /// first enabled core's CPU interface. Every address below `PCI_LIMIT`,
+    /// as from a device tree.
+    pub fn from_acpi(a: &Acpi) -> Option<GicInfo> {
+        let (mut dist, mut ver, mut gicr, mut gicc_r, mut gicc_c, mut its) = (None, 0u8, None, None, None, None);
+        a.madt_each(|ty, e| match ty {
+            0xc if dist.is_none() => {
+                dist = rd64(e, 8);
+                ver = e.get(20).copied().unwrap_or(0);
+            }
+            0xe if gicr.is_none() => gicr = rd64(e, 4).zip(rd32(e, 12)),
+            0xb if gicc_c.is_none() && rd32(e, 12).is_some_and(|f| f & 1 != 0) => {
+                gicc_c = rd64(e, 32);
+                gicc_r = rd64(e, 60).filter(|&r| r != 0);
+            }
+            0xf if its.is_none() => its = rd64(e, 8),
+            _ => {}
+        })?;
+        let below = |a: u64, l: u64| a.checked_add(l).is_some_and(|e| e <= PCI_LIMIT);
+        let dist = dist.filter(|&d| below(d, 0x1_0000))?;
+        let v3 = match ver {
+            0 => gicr.is_some() || gicc_r.is_some(),
+            v => v >= 3,
+        };
+        let (cpu, cpu_len) = if v3 {
+            gicr.map(|(b, l)| (b, l as u64)).or(gicc_r.map(|r| (r, 0x2_0000)))?
+        } else {
+            (gicc_c?, 0x2000)
+        };
+        if cpu_len < 0x2000 || !below(cpu, cpu_len) {
+            return None;
+        }
+        let its = its.filter(|&i| v3 && below(i, 0x2_0000));
+        Some(GicInfo { v3, dist, cpu, cpu_len, its })
+    }
+}
+
+impl PciHost {
+    /// The PCI host in ACPI: segment 0's ECAM (MCFG), its host bridge's
+    /// 32-bit memory window (the DSDT's `_CRS`), the MADT's first GICv2m
+    /// frame and ITS, and the ITS device ids its requester ids map to
+    /// (IORT; without an ITS, 0). The same limits as from a device tree.
+    pub fn from_acpi(a: &Acpi) -> Option<PciHost> {
+        let (ecam, buses) = a.ecam()?;
+        let (mem, mem_end) = a.pci_window()?;
+        if buses == 0 || ecam.checked_add(0x10_0000)? > PCI_LIMIT || mem_end > PCI_LIMIT || mem >= mem_end {
+            return None;
+        }
+        let (mut msi, mut its) = (None, None);
+        a.madt_each(|ty, e| match ty {
+            0xd if msi.is_none() => msi = rd64(e, 8),
+            0xf if its.is_none() => its = rd64(e, 8),
+            _ => {}
+        });
+        let msi = msi.filter(|&m| m.checked_add(0x1000).is_some_and(|e| e <= PCI_LIMIT));
+        let its = its.filter(|&m| m.checked_add(0x2_0000).is_some_and(|e| e <= PCI_LIMIT));
+        // An ITS whose mapping for bus 0 is not in the IORT is not used.
+        let ids = its.and_then(|_| a.its_ids());
+        let its = its.filter(|_| ids.is_some());
+        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: ids.unwrap_or(0) })
+    }
 }

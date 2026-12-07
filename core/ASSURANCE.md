@@ -537,6 +537,18 @@ which modules have tests so far and the rules the tests are written by.
   be below 1 GiB (`-M virt,highmem-ecam=off`); with the default, the core
   finds no devices.
 
+* **The firmware's description of the machine** (`src/hw.rs`: `GicInfo`,
+  `PciHost`, `Acpi`): a device tree, or ACPI tables (the MADT, MCFG, the
+  DSDT's PCI host bridge `_CRS` and the IORT) for a machine booted through
+  UEFI. Firmware is trusted to describe the machine truly; what the parsers
+  promise is that no bytes make them panic or read outside what firmware
+  left, that a table whose checksum is off is not used, and that every
+  address they give is below 1 GiB, inside the window the core maps as
+  device memory (`unit/src/tests/gic.rs`, `unit/src/tests/acpi.rs`, on
+  QEMU's own trees and tables, cut and changed at random). The DSDT is not
+  interpreted: a host bridge whose `_CRS` is a method rather than a static
+  buffer is not found.
+
 * **The interrupt controller** (`guest/gic.rs`): GICv2, or GICv3 with its
   ITS, from the device tree; untested by the unit tests, run by every
   guest test (`guest/gic3.sh` for the GICv3). With an ITS the GIC itself

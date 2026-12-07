@@ -432,6 +432,8 @@ static RDBASE: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch
 static COLL_MAPPED: AtomicU64 = AtomicU64::new(0);
 /// The device numbers whose ITS device is mapped (MAPD), one bit each.
 static DEV_MAPPED: AtomicU64 = AtomicU64::new(0);
+/// The ITS device id of bus 0's requester id 0 (`hw::PciHost::its_ids`).
+static ITS_IDS: AtomicU64 = AtomicU64::new(0);
 /// GITS_TYPER.PTA: collections name a redistributor by its address.
 static PTA: AtomicBool = AtomicBool::new(false);
 
@@ -454,7 +456,8 @@ fn its_baser(its: usize, n: usize) -> bool {
     let b = its.wrapping_add(GITS_BASER).wrapping_add(n.wrapping_mul(8));
     let v = r64(b);
     let (table, need) = match v >> 56 & 7 {
-        1 => (DEV_TABLE.at(0), 32usize << 3), // device ids up to 31 << 3
+        // Device ids up to bus 0's last (`ITS_IDS` + 255).
+        1 => (DEV_TABLE.at(0), (ITS_IDS.load(Ordering::Relaxed) as usize).saturating_add(256)),
         4 => (COLL_TABLE.at(0), arch::MAX_CORES),
         _ => return true,
     };
@@ -478,10 +481,12 @@ fn its_init(its: usize) {
     let typer = r64(its.wrapping_add(GITS_TYPER));
     let ite = (typer >> 4 & 0xf) as usize + 1;
     let (idbits, devbits) = ((typer >> 8 & 0x1f) + 1, (typer >> 13 & 0x1f) + 1);
-    if typer & 1 == 0 || ite.wrapping_mul(1 << EVENT_BITS) > ITT_LEN || idbits < EVENT_BITS || devbits < 8 {
+    let ids = hw::pci_host().map_or(0, |h| h.its_ids) as u64;
+    if typer & 1 == 0 || ite.wrapping_mul(1 << EVENT_BITS) > ITT_LEN || idbits < EVENT_BITS || ids.saturating_add(256) > 1u64 << devbits.min(32) {
         return;
     }
     PTA.store(typer >> 19 & 1 != 0, Ordering::Relaxed);
+    ITS_IDS.store(ids, Ordering::Relaxed);
     w32(its.wrapping_add(GITS_CTLR), 0);
     for _ in 0..1_000_000 {
         if r32(its.wrapping_add(GITS_CTLR)) & 1 << 31 != 0 {
@@ -590,7 +595,8 @@ fn its_ids(lpi: usize) -> Option<(u64, u64)> {
     if ITS.load(Ordering::Acquire) == 0 || lpi >= LPI_END {
         return None;
     }
-    hw::its_event(lpi as u32).map(|(d, e)| (d as u64, e as u64))
+    let base = ITS_IDS.load(Ordering::Relaxed);
+    hw::its_event(lpi as u32).map(|(rid, e)| (base.wrapping_add(rid as u64) & 0xffff_ffff, e as u64))
 }
 
 /// Map LPI `lpi`'s event to it, on core 0's collection, disabled.
@@ -599,7 +605,7 @@ fn lpi_init(lpi: usize) {
     if COLL_MAPPED.load(Ordering::SeqCst) & 1 == 0 {
         return;
     }
-    let slot = (dev >> 3) as usize % 32;
+    let slot = (hw::its_event(lpi as u32).map_or(0, |(rid, _)| rid) >> 3) as usize % 32;
     if DEV_MAPPED.fetch_or(1 << slot, Ordering::SeqCst) & 1 << slot == 0 {
         let itt = ITT.at(slot.wrapping_mul(ITT_LEN)) as u64 & 0xf_ffff_ffff_ff00;
         cmd([0x08 | dev << 32, EVENT_BITS - 1, 1 << 63 | itt, 0]); // MAPD
