@@ -32,6 +32,11 @@ rough order. Tick an item when it lands.
   - [x] GICv3 ITS for MSI-X: each PCI device's vectors are events of its own ITS device, LPIs from 8192, moved to the core that watches the card (`guest/gic.rs`, `hw::its_lpi`; `guest/gic3.sh`, `unit/src/tests/pci.rs`). Device ids are bus 0's requester ids (QEMU's `msi-map` is the identity); Graviton's come from ACPI's IORT, with the UEFI work
   - [ ] ENA network card: verified admin, transmit and receive rings (`ena.rs`), tested against a model of the card (`unit/src/tests/ena.rs`); the core's network stack runs on it when there is no virtio-net card (`guest/phy.rs`, polled; `unit/src/tests/phy.rs`); still to do: a run on an instance. The driver puts descriptors in host memory: the card's low-latency queue (LLQ), which AWS recommends on Nitro v4 and later for speed, is still to do
   - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
+- [ ] Virtual machines (design: `hyp/README.md`; the spike, `hyp/run.sh`, boots Linux to a shell under its own EL2 code):
+  - [x] The core runs at EL2 with VHE where it is started there and the CPU has it, at EL1 otherwise (`guest/asm/el2.S`, `guest/el2.sh`)
+  - [ ] A VM is a task, a vCPU a thread: world switch, stage 2 from the chunk table with a confinement proof, the virtual GIC and timer
+  - [ ] virtio backends for guests (console, net onto the port ownership, blk onto the volumes); SMP guests; per-tenant VMs
+  - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
 ## Security items to resolve

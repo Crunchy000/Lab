@@ -6,6 +6,7 @@ _start:
     mrs     x1, mpidr_el1
     and     x1, x1, #0xff
     cbnz    x1, 2f
+    bl      el2_setup            // EL2: stay there with VHE, or drop to EL1 (asm/el2.S)
     // This core's number for `arch::core_id`. QEMU's emulation resets
     // TPIDR_EL1 to 0, KVM to a poison value: set it before any Rust runs.
     msr     tpidr_el1, xzr

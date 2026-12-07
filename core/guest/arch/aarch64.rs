@@ -4,6 +4,73 @@
 // ------------------------------------------------------------------ boot ----
 
 core::arch::global_asm!(include_str!("../asm/boot.S"));
+core::arch::global_asm!(include_str!("../asm/el2.S"));
+
+/// Whether this core runs at EL2 (with VHE, `asm/el2.S`) rather than EL1.
+pub fn at_el2() -> bool {
+    let el: u64;
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+    el >> 2 & 3 == 2
+}
+
+/// The core's two per-core timers are the EL1 virtual timer (the tick,
+/// PPI 27) and the EL1 physical timer (the nap, PPI 30), at either level.
+/// At EL2 with VHE the `cntv_*_el0` and `cntp_*_el0` names reach the EL2
+/// timers instead, so there the EL1 ones are reached by their `_el02`
+/// names. (The EL2 virtual timer's PPI 28 is not wired in QEMU before 9.0;
+/// once guests run, their EL1 timers move with them and the core moves to
+/// the EL2 timers.) TVAL is a signed 32-bit count of ticks from now.
+pub fn vtimer_start(tval: u64) {
+    unsafe {
+        if at_el2() {
+            core::arch::asm!("msr S3_5_C14_C3_0, {}", "msr S3_5_C14_C3_1, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTV_TVAL_EL02, CNTV_CTL_EL02
+        } else {
+            core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
+        }
+    }
+}
+pub fn vtimer_stop() {
+    unsafe {
+        if at_el2() {
+            core::arch::asm!("msr S3_5_C14_C3_1, xzr", "isb");
+        } else {
+            core::arch::asm!("msr cntv_ctl_el0, xzr", "isb");
+        }
+    }
+}
+pub fn ptimer_start(tval: u64) {
+    unsafe {
+        if at_el2() {
+            core::arch::asm!("msr S3_5_C14_C2_0, {}", "msr S3_5_C14_C2_1, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTP_TVAL_EL02, CNTP_CTL_EL02
+        } else {
+            core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
+        }
+    }
+}
+pub fn ptimer_stop() {
+    unsafe {
+        if at_el2() {
+            core::arch::asm!("msr S3_5_C14_C2_1, xzr", "isb");
+        } else {
+            core::arch::asm!("msr cntp_ctl_el0, xzr", "isb");
+        }
+    }
+}
+
+/// A PSCI call: over HVC at EL1 (QEMU and KVM provide PSCI as the
+/// hypervisor), over SMC at EL2 (no hypervisor above; QEMU's emulation or
+/// the firmware answers).
+fn psci(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        if at_el2() {
+            core::arch::asm!("smc #0", inout("x0") fid as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
+        } else {
+            core::arch::asm!("hvc #0", inout("x0") fid as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
+        }
+    }
+    r
+}
 
 // ------------------------------------------------------------------ SMP ----
 
@@ -71,22 +138,11 @@ extern "C" {
     fn _secondary();
 }
 
-/// PSCI CPU_ON (SMC64 function id 0xC4000003) over the hvc conduit QEMU's
-/// `virt` machine uses for a guest booted without firmware at EL1.
-/// Returns the PSCI status (0 = success).
+/// PSCI CPU_ON (SMC64 function id 0xC4000003): core `n` (target MPIDR,
+/// Aff0 = core number on virt) starts at `_secondary` with the context id
+/// `ttbr` in x0. Returns the PSCI status (0 = success).
 pub fn cpu_on(n: u64, ttbr: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "hvc #0",
-            inout("x0") 0xC400_0003u64 as i64 => r,
-            in("x1") n,                       // target MPIDR (Aff0 = core number on virt)
-            in("x2") _secondary as usize as u64,
-            in("x3") ttbr,                    // context id: handed back in x0
-            options(nostack),
-        );
-    }
-    r
+    psci(0xC400_0003, n, _secondary as *const () as usize as u64, ttbr)
 }
 
 /// Start cores `1..n` and wait (bounded) until each says it is running.
@@ -195,9 +251,7 @@ pub fn exit(code: u64) -> ! {
         putc(b'\n');
         // PL011: wait until the last byte has left the FIFO (FR.BUSY).
         unsafe { while crate::hw::mmio::r32(0x0900_0018) & (1 << 3) != 0 {} }
-        unsafe {
-            core::arch::asm!("hvc #0", in("x0") 0x8400_0008u64, options(nostack)); // SYSTEM_OFF
-        }
+        psci(0x8400_0008, 0, 0, 0); // SYSTEM_OFF
     } else {
         let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
         unsafe {

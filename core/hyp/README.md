@@ -123,7 +123,8 @@ per core: unlike the network path, the GPU does the heavy work itself.
 
 1. **Spike** (this). Linux to a shell at EL2 on QEMU.
 2. **The core boots at EL2** with VHE where present and EL1 otherwise;
-   every existing test still passes at both. (Touches boot, the vectors and
+   every existing test still passes at both. Done: `guest/asm/el2.S`,
+   checked by `guest/el2.sh`. (Touches boot, the vectors and
    the timers: to be sequenced with the Graviton boot and scheduler work.)
 3. **VMs as tasks**: world switch, stage 2 from the chunk table with its
    proof, one VM with one vCPU; an emulated console so the core keeps its
