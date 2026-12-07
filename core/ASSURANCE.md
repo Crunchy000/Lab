@@ -388,7 +388,10 @@ reports how far they reach: source lines and functions of the verified
 modules for the host targets (`fuzz/coverage.sh`, LLVM source coverage), and
 edges of the fuzz build of the core per source file for the system-call
 fuzzer (`FUZZ_EDGES`), with the change since the last night and the
-functions never reached. It is in the nightly run's job summary.
+functions never reached. It is in the nightly run's job summary. The seeds
+kept in `fuzz/seeds/` alone reach every line of each module a host target
+covers, except the lines `fuzz/unreachable.txt` lists with the reason no
+input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 
 | What | How | Oracle |
 |---|---|---|
@@ -401,9 +404,15 @@ functions never reached. It is in the nightly run's job summary.
 | Messages from `netd` | `netd_msg.rs` | a frame goes on the wire exactly when it is from our MAC and address |
 | Paths | `paths.rs` | `normalize` resolves `.` and `..` like a plain resolver (the proof shows the result is canonical, not that it is the same path); idempotent |
 | Port, slot, core tables and budgets | `tables.rs` | random operation sequences against plain models |
-| Overlay store and its 4 KiB pieces | `files.rs` | random creates, reads, writes, truncates and removes around piece edges and runs of zeros, against a plain `Vec` model: every result and every file's bytes match, the byte count matches, the limits hold |
+| The port table, allow-lists, budgets, secrets | `policy.rs` | every function of `policy.rs` against a model: ephemeral ports (wrap-around, a full table), budgets from any state, `fd_index`, `first_free`, `dest_allowed`; `visible` against its description, and no path under `/secrets/` visible to two tenants |
+| Slot tables | `slots.rs` | lowest free slot, never past the cap, `get_mut` (trusted) changes nothing but its own slot |
+| The thread table | `threads.rs` | every operation, futex wake and requeue, timeout and quiet included, against the module's contract written out per thread: every slot, every core's tables and `on` agree after each step; one thread per core, under its own task's tables |
+| Overlay store and its 4 KiB pieces | `files.rs` | random creates, reads, writes, truncates, removes and directories, in stores of every size `with_cap` gives, around piece, leaf and limit edges and runs of zeros, against a sparse model: every result and error code and every file's bytes match, the byte and entry counts match, the limits hold |
+| A file's pieces, on the heap and in a process's scratch region | `pages.rs` | bytes match a `Vec` with pieces from a backing that hands out blocks, refuses, or gives a null block; while the owner is not live, a block piece reads as zeros and no block is written; every block is given back once |
 | Page map | `page_map.rs` | every descriptor decoded independently: own region, W^X, PXN, the model's permission; `range_ok` matches the model for wrapping and out-of-window ranges |
+| A process's whole page tables | `mmu.rs` | `build` over a `PageMap`, walked as the MMU walks them from `TCR_EL1`'s own fields: EL0 reaches only pages of its own units with the model's permission, never the core's memory or a device; everything outside the window faults; `plan_units` against a reference |
 | A VM's stage-2 tables | `stage2.rs` | `may_build` accepts exactly the legal units and table addresses; the tables `build` makes are walked as the MMU walks them, from `VTCR`'s own fields (not `stage2::walk`): every IPA faults or lands at its offset in its own unit, every byte of the guest's RAM is mapped, every block has exactly `S2_BLOCK`'s attributes, no walk reaches a table the core did not build |
+| A VM's devices | `vdev.rs` | a guest writing anything into its rings and registers: `walk`, `next_avail`, `put_used`, `gather`, `scatter`, `frame`, `blk_span`, `sgi_targets`, `psci_target`, `decode_abort` each against a reference written from the virtio 1.2, GICv3, PSCI and Arm ARM texts; every byte a device reads or writes (recorded by the host model of the window) is in the guest's own RAM |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 

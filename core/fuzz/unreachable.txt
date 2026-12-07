@@ -1,0 +1,41 @@
+# Lines of ../src that no fuzz input can reach, and why. `merge_cov.py`
+# (run by coverage.sh) counts a file's coverage against its lines less
+# these, lists every other line no input reached, and says when one of these
+# no longer reads as written here (the code moved: fix the line number) or
+# was reached after all (it is not unreachable: take it out).
+#
+# Format: <file>:<line> | <the line's text, trimmed> | <why nothing reaches it>
+
+# files.rs: `write`, `truncate` and `remove` return ENOENT (or false) for a
+# slot that is not live before they look at it, so the `None` arm of the
+# match that follows is dead.
+files.rs:490 | None => 0, | `write` returned ENOENT above unless `self.f[id]` is Some
+files.rs:505 | None => Pages::new(), | as above: the slot swapped out of `self.f[id]` is Some
+files.rs:569 | None => 0, | `truncate` returned ENOENT above unless `self.f[id]` is Some
+files.rs:583 | None => Pages::new(), | as above
+files.rs:639 | None => 0, | `remove` returned false above unless `self.f[id]` is Some
+
+# pages.rs: the trusted piece storage checks its bounds again at run time,
+# so that a caller that broke a precondition could not reach outside a piece
+# (README of ../unit, "Code the proofs take at its word"). Its only caller is
+# files.rs, which is verified and keeps every precondition, so these checks
+# never fail.
+pages.rs:115 | } | `Piece::set` on the heap: `j = i % PIECE` is always inside the piece
+pages.rs:134 | if let Some(s) = v.get(j..end) { | `read_into` is called only for a block piece: `read_piece` reads a heap piece itself
+pages.rs:135 | for (d, s) in out.iter_mut().zip(s) { | as above
+pages.rs:136 | *d = *s; | as above
+pages.rs:138 | } | as above
+pages.rs:162 | } | `write_from` on the heap: `write_piece`'s precondition keeps `[j, end)` inside the piece
+pages.rs:179 | } | `zero_from` on the heap: `from = n % PIECE` is inside the piece
+pages.rs:196 | } | a block piece exists only if a backing gave it, and the backing is never unset
+pages.rs:301 | } | `from_slice` sized the table for every piece of `data` first, so `piece_made` finds its leaf
+pages.rs:361 | None => out.resize(len.saturating_add(n), 0), | `read_piece`'s callers keep `j + n <= PIECE`, and a heap piece is PIECE bytes
+pages.rs:367 | } | `out.get_mut(len..)` right after `out` was resized to `len + n`
+pages.rs:390 | return; | `write`'s precondition (`at + data.len() <= len`), kept by files.rs
+pages.rs:400 | } | `write_piece` is inside the file, and the table has a leaf for every piece of it
+
+# policy.rs: `claim_ephemeral` tries at most one port per claim the table
+# holds before one is free or the table is full (MAX_PORTS = 160), never the
+# 16384 its loop allows; the loop's own way out is there for the proof of
+# termination.
+policy.rs:402 | None | a free port, or Full, within MAX_PORTS + 1 tries

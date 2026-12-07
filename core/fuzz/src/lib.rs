@@ -1,31 +1,87 @@
-//! The core's pure verified modules, compiled for the host exactly as the
-//! guest compiles them (plain rustc, ghost code erased), for the fuzz
-//! targets in `fuzz_targets/`, plus a byte reader for structured inputs.
+//! The core's modules, compiled for the host exactly as the guest compiles
+//! them (plain rustc, ghost code erased), for the fuzz targets in
+//! `fuzz_targets/`, plus a byte reader for structured inputs. Every module
+//! the deployed core links (`guest/core.rs`) is here, and `edge.rs` (the
+//! edge proxy's routing, at EL0).
 
-#![allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces)]
+#![allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 
 extern crate alloc;
 
+#[path = "../../src/abi.rs"]
+pub mod abi;
+#[path = "../../src/blk.rs"]
+pub mod blk;
+#[path = "../../src/bundle.rs"]
+pub mod bundle;
+#[path = "../../src/chunks.rs"]
+pub mod chunks;
+#[path = "../../src/edge.rs"]
+pub mod edge;
+#[path = "../../src/elf.rs"]
+pub mod elf;
+#[path = "../../src/ena.rs"]
+pub mod ena;
+#[path = "../../src/envelope.rs"]
+pub mod envelope;
 #[path = "../../src/files.rs"]
 pub mod files;
-#[path = "../../src/pages.rs"]
-pub mod pages;
+#[path = "../../src/heap.rs"]
+pub mod heap;
+#[path = "../../src/hw.rs"]
+pub mod hw;
 #[path = "../../src/ip.rs"]
 pub mod ip;
+#[path = "../../src/lms.rs"]
+pub mod lms;
 #[path = "../../src/mmu.rs"]
 pub mod mmu;
+#[path = "../../src/net.rs"]
+pub mod net;
 #[path = "../../src/netd_msg.rs"]
 pub mod netd_msg;
+#[path = "../../src/netown.rs"]
+pub mod netown;
+#[path = "../../src/nvme.rs"]
+pub mod nvme;
+#[path = "../../src/pages.rs"]
+pub mod pages;
 #[path = "../../src/policy.rs"]
 pub mod policy;
-#[path = "../../src/stage2.rs"]
-pub mod stage2;
+#[path = "../../src/rng.rs"]
+pub mod rng;
+#[path = "../../src/sha256.rs"]
+pub mod sha256;
 #[path = "../../src/slots.rs"]
 pub mod slots;
+#[path = "../../src/stage2.rs"]
+pub mod stage2;
+#[path = "../../src/sys.rs"]
+pub mod sys;
 #[path = "../../src/threads.rs"]
 pub mod threads;
 #[path = "../../src/udp.rs"]
 pub mod udp;
+#[path = "../../src/uring.rs"]
+pub mod uring;
+#[path = "../../src/vdev.rs"]
+pub mod vdev;
+#[path = "../../src/virtq.rs"]
+pub mod virtq;
+#[path = "../../src/vmem.rs"]
+pub mod vmem;
+#[path = "../../src/volume.rs"]
+pub mod volume;
+
+/// What the modules ask of the machine: the physical memory `chunks.rs`
+/// wipes (`zero_phys`), and the memory of the process the core is serving,
+/// which `sys.rs` and a VM's devices (`vdev.rs`) read and write once they
+/// have checked an address. The unit tests' model (`../unit`), per thread:
+/// a target can see every wipe and every access (`take_wipes`,
+/// `take_touched`) and put bytes in the process's memory (`poke`).
+#[path = "../../unit/src/machine.rs"]
+pub mod machine;
+pub use machine::zero_phys;
 
 /// Reads fuzz input as a sequence of small numbers; zeros once it runs out.
 pub struct Input<'a>(pub &'a [u8]);

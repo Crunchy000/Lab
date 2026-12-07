@@ -53,6 +53,24 @@ pub fn zero_phys(_pa: u64, _len: u64) -> bool {
     false
 }
 
+/// App memory (`sys.rs`) and a VM's RAM (`vdev.rs`): only the guest has
+/// them, and this binary runs no process and no VM.
+pub mod machine {
+    use alloc::vec::Vec;
+
+    pub fn raw_read(_addr: u64, _len: usize) -> Vec<u8> {
+        unreachable!("app memory exists only in the guest")
+    }
+
+    pub fn raw_write(_addr: u64, _src: &[u8]) {
+        unreachable!("app memory exists only in the guest")
+    }
+
+    pub fn raw_zero(_addr: u64, _len: usize) {
+        unreachable!("app memory exists only in the guest")
+    }
+}
+
 fn main() {
     test::run();
 }

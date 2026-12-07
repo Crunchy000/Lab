@@ -81,7 +81,13 @@ fn window_rd(mem: &Gmem, off: u64) -> u8
         off < mem.ram,
         mem.ram <= RAM_MAX,
 {
-    unsafe { core::ptr::read_volatile(APP_START.wrapping_add(off) as *const u8) }
+    #[cfg(target_os = "none")]
+    let b = unsafe { core::ptr::read_volatile(APP_START.wrapping_add(off) as *const u8) };
+    // On the host (the fuzz targets in `../fuzz`), the window is the crate's
+    // model of the process's memory, which records every access.
+    #[cfg(not(target_os = "none"))]
+    let b = crate::machine::raw_read(APP_START.wrapping_add(off), 1)[0];
+    b
 }
 
 /// TRUSTED: write byte `off` of the guest's RAM, through its window. The
@@ -92,7 +98,10 @@ fn window_wr(mem: &Gmem, off: u64, b: u8)
         off < mem.ram,
         mem.ram <= RAM_MAX,
 {
-    unsafe { core::ptr::write_volatile(APP_START.wrapping_add(off) as *mut u8, b) }
+    #[cfg(target_os = "none")]
+    unsafe { core::ptr::write_volatile(APP_START.wrapping_add(off) as *mut u8, b) };
+    #[cfg(not(target_os = "none"))]
+    crate::machine::raw_write(APP_START.wrapping_add(off), &[b]);
 }
 
 /// TRUSTED: the device's writes to the guest's memory are seen before the
