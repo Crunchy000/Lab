@@ -132,10 +132,15 @@ pub trait Space {
             perm <= P_RX,
     ;
 
+    /// The permission of the page holding `addr`, as `page_perm` reads it.
+    spec fn perm_at(&self, addr: u64) -> u8;
+
     /// The permission of the page holding `addr`.
     fn page_perm(&self, addr: u64) -> (r: u8)
         requires
             APP_START <= addr < APP_END,
+        ensures
+            r == self.perm_at(addr),
     ;
 
     /// Zero `[addr, addr + len)`; false, touching nothing, unless the app
@@ -606,12 +611,34 @@ impl Mm {
         0
     }
 
+    /// Page `a` is the process's own: a page of its mmap area it holds
+    /// (`PROT_NONE` ones too), or any page that is mapped (`perm` is the
+    /// page's permission). What `mprotect` and `madvise` may act on.
+    pub closed spec fn has_page(self, perm: u8, a: int) -> bool {
+        ||| (in_area(a, PAGE as int, self.limit as int) && self.reserved_at(slot_of(a)))
+        ||| perm != P_NONE
+    }
+
     /// `MADV_DONTNEED` on private anonymous memory: the pages read as zero
-    /// afterwards. Every other advice is accepted and ignored.
+    /// afterwards. Every other advice is accepted and ignored. Like
+    /// `mprotect`, all or nothing: a range with a page that is not the
+    /// process's (`has_page`) is refused with ENOMEM before anything is
+    /// zeroed. (Linux zeroes the pages it has and then says ENOMEM; zeroing
+    /// part of a range that ran past the end of the mmap area wiped the
+    /// syscall fuzzer's stack, found by fuzz.sh.)
     pub fn madvise<S: Space>(&self, s: &mut S, addr: u64, len: u64, advice: u64) -> (r: i64)
         requires
             self.wf(),
+        ensures
+            r == 0 || r == -EINVAL || r == -ENOMEM,
+            r != 0 ==> final(s) == old(s),
+            r == 0 ==> forall|a: int|
+                addr <= a < addr + len && a % PAGE as int == 0 ==> #[trigger] self.has_page(
+                    old(s).perm_at(a as u64),
+                    a,
+                ),
     {
+        let len_in = len;
         let len = match page_up(len) {
             Some(v) => v,
             None => return -EINVAL,
@@ -619,14 +646,74 @@ impl Mm {
         if addr % PAGE != 0 || addr < APP_START || addr > APP_END || len > APP_END - addr {
             return -EINVAL;
         }
+        // Every page of the range is the process's, before anything changes.
+        let n = len / PAGE;
+        let mut k: u64 = 0;
+        while k < n
+            invariant
+                self.wf(),
+                n * 4096 == len,
+                k <= n,
+                addr % 4096 == 0,
+                APP_START <= addr,
+                addr + len <= APP_END,
+                forall|x: u64| #[trigger] s.perm_at(x) == old(s).perm_at(x),
+                forall|b: int|
+                    addr <= b < addr + k * 4096 && b % PAGE as int == 0 ==> #[trigger] self.has_page(
+                        old(s).perm_at(b as u64),
+                        b,
+                    ),
+            decreases n - k,
+        {
+            let a = addr + k * PAGE;
+            assert(a % 4096 == 0) by (nonlinear_arith)
+                requires
+                    a == addr + k * 4096,
+                    addr % 4096 == 0,
+            ;
+            let mut held = false;
+            if in_mmap_area(a, PAGE, self.limit) {
+                let (i, _) = slots(a, PAGE, self.limit);
+                held = self.reserved[i];
+            }
+            if !held {
+                let p = s.page_perm(a);
+                if p == P_NONE {
+                    return -ENOMEM;  // not all of it is the process's
+                }
+            }
+            assert(self.has_page(old(s).perm_at(a), a as int));
+            assert forall|b: int|
+                addr <= b < addr + (k + 1) * 4096 && b % PAGE as int == 0 implies #[trigger] self.has_page(
+                old(s).perm_at(b as u64),
+                b,
+            ) by {
+                if b >= addr + k * 4096 {
+                    assert(b == a as int) by (nonlinear_arith)
+                        requires
+                            a as int == addr + k * 4096,
+                            addr + k * 4096 <= b < addr + (k + 1) * 4096,
+                            b % 4096 == 0,
+                            (a as int) % 4096 == 0,
+                    ;
+                }
+            }
+            k = k + 1;
+        }
+        assert(len_in <= len);
         if advice == MADV_DONTNEED {
-            let n = len / PAGE;
             let mut k: u64 = 0;
             while k < n
                 invariant
                     n * 4096 == len,
                     APP_START <= addr,
                     addr + len <= APP_END,
+                    len_in <= len,
+                    forall|b: int|
+                        addr <= b < addr + len && b % PAGE as int == 0 ==> #[trigger] self.has_page(
+                            old(s).perm_at(b as u64),
+                            b,
+                        ),
                 decreases n - k,
             {
                 let a = addr + k * PAGE;

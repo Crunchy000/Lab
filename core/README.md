@@ -538,7 +538,9 @@ allocator.
   loader maps each ELF segment with its own permission (text read-execute,
   data read-write, constants read-only) and a 1 MiB stack; `brk`, `mmap`,
   `munmap` (partial too), `mprotect`, `madvise(MADV_DONTNEED)` and `mremap`
-  change pages through the map, new pages read as zero, and a request for a
+  change pages through the map, new pages read as zero (`mprotect` and
+  `madvise` are all or nothing: a range with a page the process does not
+  have gets `ENOMEM` and changes nothing), and a request for a
   writable and executable page is refused with `EACCES`. Every pointer an
   app passes goes through `read_user`/`write_user`/`clear_user`, which check
   it against the map.
