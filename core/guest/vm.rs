@@ -26,6 +26,12 @@
 //!   `hvc0` is printed as `vm<k> hvc0: <line>`;
 //! * a virtio disk, if the process has a volume (`vol=<KiB>`): the guest's
 //!   `vda` is the volume's whole region, raw, in 4 KiB blocks;
+//! * a virtio network card, if the process has ports (`net=`): the guest is
+//!   the process's TCP server, a `netd` that serves itself
+//!   (`netstack.rs`), so the verified rules for one hold: it is handed only
+//!   TCP for ports its process holds (and ARP replies), and what it sends
+//!   goes on the wire only if it is ARP or TCP from such a port, with the
+//!   core's own MAC and address;
 //! * PSCI 1.0 over HVC; SYSTEM_OFF ends the process as `exit_group(0)`
 //!   would;
 //! * a command line: QEMU `virt`'s console settings plus each `vmarg=`
@@ -68,8 +74,9 @@ const GICR: u64 = 0x080a_0000;
 const GICR_LEN: u64 = 0x2_0000;
 const UART: u64 = 0x0900_0000;
 const UART_LEN: u64 = 0x1000;
-/// The guest's virtio-mmio devices: the console, then the disk (if any),
-/// `VIRTIO_LEN` apart; their interrupts SPI 16 and 17, edge.
+/// The guest's virtio-mmio devices: the console, the disk and the network
+/// card (each if it has one), `VIRTIO_LEN` apart; their interrupts SPI 16,
+/// 17 and 18, edge.
 const VIRTIO: u64 = 0x0a00_0000;
 const VIRTIO_LEN: u64 = 0x200;
 const VIRTIO_IRQ: u32 = 48;
@@ -134,6 +141,10 @@ struct Vcpu {
     console: Virtio,
     /// The guest's disk, if its process has a volume (`vol=`).
     blk: Option<Virtio>,
+    /// The guest's network card, if its process has ports (`net=`).
+    net: Option<Virtio>,
+    /// When the network card's receive queue was last filled (µs).
+    rx_at: u64,
     vgic: VGic,
     uart: Uart,
     s2_l1: Box<Table>,
@@ -170,6 +181,8 @@ fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
         ram: 0,
         console: Virtio::new(DEV_CONSOLE),
         blk: None,
+        net: None,
+        rx_at: 0,
         vgic: VGic::new(),
         uart: Uart::new(),
         s2_l1: Box::new(Table([0; 512])),
@@ -226,6 +239,8 @@ pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx>
     v.ram = ram;
     v.console = Virtio::new(DEV_CONSOLE);
     v.blk = crate::vol::raw_sectors(k).map(Virtio::blk);
+    // Its MAC is set when the core gives it its ports (`start_net`).
+    v.net = has_net(k).then(|| Virtio::new(DEV_NET));
     v.vgic = VGic::new();
     v.uart = Uart::new();
     // Stage 2: IPA RAM_IPA.. in 2 MiB blocks onto the guest's own units,
@@ -312,6 +327,15 @@ pub fn run(k: usize, ctx: &mut Ctx) -> u64 {
         let mode = ctx.spsr & 0x1f;
         if !matches!(mode, 0x5 | 0x4 | 0x0) {
             return 0;
+        }
+        // Frames for the guest's ports: into its receive queue, at most
+        // every millisecond (each takes the core's lock).
+        if v.net.is_some() {
+            let now = arch::now_us();
+            if now.wrapping_sub(v.rx_at) >= 1000 {
+                v.rx_at = now;
+                net_rx(v);
+            }
         }
         let host_tpidr = enter(v);
         let esr = unsafe { run_vcpu(ctx as *mut Ctx) };
@@ -552,19 +576,28 @@ fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
         v.vgic.redist(ipa.wrapping_sub(GICR), w, size)
     } else if (UART..UART.wrapping_add(UART_LEN)).contains(&ipa) {
         v.uart.access(v.k, ipa.wrapping_sub(UART), w)
-    } else if (VIRTIO..VIRTIO.wrapping_add(2 * VIRTIO_LEN)).contains(&ipa) {
+    } else if (VIRTIO..VIRTIO.wrapping_add(3 * VIRTIO_LEN)).contains(&ipa) {
         let mem = Gmem { ram: v.ram };
         let off = ipa.wrapping_sub(VIRTIO);
-        let (dev, irq) = if off < VIRTIO_LEN { (Some(&mut v.console), VIRTIO_IRQ) } else { (v.blk.as_mut(), VIRTIO_IRQ.wrapping_add(1)) };
+        let i = off / VIRTIO_LEN;
+        let dev = match i {
+            0 => Some(&mut v.console),
+            1 => v.blk.as_mut(),
+            _ => v.net.as_mut(),
+        };
         match dev {
             Some(dev) => {
                 let (r, raise) = dev.access(v.k, &mem, off % VIRTIO_LEN, w);
                 if raise {
-                    v.pend |= 1u128.wrapping_shl(irq);
+                    v.pend |= 1u128.wrapping_shl(VIRTIO_IRQ.wrapping_add(i as u32));
+                }
+                // The guest gave the card receive buffers: fill them now.
+                if i == 2 && write && off % VIRTIO_LEN == 0x50 && val == 0 {
+                    net_rx(v);
                 }
                 r
             }
-            // No disk: the slot reads as a device with DeviceID 0 (none).
+            // No such device: the slot reads as DeviceID 0 (none).
             None => match (off % VIRTIO_LEN, write) {
                 (0, false) => 0x7472_6976,
                 (4, false) => 2,
@@ -832,7 +865,7 @@ fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
     f.cells("interrupts", &[1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
     f.prop("always-on", &[]);
     f.end();
-    for (i, name) in ["virtio_mmio@a000000", "virtio_mmio@a000200"].iter().enumerate() {
+    for (i, name) in ["virtio_mmio@a000000", "virtio_mmio@a000200", "virtio_mmio@a000400"].iter().enumerate() {
         f.begin(name);
         f.strs("compatible", &["virtio,mmio"]);
         f.cells("reg", &[0, VIRTIO.wrapping_add(VIRTIO_LEN.wrapping_mul(i as u64)) as u32, 0, VIRTIO_LEN as u32]);
@@ -1063,6 +1096,10 @@ struct Virtio {
     /// buffer for one 4 KiB request to it.
     cap: u64,
     buf: Vec<u8>,
+    /// A network card: its MAC, and a frame for the guest that is waiting
+    /// for a receive buffer.
+    mac: [u8; 6],
+    rx: Option<Vec<u8>>,
 }
 
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -1070,7 +1107,7 @@ const NEEDS_RESET: u32 = 0x40;
 
 impl Virtio {
     const fn new(kind: u32) -> Virtio {
-        Virtio { kind, status: 0, dev_sel: 0, drv_sel: 0, drv_features: 0, qsel: 0, q: [NO_QUEUE; 2], isr: 0, line: [0; 200], len: 0, cap: 0, buf: Vec::new() }
+        Virtio { kind, status: 0, dev_sel: 0, drv_sel: 0, drv_features: 0, qsel: 0, q: [NO_QUEUE; 2], isr: 0, line: [0; 200], len: 0, cap: 0, buf: Vec::new(), mac: [0; 6], rx: None }
     }
 
     /// A block device of `cap` sectors.
@@ -1083,41 +1120,59 @@ impl Virtio {
 
     /// The device, reset by the guest: its kind and its disk stay.
     fn reset(&mut self) {
-        let (cap, buf) = (self.cap, core::mem::take(&mut self.buf));
+        let (cap, buf, mac) = (self.cap, core::mem::take(&mut self.buf), self.mac);
         *self = Virtio::new(self.kind);
         self.cap = cap;
         self.buf = buf;
+        self.mac = mac;
     }
 
     fn name(&self) -> &'static str {
-        if self.kind == DEV_BLK {
-            "disk"
-        } else {
-            "console"
+        match self.kind {
+            DEV_BLK => "disk",
+            DEV_NET => "network card",
+            _ => "console",
         }
     }
 
     fn features(&self) -> u64 {
-        if self.kind == DEV_BLK {
+        match self.kind {
             // The disk is in 4 KiB blocks (its requests are), and takes a
             // flush (every write is done when the device completes it).
-            VIRTIO_F_VERSION_1 | BLK_F_BLK_SIZE | BLK_F_FLUSH
-        } else {
-            VIRTIO_F_VERSION_1
+            DEV_BLK => VIRTIO_F_VERSION_1 | BLK_F_BLK_SIZE | BLK_F_FLUSH,
+            // The card has the core's MAC; no offloads: the guest computes
+            // its own checksums and sends whole frames.
+            DEV_NET => VIRTIO_F_VERSION_1 | NET_F_MAC,
+            _ => VIRTIO_F_VERSION_1,
         }
     }
 
-    /// The 32-bit word of device configuration at `off`.
+    /// The device configuration from byte `off` on, as a little-endian
+    /// word (the guest reads it a byte, a half or a word at a time).
     fn config(&self, off: u64) -> u32 {
-        if self.kind != DEV_BLK {
-            return 0; // console: cols, rows, ports all 0
+        // virtio-net: mac[6]. virtio-blk: capacity (u64) at 0, blk_size
+        // (u32) at 0x14. The console: cols, rows, ports, all 0.
+        let mut c = [0u8; 0x18];
+        match self.kind {
+            DEV_NET => {
+                for (d, m) in c.iter_mut().zip(self.mac) {
+                    *d = m;
+                }
+            }
+            DEV_BLK => {
+                for (d, b) in c.iter_mut().zip(self.cap.to_le_bytes()) {
+                    *d = b;
+                }
+                if let Some(d) = c.get_mut(0x14..0x18) {
+                    for (d, b) in d.iter_mut().zip((CHUNK as u32).to_le_bytes()) {
+                        *d = b;
+                    }
+                }
+            }
+            _ => {}
         }
-        match off {
-            0x00 => self.cap as u32,
-            0x04 => self.cap.wrapping_shr(32) as u32,
-            0x14 => CHUNK as u32, // blk_size
-            _ => 0,
-        }
+        let b = |i: u64| c.get(off.wrapping_add(i) as usize).copied().unwrap_or(0) as u32;
+        b(0) | b(1) << 8 | b(2) << 16 | b(3) << 24
     }
 
     /// A register access: the value read, and whether the device now
@@ -1212,7 +1267,7 @@ impl Virtio {
                 0
             }
             (0x0fc, false) => 0, // config generation
-            (0x100..=0x1ff, false) => self.config(off.wrapping_sub(0x100) & !3),
+            (0x100..=0x1ff, false) => self.config(off.wrapping_sub(0x100)),
             _ => 0,
         };
         (r as u64, irq)
@@ -1224,6 +1279,7 @@ impl Virtio {
         // The console's transmit queue (1) and the disk's request queue (0)
         // have work; the console's receive queue keeps its buffers.
         let work = if self.kind == DEV_BLK { 0 } else { 1 };
+        let mut sent: Vec<Vec<u8>> = Vec::new();
         if n != work || self.status & NEEDS_RESET != 0 || self.status & 4 == 0 {
             return false;
         }
@@ -1257,7 +1313,14 @@ impl Virtio {
                 break;
             };
             let chain = chain.get(..len).unwrap_or(&[]);
-            let written = if self.kind == DEV_BLK { self.request(k, mem, chain) } else { Some(self.transmit(k, mem, chain)) };
+            let written = match self.kind {
+                DEV_BLK => self.request(k, mem, chain),
+                DEV_NET => frame(mem, chain).map(|f| {
+                    sent.push(f);
+                    0
+                }),
+                _ => Some(self.transmit(k, mem, chain)),
+            };
             let Some(written) = written else {
                 bad = true;
                 break;
@@ -1281,6 +1344,9 @@ impl Virtio {
         }
         if let Some(slot) = self.q.get_mut(n) {
             *slot = q;
+        }
+        if !sent.is_empty() {
+            net_tx(k, sent);
         }
         if bad {
             println!("core: vm{k}: its virtio {}'s ring names memory outside its RAM, or a descriptor past the queue, or a malformed request: the device stops until the guest resets it", self.name());
@@ -1477,3 +1543,162 @@ const BLK_T_FLUSH: u64 = 4;
 const BLK_S_OK: u64 = 0;
 const BLK_S_IOERR: u64 = 1;
 const BLK_S_UNSUPP: u64 = 2;
+
+const DEV_NET: u32 = 1;
+const NET_F_MAC: u64 = 1 << 5;
+/// `virtio_net_hdr` with VERSION_1: 12 bytes before each frame.
+const NET_HDR: usize = 12;
+const MAX_FRAME: usize = 1514;
+
+/// Process `k` has ports (`net=` first on its command line): its VM gets a
+/// network card.
+fn has_net(k: usize) -> bool {
+    crate::cmd_text(k).is_some_and(|t| t.split_whitespace().next().is_some_and(|w| w.starts_with("net=")))
+}
+
+/// The core gave VM `k` its ports (`core.rs`, under the lock): its card
+/// takes the core's MAC.
+pub fn start_net(k: usize, mac: [u8; 6]) {
+    if let Some(n) = vcpu(k).and_then(|v| v.net.as_mut()) {
+        n.mac = mac;
+    }
+}
+
+/// The frame a transmit chain carries, without its header: everything the
+/// device reads, at most one Ethernet frame. `None` if longer (malformed).
+fn frame(mem: &Gmem, chain: &[Desc]) -> Option<Vec<u8>> {
+    let mut f = Vec::new();
+    let mut skip = NET_HDR as u64;
+    for d in chain {
+        if d.flags & DESC_WRITE != 0 {
+            continue;
+        }
+        for j in 0..d.len as u64 {
+            if skip > 0 {
+                skip = skip.wrapping_sub(1);
+                continue;
+            }
+            if f.len() >= MAX_FRAME {
+                return None;
+            }
+            f.push(mem.rd(d.addr.wrapping_add(j), 1)? as u8);
+        }
+    }
+    Some(f)
+}
+
+/// Put what the guest sent on the wire, each frame as from the process's
+/// TCP server: the verified checks of `netd_send` decide.
+fn net_tx(k: usize, frames: Vec<Vec<u8>>) {
+    let Some(mut g) = crate::shared() else { return };
+    let Some(n) = g.net.as_mut() else { return };
+    for f in frames {
+        let mut m = Vec::with_capacity(f.len().wrapping_add(1));
+        m.push(1u8); // netd to core: Frame
+        m.extend_from_slice(&f);
+        n.netd_send(k as u8, &m);
+    }
+}
+
+/// Fill the guest's receive buffers with the frames the core has for it
+/// (its TCP server's inbox: `netd_recv`), at most a queue's worth.
+fn net_rx(v: &mut Vcpu) {
+    let k = v.k;
+    let mem = Gmem { ram: v.ram };
+    let Some(dev) = v.net.as_mut() else { return };
+    if dev.status & 4 == 0 || dev.status & NEEDS_RESET != 0 {
+        return;
+    }
+    let Some(mut q) = dev.q.first().copied() else { return };
+    if !q.ready {
+        return;
+    }
+    let num = q.num as u64;
+    let mut used_any = false;
+    let mut bad = false;
+    for _ in 0..num {
+        if dev.rx.is_none() {
+            dev.rx = next_frame(k);
+        }
+        let Some(f) = dev.rx.as_ref() else { break };
+        let Some(avail_idx) = mem.rd(q.avail.wrapping_add(2), 2) else {
+            bad = true;
+            break;
+        };
+        if avail_idx as u16 == q.next {
+            break; // no buffer: the frame waits
+        }
+        let slot = (q.next as u64) % num;
+        let Some(head) = mem.rd(q.avail.wrapping_add(4).wrapping_add(slot.wrapping_mul(2)), 2) else {
+            bad = true;
+            break;
+        };
+        let Some((chain, len)) = walk(&mem, &q, head) else {
+            bad = true;
+            break;
+        };
+        let chain = chain.get(..len).unwrap_or(&[]);
+        if chain.iter().any(|d| d.flags & DESC_WRITE == 0) {
+            bad = true;
+            break;
+        }
+        // The header (num_buffers = 1, nothing else), then the frame; a
+        // frame longer than the buffers is dropped (the buffer is returned
+        // empty but for the header).
+        let mut hdr = [0u8; NET_HDR];
+        hdr[10] = 1;
+        let room: u64 = chain.iter().map(|d| d.len as u64).fold(0, |a, b| a.wrapping_add(b));
+        let total = (NET_HDR as u64).wrapping_add(f.len() as u64);
+        let written = if total <= room && scatter(&mem, chain, 0, &hdr) && scatter(&mem, chain, NET_HDR as u64, f) {
+            total
+        } else {
+            0
+        };
+        dev.rx = None;
+        let Some(used_idx) = mem.rd(q.used.wrapping_add(2), 2) else {
+            bad = true;
+            break;
+        };
+        let e = q.used.wrapping_add(4).wrapping_add((used_idx % num).wrapping_mul(8));
+        if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, written)) {
+            bad = true;
+            break;
+        }
+        unsafe { core::arch::asm!("dmb ish", options(nostack)) };
+        if !mem.wr(q.used.wrapping_add(2), 2, used_idx.wrapping_add(1) & 0xffff) {
+            bad = true;
+            break;
+        }
+        q.next = q.next.wrapping_add(1);
+        used_any = true;
+    }
+    if let Some(s) = dev.q.get_mut(0) {
+        *s = q;
+    }
+    if bad {
+        println!("core: vm{k}: its virtio network card's ring names memory outside its RAM, or a descriptor past the queue, or a malformed request: the device stops until the guest resets it");
+        dev.status |= NEEDS_RESET;
+        dev.isr |= 2;
+        used_any = true;
+    } else if used_any {
+        dev.isr |= 1;
+    }
+    if used_any {
+        v.pend |= 1u128.wrapping_shl(VIRTIO_IRQ.wrapping_add(2));
+    }
+}
+
+/// The next frame the core has for VM `k`, if any (its TCP server's
+/// messages that are not frames are dropped: the guest has no sockets in
+/// the core).
+fn next_frame(k: usize) -> Option<Vec<u8>> {
+    let mut g = crate::shared()?;
+    let n = g.net.as_mut()?;
+    for _ in 0..8 {
+        let m = n.netd_recv(k as u8, 0)??;
+        if m.first() == Some(&2) {
+            return m.get(1..).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}

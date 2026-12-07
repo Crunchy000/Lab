@@ -2564,6 +2564,30 @@ impl Core {
                 n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
             }
         }
+        let ports = p.proc.allowed_ports().map(<[u16]>::to_vec);
+        vm_net(self.net.as_mut(), k, ports.as_deref(), false);
+    }
+}
+
+/// VM `k` (re)started: if its process has ports (`net=`), the guest is its
+/// own TCP server. It is started as a `netd` serving its own process and
+/// holds each of those ports from now on, so the verified rules for a
+/// `netd` decide what reaches it and what it may send (`vm.rs`).
+fn vm_net(net: Option<&mut netstack::NetStack>, k: usize, ports: Option<&[u16]>, boot: bool) {
+    let (Some(n), Some(ports)) = (net, ports) else { return };
+    if !vm::is_vm(k) {
+        return;
+    }
+    n.netd_start(k as u8, alloc::vec![k as u8]);
+    let mut held = Vec::new();
+    for &port in ports {
+        if n.claim_port(port, k as u8, Some(ports)) == policy::Grant::Granted {
+            held.push(port);
+        }
+    }
+    vm::start_net(k, n.dev.mac());
+    if boot {
+        println!("ok    process {k} (a VM) has a network card: the guest is its own TCP server, holding port(s) {held:?}");
     }
 }
 
@@ -3348,6 +3372,8 @@ extern "C" fn guest_main() -> ! {
         } else if !core.first_thread(k, c) {
             fatal("no thread slot for a process");
         }
+        let ports = core.procs.get(k).and_then(|p| p.proc.allowed_ports().map(<[u16]>::to_vec));
+        vm_net(core.net.as_mut(), k, ports.as_deref(), true);
         if is_netd {
             let serves = core.procs.get(k).map(|p| netd_serves(&p.proc)).unwrap_or_default();
             if let Some(n) = core.net.as_mut() {
