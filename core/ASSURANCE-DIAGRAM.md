@@ -49,13 +49,14 @@ flowchart TB
     end
     subgraph core_binary["Checked on the binary (Capstone; the assembly proved with Z3, semantics checked with Isla)"]
       direction LR
-      el0asm["EL0 entry/exit assembly (174 instructions)"]:::binary
+      el0asm["EL0 and vCPU entry/exit assembly (235 instructions)"]:::binary
       mmuasm["MMU enable, TTBR0 switch, TLB invalidation (32 instructions)"]:::binary
       nopanic["No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart)"]:::binary
     end
     subgraph core_proven["Proven (Verus)"]
       direction LR
       mmu["Page tables: isolation, no cross-process reach"]:::proven
+      stage2["VM stage-2 tables: a guest reaches only its own units"]:::proven
       pagemap["Per-process page map, 4 KiB pages, W^X (#28)"]:::proven
       usercopy["User pointer checks, ELF loading"]:::proven
       vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
@@ -82,6 +83,7 @@ flowchart TB
   end
   subgraph base["Hardware and reference models"]
     direction TB
+      hws2walk["Hardware stage-2 walk matches stage2::walk under VTCR"]:::trusted
       hwwalk["Hardware page-table walk matches mmu::walk"]:::trusted
       armvmsa["Arm's VMSA memory model and herd7"]:::trusted
       sail["Arm Sail model and Isla"]:::trusted
@@ -117,6 +119,7 @@ flowchart TB
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
 | Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
+| VM stage-2 tables: a guest reaches only its own units | proven | src/stage2.rs: lemma_confined (every IPA faults or lands at its offset in the unit that backs it), build, may_build, lemma_vtcr | Page tables: isolation, no cross-process reach; Hardware stage-2 walk matches stage2::walk under VTCR |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
@@ -134,7 +137,7 @@ flowchart TB
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill | proven | src/threads.rs: install, dispatch, invariants own_space and on_ok, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
-| EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI); tests/isla_check.py (nightly) | Arm Sail model and Isla |
+| EL0 and vCPU entry/exit assembly (235 instructions) | binary | tests/asm_proof.py (PR CI): run_user E1-E3, run_vcpu V1-V3, X1-X3 from each; tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
 | Heap shares per container, charging each call, restart on spill | tested | guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build | Heap reserve: one segment per container, never overlapping, room for a whole call |
@@ -155,6 +158,7 @@ flowchart TB
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |
+| Hardware stage-2 walk matches stage2::walk under VTCR | trusted | Arm ARM D8.3; src/stage2.rs: lemma_vtcr checks the VTCR fields the model relies on |  |
 | Hardware page-table walk matches mmu::walk | trusted | Sail cross-check started, unfinished |  |
 | Arm's VMSA memory model and herd7 | trusted | herdtools7 pinned in core.yml |  |
 | Arm Sail model and Isla | trusted | pinned in the nightly workflow |  |
