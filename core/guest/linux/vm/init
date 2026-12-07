@@ -32,6 +32,13 @@ if [ -e /dev/hvc0 ]; then
 else
   echo "guest: no /dev/hvc0"
 fi
+if [ -e /dev/vda ]; then
+  # vm.sh: the core's virtio disk, the process's volume. Say what the
+  # last run left on it, then leave something for the next.
+  echo "guest: disk of $(cat /sys/block/vda/size) sectors says: [$(dd if=/dev/vda bs=4096 count=1 2>/dev/null | head -n 1 | tr -d '\000')]"
+  echo "left on the disk by the guest's last run" | dd of=/dev/vda bs=4096 count=1 conv=sync,fsync 2>/dev/null
+  echo "guest: wrote the disk"
+fi
 echo "guest: sum=$((6*7))"
 echo "guest: cpus=$(grep -c ^processor /proc/cpuinfo)"
 grep -E "arch_timer|IPI0" /proc/interrupts | sed 's/^ */guest: irq /'

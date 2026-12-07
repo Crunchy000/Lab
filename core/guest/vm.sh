@@ -6,8 +6,8 @@
 # the core's log) and the virtio console (`vm0 hvc0: ...`), hands the
 # console a ring outside its RAM (refused), sleeps on its own timer and
 # powers off through PSCI, which ends the process. Then the same beside a
-# spinning process on one core, and a guest that reads past its RAM
-# (stopped, restarted).
+# spinning process on one core, a guest that reads past its RAM (stopped,
+# restarted), and a guest with a disk (its volume) over two runs.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -32,6 +32,9 @@ boot() {
     printf '%s\0' "$3" > "$tmp/cmd1"
     extra=(-device "loader,file=$hello,addr=0x47c00000,force-raw=on" -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on")
   fi
+  if [[ -n "${DISK:-}" ]]; then
+    extra+=(-drive "file=$DISK,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0)
+  fi
   set +e
   timeout "$secs" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off,virtualization=on,gic-version=3 \
     -cpu neoverse-n1 -m 1G -smp "${QEMU_SMP:-2}" -display none -nodefaults -no-reboot \
@@ -51,7 +54,7 @@ check "process 0 is a VM" "process 0 is a VM"
 check "vm0: guest: Linux .*-coreguest up" "Linux booted as a guest under the core and ran its init"
 check "vm0: guest: sum=42" "the guest's shell computes"
 check "vm0 hvc0: guest: hello over virtio-console" "the guest writes through a virtqueue to the core's virtio console"
-check "core: vm0: its virtio console's transmit ring names memory outside its RAM" "a virtqueue ring outside the guest's RAM is refused"
+check "core: vm0: its virtio console's ring names memory outside its RAM" "a virtqueue ring outside the guest's RAM is refused"
 check "vm0: guest: still running after a bad virtio ring" "a bad ring stops the device, not the guest or the core"
 check "vm0: guest: irq .*arch_timer" "the guest's timer interrupts reach it through the virtual GIC"
 check "vm0: guest: slept 1 s on its own timer" "the guest sleeps on its own virtual timer"
@@ -74,3 +77,19 @@ check "core: vm0: an access at IPA 0x50000000, which it was not given" "probe: t
 grep -aq "vm0: guest: still running after the read" "$log" && fail "probe: the guest went on after the read"
 check "restart #1" "probe: the core restarted the guest, as a crashing process"
 echo "ok    a guest reaches only its own memory"
+
+# 4. A guest with a volume: its virtio disk is the volume's region of the
+# core's disk, raw. What one run writes, the next reads; and it lands only
+# inside that region.
+disk="$tmp/disk.img"
+truncate -s 64M "$disk"
+DISK="$disk" boot 120 'vm=linux mem=256 slot=0+8 vol=4096'
+check "ok    volumes: virtio-blk disk" "disk: the core brought up its volume disk"
+check "vm0: guest: disk of 8192 sectors says: \[\]" "disk: the guest sees its volume (vol=4096: 4 MiB) as an empty disk"
+check "vm0: guest: wrote the disk" "disk: the guest wrote its disk"
+[[ $rc == 0 ]] || fail "disk: QEMU exited with status $rc"
+DISK="$disk" boot 120 'vm=linux mem=256 slot=0+8 vol=4096'
+check "vm0: guest: disk of [0-9]* sectors says: \[left on the disk by the guest's last run\]" "disk: the next run reads what the last one wrote"
+[[ $rc == 0 ]] || fail "disk: QEMU exited with status $rc"
+[[ "$(grep -ac "left on the disk by the guest's last run" "$disk")" == 1 ]] || fail "disk: the guest's bytes are on the disk once"
+echo "ok    a guest's disk is its process's volume, and lasts from run to run"
