@@ -1,11 +1,25 @@
 // Part of the aarch64 boot path; see arch/aarch64.rs.
-    .section .text.boot, "ax"
+//
+// Its own section, which the linker script puts first: on a Pi 5 the first
+// byte of kernel8.img is where the firmware jumps.
+    .section .text.boot.start, "ax"
     .global _start
 _start:
-    // QEMU starts every vCPU here; park all but CPU 0.
+    // QEMU starts every vCPU here; park all but CPU 0. The core number is
+    // MPIDR's Aff0, or its Aff1 where MPIDR.MT says the cores are threads
+    // of one cluster numbered by Aff1 (the Pi 5's Cortex-A76: 0x8100_0n00).
     mrs     x1, mpidr_el1
+    ubfx    x2, x1, #8, #8
+    tst     x1, #(1 << 24)
     and     x1, x1, #0xff
+    csel    x1, x2, x1, ne
     cbnz    x1, 2f
+.if PI5
+    // A Pi 5's firmware loads kernel8.img wherever it likes and leaves the
+    // device tree where it likes: move both to where the core is linked
+    // (asm/pi5.S). Returns into the moved copy, with nothing else written.
+    bl      pi5_relocate
+.endif
     bl      el2_setup            // EL2: stay there with VHE, or drop to EL1 (asm/el2.S)
     // This core's number for `arch::core_id`. QEMU's emulation resets
     // TPIDR_EL1 to 0, KVM to a poison value: set it before any Rust runs.
@@ -21,7 +35,7 @@ _start:
     // hide a store. See BOOT_L1 for why this cannot wait.
     ldr     x0, =BOOT_L1
     mov     x1, #0xff00
-    ldr     x2, =0x803520
+    ldr     x2, =0x200803520
     bl      mmu_enable           // proved routine: guest/asm/mmu.S
     ldr     x1, =__stack_top
     mov     sp, x1
@@ -46,7 +60,8 @@ _start:
 // showed. The tables are constants in the image: QEMU loads them, nothing
 // writes them.
 //
-//   level 1: [0] 0..1 GiB    Device-nGnRnE, EL1 only, never executable (mmu::DEV_BLOCK)
+//   level 1: [0] 0..1 GiB    Device-nGnRnE, EL1 only, never executable (mmu::DEV_BLOCK):
+//                            physical 0..1 GiB on QEMU, 0x10_4000_0000.. on a Pi 5 (mmu::DEV_PA)
 //            [1] 1..2 GiB    -> BOOT_L2
 //            [2], [3]        invalid
 //   level 2: [j], j < 64     0x4000_0000 + j * 2 MiB, normal write-back, inner
@@ -61,7 +76,7 @@ _start:
     .balign 4096
     .global BOOT_L1
 BOOT_L1:
-    .quad   0x0060000000000401
+    .quad   0x0060000000000401 + DEV_PA
     .quad   BOOT_L2 + 3
     .quad   0, 0
     .fill   508, 8, 0

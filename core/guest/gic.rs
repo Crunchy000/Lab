@@ -32,7 +32,7 @@
 
 use crate::arch;
 use crate::hw;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// QEMU `-M virt`'s GICv2, when the device tree names no controller.
 const V2_DIST: usize = 0x0800_0000;
@@ -46,6 +46,20 @@ static CPU_LEN: AtomicUsize = AtomicUsize::new(0);
 /// and, on GICv3, its redistributor (0: not found).
 static AFF: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
 static REDIST: [AtomicUsize; arch::MAX_CORES] = [const { AtomicUsize::new(0) }; arch::MAX_CORES];
+/// GICv2: each core's CPU interface, as the one bit a target list names it
+/// by. Read by the core itself from the banked GICD_ITARGETSR0 (it reads
+/// as this interface's bit): on QEMU and under KVM interface n is core n,
+/// on a GIC-400 it is whichever interface the core is wired to.
+static IFACE: [AtomicU32; arch::MAX_CORES] = [const { AtomicU32::new(0) }; arch::MAX_CORES];
+
+/// GICv2: the target-list bit of core `c`'s CPU interface (core `c`'s own
+/// bit until that core has read it).
+fn iface(c: usize) -> u32 {
+    match IFACE.get(c).map_or(0, |i| i.load(Ordering::Relaxed)) {
+        0 => 1 << (c % 8),
+        m => m,
+    }
+}
 
 fn w32(a: usize, v: u32) {
     unsafe { hw::mmio::w32(a, v) }
@@ -178,6 +192,11 @@ pub fn cpu_init(c: usize, ppis: &[usize]) {
     }
     if !is_v3() {
         let (d, cpu) = (dist(), CPU.load(Ordering::Relaxed));
+        let me = r32(d.wrapping_add(0x800)) & 0xff;
+        if let Some(i) = IFACE.get(c) {
+            // Exactly one bit, or (a GIC with one interface reads 0) none.
+            i.store(if me.count_ones() == 1 { me } else { 0 }, Ordering::Relaxed);
+        }
         w32(d.wrapping_add(0x100), mask);
         for &i in ppis {
             w8(d.wrapping_add(0x400).wrapping_add(i % 32), 0x80);
@@ -296,7 +315,7 @@ pub fn watch(irq: usize, c: Option<usize>) {
         w32(r, (aff & 0xff_ffff) as u32);
         w32(r.wrapping_add(4), (aff >> 32 & 0xff) as u32);
     } else {
-        w8(d.wrapping_add(0x800 + irq), 1u8 << (c % 8));
+        w8(d.wrapping_add(0x800 + irq), iface(c) as u8);
     }
     w32(d.wrapping_add(0x100 + 4 * (irq / 32)), bit); // then enable
 }
@@ -322,7 +341,13 @@ pub fn clear(irq: usize) {
 /// Send SGI `sgi` to each core in `cores` (bit c: core c).
 pub fn sgi(cores: u32, sgi: usize) {
     if !is_v3() {
-        w32(dist().wrapping_add(0xf00), (cores & 0xff) << 16 | (sgi & 0xf) as u32);
+        let mut list = 0u32;
+        for c in 0..arch::MAX_CORES {
+            if cores & (1 << c) != 0 {
+                list |= iface(c);
+            }
+        }
+        w32(dist().wrapping_add(0xf00), (list & 0xff) << 16 | (sgi & 0xf) as u32);
         return;
     }
     for c in 0..arch::MAX_CORES {
