@@ -8,8 +8,8 @@
 # RAM (refused), sleeps on its own timer and powers off through PSCI,
 # which ends the process. Then four vCPUs beside a spinning process on one
 # core, a guest that reads past its RAM (stopped, restarted), a guest with
-# a disk (its volume) over two runs, and a guest with ports that serves
-# the host over its own TCP stack.
+# a disk (its volume) over two runs, a guest with ports that serves the
+# host over its own TCP stack, and two tenants' VMs side by side.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -160,3 +160,21 @@ echo "ok    net: the host fetched a page from the guest, through the core"
 check "vm0: guest: served GET /from-the-host HTTP/1.1" "net: the guest saw the host's request"
 check "core: app exited normally" "net: the guest then powered off"
 echo "ok    a guest is its process's TCP server, on its process's ports"
+
+# 6. Per-tenant VMs: two VMs at once from one staged kernel, each in its own
+# tenant with two vCPUs. Tenant 1's has a disk; tenant 2's is capped at
+# half a core and reads past its RAM, so the core stops and restarts it,
+# again and again, while tenant 1's runs to the end untouched.
+disk="$tmp/disk6.img"
+truncate -s 64M "$disk"
+DISK="$disk" boot 60 'vm=linux mem=256 slot=0+12 vcpus=2 tenant=1 vol=4096' 'vm=linux mem=256 slot=0+12 vcpus=2 tenant=2 tenant_cpu=50 vmarg=probe' || true
+check "process 1 is a VM" "tenants: two VMs at once"
+check "cpu: tenant 2 may use 50% of one core" "tenants: tenant 2's VM is capped at half a core"
+check "vm0: guest: disk of 8192 sectors says: \[\]" "tenants: tenant 1's VM has its disk"
+check "vm0: guest: cpus=2" "tenants: tenant 1's VM has two vCPUs"
+check "core: vm1: an access at IPA 0x50000000, which it was not given" "tenants: tenant 2's VM is stopped at its bad read"
+check "restart #2" "tenants: and restarted, more than once"
+check "vm0: guest: slept 1 s on its own timer" "tenants: tenant 1's VM ran to the end beside it"
+check "core: app\[0\] exited normally after 0 restarts" "tenants: tenant 1's VM never restarted"
+grep -aq "vm0: guest: reading IPA" "$log" && fail "tenants: tenant 2's command line reached tenant 1's VM"
+echo "ok    per-tenant VMs: each its own memory, vCPUs, CPU share and fate"
