@@ -24,6 +24,8 @@
 //!   core as `vm<k>: <line>`;
 //! * a virtio console (virtio-mmio, `Virtio`): what the guest writes to
 //!   `hvc0` is printed as `vm<k> hvc0: <line>`;
+//! * a virtio disk, if the process has a volume (`vol=<KiB>`): the guest's
+//!   `vda` is the volume's whole region, raw, in 4 KiB blocks;
 //! * PSCI 1.0 over HVC; SYSTEM_OFF ends the process as `exit_group(0)`
 //!   would;
 //! * a command line: QEMU `virt`'s console settings plus each `vmarg=`
@@ -35,6 +37,7 @@
 
 use crate::{arch, gic, mmu, Ctx, IRQ, MAX_PROCS};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 macro_rules! rd {
@@ -65,8 +68,8 @@ const GICR: u64 = 0x080a_0000;
 const GICR_LEN: u64 = 0x2_0000;
 const UART: u64 = 0x0900_0000;
 const UART_LEN: u64 = 0x1000;
-/// The guest's virtio-mmio console: its registers, and its interrupt (SPI
-/// 16, edge).
+/// The guest's virtio-mmio devices: the console, then the disk (if any),
+/// `VIRTIO_LEN` apart; their interrupts SPI 16 and 17, edge.
 const VIRTIO: u64 = 0x0a00_0000;
 const VIRTIO_LEN: u64 = 0x200;
 const VIRTIO_IRQ: u32 = 48;
@@ -129,6 +132,8 @@ struct Vcpu {
     /// window): how many bytes.
     ram: u64,
     console: Virtio,
+    /// The guest's disk, if its process has a volume (`vol=`).
+    blk: Option<Virtio>,
     vgic: VGic,
     uart: Uart,
     s2_l1: Box<Table>,
@@ -164,6 +169,7 @@ fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
         pend: 0,
         ram: 0,
         console: Virtio::new(DEV_CONSOLE),
+        blk: None,
         vgic: VGic::new(),
         uart: Uart::new(),
         s2_l1: Box::new(Table([0; 512])),
@@ -219,6 +225,7 @@ pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx>
     v.pend = 0;
     v.ram = ram;
     v.console = Virtio::new(DEV_CONSOLE);
+    v.blk = crate::vol::raw_sectors(k).map(Virtio::blk);
     v.vgic = VGic::new();
     v.uart = Uart::new();
     // Stage 2: IPA RAM_IPA.. in 2 MiB blocks onto the guest's own units,
@@ -545,13 +552,25 @@ fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
         v.vgic.redist(ipa.wrapping_sub(GICR), w, size)
     } else if (UART..UART.wrapping_add(UART_LEN)).contains(&ipa) {
         v.uart.access(v.k, ipa.wrapping_sub(UART), w)
-    } else if (VIRTIO..VIRTIO.wrapping_add(VIRTIO_LEN)).contains(&ipa) {
+    } else if (VIRTIO..VIRTIO.wrapping_add(2 * VIRTIO_LEN)).contains(&ipa) {
         let mem = Gmem { ram: v.ram };
-        let (r, irq) = v.console.access(v.k, &mem, ipa.wrapping_sub(VIRTIO), w);
-        if irq {
-            v.pend |= 1u128 << VIRTIO_IRQ;
+        let off = ipa.wrapping_sub(VIRTIO);
+        let (dev, irq) = if off < VIRTIO_LEN { (Some(&mut v.console), VIRTIO_IRQ) } else { (v.blk.as_mut(), VIRTIO_IRQ.wrapping_add(1)) };
+        match dev {
+            Some(dev) => {
+                let (r, raise) = dev.access(v.k, &mem, off % VIRTIO_LEN, w);
+                if raise {
+                    v.pend |= 1u128.wrapping_shl(irq);
+                }
+                r
+            }
+            // No disk: the slot reads as a device with DeviceID 0 (none).
+            None => match (off % VIRTIO_LEN, write) {
+                (0, false) => 0x7472_6976,
+                (4, false) => 2,
+                _ => 0,
+            },
         }
-        r
     } else {
         return false;
     };
@@ -813,12 +832,14 @@ fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
     f.cells("interrupts", &[1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
     f.prop("always-on", &[]);
     f.end();
-    f.begin("virtio_mmio@a000000");
-    f.strs("compatible", &["virtio,mmio"]);
-    f.cells("reg", &[0, VIRTIO as u32, 0, VIRTIO_LEN as u32]);
-    f.cells("interrupts", &[0, VIRTIO_IRQ - 32, 1]);
-    f.prop("dma-coherent", &[]);
-    f.end();
+    for (i, name) in ["virtio_mmio@a000000", "virtio_mmio@a000200"].iter().enumerate() {
+        f.begin(name);
+        f.strs("compatible", &["virtio,mmio"]);
+        f.cells("reg", &[0, VIRTIO.wrapping_add(VIRTIO_LEN.wrapping_mul(i as u64)) as u32, 0, VIRTIO_LEN as u32]);
+        f.cells("interrupts", &[0, VIRTIO_IRQ.wrapping_sub(32).wrapping_add(i as u32), 1]);
+        f.prop("dma-coherent", &[]);
+        f.end();
+    }
     f.begin("serial@9000000");
     f.strs("compatible", &["ns16550a"]);
     f.cells("reg", &[0, UART as u32, 0, UART_LEN as u32]);
@@ -1038,6 +1059,10 @@ struct Virtio {
     isr: u32,
     line: [u8; 200],
     len: usize,
+    /// A block device: its size in sectors (the process's volume), and a
+    /// buffer for one 4 KiB request to it.
+    cap: u64,
+    buf: Vec<u8>,
 }
 
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -1045,11 +1070,54 @@ const NEEDS_RESET: u32 = 0x40;
 
 impl Virtio {
     const fn new(kind: u32) -> Virtio {
-        Virtio { kind, status: 0, dev_sel: 0, drv_sel: 0, drv_features: 0, qsel: 0, q: [NO_QUEUE; 2], isr: 0, line: [0; 200], len: 0 }
+        Virtio { kind, status: 0, dev_sel: 0, drv_sel: 0, drv_features: 0, qsel: 0, q: [NO_QUEUE; 2], isr: 0, line: [0; 200], len: 0, cap: 0, buf: Vec::new() }
+    }
+
+    /// A block device of `cap` sectors.
+    fn blk(cap: u64) -> Virtio {
+        let mut v = Virtio::new(DEV_BLK);
+        v.cap = cap;
+        v.buf = alloc::vec![0; CHUNK];
+        v
+    }
+
+    /// The device, reset by the guest: its kind and its disk stay.
+    fn reset(&mut self) {
+        let (cap, buf) = (self.cap, core::mem::take(&mut self.buf));
+        *self = Virtio::new(self.kind);
+        self.cap = cap;
+        self.buf = buf;
+    }
+
+    fn name(&self) -> &'static str {
+        if self.kind == DEV_BLK {
+            "disk"
+        } else {
+            "console"
+        }
     }
 
     fn features(&self) -> u64 {
-        VIRTIO_F_VERSION_1
+        if self.kind == DEV_BLK {
+            // The disk is in 4 KiB blocks (its requests are), and takes a
+            // flush (every write is done when the device completes it).
+            VIRTIO_F_VERSION_1 | BLK_F_BLK_SIZE | BLK_F_FLUSH
+        } else {
+            VIRTIO_F_VERSION_1
+        }
+    }
+
+    /// The 32-bit word of device configuration at `off`.
+    fn config(&self, off: u64) -> u32 {
+        if self.kind != DEV_BLK {
+            return 0; // console: cols, rows, ports all 0
+        }
+        match off {
+            0x00 => self.cap as u32,
+            0x04 => self.cap.wrapping_shr(32) as u32,
+            0x14 => CHUNK as u32, // blk_size
+            _ => 0,
+        }
     }
 
     /// A register access: the value read, and whether the device now
@@ -1117,8 +1185,7 @@ impl Virtio {
             (0x070, false) => self.status,
             (0x070, true) => {
                 if w == 0 {
-                    // Reset.
-                    *self = Virtio::new(self.kind);
+                    self.reset();
                 } else {
                     let mut st = w & 0xff;
                     // FEATURES_OK only for a subset of ours that has VERSION_1.
@@ -1145,7 +1212,8 @@ impl Virtio {
                 0
             }
             (0x0fc, false) => 0, // config generation
-            _ => 0,              // config space (cols, rows, ports: 0) and the rest
+            (0x100..=0x1ff, false) => self.config(off.wrapping_sub(0x100) & !3),
+            _ => 0,
         };
         (r as u64, irq)
     }
@@ -1153,9 +1221,10 @@ impl Virtio {
     /// The guest says queue `n` has new buffers. True if any were used (the
     /// guest is interrupted).
     fn notify(&mut self, k: usize, mem: &Gmem, n: usize) -> bool {
-        // Only the console's transmit queue (1) has work; the receive queue
-        // (0) keeps its buffers.
-        if n != 1 || self.status & NEEDS_RESET != 0 || self.status & 4 == 0 {
+        // The console's transmit queue (1) and the disk's request queue (0)
+        // have work; the console's receive queue keeps its buffers.
+        let work = if self.kind == DEV_BLK { 0 } else { 1 };
+        if n != work || self.status & NEEDS_RESET != 0 || self.status & 4 == 0 {
             return false;
         }
         let Some(q) = self.q.get(n).copied() else { return false };
@@ -1181,44 +1250,24 @@ impl Virtio {
                 bad = true;
                 break;
             };
-            // Walk the chain: never past the queue's length, never outside
-            // the guest's RAM.
-            let mut i = head;
-            let mut ok = false;
-            for _ in 0..num {
-                if i >= num {
-                    break;
-                }
-                let d = q.desc.wrapping_add(i.wrapping_mul(16));
-                let (Some(addr), Some(len), Some(flags), Some(next)) = (mem.rd(d, 8), mem.rd(d.wrapping_add(8), 4), mem.rd(d.wrapping_add(12), 2), mem.rd(d.wrapping_add(14), 2)) else { break };
-                if flags & 2 == 0 {
-                    // Device-readable: what the guest writes to hvc0.
-                    if mem.at(addr, len).is_none() {
-                        break;
-                    }
-                    for j in 0..len.min(4096) {
-                        if let Some(b) = mem.rd(addr.wrapping_add(j), 1) {
-                            self.put(k, b as u8);
-                        }
-                    }
-                }
-                if flags & 1 == 0 {
-                    ok = true;
-                    break;
-                }
-                i = next;
-            }
-            if !ok {
+            // The chain: never past the queue's length or `MAX_CHAIN`, every
+            // descriptor inside the guest's RAM.
+            let Some((chain, len)) = walk(mem, &q, head) else {
                 bad = true;
                 break;
-            }
-            // The used ring: this chain, nothing written into it.
+            };
+            let chain = chain.get(..len).unwrap_or(&[]);
+            let written = if self.kind == DEV_BLK { self.request(k, mem, chain) } else { Some(self.transmit(k, mem, chain)) };
+            let Some(written) = written else {
+                bad = true;
+                break;
+            };
             let Some(used_idx) = mem.rd(q.used.wrapping_add(2), 2) else {
                 bad = true;
                 break;
             };
             let e = q.used.wrapping_add(4).wrapping_add((used_idx % num).wrapping_mul(8));
-            if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, 0)) {
+            if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, written as u64)) {
                 bad = true;
                 break;
             }
@@ -1234,7 +1283,7 @@ impl Virtio {
             *slot = q;
         }
         if bad {
-            println!("core: vm{k}: its virtio console's transmit ring names memory outside its RAM, or a descriptor past the queue: the device stops until the guest resets it");
+            println!("core: vm{k}: its virtio {}'s ring names memory outside its RAM, or a descriptor past the queue, or a malformed request: the device stops until the guest resets it", self.name());
             self.status |= NEEDS_RESET;
             self.isr |= 2; // configuration change: the guest sees NEEDS_RESET
             return true;
@@ -1243,6 +1292,72 @@ impl Virtio {
             self.isr |= 1;
         }
         used_any
+    }
+
+    /// The console's transmit queue: print what the guest wrote. Nothing is
+    /// written into the chain.
+    fn transmit(&mut self, k: usize, mem: &Gmem, chain: &[Desc]) -> u32 {
+        for d in chain {
+            if d.flags & DESC_WRITE == 0 {
+                for j in 0..(d.len as u64).min(4096) {
+                    if let Some(b) = mem.rd(d.addr.wrapping_add(j), 1) {
+                        self.put(k, b as u8);
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// A disk request (virtio 1.2 §5.2.6): a header the device reads, the
+    /// data, and a status byte it writes. The bytes written into the chain,
+    /// or `None` if the chain is not a request at all.
+    fn request(&mut self, k: usize, mem: &Gmem, chain: &[Desc]) -> Option<u32> {
+        let (hdr, rest) = chain.split_first()?;
+        let (st, data) = rest.split_last()?;
+        if hdr.flags & DESC_WRITE != 0 || hdr.len < 16 || st.flags & DESC_WRITE == 0 || st.len < 1 {
+            return None;
+        }
+        let ty = mem.rd(hdr.addr, 4)?;
+        let sector = mem.rd(hdr.addr.wrapping_add(8), 8)?;
+        let (status, n) = match ty {
+            BLK_T_IN | BLK_T_OUT => self.rw(k, mem, ty == BLK_T_OUT, sector, data),
+            BLK_T_FLUSH => (BLK_S_OK, 0),
+            _ => (BLK_S_UNSUPP, 0),
+        };
+        if !mem.wr(st.addr, 1, status) {
+            return None;
+        }
+        Some(n.wrapping_add(1))
+    }
+
+    /// Read or write the data of a request at `sector`: its status and the
+    /// bytes written into the chain. Whole 4 KiB blocks, inside the disk,
+    /// each data buffer the right way round; anything else is an I/O error.
+    fn rw(&mut self, k: usize, mem: &Gmem, write: bool, sector: u64, data: &[Desc]) -> (u64, u32) {
+        let mut total = 0u64;
+        for d in data {
+            // Written by the device for a read, read by it for a write.
+            if (d.flags & DESC_WRITE != 0) == write {
+                return (BLK_S_IOERR, 0);
+            }
+            total = total.wrapping_add(d.len as u64);
+        }
+        let chunk = CHUNK as u64;
+        let blocks = total / chunk;
+        let end = sector.checked_add(total / 512);
+        if total % chunk != 0 || sector % (chunk / 512) != 0 || end.is_none_or(|e| e > self.cap) || self.buf.len() != CHUNK {
+            return (BLK_S_IOERR, 0);
+        }
+        for b in 0..blocks {
+            let at = sector.wrapping_add(b.wrapping_mul(chunk / 512));
+            let off = b.wrapping_mul(chunk);
+            let ok = if write { gather(mem, data, off, &mut self.buf) && disk(k, true, at, &mut self.buf) } else { disk(k, false, at, &mut self.buf) && scatter(mem, data, off, &self.buf) };
+            if !ok {
+                return (BLK_S_IOERR, 0);
+            }
+        }
+        (BLK_S_OK, if write { 0 } else { total as u32 })
     }
 
     fn put(&mut self, k: usize, b: u8) {
@@ -1261,3 +1376,104 @@ impl Virtio {
         }
     }
 }
+
+/// One descriptor of a chain, as read (once) from the guest's table.
+#[derive(Clone, Copy)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+}
+
+const DESC_NEXT: u16 = 1;
+const DESC_WRITE: u16 = 2;
+/// The longest chain a device takes: a disk request is a header, its data
+/// and a status byte.
+const MAX_CHAIN: usize = 16;
+
+/// The chain from descriptor `head` of `q`: its descriptors and how many.
+/// `None` if a descriptor index is past the queue, the chain is longer than
+/// the queue or `MAX_CHAIN`, a descriptor is indirect, or a descriptor or
+/// its buffer is outside the guest's RAM.
+fn walk(mem: &Gmem, q: &Queue, head: u64) -> Option<([Desc; MAX_CHAIN], usize)> {
+    let num = q.num as u64;
+    let mut out = [Desc { addr: 0, len: 0, flags: 0 }; MAX_CHAIN];
+    let mut i = head;
+    for n in 0..MAX_CHAIN.min(num as usize) {
+        if i >= num {
+            return None;
+        }
+        let d = q.desc.wrapping_add(i.wrapping_mul(16));
+        let addr = mem.rd(d, 8)?;
+        let len = mem.rd(d.wrapping_add(8), 4)? as u32;
+        let flags = mem.rd(d.wrapping_add(12), 2)? as u16;
+        let next = mem.rd(d.wrapping_add(14), 2)?;
+        if flags & !(DESC_NEXT | DESC_WRITE) != 0 {
+            return None; // indirect (not offered) or unknown
+        }
+        mem.at(addr, len as u64)?;
+        *out.get_mut(n)? = Desc { addr, len, flags };
+        if flags & DESC_NEXT == 0 {
+            return Some((out, n.wrapping_add(1)));
+        }
+        i = next;
+    }
+    None
+}
+
+/// Copy `buf.len()` bytes from the guest's buffers `data`, taken as one run
+/// of bytes, starting `off` bytes in.
+fn gather(mem: &Gmem, data: &[Desc], off: u64, buf: &mut [u8]) -> bool {
+    each(mem, data, off, buf.len() as u64, |i, a| match (buf.get_mut(i as usize), mem.rd(a, 1)) {
+        (Some(b), Some(v)) => {
+            *b = v as u8;
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Copy `buf` into the guest's buffers `data` from `off` bytes in.
+fn scatter(mem: &Gmem, data: &[Desc], off: u64, buf: &[u8]) -> bool {
+    each(mem, data, off, buf.len() as u64, |i, a| buf.get(i as usize).is_some_and(|b| mem.wr(a, 1, *b as u64)))
+}
+
+/// `f(i, ipa)` for byte `i` of `n` at offset `off` into the run of bytes
+/// `data` describes, `ipa` its guest address. False if `f` is, or the run
+/// is shorter.
+fn each(_mem: &Gmem, data: &[Desc], off: u64, n: u64, mut f: impl FnMut(u64, u64) -> bool) -> bool {
+    let mut base = 0u64; // offset of the current buffer in the run
+    let mut i = 0u64;
+    for d in data {
+        let len = d.len as u64;
+        while i < n {
+            let at = off.wrapping_add(i);
+            if at < base || at.wrapping_sub(base) >= len {
+                break;
+            }
+            if !f(i, d.addr.wrapping_add(at.wrapping_sub(base))) {
+                return false;
+            }
+            i = i.wrapping_add(1);
+        }
+        base = base.wrapping_add(len);
+    }
+    i == n
+}
+
+/// One 4 KiB block of VM `k`'s disk (its volume), under the core's lock.
+fn disk(k: usize, write: bool, sector: u64, buf: &mut [u8]) -> bool {
+    let Some(_g) = crate::shared() else { return false };
+    crate::vol::raw(k, write, sector, buf)
+}
+
+const DEV_BLK: u32 = 2;
+const CHUNK: usize = 4096;
+const BLK_F_BLK_SIZE: u64 = 1 << 6;
+const BLK_F_FLUSH: u64 = 1 << 9;
+const BLK_T_IN: u64 = 0;
+const BLK_T_OUT: u64 = 1;
+const BLK_T_FLUSH: u64 = 4;
+const BLK_S_OK: u64 = 0;
+const BLK_S_IOERR: u64 = 1;
+const BLK_S_UNSUPP: u64 = 2;

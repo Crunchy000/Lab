@@ -3174,7 +3174,9 @@ extern "C" fn guest_main() -> ! {
         Err(_) => fatal("network card init failed"),
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
-    match vol::init(&mut alloc, &vols) {
+    // A VM's volume is its raw disk (`vm.rs`), `vol=` KiB of it.
+    let raw: Vec<bool> = (0..nproc).map(|k| cmd_word(k, "vm=").is_some()).collect();
+    match vol::init(&mut alloc, &vols, &raw) {
         Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync"),
         Err(why) if vols.iter().any(|v| v.is_some()) => fatal(why),
         Err(_) => {}
