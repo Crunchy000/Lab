@@ -12,7 +12,7 @@ native wasm tasks in a web page.
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
 virtual machines** (QEMU `-M virt`) and drive QEMU's real devices over
-**virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame). The same verified source is built once with Verus for the
+**virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame or a GICv3 ITS). The same verified source is built once with Verus for the
 proofs and once as a bare-metal guest. (x86_64 support is
 [archived](archive/x86_64/README.md).)
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
@@ -55,10 +55,10 @@ only read the other side's half:
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
-| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci and virtio-mmio register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m) under virtio-pci; NVMe controller registers and queue memory; ENA registers (readless register reads, reset, admin and event queues) and ring memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
+| `src/hw.rs` | ~1900 | **Trusted** boundary: typed access to shared memory and registers, with specs; the virtio-pci and virtio-mmio register layouts behind `Transport`, with generic PCI (bus 0, BARs, capabilities, MSI-X through GICv2m or a GICv3 ITS) under virtio-pci; NVMe controller registers and queue memory; ENA registers (readless register reads, reset, admin and event queues) and ring memory; plus the `Bus` transports (guest, host qtest, unit-test model) |
 | `src/scenario.rs` | ~170 | Unverified device test, shared by the host harness and the guests |
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
-| `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
+| `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3 with its ITS, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
 | `tests/mutants.py` | | Plants 294 bugs and requires Verus to reject each one |
@@ -272,7 +272,7 @@ by slot. A device's stable name is its device number on the bus
 (`Transport::pci_slot`, written 00:slot.0) or its slot
 (`Transport::mmio_slot`). virtio-mmio is what Firecracker gives its guests
 by default; its PCI mode (`--enable-pci`) gives MSI-X on Arm only through a
-GICv3 ITS, which the core does not drive yet. A virtio-mmio device's queues
+GICv3 ITS, which the core drives (below). A virtio-mmio device's queues
 share the slot's level-triggered line (GIC 48 + slot), so per-queue
 interrupts to separate cores need PCI. `guest/mmio.sh` runs guest tests
 with the virtio-mmio devices (through `guest/qemu-mmio.sh`).
@@ -286,7 +286,13 @@ so each queue's interrupt can be sent to its own core
 device number, each MSI-X device counted for its table (up to 32), so a
 device's numbers do not depend on which is switched on first; a device
 for which too few are left, or without MSI-X, has its queues share the
-INTx line. The PCI part (`PciHost`, `PciDev`) knows nothing of virtio, so other
+INTx line. A GICv3 (QEMU's `gic-version=3`, Graviton) has no GICv2m
+frame: there vector v of device number d writes event v to the ITS
+(`GITS_TRANSLATER`), as ITS device d << 3 (its requester id), and raises
+LPI 8192 + 32 d + v (`hw::its_lpi`), so no count is needed; `guest/gic.rs`
+sets up the ITS's tables and command queue and each core's LPI tables,
+maps the events when the core asks for the interrupt, and moves one to the
+core that watches the card. The PCI part (`PciHost`, `PciDev`) knows nothing of virtio, so other
 PCI devices can be built on it. QEMU must put ECAM below 1 GiB, where the
 core maps devices: `-M virt,highmem-ecam=off`, which every guest test
 passes. Multiqueue (one

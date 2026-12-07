@@ -76,7 +76,7 @@ fn addr(a: &device::Access) -> Option<u64> {
 /// window is 16 MiB, aligned, inside it, and no two overlap.
 #[test]
 fn the_host_comes_from_qemus_device_tree() {
-    assert_eq!(host(), PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: Some(V2M) });
+    assert_eq!(host(), PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: Some(V2M), its: None });
     assert_eq!(PciHost::from_fdt(device::VIRT_HIGHMEM_DTB), None, "ECAM above 1 GiB");
     let h = host();
     let mut last = 0;
@@ -218,6 +218,59 @@ fn finding_a_device_again_does_not_move_its_bars() {
 }
 
 // ---------------------------------------------------------- interrupts --
+
+/// With `gic-version=3` QEMU's device tree names the same host, an ITS and
+/// no GICv2m frame.
+#[test]
+fn the_gicv3_hosts_msis_go_to_its_its() {
+    let h = PciHost::from_fdt(device::VIRT_GICV3_DTB).expect("a PCI host");
+    assert_eq!(h, PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: None, its: Some(device::ITS) });
+}
+
+/// Through an ITS each device number has `PCI_VECTORS` LPIs of its own
+/// from 8192 up, and `its_event` maps each back to the device (its
+/// requester id) and the vector (the event id) it was handed out for.
+#[test]
+fn each_lpi_maps_back_to_its_device_and_vector() {
+    let mut seen = std::collections::HashSet::new();
+    for slot in 0..32u8 {
+        for v in 0..PCI_VECTORS {
+            let lpi = its_lpi(slot, v);
+            assert!((ITS_LPI_BASE..ITS_LPI_BASE + ITS_LPIS).contains(&lpi));
+            assert!(seen.insert(lpi), "LPI {lpi} handed out twice");
+            assert_eq!(its_event(lpi), Some(((slot as u32) << 3, v as u32)));
+        }
+    }
+    for lpi in [0, 32, 1019, ITS_LPI_BASE - 1, ITS_LPI_BASE + ITS_LPIS, u32::MAX] {
+        assert_eq!(its_event(lpi), None, "{lpi} is not one of them");
+    }
+}
+
+/// On the GICv3 machine each queue's MSI-X vector writes its event id to
+/// the ITS, the LPI the transport reports is the one the device raises,
+/// and the GICv2m frame (there is none) is never touched.
+#[test]
+fn on_a_gicv3_each_queue_has_its_own_lpi() {
+    device::fresh();
+    device::gicv3();
+    device::plug(1, device::rng());
+    device::plug(2, device::net(MAC));
+    let mut alloc = DmaAlloc::guest_ram();
+    let mut bus = Bus::model();
+    let t = Transport::find_rng(&mut bus).unwrap();
+    let r = RngDev::init(&mut bus, t, &mut alloc).ok().unwrap();
+    let (n, _) = VirtioNet::new(Bus::model(), &mut alloc).ok().unwrap();
+    device::clean();
+    let rx = n.queue_interrupt(RXQ);
+    let tx = n.queue_interrupt(TXQ);
+    assert_eq!(rx, (its_lpi(2, 0), true));
+    assert_eq!(tx, (its_lpi(2, 1), true));
+    assert_eq!(n.interrupt_id(), rx.0);
+    assert_eq!(device::pci_interrupt(2, RXQ as usize), Some(rx));
+    assert_eq!(device::pci_interrupt(2, TXQ as usize), Some(tx));
+    assert_eq!(device::pci_interrupt(1, 0), Some((its_lpi(1, 0), true)), "the entropy device's");
+    drop(r);
+}
 
 /// Each queue has an MSI-X vector of its own, edge-triggered, and the
 /// interrupt the transport reports for it is the one the device raises.

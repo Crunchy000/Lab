@@ -344,7 +344,7 @@ The browser build has the same two guarantees, checked the same way.
 | A tokio + hyper server runs unmodified at EL0 and speaks HTTP/1.1 and HTTP/2 (h2c) on one port; a 256 KiB download is byte-identical over both | `guest/web.sh` |
 | **The devices are virtio-pci.** QEMU's virtio-net-pci, virtio-rng-pci and virtio-blk-pci on the PCI root bus: the core finds them on bus 0, puts their BARs in the PCI memory window and gives each queue its own MSI-X vector through the GICv2m frame; an idle core is woken by the network card's receive-queue vector; an app writing the card's PCI command register faults and is restarted | every guest test; `QEMU_SMP=4 guest/web.sh`, `guest/isolation.sh` |
 | **virtio-mmio too (Firecracker's transport).** With QEMU's virtio-mmio devices in place of the virtio-pci ones, the core finds no virtio device on the PCI bus and takes the slots' (PCI first, then virtio-mmio, as Linux does): the attack suite, the tokio server on four cores (an idle core woken by the slot's interrupt), the persistent volume and the entropy device all pass unchanged | `guest/mmio.sh` |
-| **A GICv3, as on AWS Graviton.** With QEMU's `gic-version=3` in place of the default GICv2, the core reads which controller it has from the device tree and drives the GICv3 through its system registers, each core's redistributor and affinity routing: the tokio server on four cores (wake-up SGIs between cores, the network card's interrupt routed to a sleeping core), containers crashing on four cores, and a cross-core unmap all pass unchanged | `guest/gic3.sh` |
+| **A GICv3, as on AWS Graviton.** With QEMU's `gic-version=3` in place of the default GICv2, the core reads which controller it has from the device tree and drives the GICv3 through its system registers, each core's redistributor and affinity routing: the tokio server on four cores (wake-up SGIs between cores, the network card's MSI-X vector, an LPI through the ITS, routed to a sleeping core), containers crashing on four cores, and a cross-core unmap all pass unchanged | `guest/gic3.sh` |
 | **The disk on NVMe, as on AWS Nitro.** With QEMU's NVMe controller in place of the virtio-blk disk, the core finds it on the PCI root bus by its class code, puts its registers in the memory window, resets and enables it, reads namespace 1 and creates a polled I/O queue pair; the persistent volume test (a crash, a reboot, a corrupted copy, nothing written outside the region) passes unchanged | `guest/nvme.sh` |
 | Bad pointers passed to the core, including a wrapping length, are refused with `EFAULT` | `guest/linux.sh`, `web.sh`, `procs.sh` |
 | A panic, a read of core memory, a read of another process's memory, and a hang are each contained: the core reports the fault, restarts only that process, and it serves again | `guest/web.sh`, `guest/procs.sh` |
@@ -497,7 +497,8 @@ forbids a driver, and can be made to lie in every way the drivers must
 survive. The devices sit on a PCI bus (QEMU's `-M virt` host, its GICv2m
 frame and QEMU's virtio-pci layout around them, `unit/src/tests/pci.rs`):
 the host is found from QEMU's own device tree, each queue's MSI-X
-vector is the interrupt the device raises, and a device that lies about
+vector is the interrupt the device raises (on the `gic-version=3`
+machine, the LPI its event becomes through the ITS), and a device that lies about
 its BARs or capabilities cannot make the driver touch anything outside
 bus 0's configuration space, its own part of the memory window and the
 GICv2m frame. The NVMe and ENA drivers run against an NVMe controller
@@ -522,8 +523,8 @@ which modules have tests so far and the rules the tests are written by.
 * **The device registers** (`src/hw.rs`, outside `verus!`): how each
   operation of `Transport` reaches the device over virtio-pci, and the
   generic PCI code under it (bus 0's configuration space, BAR placement,
-  the capability walk, MSI-X through the GICv2m frame, the device tree's
-  PCI host). The proofs take each operation at its spec, which does not
+  the capability walk, MSI-X through the GICv2m frame or a GICv3 ITS, the
+  device tree's PCI host). The proofs take each operation at its spec, which does not
   depend on the transport. The PCI
   code reaches only bus 0's configuration space, the device's own 16 MiB
   of the memory window (every structure, table and notification address a
@@ -533,6 +534,19 @@ which modules have tests so far and the rules the tests are written by.
   what `unit/src/tests/pci.rs` and the guest tests check. QEMU's ECAM must
   be below 1 GiB (`-M virt,highmem-ecam=off`); with the default, the core
   finds no devices.
+
+* **The interrupt controller** (`guest/gic.rs`): GICv2, or GICv3 with its
+  ITS, from the device tree; untested by the unit tests, run by every
+  guest test (`guest/gic3.sh` for the GICv3). With an ITS the GIC itself
+  reads and writes memory of the core's: the LPI configuration and pending
+  tables, the ITS's device and collection tables, its command queue and
+  the interrupt translation tables, all static, 64 KiB-aligned buffers in
+  the core's image that nothing else uses. What is trusted is that each
+  register points at the buffer meant for it and each table is as large as
+  the ITS was told, so the GIC writes nothing else; and that an MSI-X
+  write, which any PCI device can make with any event id, can only raise
+  an LPI the core mapped for that device (the ITS drops an event it has
+  no mapping for).
 
 * **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
   builds and the clock code in it are unverified, and outside the isolation

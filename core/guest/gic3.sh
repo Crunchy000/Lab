@@ -4,7 +4,8 @@
 # controller it has from the device tree and drives a GICv3 through its
 # system registers, each core's redistributor and affinity routing:
 #   * web.sh on four cores: the tick and nap timers, wake-up SGIs between
-#     cores, and the network card's interrupt routed to a sleeping core
+#     cores, and the network card's MSI-X vector, through the ITS as an LPI
+#     (8192 and up), routed to a sleeping core
 #   * hostile.sh: containers crashing on four cores, restarted there
 #   * threads.sh on four cores: a cross-core unmap (SGIs to stop threads)
 set -euo pipefail
@@ -23,6 +24,10 @@ check "smp: 4 core(s), one pool" "web: four cores started and joined the pool"
 grep -aE "the network card's interrupt \(GIC [0-9]+\) woke a sleeping core [1-9]" "$out" >/dev/null \
   || { echo "FAIL  web: the network card's interrupt never woke a sleeping core through the GICv3"; exit 1; }
 echo "ok    web: the network card's interrupt, routed by affinity, woke sleeping cores"
+check "affinity routing, ITS for MSIs" "web: the ITS is set up"
+grep -aE "woken by the network card's MSI-X vector \(GIC (8[0-9]{3}|9[0-9]{3})\)" "$out" >/dev/null \
+  || { echo "FAIL  web: the network card's MSI-X vector is not an LPI through the ITS"; exit 1; }
+echo "ok    web: the network card's MSI-X vector is an LPI, through the ITS"
 
 ./hostile.sh 2>&1 | tee "$out"
 check "one container could not stop the machine" "hostile: crashing containers on four cores, with a GICv3"
@@ -31,4 +36,4 @@ QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
 grep -aE "ok    shootdown: unmapping on core [0-9]+ stopped a thread reading on core [0-9]+ at once" "$out" >/dev/null \
   || { echo "FAIL  threads: a cross-core unmap, with a GICv3"; exit 1; }
 echo "ok    threads: a cross-core unmap, with a GICv3"
-echo "ok    the core runs on a GICv3: timers, SGIs between cores, a routed device interrupt"
+echo "ok    the core runs on a GICv3: timers, SGIs between cores, MSI-X through the ITS"
