@@ -55,6 +55,8 @@ struct Vol {
     /// hold it). It runs without `/data` until its next start, so that
     /// nothing is saved over that copy.
     down: Vec<bool>,
+    /// Per process: a VM's raw disk (`raw`), not copies of `/data`.
+    raw: Vec<bool>,
 }
 
 static mut VOL: Option<Vol> = None;
@@ -121,13 +123,13 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], raw: &[bool]) -> Result<a
     };
     let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the volumes do not fit on the disk")?;
     let n = kib.len();
-    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n] }) };
+    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n], raw: (0..n).map(|k| raw.get(k).copied().unwrap_or(false)).collect() }) };
     Ok(alloc::format!("{what}, {} sectors, {} volume(s)", cap, sizes.len()))
 }
 
-/// Process `k` has a volume.
+/// Process `k` has a volume for `/data` (a VM's raw disk is not one).
 pub fn has(k: usize) -> bool {
-    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false))
+    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false) && !v.raw.get(k).copied().unwrap_or(false))
 }
 
 /// Process `k` has a volume whose saved copy could not be read or used at
@@ -153,6 +155,9 @@ pub fn refuse(k: usize) {
 /// is on it.
 pub fn raw_sectors(k: usize) -> Option<u64> {
     let v = vol()?;
+    if !v.raw.get(k).copied().unwrap_or(false) {
+        return None;
+    }
     let i = v.slot_of.get(k).copied().flatten()?;
     v.layout.region(i).map(|(_, n)| n)
 }
@@ -161,10 +166,13 @@ pub fn raw_sectors(k: usize) -> Option<u64> {
 /// region; a multiple of 8, the block inside the region) read into or
 /// written from `buf`. False if not, or the device fails.
 pub fn raw(k: usize, write: bool, sector: u64, buf: &mut [u8]) -> bool {
-    if !crate::vm::is_vm(k) || buf.len() != CHUNK as usize || sector % 8 != 0 {
+    if buf.len() != CHUNK as usize || sector % 8 != 0 {
         return false;
     }
     let Some(v) = vol() else { return false };
+    if !v.raw.get(k).copied().unwrap_or(false) {
+        return false;
+    }
     let Some((s, n)) = v.slot_of.get(k).copied().flatten().and_then(|i| v.layout.region(i)) else { return false };
     if sector.checked_add(8).is_none_or(|e| e > n) {
         return false;
@@ -188,6 +196,9 @@ pub fn raw(k: usize, write: bool, sector: u64, buf: &mut [u8]) -> bool {
 /// Bytes process `k`'s volume holds at most.
 pub fn room(k: usize) -> u64 {
     let Some(v) = vol() else { return 0 };
+    if v.raw.get(k).copied().unwrap_or(false) {
+        return 0;
+    }
     let Some((_, n)) = v.halves(k).and_then(|h| h.first().copied()) else { return 0 };
     if n > volume::MAX_SECTORS {
         return 0;
@@ -321,11 +332,11 @@ impl Vol {
 /// with an older or empty `/data` would let the next sync write over it.
 /// The process then has no `/data` this run (`None`, and `has` is false).
 pub fn load(k: usize) -> Option<Vec<u8>> {
+    let v = vol()?;
     // A VM's volume is its raw disk (`raw`), not saved copies of /data.
-    if crate::vm::is_vm(k) {
+    if v.raw.get(k).copied().unwrap_or(false) {
         return None;
     }
-    let v = vol()?;
     if let Some(d) = v.down.get_mut(k) {
         *d = false;
     }
@@ -384,10 +395,10 @@ pub fn load(k: usize) -> Option<Vec<u8>> {
 /// newest good copy, payload first, header last. True once the device has
 /// completed every write.
 pub fn save(k: usize, payload: &[u8]) -> Result<(), i64> {
-    if crate::vm::is_vm(k) {
+    let v = vol().ok_or(-22i64)?; // EINVAL: no volume
+    if v.raw.get(k).copied().unwrap_or(false) {
         return Err(-22);
     }
-    let v = vol().ok_or(-22i64)?; // EINVAL: no volume
     // A volume whose copy could not be read at this start keeps it: with no
     // newest copy known, a save would go to the first half with sequence
     // number 1, over what may be the newest copy, and the next start would
