@@ -76,7 +76,7 @@ fn addr(a: &device::Access) -> Option<u64> {
 /// window is 16 MiB, aligned, inside it, and no two overlap.
 #[test]
 fn the_host_comes_from_qemus_device_tree() {
-    assert_eq!(host(), PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: Some(V2M), its: None });
+    assert_eq!(host(), PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: Some(V2M), its: None, its_ids: 0 });
     assert_eq!(PciHost::from_fdt(device::VIRT_HIGHMEM_DTB), None, "ECAM above 1 GiB");
     let h = host();
     let mut last = 0;
@@ -224,7 +224,7 @@ fn finding_a_device_again_does_not_move_its_bars() {
 #[test]
 fn the_gicv3_hosts_msis_go_to_its_its() {
     let h = PciHost::from_fdt(device::VIRT_GICV3_DTB).expect("a PCI host");
-    assert_eq!(h, PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: None, its: Some(device::ITS) });
+    assert_eq!(h, PciHost { ecam: ECAM, mem: PCI_MEM.start, mem_end: PCI_MEM.end, msi: None, its: Some(device::ITS), its_ids: 0 });
 }
 
 /// Through an ITS each device number has `PCI_VECTORS` LPIs of its own
