@@ -22,6 +22,8 @@
 //!   has taken it;
 //! * a 16550 UART (emulated, output only): each line is printed by the
 //!   core as `vm<k>: <line>`;
+//! * a virtio console (virtio-mmio, `Virtio`): what the guest writes to
+//!   `hvc0` is printed as `vm<k> hvc0: <line>`;
 //! * PSCI 1.0 over HVC; SYSTEM_OFF ends the process as `exit_group(0)`
 //!   would;
 //! * a command line: QEMU `virt`'s console settings plus each `vmarg=`
@@ -63,6 +65,11 @@ const GICR: u64 = 0x080a_0000;
 const GICR_LEN: u64 = 0x2_0000;
 const UART: u64 = 0x0900_0000;
 const UART_LEN: u64 = 0x1000;
+/// The guest's virtio-mmio console: its registers, and its interrupt (SPI
+/// 16, edge).
+const VIRTIO: u64 = 0x0a00_0000;
+const VIRTIO_LEN: u64 = 0x200;
+const VIRTIO_IRQ: u32 = 48;
 
 /// The guest's virtual timer.
 const VTIMER: u32 = 27;
@@ -116,8 +123,12 @@ struct Vcpu {
     tctl: u64,
     tctl_hw: u64,
     tcval: u64,
-    /// Interrupts (INTID < 32) waiting for a list register.
-    pend: u32,
+    /// Interrupts (INTID < 96) waiting for a list register.
+    pend: u128,
+    /// The guest's RAM, as the core reaches it (through the process's
+    /// window): how many bytes.
+    ram: u64,
+    console: Virtio,
     vgic: VGic,
     uart: Uart,
     s2_l1: Box<Table>,
@@ -151,6 +162,8 @@ fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
         tctl_hw: 0,
         tcval: 0,
         pend: 0,
+        ram: 0,
+        console: Virtio::new(DEV_CONSOLE),
         vgic: VGic::new(),
         uart: Uart::new(),
         s2_l1: Box::new(Table([0; 512])),
@@ -204,6 +217,8 @@ pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx>
     v.tctl_hw = 0;
     v.tcval = 0;
     v.pend = 0;
+    v.ram = ram;
+    v.console = Virtio::new(DEV_CONSOLE);
     v.vgic = VGic::new();
     v.uart = Uart::new();
     // Stage 2: IPA RAM_IPA.. in 2 MiB blocks onto the guest's own units,
@@ -442,10 +457,10 @@ fn deliver(v: &mut Vcpu) {
     let fired = v.tctl & 0b11 == 0b01 && now >= v.tcval;
     let in_lr = |v: &Vcpu, id: u32| v.lr.iter().take(n_lr()).any(|&l| l >> 62 != 0 && (l & 0xffff_ffff) as u32 == id);
     if fired && !in_lr(v, VTIMER) {
-        v.pend |= 1 << VTIMER;
+        v.pend |= 1u128 << VTIMER;
     }
-    for id in 0..32u32 {
-        if v.pend & 1u32.wrapping_shl(id) == 0 || !v.vgic.enabled(id) || in_lr(v, id) {
+    for id in 0..LINES as u32 {
+        if v.pend & 1u128.wrapping_shl(id) == 0 || !v.vgic.enabled(id) || in_lr(v, id) {
             continue;
         }
         let prio = v.vgic.prio(id) as u64;
@@ -453,7 +468,7 @@ fn deliver(v: &mut Vcpu) {
         // Pending, group 1, its priority, its INTID (no HW link: the core
         // keeps the physical side, the timer masked meanwhile).
         *slot = 1u64 << 62 | 1 << 60 | prio << 48 | id as u64;
-        v.pend &= !1u32.wrapping_shl(id);
+        v.pend &= !1u128.wrapping_shl(id);
     }
     // Masked in the hardware while its interrupt is in a list register.
     v.tctl_hw = if in_lr(v, VTIMER) { v.tctl | 0b10 } else { v.tctl };
@@ -502,7 +517,7 @@ fn sysreg(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
     let irm = val >> 40 & 1 != 0; // to every PE but the sender: none here
     let aff = val & 0x00ff_00ff_0000 | (val >> 48 & 0xff) << 40;
     if !irm && aff == 0 && val & 1 != 0 {
-        v.pend |= 1u32.wrapping_shl(id);
+        v.pend |= 1u128.wrapping_shl(id);
     }
     true
 }
@@ -530,6 +545,13 @@ fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
         v.vgic.redist(ipa.wrapping_sub(GICR), w, size)
     } else if (UART..UART.wrapping_add(UART_LEN)).contains(&ipa) {
         v.uart.access(v.k, ipa.wrapping_sub(UART), w)
+    } else if (VIRTIO..VIRTIO.wrapping_add(VIRTIO_LEN)).contains(&ipa) {
+        let mem = Gmem { ram: v.ram };
+        let (r, irq) = v.console.access(v.k, &mem, ipa.wrapping_sub(VIRTIO), w);
+        if irq {
+            v.pend |= 1u128 << VIRTIO_IRQ;
+        }
+        r
     } else {
         return false;
     };
@@ -791,6 +813,12 @@ fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
     f.cells("interrupts", &[1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
     f.prop("always-on", &[]);
     f.end();
+    f.begin("virtio_mmio@a000000");
+    f.strs("compatible", &["virtio,mmio"]);
+    f.cells("reg", &[0, VIRTIO as u32, 0, VIRTIO_LEN as u32]);
+    f.cells("interrupts", &[0, VIRTIO_IRQ - 32, 1]);
+    f.prop("dma-coherent", &[]);
+    f.end();
     f.begin("serial@9000000");
     f.strs("compatible", &["ns16550a"]);
     f.cells("reg", &[0, UART as u32, 0, UART_LEN as u32]);
@@ -933,4 +961,303 @@ impl Fdt {
 #[allow(dead_code)]
 pub fn window_of(off: u64) -> u64 {
     mmu::APP_START.wrapping_add(off)
+}
+
+// ------------------------------------------------------------- virtio ---
+
+const DEV_CONSOLE: u32 = 3;
+/// Entries per queue the device offers (and accepts at most).
+const QMAX: u16 = 64;
+
+/// The guest's RAM, read and written by guest physical address through the
+/// process's window (`load` was given it; the vCPU's core has the process's
+/// tables installed). Every access is bounds-checked against the RAM: a
+/// guest address outside it reads as nothing and writes nowhere.
+struct Gmem {
+    ram: u64,
+}
+
+impl Gmem {
+    /// Window address of `[ipa, ipa + len)`, if all of it is guest RAM.
+    fn at(&self, ipa: u64, len: u64) -> Option<u64> {
+        let off = ipa.checked_sub(RAM_IPA)?;
+        if len > self.ram || off > self.ram.wrapping_sub(len) {
+            return None;
+        }
+        Some(mmu::APP_START.wrapping_add(off))
+    }
+
+    fn rd(&self, ipa: u64, n: u64) -> Option<u64> {
+        let a = self.at(ipa, n)?;
+        let mut v = 0u64;
+        for i in 0..n.min(8) {
+            let b = unsafe { core::ptr::read_volatile(a.wrapping_add(i) as *const u8) };
+            v |= (b as u64).wrapping_shl((8 * i) as u32);
+        }
+        Some(v)
+    }
+
+    fn wr(&self, ipa: u64, n: u64, v: u64) -> bool {
+        let Some(a) = self.at(ipa, n) else { return false };
+        for i in 0..n.min(8) {
+            unsafe { core::ptr::write_volatile(a.wrapping_add(i) as *mut u8, v.wrapping_shr((8 * i) as u32) as u8) };
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Queue {
+    num: u16,
+    ready: bool,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    /// The next avail ring entry the device has not taken.
+    next: u16,
+}
+
+const NO_QUEUE: Queue = Queue { num: 0, ready: false, desc: 0, avail: 0, used: 0, next: 0 };
+
+/// A virtio-mmio device (virtio 1.2 §4.2.2, version 2 registers) on the
+/// device side: the guest is the driver, and everything it puts in its
+/// rings is untrusted. A ring that names something outside the guest's RAM,
+/// a descriptor index past the queue or a chain longer than the queue
+/// sets DEVICE_NEEDS_RESET and the queue stops: the guest hurts only
+/// itself. So far only the console (device 3, no features beyond
+/// VERSION_1): its transmit queue is printed, its receive queue never
+/// filled.
+struct Virtio {
+    kind: u32,
+    status: u32,
+    dev_sel: u32,
+    drv_sel: u32,
+    drv_features: u64,
+    qsel: u32,
+    q: [Queue; 2],
+    isr: u32,
+    line: [u8; 200],
+    len: usize,
+}
+
+const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const NEEDS_RESET: u32 = 0x40;
+
+impl Virtio {
+    const fn new(kind: u32) -> Virtio {
+        Virtio { kind, status: 0, dev_sel: 0, drv_sel: 0, drv_features: 0, qsel: 0, q: [NO_QUEUE; 2], isr: 0, line: [0; 200], len: 0 }
+    }
+
+    fn features(&self) -> u64 {
+        VIRTIO_F_VERSION_1
+    }
+
+    /// A register access: the value read, and whether the device now
+    /// interrupts the guest.
+    fn access(&mut self, k: usize, mem: &Gmem, off: u64, write: Option<u64>) -> (u64, bool) {
+        let w = write.unwrap_or(0) as u32;
+        let qs = self.qsel as usize;
+        let mut irq = false;
+        let r: u32 = match (off, write.is_some()) {
+            (0x000, false) => 0x7472_6976, // "virt"
+            (0x004, false) => 2,
+            (0x008, false) => self.kind,
+            (0x00c, false) => 0x4c41_4221, // vendor: "!BAL"
+            (0x010, false) => self.features().wrapping_shr(32u32.wrapping_mul(self.dev_sel.min(1))) as u32 & if self.dev_sel < 2 { u32::MAX } else { 0 },
+            (0x014, true) => {
+                self.dev_sel = w;
+                0
+            }
+            (0x020, true) => {
+                match self.drv_sel {
+                    0 => self.drv_features = self.drv_features & !0xffff_ffff | w as u64,
+                    1 => self.drv_features = self.drv_features & 0xffff_ffff | (w as u64) << 32,
+                    _ => {}
+                }
+                0
+            }
+            (0x024, true) => {
+                self.drv_sel = w;
+                0
+            }
+            (0x030, true) => {
+                self.qsel = w;
+                0
+            }
+            (0x034, false) => {
+                if qs < self.q.len() {
+                    QMAX as u32
+                } else {
+                    0
+                }
+            }
+            (0x038, true) => {
+                if let Some(q) = self.q.get_mut(qs) {
+                    q.num = if w > 0 && w <= QMAX as u32 && w.is_power_of_two() { w as u16 } else { 0 };
+                }
+                0
+            }
+            (0x044, false) => self.q.get(qs).map_or(0, |q| q.ready as u32),
+            (0x044, true) => {
+                if let Some(q) = self.q.get_mut(qs) {
+                    q.ready = w & 1 != 0 && q.num != 0;
+                    q.next = 0;
+                }
+                0
+            }
+            (0x050, true) => {
+                irq = self.notify(k, mem, w as usize);
+                0
+            }
+            (0x060, false) => self.isr,
+            (0x064, true) => {
+                self.isr &= !w;
+                0
+            }
+            (0x070, false) => self.status,
+            (0x070, true) => {
+                if w == 0 {
+                    // Reset.
+                    *self = Virtio::new(self.kind);
+                } else {
+                    let mut st = w & 0xff;
+                    // FEATURES_OK only for a subset of ours that has VERSION_1.
+                    if st & 8 != 0 && (self.drv_features & !self.features() != 0 || self.drv_features & VIRTIO_F_VERSION_1 == 0) {
+                        st &= !8;
+                    }
+                    self.status = st | self.status & NEEDS_RESET;
+                }
+                0
+            }
+            (0x080..=0x0a4, true) => {
+                if let Some(q) = self.q.get_mut(qs) {
+                    let w = w as u64;
+                    match off {
+                        0x080 => q.desc = q.desc & !0xffff_ffff | w,
+                        0x084 => q.desc = q.desc & 0xffff_ffff | w << 32,
+                        0x090 => q.avail = q.avail & !0xffff_ffff | w,
+                        0x094 => q.avail = q.avail & 0xffff_ffff | w << 32,
+                        0x0a0 => q.used = q.used & !0xffff_ffff | w,
+                        0x0a4 => q.used = q.used & 0xffff_ffff | w << 32,
+                        _ => {}
+                    }
+                }
+                0
+            }
+            (0x0fc, false) => 0, // config generation
+            _ => 0,              // config space (cols, rows, ports: 0) and the rest
+        };
+        (r as u64, irq)
+    }
+
+    /// The guest says queue `n` has new buffers. True if any were used (the
+    /// guest is interrupted).
+    fn notify(&mut self, k: usize, mem: &Gmem, n: usize) -> bool {
+        // Only the console's transmit queue (1) has work; the receive queue
+        // (0) keeps its buffers.
+        if n != 1 || self.status & NEEDS_RESET != 0 || self.status & 4 == 0 {
+            return false;
+        }
+        let Some(q) = self.q.get(n).copied() else { return false };
+        if !q.ready {
+            return false;
+        }
+        let num = q.num as u64;
+        let mut q = q;
+        let mut used_any = false;
+        let mut bad = false;
+        // At most one queue's worth per notify: a guest cannot keep the
+        // core here.
+        for _ in 0..num {
+            let Some(avail_idx) = mem.rd(q.avail.wrapping_add(2), 2) else {
+                bad = true;
+                break;
+            };
+            if avail_idx as u16 == q.next {
+                break;
+            }
+            let slot = (q.next as u64) % num;
+            let Some(head) = mem.rd(q.avail.wrapping_add(4).wrapping_add(slot.wrapping_mul(2)), 2) else {
+                bad = true;
+                break;
+            };
+            // Walk the chain: never past the queue's length, never outside
+            // the guest's RAM.
+            let mut i = head;
+            let mut ok = false;
+            for _ in 0..num {
+                if i >= num {
+                    break;
+                }
+                let d = q.desc.wrapping_add(i.wrapping_mul(16));
+                let (Some(addr), Some(len), Some(flags), Some(next)) = (mem.rd(d, 8), mem.rd(d.wrapping_add(8), 4), mem.rd(d.wrapping_add(12), 2), mem.rd(d.wrapping_add(14), 2)) else { break };
+                if flags & 2 == 0 {
+                    // Device-readable: what the guest writes to hvc0.
+                    if mem.at(addr, len).is_none() {
+                        break;
+                    }
+                    for j in 0..len.min(4096) {
+                        if let Some(b) = mem.rd(addr.wrapping_add(j), 1) {
+                            self.put(k, b as u8);
+                        }
+                    }
+                }
+                if flags & 1 == 0 {
+                    ok = true;
+                    break;
+                }
+                i = next;
+            }
+            if !ok {
+                bad = true;
+                break;
+            }
+            // The used ring: this chain, nothing written into it.
+            let Some(used_idx) = mem.rd(q.used.wrapping_add(2), 2) else {
+                bad = true;
+                break;
+            };
+            let e = q.used.wrapping_add(4).wrapping_add((used_idx % num).wrapping_mul(8));
+            if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, 0)) {
+                bad = true;
+                break;
+            }
+            unsafe { core::arch::asm!("dmb ish", options(nostack)) };
+            if !mem.wr(q.used.wrapping_add(2), 2, used_idx.wrapping_add(1) & 0xffff) {
+                bad = true;
+                break;
+            }
+            q.next = q.next.wrapping_add(1);
+            used_any = true;
+        }
+        if let Some(slot) = self.q.get_mut(n) {
+            *slot = q;
+        }
+        if bad {
+            println!("core: vm{k}: its virtio console's transmit ring names memory outside its RAM, or a descriptor past the queue: the device stops until the guest resets it");
+            self.status |= NEEDS_RESET;
+            self.isr |= 2; // configuration change: the guest sees NEEDS_RESET
+            return true;
+        }
+        if used_any {
+            self.isr |= 1;
+        }
+        used_any
+    }
+
+    fn put(&mut self, k: usize, b: u8) {
+        if b == b'\n' || self.len >= self.line.len() {
+            let text = self.line.get(..self.len).unwrap_or(&[]);
+            let text = core::str::from_utf8(text).unwrap_or("(not UTF-8)");
+            println!("vm{k} hvc0: {}", text.trim_end_matches('\r'));
+            self.len = 0;
+            if b == b'\n' {
+                return;
+            }
+        }
+        if let Some(c) = self.line.get_mut(self.len) {
+            *c = b;
+            self.len = self.len.wrapping_add(1);
+        }
+    }
 }

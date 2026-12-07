@@ -3,9 +3,11 @@
 # virtualization=on, a Neoverse N1, GICv3) runs process 0, `vm=linux`, a
 # VM whose staged image is our small guest kernel (linux/vm/build.sh).
 # The guest's init reports through the emulated UART (lines `vm0: ...` in
-# the core's log), sleeps on its own timer and powers off through PSCI,
-# which ends the process. Then the same beside a spinning process on one
-# core, and a guest that reads past its RAM (stopped, restarted).
+# the core's log) and the virtio console (`vm0 hvc0: ...`), hands the
+# console a ring outside its RAM (refused), sleeps on its own timer and
+# powers off through PSCI, which ends the process. Then the same beside a
+# spinning process on one core, and a guest that reads past its RAM
+# (stopped, restarted).
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -43,11 +45,14 @@ boot() {
 }
 
 # 1. The guest alone.
-boot 300 'vm=linux mem=256 slot=0+8'
+boot 300 'vm=linux mem=256 slot=0+8 vmarg=badring'
 check "level: EL2 with VHE" "the core runs at EL2 with VHE"
 check "process 0 is a VM" "process 0 is a VM"
 check "vm0: guest: Linux .*-coreguest up" "Linux booted as a guest under the core and ran its init"
 check "vm0: guest: sum=42" "the guest's shell computes"
+check "vm0 hvc0: guest: hello over virtio-console" "the guest writes through a virtqueue to the core's virtio console"
+check "core: vm0: its virtio console's transmit ring names memory outside its RAM" "a virtqueue ring outside the guest's RAM is refused"
+check "vm0: guest: still running after a bad virtio ring" "a bad ring stops the device, not the guest or the core"
 check "vm0: guest: irq .*arch_timer" "the guest's timer interrupts reach it through the virtual GIC"
 check "vm0: guest: slept 1 s on its own timer" "the guest sleeps on its own virtual timer"
 [[ $rc == 0 ]] || fail "QEMU exited with status $rc"

@@ -17,6 +17,21 @@ if grep -q probe /proc/cmdline; then
   echo "guest: still running after the read"
   sleep 1
 fi
+if [ -e /dev/hvc0 ]; then
+  # The core's virtio console: a second output, through a virtqueue.
+  echo "guest: hello over virtio-console" > /dev/hvc0
+  if grep -q badring /proc/cmdline; then
+    # vm.sh: point the console's transmit queue's avail ring below RAM
+    # (queue 1, QueueAvailLow 0x10000000) and notify it. The core must
+    # refuse the ring and stop only the device, not the guest.
+    devmem 0x0a000030 32 1
+    devmem 0x0a000090 32 0x10000000
+    devmem 0x0a000050 32 1
+    echo "guest: still running after a bad virtio ring"
+  fi
+else
+  echo "guest: no /dev/hvc0"
+fi
 echo "guest: sum=$((6*7))"
 echo "guest: cpus=$(grep -c ^processor /proc/cpuinfo)"
 grep -E "arch_timer|IPI0" /proc/interrupts | sed 's/^ */guest: irq /'

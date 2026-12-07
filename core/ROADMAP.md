@@ -35,7 +35,8 @@ rough order. Tick an item when it lands.
 - [ ] Virtual machines (design: `hyp/README.md`; the spike, `hyp/run.sh`, boots Linux to a shell under its own EL2 code):
   - [x] The core runs at EL2 with VHE where it is started there and the CPU has it, at EL1 otherwise (`guest/asm/el2.S`, `guest/el2.sh`)
   - [x] A VM is a process, its vCPU a thread: world switch, stage 2 onto its own memory units, the virtual GICv3 and timer, PSCI, a 16550 console (`guest/vm.rs`, `guest/vm.sh`). Still to do: the stage-2 confinement proof, `run_vcpu` in `tests/asm_proof.py`, SMP guests, a Linux distribution kernel (needs virtio-mmio or virtio-pci backends)
-  - [ ] virtio backends for guests (console, net onto the port ownership, blk onto the volumes); SMP guests; per-tenant VMs
+  - [ ] virtio backends for guests: the virtio-mmio transport and a console are done (`Virtio` in `guest/vm.rs`; the device walks the guest's rings as untrusted input, and a ring outside the guest's RAM stops the device, not the guest: `guest/vm.sh`). Still to do: blk onto the volumes, net onto the port ownership
+  - [ ] SMP guests; per-tenant VMs
   - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
