@@ -83,3 +83,10 @@ path = "fuzz_targets/page_map.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "stage2"
+path = "fuzz_targets/stage2.rs"
+test = false
+doc = false
+bench = false

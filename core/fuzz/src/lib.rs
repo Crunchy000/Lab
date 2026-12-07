@@ -18,6 +18,8 @@ pub mod mmu;
 pub mod netd_msg;
 #[path = "../../src/policy.rs"]
 pub mod policy;
+#[path = "../../src/stage2.rs"]
+pub mod stage2;
 #[path = "../../src/slots.rs"]
 pub mod slots;
 #[path = "../../src/threads.rs"]
