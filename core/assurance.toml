@@ -100,6 +100,15 @@ files = ["src/stage2.rs", "guest/vm.rs"]
 relies = ["mmu", "hws2walk"]
 
 [[component]]
+id = "vdev"
+layer = "core"
+name = "VM devices: a guest's virtio rings, disk requests, SGIs and PSCI act only on its own RAM, disk and vCPUs"
+status = "proven"
+evidence = "src/vdev.rs: Gmem::at/rd/wr (every byte in the guest's RAM, window_rd/window_wr demand it), walk, next_avail, put_used, gather, scatter, frame, blk_span, blk_sector, sgi_targets, psci_target, decode_abort"
+files = ["src/vdev.rs", "guest/vm.rs"]
+relies = ["vmwindow", "stage2"]
+
+[[component]]
 id = "pagemap"
 layer = "core"
 name = "Per-process page map, 4 KiB pages, W^X (#28)"
@@ -290,7 +299,7 @@ name = "No panic after boot: every panic site proven unreachable, library-intern
 status = "binary"
 evidence = "tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md"
 files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
-relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas"]
+relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas", "vdev"]
 
 [[component]]
 id = "shootdown"
@@ -407,6 +416,15 @@ status = "trusted"
 evidence = "guest/linux.rs: Cur; set_pages re-checks its range at run time"
 files = ["guest/linux.rs"]
 relies = ["ttbr"]
+
+[[component]]
+id = "vmwindow"
+layer = "core"
+name = "A VM's window is open over exactly its RAM, on its own units, while its devices run"
+status = "trusted"
+evidence = "guest/vm.rs: load checks ram against its units (the same ones stage2::build maps); src/vdev.rs: window_rd, window_wr; guest/vm.sh"
+files = ["guest/vm.rs", "src/vdev.rs"]
+relies = ["mmu"]
 
 [[component]]
 id = "zerophys"

@@ -21,6 +21,7 @@ pub mod hw;
 pub mod ip;
 pub mod mmu;
 pub mod stage2;
+pub mod vdev;
 pub mod net;
 pub mod nvme;
 pub mod ena;

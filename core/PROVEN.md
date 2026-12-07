@@ -125,7 +125,9 @@ container's memory.
   mapped, no table the core did not build is reachable
   (`lemma_confined`). With `lemma_no_cross_process`, no VM reaches the
   core, another container or another VM. The stage-2 control register
-  value decodes to the walk the proof models (`lemma_vtcr`).
+  value decodes to the walk the proof models (`lemma_vtcr`). The devices
+  the core emulates for a VM, which act with the core's privileges, are
+  confined to its RAM and its disk as well (section 7).
 
 **Why it matters.** This is the wall between tenants. A bug or an attacker
 inside one container cannot read another tenant's data, change the core, or
@@ -349,6 +351,20 @@ did not check.
   core touches lies inside the area the container registered, whatever
   indices it writes. The core keeps its own copies of the indices it owns.
   A completion is never written over one the container has not read.
+* **A VM's devices act only for it** (`src/vdev.rs`). Stage 2 keeps a
+  guest's own loads and stores in its RAM, but the console, disk and
+  network card the core emulates for it read and write guest memory with
+  the core's privileges, at addresses the guest wrote into its rings. Every
+  byte they touch is inside that guest's RAM, through its own window: the
+  one bounds check (`Gmem::at`) is exact, and the two routines that touch
+  the window demand it at every call. A descriptor chain has at most 16
+  buffers and no more than the queue has, each inside the guest's RAM, and
+  indirect descriptors are refused. The rings are read and written only at
+  their own slots. A disk request is whole 4 KiB blocks inside the guest's
+  own disk. An interrupt a guest sends between its vCPUs, or a vCPU it
+  starts with PSCI, is one of its own. Every loop ends, so no ring a guest
+  builds keeps a core in its device. A ring that is wrong stops the device
+  until the guest resets it, never the core.
 
 **Why it matters.** Parsers of attacker-controlled bytes are the most common
 source of remote memory-safety bugs. Here "malformed input is refused, in
@@ -357,6 +373,11 @@ bounds" is proven for every possible frame.
 **Rests on.** That the checksum is the right algorithm is tested (a
 self-test at every boot, and fuzzing against independent parsers), not
 proven.
+For a VM's devices: that the guest's window is open over exactly its RAM,
+on its own units in order, while its device runs (`guest/vm.rs`, `load`
+checks the size against its units), and the unverified device code around
+the verified pieces (the register file, the disk and network glue) going
+through them, which `guest/vm.sh` runs with a Linux guest.
 
 ## 8. Files, disk and secrets stay with their owner
 
@@ -535,8 +556,9 @@ seeded generator). The quality of the bytes is the host's, and trusted.
 ## 12. The core does not crash
 
 **The guarantee.** Once the core has booted, nothing a container does (any
-system call with any arguments) and nothing a device does makes the core
-panic. A panic would stop every tenant at once, so this is the stability
+system call with any arguments, or, for a VM, anything its guest does to
+its emulated devices, interrupt controller and PSCI) and nothing a device
+does makes the core panic. A panic would stop every tenant at once, so this is the stability
 counterpart of isolation.
 
 **How it is checked** (`tools/panic_audit.py`, on every pull request)

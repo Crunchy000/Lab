@@ -41,6 +41,7 @@
 //! register the core does not handle) ends the run as a fault, and the
 //! core restarts the process as it restarts a crashing one.
 
+use crate::vdev::{self, blk_sector, blk_span, frame, gather, next_avail, put_used, scatter, walk, Avail, Desc, Gmem, Queue, DESC_WRITE, NET_HDR, NO_QUEUE};
 use crate::{arch, gic, mmu, stage2, Ctx, IRQ, MAX_PROCS};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -76,7 +77,7 @@ const GICR: u64 = 0x080a_0000;
 const GICR_FRAME: u64 = 0x2_0000;
 const GICR_LEN: u64 = GICR_FRAME * MAX_VCPUS as u64;
 /// vCPUs a VM may have (`vcpus=`, default 1).
-pub const MAX_VCPUS: usize = 4;
+pub const MAX_VCPUS: usize = vdev::MAX_VCPUS;
 /// A vCPU slot with no thread: off.
 const NONE: usize = usize::MAX;
 const UART: u64 = 0x0900_0000;
@@ -666,8 +667,10 @@ fn psci(v: &mut Vcpu, k: usize, n: usize, ctx: &mut Ctx) -> Psci {
     const INVALID_PARAMETERS: u64 = -2i64 as u64;
     const ALREADY_ON: u64 = -4i64 as u64;
     const INTERNAL_FAILURE: u64 = -6i64 as u64;
-    // A vCPU by its MPIDR: affinity 0.0.0.t, t below the VM's count.
-    let target = |mpidr: u64| -> Option<usize> { (mpidr & 0xff_00ff_ff00 == 0 && ((mpidr & 0xff) as usize) < v.ncpu).then_some((mpidr & 0xff) as usize) };
+    // A vCPU by its MPIDR: affinity 0.0.0.t, t below the VM's count
+    // (`vdev::psci_target`).
+    let ncpu = v.ncpu.min(MAX_VCPUS);
+    let target = |mpidr: u64| -> Option<usize> { vdev::psci_target(mpidr, ncpu) };
     ctx.x[0] = match ctx.x[0] as u32 {
         VERSION => 0x1_0000,
         FEATURES => match ctx.x[1] as u32 {
@@ -730,16 +733,13 @@ fn sysreg(v: &mut Vcpu, k: usize, n: usize, c: &mut Cpu, ctx: &mut Ctx, esr: u64
     }
     let val = if rt == 31 { 0 } else { ctx.x.get(rt).copied().unwrap_or(0) };
     let id = ((val >> 24) & 0xf) as u32;
-    let all = (1u32.wrapping_shl(v.ncpu as u32)).wrapping_sub(1);
     // IRM: every vCPU but the sender. Else the target list, if the rest of
-    // the affinity (Aff1-3, RS) names our only cluster.
-    let targets = if val >> 40 & 1 != 0 {
-        all & !1u32.wrapping_shl(n as u32)
-    } else if val & 0x00ff_f0ff_00ff_0000 == 0 {
-        (val & 0xffff) as u32 & all
-    } else {
-        0
-    };
+    // the affinity (Aff1-3, RS) names our only cluster. Only this VM's own
+    // vCPUs (`vdev::sgi_targets`).
+    if v.ncpu < 1 || v.ncpu > MAX_VCPUS {
+        return false;
+    }
+    let targets = vdev::sgi_targets(val, v.ncpu, n);
     for t in 0..v.ncpu {
         if targets & 1u32.wrapping_shl(t as u32) == 0 {
             continue;
@@ -762,15 +762,9 @@ fn sysreg(v: &mut Vcpu, k: usize, n: usize, c: &mut Cpu, ctx: &mut Ctx, esr: u64
 /// UART, emulated. False for anything else, or one the syndrome does not
 /// describe (no ISV).
 fn mmio(v: &mut Vcpu, n: usize, ctx: &mut Ctx, esr: u64, kick: &mut u32) -> bool {
-    let iss = esr & 0x1ff_ffff;
-    if iss & 1 << 24 == 0 {
-        return false;
-    }
+    // Its register, size and direction (`vdev::decode_abort`).
+    let Some(vdev::Access { srt, size, write, mask }) = vdev::decode_abort(esr) else { return false };
     let ipa = (rd!("hpfar_el2") & 0xff_ffff_fff0).wrapping_shl(8) | (rd!("far_el1") & 0xfff);
-    let size = 1u32.wrapping_shl(((iss >> 22) & 3) as u32);
-    let srt = ((iss >> 16) & 0x1f) as usize;
-    let write = iss & 1 << 6 != 0;
-    let mask = if size == 8 { u64::MAX } else { 1u64.wrapping_shl(size.wrapping_mul(8)).wrapping_sub(1) };
     let val = if srt == 31 { 0 } else { ctx.x.get(srt).copied().unwrap_or(0) & mask };
     let w = write.then_some(val);
     let r = if (GICD..GICD.wrapping_add(GICD_LEN)).contains(&ipa) {
@@ -1240,55 +1234,9 @@ const DEV_CONSOLE: u32 = 3;
 /// Entries per queue the device offers (and accepts at most).
 const QMAX: u16 = 64;
 
-/// The guest's RAM, read and written by guest physical address through the
-/// process's window (`load` was given it; the vCPU's core has the process's
-/// tables installed). Every access is bounds-checked against the RAM: a
-/// guest address outside it reads as nothing and writes nowhere.
-struct Gmem {
-    ram: u64,
-}
-
-impl Gmem {
-    /// Window address of `[ipa, ipa + len)`, if all of it is guest RAM.
-    fn at(&self, ipa: u64, len: u64) -> Option<u64> {
-        let off = ipa.checked_sub(RAM_IPA)?;
-        if len > self.ram || off > self.ram.wrapping_sub(len) {
-            return None;
-        }
-        Some(mmu::APP_START.wrapping_add(off))
-    }
-
-    fn rd(&self, ipa: u64, n: u64) -> Option<u64> {
-        let a = self.at(ipa, n)?;
-        let mut v = 0u64;
-        for i in 0..n.min(8) {
-            let b = unsafe { core::ptr::read_volatile(a.wrapping_add(i) as *const u8) };
-            v |= (b as u64).wrapping_shl((8 * i) as u32);
-        }
-        Some(v)
-    }
-
-    fn wr(&self, ipa: u64, n: u64, v: u64) -> bool {
-        let Some(a) = self.at(ipa, n) else { return false };
-        for i in 0..n.min(8) {
-            unsafe { core::ptr::write_volatile(a.wrapping_add(i) as *mut u8, v.wrapping_shr((8 * i) as u32) as u8) };
-        }
-        true
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Queue {
-    num: u16,
-    ready: bool,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    /// The next avail ring entry the device has not taken.
-    next: u16,
-}
-
-const NO_QUEUE: Queue = Queue { num: 0, ready: false, desc: 0, avail: 0, used: 0, next: 0 };
+// The guest's RAM (`vdev::Gmem`), its queues and descriptor chains are
+// the verified `vdev.rs`: every byte a device reads or writes for the guest
+// is inside its RAM, and every ring walk ends.
 
 /// A virtio-mmio device (virtio 1.2 §4.2.2, version 2 registers) on the
 /// device side: the guest is the driver, and everything it puts in its
@@ -1511,25 +1459,21 @@ impl Virtio {
         // At most one queue's worth per notify: a guest cannot keep the
         // core here.
         for _ in 0..num {
-            let Some(avail_idx) = mem.rd(q.avail.wrapping_add(2), 2) else {
-                bad = true;
-                break;
-            };
-            if avail_idx as u16 == q.next {
-                break;
-            }
-            let slot = (q.next as u64) % num;
-            let Some(head) = mem.rd(q.avail.wrapping_add(4).wrapping_add(slot.wrapping_mul(2)), 2) else {
-                bad = true;
-                break;
+            let head = match next_avail(mem, &q) {
+                Avail::Empty => break,
+                Avail::Bad => {
+                    bad = true;
+                    break;
+                }
+                Avail::Head(h) => h,
             };
             // The chain: never past the queue's length or `MAX_CHAIN`, every
-            // descriptor inside the guest's RAM.
-            let Some((chain, len)) = walk(mem, &q, head) else {
+            // descriptor inside the guest's RAM (`vdev::walk`).
+            let Some(chain) = walk(mem, &q, head) else {
                 bad = true;
                 break;
             };
-            let chain = chain.get(..len).unwrap_or(&[]);
+            let chain = &chain[..];
             let written = match self.kind {
                 DEV_BLK => self.request(k, mem, chain),
                 DEV_NET => frame(mem, chain).map(|f| {
@@ -1542,17 +1486,7 @@ impl Virtio {
                 bad = true;
                 break;
             };
-            let Some(used_idx) = mem.rd(q.used.wrapping_add(2), 2) else {
-                bad = true;
-                break;
-            };
-            let e = q.used.wrapping_add(4).wrapping_add((used_idx % num).wrapping_mul(8));
-            if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, written as u64)) {
-                bad = true;
-                break;
-            }
-            unsafe { core::arch::asm!("dmb ish", options(nostack)) };
-            if !mem.wr(q.used.wrapping_add(2), 2, used_idx.wrapping_add(1) & 0xffff) {
+            if !put_used(mem, &q, head, written as u64) {
                 bad = true;
                 break;
             }
@@ -1626,15 +1560,14 @@ impl Virtio {
             }
             total = total.wrapping_add(d.len as u64);
         }
-        let chunk = CHUNK as u64;
-        let blocks = total / chunk;
-        let end = sector.checked_add(total / 512);
-        if total % chunk != 0 || sector % (chunk / 512) != 0 || end.is_none_or(|e| e > self.cap) || self.buf.len() != CHUNK {
+        // Whole blocks, from a block, inside the disk (`vdev::blk_span`).
+        let Some(blocks) = blk_span(sector, total, self.cap) else { return (BLK_S_IOERR, 0) };
+        if self.buf.len() != CHUNK {
             return (BLK_S_IOERR, 0);
         }
         for b in 0..blocks {
-            let at = sector.wrapping_add(b.wrapping_mul(chunk / 512));
-            let off = b.wrapping_mul(chunk);
+            let at = blk_sector(sector, blocks, self.cap, b);
+            let off = b.wrapping_mul(CHUNK as u64);
             let ok = if write { gather(mem, data, off, &mut self.buf) && disk(k, true, at, &mut self.buf) } else { disk(k, false, at, &mut self.buf) && scatter(mem, data, off, &self.buf) };
             if !ok {
                 return (BLK_S_IOERR, 0);
@@ -1660,90 +1593,6 @@ impl Virtio {
     }
 }
 
-/// One descriptor of a chain, as read (once) from the guest's table.
-#[derive(Clone, Copy)]
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-}
-
-const DESC_NEXT: u16 = 1;
-const DESC_WRITE: u16 = 2;
-/// The longest chain a device takes: a disk request is a header, its data
-/// and a status byte.
-const MAX_CHAIN: usize = 16;
-
-/// The chain from descriptor `head` of `q`: its descriptors and how many.
-/// `None` if a descriptor index is past the queue, the chain is longer than
-/// the queue or `MAX_CHAIN`, a descriptor is indirect, or a descriptor or
-/// its buffer is outside the guest's RAM.
-fn walk(mem: &Gmem, q: &Queue, head: u64) -> Option<([Desc; MAX_CHAIN], usize)> {
-    let num = q.num as u64;
-    let mut out = [Desc { addr: 0, len: 0, flags: 0 }; MAX_CHAIN];
-    let mut i = head;
-    for n in 0..MAX_CHAIN.min(num as usize) {
-        if i >= num {
-            return None;
-        }
-        let d = q.desc.wrapping_add(i.wrapping_mul(16));
-        let addr = mem.rd(d, 8)?;
-        let len = mem.rd(d.wrapping_add(8), 4)? as u32;
-        let flags = mem.rd(d.wrapping_add(12), 2)? as u16;
-        let next = mem.rd(d.wrapping_add(14), 2)?;
-        if flags & !(DESC_NEXT | DESC_WRITE) != 0 {
-            return None; // indirect (not offered) or unknown
-        }
-        mem.at(addr, len as u64)?;
-        *out.get_mut(n)? = Desc { addr, len, flags };
-        if flags & DESC_NEXT == 0 {
-            return Some((out, n.wrapping_add(1)));
-        }
-        i = next;
-    }
-    None
-}
-
-/// Copy `buf.len()` bytes from the guest's buffers `data`, taken as one run
-/// of bytes, starting `off` bytes in.
-fn gather(mem: &Gmem, data: &[Desc], off: u64, buf: &mut [u8]) -> bool {
-    each(mem, data, off, buf.len() as u64, |i, a| match (buf.get_mut(i as usize), mem.rd(a, 1)) {
-        (Some(b), Some(v)) => {
-            *b = v as u8;
-            true
-        }
-        _ => false,
-    })
-}
-
-/// Copy `buf` into the guest's buffers `data` from `off` bytes in.
-fn scatter(mem: &Gmem, data: &[Desc], off: u64, buf: &[u8]) -> bool {
-    each(mem, data, off, buf.len() as u64, |i, a| buf.get(i as usize).is_some_and(|b| mem.wr(a, 1, *b as u64)))
-}
-
-/// `f(i, ipa)` for byte `i` of `n` at offset `off` into the run of bytes
-/// `data` describes, `ipa` its guest address. False if `f` is, or the run
-/// is shorter.
-fn each(_mem: &Gmem, data: &[Desc], off: u64, n: u64, mut f: impl FnMut(u64, u64) -> bool) -> bool {
-    let mut base = 0u64; // offset of the current buffer in the run
-    let mut i = 0u64;
-    for d in data {
-        let len = d.len as u64;
-        while i < n {
-            let at = off.wrapping_add(i);
-            if at < base || at.wrapping_sub(base) >= len {
-                break;
-            }
-            if !f(i, d.addr.wrapping_add(at.wrapping_sub(base))) {
-                return false;
-            }
-            i = i.wrapping_add(1);
-        }
-        base = base.wrapping_add(len);
-    }
-    i == n
-}
-
 /// One 4 KiB block of VM `k`'s disk (its volume), under the core's lock.
 fn disk(k: usize, write: bool, sector: u64, buf: &mut [u8]) -> bool {
     let Some(_g) = crate::shared() else { return false };
@@ -1763,9 +1612,6 @@ const BLK_S_UNSUPP: u64 = 2;
 
 const DEV_NET: u32 = 1;
 const NET_F_MAC: u64 = 1 << 5;
-/// `virtio_net_hdr` with VERSION_1: 12 bytes before each frame.
-const NET_HDR: usize = 12;
-const MAX_FRAME: usize = 1514;
 
 /// Process `k` has ports (`net=` first on its command line): its VM gets a
 /// network card.
@@ -1779,29 +1625,6 @@ pub fn start_net(k: usize, mac: [u8; 6]) {
     if let Some(n) = vcpu(k).and_then(|v| v.net.as_mut()) {
         n.mac = mac;
     }
-}
-
-/// The frame a transmit chain carries, without its header: everything the
-/// device reads, at most one Ethernet frame. `None` if longer (malformed).
-fn frame(mem: &Gmem, chain: &[Desc]) -> Option<Vec<u8>> {
-    let mut f = Vec::new();
-    let mut skip = NET_HDR as u64;
-    for d in chain {
-        if d.flags & DESC_WRITE != 0 {
-            continue;
-        }
-        for j in 0..d.len as u64 {
-            if skip > 0 {
-                skip = skip.wrapping_sub(1);
-                continue;
-            }
-            if f.len() >= MAX_FRAME {
-                return None;
-            }
-            f.push(mem.rd(d.addr.wrapping_add(j), 1)? as u8);
-        }
-    }
-    Some(f)
 }
 
 /// Put what the guest sent on the wire, each frame as from the process's
@@ -1838,23 +1661,19 @@ fn net_rx(v: &mut Vcpu) {
             dev.rx = next_frame(k);
         }
         let Some(f) = dev.rx.as_ref() else { break };
-        let Some(avail_idx) = mem.rd(q.avail.wrapping_add(2), 2) else {
+        let head = match next_avail(&mem, &q) {
+            Avail::Empty => break, // no buffer: the frame waits
+            Avail::Bad => {
+                bad = true;
+                break;
+            }
+            Avail::Head(h) => h,
+        };
+        let Some(chain) = walk(&mem, &q, head) else {
             bad = true;
             break;
         };
-        if avail_idx as u16 == q.next {
-            break; // no buffer: the frame waits
-        }
-        let slot = (q.next as u64) % num;
-        let Some(head) = mem.rd(q.avail.wrapping_add(4).wrapping_add(slot.wrapping_mul(2)), 2) else {
-            bad = true;
-            break;
-        };
-        let Some((chain, len)) = walk(&mem, &q, head) else {
-            bad = true;
-            break;
-        };
-        let chain = chain.get(..len).unwrap_or(&[]);
+        let chain = &chain[..];
         if chain.iter().any(|d| d.flags & DESC_WRITE == 0) {
             bad = true;
             break;
@@ -1862,27 +1681,17 @@ fn net_rx(v: &mut Vcpu) {
         // The header (num_buffers = 1, nothing else), then the frame; a
         // frame longer than the buffers is dropped (the buffer is returned
         // empty but for the header).
-        let mut hdr = [0u8; NET_HDR];
+        let mut hdr = [0u8; NET_HDR as usize];
         hdr[10] = 1;
         let room: u64 = chain.iter().map(|d| d.len as u64).fold(0, |a, b| a.wrapping_add(b));
-        let total = (NET_HDR as u64).wrapping_add(f.len() as u64);
-        let written = if total <= room && scatter(&mem, chain, 0, &hdr) && scatter(&mem, chain, NET_HDR as u64, f) {
+        let total = NET_HDR.wrapping_add(f.len() as u64);
+        let written = if total <= room && scatter(&mem, chain, 0, &hdr) && scatter(&mem, chain, NET_HDR, f) {
             total
         } else {
             0
         };
         dev.rx = None;
-        let Some(used_idx) = mem.rd(q.used.wrapping_add(2), 2) else {
-            bad = true;
-            break;
-        };
-        let e = q.used.wrapping_add(4).wrapping_add((used_idx % num).wrapping_mul(8));
-        if !(mem.wr(e, 4, head) && mem.wr(e.wrapping_add(4), 4, written)) {
-            bad = true;
-            break;
-        }
-        unsafe { core::arch::asm!("dmb ish", options(nostack)) };
-        if !mem.wr(q.used.wrapping_add(2), 2, used_idx.wrapping_add(1) & 0xffff) {
+        if !put_used(&mem, &q, head, written) {
             bad = true;
             break;
         }

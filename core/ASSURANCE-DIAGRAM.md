@@ -29,6 +29,7 @@ flowchart TB
       direction LR
       ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
       memglue["Space for the memory syscalls (set_pages, page_perm, copies)"]:::trusted
+      vmwindow["A VM's window is open over exactly its RAM, on its own units, while its devices run"]:::trusted
       zerophys["zero_phys (the memset behind a wipe)"]:::trusted
       sched["Scheduler"]:::trusted
       lock["Big-lock discipline (review and tests only)"]:::trusted
@@ -57,6 +58,7 @@ flowchart TB
       direction LR
       mmu["Page tables: isolation, no cross-process reach"]:::proven
       stage2["VM stage-2 tables: a guest reaches only its own units"]:::proven
+      vdev["VM devices: a guest's virtio rings, disk requests, SGIs and PSCI act only on its own RAM, disk and vCPUs"]:::proven
       pagemap["Per-process page map, 4 KiB pages, W^X (#28)"]:::proven
       usercopy["User pointer checks, ELF loading"]:::proven
       vmem["Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"]:::proven
@@ -120,6 +122,7 @@ flowchart TB
 | Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | VM stage-2 tables: a guest reaches only its own units | proven | src/stage2.rs: lemma_confined (every IPA faults or lands at its offset in the unit that backs it), build, may_build, lemma_vtcr | Page tables: isolation, no cross-process reach; Hardware stage-2 walk matches stage2::walk under VTCR |
+| VM devices: a guest's virtio rings, disk requests, SGIs and PSCI act only on its own RAM, disk and vCPUs | proven | src/vdev.rs: Gmem::at/rd/wr (every byte in the guest's RAM, window_rd/window_wr demand it), walk, next_avail, put_used, gather, scatter, frame, blk_span, blk_sector, sgi_targets, psci_target, decode_abort | A VM's window is open over exactly its RAM, on its own units, while its devices run; VM stage-2 tables: a guest reaches only its own units |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
@@ -141,7 +144,7 @@ flowchart TB
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
 | Heap shares per container, charging each call, restart on spill | tested | guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build | Heap reserve: one segment per container, never overlapping, room for a whole call |
-| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
+| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill; VM devices: a guest's virtio rings, disk requests, SGIs and PSCI act only on its own RAM, disk and vCPUs |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
@@ -155,6 +158,7 @@ flowchart TB
 | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
 | Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
+| A VM's window is open over exactly its RAM, on its own units, while its devices run | trusted | guest/vm.rs: load checks ram against its units (the same ones stage2::build maps); src/vdev.rs: window_rd, window_wr; guest/vm.sh | Page tables: isolation, no cross-process reach |
 | zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |
