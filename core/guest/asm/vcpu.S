@@ -2,9 +2,12 @@
 // (asm/el0.S): a trap from the guest arrives at the same lower-EL vectors,
 // trap_sync or trap_irq save the guest's registers into the Ctx found at
 // [sp, #160] and return from here with the ESR or -1. Only the eret
-// differs: the guest's SPSR is taken as vm.rs checked it (EL1h or EL1t or
-// EL0t, its own DAIF), where run_user forces EL0t with IRQs unmasked.
-// Not yet checked by tests/asm_proof.py.
+// differs: the guest's SPSR is its own (its DAIF, EL1h, EL1t or EL0t, as
+// vm.rs checked it), where run_user forces EL0t with IRQs unmasked; M[3]
+// and M[4] are cleared here whatever ctx holds, so the eret can only land
+// at EL1 or EL0, in AArch64 (an M[3:0] of 0b0010 or 0b0011 is an illegal
+// return, which traps back to the core). Checked by tests/asm_proof.py
+// (V1-V3, then the same exit as run_user).
     .section .text
     .global run_vcpu
 run_vcpu:
@@ -27,6 +30,7 @@ run_vcpu:
     ldr     x1, [x0, #256]
     msr     elr_el1, x1          // ELR_EL2 (VHE)
     ldr     x1, [x0, #264]
+    and     x1, x1, #0xffffffffffffffe7  // M[4:3] = 0: AArch64, EL1 or EL0, never EL2
     msr     spsr_el1, x1         // SPSR_EL2 (VHE)
     ldr     x1, [x0, #800]
     msr     tpidr_el0, x1

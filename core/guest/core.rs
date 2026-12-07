@@ -59,6 +59,8 @@ pub mod uring;
 pub mod hw;
 #[path = "../src/mmu.rs"]
 pub mod mmu;
+#[path = "../src/stage2.rs"]
+pub mod stage2;
 #[path = "../src/net.rs"]
 pub mod net;
 #[path = "../src/nvme.rs"]
@@ -1246,9 +1248,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
         // Its whole window is its RAM, open read-write (`open_window`).
         let pm = pm_of(k)?;
         let ram = pm.n_pages().saturating_mul(4096);
-        let (first, _) = units(k);
-        let pa = mmu::APP_PHYS0.wrapping_add(first.wrapping_mul(mmu::APP_SIZE));
-        let c = vm::load(k, im.img, mmu::APP_START, pa, ram)?;
+        let c = vm::load(k, im.img, mmu::APP_START, &pm.pbs, ram)?;
         let (args, ports, outs, conns) = cmdline(k);
         let proc = linux::Proc::new(mmu::APP_START, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
         return Some((c, proc));
