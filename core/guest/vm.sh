@@ -7,7 +7,8 @@
 # console a ring outside its RAM (refused), sleeps on its own timer and
 # powers off through PSCI, which ends the process. Then the same beside a
 # spinning process on one core, a guest that reads past its RAM (stopped,
-# restarted), and a guest with a disk (its volume) over two runs.
+# restarted), a guest with a disk (its volume) over two runs, and a guest
+# with ports that serves the host over its own TCP stack.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -23,7 +24,7 @@ check() {
   echo "ok    $2"
 }
 
-# boot SECONDS CMD0 [CMD1]: the VM is process 0 (slot 0, 8 MiB); CMD1, if
+# boot SECONDS CMD0 [CMD1]: the VM is process 0 (slot 0, 12 MiB); CMD1, if
 # given, is process 1, the hello program staged in slot 3.
 boot() {
   local secs="$1" extra=()
@@ -48,7 +49,7 @@ boot() {
 }
 
 # 1. The guest alone.
-boot 300 'vm=linux mem=256 slot=0+8 vmarg=badring'
+boot 300 'vm=linux mem=256 slot=0+12 vmarg=badring'
 check "level: EL2 with VHE" "the core runs at EL2 with VHE"
 check "process 0 is a VM" "process 0 is a VM"
 check "vm0: guest: Linux .*-coreguest up" "Linux booted as a guest under the core and ran its init"
@@ -63,7 +64,7 @@ echo "ok    the guest powered off through PSCI, and the core ended with success"
 
 # 2. The guest and a process at EL0 that spins for 4 s, on one core: the
 # tick preempts each for the other.
-QEMU_SMP=1 boot 300 'vm=linux mem=256 slot=0+8' 'image=3 hello spin el0 4'
+QEMU_SMP=1 boot 300 'vm=linux mem=256 slot=0+12' 'image=3 hello spin el0 4'
 check "vm0: guest: slept 1 s on its own timer" "one core: the guest ran to the end beside a spinning process"
 check "spin-probe el0: cpu_ms" "one core: the spinning process ran to the end beside the guest"
 [[ $rc == 0 ]] || fail "QEMU exited with status $rc"
@@ -71,7 +72,7 @@ echo "ok    one core shared by a VM and a process, both preempted by the tick"
 
 # 3. The guest reads an address past its RAM: no stage-2 mapping, so the
 # core stops it (and restarts it, as it restarts a crashing process).
-boot 60 'vm=linux mem=256 slot=0+8 vmarg=probe' || true
+boot 60 'vm=linux mem=256 slot=0+12 vmarg=probe' || true
 check "vm0: guest: reading IPA 0x50000000" "probe: the guest tries an address past its RAM"
 check "core: vm0: an access at IPA 0x50000000, which it was not given" "probe: the core stopped the guest at that read"
 grep -aq "vm0: guest: still running after the read" "$log" && fail "probe: the guest went on after the read"
@@ -83,13 +84,75 @@ echo "ok    a guest reaches only its own memory"
 # inside that region.
 disk="$tmp/disk.img"
 truncate -s 64M "$disk"
-DISK="$disk" boot 120 'vm=linux mem=256 slot=0+8 vol=4096'
+DISK="$disk" boot 120 'vm=linux mem=256 slot=0+12 vol=4096'
 check "ok    volumes: virtio-blk disk" "disk: the core brought up its volume disk"
 check "vm0: guest: disk of 8192 sectors says: \[\]" "disk: the guest sees its volume (vol=4096: 4 MiB) as an empty disk"
 check "vm0: guest: wrote the disk" "disk: the guest wrote its disk"
 [[ $rc == 0 ]] || fail "disk: QEMU exited with status $rc"
-DISK="$disk" boot 120 'vm=linux mem=256 slot=0+8 vol=4096'
+DISK="$disk" boot 120 'vm=linux mem=256 slot=0+12 vol=4096'
 check "vm0: guest: disk of [0-9]* sectors says: \[left on the disk by the guest's last run\]" "disk: the next run reads what the last one wrote"
 [[ $rc == 0 ]] || fail "disk: QEMU exited with status $rc"
 [[ "$(grep -ac "left on the disk by the guest's last run" "$disk")" == 1 ]] || fail "disk: the guest's bytes are on the disk once"
 echo "ok    a guest's disk is its process's volume, and lasts from run to run"
+
+# 5. A guest with ports: its network card. The guest is the process's TCP
+# server (the core's own address and MAC, port 8080 forwarded from the
+# host), and serves one HTTP request with its own TCP stack.
+port=$((20000 + RANDOM % 20000))
+leak=$((port + 1))
+printf '%s\0' "net=8080 vm=linux mem=256 slot=0+12 vmarg=leak=$leak" > "$tmp/cmd0"
+# A listener on the host the guest tries to reach from a port it does not
+# hold (QEMU's 10.0.2.2 is the host): nothing may arrive.
+python3 - "$leak" "$tmp/leaked" <<'PY' &
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(1)
+s.settimeout(150)
+try:
+    c, _ = s.accept()
+    open(sys.argv[2], "w").write("connected\n")
+except socket.timeout:
+    pass
+PY
+lpid=$!
+: > "$log"
+"${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off,virtualization=on,gic-version=3 \
+  -cpu neoverse-n1 -m 1G -smp 2 -display none -nodefaults -no-reboot \
+  -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -device "loader,file=$image,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+body="$(python3 - "$port" <<'PY'
+import http.client, sys, time
+port = int(sys.argv[1])
+end = time.time() + 120
+while time.time() < end:
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/from-the-host")
+        r = c.getresponse()
+        print(r.read().decode().strip())
+        break
+    except Exception:
+        time.sleep(1)
+PY
+)"
+for _ in $(seq 60); do kill -0 $qpid 2>/dev/null || break; sleep 1; done
+kill $qpid 2>/dev/null || true
+wait $qpid 2>/dev/null || true
+cat "$log"
+kill $lpid 2>/dev/null || true
+check "vm0: guest: connecting out to the host's port $leak: failed" "net: a connection out from a port the process does not hold fails"
+[[ -e "$tmp/leaked" ]] && fail "net: the guest reached the host from a port its process does not hold"
+echo "ok    net: nothing reached the host from it"
+check "process 0 (a VM) has a network card: the guest is its own TCP server, holding port(s) \[8080\]" "net: the core gave the VM its port"
+check "vm0: guest: eth0 52:54:00:12:34:56 up" "net: the guest's card has the core's MAC"
+[[ "$body" == "hello from a guest's own TCP stack" ]] || fail "net: the host did not get the guest's answer (got: $body)"
+echo "ok    net: the host fetched a page from the guest, through the core"
+check "vm0: guest: served GET /from-the-host HTTP/1.1" "net: the guest saw the host's request"
+check "core: app exited normally" "net: the guest then powered off"
+echo "ok    a guest is its process's TCP server, on its process's ports"

@@ -132,7 +132,8 @@ per core: unlike the network path, the GPU does the heavy work itself.
 4. **SMP guests** (PSCI CPU_ON, virtual SGIs), virtio-net and virtio-blk
    backends; per-tenant VMs. Started: the virtio-mmio transport and a
    console backend (`Virtio` in `guest/vm.rs`), then a disk onto the
-   process's volume.
+   process's volume, then a network card onto the process's ports (the
+   guest is its own `netd`).
 5. **Graviton bare metal**, then SMMUv3 and PCI passthrough; then a GPU
    driver VM (on a Graviton instance with a GPU, such as g5g, if its
    metal size exposes the SMMU: to check).

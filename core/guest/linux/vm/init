@@ -39,6 +39,23 @@ if [ -e /dev/vda ]; then
   echo "left on the disk by the guest's last run" | dd of=/dev/vda bs=4096 count=1 conv=sync,fsync 2>/dev/null
   echo "guest: wrote the disk"
 fi
+if [ -e /sys/class/net/eth0 ]; then
+  # vm.sh: the core's virtio network card. The guest has the core's own
+  # address and MAC, and port 8080 of it: serve one HTTP request there.
+  ifconfig lo 127.0.0.1 up
+  ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
+  route add default gw 10.0.2.2
+  leak=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^leak=//p')
+  if [ -n "$leak" ]; then
+    # A connection out, from a port the process does not hold: the core
+    # must not put it on the wire.
+    if echo leak | nc -w 3 10.0.2.2 "$leak"; then r=connected; else r=failed; fi
+    echo "guest: connecting out to the host's port $leak: $r"
+  fi
+  echo "guest: eth0 $(cat /sys/class/net/eth0/address) up, listening on 8080"
+  printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 35\r\n\r\nhello from a guest'"'"'s own TCP stack\n' | nc -l -p 8080 > /req
+  echo "guest: served $(head -n 1 /req | tr -d '\r')"
+fi
 echo "guest: sum=$((6*7))"
 echo "guest: cpus=$(grep -c ^processor /proc/cpuinfo)"
 grep -E "arch_timer|IPI0" /proc/interrupts | sed 's/^ */guest: irq /'
