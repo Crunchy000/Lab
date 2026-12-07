@@ -41,7 +41,7 @@
 //! register the core does not handle) ends the run as a fault, and the
 //! core restarts the process as it restarts a crashing one.
 
-use crate::{arch, gic, mmu, Ctx, IRQ, MAX_PROCS};
+use crate::{arch, gic, mmu, stage2, Ctx, IRQ, MAX_PROCS};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -61,7 +61,7 @@ macro_rules! wr {
 }
 
 /// Where the guest's RAM starts (QEMU `virt`'s layout, which Linux knows).
-pub const RAM_IPA: u64 = 0x4000_0000;
+pub use crate::stage2::RAM_IPA;
 /// The kernel (2 MiB aligned, text_offset 0) and the device tree, as
 /// offsets into the guest's RAM.
 const KERNEL_OFF: u64 = 0x20_0000;
@@ -283,10 +283,10 @@ fn lock(k: usize) -> Option<Locked> {
 // -------------------------------------------------------------- start ---
 
 /// Start (or restart) VM `k`: its window is open read-write over its whole
-/// RAM (`open_window`), `ram` bytes, physical `pa`. Copies the kernel from
+/// RAM (`open_window`), `ram` bytes, on its units `pbs` (its page map's). Copies the kernel from
 /// the staged image, writes the device tree, builds the stage-2 table and
 /// resets the vCPU. Returns the vCPU's first registers.
-pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx> {
+pub fn load(k: usize, img: &[u8], window: u64, pbs: &Vec<u64>, ram: u64) -> Option<Ctx> {
     if !gic::is_v3() {
         println!("core: process {k}: VMs need a GICv3 (QEMU: gic-version=3)");
         return None;
@@ -334,20 +334,22 @@ pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx>
     v.vgic = VGic::new();
     v.uart = Uart::new();
     // Stage 2: IPA RAM_IPA.. in 2 MiB blocks onto the guest's own units,
-    // nothing else. Normal write-back memory, read/write, inner shareable,
-    // accessed (MemAttr 0b1111, S2AP 0b11, SH 0b11, AF).
-    const BLOCK: u64 = 0x1 | 0xf << 2 | 3 << 6 | 3 << 8 | 1 << 10;
+    // nothing else, exactly as the verified `stage2::build` makes it
+    // (`stage2::lemma_confined`: every IPA faults or lands at the same
+    // offset in the unit that backs it). The core's memory is identity
+    // mapped, so the level-2 table's address is its physical address.
+    let l2 = &*v.s2_l2 as *const Table as u64;
+    if !stage2::may_build(l2, pbs) || ram != (pbs.len() as u64).wrapping_mul(mmu::APP_SIZE) {
+        return None;
+    }
+    let (t1, t2) = stage2::build(l2, pbs);
     v.s2_l1.0 = [0; 512];
     v.s2_l2.0 = [0; 512];
-    let blocks = (ram >> 21).min(512);
-    for i in 0..blocks {
-        if let Some(e) = v.s2_l2.0.get_mut(i as usize) {
-            *e = pa.wrapping_add(i << 21) | BLOCK;
-        }
+    for (d, e) in v.s2_l1.0.iter_mut().zip(t1) {
+        *d = e;
     }
-    let l2 = &*v.s2_l2 as *const Table as u64;
-    if let Some(e) = v.s2_l1.0.get_mut((RAM_IPA >> 30) as usize) {
-        *e = l2 | 0x3;
+    for (d, e) in v.s2_l2.0.iter_mut().zip(t2) {
+        *d = e;
     }
     // The tables, visible to the walker; and nothing this VMID's last run
     // left in any TLB (its old stage-1 and stage-2 entries).
@@ -397,9 +399,8 @@ extern "C" {
 /// And while the core runs: E2H, TGE, RW (`asm/el2.S`).
 const HCR_GUEST: u64 = 1 << 34 | 1 << 31 | 1 << 19 | 1 << 5 | 1 << 4 | 1 << 3 | 1;
 const HCR_HOST: u64 = 1 << 34 | 1 << 31 | 1 << 27;
-/// VTCR_EL2: 4 GiB of IPA (T0SZ 32) from level 1, write-back inner and
-/// outer, inner shareable, 4 KiB granule, 40-bit PA.
-const VTCR: u64 = 32 | 1 << 6 | 1 << 8 | 1 << 10 | 3 << 12 | 2 << 16 | 1 << 31;
+/// VTCR_EL2: what `stage2::walk` models (`stage2::lemma_vtcr`).
+use crate::stage2::VTCR;
 /// CNTHCTL_EL2 (E2H layout): EL0 reads both counters (the core's
 /// processes, `cntkctl_el1` at boot); and for the guest, EL1 reads the
 /// physical counter but not the physical timer (the core's nap timer).

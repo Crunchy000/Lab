@@ -128,7 +128,8 @@ per core: unlike the network path, the GPU does the heavy work itself.
    the timers: to be sequenced with the Graviton boot and scheduler work.)
 3. **VMs as tasks**: world switch, stage 2 from the chunk table with its
    proof, one VM with one vCPU; an emulated console so the core keeps its
-   UART. Done except the proof: `guest/vm.rs`, checked by `guest/vm.sh`.
+   UART. Done: `guest/vm.rs`, checked by `guest/vm.sh`; stage 2 proved
+   (`src/stage2.rs`), `run_vcpu` proved on the binary (`tests/asm_proof.py`).
 4. **SMP guests** (PSCI CPU_ON, virtual SGIs: done), virtio-net and virtio-blk
    backends; per-tenant VMs (done: each VM is a process, in its tenant). Started: the virtio-mmio transport and a
    console backend (`Virtio` in `guest/vm.rs`), then a disk onto the

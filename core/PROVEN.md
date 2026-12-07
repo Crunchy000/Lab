@@ -117,6 +117,15 @@ container's memory.
 * **The MMU is programmed the way the proof assumes.** The control register
   values the core writes decode to the page size, address width and
   permissions model the proof uses (`lemma_sysregs`).
+* **A VM reaches only its own memory** (`src/stage2.rs`). For a container
+  that is a VM, the stage-2 tables the core builds send every guest
+  physical address, all 2^64 of them, either to a fault (which stops the
+  guest) or to the same offset in the memory unit that backs it: the
+  guest's RAM is its own units one after the other, and nothing else is
+  mapped, no table the core did not build is reachable
+  (`lemma_confined`). With `lemma_no_cross_process`, no VM reaches the
+  core, another container or another VM. The stage-2 control register
+  value decodes to the walk the proof models (`lemma_vtcr`).
 
 **Why it matters.** This is the wall between tenants. A bug or an attacker
 inside one container cannot read another tenant's data, change the core, or
@@ -231,14 +240,17 @@ one of them back on the way out, and touches nothing else.
 
 **What is proven, on the machine code of the built core**
 
-* **Entry and exit** (`tests/asm_proof.py`, 174 instructions). Entering a
+* **Entry and exit** (`tests/asm_proof.py`, 235 instructions). Entering a
   container loads exactly that container's saved registers, floating point
   included, and can only land in unprivileged mode with interrupts on. A
   system call, fault or interrupt saves every register into that
   container's own save area and returns to the core with the core's own
   registers intact, writing nothing outside the save area. So register
   contents never leak between containers, and a container cannot keep the
-  CPU by masking interrupts.
+  CPU by masking interrupts. Entering a VM's vCPU (`run_vcpu`) likewise
+  loads exactly its saved registers, and can only land at EL1 or EL0 in
+  AArch64, never at the core's EL2, whatever the saved state holds; its
+  traps come back through the same proven exit.
 * **MMU and TLB routines** (`tests/mmu_asm_proof.py`, 32 instructions).
   Turning on the MMU writes exactly the proven register values, in the
   required order. Switching tables flushes the core's cached translations.
