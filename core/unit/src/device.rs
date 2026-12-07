@@ -501,6 +501,8 @@ struct Machine {
     /// and whether the machine has a PCI host at all (`fdt`).
     pci: Vec<Option<PciFn>>,
     pci_on: bool,
+    /// The GICv3 machine (`gic-version=3`): an ITS where the GICv2m frame was.
+    its: bool,
     /// An NVMe controller on bus 0, and its device number.
     nvme: Option<(usize, Nvme)>,
     /// An ENA on bus 0, and its device number.
@@ -514,6 +516,7 @@ impl Machine {
             slots: (0..SLOTS + MMIO_SLOTS).map(|_| None).collect(),
             pci: (0..SLOTS).map(|_| None).collect(),
             pci_on: false,
+            its: false,
             nvme: None,
             ena: None,
             faults: Vec::new(),
@@ -1634,6 +1637,10 @@ pub const V2M: u64 = 0x0802_0000;
 /// The frame's SPIs: GIC interrupt numbers 80 to 143.
 pub const V2M_BASE: u32 = 80;
 pub const V2M_COUNT: u32 = 64;
+/// `-M virt,gic-version=3`'s ITS (`dtb/virt-gicv3.dtb`), which has no
+/// GICv2m frame; its PCI host is the same.
+pub const ITS: u64 = 0x0808_0000;
+pub const VIRT_GICV3_DTB: &[u8] = include_bytes!("dtb/virt-gicv3.dtb");
 pub const NO_VECTOR: u16 = 0xffff;
 
 /// The device tree QEMU gives `-M virt,highmem-ecam=off` (`dumpdtb`, packed),
@@ -1729,10 +1736,17 @@ pub fn with_pci<R>(d: usize, f: impl FnOnce(&mut PciFn) -> R) -> R {
     with_m(|m| f(m.pci[d].as_mut().expect("no PCI device there")))
 }
 
+/// Make the machine the GICv3 one: its device tree names an ITS and no
+/// GICv2m frame, and MSI-X messages go to the ITS.
+pub fn gicv3() {
+    with_m(|m| m.its = true);
+}
+
 /// The device tree the machine was booted with: QEMU's for
-/// `highmem-ecam=off` if it has a PCI host, none otherwise.
+/// `highmem-ecam=off` (or with `gic-version=3`) if it has a PCI host, none
+/// otherwise.
 pub fn fdt() -> Option<Vec<u8>> {
-    with_m(|m| m.pci_on.then(|| VIRT_DTB.to_vec()))
+    with_m(|m| m.pci_on.then(|| if m.its { VIRT_GICV3_DTB } else { VIRT_DTB }.to_vec()))
 }
 
 /// Where device `d`'s BAR1 (MSI-X table) and BAR4 (virtio structures) are,
@@ -1743,7 +1757,9 @@ pub fn pci_bars(d: usize) -> (u64, u64, bool) {
 
 /// The interrupt device `d` raises for queue `q`: its MSI-X vector's
 /// message, as (GIC interrupt number, edge-triggered), if it is enabled,
-/// unmasked and written to the GICv2m frame; else its INTx line (INTA),
+/// unmasked and written to the GICv2m frame (on the GICv3 machine: event
+/// id v written to the ITS's GITS_TRANSLATER, raising `hw::its_lpi(d,
+/// v)`); else its INTx line (INTA),
 /// level, unless the driver turned INTx off. `None`: no interrupt.
 pub fn pci_interrupt(d: usize, q: usize) -> Option<(u32, bool)> {
     with_m(|m| {
@@ -1754,6 +1770,10 @@ pub fn pci_interrupt(d: usize, q: usize) -> Option<(u32, bool)> {
             }
             let v = *f.q_vector.get(q)?;
             let e = f.table.get(v as usize)?;
+            if m.its {
+                let ok = e[0] as u64 == ITS + 0x1_0040 && e[1] == 0 && e[3] & 1 == 0 && e[2] < crate::hw::PCI_VECTORS as u32;
+                return ok.then_some((crate::hw::its_lpi(d as u8, e[2] as u16), true));
+            }
             let ok = e[0] as u64 == V2M + 0x40 && e[1] == 0 && e[3] & 1 == 0 && (V2M_BASE..V2M_BASE + V2M_COUNT).contains(&e[2]);
             return ok.then_some((e[2], true));
         }
@@ -1791,6 +1811,10 @@ impl Machine {
             return self.cfg_access(d, off, w, v);
         }
         if (V2M..V2M + 0x1000).contains(&a) {
+            if self.its {
+                self.fault(format!("touched {a:#x}: the GICv3 machine has no GICv2m frame"));
+                return 0;
+            }
             if a == V2M + 8 && w == 4 && v.is_none() {
                 return ((V2M_BASE << 16) | V2M_COUNT) as u64;
             }

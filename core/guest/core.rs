@@ -3059,7 +3059,10 @@ extern "C" fn guest_main() -> ! {
     // Its receive queue's interrupt: the queue's own MSI-X vector, or the
     // device's INTx line.
     let net_int = net.as_ref().map(|n| n.queue_interrupt(net::RXQ));
-    let net_irq = net_int.map(|(i, _)| i as usize).filter(|&i| (32..gic_lines().min(1020)).contains(&i));
+    // An SPI the distributor has, or an LPI through the ITS.
+    let net_irq = net_int
+        .map(|(i, _)| i as usize)
+        .filter(|&i| (32..gic_lines().min(1020)).contains(&i) || gic::has_its() && hw::its_event(i as u32).is_some());
     if let (Some(irq), Some((_, edge))) = (net_irq, net_int) {
         gic_spi_init(irq, edge);
         let how = if edge { "MSI-X vector" } else { "interrupt" };

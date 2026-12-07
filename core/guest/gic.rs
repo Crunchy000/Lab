@@ -19,6 +19,16 @@
 //! Each core records its MPIDR affinity at `cpu_init`; an SGI or a routed
 //! SPI names a core by it, so cores need not be numbered as their Aff0 (on
 //! Graviton each core is its own Aff1).
+//!
+//! A GICv3 has no GICv2m frame: a PCI device's MSI-X message is an event
+//! written to the ITS, which turns it into an LPI (INTID 8192 and up) for
+//! one redistributor. If the device tree names an ITS, `init` sets it up
+//! (its device and collection tables and command queue) and each core's
+//! `cpu_init` its redistributor's LPI tables and the core's collection.
+//! The same calls then take an LPI where they take an SPI: `spi_init` maps
+//! its event (`hw::its_event` says which device and vector it is) to it,
+//! `watch` moves it to a core's collection and enables it, `pending` and
+//! `clear` read and clear its pending bit.
 
 use crate::arch;
 use crate::hw;
@@ -47,6 +57,14 @@ fn w8(a: usize, v: u8) {
     unsafe { hw::mmio::w8(a, v) }
 }
 
+fn w64(a: usize, v: u64) {
+    w32(a, v as u32);
+    w32(a.wrapping_add(4), (v >> 32) as u32);
+}
+fn r64(a: usize) -> u64 {
+    r32(a) as u64 | (r32(a.wrapping_add(4)) as u64) << 32
+}
+
 fn dist() -> usize {
     DIST.load(Ordering::Relaxed)
 }
@@ -56,7 +74,9 @@ pub fn is_v3() -> bool {
 }
 
 pub fn describe() -> &'static str {
-    if is_v3() {
+    if is_v3() && has_its() {
+        "GICv3 (system registers, redistributors, affinity routing, ITS for MSIs)"
+    } else if is_v3() {
         "GICv3 (system registers, redistributors, affinity routing)"
     } else {
         "GICv2"
@@ -74,13 +94,15 @@ const SGI_BASE: usize = 0x1_0000;
 
 /// Once, on the boot core, before any `cpu_init`: find the controller and
 /// switch its distributor on (GICv3: affinity routing, group 1, every SPI
-/// in group 1).
+/// in group 1; and its ITS, if it has one).
 pub fn init() {
+    let mut its = None;
     if let Some(g) = hw::gic_info() {
         V3.store(g.v3, Ordering::Relaxed);
         DIST.store(g.dist as usize, Ordering::Relaxed);
         CPU.store(g.cpu as usize, Ordering::Relaxed);
         CPU_LEN.store(g.cpu_len as usize, Ordering::Relaxed);
+        its = g.its;
     }
     let d = dist();
     if !is_v3() {
@@ -96,6 +118,9 @@ pub fn init() {
     // the single-security-state view, DS = 1) both number them.
     w32(d, 1 << 4 | 1 << 1);
     wait_rwp();
+    if let Some(a) = its {
+        its_init(a as usize);
+    }
 }
 
 /// Wait (bounded) until the distributor has applied the last write to its
@@ -180,6 +205,7 @@ pub fn cpu_init(c: usize, ppis: &[usize]) {
             w8(s.wrapping_add(0x400).wrapping_add(i % 32), 0x80);
         }
         w32(s.wrapping_add(0x100), mask);
+        lpi_cpu_init(c, r);
     }
     unsafe {
         // ICC_SRE_EL1.SRE: the system register interface.
@@ -230,6 +256,9 @@ pub fn lines() -> usize {
 /// Set up SPI `irq`: level or edge triggered, one priority, disabled and
 /// sent to no core until one asks (`watch`).
 pub fn spi_init(irq: usize, edge: bool) {
+    if irq >= LPI_FIRST {
+        return lpi_init(irq);
+    }
     let irq = irq & 0x3ff;
     let d = dist();
     let cfg = d.wrapping_add(0xc00 + 4 * (irq / 16));
@@ -241,6 +270,9 @@ pub fn spi_init(irq: usize, edge: bool) {
 
 /// Let SPI `irq` reach core `c` alone (`Some`), or no core (`None`).
 pub fn watch(irq: usize, c: Option<usize>) {
+    if irq >= LPI_FIRST {
+        return lpi_watch(irq, c);
+    }
     let irq = irq & 0x3ff;
     let d = dist();
     let bit = 1u32 << (irq % 32);
@@ -265,12 +297,18 @@ pub fn watch(irq: usize, c: Option<usize>) {
 
 /// Was SPI `irq` raised (and not yet cleared)?
 pub fn pending(irq: usize) -> bool {
+    if irq >= LPI_FIRST {
+        return lpi_pending(irq);
+    }
     let irq = irq & 0x3ff;
     r32(dist().wrapping_add(0x200 + 4 * (irq / 32))) & (1u32 << (irq % 32)) != 0
 }
 
 /// Forget that SPI `irq` was raised.
 pub fn clear(irq: usize) {
+    if irq >= LPI_FIRST {
+        return lpi_clear(irq);
+    }
     let irq = irq & 0x3ff;
     w32(dist().wrapping_add(0x280 + 4 * (irq / 32)), 1u32 << (irq % 32));
 }
@@ -306,4 +344,299 @@ pub fn sgi_others(sgi: usize) {
     } else {
         w32(dist().wrapping_add(0xf00), 1 << 24 | (sgi & 0xf) as u32);
     }
+}
+
+// ------------------------------------------------------- LPIs and the ITS --
+//
+// GICv3 architecture specification (IHI 0069): the redistributor's LPI
+// configuration and pending tables (§5.1, GICR_PROPBASER, GICR_PENDBASER),
+// the ITS's tables, command queue and commands (§5.2, §5.3, §12.19). The
+// tables are this image's own memory, zeroed, and given to the GIC as
+// inner-shareable write-back (the cores' own attributes for RAM); each
+// line the GIC is to read is also cleaned to the point of coherency, so a
+// GIC that does not snoop the caches reads it all the same.
+
+/// The first LPI.
+const LPI_FIRST: usize = 8192;
+/// INTIDs below 1 << LPI_BITS are taken: LPIs 8192 to 16383, which hold
+/// every LPI `hw::its_lpi` hands out.
+const LPI_BITS: u64 = 14;
+const LPI_END: usize = 1 << LPI_BITS;
+const _: () = assert!(hw::ITS_LPI_BASE as usize == LPI_FIRST);
+const _: () = assert!(hw::ITS_LPI_BASE as usize + hw::ITS_LPIS as usize <= LPI_END);
+/// Events per ITS device: one per MSI-X vector (`hw::PCI_VECTORS`).
+const EVENT_BITS: u64 = 5;
+const _: () = assert!(1 << EVENT_BITS == hw::PCI_VECTORS as usize);
+/// Each device number on bus 0 has an ITT (interrupt translation table) of
+/// this many bytes, room for its 32 events at up to 32 bytes an entry.
+const ITT_LEN: usize = 1024;
+/// An LPI's priority (the same as every SPI's); bit 0 enables it.
+const LPI_PRIO: u8 = 0x80;
+
+const GITS_CTLR: usize = 0x0;
+const GITS_TYPER: usize = 0x8;
+const GITS_CBASER: usize = 0x80;
+const GITS_CWRITER: usize = 0x88;
+const GITS_CREADR: usize = 0x90;
+const GITS_BASER: usize = 0x100;
+const GICR_CTLR: usize = 0x0;
+const GICR_PROPBASER: usize = 0x70;
+const GICR_PENDBASER: usize = 0x78;
+/// Inner-shareable, inner write-back read- and write-allocate: the
+/// cacheability (bits 9:7) and shareability (11:10) fields of
+/// GICR_PROPBASER, GICR_PENDBASER and GITS_CBASER; GITS_BASER's inner
+/// cacheability is at 61:59.
+const RAWAWB_IS: u64 = 0b111 << 7 | 0b01 << 10;
+
+/// Memory the GIC reads and writes: `N` bytes, 64 KiB-aligned (what the
+/// strictest of the tables, a pending table, needs).
+#[repr(C, align(65536))]
+struct Table<const N: usize>(core::cell::UnsafeCell<[u8; N]>);
+// SAFETY: written only under `CMDQ_LOCK` or by one core for itself (its
+// pending table), and otherwise by the GIC.
+unsafe impl<const N: usize> Sync for Table<N> {}
+impl<const N: usize> Table<N> {
+    const fn new() -> Self {
+        Table(core::cell::UnsafeCell::new([0; N]))
+    }
+    fn at(&self, o: usize) -> usize {
+        (self.0.get() as usize).wrapping_add(o % N)
+    }
+}
+
+/// The LPI configuration table, one byte per LPI (shared by every
+/// redistributor), and each core's pending table (one bit per INTID).
+static PROP: Table<{ LPI_END - LPI_FIRST }> = Table::new();
+static PEND: [Table<{ LPI_END / 8 }>; arch::MAX_CORES] = [const { Table::new() }; arch::MAX_CORES];
+/// The ITS's device and collection tables, its command queue, and each
+/// device number's ITT.
+static DEV_TABLE: Table<0x1_0000> = Table::new();
+static COLL_TABLE: Table<0x1_0000> = Table::new();
+static CMDQ: Table<0x1_0000> = Table::new();
+static ITT: Table<{ 32 * ITT_LEN }> = Table::new();
+
+/// The ITS once it is set up (0: none, or it could not be).
+static ITS: AtomicUsize = AtomicUsize::new(0);
+/// Where the next command goes in `CMDQ`.
+static CMDQ_AT: AtomicUsize = AtomicUsize::new(0);
+static CMDQ_LOCK: AtomicBool = AtomicBool::new(false);
+/// Each core's collection's target, as MAPC and SYNC name it (the
+/// redistributor's address or processor number, in place), once mapped.
+static RDBASE: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
+static COLL_MAPPED: AtomicU64 = AtomicU64::new(0);
+/// The device numbers whose ITS device is mapped (MAPD), one bit each.
+static DEV_MAPPED: AtomicU64 = AtomicU64::new(0);
+/// GITS_TYPER.PTA: collections name a redistributor by its address.
+static PTA: AtomicBool = AtomicBool::new(false);
+
+/// Clean (and invalidate) the cache lines over `[a, a + len)` to the point
+/// of coherency, so the GIC reads what the core wrote.
+fn to_gic(a: usize, len: usize) {
+    let mut l = a & !63;
+    while l < a.wrapping_add(len) {
+        unsafe { core::arch::asm!("dc civac, {}", in(reg) l, options(nostack, preserves_flags)) };
+        l = l.wrapping_add(64);
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Point one of the ITS's GITS_BASER registers at a table of ours, if it
+/// is one the ITS wants (type 1: devices, 4: collections). False if the ITS
+/// takes none of the page sizes, or wants a table nested (Indirect) or
+/// bigger than ours for the ids used here.
+fn its_baser(its: usize, n: usize) -> bool {
+    let b = its.wrapping_add(GITS_BASER).wrapping_add(n.wrapping_mul(8));
+    let v = r64(b);
+    let (table, need) = match v >> 56 & 7 {
+        1 => (DEV_TABLE.at(0), 32usize << 3), // device ids up to 31 << 3
+        4 => (COLL_TABLE.at(0), arch::MAX_CORES),
+        _ => return true,
+    };
+    let esz = (v >> 48 & 0x1f) as usize + 1;
+    // 64 KiB pages first, then 16 and 4: whichever the ITS keeps.
+    for ps in [2u64, 1, 0] {
+        let page = [0x1000usize, 0x4000, 0x1_0000][ps as usize % 3];
+        let pages = (0x1_0000 / page) as u64;
+        let w = 1u64 << 63 | 0b111 << 59 | (v & (0x1f << 48 | 7 << 56)) | (table as u64 & 0xffff_ffff_f000) | 0b01 << 10 | ps << 8 | (pages - 1);
+        w64(b, w);
+        let got = r64(b);
+        if got >> 8 & 3 == ps {
+            return got >> 62 & 1 == 0 && esz.wrapping_mul(need) <= 0x1_0000;
+        }
+    }
+    false
+}
+
+/// Set up the ITS at `its`: off, its tables and command queue, on.
+fn its_init(its: usize) {
+    let typer = r64(its.wrapping_add(GITS_TYPER));
+    let ite = (typer >> 4 & 0xf) as usize + 1;
+    let (idbits, devbits) = ((typer >> 8 & 0x1f) + 1, (typer >> 13 & 0x1f) + 1);
+    if typer & 1 == 0 || ite.wrapping_mul(1 << EVENT_BITS) > ITT_LEN || idbits < EVENT_BITS || devbits < 8 {
+        return;
+    }
+    PTA.store(typer >> 19 & 1 != 0, Ordering::Relaxed);
+    w32(its.wrapping_add(GITS_CTLR), 0);
+    for _ in 0..1_000_000 {
+        if r32(its.wrapping_add(GITS_CTLR)) & 1 << 31 != 0 {
+            break; // Quiescent
+        }
+        core::hint::spin_loop();
+    }
+    for n in 0..8 {
+        if !its_baser(its, n) {
+            return;
+        }
+    }
+    to_gic(DEV_TABLE.at(0), 0x1_0000);
+    to_gic(COLL_TABLE.at(0), 0x1_0000);
+    to_gic(CMDQ.at(0), 0x1_0000);
+    to_gic(ITT.at(0), 32 * ITT_LEN);
+    let q = CMDQ.at(0) as u64 & 0xffff_ffff_f000;
+    w64(its.wrapping_add(GITS_CBASER), 1 << 63 | 0b111 << 59 | RAWAWB_IS & (3 << 10) | q | 15); // 16 pages
+    w64(its.wrapping_add(GITS_CWRITER), 0);
+    w32(its.wrapping_add(GITS_CTLR), 1);
+    ITS.store(its, Ordering::Release);
+}
+
+/// Core `c`'s redistributor `r`: its LPI tables, LPIs on, and the core's
+/// collection mapped to it.
+fn lpi_cpu_init(c: usize, r: usize) {
+    let its = ITS.load(Ordering::Acquire);
+    let Some(pend) = PEND.get(c) else { return };
+    if its == 0 || r32(r.wrapping_add(GICR_TYPER)) & 1 == 0 {
+        return; // no ITS, or no LPIs here (PLPIS)
+    }
+    if r32(r.wrapping_add(GICR_CTLR)) & 1 == 0 {
+        to_gic(pend.at(0), LPI_END / 8);
+        to_gic(PROP.at(0), LPI_END - LPI_FIRST);
+        w64(r.wrapping_add(GICR_PROPBASER), PROP.at(0) as u64 & 0xffff_ffff_f000 | RAWAWB_IS | (LPI_BITS - 1));
+        w64(r.wrapping_add(GICR_PENDBASER), 1 << 62 | pend.at(0) as u64 & 0xffff_ffff_0000 | RAWAWB_IS);
+        w32(r.wrapping_add(GICR_CTLR), r32(r.wrapping_add(GICR_CTLR)) | 1); // EnableLPIs
+    }
+    let rd = if PTA.load(Ordering::Relaxed) {
+        r as u64 & 0xffff_ffff_0000
+    } else {
+        (r32(r.wrapping_add(GICR_TYPER)) as u64 >> 8 & 0xffff) << 16
+    };
+    let Some(slot) = RDBASE.get(c) else { return };
+    slot.store(rd, Ordering::Relaxed);
+    cmd([0x09, 0, 1 << 63 | rd | c as u64, 0]); // MAPC
+    sync(rd);
+    COLL_MAPPED.fetch_or(1 << c, Ordering::SeqCst);
+}
+
+/// Put one command on the ITS's queue and wait (bounded) until it is read.
+fn cmd(c: [u64; 4]) {
+    let its = ITS.load(Ordering::Acquire);
+    if its == 0 {
+        return;
+    }
+    while CMDQ_LOCK.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let at = CMDQ_AT.load(Ordering::Relaxed) % 0x1_0000;
+    let e = CMDQ.at(at);
+    for (i, w) in c.iter().enumerate() {
+        unsafe { core::ptr::write_volatile((e as *mut u64).wrapping_add(i), *w) };
+    }
+    to_gic(e, 32);
+    let next = (at + 32) % 0x1_0000;
+    CMDQ_AT.store(next, Ordering::Relaxed);
+    w64(its.wrapping_add(GITS_CWRITER), next as u64);
+    for _ in 0..1_000_000 {
+        let rd = r64(its.wrapping_add(GITS_CREADR));
+        if rd & 1 != 0 || rd & 0xf_ffe0 == next as u64 {
+            break; // stalled on an error, or done
+        }
+        core::hint::spin_loop();
+    }
+    CMDQ_LOCK.store(false, Ordering::Release);
+}
+
+/// Wait for every command before to take effect at the redistributor `rd`
+/// names.
+fn sync(rd: u64) {
+    cmd([0x05, 0, rd, 0]);
+}
+
+/// SYNC with every mapped collection's redistributor.
+fn sync_all() {
+    let m = COLL_MAPPED.load(Ordering::SeqCst);
+    for (c, rd) in RDBASE.iter().enumerate() {
+        if m & 1 << c != 0 {
+            sync(rd.load(Ordering::Relaxed));
+        }
+    }
+}
+
+/// Set an LPI's configuration byte (priority, enable) and have the ITS
+/// read it again.
+fn lpi_config(lpi: usize, on: bool, dev: u64, ev: u64) {
+    let a = PROP.at(lpi.wrapping_sub(LPI_FIRST));
+    unsafe { core::ptr::write_volatile(a as *mut u8, LPI_PRIO | on as u8) };
+    to_gic(a, 1);
+    cmd([0x0c | dev << 32, ev, 0, 0]); // INV
+    sync_all();
+}
+
+fn its_ids(lpi: usize) -> Option<(u64, u64)> {
+    if ITS.load(Ordering::Acquire) == 0 || lpi >= LPI_END {
+        return None;
+    }
+    hw::its_event(lpi as u32).map(|(d, e)| (d as u64, e as u64))
+}
+
+/// Map LPI `lpi`'s event to it, on core 0's collection, disabled.
+fn lpi_init(lpi: usize) {
+    let Some((dev, ev)) = its_ids(lpi) else { return };
+    if COLL_MAPPED.load(Ordering::SeqCst) & 1 == 0 {
+        return;
+    }
+    let slot = (dev >> 3) as usize % 32;
+    if DEV_MAPPED.fetch_or(1 << slot, Ordering::SeqCst) & 1 << slot == 0 {
+        let itt = ITT.at(slot.wrapping_mul(ITT_LEN)) as u64 & 0xf_ffff_ffff_ff00;
+        cmd([0x08 | dev << 32, EVENT_BITS - 1, 1 << 63 | itt, 0]); // MAPD
+    }
+    cmd([0x0a | dev << 32, ev | (lpi as u64) << 32, 0, 0]); // MAPTI, collection 0
+    lpi_config(lpi, false, dev, ev);
+}
+
+/// LPIs reach one core through its collection: move the event there, then
+/// enable it; or disable it.
+fn lpi_watch(lpi: usize, c: Option<usize>) {
+    let Some((dev, ev)) = its_ids(lpi) else { return };
+    match c {
+        Some(c) if c < arch::MAX_CORES && COLL_MAPPED.load(Ordering::SeqCst) & 1 << c != 0 => {
+            cmd([0x01 | dev << 32, ev, c as u64, 0]); // MOVI
+            lpi_config(lpi, true, dev, ev);
+        }
+        _ => lpi_config(lpi, false, dev, ev),
+    }
+}
+
+/// Is the LPI pending at any redistributor (it was raised while disabled)?
+fn lpi_pending(lpi: usize) -> bool {
+    if its_ids(lpi).is_none() {
+        return false;
+    }
+    sync_all();
+    PEND.iter().any(|p| {
+        let a = p.at(lpi / 8);
+        to_gic(a, 1);
+        let b = unsafe { core::ptr::read_volatile(a as *const u8) };
+        b & 1 << (lpi % 8) != 0
+    })
+}
+
+/// Forget that the LPI was raised.
+fn lpi_clear(lpi: usize) {
+    let Some((dev, ev)) = its_ids(lpi) else { return };
+    cmd([0x04 | dev << 32, ev, 0, 0]); // CLEAR
+    sync_all();
+}
+
+/// Is there an ITS, set up: do MSIs become LPIs?
+pub fn has_its() -> bool {
+    ITS.load(Ordering::Relaxed) != 0
 }

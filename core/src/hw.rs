@@ -1150,7 +1150,7 @@ mod platform {
     /// virt,highmem-ecam=off`'s host, as its device tree says.
     #[cfg(all(not(target_os = "none"), not(test)))]
     pub fn pci_host() -> Option<super::PciHost> {
-        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000) })
+        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None })
     }
 }
 
@@ -1229,14 +1229,17 @@ impl Mmio {
 
 /// The machine's PCI Express host bridge (a `pci-host-ecam-generic` node),
 /// as far as this driver uses it: the configuration space of bus 0 (ECAM),
-/// the 32-bit memory window its devices' registers are put in, and the
-/// GICv2m frame (`arm,gic-v2m-frame`) MSI-X messages are written to.
+/// the 32-bit memory window its devices' registers are put in, and where
+/// MSI-X messages are written: a GICv2m frame (`arm,gic-v2m-frame`, a GICv2
+/// machine's), or else a GICv3 ITS (`arm,gic-v3-its`: QEMU's `-M
+/// virt,gic-version=3`, AWS Graviton).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciHost {
     pub ecam: u64,
     pub mem: u64,
     pub mem_end: u64,
     pub msi: Option<u64>,
+    pub its: Option<u64>,
 }
 
 /// Everything the PCI transport touches is below 1 GiB: the device window
@@ -1257,6 +1260,26 @@ pub const PCI_QUEUES: usize = 16;
 /// this, whether or not it is used, so a device's numbers never depend on
 /// which devices were switched on before it.
 pub const PCI_VECTORS: u16 = 32;
+/// Through an ITS, device `slot`'s MSI-X vector v is event v of ITS device
+/// `slot << 3` (its requester id on bus 0: QEMU's `msi-map` is the
+/// identity), and raises LPI `ITS_LPI_BASE + slot * PCI_VECTORS + v`: each
+/// device number has its own `PCI_VECTORS` LPIs, so no count is needed and
+/// the GIC side (guest/gic.rs) maps an LPI back with `its_event`.
+pub const ITS_LPI_BASE: u32 = 8192;
+/// The LPIs `its_lpi` hands out: below `ITS_LPI_BASE + 32 * PCI_VECTORS`.
+pub const ITS_LPIS: u32 = 32 * PCI_VECTORS as u32;
+
+/// The LPI device `slot`'s MSI-X vector `v` raises through an ITS.
+pub fn its_lpi(slot: u8, v: u16) -> u32 {
+    // At most 8192 + 31 * 32 + 31: no wrap (tools/panic_audit.py)
+    ITS_LPI_BASE.wrapping_add((slot as u32 % 32).wrapping_mul(PCI_VECTORS as u32)).wrapping_add((v % PCI_VECTORS) as u32)
+}
+
+/// The (ITS device id, event id) behind an LPI `its_lpi` handed out.
+pub fn its_event(lpi: u32) -> Option<(u32, u32)> {
+    let i = lpi.checked_sub(ITS_LPI_BASE).filter(|&i| i < ITS_LPIS)?;
+    Some(((i / PCI_VECTORS as u32) << 3, i % PCI_VECTORS as u32))
+}
 /// virtio-pci's "no vector" (§4.1.4.3).
 pub const NO_VECTOR: u16 = 0xffff;
 
@@ -1296,7 +1319,7 @@ impl PciHost {
         // A node's properties come before its children, so they are all in
         // by the next BEGIN_NODE or END_NODE.
         let mut cur: Option<(&[u8], &[u8], &[u8])> = None;
-        let (mut ecam, mut mem, mut msi) = (None, None, None);
+        let (mut ecam, mut mem, mut msi, mut its) = (None, None, None, None);
         let mut o = st;
         loop {
             let tok = be32(fdt, o)?;
@@ -1316,6 +1339,9 @@ impl PciHost {
                     }
                     if compatible(c, b"arm,gic-v2m-frame") && msi.is_none() {
                         msi = be64(reg, 0);
+                    }
+                    if compatible(c, b"arm,gic-v3-its") && its.is_none() {
+                        its = be64(reg, 0);
                     }
                 }
             }
@@ -1350,7 +1376,8 @@ impl PciHost {
             return None;
         }
         let msi = msi.filter(|&m| m.checked_add(0x1000).is_some_and(|e| e <= PCI_LIMIT));
-        Some(PciHost { ecam, mem, mem_end, msi })
+        let its = its.filter(|&m| m.checked_add(0x2_0000).is_some_and(|e| e <= PCI_LIMIT));
+        Some(PciHost { ecam, mem, mem_end, msi, its })
     }
 
     /// The configuration space of device `slot` (function 0) on bus 0.
@@ -1399,6 +1426,9 @@ const VIRTIO_DEVICE: u8 = 4;
 /// register an MSI writes its SPI's number to.
 const V2M_TYPER: u64 = 0x8;
 const V2M_SETSPI: u64 = 0x40;
+/// GICv3 ITS: GITS_TRANSLATER, in its second 64 KiB frame, which an MSI
+/// writes its event id to (IHI 0069 §12.19).
+pub const GITS_TRANSLATER: u64 = 0x1_0040;
 
 // ---------------------------------------------------------------- PCI ---
 // Generic PCI: finding a function on bus 0, putting its BARs in the memory
@@ -1543,12 +1573,29 @@ impl PciDev {
     }
 
     /// Point up to `want` (at most `PCI_VECTORS`) of the function's MSI-X
-    /// vectors at the host's GICv2m frame, unmasked, and enable MSI-X
-    /// (PCI 3.0 §6.8.2). Vector v raises GIC interrupt `first + v`,
-    /// edge-triggered. Returns (first, how many); (0, 0) if the function or
-    /// the host has no MSI-X, or its numbers are used up.
+    /// vectors at the host's GICv2m frame or, without one, its ITS,
+    /// unmasked, and enable MSI-X (PCI 3.0 §6.8.2). Vector v raises GIC
+    /// interrupt `first + v`, edge-triggered (an LPI through an ITS:
+    /// `its_lpi`). Returns (first, how many); (0, 0) if the function or the
+    /// host has no MSI-X, or its numbers are used up.
     pub fn msix(&self, bus: &mut Bus, host: &PciHost, want: u16) -> (u32, u16) {
-        let (Some((cap, n, table)), Some(frame)) = (self.msix_cap(bus), host.msi) else { return (0, 0) };
+        let Some((cap, n, table)) = self.msix_cap(bus) else { return (0, 0) };
+        let Some(frame) = host.msi else {
+            let Some(its) = host.its else { return (0, 0) };
+            let nvec = n.min(want).min(PCI_VECTORS);
+            let Some(t) = self.region(bus, (table & 7) as u8, table & !7, nvec as u64 * 16).filter(|_| nvec > 0) else { return (0, 0) };
+            let at = its.wrapping_add(GITS_TRANSLATER);
+            for v in 0..nvec {
+                let e = t.wrapping_add(v as u64 * 16);
+                bus.w32(e, at as u32);
+                bus.w32(e.wrapping_add(4), (at >> 32) as u32);
+                bus.w32(e.wrapping_add(8), v as u32); // the event id
+                bus.w32(e.wrapping_add(12), 0); // unmasked
+            }
+            let ctl = bus.r16(cap.wrapping_add(2));
+            bus.w16(cap.wrapping_add(2), (ctl | 0x8000) & !0x4000);
+            return (its_lpi(self.slot, 0), nvec);
+        };
         let typer = bus.r32(frame.wrapping_add(V2M_TYPER));
         let (base, count) = ((typer >> 16) & 0x3ff, typer & 0x3ff);
         // The frame's numbers before this device's: what the MSI-X devices
