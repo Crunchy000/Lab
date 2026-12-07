@@ -34,7 +34,7 @@ rough order. Tick an item when it lands.
   - [ ] UEFI boot and ACPI discovery (MCFG, MADT, SPCR); memory map, ECAM and BARs above 4 GiB from firmware
 - [ ] Virtual machines (design: `hyp/README.md`; the spike, `hyp/run.sh`, boots Linux to a shell under its own EL2 code):
   - [x] The core runs at EL2 with VHE where it is started there and the CPU has it, at EL1 otherwise (`guest/asm/el2.S`, `guest/el2.sh`)
-  - [ ] A VM is a task, a vCPU a thread: world switch, stage 2 from the chunk table with a confinement proof, the virtual GIC and timer
+  - [x] A VM is a process, its vCPU a thread: world switch, stage 2 onto its own memory units, the virtual GICv3 and timer, PSCI, a 16550 console (`guest/vm.rs`, `guest/vm.sh`). Still to do: the stage-2 confinement proof, `run_vcpu` in `tests/asm_proof.py`, SMP guests, a Linux distribution kernel (needs virtio-mmio or virtio-pci backends)
   - [ ] virtio backends for guests (console, net onto the port ownership, blk onto the volumes); SMP guests; per-tenant VMs
   - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)

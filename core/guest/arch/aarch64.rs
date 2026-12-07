@@ -13,17 +13,20 @@ pub fn at_el2() -> bool {
     el >> 2 & 3 == 2
 }
 
-/// The core's two per-core timers are the EL1 virtual timer (the tick,
-/// PPI 27) and the EL1 physical timer (the nap, PPI 30), at either level.
-/// At EL2 with VHE the `cntv_*_el0` and `cntp_*_el0` names reach the EL2
-/// timers instead, so there the EL1 ones are reached by their `_el02`
-/// names. (The EL2 virtual timer's PPI 28 is not wired in QEMU before 9.0;
-/// once guests run, their EL1 timers move with them and the core moves to
-/// the EL2 timers.) TVAL is a signed 32-bit count of ticks from now.
+/// The core's two per-core timers. The nap is the EL1 physical timer (PPI
+/// 30) at either level. The tick is the EL1 virtual timer (PPI 27) at EL1;
+/// at EL2 that timer belongs to the guest a core is running (it goes with
+/// the vCPU, `vm.rs`), so the tick is the EL2 physical timer (PPI 26)
+/// there. At EL2 with VHE the `cntp_*_el0` names reach the EL2 physical
+/// timer, and the EL1 ones are reached by their `_el02` names. TVAL is a
+/// signed 32-bit count of ticks from now.
+pub fn tick_irq() -> usize {
+    if at_el2() { 26 } else { 27 }
+}
 pub fn vtimer_start(tval: u64) {
     unsafe {
         if at_el2() {
-            core::arch::asm!("msr S3_5_C14_C3_0, {}", "msr S3_5_C14_C3_1, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTV_TVAL_EL02, CNTV_CTL_EL02
+            core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTHP_TVAL_EL2, CNTHP_CTL_EL2
         } else {
             core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
         }
@@ -32,7 +35,7 @@ pub fn vtimer_start(tval: u64) {
 pub fn vtimer_stop() {
     unsafe {
         if at_el2() {
-            core::arch::asm!("msr S3_5_C14_C3_1, xzr", "isb");
+            core::arch::asm!("msr cntp_ctl_el0, xzr", "isb");
         } else {
             core::arch::asm!("msr cntv_ctl_el0, xzr", "isb");
         }

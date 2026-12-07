@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# A Linux guest under the core (vm.rs): the core at EL2 with VHE (QEMU
+# virtualization=on, a Neoverse N1, GICv3) runs process 0, `vm=linux`, a
+# VM whose staged image is our small guest kernel (linux/vm/build.sh).
+# The guest's init reports through the emulated UART (lines `vm0: ...` in
+# the core's log), sleeps on its own timer and powers off through PSCI,
+# which ends the process. Then the same beside a spinning process on one
+# core, and a guest that reads past its RAM (stopped, restarted).
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo build --release --features isolation -q
+image="$(linux/vm/build.sh | tail -1)"
+(cd linux/hello && cargo build --release -q)
+hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+log="$tmp/serial.log"
+fail() { echo "FAIL  $1"; exit 1; }
+check() {
+  grep -aq "$1" "$log" || fail "$2"
+  echo "ok    $2"
+}
+
+# boot SECONDS CMD0 [CMD1]: the VM is process 0 (slot 0, 8 MiB); CMD1, if
+# given, is process 1, the hello program staged in slot 3.
+boot() {
+  local secs="$1" extra=()
+  printf '%s\0' "$2" > "$tmp/cmd0"
+  if [[ $# -ge 3 ]]; then
+    printf '%s\0' "$3" > "$tmp/cmd1"
+    extra=(-device "loader,file=$hello,addr=0x47c00000,force-raw=on" -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on")
+  fi
+  set +e
+  timeout "$secs" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off,virtualization=on,gic-version=3 \
+    -cpu neoverse-n1 -m 1G -smp "${QEMU_SMP:-2}" -display none -nodefaults -no-reboot \
+    -serial "file:$log" -semihosting-config enable=on,target=native \
+    -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+    -device "loader,file=$image,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" "${extra[@]}"
+  rc=$?
+  set -e
+  cat "$log"
+}
+
+# 1. The guest alone.
+boot 300 'vm=linux mem=256 slot=0+8'
+check "level: EL2 with VHE" "the core runs at EL2 with VHE"
+check "process 0 is a VM" "process 0 is a VM"
+check "vm0: guest: Linux .*-coreguest up" "Linux booted as a guest under the core and ran its init"
+check "vm0: guest: sum=42" "the guest's shell computes"
+check "vm0: guest: irq .*arch_timer" "the guest's timer interrupts reach it through the virtual GIC"
+check "vm0: guest: slept 1 s on its own timer" "the guest sleeps on its own virtual timer"
+[[ $rc == 0 ]] || fail "QEMU exited with status $rc"
+echo "ok    the guest powered off through PSCI, and the core ended with success"
+
+# 2. The guest and a process at EL0 that spins for 4 s, on one core: the
+# tick preempts each for the other.
+QEMU_SMP=1 boot 300 'vm=linux mem=256 slot=0+8' 'image=3 hello spin el0 4'
+check "vm0: guest: slept 1 s on its own timer" "one core: the guest ran to the end beside a spinning process"
+check "spin-probe el0: cpu_ms" "one core: the spinning process ran to the end beside the guest"
+[[ $rc == 0 ]] || fail "QEMU exited with status $rc"
+echo "ok    one core shared by a VM and a process, both preempted by the tick"
+
+# 3. The guest reads an address past its RAM: no stage-2 mapping, so the
+# core stops it (and restarts it, as it restarts a crashing process).
+boot 60 'vm=linux mem=256 slot=0+8 vmarg=probe' || true
+check "vm0: guest: reading IPA 0x50000000" "probe: the guest tries an address past its RAM"
+check "core: vm0: an access at IPA 0x50000000, which it was not given" "probe: the core stopped the guest at that read"
+grep -aq "vm0: guest: still running after the read" "$log" && fail "probe: the guest went on after the read"
+check "restart #1" "probe: the core restarted the guest, as a crashing process"
+echo "ok    a guest reaches only its own memory"

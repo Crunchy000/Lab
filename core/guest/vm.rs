@@ -1,0 +1,936 @@
+//! Virtual machines (step 2 of `hyp/README.md`): a process whose command
+//! line says `vm=linux` is a VM. Its memory units are the guest's RAM, at
+//! guest physical address (IPA) `RAM_IPA`, through a stage-2 table that
+//! maps exactly those units and nothing else; its one thread is the
+//! guest's vCPU, scheduled, preempted, charged and restarted like any other
+//! thread. Its staged image is an arm64 Linux `Image` (with its initramfs
+//! built in), copied into the guest's RAM with a device tree at each start.
+//!
+//! Only at EL2 (with VHE, `asm/el2.S`) and on a GICv3. Unverified glue for
+//! now, like the rest of `core.rs`; what has to be proved is listed in
+//! `hyp/README.md`. Written without panic sites (wrapping arithmetic,
+//! `get`), as `tools/panic_audit.py` requires of everything after boot.
+//!
+//! What the guest gets:
+//!
+//! * a virtual GICv3: the hardware's virtual CPU interface (list
+//!   registers), with the distributor and redistributor emulated on trap;
+//!   its SGIs (ICC_SGI1R_EL1, trapped) to itself;
+//! * its own EL1 virtual timer (PPI 27). When it fires while the guest
+//!   runs, the physical interrupt ends the run; the core then masks the
+//!   timer and hands the guest a virtual interrupt instead, until the guest
+//!   has taken it;
+//! * a 16550 UART (emulated, output only): each line is printed by the
+//!   core as `vm<k>: <line>`;
+//! * PSCI 1.0 over HVC; SYSTEM_OFF ends the process as `exit_group(0)`
+//!   would;
+//! * a command line: QEMU `virt`'s console settings plus each `vmarg=`
+//!   word of the process's own.
+//!
+//! Anything else (an access outside its RAM and these devices, a system
+//! register the core does not handle) ends the run as a fault, and the
+//! core restarts the process as it restarts a crashing one.
+
+use crate::{arch, gic, mmu, Ctx, IRQ, MAX_PROCS};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+macro_rules! rd {
+    ($r:literal) => {{
+        let v: u64;
+        unsafe { core::arch::asm!(concat!("mrs {}, ", $r), out(reg) v, options(nomem, nostack)) };
+        v
+    }};
+}
+macro_rules! wr {
+    ($r:literal, $v:expr) => {{
+        let v: u64 = $v;
+        unsafe { core::arch::asm!(concat!("msr ", $r, ", {}"), in(reg) v, options(nomem, nostack)) };
+    }};
+}
+
+/// Where the guest's RAM starts (QEMU `virt`'s layout, which Linux knows).
+pub const RAM_IPA: u64 = 0x4000_0000;
+/// The kernel (2 MiB aligned, text_offset 0) and the device tree, as
+/// offsets into the guest's RAM.
+const KERNEL_OFF: u64 = 0x20_0000;
+const DTB_OFF: u64 = 0x10_0000;
+const DTB_MAX: usize = 0x1_0000;
+
+const GICD: u64 = 0x0800_0000;
+const GICD_LEN: u64 = 0x1_0000;
+const GICR: u64 = 0x080a_0000;
+const GICR_LEN: u64 = 0x2_0000;
+const UART: u64 = 0x0900_0000;
+const UART_LEN: u64 = 0x1000;
+
+/// The guest's virtual timer.
+const VTIMER: u32 = 27;
+
+/// Process `k` is a VM (set once at boot, from its command line).
+static IS_VM: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+static VCPU: [AtomicPtr<Vcpu>; MAX_PROCS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_PROCS];
+
+pub fn is_vm(k: usize) -> bool {
+    IS_VM.get(k).is_some_and(|v| v.load(Ordering::Relaxed))
+}
+
+/// At boot: mark process `k` a VM if its command line says so. Err if it
+/// does but this machine cannot run one.
+pub fn mark(k: usize, wanted: bool) -> Result<(), &'static str> {
+    if !wanted {
+        return Ok(());
+    }
+    if !arch::at_el2() {
+        return Err("VMs need the core at EL2 with VHE (QEMU: virtualization=on and a CPU with VHE)");
+    }
+    if let Some(v) = IS_VM.get(k) {
+        v.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Does the staged image look like an arm64 Linux `Image`?
+pub fn is_linux_image(img: &[u8]) -> bool {
+    img.get(56..60) == Some(b"ARM\x64")
+}
+
+// ------------------------------------------------------------- vCPU ----
+
+#[repr(C, align(4096))]
+struct Table([u64; 512]);
+
+/// The guest's EL1 system registers while it is not running, in the order
+/// `save_el1` and `load_el1` move them.
+const N_EL1: usize = 21;
+
+struct Vcpu {
+    el1: [u64; N_EL1],
+    lr: [u64; 4],
+    vmcr: u64,
+    ap0: u64,
+    ap1: u64,
+    /// CNTV_CTL as the guest last wrote it, and what the core put in the
+    /// hardware (the guest's, or masked while its interrupt is in a list
+    /// register).
+    tctl: u64,
+    tctl_hw: u64,
+    tcval: u64,
+    /// Interrupts (INTID < 32) waiting for a list register.
+    pend: u32,
+    vgic: VGic,
+    uart: Uart,
+    s2_l1: Box<Table>,
+    s2_l2: Box<Table>,
+    vmid: u64,
+    k: usize,
+}
+
+/// Process `k`'s vCPU, made on its first start (charged to its heap share,
+/// like everything its start allocates) and reset on each later one.
+fn vcpu(k: usize) -> Option<&'static mut Vcpu> {
+    let p = VCPU.get(k)?.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *p })
+    }
+}
+
+fn new_vcpu(k: usize) -> Option<&'static mut Vcpu> {
+    if let Some(v) = vcpu(k) {
+        return Some(v);
+    }
+    let v = Box::new(Vcpu {
+        el1: [0; N_EL1],
+        lr: [0; 4],
+        vmcr: 0,
+        ap0: 0,
+        ap1: 0,
+        tctl: 0,
+        tctl_hw: 0,
+        tcval: 0,
+        pend: 0,
+        vgic: VGic::new(),
+        uart: Uart::new(),
+        s2_l1: Box::new(Table([0; 512])),
+        s2_l2: Box::new(Table([0; 512])),
+        vmid: (k as u64).wrapping_add(1) & 0xff,
+        k,
+    });
+    let p = Box::into_raw(v);
+    VCPU.get(k)?.store(p, Ordering::Release);
+    Some(unsafe { &mut *p })
+}
+
+// -------------------------------------------------------------- start ---
+
+/// Start (or restart) VM `k`: its window is open read-write over its whole
+/// RAM (`open_window`), `ram` bytes, physical `pa`. Copies the kernel from
+/// the staged image, writes the device tree, builds the stage-2 table and
+/// resets the vCPU. Returns the vCPU's first registers.
+pub fn load(k: usize, img: &[u8], window: u64, pa: u64, ram: u64) -> Option<Ctx> {
+    if !gic::is_v3() {
+        println!("core: process {k}: VMs need a GICv3 (QEMU: gic-version=3)");
+        return None;
+    }
+    // The kernel's own size (header: image_size at 16), or the staged
+    // bytes if it says nothing; never past the slot or the guest's RAM.
+    let hdr = |o: usize| -> u64 { u64::from_le_bytes(img.get(o..o.wrapping_add(8)).and_then(|b| b.try_into().ok()).unwrap_or([0; 8])) };
+    let size = match hdr(16) {
+        0 => img.len() as u64,
+        n => n.min(img.len() as u64),
+    };
+    if hdr(8) != 0 || size > ram.saturating_sub(KERNEL_OFF) {
+        return None; // text_offset other than 0, or too big for its RAM
+    }
+    let dst = unsafe { core::slice::from_raw_parts_mut(window.wrapping_add(KERNEL_OFF) as *mut u8, size as usize) };
+    copy(dst, img.get(..size as usize)?);
+    let dtb = unsafe { core::slice::from_raw_parts_mut(window.wrapping_add(DTB_OFF) as *mut u8, DTB_MAX) };
+    let n = device_tree(k, dtb, ram)?;
+    // The guest starts with its MMU and caches off: what was written here
+    // through the core's caches must be in memory (the point of coherency).
+    clean_to_poc(window.wrapping_add(DTB_OFF), n as u64);
+    clean_to_poc(window.wrapping_add(KERNEL_OFF), size);
+
+    let v = new_vcpu(k)?;
+    v.el1 = [0; N_EL1];
+    v.el1[0] = 0x30d0_0800; // SCTLR_EL1: RES1 bits, MMU and caches off
+    v.lr = [0; 4];
+    v.vmcr = 0;
+    v.ap0 = 0;
+    v.ap1 = 0;
+    v.tctl = 0;
+    v.tctl_hw = 0;
+    v.tcval = 0;
+    v.pend = 0;
+    v.vgic = VGic::new();
+    v.uart = Uart::new();
+    // Stage 2: IPA RAM_IPA.. in 2 MiB blocks onto the guest's own units,
+    // nothing else. Normal write-back memory, read/write, inner shareable,
+    // accessed (MemAttr 0b1111, S2AP 0b11, SH 0b11, AF).
+    const BLOCK: u64 = 0x1 | 0xf << 2 | 3 << 6 | 3 << 8 | 1 << 10;
+    v.s2_l1.0 = [0; 512];
+    v.s2_l2.0 = [0; 512];
+    let blocks = (ram >> 21).min(512);
+    for i in 0..blocks {
+        if let Some(e) = v.s2_l2.0.get_mut(i as usize) {
+            *e = pa.wrapping_add(i << 21) | BLOCK;
+        }
+    }
+    let l2 = &*v.s2_l2 as *const Table as u64;
+    if let Some(e) = v.s2_l1.0.get_mut((RAM_IPA >> 30) as usize) {
+        *e = l2 | 0x3;
+    }
+    // The tables, visible to the walker; and nothing this VMID's last run
+    // left in any TLB (its old stage-1 and stage-2 entries).
+    unsafe {
+        core::arch::asm!("dsb ishst");
+        core::arch::asm!("msr vttbr_el2, {}", "isb", "tlbi vmalls12e1is", "dsb ish", "isb", in(reg) vttbr(v));
+    }
+    let mut c = Ctx { x: [0; 31], sp: 0, elr: RAM_IPA.wrapping_add(KERNEL_OFF), spsr: 0x3c5, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 };
+    c.x[0] = RAM_IPA.wrapping_add(DTB_OFF);
+    Some(c)
+}
+
+fn vttbr(v: &Vcpu) -> u64 {
+    (&*v.s2_l1 as *const Table as u64) | v.vmid << 48
+}
+
+/// `dst[i] = src[i]` for every `i` both have (`copy_from_slice` without
+/// its length check, which would be a panic site).
+fn copy(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = *s;
+    }
+}
+
+/// `dc cvac` over `[va, va + len)`.
+fn clean_to_poc(va: u64, len: u64) {
+    let ctr: u64;
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    let line = 4u64.wrapping_shl(((ctr >> 16) & 0xf) as u32).max(4);
+    let mut a = va & !(line.wrapping_sub(1));
+    let end = va.saturating_add(len);
+    while a < end {
+        unsafe { core::arch::asm!("dc cvac, {}", in(reg) a, options(nostack)) };
+        a = a.saturating_add(line);
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+// ---------------------------------------------------------------- run ---
+
+extern "C" {
+    fn run_vcpu(ctx: *mut Ctx) -> u64;
+}
+
+/// HCR_EL2 while a guest runs: E2H, RW, TSC (trap SMC), AMO, IMO, FMO
+/// (physical interrupts to EL2, virtual ones to the guest), VM (stage 2).
+/// And while the core runs: E2H, TGE, RW (`asm/el2.S`).
+const HCR_GUEST: u64 = 1 << 34 | 1 << 31 | 1 << 19 | 1 << 5 | 1 << 4 | 1 << 3 | 1;
+const HCR_HOST: u64 = 1 << 34 | 1 << 31 | 1 << 27;
+/// VTCR_EL2: 4 GiB of IPA (T0SZ 32) from level 1, write-back inner and
+/// outer, inner shareable, 4 KiB granule, 40-bit PA.
+const VTCR: u64 = 32 | 1 << 6 | 1 << 8 | 1 << 10 | 3 << 12 | 2 << 16 | 1 << 31;
+/// CNTHCTL_EL2 (E2H layout): EL0 reads both counters (the core's
+/// processes, `cntkctl_el1` at boot); and for the guest, EL1 reads the
+/// physical counter but not the physical timer (the core's nap timer).
+const CNTHCTL_HOST: u64 = 0b11;
+const CNTHCTL_GUEST: u64 = 0b11 | 1 << 10;
+
+/// Run VM `k`'s vCPU until something only the scheduler can handle: an
+/// interrupt that is not the guest's own (`IRQ`: preemption, a device, a
+/// wake), a fault (its ESR, not an SVC: the process is restarted), or
+/// SYSTEM_OFF (an SVC with `exit_group(0)` in its registers).
+pub fn run(k: usize, ctx: &mut Ctx) -> u64 {
+    let Some(v) = vcpu(k) else { return 0 };
+    loop {
+        // Only EL1h, EL1t or EL0t, AArch64: never EL2.
+        let mode = ctx.spsr & 0x1f;
+        if !matches!(mode, 0x5 | 0x4 | 0x0) {
+            return 0;
+        }
+        let host_tpidr = enter(v);
+        let esr = unsafe { run_vcpu(ctx as *mut Ctx) };
+        leave(v, host_tpidr);
+        if esr == IRQ {
+            // The guest's own timer: masked now (`leave`); handed to the
+            // guest on the next entry. Anything else is the scheduler's.
+            let hppi: u64;
+            unsafe { core::arch::asm!("mrs {}, S3_0_C12_C12_2", out(reg) hppi) }; // ICC_HPPIR1_EL1
+            if (hppi & 0xff_ffff) as u32 == VTIMER {
+                let iar = gic::ack();
+                gic::eoi(iar);
+                continue;
+            }
+            return IRQ;
+        }
+        match esr >> 26 {
+            0x16 => {
+                // HVC (ELR is past it already): PSCI.
+                if psci(v, ctx) {
+                    ctx.x[8] = 94; // exit_group
+                    ctx.x[0] = 0;
+                    return 0x15 << 26;
+                }
+            }
+            0x17 => {
+                ctx.x[0] = u64::MAX; // SMC: NOT_SUPPORTED
+                ctx.elr = ctx.elr.wrapping_add(4);
+            }
+            0x24 if mmio(v, ctx, esr) => ctx.elr = ctx.elr.wrapping_add(4),
+            0x24 | 0x20 => {
+                let ipa = (rd!("hpfar_el2") & 0xff_ffff_fff0).wrapping_shl(8) | (rd!("far_el1") & 0xfff);
+                println!("core: vm{k}: an access at IPA {ipa:#x}, which it was not given (pc {:#x}): stopped", ctx.elr);
+                return esr;
+            }
+            0x18 if sysreg(v, ctx, esr) => ctx.elr = ctx.elr.wrapping_add(4),
+            0x01 => ctx.elr = ctx.elr.wrapping_add(4), // WFI/WFE, if trapped
+            _ => return esr,
+        }
+    }
+}
+
+/// Put the guest's state in the hardware. Returns the core's TPIDR_EL1
+/// (its core number), which the guest's replaces until `leave`.
+fn enter(v: &mut Vcpu) -> u64 {
+    let host_tpidr = rd!("tpidr_el1");
+    let e = v.el1;
+    // The EL1 registers by their _EL12 names (VHE).
+    wr!("S3_5_C1_C0_0", e[0]); // SCTLR_EL12
+    wr!("S3_5_C1_C0_2", e[1]); // CPACR_EL12
+    wr!("S3_5_C2_C0_0", e[2]); // TTBR0_EL12
+    wr!("S3_5_C2_C0_1", e[3]); // TTBR1_EL12
+    wr!("S3_5_C2_C0_2", e[4]); // TCR_EL12
+    wr!("S3_5_C5_C1_0", e[5]); // AFSR0_EL12
+    wr!("S3_5_C5_C1_1", e[6]); // AFSR1_EL12
+    wr!("S3_5_C5_C2_0", e[7]); // ESR_EL12
+    wr!("S3_5_C6_C0_0", e[8]); // FAR_EL12
+    wr!("S3_5_C10_C2_0", e[9]); // MAIR_EL12
+    wr!("S3_5_C10_C3_0", e[10]); // AMAIR_EL12
+    wr!("S3_5_C12_C0_0", e[11]); // VBAR_EL12
+    wr!("S3_5_C13_C0_1", e[12]); // CONTEXTIDR_EL12
+    wr!("S3_5_C14_C1_0", e[13]); // CNTKCTL_EL12
+    wr!("S3_5_C4_C0_1", e[14]); // ELR_EL12
+    wr!("S3_5_C4_C0_0", e[15]); // SPSR_EL12
+    // Not renamed by VHE: the EL1 registers themselves.
+    wr!("sp_el1", e[16]);
+    wr!("tpidr_el1", e[17]);
+    wr!("par_el1", e[18]);
+    wr!("csselr_el1", e[19]);
+    wr!("tpidrro_el0", e[20]);
+    // The timer: the guest's own, masked while its interrupt waits in a
+    // list register; and the interrupts waiting for one.
+    deliver(v);
+    wr!("S3_5_C14_C3_2", v.tcval); // CNTV_CVAL_EL02
+    wr!("S3_5_C14_C3_1", v.tctl_hw); // CNTV_CTL_EL02
+    // The virtual CPU interface.
+    wr!("S3_4_C12_C12_0", v.lr[0]);
+    wr!("S3_4_C12_C12_1", v.lr[1]);
+    wr!("S3_4_C12_C12_2", v.lr[2]);
+    wr!("S3_4_C12_C12_3", v.lr[3]);
+    wr!("S3_4_C12_C8_0", v.ap0); // ICH_AP0R0_EL2
+    wr!("S3_4_C12_C9_0", v.ap1); // ICH_AP1R0_EL2
+    wr!("S3_4_C12_C11_7", v.vmcr); // ICH_VMCR_EL2
+    wr!("S3_4_C12_C11_0", 1); // ICH_HCR_EL2.En
+    // Stage 2 and identity: vCPU 0 is affinity 0.0.0.0.
+    wr!("vtcr_el2", VTCR);
+    wr!("vttbr_el2", vttbr(v));
+    wr!("vpidr_el2", rd!("midr_el1"));
+    wr!("vmpidr_el2", 0x8000_0000);
+    wr!("cnthctl_el2", CNTHCTL_GUEST);
+    wr!("hcr_el2", HCR_GUEST);
+    unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
+    host_tpidr
+}
+
+fn leave(v: &mut Vcpu, host_tpidr: u64) {
+    wr!("hcr_el2", HCR_HOST);
+    wr!("cnthctl_el2", CNTHCTL_HOST);
+    unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
+    let e = &mut v.el1;
+    e[0] = rd!("S3_5_C1_C0_0");
+    e[1] = rd!("S3_5_C1_C0_2");
+    e[2] = rd!("S3_5_C2_C0_0");
+    e[3] = rd!("S3_5_C2_C0_1");
+    e[4] = rd!("S3_5_C2_C0_2");
+    e[5] = rd!("S3_5_C5_C1_0");
+    e[6] = rd!("S3_5_C5_C1_1");
+    e[7] = rd!("S3_5_C5_C2_0");
+    e[8] = rd!("S3_5_C6_C0_0");
+    e[9] = rd!("S3_5_C10_C2_0");
+    e[10] = rd!("S3_5_C10_C3_0");
+    e[11] = rd!("S3_5_C12_C0_0");
+    e[12] = rd!("S3_5_C13_C0_1");
+    e[13] = rd!("S3_5_C14_C1_0");
+    e[14] = rd!("S3_5_C4_C0_1");
+    e[15] = rd!("S3_5_C4_C0_0");
+    e[16] = rd!("sp_el1");
+    e[17] = rd!("tpidr_el1");
+    e[18] = rd!("par_el1");
+    e[19] = rd!("csselr_el1");
+    e[20] = rd!("tpidrro_el0");
+    wr!("tpidr_el1", host_tpidr);
+    wr!("tpidrro_el0", 0);
+    // The timer: what the guest wrote, if it wrote; then masked, so that it
+    // never interrupts the core or another guest.
+    let hw = rd!("S3_5_C14_C3_1") & 0b11; // ENABLE, IMASK (ISTATUS is read-only)
+    if hw != v.tctl_hw & 0b11 {
+        v.tctl = hw;
+    }
+    v.tcval = rd!("S3_5_C14_C3_2");
+    wr!("S3_5_C14_C3_1", hw | 0b10);
+    v.lr = [rd!("S3_4_C12_C12_0"), rd!("S3_4_C12_C12_1"), rd!("S3_4_C12_C12_2"), rd!("S3_4_C12_C12_3")];
+    v.ap0 = rd!("S3_4_C12_C8_0");
+    v.ap1 = rd!("S3_4_C12_C9_0");
+    v.vmcr = rd!("S3_4_C12_C11_7");
+    wr!("S3_4_C12_C11_0", 0);
+    unsafe { core::arch::asm!("isb", options(nomem, nostack)) };
+}
+
+/// How many list registers the hardware has (at most the four saved).
+fn n_lr() -> usize {
+    ((rd!("S3_4_C12_C11_1") & 0x1f) as usize).wrapping_add(1).min(4) // ICH_VTR_EL2
+}
+
+/// The timer's level and the waiting interrupts, into free list registers.
+fn deliver(v: &mut Vcpu) {
+    // Is the guest's timer interrupt asserted (enabled, not masked by the
+    // guest, compare value reached)?
+    let now = rd!("cntvct_el0");
+    let fired = v.tctl & 0b11 == 0b01 && now >= v.tcval;
+    let in_lr = |v: &Vcpu, id: u32| v.lr.iter().take(n_lr()).any(|&l| l >> 62 != 0 && (l & 0xffff_ffff) as u32 == id);
+    if fired && !in_lr(v, VTIMER) {
+        v.pend |= 1 << VTIMER;
+    }
+    for id in 0..32u32 {
+        if v.pend & 1u32.wrapping_shl(id) == 0 || !v.vgic.enabled(id) || in_lr(v, id) {
+            continue;
+        }
+        let prio = v.vgic.prio(id) as u64;
+        let Some(slot) = v.lr.iter_mut().take(n_lr()).find(|l| **l >> 62 == 0) else { break };
+        // Pending, group 1, its priority, its INTID (no HW link: the core
+        // keeps the physical side, the timer masked meanwhile).
+        *slot = 1u64 << 62 | 1 << 60 | prio << 48 | id as u64;
+        v.pend &= !1u32.wrapping_shl(id);
+    }
+    // Masked in the hardware while its interrupt is in a list register.
+    v.tctl_hw = if in_lr(v, VTIMER) { v.tctl | 0b10 } else { v.tctl };
+}
+
+// --------------------------------------------------------------- PSCI ---
+
+/// PSCI 1.0 (DEN0022) for the guest. True for SYSTEM_OFF or SYSTEM_RESET:
+/// the VM ends.
+fn psci(v: &mut Vcpu, ctx: &mut Ctx) -> bool {
+    const VERSION: u32 = 0x8400_0000;
+    const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
+    const SYSTEM_OFF: u32 = 0x8400_0008;
+    const SYSTEM_RESET: u32 = 0x8400_0009;
+    const FEATURES: u32 = 0x8400_000a;
+    const NOT_SUPPORTED: u64 = u64::MAX;
+    let _ = v;
+    ctx.x[0] = match ctx.x[0] as u32 {
+        VERSION => 0x1_0000,
+        FEATURES => match ctx.x[1] as u32 {
+            VERSION | MIGRATE_INFO_TYPE | SYSTEM_OFF | SYSTEM_RESET | FEATURES => 0,
+            _ => NOT_SUPPORTED,
+        },
+        MIGRATE_INFO_TYPE => 2,
+        SYSTEM_OFF | SYSTEM_RESET => return true,
+        _ => NOT_SUPPORTED,
+    };
+    false
+}
+
+// ----------------------------------------------------- system registers --
+
+/// A trapped system register access (ESR EC 0x18). Only the SGI registers
+/// are handled: a write sends the SGI to the vCPU if it names it.
+fn sysreg(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
+    let iss = esr & 0x1ff_ffff;
+    let read = iss & 1 != 0;
+    let rt = ((iss >> 5) & 0x1f) as usize;
+    let (op0, op2, op1, crn, crm) = ((iss >> 20) & 3, (iss >> 17) & 7, (iss >> 14) & 7, (iss >> 10) & 0xf, (iss >> 1) & 0xf);
+    // ICC_SGI1R_EL1, ICC_ASGI1R_EL1, ICC_SGI0R_EL1: 3, 0, c12, c11, {5, 6, 7}.
+    if read || op0 != 3 || op1 != 0 || crn != 12 || crm != 11 || !(5..=7).contains(&op2) {
+        return false;
+    }
+    let val = if rt == 31 { 0 } else { ctx.x.get(rt).copied().unwrap_or(0) };
+    let id = ((val >> 24) & 0xf) as u32;
+    let irm = val >> 40 & 1 != 0; // to every PE but the sender: none here
+    let aff = val & 0x00ff_00ff_0000 | (val >> 48 & 0xff) << 40;
+    if !irm && aff == 0 && val & 1 != 0 {
+        v.pend |= 1u32.wrapping_shl(id);
+    }
+    true
+}
+
+// --------------------------------------------------------------- MMIO ---
+
+/// A guest access with no stage-2 mapping (ESR EC 0x24): the GIC or the
+/// UART, emulated. False for anything else, or one the syndrome does not
+/// describe (no ISV).
+fn mmio(v: &mut Vcpu, ctx: &mut Ctx, esr: u64) -> bool {
+    let iss = esr & 0x1ff_ffff;
+    if iss & 1 << 24 == 0 {
+        return false;
+    }
+    let ipa = (rd!("hpfar_el2") & 0xff_ffff_fff0).wrapping_shl(8) | (rd!("far_el1") & 0xfff);
+    let size = 1u32.wrapping_shl(((iss >> 22) & 3) as u32);
+    let srt = ((iss >> 16) & 0x1f) as usize;
+    let write = iss & 1 << 6 != 0;
+    let mask = if size == 8 { u64::MAX } else { 1u64.wrapping_shl(size.wrapping_mul(8)).wrapping_sub(1) };
+    let val = if srt == 31 { 0 } else { ctx.x.get(srt).copied().unwrap_or(0) & mask };
+    let w = write.then_some(val);
+    let r = if (GICD..GICD.wrapping_add(GICD_LEN)).contains(&ipa) {
+        v.vgic.dist(ipa.wrapping_sub(GICD), w, size)
+    } else if (GICR..GICR.wrapping_add(GICR_LEN)).contains(&ipa) {
+        v.vgic.redist(ipa.wrapping_sub(GICR), w, size)
+    } else if (UART..UART.wrapping_add(UART_LEN)).contains(&ipa) {
+        v.uart.access(v.k, ipa.wrapping_sub(UART), w)
+    } else {
+        return false;
+    };
+    if !write && srt != 31 {
+        if let Some(x) = ctx.x.get_mut(srt) {
+            *x = r & mask;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- GIC ---
+
+/// INTIDs the virtual distributor has: SGIs, PPIs and 64 SPIs.
+const LINES: usize = 96;
+
+/// The guest's distributor and redistributor (IHI 0069), as a model: what
+/// it writes is kept and read back, and decides which interrupts it may be
+/// handed (`enabled`) and at which priority. Nothing reaches the physical
+/// controller.
+struct VGic {
+    ctlr: u32,
+    enabled: [u32; 3],
+    group: [u32; 3],
+    prio: [u8; LINES],
+    cfg: [u32; 6],
+    router: [u64; LINES],
+}
+
+impl VGic {
+    const fn new() -> VGic {
+        VGic { ctlr: 0, enabled: [0; 3], group: [0; 3], prio: [0; LINES], cfg: [0; 6], router: [0; LINES] }
+    }
+
+    fn enabled(&self, id: u32) -> bool {
+        self.enabled.get((id / 32) as usize).is_some_and(|w| w & 1u32.wrapping_shl(id % 32) != 0)
+    }
+
+    fn prio(&self, id: u32) -> u8 {
+        self.prio.get(id as usize).copied().unwrap_or(0xa0)
+    }
+
+    fn dist(&mut self, off: u64, write: Option<u64>, size: u32) -> u64 {
+        let w = write.unwrap_or(0);
+        let off = off as usize;
+        match off {
+            // CTLR: ARE and the group enables; DS reads as one; RWP clear.
+            0x0000 => {
+                if write.is_some() {
+                    self.ctlr = w as u32 & 0x13;
+                }
+                (self.ctlr | 1 << 6) as u64
+            }
+            0x0004 => 2 | 9 << 19, // TYPER: 96 INTIDs, 10 ID bits, no LPIs
+            0x0008 => 0x43b,       // IIDR
+            0x0080..0x008c => self.bits(Bits::Group, off.wrapping_sub(0x80) / 4, write, false),
+            0x0100..0x010c => self.bits(Bits::Enable, off.wrapping_sub(0x100) / 4, write, false),
+            0x0180..0x018c => self.bits(Bits::Enable, off.wrapping_sub(0x180) / 4, write, true),
+            0x0400..0x0460 => self.bytes(off.wrapping_sub(0x400), write, size),
+            0x0c00..0x0c18 => self.cfg_reg(off.wrapping_sub(0xc00) / 4, write),
+            0x6100..0x6400 => match self.router.get_mut(off.wrapping_sub(0x6000) / 8) {
+                Some(r) => {
+                    if write.is_some() {
+                        *r = w & 0xff_00ff_ffff;
+                    }
+                    *r
+                }
+                None => 0,
+            },
+            0xffe8 => 0x3b, // PIDR2: GICv3
+            _ => 0,
+        }
+    }
+
+    fn redist(&mut self, off: u64, write: Option<u64>, size: u32) -> u64 {
+        const SGI: usize = 0x1_0000;
+        let off = off as usize;
+        match off {
+            0x0000 => 0,                                         // CTLR
+            0x0004 => 0x43b,                                     // IIDR
+            0x0008 => 1 << 4,                                    // TYPER: last, processor 0, affinity 0
+            0x0014 => 0,                                         // WAKER: awake
+            0xffe8 => 0x3b,                                      // PIDR2
+            o if o == SGI + 0x080 => self.bits(Bits::Group, 0, write, false),
+            o if o == SGI + 0x100 => self.bits(Bits::Enable, 0, write, false),
+            o if o == SGI + 0x180 => self.bits(Bits::Enable, 0, write, true),
+            o if (SGI + 0x400..SGI + 0x420).contains(&o) => self.bytes(o.wrapping_sub(SGI + 0x400), write, size),
+            o if o == SGI + 0xc00 || o == SGI + 0xc04 => self.cfg_reg(o.wrapping_sub(SGI + 0xc00) / 4, write),
+            _ => 0,
+        }
+    }
+
+    fn bits(&mut self, r: Bits, i: usize, write: Option<u64>, clear: bool) -> u64 {
+        let reg = match r {
+            Bits::Group => self.group.get_mut(i),
+            Bits::Enable => self.enabled.get_mut(i),
+        };
+        let Some(reg) = reg else { return 0 };
+        if let Some(w) = write {
+            let w = w as u32;
+            *reg = match r {
+                Bits::Group => w,
+                Bits::Enable if clear => *reg & !w,
+                Bits::Enable => *reg | w,
+            };
+        }
+        *reg as u64
+    }
+
+    fn bytes(&mut self, at: usize, write: Option<u64>, size: u32) -> u64 {
+        let mut v = 0u64;
+        for k in 0..(size as usize).min(8) {
+            if let Some(b) = self.prio.get_mut(at.wrapping_add(k)) {
+                if let Some(w) = write {
+                    *b = w.wrapping_shr((8 * k) as u32) as u8;
+                }
+                v |= (*b as u64).wrapping_shl((8 * k) as u32);
+            }
+        }
+        v
+    }
+
+    fn cfg_reg(&mut self, i: usize, write: Option<u64>) -> u64 {
+        match self.cfg.get_mut(i) {
+            Some(c) => {
+                if let Some(w) = write {
+                    *c = w as u32;
+                }
+                *c as u64
+            }
+            None => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Bits {
+    Group,
+    Enable,
+}
+
+// --------------------------------------------------------------- UART ---
+
+/// A 16550 seen through 32-bit registers 4 bytes apart (`reg-shift = 2`),
+/// output only and polled (no interrupt in the device tree): the
+/// transmitter is always empty, nothing is ever received. Lines go to the
+/// core's console as `vm<k>: <line>`.
+struct Uart {
+    ier: u8,
+    lcr: u8,
+    mcr: u8,
+    scr: u8,
+    dll: u8,
+    dlm: u8,
+    line: [u8; 200],
+    len: usize,
+}
+
+impl Uart {
+    const fn new() -> Uart {
+        Uart { ier: 0, lcr: 0, mcr: 0, scr: 0, dll: 0, dlm: 0, line: [0; 200], len: 0 }
+    }
+
+    fn access(&mut self, k: usize, off: u64, write: Option<u64>) -> u64 {
+        let dlab = self.lcr & 0x80 != 0;
+        let w = write.map(|w| w as u8);
+        match (off / 4, w) {
+            (0, Some(b)) if dlab => self.dll = b,
+            (0, Some(b)) => self.put(k, b),
+            (0, None) if dlab => return self.dll as u64,
+            (0, None) => return 0,
+            (1, Some(b)) if dlab => self.dlm = b,
+            (1, Some(b)) => self.ier = b & 0x0f,
+            (1, None) if dlab => return self.dlm as u64,
+            (1, None) => return self.ier as u64,
+            // IIR: FIFOs on; a transmitter-empty interrupt if enabled.
+            (2, None) => return if self.ier & 0x02 != 0 { 0xc2 } else { 0xc1 },
+            (3, Some(b)) => self.lcr = b,
+            (3, None) => return self.lcr as u64,
+            (4, Some(b)) => self.mcr = b,
+            (4, None) => return self.mcr as u64,
+            (5, None) => return 0x60, // LSR: THRE, TEMT
+            (6, None) => return 0xb0, // MSR: DCD, DSR, CTS
+            (7, Some(b)) => self.scr = b,
+            (7, None) => return self.scr as u64,
+            _ => {}
+        }
+        0
+    }
+
+    fn put(&mut self, k: usize, b: u8) {
+        if b == b'\n' || self.len >= self.line.len() {
+            let text = self.line.get(..self.len).unwrap_or(&[]);
+            let text = core::str::from_utf8(text).unwrap_or("(not UTF-8)");
+            println!("vm{k}: {}", text.trim_end_matches('\r'));
+            self.len = 0;
+            if b == b'\n' {
+                return;
+            }
+        }
+        if let Some(c) = self.line.get_mut(self.len) {
+            *c = b;
+            self.len = self.len.wrapping_add(1);
+        }
+    }
+}
+
+// -------------------------------------------------------- device tree ---
+
+/// The guest's device tree, into `out`: its length, None if it did not
+/// fit. Written here rather than copied, so it names exactly what the
+/// guest is given.
+fn device_tree(k: usize, out: &mut [u8], ram: u64) -> Option<usize> {
+    let mut args = alloc::string::String::from("console=ttyS0 earlycon=uart8250,mmio32,0x9000000 rdinit=/init");
+    for w in crate::cmd_words(k, "vmarg=") {
+        args.push(' ');
+        args.push_str(&w);
+    }
+    let mut f = Fdt::new();
+    let hi = |x: u64| (x >> 32) as u32;
+    let lo = |x: u64| x as u32;
+    f.begin("");
+    f.strs("compatible", &["linux,dummy-virt"]);
+    f.cells("#address-cells", &[2]);
+    f.cells("#size-cells", &[2]);
+    f.cells("interrupt-parent", &[1]);
+    f.begin("chosen");
+    f.strs("bootargs", &[args.as_str()]);
+    f.strs("stdout-path", &["/serial@9000000"]);
+    f.end();
+    f.begin("memory@40000000");
+    f.strs("device_type", &["memory"]);
+    f.cells("reg", &[hi(RAM_IPA), lo(RAM_IPA), hi(ram), lo(ram)]);
+    f.end();
+    f.begin("cpus");
+    f.cells("#address-cells", &[1]);
+    f.cells("#size-cells", &[0]);
+    f.begin("cpu@0");
+    f.strs("device_type", &["cpu"]);
+    f.strs("compatible", &["arm,armv8"]);
+    f.cells("reg", &[0]);
+    f.strs("enable-method", &["psci"]);
+    f.end();
+    f.end();
+    f.begin("psci");
+    f.strs("compatible", &["arm,psci-1.0", "arm,psci-0.2"]);
+    f.strs("method", &["hvc"]);
+    f.end();
+    f.begin("intc@8000000");
+    f.strs("compatible", &["arm,gic-v3"]);
+    f.cells("#interrupt-cells", &[3]);
+    f.prop("interrupt-controller", &[]);
+    f.cells("#redistributor-regions", &[1]);
+    f.cells("reg", &[0, GICD as u32, 0, GICD_LEN as u32, 0, GICR as u32, 0, GICR_LEN as u32]);
+    f.cells("phandle", &[1]);
+    f.end();
+    f.begin("timer");
+    f.strs("compatible", &["arm,armv8-timer"]);
+    f.cells("interrupts", &[1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
+    f.prop("always-on", &[]);
+    f.end();
+    f.begin("serial@9000000");
+    f.strs("compatible", &["ns16550a"]);
+    f.cells("reg", &[0, UART as u32, 0, UART_LEN as u32]);
+    f.cells("reg-shift", &[2]);
+    f.cells("reg-io-width", &[4]);
+    f.cells("clock-frequency", &[1_843_200]);
+    f.end();
+    f.end();
+    f.finish(out)
+}
+
+/// A flattened device tree writer (devicetree specification v0.4, §5),
+/// into fixed buffers; an overflow is remembered and fails `finish`.
+struct Fdt {
+    st: [u8; 2048],
+    st_len: usize,
+    strs: [u8; 512],
+    strs_len: usize,
+    full: bool,
+}
+
+impl Fdt {
+    fn new() -> Fdt {
+        Fdt { st: [0; 2048], st_len: 0, strs: [0; 512], strs_len: 0, full: false }
+    }
+
+    fn put(&mut self, b: &[u8]) {
+        let end = self.st_len.saturating_add(b.len());
+        match self.st.get_mut(self.st_len..end) {
+            Some(d) => {
+                copy(d, b);
+                self.st_len = end;
+            }
+            None => self.full = true,
+        }
+    }
+
+    fn pad(&mut self) {
+        while self.st_len % 4 != 0 && !self.full {
+            self.put(&[0]);
+        }
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.put(&v.to_be_bytes());
+    }
+
+    fn string(&mut self, name: &str) -> u32 {
+        let n = name.as_bytes();
+        let mut i = 0usize;
+        while i < self.strs_len {
+            let rest = self.strs.get(i..self.strs_len).unwrap_or(&[]);
+            let len = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
+            if rest.get(..len) == Some(n) {
+                return i as u32;
+            }
+            i = i.saturating_add(len).saturating_add(1);
+        }
+        let at = self.strs_len;
+        let end = at.saturating_add(n.len());
+        let room = end < self.strs.len();
+        match (self.strs.get_mut(at..end), room) {
+            (Some(d), true) => {
+                copy(d, n);
+                if let Some(z) = self.strs.get_mut(end) {
+                    *z = 0;
+                }
+                self.strs_len = end.saturating_add(1);
+            }
+            _ => self.full = true,
+        }
+        at as u32
+    }
+
+    fn begin(&mut self, name: &str) {
+        self.u32(1);
+        self.put(name.as_bytes());
+        self.put(&[0]);
+        self.pad();
+    }
+
+    fn end(&mut self) {
+        self.u32(2);
+    }
+
+    fn prop(&mut self, name: &str, value: &[u8]) {
+        let off = self.string(name);
+        self.u32(3);
+        self.u32(value.len() as u32);
+        self.u32(off);
+        self.put(value);
+        self.pad();
+    }
+
+    fn cells(&mut self, name: &str, cells: &[u32]) {
+        let off = self.string(name);
+        self.u32(3);
+        self.u32(cells.len().saturating_mul(4) as u32);
+        self.u32(off);
+        for &c in cells {
+            self.u32(c);
+        }
+    }
+
+    fn strs(&mut self, name: &str, list: &[&str]) {
+        let len = list.iter().fold(0usize, |a, s| a.saturating_add(s.len()).saturating_add(1));
+        let off = self.string(name);
+        self.u32(3);
+        self.u32(len as u32);
+        self.u32(off);
+        for s in list {
+            self.put(s.as_bytes());
+            self.put(&[0]);
+        }
+        self.pad();
+    }
+
+    fn finish(mut self, out: &mut [u8]) -> Option<usize> {
+        self.u32(9);
+        if self.full {
+            return None;
+        }
+        let rsv = 40usize; // after the header: one empty reservation entry
+        let st = rsv.saturating_add(16);
+        let strs = st.saturating_add(self.st_len);
+        let total = strs.saturating_add(self.strs_len);
+        let fields: [u32; 10] = [0xd00d_feed, total as u32, st as u32, strs as u32, rsv as u32, 17, 16, 0, self.strs_len as u32, self.st_len as u32];
+        for (i, f) in fields.iter().enumerate() {
+            copy(out.get_mut(i.saturating_mul(4)..i.saturating_mul(4).saturating_add(4))?, &f.to_be_bytes());
+        }
+        out.get_mut(rsv..st)?.fill(0);
+        copy(out.get_mut(st..strs)?, self.st.get(..self.st_len)?);
+        copy(out.get_mut(strs..total)?, self.strs.get(..self.strs_len)?);
+        Some(total)
+    }
+}
+
+/// The address of guest RAM byte `off` as the core sees it through the
+/// process's window (for tests and messages).
+#[allow(dead_code)]
+pub fn window_of(off: u64) -> u64 {
+    mmu::APP_START.wrapping_add(off)
+}

@@ -331,6 +331,30 @@ jobs:
       - name: The guest tests at EL2
         run: guest/el2.sh
 
+  vm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # A Linux guest as a process of the core at EL2 (guest/vm.rs): it boots
+    # to its init, shares a core with a process, and a read past its RAM
+    # stops it. The guest kernel is built from source (about 2 minutes) and
+    # cached by its inputs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and a cross compiler for the guest kernel
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu flex bison bc libelf-dev libssl-dev
+      - name: Cache the guest kernel and its sources
+        uses: actions/cache@v4
+        with:
+          path: core/guest/linux/vm/work
+          key: vm-kernel-${{ hashFiles('core/guest/linux/vm/build.sh', 'core/guest/linux/vm/guest.config', 'core/guest/linux/vm/init') }}
+      - name: A Linux guest under the core
+        run: guest/vm.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

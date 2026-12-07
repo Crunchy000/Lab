@@ -1,0 +1,26 @@
+#!/bin/busybox sh
+# The guest's init for vm.sh: report, then power off through PSCI.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+# No /dev/console in the initramfs: the kernel started init with no
+# console, so open it here.
+mount -t devtmpfs dev /dev
+exec 0</dev/console 1>/dev/console 2>&1
+echo "guest: Linux $(uname -r) up"
+if grep -q probe /proc/cmdline; then
+  # vm.sh: an address past this guest's 256 MiB of RAM. Stage 2 maps
+  # nothing there; the core must stop the guest at this read.
+  echo "guest: reading IPA 0x50000000, outside my RAM"
+  sleep 1
+  devmem 0x50000000 32
+  echo "guest: still running after the read"
+  sleep 1
+fi
+echo "guest: sum=$((6*7))"
+echo "guest: cpus=$(grep -c ^processor /proc/cpuinfo)"
+grep -E "arch_timer|IPI0" /proc/interrupts | sed 's/^ */guest: irq /'
+sleep 1
+echo "guest: slept 1 s on its own timer"
+sleep 1   # the polled UART empties
+poweroff -f
