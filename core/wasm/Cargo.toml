@@ -27,3 +27,8 @@ lto = true
 panic = "abort"
 
 [workspace]
+
+[lints.rust]
+# ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
+# (guest/Cargo.toml); this crate never sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pi5"))'] }

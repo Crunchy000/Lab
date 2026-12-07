@@ -192,7 +192,8 @@ fn check_every_address(t: &Tables, model: &[u8]) {
         // memory that is there or a fault.
         if let Some(a) = got {
             assert!(!(a.el0_r || a.el0_w || a.el0_x), "{va:#x} is outside the window and open to the program");
-            assert_eq!(a.pa, va, "{va:#x} is outside the window and maps somewhere else");
+            let at = if va < 0x4000_0000 { va + DEV_PA } else { va };
+            assert_eq!(a.pa, at, "{va:#x} is outside the window and maps somewhere else");
             assert_eq!(a.device, va < CORE_START, "{va:#x}: below the core's memory are devices, above it there are none");
             assert!(!(a.device && a.el1_x), "{va:#x}: a device's registers can be run as code");
         }
@@ -237,9 +238,14 @@ fn only_the_three_permissions_map_a_page() {
 
 // Where QEMU's `virt` machine puts the devices the core drives
 // (hw/arm/virt.c): the interrupt controller, the UART, 32 virtio slots.
-const GIC: (u64, u64) = (0x0800_0000, 0x2_0000);
-const UART: (u64, u64) = (0x0900_0000, 0x1000);
-const VIRTIO: (u64, u64) = (0x0a00_0000, 32 * 0x200);
+// Virtual address, physical address, length.
+#[cfg(not(feature = "pi5"))]
+const DEVICES: [(u64, u64, u64); 3] = [(0x0800_0000, 0x0800_0000, 0x2_0000), (0x0900_0000, 0x0900_0000, 0x1000), (0x0a00_0000, 0x0a00_0000, 32 * 0x200)];
+// And where a Raspberry Pi 5's are (BCM2712, Linux's bcm2712.dtsi: the
+// soc bus's 0x7xxx_xxxx is 0x10_7xxx_xxxx): the GIC-400, the debug UART
+// (UART10), the power manager's watchdog. The core reaches them 0x10_4000_0000 lower.
+#[cfg(feature = "pi5")]
+const DEVICES: [(u64, u64, u64); 3] = [(0x3fff_9000, 0x10_7fff_9000, 0x7000), (0x3d00_1000, 0x10_7d00_1000, 0x200), (0x3d20_0000, 0x10_7d20_0000, 0x308)];
 
 #[test]
 fn the_devices_are_mapped_for_the_core_alone_and_never_as_code() {
@@ -247,10 +253,11 @@ fn the_devices_are_mapped_for_the_core_alone_and_never_as_code() {
         let n = 1 + r.below(MAX_UNITS);
         let pbs = some_units(r, n);
         let t = tables(r, pbs);
-        for (base, len) in [GIC, UART, VIRTIO] {
-            for va in [base, base + 4, base + len - 4] {
+        for (base, pa, len) in DEVICES {
+            for off in [0, 4, len - 4] {
+                let va = base + off;
                 let a = t.walk(va).unwrap_or_else(|| panic!("the device at {va:#x} is not mapped"));
-                assert!(a.pa == va && a.device && a.el1_w, "{va:#x}: {a:?}");
+                assert!(a.pa == pa + off && a.device && a.el1_w, "{va:#x}: {a:?}");
                 assert!(!(a.el0_r || a.el0_w || a.el0_x || a.el1_x), "{va:#x}: {a:?}");
             }
         }
@@ -398,7 +405,8 @@ fn the_system_registers_say_what_the_tables_assume() {
     assert_eq!(field(tcr, 7, 7), 0, "EPD0: walks through TTBR0 are on");
     assert_eq!(field(tcr, 15, 14), 0, "TG0: 4 KiB pages");
     assert_eq!(field(tcr, 23, 23), 1, "EPD1: no walks through TTBR1, so every address above 4 GiB faults");
-    assert_eq!(field(tcr, 34, 32), 0, "IPS: 32-bit physical addresses");
+    assert_eq!(field(tcr, 34, 32), 2, "IPS: 40-bit physical addresses (a Pi 5's devices are above 4 GiB)");
+    assert!(DEV_PA < 1 << 40 && DEV_PA % (1 << 30) == 0, "the device gigabyte is a 1 GiB block the physical address size reaches");
     assert_eq!(field(tcr, 38, 37), 0, "TBI: no address byte is ignored");
     assert_eq!(field(tcr, 40, 39), 0, "HA, HD: the hardware never rewrites a descriptor");
     assert_eq!(field(tcr, 42, 41), 0, "HPD: table descriptors may still take permissions away");

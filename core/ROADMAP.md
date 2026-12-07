@@ -39,6 +39,10 @@ rough order. Tick an item when it lands.
   - [x] SMP guests: up to four vCPUs (`vcpus=`), each a thread of the VM's process, started by the guest with PSCI CPU_ON; virtual SGIs between them (the core running the target is interrupted), SPIs to vCPU 0; shared devices and the virtual distributor under a per-VM lock (`guest/vm.sh`: two vCPUs on two cores, four on one core beside a spinning process)
   - [x] Per-tenant VMs: VMs of different tenants side by side, each with its own memory units and stage 2, vCPUs, tenant CPU cap and restarts (`guest/vm.sh` scenario 6). A VM is a process, so the tenant rules for processes (CPU, heap, disk, ports) apply to it as they stand
   - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
+- [ ] Bare metal on a Raspberry Pi 5 (`pi5/README.md`), to run the core's own MMU, cache, GIC, timer and SMP code on real silicon:
+  - [x] The `pi5` build: `kernel8.img` that moves itself and the device tree into place (`guest/asm/pi5.S`, run on Unicorn by `tests/pi5_boot_test.py`), the device gigabyte at 0x10_4000_0000 (`mmu::DEV_PA`, both layouts verified), the debug UART, the GIC-400, A76 core numbering for PSCI, the watchdog, programs staged by the firmware (`pi5/mkstage.py`), booted once from Linux with tryboot (`pi5/install.sh`). Still to do: the first boot on a board
+  - [ ] Results without a console: the log to a file on the SD card (SDHCI), posted to GitHub by a service on the Pi's Linux
+  - [ ] getrandom from the BCM2712's RNG200; Ethernet through RP1 (Cadence GEM over PCIe)
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
 ## Security items to resolve

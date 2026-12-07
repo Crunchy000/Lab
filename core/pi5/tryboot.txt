@@ -1,0 +1,17 @@
+# The Raspberry Pi firmware reads this file instead of config.txt for one
+# boot after `sudo reboot '0 tryboot'` (pi5/install.sh). It boots the bare
+# core from /boot/firmware/core/; the core resets the board when it is done,
+# and the next boot reads config.txt again: Linux.
+[all]
+arm_64bit=1
+kernel=core/kernel8.img
+# The programs, where the core reads them (vfs::BASE_ADDR, CMDLINE, APP_IMAGE).
+initramfs core/stage.img 0x46000000
+# Where the core reads the device tree. (If a firmware ignores this, the core
+# moves the tree there itself: guest/asm/pi5.S.)
+device_tree_address=0x40000000
+device_tree_end=0x40100000
+# The debug UART (the 3-pin connector between the HDMI ports), 115200 8N1:
+# the firmware's own messages too, then the core's.
+enable_uart=1
+uart_2ndstage=1

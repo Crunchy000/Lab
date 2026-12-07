@@ -49,6 +49,8 @@ pub mod sha256;
 pub mod chunks;
 #[path = "../src/elf.rs"]
 pub mod elf;
+#[path = "../src/fdt.rs"]
+pub mod fdt;
 #[path = "../src/envelope.rs"]
 pub mod envelope;
 #[path = "../src/threads.rs"]
@@ -597,6 +599,7 @@ const IDLE_US: u64 = RECHECK_US;
 
 /// Set this core's tick a whole period ahead.
 fn tick_arm() {
+    arch::wdog_kick();
     let now = arch::now_us();
     let frq: u64;
     unsafe {
@@ -977,57 +980,67 @@ fn mem_units(k: usize, grant: Option<&bundle::Admitted>) -> u64 {
     n
 }
 
-/// The end of RAM, from the device tree QEMU puts at the start of RAM
-/// (`/memory@...`'s `reg`, two cells each for address and size). `None` if
-/// there is no device tree or no memory node in it.
+/// The device tree firmware left at the start of RAM (QEMU's is at most
+/// 1 MiB, below the core's image; a Pi 5's is moved there by `asm/pi5.S`).
+fn dtb() -> &'static [u8] {
+    // SAFETY: the core region is mapped from the first store on, and
+    // nothing writes this MiB.
+    unsafe { core::slice::from_raw_parts(mmu::CORE_START as *const u8, 0x10_0000) }
+}
+
+/// The end of the RAM the core and its processes' units are in, from the
+/// device tree (`/memory`'s range that holds the core region: QEMU has one
+/// range from 0x4000_0000; a Pi 5 has one from 0 and one from 0x4000_0000).
+/// `None` if there is no device tree or no such range.
 fn ram_end() -> Option<u64> {
-    // QEMU's device tree is at most 1 MiB, below the core's image.
-    let bytes: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
-    let be32 = |o: usize| -> Option<usize> { Some(u32::from_be_bytes(bytes.get(o..o.checked_add(4)?)?.try_into().ok()?) as usize) };
-    if be32(0)? != 0xd00d_feed {
-        return None;
-    }
-    let (total, st, strs) = (be32(4)?, be32(8)?, be32(12)?);
-    let bytes = bytes.get(..total)?;
-    let cstr = |o: usize| -> &[u8] {
-        let t = bytes.get(o..).unwrap_or(&[]);
-        t.get(..t.iter().position(|&c| c == 0).unwrap_or(t.len())).unwrap_or(&[])
-    };
-    let (mut o, mut in_mem, mut depth, mut mem_depth) = (st, false, 0usize, 0usize);
-    loop {
-        match be32(o)? {
-            1 => {
-                // FDT_BEGIN_NODE: a name, padded to 4 bytes.
-                let name = cstr(o.checked_add(4)?);
-                depth = depth.saturating_add(1);
-                if depth == 2 && name.starts_with(b"memory") {
-                    in_mem = true;
-                    mem_depth = depth;
-                }
-                o = o.checked_add(4)?.checked_add(name.len().checked_add(4)? / 4 * 4)?;
-            }
-            2 => {
-                // FDT_END_NODE
-                if in_mem && depth == mem_depth {
-                    in_mem = false;
-                }
-                depth = depth.saturating_sub(1);
-                o = o.checked_add(4)?;
-            }
-            3 => {
-                // FDT_PROP: length, name offset, value.
-                let (len, nameoff) = (be32(o.checked_add(4)?)?, be32(o.checked_add(8)?)?);
-                if in_mem && cstr(strs.checked_add(nameoff)?) == b"reg" && len >= 16 {
-                    let q = |i: usize| -> Option<u64> { Some((be32(o.checked_add(12 + i)?)? as u64) << 32 | be32(o.checked_add(16 + i)?)? as u64) };
-                    return q(0)?.checked_add(q(8)?);
-                }
-                o = o.checked_add(12)?.checked_add(len.div_ceil(4).checked_mul(4)?)?;
-            }
-            4 => o = o.checked_add(4)?, // FDT_NOP
-            _ => return None,
+    fdt::ram_end(dtb(), mmu::CORE_START)
+}
+
+/// Stop the boot if firmware keeps memory for itself (the tree's
+/// reservations and `/reserved-memory`) anywhere the core or a process's
+/// units may be: from `CORE_START` to the end of RAM, at most 4 GiB. On a
+/// Pi 5 the firmware's own memory (BL31 at 0) is below 1 GiB; this says
+/// so plainly if a firmware ever puts something in the way.
+fn check_reserved() {
+    let end = ram_end().unwrap_or(mmu::CORE_END).min(0x1_0000_0000);
+    let mut clash = None;
+    let _ = fdt::reserved(dtb(), |a, s| {
+        if a < end && a.saturating_add(s) > mmu::CORE_START && clash.is_none() {
+            clash = Some((a, s));
         }
+    });
+    if let Some((a, s)) = clash {
+        fatal(&format!("the firmware keeps {a:#x}..{:#x} for itself, inside the core's memory {:#x}..{end:#x}", a.saturating_add(s), mmu::CORE_START));
     }
 }
+
+/// A Pi 5's firmware loads the staged programs (`stage.img`, built by
+/// `pi5/mkstage.py`) where config.txt's `initramfs` line says, and names
+/// the place in `/chosen`: it must be `STAGE_AT`, where QEMU's loaders put
+/// the same bytes.
+#[cfg(feature = "pi5")]
+fn check_stage() {
+    match fdt::initrd(dtb()) {
+        Some((a, e)) if a == STAGE_AT as u64 && e > a && e <= mmu::APP_PHYS0 => {
+            STAGE_END.store(e as usize, Ordering::Relaxed);
+            println!("ok    staged: {} KiB of programs at {a:#x} (initramfs)", e.saturating_sub(a) >> 10)
+        }
+        Some((a, e)) if a == STAGE_AT as u64 => fatal(&format!("stage.img ends at {e:#x}, past the image area's end {:#x}", mmu::APP_PHYS0)),
+        Some((a, _)) => fatal(&format!("the firmware put stage.img at {a:#x}, not {STAGE_AT:#x}: config.txt needs `initramfs stage.img {STAGE_AT:#x}`")),
+        None => fatal(&format!("no staged programs: config.txt needs `initramfs stage.img {STAGE_AT:#x}`")),
+    }
+}
+#[cfg(not(feature = "pi5"))]
+fn check_stage() {}
+
+/// Where a Pi's `stage.img` ends (`check_stage`; 0 until then, and on QEMU,
+/// which `has_image` does not ask).
+static STAGE_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Where `stage.img` starts: the rootfs tar slot, then the command lines
+/// (`CMDLINE`), then the images (`APP_IMAGE`).
+const STAGE_AT: usize = vfs::BASE_ADDR;
+const _: () = assert!(STAGE_AT < CMDLINE && CMDLINE < APP_IMAGE);
 
 /// Give every process its memory units, at boot: as many as each asks
 /// (`mem_units`), within its tenant's `tenant_mem=<MiB>` if one is set, all
@@ -1101,6 +1114,11 @@ fn tenant_mib(sizes: &[u64], t: u8) -> u64 {
 /// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
+    // On a Pi, RAM past the end of stage.img holds whatever Linux left in
+    // it, which may well be an ELF file: only slots stage.img covers count.
+    if cfg!(feature = "pi5") && base >= STAGE_END.load(Ordering::Relaxed) {
+        return false;
+    }
     let img = unsafe { core::slice::from_raw_parts(base as *const u8, 64) };
     img.starts_with(b"\x7fELF\x02") || img.get(..8) == Some(&bundle::MAGIC[..]) || vm::is_linux_image(img)
 }
@@ -3177,13 +3195,20 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
 
 #[no_mangle]
 extern "C" fn guest_main() -> ! {
+    arch::wdog_kick();
     println!("core: verified isolation core, running inside the VM");
+    println!("ok    machine: {}", arch::MACHINE);
     println!("ok    level: {}", if arch::at_el2() { "EL2 with VHE (the core can host VMs)" } else { "EL1" });
     println!("ok    clock: {}", arch::timer_init());
     match arch::rtc_init() {
         0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),
         s => println!("ok    wall clock: PL031 real-time clock, {s} s since the epoch at boot"),
     }
+    if cfg!(feature = "pi5") && !fdt::root_compatible(dtb(), b"brcm,bcm2712") {
+        fatal("this core is built for a Raspberry Pi 5 (feature pi5), and the device tree is not a BCM2712's");
+    }
+    check_reserved();
+    check_stage();
     if !has_image(0) {
         fatal("no ELF image staged for process 0");
     }

@@ -138,7 +138,7 @@ MUTANTS = [
     ("mmu.rs", "app memory executable by the core (PXN clear, ret2user)",
      "pub const PG_RW: u64 = 0x0060_0000_0000_0747;", "pub const PG_RW: u64 = 0x0040_0000_0000_0747;"),
     ("mmu.rs", "device memory (virtio, GIC, UART) open to the app",
-     "pub const DEV_BLOCK: u64 = 0x0060_0000_0000_0401;", "pub const DEV_BLOCK: u64 = 0x0060_0000_0000_0441;"),
+     "pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;", "pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0441;"),
     ("mmu.rs", "unused level-1 entry points at a table nobody built",
      "    l1.push(0);\n    l1.push(0);\n", "    l1.push(0x4000_0003);\n    l1.push(0);\n"),
     ("mmu.rs", "builder's app range off by one",

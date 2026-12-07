@@ -7,8 +7,11 @@ _secondary:
     // touching any memory, with the same MAIR/TCR/SCTLR settings as core 0.
     mov     x19, x0
     bl      el2_setup            // as core 0 (asm/el2.S); keeps x19
-    mrs     x20, mpidr_el1
+    mrs     x20, mpidr_el1       // the core number: Aff0, or Aff1 if MT (as _start)
+    ubfx    x21, x20, #8, #8
+    tst     x20, #(1 << 24)
     and     x20, x20, #0xff
+    csel    x20, x21, x20, ne
     msr     tpidr_el1, x20       // this core's number, for per-core state
     mov     x1, #(3 << 20)
     msr     cpacr_el1, x1
@@ -16,7 +19,7 @@ _secondary:
     cbz     x19, 2f
     mov     x0, x19              // TTBR0
     mov     x1, #0xff00          // MAIR_EL1 = mmu::MAIR_EL1 (checked by tests/mmu_asm_proof.py)
-    ldr     x2, =0x803520        // TCR_EL1 = mmu::TCR_EL1 (likewise)
+    ldr     x2, =0x200803520        // TCR_EL1 = mmu::TCR_EL1 (likewise)
     bl      mmu_enable           // proved routine: guest/asm/mmu.S
 2:  ldr     x1, =SEC_STACKS      // aligned to 16 by its type (arch/aarch64.rs)
     add     x2, x20, #1

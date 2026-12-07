@@ -1,10 +1,47 @@
-//! aarch64 `-M virt` glue: boot, PL011 UART, exit (semihosting under QEMU's
-//! emulation, PSCI under KVM), clock, cache maintenance.
+//! aarch64 glue for QEMU `-M virt` and, with the feature `pi5`, a bare
+//! Raspberry Pi 5 (`pi5/README.md`): boot, PL011 UART, exit (semihosting
+//! under QEMU's emulation, PSCI under KVM and on the Pi), clock, cache
+//! maintenance, the Pi's watchdog.
+
+// -------------------------------------------------------------- platform ----
+
+/// What differs between the machines, as the assembly sees it: whether
+/// this is the Pi 5 build, and where the device gigabyte is in physical
+/// memory (`mmu::DEV_PA`, which `tests/mmu_asm_proof.py` checks `BOOT_L1`
+/// against).
+#[cfg(not(feature = "pi5"))]
+macro_rules! plat_asm {
+    () => {
+        ".set PI5, 0\n.set DEV_PA, 0x0\n"
+    };
+}
+#[cfg(feature = "pi5")]
+macro_rules! plat_asm {
+    () => {
+        ".set PI5, 1\n.set DEV_PA, 0x1040000000\n"
+    };
+}
+
+/// The PL011 the console is on: QEMU's at 0x0900_0000; on a Pi 5 the debug
+/// UART (UART10, the 3-pin connector between the HDMI ports), physical
+/// 0x10_7d00_1000, which the device gigabyte puts at 0x3d00_1000.
+#[cfg(not(feature = "pi5"))]
+const UART: usize = 0x0900_0000;
+#[cfg(feature = "pi5")]
+const UART: usize = 0x3d00_1000;
+
+/// Which machine this build is for, for the boot banner.
+#[cfg(not(feature = "pi5"))]
+pub const MACHINE: &str = "QEMU -M virt";
+#[cfg(feature = "pi5")]
+pub const MACHINE: &str = "Raspberry Pi 5 (BCM2712), bare metal";
 
 // ------------------------------------------------------------------ boot ----
 
-core::arch::global_asm!(include_str!("../asm/boot.S"));
+core::arch::global_asm!(concat!(plat_asm!(), include_str!("../asm/boot.S")));
 core::arch::global_asm!(include_str!("../asm/el2.S"));
+#[cfg(feature = "pi5")]
+core::arch::global_asm!(include_str!("../asm/pi5.S"));
 
 /// Whether this core runs at EL2 (with VHE, `asm/el2.S`) rather than EL1.
 pub fn at_el2() -> bool {
@@ -100,6 +137,7 @@ const _: () = assert!(SEC_STACK == 1 << 14 && core::mem::align_of::<SecStacks>()
 pub static CORE_UP: [core::sync::atomic::AtomicBool; MAX_CORES] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CORES];
 
 core::arch::global_asm!(include_str!("../asm/secondary.S"));
+
 core::arch::global_asm!(include_str!("../asm/mmu.S"));
 
 /// Where a started secondary goes once core 0 releases it (0: park forever).
@@ -141,11 +179,21 @@ extern "C" {
     fn _secondary();
 }
 
-/// PSCI CPU_ON (SMC64 function id 0xC4000003): core `n` (target MPIDR,
-/// Aff0 = core number on virt) starts at `_secondary` with the context id
-/// `ttbr` in x0. Returns the PSCI status (0 = success).
+/// The MPIDR of core `n`: Aff0 = n, or, where this core's MPIDR.MT is set
+/// (the cores are numbered by Aff1, as the Pi 5's Cortex-A76s are:
+/// 0x8100_0n00), Aff1 = n. `_start` and `_secondary` number the cores the
+/// same way.
+fn mpidr_of(n: u64) -> u64 {
+    let m: u64;
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) m, options(nomem, nostack)) };
+    if m & (1 << 24) != 0 { (n & 0xff) << 8 } else { n & 0xff }
+}
+
+/// PSCI CPU_ON (SMC64 function id 0xC4000003): core `n` starts at
+/// `_secondary` with the context id `ttbr` in x0. Returns the PSCI status
+/// (0 = success).
 pub fn cpu_on(n: u64, ttbr: u64) -> i64 {
-    psci(0xC400_0003, n, _secondary as *const () as usize as u64, ttbr)
+    psci(0xC400_0003, mpidr_of(n), _secondary as *const () as usize as u64, ttbr)
 }
 
 /// Start cores `1..n` and wait (bounded) until each says it is running.
@@ -178,12 +226,50 @@ pub const WHO: &str = "guest";
 pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 
 pub fn putc(b: u8) {
-    let dr = 0x0900_0000; // PL011 data register
-    let fr = 0x0900_0018; // flags: bit 5 = TX FIFO full
+    let dr = UART; // PL011 data register
+    let fr = UART + 0x18; // flags: bit 5 = TX FIFO full
     unsafe {
         while crate::hw::mmio::r32(fr) & (1 << 5) != 0 {}
         crate::hw::mmio::w32(dr, b as u32);
     }
+}
+
+// -------------------------------------------------------------- watchdog ----
+
+/// The Pi 5's watchdog: the power manager (`brcm,bcm2712-pm`, physical
+/// 0x10_7d20_0000, so 0x3d20_0000 here), with the BCM2835 layout Linux's
+/// `bcm2835_wdt` drives: PM_RSTC (+0x1c) arms a full reset when PM_WDOG
+/// (+0x24) counts down to 0, in 1/65536 s, at most 0xf_ffff (16 s). Every
+/// write carries the password 0x5a in the top byte.
+#[cfg(feature = "pi5")]
+mod wdog {
+    const PM: usize = 0x3d20_0000;
+    const RSTC: usize = PM + 0x1c;
+    const WDOG: usize = PM + 0x24;
+    const PASSWORD: u32 = 0x5a00_0000;
+    const WRCFG_CLR: u32 = 0xffff_ffcf;
+    const WRCFG_FULL_RESET: u32 = 0x20;
+    /// The time a kick buys: 15 s (`SECS << 16` ticks).
+    const TICKS: u32 = 15 << 16;
+    const _: () = assert!(TICKS <= 0xf_ffff);
+
+    pub fn kick() {
+        unsafe {
+            crate::hw::mmio::w32(WDOG, PASSWORD | TICKS);
+            let r = crate::hw::mmio::r32(RSTC);
+            crate::hw::mmio::w32(RSTC, PASSWORD | (r & WRCFG_CLR) | WRCFG_FULL_RESET);
+        }
+    }
+}
+
+/// Start the watchdog, or put off its reset by another 15 s: on a Pi 5, a
+/// core that stops making progress (no core takes a timer tick for 15 s)
+/// resets the board, which boots Linux again (`pi5/README.md`). The tick
+/// (`tick_arm`, `core.rs`) kicks it. Elsewhere it does nothing: QEMU's
+/// `timeout` and the test scripts see a hung guest.
+pub fn wdog_kick() {
+    #[cfg(feature = "pi5")]
+    wdog::kick();
 }
 
 /// QEMU's firmware configuration device on `-M virt` (data at +0, the
@@ -197,6 +283,11 @@ const PSCI_EXIT_FILE: &[u8] = b"opt/lab/psci-exit";
 /// directory (selector 0x19: a big-endian count, then 64-byte entries:
 /// size, selector, reserved, a 56-byte NUL-padded name). Byte reads only,
 /// each one plain load (`hw::mmio`).
+#[cfg(feature = "pi5")]
+fn psci_exit_wanted() -> bool {
+    true // a Pi has no semihosting and no fw_cfg: always PSCI
+}
+#[cfg(not(feature = "pi5"))]
 fn psci_exit_wanted() -> bool {
     use crate::hw::mmio;
     unsafe {
@@ -222,6 +313,8 @@ fn psci_exit_wanted() -> bool {
 }
 
 /// Stop the machine with `code` as QEMU's exit status.
+///
+/// On a Pi 5: the `=== exit <code>` line below, then PSCI SYSTEM_RESET.
 ///
 /// Under QEMU's emulation (TCG) with `-semihosting-config enable=on`: Arm
 /// semihosting SYS_EXIT. Under KVM there is no semihosting (the `hlt` is an
@@ -253,7 +346,12 @@ pub fn exit(code: u64) -> ! {
         }
         putc(b'\n');
         // PL011: wait until the last byte has left the FIFO (FR.BUSY).
-        unsafe { while crate::hw::mmio::r32(0x0900_0018) & (1 << 3) != 0 {} }
+        unsafe { while crate::hw::mmio::r32(UART + 0x18) & (1 << 3) != 0 {} }
+        if cfg!(feature = "pi5") {
+            // On a Pi the next boot is Linux again (a tryboot is for one
+            // boot only): reset rather than wait for hands on the power.
+            psci(0x8400_0009, 0, 0, 0); // SYSTEM_RESET
+        }
         psci(0x8400_0008, 0, 0, 0); // SYSTEM_OFF
     } else {
         let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
@@ -346,6 +444,11 @@ static BOOT_EPOCH_US: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// Read the real-time clock once, at boot: its whole seconds, less the time
 /// since boot. Returns the seconds read (0: no clock).
+#[cfg(feature = "pi5")]
+pub fn rtc_init() -> u64 {
+    0 // the Pi 5's real-time clock is the PMIC's, behind the firmware: not read
+}
+#[cfg(not(feature = "pi5"))]
 pub fn rtc_init() -> u64 {
     // PL031: RTCDR (offset 0) is seconds since the epoch; the peripheral ID
     // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for

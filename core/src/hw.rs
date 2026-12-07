@@ -1119,7 +1119,12 @@ mod platform {
     /// QEMU `-M virt` (aarch64): 32 virtio-mmio slots of 0x200 bytes; RAM
     /// starts at 0x4000_0000.
     pub const MMIO_BASE: u64 = 0x0a00_0000;
+    #[cfg(not(feature = "pi5"))]
     pub const MMIO_SLOTS: u64 = 32;
+    /// A Raspberry Pi 5 has no virtio-mmio slots: at 0x0a00_0000 (physical
+    /// 0x10_4a00_0000, `mmu::DEV_PA`) there is nothing to probe.
+    #[cfg(feature = "pi5")]
+    pub const MMIO_SLOTS: u64 = 0;
     /// Slot i's interrupt line is shared peripheral interrupt 16 + i, which
     /// the GIC numbers 48 + i (level-triggered).
     pub const IRQ_BASE: u32 = 48;
@@ -3330,12 +3335,23 @@ fn fdt_each(fdt: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<()> {
 
 /// The machine's interrupt controller (see `GicInfo`), from the device
 /// tree QEMU puts at the start of RAM.
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", not(feature = "pi5")))]
 pub fn gic_info() -> Option<GicInfo> {
     // SAFETY: as for `platform::pci_host`.
     let fdt: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
     GicInfo::from_firmware(fdt)
 }
+
+/// A Raspberry Pi 5's GIC-400 (Linux's `bcm2712.dtsi`): the distributor at
+/// physical 0x10_7fff_9000, the CPU interface at 0x10_7fff_a000, reached
+/// `mmu::DEV_PA` lower. Fixed in the SoC, so not read from the device
+/// tree, whose `soc` bus gives it in one-cell addresses that `from_fdt`
+/// does not translate.
+#[cfg(all(target_os = "none", feature = "pi5"))]
+pub fn gic_info() -> Option<GicInfo> {
+    Some(PI5_GIC)
+}
+pub const PI5_GIC: GicInfo = GicInfo { v3: false, dist: 0x3fff_9000, cpu: 0x3fff_a000, cpu_len: 0x2000, its: None };
 
 /// The machine's PCI host (see `PciHost`), as the transports find it.
 pub fn pci_host() -> Option<PciHost> {
