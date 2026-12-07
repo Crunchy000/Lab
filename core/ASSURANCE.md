@@ -403,6 +403,7 @@ functions never reached. It is in the nightly run's job summary.
 | Port, slot, core tables and budgets | `tables.rs` | random operation sequences against plain models |
 | Overlay store and its 4 KiB pieces | `files.rs` | random creates, reads, writes, truncates and removes around piece edges and runs of zeros, against a plain `Vec` model: every result and every file's bytes match, the byte count matches, the limits hold |
 | Page map | `page_map.rs` | every descriptor decoded independently: own region, W^X, PXN, the model's permission; `range_ok` matches the model for wrapping and out-of-window ranges |
+| A VM's stage-2 tables | `stage2.rs` | `may_build` accepts exactly the legal units and table addresses; the tables `build` makes are walked as the MMU walks them, from `VTCR`'s own fields (not `stage2::walk`): every IPA faults or lands at its offset in its own unit, every byte of the guest's RAM is mapped, every block has exactly `S2_BLOCK`'s attributes, no walk reaches a table the core did not build |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 
