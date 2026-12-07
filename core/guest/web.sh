@@ -12,6 +12,9 @@ netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
 printf 'netd\0' > "$tmp/cmdn"
+# The app asks for core 2 (modulo the cores there are): its netd and the
+# network card's interrupt follow it there.
+printf 'core=2\0' > "$tmp/cmd0"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
@@ -20,6 +23,7 @@ timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   \
@@ -120,4 +124,16 @@ if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
   [ "$got" -ge "$want" ] || { echo "FAIL  expected processes on $want secondary cores, saw $got"; exit 1; }
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
+  # Home cores: the app on the core it asked for, netd with it, and the
+  # network card (its interrupt) with netd.
+  h=$(( 2 % QEMU_SMP ))
+  grep -aq "^ok    home: app (process 0) on core $h (core=" "$log" || { echo "FAIL  the app asked for core=2 and is not at home on core $h"; exit 1; }
+  grep -aq "^ok    home: netd (process 1) on core $h, with the process it serves" "$log" || { echo "FAIL  netd is not at home with the app it serves"; exit 1; }
+  grep -aq "^ok    home: the network card on core $h, with the TCP server" "$log" || { echo "FAIL  the network card's home is not netd's"; exit 1; }
+  if [ "$h" -ne 0 ]; then
+    for p in "app (process 0)" "netd (process 1)"; do
+      grep -aqF "ok    smp: core $h runs $p" "$log" || { echo "FAIL  $p never ran on its home core $h"; exit 1; }
+    done
+  fi
+  echo "ok    home: the app on core $h (core=2), with its netd and the network card's interrupt"
 fi

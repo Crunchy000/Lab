@@ -753,10 +753,20 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
-  Each thread has a home core, the one it last ran on: a core runs its own
-  threads first and takes another core's only when none of its own can run.
-  So a server and the `netd` it talks to tend to share a core, and the other
-  threads of a busy core move to an idle one.
+  Each thread has a home core. A process's first thread has the process's:
+  the core its command line names (`core=N`, modulo the cores there are),
+  else, for a `netd`, the home of the process it serves, else the next core
+  in turn. A thread that a process starts goes to the core with the fewest
+  threads at home, so a process's busy threads start out on cores of their
+  own. A core runs its own threads first, and takes another core's only
+  once that thread has waited a tick (10 ms) for its own. So a server and
+  the `netd` it talks to share a core and hand off there (a futex round
+  trip under QEMU takes about 8 µs on one core and about 100 µs across
+  two), and a thread whose core stays busy for a whole tick still moves to
+  an idle one. Under QEMU on four cores one server answers 50% more
+  requests a second than without home cores at 1 connection, 95% more at 8
+  and 76% more at 16, with p99 at 8 connections down from 12.7 ms to
+  2.6 ms; two servers, and one core, are level.
   The scheduler has a lock of its own (`SCHED`: the verified thread table,
   each thread's timing, the CPU caps), apart from the one over the devices,
   the network stack, the files and the process records (`BKL`). Choosing,
@@ -787,17 +797,20 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   Then it sleeps (WFI) until another core's progress gives it a thread to
   run, or a nap ends. Progress wakes the home core of each thread it may
-  have unblocked, if that core sleeps; a thread that is ready to run while
-  its home core is busy wakes another sleeping core, which takes it over.
-  While another core is busy and no core watches the network card, the nap
-  is short (0.5 ms), so idle cores look at the card as often as before. The
-  last core to fall asleep asks the card for an interrupt instead, so a
-  frame wakes it at once, and sleeps until the next timeout of the threads
-  whose home it is (at most 100 ms) with the scheduler tick off; so does a
-  core that falls asleep while another watches, or on a machine with no
-  network card. A thread whose home core is busy when its timeout passes
-  waits for that core's next turn (a tick at most), unless a core that
-  wakes first takes it over. A nap that
+  have unblocked, if that core sleeps; a thread that has waited a tick for
+  its busy home core wakes another sleeping core, which takes it over.
+  The network card has a home core too, its first `netd`'s (so the TCP
+  server's). Only that core looks at the card when it has nothing to run,
+  and when it sleeps it asks the card for an interrupt, so a frame wakes it
+  at once (on a card with no interrupt it naps 0.5 ms instead). A core
+  sleeps until the next timeout of the threads whose home it is (at most
+  100 ms) with the scheduler tick off. Under QEMU's GICv2 an edge-triggered
+  interrupt (the card's MSI) that arrives while the controller sends it to
+  no core is lost, not kept pending, so the core turns the card's interrupt
+  off without changing the core it goes to (`gic::watch`): before, a request
+  on one connection could wait up to 100 ms for a sleeping core's timer.
+  A thread whose home core is busy when its timeout passes waits for that
+  core's next turn, or for another core once it has waited a tick. A nap that
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
