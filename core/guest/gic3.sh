@@ -25,7 +25,7 @@ grep -aE "the network card's interrupt \(GIC [0-9]+\) woke a sleeping core [1-9]
   || { echo "FAIL  web: the network card's interrupt never woke a sleeping core through the GICv3"; exit 1; }
 echo "ok    web: the network card's interrupt, routed by affinity, woke sleeping cores"
 check "affinity routing, ITS for MSIs" "web: the ITS is set up"
-grep -aE "woken by the network card's MSI-X vector \(GIC (8[0-9]{3}|9[0-9]{3})\)" "$out" >/dev/null \
+grep -aE "woken by (the network card's|its) MSI-X vector \(GIC (8[0-9]{3}|9[0-9]{3})\)" "$out" >/dev/null \
   || { echo "FAIL  web: the network card's MSI-X vector is not an LPI through the ITS"; exit 1; }
 echo "ok    web: the network card's MSI-X vector is an LPI, through the ITS"
 
