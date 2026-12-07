@@ -570,8 +570,9 @@ fn fatal(why: &str) -> ! {
 
 // ------------------------------------------------- watchdog (GICv2/v3) --
 
+/// The tick: the EL1 virtual timer (`arch::vtimer_start`).
 const VTIMER_IRQ: usize = 27;
-/// EL1 physical timer: the short nap of an idle core.
+/// The EL1 physical timer: the short nap of an idle core.
 const NAP_IRQ: usize = 30;
 /// Software interrupt one core sends another to end its nap early.
 const WAKE_SGI: usize = 0;
@@ -590,9 +591,8 @@ fn tick_arm() {
     let frq: u64;
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
-        core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                         in(reg) frq / TICK_HZ, in(reg) 1u64);
     }
+    arch::vtimer_start(frq / TICK_HZ);
     if let Some(due) = TICK_DUE.get(arch::core_id()) {
         due.store(now.saturating_add(TICK_US), Ordering::Relaxed);
     }
@@ -653,7 +653,7 @@ fn nap(us: u64) {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
         // TVAL is a signed 32-bit count.
         let ticks = (frq / 1_000_000).saturating_mul(us).min(i32::MAX as u64);
-        core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) ticks, in(reg) 1u64);
+        arch::ptimer_start(ticks);
     }
     if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
         armed.store(true, Ordering::Relaxed);
@@ -663,7 +663,7 @@ fn nap(us: u64) {
 
 /// Stop this core's nap timer.
 fn nap_stop() {
-    unsafe { core::arch::asm!("msr cntp_ctl_el0, xzr", "isb") };
+    arch::ptimer_stop();
     if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
         armed.store(false, Ordering::Relaxed);
     }
@@ -672,7 +672,7 @@ fn nap_stop() {
 /// `nap`, for a long sleep: the scheduler tick is off meanwhile (there is
 /// no thread to preempt) and starts again on the way out.
 fn nap_long(us: u64) {
-    unsafe { core::arch::asm!("msr cntv_ctl_el0, xzr") };
+    arch::vtimer_stop();
     if let Some(due) = TICK_DUE.get(arch::core_id()) {
         due.store(0, Ordering::Relaxed);
     }
@@ -2920,6 +2920,7 @@ fn describe(esr: u64, elr: u64) -> String {
 #[no_mangle]
 extern "C" fn guest_main() -> ! {
     println!("core: verified isolation core, running inside the VM");
+    println!("ok    level: {}", if arch::at_el2() { "EL2 with VHE (the core can host VMs)" } else { "EL1" });
     println!("ok    clock: {}", arch::timer_init());
     match arch::rtc_init() {
         0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),

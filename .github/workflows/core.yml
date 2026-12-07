@@ -312,6 +312,25 @@ jobs:
       - name: The guest tests on a GICv3
         run: guest/gic3.sh
 
+  el2:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The core started at EL2 (QEMU virtualization=on), as on bare metal: on
+    # a CPU with VHE (Neoverse N1, Graviton 2's core) it stays at EL2, where
+    # it can host VMs, and passes the same tests as at EL1; on one without
+    # VHE it drops to EL1.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: The guest tests at EL2
+        run: guest/el2.sh
+
   tlb:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
