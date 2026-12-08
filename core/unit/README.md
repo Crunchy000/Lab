@@ -206,9 +206,9 @@ work still to do.
 | `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `pages` (heap and scratch pieces), `files` | yes |
 | `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | yes |
 | `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `threads`, `tables` | yes |
-| `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | yes |
-| `heap.rs` | each container's reserve of core heap | none | yes |
-| `envelope.rs` | who may load a program into whom, who may read whose logs | none | yes |
+| `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | `chunks` | yes |
+| `heap.rs` | each container's reserve of core heap | `heap` | yes |
+| `envelope.rs` | who may load a program into whom, who may read whose logs | `envelope` | yes |
 | `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `mmu` (all three levels, walked), `page_map` | yes |
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | none | yes |
 | `elf.rs` | which program images load | `elf` | yes |
@@ -218,8 +218,8 @@ work still to do.
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | `bundle`, `lms`, `sha256` | in `../tools/bundle` (where the signer is) |
 | `netd_msg.rs` | messages from a `netd` | `netd_msg` | yes |
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
-| `edge.rs` | where the edge proxy sends a TLS connection | none | yes |
-| `volume.rs` | where each persistent volume lies on the disk | none | yes |
+| `edge.rs` | where the edge proxy sends a TLS connection | `edge` | yes |
+| `volume.rs` | where each persistent volume lies on the disk | `volume` | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `nvme.rs` | the NVMe driver (AWS Nitro disks) | none (also run against QEMU's NVMe controller by `../guest/nvme.sh`) | yes, against `src/device/nvme.rs` |
 | `ena.rs` | the ENA driver (the AWS Nitro network card) | none (QEMU has no ENA) | yes, against `src/device/ena.rs` |

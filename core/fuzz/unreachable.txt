@@ -54,3 +54,16 @@ lms.rs:291 | return None; // p * w <= 272 for every type, so never | the checksu
 # sha256.rs: SHA-256 messages are limited to 2^61 bytes; the core hashes
 # a bundle of at most a few MiB, and no host has 2^61 bytes to pass.
 sha256.rs:131 | return false; | needs 2^61 bytes absorbed
+
+# chunks.rs: `claim_any` finds no free chunk only when all 2^21 are owned
+# (4 TiB of memory). The deployed core never calls `claim_any` (it claims
+# each chunk of a process's region by number, guest/core.rs claim_region);
+# the target covers the rest of it anyway.
+chunks.rs:202 | None | every one of the 2^21 chunks would have to be owned
+
+# edge.rs: `client_hello` says NeedMore only for fewer than 5 bytes or
+# fewer than the record's 5 + length, and a record's length is at most
+# MAX_PEEK - 5 (longer is Bad), so NeedMore never comes with MAX_PEEK
+# bytes or more. The proxy reads at most MAX_PEEK bytes; this arm would
+# stop it waiting forever if that ever changed.
+edge.rs:734 | Pick::Refuse | NeedMore implies fewer than MAX_PEEK bytes

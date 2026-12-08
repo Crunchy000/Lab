@@ -42,6 +42,11 @@ target can check where the core reached, and the physical memory
 | `lms` | `lms.rs`, `sha256.rs` | HSS/LMS verification against one written from RFC 8554 (`src/rfc8554.rs`, on `sha2`): valid signatures from `hbs-lms` (every LM-OTS type, heights 5 and 10, one to three levels, the RFC's test cases) broken a field or bit at a time, cut, lengthened, swapped between keys, anywhere in their buffers |
 | `bundle` | `bundle.rs` | `admit` against `admissible` read plainly, with real signatures over headers at and past every limit: the same answer for the same reason, the same manifest |
 | `sha256` | `sha256.rs` | any message in any pieces has `sha2`'s digest |
+| `chunks` | `chunks.rs` | who owns each 2 MiB chunk against a plain map, over all 2^21 chunks: claim, claim_any, release_owner, may_map; a chunk is wiped exactly when it changes hands and is not known clean, and a refused wipe changes nothing |
+| `heap` | `heap.rs` | each container's reserve of core heap against a bump-and-count model per segment; `seg_addr`, `seg_of` |
+| `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
+| `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
+| `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
 
 ## Coverage
 
