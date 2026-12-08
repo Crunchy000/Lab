@@ -8,7 +8,8 @@
 //! `unit/src/acpi`) or from nothing, with bytes changed, words written,
 //! tables cut short and checksums made right again or not: no panic, no
 //! read outside the blob, and whatever the readers give lies below
-//! `PCI_LIMIT` (bus 0's MiB of ECAM, the memory window, the GICv2m frame,
+//! `PCI_LIMIT` (bus 0's MiB of ECAM, the memory window or its part in
+//! `PCI_HIGH`, the GICv2m frame,
 //! the ITS's two frames, the distributor and the CPU interface or
 //! redistributors); each device number's part of the window lies inside
 //! it, aligned, after the last; a core is named by its affinity bits alone.
@@ -63,7 +64,7 @@ fn below(a: u64, l: u64) -> bool {
 
 fn check_host(h: &PciHost) {
     assert!(below(h.ecam, 0x10_0000), "{h:?}");
-    assert!(h.mem < h.mem_end && h.mem_end <= PCI_LIMIT, "{h:?}");
+    assert!(pci_window_ok(h.mem, h.mem_end), "{h:?}");
     assert!(h.msi.is_none_or(|m| below(m, 0x1000)), "{h:?}");
     assert!(h.its.is_none_or(|m| below(m, 0x2_0000)), "{h:?}");
     let mut last = 0;

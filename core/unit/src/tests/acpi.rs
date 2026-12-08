@@ -217,7 +217,7 @@ fn no_blob_makes_the_parser_panic_or_reach_past_1_gib() {
                 assert!(g.its.is_none_or(|a| g.v3 && a + 0x2_0000 <= PCI_LIMIT), "{g:?}");
             }
             if let Some(h) = host(&t) {
-                assert!(h.ecam + 0x10_0000 <= PCI_LIMIT && h.mem < h.mem_end && h.mem_end <= PCI_LIMIT, "{h:?}");
+                assert!(h.ecam + 0x10_0000 <= PCI_LIMIT && pci_window_ok(h.mem, h.mem_end), "{h:?}");
                 assert!(h.its.is_none_or(|a| a + 0x2_0000 <= PCI_LIMIT), "{h:?}");
             }
         });
@@ -406,4 +406,58 @@ fn no_memory_map_makes_the_reader_panic() {
         }
         let _ = m.usable_split(r.below(u64::MAX));
     });
+}
+
+/// QEMU's GICv3 tables with the host bridge's 32-bit window in its `_CRS`
+/// moved to `[min, max]` (the DWord memory range QEMU writes there).
+fn with_window(min: u32, max: u32) -> Vec<u8> {
+    let mut t = VIRT_GICV3_ACPI.to_vec();
+    let (o, len) = find(&t, b"DSDT");
+    let crs = (o..o + len - 6).find(|&k| &t[k..k + 6] == b"\x08_CRS\x11").expect("a _CRS");
+    // A DWord Address Space descriptor (0x87, length 0x17) of the memory
+    // kind (0): minimum at +10, maximum at +14, length at +22.
+    let d = (crs..o + len - 26).find(|&k| t[k] == 0x87 && t[k + 1] == 0x17 && t[k + 3] == 0).expect("a memory range");
+    t[d + 10..d + 14].copy_from_slice(&min.to_le_bytes());
+    t[d + 14..d + 18].copy_from_slice(&max.to_le_bytes());
+    t[d + 22..d + 26].copy_from_slice(&(max - min + 1).to_le_bytes());
+    fix_checksums(&mut t);
+    t
+}
+
+/// AWS Graviton's host bridge decodes 0x8000_0000..0xffff_ffff (Linux
+/// there: `root bus resource [mem 0x80000000-0xffffffff window]`), above
+/// the gigabyte where the core reaches devices. The core takes the part
+/// it maps as its second device gigabyte, from 0xc000_0000 (`PCI_HIGH`),
+/// and puts its BARs there; a window wholly between 1 and 3 GiB, or above
+/// 4 GiB, is none it can use.
+#[test]
+fn a_window_above_1_gib_is_used_from_3_gib() {
+    let h = host(&with_window(0x8000_0000, 0xffff_ffff)).expect("a host");
+    assert_eq!((h.mem, h.mem_end), PCI_HIGH);
+    assert_eq!(h.slot_window(0), (0xc000_0000, 0xc000_0000 + PCI_SLOT_WINDOW));
+    assert_eq!(h.slot_window(31).1, 0xc000_0000 + 32 * PCI_SLOT_WINDOW);
+    let low = host(&with_window(0x1000_0000, 0x3efe_ffff)).expect("QEMU's own");
+    assert_eq!((low.mem, low.mem_end), (0x1000_0000, 0x3eff_0000));
+    assert_eq!(host(&with_window(0x4000_0000, 0xbfff_ffff)), None, "1..3 GiB: RAM or nothing the core maps");
+    assert!(pci_window_ok(0xc000_0000, 0x1_0000_0000) && !pci_window_ok(0x8000_0000, 0x1_0000_0000));
+    assert_eq!(pci_reachable(0x2_0000_0000, 0x3_0000_0000), None);
+    assert_eq!(pci_reachable(0xd000_0000, 0x2_0000_0000), Some((0xd000_0000, 0x1_0000_0000)));
+}
+
+/// The network card comes up on such a host, its BARs in the top
+/// gigabyte, its vectors through the ITS.
+#[test]
+fn the_card_comes_up_with_its_bars_above_3_gib() {
+    device::fresh();
+    device::gicv3();
+    device::acpi_tables(with_window(0x8000_0000, 0xffff_ffff));
+    device::plug(2, device::net([0x52, 0x54, 0, 0x12, 0x34, 0x56]));
+    let (n, _) = VirtioNet::new(Bus::model(), &mut DmaAlloc::guest_ram()).ok().expect("the card comes up");
+    device::clean();
+    let (bar1, bar4, on) = device::pci_bars(2);
+    assert!(on);
+    for b in [bar1, bar4] {
+        assert!(device::PCI_MEM_HIGH.contains(&b) && (0xc000_0000 + 2 * PCI_SLOT_WINDOW..0xc000_0000 + 3 * PCI_SLOT_WINDOW).contains(&b), "{b:#x}");
+    }
+    assert_eq!(n.queue_interrupt(RXQ), (its_lpi(2, 0), true));
 }

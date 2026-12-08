@@ -67,7 +67,8 @@ _start:
 //                            physical 0..1 GiB on QEMU, 0x10_4000_0000.. on a Pi 5 (mmu::DEV_PA)
 //            [1] 1..2 GiB    -> BOOT_L2
 //            [2]             invalid
-//            [3] 3..4 GiB    on a Pi 5, the second device gigabyte (mmu::DEV2_BLOCK); else invalid
+//            [3] 3..4 GiB    the second device gigabyte (mmu::DEV2_BLOCK), like [0]: physical
+//                            3..4 GiB (the top of Graviton's PCI window), 0x10_0000_0000.. on a Pi 5
 //   level 2: [j], j < 64     0x4000_0000 + j * 2 MiB, normal write-back, inner
 //                            shareable, EL1 read/write and execute (mmu::CORE_FLAGS):
 //                            the core region 0x4000_0000..0x4800_0000
