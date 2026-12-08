@@ -133,7 +133,10 @@ core/pi5/build.sh threads         # or: hello, shootdown
 
 This writes `core/pi5/out/{kernel8.img,stage.img,tryboot.txt,test}`. The
 same files for all three tests are in the `pi5-boot` artifact of the
-`core` workflow's `pi5` job.
+`core` workflow's `pi5` job, and, built from `main` every night with these
+scripts and checksums, in `core-pi5.tar.gz` of the
+[`nightly` release](https://github.com/Crunchy000/Lab/releases/tag/nightly)
+(`images/README.md`: unpack it on the Pi and run `pi5/install.sh out/threads`).
 
 ### 2. Optional: watch the console (on the other computer)
 

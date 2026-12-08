@@ -50,7 +50,8 @@ fi
 run=$(python3 -c 'import os; print(int.from_bytes(os.urandom(8), "little") | 1)')
 echo "ramlog=$run" | sudo tee "$boot/core/cmdline.txt" >/dev/null
 test=$(cat "$out/test" 2>/dev/null || echo '?')
-commit=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
+# The commit it was built from: OUT/commit in a nightly bundle, else this checkout's.
+commit=$(cat "$out/commit" 2>/dev/null || git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
 sudo mkdir -p /var/lib/lab-pi5
 printf '{"run": %s, "test": "%s", "commit": "%s", "installed": "%s"}\n' "$run" "$test" "$commit" "$(date -u +%FT%TZ)" \
   | sudo tee /var/lib/lab-pi5/pending.json >/dev/null

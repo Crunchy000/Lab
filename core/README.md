@@ -247,6 +247,11 @@ guest/procs.sh             # two such processes, isolated from each other, one a
 python3 tests/mutants.py "$(tools/get-verus.sh)"
 ```
 
+Ready-built images, from `main` every night: the
+[`nightly` release](https://github.com/Crunchy000/Lab/releases/tag/nightly) has
+the core for a bare Raspberry Pi 5 and for KVM/QEMU on any arm64 host, with
+checksums and deploy steps ([`images/README.md`](images/README.md)).
+
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus, or virtio-mmio (32 slots at `0x0a00_0000`; `guest/mmio.sh`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |

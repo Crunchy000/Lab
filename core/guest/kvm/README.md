@@ -28,6 +28,12 @@ These were checked and needed no change:
 * **Page tables and TLB maintenance.** The tables use inner-shareable, write-back walks. The `tlbi`/`dsb` sequences are already proved and checked against Arm's memory model.
 * **`-cpu host` features.** Nothing in the core depends on CPU features beyond Armv8.0.
 
+To run the core under KVM without building anything, download
+`core-kvm-arm64.tar.gz` from the
+[`nightly` release](https://github.com/Crunchy000/Lab/releases/tag/nightly)
+and run its `run.sh` (`core/images/README.md`). Steps 1 to 3 below set up
+the host for it too. The rest of this page builds and runs the full guest test suite.
+
 ## 1. Hardware and OS
 
 * A Raspberry Pi 5 with 4 GB or more (the tests use at most 512 MB per VM), and a good power supply. Cooling helps once you benchmark.
