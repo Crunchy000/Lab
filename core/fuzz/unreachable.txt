@@ -84,3 +84,11 @@ vmem.rs:553 | return -ENOMEM; | `map_zeroed` inside the area always succeeds (ab
 vmem.rs:779 | return -EINVAL;  // not a permission the core ever sets | the page map holds only P_NONE to P_RX
 vmem.rs:863 | return -ENOMEM; | `map_zeroed` inside the area always succeeds (above)
 vmem.rs:877 | break; | every page of the old range has one readable permission (checked above), and the new one is read-write
+
+# netown.rs: an `Owned` keeps a slot's tag and its value live together
+# (`wf`), so a slot with a tag always has a value; and a `UdpTable` claims
+# only a port a socket is bound to, never 0 (port 0 asks for an ephemeral one).
+netown.rs:208 | None => None, | a live tag means a live value (`wf`)
+netown.rs:237 | _ => None, | a live tag means a live value (`wf`)
+netown.rs:541 | None => {}, | the slot was live (its owner was read above), so `remove` returns its value
+netown.rs:937 | return None; | the UDP port table never holds port 0: `bind` with 0 claims an ephemeral port

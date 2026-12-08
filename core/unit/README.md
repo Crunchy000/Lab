@@ -204,7 +204,7 @@ work still to do.
 | `tasks.rs` | task ids (slot and generation), never reused | none | yes |
 | `files.rs` | the overlay store and its limits | `files` | yes |
 | `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `pages` (heap and scratch pieces), `files` | yes |
-| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | yes |
+| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | `netown` | yes |
 | `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `threads`, `tables` | yes |
 | `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | `chunks` | yes |
 | `heap.rs` | each container's reserve of core heap | `heap` | yes |
@@ -214,7 +214,7 @@ work still to do.
 | `elf.rs` | which program images load | `elf` | yes |
 | `fdt.rs` | the RAM range, the firmware's reservations and the initrd, from the device tree | `fdt` | yes |
 | `sdlog.rs` | which SD-card sectors the core may write its log to on a Pi 5 | `sdlog` | yes |
-| `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | yes |
+| `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | `abi`, `vmem` (and the system-call fuzzer, in QEMU) | yes |
 | `uring.rs` | the UDP rings shared with a process | `uring` | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | `bundle`, `lms`, `sha256` | in `../tools/bundle` (where the signer is) |
 | `netd_msg.rs` | messages from a `netd` | `netd_msg` | yes |
