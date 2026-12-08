@@ -15,7 +15,7 @@ The design properties behind the proven claims, in plain words:
 | Claim | Where |
 |---|---|
 | For every one of the 2^32 virtual addresses, a process's page tables let EL0 reach only that process's own memory units (1 to 14 of 64 MiB, its window), and nothing past the end of its window: nothing of the core, the devices or any other process | `src/mmu.rs`: `lemma_isolated`, `lemma_app_reach` |
-| The boot's plan gives each process its own range of the machine's units, all inside the RAM and the addressable range; processes given different ranges share no unit, and every unit lies above the core's memory | `plan_units`, `unit_bases`, `lemma_ranges_apart`, `lemma_unit_region_ok` |
+| The boot's plan gives each process its own range of the machine's units, all inside one run of the RAM the firmware gives (above 4 GiB too, below the 2^40 physical addresses the tables hold); processes given different ranges share no unit, and every unit lies above the core's memory | `plan_units` (`in_runs`), `unit_bases`, `lemma_ranges_apart`, `lemma_unit_region_ok` |
 | **With process p's tables, nothing EL0 can read, write or execute is in any unit of another process q, in the core, or in the device window** | `lemma_no_cross_process` |
 | The core never executes app memory (no return-to-user attacks), and device memory is never executable | `isolated` |
 | **Page map (W^X).** Inside its window each 4 KiB page is exactly what the process's page map says: unmapped pages fault; mapped pages land on that page of its own region with read-only, read-write or read-execute access; no page is ever writable and executable. Unmapping or changing a page always updates its level-3 descriptor | `src/mmu.rs`: `PageMap` (`wf`, `set`, `range_ok`), `lemma_page`, `lemma_isolated` |
@@ -142,8 +142,8 @@ it, and the non-obvious ones are checked at run time rather than assumed:
 | `run_user` (assembly, proved on the binary) | stack pointer and context multiples of 16; the context not in the frame | every core starts on an aligned stack (S0 in `tests/asm_proof.py`, per PR), compiled code keeps it so (AAPCS64) and the proven exits give it back; `Ctx` is `align(16)`, a static, and the frame is on a core's stack |
 | `DmaBuf::read_range`, `write_at` | inside the buffer | the verified drivers' results bound received lengths; `send_frame` checks; the trusted accessors also refuse out-of-range offsets themselves |
 
-The glue never writes a verified type's fields directly (it only reads
-`PageMap::l3` to install it), so each value stays `wf`.
+The glue never writes a verified type's fields directly (it only calls
+`PageMap::pte_at` to install each descriptor), so each value stays `wf`.
 
 **Does the check say anything?** `tests/panic_mutants.py` puts back 10 kinds
 of panic site that were removed (an unchecked index, a heap pointer that

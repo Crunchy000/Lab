@@ -149,6 +149,26 @@ fn a_filled_in_pi_5_tree_gives_the_range_from_1_gib_and_the_initrd() {
     }
 }
 
+/// The 8 GB Pi 5 on the bench (2026-12-08): the firmware's `/memory@0`
+/// has three ranges, 0..0x3fc0_0000, 0x4000_0000..4 GiB and 4..8 GiB.
+#[test]
+fn an_8_gb_pi_5_tree_names_every_ram_range_up_to_8_gib() {
+    let t = tree(
+        &[],
+        &[("compatible", b"raspberrypi,5-model-b\0brcm,bcm2712\0".to_vec())],
+        &[("memory@0", &[("device_type", b"memory\0".to_vec()), ("reg", reg(&[(0, 0x3fc0_0000), (0x4000_0000, 0xc000_0000), (0x1_0000_0000, 0x1_0000_0000)]))], &[])],
+    );
+    let mut got = Vec::new();
+    assert!(memory(&t, |a, s| got.push((a, s))).is_some());
+    assert_eq!(got, vec![(0, 0x3fc0_0000), (0x4000_0000, 0xc000_0000), (0x1_0000_0000, 0x1_0000_0000)]);
+    // ram_end names one range; the core merges ranges that touch (hw::merge_runs).
+    assert_eq!(ram_end(&t, 0x4000_0000), Some(0x1_0000_0000));
+    let mut q = Vec::new();
+    assert!(memory(VIRT, |a, s| q.push((a, s))).is_some());
+    assert_eq!(q.len(), 1, "QEMU's tree has one RAM range: {q:x?}");
+    assert_eq!(q[0].0, 0x4000_0000);
+}
+
 #[test]
 fn a_tree_without_chosen_or_memory_answers_none() {
     let t = tree(&[], &[], &[("cpus", &[], &[("cpu@0", &[("reg", vec![0, 0, 0, 0])])])]);

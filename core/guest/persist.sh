@@ -73,3 +73,5 @@ echo "ok    boot 3: the corrupt copy was refused (SHA-256), the previous one use
 n=$(grep -ac "panicked at" "$tmp/all.log" || true)
 [ "$n" = 1 ] || { echo "FAIL  $n panics, expected only the one on purpose"; exit 1; }
 echo "ok    persistent volume: synced data survives crashes and reboots, unsynced data does not, a torn or corrupt copy falls back"
+# rootport.sh reads the serial logs, to see where the disk was found.
+if [[ -n ${PERSIST_LOG:-} ]]; then cp "$tmp/all.log" "$PERSIST_LOG"; fi

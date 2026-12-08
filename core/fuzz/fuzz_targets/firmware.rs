@@ -99,7 +99,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Each device number's part of any window.
     let (mem, len) = (i.u64() % (PCI_LIMIT + 1), [0u64, 1, 31, 32, 33, 0x1000, 0x2000_0000][i.below(7)] + i.u8() as u64);
-    let h = PciHost { ecam: 0, mem, mem_end: mem + len, msi: None, its: None, its_ids: 0 };
+    let h = PciHost { ecam: 0, mem, mem_end: mem + len, msi: None, its: None, its_ids: 0, buses: 1 };
     let mut last = 0;
     for s in 0..32u8 {
         let (lo, hi) = h.slot_window(s);

@@ -70,20 +70,33 @@ fn el0(attrs: u64) -> (bool, bool, bool) {
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
 
-    // plan_units: units handed out in order, each size 1..=MAX_UNITS, all within `limit`.
-    let limit = i.below(mmu::TOTAL_UNITS as usize + 1) as u64;
+    // plan_units: units handed out in order, each size 1..=MAX_UNITS, each
+    // process in the first of `runs` (from where the one before it ended)
+    // that holds it whole.
+    let runs: Vec<(u64, u64)> = (0..i.below(4))
+        .map(|_| {
+            let a = i.below(mmu::TOTAL_UNITS as usize + 1) as u64;
+            let b = i.below(mmu::TOTAL_UNITS as usize + 1) as u64;
+            (a.min(b), a.max(b))
+        })
+        .collect();
     let sizes: Vec<u64> = (0..i.below(6)).map(|_| [0, 1, 2, mmu::MAX_UNITS, mmu::MAX_UNITS + 1, i.u64()][i.below(6)]).collect();
     let mut next = 0u64;
     let mut want = Some(Vec::new());
     for &n in &sizes {
-        if !(1..=mmu::MAX_UNITS).contains(&n) || next + n > limit {
-            want = None;
-            break;
+        let at = (1..=mmu::MAX_UNITS).contains(&n).then(|| runs.iter().map(|&(lo, hi)| (lo.max(next), hi)).find(|&(lo, hi)| lo + n <= hi)).flatten();
+        match at {
+            Some((lo, _)) => {
+                want.as_mut().unwrap().push(lo);
+                next = lo + n;
+            }
+            None => {
+                want = None;
+                break;
+            }
         }
-        want.as_mut().unwrap().push(next);
-        next += n;
     }
-    assert_eq!(mmu::plan_units(&sizes, limit), want, "plan_units({sizes:?}, {limit})");
+    assert_eq!(mmu::plan_units(&sizes, &runs), want, "plan_units({sizes:?}, {runs:?})");
 
     // A process of `n` units somewhere among the machine's.
     let n = 1 + i.below(mmu::MAX_UNITS as usize) as u64;
@@ -112,6 +125,7 @@ fuzz_target!(|data: &[u8]| {
     let l3_addr = mmu::CORE_START + (i.u16() as u64 % 0x4000) * 4096;
     let (l1, l2) = mmu::build(l2_addr, l3_addr, n);
     assert_eq!((l1.len(), l2.len()), (4, 512));
+    let l3 = pm.l3_entries();
 
     let end = pm.window_end();
     assert_eq!(end, mmu::APP_START + n * mmu::APP_SIZE);
@@ -131,7 +145,7 @@ fuzz_target!(|data: &[u8]| {
         });
     }
     for va in vas {
-        let got = walk(mmu::TCR_EL1, &l1, &l2, l2_addr, &pm.l3, l3_addr, va);
+        let got = walk(mmu::TCR_EL1, &l1, &l2, l2_addr, &l3, l3_addr, va);
         if va >= mmu::APP_START && va < end {
             // The window: page (va - APP_START) / 4 KiB of the process's own units.
             let pg = (va - mmu::APP_START) / 4096;

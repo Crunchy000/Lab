@@ -147,7 +147,7 @@ pub fn may_build(l2_addr: u64, pbs: &Vec<u64>) -> (r: bool)
         decreases pbs@.len() - u,
     {
         let pb = pbs[u];
-        if pb & 0x3ff_ffff != 0 || pb < crate::mmu::CORE_END || pb > 0x1_0000_0000 - APP_SIZE {
+        if pb & 0x3ff_ffff != 0 || pb < crate::mmu::CORE_END || pb > crate::mmu::PA_LIMIT - APP_SIZE {
             proof {
                 assert(!crate::mmu::region_ok(pbs@[u as int]));
             }
@@ -224,12 +224,12 @@ proof fn lemma_block(pb: u64, b: u64, low: u64)
             b < 32,
     ;
     assert(base == pb + b * 0x20_0000);
-    // pb is 64 MiB aligned and below 4 GiB, b * 2 MiB below 64 MiB: the sum
-    // is 2 MiB aligned and below 2^48.
-    assert(base & 0x1f_ffff == 0 && base < 0x1_0000_0000) by (bit_vector)
+    // pb is 64 MiB aligned and below 2^40, b * 2 MiB below 64 MiB: the sum
+    // is 2 MiB aligned and below 2^40.
+    assert(base & 0x1f_ffff == 0 && base < 0x100_0000_0000) by (bit_vector)
         requires
             pb & 0x3ff_ffff == 0,
-            pb + 0x0400_0000 <= 0x1_0000_0000,
+            pb + 0x0400_0000 <= 0x100_0000_0000,
             b < 32,
             base == pb + b * 0x20_0000,
     ;
@@ -240,7 +240,7 @@ proof fn lemma_block(pb: u64, b: u64, low: u64)
     assert(((base | S2_BLOCK) & OA2) | low == base + low) by (bit_vector)
         requires
             base & 0x1f_ffff == 0,
-            base < 0x1_0000_0000,
+            base < 0x100_0000_0000,
             low < 0x20_0000,
     ;
 }

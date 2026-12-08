@@ -235,8 +235,9 @@ fn check_pages(k: usize, full: bool) -> Result<(), String> {
 }
 
 fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<(), String> {
-    if d != pm.l3[i] {
-        return Err(alloc::format!("process {k}: installed descriptor for page {i} is {d:#x}, page map says {:#x}", pm.l3[i]));
+    let want = pm.pte_at(i as u64);
+    if d != want {
+        return Err(alloc::format!("process {k}: installed descriptor for page {i} is {d:#x}, page map says {want:#x}"));
     }
     let p = pm.perm[i];
     if d & 1 == 0 {

@@ -66,9 +66,17 @@ pub const APP_SIZE: u64 = 0x0400_0000;
 /// The most units one process may have: its window then fills the rest of
 /// the 1 GiB at 0x4000_0000 (896 MiB).
 pub const MAX_UNITS: u64 = 14;
-/// The most units in the machine: every 64 MiB from `APP_PHYS0` up to the
-/// 4 GiB the tables can address (2.875 GiB).
-pub const TOTAL_UNITS: u64 = 46;
+/// The physical addresses a unit may be at: below 2^40, the physical
+/// address size `TCR_EL1` (and the stage-2 `VTCR`) set. Units are reached
+/// only through level-3 page descriptors, whose output address holds any
+/// such address, so a unit may be above the 4 GiB of *virtual* addresses
+/// the tables translate: RAM above 4 GiB (QEMU `-m` over 3G, an 8 GB
+/// Raspberry Pi 5, a Graviton instance) is process memory like the rest.
+pub const PA_LIMIT: u64 = 0x100_0000_0000;
+/// The most units in the machine: every 64 MiB from `APP_PHYS0` up to
+/// `PA_LIMIT` (about 1 TiB). Which of them are RAM the firmware says
+/// (`plan_units` is given the runs of them that are).
+pub const TOTAL_UNITS: u64 = 16366;
 pub const MAX_PROCS: u64 = 16;
 
 /// 4 KiB pages per unit, and the bytes of level-3 tables that hold them
@@ -78,11 +86,11 @@ pub const UNIT_L3_TABLES: u64 = 32;
 pub const UNIT_L3_BYTES: u64 = 0x2_0000;
 
 /// `pb` is a legal physical base for a unit: 64 MiB aligned, above the
-/// core's memory, and inside the 4 GiB the tables can address.
+/// core's memory, and below `PA_LIMIT`.
 pub open spec fn region_ok(pb: u64) -> bool {
     &&& pb & 0x3ff_ffff == 0
     &&& CORE_END <= pb
-    &&& pb + APP_SIZE <= 0x1_0000_0000
+    &&& pb + APP_SIZE <= PA_LIMIT
 }
 
 /// Every unit of a process is legal, and it has 1 to `MAX_UNITS` of them.
@@ -509,12 +517,14 @@ pub fn build(l2_addr: u64, l3_addr: u64, n: u64) -> (r: (Vec<u64>, Vec<u64>))
 
 // ------------------------------------------------------------- page map --
 
-/// The app window of one process, page by page, with the level-3
-/// descriptors that say the same thing, and the units behind it.
+/// The app window of one process, page by page, and the units behind it.
+/// The level-3 descriptors that say the same thing are not kept: each is
+/// computed from the page's permission when it is installed (`pte_at`), so
+/// a process's metadata in the core's heap is one byte per 4 KiB page
+/// (16 KiB per unit) beside the installed tables themselves.
 pub struct PageMap {
     pub pbs: Vec<u64>,
     pub perm: Vec<u8>,
-    pub l3: Vec<u64>,
 }
 
 /// May an access that needs `write` touch a page with permission `p`?
@@ -531,9 +541,13 @@ impl PageMap {
     pub open spec fn wf(self) -> bool {
         &&& units_ok(self.pbs@)
         &&& self.perm@.len() == self.pbs@.len() * UNIT_PAGES
-        &&& self.l3@.len() == self.pbs@.len() * UNIT_PAGES
         &&& forall|i: int| 0 <= i < self.perm@.len() ==> #[trigger] self.perm@[i] <= P_RX
-        &&& forall|i: int| 0 <= i < self.l3@.len() ==> #[trigger] self.l3@[i] == pte(self.pbs@, i as u64, self.perm@[i])
+    }
+
+    /// The level-3 descriptors the map stands for: page `i`'s is
+    /// `pte(pbs, i, perm[i])`. What the core installs (`pte_at`).
+    pub open spec fn l3(self) -> Seq<u64> {
+        Seq::new(self.perm@.len(), |i: int| pte(self.pbs@, i as u64, self.perm@[i]))
     }
 
     /// Pages in the window.
@@ -553,23 +567,19 @@ impl PageMap {
     {
         let total = pbs.len() as u64 * UNIT_PAGES;
         let mut perm: Vec<u8> = Vec::new();
-        let mut l3: Vec<u64> = Vec::new();
         let mut i: u64 = 0;
         while i < total
             invariant
                 i <= total,
                 total == pbs@.len() * UNIT_PAGES,
                 perm@.len() == i,
-                l3@.len() == i,
                 forall|k: int| 0 <= k < i ==> #[trigger] perm@[k] == P_NONE,
-                forall|k: int| 0 <= k < i ==> #[trigger] l3@[k] == pte(pbs@, k as u64, perm@[k]),
             decreases total - i,
         {
             perm.push(P_NONE);
-            l3.push(0);
             i = i + 1;
         }
-        PageMap { pbs, perm, l3 }
+        PageMap { pbs, perm }
     }
 
     /// Pages in the window.
@@ -616,9 +626,46 @@ impl PageMap {
         }
     }
 
+    /// The level-3 descriptor of page `i`, for the installed table.
+    pub fn pte_at(&self, i: u64) -> (r: u64)
+        requires
+            self.wf(),
+            i < self.pages(),
+        ensures
+            r == self.l3()[i as int],
+    {
+        PageMap::pte_of(&self.pbs, i, self.perm[i as usize])
+    }
+
+    /// Every level-3 descriptor (`l3`), in a vector: for tests and the
+    /// fuzz build's checks, which compare it with the installed tables.
+    pub fn l3_entries(&self) -> (r: Vec<u64>)
+        requires
+            self.wf(),
+        ensures
+            r@ == self.l3(),
+    {
+        let n = self.n_pages();
+        let mut v: Vec<u64> = Vec::new();
+        let mut i: u64 = 0;
+        while i < n
+            invariant
+                self.wf(),
+                n == self.pages(),
+                i <= n,
+                v@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] v@[k] == self.l3()[k],
+            decreases n - i,
+        {
+            v.push(self.pte_at(i));
+            i = i + 1;
+        }
+        v
+    }
+
     /// Give pages `[lo, hi)` permission `p` (`P_NONE` unmaps them); every
-    /// other page is unchanged. The caller copies `l3[lo..hi]` to the
-    /// installed table and invalidates the TLB for those pages.
+    /// other page is unchanged. The caller installs `pte_at(i)` for each of
+    /// `[lo, hi)` and invalidates the TLB for those pages.
     pub fn set(&mut self, lo: u64, hi: u64, p: u8)
         requires
             old(self).wf(),
@@ -641,9 +688,7 @@ impl PageMap {
                 forall|k: int| 0 <= k < old(self).pages() && !(lo <= k < i) ==> #[trigger] self.perm@[k] == old(self).perm@[k],
             decreases hi - i,
         {
-            let e = PageMap::pte_of(&self.pbs, i, p);
             self.perm.set(i as usize, p);
-            self.l3.set(i as usize, e);
             i = i + 1;
         }
     }
@@ -975,14 +1020,14 @@ proof fn lemma_pte(pbs: Seq<u64>, va: u64, p: u8)
     let l = i & 0x3fffu64;
     let a = pb | (l << 12u64);
     assert(page_pa(pbs, i) == a);
-    assert(a & 0xfff == 0 && a < 0x1_0000_0000u64 && a | (va & 0xfffu64) == (pb | (va & 0x3ff_ffffu64))
+    assert(a & 0xfff == 0 && a < 0x100_0000_0000u64 && a | (va & 0xfffu64) == (pb | (va & 0x3ff_ffffu64))
         && pb <= (pb | (va & 0x3ff_ffffu64)) && (pb | (va & 0x3ff_ffffu64)) < pb + 0x0400_0000u64)
         by (bit_vector)
         requires
             a == pb | (l << 12u64),
             l == (va >> 12u64) & 0x3fffu64,
             pb & 0x3ff_ffff == 0,
-            pb + 0x0400_0000u64 <= 0x1_0000_0000u64,
+            pb + 0x0400_0000u64 <= 0x100_0000_0000u64,
     ;
     assert(0u64 & 1 == 0) by (bit_vector);
     assert((a | PG_R) & 1 == 1 && (a | PG_R) & 3 == 3 && (a | PG_R) & 0x0000_ffff_ffff_f000u64 == a
@@ -990,21 +1035,21 @@ proof fn lemma_pte(pbs: Seq<u64>, va: u64, p: u8)
         && (a | PG_R) & 0x80 == 0x80 && (a | PG_R) & 0x0040_0000_0000_0000 != 0) by (bit_vector)
         requires
             a & 0xfff == 0,
-            a < 0x1_0000_0000u64,
+            a < 0x100_0000_0000u64,
     ;
     assert((a | PG_RW) & 1 == 1 && (a | PG_RW) & 3 == 3 && (a | PG_RW) & 0x0000_ffff_ffff_f000u64 == a
         && (a | PG_RW) & 0x40 == 0x40 && (a | PG_RW) & 0x1c != 0 && (a | PG_RW) & 0x0020_0000_0000_0000 != 0
         && (a | PG_RW) & 0x80 == 0 && (a | PG_RW) & 0x0040_0000_0000_0000 != 0) by (bit_vector)
         requires
             a & 0xfff == 0,
-            a < 0x1_0000_0000u64,
+            a < 0x100_0000_0000u64,
     ;
     assert((a | PG_RX) & 1 == 1 && (a | PG_RX) & 3 == 3 && (a | PG_RX) & 0x0000_ffff_ffff_f000u64 == a
         && (a | PG_RX) & 0x40 == 0x40 && (a | PG_RX) & 0x1c != 0 && (a | PG_RX) & 0x0020_0000_0000_0000 != 0
         && (a | PG_RX) & 0x80 == 0x80 && (a | PG_RX) & 0x0040_0000_0000_0000 == 0) by (bit_vector)
         requires
             a & 0xfff == 0,
-            a < 0x1_0000_0000u64,
+            a < 0x100_0000_0000u64,
     ;
 }
 
@@ -1210,20 +1255,30 @@ pub proof fn lemma_ranges_apart(a: Seq<u64>, fa: nat, b: Seq<u64>, fb: nat)
     }
 }
 
+/// Units `[f, f + n)` lie inside one of `runs`, the runs of the machine's
+/// units that are RAM the core may use (`[lo, hi)` each).
+pub open spec fn in_runs(runs: Seq<(u64, u64)>, f: u64, n: u64) -> bool {
+    exists|j: int| 0 <= j < runs.len() && (#[trigger] runs[j]).0 <= f && f + n <= runs[j].1
+}
+
 /// The machine's units, handed out in order: process `k` of `sizes` gets
-/// `sizes[k]` units starting at `r[k]`. `None` if a size is outside
-/// `1..=MAX_UNITS` or they do not all fit in `limit` (at most `TOTAL_UNITS`,
-/// the units the machine's RAM holds). Proven: every range fits and no two
-/// overlap, so with `unit_bases` and `lemma_ranges_apart` no two processes
-/// share a unit.
-pub fn plan_units(sizes: &Vec<u64>, limit: u64) -> (r: Option<Vec<u64>>)
+/// `sizes[k]` units starting at `r[k]`, all inside one of `runs` (the
+/// runs of units that are RAM, from the firmware: RAM need not be one
+/// range, as on a Graviton instance, whose PCI window is between its RAM
+/// below and above 4 GiB). Each process goes in the first run, from where
+/// the one before it ended, that holds it whole. `None` if a size is
+/// outside `1..=MAX_UNITS` or a process fits in no run. Proven: every
+/// range is inside a run and no two overlap, so with `unit_bases` and
+/// `lemma_ranges_apart` no two processes share a unit.
+pub fn plan_units(sizes: &Vec<u64>, runs: &Vec<(u64, u64)>) -> (r: Option<Vec<u64>>)
     requires
-        limit <= TOTAL_UNITS,
+        forall|j: int| 0 <= j < runs@.len() ==> (#[trigger] runs@[j]).1 <= TOTAL_UNITS,
     ensures
         r matches Some(f) ==> {
             &&& f@.len() == sizes@.len()
             &&& forall|k: int| 0 <= k < f@.len() ==> 1 <= #[trigger] sizes@[k] <= MAX_UNITS
-            &&& forall|k: int| 0 <= k < f@.len() ==> #[trigger] f@[k] + sizes@[k] <= limit
+            &&& forall|k: int| 0 <= k < f@.len() ==> #[trigger] f@[k] + sizes@[k] <= TOTAL_UNITS
+            &&& forall|k: int| 0 <= k < f@.len() ==> in_runs(runs@, #[trigger] f@[k], sizes@[k])
             &&& forall|k: int, m: int| 0 <= k < m < f@.len() ==> #[trigger] f@[k] + sizes@[k] <= #[trigger] f@[m]
         },
 {
@@ -1234,18 +1289,51 @@ pub fn plan_units(sizes: &Vec<u64>, limit: u64) -> (r: Option<Vec<u64>>)
         invariant
             k <= sizes@.len(),
             f@.len() == k,
-            next <= limit <= TOTAL_UNITS,
+            next <= TOTAL_UNITS,
+            forall|j: int| 0 <= j < runs@.len() ==> (#[trigger] runs@[j]).1 <= TOTAL_UNITS,
             forall|i: int| 0 <= i < k ==> 1 <= #[trigger] sizes@[i] <= MAX_UNITS,
             forall|i: int| 0 <= i < k ==> #[trigger] f@[i] + sizes@[i] <= next,
+            forall|i: int| 0 <= i < k ==> in_runs(runs@, #[trigger] f@[i], sizes@[i]),
             forall|i: int, m: int| 0 <= i < m < k ==> #[trigger] f@[i] + sizes@[i] <= #[trigger] f@[m],
         decreases sizes@.len() - k,
     {
         let n = sizes[k];
-        if n < 1 || n > MAX_UNITS || n > limit - next {
+        if n < 1 || n > MAX_UNITS {
             return None;
         }
-        f.push(next);
-        next = next + n;
+        let mut found: Option<u64> = None;
+        let mut j: usize = 0;
+        while j < runs.len()
+            invariant
+                j <= runs@.len(),
+                next <= TOTAL_UNITS,
+                1 <= n <= MAX_UNITS,
+                forall|i: int| 0 <= i < runs@.len() ==> (#[trigger] runs@[i]).1 <= TOTAL_UNITS,
+                found matches Some(lo) ==> next <= lo && lo + n <= TOTAL_UNITS && in_runs(runs@, lo, n),
+            decreases runs@.len() - j,
+        {
+            if found.is_none() {
+                let (rlo, rhi) = runs[j];
+                let lo = if rlo > next { rlo } else { next };
+                if lo <= rhi && n <= rhi - lo {
+                    proof {
+                        assert(runs@[j as int].0 <= lo && lo + n <= runs@[j as int].1);
+                    }
+                    found = Some(lo);
+                }
+            }
+            j = j + 1;
+        }
+        match found {
+            None => return None,
+            Some(lo) => {
+                f.push(lo);
+                next = lo + n;
+            },
+        }
+        proof {
+            assert(f@[k as int] == found->Some_0);
+        }
         k = k + 1;
     }
     Some(f)
@@ -1258,8 +1346,8 @@ proof fn lemma_same_unit(p: u64, q: u64, pa: u64)
         q & 0x3ff_ffff == 0,
         p <= pa < p + APP_SIZE,
         q <= pa < q + APP_SIZE,
-        p + APP_SIZE <= 0x1_0000_0000,
-        q + APP_SIZE <= 0x1_0000_0000,
+        p + APP_SIZE <= PA_LIMIT,
+        q + APP_SIZE <= PA_LIMIT,
     ensures
         p == q,
 {
@@ -1269,8 +1357,8 @@ proof fn lemma_same_unit(p: u64, q: u64, pa: u64)
             q & 0x3ff_ffff == 0,
             p <= pa && pa < p + 0x0400_0000u64,
             q <= pa && pa < q + 0x0400_0000u64,
-            p + 0x0400_0000u64 <= 0x1_0000_0000u64,
-            q + 0x0400_0000u64 <= 0x1_0000_0000u64,
+            p + 0x0400_0000u64 <= 0x100_0000_0000u64,
+            q + 0x0400_0000u64 <= 0x100_0000_0000u64,
     ;
 }
 

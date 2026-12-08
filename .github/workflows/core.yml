@@ -269,9 +269,10 @@ jobs:
     # through the GICv2m frame. The web app attacked at EL0 (one attack
     # writes the card's PCI command register), and the tokio server on four
     # cores, where an idle core must be woken by the receive queue's vector.
-    # Then the disk as an NVMe controller (nvme.sh).
+    # Then the disk as an NVMe controller (nvme.sh); the devices behind
+    # PCIe root ports (rootport.sh); RAM above 4 GiB (bigmem.sh).
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: core
@@ -285,6 +286,10 @@ jobs:
         run: QEMU_SMP=4 guest/web.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
+      - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks
+        run: guest/rootport.sh
+      - name: RAM above 4 GiB is process memory - 8 processes of 896 MiB on 8 GiB
+        run: guest/bigmem.sh
 
   mmio:
     needs: changes

@@ -97,6 +97,18 @@ fn regs(val: &[u8], mut f: impl FnMut(u64, u64)) {
     }
 }
 
+/// Each RAM range `/memory` names (every `memory` or `memory@...` node
+/// under the root, every (address, size) of its `reg`), in tree order.
+/// A Pi 5 of 8 GB has three: 0..0x3fc0_0000, 0x4000_0000..4 GiB and
+/// 4..8 GiB. `None` if the tree is malformed.
+pub fn memory(fdt: &[u8], mut f: impl FnMut(u64, u64)) -> Option<()> {
+    walk(fdt, |path, prop, val| {
+        if path.len() == 1 && path.first().is_some_and(|n| is_node(n, b"memory")) && prop == b"reg" {
+            regs(val, |a, s| f(a, s));
+        }
+    })
+}
+
 /// The end of the RAM range, among `/memory`'s, that holds `at`: the core's
 /// own memory and its processes' units must lie in one range from there.
 /// `None` if no range holds it, or there is no tree.
@@ -171,6 +183,19 @@ pub fn initrd(fdt: &[u8]) -> Option<(u64, u64)> {
         }
     })?;
     Some((start?, end?))
+}
+
+/// How many cores the tree lists: the `cpu` and `cpu@...` nodes under
+/// `/cpus` (each has a `device_type` of "cpu"). 0 if none, or the tree
+/// is malformed.
+pub fn cpus(fdt: &[u8]) -> usize {
+    let mut n = 0usize;
+    let ok = walk(fdt, |path, prop, val| {
+        if path.len() == 2 && path.first() == Some(&&b"cpus"[..]) && path.get(1).is_some_and(|c| is_node(c, b"cpu")) && prop == b"device_type" && val.starts_with(b"cpu") {
+            n = n.saturating_add(1);
+        }
+    });
+    if ok.is_some() { n } else { 0 }
 }
 
 /// Does the root say this is one of `model`'s (its `compatible` list

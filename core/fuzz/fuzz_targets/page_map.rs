@@ -30,9 +30,10 @@ fuzz_target!(|data: &[u8]| {
         pm.set(lo as u64, hi as u64, p);
         model[lo..hi].fill(p);
     }
+    let l3 = pm.l3_entries();
     for (j, &want) in model.iter().enumerate() {
         assert_eq!(pm.get(j as u64), want);
-        let d = pm.l3[j];
+        let d = l3[j];
         if want == mmu::P_NONE {
             assert_eq!(d & 1, 0, "page {j} unmapped in the model but valid");
             continue;

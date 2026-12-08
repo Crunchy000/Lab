@@ -630,7 +630,7 @@ fn lpi_init(lpi: usize) {
     if COLL_MAPPED.load(Ordering::SeqCst) & 1 == 0 {
         return;
     }
-    let slot = (hw::its_event(lpi as u32).map_or(0, |(rid, _)| rid) >> 3) as usize % 32;
+    let slot = hw::its_slot(lpi as u32).map_or(0, |s| s as usize) % 32;
     if DEV_MAPPED.fetch_or(1 << slot, Ordering::SeqCst) & 1 << slot == 0 {
         let itt = ITT.at(slot.wrapping_mul(ITT_LEN)) as u64 & 0xf_ffff_ffff_ff00;
         cmd([0x08 | dev << 32, EVENT_BITS - 1, 1 << 63 | itt, 0]); // MAPD

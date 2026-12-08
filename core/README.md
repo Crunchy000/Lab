@@ -1097,12 +1097,24 @@ Each process has as much memory as it asks for, in units of 64 MiB, up to
   (the smallest wins, as for the other tenant caps) caps the sum of its
   processes' memory. A tenant over it stops the boot, saying what it asks
   for; memory is never overcommitted.
-* **The machine.** The core reads the RAM size from the device tree QEMU
-  gives it, and lays the units out in order with the verified
-  `mmu::plan_units`. Asking for more than the RAM holds (past the core's
-  128 MiB) stops the boot and says what `-m` would fit. At most 2.875 GiB of
-  units in all (46), the 4 GiB the page tables address. The core's image
-  moved to `0x4010_0000` so the device tree fits below it.
+* **The machine.** The core reads the RAM from the device tree (every
+  `/memory` range, merged where they touch) or the UEFI memory map (its
+  usable memory), leaves out what firmware keeps, and hands every whole
+  64 MiB unit of the rest to processes, in order, with the verified
+  `mmu::plan_units`: each process inside one run of RAM, no two sharing a
+  unit. RAM above 4 GiB is process memory like the rest: a unit is reached
+  only through its process's level-3 page descriptors, whose output address
+  holds any physical address below 2^40 (`mmu::PA_LIMIT`), so only the
+  4 GiB of *virtual* addresses is fixed (`guest/bigmem.sh`: eight
+  processes of 896 MiB on 8 GiB, five of them above 4 GiB;
+  `guest/uefi-memory.sh`: through edk2, whose map has holes). The boot
+  says what it found (`ok    resources: RAM ... MiB`). Asking for more
+  than the RAM holds stops the boot and says what `-m` would fit. A
+  process's page map keeps one byte per 4 KiB page (the descriptors are
+  computed as they are installed), so the core's 64 MiB heap holds the
+  page tables of about 12 GiB of process memory beside everything else;
+  16 processes of 896 MiB (14 GiB) is the most the layout allows. The
+  core's image moved to `0x4010_0000` so the device tree fits below it.
 * **Inside a larger process.** The program, brk heap and stack stay in the
   first unit, where they always were; the mmap area goes on from
   `0x4c00_0000` to the end of the window (the verified `vmem::Mm` takes the
