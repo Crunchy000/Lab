@@ -280,8 +280,9 @@ pub mod conlog {
     }
 }
 
-/// What `exit` calls first on a Pi 5 (`sd.rs` sets it: the log to the SD
-/// card), as a `fn(u64)` address; 0 for none.
+/// What `exit` calls on a Pi 5 once it has printed `=== exit <code>`
+/// (`core.rs` sets it: the log into RAM, `ramlog_glue`), as a `fn(u64)`
+/// address; 0 for none.
 #[cfg(feature = "pi5")]
 static EXIT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -370,7 +371,8 @@ fn psci_exit_wanted() -> bool {
 
 /// Stop the machine with `code` as QEMU's exit status.
 ///
-/// On a Pi 5: the `=== exit <code>` line below, then PSCI SYSTEM_RESET.
+/// On a Pi 5: the `=== exit <code>` line below, the exit hook (the console
+/// log, that line included, into RAM for Linux), then PSCI SYSTEM_RESET.
 ///
 /// Under QEMU's emulation (TCG) with `-semihosting-config enable=on`: Arm
 /// semihosting SYS_EXIT. Under KVM there is no semihosting (the `hlt` is an
@@ -379,15 +381,6 @@ fn psci_exit_wanted() -> bool {
 /// then powers off with PSCI SYSTEM_OFF; the wrapper turns that line back
 /// into the status.
 pub fn exit(code: u64) -> ! {
-    #[cfg(feature = "pi5")]
-    {
-        let f = EXIT_HOOK.swap(0, core::sync::atomic::Ordering::AcqRel);
-        if f != 0 {
-            // SAFETY: only `set_exit_hook` stores here, a `fn(u64)`.
-            let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(f) };
-            f(code);
-        }
-    }
     if psci_exit_wanted() {
         // No allocation (this may be the way out of an allocation failure),
         // and no panic site: the digits least significant first.
@@ -410,6 +403,17 @@ pub fn exit(code: u64) -> ! {
             putc(d);
         }
         putc(b'\n');
+        // On a Pi 5: the log into RAM for Linux (`ramlog_glue`), now that it
+        // ends with the `=== exit` line `pi5/check.sh` looks for.
+        #[cfg(feature = "pi5")]
+        {
+            let f = EXIT_HOOK.swap(0, core::sync::atomic::Ordering::AcqRel);
+            if f != 0 {
+                // SAFETY: only `set_exit_hook` stores here, a `fn(u64)`.
+                let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(f) };
+                f(code);
+            }
+        }
         // PL011: wait until the last byte has left the FIFO (FR.BUSY).
         unsafe { while crate::hw::mmio::r32(UART + 0x18) & (1 << 3) != 0 {} }
         if cfg!(feature = "pi5") {
