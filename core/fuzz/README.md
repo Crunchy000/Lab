@@ -48,6 +48,7 @@ target can check where the core reached, and the physical memory
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
 | `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
 | `sdlog` | `sdlog.rs` | the Pi 5's SD-card log gate: `parse` (unverified) against a reader of `sdlog=BASE,COUNT,RUN` written here; a region arms only on this run's header and stays armed, and gives a sector only when armed and inside it; `header`'s layout |
+| `uring` | `uring.rs` | the UDP rings against the ring protocol, with the process honest or writing any indices: `Ring::new` exactly the legal sizes and bases; a submission only when one is waiting, from the core's own head; a completion slot only with room, never one the process has not consumed; every address inside its half of the area; `parse_sqe`, `build_cqe` |
 
 ## Coverage
 
