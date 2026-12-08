@@ -339,7 +339,7 @@ pub fn clear(irq: usize) {
 }
 
 /// Send SGI `sgi` to each core in `cores` (bit c: core c).
-pub fn sgi(cores: u32, sgi: usize) {
+pub fn sgi(cores: u64, sgi: usize) {
     if !is_v3() {
         let mut list = 0u32;
         for c in 0..arch::MAX_CORES {
@@ -355,15 +355,31 @@ pub fn sgi(cores: u32, sgi: usize) {
             continue;
         }
         let aff = AFF.get(c).map_or(0, |a| a.load(Ordering::Relaxed));
-        // ICC_SGI1R_EL1: Aff3 [55:48], Aff2 [39:32], INTID [27:24], Aff1
-        // [23:16], the target list [15:0] (one bit per Aff0, below 16).
+        // ICC_SGI1R_EL1: Aff3 [55:48], RS [47:44], Aff2 [39:32], INTID
+        // [27:24], Aff1 [23:16], the target list [15:0]: one bit per Aff0 of
+        // the sixteen RS selects. RS above 0 only if the CPU interface has
+        // range selector support (ICC_CTLR_EL1.RSS), as one with more than
+        // sixteen cores numbered by Aff0 alone has.
         let (a0, a1, a2, a3) = (aff & 0xff, aff >> 8 & 0xff, aff >> 16 & 0xff, aff >> 32 & 0xff);
-        if a0 >= 16 {
+        if a0 >= 16 && !rss() {
             continue;
         }
-        let v = a3 << 48 | a2 << 32 | ((sgi & 0xf) as u64) << 24 | a1 << 16 | 1 << a0;
+        let v = a3 << 48 | (a0 >> 4) << 44 | a2 << 32 | ((sgi & 0xf) as u64) << 24 | a1 << 16 | 1 << (a0 & 0xf);
         unsafe { core::arch::asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) v) };
     }
+}
+
+/// ICC_CTLR_EL1.RSS: SGIs reach cores with Aff0 of 16 and more.
+fn rss() -> bool {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, S3_0_C12_C12_4", out(reg) v, options(nomem, nostack)) };
+    v >> 18 & 1 != 0
+}
+
+/// How many cores the controller can send SGIs to: 8 CPU interfaces on a
+/// GICv2, `arch::MAX_CORES` on a GICv3.
+pub fn max_cores() -> usize {
+    if is_v3() { arch::MAX_CORES } else { 8 }
 }
 
 /// Send SGI `sgi` to every core but this one.

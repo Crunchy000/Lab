@@ -7,11 +7,12 @@ _secondary:
     // touching any memory, with the same MAIR/TCR/SCTLR settings as core 0.
     mov     x19, x0
     bl      el2_setup            // as core 0 (asm/el2.S); keeps x19
-    mrs     x20, mpidr_el1       // the core number: Aff0, or Aff1 if MT (as _start)
-    ubfx    x21, x20, #8, #8
+    mrs     x20, mpidr_el1       // the core number: Aff1 if MT, else Aff1 * 16 + Aff0
+    ubfx    x21, x20, #8, #8     // (arch::core_of, arch::mpidr_of)
     tst     x20, #(1 << 24)
     and     x20, x20, #0xff
-    csel    x20, x21, x20, ne
+    add     x22, x20, x21, lsl #4
+    csel    x20, x21, x22, ne
     msr     tpidr_el1, x20       // this core's number, for per-core state
     mov     x1, #(3 << 20)
     msr     cpacr_el1, x1
