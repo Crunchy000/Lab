@@ -596,10 +596,51 @@ fn madvise_dontneed_zeroes_writable_pages_and_other_advice_does_nothing() {
     for (addr, len) in [(a + 1, PAGE), (APP_START - PAGE, PAGE), (a, u64::MAX), (u64::MAX - PAGE + 1, PAGE), (APP_END, PAGE)] {
         assert_eq!(m.madvise(&mut s, addr, len, MADV_DONTNEED), -EINVAL, "madvise({addr:#x}, {len:#x})");
     }
-    assert_eq!(m.madvise(&mut s, MMAP_LIMIT - PAGE, 3 * PAGE, MADV_DONTNEED), 0, "pages it does not have are skipped");
     assert!(s.seen() == before);
     // The stack is the program's to wipe, as on Linux.
     s.poke(STACK_TOP - 8, 1);
+    assert_eq!(m.madvise(&mut s, STACK_BOTTOM, STACK_TOP - STACK_BOTTOM, MADV_DONTNEED), 0);
+    assert_eq!(s.peek(STACK_TOP - 8), 0);
+}
+
+/// Found by `guest/fuzz.sh` (a run on a Raspberry Pi 5 under KVM): the
+/// fuzzer asked `madvise(MADV_DONTNEED)` from a page of its own mapping for
+/// 256 MiB, past the end of its memory. The range was inside the window
+/// check (`APP_END`), the pages it did not have were skipped, and every
+/// writable page it did have was zeroed: the rest of its mmap area and its
+/// whole stack, so it crashed on a zero return address and the core
+/// restarted it again and again. Now all or nothing, as `mprotect`: ENOMEM,
+/// and not a byte changes.
+#[test]
+fn madvise_of_a_range_running_past_the_process_memory_zeroes_nothing() {
+    let (mut m, mut s) = process();
+    let victim = mmap(&mut m, &mut s, 17 * PAGE, RW);
+    assert_eq!(m.mprotect(&mut s, victim + 16 * PAGE, PAGE, 0), 0, "a guard page, still the process's");
+    let later = mmap(&mut m, &mut s, 2 * PAGE, RW);
+    for a in [victim + 5 * PAGE, victim + 15 * PAGE, later, STACK_TOP - 8, STACK_BOTTOM] {
+        s.poke(a, 0x5a);
+    }
+    let before = s.seen();
+    // The fuzzer's call: a page into its arena, 256 MiB on (past the window, inside APP_END).
+    let (addr, len) = (victim + 5 * PAGE, 0x1000_4000);
+    assert!(addr + len < APP_END && addr + len > APP_START + APP_SIZE);
+    assert_eq!(m.madvise(&mut s, addr, len, MADV_DONTNEED), -ENOMEM);
+    // A range with a hole in it: the pages after `later` are no one's.
+    assert_eq!(m.madvise(&mut s, later, 4 * PAGE, MADV_DONTNEED), -ENOMEM);
+    // From the arena through the gap below the stack to the stack itself.
+    assert_eq!(m.madvise(&mut s, victim, STACK_TOP - victim, MADV_DONTNEED), -ENOMEM);
+    // The heap's pages past the break are not the process's either.
+    assert_eq!(m.madvise(&mut s, BRK_LIMIT - PAGE, PAGE, MADV_DONTNEED), -ENOMEM);
+    for advice in MADV_HINTS {
+        assert_eq!(m.madvise(&mut s, addr, len, advice), -ENOMEM, "advice {advice}: the same answer for any advice");
+    }
+    assert!(s.seen() == before, "a refused madvise changed something");
+    assert_eq!(s.peek(STACK_TOP - 8), 0x5a, "the stack survives");
+
+    // What is the process's is still its to zero: the whole arena with its
+    // PROT_NONE guard, and the stack.
+    assert_eq!(m.madvise(&mut s, victim, 17 * PAGE, MADV_DONTNEED), 0);
+    assert_eq!([s.peek(victim + 5 * PAGE), s.peek(victim + 15 * PAGE), s.peek(later)], [0, 0, 0x5a]);
     assert_eq!(m.madvise(&mut s, STACK_BOTTOM, STACK_TOP - STACK_BOTTOM, MADV_DONTNEED), 0);
     assert_eq!(s.peek(STACK_TOP - 8), 0);
 }
@@ -905,6 +946,10 @@ impl Want {
 
     fn madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
         let Some(len) = Self::range(addr, len) else { return -EINVAL };
+        // All or nothing, as mprotect: every page its own, or ENOMEM and nothing zeroed.
+        if pages(addr, len).any(|page| !self.is_held(page) && self.mem.at(page) == P_NONE) {
+            return -ENOMEM;
+        }
         if advice == MADV_DONTNEED {
             for page in pages(addr, len) {
                 if self.mem.at(page) == P_RW {
