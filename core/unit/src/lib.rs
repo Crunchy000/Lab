@@ -78,6 +78,9 @@ pub mod policy;
 #[path = "../../src/rng.rs"]
 pub mod rng;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/sdlog.rs"]
+pub mod sdlog;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/sha256.rs"]
 pub mod sha256;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
@@ -148,6 +151,10 @@ pub mod entropy;
 #[allow(unused_imports, unused_variables, dead_code)]
 #[path = "../../guest/phy.rs"]
 pub mod phy;
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/sd.rs"]
+pub mod sd;
 #[cfg(test)]
 #[allow(unused_imports, unused_variables, dead_code)]
 #[path = "../../guest/vfs.rs"]

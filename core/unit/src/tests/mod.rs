@@ -27,6 +27,8 @@ mod pci;
 mod phy;
 mod policy;
 mod rng;
+mod sd;
+mod sdlog;
 mod slots;
 mod sys;
 mod tasks;

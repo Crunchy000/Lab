@@ -6,19 +6,20 @@
 // -------------------------------------------------------------- platform ----
 
 /// What differs between the machines, as the assembly sees it: whether
-/// this is the Pi 5 build, and where the device gigabyte is in physical
-/// memory (`mmu::DEV_PA`, which `tests/mmu_asm_proof.py` checks `BOOT_L1`
-/// against).
+/// this is the Pi 5 build, where the device gigabyte is in physical
+/// memory (`mmu::DEV_PA`), and the level-1 entry for the last gigabyte
+/// (`mmu::DEV2_BLOCK`); `tests/mmu_asm_proof.py` checks `BOOT_L1` against
+/// both.
 #[cfg(not(feature = "pi5"))]
 macro_rules! plat_asm {
     () => {
-        ".set PI5, 0\n.set DEV_PA, 0x0\n"
+        ".set PI5, 0\n.set DEV_PA, 0x0\n.set DEV2_BLOCK, 0x0\n"
     };
 }
 #[cfg(feature = "pi5")]
 macro_rules! plat_asm {
     () => {
-        ".set PI5, 1\n.set DEV_PA, 0x1040000000\n"
+        ".set PI5, 1\n.set DEV_PA, 0x1040000000\n.set DEV2_BLOCK, 0x0060001000000401\n"
     };
 }
 
@@ -226,12 +227,67 @@ pub const WHO: &str = "guest";
 pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 
 pub fn putc(b: u8) {
+    #[cfg(feature = "pi5")]
+    conlog::push(b);
     let dr = UART; // PL011 data register
     let fr = UART + 0x18; // flags: bit 5 = TX FIFO full
     unsafe {
         while crate::hw::mmio::r32(fr) & (1 << 5) != 0 {}
         crate::hw::mmio::w32(dr, b as u32);
     }
+}
+
+/// On a Pi 5, everything `putc` prints, kept for `sd.rs` to write to the SD
+/// card at exit (the newest `CAP` bytes): a run needs no serial cable.
+#[cfg(feature = "pi5")]
+pub mod conlog {
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+    pub const CAP: usize = 512 * 1024;
+    static BUF: [AtomicU8; CAP] = [const { AtomicU8::new(0) }; CAP];
+    /// Bytes ever pushed; byte `n` is at `BUF[n % CAP]`.
+    static POS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn push(b: u8) {
+        let n = POS.fetch_add(1, Ordering::Relaxed);
+        if let Some(c) = BUF.get((n % CAP as u64) as usize) {
+            c.store(b, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes kept, and how many older ones were overwritten.
+    pub fn len() -> (u64, u64) {
+        let n = POS.load(Ordering::Acquire);
+        let kept = n.min(CAP as u64);
+        (kept, n - kept)
+    }
+
+    /// Copy kept bytes from `off` (0: the oldest kept), at most `avail`,
+    /// into `out`; the rest of `out` stays as it is.
+    pub fn read(off: u64, out: &mut [u8], avail: u64) {
+        let n = POS.load(Ordering::Acquire);
+        let kept = n.min(CAP as u64);
+        let first = n - kept;
+        for (i, o) in out.iter_mut().enumerate() {
+            let k = off.saturating_add(i as u64);
+            if i as u64 >= avail || k >= kept {
+                break;
+            }
+            if let Some(c) = BUF.get((first.wrapping_add(k) % CAP as u64) as usize) {
+                *o = c.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// What `exit` calls first on a Pi 5 (`sd.rs` sets it: the log to the SD
+/// card), as a `fn(u64)` address; 0 for none.
+#[cfg(feature = "pi5")]
+static EXIT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "pi5")]
+pub fn set_exit_hook(f: fn(u64)) {
+    EXIT_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
 // -------------------------------------------------------------- watchdog ----
@@ -323,6 +379,15 @@ fn psci_exit_wanted() -> bool {
 /// then powers off with PSCI SYSTEM_OFF; the wrapper turns that line back
 /// into the status.
 pub fn exit(code: u64) -> ! {
+    #[cfg(feature = "pi5")]
+    {
+        let f = EXIT_HOOK.swap(0, core::sync::atomic::Ordering::AcqRel);
+        if f != 0 {
+            // SAFETY: only `set_exit_hook` stores here, a `fn(u64)`.
+            let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(f) };
+            f(code);
+        }
+    }
     if psci_exit_wanted() {
         // No allocation (this may be the way out of an allocation failure),
         // and no panic site: the digits least significant first.

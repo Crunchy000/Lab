@@ -140,7 +140,7 @@ MUTANTS = [
     ("mmu.rs", "device memory (virtio, GIC, UART) open to the app",
      "pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;", "pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0441;"),
     ("mmu.rs", "unused level-1 entry points at a table nobody built",
-     "    l1.push(0);\n    l1.push(0);\n", "    l1.push(0x4000_0003);\n    l1.push(0);\n"),
+     "    l1.push(0);\n    l1.push(DEV2_BLOCK);\n", "    l1.push(0x4000_0003);\n    l1.push(DEV2_BLOCK);\n"),
     ("mmu.rs", "builder's app range off by one",
      "if APP_FIRST <= j && j < last {", "if APP_FIRST <= j && j <= last {"),
     ("mmu.rs", "half of the core region left unmapped",
@@ -718,6 +718,20 @@ MUTANTS = [
      "            if segs.len() >= MAX_SEGS {\n                return Err(Bad::TooMany);\n            }\n", ""),
     ("elf.rs", "program header read past the image",
      "if p64 > n as u64 || n as u64 - p64 < PHENT_MIN as u64 {", "if p64 > n as u64 {"),
+    # ---- sdlog: the only writes the core makes to a Pi 5's SD card
+    ("sdlog.rs", "a region is armed by an earlier run's header",
+     "if read_le64(h, 16) != run {", "if read_le64(h, 16) != run && false {"),
+    ("sdlog.rs", "a region is armed without its marker's last byte",
+     "        let mut i: usize = 0;\n        while i < 16\n            invariant\n                h@.len() >= 24,\n                i <= 16,",
+     "        let mut i: usize = 0;\n        while i < 15\n            invariant\n                h@.len() >= 24,\n                i <= 16,"),
+    ("sdlog.rs", "a sector one past the region",
+     "if self.armed && i < self.count {", "if self.armed && i <= self.count {"),
+    ("sdlog.rs", "a sector of a region that is not armed",
+     "if self.armed && i < self.count {", "if i < self.count {"),
+    ("sdlog.rs", "a region of one sector, no room for a log",
+     "if count < 2 || base > u64::MAX - count {", "if count < 1 || base > u64::MAX - count {"),
+    ("sdlog.rs", "the header the core writes drops the run's low byte",
+     "h.set(16, ((run >> 0u64) & 0xff) as u8);", "h.set(16, 0);"),
 ]
 
 def run(verus, src):

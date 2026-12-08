@@ -39,6 +39,7 @@ pub mod uring;
 pub mod chunks;
 pub mod netd_msg;
 pub mod rng;
+pub mod sdlog;
 pub mod scenario;
 pub mod sys;
 pub mod udp;

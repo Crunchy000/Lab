@@ -41,7 +41,7 @@ rough order. Tick an item when it lands.
   - [ ] Bare metal on Graviton; SMMUv3 and PCI passthrough; a GPU driver VM
 - [ ] Bare metal on a Raspberry Pi 5 (`pi5/README.md`), to run the core's own MMU, cache, GIC, timer and SMP code on real silicon:
   - [x] The `pi5` build: `kernel8.img` that moves itself and the device tree into place (`guest/asm/pi5.S`, run on Unicorn by `tests/pi5_boot_test.py`), the device gigabyte at 0x10_4000_0000 (`mmu::DEV_PA`, both layouts verified), the debug UART, the GIC-400, A76 core numbering for PSCI, the watchdog, programs staged by the firmware (`pi5/mkstage.py`), booted once from Linux with tryboot (`pi5/install.sh`). Still to do: the first boot on a board
-  - [ ] Results without a console: the log to a file on the SD card (SDHCI), posted to GitHub by a service on the Pi's Linux
+  - [x] Results without a console: the core's log to a file `install.sh` sets aside on the SD card (`guest/sd.rs`, SDHCI by programmed I/O, every sector through the verified gate `sdlog::Region`, tested on a model controller and card in `unit/src/tests/sd.rs`), posted to GitHub as an issue by a service on the Pi's Linux (`pi5/report.sh`, a token only Linux holds). Still to do: the first run on a board
   - [ ] getrandom from the BCM2712's RNG200; Ethernet through RP1 (Cadence GEM over PCIe)
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 

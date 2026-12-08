@@ -11,6 +11,9 @@ initramfs core/stage.img 0x46000000
 # moves the tree there itself: guest/asm/pi5.S.)
 device_tree_address=0x40000000
 device_tree_end=0x40100000
+# The core's command line (/chosen/bootargs): where its log goes on the SD
+# card (sdlog=BASE,COUNT,RUN), written by pi5/install.sh for each run.
+cmdline=core/cmdline.txt
 # The debug UART (the 3-pin connector between the HDMI ports), 115200 8N1:
 # the firmware's own messages too, then the core's.
 enable_uart=1

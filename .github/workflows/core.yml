@@ -187,6 +187,8 @@ jobs:
         run: python3 tools/panic_audit.py guest/target/pi5/aarch64-unknown-none/release/core
       - name: kernel8.img moves itself and the device tree into place from any load address, and refuses overlaps (Unicorn)
         run: python3 tests/pi5_boot_test.py guest/target/pi5/aarch64-unknown-none/release/core
+      - name: The Pi's Linux reads the SD card log and reports passing, failing, unwritten and stale runs
+        run: python3 tests/pi5_report_test.py
       - name: The boot files (kernel8.img, stage.img, tryboot.txt) for each test
         run: |
           for t in threads hello shootdown; do pi5/build.sh "$t" "pi5/out/$t"; done
