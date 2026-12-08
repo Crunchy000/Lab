@@ -418,6 +418,10 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | HSS/LMS signatures | `lms.rs` | the same answer as a verifier written from RFC 8554 (independent SHA-256) on valid signatures broken one field or bit at a time, cut, lengthened, swapped between keys, or any bytes |
 | Signed bundles | `bundle.rs` | `admit` gives `admissible`'s answer, for the same reason, with the same manifest, on bundles signed for real around every limit |
 | SHA-256 | `sha256.rs` | the same digest as `sha2` for any message absorbed in any pieces |
+| Memory chunks | `chunks.rs` | every claim, release and lookup against a plain map over all 2^21 chunks; a chunk is wiped exactly when it changes hands and is not known clean; a refused wipe hands nothing out |
+| Core heap reserves | `heap.rs` | every allocation and free against a bump-and-count model; segments never affect one another |
+| Load and log rights | `envelope.rs` | a control process loads only into a workload of its own tenant holding a slot no one else holds, and reads only its own tenant's logs; nobody else may do either |
+| Volume layout and headers | `volume.rs` | volumes packed in order, inside the disk, never overlapping; a header decodes exactly when its magic, check and length are right; `encode` round-trips |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 

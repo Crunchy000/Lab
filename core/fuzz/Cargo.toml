@@ -173,6 +173,34 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "chunks"
+path = "fuzz_targets/chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heap"
+path = "fuzz_targets/heap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "volume"
+path = "fuzz_targets/volume.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.
