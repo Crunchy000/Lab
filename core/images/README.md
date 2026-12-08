@@ -10,7 +10,7 @@ publishes again as soon as it is merged.
 | File | What it is |
 |---|---|
 | `core-pi5.tar.gz` | The core for a **bare Raspberry Pi 5**, no Linux under it. Has `kernel8.img`, `stage.img` and `tryboot.txt` for each test, plus the scripts that install a run, read its log from RAM and check it. |
-| `core-kvm-arm64.tar.gz` | The core as a **VM under KVM or QEMU**, on a Pi 5 running Linux or any other arm64 host. Has the core for a direct kernel boot, the same test programs, and `run.sh`, which runs and checks them. Also has the EFI loader in `uefi/` for a **UEFI (edk2) boot**, as on Graviton, from the first nightly after UEFI boot (`core/uefi`) reaches `main`. |
+| `core-kvm-arm64.tar.gz` | The core as a **VM under KVM or QEMU**, on a Pi 5 running Linux or any other arm64 host. Has the core for a direct kernel boot, the same test programs, and `run.sh`, which runs and checks them. Also has the EFI loader in `uefi/` for a **UEFI (edk2) boot**, as on Graviton. |
 | `SHA256SUMS` | The checksums of both. Each bundle also has its own `SHA256SUMS` for every file in it, and a `COMMIT` file that says which commit it was built from. |
 
 Every build, pull requests included, also keeps the same files for 14 days
@@ -166,7 +166,7 @@ qemu-system-aarch64 -accel kvm -cpu host -M virt,highmem-ecam=off,gic-version=ho
   -kernel core -device loader,file=stage/threads.img,addr=0x46000000,force-raw=on
 ```
 
-* For a UEFI boot, add `-bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd` and use `-kernel uefi/core-uefi.efi`.
+* For a UEFI boot, add `-bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd`, use `-kernel uefi/core-uefi.efi`, and give it `-m 1G`: edk2 keeps its runtime memory at the top of RAM.
 * `-fw_cfg name=opt/lab/psci-exit,...` tells the core to print `=== exit N` and power off with PSCI. KVM has no semihosting, so this is how the core exits.
 * The stage image goes at 0x4600_0000. It is byte for byte the `stage.img` that a bare Pi 5 boots.
 

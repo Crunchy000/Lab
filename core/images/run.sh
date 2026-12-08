@@ -15,6 +15,8 @@
 #   KVM_SMP=N           vCPUs, default 4 (threads and shootdown want 3 or more)
 #   GIC=2|3|host        default host under KVM (a Pi 5 has a GICv2), 2 under tcg
 #   QEMU_EFI_FD=FILE    the edk2 firmware for --uefi (apt install qemu-efi-aarch64)
+#   VM_MEM=SIZE         the VM's RAM, default 256M; 1G with --uefi, since edk2
+#                       keeps its runtime memory at the top of RAM
 #   RESULTS=DIR         where the logs and the summary go, default ./results
 #   TIMEOUT=SECONDS     per test, default 600
 #
@@ -61,9 +63,11 @@ if [[ $boot == uefi ]]; then
   [[ -n $efi && -f $efi ]] || { echo "run.sh: no edk2 firmware for --uefi (apt install qemu-efi-aarch64, or QEMU_EFI_FD=...)"; exit 2; }
   fw=(-bios "$efi")
 fi
+mem="${VM_MEM:-}"
+[[ -n $mem ]] || { [[ $boot == uefi ]] && mem=1G || mem=256M; }
 
 echo "run.sh: $(cat "$here/COMMIT" 2>/dev/null | head -1)"
-echo "run.sh: $boot boot, $accel, $smp vCPU(s), gic-version=$gic, $(qemu-system-aarch64 --version | head -1)"
+echo "run.sh: $boot boot, $accel, $smp vCPU(s), $mem, gic-version=$gic, $(qemu-system-aarch64 --version | head -1)"
 : > "$results/summary"
 fail=0
 for t in "${tests[@]}"; do
@@ -75,7 +79,7 @@ for t in "${tests[@]}"; do
   # tcg), drops semihosting and asks the core to leave by PSCI SYSTEM_OFF
   # after "=== exit N", which it turns back into its exit status.
   timeout "${TIMEOUT:-600}" "$here/qemu" -M "virt,highmem-ecam=off,gic-version=$gic" -cpu cortex-a76 \
-    -m 256M -smp "$smp" -display none -nodefaults -no-reboot -serial "file:$log" "${fw[@]}" \
+    -m "$mem" -smp "$smp" -display none -nodefaults -no-reboot -serial "file:$log" "${fw[@]}" \
     -kernel "$kernel" -device "loader,file=$stage,addr=0x46000000,force-raw=on"
   rc=$?
   secs=$(( $(date +%s) - start ))
