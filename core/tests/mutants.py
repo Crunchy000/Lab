@@ -507,6 +507,10 @@ MUTANTS = [
      "if addr < self.brk_start || addr > BRK_LIMIT {", "if addr < self.brk_start {"),
     ("vmem.rs", "mremap copies whole chunks past the end of the new mapping",
      "let c = if old_len - off < COPY_CHUNK { old_len - off } else { COPY_CHUNK };", "let c = COPY_CHUNK;"),
+    ("vmem.rs", "brk maps new pages before it finds its last page read-only, and the break stays (found by fuzz/vmem.rs)",
+     "        if addr > self.brk && self.brk < old_top && s.page_perm(self.brk) != P_RW {\n            return self.brk as i64;\n        }\n", ""),
+    ("vmem.rs", "mremap moves a range of several permissions with the first page's: a guard page becomes read-write (found by fuzz/vmem.rs)",
+     "            if s.page_perm(a) != perm {\n                return -EFAULT;\n            }\n", ""),
     # ---- syscall structures (abi.rs)
     ("abi.rs", "iovec count not capped (cnt * 16 wraps)",
      "    if cnt > max {\n        return Err(EINVAL);\n    }\n", ""),
