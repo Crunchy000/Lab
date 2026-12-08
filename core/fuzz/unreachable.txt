@@ -39,3 +39,8 @@ pages.rs:400 | } | `write_piece` is inside the file, and the table has a leaf fo
 # 16384 its loop allows; the loop's own way out is there for the proof of
 # termination.
 policy.rs:402 | None | a free port, or Full, within MAX_PORTS + 1 tries
+
+# fdt.rs: `regs` steps through a property's value 16 bytes at a time and
+# stops before an offset past the value, so the offset never nears
+# usize::MAX.
+fdt.rs:95 | None => return, | `o` is at most the value's length, which is far below usize::MAX - 16

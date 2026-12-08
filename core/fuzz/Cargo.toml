@@ -133,6 +133,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fdt"
+path = "fuzz_targets/fdt.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.
