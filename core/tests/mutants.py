@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Proof sanity check: each mutant plants a real driver bug. Verus must REJECT
-every one with a verification error (not a compile error). If a mutant
+every one with a verification error (not a compile error; a false
+`by(compute_only)` step counts as a verification error). If a mutant
 verifies, the proofs are not saying what we claim.
 
 usage: python3 tests/mutants.py /path/to/verus
@@ -735,13 +736,31 @@ MUTANTS = [
      "h[at + 7] = b7;", "h[at + 7] = 0;"),
 ]
 
+def compute_only_failures(stderr):
+    """How many `assert(...) by(compute_only)` steps failed, if every error
+    Verus printed is one of those, else 0. Verus evaluates these by itself,
+    before any SMT query, and reports a false one as a plain error (not in
+    the JSON's error count), so without this a bug that such a step rejects
+    looks like a mutant that did not compile."""
+    errors = [l for l in stderr.splitlines()
+              if l.startswith("error") and not l.startswith("error: aborting due to")]
+    if errors and all(l.startswith("error: expression simplifies to") and l.endswith("which evaluates to false")
+                      for l in errors):
+        return len(errors)
+    return 0
+
+
 def run(verus, src):
     p = subprocess.run([verus, str(src / "main.rs"), "--output-json"],
                        capture_output=True, text=True)
     try:
-        return json.loads(p.stdout)["verification-results"]
+        r = json.loads(p.stdout)["verification-results"]
     except Exception:
-        return {"success": False, "errors": 0, "compile_error": p.stderr[-2000:]}
+        r = {"success": False, "errors": 0}
+    if not r.get("success") and not r.get("errors"):
+        r["errors"] = compute_only_failures(p.stderr)
+        r["compile_error"] = p.stderr[-2000:]
+    return r
 
 
 def places(root):
