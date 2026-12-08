@@ -47,6 +47,9 @@ else
   kept=$(field "$hdr" kept)
   total=$(field "$hdr" total)
   dropped=$(( total - kept ))
+  # A core from before the exit line went into the RAM log (main before
+  # 2026-12-08): the header has the same exit code.
+  grep -aq '^=== exit ' "$tmp/log" || printf '\n=== exit %s\n' "$code" >> "$tmp/log"
   if "$here/check.sh" "$test" "$tmp/log" > "$tmp/check" 2>&1; then verdict="pass"; else verdict="FAIL"; fi
   {
     echo "Exit code $code. Checks (pi5/check.sh $test):"

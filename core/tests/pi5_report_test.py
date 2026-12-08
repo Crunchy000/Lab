@@ -104,6 +104,11 @@ core: process 0 data abort; no restarts left (restarts=0, 0 made): ending the ru
 rc, out, _ = report(ram_image(44, SHOOTDOWN, 3), 44, "shootdown")
 check(out.startswith("Pi 5 bare metal: shootdown, pass (run 44)"), "shootdown ending on its fault with exit 3 passes: " + out.splitlines()[0])
 
+rc, out, _ = report(ram_image(45, SHOOTDOWN.replace("\n=== exit 3\n", ""), 3), 45, "shootdown")
+check(out.startswith("Pi 5 bare metal: shootdown, pass (run 45)"), "a log without its exit line is checked with the header's exit code: " + out.splitlines()[0])
+rc, out, _ = report(ram_image(46, HELLO_OK.replace("\n=== exit 0\n", ""), 1), 46)
+check(out.startswith("Pi 5 bare metal: hello, FAIL (run 46)"), "and a nonzero one fails: " + out.splitlines()[0])
+
 big = HELLO_OK.replace("hello from std", "x" * 200000 + "\nhello from std")
 rc, out, _ = report(ram_image(43, big, dropped=5), 43)
 check(len(out) < 65536 and "=== exit 0" in out and "lost its first 5 bytes" in out, f"a long log is cut to fit an issue ({len(out)} characters), keeping its end")
