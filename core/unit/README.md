@@ -218,7 +218,7 @@ work still to do.
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | `bundle`, `lms`, `sha256` | in `../tools/bundle` (where the signer is) |
 | `netd_msg.rs` | messages from a `netd` | `netd_msg` | yes |
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
-| `edge.rs` | where the edge proxy sends a TLS connection | none | yes |
+| `edge.rs` | where the edge proxy sends a TLS connection | `edge` | yes |
 | `volume.rs` | where each persistent volume lies on the disk | `volume` | yes |
 | `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `nvme.rs` | the NVMe driver (AWS Nitro disks) | none (also run against QEMU's NVMe controller by `../guest/nvme.sh`) | yes, against `src/device/nvme.rs` |

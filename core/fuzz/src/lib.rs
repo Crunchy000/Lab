@@ -118,6 +118,11 @@ impl<'a> Input<'a> {
         self.0 = b;
         a
     }
+    /// Up to `max - 1` bytes, the count read first.
+    pub fn some(&mut self, max: usize) -> &'a [u8] {
+        let n = self.below(max);
+        self.bytes(n)
+    }
     pub fn rest(&mut self) -> &'a [u8] {
         self.bytes(self.0.len())
     }

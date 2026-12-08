@@ -46,6 +46,7 @@ target can check where the core reached, and the physical memory
 | `heap` | `heap.rs` | each container's reserve of core heap against a bump-and-count model per segment; `seg_addr`, `seg_of` |
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
+| `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
 
 ## Coverage
 

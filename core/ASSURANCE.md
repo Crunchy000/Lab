@@ -422,6 +422,7 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | Core heap reserves | `heap.rs` | every allocation and free against a bump-and-count model; segments never affect one another |
 | Load and log rights | `envelope.rs` | a control process loads only into a workload of its own tenant holding a slot no one else holds, and reads only its own tenant's logs; nobody else may do either |
 | Volume layout and headers | `volume.rs` | volumes packed in order, inside the disk, never overlapping; a header decodes exactly when its magic, check and length are right; `encode` round-trips |
+| Edge proxy routing | `edge.rs` | the same server name, ECH fields and pool as a ClientHello parser written from RFC 8446, 6066 and 9849 and the routing rules as stated; refuses what it refuses; never decides on part of a record |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 
