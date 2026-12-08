@@ -1148,6 +1148,16 @@ mod platform {
     /// 0x10_4a00_0000, `mmu::DEV_PA`) there is nothing to probe.
     #[cfg(feature = "pi5")]
     pub const MMIO_SLOTS: u64 = 0;
+    /// The slots to probe: none on a machine that is not QEMU's (AWS
+    /// Graviton, booted through UEFI), where 0x0a00_0000 may hold nothing.
+    #[cfg(target_os = "none")]
+    pub fn mmio_slots() -> u64 {
+        if super::on_qemu() { MMIO_SLOTS } else { 0 }
+    }
+    #[cfg(not(target_os = "none"))]
+    pub fn mmio_slots() -> u64 {
+        MMIO_SLOTS
+    }
     /// Slot i's interrupt line is shared peripheral interrupt 16 + i, which
     /// the GIC numbers 48 + i (level-triggered).
     pub const IRQ_BASE: u32 = 48;
@@ -2060,7 +2070,7 @@ impl Transport {
     /// that does).
     pub fn find_mmio(bus: &mut Bus, device_id: u32, nth: usize) -> Option<Transport> {
         let mut seen = 0usize;
-        (0..platform::MMIO_SLOTS).map(|i| platform::MMIO_BASE.wrapping_add(i.wrapping_mul(0x200))).find_map(|b| {
+        (0..platform::mmio_slots()).map(|i| platform::MMIO_BASE.wrapping_add(i.wrapping_mul(0x200))).find_map(|b| {
             // magic "virt", version 2, device id
             let ok = bus.r32(b) == 0x7472_6976 && bus.r32(b + 4) == 2 && bus.r32(b + 8) == device_id;
             if !ok {
@@ -3376,17 +3386,58 @@ pub fn gic_info() -> Option<GicInfo> {
 }
 pub const PI5_GIC: GicInfo = GicInfo { v3: false, dist: 0x3fff_9000, cpu: 0x3fff_a000, cpu_len: 0x2000, its: None };
 
+/// What firmware left at the start of RAM: a device tree, or the blob of
+/// ACPI tables (and the UEFI memory map) the EFI loader leaves there.
+#[cfg(target_os = "none")]
+pub fn boot_blob() -> &'static [u8] {
+    // SAFETY: as for `platform::pci_host`.
+    unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) }
+}
+
 /// What described the machine at boot, for the console.
 #[cfg(target_os = "none")]
 pub fn firmware() -> &'static str {
-    // SAFETY: as for `platform::pci_host`.
-    let b: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
+    let b = boot_blob();
     if Acpi::from_blob(b).is_some() {
         "ACPI tables (booted through UEFI)"
     } else if be32(b, 0) == Some(0xd00d_feed) {
         "a device tree"
     } else {
         "nothing (no device tree or ACPI tables at 0x4000_0000)"
+    }
+}
+
+/// Whether the machine is QEMU's `-M virt` (`firmware_is_qemu`), worked
+/// out once: 0 not yet, 1 yes, 2 no.
+#[cfg(target_os = "none")]
+static ON_QEMU: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether this is QEMU's `-M virt`, whose fixed devices (the virtio-mmio
+/// slots, the PL031 clock, fw_cfg) the core may probe at their fixed
+/// addresses. Anywhere else (AWS Graviton) something else may be there, or
+/// nothing, and a read of nothing can stop the machine with an external
+/// abort. See `firmware_is_qemu`.
+#[cfg(target_os = "none")]
+pub fn on_qemu() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    match ON_QEMU.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let q = firmware_is_qemu(boot_blob());
+            ON_QEMU.store(if q { 1 } else { 2 }, Relaxed);
+            q
+        }
+    }
+}
+
+/// QEMU's own description of a machine: its device tree (a Pi 5's firmware
+/// also leaves one, but the Pi build never asks), or ACPI tables QEMU made
+/// (their OEM id is "BOCHS "). AWS Graviton's say "AMAZON".
+pub fn firmware_is_qemu(b: &[u8]) -> bool {
+    match Acpi::from_blob(b) {
+        Some(a) => a.oem() == Some(*b"BOCHS "),
+        None => be32(b, 0) == Some(0xd00d_feed),
     }
 }
 
@@ -3558,6 +3609,186 @@ impl<'a> Acpi<'a> {
             (node, id, span) = (to, out, span);
         }
         None
+    }
+}
+
+impl<'a> Acpi<'a> {
+    /// The OEM id (6 bytes) of the first table: who made the tables.
+    pub fn oem(&self) -> Option<[u8; 6]> {
+        self.tables.get(10..16)?.try_into().ok()
+    }
+
+    /// Call `f(signature, length, OEM table id)` for each table in the blob,
+    /// for the console at boot; `f` is told whether its checksum adds up.
+    pub fn each(&self, mut f: impl FnMut(&'a [u8], usize, &'a [u8], bool)) {
+        let mut o = 0usize;
+        while let Some(len) = rd32(self.tables, o.saturating_add(4)) {
+            let len = len as usize;
+            let Some(t) = o.checked_add(len).and_then(|e| self.tables.get(o..e)) else { return };
+            if len < 36 {
+                return;
+            }
+            let ok = t.iter().fold(0u8, |a, &x| a.wrapping_add(x)) == 0;
+            f(t.get(..4).unwrap_or(&[]), len, t.get(16..24).unwrap_or(&[]), ok);
+            match o.checked_add(len) {
+                Some(n) => o = n,
+                None => return,
+            }
+        }
+    }
+
+    /// The console the SPCR names (Microsoft's Serial Port Console
+    /// Redirection table, revision 2 and later; its interface types are
+    /// DBG2's): an Arm PL011 (3) or SBSA generic UART (0xd, 0xe), or a
+    /// 16550 (0: the full one, 1: its subset, 0x12: one described by the
+    /// address structure). Its registers must be in system memory below
+    /// `PCI_LIMIT`, where the core maps devices. An access size of 32 bits
+    /// means 32-bit registers 4 bytes apart (Linux's `mmio32`); otherwise a
+    /// 16550's are bytes, one apart (`mmio`, as on AWS Graviton: a 16550 at
+    /// 0x90a_0000). None if there is no SPCR, or it names anything else.
+    pub fn console(&self) -> Option<Uart> {
+        let t = self.table(b"SPCR")?;
+        let ty = *t.get(36)?;
+        // Generic Address Structure at 40: space id, bit width, bit
+        // offset, access size (1 byte, 2 word, 3 dword, 4 qword; 0 says
+        // nothing, and the bit width counts), address.
+        let (space, width, access, base) = (*t.get(40)?, *t.get(41)?, *t.get(43)?, rd64(t, 44)?);
+        if space != 0 || base == 0 || base.checked_add(0x1000)? > PCI_LIMIT {
+            return None;
+        }
+        let wide = match access {
+            0 => width == 32,
+            a => a == 3,
+        };
+        let kind = match ty {
+            0x3 | 0xd | 0xe => UartKind::Pl011,
+            0x0 | 0x1 | 0x12 => UartKind::Ns16550,
+            _ => return None,
+        };
+        let baud = match t.get(58).copied() {
+            Some(3) => 9600,
+            Some(4) => 19200,
+            Some(6) => 57600,
+            Some(7) => 115200,
+            _ => 0,
+        };
+        Some(Uart { kind, base, wide, baud })
+    }
+}
+
+/// A UART for the console (`Acpi::console`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uart {
+    pub kind: UartKind,
+    pub base: u64,
+    /// 32-bit registers; for a 16550, 4 bytes apart.
+    pub wide: bool,
+    /// The speed the firmware set, if it says (0: as it was left).
+    pub baud: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UartKind {
+    Pl011,
+    Ns16550,
+}
+
+// --------------------------------------------------- UEFI memory map ---
+//
+// The EFI loader also leaves the firmware's memory map, as it stood when
+// boot services ended, after the ACPI tables: the blob header's bytes
+// 12..16 give its offset (0: none). At that offset: `EFI_MAP_MAGIC`, the
+// size of one descriptor (u32), how many (u32), then the descriptors as
+// the firmware wrote them (UEFI 2.10 §7.2.3: type u32, pad, physical
+// start u64, virtual start u64, pages u64, attributes u64). Untrusted
+// bytes like the tables: every offset checked.
+
+pub const EFI_MAP_MAGIC: [u8; 8] = *b"LABEMAP1";
+
+/// The memory map in a blob.
+#[derive(Clone, Copy)]
+pub struct EfiMap<'a> {
+    descs: &'a [u8],
+    size: usize,
+}
+
+/// Memory the core may use once boot services have ended: the loader's
+/// code and data (1, 2), boot services' code and data (3, 4), and free
+/// memory (7). Everything else stays the firmware's: runtime services
+/// (5, 6), ACPI (9, 10), reserved, unusable, memory-mapped I/O, persistent.
+pub fn efi_usable(ty: u32) -> bool {
+    matches!(ty, 1 | 2 | 3 | 4 | 7)
+}
+
+impl<'a> EfiMap<'a> {
+    /// The map in a blob, if the loader left one: at least 40 bytes per
+    /// descriptor (and a multiple of 8), at most 4096 of them, all inside
+    /// the blob.
+    pub fn from_blob(b: &'a [u8]) -> Option<EfiMap<'a>> {
+        Acpi::from_blob(b)?;
+        let at = rd32(b, 12)? as usize;
+        if at == 0 || b.get(at..at.checked_add(8)?)? != EFI_MAP_MAGIC {
+            return None;
+        }
+        let (size, n) = (rd32(b, at.checked_add(8)?)? as usize, rd32(b, at.checked_add(12)?)? as usize);
+        if size < 40 || size % 8 != 0 || n == 0 || n > 4096 {
+            return None;
+        }
+        let start = at.checked_add(16)?;
+        let descs = b.get(start..start.checked_add(size.checked_mul(n)?)?)?;
+        Some(EfiMap { descs, size })
+    }
+
+    /// Call `f(type, start, end)` for each descriptor (end exclusive,
+    /// saturated at 2^64).
+    pub fn each(&self, mut f: impl FnMut(u32, u64, u64)) {
+        // At most 4096 descriptors (`from_blob`); each read is checked.
+        let mut o = 0usize;
+        while let Some(d) = o.checked_add(self.size).and_then(|e| self.descs.get(o..e)) {
+            if let (Some(ty), Some(start), Some(pages)) = (rd32(d, 0), rd64(d, 8), rd64(d, 24)) {
+                f(ty, start, start.saturating_add(pages.saturating_mul(4096)));
+            }
+            o = o.saturating_add(self.size.max(1));
+        }
+    }
+
+    /// The end of the run of usable memory (`efi_usable`) that holds `at`:
+    /// descriptors that touch end to start, in any order, make one run.
+    /// None if `at` is in no usable descriptor. Bounded: one pass per
+    /// descriptor at most.
+    pub fn run_end(&self, at: u64) -> Option<u64> {
+        let mut end = None;
+        self.each(|ty, s, e| {
+            if efi_usable(ty) && s <= at && at < e && end.is_none() {
+                end = Some(e);
+            }
+        });
+        let mut end = end?;
+        for _ in 0..self.descs.len().checked_div(self.size).unwrap_or(0) {
+            let mut grew = false;
+            self.each(|ty, s, e| {
+                if efi_usable(ty) && s <= end && end < e {
+                    end = e;
+                    grew = true;
+                }
+            });
+            if !grew {
+                break;
+            }
+        }
+        Some(end)
+    }
+
+    /// Usable bytes below and from `limit`: (below, from).
+    pub fn usable_split(&self, limit: u64) -> (u64, u64) {
+        let (mut lo, mut hi) = (0u64, 0u64);
+        self.each(|ty, s, e| {
+            if efi_usable(ty) && s < e {
+                lo = lo.saturating_add(e.min(limit).saturating_sub(s));
+                hi = hi.saturating_add(e.saturating_sub(s.max(limit)));
+            }
+        });
+        (lo, hi)
     }
 }
 

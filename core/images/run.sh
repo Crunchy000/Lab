@@ -61,6 +61,10 @@ if [[ $boot == uefi ]]; then
   [[ -n $efi && -f $efi ]] || { echo "run.sh: no edk2 firmware for --uefi (apt install qemu-efi-aarch64, or QEMU_EFI_FD=...)"; exit 2; }
   fw=(-bios "$efi")
 fi
+# Through UEFI the core leaves the firmware's memory at the top of RAM
+# alone (the memory map): 1G, as on Graviton, leaves room for every test.
+mem=256M
+[[ $boot == uefi ]] && mem=1G
 
 echo "run.sh: $(cat "$here/COMMIT" 2>/dev/null | head -1)"
 echo "run.sh: $boot boot, $accel, $smp vCPU(s), gic-version=$gic, $(qemu-system-aarch64 --version | head -1)"
@@ -75,7 +79,7 @@ for t in "${tests[@]}"; do
   # tcg), drops semihosting and asks the core to leave by PSCI SYSTEM_OFF
   # after "=== exit N", which it turns back into its exit status.
   timeout "${TIMEOUT:-600}" "$here/qemu" -M "virt,highmem-ecam=off,gic-version=$gic" -cpu cortex-a76 \
-    -m 256M -smp "$smp" -display none -nodefaults -no-reboot -serial "file:$log" "${fw[@]}" \
+    -m "$mem" -smp "$smp" -display none -nodefaults -no-reboot -serial "file:$log" "${fw[@]}" \
     -kernel "$kernel" -device "loader,file=$stage,addr=0x46000000,force-raw=on"
   rc=$?
   secs=$(( $(date +%s) - start ))

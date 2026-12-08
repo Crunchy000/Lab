@@ -226,14 +226,97 @@ pub const WHO: &str = "guest";
 /// stages there for the isolation core (`core.rs`).
 pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 
+/// The console's UART: a PL011 at `UART` until `console_init` reads the
+/// firmware's choice (the ACPI SPCR, on a machine booted through UEFI).
+/// `CON_KIND`: 0 a PL011, 1 a 16550 with byte registers, 2 a 16550 with
+/// 32-bit registers 4 bytes apart.
+static CON_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static CON_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(UART);
+
+/// How long `putc` waits for room in the UART before it drops the byte, in
+/// polls of its status register: a UART that never says it has room (none
+/// there, or a wrong address) costs a slow console, not a hung machine.
+const UART_POLLS: u32 = 1_000_000;
+
+/// Take the console from the firmware's SPCR, when the core was booted
+/// through UEFI; before any other output. Says what it chose, for the
+/// boot log (None: the fixed PL011 at `UART`).
+#[cfg(not(feature = "pi5"))]
+pub fn console_init() -> Option<alloc::string::String> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let u = crate::hw::Acpi::from_blob(crate::hw::boot_blob())?.console()?;
+    let (kind, what) = match (u.kind, u.wide) {
+        (crate::hw::UartKind::Pl011, _) => (0, "PL011"),
+        (crate::hw::UartKind::Ns16550, false) => (1, "16550 (byte registers)"),
+        (crate::hw::UartKind::Ns16550, true) => (2, "16550 (32-bit registers)"),
+    };
+    // Let the old UART finish before output moves to the new one.
+    flush();
+    CON_BASE.store(u.base as usize, Relaxed);
+    CON_KIND.store(kind, Relaxed);
+    let baud = if u.baud == 0 { alloc::string::String::from("as the firmware left it") } else { alloc::format!("{} baud", u.baud) };
+    Some(alloc::format!("{what} at {:#x}, {baud}, from the ACPI SPCR", u.base))
+}
+#[cfg(feature = "pi5")]
+pub fn console_init() -> Option<alloc::string::String> {
+    None
+}
+
 pub fn putc(b: u8) {
+    use core::sync::atomic::Ordering::Relaxed;
     #[cfg(feature = "pi5")]
     conlog::push(b);
-    let dr = UART; // PL011 data register
-    let fr = UART + 0x18; // flags: bit 5 = TX FIFO full
+    let base = CON_BASE.load(Relaxed);
     unsafe {
-        while crate::hw::mmio::r32(fr) & (1 << 5) != 0 {}
-        crate::hw::mmio::w32(dr, b as u32);
+        match CON_KIND.load(Relaxed) {
+            0 => {
+                // PL011: data register at 0; flags at 0x18, bit 5 = TX FIFO full.
+                let mut n = 0u32;
+                while crate::hw::mmio::r32(base.wrapping_add(0x18)) & (1 << 5) != 0 && n < UART_POLLS {
+                    n = n.wrapping_add(1);
+                }
+                crate::hw::mmio::w32(base, b as u32);
+            }
+            k => {
+                // 16550: transmit holding register 0, line status 5 (bit
+                // 5: room for a byte), registers 1 or 4 bytes apart.
+                let lsr = base.wrapping_add(if k == 2 { 5 * 4 } else { 5 });
+                let mut n = 0u32;
+                loop {
+                    let st = if k == 2 { crate::hw::mmio::r32(lsr) } else { crate::hw::mmio::r8(lsr) as u32 };
+                    if st & (1 << 5) != 0 || n >= UART_POLLS {
+                        break;
+                    }
+                    n = n.wrapping_add(1);
+                }
+                if k == 2 {
+                    crate::hw::mmio::w32(base, b as u32);
+                } else {
+                    crate::hw::mmio::w8(base, b);
+                }
+            }
+        }
+    }
+}
+
+/// Wait (bounded) until the console's UART has sent every byte: PL011
+/// FR.BUSY clear, 16550 LSR.TEMT set.
+pub fn flush() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let base = CON_BASE.load(Relaxed);
+    let mut n = 0u32;
+    unsafe {
+        loop {
+            let done = match CON_KIND.load(Relaxed) {
+                0 => crate::hw::mmio::r32(base.wrapping_add(0x18)) & (1 << 3) == 0,
+                2 => crate::hw::mmio::r32(base.wrapping_add(5 * 4)) & (1 << 6) != 0,
+                _ => crate::hw::mmio::r8(base.wrapping_add(5)) & (1 << 6) != 0,
+            };
+            if done || n >= UART_POLLS {
+                break;
+            }
+            n = n.wrapping_add(1);
+        }
     }
 }
 
@@ -347,6 +430,10 @@ fn psci_exit_wanted() -> bool {
 #[cfg(not(feature = "pi5"))]
 fn psci_exit_wanted() -> bool {
     use crate::hw::mmio;
+    // Not QEMU (AWS Graviton): no fw_cfg to ask, and no semihosting.
+    if !crate::hw::on_qemu() {
+        return true;
+    }
     unsafe {
         mmio::w16(FW_CFG + 8, 0u16.to_be()); // signature
         let sig = [0u8; 4].map(|_| mmio::r8(FW_CFG));
@@ -414,8 +501,8 @@ pub fn exit(code: u64) -> ! {
                 f(code);
             }
         }
-        // PL011: wait until the last byte has left the FIFO (FR.BUSY).
-        unsafe { while crate::hw::mmio::r32(UART + 0x18) & (1 << 3) != 0 {} }
+        // Wait until the last byte has left the UART.
+        flush();
         if cfg!(feature = "pi5") {
             // On a Pi the next boot is Linux again (a tryboot is for one
             // boot only): reset rather than wait for hands on the power.
@@ -522,6 +609,9 @@ pub fn rtc_init() -> u64 {
     // PL031: RTCDR (offset 0) is seconds since the epoch; the peripheral ID
     // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for
     // the clock.
+    if !crate::hw::on_qemu() {
+        return 0; // only QEMU's machine has its PL031 here
+    }
     let base = 0x0901_0000usize;
     let id = unsafe { crate::hw::mmio::r32(base + 0xfe0) } & 0xff;
     if id != 0x31 {
