@@ -47,6 +47,7 @@ target can check where the core reached, and the physical memory
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
 | `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
+| `sdlog` | `sdlog.rs` | the Pi 5's SD-card log gate: `parse` (unverified) against a reader of `sdlog=BASE,COUNT,RUN` written here; a region arms only on this run's header and stays armed, and gives a sector only when armed and inside it; `header`'s layout |
 
 ## Coverage
 

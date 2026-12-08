@@ -213,6 +213,7 @@ work still to do.
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | none | yes |
 | `elf.rs` | which program images load | `elf` | yes |
 | `fdt.rs` | the RAM range, the firmware's reservations and the initrd, from the device tree | `fdt` | yes |
+| `sdlog.rs` | which SD-card sectors the core may write its log to on a Pi 5 | `sdlog` | yes |
 | `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | yes |
 | `uring.rs` | the UDP rings shared with a process | none | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | `bundle`, `lms`, `sha256` | in `../tools/bundle` (where the signer is) |

@@ -423,6 +423,7 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | Load and log rights | `envelope.rs` | a control process loads only into a workload of its own tenant holding a slot no one else holds, and reads only its own tenant's logs; nobody else may do either |
 | Volume layout and headers | `volume.rs` | volumes packed in order, inside the disk, never overlapping; a header decodes exactly when its magic, check and length are right; `encode` round-trips |
 | Edge proxy routing | `edge.rs` | the same server name, ECH fields and pool as a ClientHello parser written from RFC 8446, 6066 and 9849 and the routing rules as stated; refuses what it refuses; never decides on part of a record |
+| The Pi 5's SD-card log gate | `sdlog.rs` | the command line read as a plain reader reads it; a region arms only on a header with the magic and this run, and then gives only sectors inside itself; the header the core writes is laid out as `pi5/report.sh` reads it |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 

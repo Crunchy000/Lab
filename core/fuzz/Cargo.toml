@@ -208,6 +208,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sdlog"
+path = "fuzz_targets/sdlog.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.
