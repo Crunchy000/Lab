@@ -204,7 +204,7 @@ work still to do.
 | `tasks.rs` | task ids (slot and generation), never reused | none | yes |
 | `files.rs` | the overlay store and its limits | `files` | yes |
 | `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `pages` (heap and scratch pieces), `files` | yes |
-| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | yes |
+| `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | `netown` | yes |
 | `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `threads`, `tables` | yes |
 | `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | `chunks` | yes |
 | `heap.rs` | each container's reserve of core heap | `heap` | yes |
