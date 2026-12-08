@@ -1296,8 +1296,11 @@ fn plan_memory(images: &[Image]) {
         let (Some(&first), Some(&n)) = (firsts.get(k), sizes.get(k)) else { continue };
         unsafe { (*core::ptr::addr_of_mut!(UNITS))[k % MAX_PROCS] = (first, n) };
         let pb = mmu::APP_PHYS0.saturating_add(first.saturating_mul(mmu::APP_SIZE));
-        if pb.saturating_add(n.saturating_mul(mmu::APP_SIZE)) > 0x1_0000_0000 {
-            println!("ok    memory: process {k}'s units are at {pb:#x}..{:#x}, above 4 GiB", pb.saturating_add(n.saturating_mul(mmu::APP_SIZE)));
+        let pe = pb.saturating_add(n.saturating_mul(mmu::APP_SIZE));
+        if pb >= 0x1_0000_0000 {
+            println!("ok    memory: process {k}'s units are at {pb:#x}..{pe:#x}, above 4 GiB");
+        } else if pe > 0x1_0000_0000 {
+            println!("ok    memory: process {k}'s units are at {pb:#x}..{pe:#x}, {} MiB of them above 4 GiB", (pe - 0x1_0000_0000) >> 20);
         }
         if n > 1 {
             let from = if images.get(k).and_then(|im| im.grant.as_ref()).is_some_and(|g| g.mem_units > 0) { "signed manifest" } else { "mem=" };

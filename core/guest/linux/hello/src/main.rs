@@ -591,11 +591,11 @@ fn mem_probe() -> ! {
 }
 
 /// `hello resprobe NAME MIB [THREADS]`: how much of the machine this
-/// process can use, and how fast. With THREADS over 1, first the CPU: the
-/// same work on one thread, then on THREADS at once (the speed-up says
-/// how many cores ran them). Then memory: map MIB MiB, write every word
-/// and read it back, timed. Then the disk, if the process has a volume
-/// (`/data`): write 4 MiB, fsync, read it back, timed. Exit.
+/// process can use, and how fast. Memory: map MIB MiB, write every word
+/// and read it back, timed. The disk, if the process has a volume
+/// (`/data`): write 4 MiB, fsync, read it back, timed. Then, with THREADS
+/// over 1, the CPU: the same work on one thread, then on THREADS at once
+/// (the speed-up says how many cores ran them). Exit.
 fn res_probe() -> ! {
     let a: Vec<String> = std::env::args().collect();
     let name = a.get(2).cloned().unwrap_or_default();
@@ -614,20 +614,6 @@ fn res_probe() -> ! {
             }
         }
         x
-    }
-    const OPS: u64 = 40_000_000;
-    if threads > 1 {
-        let t = Instant::now();
-        std::hint::black_box(work(OPS));
-        let one = t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        let hs: Vec<_> = (0..threads).map(|_| std::thread::spawn(|| std::hint::black_box(work(OPS)))).collect();
-        for h in hs {
-            let _ = h.join();
-        }
-        let all = t.elapsed().as_secs_f64();
-        let speedup = threads as f64 * one / all.max(1e-9);
-        println!("res-probe {name}: cpu {threads} threads did {threads}x the work of one in {all:.2} s (one: {one:.2} s): {speedup:.2}x one thread, {:.0} M ops/s in all", threads as f64 * OPS as f64 / all.max(1e-9) / 1e6);
     }
     let len = mib << 20;
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
@@ -682,6 +668,27 @@ fn res_probe() -> ! {
         }
     } else {
         println!("res-probe {name}: disk: no volume (/data)");
+    }
+    const OPS: u64 = 40_000_000;
+    if threads > 1 {
+        // One thread, then THREADS, three times over; the best of each. The
+        // other processes of the test are busy at first (memory), so this
+        // comes last, and the best rounds are the quietest.
+        let (mut one, mut all) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let t = Instant::now();
+            std::hint::black_box(work(OPS));
+            one = one.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let hs: Vec<_> = (0..threads).map(|_| std::thread::spawn(|| std::hint::black_box(work(OPS)))).collect();
+            for h in hs {
+                let _ = h.join();
+            }
+            all = all.min(t.elapsed().as_secs_f64());
+        }
+        let speedup = threads as f64 * one / all.max(1e-9);
+        let busy = if speedup > threads as f64 * 1.15 { " (more than one per thread: the machine was busy when one thread ran)" } else { "" };
+        println!("res-probe {name}: cpu {threads} threads did {threads}x the work of one in {all:.2} s (one: {one:.2} s, best of 3): {speedup:.2}x one thread{busy}, {:.0} M ops/s in all", threads as f64 * OPS as f64 / all.max(1e-9) / 1e6);
     }
     std::process::exit(0)
 }
