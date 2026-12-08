@@ -106,6 +106,19 @@ pub struct Ena {
     /// Frames being sent wait until `serve_ena`.
     pub hold: bool,
     pub lie: EnaLie,
+    /// The next admin completion names this command id (`Id`) or is
+    /// posted twice (`Twice`).
+    pub admin_lie: EnaLie,
+    /// Admin commands are taken only once the driver has polled the admin
+    /// completion queue this many more times after ringing its doorbell.
+    pub slow_admin: u32,
+    /// A readless register read is answered only once the driver has
+    /// polled the answer this many more times; never, if `mute`.
+    pub slow_read: u32,
+    pub mute: bool,
+    admin_wait: u32,
+    read_wait: u32,
+    read_answer: Option<[u8; 8]>,
     /// Each frame sent, in order.
     pub sent: Vec<Vec<u8>>,
     command: u16,
@@ -148,6 +161,13 @@ pub fn ena() -> Ena {
         wrong_offset: false,
         hold: false,
         lie: EnaLie::None,
+        admin_lie: EnaLie::None,
+        slow_admin: 0,
+        slow_read: 0,
+        mute: false,
+        admin_wait: 0,
+        read_wait: 0,
+        read_answer: None,
         sent: Vec::new(),
         command: 0,
         bar: 0,
@@ -406,6 +426,15 @@ impl Machine {
                 b[0..2].copy_from_slice(&seq.to_le_bytes());
                 b[2..4].copy_from_slice(&(if wrong { reg as u16 ^ 4 } else { reg as u16 }).to_le_bytes());
                 b[4..8].copy_from_slice(&val.to_le_bytes());
+                let e = &mut self.ena.as_mut().unwrap().1;
+                if e.mute {
+                    return 0;
+                }
+                if e.slow_read > 0 {
+                    e.read_wait = e.slow_read;
+                    e.read_answer = Some(b);
+                    return 0;
+                }
                 self.ram.write(resp, &b);
                 return 0;
             }
@@ -437,6 +466,17 @@ impl Machine {
             return;
         }
         e.aq_tail = t;
+        if e.slow_admin > 0 {
+            e.admin_wait = e.slow_admin;
+            return;
+        }
+        self.ena_admin_take();
+    }
+
+    /// Take and do every admin command up to the tail.
+    fn ena_admin_take(&mut self) {
+        let e = &mut self.ena.as_mut().unwrap().1;
+        let (t, depth) = (e.aq_tail, (e.aq_caps & 0xffff) as u16);
         while self.ena.as_ref().unwrap().1.aq_head != t {
             let e = &mut self.ena.as_mut().unwrap().1;
             let h = e.aq_head;
@@ -454,6 +494,21 @@ impl Machine {
     }
 
     fn ena_acq_post(&mut self, id: u16, status: u8, resp: &[u8]) {
+        let e = &mut self.ena.as_mut().unwrap().1;
+        let (id, times) = match std::mem::replace(&mut e.admin_lie, EnaLie::None) {
+            EnaLie::Id(x) => (x, 1),
+            EnaLie::Twice => (id, 2),
+            other => {
+                e.admin_lie = other;
+                (id, 1)
+            }
+        };
+        for _ in 0..times {
+            self.ena_acq_post_one(id, status, resp);
+        }
+    }
+
+    fn ena_acq_post_one(&mut self, id: u16, status: u8, resp: &[u8]) {
         let e = &mut self.ena.as_mut().unwrap().1;
         let depth = (e.acq_caps & 0xffff) as u16;
         let t = e.acq_tail;
@@ -735,8 +790,18 @@ impl Machine {
         let mut f = Vec::new();
         let rmb_at = self.rmb_at;
         let Some((_, e)) = self.ena.as_mut() else { return f };
+        let mut admin_polled = false;
+        if !write && e.read_answer.is_some() && overlap(a, len, e.resp, 8) {
+            e.read_wait = e.read_wait.saturating_sub(1);
+            if e.read_wait == 0 {
+                let (resp, b) = (e.resp, e.read_answer.take().unwrap());
+                self.ram.write(resp, &b);
+            }
+        }
+        let Some((_, e)) = self.ena.as_mut() else { return f };
         let mut rings: Vec<(u64, u64, &mut Vec<u64>, &str)> = Vec::new();
         let adepth = (e.acq_caps & 0xffff) as u64;
+        let e_acq_base = e.acq_base;
         if adepth != 0 {
             rings.push((e.acq_base, 64, &mut e.acq_tag_read_at, "the admin completion queue"));
         }
@@ -758,6 +823,7 @@ impl Machine {
                 if let Some(t) = tags.get_mut(i) {
                     *t = at;
                 }
+                admin_polled |= base == e_acq_base;
             } else if tags.get(i).is_some_and(|&t| rmb_at < t) {
                 f.push(format!("ENA: read entry {i} of {what} with no read barrier after its phase bit"));
             }
@@ -787,6 +853,13 @@ impl Machine {
                     f.push(format!("ENA: {} the buffer of descriptor {p} of queue {q} while the card holds it", if write { "wrote" } else { "read" }));
                 }
                 p = p.wrapping_add(1);
+            }
+        }
+        let e = &mut self.ena.as_mut().unwrap().1;
+        if admin_polled && e.admin_wait > 0 {
+            e.admin_wait -= 1;
+            if e.admin_wait == 0 {
+                self.ena_admin_take();
             }
         }
         f

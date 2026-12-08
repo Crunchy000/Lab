@@ -1,0 +1,16 @@
+# hw.rs EnaRegs::r32: a card that never answers a register read (2^20 polls, so the fuzzer seldom tries it)
+AQIAKAAAAAAAAAB1bQ==
+AQAAAHwELP8A/wAA/z8=
+AwAAAHp+
+CgD6AAD//////////////////5X///////////////////+8vAbcvLy8vLy8vAsKQPr/////////////////////AAAABRy8KwAAAAAzMzMzjseOOI51fwsKQPoAAAsKQPoAALz///////////+8vAb///////8AAAAFHLwrAAAAADMzMzOOx444jnV/CwpA+gAACwpA+gAAvLwG3Lz/////////////lf////84jnV/C7S0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0CgD6AAD//////////////////////////////////////7y8Bty8vLy8vLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tAAAALRMS0tLtLS0tLS0tLT/9/f39/f39/f397S0tLS0tLS0/////7S0tLS0tLS0tLS0tETg////S0tLtLS0tLS0SEvo6Ojo6Ojo6Ojo6Ojo6Oj//////////////////////wAAAAAAAAAAAAAAAAAAAAD///////+T////////BAq8HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHP8EHBwcHCccHBwcHBwcHLwLCkD6AAC8vAbcvLy8vP//////////////////////////////////vLwG3Ly8vLy8vBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcJxwcHBwcHBwcvAsKQPoAALy8Bty8vLy8vLy8C6CgoKCgoKCgCkD6AAALCkD6AAC8vAa8vLy8vLwLoKCg/////xy8KwAAAAAzMzMzjseOOI51fwsKQPoAAAsKQPoAAP//////vLwGvLy8vLy8C6CgoP////8cvCsAAAAAMzMzM47HjjiOdX8LCkD6AAALCkD6AAD//////7y8Bty8vLz+////vLy8HBwcHBwcHBwcCkD6AAALCkD6enohAAAAAAD//////7y8Bty8vLy8vLwcHBwAvAbcvP////////////+V/////ziOdX8LCkD6AAALCgsKQPoAAAsKQPoAALy8Bty8/////////////5X/////OI51fwsKQPoAAAsKQPoAALy8Bty8vLy8vLy8C6CgQPoAALy8Bty8vLy8vLy8C6CgoP////8cvCsAAAAAMzPHjjMzjjiOdX8LCkD6AAALCkD6AAD//////7y8Bry8vLy8vAugoKD/////HLwrAAAAADMzMzOOx444jnV/CwpA+gAACwpA+gAA//////+8vAbcvLy8vLy8HBwcHBwcHBwcCkD6AAALCkD6enohAAAAAAD//////7y8Bty8vLy8vLwcHBwAbUBAQAo=
+CisKYA==
+CpO1tZM=
+CpOTkw==
+IAAAnA==
+IAor
+JiZ1SQEAAAAAAAAL
+YGAKAcbGxsbGxsbGxsY=
+cSYmCgk=
+fihgAQo=
+zQEAAM8AKwAAAAAzMzMzMzOOjgD+/////8zMzDMzMy///////2D//ziOdX+ON444jnWLrIBxCgqhoQAAjjiOdX+ON444jnWLrIBxCgqhoQAAz///zMzMMzMzL///////YP//////////x6urq6urq6vUQTd1x9QAAAAAAAAA//////////8AAAAAAAAAAAAAAAAAAAAAAAAAAMeOOI51f443jjiOdYusgHEKCqGhAACOOI51f443jjiOdYusgHEKCqGhAADPACsAAAArAAAAAAAAAAgAAP/h4eHh4eH//////5c/PwAAAAAAAACON444jnV1OX+ON3XH9NQ=
+zwArAAAxAM8AK//////////////6QAAA6Ojo6Ojo6OgBAAAAAAAAAOjo6OjZirLX////////////////////////////////////////////////////////////////////////////////////////////////AAAzMzMzx6urq6tvb2lvb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb2+rq6vUIcfxIcfx6OjoHtmKstf1////////QEBAQDA3eo51AjMzMzMzMzPHq6urq6urq9Qhx/Ehx/GMyHl1f443dcfUIWA=

@@ -35,7 +35,8 @@
 //! A test can also make the controller misbehave: fail a command with any
 //! status, name a command identifier it was not given, post a completion
 //! twice, never get ready, report a fatal status, offer a namespace with
-//! metadata or other block sizes, and hold commands until `serve_nvme`.
+//! metadata or other block sizes, hold commands until `serve_nvme`, take
+//! its time over admin commands (`slow_admin`) or fail one (`admin_fail`).
 
 use super::*;
 
@@ -94,6 +95,24 @@ pub struct Nvme {
     /// (as UEFI may): a driver must disable it before setting its own.
     pub running: bool,
     pub lie: NvmeLie,
+    /// An admin command is done only once the driver has polled the admin
+    /// completion queue this many more times after ringing its doorbell (a
+    /// real controller takes its time; 0: at once).
+    pub slow_admin: u32,
+    /// The admin command with this opcode fails with this status.
+    pub admin_fail: Option<(u8, u16)>,
+    /// CSTS still reads as before for this many reads after CC.EN changes
+    /// (a controller takes its time to get ready or to stop).
+    pub slow_ready: u32,
+    /// Bits flipped in CAP as the driver reads it: another command set
+    /// (bit 37), larger pages (MPSMIN, bits 48 to 51), another timeout.
+    pub cap_xor: u64,
+    /// The CSTS it will show once `ready_wait` reads have passed.
+    next_csts: u32,
+    ready_wait: u32,
+    /// Polls of the admin completion queue left before the admin queue is
+    /// fetched.
+    admin_wait: u32,
     /// Each read and write it did: (opcode, first block, blocks, FUA).
     pub done: Vec<(u8, u64, u32, bool)>,
     disk: BTreeMap<u64, Vec<u8>>,
@@ -136,6 +155,13 @@ pub fn nvme(nsze: u64) -> Nvme {
         backwards: false,
         running: false,
         lie: NvmeLie::None,
+        slow_admin: 0,
+        admin_fail: None,
+        admin_wait: 0,
+        slow_ready: 0,
+        cap_xor: 0,
+        next_csts: 0,
+        ready_wait: 0,
         done: Vec::new(),
         disk: BTreeMap::new(),
         command: 0,
@@ -159,7 +185,8 @@ pub fn plug_nvme(d: usize, mut n: Nvme) {
         n.asq = 0x4000_0000;
         n.acq = 0x4000_1000;
         n.cc = 4 << 20 | 6 << 16 | 1;
-        n.csts = 1;
+        // A fatal status firmware left it in, or ready.
+        n.csts = if n.fatal { 3 } else { 1 };
         n.command = 0;
     }
     with_m(|m| {
@@ -259,7 +286,7 @@ impl Machine {
 
     fn nvme_ctl(&mut self, off: u64, v: Option<u64>) -> u64 {
         let n = &mut self.nvme.as_mut().unwrap().1;
-        let cap: u64 = n.mqes as u64 | 1 << 16 | 1 << 24 | 1 << 37;
+        let cap: u64 = (n.mqes as u64 | 1 << 16 | 1 << 24 | 1 << 37) ^ n.cap_xor;
         let mut faults = Vec::new();
         let r = match (off, v) {
             (0x00, None) => cap & 0xffff_ffff,
@@ -282,16 +309,32 @@ impl Machine {
                     let a = n.aqa;
                     n.sqs.insert(0, Sq { base: n.asq, size: (a & 0xfff) as u16 + 1, head: 0, tail: 0, cq: 0 });
                     n.cqs.insert(0, Cq { base: n.acq, size: (a >> 16 & 0xfff) as u16 + 1, tail: 0, head: 0, phase: true, tag_read_at: [0; 64] });
-                    n.csts = if n.fatal { 2 } else if n.never_ready { 0 } else { 1 };
+                    n.next_csts = if n.fatal { 2 } else if n.never_ready { 0 } else { 1 };
                 } else if v & 1 == 0 && was {
                     n.sqs.clear();
                     n.cqs.clear();
-                    n.csts = 0;
+                    // A controller that failed stays failed (CSTS.CFS).
+                    n.next_csts = if n.fatal { 2 } else { 0 };
+                }
+                if v & 1 != 0 && !was || v & 1 == 0 && was {
+                    n.ready_wait = n.slow_ready;
+                    if n.ready_wait == 0 {
+                        n.csts = n.next_csts;
+                    }
                 }
                 n.cc = v;
                 0
             }
-            (0x1c, None) => n.csts as u64,
+            (0x1c, None) => {
+                let now = n.csts as u64;
+                if n.ready_wait > 0 {
+                    n.ready_wait -= 1;
+                    if n.ready_wait == 0 {
+                        n.csts = n.next_csts;
+                    }
+                }
+                now
+            }
             (0x24 | 0x28 | 0x2c | 0x30 | 0x34, Some(v)) => {
                 if n.cc & 1 != 0 || n.csts & 1 != 0 {
                     faults.push(format!("wrote admin queue register {off:#x} while the controller is enabled (NVMe §3.5.1)"));
@@ -339,10 +382,14 @@ impl Machine {
         let more = (t + size - old) % size;
         sq.tail = t;
         let hold = n.hold;
+        let slow = q == 0 && n.slow_admin > 0;
+        if slow {
+            n.admin_wait = n.slow_admin;
+        }
         if queued + more > size - 1 {
             self.fault(format!("NVMe: submission queue {q} given {} entries; it holds at most {} (NVMe §4.1.2)", queued + more, size - 1));
         }
-        if !hold {
+        if !slow && !hold {
             self.nvme_fetch(q);
         }
     }
@@ -426,6 +473,11 @@ impl Machine {
         let prp1 = le(&e[24..32]);
         let mut faults = Vec::new();
         let n = &mut self.nvme.as_mut().unwrap().1;
+        if let Some((op, st)) = n.admin_fail {
+            if dw(0) as u8 == op {
+                return st;
+            }
+        }
         let status = match dw(0) as u8 {
             0x06 => {
                 if prp1 % PAGE != 0 || !in_dma(prp1, PAGE) {
@@ -581,6 +633,7 @@ impl Machine {
     pub(super) fn nvme_ram(&mut self, a: u64, len: u64, write: bool, at: u64) -> Vec<String> {
         let mut f = Vec::new();
         let rmb_at = self.rmb_at;
+        let mut fetch_admin = false;
         let Some((_, n)) = self.nvme.as_mut() else { return f };
         let bs = n.block();
         for (&q, cq) in n.cqs.iter_mut() {
@@ -592,6 +645,10 @@ impl Machine {
                 if len == 2 && (a - cq.base) % 16 == 14 {
                     if let Some(t) = cq.tag_read_at.get_mut(i) {
                         *t = at;
+                    }
+                    if q == 0 && n.admin_wait > 0 {
+                        n.admin_wait -= 1;
+                        fetch_admin = n.admin_wait == 0;
                     }
                 } else if cq.tag_read_at.get(i).is_some_and(|&t| rmb_at < t) {
                     f.push(format!("NVMe: read completion {i} of queue {q} with no read barrier after its phase tag"));
@@ -618,6 +675,9 @@ impl Machine {
                 }
                 p = (p + 1) % sq.size;
             }
+        }
+        if fetch_admin {
+            self.nvme_fetch(0);
         }
         f
     }

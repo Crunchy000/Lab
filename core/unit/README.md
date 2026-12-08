@@ -221,10 +221,10 @@ work still to do.
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
 | `edge.rs` | where the edge proxy sends a TLS connection | `edge` | yes |
 | `volume.rs` | where each persistent volume lies on the disk | `volume` | yes |
-| `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
-| `nvme.rs` | the NVMe driver (AWS Nitro disks) | none (also run against QEMU's NVMe controller by `../guest/nvme.sh`) | yes, against `src/device/nvme.rs` |
-| `ena.rs` | the ENA driver (the AWS Nitro network card) | none (QEMU has no ENA) | yes, against `src/device/ena.rs` |
-| `hw.rs` (trusted) | device memory and registers over virtio-pci (BARs, capabilities, MSI-X) and virtio-mmio (`tests/mmio.rs`: discovery, PCI first, 32-bit registers); NVMe and ENA registers and queue memory; which interrupt controller and PCI host the device tree or the ACPI tables name (`GicInfo`, `PciHost`, `Acpi`: `tests/acpi.rs`, on QEMU's own tables from `acpi-tables.py`) | none (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
+| `virtq.rs`, `blk.rs`, `net.rs`, `rng.rs` | the virtio drivers | `virtq`, `blk`, `net`, `rng` (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
+| `nvme.rs` | the NVMe driver (AWS Nitro disks) | `nvme` (also run against QEMU's NVMe controller by `../guest/nvme.sh`) | yes, against `src/device/nvme.rs` |
+| `ena.rs` | the ENA driver (the AWS Nitro network card) | `ena` (QEMU has no ENA) | yes, against `src/device/ena.rs` |
+| `hw.rs` (trusted) | device memory and registers over virtio-pci (BARs, capabilities, MSI-X) and virtio-mmio (`tests/mmio.rs`: discovery, PCI first, 32-bit registers); NVMe and ENA registers and queue memory; which interrupt controller and PCI host the device tree or the ACPI tables name (`GicInfo`, `PciHost`, `Acpi`: `tests/acpi.rs`, on QEMU's own tables from `acpi-tables.py`) | `pci`, `firmware`, and every driver target (also run against QEMU's devices by `../verify.sh --host` and the guests) | yes, against `src/device.rs` |
 | `../guest/vol.rs` (glue) | saving and loading each volume's copy, which half, what a crash leaves | none | yes, against `src/device.rs` |
 | `../guest/entropy.rs` (glue) | `getrandom`'s bytes from the entropy device, how long a caller waits | none | yes, against `src/device.rs` |
 | `../guest/phy.rs` (glue) | the network card's receive and transmit buffers, and the idle core's interrupt, on virtio-net or an ENA | none | yes, against `src/device.rs` and `src/device/ena.rs` |

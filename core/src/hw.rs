@@ -31,7 +31,9 @@
 //!   MMIO access is a command on a socket, executed in program order.
 //! * **In the unit tests** (`../unit`, compiled with `cfg(test)`): a model of
 //!   the machine (`crate::device` there), with devices written from the
-//!   virtio spec that a test can make misbehave. No other build has it.
+//!   virtio spec that a test can make misbehave. The host fuzz targets
+//!   (`../fuzz`, whose build script sets `cfg(model)`) use the same model.
+//!   No other build has it.
 //!
 //! Address arithmetic here is `wrapping_add`: every address is a physical
 //! address in the low 4 GiB (guest RAM, a virtio-mmio slot, or the PCI
@@ -115,7 +117,7 @@ pub open spec fn splice(s: Seq<u8>, off: int, t: Seq<u8>) -> Seq<u8> {
 
 /// Connection to the machine. Its raw accessors (in the plain-Rust `impl`s
 /// below, outside `verus!`) cannot be called from verified code.
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 #[verifier::external_body]
 pub struct Bus {
     r: BufReader<UnixStream>,
@@ -125,7 +127,7 @@ pub struct Bus {
 }
 
 /// In the unit tests the machine is a model of its own (`crate::device`).
-#[cfg(all(not(target_os = "none"), test))]
+#[cfg(all(not(target_os = "none"), any(test, model)))]
 #[verifier::external_body]
 pub struct Bus {
     _private: (),
@@ -571,7 +573,15 @@ pub struct Transport {
     regs: Regs,
     status: u32,
     id: u32,
+    /// The last reset never finished (Status did not read 0 within
+    /// `RESET_POLLS`): the device is left alone and offers nothing.
+    stuck: bool,
 }
+
+/// Reads of Status a reset is waited for. A device that is still resetting
+/// after this many is not used: its driver finds no features offered and
+/// stops, rather than waiting forever.
+pub const RESET_POLLS: u32 = 1 << 20;
 
 impl Transport {
     pub uninterp spec fn phase(&self) -> Phase;
@@ -601,7 +611,10 @@ impl Transport {
     /// Queues programmed and enabled since the last reset.
     pub uninterp spec fn ready(&self) -> Set<nat>;
 
-    /// Reset (write 0, wait until status reads 0).
+    /// Reset (write 0, wait until status reads 0). A device still
+    /// resetting after `RESET_POLLS` reads is left alone from then on: no
+    /// more status is written to it and it offers no features, so every
+    /// driver stops at `MissingFeatures` instead of waiting forever.
     #[verifier::external_body]
     pub fn reset(&mut self, bus: &mut Bus)
         ensures
@@ -611,10 +624,15 @@ impl Transport {
             final(self).ready() == Set::<nat>::empty(),
     {
         self.regs.set_status(bus, 0);
-        while self.regs.status(bus) != 0 {
+        self.status = 0;
+        self.stuck = true;
+        for _ in 0..RESET_POLLS {
+            if self.regs.status(bus) == 0 {
+                self.stuck = false;
+                return;
+            }
             bus.step();
         }
-        self.status = 0;
     }
 
     /// Set one more status bit.
@@ -632,7 +650,9 @@ impl Transport {
             final(self).ready() == old(self).ready(),
     {
         self.status |= bit;
-        self.regs.set_status(bus, self.status);
+        if !self.stuck {
+            self.regs.set_status(bus, self.status);
+        }
     }
 
     /// Re-read status after FEATURES_OK: the device clears the bit if it
@@ -665,6 +685,9 @@ impl Transport {
             final(self).features_written() == old(self).features_written(),
             final(self).ready() == old(self).ready(),
     {
+        if self.stuck {
+            return 0;
+        }
         let lo = self.regs.device_features(bus, 0) as u64;
         let hi = self.regs.device_features(bus, 1) as u64;
         lo | (hi << 32)
@@ -912,7 +935,7 @@ impl Bus {
 }
 
 /// Host transport: QEMU's qtest port.
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 impl Bus {
     /// Start QEMU (`-M virt`, ECAM below 1 GiB) with one virtio-blk-pci
     /// device backed by `disk`,
@@ -1036,7 +1059,7 @@ impl Bus {
     pub fn quit(self) {}
 }
 
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 impl Drop for Bus {
     /// Never leave QEMU running, including when a test panics.
     fn drop(&mut self) {
@@ -1049,7 +1072,7 @@ impl Drop for Bus {
 /// the calling thread, which plays the devices and remembers every access
 /// and barrier, so a test can check what the driver did as well as what it
 /// got.
-#[cfg(all(not(target_os = "none"), test))]
+#[cfg(all(not(target_os = "none"), any(test, model)))]
 impl Bus {
     pub fn model() -> Bus {
         Bus { _private: () }
@@ -1146,14 +1169,14 @@ mod platform {
     }
 
     /// The unit tests' model machine says whether it has a PCI host.
-    #[cfg(all(not(target_os = "none"), test))]
+    #[cfg(all(not(target_os = "none"), any(test, model)))]
     pub fn pci_host() -> Option<super::PciHost> {
         crate::device::fdt().and_then(|f| super::PciHost::from_firmware(&f))
     }
 
     /// Under qtest QEMU puts no device tree in RAM: `-M
     /// virt,highmem-ecam=off`'s host, as its device tree says.
-    #[cfg(all(not(target_os = "none"), not(test)))]
+    #[cfg(all(not(target_os = "none"), not(any(test, model))))]
     pub fn pci_host() -> Option<super::PciHost> {
         Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None, its_ids: 0 })
     }
@@ -2019,7 +2042,7 @@ impl Transport {
         let mut on_pci = 0usize;
         if let Some(host) = platform::pci_host() {
             if let Some(p) = Pci::find(bus, &host, device_id, nth) {
-                return Some(Transport { regs: Regs::Pci(p), status: 0, id: device_id });
+                return Some(Transport { regs: Regs::Pci(p), status: 0, id: device_id, stuck: false });
             }
             on_pci = Pci::count(bus, &host, device_id);
         }
@@ -2028,7 +2051,7 @@ impl Transport {
 
     /// The first virtio device of type `device_id` on bus 0 of `host`.
     pub fn find_pci(bus: &mut Bus, host: &PciHost, device_id: u32) -> Option<Transport> {
-        Pci::find(bus, host, device_id, 0).map(|p| Transport { regs: Regs::Pci(p), status: 0, id: device_id })
+        Pci::find(bus, host, device_id, 0).map(|p| Transport { regs: Regs::Pci(p), status: 0, id: device_id, stuck: false })
     }
 
     /// The `nth` (from 0) virtio-mmio version 2 device of type `device_id`
@@ -2044,7 +2067,7 @@ impl Transport {
                 return None;
             }
             seen = seen.wrapping_add(1);
-            (seen > nth).then_some(Transport { regs: Regs::Mmio(Mmio { base: b }), status: 0, id: device_id })
+            (seen > nth).then_some(Transport { regs: Regs::Mmio(Mmio { base: b }), status: 0, id: device_id, stuck: false })
         })
     }
 

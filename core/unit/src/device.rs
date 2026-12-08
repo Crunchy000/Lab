@@ -1679,6 +1679,10 @@ pub struct PciFn {
     /// queue_msix_vector reads back NO_VECTOR whatever is written.
     pub refuse_vectors: bool,
     pub lie: PciLie,
+    /// Configuration-space bytes that read as given here, whatever the
+    /// rest says: any capability list, BAR type, header, pin or id a
+    /// device could show (offset, value), applied last.
+    pub cfg_lie: Vec<(u8, u8)>,
     command: u16,
     bars: [u32; 6],
     msix_ctl: u16,
@@ -1695,6 +1699,7 @@ impl PciFn {
             vectors: 4,
             refuse_vectors: false,
             lie: PciLie::None,
+            cfg_lie: Vec::new(),
             command: 0,
             bars: [0; 6],
             msix_ctl: 0,
@@ -1921,6 +1926,9 @@ impl Machine {
                 c[at + 12..at + 16].copy_from_slice(&0x1000u32.to_le_bytes());
             }
             c[0x90..0x94].copy_from_slice(&4u32.to_le_bytes()); // notify_off_multiplier
+            for &(o, b) in &f.cfg_lie {
+                c[o as usize] = b;
+            }
             return le(&c[off as usize..off as usize + w as usize]);
         };
         match (off, w) {

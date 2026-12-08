@@ -89,6 +89,23 @@ pub mod volume;
 pub mod machine;
 pub use machine::zero_phys;
 
+/// The machine under the drivers (`hw.rs`, `virtq.rs`, `blk.rs`, `net.rs`,
+/// `rng.rs`, `nvme.rs`, `ena.rs`): the unit tests' model, with devices
+/// written from their specifications that check every access the driver
+/// makes and can be made to misbehave. `hw.rs`'s `Bus` reaches it here
+/// because `build.rs` sets `cfg(model)`. It asks for `support`'s random
+/// numbers and the base-archive window's size (`vfs`).
+#[path = "../../unit/src"]
+mod unit_src {
+    pub mod device;
+}
+pub use unit_src::device;
+#[path = "../../unit/src/support.rs"]
+pub mod support;
+#[allow(unused_imports, dead_code)]
+#[path = "../../guest/vfs.rs"]
+pub mod vfs;
+
 /// Reads fuzz input as a sequence of small numbers; zeros once it runs out.
 pub struct Input<'a>(pub &'a [u8]);
 

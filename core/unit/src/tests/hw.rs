@@ -399,6 +399,44 @@ fn reset_waits_until_the_device_reads_zero() {
     }
 }
 
+/// A device whose reset never finishes (Status never reads 0 again) is
+/// not waited for forever: after `RESET_POLLS` reads of Status the driver
+/// gets no features from it and stops, touching nothing else of it. Found
+/// by the `pci` fuzz target, where a device's lying capabilities can put
+/// the common configuration where Status never reads 0.
+#[test]
+fn a_device_whose_reset_never_finishes_is_given_up_on() {
+    for id in [RNG_DEVICE, BLK_DEVICE, NET_DEVICE] {
+        let mut bus = machine();
+        let d = match id {
+            RNG_DEVICE => device::rng(),
+            BLK_DEVICE => device::blk(8),
+            _ => device::net([2, 0, 0, 0, 0, 1]),
+        };
+        device::plug(0, d);
+        // Left running (as a driver before a reboot would leave it), and
+        // from now on slow to reset without end.
+        let mut t = negotiated(&mut bus, id);
+        t.add_status(&mut bus, FAILED);
+        device::with(0, |d| d.reset_takes = u32::MAX);
+        let t = Transport::find(&mut bus, id).unwrap();
+        let mut alloc = DmaAlloc::guest_ram();
+        device::watch();
+        let stopped = match id {
+            RNG_DEVICE => matches!(crate::rng::RngDev::init(&mut bus, t, &mut alloc), Err(crate::rng::InitErr::MissingFeatures)),
+            BLK_DEVICE => matches!(crate::blk::BlkDev::init(&mut bus, t, &mut alloc), Err(crate::blk::InitErr::NoVersion1)),
+            _ => matches!(crate::net::NetDev::init(&mut bus, t, &mut alloc), Err(crate::net::InitErr::MissingFeatures)),
+        };
+        assert!(stopped, "device {id}: the driver stops for want of features");
+        let log = device::log();
+        let writes: Vec<_> = log.iter().filter(|a| matches!(a, Access::Write { .. })).collect();
+        assert_eq!(writes.len(), 1, "device {id}: the reset is the one write: {writes:?}");
+        let reads = log.iter().filter(|a| matches!(a, Access::Read { .. })).count();
+        assert_eq!(reads, RESET_POLLS as usize, "device {id}: Status read RESET_POLLS times, and nothing else");
+        device::clean();
+    }
+}
+
 /// Initialisation sets the status bits of §3.1.1 one at a time, keeping
 /// the ones before; the device's FEATURES_OK is what `confirm_features`
 /// reports.

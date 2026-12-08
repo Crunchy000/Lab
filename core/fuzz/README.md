@@ -18,7 +18,11 @@ and `edge.rs` (the edge proxy's routing), with the unit tests' model of the
 machine under them (`../unit/src/machine.rs`): the process memory that
 `sys.rs` and a VM's devices read and write, which records every access so a
 target can check where the core reached, and the physical memory
-`chunks.rs` wipes.
+`chunks.rs` wipes. The drivers run against the unit tests' devices
+(`../unit/src/device.rs`, written from the virtio, PCI, NVMe and ENA
+specifications), which fault every access a driver may not make: the fuzz
+build sets `cfg(model)` (`build.rs`), so `hw.rs` takes the same model bus
+the unit tests do.
 
 | Target | Module | What must hold |
 |---|---|---|
@@ -52,6 +56,14 @@ target can check where the core reached, and the physical memory
 | `vmem` | `vmem.rs`, `sys.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the same glue the core uses (the verified page map and user-copy checks, the scratch region), against a model of Linux's semantics for anonymous private memory: the answer, every page's permission, which slots are held, the break and every byte the program can see; a failed call changes nothing |
 | `abi` | `abi.rs`, `sys.rs` | every system-call structure decoder and encoder in a process whose pages have any permissions: the exact little-endian fields, only when the process could read (write) every byte itself, the documented errno for the first thing wrong; `load_segment`, `clear_user`; every byte the core touched was one the process may touch so |
 | `netown` | `netown.rs` | socket slots, the UDP table (binds by number and ephemeral, closes, a dead process, delivery), the `netd` map, TCP routing, tenants and `pass_within`, the device call, against plain models; what a `netd` may put on the wire against a frame reader written from the Ethernet, ARP, IPv4 and TCP layouts |
+| `virtq` | `virtq.rs`, `hw.rs` | the split virtqueue against an echo device that finishes in any order and lies about any used element: every buffer back once with the length the device wrote, a full ring refused, interrupts asked for only when told; a lie is caught and the queue stops |
+| `blk` | `blk.rs` | the virtio-blk driver against a disk model on PCI or virtio-mmio: initialisation ends in the first error §3.1.1's order meets; reads give back what was written, a read-only disk refuses writes, every request outside the disk or the rules is refused with its buffers, every status is the device's |
+| `net` | `net.rs` | the virtio-net driver: every frame received is one that arrived, whole and once; the device sends exactly the frames given, in order; every buffer back once; a length that does not fit is named; a lying queue stops while the other goes on |
+| `rng` | `rng.rs` | the virtio-rng driver: every byte given is one the device wrote, every buffer back once, a lying used ring stops the queue |
+| `nvme` | `nvme.rs` | the NVMe driver against a controller model: initialisation in its spec's order (a controller left running or fatal, slow to get ready, a failed or misnamed admin command, a namespace it cannot use, no DMA memory), then reads and writes of any length and sector in and out of order: what is written is read back, every command back once with the status posted, a full queue or a busy tail slot refuses, a completion naming another command stops the queue |
+| `ena` | `ena.rs` | the ENA driver against a card model: register reads direct or readless (slow, wrong, never answered), admin commands slow, failed, misnamed or doubled, any MTU and depth; then frames both ways: every frame received arrived, each sent is sent once and in order, every buffer back once, events counted |
+| `pci` | `hw.rs` | virtio-pci and the PCI code under it, with up to four devices and an NVMe controller anywhere on bus 0, MSI-X or not, through a GICv2m frame or an ITS, from a device tree or ACPI: the nth device of a type is found, MSI-X exactly when it fits, each queue's interrupt is the one the device raises; with any configuration-space byte lying, or a reset that never finishes, no panic, no endless wait, and nothing touched outside configuration space, the device's part of the window, the GICv2m frame and DMA |
+| `firmware` | `hw.rs` | `PciHost` and `GicInfo` from QEMU's device trees and ACPI tables (MADT, MCFG, DSDT `_CRS`, IORT) changed in any way: no panic, everything below `PCI_LIMIT`, each device number's window inside the host's, unchanged tables give what the trees do; `its_lpi` and `its_event` invert each other
 
 ## Coverage
 
