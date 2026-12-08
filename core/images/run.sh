@@ -63,6 +63,8 @@ if [[ $boot == uefi ]]; then
   [[ -n $efi && -f $efi ]] || { echo "run.sh: no edk2 firmware for --uefi (apt install qemu-efi-aarch64, or QEMU_EFI_FD=...)"; exit 2; }
   fw=(-bios "$efi")
 fi
+# Through UEFI the core leaves the firmware's memory at the top of RAM
+# alone (the memory map): 1G, as on Graviton, leaves room for every test.
 mem="${VM_MEM:-}"
 [[ -n $mem ]] || { [[ $boot == uefi ]] && mem=1G || mem=256M; }
 

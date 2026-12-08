@@ -1025,7 +1025,63 @@ fn dtb() -> &'static [u8] {
 /// range from 0x4000_0000; a Pi 5 has one from 0 and one from 0x4000_0000).
 /// `None` if there is no device tree or no such range.
 fn ram_end() -> Option<u64> {
-    fdt::ram_end(dtb(), mmu::CORE_START)
+    match hw::EfiMap::from_blob(dtb()) {
+        Some(m) => m.run_end(mmu::CORE_START),
+        None => fdt::ram_end(dtb(), mmu::CORE_START),
+    }
+}
+
+/// Booted through UEFI: say what the firmware described, so that a first
+/// boot on a new machine (an AWS Graviton instance, on its serial console)
+/// shows everything needed to see why it went the way it did: each ACPI
+/// table, and the memory map, merged into runs of one type, with what the
+/// core makes of it.
+fn describe_firmware() {
+    let b = dtb();
+    let Some(a) = hw::Acpi::from_blob(b) else { return };
+    let oem = a.oem().unwrap_or([b'?'; 6]);
+    println!("core: ACPI tables from {}:", core::str::from_utf8(&oem).unwrap_or("?").trim_end());
+    a.each(|sig, len, id, ok| {
+        let s = |x: &[u8]| alloc::string::String::from_utf8_lossy(x).into_owned();
+        println!("core:   {} {len:>6} bytes  {}{}", s(sig), s(id).trim_end(), if ok { "" } else { "  (checksum wrong: not used)" });
+    });
+    let Some(m) = hw::EfiMap::from_blob(b) else {
+        println!("core: no UEFI memory map from the loader");
+        return;
+    };
+    println!("core: UEFI memory map (types: 1-4 loader and boot services, 7 free: the core's to use; 5-6 runtime, 9-10 ACPI, 11 MMIO, others the firmware's):");
+    let mut run: Option<(u32, u64, u64)> = None;
+    let mut lines = 0u32;
+    let mut show = |r: (u32, u64, u64)| {
+        if lines < 64 {
+            println!("core:   type {:>2}  {:#012x}..{:#012x}  {:>8} KiB", r.0, r.1, r.2, r.2.saturating_sub(r.1) >> 10);
+        }
+        lines = lines.saturating_add(1);
+    };
+    m.each(|ty, s, e| match run {
+        Some((t, rs, re)) if t == ty && re == s => run = Some((t, rs, e)),
+        _ => {
+            if let Some(r) = run.take() {
+                show(r);
+            }
+            run = Some((ty, s, e));
+        }
+    });
+    if let Some(r) = run {
+        show(r);
+    }
+    if lines > 64 {
+        println!("core:   ... {} more runs not shown", lines.saturating_sub(64));
+    }
+    let (lo, hi) = m.usable_split(0x1_0000_0000);
+    println!("ok    memory map: {} MiB usable below 4 GiB, {} MiB above", lo >> 20, hi >> 20);
+    if hi > 0 {
+        println!("core: the {} MiB above 4 GiB is not used: the core's page tables reach 4 GiB", hi >> 20);
+    }
+    match m.run_end(mmu::CORE_START) {
+        Some(e) => println!("ok    memory map: usable from {:#x} to {e:#x} without a gap: the core, then process memory up to there", mmu::CORE_START),
+        None => fatal(&format!("the UEFI memory map has no usable memory at {:#x}, where the core is", mmu::CORE_START)),
+    }
 }
 
 /// Stop the boot if firmware keeps memory for itself (the tree's
@@ -1138,7 +1194,7 @@ fn plan_memory(images: &[Image]) {
     let ram_units = match ram_end() {
         Some(end) => end.saturating_sub(mmu::APP_PHYS0) / mmu::APP_SIZE,
         None => {
-            println!("core: no memory size in the device tree; assuming room for one unit per process");
+            println!("core: no memory size from the firmware (device tree or UEFI memory map); assuming room for one unit per process");
             nproc as u64
         }
     };
@@ -3278,8 +3334,12 @@ extern "C" fn guest_main() -> ! {
     // Pi's Linux (`ramlog_glue`), a stop at boot included.
     #[cfg(feature = "pi5")]
     arch::set_exit_hook(ramlog_glue::write);
+    let console = arch::console_init();
     println!("core: verified isolation core, running inside the VM");
-    println!("ok    machine: {}", arch::MACHINE);
+    if let Some(c) = console {
+        println!("ok    console: {c}");
+    }
+    println!("ok    machine: {}", if hw::on_qemu() { arch::MACHINE } else { "booted through UEFI, not QEMU's -M virt" });
     println!("ok    level: {}", if arch::at_el2() { "EL2 with VHE (the core can host VMs)" } else { "EL1" });
     println!("ok    clock: {}", arch::timer_init());
     match arch::rtc_init() {
@@ -3290,6 +3350,7 @@ extern "C" fn guest_main() -> ! {
         fatal("this core is built for a Raspberry Pi 5 (feature pi5), and the device tree is not a BCM2712's");
     }
     ramlog_setup();
+    describe_firmware();
     check_reserved();
     check_stage();
     if !has_image(0) {

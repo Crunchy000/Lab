@@ -607,7 +607,17 @@ which modules have tests so far and the rules the tests are written by.
   device memory (`unit/src/tests/gic.rs`, `unit/src/tests/acpi.rs`, on
   QEMU's own trees and tables, cut and changed at random). The DSDT is not
   interpreted: a host bridge whose `_CRS` is a method rather than a static
-  buffer is not found.
+  buffer is not found. The same holds for the console the SPCR names
+  (`Acpi::console`: a PL011 or a 16550 in the device gigabyte, or none)
+  and for the UEFI memory map the loader leaves after the tables
+  (`EfiMap`): the core takes the run of memory the map says is free (or
+  the loader's, or boot services') from 0x4000_0000 up to the first
+  memory the firmware keeps, and never memory past it; a run it gives
+  holds only usable descriptors, whatever the bytes (`unit/src/tests/acpi.rs`,
+  `fuzz/fuzz_targets/firmware.rs`). Booted through UEFI on a machine whose
+  tables are not QEMU's (their OEM id is not `BOCHS `), the core does not
+  probe QEMU's fixed devices (fw_cfg, the PL031 clock, the virtio-mmio
+  slots), and exits with PSCI SYSTEM_OFF.
 
 * **The interrupt controller** (`guest/gic.rs`): GICv2, or GICv3 with its
   ITS, from the device tree; untested by the unit tests, run by every
@@ -627,9 +637,13 @@ which modules have tests so far and the rules the tests are written by.
   core's memory (0x4000_0000..0x4c00_0000) holds nothing that stays the
   firmware's after boot services end, claims the parts it writes, copies
   the ACPI tables and the core's ELF segments there, leaves boot services,
+  puts the memory map as it stood when they ended after the tables,
   cleans the data caches over that memory, turns the MMU off and jumps to
-  the core's entry. It is trusted to do that and nothing else; it is
-  tested by booting through QEMU's edk2 (`guest/uefi.sh`), at EL1 and EL2.
+  the core's entry. Before it leaves, it prints the tables and the memory
+  map on the firmware's console, and once it has left, one line on the
+  SPCR's UART. It is trusted to do that and nothing else; it is tested by
+  booting through QEMU's edk2 (`guest/uefi.sh`), at EL1 and EL2, and at
+  RAM sizes from 256 MiB to 5 GiB (`guest/uefi-memory.sh`).
 
 * **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
   builds and the clock code in it are unverified, and outside the isolation
