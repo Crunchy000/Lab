@@ -2,25 +2,63 @@
 
 `run.sh` builds each target in `fuzz_targets/` against the core's own sources
 (`../src`, compiled as the guest compiles them: plain rustc, ghost code erased)
-with libFuzzer, and runs it:
+with libFuzzer, and runs them, one per core:
 
     fuzz/run.sh                  # every target, 60 s each
     FUZZ_SECS=600 fuzz/run.sh ip # one target, longer
 
 A failing input is saved under `artifacts/<target>/`; run the target binary
 on it to replay. Each target checks the claims in `../ASSURANCE.md` against a
-reference written independently here (RFC parsers, plain models), not against
-the Verus specs, so a spec weaker than its claim shows up as a disagreement.
+reference written independently here (RFC parsers, plain models, the Arm
+ARM's own encodings), not against the Verus specs, so a spec weaker than its
+claim shows up as a disagreement.
+
+`src/lib.rs` compiles every module the deployed core links (`guest/core.rs`)
+and `edge.rs` (the edge proxy's routing), with the unit tests' model of the
+machine under them (`../unit/src/machine.rs`): the process memory that
+`sys.rs` and a VM's devices read and write, which records every access so a
+target can check where the core reached, and the physical memory
+`chunks.rs` wipes.
+
+| Target | Module | What must hold |
+|---|---|---|
+| `udp` | `udp.rs` | `parse` accepts exactly what an independent RFC 768/791/1071 parser accepts, same fields, each refusal reached; `build` round-trips, and a checksum that computes to 0 goes out as 0xffff |
+| `ip` | `ip.rs` | IPv4, ICMP echo and port unreachable, ARP, TCP routing: same accept decisions and fields as independent parsers; replies have valid checksums, go back to the sender and quote the right bytes |
+| `reasm` | `ip.rs` | fragment reassembly against a block model; fragmentation tiles |
+| `netd_msg` | `netd_msg.rs` | a frame from `netd` goes on the wire exactly when it is from our MAC and address |
+| `paths` | `policy.rs` | `normalize` resolves like a plain resolver; idempotent |
+| `policy` | `policy.rs` | the port table (claims, allow-lists, ephemeral ports with wrap-around, a full table, releases), destination allow-lists, budgets from any state, `fd_index`, `first_free`, which tenant sees which path under `/secrets/` (and no two tenants one path) |
+| `tables` | `policy.rs`, `slots.rs`, `threads.rs` | the ownership tables together, against plain models |
+| `slots` | `slots.rs` | lowest free slot, never past the cap, `get_mut` (trusted) keeps every other slot |
+| `threads` | `threads.rs` | every operation (spawn, install, dispatch, park, wait, timeout, exit, futex wake and requeue, kill, quiet) against a model of the module's contract; one thread per core, under its own task's tables, `on` exact |
+| `files` | `files.rs`, `pages.rs` | the overlay store in every size `with_cap` gives, around piece, leaf and limit edges: every result and error code, every file's bytes, the byte and entry counts |
+| `pages` | `pages.rs` | the trusted piece storage with pieces on the heap and in a scratch backing that refuses or hands out null blocks: bytes match a `Vec`; while the owner is not live, block pieces read as zeros and no block is written; every block given back once |
+| `page_map` | `mmu.rs` | every level-3 descriptor decoded independently: own unit, W^X, PXN, the model's permission; `range_ok` |
+| `mmu` | `mmu.rs` | a process's whole tables (`build` over a `PageMap`) walked as the MMU walks them from `TCR_EL1`: EL0 reaches only its own units with the model's permission, never the core or a device; everything else faults. `plan_units`, `get` |
+| `stage2` | `stage2.rs` | `may_build` exactly the legal units; the tables walked from `VTCR`'s fields: every IPA faults or lands in its own unit |
+| `vdev` | `vdev.rs` | a VM's devices against a guest writing anything into its rings: walk, avail and used rings, gather, scatter, frame, disk spans, SGI targets, PSCI, data-abort decoding, each against a reference from the virtio, GICv3, PSCI and Arm ARM texts; every byte a device touches is in the guest's RAM |
 
 ## Coverage
 
 `coverage.sh` rebuilds the targets with LLVM source coverage, runs every
-saved input once, and writes llvm-cov JSON; `../tools/fuzz_coverage.py`
-turns it (and the system-call fuzzer's `FUZZ_EDGES` output) into a report of
-lines and functions reached per file, and what changed since the last run:
+saved input once, and exports what each target reached; `merge_cov.py`
+merges them (a line counts if any target reached it; llvm-cov given all the
+binaries at once drops the counts of every function whose copies differ
+between them) into llvm-cov JSON and prints lines reached per file of
+`../src`. `../tools/fuzz_coverage.py` turns that (and the system-call
+fuzzer's `FUZZ_EDGES` output) into a report of lines and functions reached
+per file, and what changed since the last run:
 
     fuzz/coverage.sh /tmp/host.json
+    MISSED=all fuzz/coverage.sh                # ... and every line not reached
     tools/fuzz_coverage.py --host /tmp/host.json --state /tmp/fuzz-state
+
+The goal is every line of every module the deployed core links. A line no
+input can reach is listed in `unreachable.txt` with the reason (a defensive
+arm behind a check that already returned, a loop bound kept for the proof of
+termination); the "reachable" column counts against the rest, and
+`merge_cov.py` says when an entry no longer matches its line or was reached
+after all.
 
 The nightly CI run does both, keeps the corpora and the history between
 nights, and puts the report in its job summary.
