@@ -200,9 +200,10 @@ fn check_every_address(t: &Tables, model: &[u8]) {
                 va
             };
             assert_eq!(a.pa, at, "{va:#x} is outside the window and maps somewhere else");
-            assert!(va < 0x4000_0000 || va >= 0xc000_0000 || !a.device, "{va:#x}: devices only in the first gigabyte and (on a Pi 5) the last");
+            assert!(va < 0x4000_0000 || va >= 0xc000_0000 || !a.device, "{va:#x}: devices only in the first gigabyte and the last");
             assert!(va >= CORE_START || a.device, "{va:#x}: below the core's memory are devices");
-            assert!(cfg!(feature = "pi5") || va < 0xc000_0000, "{va:#x}: QEMU's last gigabyte is mapped");
+            assert!(va < 0xc000_0000 || a.device, "{va:#x}: the last gigabyte is devices (the top of Graviton's PCI window; a Pi 5's second device gigabyte)");
+            assert!(cfg!(feature = "pi5") || va < 0xc000_0000 || a.pa == va, "{va:#x}: off a Pi 5 the last gigabyte is itself");
             assert!(!(a.device && a.el1_x), "{va:#x}: a device's registers can be run as code");
         }
     }

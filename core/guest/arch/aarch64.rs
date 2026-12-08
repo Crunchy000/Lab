@@ -13,7 +13,7 @@
 #[cfg(not(feature = "pi5"))]
 macro_rules! plat_asm {
     () => {
-        ".set PI5, 0\n.set DEV_PA, 0x0\n.set DEV2_BLOCK, 0x0\n"
+        ".set PI5, 0\n.set DEV_PA, 0x0\n.set DEV2_BLOCK, 0x00600000c0000401\n"
     };
 }
 #[cfg(feature = "pi5")]

@@ -604,7 +604,10 @@ which modules have tests so far and the rules the tests are written by.
   promise is that no bytes make them panic or read outside what firmware
   left, that a table whose checksum is off is not used, and that every
   address they give is below 1 GiB, inside the window the core maps as
-  device memory (`unit/src/tests/gic.rs`, `unit/src/tests/acpi.rs`, on
+  device memory, but for a host bridge's memory window, which may also be
+  the core's second device gigabyte, 3..4 GiB (`hw::PCI_HIGH`: the top of
+  AWS Graviton's window, 0x8000_0000..0xffff_ffff, where the core then
+  puts its BARs) (`unit/src/tests/gic.rs`, `unit/src/tests/acpi.rs`, on
   QEMU's own trees and tables, cut and changed at random). The DSDT is not
   interpreted: a host bridge whose `_CRS` is a method rather than a static
   buffer is not found. The same holds for the console the SPCR names

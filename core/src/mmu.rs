@@ -125,17 +125,23 @@ pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;
 /// The level-1 block for the first gigabyte: the devices, at `DEV_PA`.
 pub const DEV_BLOCK: u64 = DEV_ATTRS | DEV_PA;
 
-/// The level-1 entry for the last gigabyte (3..4 GiB). On QEMU nothing
-/// (0: every address there faults). On a Pi 5 a second device gigabyte,
-/// physical 0x10_0000_0000..0x10_4000_0000, with the same attributes: the
-/// SD card's controller (0x10_00ff_f000) and the PCIe root complexes. No
-/// process window and no core memory is above 2 GiB, so these addresses
-/// were unused.
-#[cfg(not(feature = "pi5"))]
-pub const DEV2_BLOCK: u64 = 0;
-#[cfg(feature = "pi5")]
+/// The level-1 entry for the last gigabyte (3..4 GiB): a second device
+/// gigabyte, with the same attributes as the first, at `DEV2_PA`. No
+/// process window and no core memory is above 2 GiB, so the core's own
+/// addresses there were unused.
 pub const DEV2_BLOCK: u64 = DEV_ATTRS | DEV2_PA;
-/// Where the second device gigabyte is (only on a Pi 5).
+/// Where the second device gigabyte is. Elsewhere than on a Pi 5, the
+/// identity: physical 0xc000_0000..0x1_0000_0000, the top of the PCI
+/// window AWS Graviton's host bridge decodes (0x8000_0000..0xffff_ffff,
+/// with its RAM at 0x4000_0000..0x8000_0000 and from 4 GiB), where the
+/// core puts the BARs of its devices (`hw::PCI_HIGH`). On QEMU, RAM can
+/// be there (`-m` over 3G); the core never touches a process's memory
+/// through this mapping, only through the process's window. On a Pi 5,
+/// physical 0x10_0000_0000..0x10_4000_0000: the SD card's controller
+/// (0x10_00ff_f000) and the PCIe root complexes.
+#[cfg(not(feature = "pi5"))]
+pub const DEV2_PA: u64 = 0xc000_0000;
+#[cfg(feature = "pi5")]
 pub const DEV2_PA: u64 = 0x10_0000_0000;
 
 /// Where virtual address `va` outside a process's window is in physical

@@ -1286,9 +1286,42 @@ pub struct PciHost {
 
 /// Everything the PCI transport touches is below 1 GiB: the device window
 /// every guest here maps (the isolation core maps it as Device memory, EL1
-/// only). A host bridge whose configuration space or window lies above it
-/// (QEMU's default `highmem-ecam=on` puts ECAM above 256 GiB) is not used.
+/// only), but for BARs, which may also be in `PCI_HIGH`. A host bridge
+/// whose configuration space lies above it, or whose window reaches
+/// neither (QEMU's default `highmem-ecam=on` puts ECAM above 256 GiB), is
+/// not used.
 pub const PCI_LIMIT: u64 = 0x4000_0000;
+/// The one other place the core reaches devices: the second device
+/// gigabyte, which it maps to itself (`mmu::DEV2_PA`), 3..4 GiB. A host
+/// bridge's memory window may lie there instead, or reach into it: AWS
+/// Graviton's is 0x8000_0000..0xffff_ffff (its RAM below it, from
+/// 0x4000_0000, and above 4 GiB), and the core then puts BARs in the part
+/// from 0xc000_0000. ECAM, the MSI frames and the interrupt controller
+/// stay below `PCI_LIMIT`. Not on a Pi 5, whose second device gigabyte is
+/// elsewhere (and which has no PCI host here).
+#[cfg(not(feature = "pi5"))]
+pub const PCI_HIGH: (u64, u64) = (0xc000_0000, 0x1_0000_0000);
+#[cfg(feature = "pi5")]
+pub const PCI_HIGH: (u64, u64) = (0, 0);
+
+/// The part of a memory window `[min, end)` the core can put BARs in: all
+/// of it, if it is below `PCI_LIMIT`; else its part in `PCI_HIGH`, if it
+/// has one. None if neither, or the window is empty.
+pub fn pci_reachable(min: u64, end: u64) -> Option<(u64, u64)> {
+    if min >= end {
+        return None;
+    }
+    if end <= PCI_LIMIT {
+        return Some((min, end));
+    }
+    let (lo, hi) = (min.max(PCI_HIGH.0), end.min(PCI_HIGH.1));
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Whether a host's window is one `pci_reachable` gives.
+pub fn pci_window_ok(mem: u64, mem_end: u64) -> bool {
+    mem < mem_end && (mem_end <= PCI_LIMIT || PCI_HIGH.0 <= mem && mem_end <= PCI_HIGH.1)
+}
 /// Each of the 32 device numbers on bus 0 gets this much of the memory
 /// window (or 1/32 of the window, if that is less) for its BARs.
 pub const PCI_SLOT_WINDOW: u64 = 0x0100_0000;
@@ -3793,8 +3826,9 @@ impl<'a> EfiMap<'a> {
 }
 
 /// The first memory range of a `_CRS` buffer at `o` (just past BufferOp)
-/// that also names a bus number range: (start, end), below `PCI_LIMIT`,
-/// with no translation.
+/// that also names a bus number range and that the core can reach
+/// (`pci_reachable`: below `PCI_LIMIT`, or its part in `PCI_HIGH`):
+/// (start, end), with no translation.
 fn crs_window(t: &[u8], o: usize) -> Option<(u64, u64)> {
     // PkgLength (§20.2.4): the top two bits of the first byte say how many
     // bytes follow it.
@@ -3846,8 +3880,8 @@ fn crs_window(t: &[u8], o: usize) -> Option<(u64, u64)> {
             if kind == 2 {
                 bus = true;
             }
-            if kind == 0 && mem.is_none() && tra == 0 && min < max && max < PCI_LIMIT {
-                mem = Some((min, max + 1));
+            if kind == 0 && mem.is_none() && tra == 0 {
+                mem = max.checked_add(1).and_then(|end| pci_reachable(min, end));
             }
         }
         p = p.checked_add(3 + len)?;
@@ -3904,7 +3938,7 @@ impl PciHost {
     pub fn from_acpi(a: &Acpi) -> Option<PciHost> {
         let (ecam, buses) = a.ecam()?;
         let (mem, mem_end) = a.pci_window()?;
-        if buses == 0 || ecam.checked_add(0x10_0000)? > PCI_LIMIT || mem_end > PCI_LIMIT || mem >= mem_end {
+        if buses == 0 || ecam.checked_add(0x10_0000)? > PCI_LIMIT || !pci_window_ok(mem, mem_end) {
             return None;
         }
         let (mut msi, mut its) = (None, None);

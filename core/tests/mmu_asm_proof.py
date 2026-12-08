@@ -33,7 +33,7 @@ Also checked, on the bytes of the binary and the source: the boot map.
 Every guest turns the MMU on in `_start` (guest/asm/boot.S), before its
 first store, with `BOOT_L1`: the first gigabyte as `mmu::DEV_BLOCK` (with the
 Pi 5's `mmu::DEV_PA` in a binary built with the feature `pi5`), the last as
-`mmu::DEV2_BLOCK` (nothing, or the Pi's second device gigabyte), a table
+`mmu::DEV2_BLOCK` (the second device gigabyte at `mmu::DEV2_PA`), a table
 descriptor to `BOOT_L2`, and nothing else; `BOOT_L2` maps the core region
 (`mmu::CORE_BLOCKS` blocks of 2 MiB) exactly as `mmu::build` does
 (`0x4000_0000 + j * 2 MiB | mmu::CORE_FLAGS`) and nothing else. `_start`
@@ -84,8 +84,8 @@ def map_consts(pi5):
         return int(m.group(1).replace("_", ""), 0)
     assert re.search(r"pub const DEV_BLOCK: u64 = DEV_ATTRS \| DEV_PA;", src), "mmu::DEV_BLOCK is no longer DEV_ATTRS | DEV_PA"
     dev_pa = c("DEV_PA", 'feature = "pi5"' if pi5 else 'not(feature = "pi5")')
-    assert re.search(r'#\[cfg\(feature = "pi5"\)\]\s*pub const DEV2_BLOCK: u64 = DEV_ATTRS \| DEV2_PA;', src), "mmu::DEV2_BLOCK (pi5) is no longer DEV_ATTRS | DEV2_PA"
-    dev2 = c("DEV_ATTRS") | c("DEV2_PA") if pi5 else c("DEV2_BLOCK", 'not(feature = "pi5")')
+    assert re.search(r'pub const DEV2_BLOCK: u64 = DEV_ATTRS \| DEV2_PA;', src), "mmu::DEV2_BLOCK is no longer DEV_ATTRS | DEV2_PA"
+    dev2 = c("DEV_ATTRS") | c("DEV2_PA", 'feature = "pi5"' if pi5 else 'not(feature = "pi5")')
     return c("DEV_ATTRS") | dev_pa, dev2, c("CORE_FLAGS"), c("CORE_BLOCKS")
 
 

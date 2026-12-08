@@ -506,6 +506,8 @@ struct Machine {
     /// Booted through UEFI: firmware left ACPI tables (`acpi_blob`), not a
     /// device tree, at the start of RAM.
     acpi: bool,
+    /// ACPI tables in place of QEMU's own (`acpi_tables`).
+    tables: Option<Vec<u8>>,
     /// An NVMe controller on bus 0, and its device number.
     nvme: Option<(usize, Nvme)>,
     /// An ENA on bus 0, and its device number.
@@ -521,6 +523,7 @@ impl Machine {
             pci_on: false,
             its: false,
             acpi: false,
+            tables: None,
             nvme: None,
             ena: None,
             faults: Vec::new(),
@@ -1637,6 +1640,10 @@ fn order_fault(d: &Dev, off: u64) -> Option<String> {
 /// `-M virt,highmem-ecam=off`, as its device tree (`dtb/virt.dtb`) says.
 pub const ECAM: u64 = 0x3f00_0000;
 pub const PCI_MEM: Range<u64> = 0x1000_0000..0x3eff_0000;
+/// The top of AWS Graviton's window, 0x8000_0000..0xffff_ffff, which the
+/// core reaches as its second device gigabyte (`hw::PCI_HIGH`): a machine
+/// given tables that name it (`acpi_tables`) decodes BARs there.
+pub const PCI_MEM_HIGH: Range<u64> = 0xc000_0000..0x1_0000_0000;
 pub const V2M: u64 = 0x0802_0000;
 /// The frame's SPIs: GIC interrupt numbers 80 to 143.
 pub const V2M_BASE: u32 = 80;
@@ -1732,7 +1739,7 @@ impl PciFn {
 }
 
 fn pci_space(a: u64) -> bool {
-    (ECAM..ECAM + 0x10_0000).contains(&a) || PCI_MEM.contains(&a) || (V2M..V2M + 0x1000).contains(&a)
+    (ECAM..ECAM + 0x10_0000).contains(&a) || PCI_MEM.contains(&a) || PCI_MEM_HIGH.contains(&a) || (V2M..V2M + 0x1000).contains(&a)
 }
 
 /// A machine with a PCI host and no device on it yet.
@@ -1757,6 +1764,7 @@ pub fn gicv3() {
 pub fn fdt() -> Option<Vec<u8>> {
     with_m(|m| {
         m.pci_on.then(|| match (m.acpi, m.its) {
+            _ if m.tables.is_some() => acpi_blob(m.tables.as_deref().unwrap_or(&[])),
             (true, true) => acpi_blob(VIRT_GICV3_ACPI),
             (true, false) => acpi_blob(VIRT_GICV2_ACPI),
             (false, true) => VIRT_GICV3_DTB.to_vec(),
@@ -1784,6 +1792,15 @@ pub fn acpi_blob(tables: &[u8]) -> Vec<u8> {
 /// Make the machine one booted through UEFI, described by ACPI tables.
 pub fn acpi() {
     with_m(|m| m.acpi = true);
+}
+
+/// Booted through UEFI with these ACPI tables in place of QEMU's (a host
+/// bridge whose window is Graviton's, say).
+pub fn acpi_tables(t: Vec<u8>) {
+    with_m(|m| {
+        m.acpi = true;
+        m.tables = Some(t)
+    });
 }
 
 /// Where device `d`'s BAR1 (MSI-X table) and BAR4 (virtio structures) are,
@@ -1887,6 +1904,7 @@ impl Machine {
     }
 
     fn cfg_access(&mut self, d: usize, off: u64, w: u32, v: Option<u64>) -> u64 {
+        let high = self.tables.is_some();
         let f = self.pci[d].as_mut().unwrap();
         let dev = self.slots[d].as_ref().unwrap();
         let Some(v) = v else {
@@ -1941,9 +1959,12 @@ impl Machine {
                 }
                 f.bars[i] = v as u32;
                 let (b1, b4) = (f.bar1(), f.bar4());
+                // The machine's window: QEMU's, or the top of Graviton's
+                // when its tables name that (`acpi_tables`).
+                let win = if high { PCI_MEM_HIGH } else { PCI_MEM };
                 let bad = [(b1, BAR1_SIZE, 1, i == 1), (b4, BAR4_SIZE, 4, i == 4 || i == 5)]
                     .into_iter()
-                    .filter(|&(b, n, _, this)| this && b != 0 && v as u32 != 0xffff_ffff && (b < PCI_MEM.start || b + n > PCI_MEM.end))
+                    .filter(|&(b, n, _, this)| this && b != 0 && v as u32 != 0xffff_ffff && (b < win.start || b + n > win.end))
                     .map(|(b, _, bar, _)| format!("PCI device {d}: put BAR{bar} at {b:#x}, outside the memory window"))
                     .collect::<Vec<_>>();
                 for b in bad {
