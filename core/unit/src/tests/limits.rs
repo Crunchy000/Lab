@@ -40,7 +40,8 @@ fn ledger() -> Vec<Line> {
         limit!(mmu::MAX_PROCS, 16, "processes on one machine"),
         limit!(mmu::APP_SIZE, 64 * MIB, "one unit of a process's memory"),
         limit!(mmu::MAX_UNITS, 14, "units one process may have (896 MiB)"),
-        limit!(mmu::TOTAL_UNITS, 46, "units on one machine (2.875 GiB)"),
+        limit!(mmu::TOTAL_UNITS, 16366, "units a machine may have, from the core's memory up to 2^40 (1 TiB less 1.125 GiB); which are RAM the firmware says"),
+        limit!(mmu::PA_LIMIT, 1 << 40, "physical addresses a unit may be at (the 40 bits TCR_EL1.IPS and VTCR_EL2.PS set)"),
         limit!(chunks::CHUNK_BYTES, 2 * MIB, "memory changes hands, and is wiped, in chunks of this size"),
         limit!(chunks::MAX_CHUNKS, 1 << 21, "chunks the owner table tracks (4 TiB of physical memory)"),
         limit!(vmem::PAGE, 4 * KIB, "a page: the unit of mmap, mprotect and munmap"),
@@ -118,7 +119,7 @@ fn process_memory_is_whole_chunks_the_chunk_table_knows() {
     assert_eq!(mmu::APP_SIZE % chunks::CHUNK_BYTES, 0, "a unit is whole chunks");
     assert_eq!(mmu::APP_PHYS0 % chunks::CHUNK_BYTES, 0, "and starts on one");
     let end = mmu::APP_PHYS0 + mmu::TOTAL_UNITS * mmu::APP_SIZE;
-    assert_eq!(end, 1 << 32, "the units end where the page tables' reach ends (4 GiB)");
+    assert_eq!(end, mmu::PA_LIMIT, "the units end where the page tables' output addresses end (2^40)");
     assert!(end / chunks::CHUNK_BYTES <= chunks::MAX_CHUNKS as u64, "the last unit's chunks are in the table");
     assert!(mmu::MAX_UNITS <= mmu::TOTAL_UNITS);
 }

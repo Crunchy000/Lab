@@ -11,6 +11,9 @@
 #   * boot limit: the same instance booted again and again: the loader
 #     starts the core BOOT_LIMIT times (3), then powers off at once
 #   * threads, on 4 cores
+#   * resources: hello on 6 GiB with its NVMe disk behind a PCIe root port,
+#     as on a metal instance: the core reports all 4 cores, the RAM above
+#     4 GiB as process memory, and the disk found behind the port
 #   images/graviton-test.sh [OUT]     OUT: default images/out/graviton-test
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -21,12 +24,15 @@ code="${AAVMF_CODE:-/usr/share/AAVMF/AAVMF_CODE.fd}"
 vars0="${AAVMF_VARS:-/usr/share/AAVMF/AAVMF_VARS.fd}"
 [[ -f $code && -f $vars0 ]] || { echo "graviton-test.sh: need edk2's AAVMF_CODE.fd and AAVMF_VARS.fd (apt install qemu-efi-aarch64)"; exit 1; }
 
-boot() { # boot DIR LOG [SMP]: one boot of DIR's disk, with DIR's variables
-  local d="$1" rc=0
-  timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu neoverse-n1 -m 1G -smp "${3:-2}" -display none \
+boot() { # boot DIR LOG [SMP [MEM [rootport]]]: one boot of DIR's disk, with DIR's variables
+  local d="$1" rc=0 port=() bus="" m=virt,gic-version=3
+  # The core reaches ECAM below 1 GiB (hw::PCI_LIMIT): QEMU puts it there
+  # with highmem-ecam=off.
+  if [[ ${5:-} == rootport ]]; then port=(-device pcie-root-port,id=rp1,chassis=1,slot=1); bus=",bus=rp1"; m=$m,highmem-ecam=off; fi
+  timeout 300 qemu-system-aarch64 -M "$m" -cpu neoverse-n1 -m "${4:-1G}" -smp "${3:-2}" -display none \
     -nodefaults -no-reboot -serial "file:$2" -semihosting-config enable=on,target=native \
     -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$d/vars.fd" \
-    -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device nvme,drive=d0,serial=lab0 || rc=$?
+    "${port[@]}" -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device "nvme,drive=d0,serial=lab0$bus" || rc=$?
   tr -d '\r' < "$2" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$2.txt"
   echo "$rc"
 }
@@ -83,4 +89,14 @@ rc=$(boot "$d" "$d/boot.log" 4)
 l="$d/boot.log.txt"
 need "$(has 'smp: 4 core(s) running' "$l")" "threads: four cores" "$l"
 [[ $rc == 0 ]]; need $? "threads: exit 0 (got $rc)" "$l"
+d=$(fresh hello)
+rc=$(boot "$d" "$d/boot.log" 4 6G rootport)
+l="$d/boot.log.txt"
+need "$(has 'starting Boot0001 "UEFI QEMU NVMe' "$l")" "resources: edk2 booted the image from the NVMe disk behind a root port" "$l"
+need "$(has 'ok    resources: CPU 4 of 4 cores running: all of them' "$l")" "resources: all four cores run" "$l"
+m=$(grep -aoE 'ok    resources: RAM [0-9]+ MiB \([0-9]+ MiB above 4 GiB\).*process memory [0-9]+ MiB \([0-9]+ units, [0-9]+ MiB of them above 4 GiB\)' "$l" || true)
+hi=$(sed -E 's/.*process memory [0-9]+ MiB \([0-9]+ units, ([0-9]+) MiB of them above 4 GiB\).*/\1/' <<< "$m")
+need "$([[ -n $m && ${hi:-0} -ge 1024 ]]; echo $?)" "resources: the RAM above 4 GiB is process memory: ${m#ok    resources: }" "$l"
+need "$(has 'root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00.0 1b36:0010 NVMe disk controller' "$l")" "resources: the core reaches the NVMe disk behind the root port" "$l"
+[[ $rc == 0 ]]; need $? "resources: exit 0 (got $rc)" "$l"
 echo "ok    the Graviton disk image boots through edk2 from NVMe, and no run can go on for ever"

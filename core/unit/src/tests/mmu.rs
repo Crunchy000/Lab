@@ -60,13 +60,14 @@ impl Tables {
     /// The table at physical address `pa`. The walk may be sent only to a
     /// table the core built: anything else is memory whose contents nobody
     /// checked, read as descriptors.
-    fn table(&self, pa: u64) -> &[u64] {
+    fn table(&self, pa: u64) -> Vec<u64> {
         if pa == self.l2_addr {
-            return &self.l2;
+            return self.l2.clone();
         }
         let m = pa.wrapping_sub(self.l3_addr) / 4096;
-        assert!(pa >= self.l3_addr && pa % 4096 == 0 && m < self.pm.l3.len() as u64 / 512, "a descriptor points at {pa:#x}, which is no table of this process");
-        &self.pm.l3[m as usize * 512..(m as usize + 1) * 512]
+        assert!(pa >= self.l3_addr && pa % 4096 == 0 && m < self.pm.n_pages() / 512, "a descriptor points at {pa:#x}, which is no table of this process");
+        // The level-3 table the core installs from the page map (`pte_at`).
+        (m * 512..(m + 1) * 512).map(|i| self.pm.pte_at(i)).collect()
     }
 
     /// Translate `va` as the MMU does (Arm ARM D8.2.4 and D8.3: stage 1,
@@ -78,7 +79,7 @@ impl Tables {
         // What the table descriptors on the way take from everything below
         // them (APTable, UXNTable, PXNTable).
         let (mut no_el0, mut no_write, mut uxn, mut pxn) = (false, false, false, false);
-        let mut table: &[u64] = &self.l1;
+        let mut table: Vec<u64> = self.l1.clone();
         for level in 1..=3u32 {
             let shift = 12 + 9 * (3 - level);
             let d = table[(va >> shift) as usize & if level == 1 { 3 } else { 511 }];
@@ -334,7 +335,7 @@ fn a_buffer_the_core_accepts_is_one_the_program_could_touch_itself() {
 fn no_two_processes_can_reach_the_same_memory() {
     cases(3, |r: &mut Rng| {
         let sizes: Vec<u64> = (0..2 + r.below(4)).map(|_| 1 + r.below(4)).collect();
-        let firsts = plan_units(&sizes, TOTAL_UNITS).expect("these fit in the machine");
+        let firsts = plan_units(&sizes, &vec![(0, TOTAL_UNITS)]).expect("these fit in the machine");
         let mut owner = vec![usize::MAX; 1 << 20];
         for (k, (&first, &n)) in firsts.iter().zip(&sizes).enumerate() {
             let mut t = tables(r, unit_bases(first, n));
@@ -357,27 +358,29 @@ fn no_two_processes_can_reach_the_same_memory() {
 }
 
 /// The machine's units are handed out once, and a set of processes that
-/// fits is never turned away: `plan_units` refuses only a process of no
-/// units, one of more than `MAX_UNITS`, or more units than there are.
+/// fits is never turned away: with the machine's RAM in one run of units,
+/// `plan_units` refuses only a process of no units, one of more than
+/// `MAX_UNITS`, or more units than the run has.
 #[test]
 fn the_machines_units_are_handed_out_once_and_while_they_last() {
     let mut planned = 0;
     cases(4000, |r: &mut Rng| {
         let limit = if r.chance(1, 3) { TOTAL_UNITS } else { r.below(TOTAL_UNITS + 1) };
+        let start = if r.chance(1, 2) { 0 } else { r.below(limit + 1) };
         let most = r.pick(&[2, 4, MAX_UNITS]);
         let sizes: Vec<u64> = (0..r.below(MAX_PROCS + 3)).map(|_| if r.chance(1, 16) { r.near(&[0, MAX_UNITS, u64::MAX]) } else { 1 + r.below(most) }).collect();
         let legal = sizes.iter().all(|n| (1..=MAX_UNITS).contains(n));
-        let fits = legal && sizes.iter().map(|&n| n as u128).sum::<u128>() <= limit as u128;
-        let Some(firsts) = plan_units(&sizes, limit) else {
-            assert!(!fits, "{sizes:?} fit in {limit} units and were refused");
+        let fits = legal && sizes.iter().map(|&n| n as u128).sum::<u128>() <= (limit - start) as u128;
+        let Some(firsts) = plan_units(&sizes, &vec![(start, limit)]) else {
+            assert!(!fits, "{sizes:?} fit in units {start}..{limit} and were refused");
             return;
         };
-        assert!(fits, "{sizes:?} were given units, of {limit}");
+        assert!(fits, "{sizes:?} were given units, of {start}..{limit}");
         assert_eq!(firsts.len(), sizes.len());
         let mut taken = vec![false; limit as usize];
         for (&first, &n) in firsts.iter().zip(&sizes) {
             for u in first..first + n {
-                assert!(u < limit, "{sizes:?} in {limit} units: unit {u} does not exist");
+                assert!(start <= u && u < limit, "{sizes:?} in units {start}..{limit}: unit {u} is not one of them");
                 assert!(!std::mem::replace(&mut taken[u as usize], true), "{sizes:?}: unit {u} was given to two processes");
             }
         }
@@ -386,16 +389,60 @@ fn the_machines_units_are_handed_out_once_and_while_they_last() {
     assert!(planned > 1000, "only {planned} plans were made");
 }
 
+/// RAM in several runs (a Graviton instance's below and above its PCI
+/// window; memory firmware keeps in between): every process lies inside
+/// one run, none shares a unit, and a process that fits in a run from
+/// where the one before it ended is not turned away.
+#[test]
+fn units_come_from_the_runs_of_ram_only() {
+    let mut planned = 0;
+    cases(4000, |r: &mut Rng| {
+        let mut cuts: Vec<u64> = (0..2 * (1 + r.below(4))).map(|_| r.below(256)).collect();
+        cuts.sort();
+        let runs: Vec<(u64, u64)> = cuts.chunks(2).map(|c| (c[0], c[1])).collect();
+        let sizes: Vec<u64> = (0..r.below(MAX_PROCS + 1)).map(|_| 1 + r.below(MAX_UNITS)).collect();
+        // The reference: first fit, from where the last process ended.
+        let mut next = 0;
+        let mut want = Some(Vec::new());
+        for &n in &sizes {
+            match runs.iter().map(|&(lo, hi)| (lo.max(next), hi)).find(|&(lo, hi)| lo + n <= hi) {
+                Some((lo, _)) => {
+                    want.as_mut().unwrap().push(lo);
+                    next = lo + n;
+                }
+                None => {
+                    want = None;
+                    break;
+                }
+            }
+        }
+        let got = plan_units(&sizes, &runs);
+        assert_eq!(got, want, "{sizes:?} in {runs:?}");
+        let Some(firsts) = got else { return };
+        let mut taken = vec![false; 256];
+        for (&first, &n) in firsts.iter().zip(&sizes) {
+            assert!(runs.iter().any(|&(lo, hi)| lo <= first && first + n <= hi), "{sizes:?}: units {first}..{} are in no run of {runs:?}", first + n);
+            for u in first..first + n {
+                assert!(!std::mem::replace(&mut taken[u as usize], true), "{sizes:?}: unit {u} was given to two processes");
+            }
+        }
+        planned += 1;
+    });
+    assert!(planned > 500, "only {planned} plans were made");
+}
+
 /// Every unit of the machine is its own 64 MiB of memory above the core's,
-/// inside the 4 GiB the tables can address; a process's units are those.
+/// below the 2^40 physical addresses the tables can output (`PA_LIMIT`),
+/// above 4 GiB too; a process's units are those.
 #[test]
 fn every_unit_of_the_machine_is_its_own_memory_above_the_core() {
     let base = |u: u64| unit_bases(u, 1)[0];
     for u in 0..TOTAL_UNITS {
         let pb = base(u);
-        assert!(pb % APP_SIZE == 0 && pb >= CORE_END && pb + APP_SIZE <= 1 << 32, "unit {u} at {pb:#x}");
-        assert!((0..u).all(|v| base(v) != pb), "unit {u} is also another unit");
+        assert!(pb % APP_SIZE == 0 && pb >= CORE_END && pb + APP_SIZE <= PA_LIMIT, "unit {u} at {pb:#x}");
+        assert!(u == 0 || base(u - 1) + APP_SIZE == pb, "unit {u} follows the one before it, so it is no other unit");
     }
+    assert_eq!(base(TOTAL_UNITS - 1) + APP_SIZE, PA_LIMIT - (PA_LIMIT - APP_PHYS0) % APP_SIZE, "the units reach PA_LIMIT");
     cases(300, |r: &mut Rng| {
         let n = 1 + r.below(MAX_UNITS);
         let first = r.below(TOTAL_UNITS - n + 1);

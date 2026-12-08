@@ -448,8 +448,8 @@ fn install(k: usize, lo: u64, hi: u64) {
     // How many descriptors changed, and the last one that did.
     let (mut changed, mut last) = (0u64, 0u64);
     for i in lo..hi {
-        // `pm.l3` has an entry per page of the window (`PageMap::wf`).
-        let Some(&d) = pm.l3.get(i as usize) else { break };
+        // `hi` is at most the window's pages: `pte_at`'s precondition.
+        let d = pm.pte_at(i);
         let p = unsafe { t.add(i as usize) };
         if unsafe { core::ptr::read_volatile(p) } != d {
             unsafe { core::ptr::write_volatile(p, d) };
@@ -1079,15 +1079,45 @@ fn dtb() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(mmu::CORE_START as *const u8, 0x10_0000) }
 }
 
-/// The end of the RAM the core and its processes' units are in, from the
-/// device tree (`/memory`'s range that holds the core region: QEMU has one
-/// range from 0x4000_0000; a Pi 5 has one from 0 and one from 0x4000_0000).
-/// `None` if there is no device tree or no such range.
+/// The end of the run of RAM the core's own memory is in, from the device
+/// tree (`/memory`'s ranges, merged where they touch: QEMU has one range
+/// from 0x4000_0000; a Pi 5 of 8 GB has 0x4000_0000..4 GiB and 4..8 GiB,
+/// one run) or the UEFI memory map. `None` if there is neither, or no
+/// run holds `CORE_START`.
 fn ram_end() -> Option<u64> {
+    ram_runs().into_iter().find(|&(s, e)| s <= mmu::CORE_START && mmu::CORE_START < e).map(|(_, e)| e)
+}
+
+/// All the RAM the firmware gives the core, as merged runs (start, end):
+/// the UEFI memory map's usable memory (`hw::efi_usable`), or the device
+/// tree's `/memory`. Empty if there is neither.
+fn ram_runs() -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
     match hw::EfiMap::from_blob(dtb()) {
-        Some(m) => m.run_end(mmu::CORE_START),
-        None => fdt::ram_end(dtb(), mmu::CORE_START),
+        Some(m) => m.each(|ty, s, e| {
+            if hw::efi_usable(ty) {
+                v.push((s, e));
+            }
+        }),
+        None => {
+            let _ = fdt::memory(dtb(), |a, s| v.push((a, a.saturating_add(s))));
+        }
     }
+    hw::merge_runs(&v)
+}
+
+/// The memory the device tree says firmware keeps for itself (its
+/// reservations and `/reserved-memory`), as (start, end).
+fn reserved_ranges() -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    let _ = fdt::reserved(dtb(), |a, s| v.push((a, a.saturating_add(s))));
+    v
+}
+
+/// The runs of the machine's units (`mmu::unit_pb`) that are free RAM:
+/// whole units inside the firmware's RAM, none touching memory it keeps.
+fn unit_runs() -> Vec<(u64, u64)> {
+    hw::unit_runs(&ram_runs(), &reserved_ranges(), mmu::APP_PHYS0, mmu::APP_SIZE, mmu::TOTAL_UNITS)
 }
 
 /// Booted through UEFI: say what the firmware described, so that a first
@@ -1134,30 +1164,24 @@ fn describe_firmware() {
     }
     let (lo, hi) = m.usable_split(0x1_0000_0000);
     println!("ok    memory map: {} MiB usable below 4 GiB, {} MiB above", lo >> 20, hi >> 20);
-    if hi > 0 {
-        println!("core: the {} MiB above 4 GiB is not used: the core's page tables reach 4 GiB", hi >> 20);
-    }
     match m.run_end(mmu::CORE_START) {
-        Some(e) => println!("ok    memory map: usable from {:#x} to {e:#x} without a gap: the core, then process memory up to there", mmu::CORE_START),
-        None => fatal(&format!("the UEFI memory map has no usable memory at {:#x}, where the core is", mmu::CORE_START)),
+        Some(e) if e >= mmu::CORE_END => println!("ok    memory map: usable from {:#x} to {e:#x} without a gap: the core's memory, then process memory", mmu::CORE_START),
+        _ => fatal(&format!("the UEFI memory map has no usable memory from {:#x} to {:#x}, where the core is", mmu::CORE_START, mmu::CORE_END)),
     }
 }
 
 /// Stop the boot if firmware keeps memory for itself (the tree's
-/// reservations and `/reserved-memory`) anywhere the core or a process's
-/// units may be: from `CORE_START` to the end of RAM, at most 4 GiB. On a
-/// Pi 5 the firmware's own memory (BL31 at 0) is below 1 GiB; this says
-/// so plainly if a firmware ever puts something in the way.
+/// reservations and `/reserved-memory`) inside the core's own memory,
+/// `CORE_START..CORE_END`, or the RAM there is not RAM. Memory it keeps
+/// elsewhere is simply not handed to processes (`unit_runs`). On a Pi 5
+/// the firmware's own memory (BL31 at 0) is below 1 GiB; this says so
+/// plainly if a firmware ever puts something in the way.
 fn check_reserved() {
-    let end = ram_end().unwrap_or(mmu::CORE_END).min(0x1_0000_0000);
-    let mut clash = None;
-    let _ = fdt::reserved(dtb(), |a, s| {
-        if a < end && a.saturating_add(s) > mmu::CORE_START && clash.is_none() {
-            clash = Some((a, s));
-        }
-    });
-    if let Some((a, s)) = clash {
-        fatal(&format!("the firmware keeps {a:#x}..{:#x} for itself, inside the core's memory {:#x}..{end:#x}", a.saturating_add(s), mmu::CORE_START));
+    if let Some((a, e)) = reserved_ranges().into_iter().find(|&(a, e)| a < mmu::CORE_END && e > mmu::CORE_START) {
+        fatal(&format!("the firmware keeps {a:#x}..{e:#x} for itself, inside the core's memory {:#x}..{:#x}", mmu::CORE_START, mmu::CORE_END));
+    }
+    if ram_end().is_some_and(|e| e < mmu::CORE_END) {
+        fatal(&format!("the RAM at {:#x} ends before {:#x}: the core's memory is not all RAM", mmu::CORE_START, mmu::CORE_END));
     }
 }
 
@@ -1250,26 +1274,31 @@ fn plan_memory(images: &[Image]) {
             }
         }
     }
-    let ram_units = match ram_end() {
-        Some(end) => end.saturating_sub(mmu::APP_PHYS0) / mmu::APP_SIZE,
-        None => {
-            println!("core: no memory size from the firmware (device tree or UEFI memory map); assuming room for one unit per process");
-            nproc as u64
-        }
-    };
-    let limit = ram_units.min(mmu::TOTAL_UNITS);
-    let Some(firsts) = mmu::plan_units(&sizes, limit) else {
+    let mut runs = unit_runs();
+    if runs.is_empty() {
+        println!("core: no memory size from the firmware (device tree or UEFI memory map); assuming room for one unit per process");
+        runs.push((0, (nproc as u64).min(mmu::TOTAL_UNITS)));
+    }
+    let free: u64 = runs.iter().fold(0u64, |a, &(lo, hi)| a.saturating_add(hi.saturating_sub(lo)));
+    describe_memory(&runs, free);
+    let Some(firsts) = mmu::plan_units(&sizes, &runs) else {
         let want = sizes.iter().fold(0u64, |a, &n| a.saturating_add(n));
+        let largest = runs.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).max().unwrap_or(0);
         fatal(&format!(
-            "the processes ask for {} MiB of memory units, the machine has room for {} MiB (QEMU -m {}M or more)",
+            "the processes ask for {} MiB of memory units, the machine has room for {} MiB ({} MiB in its largest run; QEMU -m {}M or more)",
             want.saturating_mul(unit),
-            limit.saturating_mul(unit),
+            free.saturating_mul(unit),
+            largest.saturating_mul(unit),
             want.saturating_mul(unit).saturating_add(128)
         ));
     };
     for k in 0..nproc.min(MAX_PROCS) {
         let (Some(&first), Some(&n)) = (firsts.get(k), sizes.get(k)) else { continue };
         unsafe { (*core::ptr::addr_of_mut!(UNITS))[k % MAX_PROCS] = (first, n) };
+        let pb = mmu::APP_PHYS0.saturating_add(first.saturating_mul(mmu::APP_SIZE));
+        if pb.saturating_add(n.saturating_mul(mmu::APP_SIZE)) > 0x1_0000_0000 {
+            println!("ok    memory: process {k}'s units are at {pb:#x}..{:#x}, above 4 GiB", pb.saturating_add(n.saturating_mul(mmu::APP_SIZE)));
+        }
         if n > 1 {
             let from = if images.get(k).and_then(|im| im.grant.as_ref()).is_some_and(|g| g.mem_units > 0) { "signed manifest" } else { "mem=" };
             println!("ok    memory: process {k} has {} MiB ({n} units, {from})", n.saturating_mul(unit));
@@ -1284,6 +1313,112 @@ fn plan_memory(images: &[Image]) {
         let used = tenant_mib(&sizes, t);
         println!("ok    memory: tenant {t} holds {used} MiB of its tenant_mem={} MiB", tenant_word(t, "tenant_mem=").unwrap_or(0));
     }
+}
+
+/// Say what RAM the firmware gave, and how much of it is process memory:
+/// every free 64 MiB unit from the end of the core's memory up, below and
+/// above 4 GiB. `report.py` and the nightly images' reports read this line.
+fn describe_memory(runs: &[(u64, u64)], free: u64) {
+    let ram = ram_runs();
+    let total: u64 = ram.iter().fold(0u64, |a, &(s, e)| a.saturating_add(e.saturating_sub(s)));
+    let high: u64 = ram.iter().fold(0u64, |a, &(s, e)| a.saturating_add(e.saturating_sub(s.max(0x1_0000_0000))));
+    let unit_hi = |lo: u64, hi: u64| {
+        let first_high = 0x1_0000_0000u64.saturating_sub(mmu::APP_PHYS0) / mmu::APP_SIZE;
+        hi.saturating_sub(lo.max(first_high))
+    };
+    let free_high: u64 = runs.iter().fold(0u64, |a, &(lo, hi)| a.saturating_add(unit_hi(lo, hi)));
+    let mib = |u: u64| u.saturating_mul(mmu::APP_SIZE >> 20);
+    println!(
+        "ok    resources: RAM {} MiB ({} MiB above 4 GiB) in {} run(s); process memory {} MiB ({} units, {} MiB of them above 4 GiB); the core keeps {} MiB",
+        total >> 20,
+        high >> 20,
+        ram.len(),
+        mib(free),
+        free,
+        mib(free_high),
+        (mmu::CORE_END - mmu::CORE_START) >> 20
+    );
+    for &(lo, hi) in runs.iter().take(8) {
+        println!(
+            "core:   units {lo}..{hi}: {:#x}..{:#x}",
+            mmu::APP_PHYS0.saturating_add(lo.saturating_mul(mmu::APP_SIZE)),
+            mmu::APP_PHYS0.saturating_add(hi.saturating_mul(mmu::APP_SIZE))
+        );
+    }
+}
+
+/// Say how many of the cores the firmware lists are running (the MADT's
+/// enabled GICC structures, or the device tree's `/cpus`): every one, or
+/// as many as the core starts (`arch::MAX_CORES`).
+fn describe_cpus(running: usize) {
+    let listed = match hw::Acpi::from_blob(dtb()) {
+        Some(a) => {
+            let mut n = 0usize;
+            a.cpus(|_| n = n.saturating_add(1));
+            n
+        }
+        None => fdt::cpus(dtb()),
+    };
+    if listed == 0 {
+        println!("ok    resources: CPU {running} core(s) running (the firmware lists none)");
+    } else if running >= listed {
+        println!("ok    resources: CPU {running} of {listed} cores running: all of them");
+    } else {
+        println!(
+            "core: resources: CPU {running} of {listed} cores running; the core starts at most {} (the rest stay off)",
+            arch::MAX_CORES
+        );
+    }
+}
+
+/// What a PCI function is, from its ids and class code, for the report.
+fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
+    match (vendor, device) {
+        (0x1af4, 0x1000 | 0x1041) => "virtio network card",
+        (0x1af4, 0x1001 | 0x1042) => "virtio disk",
+        (0x1af4, 0x1005 | 0x1044) => "virtio entropy source",
+        (0x1d0f, 0xec20 | 0xec21 | 0x0ec2) => "AWS ENA network card",
+        (0x1de4, 0x0001) => "Raspberry Pi RP1 south bridge (Ethernet, USB, GPIO)",
+        _ => match class >> 8 {
+            0x0108 => "NVMe disk controller",
+            0x0200 => "Ethernet controller",
+            0x0604 => "PCI bridge",
+            0x0600 => "host bridge",
+            0x0100..=0x01ff => "storage controller",
+            _ => "device",
+        },
+    }
+}
+
+/// Say every function the core reaches on the PCI host: on bus 0, and
+/// behind each root port (`hw::PciHost::function`, which sets the port up).
+fn describe_pci() {
+    let Some(host) = hw::pci_host() else { return };
+    let mut bus = unsafe { hw::Bus::guest() };
+    let mut n = 0usize;
+    for slot in 0..32u8 {
+        let Some((v, d, class, hdr)) = host.bus0_id(&mut bus, slot) else { continue };
+        if class >> 8 == 0x0600 {
+            continue;
+        }
+        if hdr == 1 {
+            match host.function(&mut bus, slot) {
+                Some(f) => {
+                    let c = f.cfg_r32(&mut bus, 0x08) >> 8;
+                    println!(
+                        "ok    pci: 00:{slot:02x}.0 root port {v:04x}:{d:04x}, bus {:02x} behind it: {:02x}:00.0 {:04x}:{:04x} {} (class {c:06x})",
+                        f.bus, f.bus, f.vendor, f.device, pci_what(f.vendor, f.device, c)
+                    );
+                    n = n.saturating_add(1);
+                }
+                None => println!("core: pci: 00:{slot:02x}.0 root port {v:04x}:{d:04x}, nothing the core reaches behind it"),
+            }
+        } else {
+            println!("ok    pci: 00:{slot:02x}.0 {v:04x}:{d:04x} {} (class {class:06x})", pci_what(v, d, class));
+            n = n.saturating_add(1);
+        }
+    }
+    println!("ok    resources: PCI {n} device(s) reached (bus 0 and behind root ports)");
 }
 
 /// The MiB tenant `t`'s processes ask for, of `sizes` (units per process).
@@ -3479,12 +3614,14 @@ extern "C" fn guest_main() -> ! {
     } else {
         println!("core: no virtio-rng device; getrandom is NOT cryptographically secure");
     }
+    describe_pci();
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     let ncores = arch::start_secondaries(arch::MAX_CORES, l1);
     println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
+    describe_cpus(ncores);
     let mut net = dev.map(netstack::NetStack::new);
     if let Some(n) = net.as_mut() {
         if !n.handle_selftest() {

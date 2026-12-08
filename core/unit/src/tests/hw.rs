@@ -647,3 +647,70 @@ fn the_machine_faults_a_driver_that_breaks_the_specification() {
         assert!(!faults.is_empty(), "{what}: not faulted");
     }
 }
+
+// ------------------------------------------------- RAM as runs of units --
+
+/// Firmware's RAM ranges, however split, become sorted runs; touching and
+/// overlapping ranges are one run, empty ones none.
+#[test]
+fn ram_ranges_merge_into_runs() {
+    assert_eq!(merge_runs(&[]), vec![]);
+    assert_eq!(merge_runs(&[(5, 5), (7, 3)]), vec![], "empty and backwards ranges are nothing");
+    // The 8 GB Pi 5: 0x4000_0000..4 GiB and 4..8 GiB are one run.
+    assert_eq!(
+        merge_runs(&[(0, 0x3fc0_0000), (0x4000_0000, 0x1_0000_0000), (0x1_0000_0000, 0x2_0000_0000)]),
+        vec![(0, 0x3fc0_0000), (0x4000_0000, 0x2_0000_0000)]
+    );
+    assert_eq!(merge_runs(&[(30, 40), (0, 10), (5, 20), (20, 25)]), vec![(0, 25), (30, 40)], "out of order, overlapping, touching");
+}
+
+const U: u64 = 0x0400_0000;
+const P0: u64 = 0x4800_0000;
+
+/// The units of a machine are its whole 64 MiB pieces of RAM from the end
+/// of the core's memory, above 4 GiB as below, skipping what firmware keeps.
+#[test]
+fn units_are_whole_pieces_of_ram_the_firmware_does_not_keep() {
+    // QEMU -m 8G: one run 0x4000_0000..0x2_4000_0000, all 126 units.
+    assert_eq!(unit_runs(&[(0x4000_0000, 0x2_4000_0000)], &[], P0, U, 16366), vec![(0, 126)]);
+    // The 8 GB Pi 5, BL31 at 0 kept: 0x4800_0000..8 GiB, 110 units.
+    let pi = [(0, 0x3fc0_0000), (0x4000_0000, 0x1_0000_0000), (0x1_0000_0000, 0x2_0000_0000)];
+    assert_eq!(unit_runs(&pi, &[(0, 0x8_0000)], P0, U, 16366), vec![(0, 110)]);
+    // Graviton-like: RAM 1..2 GiB and 4..6 GiB, the PCI window between.
+    assert_eq!(unit_runs(&[(0x4000_0000, 0x8000_0000), (0x1_0000_0000, 0x1_8000_0000)], &[], P0, U, 16366), vec![(0, 14), (46, 78)]);
+    // A partial unit at either end of a run is not a unit.
+    assert_eq!(unit_runs(&[(P0 + 1, P0 + 3 * U - 1)], &[], P0, U, 16366), vec![(1, 2)]);
+    // Firmware keeps a page in unit 5 and a range from the last byte of unit 8
+    // to the first of unit 11: those units go.
+    assert_eq!(unit_runs(&[(P0, P0 + 20 * U)], &[(P0 + 5 * U + 4096, P0 + 5 * U + 8192), (P0 + 9 * U - 1, P0 + 11 * U + 1)], P0, U, 16366), vec![(0, 5), (6, 8), (12, 20)]);
+    // Never past `total`; nothing below phys0.
+    assert_eq!(unit_runs(&[(0, P0 + 100 * U)], &[], P0, U, 46), vec![(0, 46)]);
+    assert_eq!(unit_runs(&[(0, P0)], &[], P0, U, 46), vec![]);
+    assert_eq!(unit_runs(&[(0, u64::MAX)], &[], P0, U, 16366), vec![(0, 16366)]);
+}
+
+/// Against a plain model on random maps: a unit is in a run exactly when
+/// it is whole inside merged RAM and touches nothing kept.
+#[test]
+fn units_match_a_plain_model() {
+    cases(2000, |r: &mut Rng| {
+        let span = |r: &mut Rng| {
+            let a = P0 - 4 * U + r.below(48) * (U / 4);
+            (a, a + r.below(24) * (U / 4))
+        };
+        let ram: Vec<(u64, u64)> = (0..r.below(5)).map(|_| span(r)).collect();
+        let kept: Vec<(u64, u64)> = (0..r.below(4)).map(|_| { let (a, e) = span(r); (a, a + (e - a) / 8 + 1) }).collect();
+        let total = r.below(20);
+        let runs = unit_runs(&ram, &kept, P0, U, total);
+        let model = |u: u64| {
+            let (s, e) = (P0 + u * U, P0 + (u + 1) * U);
+            u < total && merge_runs(&ram).iter().any(|&(a, b)| a <= s && e <= b) && !kept.iter().any(|&(a, b)| a < e && b > s)
+        };
+        for u in 0..24 {
+            let got = runs.iter().any(|&(lo, hi)| lo <= u && u < hi);
+            assert_eq!(got, model(u), "unit {u} of {ram:x?} keeping {kept:x?}, total {total}: {runs:?}");
+        }
+        assert!(runs.iter().all(|&(lo, hi)| lo < hi), "no empty run: {runs:?}");
+        assert!(runs.windows(2).all(|w| w[0].1 < w[1].0 || w[0].1 <= w[1].0), "sorted and apart: {runs:?}");
+    });
+}

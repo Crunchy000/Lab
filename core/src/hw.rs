@@ -1188,7 +1188,7 @@ mod platform {
     /// virt,highmem-ecam=off`'s host, as its device tree says.
     #[cfg(all(not(target_os = "none"), not(any(test, model))))]
     pub fn pci_host() -> Option<super::PciHost> {
-        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None, its_ids: 0 })
+        Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None, its_ids: 0, buses: 16 })
     }
 }
 
@@ -1282,6 +1282,10 @@ pub struct PciHost {
     /// plus its requester id. 0 from a device tree (QEMU's `msi-map` is
     /// the identity); from ACPI, what the IORT maps bus 0 to.
     pub its_ids: u32,
+    /// How many buses' configuration space ECAM holds below `PCI_LIMIT`
+    /// (1 MiB each, from bus 0): a root port at device `slot` of bus 0 is
+    /// given bus `slot + 1` if that is one of them (`bridge_bus`).
+    pub buses: u16,
 }
 
 /// Everything the PCI transport touches is below 1 GiB: the device window
@@ -1350,10 +1354,18 @@ pub fn its_lpi(slot: u8, v: u16) -> u32 {
     ITS_LPI_BASE.wrapping_add((slot as u32 % 32).wrapping_mul(PCI_VECTORS as u32)).wrapping_add((v % PCI_VECTORS) as u32)
 }
 
-/// The (ITS device id, event id) behind an LPI `its_lpi` handed out.
+/// The (requester id, event id) behind an LPI `its_lpi` handed out: the
+/// requester id of the endpoint the core knows as that device number
+/// (`pci_rid`: on bus 0, or behind a root port).
 pub fn its_event(lpi: u32) -> Option<(u32, u32)> {
     let i = lpi.checked_sub(ITS_LPI_BASE).filter(|&i| i < ITS_LPIS)?;
-    Some(((i / PCI_VECTORS as u32) << 3, i % PCI_VECTORS as u32))
+    Some((pci_rid((i / PCI_VECTORS as u32) as u8), i % PCI_VECTORS as u32))
+}
+
+/// The device number (of bus 0) an LPI `its_lpi` handed out belongs to.
+pub fn its_slot(lpi: u32) -> Option<u8> {
+    let i = lpi.checked_sub(ITS_LPI_BASE).filter(|&i| i < ITS_LPIS)?;
+    Some((i / PCI_VECTORS as u32) as u8)
 }
 /// virtio-pci's "no vector" (§4.1.4.3).
 pub const NO_VECTOR: u16 = 0xffff;
@@ -1461,12 +1473,81 @@ impl PciHost {
         }
         let msi = msi.filter(|&m| m.checked_add(0x1000).is_some_and(|e| e <= PCI_LIMIT));
         let its = its.filter(|&m| m.checked_add(0x2_0000).is_some_and(|e| e <= PCI_LIMIT));
-        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: 0 })
+        let buses = ecam_buses(ecam, ecam_len >> 20);
+        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: 0, buses })
     }
 
     /// The configuration space of device `slot` (function 0) on bus 0.
     fn cfg(&self, slot: u8) -> u64 {
         self.ecam.wrapping_add(((slot & 31) as u64) << 15)
+    }
+
+    /// The configuration space of device 0, function 0 of bus `b` (`b` <
+    /// `buses`, so inside ECAM and below `PCI_LIMIT`).
+    fn cfg_bus(&self, b: u8) -> u64 {
+        self.ecam.wrapping_add((b as u64) << 20)
+    }
+
+    /// The bus a PCI-to-PCI bridge (a PCIe root port) at device `slot` of
+    /// bus 0 is given: `slot + 1`, so the numbers are the same however
+    /// often, and in whatever order, the bus is walked. None if ECAM does
+    /// not reach that bus.
+    pub fn bridge_bus(&self, slot: u8) -> Option<u8> {
+        let b = (slot & 31).wrapping_add(1);
+        ((b as u16) < self.buses).then_some(b)
+    }
+
+    /// The endpoint the core knows as device `slot`: the function 0 of
+    /// device `slot` on bus 0 if it is an endpoint (header type 0); or, if
+    /// it is a PCI-to-PCI bridge (header type 1: a PCIe root port, as on a
+    /// Graviton metal instance or QEMU's `pcie-root-port`), the endpoint
+    /// at device 0 of the bus behind it, once the bridge forwards that bus
+    /// (`bridge_bus`) and slot `slot`'s part of the memory window to it
+    /// (`bridge_setup`). Either way the endpoint has slot `slot`'s part of
+    /// the window, its MSI-X numbers and its INTx line (a device 0 behind
+    /// a bridge raises the bridge's pin unchanged, PCI-to-PCI Bridge 1.2
+    /// §9.1). Nothing behind a bridge behind a bridge is looked at.
+    pub fn function(&self, bus: &mut Bus, slot: u8) -> Option<PciDev> {
+        let slot = slot & 31;
+        let cfg = self.cfg(slot);
+        let id = bus.r32(cfg);
+        if id as u16 == 0xffff || id == 0 {
+            return None;
+        }
+        let (win, win_end) = self.slot_window(slot);
+        match bus.r8(cfg.wrapping_add(PCI_HEADER)) & 0x7f {
+            0 => {
+                pci_bus_set(slot, 0);
+                Some(PciDev { cfg, slot, bus: 0, vendor: id as u16, device: (id >> 16) as u16, win, win_end })
+            }
+            1 => {
+                let b = self.bridge_bus(slot)?;
+                let fresh = bridge_setup(bus, cfg, b, win, win_end)?;
+                let e = self.cfg_bus(b);
+                let eid = bus.r32(e);
+                if eid as u16 == 0xffff || eid == 0 || bus.r8(e.wrapping_add(PCI_HEADER)) & 0x7f != 0 {
+                    return None;
+                }
+                if fresh {
+                    // Its BARs, if anything set them, were for another window.
+                    bus.w16(e.wrapping_add(PCI_COMMAND), 0);
+                }
+                pci_bus_set(slot, b);
+                Some(PciDev { cfg: e, slot, bus: b, vendor: eid as u16, device: (eid >> 16) as u16, win, win_end })
+            }
+            _ => None,
+        }
+    }
+
+    /// What is at device `slot` of bus 0, for a report: (vendor, device,
+    /// class code, header type), or None if nothing answers.
+    pub fn bus0_id(&self, bus: &mut Bus, slot: u8) -> Option<(u16, u16, u32, u8)> {
+        let cfg = self.cfg(slot & 31);
+        let id = bus.r32(cfg);
+        if id as u16 == 0xffff || id == 0 {
+            return None;
+        }
+        Some((id as u16, (id >> 16) as u16, bus.r32(cfg.wrapping_add(PCI_CLASS)) >> 8, bus.r8(cfg.wrapping_add(PCI_HEADER)) & 0x7f))
     }
 
     /// The part of the memory window device `slot`'s BARs are put in:
@@ -1491,6 +1572,19 @@ impl PciHost {
 const PCI_COMMAND: u64 = 0x04;
 const PCI_STATUS: u64 = 0x06;
 const PCI_HEADER: u64 = 0x0e;
+/// Revision (byte 0), then the class code (bytes 1..4).
+const PCI_CLASS: u64 = 0x08;
+/// A PCI-to-PCI bridge's (header type 1) bus numbers (primary, secondary,
+/// subordinate, latency), I/O base and limit, memory base and limit,
+/// prefetchable base and limit and their upper halves, and I/O upper
+/// halves (PCI-to-PCI Bridge 1.2 §3.2).
+const BR_BUSES: u64 = 0x18;
+const BR_IO: u64 = 0x1c;
+const BR_MEM: u64 = 0x20;
+const BR_PREF: u64 = 0x24;
+const BR_PREF_BASE_HI: u64 = 0x28;
+const BR_PREF_LIMIT_HI: u64 = 0x2c;
+const BR_IO_HI: u64 = 0x30;
 const PCI_BAR0: u64 = 0x10;
 const PCI_SUBSYSTEM: u64 = 0x2e;
 const PCI_CAPS: u64 = 0x34;
@@ -1520,13 +1614,79 @@ pub const GITS_TRANSLATER: u64 = 0x1_0040;
 // in this part knows about virtio; `Pci` below builds virtio-pci on it, and
 // another PCI device (NVMe, a network card) can be built on it the same way.
 
-/// A function on bus 0 of the PCI host (function 0 of device `slot`), and
-/// the part of the memory window its BARs may be in. Every register address
-/// it hands out lies in that part (`region`), or in its configuration space.
+/// The bus behind the root port at each device number of bus 0 that has
+/// an endpoint behind it (0: the endpoint is on bus 0 itself), for the
+/// requester id an MSI through an ITS carries (`its_event`).
+static PCI_BUS: [core::sync::atomic::AtomicU8; 32] = [const { core::sync::atomic::AtomicU8::new(0) }; 32];
+
+fn pci_bus_set(slot: u8, b: u8) {
+    if let Some(x) = PCI_BUS.get((slot & 31) as usize) {
+        x.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The requester id of the endpoint the core knows as device `slot`
+/// (`PciHost::function`): device `slot` of bus 0, or device 0 of the bus
+/// behind the root port there.
+pub fn pci_rid(slot: u8) -> u32 {
+    match PCI_BUS.get((slot & 31) as usize).map_or(0, |x| x.load(core::sync::atomic::Ordering::Relaxed)) {
+        0 => ((slot & 31) as u32) << 3,
+        b => (b as u32) << 8,
+    }
+}
+
+/// How many buses ECAM at `ecam` holds, of `n`, before `PCI_LIMIT`, at
+/// most 256.
+fn ecam_buses(ecam: u64, n: u64) -> u16 {
+    let room = PCI_LIMIT.saturating_sub(ecam) >> 20;
+    n.min(room).min(256) as u16
+}
+
+/// Have the bridge at `cfg` forward bus `b` (and only it) and the memory
+/// window `[win, win_end)` (1 MiB aligned, below 4 GiB) to its secondary
+/// side, with no I/O or prefetchable window, and turn on its memory
+/// decoding and bus mastering (it forwards the endpoint's DMA and MSI-X
+/// writes up). Left as it is if it already does exactly that (false);
+/// otherwise set up (true), and the caller turns the decoding of the
+/// endpoint behind it off, so that `PciDev::enable` places its BARs in the
+/// new window. None if the window cannot be a bridge's.
+fn bridge_setup(bus: &mut Bus, cfg: u64, b: u8, win: u64, win_end: u64) -> Option<bool> {
+    if win >= win_end || win & 0xf_ffff != 0 || win_end & 0xf_ffff != 0 || win_end > 0x1_0000_0000 {
+        return None;
+    }
+    let buses = (b as u32) << 8 | (b as u32) << 16;
+    // Base and limit, bits 31:20 of each in bits 15:4 of its half.
+    let mem = ((win >> 16) as u32 & 0xfff0) | ((win_end.wrapping_sub(1) as u32) & 0xfff0_0000);
+    let on = CMD_MEM | CMD_MASTER;
+    if bus.r32(cfg.wrapping_add(BR_BUSES)) & 0xff_ffff == buses
+        && bus.r32(cfg.wrapping_add(BR_MEM)) == mem
+        && bus.r16(cfg.wrapping_add(PCI_COMMAND)) & on == on
+    {
+        return Some(false);
+    }
+    bus.w16(cfg.wrapping_add(PCI_COMMAND), 0);
+    bus.w32(cfg.wrapping_add(BR_BUSES), buses);
+    bus.w32(cfg.wrapping_add(BR_MEM), mem);
+    bus.w32(cfg.wrapping_add(BR_PREF), 0x0000_fff0); // base above limit: closed
+    bus.w32(cfg.wrapping_add(BR_PREF_BASE_HI), 0);
+    bus.w32(cfg.wrapping_add(BR_PREF_LIMIT_HI), 0);
+    bus.w16(cfg.wrapping_add(BR_IO), 0x00f0); // base above limit: closed
+    bus.w32(cfg.wrapping_add(BR_IO_HI), 0);
+    bus.w16(cfg.wrapping_add(PCI_COMMAND), on);
+    Some(true)
+}
+
+/// A function the PCI host reaches (`PciHost::function`: function 0 of
+/// device `slot` on bus 0, or device 0 of the bus behind the root port
+/// there), and the part of the memory window its BARs may be in. Every
+/// register address it hands out lies in that part (`region`), or in its
+/// configuration space.
 #[derive(Clone, Copy, Debug)]
 pub struct PciDev {
     pub cfg: u64,
     pub slot: u8,
+    /// The bus it is on: 0, or the bus behind its root port.
+    pub bus: u8,
     pub vendor: u16,
     pub device: u16,
     win: u64,
@@ -1540,13 +1700,7 @@ impl PciDev {
     /// in command-line order or as `addr=` says.
     pub fn find(bus: &mut Bus, host: &PciHost, mut pick: impl FnMut(&mut Bus, &PciDev) -> bool) -> Option<PciDev> {
         (0..32u8).find_map(|slot| {
-            let cfg = host.cfg(slot);
-            let id = bus.r32(cfg);
-            if id as u16 == 0xffff || bus.r8(cfg.wrapping_add(PCI_HEADER)) & 0x7f != 0 {
-                return None;
-            }
-            let (win, win_end) = host.slot_window(slot);
-            let d = PciDev { cfg, slot, vendor: id as u16, device: (id >> 16) as u16, win, win_end };
+            let d = host.function(bus, slot)?;
             pick(bus, &d).then_some(d)
         })
     }
@@ -1686,13 +1840,7 @@ impl PciDev {
         // at lower device numbers are counted for (`PCI_VECTORS`).
         let mut before = 0u32;
         for slot in 0..self.slot {
-            let cfg = host.cfg(slot);
-            let id = bus.r32(cfg);
-            if id as u16 == 0xffff || bus.r8(cfg.wrapping_add(PCI_HEADER)) & 0x7f != 0 {
-                continue;
-            }
-            let (win, win_end) = host.slot_window(slot);
-            let d = PciDev { cfg, slot, vendor: id as u16, device: (id >> 16) as u16, win, win_end };
+            let Some(d) = host.function(bus, slot) else { continue };
             if let Some((_, k, _)) = d.msix_cap(bus) {
                 before = before.wrapping_add(k.min(PCI_VECTORS) as u32);
             }
@@ -3825,6 +3973,80 @@ impl<'a> EfiMap<'a> {
     }
 }
 
+// ------------------------------------------------ RAM as runs of units ---
+
+/// `ranges` (start, end) sorted and merged where they touch or overlap,
+/// empty ones left out: the runs of RAM firmware describes, however it
+/// splits them (a Pi 5 of 8 GB: 0x4000_0000..4 GiB and 4..8 GiB, one run;
+/// edk2: many descriptors of free and boot-services memory, end to end).
+pub fn merge_runs(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(s, e)| s < e).collect();
+    // Insertion sort, by start: the library's sorts can panic on an order
+    // that is not total (tools/panic_audit.py), this cannot. A firmware
+    // map has at most 4096 ranges, and this runs once, at boot.
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 {
+            match v.get_mut(j.wrapping_sub(1)..=j) {
+                Some(w) if w.len() == 2 && w.first() > w.last() => w.swap(0, 1),
+                _ => break,
+            }
+            j = j.wrapping_sub(1);
+        }
+    }
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in v {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// The machine's process-memory units that are RAM the core may use, as
+/// runs of unit numbers `[lo, hi)` (unit `u` is the `size` bytes at
+/// `phys0 + u * size`), at most `total` of them: whole units inside one of
+/// `ram`'s runs (merged first), none touching any of `reserved` (start,
+/// end). Sorted, apart, none empty.
+pub fn unit_runs(ram: &[(u64, u64)], reserved: &[(u64, u64)], phys0: u64, size: u64, total: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if size == 0 {
+        return out;
+    }
+    let held = merge_runs(reserved);
+    for (s, e) in merge_runs(ram) {
+        // Whole units only: round the start up and the end down.
+        let lo = s.max(phys0).saturating_sub(phys0).div_ceil(size);
+        let hi = (e.saturating_sub(phys0) / size).min(total);
+        let mut u = lo;
+        while u < hi {
+            // The first reserved range that touches unit u, if any.
+            let (us, ue) = (phys0.saturating_add(u.saturating_mul(size)), phys0.saturating_add(u.saturating_add(1).saturating_mul(size)));
+            match held.iter().find(|&&(rs, re)| rs < ue && re > us) {
+                Some(&(_, re)) => {
+                    // Skip every unit up to the end of that reserved range.
+                    u = u.saturating_add(1).max(re.saturating_sub(phys0).div_ceil(size));
+                }
+                None => {
+                    // Up to the next unit a reserved range touches.
+                    let mut v = u.saturating_add(1);
+                    while v < hi {
+                        let (vs, ve) = (phys0.saturating_add(v.saturating_mul(size)), phys0.saturating_add(v.saturating_add(1).saturating_mul(size)));
+                        if held.iter().any(|&(rs, re)| rs < ve && re > vs) {
+                            break;
+                        }
+                        v = v.saturating_add(1);
+                    }
+                    out.push((u, v));
+                    u = v;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The first memory range of a `_CRS` buffer at `o` (just past BufferOp)
 /// that also names a bus number range and that the core can reach
 /// (`pci_reachable`: below `PCI_LIMIT`, or its part in `PCI_HIGH`):
@@ -3952,6 +4174,6 @@ impl PciHost {
         // An ITS whose mapping for bus 0 is not in the IORT is not used.
         let ids = its.and_then(|_| a.its_ids());
         let its = its.filter(|_| ids.is_some());
-        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: ids.unwrap_or(0) })
+        Some(PciHost { ecam, mem, mem_end, msi, its, its_ids: ids.unwrap_or(0), buses: ecam_buses(ecam, buses as u64) })
     }
 }
