@@ -31,7 +31,9 @@
 //!   MMIO access is a command on a socket, executed in program order.
 //! * **In the unit tests** (`../unit`, compiled with `cfg(test)`): a model of
 //!   the machine (`crate::device` there), with devices written from the
-//!   virtio spec that a test can make misbehave. No other build has it.
+//!   virtio spec that a test can make misbehave. The host fuzz targets
+//!   (`../fuzz`, whose build script sets `cfg(model)`) use the same model.
+//!   No other build has it.
 //!
 //! Address arithmetic here is `wrapping_add`: every address is a physical
 //! address in the low 4 GiB (guest RAM, a virtio-mmio slot, or the PCI
@@ -115,7 +117,7 @@ pub open spec fn splice(s: Seq<u8>, off: int, t: Seq<u8>) -> Seq<u8> {
 
 /// Connection to the machine. Its raw accessors (in the plain-Rust `impl`s
 /// below, outside `verus!`) cannot be called from verified code.
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 #[verifier::external_body]
 pub struct Bus {
     r: BufReader<UnixStream>,
@@ -125,7 +127,7 @@ pub struct Bus {
 }
 
 /// In the unit tests the machine is a model of its own (`crate::device`).
-#[cfg(all(not(target_os = "none"), test))]
+#[cfg(all(not(target_os = "none"), any(test, model)))]
 #[verifier::external_body]
 pub struct Bus {
     _private: (),
@@ -912,7 +914,7 @@ impl Bus {
 }
 
 /// Host transport: QEMU's qtest port.
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 impl Bus {
     /// Start QEMU (`-M virt`, ECAM below 1 GiB) with one virtio-blk-pci
     /// device backed by `disk`,
@@ -1036,7 +1038,7 @@ impl Bus {
     pub fn quit(self) {}
 }
 
-#[cfg(all(not(target_os = "none"), not(test)))]
+#[cfg(all(not(target_os = "none"), not(any(test, model))))]
 impl Drop for Bus {
     /// Never leave QEMU running, including when a test panics.
     fn drop(&mut self) {
@@ -1049,7 +1051,7 @@ impl Drop for Bus {
 /// the calling thread, which plays the devices and remembers every access
 /// and barrier, so a test can check what the driver did as well as what it
 /// got.
-#[cfg(all(not(target_os = "none"), test))]
+#[cfg(all(not(target_os = "none"), any(test, model)))]
 impl Bus {
     pub fn model() -> Bus {
         Bus { _private: () }
@@ -1146,14 +1148,14 @@ mod platform {
     }
 
     /// The unit tests' model machine says whether it has a PCI host.
-    #[cfg(all(not(target_os = "none"), test))]
+    #[cfg(all(not(target_os = "none"), any(test, model)))]
     pub fn pci_host() -> Option<super::PciHost> {
         crate::device::fdt().and_then(|f| super::PciHost::from_firmware(&f))
     }
 
     /// Under qtest QEMU puts no device tree in RAM: `-M
     /// virt,highmem-ecam=off`'s host, as its device tree says.
-    #[cfg(all(not(target_os = "none"), not(test)))]
+    #[cfg(all(not(target_os = "none"), not(any(test, model))))]
     pub fn pci_host() -> Option<super::PciHost> {
         Some(super::PciHost { ecam: 0x3f00_0000, mem: 0x1000_0000, mem_end: 0x3eff_0000, msi: Some(0x0802_0000), its: None, its_ids: 0 })
     }

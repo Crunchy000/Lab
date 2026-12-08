@@ -24,6 +24,11 @@ pi5 = []
 
 [workspace]
 
+[lints.rust]
+# ../src/hw.rs reads the fuzz build's model machine (`cfg(model)`, set by
+# ../fuzz/build.rs); this crate uses it under `cfg(test)` instead.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(model)'] }
+
 # The checks a debug build has, at a speed the exhaustive tests need.
 [profile.test]
 opt-level = 2

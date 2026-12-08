@@ -92,3 +92,7 @@ netown.rs:208 | None => None, | a live tag means a live value (`wf`)
 netown.rs:237 | _ => None, | a live tag means a live value (`wf`)
 netown.rs:541 | None => {}, | the slot was live (its owner was read above), so `remove` returns its value
 netown.rs:937 | return None; | the UDP port table never holds port 0: `bind` with 0 claims an ephemeral port
+
+# blk.rs: `submit` refuses a status buffer shorter than a byte, and a
+# request's buffers come back as they went in, so the status read is never empty.
+blk.rs:299 | Status::Bogus(0xff) | `submit` takes only a status buffer of at least one byte, and `read_all` reads all of it
