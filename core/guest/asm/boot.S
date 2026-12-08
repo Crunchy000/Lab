@@ -63,7 +63,8 @@ _start:
 //   level 1: [0] 0..1 GiB    Device-nGnRnE, EL1 only, never executable (mmu::DEV_BLOCK):
 //                            physical 0..1 GiB on QEMU, 0x10_4000_0000.. on a Pi 5 (mmu::DEV_PA)
 //            [1] 1..2 GiB    -> BOOT_L2
-//            [2], [3]        invalid
+//            [2]             invalid
+//            [3] 3..4 GiB    on a Pi 5, the second device gigabyte (mmu::DEV2_BLOCK); else invalid
 //   level 2: [j], j < 64     0x4000_0000 + j * 2 MiB, normal write-back, inner
 //                            shareable, EL1 read/write and execute (mmu::CORE_FLAGS):
 //                            the core region 0x4000_0000..0x4800_0000
@@ -78,7 +79,8 @@ _start:
 BOOT_L1:
     .quad   0x0060000000000401 + DEV_PA
     .quad   BOOT_L2 + 3
-    .quad   0, 0
+    .quad   0
+    .quad   DEV2_BLOCK
     .fill   508, 8, 0
     .balign 4096
     .global BOOT_L2

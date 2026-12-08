@@ -125,10 +125,30 @@ pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;
 /// The level-1 block for the first gigabyte: the devices, at `DEV_PA`.
 pub const DEV_BLOCK: u64 = DEV_ATTRS | DEV_PA;
 
+/// The level-1 entry for the last gigabyte (3..4 GiB). On QEMU nothing
+/// (0: every address there faults). On a Pi 5 a second device gigabyte,
+/// physical 0x10_0000_0000..0x10_4000_0000, with the same attributes: the
+/// SD card's controller (0x10_00ff_f000) and the PCIe root complexes. No
+/// process window and no core memory is above 2 GiB, so these addresses
+/// were unused.
+#[cfg(not(feature = "pi5"))]
+pub const DEV2_BLOCK: u64 = 0;
+#[cfg(feature = "pi5")]
+pub const DEV2_BLOCK: u64 = DEV_ATTRS | DEV2_PA;
+/// Where the second device gigabyte is (only on a Pi 5).
+pub const DEV2_PA: u64 = 0x10_0000_0000;
+
 /// Where virtual address `va` outside a process's window is in physical
-/// memory: the device gigabyte at `DEV_PA`, everything else the identity.
+/// memory: the device gigabyte at `DEV_PA`, the second one (if there is
+/// one) at `DEV2_PA`, everything else the identity.
 pub open spec fn phys(va: u64) -> u64 {
-    if va < 0x4000_0000 { va | DEV_PA } else { va }
+    if va < 0x4000_0000 {
+        va | DEV_PA
+    } else if va >= 0xc000_0000 {
+        (va & 0x3fff_ffffu64) | DEV2_PA
+    } else {
+        va
+    }
 }
 
 /// Level-3 page descriptors for app pages: normal memory (MAIR attr 1),
@@ -217,6 +237,33 @@ pub proof fn lemma_dev_pa()
     assert(DEV_BLOCK & 0x40 == 0) by(compute_only);
     assert(DEV_BLOCK & 0x0020_0000_0000_0000 != 0) by(compute_only);
     assert(DEV_BLOCK & 0x0040_0000_0000_0000 != 0) by(compute_only);
+}
+
+/// The second device gigabyte's entry: nothing, or a block like the first
+/// one's, at `DEV2_PA`, 1 GiB aligned and below 2^40.
+pub proof fn lemma_dev2()
+    ensures
+        DEV2_PA & 0x3fff_ffff == 0,
+        DEV2_PA < 0x100_0000_0000,
+        DEV2_BLOCK == 0 || DEV2_BLOCK == DEV_ATTRS | DEV2_PA,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & OA1 == DEV2_PA,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & 3 == 1,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & 0x1c == 0,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & 0x40 == 0,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & 0x0020_0000_0000_0000 != 0,
+        DEV2_BLOCK != 0 ==> DEV2_BLOCK & 0x0040_0000_0000_0000 != 0,
+        DEV2_BLOCK == 0 ==> DEV2_BLOCK & 1 == 0,
+{
+    assert(DEV2_PA & 0x3fff_ffff == 0) by(compute_only);
+    assert(DEV2_PA < 0x100_0000_0000) by(compute_only);
+    assert(DEV2_BLOCK == 0 || DEV2_BLOCK == DEV_ATTRS | DEV2_PA) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & OA1 == DEV2_PA) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & 3 == 1) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & 0x1c == 0) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & 0x40 == 0) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & 0x0020_0000_0000_0000 != 0) by(compute_only);
+    assert((DEV_ATTRS | DEV2_PA) & 0x0040_0000_0000_0000 != 0) by(compute_only);
+    assert(0u64 & 1 == 0) by(compute_only);
 }
 
 /// Page permissions in a `PageMap`. There is deliberately no read-write-execute.
@@ -393,7 +440,7 @@ pub open spec fn tables_ok(
     &&& l1[0] == DEV_BLOCK
     &&& l1[1] == l2_addr | 3
     &&& l1[2] == 0
-    &&& l1[3] == 0
+    &&& l1[3] == DEV2_BLOCK
     &&& forall|j: int| 0 <= j < 512 ==> #[trigger] l2[j] == l2_entry(l3_addr, j as u64, pbs.len())
     &&& forall|i: int| 0 <= i < l3.len() ==> #[trigger] l3[i] == pte(pbs, i as u64, perm[i])
 }
@@ -414,7 +461,7 @@ pub fn build(l2_addr: u64, l3_addr: u64, n: u64) -> (r: (Vec<u64>, Vec<u64>))
         r.0@[0] == DEV_BLOCK,
         r.0@[1] == l2_addr | 3,
         r.0@[2] == 0,
-        r.0@[3] == 0,
+        r.0@[3] == DEV2_BLOCK,
         forall|j: int| 0 <= j < 512 ==> #[trigger] r.1@[j] == l2_entry(l3_addr, j as u64, n as nat),
 {
     let mut l2: Vec<u64> = Vec::new();
@@ -450,7 +497,7 @@ pub fn build(l2_addr: u64, l3_addr: u64, n: u64) -> (r: (Vec<u64>, Vec<u64>))
     l1.push(DEV_BLOCK);
     l1.push(l2_addr | 3);
     l1.push(0);
-    l1.push(0);
+    l1.push(DEV2_BLOCK);
     (l1, l2)
 }
 
@@ -1018,13 +1065,27 @@ pub proof fn lemma_isolated(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u6
         } else {
             assert(0u64 & 1 == 0) by (bit_vector);
         }
-    } else {
+    } else if i == 2 {
         assert(0u64 & 1 == 0) by (bit_vector);
         assert(va >= 0x8000_0000u64) by (bit_vector)
             requires
                 i == va >> 30u64,
                 i >= 2,
         ;
+    } else {
+        // The second device gigabyte, or nothing.
+        lemma_dev2();
+        let (b, p) = (DEV2_BLOCK, DEV2_PA);
+        assert(va >= 0xc000_0000u64) by (bit_vector)
+            requires
+                i == va >> 30u64,
+                i >= 3,
+        ;
+        if b != 0 {
+            assert((b & OA1) | (va & 0x3fff_ffffu64) == (va & 0x3fff_ffffu64) | p) by (bit_vector)
+                requires b & OA1 == p;
+            assert(b & 1 == 1) by (bit_vector) requires b & 3 == 1;
+        }
     }
 }
 

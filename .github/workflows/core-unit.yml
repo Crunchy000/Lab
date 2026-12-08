@@ -40,7 +40,7 @@ jobs:
       - name: Unit tests
         run: cargo test --lib
       - name: The page tables and the device-tree reader in the Raspberry Pi 5 layout
-        run: cargo test --lib --features pi5 -- tests::mmu tests::fdt
+        run: cargo test --lib --features pi5 -- tests::mmu tests::fdt tests::sd
       - name: Every planted bug still has its place in the source (the bugs themselves run nightly)
         run: python3 mutants.py --places
 

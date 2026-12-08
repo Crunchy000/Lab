@@ -87,6 +87,8 @@ pub mod netd_msg;
 pub mod policy;
 #[path = "../src/rng.rs"]
 pub mod rng;
+#[path = "../src/sdlog.rs"]
+pub mod sdlog;
 #[path = "../src/slots.rs"]
 pub mod slots;
 #[path = "../src/sys.rs"]
@@ -113,6 +115,8 @@ mod entropy;
 mod netstack;
 mod slots_ext;
 mod sock;
+#[cfg(feature = "pi5")]
+mod sd;
 mod vfs;
 mod vol;
 mod linux;
@@ -1032,6 +1036,28 @@ fn check_stage() {
 }
 #[cfg(not(feature = "pi5"))]
 fn check_stage() {}
+
+/// On a Pi 5: if the command line says where (`sdlog=BASE,COUNT,RUN`,
+/// `pi5/install.sh`), have `exit` write the console log to the SD card
+/// (`sd.rs`), which happens only if the card agrees (`sdlog::Region`).
+#[cfg(feature = "pi5")]
+fn sdlog_setup() {
+    let mut want = None;
+    let _ = fdt::walk(dtb(), |path, prop, val| {
+        if path.len() == 1 && path.first() == Some(&&b"chosen"[..]) && prop == b"bootargs" {
+            want = sdlog::parse(val);
+        }
+    });
+    match want {
+        Some((base, count, run)) => {
+            println!("ok    sd log: run {run}, sectors {base}..+{count}, written at exit");
+            sd::configure(base, count, run);
+        }
+        None => println!("core: no sdlog= on the command line; the log is on the serial console only"),
+    }
+}
+#[cfg(not(feature = "pi5"))]
+fn sdlog_setup() {}
 
 /// Where a Pi's `stage.img` ends (`check_stage`; 0 until then, and on QEMU,
 /// which `has_image` does not ask).
@@ -3207,6 +3233,7 @@ extern "C" fn guest_main() -> ! {
     if cfg!(feature = "pi5") && !fdt::root_compatible(dtb(), b"brcm,bcm2712") {
         fatal("this core is built for a Raspberry Pi 5 (feature pi5), and the device tree is not a BCM2712's");
     }
+    sdlog_setup();
     check_reserved();
     check_stage();
     if !has_image(0) {

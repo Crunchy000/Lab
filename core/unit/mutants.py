@@ -37,7 +37,7 @@ import argparse, os, pathlib, queue, shutil, signal, subprocess, sys, threading,
 UNIT = pathlib.Path(__file__).resolve().parent
 CORE = UNIT.parent
 # The guest's glue that src/lib.rs builds here.
-GLUE_FILES = ["entropy.rs", "phy.rs", "vfs.rs", "vol.rs"]
+GLUE_FILES = ["entropy.rs", "phy.rs", "sd.rs", "vfs.rs", "vol.rs"]
 
 # Bugs no unit test can catch, and why. Keyed by (file, description) as in
 # ../tests/mutants.py; an entry that no longer matches a planted bug is
@@ -421,6 +421,23 @@ GLUE = [
      "            d.ack_interrupts(&mut self.bus);\n", ""),
     ("guest/phy.rs", "glue: the interrupt line is the next slot's",
      "            Card::Virtio(d) => d.interrupt_id(),\n", "            Card::Virtio(d) => d.interrupt_id() + 1,\n"),
+    # ---- guest/sd.rs: the core's log onto a Pi 5's SD card
+    ("guest/sd.rs", "glue: the header is read from the sector after the file's first",
+     "    card.read(base, &mut sector)?;", "    card.read(base.wrapping_add(1), &mut sector)?;"),
+    ("guest/sd.rs", "glue: the header is never rewritten to say DONE",
+     "    card.write(lba, &h)?;\n", ""),
+    ("guest/sd.rs", "glue: an SDSC card is given sector numbers, not byte addresses",
+     "lba.checked_mul(SECTOR as u64)", "Some(lba)"),
+    ("guest/sd.rs", "glue: a long log keeps its oldest bytes",
+     "let skip = len.saturating_sub(room);", "let skip = 0;"),
+    ("guest/sd.rs", "glue: the card is identified at 25 MHz",
+     "    clock(400_000)?;", "    clock(25_000_000)?;"),
+    ("guest/sd.rs", "glue: a read's block size and count are not set",
+     "        w(BLOCK, 1 << 16 | SECTOR as u32);\n        cmd(17", "        cmd(17"),
+    ("guest/sd.rs", "glue: the card is taken as ready while it is still powering up",
+     "o & 1 << 31 != 0", "true"),
+    ("guest/sd.rs", "glue: a line reset resets the whole controller (and the card's voltage)",
+     "w(CLOCK, v & 0x00ff_ffff | 6 << 24);", "w(CLOCK, v & 0x00ff_ffff | 7 << 24);"),
     # ---- guest/vfs.rs: the file system view
     ("guest/vfs.rs", "glue: every tenant sees every secret",
      "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if false {"),

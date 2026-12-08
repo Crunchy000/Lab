@@ -32,7 +32,8 @@ scratch x3, and writes no memory.
 Also checked, on the bytes of the binary and the source: the boot map.
 Every guest turns the MMU on in `_start` (guest/asm/boot.S), before its
 first store, with `BOOT_L1`: the first gigabyte as `mmu::DEV_BLOCK` (with the
-Pi 5's `mmu::DEV_PA` in a binary built with the feature `pi5`), a table
+Pi 5's `mmu::DEV_PA` in a binary built with the feature `pi5`), the last as
+`mmu::DEV2_BLOCK` (nothing, or the Pi's second device gigabyte), a table
 descriptor to `BOOT_L2`, and nothing else; `BOOT_L2` maps the core region
 (`mmu::CORE_BLOCKS` blocks of 2 MiB) exactly as `mmu::build` does
 (`0x4000_0000 + j * 2 MiB | mmu::CORE_FLAGS`) and nothing else. `_start`
@@ -83,7 +84,9 @@ def map_consts(pi5):
         return int(m.group(1).replace("_", ""), 0)
     assert re.search(r"pub const DEV_BLOCK: u64 = DEV_ATTRS \| DEV_PA;", src), "mmu::DEV_BLOCK is no longer DEV_ATTRS | DEV_PA"
     dev_pa = c("DEV_PA", 'feature = "pi5"' if pi5 else 'not(feature = "pi5")')
-    return c("DEV_ATTRS") | dev_pa, c("CORE_FLAGS"), c("CORE_BLOCKS")
+    assert re.search(r'#\[cfg\(feature = "pi5"\)\]\s*pub const DEV2_BLOCK: u64 = DEV_ATTRS \| DEV2_PA;', src), "mmu::DEV2_BLOCK (pi5) is no longer DEV_ATTRS | DEV2_PA"
+    dev2 = c("DEV_ATTRS") | c("DEV2_PA") if pi5 else c("DEV2_BLOCK", 'not(feature = "pi5")')
+    return c("DEV_ATTRS") | dev_pa, dev2, c("CORE_FLAGS"), c("CORE_BLOCKS")
 
 
 def boot_ok(syms, read, mair, tcr):
@@ -106,9 +109,9 @@ def boot_ok(syms, read, mair, tcr):
     l1 = struct.unpack("<512Q", read(l1a, 4096))
     l2 = struct.unpack("<512Q", read(l2a, 4096))
     # A Pi 5 build is the one with the relocation stub (guest/asm/pi5.S).
-    dev, flags, blocks = map_consts("pi5_relocate" in syms)
-    if list(l1) != [dev, l2a | 3] + [0] * 510:
-        bad.append("BOOT_L1 is not [DEV_BLOCK, BOOT_L2 | 3, 0, ...]")
+    dev, dev2, flags, blocks = map_consts("pi5_relocate" in syms)
+    if list(l1) != [dev, l2a | 3, 0, dev2] + [0] * 508:
+        bad.append("BOOT_L1 is not [DEV_BLOCK, BOOT_L2 | 3, 0, DEV2_BLOCK, 0, ...]")
     want = [(0x4000_0000 | (j << 21)) | flags if j < blocks else 0 for j in range(512)]
     if list(l2) != want:
         bad.append("BOOT_L2 differs from mmu::build's core-region entries")

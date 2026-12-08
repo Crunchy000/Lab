@@ -192,9 +192,17 @@ fn check_every_address(t: &Tables, model: &[u8]) {
         // memory that is there or a fault.
         if let Some(a) = got {
             assert!(!(a.el0_r || a.el0_w || a.el0_x), "{va:#x} is outside the window and open to the program");
-            let at = if va < 0x4000_0000 { va + DEV_PA } else { va };
+            let at = if va < 0x4000_0000 {
+                va + DEV_PA
+            } else if va >= 0xc000_0000 {
+                va - 0xc000_0000 + DEV2_PA
+            } else {
+                va
+            };
             assert_eq!(a.pa, at, "{va:#x} is outside the window and maps somewhere else");
-            assert_eq!(a.device, va < CORE_START, "{va:#x}: below the core's memory are devices, above it there are none");
+            assert!(va < 0x4000_0000 || va >= 0xc000_0000 || !a.device, "{va:#x}: devices only in the first gigabyte and (on a Pi 5) the last");
+            assert!(va >= CORE_START || a.device, "{va:#x}: below the core's memory are devices");
+            assert!(cfg!(feature = "pi5") || va < 0xc000_0000, "{va:#x}: QEMU's last gigabyte is mapped");
             assert!(!(a.device && a.el1_x), "{va:#x}: a device's registers can be run as code");
         }
     }
@@ -244,8 +252,10 @@ const DEVICES: [(u64, u64, u64); 3] = [(0x0800_0000, 0x0800_0000, 0x2_0000), (0x
 // And where a Raspberry Pi 5's are (BCM2712, Linux's bcm2712.dtsi: the
 // soc bus's 0x7xxx_xxxx is 0x10_7xxx_xxxx): the GIC-400, the debug UART
 // (UART10), the power manager's watchdog. The core reaches them 0x10_4000_0000 lower.
+// The SD card's controller (host and cfg registers) is in the second
+// device gigabyte, 0x10_0000_0000 reached at 0xc000_0000.
 #[cfg(feature = "pi5")]
-const DEVICES: [(u64, u64, u64); 3] = [(0x3fff_9000, 0x10_7fff_9000, 0x7000), (0x3d00_1000, 0x10_7d00_1000, 0x200), (0x3d20_0000, 0x10_7d20_0000, 0x308)];
+const DEVICES: [(u64, u64, u64); 4] = [(0x3fff_9000, 0x10_7fff_9000, 0x7000), (0x3d00_1000, 0x10_7d00_1000, 0x200), (0x3d20_0000, 0x10_7d20_0000, 0x308), (0xc0ff_f000, 0x10_00ff_f000, 0x600)];
 
 #[test]
 fn the_devices_are_mapped_for_the_core_alone_and_never_as_code() {
