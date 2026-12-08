@@ -1,0 +1,171 @@
+name: graviton image
+
+# A disk image an AWS Graviton instance boots the core from, and an AMI of
+# it (core/images/README.md, "AWS Graviton"):
+#
+#   core-graviton.raw.zst   a 1 GiB GPT disk, zstd-compressed: one EFI system
+#                           partition whose \EFI\BOOT\BOOTAA64.EFI is the EFI
+#                           loader with the core and a test program built in
+#                           (core/images/graviton.sh), printing what a first
+#                           boot needs on the serial console, ending every
+#                           run within its deadline, and powering off
+#   BOOTAA64.EFI            the loader on its own
+#   SHA256SUMS-graviton     the checksums of both
+#
+# Every run builds the image and boots it the way an instance does (edk2
+# from an NVMe disk, core/images/graviton-test.sh), and keeps it as a
+# workflow artifact. A push to main also uploads it to the rolling
+# `nightly` pre-release, if there is one. Registering an AMI is by hand
+# only (Run workflow, register: true), and only once the repository has
+# the variables AWS_AMI_ROLE_ARN and AWS_REGION: an IAM role this workflow
+# may assume through GitHub's OIDC, with the permissions README.md lists.
+# No instance is ever launched from here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      register:
+        description: "Register an AMI from the image (needs the AWS_AMI_ROLE_ARN and AWS_REGION variables)"
+        type: boolean
+        default: false
+      test:
+        description: "The program the image runs: hello or threads"
+        type: string
+        default: hello
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/graviton-image.yml"
+      - "core/uefi/**"
+      - "core/images/graviton*.sh"
+      - "core/src/hw.rs"
+      - "core/src/mmu.rs"
+      - "core/guest/**"
+  pull_request:
+    paths:
+      - ".github/workflows/graviton-image.yml"
+      - "core/uefi/**"
+      - "core/images/graviton*.sh"
+      - "core/src/hw.rs"
+      - "core/src/mmu.rs"
+      - "core/guest/core.rs"
+      - "core/guest/arch/**"
+
+concurrency:
+  group: graviton-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU, edk2, and the disk tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64 gdisk dosfstools mtools zstd
+      - name: Boot the image as an instance would (hello, a crash, a hang, the boot limit, four cores)
+        run: images/graviton-test.sh "$RUNNER_TEMP/test"
+      - name: Build the image
+        run: |
+          out="$RUNNER_TEMP/graviton"
+          images/graviton.sh "${{ inputs.test || 'hello' }}" "$out"
+          cd "$out"
+          zstd -q -19 -T0 core-graviton.raw -o core-graviton.raw.zst
+          sha256sum core-graviton.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
+          {
+            echo "### Graviton disk image"
+            echo
+            echo "Test: \`$(cat test)\`. Raw disk $(du -h --apparent-size core-graviton.raw | cut -f1), compressed $(du -h core-graviton.raw.zst | cut -f1)."
+            echo
+            echo '```'
+            cat SHA256SUMS-graviton
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graviton-test-logs
+          path: ${{ runner.temp }}/test/*/*.log.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-graviton
+          path: |
+            ${{ runner.temp }}/graviton/core-graviton.raw.zst
+            ${{ runner.temp }}/graviton/BOOTAA64.EFI
+            ${{ runner.temp }}/graviton/SHA256SUMS-graviton
+            ${{ runner.temp }}/graviton/test
+
+  publish:
+    # Next to the other nightly images, under a checksum file of its own.
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-graviton
+      - name: Upload to the nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view nightly > /dev/null 2>&1; then
+            gh release upload nightly core-graviton.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
+            echo "Uploaded to https://github.com/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No nightly release yet (images-nightly.yml makes it): the image is in this run's artifacts" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  register:
+    # An EBS snapshot of the disk, straight from the runner (EBS direct
+    # APIs, through coldsnap: no S3 bucket, no vmimport role), and an
+    # arm64 UEFI AMI with ENA from it. By hand only.
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.register && vars.AWS_AMI_ROLE_ARN != '' && vars.AWS_REGION != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-graviton
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_AMI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Install coldsnap
+        run: cargo install --locked coldsnap --version 0.12.0 -q
+      - name: Snapshot the disk and register the AMI
+        run: |
+          sha256sum -c SHA256SUMS-graviton
+          zstd -q -d core-graviton.raw.zst -o core-graviton.raw
+          name="lab-core-graviton-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA::12}"
+          snap=$(coldsnap upload --wait --no-progress --description "$name" core-graviton.raw)
+          aws ec2 create-tags --resources "$snap" --tags Key=Name,Value="$name" Key=lab:commit,Value="$GITHUB_SHA"
+          ami=$(aws ec2 register-image --name "$name" \
+            --description "Lab core ($(cat test)), commit $GITHUB_SHA" \
+            --architecture arm64 --boot-mode uefi --ena-support --virtualization-type hvm \
+            --imds-support v2.0 --root-device-name /dev/xvda \
+            --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$snap,VolumeType=gp3,DeleteOnTermination=true}" \
+            --tag-specifications "ResourceType=image,Tags=[{Key=Name,Value=$name},{Key=lab:commit,Value=$GITHUB_SHA}]" \
+            --query ImageId --output text)
+          {
+            echo "### AMI registered"
+            echo
+            echo "\`$ami\` in ${{ vars.AWS_REGION }}, from snapshot \`$snap\` ($name). Not launched."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -176,6 +176,113 @@ qemu-system-aarch64 -accel kvm -cpu host -M virt,highmem-ecam=off,gic-version=ho
 * the log of every test marked `FAIL`
 * on a KVM host, `sudo dmesg | grep -iE 'kvm|gic'`
 
+## AWS Graviton (an AMI)
+
+`.github/workflows/graviton-image.yml` builds `core-graviton.raw.zst`, a 1 GiB
+GPT disk image (`images/graviton.sh`). Its EFI system partition holds
+`\EFI\BOOT\BOOTAA64.EFI`: the EFI loader, with the core and one test
+program built in. Every run of the workflow boots the image the way an
+instance does: edk2 finds it on an NVMe disk (`images/graviton-test.sh`).
+A push to main also uploads it to the `nightly` release, with
+`SHA256SUMS-graviton`.
+
+### What a first boot shows, and why it cannot run up a bill
+
+Everything goes to the serial console. Read it live with the EC2 serial
+console, or afterwards with `aws ec2 get-console-output --latest --instance-id ...`.
+
+* **Before the firmware hands over**, the loader prints:
+  * every ACPI table, as a list and in hex (`uefi/tables-from-log.py LOG
+    out.acpi` turns the log back into tables the unit tests can read);
+  * the firmware's memory map.
+* **After the firmware hands over**, the loader prints one line on the UART
+  the SPCR names.
+* **The core** then says:
+  * which UART, memory, interrupt controller and PCI host it found;
+  * for a fault, its class, status, core, level and registers.
+* **Limits on cost**:
+  * The program may not restart (`restarts=0`), so a crash ends the run with
+    exit 3.
+  * The whole run ends after `deadline=` seconds (300 by default), whatever
+    runs, with exit 4.
+  * Every end powers the instance off (PSCI SYSTEM_OFF). Launch it with
+    `--instance-initiated-shutdown-behavior terminate`, so that powering off
+    also ends the billing for its volume.
+  * The loader starts the core at most 3 times on one instance. It counts
+    boots in a UEFI variable, so an instance that keeps resetting is powered
+    off.
+  * Any failure in the loader powers the instance off, rather than leaving
+    it in the firmware's boot menu.
+* **What is not covered**: a hang in the firmware itself, before the loader
+  runs. Watch the first launch, or give it an outside time limit.
+
+### Registering an AMI
+
+The `register` job runs only by hand: Actions, graviton image, Run
+workflow, with `register` ticked. It needs two repository variables
+(Settings, Secrets and variables, Actions, Variables). These are not
+secrets: the workflow gets short-lived credentials through GitHub's OIDC,
+and no AWS key is stored.
+
+* `AWS_REGION`: where the AMI goes, for example `us-east-1`.
+* `AWS_AMI_ROLE_ARN`: an IAM role with the trust and permission policies
+  below.
+
+The job uploads the disk straight into an EBS snapshot with the EBS direct
+APIs (`coldsnap`), so there is no S3 bucket and no `vmimport` role. It then
+registers an arm64 UEFI AMI with ENA support from the snapshot. It launches
+nothing.
+
+Trust policy. The account needs the OIDC provider
+`token.actions.githubusercontent.com`, with audience `sts.amazonaws.com`.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:Crunchy000/Lab:ref:refs/heads/main"
+      }
+    }
+  }]
+}
+```
+
+Permissions:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow",
+      "Action": ["ebs:StartSnapshot", "ebs:PutSnapshotBlock", "ebs:CompleteSnapshot"],
+      "Resource": "*" },
+    { "Effect": "Allow",
+      "Action": ["ec2:DescribeSnapshots", "ec2:RegisterImage", "ec2:DescribeImages", "ec2:CreateTags"],
+      "Resource": "*" }
+  ]
+}
+```
+
+### Booting it
+
+Use any Graviton instance type, for example `c7g.medium`. Turn the serial
+console on for the account if you want to watch live. For example:
+
+```sh
+aws ec2 run-instances --image-id ami-... --instance-type c7g.medium \
+  --instance-initiated-shutdown-behavior terminate --count 1
+aws ec2 get-console-output --latest --instance-id i-... --output text
+```
+
+Send back the whole console output. It holds the tables, the memory map
+and everything the core found.
+
 ## Build them yourself
 
 ```sh
@@ -187,3 +294,7 @@ Pi bundle is `core/pi5/build.sh` run for each test, plus the scripts it
 needs. The KVM bundle is the isolation core (`guest/`), the same stage
 images, `run.sh`, `pi5/check.sh` (run with `CHECK_BOARD=vm`) and
 `guest/kvm/qemu`. If `core/uefi` exists, the bundle also gets the EFI loader with that core built in.
+
+`core/images/graviton.sh [hello|threads|crash|hang] OUT` builds the Graviton
+disk image (it needs `gdisk`, `dosfstools` and `mtools`).
+`core/images/graviton-test.sh` boots it under edk2 and checks it.

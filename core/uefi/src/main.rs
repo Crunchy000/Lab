@@ -21,7 +21,22 @@
 //! The firmware's other secondary cores stay off until the core starts
 //! them with PSCI, as on a direct boot. Everything is checked before boot
 //! services are left; until then a failure is printed on the firmware's
-//! console and returned to it.
+//! console, and the machine is powered off (ResetSystem): on an instance
+//! that is paid for by the second, going back to the firmware's boot menu
+//! would leave it running for nothing.
+//!
+//! Built for a disk image (`images/graviton.sh`), it also carries:
+//!
+//! * the programs the core runs, as a stage image (`STAGE_IMG` at build,
+//!   `pi5/mkstage.py`), which QEMU's loader devices put at 0x4600_0000 in
+//!   the tests: it is copied there once boot services have ended, over
+//!   zeros, since firmware memory there is only free from then on;
+//! * a limit on boots (`BOOT_LIMIT`): a count kept in a UEFI variable, so
+//!   that an instance that resets (a crash, a watchdog) cannot boot the
+//!   core again and again; past it, the loader powers the machine off;
+//! * with the feature `dump`, every ACPI table in hex on the console
+//!   (`uefi/tables-from-log.py` turns a log back into tables, for the unit
+//!   tests).
 
 #![no_std]
 #![no_main]
@@ -42,10 +57,24 @@ const IMAGE_END: u64 = 0x4100_0000;
 const ACPI_MAGIC: [u8; 8] = *b"LABACPI1";
 
 static CORE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core.elf"));
+/// The stage image (`STAGE_IMG` at build; empty: none, QEMU's loaders
+/// stage the programs) and where it goes, with how much room there is:
+/// up to the end of the core's staging area, 0x4800_0000.
+static STAGE: &[u8] = &STAGE_ALIGNED.0;
+#[repr(C, align(8))]
+struct Aligned<T: ?Sized>(T);
+static STAGE_ALIGNED: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/stage.img")));
+const STAGE_AT: u64 = 0x4600_0000;
+const STAGE_END: u64 = 0x4800_0000;
+/// The most boots this loader starts the core on one machine (0: no
+/// limit), from `BOOT_LIMIT` at build.
+const BOOT_LIMIT: u32 = match u32::from_str_radix(env!("BOOT_LIMIT"), 10) {
+    Ok(n) => n,
+    Err(_) => 0,
+};
 
 type Status = usize;
 const SUCCESS: Status = 0;
-const ERROR: Status = 1 << 63 | 1; // EFI_LOAD_ERROR
 
 #[repr(C)]
 struct TableHeader {
@@ -67,7 +96,7 @@ struct SystemTable {
     con_out: *const TextOut,
     _err_handle: *const c_void,
     _err: *const c_void,
-    _runtime: *const c_void,
+    runtime: *const RuntimeServices,
     boot: *const BootServices,
     n_tables: usize,
     tables: *const ConfigTable,
@@ -95,7 +124,36 @@ struct BootServices {
     get_memory_map: extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
     _rest1: [usize; 21],
     exit_boot_services: extern "efiapi" fn(*const c_void, usize) -> Status,
+    _get_next_monotonic_count: usize,
+    stall: extern "efiapi" fn(usize) -> Status,
 }
+
+#[repr(C)]
+struct RuntimeServices {
+    _hdr: TableHeader,
+    _time: [usize; 4],
+    _set_virtual_address_map: usize,
+    _convert_pointer: usize,
+    get_variable: extern "efiapi" fn(*const u16, *const [u8; 16], *mut u32, *mut usize, *mut u8) -> Status,
+    _get_next_variable_name: usize,
+    set_variable: extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> Status,
+    _get_next_high_monotonic_count: usize,
+    reset_system: extern "efiapi" fn(u32, Status, usize, *const u8) -> !,
+}
+
+/// The boot count's variable: `LabCoreBoots`, under this loader's own
+/// vendor GUID (6c61622d-636f-7265-2d62-6f6f74730001).
+const BOOTS_NAME: [u16; 13] = {
+    let s = *b"LabCoreBoots\0";
+    let mut w = [0u16; 13];
+    let mut i = 0;
+    while i < 13 {
+        w[i] = s[i] as u16;
+        i += 1;
+    }
+    w
+};
+const BOOTS_GUID: [u8; 16] = [0x2d, 0x62, 0x61, 0x6c, 0x6f, 0x63, 0x65, 0x72, 0x2d, 0x62, 0x6f, 0x6f, 0x74, 0x73, 0x00, 0x01];
 
 /// EFI_ACPI_20_TABLE_GUID, 8868e871-e4f1-11d3-bc22-0080c73c8881, as stored.
 const ACPI_20: [u8; 16] = [0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81];
@@ -167,7 +225,41 @@ impl Uefi {
     fn fail(&self, why: &str) -> Status {
         self.print("core-uefi: cannot start the core:");
         self.print(why);
-        ERROR
+        self.power_off()
+    }
+
+    /// Give the console a moment to drain, then power the machine off.
+    fn power_off(&self) -> ! {
+        self.print("core-uefi: powering off");
+        (self.boot().stall)(2_000_000);
+        // EfiResetShutdown.
+        unsafe { ((*self.st.runtime).reset_system)(2, 0, 0, core::ptr::null()) }
+    }
+
+    /// Count this boot in the `LabCoreBoots` variable, kept across resets
+    /// (non-volatile); false if it is over `BOOT_LIMIT`.
+    fn count_boot(&self) -> bool {
+        if BOOT_LIMIT == 0 {
+            return true;
+        }
+        let rt = unsafe { &*self.st.runtime };
+        let (mut attrs, mut size, mut buf) = (0u32, 4usize, [0u8; 4]);
+        let n = if (rt.get_variable)(BOOTS_NAME.as_ptr(), &BOOTS_GUID, &mut attrs, &mut size, buf.as_mut_ptr()) == SUCCESS && size == 4 {
+            u32::from_le_bytes(buf)
+        } else {
+            0
+        };
+        let n = n.saturating_add(1);
+        // NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS.
+        let saved = (rt.set_variable)(BOOTS_NAME.as_ptr(), &BOOTS_GUID, 7, 4, n.to_le_bytes().as_ptr()) == SUCCESS;
+        let mut line = *b"core-uefi: boot ???????? of at most ???????? on this machine";
+        hex(&mut line[16..24], n as u64);
+        hex(&mut line[36..44], BOOT_LIMIT as u64);
+        self.print(core::str::from_utf8(&line).unwrap_or(""));
+        if !saved {
+            self.print("core-uefi: the boot count could not be saved (SetVariable failed): counting this boot only");
+        }
+        n <= BOOT_LIMIT
     }
 }
 
@@ -311,6 +403,36 @@ fn print_map(u: &Uefi, m: &[u8], dsize: usize) {
     }
 }
 
+/// With the feature `dump`: every table in the blob in hex, 32 bytes a
+/// line, `ACPI-HEX SIG OFFSET BYTES` (`tables-from-log.py` reads them back).
+fn dump_tables(u: &Uefi, blob: &[u8]) {
+    if !cfg!(feature = "dump") {
+        return;
+    }
+    let end = rd32(blob, 8).unwrap_or(0) as usize;
+    let mut o = 16usize;
+    while o + 36 <= end {
+        let len = rd32(blob, o + 4).unwrap_or(0) as usize;
+        if len < 36 || o + len > end {
+            break;
+        }
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(32);
+            let mut line = [b' '; 24 + 64];
+            line[..9].copy_from_slice(b"ACPI-HEX ");
+            line[9..13].copy_from_slice(&blob[o..o + 4]);
+            hex(&mut line[14..22], at as u64);
+            for i in 0..n {
+                hex(&mut line[23 + 2 * i..25 + 2 * i], blob[o + at + i] as u64);
+            }
+            u.print(core::str::from_utf8(&line[..23 + 2 * n]).unwrap_or(""));
+            at += n;
+        }
+        o += len;
+    }
+}
+
 /// Print each ACPI table in the blob: signature, length, OEM table id.
 fn print_tables(u: &Uefi, blob: &[u8]) {
     let end = rd32(blob, 8).unwrap_or(0) as usize;
@@ -364,6 +486,22 @@ unsafe fn load_core(u: &Uefi) -> Result<u64, &'static str> {
 #[no_mangle]
 extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Status {
     let u = Uefi { st: unsafe { &*st } };
+    unsafe { RUNTIME = u.st.runtime };
+    u.print("core-uefi: the lab core's EFI loader");
+    if !u.count_boot() {
+        u.print("core-uefi: this machine has booted the core more times than BOOT_LIMIT: it keeps resetting, so not again");
+        u.power_off();
+    }
+    if !STAGE.is_empty() {
+        let (a, e) = (STAGE.as_ptr() as u64, STAGE.as_ptr() as u64 + STAGE.len() as u64);
+        if STAGE.len() as u64 > STAGE_END - STAGE_AT {
+            return u.fail("the stage image is bigger than 0x4600_0000..0x4800_0000");
+        }
+        if a < STAGE_END && e > STAGE_AT {
+            return u.fail("the firmware loaded this loader where the stage image goes (0x4600_0000..0x4800_0000)");
+        }
+        u.print("core-uefi: the programs are built in (a stage image), for 0x4600_0000");
+    }
     u.print("core-uefi: the firmware's memory in the core's range, 0x4000_0000..0x4c00_0000:");
     if !u.check_range(true) {
         return u.fail("some of it stays the firmware's after boot services end (or is not RAM)");
@@ -378,6 +516,7 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
     u.print(if n > 0 { "core-uefi: ACPI tables copied to 0x4000_0000" } else { "core-uefi: no ACPI tables" });
     let blob = unsafe { core::slice::from_raw_parts_mut(BLOB_AT as *mut u8, BLOB_MAX) };
     print_tables(&u, blob);
+    dump_tables(&u, blob);
     let uart = spcr(blob);
     if uart.is_none() {
         u.print("core-uefi: no SPCR console the core can use; it keeps QEMU's PL011 at 0x0900_0000");
@@ -417,33 +556,48 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
             blob[at + 8..at + 12].copy_from_slice(&(dsize as u32).to_le_bytes());
             blob[at + 12..at + 16].copy_from_slice(&((size / dsize.max(1)) as u32).to_le_bytes());
             blob[12..16].copy_from_slice(&(at as u32).to_le_bytes());
+
             if let Some(c) = uart {
                 unsafe { uart_puts(c, "core-uefi: boot services left; jumping to the core") };
             }
-            unsafe { start(entry) }
+            unsafe { start(entry, STAGE) }
         }
     }
-    u.print("core-uefi: ExitBootServices kept failing");
-    ERROR
+    // Only GetMemoryMap and ExitBootServices may be called after a failed
+    // ExitBootServices; ResetSystem is a runtime service.
+    unsafe { ((*u.st.runtime).reset_system)(2, 0, 0, core::ptr::null()) }
 }
 
-/// Clean the data caches over the core's memory to the point of coherency,
-/// turn the MMU and caches off at this exception level, and jump to the
-/// core's entry. Only registers from here: once the MMU is off, memory is
-/// Device memory and the stack the firmware's.
-unsafe fn start(entry: u64) -> ! {
+/// Clean the data caches over the core's memory to the point of coherency
+/// (and over the stage image, the source of a copy below), turn the MMU
+/// and caches off at this exception level, and jump to the core's entry.
+/// Only registers from here: once the MMU is off, memory is Device memory
+/// and the stack the firmware's. With a stage image, first zero the
+/// staging area and copy the image in, 8 bytes at a time with the MMU off:
+/// with it on, the firmware's tables may still map its own code there
+/// read-only, though boot services are over and the memory is free.
+unsafe fn start(entry: u64, stage: &[u8]) -> ! {
     core::arch::asm!(
-        // Clean and invalidate [x1, x2) by line (64 bytes: the smallest
-        // CTR_EL0.DminLine on the cores this runs on is larger or equal).
+        // The D-cache line size in bytes (CTR_EL0.DminLine, in words).
         "mrs x4, ctr_el0",
         "ubfx x4, x4, #16, #4",
         "mov x5, #4",
-        "lsl x4, x5, x4",          // the D-cache line size in bytes
+        "lsl x4, x5, x4",
+        // Clean and invalidate [x1, x2) by line.
         "1: dc civac, x1",
         "add x1, x1, x4",
         "cmp x1, x2",
         "b.lo 1b",
-        "dsb sy",
+        // Clean the stage image [x6, x6 + x7) by line.
+        "mov x5, x6",
+        "add x8, x6, x7",
+        "bic x5, x5, #63",
+        "4: cmp x5, x8",
+        "b.hs 5f",
+        "dc cvac, x5",
+        "add x5, x5, x4",
+        "b 4b",
+        "5: dsb sy",
         // SCTLR at the current level: M (0), C (2), I (12) off.
         "mrs x4, CurrentEL",
         "cmp x4, #(2 << 2)",
@@ -464,17 +618,45 @@ unsafe fn start(entry: u64) -> ! {
         "tlbi vmalle1",
         "dsb sy",
         "isb",
-        "mov x0, xzr",
+        // A stage image: zero [x9, x10), then copy x7 bytes from x6 to x9
+        // (both 8-aligned, x7 a multiple of 8: build.rs pads it).
+        "cbz x7, 8f",
+        "mov x5, x9",
+        "6: str xzr, [x5], #8",
+        "cmp x5, x10",
+        "b.lo 6b",
+        "mov x5, x9",
+        "7: ldr x4, [x6], #8",
+        "str x4, [x5], #8",
+        "subs x7, x7, #8",
+        "b.hi 7b",
+        "dsb sy",
+        "8: mov x0, xzr",
         "br x3",
         in("x1") CORE_RAM,
         in("x2") CORE_RAM_END,
         in("x3") entry,
+        in("x6") stage.as_ptr() as u64,
+        in("x7") stage.len() as u64,
+        in("x9") STAGE_AT,
+        in("x10") STAGE_END,
         options(noreturn)
     )
 }
 
+/// The runtime services, for the panic handler: set first thing.
+static mut RUNTIME: *const RuntimeServices = core::ptr::null();
+
+/// A bug in this loader: power the machine off rather than spin, so that
+/// an instance does not run on for nothing.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe {
+        let rt = RUNTIME;
+        if !rt.is_null() {
+            ((*rt).reset_system)(2, 0, 0, core::ptr::null());
+        }
+    }
     loop {
         core::hint::spin_loop();
     }

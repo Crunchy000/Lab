@@ -644,7 +644,10 @@ which modules have tests so far and the rules the tests are written by.
   cleans the data caches over that memory, turns the MMU off and jumps to
   the core's entry. Before it leaves, it prints the tables and the memory
   map on the firmware's console, and once it has left, one line on the
-  SPCR's UART. It is trusted to do that and nothing else; it is tested by
+  SPCR's UART. Built for a disk image (`images/graviton.sh`) it also
+  copies the programs built into it to 0x4600_0000 with the MMU off, counts
+  boots in a UEFI variable and powers the machine off past a limit, and
+  powers it off on any failure of its own. It is trusted to do that and nothing else; it is tested by
   booting through QEMU's edk2 (`guest/uefi.sh`), at EL1 and EL2, and at
   RAM sizes from 256 MiB to 5 GiB (`guest/uefi-memory.sh`).
 

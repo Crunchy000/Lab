@@ -183,6 +183,38 @@ const QUICK_US: u64 = 2_000_000;
 const RESTARTS_EXIT: u64 = 3;
 const PI5_RESTARTS: u64 = 10;
 
+/// `deadline=SECS` on process 0's command line: the whole run may last
+/// that long, then the core ends it, `arch::exit(DEADLINE_EXIT)`, whatever
+/// its processes are doing. For a machine that is paid for by the second
+/// (an AWS instance booted from a test image), so that no test can run, or
+/// hang, for ever. Checked at each timer tick, on every core.
+const DEADLINE_EXIT: u64 = 4;
+/// When the run ends (`now_us`; 0: no deadline).
+static DEADLINE_US: AtomicU64 = AtomicU64::new(0);
+/// Set by the first core past the deadline, so that one says so.
+static DEADLINE_HIT: AtomicBool = AtomicBool::new(false);
+
+/// The run's deadline, from process 0's `deadline=` (at boot).
+fn deadline_setup() {
+    let Some(w) = cmd_word(0, "deadline=") else { return };
+    match w.parse::<u64>() {
+        Ok(secs) if secs > 0 => {
+            DEADLINE_US.store(arch::now_us().saturating_add(secs.saturating_mul(1_000_000)), Ordering::Relaxed);
+            println!("ok    deadline: the run ends after {secs} s, whatever runs (exit {DEADLINE_EXIT})");
+        }
+        _ => fatal(&format!("process 0: deadline={w} is not a whole number of seconds above 0")),
+    }
+}
+
+/// End the run if it is past its deadline.
+fn deadline_check(now: u64) {
+    let d = DEADLINE_US.load(Ordering::Relaxed);
+    if d != 0 && now >= d && !DEADLINE_HIT.swap(true, Ordering::AcqRel) {
+        println!("FAIL  core: the run's deadline passed (deadline= on process 0's command line); ending it with exit code {DEADLINE_EXIT}");
+        arch::exit(DEADLINE_EXIT);
+    }
+}
+
 /// Deploy rollback. A program a control task loads is on trial: if it ends
 /// (crash, panic, hang) within `TRIAL_US` of its start `TRIAL_CRASHES` times
 /// in a row, the core puts the previous program back. A run that lasts
@@ -278,6 +310,32 @@ core::arch::global_asm!(include_str!("asm/vcpu.S"));
 #[no_mangle]
 extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
     println!("FAIL  core fault: ESR {esr:#x} at {elr:#x}, address {far:#x}");
+    // What a first boot on new hardware needs to read the fault without a
+    // debugger: what kind, on which core, at which level, and where from.
+    let (spsr, sp): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, spsr_el1", "mov {}, sp", out(reg) spsr, out(reg) sp, options(nomem, nostack));
+    }
+    let ec = esr >> 26 & 0x3f;
+    let what = match ec {
+        0x00 => "unknown reason (an undefined instruction)",
+        0x15 | 0x16 | 0x17 => "a system call or monitor call",
+        0x18 => "a trapped system register access",
+        0x20 | 0x21 => "an instruction abort",
+        0x22 => "a misaligned PC",
+        0x24 | 0x25 => "a data abort",
+        0x26 => "a misaligned stack pointer",
+        0x2f => "an SError (an external abort: often a read of an address with no device behind it)",
+        0x3c => "a BRK instruction",
+        _ => "another exception class",
+    };
+    let dfsc = esr & 0x3f;
+    println!(
+        "core: fault class {ec:#x}: {what}; fault status {dfsc:#x}{}; core {}, {}, SPSR {spsr:#x}, SP {sp:#x}",
+        if ec == 0x24 || ec == 0x25 { if esr & (1 << 6) != 0 { " (a write)" } else { " (a read)" } } else { "" },
+        arch::core_id(),
+        if arch::at_el2() { "EL2" } else { "EL1" }
+    );
     arch::exit(1)
 }
 
@@ -621,6 +679,7 @@ const IDLE_US: u64 = RECHECK_US;
 fn tick_arm() {
     arch::wdog_kick();
     let now = arch::now_us();
+    deadline_check(now);
     let frq: u64;
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
@@ -3359,6 +3418,7 @@ extern "C" fn guest_main() -> ! {
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     check_slots(nproc);
     check_tenants(nproc);
+    deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
             fatal(&format!("process {k}: restarts={w} is not a number of restarts"));
