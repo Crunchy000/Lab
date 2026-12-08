@@ -379,3 +379,44 @@ fn with_sends_and_receives_interleaved_every_buffer_comes_back_exactly_once() {
         device::clean();
     });
 }
+
+#[test]
+fn a_card_that_takes_its_time_over_admin_commands_or_register_reads_is_waited_for() {
+    for slow in [1u32, 3, 1000] {
+        for (admin, read) in [(slow, 0), (0, slow), (slow, slow)] {
+            let (mut bus, mut d, mut alloc) = match up_with(16, |e| {
+                e.slow_admin = admin;
+                e.slow_read = read;
+            }) {
+                Ok(x) => x,
+                Err(_) => panic!("the card does not come up (slow admin {admin}, slow reads {read})"),
+            };
+            assert_eq!(d.mac(), [2, 0, 0, 0, 0, 1]);
+            assert!(send(&mut bus, &mut d, &mut alloc, &[1; 60]).is_ok());
+            assert!(d.tx_poll(&mut bus).is_some());
+            device::clean();
+        }
+    }
+}
+
+#[test]
+fn an_admin_completion_naming_another_command_or_posted_twice_is_an_error() {
+    // Get Feature's completion names another id; Get Feature's is posted
+    // twice, so Set Feature (MTU) sees a stale one, and Create CQ after it.
+    for lie in [EnaLie::Id(7), EnaLie::Id(0xfff), EnaLie::Twice] {
+        match up_with(16, |e| e.admin_lie = lie) {
+            Ok(_) => panic!("{lie:?}: the driver came up"),
+            Err(e) => assert!(matches!(e, InitErr::AdminFailed), "{lie:?}: the wrong error"),
+        }
+        device::clean();
+    }
+}
+
+#[test]
+fn a_card_that_never_answers_a_register_read_is_not_ready() {
+    match up_with(16, |e| e.mute = true) {
+        Ok(_) => panic!("the driver came up"),
+        Err(e) => assert!(matches!(e, InitErr::NotReady), "the wrong error"),
+    }
+    device::clean();
+}

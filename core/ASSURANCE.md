@@ -428,6 +428,12 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | Memory system calls | `vmem.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the core's own page map and user-copy checks agree with a model of Linux's semantics on every answer, permission, held page, the break and every byte; a failed call changes nothing |
 | System-call structures and user copies | `abi.rs`, `sys.rs` | each decoder reads exactly its fields and only bytes the process could read; each encoder writes exactly its bytes and only where the process could write; errors are the documented errno; every byte the core touches is one the process may touch that way |
 | Network ownership | `netown.rs` | every socket lookup, change, bind, close and hand-over agrees with a plain owner map (only the owner's, only within its tenant); a UDP socket is bound only to a port its owner holds and a datagram goes only to the holder's socket; a TCP frame goes only to the `netd` serving its port's holder; a `netd`'s frame goes out exactly when a reader written from the Ethernet, ARP, IPv4 and TCP layouts says it is our ARP or an unfragmented TCP segment from a port of a process it serves |
+| The split virtqueue | `virtq.rs` | against an echo device (`unit/src/device.rs`, written from virtio 1.2 §2.7) finishing in any order and lying about any used element: every buffer comes back once with the length the device wrote, a full ring refuses, interrupts are asked for only when told; a lie is caught and the queue stops; the device model faults any access the specification forbids |
+| The virtio disk, network and entropy drivers | `blk.rs`, `net.rs`, `rng.rs` | on PCI or virtio-mmio against the unit tests' devices: initialisation ends in the first error §3.1.1's order meets; what is written is read back, every frame received arrived whole and once, every frame sent goes out once and in order, every byte of entropy is the device's; every buffer comes back once; a request outside the rules is refused with its buffers; a lying used ring stops its queue |
+| The NVMe driver | `nvme.rs` | against a controller model: initialisation in its specification's order (left running or fatal, slow to get ready or to stop, an admin command failed, slow, misnamed or posted twice, a namespace it cannot use, no DMA memory), then reads and writes in and out of order: the disk holds what was written, every command comes back once with the status posted, a full queue or a busy tail slot refuses, a completion naming another command stops the queue |
+| The ENA driver | `ena.rs` | against a card model: register reads direct or readless (slow, naming another register, never answered), admin commands slow, failed, misnamed or doubled, any MTU and queue depth; then frames both ways, every buffer back once, events counted |
+| virtio-pci and the PCI code under it | `pci.rs` | devices anywhere on bus 0, MSI-X or not, through a GICv2m frame or an ITS, from a device tree or ACPI tables: the nth device of a type is found, MSI-X exactly when it fits, each queue's interrupt is the one the device raises; with any configuration-space byte lying, or a reset that never finishes, no panic, no endless wait, and nothing touched outside configuration space, the device's part of the window, the GICv2m frame and DMA |
+| Firmware tables | `firmware.rs` | QEMU's device trees and ACPI tables (MADT, MCFG, DSDT `_CRS`, IORT) changed in any way, checksums right or not: no panic, every address given below `PCI_LIMIT`, each device number's window inside the host's; unchanged, the tables give what the trees do; `its_lpi` and `its_event` invert each other
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 
@@ -475,6 +481,15 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
   mapped with the break unmoved. It now checks that page first, and a refused
   `brk` changes nothing (proven, `brk`'s postcondition), with a regression
   test and a planted mutant. Same target. Neither touched another process.
+* A virtio device whose reset never finished (Status never read 0 again)
+  hung the core at boot: `Transport::reset` waited for it without a bound,
+  where the NVMe and ENA waits were bounded. A device on the PCI bus whose
+  capabilities point the common configuration elsewhere can do it. The wait
+  is now bounded (`RESET_POLLS`), and such a device offers no features, so
+  each driver stops with its missing-features error and nothing else is
+  written to the device. Found by the host target `fuzz/fuzz_targets/pci.rs`,
+  with a regression test (`unit/src/tests/hw.rs`:
+  `a_device_whose_reset_never_finishes_is_given_up_on`).
 
 ### The fuzz build is not production
 

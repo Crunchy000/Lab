@@ -273,6 +273,12 @@ fn a_completion_naming_a_command_not_in_flight_is_a_device_bug_and_the_queue_sto
 fn each_way_a_controller_can_turn_initialisation_down_is_an_error() {
     let cases: Vec<(&str, fn(&mut device::Nvme), fn(&InitErr) -> bool)> = vec![
         ("a fatal status", |n| n.fatal = true, |e| matches!(e, InitErr::NotReady)),
+        ("a fatal status firmware left it in", |n| {
+            n.fatal = true;
+            n.running = true;
+        }, |e| matches!(e, InitErr::NotReady)),
+        ("a completion naming another command", |n| n.lie = NvmeLie::Cid(5), |e| matches!(e, InitErr::AdminFailed)),
+        ("a completion posted twice", |n| n.lie = NvmeLie::Twice, |e| matches!(e, InitErr::AdminFailed)),
         ("blocks of 256 bytes", |n| n.lbads = 8, |e| matches!(e, InitErr::BadNamespace)),
         ("blocks of 8 KiB", |n| n.lbads = 13, |e| matches!(e, InitErr::BadNamespace)),
         ("metadata in each block", |n| n.ms = 8, |e| matches!(e, InitErr::BadNamespace)),
@@ -306,6 +312,40 @@ fn the_driver_touches_only_the_controllers_configuration_space_its_bar_and_dma()
         let ok = (ECAM..ECAM + 0x10_0000).contains(&addr) || PCI_MEM.contains(&addr) || device::DMA.contains(&addr);
         assert!(ok, "touched {addr:#x}");
     }
+    device::clean();
+}
+
+#[test]
+fn a_command_still_out_in_the_tail_slot_refuses_the_next_though_the_queue_has_room() {
+    // Four entries: three commands out at most. The controller completes
+    // them last first, so the oldest still holds slot 0 when the tail wraps
+    // back to it.
+    let (mut bus, mut d, mut alloc) = up_with(4096, |n| n.mqes = 3).ok().unwrap();
+    device::with_nvme(|n| {
+        n.hold = true;
+        n.backwards = true;
+    });
+    for s in 0..3u64 {
+        let b = buf(&mut alloc, 512);
+        assert_eq!(d.submit(&mut bus, Kind::Read, s, b).ok(), Some(s as u16));
+    }
+    device::serve_nvme();
+    for want in [2u16, 1] {
+        assert!(matches!(d.poll(&mut bus), Completion::Done { cid, .. } if cid == want));
+    }
+    let b = buf(&mut alloc, 512);
+    assert_eq!(d.submit(&mut bus, Kind::Read, 3, b).ok(), Some(3), "slot 3 is free");
+    let b = buf(&mut alloc, 512);
+    let at = b.get_addr();
+    device::watch();
+    let back = d.submit(&mut bus, Kind::Read, 4, b).err().expect("slot 0 is still out");
+    assert_eq!(back.get_addr(), at);
+    assert!(device::log().is_empty(), "a refused command touches nothing");
+    device::serve_nvme();
+    for want in [0u16, 3] {
+        assert!(matches!(d.poll(&mut bus), Completion::Done { cid, .. } if cid == want));
+    }
+    assert_eq!(d.submit(&mut bus, Kind::Read, 4, back).ok(), Some(0), "slot 0 is taken once it is back");
     device::clean();
 }
 
@@ -371,4 +411,60 @@ fn a_controller_left_running_by_firmware_is_reset_before_its_admin_queue_is_set(
     let (st, _) = run(&mut bus, &mut d, Kind::Write, 0, b);
     assert_eq!(st, 0);
     device::clean();
+}
+
+#[test]
+fn an_admin_command_the_controller_takes_its_time_over_is_waited_for() {
+    for slow in [1u32, 2, 100, 5000] {
+        let (mut bus, mut d, mut alloc) = up_with(256, |n| n.slow_admin = slow).ok().expect("comes up");
+        let b = buf(&mut alloc, 512);
+        let (st, _) = run(&mut bus, &mut d, Kind::Write, 0, b);
+        assert_eq!(st, 0, "slow {slow}");
+        device::clean();
+    }
+}
+
+#[test]
+fn an_admin_command_the_controller_fails_is_an_error() {
+    // Identify, Create I/O Completion Queue, Create I/O Submission Queue.
+    for op in [0x06u8, 0x05, 0x01] {
+        for status in [0x0002u16, 0x0101, 0x7ff] {
+            match up_with(256, |n| n.admin_fail = Some((op, status))) {
+                Ok(_) => panic!("opcode {op:#x} failed with {status:#x} and the controller came up"),
+                Err(e) => assert!(matches!(e, InitErr::AdminFailed), "opcode {op:#x}: the wrong error"),
+            }
+            device::clean();
+        }
+    }
+}
+
+#[test]
+fn a_controller_that_takes_its_time_to_get_ready_or_to_stop_is_waited_for() {
+    for slow in [1u32, 2, 1000] {
+        for running in [false, true] {
+            let (mut bus, mut d, mut alloc) = up_with(256, |n| {
+                n.slow_ready = slow;
+                n.running = running;
+            })
+            .ok()
+            .expect("comes up");
+            let b = buf(&mut alloc, 512);
+            let (st, _) = run(&mut bus, &mut d, Kind::Write, 0, b);
+            assert_eq!(st, 0, "slow {slow}, running {running}");
+            device::clean();
+        }
+    }
+}
+
+#[test]
+fn a_controller_without_the_nvm_command_set_or_4_kib_pages_is_not_driven() {
+    for (what, bits) in [("no NVM command set", 1u64 << 37), ("pages of 8 KiB at least", 1 << 48), ("pages of 128 MiB at least", 0xf << 48)] {
+        device::fresh();
+        let mut n = device::nvme(256);
+        n.cap_xor = bits;
+        device::plug_nvme(SLOT, n);
+        let mut bus = Bus::model();
+        assert!(NvmeRegs::find(&mut bus).is_none(), "{what}: found");
+        device::clean();
+    }
 }

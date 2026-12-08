@@ -271,6 +271,34 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "nvme"
+path = "fuzz_targets/nvme.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ena"
+path = "fuzz_targets/ena.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci"
+path = "fuzz_targets/pci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firmware"
+path = "fuzz_targets/firmware.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.

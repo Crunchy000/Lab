@@ -392,3 +392,23 @@ fn a_lying_device_cannot_point_the_driver_elsewhere() {
         device::clean();
     }
 }
+
+/// A device whose configuration space says anything at all (any bytes of
+/// its capability list, BAR types, header, pin or ids) makes the transport
+/// touch nothing outside the configuration space, the device's part of the
+/// window, the GICv2m frame and the DMA window, and the search ends.
+#[test]
+fn a_device_whose_configuration_space_lies_cannot_point_the_driver_elsewhere() {
+    cases(300, |r: &mut Rng| {
+        device::fresh();
+        device::plug(2, device::net(MAC));
+        let lies: Vec<(u8, u8)> = (0..1 + r.below(8)).map(|_| (0x34 + r.below(0xcc) as u8, r.below(256) as u8)).collect();
+        device::with_pci(2, |f| f.cfg_lie = lies.clone());
+        device::watch();
+        let _ = VirtioNet::new(Bus::model(), &mut DmaAlloc::guest_ram());
+        for a in device::log().iter().filter_map(addr) {
+            assert!(allowed(a, 2), "{lies:x?}: touched {a:#x}");
+        }
+        let _ = device::faults();
+    });
+}

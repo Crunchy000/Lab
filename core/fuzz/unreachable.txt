@@ -96,3 +96,42 @@ netown.rs:937 | return None; | the UDP port table never holds port 0: `bind` wit
 # blk.rs: `submit` refuses a status buffer shorter than a byte, and a
 # request's buffers come back as they went in, so the status read is never empty.
 blk.rs:299 | Status::Bogus(0xff) | `submit` takes only a status buffer of at least one byte, and `read_all` reads all of it
+
+# ena.rs: an admin command waits 2^28 polls before it counts as lost, too
+# many for a fuzz run; a late completion of an earlier command needs one to
+# have been lost first; and the DMA window lies far below the device's 48-bit
+# address limit.
+ena.rs:337 | } | another command's late completion needs an earlier command to have waited out `ADMIN_POLLS` (2^28 polls), and init stops at the first lost command
+ena.rs:344 | None | a lost admin command takes `ADMIN_POLLS` (2^28) polls, more than a fuzz run can spend
+ena.rs:368 | return Err(InitErr::OutOfDmaMemory); | the DMA window (`hw::DMA`, below 0x4200_0000) lies below `ENA_ADDR_LIMIT` (2^48)
+
+# nvme.rs: init runs one admin command at a time on a fresh queue and stops at
+# the first that fails, so the queue is never full or broken at a submit; a
+# lost command takes 2^28 polls; and Identify's buffer is a whole page.
+nvme.rs:382 | Err(_) => return None, | init submits each admin command to an empty, unbroken admin queue: the one before it came back, or init stopped
+nvme.rs:396 | } | another command's late completion needs an earlier command to have waited out `ADMIN_POLLS` (2^28 polls), and init stops at the first lost command
+nvme.rs:403 | None | a lost admin command takes `ADMIN_POLLS` (2^28) polls, more than a fuzz run can spend
+nvme.rs:515 | return Err(InitErr::BadNamespace); | Identify's buffer is allocated as one 4096-byte page and comes back as it went in, so `read_all` reads 4096 bytes
+
+# hw.rs, the trusted layer under the drivers. Guards on a verified caller's
+# `requires` (Verus checks every call against it), the model bus's own
+# test-only entry points, and waits whose bound is millions of polls: the
+# unit tests that reach those are named.
+hw.rs:2355 | return; | `NvmeQ::write_sqe` requires `slot < size`, and Verus checks every call in nvme.rs against it
+hw.rs:2868 | return; | `EnaQ::write_sqe` requires `slot < size`, and Verus checks every call in ena.rs against it
+hw.rs:2907 | EnaSqe::Buf { .. } => return, | `EnaQ::write_sqe` requires `ena_sqe_ok(kind, e)`: no buffer entry on the admin queue
+hw.rs:2914 | _ => return, | `EnaQ::write_sqe` requires `ena_sqe_ok(kind, e)`: only buffer entries on a transmit queue
+hw.rs:2927 | _ => return, | `EnaQ::write_sqe` requires `ena_sqe_ok(kind, e)`: only buffer entries on a receive queue
+hw.rs:2544 | return false; | CSTS.RDY is waited for (CAP.TO + 1) * 2^26 polls before giving up, more than a fuzz run can spend
+hw.rs:3181 | return false; | a reset that starts and never ends is waited for 2^24 polls per CAPS.RESET_TIMEOUT unit, more than a fuzz run can spend
+hw.rs:3200 | return false; | a reset that never starts is waited for 2^24 polls per unit; the unit test `each_way_a_card_can_turn_initialisation_down_is_an_error` ("a reset that never starts") reaches it
+hw.rs:1083 | pub unsafe fn guest() -> Bus { | the model bus's stand-in for the guest's own (`guest/vol.rs`, `guest/entropy.rs`), which no fuzz target links
+hw.rs:1084 | Bus { _private: () } | as above
+hw.rs:1085 | } | as above
+hw.rs:1135 | pub fn quit(self) {} | the model bus's stand-in for the QEMU harness's `quit`; only the qtest harness calls it
+hw.rs:197 | return; | `DmaBuf::write_le32` requires `off + 4 <= len`, which Verus checks at every call in the drivers; the unit test `a_buffer_asked_for_bytes_past_its_end_touches_nothing` breaks it on purpose
+hw.rs:212 | return; | as above, for `write_le64`
+hw.rs:227 | return; | as above, for `fill` (`src.len() == len`)
+hw.rs:243 | return; | as above, for `write_at`
+hw.rs:260 | return Vec::new(); | as above, for `read_range`
+hw.rs:306 | None => return None, | every caller asks for an alignment of at most 4096, and the allocator's next address is inside the DMA window, so rounding up never passes 2^64

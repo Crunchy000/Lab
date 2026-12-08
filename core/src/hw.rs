@@ -573,7 +573,15 @@ pub struct Transport {
     regs: Regs,
     status: u32,
     id: u32,
+    /// The last reset never finished (Status did not read 0 within
+    /// `RESET_POLLS`): the device is left alone and offers nothing.
+    stuck: bool,
 }
+
+/// Reads of Status a reset is waited for. A device that is still resetting
+/// after this many is not used: its driver finds no features offered and
+/// stops, rather than waiting forever.
+pub const RESET_POLLS: u32 = 1 << 20;
 
 impl Transport {
     pub uninterp spec fn phase(&self) -> Phase;
@@ -603,7 +611,10 @@ impl Transport {
     /// Queues programmed and enabled since the last reset.
     pub uninterp spec fn ready(&self) -> Set<nat>;
 
-    /// Reset (write 0, wait until status reads 0).
+    /// Reset (write 0, wait until status reads 0). A device still
+    /// resetting after `RESET_POLLS` reads is left alone from then on: no
+    /// more status is written to it and it offers no features, so every
+    /// driver stops at `MissingFeatures` instead of waiting forever.
     #[verifier::external_body]
     pub fn reset(&mut self, bus: &mut Bus)
         ensures
@@ -613,10 +624,15 @@ impl Transport {
             final(self).ready() == Set::<nat>::empty(),
     {
         self.regs.set_status(bus, 0);
-        while self.regs.status(bus) != 0 {
+        self.status = 0;
+        self.stuck = true;
+        for _ in 0..RESET_POLLS {
+            if self.regs.status(bus) == 0 {
+                self.stuck = false;
+                return;
+            }
             bus.step();
         }
-        self.status = 0;
     }
 
     /// Set one more status bit.
@@ -634,7 +650,9 @@ impl Transport {
             final(self).ready() == old(self).ready(),
     {
         self.status |= bit;
-        self.regs.set_status(bus, self.status);
+        if !self.stuck {
+            self.regs.set_status(bus, self.status);
+        }
     }
 
     /// Re-read status after FEATURES_OK: the device clears the bit if it
@@ -667,6 +685,9 @@ impl Transport {
             final(self).features_written() == old(self).features_written(),
             final(self).ready() == old(self).ready(),
     {
+        if self.stuck {
+            return 0;
+        }
         let lo = self.regs.device_features(bus, 0) as u64;
         let hi = self.regs.device_features(bus, 1) as u64;
         lo | (hi << 32)
@@ -2021,7 +2042,7 @@ impl Transport {
         let mut on_pci = 0usize;
         if let Some(host) = platform::pci_host() {
             if let Some(p) = Pci::find(bus, &host, device_id, nth) {
-                return Some(Transport { regs: Regs::Pci(p), status: 0, id: device_id });
+                return Some(Transport { regs: Regs::Pci(p), status: 0, id: device_id, stuck: false });
             }
             on_pci = Pci::count(bus, &host, device_id);
         }
@@ -2030,7 +2051,7 @@ impl Transport {
 
     /// The first virtio device of type `device_id` on bus 0 of `host`.
     pub fn find_pci(bus: &mut Bus, host: &PciHost, device_id: u32) -> Option<Transport> {
-        Pci::find(bus, host, device_id, 0).map(|p| Transport { regs: Regs::Pci(p), status: 0, id: device_id })
+        Pci::find(bus, host, device_id, 0).map(|p| Transport { regs: Regs::Pci(p), status: 0, id: device_id, stuck: false })
     }
 
     /// The `nth` (from 0) virtio-mmio version 2 device of type `device_id`
@@ -2046,7 +2067,7 @@ impl Transport {
                 return None;
             }
             seen = seen.wrapping_add(1);
-            (seen > nth).then_some(Transport { regs: Regs::Mmio(Mmio { base: b }), status: 0, id: device_id })
+            (seen > nth).then_some(Transport { regs: Regs::Mmio(Mmio { base: b }), status: 0, id: device_id, stuck: false })
         })
     }
 
