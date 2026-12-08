@@ -6,13 +6,15 @@
     .global _start
 _start:
     // QEMU starts every vCPU here; park all but CPU 0. The core number is
-    // MPIDR's Aff0, or its Aff1 where MPIDR.MT says the cores are threads
-    // of one cluster numbered by Aff1 (the Pi 5's Cortex-A76: 0x8100_0n00).
+    // MPIDR's Aff1 where MPIDR.MT says the cores are threads of one cluster
+    // numbered by Aff1 (the Pi 5's Cortex-A76: 0x8100_0n00), else Aff1 * 16
+    // + Aff0 (QEMU's GICv3 clusters of 16; Aff0 alone where Aff1 is 0).
     mrs     x1, mpidr_el1
     ubfx    x2, x1, #8, #8
     tst     x1, #(1 << 24)
     and     x1, x1, #0xff
-    csel    x1, x2, x1, ne
+    add     x3, x1, x2, lsl #4
+    csel    x1, x2, x3, ne
     cbnz    x1, 2f
 .if PI5
     // A Pi 5's firmware loads kernel8.img wherever it likes and leaves the

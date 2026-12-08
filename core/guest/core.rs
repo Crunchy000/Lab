@@ -817,7 +817,7 @@ fn gic_clear(irq: usize) {
 
 /// Wake the cores in `mask` (bit `j`: core `j`) from their naps: one GIC
 /// write, sent once `SCHED` is let go (`Sched::wake_mask` chose them).
-fn send_wake(mask: u32) {
+fn send_wake(mask: u64) {
     if mask != 0 {
         gic::sgi(mask, WAKE_SGI);
     }
@@ -825,10 +825,10 @@ fn send_wake(mask: u32) {
 
 /// Something changed in the shared state: wake every napping core but `c`.
 fn wake_others(c: usize) {
-    let mut targets = 0u32;
+    let mut targets = 0u64;
     for (i, n) in NAPPING.iter().enumerate() {
         if i != c && n.load(Ordering::SeqCst) {
-            targets |= 1 << (i % arch::MAX_CORES); // i < MAX_CORES = 8
+            targets |= 1 << (i % arch::MAX_CORES); // i < MAX_CORES = 64
         }
     }
     if targets != 0 {
@@ -2237,7 +2237,7 @@ impl Sched {
         let best = (0..ncores)
             .map(|d| from.wrapping_add(d).checked_rem(ncores).unwrap_or(0))
             .min_by_key(|&h| at.get(h).copied().unwrap_or(usize::MAX));
-        best.unwrap_or(0) as u8 // < ncores <= MAX_CORES = 8
+        best.unwrap_or(0) as u8 // < ncores <= MAX_CORES = 64
     }
 
     /// If thread `i` can run at `now`, since when: a ready one (stamped when
@@ -2398,19 +2398,19 @@ impl Sched {
     /// lost: a core counts as napping before it looks for work for the last
     /// time (`sleep`, `nap_short`), and the count moved before this looks at
     /// who naps.
-    fn wake_mask(&mut self, c: usize, now: u64) -> u32 {
+    fn wake_mask(&mut self, c: usize, now: u64) -> u64 {
         let ncores = NCORES.load(Ordering::Relaxed).min(arch::MAX_CORES);
-        let mut asleep = 0u32;
+        let mut asleep = 0u64;
         for (j, n) in NAPPING.iter().enumerate().take(ncores) {
             if j != c && n.load(Ordering::SeqCst) {
-                asleep |= 1 << j; // j < MAX_CORES = 8
+                asleep |= 1 << j; // j < MAX_CORES = 64
             }
         }
         if asleep == 0 {
             return 0;
         }
         let progress = PROGRESS.load(Ordering::SeqCst);
-        let mut wake = 0u32;
+        let mut wake = 0u64;
         let mut more = 0usize;
         for i in 0..self.slots() {
             let Some(th) = self.threads.get(i) else { continue };
@@ -2419,7 +2419,7 @@ impl Sched {
                 continue;
             }
             let Some(since) = self.able_since(i, progress, now) else { continue };
-            let home = 1u32 << (self.thread_home(i) % arch::MAX_CORES);
+            let home = 1u64 << (self.thread_home(i) % arch::MAX_CORES);
             if asleep & home != 0 {
                 wake |= home;
             } else if now.saturating_sub(since) >= STEAL_US {
@@ -2678,7 +2678,7 @@ impl Core {
             // Its registers and timing before `SCHED` goes: from then on
             // any core may choose it.
             *ctx(i) = c;
-            let home = s.home(k) as u8; // < MAX_CORES = 8
+            let home = s.home(k) as u8; // < MAX_CORES = 64
             if let Some(t) = s.tinfo.get_mut(i) {
                 *t = Tinfo { home, ..TINFO0 };
             }
@@ -3556,7 +3556,7 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
             }
         };
         if let Some(x) = home.get_mut(k) {
-            *x = h.checked_rem(ncores).unwrap_or(0) as u8; // ncores <= MAX_CORES = 8
+            *x = h.checked_rem(ncores).unwrap_or(0) as u8; // ncores <= MAX_CORES = 64
         }
     }
     if ncores > 1 {
@@ -3674,7 +3674,8 @@ extern "C" fn guest_main() -> ! {
     println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
-    let ncores = arch::start_secondaries(arch::MAX_CORES, l1);
+    // As many as the GIC can wake: a GICv2 reaches eight.
+    let ncores = arch::start_secondaries(gic::max_cores(), l1);
     println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
     describe_cpus(ncores);
     let mut net = dev.map(netstack::NetStack::new);
@@ -3920,7 +3921,7 @@ extern "C" fn guest_main() -> ! {
         // Each process's first thread started above, before the homes were
         // chosen: it takes its process's now, before any core runs.
         for i in 0..s.slots() {
-            let h = s.owner(i).map_or(0, |k| s.home(k)) as u8; // < MAX_CORES = 8
+            let h = s.owner(i).map_or(0, |k| s.home(k)) as u8; // < MAX_CORES = 64
             if let Some(t) = s.tinfo.get_mut(i) {
                 t.home = h;
             }
@@ -4146,7 +4147,7 @@ fn run(c: usize) -> ! {
     let mut resume: Option<(usize, usize)> = None;
     // The cores to wake for the progress this core made, woken once
     // `SCHED` is let go (a GIC write: slow under QEMU).
-    let mut wake = 0u32;
+    let mut wake = 0u64;
     // `SCHED`, kept from the end of one trap to the choice of the next thread.
     let mut held: Option<rt::Guard<'static, Sched>> = None;
     loop {

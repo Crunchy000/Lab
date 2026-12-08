@@ -7,7 +7,8 @@
 #     cores, and the network card's MSI-X vector, through the ITS as an LPI
 #     (8192 and up), routed to a sleeping core
 #   * hostile.sh: containers crashing on four cores, restarted there
-#   * threads.sh on four cores: a cross-core unmap (SGIs to stop threads)
+#   * threads.sh on four cores: a cross-core unmap (SGIs to stop threads),
+#     and on twenty: every vCPU runs, those of the second cluster too
 set -euo pipefail
 cd "$(dirname "$0")"
 export QEMU_AARCH64="$PWD/qemu-gic3.sh"
@@ -36,4 +37,9 @@ QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
 grep -aE "ok    shootdown: unmapping on core [0-9]+ stopped a thread reading on core [0-9]+ at once" "$out" >/dev/null \
   || { echo "FAIL  threads: a cross-core unmap, with a GICv3"; exit 1; }
 echo "ok    threads: a cross-core unmap, with a GICv3"
+# More cores than a GICv2 reaches and than one QEMU cluster holds (16):
+# cores 16 to 19 have Aff1 = 1 (arch::mpidr_of), as a Graviton's many do.
+QEMU_SMP=20 ./threads.sh 2>&1 | tee "$out"
+check "smp: 20 core(s) running" "threads: all 20 vCPUs run, past QEMU's cluster of 16"
+check "threads: all ok" "threads: the program passes on 20 cores"
 echo "ok    the core runs on a GICv3: timers, SGIs between cores, MSI-X through the ITS"

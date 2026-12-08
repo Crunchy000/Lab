@@ -115,7 +115,7 @@ fn psci(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 
 // ------------------------------------------------------------------ SMP ----
 
-pub const MAX_CORES: usize = 8;
+pub const MAX_CORES: usize = 64;
 const SEC_STACK: usize = 16 * 1024;
 /// Stacks for the secondary cores (core 0 uses `__stack_top`), 16 KiB each.
 ///
@@ -180,21 +180,37 @@ extern "C" {
     fn _secondary();
 }
 
-/// The MPIDR of core `n`: Aff0 = n, or, where this core's MPIDR.MT is set
-/// (the cores are numbered by Aff1, as the Pi 5's Cortex-A76s are:
-/// 0x8100_0n00), Aff1 = n. `_start` and `_secondary` number the cores the
-/// same way.
-fn mpidr_of(n: u64) -> u64 {
+/// The MPIDRs core `n` may have: where this core's MPIDR.MT is set (the
+/// cores are numbered by Aff1, as the Pi 5's Cortex-A76s and Graviton's
+/// Neoverse cores are: 0x8100_0n00), Aff1 = n; otherwise Aff0 = n (a
+/// hypervisor that numbers its vCPUs by Aff0 alone), or, from 16 on, Aff1 =
+/// n / 16 and Aff0 = n % 16 (QEMU's GICv3 machines: clusters of 16).
+/// `_start` and `_secondary` number a core from its MPIDR so that either
+/// gives back `n`: Aff1 if MT, else Aff1 * 16 + Aff0.
+fn mpidr_of(n: u64) -> [Option<u64>; 2] {
     let m: u64;
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) m, options(nomem, nostack)) };
-    if m & (1 << 24) != 0 { (n & 0xff) << 8 } else { n & 0xff }
+    let n = n & 0xff;
+    if m & (1 << 24) != 0 {
+        [Some(n << 8), None]
+    } else {
+        [Some(n), (n >= 16).then_some((n >> 4) << 8 | (n & 0xf))]
+    }
 }
 
 /// PSCI CPU_ON (SMC64 function id 0xC4000003): core `n` starts at
 /// `_secondary` with the context id `ttbr` in x0. Returns the PSCI status
-/// (0 = success).
+/// (0 = success) of the last MPIDR tried: one that names no core
+/// (INVALID_PARAMETERS, -2) moves on to the next `mpidr_of` gives.
 pub fn cpu_on(n: u64, ttbr: u64) -> i64 {
-    psci(0xC400_0003, mpidr_of(n), _secondary as *const () as usize as u64, ttbr)
+    let mut r = -2;
+    for m in mpidr_of(n).into_iter().flatten() {
+        r = psci(0xC400_0003, m, _secondary as *const () as usize as u64, ttbr);
+        if r != -2 {
+            break;
+        }
+    }
+    r
 }
 
 /// Start cores `1..n` and wait (bounded) until each says it is running.

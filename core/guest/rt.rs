@@ -170,7 +170,7 @@ pub const CORE: usize = ARENAS - 1;
 /// Bytes per reserve segment: the most one call may take from it.
 pub const HEAP_SEG: usize = heap::SEG;
 /// Per-CPU context slots (at least the core's `MAX_CORES`).
-const CPUS: usize = 8;
+const CPUS: usize = 64;
 
 struct HeapInner {
     arenas: [Arena; ARENAS],
