@@ -58,10 +58,12 @@ case "$test" in
     # 896 MiB (6.1 GiB: on an 8 GB Pi 5 most of them above 4 GiB), each
     # writing and reading back 800 MiB, timed; the first also times its
     # work on one thread against four. The boot lists the cores, the RAM
-    # and the PCI devices (pi5/check.sh resources).
+    # and the PCI devices (pi5/check.sh resources). RES_VOL=KIB gives the
+    # first a volume of KIB KiB, which it writes, syncs and reads back,
+    # timed: for a machine with a disk (images/build.sh, the VM's NVMe).
     (cd linux/hello && cargo build --release -q)
     prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
-    cmd="hello resprobe P0 800 4 mem=896"
+    cmd="hello resprobe P0 800 4 mem=896${RES_VOL:+ vol=$RES_VOL}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
     tar=(--tar "$tmp/base.tar")

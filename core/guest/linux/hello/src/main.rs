@@ -593,7 +593,7 @@ fn mem_probe() -> ! {
 /// `hello resprobe NAME MIB [THREADS]`: how much of the machine this
 /// process can use, and how fast. Memory: map MIB MiB, write every word
 /// and read it back, timed. The disk, if the process has a volume
-/// (`/data`): write 4 MiB, fsync, read it back, timed. Then, with THREADS
+/// (`/data`): write 1 MiB, fsync, read it back, timed. Then, with THREADS
 /// over 1, the CPU: the same work on one thread, then on THREADS at once
 /// (the speed-up says how many cores ran them). Exit.
 fn res_probe() -> ! {
@@ -647,7 +647,9 @@ fn res_probe() -> ! {
     }
     if std::path::Path::new("/data").is_dir() {
         use std::io::{Read, Write};
-        let blob: Vec<u8> = (0..4usize << 20).map(|i| (i * 7 + i / 4096) as u8).collect();
+        // 1 MiB: the file is held in the process's share of the core's heap
+        // until it is saved, and seven processes share it here.
+        let blob: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 4096) as u8).collect();
         let t = Instant::now();
         let w = std::fs::File::create("/data/res-probe").and_then(|mut f| {
             f.write_all(&blob)?;
@@ -660,8 +662,8 @@ fn res_probe() -> ! {
         let rt = t.elapsed().as_secs_f64();
         match (w, r) {
             (Ok(()), Ok(_)) => println!(
-                "res-probe {name}: disk 4 MiB written and synced in {wt:.3} s ({:.1} MiB/s), read back {} in {rt:.3} s",
-                4.0 / wt.max(1e-9),
+                "res-probe {name}: disk 1 MiB written and synced to the volume in {wt:.3} s ({:.1} MiB/s), read back {} in {rt:.3} s",
+                1.0 / wt.max(1e-9),
                 if back == blob { "intact" } else { "WRONG" }
             ),
             (w, r) => println!("res-probe {name}: disk: write {w:?}, read {r:?}"),

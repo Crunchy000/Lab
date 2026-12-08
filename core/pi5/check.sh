@@ -64,6 +64,10 @@ case "$test" in
     done
     need '^res-probe P0: cpu 4 threads did 4x the work' "four threads timed against one"
     need '^ok    resources: PCI [0-9]+ device' "the PCI devices are listed"
+    if [[ ${CHECK_BOARD:-pi5} == vm ]]; then
+      need '^ok    volumes: .*NVMe disk' "the NVMe disk behind the root port holds the first process's volume"
+      need '^res-probe P0: disk 1 MiB written and synced to the volume in .* read back intact' "the first process wrote 1 MiB to its volume, synced it and read it back"
+    fi
     if [[ ${CHECK_BOARD:-pi5} == pi5 ]]; then
       need "^ok    memory: process [0-9]+'s units are at 0x[0-9a-f]+\.\.0x1[0-9a-f]{8}, above 4 GiB" "processes ran from RAM above 4 GiB"
       need '^ok    pci: pcie2 \(RP1\): root port 14e4:2712, link up Gen2 x4; bus 01 behind it: 01:00.0 1de4:0001' "RP1 is reached behind pcie2's root port, its link up at Gen2 x4"

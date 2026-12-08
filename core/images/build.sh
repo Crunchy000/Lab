@@ -51,6 +51,10 @@ mkdir -p "$kvm/stage"
 elf="$core/guest/target/aarch64-unknown-none/release/core"
 cp "$elf" "$kvm/core"
 for t in "${tests[@]}"; do cp "$pi/out/$t/stage.img" "$kvm/stage/$t.img"; done
+# In a VM the resources test has an NVMe disk (run.sh): its first process
+# gets a volume there and times it.
+RES_VOL=16384 "$core/pi5/build.sh" resources "$work/res-vm" >/dev/null
+cp "$work/res-vm/stage.img" "$kvm/stage/resources.img"
 cp "$here/run.sh" "$core/pi5/check.sh" "$kvm/"
 cp "$core/guest/kvm/qemu" "$kvm/qemu"
 uefi="no UEFI loader (core/uefi is not on this commit): direct kernel boot only"
