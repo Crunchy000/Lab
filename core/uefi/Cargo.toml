@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Boots the core from UEFI firmware: an EFI application that hands it the ACPI tables and starts it as a direct boot would"
 
+[features]
+# Every ACPI table in hex on the console (images/graviton.sh builds it so).
+dump = []
+
 [[bin]]
 name = "core-uefi"
 path = "src/main.rs"
