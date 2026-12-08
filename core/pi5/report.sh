@@ -35,7 +35,10 @@ trap 'rm -rf "$tmp"' EXIT
 if [[ -n ${LAB_PI5_RAMLOG_FILE:-} ]]; then reader=(python3 "$here/ramlog.py" --file "$LAB_PI5_RAMLOG_FILE")
 elif (( EUID == 0 )); then reader=(python3 "$here/ramlog.py")
 else reader=(sudo python3 "$here/ramlog.py"); fi
-hdr=$("${reader[@]}" "$tmp/log" 2>&1) || true
+# Into a file of the reader's (root's, under sudo), then copied into one of
+# ours: the exit-line fallback below appends to it.
+hdr=$("${reader[@]}" "$tmp/raw" 2>&1) || true
+cat "$tmp/raw" > "$tmp/log" 2>/dev/null || : > "$tmp/log"
 hdr=$(printf '%s\n' "$hdr" | tail -n 1)
 hrun=$(field "$hdr" run 2>/dev/null || true)
 
