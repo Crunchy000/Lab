@@ -622,6 +622,15 @@ which modules have tests so far and the rules the tests are written by.
   an LPI the core mapped for that device (the ITS drops an event it has
   no mapping for).
 
+* **The EFI loader** (`uefi/`): on a machine booted through UEFI, it runs
+  before the core, with the firmware's boot services. It checks that the
+  core's memory (0x4000_0000..0x4c00_0000) holds nothing that stays the
+  firmware's after boot services end, claims the parts it writes, copies
+  the ACPI tables and the core's ELF segments there, leaves boot services,
+  cleans the data caches over that memory, turns the MMU off and jumps to
+  the core's entry. It is trusted to do that and nothing else; it is
+  tested by booting through QEMU's edk2 (`guest/uefi.sh`), at EL1 and EL2.
+
 * **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
   builds and the clock code in it are unverified, and outside the isolation
   argument. The page is the process's own memory, mapped read-only and
