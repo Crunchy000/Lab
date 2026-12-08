@@ -413,6 +413,11 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | A process's whole page tables | `mmu.rs` | `build` over a `PageMap`, walked as the MMU walks them from `TCR_EL1`'s own fields: EL0 reaches only pages of its own units with the model's permission, never the core's memory or a device; everything outside the window faults; `plan_units` against a reference |
 | A VM's stage-2 tables | `stage2.rs` | `may_build` accepts exactly the legal units and table addresses; the tables `build` makes are walked as the MMU walks them, from `VTCR`'s own fields (not `stage2::walk`): every IPA faults or lands at its offset in its own unit, every byte of the guest's RAM is mapped, every block has exactly `S2_BLOCK`'s attributes, no walk reaches a table the core did not build |
 | A VM's devices | `vdev.rs` | a guest writing anything into its rings and registers: `walk`, `next_avail`, `put_used`, `gather`, `scatter`, `frame`, `blk_span`, `sgi_targets`, `psci_target`, `decode_abort` each against a reference written from the virtio 1.2, GICv3, PSCI and Arm ARM texts; every byte a device reads or writes (recorded by the host model of the window) is in the guest's own RAM |
+| The device tree | `fdt.rs` | on any bytes and on trees built around the nodes the core reads, the same properties under the same node paths as a reader written from the devicetree specification, and the same RAM end, reservations, initrd and model |
+| Program images | `elf.rs` | the same plan, or the same reason for refusing, as a checker written from the ELF-64 specification and the loader's rules; `plan_ok` holds at run time |
+| HSS/LMS signatures | `lms.rs` | the same answer as a verifier written from RFC 8554 (independent SHA-256) on valid signatures broken one field or bit at a time, cut, lengthened, swapped between keys, or any bytes |
+| Signed bundles | `bundle.rs` | `admit` gives `admissible`'s answer, for the same reason, with the same manifest, on bundles signed for real around every limit |
+| SHA-256 | `sha256.rs` | the same digest as `sha2` for any message absorbed in any pieces |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 

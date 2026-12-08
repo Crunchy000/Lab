@@ -39,3 +39,18 @@ pages.rs:400 | } | `write_piece` is inside the file, and the table has a leaf fo
 # 16384 its loop allows; the loop's own way out is there for the proof of
 # termination.
 policy.rs:402 | None | a free port, or Full, within MAX_PORTS + 1 tries
+
+# fdt.rs: `regs` steps through a property's value 16 bytes at a time and
+# stops before an offset past the value, so the offset never nears
+# usize::MAX.
+fdt.rs:95 | None => return, | `o` is at most the value's length, which is far below usize::MAX - 16
+
+# lms.rs: guards the proofs need but that no type allows to fail (the
+# comments on the lines say so); RFC 8554's types are the only ones parsed.
+lms.rs:153 | return false; // unreachable: k >= 1 while i < len | `absorb` takes at least one byte per round while bytes remain
+lms.rs:259 | return None; // w divides 8 for every type, so never | w is 1, 2, 4 or 8, so a coefficient never straddles a byte
+lms.rs:291 | return None; // p * w <= 272 for every type, so never | the checksum's coefficients end inside its 34 bytes for every type
+
+# sha256.rs: SHA-256 messages are limited to 2^61 bytes; the core hashes
+# a bundle of at most a few MiB, and no host has 2^61 bytes to pass.
+sha256.rs:131 | return false; | needs 2^61 bytes absorbed

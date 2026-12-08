@@ -37,6 +37,11 @@ target can check where the core reached, and the physical memory
 | `mmu` | `mmu.rs` | a process's whole tables (`build` over a `PageMap`) walked as the MMU walks them from `TCR_EL1`: EL0 reaches only its own units with the model's permission, never the core or a device; everything else faults. `plan_units`, `get` |
 | `stage2` | `stage2.rs` | `may_build` exactly the legal units; the tables walked from `VTCR`'s fields: every IPA faults or lands in its own unit |
 | `vdev` | `vdev.rs` | a VM's devices against a guest writing anything into its rings: walk, avail and used rings, gather, scatter, frame, disk spans, SGI targets, PSCI, data-abort decoding, each against a reference from the virtio, GICv3, PSCI and Arm ARM texts; every byte a device touches is in the guest's RAM |
+| `fdt` | `fdt.rs` | the device-tree reader on any bytes and on trees built around the nodes the core reads, against a reader from the devicetree specification: `walk`, `ram_end`, `reserved`, `initrd`, `root_compatible` |
+| `elf` | `elf.rs` | the program image check against one from the ELF-64 specification and the loader's rules: the same plan or the same refusal; `plan_ok` at run time |
+| `lms` | `lms.rs`, `sha256.rs` | HSS/LMS verification against one written from RFC 8554 (`src/rfc8554.rs`, on `sha2`): valid signatures from `hbs-lms` (every LM-OTS type, heights 5 and 10, one to three levels, the RFC's test cases) broken a field or bit at a time, cut, lengthened, swapped between keys, anywhere in their buffers |
+| `bundle` | `bundle.rs` | `admit` against `admissible` read plainly, with real signatures over headers at and past every limit: the same answer for the same reason, the same manifest |
+| `sha256` | `sha256.rs` | any message in any pieces has `sha2`'s digest |
 
 ## Coverage
 
