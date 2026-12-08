@@ -9,7 +9,7 @@
 //! `isolated` is the policy:
 //!
 //! * everything outside the process's window is identity mapped (`pa == va`)
-//!   or faults
+//!   or faults, but for the device gigabyte at 0, which is at `DEV_PA` (`phys`)
 //! * the window (`APP_START..win_end(n)` for a process of `n` units, 1 to
 //!   14, starting at the same virtual address in every process) maps unit
 //!   `u` of the window to *that process's own* unit `pbs[u]` of physical
@@ -106,8 +106,30 @@ pub const TBL: u64 = 0x0000_ffff_ffff_f000;  // next-level table / page output a
 /// Normal memory, inner shareable, accessed, EL1 read/write only,
 /// unprivileged-execute-never.
 pub const CORE_FLAGS: u64 = 0x0040_0000_0000_0705;
-/// 1 GiB at 0: Device-nGnRnE (MAIR attr 0), accessed, EL1 only, never executable.
-pub const DEV_BLOCK: u64 = 0x0060_0000_0000_0401;
+/// Where the first gigabyte of virtual addresses, the devices, is in
+/// physical memory. On QEMU `-M virt` it is the identity: the GIC, UART and
+/// virtio-mmio slots are below 1 GiB. On a Raspberry Pi 5 (BCM2712) RAM
+/// starts at 0 and the devices are the gigabyte at 0x10_4000_0000 (the
+/// debug UART at 0x10_7d00_1000, the GIC-400 at 0x10_7fff_9000), so the
+/// first gigabyte of virtual addresses is that gigabyte, and the RAM below
+/// 1 GiB (where the firmware's BL31 lives) is reached by nothing. Either
+/// value is 1 GiB aligned and below 2^40, the physical address size
+/// `TCR_EL1` sets.
+#[cfg(not(feature = "pi5"))]
+pub const DEV_PA: u64 = 0x0;
+#[cfg(feature = "pi5")]
+pub const DEV_PA: u64 = 0x10_4000_0000;
+/// The attributes of the device gigabyte: Device-nGnRnE (MAIR attr 0),
+/// accessed, EL1 only, never executable.
+pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;
+/// The level-1 block for the first gigabyte: the devices, at `DEV_PA`.
+pub const DEV_BLOCK: u64 = DEV_ATTRS | DEV_PA;
+
+/// Where virtual address `va` outside a process's window is in physical
+/// memory: the device gigabyte at `DEV_PA`, everything else the identity.
+pub open spec fn phys(va: u64) -> u64 {
+    if va < 0x4000_0000 { va | DEV_PA } else { va }
+}
 
 /// Level-3 page descriptors for app pages: normal memory (MAIR attr 1),
 /// inner shareable, accessed, EL0 access, privileged-execute-never always.
@@ -124,9 +146,12 @@ pub const MAIR_EL1: u64 = 0xff00;
 /// TCR_EL1: T0SZ = 32 (a 4 GiB address space, so the walk starts at level 1
 /// with four entries), 4 KiB granule, inner-shareable write-back table walks,
 /// EPD1 = 1 (no walks through TTBR1: every address above 2^32 faults), a
-/// 32-bit physical address size, no top-byte-ignore, no hardware updates of
-/// the access flag or dirty state. These are the assumptions `walk` makes.
-pub const TCR_EL1: u64 = 0x80_3520;
+/// 40-bit physical address size (IPS = 2: every output address the tables
+/// hold is below 2^40, `lemma_dev_pa`; a Raspberry Pi 5's devices are above
+/// 4 GiB, and its Cortex-A76 has 40 physical address bits, as many as any
+/// CPU the core runs on), no top-byte-ignore, no hardware updates of the
+/// access flag or dirty state. These are the assumptions `walk` makes.
+pub const TCR_EL1: u64 = 0x2_0080_3520;
 /// SCTLR_EL1 bits the core turns on (M: MMU, C: data cache, I: instruction
 /// cache) and off (WXN: so permissions come from the descriptors alone, A:
 /// alignment checking); every other bit keeps its value.
@@ -145,7 +170,7 @@ pub proof fn lemma_sysregs()
         (TCR_EL1 >> 14) & 3 == 0,
         (TCR_EL1 >> 22) & 1 == 0,
         (TCR_EL1 >> 23) & 1 == 1,
-        (TCR_EL1 >> 32) & 7 == 0,
+        (TCR_EL1 >> 32) & 7 == 2,
         (TCR_EL1 >> 37) & 3 == 0,
         (TCR_EL1 >> 39) & 3 == 0,
         SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12),
@@ -161,12 +186,37 @@ pub proof fn lemma_sysregs()
     assert((TCR_EL1 >> 14) & 3 == 0) by(compute_only);
     assert((TCR_EL1 >> 22) & 1 == 0) by(compute_only);
     assert((TCR_EL1 >> 23) & 1 == 1) by(compute_only);
-    assert((TCR_EL1 >> 32) & 7 == 0) by(compute_only);
+    assert((TCR_EL1 >> 32) & 7 == 2) by(compute_only);
     assert((TCR_EL1 >> 37) & 3 == 0) by(compute_only);
     assert((TCR_EL1 >> 39) & 3 == 0) by(compute_only);
     assert(SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12)) by(compute_only);
     assert(SCTLR_CLR == (1u64 << 1) | (1u64 << 19)) by(compute_only);
     assert(SCTLR_SET & SCTLR_CLR == 0) by(compute_only);
+}
+
+/// The device gigabyte's block: device memory, EL1 only, never executable,
+/// its output address `DEV_PA`, 1 GiB aligned and below the 2^40 bytes of
+/// physical addresses `TCR_EL1` sets.
+pub proof fn lemma_dev_pa()
+    ensures
+        DEV_PA & 0x3fff_ffff == 0,
+        DEV_PA < 0x100_0000_0000,
+        DEV_BLOCK & OA1 == DEV_PA,
+        is_block(DEV_BLOCK),
+        device(DEV_BLOCK),
+        DEV_BLOCK & 0x40 == 0,
+        !el0(DEV_BLOCK),
+        pxn(DEV_BLOCK),
+        uxn(DEV_BLOCK),
+{
+    assert(DEV_PA & 0x3fff_ffff == 0) by(compute_only);
+    assert(DEV_PA < 0x100_0000_0000) by(compute_only);
+    assert(DEV_BLOCK & OA1 == DEV_PA) by(compute_only);
+    assert(DEV_BLOCK & 3 == 1) by(compute_only);
+    assert(DEV_BLOCK & 0x1c == 0) by(compute_only);
+    assert(DEV_BLOCK & 0x40 == 0) by(compute_only);
+    assert(DEV_BLOCK & 0x0020_0000_0000_0000 != 0) by(compute_only);
+    assert(DEV_BLOCK & 0x0040_0000_0000_0000 != 0) by(compute_only);
 }
 
 /// Page permissions in a `PageMap`. There is deliberately no read-write-execute.
@@ -276,7 +326,7 @@ pub open spec fn isolated(w: Walk, va: u64, pbs: Seq<u64>) -> bool {
         Walk::Fault => !in_core(va),
         Walk::Map(a) => {
             &&& in_win(va, pbs.len()) ==> a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
-            &&& !in_win(va, pbs.len()) ==> a.pa == va
+            &&& !in_win(va, pbs.len()) ==> a.pa == phys(va)
             &&& (a.el0_read || a.el0_write || a.el0_exec) ==> in_win(va, pbs.len()) && !a.device
             &&& in_win(va, pbs.len()) ==> !a.el1_exec
             &&& !(a.el0_write && a.el0_exec)
@@ -616,16 +666,17 @@ proof fn lemma_dev(va: u64)
         DEV_BLOCK & 0x1c == 0,
         DEV_BLOCK & 0x0020_0000_0000_0000 != 0,
         DEV_BLOCK & 0x0040_0000_0000_0000 != 0,
-        (DEV_BLOCK & OA1) | (va & 0x3fff_ffffu64) == va,
+        (DEV_BLOCK & OA1) | (va & 0x3fff_ffffu64) == phys(va),
         va < CORE_START,
 {
-    assert(DEV_BLOCK & 1 == 1 && DEV_BLOCK & 3 == 1 && DEV_BLOCK & 0x40 == 0 && DEV_BLOCK & 0x1c == 0)
-        by (bit_vector);
-    assert(DEV_BLOCK & 0x0020_0000_0000_0000 != 0 && DEV_BLOCK & 0x0040_0000_0000_0000 != 0)
-        by (bit_vector);
-    assert((DEV_BLOCK & OA1) | (va & 0x3fff_ffffu64) == va && va < 0x4000_0000u64) by (bit_vector)
+    lemma_dev_pa();
+    let (b, p) = (DEV_BLOCK, DEV_PA);
+    assert(b & 1 == 1 && b & 3 == 1 && b & 0x40 == 0 && b & 0x1c == 0) by (bit_vector)
+        requires b & 3 == 1, b & 0x1c == 0, b & 0x40 == 0;
+    assert((b & OA1) | (va & 0x3fff_ffffu64) == va | p && va < 0x4000_0000u64) by (bit_vector)
         requires
             va >> 30u64 == 0,
+            b & OA1 == p,
     ;
 }
 

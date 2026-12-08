@@ -9,6 +9,7 @@ mod elf;
 mod ena;
 mod entropy;
 mod envelope;
+mod fdt;
 mod files;
 mod gic;
 mod heap;

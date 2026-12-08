@@ -31,6 +31,8 @@ pub mod edge;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/elf.rs"]
 pub mod elf;
+#[path = "../../src/fdt.rs"]
+pub mod fdt;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/envelope.rs"]
 pub mod envelope;

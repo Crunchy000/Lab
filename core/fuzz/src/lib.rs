@@ -20,6 +20,8 @@ pub mod chunks;
 pub mod edge;
 #[path = "../../src/elf.rs"]
 pub mod elf;
+#[path = "../../src/fdt.rs"]
+pub mod fdt;
 #[path = "../../src/ena.rs"]
 pub mod ena;
 #[path = "../../src/envelope.rs"]
