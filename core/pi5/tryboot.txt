@@ -19,3 +19,7 @@ cmdline=core/cmdline.txt
 # the firmware's own messages too, then the core's.
 enable_uart=1
 uart_2ndstage=1
+# Leave RP1's PCIe link (pcie2) up as the firmware trained it: by default it
+# is reset before the kernel starts, and the core does not retrain links. The
+# core lists the root port and RP1 behind it (hw::brcm_scan).
+pciex4_reset=0

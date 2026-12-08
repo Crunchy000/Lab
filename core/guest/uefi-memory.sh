@@ -80,7 +80,7 @@ need(m and int(m.group(2)) >= 2000, "5G: the RAM above 4 GiB is in the map (%s M
 m = re.search(r"ok    resources: RAM \d+ MiB \((\d+) MiB above 4 GiB\).*process memory \d+ MiB \(\d+ units, (\d+) MiB of them above 4 GiB\)", dd)
 # Whole 64 MiB units only: edk2 keeps a few MiB at the top of the RAM.
 need(m and int(m.group(1)) >= 2000 and int(m.group(1)) - 64 < int(m.group(2)) <= int(m.group(1)), "5G: every whole unit of the RAM above 4 GiB is process memory (%s)" % ((m.groups() if m else None),), dd)
-m = re.search(r"process 3's units are at (0x[0-9a-f]+)\.\.(0x[0-9a-f]+), above 4 GiB", dd)
+m = re.search(r"process 3's units are at (0x[0-9a-f]+)\.\.(0x[0-9a-f]+), (?:above 4 GiB|\d+ MiB of them above 4 GiB)", dd)
 need(m and int(m.group(2), 16) > 0x1_0000_0000, "5G: the fourth process's units reach above 4 GiB (%s)" % ((m.groups() if m else None),), dd)
 for p in "ABCD":
     need(re.search(rf"mem-probe {p}: mmap 800 MiB at 0x[0-9a-f]+, every page written and read back: true", dd), f"5G: process {p} wrote and read back 800 MiB", dd)

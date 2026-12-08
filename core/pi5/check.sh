@@ -2,7 +2,7 @@
 # Check a bare Raspberry Pi 5 run's console log (captured from the debug
 # UART) the way the QEMU scripts check theirs.
 #
-#   pi5/check.sh TEST LOG       TEST: threads, hello, shootdown
+#   pi5/check.sh TEST LOG       TEST: threads, hello, shootdown, resources
 #
 # CHECK_BOARD=vm checks a log from the same programs in a VM instead
 # (images/run.sh): the lines only a Pi 5 prints are not asked for.
@@ -53,6 +53,34 @@ case "$test" in
     never 'shootdown: FAIL' "the reader stopped at once"
     need 'data abort at' "the reader faulted on the unmapped page"
     need 'no restarts left \(restarts=0' "the fault ended the run (restarts=0)"
+    ;;
+  resources)
+    # The machine, as the core found and used it (every deployment prints
+    # the same lines: images/run.sh in a VM, the Graviton image on serial).
+    need '^ok    resources: CPU [0-9]+ of [0-9]+ cores running: all of them' "every core the firmware lists runs"
+    need '^ok    resources: RAM [0-9]+ MiB' "the RAM the firmware gives is reported"
+    for k in 0 1 2 3 4 5 6; do
+      need "^res-probe P$k: memory 800 MiB at 0x[0-9a-f]+, every word written and read back: true" "process $k wrote and read back 800 MiB"
+    done
+    need '^res-probe P0: cpu 4 threads did 4x the work' "four threads timed against one"
+    need '^ok    resources: PCI [0-9]+ device' "the PCI devices are listed"
+    if [[ ${CHECK_BOARD:-pi5} == vm ]]; then
+      need '^ok    volumes: .*NVMe disk' "the NVMe disk behind the root port holds the first process's volume"
+      need '^res-probe P0: disk 1 MiB written and synced to the volume in .* read back intact' "the first process wrote 1 MiB to its volume, synced it and read it back"
+    fi
+    if [[ ${CHECK_BOARD:-pi5} == pi5 ]]; then
+      need "^ok    memory: process [0-9]+'s units are at 0x[0-9a-f]+\.\.0x1[0-9a-f]{8}, above 4 GiB" "processes ran from RAM above 4 GiB"
+      need '^ok    pci: pcie2 \(RP1\): root port 14e4:2712, link up Gen2 x4; bus 01 behind it: 01:00.0 1de4:0001' "RP1 is reached behind pcie2's root port, its link up at Gen2 x4"
+    fi
+    python3 - "$log" <<'PY' || true
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+for l in log.splitlines():
+    if l.startswith("ok    resources:") or l.startswith("res-probe ") or l.startswith("ok    pci:") or "resources:" in l:
+        print("      " + l)
+PY
+    n=$(grep -ac '^core: app\[[0-9]\] exited normally\|^core: app exited normally' "$log")
+    if [[ $n -ge 7 ]]; then ok "all seven processes exited normally"; else echo "FAIL  $n of 7 processes exited normally"; fail=1; fi
     ;;
   *) echo "unknown test $test"; exit 2 ;;
 esac

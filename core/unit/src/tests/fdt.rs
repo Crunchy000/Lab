@@ -218,3 +218,18 @@ fn no_bytes_make_it_panic() {
         probe(&junk);
     });
 }
+
+#[test]
+fn the_pi_5_s_tree_enables_pcie2_for_rp1_and_not_the_connector_s_pcie1() {
+    assert!(enabled(RPI5, &[b"axi", b"pcie@1000120000"]));
+    assert!(!enabled(RPI5, &[b"axi", b"pcie@1000110000"]));
+    // A node the tree does not have is not enabled.
+    assert!(!enabled(RPI5, &[b"axi", b"pcie@1000130000"]));
+    assert!(!enabled(b"not a tree", &[b"axi", b"pcie@1000120000"]));
+    // The core's table names the nodes the shipped tree has.
+    for (_, node, _) in crate::hw::PI5_PCIE {
+        let mut seen = false;
+        walk(RPI5, |p, _, _| seen |= p == [&b"axi"[..], node]);
+        assert!(seen, "{}", String::from_utf8_lossy(node));
+    }
+}

@@ -128,7 +128,7 @@ On the Pi, in the repository it already has for the KVM tests:
 ```sh
 cd ~/Lab && git pull
 sudo apt install -y llvm          # llvm-objcopy, llvm-nm
-core/pi5/build.sh threads         # or: hello, shootdown
+core/pi5/build.sh threads         # or: hello, shootdown, resources
 ```
 
 This writes `core/pi5/out/{kernel8.img,stage.img,tryboot.txt,test}`. The

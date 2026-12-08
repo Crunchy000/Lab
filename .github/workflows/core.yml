@@ -191,7 +191,7 @@ jobs:
         run: python3 tests/pi5_report_test.py
       - name: The boot files (kernel8.img, stage.img, tryboot.txt) for each test
         run: |
-          for t in threads hello shootdown; do pi5/build.sh "$t" "pi5/out/$t"; done
+          for t in threads hello shootdown resources; do pi5/build.sh "$t" "pi5/out/$t"; done
           python3 -c "import sys; sys.path.insert(0, 'pi5'); import mkstage; print('mkstage ok')"
       - uses: actions/upload-artifact@v4
         with:

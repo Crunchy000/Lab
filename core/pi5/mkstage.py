@@ -14,6 +14,10 @@ The file ends with the last image: the core counts only the slots the file
 covers (on a Pi, RAM past it holds whatever Linux left there).
 
 usage: mkstage.py OUT [--tar base.tar] --proc "CMDLINE" ELF [--proc ...]
+
+ELF "-" leaves the process's image slot empty: its command line then says
+`image=N`, and it runs process N's program (so many processes of one
+program fit, as the slots after the first few would not).
 """
 import argparse
 import sys
@@ -40,11 +44,16 @@ def build(procs, tar=b""):
             raise ValueError(f"process {k}: the command line is over {CMDLINE_MAX - 1} bytes")
         out += cmd + bytes(CMDLINE_MAX - len(cmd))
     assert len(out) == APP_IMAGE - STAGE_AT
+    last = max((k for k, (_, elf) in enumerate(procs) if elf is not None), default=-1)
+    if last < 0:
+        raise ValueError("no process has an image")
     for k, (_, elf) in enumerate(procs):
+        if elf is None:
+            continue
         if not elf.startswith(b"\x7fELF\x02"):
             raise ValueError(f"process {k}: not a 64-bit ELF file")
         at = APP_IMAGE + k * STRIDE
-        room = (STRIDE if k + 1 < len(procs) else APP_END - at)
+        room = (STRIDE if k < last else APP_END - at)
         if len(elf) > room:
             raise ValueError(f"process {k}: {len(elf)} bytes, over the {room} its slot holds")
         out += bytes(at - STAGE_AT - len(out)) + elf
@@ -59,7 +68,7 @@ def main():
     a = ap.parse_args()
     tar = open(a.tar, "rb").read() if a.tar else b""
     try:
-        img = build([(c, open(e, "rb").read()) for c, e in a.proc], tar)
+        img = build([(c, None if e == "-" else open(e, "rb").read()) for c, e in a.proc], tar)
     except ValueError as e:
         sys.exit(f"mkstage: {e}")
     open(a.out, "wb").write(img)

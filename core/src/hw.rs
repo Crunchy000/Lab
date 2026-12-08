@@ -3973,6 +3973,128 @@ impl<'a> EfiMap<'a> {
     }
 }
 
+// ------------------------------------ Raspberry Pi 5 PCIe (brcmstb) ---
+//
+// The BCM2712's three PCIe root complexes are not ECAM: each has its root
+// port's own configuration space at the start of its registers, and every
+// other function's behind an index register (PCIE_EXT_CFG_INDEX, bus <<
+// 20 | device << 15 | function << 12) and a 4 KiB data window
+// (PCIE_EXT_CFG_DATA), as Linux's pcie-brcmstb.c drives them. RP1 (the
+// Pi 5's Ethernet, USB and GPIO) is behind pcie2's port; pcie1's is the
+// PCIe connector (an NVMe HAT). The firmware trains pcie2's link; with
+// `pciex4_reset=0` in tryboot.txt it leaves it up for the core. Nothing
+// behind a port is touched unless the controller says its link is up:
+// a config read through a port whose link is down may never complete.
+
+/// The controllers' registers, as the core reaches them: in the second
+/// device gigabyte (`mmu::DEV2_PA` = 0x10_0000_0000 on a Pi 5 is virtual
+/// 0xc000_0000), with their device-tree node names.
+pub const PI5_PCIE: [(u64, &[u8], &str); 3] = [
+    (0xc010_0000, b"pcie@1000100000", "pcie0"),
+    (0xc011_0000, b"pcie@1000110000", "pcie1 (the PCIe connector)"),
+    (0xc012_0000, b"pcie@1000120000", "pcie2 (RP1)"),
+];
+const BRCM_EXT_CFG_DATA: u64 = 0x8000;
+const BRCM_EXT_CFG_INDEX: u64 = 0x9000;
+/// PCIE_MISC_PCIE_STATUS: the PHY's link (bit 4) and the data link
+/// layer (bit 5) are up.
+const BRCM_MISC_STATUS: u64 = 0x4068;
+const BRCM_LINK_UP: u32 = 0x30;
+
+/// What is behind one brcmstb root port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrcmPort {
+    /// PCIE_MISC_PCIE_STATUS.
+    pub status: u32,
+    /// The root port's vendor and device ids, and its PCIe link status
+    /// (speed in bits 3:0, width in bits 9:4; 0 if it has no PCIe
+    /// capability).
+    pub port_id: u32,
+    pub port_link: u16,
+    /// The function at device 0 of the bus behind the port, if the link is
+    /// up and one answers: (bus, ids, class code, its link status, BARs).
+    pub ep: Option<BrcmFn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrcmFn {
+    pub bus: u8,
+    pub id: u32,
+    pub class: u32,
+    pub link: u16,
+    pub bars: [u32; 6],
+}
+
+/// The link status register of the PCIe capability (id 0x10) of the
+/// configuration space whose 16-bit word at `o` `rd16` reads; 0 if none.
+fn pcie_link(rd16: &mut dyn FnMut(u64) -> u16) -> u16 {
+    if rd16(PCI_STATUS) & (1 << 4) == 0 {
+        return 0;
+    }
+    let mut at = (rd16(PCI_CAPS) & 0xfc) as u64;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return 0;
+        }
+        let w = rd16(at);
+        if w & 0xff == 0x10 {
+            return rd16(at.wrapping_add(0x12));
+        }
+        at = ((w >> 8) & 0xfc) as u64;
+    }
+    0
+}
+
+/// 32-bit register access: `Bus`, or a unit test playing a device.
+pub trait Reg32 {
+    fn r32(&mut self, a: u64) -> u32;
+    fn w32(&mut self, a: u64, v: u32);
+}
+
+impl Reg32 for Bus {
+    fn r32(&mut self, a: u64) -> u32 {
+        Bus::r32(self, a)
+    }
+    fn w32(&mut self, a: u64, v: u32) {
+        Bus::w32(self, a, v)
+    }
+}
+
+/// Look behind the root port of the brcmstb controller whose registers
+/// are at `base`: its link, and the function at device 0 of the bus behind
+/// it. If the port has no bus numbers yet, it is given 0, 1, 1 (as Linux
+/// would). Only configuration reads and that one write.
+pub fn brcm_scan<R: Reg32>(r: &mut R, base: u64) -> BrcmPort {
+    let status = r.r32(base.wrapping_add(BRCM_MISC_STATUS));
+    let port_id = r.r32(base);
+    // 32-bit reads only, as the controller's registers are read.
+    let port_link = pcie_link(&mut |o| (r.r32(base.wrapping_add(o & !3)) >> ((o & 2) * 8)) as u16);
+    let mut p = BrcmPort { status, port_id, port_link, ep: None };
+    if status & BRCM_LINK_UP != BRCM_LINK_UP || port_id as u16 == 0xffff {
+        return p;
+    }
+    let buses = r.r32(base.wrapping_add(BR_BUSES));
+    let mut sec = (buses >> 8) as u8;
+    if sec == 0 {
+        r.w32(base.wrapping_add(BR_BUSES), (buses & 0xff00_0000) | 1 << 8 | 1 << 16);
+        sec = 1;
+    }
+    r.w32(base.wrapping_add(BRCM_EXT_CFG_INDEX), (sec as u32) << 20);
+    let cfg = base.wrapping_add(BRCM_EXT_CFG_DATA);
+    let id = r.r32(cfg);
+    if id as u16 == 0xffff || id == 0 {
+        return p;
+    }
+    let class = r.r32(cfg.wrapping_add(PCI_CLASS)) >> 8;
+    let link = pcie_link(&mut |o| (r.r32(cfg.wrapping_add(o & !3)) >> ((o & 2) * 8)) as u16);
+    let mut bars = [0u32; 6];
+    for (i, b) in bars.iter_mut().enumerate() {
+        *b = r.r32(cfg.wrapping_add(PCI_BAR0).wrapping_add(4 * i as u64));
+    }
+    p.ep = Some(BrcmFn { bus: sec, id, class, link, bars });
+    p
+}
+
 // ------------------------------------------------ RAM as runs of units ---
 
 /// `ranges` (start, end) sorted and merged where they touch or overlap,
