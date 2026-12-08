@@ -63,6 +63,15 @@ EXPECTED = {
 # assume these lines do what their specs say, so a bug here verifies; some
 # unit test must fail instead.
 TRUSTED = [
+    # ---- hw.rs: the SPCR console and the UEFI memory map (Acpi::console, EfiMap)
+    ("hw.rs", "trusted: runtime services' memory taken as the core's",
+     "    matches!(ty, 1 | 2 | 3 | 4 | 7)", "    matches!(ty, 1 | 2 | 3 | 4 | 5 | 7)"),
+    ("hw.rs", "trusted: the run of usable memory steps over a descriptor the firmware keeps",
+     "                if efi_usable(ty) && s <= end && end < e {", "                if s <= end && end < e {"),
+    ("hw.rs", "trusted: a UART above the device gigabyte taken for the console",
+     "        if space != 0 || base == 0 || base.checked_add(0x1000)? > PCI_LIMIT {", "        if space != 0 || base == 0 {"),
+    ("hw.rs", "trusted: a 16550's 32-bit registers taken for bytes",
+     "            0 => width == 32,\n            a => a == 3,", "            0 => width == 32,\n            a => a == 4,"),
     # ---- hw.rs: NVMe registers and queue memory (NvmeRegs, NvmeQ)
     ("hw.rs", "trusted: NVMe tail doorbell written before the entry is visible",
      "        // The entry must be visible before the doorbell (NVMe §4.1).\n        bus.wmb();\n", ""),

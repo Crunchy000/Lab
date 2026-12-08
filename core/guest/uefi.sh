@@ -7,6 +7,8 @@
 # device tree:
 #   * web.sh on four cores, the loader started at EL1
 #   * the same at EL2, on a CPU with VHE (qemu-el2.sh), as on bare metal
+#   * uefi-memory.sh: the core's memory from the UEFI memory map, at
+#     several RAM sizes
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation --bin core -q
@@ -23,6 +25,9 @@ check() {
 run() {
   local how="$1"
   check "core-uefi: ACPI tables copied to 0x4000_0000" "$how: the loader copied the firmware's ACPI tables"
+  check "core-uefi: boot services left; jumping to the core" "$how: the loader said on the SPCR's UART that it left boot services"
+  check "ok    console: PL011 at 0x9000000" "$how: the core's console is the UART the SPCR names"
+  check "ok    memory map: usable from 0x40000000 to" "$how: the core's memory came from the UEFI memory map"
   check "firmware: ACPI tables (booted through UEFI)" "$how: the core found the machine in the ACPI tables"
   check "interrupts: GICv3 (system registers, redistributors, affinity routing, ITS for MSIs)" "$how: the GICv3 and its ITS, from the MADT"
   check "device up: virtio-pci (MSI-X)" "$how: the network card on the PCI host from the MCFG and the DSDT"
@@ -41,3 +46,4 @@ QEMU_UEFI_REAL="$PWD/qemu-el2.sh" QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
 check "level: EL2 with VHE" "web at EL2: the firmware and the loader ran at EL2, and the core stays there"
 run "web at EL2"
 echo "ok    the core boots through UEFI, finds the machine in its ACPI tables and runs as from a device tree"
+./uefi-memory.sh

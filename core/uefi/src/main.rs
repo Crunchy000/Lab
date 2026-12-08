@@ -200,7 +200,7 @@ unsafe fn sdt(addr: u64) -> Option<&'static [u8]> {
 
 /// Copy the ACPI tables into the blob at `BLOB_AT`: every table the XSDT
 /// names but the FACS, and the DSDT the FADT names. Returns how many.
-unsafe fn acpi_blob(u: &Uefi) -> Result<usize, &'static str> {
+unsafe fn acpi_blob(u: &Uefi) -> Result<(usize, usize), &'static str> {
     let cfg = core::slice::from_raw_parts(u.st.tables, u.st.n_tables);
     let rsdp = cfg.iter().find(|c| c.guid == ACPI_20).ok_or("the firmware has no ACPI 2.0 tables")?.table;
     let rsdp = core::slice::from_raw_parts(rsdp, 36);
@@ -237,7 +237,101 @@ unsafe fn acpi_blob(u: &Uefi) -> Result<usize, &'static str> {
     blob[..8].copy_from_slice(&ACPI_MAGIC);
     blob[8..12].copy_from_slice(&(at as u32).to_le_bytes());
     blob[12..16].fill(0);
-    Ok(n)
+    Ok((n, at))
+}
+
+/// The console the SPCR in the blob names, as the core reads it
+/// (`hw::Acpi::console`): (base, 16550, 32-bit registers). For the one line
+/// this loader prints after boot services end, when the firmware's console
+/// is gone.
+fn spcr(blob: &[u8]) -> Option<(u64, bool, bool)> {
+    let mut o = 16usize;
+    let end = rd32(blob, 8)? as usize;
+    while o + 36 <= end {
+        let len = rd32(blob, o + 4)? as usize;
+        let t = blob.get(o..o.checked_add(len)?)?;
+        if len >= 52 && &t[..4] == b"SPCR" {
+            let (ty, space, width, access, base) = (t[36], t[40], t[41], t[43], rd64(t, 44)?);
+            let wide = if access == 0 { width == 32 } else { access == 3 };
+            if space != 0 || base == 0 || base >= 0x4000_0000 {
+                return None;
+            }
+            return match ty {
+                0x3 | 0xd | 0xe => Some((base, false, true)),
+                0x0 | 0x1 | 0x12 => Some((base, true, wide)),
+                _ => None,
+            };
+        }
+        o += len.max(36);
+    }
+    None
+}
+
+/// Print `s` on the SPCR's UART with plain register writes, bounded waits.
+unsafe fn uart_puts(u: (u64, bool, bool), s: &str) {
+    let (base, ns16550, wide) = u;
+    for b in s.bytes().chain(*b"\r\n") {
+        for _ in 0..1_000_000 {
+            let room = if !ns16550 {
+                core::ptr::read_volatile((base + 0x18) as *const u32) & (1 << 5) == 0
+            } else if wide {
+                core::ptr::read_volatile((base + 20) as *const u32) & (1 << 5) != 0
+            } else {
+                core::ptr::read_volatile((base + 5) as *const u8) & (1 << 5) != 0
+            };
+            if room {
+                break;
+            }
+        }
+        if ns16550 && !wide {
+            core::ptr::write_volatile(base as *mut u8, b);
+        } else {
+            core::ptr::write_volatile(base as *mut u32, b as u32);
+        }
+    }
+}
+
+/// The memory map section after the tables (`hw::EFI_MAP_MAGIC`): where
+/// it starts in the blob, 8-aligned after the tables.
+fn map_at(tables_end: usize) -> usize {
+    (tables_end + 7) & !7
+}
+
+/// Print the firmware's memory map, one line per descriptor: for the first
+/// boot on a new machine, where it is the only record of the layout.
+fn print_map(u: &Uefi, m: &[u8], dsize: usize) {
+    u.print("core-uefi: the firmware's memory map (type, start, end):");
+    for d in m.chunks_exact(dsize) {
+        let (ty, start, pages) = (rd32(d, 0).unwrap_or(0), rd64(d, 8).unwrap_or(0), rd64(d, 24).unwrap_or(0));
+        let mut line = *b"  type ?? 0x???????????????? .. 0x????????????????";
+        hex(&mut line[7..9], ty as u64);
+        hex(&mut line[12..28], start);
+        hex(&mut line[34..50], start.saturating_add(pages.saturating_mul(4096)));
+        u.print(core::str::from_utf8(&line).unwrap_or(""));
+    }
+}
+
+/// Print each ACPI table in the blob: signature, length, OEM table id.
+fn print_tables(u: &Uefi, blob: &[u8]) {
+    let end = rd32(blob, 8).unwrap_or(0) as usize;
+    let mut o = 16usize;
+    while o + 36 <= end {
+        let len = rd32(blob, o + 4).unwrap_or(0) as usize;
+        if len < 36 {
+            break;
+        }
+        let mut line = *b"  ACPI ????  0x???????? bytes  ????????";
+        line[7..11].copy_from_slice(&blob[o..o + 4]);
+        hex(&mut line[15..23], len as u64);
+        line[31..39].copy_from_slice(&blob[o + 16..o + 24]);
+        for c in line.iter_mut() {
+            if !(0x20..0x7f).contains(c) {
+                *c = b'.';
+            }
+        }
+        u.print(core::str::from_utf8(&line).unwrap_or(""));
+        o += len;
+    }
 }
 
 /// Copy the core's loadable segments to their physical addresses, each
@@ -277,26 +371,55 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
     if !u.claim(BLOB_AT, BLOB_MAX as u64) {
         return u.fail("the firmware uses 0x4000_0000..0x4010_0000");
     }
-    let n = match unsafe { acpi_blob(&u) } {
+    let (n, tables_end) = match unsafe { acpi_blob(&u) } {
         Ok(n) => n,
         Err(why) => return u.fail(why),
     };
     u.print(if n > 0 { "core-uefi: ACPI tables copied to 0x4000_0000" } else { "core-uefi: no ACPI tables" });
+    let blob = unsafe { core::slice::from_raw_parts_mut(BLOB_AT as *mut u8, BLOB_MAX) };
+    print_tables(&u, blob);
+    let uart = spcr(blob);
+    if uart.is_none() {
+        u.print("core-uefi: no SPCR console the core can use; it keeps QEMU's PL011 at 0x0900_0000");
+    }
     let entry = match unsafe { load_core(&u) } {
         Ok(e) => e,
         Err(why) => return u.fail(why),
     };
+    // The memory map goes into the blob after the tables
+    // (`hw::EFI_MAP_MAGIC`): the one fetched last, whose key
+    // ExitBootServices takes, is the map as boot services leave it.
+    let at = map_at(tables_end);
+    let room = BLOB_MAX.saturating_sub(at + 16);
+    if room < 4096 {
+        return u.fail("no room for the memory map after the ACPI tables");
+    }
+    {
+        let (mut size, mut key, mut dsize, mut ver) = (room, 0usize, 0usize, 0u32);
+        let map = unsafe { blob.as_mut_ptr().add(at + 16) };
+        if (u.boot().get_memory_map)(&mut size, map, &mut key, &mut dsize, &mut ver) == SUCCESS && dsize >= 40 {
+            print_map(&u, &blob[at + 16..at + 16 + size], dsize);
+        }
+    }
     u.print("core-uefi: core loaded; leaving boot services");
     // The memory map's key, then ExitBootServices with it; a map that
-    // changed in between (the print above, or an event) gets one retry.
-    static mut MAP: [u8; 64 * 1024] = [0; 64 * 1024];
+    // changed in between (the print above, or an event) gets a retry.
     for _ in 0..4 {
-        let (mut size, mut key, mut dsize, mut ver) = (64 * 1024usize, 0usize, 0usize, 0u32);
-        let map = &raw mut MAP as *mut u8;
+        let (mut size, mut key, mut dsize, mut ver) = (room, 0usize, 0usize, 0u32);
+        let map = unsafe { blob.as_mut_ptr().add(at + 16) };
         if (u.boot().get_memory_map)(&mut size, map, &mut key, &mut dsize, &mut ver) != SUCCESS {
-            return u.fail("GetMemoryMap failed");
+            return u.fail("GetMemoryMap failed (or the map is more than the blob has room for)");
         }
         if (u.boot().exit_boot_services)(image, key) == SUCCESS {
+            // Boot services are gone: no firmware console, no allocations.
+            // The map's header, then the blob's pointer to it.
+            blob[at..at + 8].copy_from_slice(b"LABEMAP1");
+            blob[at + 8..at + 12].copy_from_slice(&(dsize as u32).to_le_bytes());
+            blob[at + 12..at + 16].copy_from_slice(&((size / dsize.max(1)) as u32).to_le_bytes());
+            blob[12..16].copy_from_slice(&(at as u32).to_le_bytes());
+            if let Some(c) = uart {
+                unsafe { uart_puts(c, "core-uefi: boot services left; jumping to the core") };
+            }
             unsafe { start(entry) }
         }
     }

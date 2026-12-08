@@ -239,3 +239,171 @@ fn the_card_comes_up_from_acpi_tables_with_lpis() {
     assert_eq!(n.queue_interrupt(TXQ), (its_lpi(2, 1), true));
     assert_eq!(device::pci_interrupt(2, RXQ as usize), Some((its_lpi(2, 0), true)));
 }
+
+/// Replace the SPCR in `tables` with one naming a UART of `ty` at `base`,
+/// with this GAS bit width and access size.
+fn with_spcr(tables: &[u8], ty: u8, base: u64, width: u8, access: u8) -> Vec<u8> {
+    let mut t = tables.to_vec();
+    let (o, _) = find(&t, b"SPCR");
+    t[o + 36] = ty;
+    t[o + 40] = 0;
+    t[o + 41] = width;
+    t[o + 43] = access;
+    t[o + 44..o + 52].copy_from_slice(&base.to_le_bytes());
+    fix_checksums(&mut t);
+    t
+}
+
+fn console(tables: &[u8]) -> Option<Uart> {
+    Acpi::from_blob(&acpi_blob(tables))?.console()
+}
+
+/// QEMU's SPCR names its PL011 at 0x0900_0000 (32-bit registers, 9600
+/// baud, as QEMU says); AWS Graviton's names a 16550 at 0x090a_0000 with
+/// byte registers (Linux: `SPCR: console: uart,mmio,0x90a0000,115200`).
+/// Both kinds of 16550 register spacing, and the SBSA generic UART (a
+/// PL011 subset), are read; anything else, or a UART above 1 GiB or not
+/// in memory space, is not a console the core can use.
+#[test]
+fn the_console_is_the_uart_the_spcr_names() {
+    assert_eq!(console(VIRT_GICV3_ACPI), Some(Uart { kind: UartKind::Pl011, base: 0x0900_0000, wide: true, baud: 9600 }));
+    let graviton = with_spcr(VIRT_GICV3_ACPI, 0x0, 0x090a_0000, 8, 1);
+    assert_eq!(console(&graviton).map(|u| (u.kind, u.base, u.wide)), Some((UartKind::Ns16550, 0x090a_0000, false)));
+    let gas = with_spcr(VIRT_GICV3_ACPI, 0x12, 0x090a_0000, 32, 3);
+    assert_eq!(console(&gas).map(|u| (u.kind, u.wide)), Some((UartKind::Ns16550, true)));
+    // An access size of 0 leaves it to the bit width.
+    assert_eq!(console(&with_spcr(VIRT_GICV3_ACPI, 0x1, 0x1000, 32, 0)).map(|u| u.wide), Some(true));
+    assert_eq!(console(&with_spcr(VIRT_GICV3_ACPI, 0xe, 0x1000, 32, 3)).map(|u| u.kind), Some(UartKind::Pl011));
+    for (ty, base) in [(0x5, 0x1000), (0x3, PCI_LIMIT - 0x800), (0x3, 0x1_0000_0000), (0x3, 0)] {
+        assert_eq!(console(&with_spcr(VIRT_GICV3_ACPI, ty, base, 32, 3)), None, "type {ty:#x} at {base:#x}");
+    }
+    let mut io = with_spcr(VIRT_GICV3_ACPI, 0x0, 0x3f8, 8, 1);
+    let (o, _) = find(&io, b"SPCR");
+    io[o + 40] = 1; // I/O space: no such thing on Arm
+    fix_checksums(&mut io);
+    assert_eq!(console(&io), None);
+    assert_eq!(Acpi::from_blob(&acpi_blob(VIRT_GICV3_ACPI)).unwrap().oem(), Some(*b"BOCHS "));
+    assert!(firmware_is_qemu(&acpi_blob(VIRT_GICV3_ACPI)));
+    assert!(firmware_is_qemu(VIRT_GICV3_DTB));
+    let mut amazon = VIRT_GICV3_ACPI.to_vec();
+    amazon[10..16].copy_from_slice(b"AMAZON");
+    assert!(!firmware_is_qemu(&acpi_blob(&amazon)));
+}
+
+/// A blob with a memory map of these (type, start, end) after the tables,
+/// as the EFI loader leaves it (`hw::EFI_MAP_MAGIC`), descriptors of
+/// `dsize` bytes.
+fn with_map(descs: &[(u32, u64, u64)], dsize: usize) -> Vec<u8> {
+    let mut b = acpi_blob(VIRT_GICV3_ACPI);
+    while b.len() % 8 != 0 {
+        b.push(0);
+    }
+    let at = b.len() as u32;
+    b[12..16].copy_from_slice(&at.to_le_bytes());
+    b.extend_from_slice(&EFI_MAP_MAGIC);
+    b.extend_from_slice(&(dsize as u32).to_le_bytes());
+    b.extend_from_slice(&(descs.len() as u32).to_le_bytes());
+    for &(ty, s, e) in descs {
+        let mut d = vec![0u8; dsize];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&s.to_le_bytes());
+        d[24..32].copy_from_slice(&((e - s) / 4096).to_le_bytes());
+        b.extend_from_slice(&d);
+    }
+    b
+}
+
+/// The memory the core takes is the run of usable memory (loader and boot
+/// services' code and data, free memory) from the core's start, in any
+/// order of descriptors, up to the first memory the firmware keeps; the
+/// usable memory above 4 GiB is counted apart. These are the layouts edk2
+/// gave QEMU (`guest/uefi-memory.sh`) and Graviton's (a gigabyte from
+/// 0x4000_0000, the PCI window above it, the rest of the RAM from 4 GiB).
+#[test]
+fn the_memory_map_gives_the_run_of_usable_memory_from_the_core() {
+    const G: u64 = 0x4000_0000;
+    let qemu_1g = [
+        (2, G, 0x4100_0000),
+        (7, 0x4100_0000, 0x4400_0000),
+        (4, 0x4400_0000, 0x4402_0000),
+        (7, 0x4402_0000, 0x7c05_6000),
+        (1, 0x7c05_6000, 0x7c3e_0000),
+        (9, 0x7c3e_0000, 0x7c3f_0000),
+        (5, 0x7c3f_0000, 0x7c47_0000),
+        (7, 0x7c73_0000, 0x7e77_a000),
+        (11, 0x0400_0000, 0x0800_0000),
+    ];
+    for dsize in [40, 48] {
+        let b = with_map(&qemu_1g, dsize);
+        let m = EfiMap::from_blob(&b).expect("a map");
+        assert_eq!(m.run_end(G), Some(0x7c3e_0000));
+        assert_eq!(m.run_end(0x7c3f_0000), None, "runtime services' memory is not the core's");
+        assert_eq!(m.run_end(0x0400_0000), None, "nor is MMIO");
+        // The same in any order.
+        let mut rev = qemu_1g;
+        rev.reverse();
+        assert_eq!(EfiMap::from_blob(&with_map(&rev, dsize)).unwrap().run_end(G), Some(0x7c3e_0000));
+        // The tables are still there for everything else.
+        assert!(PciHost::from_firmware(&b).is_some() && GicInfo::from_firmware(&b).is_some());
+    }
+    let graviton = [(7, G, 0x7800_0000), (9, 0x7800_0000, 0x7880_0000), (7, 0x7880_0000, 2 * G), (7, 4 * G, 4 * G + 0x3c00_0000)];
+    let b = with_map(&graviton, 48);
+    let m = EfiMap::from_blob(&b).unwrap();
+    assert_eq!(m.run_end(G), Some(0x7800_0000));
+    assert_eq!(m.usable_split(4 * G), (0x3800_0000 + 0x0780_0000, 0x3c00_0000));
+    // No map: the blob says none (offset 0), a map of the wrong magic,
+    // descriptors too small, or more than the blob holds.
+    assert!(EfiMap::from_blob(&acpi_blob(VIRT_GICV3_ACPI)).is_none());
+    let mut bad = with_map(&graviton, 48);
+    let at = u32::from_le_bytes(bad[12..16].try_into().unwrap()) as usize;
+    bad[at] ^= 1;
+    assert!(EfiMap::from_blob(&bad).is_none());
+    assert!(EfiMap::from_blob(&with_map(&graviton, 32)).is_none());
+    let mut short = with_map(&graviton, 48);
+    short.truncate(short.len() - 1);
+    assert!(EfiMap::from_blob(&short).is_none());
+    // Descriptors that wrap or claim 2^64 bytes cannot make the run end
+    // below where it started, nor the sums overflow.
+    let huge = with_map(&[(7, G, G + 0x1000)], 40);
+    let mut h = huge.clone();
+    let d = h.len() - 40;
+    h[d + 24..d + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+    let m = EfiMap::from_blob(&h).unwrap();
+    assert_eq!(m.run_end(G), Some(u64::MAX));
+    assert_eq!(m.usable_split(4 * G).0, 3 * G);
+}
+
+/// No memory map, cut anywhere or with bytes changed, makes the reader
+/// panic or read outside the blob; a run it gives always holds where it
+/// started, and every byte of it is in some usable descriptor.
+#[test]
+fn no_memory_map_makes_the_reader_panic() {
+    let base = with_map(&[(7, 0x4000_0000, 0x5000_0000), (4, 0x5000_0000, 0x5001_0000), (9, 0x5001_0000, 0x5002_0000), (7, 0x5002_0000, 0x6000_0000)], 48);
+    for n in 0..base.len() {
+        if let Some(m) = EfiMap::from_blob(&base[..n]) {
+            let _ = m.run_end(0x4000_0000);
+        }
+    }
+    cases(3000, |r: &mut Rng| {
+        let mut b = base.clone();
+        let at = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        for _ in 0..1 + r.below(6) {
+            let i = at + r.below((b.len() - at) as u64) as usize;
+            b[i] = if r.chance(1, 2) { r.below(256) as u8 } else { b[i] ^ 1 << r.below(8) };
+        }
+        let Some(m) = EfiMap::from_blob(&b) else { return };
+        let mut descs = Vec::new();
+        m.each(|ty, s, e| descs.push((ty, s, e)));
+        let start = 0x4000_0000 + r.below(0x2000_0000);
+        if let Some(end) = m.run_end(start) {
+            assert!(end > start);
+            // Every byte from start to end is usable: walk the run.
+            let mut p = start;
+            while p < end {
+                let next = descs.iter().filter(|&&(ty, s, e)| efi_usable(ty) && s <= p && p < e).map(|&(_, _, e)| e).max();
+                p = next.expect("a usable descriptor at every byte of the run");
+            }
+        }
+        let _ = m.usable_split(r.below(u64::MAX));
+    });
+}

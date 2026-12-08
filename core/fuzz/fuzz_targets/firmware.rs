@@ -2,7 +2,7 @@
 //! from what firmware leaves at the start of RAM, a flattened device tree
 //! (`PciHost::from_fdt`, `GicInfo::from_fdt`) or the blob of ACPI tables
 //! the UEFI entry leaves there (`Acpi`: the MADT, MCFG, DSDT `_CRS` and
-//! IORT), and the ITS's LPI numbering (`its_lpi`, `its_event`).
+//! IORT, and the SPCR's console), and the ITS's LPI numbering (`its_lpi`, `its_event`).
 //!
 //! Starting from QEMU's own device trees and ACPI tables (`unit/src/dtb`,
 //! `unit/src/acpi`) or from nothing, with bytes changed, words written,
@@ -239,6 +239,13 @@ fuzz_target!(|data: &[u8]| {
         a.cpus(|m| cpus.push(m));
         assert!(cpus.iter().all(|&m| m & !0xff_00ff_ffff == 0), "{cpus:x?}");
         let _ = a.table(b"FACP");
+        // The console the SPCR names is in the device gigabyte.
+        if let Some(u) = a.console() {
+            assert!(u.base != 0 && u.base + 0x1000 <= PCI_LIMIT, "{u:?}");
+        }
+        let _ = a.oem();
+        a.each(|sig, len, _, _| assert!(sig.len() == 4 && len >= 36));
+        let _ = EfiMap::from_blob(&blob).map(|m| m.run_end(0x4000_0000));
     } else if !blob.starts_with(&ACPI_MAGIC) {
         assert!(Acpi::from_blob(&blob).is_none());
         assert_eq!(PciHost::from_fdt(&blob), host);
