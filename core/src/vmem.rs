@@ -631,7 +631,7 @@ impl Mm {
             self.wf(),
         ensures
             r == 0 || r == -EINVAL || r == -ENOMEM,
-            r != 0 ==> final(s) == old(s),
+            r != 0 ==> *final(s) == *old(s),
             r == 0 ==> forall|a: int|
                 addr <= a < addr + len && a % PAGE as int == 0 ==> #[trigger] self.has_page(
                     old(s).perm_at(a as u64),
@@ -657,7 +657,7 @@ impl Mm {
                 addr % 4096 == 0,
                 APP_START <= addr,
                 addr + len <= APP_END,
-                forall|x: u64| #[trigger] s.perm_at(x) == old(s).perm_at(x),
+                *s == *old(s),
                 forall|b: int|
                     addr <= b < addr + k * 4096 && b % PAGE as int == 0 ==> #[trigger] self.has_page(
                         old(s).perm_at(b as u64),
