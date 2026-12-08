@@ -54,6 +54,8 @@ pub mod pages;
 pub mod policy;
 #[path = "../../src/rng.rs"]
 pub mod rng;
+#[path = "../../src/sdlog.rs"]
+pub mod sdlog;
 #[path = "../../src/sha256.rs"]
 pub mod sha256;
 #[path = "../../src/slots.rs"]

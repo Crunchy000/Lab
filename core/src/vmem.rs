@@ -78,6 +78,7 @@ pub const LOW_SLOTS: usize = 8192;
 pub const EACCES: i64 = 13;
 pub const ENOMEM: i64 = 12;
 pub const EINVAL: i64 = 22;
+pub const EFAULT: i64 = 14;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -454,6 +455,10 @@ impl Mm {
             final(self).limit_view() == old(self).limit_view(),
             final(self).slots_view() == old(self).slots_view(),
             forall|i: int| 0 <= i < old(self).slots_view() ==> #[trigger] final(self).reserved_at(i) == old(self).reserved_at(i),
+            // Growing within the break's page needs that page writable; if it
+            // is not, nothing changes (no new page is mapped).
+            old(self).brk_view() < addr <= BRK_LIMIT && old(self).brk_view() % PAGE != 0
+                && old(s).perm_at(old(self).brk_view()) != P_RW ==> r == old(self).brk_view() && *final(s) == *old(s),
     {
         if addr < self.brk_start || addr > BRK_LIMIT {
             return self.brk as i64;
@@ -471,6 +476,14 @@ impl Mm {
         proof {
             lemma_page_up_le(self.brk, old_top, BRK_LIMIT);
             lemma_page_up_le(addr, new_top, BRK_LIMIT);
+        }
+        // The bytes from the break to the end of its page must read as zero
+        // once it grows: that page must be writable, checked before anything
+        // changes. (It was checked after the new pages were mapped, so a
+        // process that had made its last heap page read-only got them
+        // mapped, and the break did not move: found by fuzz/vmem.rs.)
+        if addr > self.brk && self.brk < old_top && s.page_perm(self.brk) != P_RW {
+            return self.brk as i64;
         }
         if new_top > old_top && !Self::map_zeroed(s, old_top, new_top - old_top, P_RW) {
             return self.brk as i64;
@@ -734,11 +747,20 @@ impl Mm {
             final(self).brk_view() == old(self).brk_view(),
             final(self).limit_view() == old(self).limit_view(),
             r >= 0 ==> in_area(r as int, (new_len + (PAGE - 1)) as int / PAGE as int * PAGE as int, old(self).limit_view() as int),
+            // It grows or moves only one mapping, as Linux's: every page of the
+            // old range with the first one's permission. Otherwise EFAULT, and
+            // nothing changes.
+            r == -EFAULT ==> *final(s) == *old(s) && *final(self) == *old(self),
+            r >= 0 && (new_len + (PAGE - 1)) as int / PAGE as int > (old_len + (PAGE - 1)) as int / PAGE as int ==> forall|a: int|
+                old_addr <= a < old_addr + (old_len + (PAGE - 1)) as int / PAGE as int * PAGE as int && a % PAGE as int == 0
+                    ==> #[trigger] old(s).perm_at(a as u64) == old(s).perm_at(old_addr),
     {
+        let old_len_in = old_len;
         let old_len = match page_up(old_len) {
             Some(v) => v,
             None => return -EINVAL,
         };
+        assert(old_len == (old_len_in + (PAGE - 1)) as int / PAGE as int * PAGE as int);
         let new_len_in = new_len;
         let new_len = match page_up(new_len) {
             Some(v) => v,
@@ -761,6 +783,52 @@ impl Mm {
                 self.munmap(s, old_addr + new_len, old_len - new_len);
             }
             return old_addr as i64;
+        }
+        // One mapping: every page with the first one's permission. (A move
+        // gave the new mapping the first page's permission throughout: a
+        // PROT_NONE guard page inside the range became accessible, and what
+        // followed a page that could not be read was lost. Found by
+        // fuzz/vmem.rs.)
+        let n_old = old_len / PAGE;
+        let mut k: u64 = 1;
+        while k < n_old
+            invariant
+                self.wf(),
+                *self == *old(self),
+                *s == *old(s),
+                n_old * 4096 == old_len,
+                1 <= k,
+                k <= n_old || n_old == 0,
+                old_addr % 4096 == 0,
+                in_area(old_addr as int, old_len as int, self.limit as int),
+                self.limit <= APP_END,
+                perm == old(s).perm_at(old_addr),
+                forall|b: int|
+                    old_addr <= b < old_addr + k * 4096 && b % PAGE as int == 0 ==> #[trigger] old(s).perm_at(b as u64) == perm,
+            decreases n_old - k,
+        {
+            let a = old_addr + k * PAGE;
+            assert(a % 4096 == 0) by (nonlinear_arith)
+                requires
+                    a == old_addr + k * 4096,
+                    old_addr % 4096 == 0,
+            ;
+            if s.page_perm(a) != perm {
+                return -EFAULT;
+            }
+            assert forall|b: int|
+                old_addr <= b < old_addr + (k + 1) * 4096 && b % PAGE as int == 0 implies #[trigger] old(s).perm_at(b as u64) == perm by {
+                if b >= old_addr + k * 4096 {
+                    assert(b == a as int) by (nonlinear_arith)
+                        requires
+                            a as int == old_addr + k * 4096,
+                            old_addr + k * 4096 <= b < old_addr + (k + 1) * 4096,
+                            b % 4096 == 0,
+                            (a as int) % 4096 == 0,
+                    ;
+                }
+            }
+            k = k + 1;
         }
         // Grow in place if the pages after it are free.
         let extra = new_len - old_len;

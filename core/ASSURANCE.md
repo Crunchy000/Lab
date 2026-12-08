@@ -423,6 +423,9 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | Load and log rights | `envelope.rs` | a control process loads only into a workload of its own tenant holding a slot no one else holds, and reads only its own tenant's logs; nobody else may do either |
 | Volume layout and headers | `volume.rs` | volumes packed in order, inside the disk, never overlapping; a header decodes exactly when its magic, check and length are right; `encode` round-trips |
 | Edge proxy routing | `edge.rs` | the same server name, ECH fields and pool as a ClientHello parser written from RFC 8446, 6066 and 9849 and the routing rules as stated; refuses what it refuses; never decides on part of a record |
+| The Pi 5's SD-card log gate | `sdlog.rs` | the command line read as a plain reader reads it; a region arms only on a header with the magic and this run, and then gives only sectors inside itself; the header the core writes is laid out as `pi5/report.sh` reads it |
+| UDP rings | `uring.rs` | with the process honest or writing any indices: a submission is taken only when one is waiting and from the core's own head; a completion never lands in a slot the process has not consumed; every entry address is inside the registered area |
+| Memory system calls | `vmem.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the core's own page map and user-copy checks agree with a model of Linux's semantics on every answer, permission, held page, the break and every byte; a failed call changes nothing |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 
@@ -458,6 +461,18 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
   0xffff, so the receiver dropped it (`ip.rs`: `icmp_with_checksum`). The
   proof's spec did not claim a valid ICMP checksum; the fuzz target's
   reference does.
+* `mremap` grew or moved a range of several permissions, giving it the first
+  page's permission throughout: a `PROT_NONE` guard page inside the range
+  became read-write, and whatever followed a page that could not be read was
+  lost (the copy stopped there). Linux moves only within one mapping; such a
+  range now gets EFAULT and nothing changes, proven in `vmem.rs` (`mremap`'s
+  postconditions), with a regression test and a planted mutant. Found by the
+  host target `fuzz/fuzz_targets/vmem.rs`.
+* `brk` mapped the new heap pages before it found the break's own page
+  read-only (the process had `mprotect`ed it), then refused, leaving them
+  mapped with the break unmoved. It now checks that page first, and a refused
+  `brk` changes nothing (proven, `brk`'s postcondition), with a regression
+  test and a planted mutant. Same target. Neither touched another process.
 
 ### The fuzz build is not production
 

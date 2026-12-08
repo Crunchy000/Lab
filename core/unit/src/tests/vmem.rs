@@ -321,6 +321,31 @@ fn a_heap_that_cannot_be_zeroed_does_not_grow() {
     assert_eq!(m.brk(&mut s, start + 50), (start + 50) as i64, "shrinking wipes nothing, so it still works");
 }
 
+/// Growing the heap inside its last page needs that page writable (the bytes
+/// above the break must read as zero). A process that made it read-only
+/// gets the old break back, and nothing else changes: no page above it is
+/// mapped. (They were: the new pages were mapped before the last page was
+/// found read-only. Found by fuzz/vmem.rs.)
+#[test]
+fn a_heap_whose_last_page_is_read_only_does_not_grow_and_maps_nothing() {
+    let (mut m, mut s) = process();
+    let start = m.brk(&mut s, 0) as u64;
+    assert_eq!(m.brk(&mut s, start + 100), (start + 100) as i64);
+    for prot in [PROT_READ, PROT_READ | PROT_EXEC] {
+        assert_eq!(m.mprotect(&mut s, start, PAGE, prot), 0);
+        let before = s.seen();
+        for to in [start + 200, start + PAGE, start + 3 * PAGE + 5, BRK_LIMIT] {
+            assert_eq!(m.brk(&mut s, to), (start + 100) as i64, "brk({to:#x}) with the last page {prot:#x}: the break stays");
+            assert!(s.seen() == before, "brk({to:#x}) with the last page {prot:#x} changed something");
+        }
+    }
+    // Shrinking needs nothing of the page; and once it is writable again the heap grows.
+    assert_eq!(m.brk(&mut s, start + 50), (start + 50) as i64);
+    assert_eq!(m.mprotect(&mut s, start, PAGE, RW), 0);
+    assert_eq!(m.brk(&mut s, start + 3 * PAGE), (start + 3 * PAGE) as i64);
+    assert!(s.all(start, 3 * PAGE, |p| p == P_RW));
+}
+
 // ------------------------------------------------------------------ mmap --
 
 #[test]
@@ -707,6 +732,39 @@ fn a_mapping_that_cannot_grow_in_place_moves_with_its_contents() {
     }
 }
 
+/// Like Linux, which moves or grows only one mapping, mremap grows or moves
+/// a range only if every page of it has the first page's permission;
+/// otherwise EFAULT and nothing changes. (A move gave the new mapping the
+/// first page's permission throughout: a PROT_NONE guard page inside became
+/// read-write, and what followed it was lost, since it could not be read to
+/// be copied. Found by fuzz/vmem.rs.) Shrinking a mixed range still works.
+#[test]
+fn mremap_grows_or_moves_only_a_range_of_one_permission() {
+    for (first, guard) in [(RW, 0), (RW, PROT_READ), (PROT_READ, PROT_READ | PROT_EXEC), (0, RW)] {
+        let (mut m, mut s) = process();
+        let a = mmap(&mut m, &mut s, 4 * PAGE, first);
+        if first == RW {
+            s.poke(a + 3 * PAGE + 7, 0x77);
+        }
+        assert_eq!(m.mprotect(&mut s, a + 2 * PAGE, PAGE, guard), 0);
+        // Room after it (it would grow in place), then none (it would move).
+        for crowd in [false, true] {
+            if crowd {
+                take_the_rest(&mut m, &mut s);
+                let spot = MMAP_START + 1024 * PAGE;
+                assert_eq!(m.munmap(&mut s, spot, 8 * PAGE), 0, "room elsewhere to move to");
+            }
+            let before = s.seen();
+            for flags in [0, MREMAP_MAYMOVE] {
+                assert_eq!(m.mremap(&mut s, a, 4 * PAGE, 8 * PAGE, flags), -EFAULT, "a range of two permissions ({first:#x}, {guard:#x}) grown, crowded {crowd}, flags {flags}");
+                assert!(s.seen() == before, "a refused mremap changed something");
+            }
+        }
+        assert_eq!(m.mremap(&mut s, a, 4 * PAGE, 2 * PAGE, MREMAP_MAYMOVE), a as i64, "shrinking it is fine");
+        assert!(s.all(a + 2 * PAGE, 2 * PAGE, |p| p == P_NONE));
+    }
+}
+
 #[test]
 fn mremap_works_only_on_whole_live_mappings_of_the_mmap_area() {
     let (mut m, mut s) = process();
@@ -998,6 +1056,9 @@ impl Want {
             self.unmap(addr + new_len, old_len - new_len);
             return Ok(addr as i64);
         }
+        if !self.mem.all(addr, old_len, |p| p == perm) {
+            return Err(vec![-EFAULT]); // more than one mapping
+        }
         if self.can_grow(addr, old_len, new_len) {
             self.map(addr + old_len, new_len - old_len, perm);
             return Ok(addr as i64);
@@ -1097,9 +1158,8 @@ fn the_memory_calls_agree_with_a_plain_model() {
                     let (old, old_len) = if live.is_empty() || r.chance(1, 5) { (addr, len) } else { r.pick(&live) };
                     let new_len = if r.chance(3, 4) { (1 + r.below(60)) * PAGE } else { r.near(&lens) };
                     let flags = r.below(2);
-                    let mixed = w.mapping(old, old_len).is_some_and(|l| !w.mem.all(old, l, |p| p == w.mem.at(old)));
                     let cannot_be_read = w.must_move(old, old_len, new_len) && w.mem.at(old) == P_NONE;
-                    if !(mixed || cannot_be_read || set_aside(old, old_len)) {
+                    if !(cannot_be_read || set_aside(old, old_len)) {
                         let got = m.mremap(&mut s, old, old_len, new_len, flags);
                         match w.mremap(old, old_len, new_len, flags, got) {
                             Err(no) => assert!(no.contains(&got), "mremap({old:#x}, {old_len:#x}, {new_len:#x}, {flags}) answered {got}, not one of {no:?}"),
