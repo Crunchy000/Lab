@@ -67,3 +67,20 @@ chunks.rs:202 | None | every one of the 2^21 chunks would have to be owned
 # bytes or more. The proxy reads at most MAX_PEEK bytes; this arm would
 # stop it waiting forever if that ever changed.
 edge.rs:734 | Pick::Refuse | NeedMore implies fewer than MAX_PEEK bytes
+
+# vmem.rs: guards behind earlier checks. The heap, and every mmap-area range
+# the handlers map, lie inside the process's window below its scratch region
+# (the area ends there: guest/core.rs passes that end to Mm::new), so
+# `set_pages` there always takes and the read-write clear after it succeeds.
+vmem.rs:403 | return None; | mmap and mremap check the length against the area's size before `find_free`, and it is never 0
+vmem.rs:440 | s.set_pages(addr, len, P_NONE); | `map_zeroed` maps inside the window, so the page is read-write and the clear succeeds
+vmem.rs:441 | return false; | as above
+vmem.rs:470 | None => return self.brk as i64, | the break is at most BRK_LIMIT, so rounding it up never overflows
+vmem.rs:474 | None => return self.brk as i64, | `addr` was checked to be at most BRK_LIMIT
+vmem.rs:489 | return self.brk as i64; | `map_zeroed` of heap pages always succeeds (above)
+vmem.rs:495 | return self.brk as i64; | the break's page was checked read-write just above, so clearing its tail succeeds
+vmem.rs:536 | None => return -ENOMEM, | the length was checked to be at most the area's size, so rounding it up never overflows
+vmem.rs:553 | return -ENOMEM; | `map_zeroed` inside the area always succeeds (above)
+vmem.rs:779 | return -EINVAL;  // not a permission the core ever sets | the page map holds only P_NONE to P_RX
+vmem.rs:863 | return -ENOMEM; | `map_zeroed` inside the area always succeeds (above)
+vmem.rs:877 | break; | every page of the old range has one readable permission (checked above), and the new one is read-write

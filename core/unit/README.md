@@ -210,7 +210,7 @@ work still to do.
 | `heap.rs` | each container's reserve of core heap | `heap` | yes |
 | `envelope.rs` | who may load a program into whom, who may read whose logs | `envelope` | yes |
 | `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `mmu` (all three levels, walked), `page_map` | yes |
-| `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | none | yes |
+| `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | `vmem` | yes |
 | `elf.rs` | which program images load | `elf` | yes |
 | `fdt.rs` | the RAM range, the firmware's reservations and the initrd, from the device tree | `fdt` | yes |
 | `sdlog.rs` | which SD-card sectors the core may write its log to on a Pi 5 | `sdlog` | yes |

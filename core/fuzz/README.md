@@ -49,6 +49,7 @@ target can check where the core reached, and the physical memory
 | `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
 | `sdlog` | `sdlog.rs` | the Pi 5's SD-card log gate: `parse` (unverified) against a reader of `sdlog=BASE,COUNT,RUN` written here; a region arms only on this run's header and stays armed, and gives a sector only when armed and inside it; `header`'s layout |
 | `uring` | `uring.rs` | the UDP rings against the ring protocol, with the process honest or writing any indices: `Ring::new` exactly the legal sizes and bases; a submission only when one is waiting, from the core's own head; a completion slot only with room, never one the process has not consumed; every address inside its half of the area; `parse_sqe`, `build_cqe` |
+| `vmem` | `vmem.rs`, `sys.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the same glue the core uses (the verified page map and user-copy checks, the scratch region), against a model of Linux's semantics for anonymous private memory: the answer, every page's permission, which slots are held, the break and every byte the program can see; a failed call changes nothing |
 
 ## Coverage
 
