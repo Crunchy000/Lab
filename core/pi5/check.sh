@@ -41,8 +41,13 @@ case "$test" in
     need '^shootdown: reader on core' "reader and unmapper started"
     never 'shootdown: FAIL' "the reader stopped at once"
     need 'data abort at' "the reader faulted on the unmapped page"
+    need 'no restarts left \(restarts=0' "the fault ended the run (restarts=0)"
     ;;
   *) echo "unknown test $test"; exit 2 ;;
 esac
-need '^=== exit 0' "the core finished with status 0, then reset the board"
+if [[ $test == shootdown ]]; then
+  need '^=== exit 3' "the core finished with status 3 (the reader's fault, restarts=0), then reset the board"
+else
+  need '^=== exit 0' "the core finished with status 0, then reset the board"
+fi
 exit $fail

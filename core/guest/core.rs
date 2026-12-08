@@ -87,8 +87,8 @@ pub mod netd_msg;
 pub mod policy;
 #[path = "../src/rng.rs"]
 pub mod rng;
-#[path = "../src/sdlog.rs"]
-pub mod sdlog;
+#[path = "../src/ramlog.rs"]
+pub mod ramlog;
 #[path = "../src/slots.rs"]
 pub mod slots;
 #[path = "../src/sys.rs"]
@@ -116,7 +116,8 @@ mod netstack;
 mod slots_ext;
 mod sock;
 #[cfg(feature = "pi5")]
-mod sd;
+#[path = "ramlog.rs"]
+mod ramlog_glue;
 mod vfs;
 mod vol;
 mod linux;
@@ -135,7 +136,11 @@ const APP_IMAGE: usize = 0x4700_0000;
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
 /// The staged-image area: the 16 MiB below the app regions. The largest
 /// slot, and so the largest program, is all of it.
+/// On a Pi 5 the area ends at the RAM log (`ramlog::AT`), the core's last MiB.
+#[cfg(not(feature = "pi5"))]
 const APP_IMAGE_MAX: usize = mmu::APP_PHYS0 as usize - APP_IMAGE;
+#[cfg(feature = "pi5")]
+const APP_IMAGE_MAX: usize = ramlog::AT as usize - APP_IMAGE;
 
 /// The public half of the release key (an HSS/LMS key): the only key whose
 /// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
@@ -166,6 +171,17 @@ const WATCHDOG_US: u64 = 3_000_000;
 /// `BACKOFF_MAX_US`. A run that lasts longer starts the count again.
 /// `backoff=off` on a command line restarts that process at once, always.
 const QUICK_US: u64 = 2_000_000;
+
+/// `restarts=N` on a command line: that process may be restarted N times;
+/// the crash after that ends the run, `arch::exit(RESTARTS_EXIT)`. With
+/// `restarts=0` the first crash ends it: a test whose program is meant to
+/// fault (`pi5/build.sh shootdown`) then hands the board back. On a Pi 5 a
+/// process with no `restarts=` may restart `PI5_RESTARTS` times, so that no
+/// run can crash-loop for ever there: nothing but its exit hands the board
+/// back to Linux, and the timer keeps the watchdog from doing it. Elsewhere
+/// there is no limit unless one is given.
+const RESTARTS_EXIT: u64 = 3;
+const PI5_RESTARTS: u64 = 10;
 
 /// Deploy rollback. A program a control task loads is on trial: if it ends
 /// (crash, panic, hang) within `TRIAL_US` of its start `TRIAL_CRASHES` times
@@ -895,6 +911,17 @@ fn cmd_text(k: usize) -> Option<&'static str> {
 }
 
 /// The value of `name...` on process `k`'s staged command line.
+/// Process `k`'s restart limit (`RESTARTS_EXIT`): its `restarts=N`, or on a
+/// Pi 5 `PI5_RESTARTS`. A value that is not a number stops the boot
+/// (`check_restarts`).
+fn max_restarts(k: usize) -> Option<u64> {
+    match cmd_word(k, "restarts=") {
+        Some(w) => w.parse().ok(),
+        None if cfg!(feature = "pi5") => Some(PI5_RESTARTS),
+        None => None,
+    }
+}
+
 fn cmd_word(k: usize, name: &str) -> Option<String> {
     cmd_text(k)?.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
@@ -1019,45 +1046,47 @@ fn check_reserved() {
 }
 
 /// A Pi 5's firmware loads the staged programs (`stage.img`, built by
-/// `pi5/mkstage.py`) where config.txt's `initramfs` line says, and names
-/// the place in `/chosen`: it must be `STAGE_AT`, where QEMU's loaders put
-/// the same bytes.
+/// `pi5/mkstage.py`) where tryboot.txt's `initramfs` line says, and names
+/// the place in `/chosen`. It loads nothing above 1 GiB, so the line says
+/// `STAGE_LOAD`, and `asm/pi5.S` (`pi5_stage`) has already copied
+/// `STAGE_MAX` bytes from there to `STAGE_AT`, where QEMU's loaders put the
+/// same bytes. Only the part the file covers counts (`STAGE_END`).
 #[cfg(feature = "pi5")]
 fn check_stage() {
     match fdt::initrd(dtb()) {
-        Some((a, e)) if a == STAGE_AT as u64 && e > a && e <= mmu::APP_PHYS0 => {
-            STAGE_END.store(e as usize, Ordering::Relaxed);
-            println!("ok    staged: {} KiB of programs at {a:#x} (initramfs)", e.saturating_sub(a) >> 10)
+        Some((a, e)) if a == STAGE_LOAD as u64 && e > a && e.saturating_sub(a) <= STAGE_MAX as u64 => {
+            let len = e.saturating_sub(a) as usize; // at most STAGE_MAX
+            STAGE_END.store(STAGE_AT.saturating_add(len), Ordering::Relaxed);
+            println!("ok    staged: {} KiB of programs, loaded at {a:#x}, copied to {STAGE_AT:#x} (initramfs)", len >> 10)
         }
-        Some((a, e)) if a == STAGE_AT as u64 => fatal(&format!("stage.img ends at {e:#x}, past the image area's end {:#x}", mmu::APP_PHYS0)),
-        Some((a, _)) => fatal(&format!("the firmware put stage.img at {a:#x}, not {STAGE_AT:#x}: config.txt needs `initramfs stage.img {STAGE_AT:#x}`")),
-        None => fatal(&format!("no staged programs: config.txt needs `initramfs stage.img {STAGE_AT:#x}`")),
+        Some((a, e)) if a == STAGE_LOAD as u64 => fatal(&format!("stage.img is {} bytes; at most {STAGE_MAX:#x} fit below the RAM log", e.saturating_sub(a))),
+        Some((a, _)) => fatal(&format!("the firmware put stage.img at {a:#x}, not {STAGE_LOAD:#x}: tryboot.txt needs `initramfs core/stage.img {STAGE_LOAD:#x}`")),
+        None => fatal(&format!("no staged programs: tryboot.txt needs `initramfs core/stage.img {STAGE_LOAD:#x}` (look for /chosen/user-warnings: the firmware loads nothing above 1 GiB)")),
     }
 }
 #[cfg(not(feature = "pi5"))]
 fn check_stage() {}
 
-/// On a Pi 5: if the command line says where (`sdlog=BASE,COUNT,RUN`,
-/// `pi5/install.sh`), have `exit` write the console log to the SD card
-/// (`sd.rs`), which happens only if the card agrees (`sdlog::Region`).
+/// On a Pi 5: the run number for the log `exit` leaves in RAM
+/// (`ramlog=RUN` on the command line, `pi5/install.sh`; `ramlog_glue`).
 #[cfg(feature = "pi5")]
-fn sdlog_setup() {
-    let mut want = None;
+fn ramlog_setup() {
+    let mut run = None;
     let _ = fdt::walk(dtb(), |path, prop, val| {
         if path.len() == 1 && path.first() == Some(&&b"chosen"[..]) && prop == b"bootargs" {
-            want = sdlog::parse(val);
+            run = ramlog::parse(val);
         }
     });
-    match want {
-        Some((base, count, run)) => {
-            println!("ok    sd log: run {run}, sectors {base}..+{count}, written at exit");
-            sd::configure(base, count, run);
+    match run {
+        Some(run) => {
+            ramlog_glue::set_run(run);
+            println!("ok    log: run {run}, left in RAM at {:#x} at exit for Linux to read", ramlog::AT);
         }
-        None => println!("core: no sdlog= on the command line; the log is on the serial console only"),
+        None => println!("core: no ramlog= on the command line; the log left in RAM at {:#x} says run 0", ramlog::AT),
     }
 }
 #[cfg(not(feature = "pi5"))]
-fn sdlog_setup() {}
+fn ramlog_setup() {}
 
 /// Where a Pi's `stage.img` ends (`check_stage`; 0 until then, and on QEMU,
 /// which `has_image` does not ask).
@@ -1067,6 +1096,22 @@ static STAGE_END: AtomicUsize = AtomicUsize::new(0);
 /// (`CMDLINE`), then the images (`APP_IMAGE`).
 const STAGE_AT: usize = vfs::BASE_ADDR;
 const _: () = assert!(STAGE_AT < CMDLINE && CMDLINE < APP_IMAGE);
+/// On a Pi 5: where the firmware loads `stage.img` (below 1 GiB, the most it
+/// loads an initramfs at), and how much `asm/pi5.S` copies up from there:
+/// all the room up to the RAM log. The constants in `pi5_stage` are these.
+const STAGE_LOAD: usize = 0x2000_0000;
+const STAGE_MAX: usize = 0x1f0_0000;
+// The RAM log's MiB is the last of the core's memory, and nothing else of
+// the core's reaches it: the heap, the staged programs (as QEMU puts them,
+// and as pi5_stage copies them), the image area on a Pi, the image and its
+// stacks.
+const _: () = assert!(
+    ramlog::AT + ramlog::SIZE == mmu::CORE_END
+        && arch::HEAP.1 as u64 <= ramlog::AT
+        && STAGE_AT + STAGE_MAX == ramlog::AT as usize
+        && (!cfg!(feature = "pi5") || APP_IMAGE + APP_IMAGE_MAX == ramlog::AT as usize)
+        && STAGE_LOAD + STAGE_MAX <= mmu::CORE_START as usize
+);
 
 /// Give every process its memory units, at boot: as many as each asks
 /// (`mem_units`), within its tenant's `tenant_mem=<MiB>` if one is set, all
@@ -1261,7 +1306,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1705,6 +1750,8 @@ struct Process {
     retry_at: Option<u64>,
     /// `backoff=off`: never wait.
     no_backoff: bool,
+    /// `restarts=N`: the most restarts before a crash ends the run.
+    max_restarts: Option<u64>,
     /// Fuzz build only: coverage and the last call (`fuzz.rs`).
     #[cfg(feature = "fuzz")]
     fz: fuzz::ProcFuzz,
@@ -2346,6 +2393,10 @@ impl Core {
     fn restart(&mut self, k: usize, why: String) {
         let tag = self.tag(k);
         let Some(p) = self.procs.get_mut(k) else { return };
+        if let Some(m) = p.max_restarts.filter(|&m| p.restarts >= m) {
+            println!("core: {tag} {why}; no restarts left (restarts={m}, {} made): ending the run with exit code {RESTARTS_EXIT}", p.restarts);
+            arch::exit(RESTARTS_EXIT);
+        }
         p.restarts = p.restarts.saturating_add(1);
         let now = arch::now_us();
         let quick = p.run_start != 0 && now.saturating_sub(p.run_start) < QUICK_US;
@@ -3222,6 +3273,10 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
 #[no_mangle]
 extern "C" fn guest_main() -> ! {
     arch::wdog_kick();
+    // Every way out from here on leaves the console log in RAM for the
+    // Pi's Linux (`ramlog_glue`), a stop at boot included.
+    #[cfg(feature = "pi5")]
+    arch::set_exit_hook(ramlog_glue::write);
     println!("core: verified isolation core, running inside the VM");
     println!("ok    machine: {}", arch::MACHINE);
     println!("ok    level: {}", if arch::at_el2() { "EL2 with VHE (the core can host VMs)" } else { "EL1" });
@@ -3233,7 +3288,7 @@ extern "C" fn guest_main() -> ! {
     if cfg!(feature = "pi5") && !fdt::root_compatible(dtb(), b"brcm,bcm2712") {
         fatal("this core is built for a Raspberry Pi 5 (feature pi5), and the device tree is not a BCM2712's");
     }
-    sdlog_setup();
+    ramlog_setup();
     check_reserved();
     check_stage();
     if !has_image(0) {
@@ -3242,6 +3297,14 @@ extern "C" fn guest_main() -> ! {
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     check_slots(nproc);
     check_tenants(nproc);
+    for k in 0..nproc {
+        if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
+            fatal(&format!("process {k}: restarts={w} is not a number of restarts"));
+        }
+        if let Some(m) = max_restarts(k) {
+            println!("ok    restarts: process {k} may restart {m} times; the next crash ends the run (exit {RESTARTS_EXIT})");
+        }
+    }
     for k in 0..MAX_PROCS {
         if let (Some(w), None) = (cmd_word(k, "slot="), slot_of(k)) {
             fatal(&format!("process {k}: slot={w} is not OFF+SIZE in whole MiB inside the {} MiB image area", APP_IMAGE_MAX >> 20));
@@ -3438,6 +3501,7 @@ extern "C" fn guest_main() -> ! {
             streak: 0,
             retry_at: None,
             no_backoff: cfg!(feature = "fuzz") || cmd_word(k, "backoff=").as_deref() == Some("off"),
+            max_restarts: max_restarts(k),
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });

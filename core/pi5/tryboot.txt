@@ -5,14 +5,15 @@
 [all]
 arm_64bit=1
 kernel=core/kernel8.img
-# The programs, where the core reads them (vfs::BASE_ADDR, CMDLINE, APP_IMAGE).
-initramfs core/stage.img 0x46000000
-# Where the core reads the device tree. (If a firmware ignores this, the core
-# moves the tree there itself: guest/asm/pi5.S.)
-device_tree_address=0x40000000
-device_tree_end=0x40100000
-# The core's command line (/chosen/bootargs): where its log goes on the SD
-# card (sdlog=BASE,COUNT,RUN), written by pi5/install.sh for each run.
+# The programs. The firmware loads no initramfs above 1 GiB, so they go low
+# and the core copies them up to where it reads them, 0x4600_0000
+# (guest/asm/pi5.S, pi5_stage; vfs::BASE_ADDR, CMDLINE, APP_IMAGE).
+initramfs core/stage.img 0x20000000
+# No device_tree_address: asked for 0x40000000 the firmware passes that
+# address but leaves stale RAM there. The core moves the tree from wherever
+# the firmware put it (guest/asm/pi5.S, pi5_relocate).
+# The core's command line (/chosen/bootargs): the run number its RAM log
+# carries (ramlog=RUN), written by pi5/install.sh for each run.
 cmdline=core/cmdline.txt
 # The debug UART (the 3-pin connector between the HDMI ports), 115200 8N1:
 # the firmware's own messages too, then the core's.

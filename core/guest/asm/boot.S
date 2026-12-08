@@ -19,6 +19,9 @@ _start:
     // device tree where it likes: move both to where the core is linked
     // (asm/pi5.S). Returns into the moved copy, with nothing else written.
     bl      pi5_relocate
+    // The firmware loads stage.img (the programs) below 1 GiB: copy it up
+    // to where QEMU's loaders put the same bytes (asm/pi5.S).
+    bl      pi5_stage
 .endif
     bl      el2_setup            // EL2: stay there with VHE, or drop to EL1 (asm/el2.S)
     // This core's number for `arch::core_id`. QEMU's emulation resets

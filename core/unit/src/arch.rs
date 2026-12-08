@@ -63,37 +63,11 @@ pub fn said() -> Vec<String> {
     LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
-// What `guest/sd.rs` asks of the Pi 5's glue: its console's bytes
-// (`putc`), the log the console kept (`conlog`), the watchdog, and the
-// hook `exit` runs first.
+// What `guest/ramlog.rs` asks of the Pi 5's glue: the log the console
+// kept (`conlog`).
 
 thread_local! {
-    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static LOG: RefCell<(Vec<u8>, u64)> = const { RefCell::new((Vec::new(), 0)) };
-    static HOOK: Cell<Option<fn(u64)>> = const { Cell::new(None) };
-}
-
-/// A byte on the console.
-pub fn putc(b: u8) {
-    OUT.with(|o| o.borrow_mut().push(b));
-}
-
-/// What went to the console through `putc` since the last call.
-pub fn printed() -> String {
-    String::from_utf8_lossy(&OUT.with(|o| std::mem::take(&mut *o.borrow_mut()))).into_owned()
-}
-
-pub fn wdog_kick() {}
-
-pub fn set_exit_hook(f: fn(u64)) {
-    HOOK.with(|h| h.set(Some(f)));
-}
-
-/// What `exit(code)` does first: the hook, if one was set (once).
-pub fn run_exit_hook(code: u64) {
-    if let Some(f) = HOOK.with(|h| h.take()) {
-        f(code);
-    }
 }
 
 /// The console log, as `guest/arch/aarch64.rs`'s keeps it.

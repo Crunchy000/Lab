@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Back in Linux after a bare core run (pi5/install.sh): read the core's log
-# from the SD card, check it (pi5/check.sh), and post the result to GitHub
+# Back in Linux after a bare core run (pi5/install.sh): read the log the
+# core left in RAM (pi5/ramlog.py), check it (pi5/check.sh), and post the result to GitHub
 # as an issue. The lab-pi5-report service (pi5/setup-reporter.sh) runs this
 # at every boot; it does nothing unless a run is pending.
 #
@@ -31,21 +31,22 @@ commit=$(field "$pending" commit)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if ! hdr=$(python3 "$here/sdlog.py" read "$boot/core/log.bin" "$tmp/log" 2>&1); then
-  hdr='{"status": "missing"}'
-fi
-hrun=$(field "$hdr" run)
-status=$(field "$hdr" status)
+# The log in RAM (root reads /dev/mem), or for the tests a saved copy.
+if [[ -n ${LAB_PI5_RAMLOG_FILE:-} ]]; then reader=(python3 "$here/ramlog.py" --file "$LAB_PI5_RAMLOG_FILE")
+elif (( EUID == 0 )); then reader=(python3 "$here/ramlog.py")
+else reader=(sudo python3 "$here/ramlog.py"); fi
+hdr=$("${reader[@]}" "$tmp/log" 2>&1) || true
+hdr=$(printf '%s\n' "$hdr" | tail -n 1)
+hrun=$(field "$hdr" run 2>/dev/null || true)
 
 if [[ $hrun != "$run" ]]; then
   verdict="no log"
-  body="The SD card log is not this run's (expected run $run, the card says: \`$hdr\`). Was pi5/install.sh run again before the reboot?"
-elif [[ $status != done ]]; then
-  verdict="no log"
-  body="The core did not write its log (the header still says ARMED). Either the board did not boot the core (no \`sudo reboot '0 tryboot'\`, or the firmware refused tryboot.txt), the core stopped before its exit (the watchdog resets a core that stops for 15 s), or its SD card driver failed: the debug UART would say which."
+  body="There is no log of this run in RAM (expected run $run; found: \`$hdr\`). Either the board did not boot the core (no \`sudo reboot '0 tryboot'\`, or the firmware refused tryboot.txt), the core stopped before its exit and the watchdog reset it (15 s), the board lost power (a cold boot loses the RAM), or this Linux boot ran without \`dtoverlay=lab-ramlog\` and used that RAM. The debug UART would say which."
 else
   code=$(field "$hdr" code)
-  dropped=$(field "$hdr" dropped)
+  kept=$(field "$hdr" kept)
+  total=$(field "$hdr" total)
+  dropped=$(( total - kept ))
   if "$here/check.sh" "$test" "$tmp/log" > "$tmp/check" 2>&1; then verdict="pass"; else verdict="FAIL"; fi
   {
     echo "Exit code $code. Checks (pi5/check.sh $test):"
@@ -54,7 +55,7 @@ else
     cat "$tmp/check"
     echo '```'
     echo
-    [[ $dropped != 0 ]] && echo "The log lost its first $dropped bytes (it keeps the newest 512 KiB)."
+    [[ $dropped != 0 ]] && echo "The log lost its first $dropped bytes (the core keeps the newest 512 KiB)."
     echo "<details><summary>Console log ($(stat -c %s "$tmp/log") bytes)</summary>"
     echo
     echo '```'

@@ -4,6 +4,9 @@
 #   B panics at once but has backoff=off: restarted at once, every time.
 #   C panics after 2.5 s each run: never a quick crash, never waits.
 # Each run prints when it started (ms since boot); the gaps are checked.
+# Then the restart limit: D panics at once with restarts=2, so it runs
+# three times and its third panic ends the run, exit code 3, as a Pi 5
+# shootdown run ends (pi5/build.sh).
 #
 # On one core this is also the check that B does not take the others' turns.
 # The core restarts B with interrupts masked (the wipe of its memory takes
@@ -57,4 +60,30 @@ need(len(B) >= 20 and max(gB) < 900, f"B (backoff=off) restarted at once every t
 gC = [b - a for a, b in zip(C, C[1:])]
 need(len(C) >= 5 and all(2500 <= g < 3400 for g in gC), f"C (crashes after 2.5 s) never waited: gaps {gC}")
 print("backoff: all checks passed")
+PY
+
+printf 'hello crash D 0 backoff=off restarts=2\0' > "$tmp/cmdD"
+logD="$tmp/serialD.log"
+status=0
+timeout 30 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  -nodefaults -no-reboot -serial "file:$logD" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmdD,addr=0x46ff0000,force-raw=on" \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || status=$?
+python3 - "$logD" "$status" <<'PY'
+import sys
+text, status = open(sys.argv[1], errors="replace").read(), int(sys.argv[2])
+def need(cond, what):
+    if not cond:
+        print(text[-4000:])
+        sys.exit(f"FAIL  {what}")
+    print(f"ok    {what}")
+D = [l for l in text.splitlines() if l.startswith("crash-probe D: start ")]
+need("ok    restarts: process 0 may restart 2 times" in text, "the core read restarts=2")
+need(len(D) == 3, f"D (restarts=2) ran 3 times ({len(D)})")
+need("no restarts left (restarts=2, 2 made): ending the run with exit code 3" in text, "its third crash ended the run, and the core said why")
+need(status == 3, f"the run ended with exit code 3 (QEMU's status {status})")
+print("restarts: all checks passed")
 PY

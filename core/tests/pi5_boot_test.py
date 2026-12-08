@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Run the Raspberry Pi 5 core's first instructions (`_start` and
-`pi5_relocate`, guest/asm/pi5.S) on Unicorn (QEMU's CPU core), from
+"""Run the Raspberry Pi 5 core's first instructions (`_start`,
+`pi5_relocate` and `pi5_stage`, guest/asm/pi5.S) on Unicorn (QEMU's CPU core), from
 kernel8.img loaded where the firmware might load it, and check what they
 leave in memory.
 
@@ -17,15 +17,19 @@ image's first byte. Checked:
     0x4000_0000 holds the tree (`totalsize` bytes), wherever they started:
     0x8_0000 or 0x20_0000, the tree low or already at 0x4000_0000, the image
     already in place, no tree at all (x0 = 0);
+  * stage.img, which the firmware loads at 0x2000_0000 (it loads no
+    initramfs above 1 GiB), is copied to 0x4600_0000: exactly 0x1f0_0000
+    bytes, up to the RAM log at 0x47f0_0000, which stays as it was;
   * execution then reaches `el2_setup` at its link address: the return
     address was moved with the image, and nothing ran from the old copy
     after the move;
-  * nothing outside the two destinations was written (every store is
-    recorded);
+  * nothing outside the three destinations was written (every store is
+    recorded, but those into the stage copy's destination, whose bytes are
+    checked instead);
   * the refusals: a tree over 1 MiB, a tree or an image that overlaps
     where the core must go. Each prints its reason on the debug UART
     (PL011 data register, physical 0x10_7d00_1000), writes nothing else,
-    and stops in a `wfe` loop.
+    and stops in a `wfe` loop, before the stage copy too.
 
 Not covered: the cache maintenance (Unicorn has no caches; it only checks
 that `dc civac`, `dc ivac` and `ic iallu` are reached), the firmware itself.
@@ -45,6 +49,11 @@ LINK = 0x4010_0000
 DTB_AT = 0x4000_0000
 UART = 0x10_7D00_1000
 RAM_END = 0x4800_0000
+STAGE_LOAD = 0x2000_0000
+STAGE_AT = 0x4600_0000
+STAGE_MAX = 0x1F0_0000
+# What the firmware loaded at STAGE_LOAD, and more past the copy's end.
+STAGE = bytes((i * 7 + (i >> 12)) & 0xFF for i in range(STAGE_MAX + 0x1000))
 
 
 def symbols(elf):
@@ -73,27 +82,37 @@ class Run:
         mu.mem_map(0, RAM_END)
         mu.mmio_map(UART, 0x1000, lambda uc, off, size, data: 0, None,
                     lambda uc, off, size, value, data: self.uart.append(value & 0xff) if off == 0 else None, None)
+        mu.mem_write(STAGE_LOAD, STAGE)
         mu.mem_write(load, img)
         if dtb is not None:
             mu.mem_write(dtb_at, dtb)
         self.ends = {syms["el2_setup"]: "el2_setup"}
         self.halted = False
-        loop = [a for a in range(load, load + len(img), 4)
-                if img[a - load:a - load + 8] == struct.pack("<II", 0xD503205F, 0x17FFFFFF)]  # wfe; b .-4
-        def code(uc, addr, size, data):
-            word = struct.unpack("<I", uc.mem_read(addr, 4))[0]
-            if word & 0xFFFFFFE0 in (0xD50B7E20, 0xD5087620) or word == 0xD508751F:  # dc civac, dc ivac, ic iallu
-                self.dc += 1
-            if addr in loop:
-                self.halted = True
-                uc.emu_stop()
-        mu.hook_add(UC_HOOK_CODE, code)
-        mu.hook_add(UC_HOOK_MEM_WRITE, lambda uc, acc, addr, size, value, data: self.writes.append((addr, size)), begin=0, end=RAM_END - 1)
+        # Hooks only where they are needed (Unicorn runs the 31 MiB copy fast
+        # without a Python call per instruction): the cache maintenance
+        # instructions and the wfe loops, wherever the image runs from.
+        def word(off):
+            return struct.unpack("<I", img[off:off + 4])[0]
+        dc = [o for o in range(0, len(img) - 3, 4) if word(o) & 0xFFFFFFE0 in (0xD50B7E20, 0xD5087620) or word(o) == 0xD508751F]
+        loop = [o for o in range(0, len(img) - 7, 4) if img[o:o + 8] == struct.pack("<II", 0xD503205F, 0x17FFFFFF)]  # wfe; b .-4
+        def count(uc, addr, size, data):
+            self.dc += 1
+        def halt(uc, addr, size, data):
+            self.halted = True
+            uc.emu_stop()
+        for base in {load, LINK}:
+            for o in dc:
+                mu.hook_add(UC_HOOK_CODE, count, begin=base + o, end=base + o)
+            for o in loop:
+                mu.hook_add(UC_HOOK_CODE, halt, begin=base + o, end=base + o)
+        record = lambda uc, acc, addr, size, value, data: self.writes.append((addr, size))
+        mu.hook_add(UC_HOOK_MEM_WRITE, record, begin=0, end=STAGE_AT - 1)
+        mu.hook_add(UC_HOOK_MEM_WRITE, record, begin=STAGE_AT + STAGE_MAX, end=RAM_END - 1)
         mu.reg_write(UC_ARM64_REG_X0, dtb_at if dtb is not None else 0)
         mu.reg_write(UC_ARM64_REG_SP, 0)
         self.err = None
         try:
-            mu.emu_start(load, syms["el2_setup"], count=20_000_000)
+            mu.emu_start(load, syms["el2_setup"], count=200_000_000)
         except UcError as e:
             self.err = f"{e} at {mu.reg_read(UC_ARM64_REG_PC):#x}"
         self.pc = mu.reg_read(UC_ARM64_REG_PC)
@@ -109,7 +128,7 @@ def check(name, ok, bad):
 def main():
     elf = sys.argv[1]
     syms = symbols(elf)
-    for s in ("_start", "pi5_relocate", "el2_setup", "__image_end"):
+    for s in ("_start", "pi5_relocate", "pi5_stage", "el2_setup", "__image_end"):
         if s not in syms:
             sys.exit(f"{elf}: no symbol {s}: not a pi5 build?")
     img = image(elf)
@@ -138,9 +157,11 @@ def main():
         expect = [d for d, moved in zip(dests, (dtb_at not in (None, DTB_AT), load != LINK)) if moved]
         check(f"{what}: reached el2_setup at its link address", r.err is None and r.pc == syms["el2_setup"] and not r.halted, bad)
         check(f"{what}: the image is at {LINK:#x} and the tree at {DTB_AT:#x}", got_img and got_dtb, bad)
+        check(f"{what}: stage.img copied to {STAGE_AT:#x}, {STAGE_MAX:#x} bytes, the RAM log after it untouched",
+              bytes(mem.mem_read(STAGE_AT, STAGE_MAX)) == STAGE[:STAGE_MAX] and bytes(mem.mem_read(STAGE_AT + STAGE_MAX, 0x1000)) == bytes(0x1000), bad)
         check(f"{what}: nothing else was written ({len(r.writes)} stores)", inside(r.writes, expect) and (bool(r.writes) == bool(expect)), bad)
         if expect:
-            check(f"{what}: the caches were maintained over each destination", r.dc >= 2, bad)
+            check(f"{what}: the caches were maintained over each destination", r.dc >= 4, bad)
         check(f"{what}: nothing printed", not r.uart, bad)
 
     big = bytearray(DTB)
@@ -155,12 +176,12 @@ def main():
         r = Run(img, syms, load, dtb, dtb_at)
         check(f"{what}: refused, stopped in its wfe loop", r.halted and r.err is None, bad)
         check(f"{what}: said why on the UART", says in bytes(r.uart), bad)
-        check(f"{what}: wrote nothing", not r.writes, bad)
+        check(f"{what}: wrote nothing", not r.writes and bytes(r.mu.mem_read(STAGE_AT, 0x10000)) == bytes(0x10000), bad)
 
     if bad:
         print(f"pi5 boot test: {len(bad)} check(s) failed")
         sys.exit(1)
-    print("pi5 boot test: kernel8.img moves itself and the device tree into place from any load address, and refuses overlaps")
+    print("pi5 boot test: kernel8.img moves itself and the device tree into place from any load address, copies the programs up, and refuses overlaps")
 
 
 if __name__ == "__main__":

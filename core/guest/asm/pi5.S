@@ -9,8 +9,10 @@
 // `-M virt`, so this moves:
 //
 //   1. the device tree (its `totalsize`, at most 1 MiB) from x0 to 0x4000_0000,
-//      unless it is there already (config.txt's device_tree_address) or
-//      x0 holds no device tree;
+//      unless it is there already or x0 holds no device tree (the firmware
+//      passes it low, about 0x2efe_c500; asked for device_tree_address=
+//      0x40000000 it passes x0 = 0x4000_0000 but leaves stale RAM there, so
+//      tryboot.txt does not ask);
 //   2. the image, `__image_end - _start` bytes, from where it runs to where
 //      it is linked, unless it is there already (kernel_address).
 //
@@ -155,9 +157,41 @@ pi5_dcache:
 3:  dsb     sy
     ret
 
+// pi5_stage: called by _start on core 0 right after pi5_relocate, with the
+// MMU and data cache still off. tryboot.txt has the firmware load stage.img
+// at 0x2000_0000 (it loads no initramfs above 1 GiB: "Failed to load ...
+// initramfs disabled"); this copies 0x1f0_0000 bytes from there to
+// 0x4600_0000, where QEMU's loaders put the same bytes and the core reads
+// them: all the room up to the RAM log at 0x47f0_0000, whatever the file's
+// length (the core counts only the part /chosen says the file covers:
+// core.rs, check_stage, whose STAGE_LOAD and STAGE_MAX are these numbers).
+// The source [0x2000_0000, 0x21f0_0000) and the destination [0x4600_0000,
+// 0x47f0_0000) are fixed and apart, and miss the image and the tree, which
+// pi5_relocate has already put at 0x4000_0000..__image_end, below
+// 0x4100_0000 (link-aarch64.ld). Caches as in pi5_relocate: the destination
+// is cleaned and invalidated before the copy and invalidated after it.
+// Uses x1..x7 and x16; x0 is kept.
+    .global pi5_stage
+pi5_stage:
+    mov     x16, x30
+    mov     x1, #0x46000000
+    mov     x2, #0x1f00000
+    mov     x3, #0                  // dc civac
+    bl      pi5_dcache
+    mov     x1, #0x20000000
+    mov     x2, #0x46000000
+    mov     x3, #0x1f00000
+    bl      pi5_copy
+    mov     x1, #0x46000000
+    mov     x2, #0x1f00000
+    mov     x3, #1                  // dc ivac
+    bl      pi5_dcache
+    mov     x30, x16
+    ret
+
     .section .rodata.boot, "a"
 msg_dtb_size:
     .asciz  "\r\npi5: the device tree is over 1 MiB; stopped\r\n"
 msg_overlap:
-    .asciz  "\r\npi5: kernel8.img or the device tree is where the core must go (0x4000_0000..); stopped. Remove kernel_address= and device_tree_address= from tryboot.txt, or set device_tree_address=0x40000000\r\n"
+    .asciz  "\r\npi5: kernel8.img or the device tree is where the core must go (0x4000_0000..); stopped. Remove kernel_address= and device_tree_address= from tryboot.txt\r\n"
     .balign 4
