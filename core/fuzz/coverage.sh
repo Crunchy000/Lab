@@ -36,7 +36,7 @@ done
 # Only the core's own sources (../src), not the targets, libFuzzer or std.
 # One binary at a time: given them all at once, llvm-cov drops the counts of
 # every function whose copies differ between them (merge_cov.py says more).
-ignore='fuzz_targets/|fuzz/src/lib\.rs$|unit/src/machine\.rs$|/\.cargo/|^/rustc/'
+ignore='fuzz_targets/|fuzz/src/(lib|rfc8554)\.rs$|unit/src/machine\.rs$|/\.cargo/|^/rustc/'
 rm -rf target/cov/json && mkdir -p target/cov/json
 for t in "${targets[@]}"; do
   "$llvm/llvm-cov" export -format=lcov -instr-profile=target/cov/host.profdata -ignore-filename-regex="$ignore" "$bin/$t" > "target/cov/json/$t.lcov" 2> /dev/null

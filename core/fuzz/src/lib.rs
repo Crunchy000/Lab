@@ -20,6 +20,8 @@ pub mod chunks;
 pub mod edge;
 #[path = "../../src/elf.rs"]
 pub mod elf;
+/// The reference HSS/LMS verifier and a signer (lms and bundle targets).
+pub mod rfc8554;
 #[path = "../../src/fdt.rs"]
 pub mod fdt;
 #[path = "../../src/ena.rs"]

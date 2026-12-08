@@ -159,6 +159,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sha256"
+path = "fuzz_targets/sha256.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.

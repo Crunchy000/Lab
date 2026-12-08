@@ -57,7 +57,7 @@ fn cases() -> &'static Vec<Case> {
             }
         }
         for c in &v {
-            assert!(rfc::hss(&c.pk, &c.sig, &c.msg));
+            assert!(core_fuzz::rfc8554::hss(&c.pk, &c.sig, &c.msg));
             assert!(lms::hss_verify(&c.pk, &c.sig, 0, c.sig.len(), &c.msg, 0, c.msg.len()));
         }
         v
@@ -80,129 +80,6 @@ fn flip(b: &mut [u8], i: &mut Input) {
     if !b.is_empty() {
         let k = i.below(b.len());
         b[k] ^= 1 << (i.u8() % 8);
-    }
-}
-
-/// RFC 8554's verification, as the RFC writes it: parse, then check.
-mod rfc {
-    use sha2::{Digest, Sha256};
-
-    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
-    }
-
-    /// LM-OTS (w, p, ls), Table 1.
-    fn ots(t: u32) -> Option<(u32, usize, u32)> {
-        match t {
-            1 => Some((1, 265, 7)),
-            2 => Some((2, 133, 6)),
-            3 => Some((4, 67, 4)),
-            4 => Some((8, 34, 0)),
-            _ => None,
-        }
-    }
-
-    /// LMS h, Table 2.
-    fn height(t: u32) -> Option<usize> {
-        match t {
-            5..=9 => Some(5 * (t as usize - 4)),
-            _ => None,
-        }
-    }
-
-    fn h(parts: &[&[u8]]) -> [u8; 32] {
-        let mut s = Sha256::new();
-        for p in parts {
-            s.update(p);
-        }
-        s.finalize().into()
-    }
-
-    /// coef(S, i, w), section 3.1.3.
-    fn coef(s: &[u8], i: usize, w: u32) -> u32 {
-        let mask = (1u32 << w) - 1;
-        let byte = s[i * w as usize / 8] as u32;
-        let shift = 8 - (w * (i as u32 % (8 / w)) + w);
-        mask & (byte >> shift)
-    }
-
-    /// The length of the LMS signature at the start of `b`, from its own types.
-    fn lms_len(b: &[u8]) -> Option<usize> {
-        let (_, p, _) = ots(u32_at(b, 4)?)?;
-        let lt = u32_at(b, 8 + 32 * (p + 1))?;
-        Some(4 + 4 + 32 * (p + 1) + 4 + 32 * height(lt)?)
-    }
-
-    /// Algorithm 6a: the LMS signature `sig` (exactly) of `msg` under the
-    /// LMS public key `pk` (56 bytes).
-    pub fn lms(pk: &[u8], sig: &[u8], msg: &[u8]) -> bool {
-        let (Some(lt), Some(ot)) = (u32_at(pk, 0), u32_at(pk, 4)) else { return false };
-        let (Some(hh), Some((w, p, ls))) = (height(lt), ots(ot)) else { return false };
-        let (id, t1) = (&pk[8..24], &pk[24..56]);
-        if sig.len() != 4 + 4 + 32 * (p + 1) + 4 + 32 * hh {
-            return false;
-        }
-        let q = u32_at(sig, 0).unwrap();
-        if u32_at(sig, 4) != Some(ot) || u32_at(sig, 8 + 32 * (p + 1)) != Some(lt) || q as u64 >= 1u64 << hh {
-            return false;
-        }
-        // Algorithm 4b: the candidate LM-OTS public key.
-        let c = &sig[8..40];
-        let qb = q.to_be_bytes();
-        let mut qq = h(&[id, &qb, &[0x81, 0x81], c, msg]).to_vec();
-        let mut sum: u32 = 0;
-        for i in 0..32 * 8 / w as usize {
-            sum += (1 << w) - 1 - coef(&qq, i, w);
-        }
-        qq.extend(((sum << ls) as u16).to_be_bytes());
-        let mut z = Vec::new();
-        for i in 0..p {
-            let mut tmp: [u8; 32] = sig[40 + 32 * i..72 + 32 * i].try_into().unwrap();
-            for j in coef(&qq, i, w)..(1 << w) - 1 {
-                tmp = h(&[id, &qb, &(i as u16).to_be_bytes(), &[j as u8], &tmp]);
-            }
-            z.extend(tmp);
-        }
-        let kc = h(&[id, &qb, &[0x80, 0x80], &z]);
-        // The path to the root.
-        let path = &sig[8 + 32 * (p + 1) + 4..];
-        let mut node = (1u32 << hh) + q;
-        let mut tmp = h(&[id, &node.to_be_bytes(), &[0x82, 0x82], &kc]);
-        let mut k = 0;
-        while node > 1 {
-            let sib = &path[32 * k..32 * k + 32];
-            let up = (node / 2).to_be_bytes();
-            tmp = if node % 2 == 1 { h(&[id, &up, &[0x83, 0x83], sib, &tmp]) } else { h(&[id, &up, &[0x83, 0x83], &tmp, sib]) };
-            node /= 2;
-            k += 1;
-        }
-        tmp == t1
-    }
-
-    /// Section 6.3: the HSS signature `sig` (exactly) of `msg` under `pk`.
-    pub fn hss(pk: &[u8], sig: &[u8], msg: &[u8]) -> bool {
-        if pk.len() != 60 {
-            return false;
-        }
-        let (Some(l), Some(nspk)) = (u32_at(pk, 0), u32_at(sig, 0)) else { return false };
-        if !(1..=8).contains(&l) || nspk != l - 1 {
-            return false;
-        }
-        let mut key = pk[4..60].to_vec();
-        let mut rest = &sig[4..];
-        for _ in 0..nspk {
-            let Some(n) = lms_len(rest) else { return false };
-            if rest.len() < n + 56 {
-                return false;
-            }
-            let (s, next) = (&rest[..n], &rest[n..n + 56]);
-            if !lms(&key, s, next) {
-                return false;
-            }
-            key = next.to_vec();
-            rest = &rest[n + 56..];
-        }
-        lms(&key, rest, msg)
     }
 }
 
@@ -252,7 +129,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
-    let want = rfc::hss(&pk, &sig, &msg);
+    let want = core_fuzz::rfc8554::hss(&pk, &sig, &msg);
     // The same signature and message somewhere inside larger buffers.
     let (sp, mp) = (data.len() % 7, data.len() % 5);
     let mut sb = vec![0x5a; sp];
