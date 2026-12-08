@@ -426,6 +426,7 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | The Pi 5's SD-card log gate | `sdlog.rs` | the command line read as a plain reader reads it; a region arms only on a header with the magic and this run, and then gives only sectors inside itself; the header the core writes is laid out as `pi5/report.sh` reads it |
 | UDP rings | `uring.rs` | with the process honest or writing any indices: a submission is taken only when one is waiting and from the core's own head; a completion never lands in a slot the process has not consumed; every entry address is inside the registered area |
 | Memory system calls | `vmem.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the core's own page map and user-copy checks agree with a model of Linux's semantics on every answer, permission, held page, the break and every byte; a failed call changes nothing |
+| System-call structures and user copies | `abi.rs`, `sys.rs` | each decoder reads exactly its fields and only bytes the process could read; each encoder writes exactly its bytes and only where the process could write; errors are the documented errno; every byte the core touches is one the process may touch that way |
 
 **Found so far** (each fixed in the PR that added the fuzzing):
 
