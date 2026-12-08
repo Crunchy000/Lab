@@ -209,8 +209,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "sdlog"
-path = "fuzz_targets/sdlog.rs"
+name = "ramlog"
+path = "fuzz_targets/ramlog.rs"
 test = false
 doc = false
 bench = false

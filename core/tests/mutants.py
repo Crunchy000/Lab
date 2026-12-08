@@ -724,20 +724,15 @@ MUTANTS = [
      "            if segs.len() >= MAX_SEGS {\n                return Err(Bad::TooMany);\n            }\n", ""),
     ("elf.rs", "program header read past the image",
      "if p64 > n as u64 || n as u64 - p64 < PHENT_MIN as u64 {", "if p64 > n as u64 {"),
-    # ---- sdlog: the only writes the core makes to a Pi 5's SD card
-    ("sdlog.rs", "a region is armed by an earlier run's header",
-     "if read_le64(h, 16) != run {", "if read_le64(h, 16) != run && false {"),
-    ("sdlog.rs", "a region is armed without its marker's last byte",
-     "        let mut i: usize = 0;\n        while i < 16\n            invariant\n                h@.len() >= 24,\n                i <= 16,",
-     "        let mut i: usize = 0;\n        while i < 15\n            invariant\n                h@.len() >= 24,\n                i <= 16,"),
-    ("sdlog.rs", "a sector one past the region",
-     "if self.armed && i < self.count {", "if self.armed && i <= self.count {"),
-    ("sdlog.rs", "a sector of a region that is not armed",
-     "if self.armed && i < self.count {", "if i < self.count {"),
-    ("sdlog.rs", "a region of one sector, no room for a log",
-     "if count < 2 || base > u64::MAX - count {", "if count < 1 || base > u64::MAX - count {"),
-    ("sdlog.rs", "the header the core writes drops the run's low byte",
-     "h.set(16, ((run >> 0u64) & 0xff) as u8);", "h.set(16, 0);"),
+    # ---- ramlog: the layout of the Pi 5's log in RAM
+    ("ramlog.rs", "a log one byte over the room runs past the region",
+     "if len <= ROOM {", "if len <= ROOM + 1 {"),
+    ("ramlog.rs", "the run goes where the exit code belongs",
+     "put64(&mut h, 8, run);", "put64(&mut h, 16, run);"),
+    ("ramlog.rs", "the header's magic misses its last byte",
+     "    while i < 8\n        invariant\n            i <= 8,", "    while i < 7\n        invariant\n            i <= 8,"),
+    ("ramlog.rs", "a 64-bit field loses its top byte",
+     "h[at + 7] = b7;", "h[at + 7] = 0;"),
 ]
 
 def run(verus, src):

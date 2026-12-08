@@ -54,7 +54,6 @@ use std::ops::Range;
 
 mod ena;
 mod nvme;
-pub mod sdhci;
 pub use ena::*;
 pub use nvme::*;
 

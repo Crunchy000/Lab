@@ -16,7 +16,7 @@ lib=/usr/local/lib/lab-pi5
 
 sudo install -d -m 0755 "$lib"
 sudo install -m 0755 "$here/report.sh" "$here/check.sh" "$lib/"
-sudo install -m 0644 "$here/sdlog.py" "$lib/"
+sudo install -m 0644 "$here/ramlog.py" "$lib/"
 sudo install -d -m 0700 /etc/lab-pi5
 echo "$repo" | sudo tee /etc/lab-pi5/repo >/dev/null
 

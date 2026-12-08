@@ -39,7 +39,9 @@ case "$test" in
   threads|shootdown)
     (cd linux/threads && cargo build --release -q)
     prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
-    cmd="threads"; [[ $test == shootdown ]] && cmd="threads shootdown"
+    # shootdown's reader faults by design: restarts=0 ends the run there
+    # (exit 3) instead of restarting it for ever.
+    cmd="threads"; [[ $test == shootdown ]] && cmd="threads shootdown restarts=0"
     ;;
   hello)
     (cd linux/hello && cargo build --release -q)
@@ -52,6 +54,8 @@ case "$test" in
   *) echo "unknown test $test (threads, hello, shootdown)"; exit 1 ;;
 esac
 python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+# pi5_stage copies 0x1f0_0000 bytes up to 0x4600_0000: all there is room for.
+(( $(stat -c %s "$out/stage.img") <= 0x1f00000 )) || { echo "stage.img is over 0x1f00000 bytes, the most the core copies up"; exit 1; }
 cp "$here/tryboot.txt" "$out/tryboot.txt"
 echo "$test" > "$out/test"
 echo "pi5: $out holds kernel8.img, stage.img and tryboot.txt for the $test test; on the Pi: pi5/install.sh $out"

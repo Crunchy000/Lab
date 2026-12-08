@@ -1,0 +1,20 @@
+// The Raspberry Pi 5's Linux keeps its hands off the bare core's RAM log
+// (core/src/ramlog.rs: 1 MiB at 0x47f0_0000), so that the log the core
+// leaves there before its reset is still there when pi5/report.sh reads it.
+// pi5/install.sh builds this into /boot/firmware/overlays/lab-ramlog.dtbo
+// and adds `dtoverlay=lab-ramlog` to config.txt (Linux's boots, not the
+// core's tryboot).
+/dts-v1/;
+/plugin/;
+/ {
+	compatible = "brcm,bcm2712";
+	fragment@0 {
+		target = <&rmem>;
+		__overlay__ {
+			lab_ramlog: lab-ramlog@47f00000 {
+				reg = <0x0 0x47f00000 0x0 0x100000>;
+				no-map;
+			};
+		};
+	};
+};
