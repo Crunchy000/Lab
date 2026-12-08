@@ -62,6 +62,7 @@ sha256sum -c --quiet SHA256SUMS  # every file is intact
 | `out/threads` | a Rust std program: threads, futexes, a mutex, a condvar, barriers and sleeps, busy threads on all four cores | `=== exit 0` |
 | `out/hello` | a std program with its heap, the container filesystem and refused bad pointers | `=== exit 0` |
 | `out/shootdown` | one thread reads a page while another, on a different core, unmaps it; the reader must fault at once | `=== exit 3` (the reader's fault, by design) |
+| `out/resources` | the machine, used whole: the core reports every core it runs, the RAM it was given and plans for processes (on an 8 GB Pi, processes above 4 GiB), and the PCIe devices it reaches (RP1 behind pcie2's root port). Seven processes of 896 MiB each write and read back 800 MiB and time it; one times four threads against one | `=== exit 0` |
 
 ### 2. Optional, once: post each result to GitHub
 
@@ -141,7 +142,9 @@ instance is a separate AMI build.
 
 ```sh
 tar -xzf core-kvm-arm64.tar.gz && cd core-kvm-arm64
-./run.sh all                 # threads, hello and shootdown, direct kernel boot
+./run.sh all                 # threads, hello, shootdown and resources, direct kernel boot
+./run.sh resources           # on 8 GiB: every vCPU, RAM above 4 GiB, a network card and an
+                             # NVMe disk behind PCIe root ports; prints what it found and timed
 ./run.sh --uefi all          # the same through edk2 and the EFI loader (ACPI, no device tree)
 ./run.sh threads             # one test
 KVM_SMP=3 ./run.sh all       # 3 vCPUs: leaves a Pi core for QEMU's own threads

@@ -1393,6 +1393,10 @@ fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
 /// Say every function the core reaches on the PCI host: on bus 0, and
 /// behind each root port (`hw::PciHost::function`, which sets the port up).
 fn describe_pci() {
+    if cfg!(feature = "pi5") {
+        describe_pi5_pcie();
+        return;
+    }
     let Some(host) = hw::pci_host() else { return };
     let mut bus = unsafe { hw::Bus::guest() };
     let mut n = 0usize;
@@ -1419,6 +1423,54 @@ fn describe_pci() {
         }
     }
     println!("ok    resources: PCI {n} device(s) reached (bus 0 and behind root ports)");
+}
+
+/// A Raspberry Pi 5's PCIe (`hw::brcm_scan`): for each controller the
+/// device tree enables, its root port's link and what is behind it.
+fn describe_pi5_pcie() {
+    let mut bus = unsafe { hw::Bus::guest() };
+    let mut n = 0usize;
+    let gen = |l: u16| l & 0xf;
+    let width = |l: u16| (l >> 4) & 0x3f;
+    for (base, node, name) in hw::PI5_PCIE {
+        if !fdt::enabled(dtb(), &[b"axi", node]) {
+            println!("core: pci: {name}: off in the device tree; not touched");
+            continue;
+        }
+        let p = hw::brcm_scan(&mut bus, base);
+        let id = p.port_id;
+        if p.status & 0x30 != 0x30 {
+            println!(
+                "core: pci: {name}: root port {:04x}:{:04x}, link down (status {:#x}); tryboot.txt's pciex4_reset=0 keeps the firmware's link to RP1",
+                id as u16,
+                id >> 16,
+                p.status
+            );
+            continue;
+        }
+        match p.ep {
+            Some(f) => {
+                let (v, d) = (f.id as u16, (f.id >> 16) as u16);
+                println!(
+                    "ok    pci: {name}: root port {:04x}:{:04x}, link up Gen{} x{}; bus {:02x} behind it: {:02x}:00.0 {v:04x}:{d:04x} {} (class {:06x}), its link Gen{} x{}, BARs {:x?}",
+                    id as u16,
+                    id >> 16,
+                    gen(p.port_link),
+                    width(p.port_link),
+                    f.bus,
+                    f.bus,
+                    pci_what(v, d, f.class),
+                    f.class,
+                    gen(f.link),
+                    width(f.link),
+                    f.bars
+                );
+                n = n.saturating_add(1);
+            }
+            None => println!("core: pci: {name}: root port {:04x}:{:04x}, link up, nothing answers behind it", id as u16, id >> 16),
+        }
+    }
+    println!("ok    resources: PCI {n} device(s) reached (behind the BCM2712's root ports)");
 }
 
 /// The MiB tenant `t`'s processes ask for, of `sizes` (units per process).

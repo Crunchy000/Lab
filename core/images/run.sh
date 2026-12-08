@@ -4,7 +4,8 @@
 # any arm64 Linux box) it runs under KVM; anywhere else it falls back to
 # QEMU's emulation, which is slower but runs the same thing.
 #
-#   ./run.sh [--uefi] [TEST ...]     TEST: threads (default), hello, shootdown, all
+#   ./run.sh [--uefi] [TEST ...]     TEST: threads (default), hello, shootdown,
+#                                    resources, all
 #
 #   --uefi        boot through UEFI firmware (edk2): the EFI loader in uefi/
 #                 hands the core the ACPI tables, as on Graviton. Without it,
@@ -16,7 +17,8 @@
 #   GIC=2|3|host        default host under KVM (a Pi 5 has a GICv2), 2 under tcg
 #   QEMU_EFI_FD=FILE    the edk2 firmware for --uefi (apt install qemu-efi-aarch64)
 #   VM_MEM=SIZE         the VM's RAM, default 256M; 1G with --uefi, since edk2
-#                       keeps its runtime memory at the top of RAM
+#                       keeps its runtime memory at the top of RAM; 8G for
+#                       resources (seven processes of 896 MiB)
 #   RESULTS=DIR         where the logs and the summary go, default ./results
 #   TIMEOUT=SECONDS     per test, default 600
 #
@@ -30,7 +32,7 @@ boot=direct
 if [[ ${1:-} == --uefi ]]; then boot=uefi; shift; fi
 tests=("$@")
 (( ${#tests[@]} )) || tests=(threads)
-[[ ${tests[*]} == all ]] && tests=(threads hello shootdown)
+[[ ${tests[*]} == all ]] && tests=(threads hello shootdown resources)
 
 accel="${KVM_ACCEL:-}"
 if [[ -z $accel ]]; then
@@ -65,24 +67,39 @@ if [[ $boot == uefi ]]; then
 fi
 # Through UEFI the core leaves the firmware's memory at the top of RAM
 # alone (the memory map): 1G, as on Graviton, leaves room for every test.
-mem="${VM_MEM:-}"
-[[ -n $mem ]] || { [[ $boot == uefi ]] && mem=1G || mem=256M; }
+mem0="${VM_MEM:-}"
+[[ -n $mem0 ]] || { [[ $boot == uefi ]] && mem0=1G || mem0=256M; }
+mem=$mem0
 
 echo "run.sh: $(cat "$here/COMMIT" 2>/dev/null | head -1)"
-echo "run.sh: $boot boot, $accel, $smp vCPU(s), $mem, gic-version=$gic, $(qemu-system-aarch64 --version | head -1)"
+echo "run.sh: $boot boot, $accel, $smp vCPU(s), $mem0 (resources: ${VM_MEM:-8G}), gic-version=$gic, $(qemu-system-aarch64 --version | head -1)"
 : > "$results/summary"
 fail=0
 for t in "${tests[@]}"; do
   stage="$here/stage/$t.img"
   [[ -f $stage ]] || { echo "run.sh: no test $t (threads, hello, shootdown, all)"; exit 2; }
   log="$results/$boot-$t.log"
+  # resources: the most RAM, and a network card and an NVMe disk each
+  # behind a PCIe root port, as on a Graviton metal instance: the core
+  # lists what it found (pi5/check.sh resources).
+  mem=$mem0
+  devs=()
+  m=virt,highmem-ecam=off,gic-version=$gic
+  if [[ $t == resources ]]; then
+    [[ -n ${VM_MEM:-} ]] || mem=8G
+    disk="$results/resources-disk.raw"
+    truncate -s 64M "$disk"
+    devs=(-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2
+          -netdev user,id=n0 -device virtio-net-pci,romfile=,netdev=n0,bus=rp1
+          -drive "if=none,file=$disk,format=raw,id=d0" -device nvme,drive=d0,serial=lab0,bus=rp2)
+  fi
   start=$(date +%s)
   # qemu (guest/kvm/qemu) turns -cpu into host under KVM (cortex-a76 under
   # tcg), drops semihosting and asks the core to leave by PSCI SYSTEM_OFF
   # after "=== exit N", which it turns back into its exit status.
-  timeout "${TIMEOUT:-600}" "$here/qemu" -M "virt,highmem-ecam=off,gic-version=$gic" -cpu cortex-a76 \
+  timeout "${TIMEOUT:-600}" "$here/qemu" -M "$m" -cpu cortex-a76 \
     -m "$mem" -smp "$smp" -display none -nodefaults -no-reboot -serial "file:$log" "${fw[@]}" \
-    -kernel "$kernel" -device "loader,file=$stage,addr=0x46000000,force-raw=on"
+    -kernel "$kernel" -device "loader,file=$stage,addr=0x46000000,force-raw=on" "${devs[@]}"
   rc=$?
   secs=$(( $(date +%s) - start ))
   [[ $rc == 124 ]] && echo "run.sh: $t timed out after ${TIMEOUT:-600} s" >> "$log"

@@ -185,6 +185,22 @@ pub fn initrd(fdt: &[u8]) -> Option<(u64, u64)> {
     Some((start?, end?))
 }
 
+/// Is the node at `path` (names from the root's child down, at most
+/// `DEPTH`) in the tree and enabled: no `status`, or "okay" ("ok")?
+/// False if there is no such node or the tree is malformed.
+pub fn enabled(fdt: &[u8], path: &[&[u8]]) -> bool {
+    let (mut seen, mut on) = (false, true);
+    let ok = walk(fdt, |p, prop, val| {
+        if p == path {
+            seen = true;
+            if prop == b"status" {
+                on = val.starts_with(b"okay") || val.starts_with(b"ok\0");
+            }
+        }
+    });
+    ok.is_some() && seen && on
+}
+
 /// How many cores the tree lists: the `cpu` and `cpu@...` nodes under
 /// `/cpus` (each has a `device_type` of "cpu"). 0 if none, or the tree
 /// is malformed.

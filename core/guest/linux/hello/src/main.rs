@@ -401,6 +401,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("memprobe") {
         mem_probe();
     }
+    if std::env::args().nth(1).as_deref() == Some("resprobe") {
+        res_probe();
+    }
     if std::env::args().nth(1).as_deref() == Some("crash") {
         crash_probe();
     }
@@ -584,6 +587,102 @@ fn mem_probe() -> ! {
     }
     let r = unsafe { libc::write(1, 0x4c00_0000 as *const _, 16) };
     println!("mem-probe {name}: write from 0x4c000000: {r} errno {:?}", std::io::Error::last_os_error().raw_os_error());
+    std::process::exit(0)
+}
+
+/// `hello resprobe NAME MIB [THREADS]`: how much of the machine this
+/// process can use, and how fast. With THREADS over 1, first the CPU: the
+/// same work on one thread, then on THREADS at once (the speed-up says
+/// how many cores ran them). Then memory: map MIB MiB, write every word
+/// and read it back, timed. Then the disk, if the process has a volume
+/// (`/data`): write 4 MiB, fsync, read it back, timed. Exit.
+fn res_probe() -> ! {
+    let a: Vec<String> = std::env::args().collect();
+    let name = a.get(2).cloned().unwrap_or_default();
+    let mib: usize = a.get(3).and_then(|m| m.parse().ok()).unwrap_or(64);
+    let threads: usize = a.get(4).and_then(|t| t.parse().ok()).unwrap_or(1).clamp(1, 16);
+    // A system call every so often: the core's watchdog wants one every
+    // 3 s of CPU time, and emulated (TCG) runs are slow.
+    fn work(n: u64) -> u64 {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if i % (1 << 22) == 0 {
+                unsafe { libc::sched_yield() };
+            }
+        }
+        x
+    }
+    const OPS: u64 = 40_000_000;
+    if threads > 1 {
+        let t = Instant::now();
+        std::hint::black_box(work(OPS));
+        let one = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let hs: Vec<_> = (0..threads).map(|_| std::thread::spawn(|| std::hint::black_box(work(OPS)))).collect();
+        for h in hs {
+            let _ = h.join();
+        }
+        let all = t.elapsed().as_secs_f64();
+        let speedup = threads as f64 * one / all.max(1e-9);
+        println!("res-probe {name}: cpu {threads} threads did {threads}x the work of one in {all:.2} s (one: {one:.2} s): {speedup:.2}x one thread, {:.0} M ops/s in all", threads as f64 * OPS as f64 / all.max(1e-9) / 1e6);
+    }
+    let len = mib << 20;
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    if p == libc::MAP_FAILED {
+        println!("res-probe {name}: memory: mmap {mib} MiB refused (errno {:?})", std::io::Error::last_os_error().raw_os_error());
+    } else {
+        let s = unsafe { std::slice::from_raw_parts_mut(p as *mut u64, len / 8) };
+        const CHUNK: usize = 8 << 20; // words: 64 MiB, then a system call
+        let t = Instant::now();
+        for (c, part) in s.chunks_mut(CHUNK).enumerate() {
+            for (i, w) in part.iter_mut().enumerate() {
+                *w = (c * CHUNK + i) as u64 ^ 0x5a5a_5a5a;
+            }
+            unsafe { libc::sched_yield() };
+        }
+        let wt = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let mut ok = true;
+        for (c, part) in s.chunks(CHUNK).enumerate() {
+            ok &= part.iter().enumerate().all(|(i, &w)| w == (c * CHUNK + i) as u64 ^ 0x5a5a_5a5a);
+            unsafe { libc::sched_yield() };
+        }
+        let rt = t.elapsed().as_secs_f64();
+        println!(
+            "res-probe {name}: memory {mib} MiB at {:#x}, every word written and read back: {ok}; write {:.0} MiB/s, read {:.0} MiB/s",
+            p as usize,
+            mib as f64 / wt.max(1e-9),
+            mib as f64 / rt.max(1e-9)
+        );
+        unsafe { libc::munmap(p, len) };
+    }
+    if std::path::Path::new("/data").is_dir() {
+        use std::io::{Read, Write};
+        let blob: Vec<u8> = (0..4usize << 20).map(|i| (i * 7 + i / 4096) as u8).collect();
+        let t = Instant::now();
+        let w = std::fs::File::create("/data/res-probe").and_then(|mut f| {
+            f.write_all(&blob)?;
+            f.sync_all()
+        });
+        let wt = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let mut back = Vec::new();
+        let r = std::fs::File::open("/data/res-probe").and_then(|mut f| f.read_to_end(&mut back));
+        let rt = t.elapsed().as_secs_f64();
+        match (w, r) {
+            (Ok(()), Ok(_)) => println!(
+                "res-probe {name}: disk 4 MiB written and synced in {wt:.3} s ({:.1} MiB/s), read back {} in {rt:.3} s",
+                4.0 / wt.max(1e-9),
+                if back == blob { "intact" } else { "WRONG" }
+            ),
+            (w, r) => println!("res-probe {name}: disk: write {w:?}, read {r:?}"),
+        }
+    } else {
+        println!("res-probe {name}: disk: no volume (/data)");
+    }
     std::process::exit(0)
 }
 

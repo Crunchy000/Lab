@@ -78,7 +78,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/try" && tar -xzf "$RUNNER_TEMP/images/core-pi5.tar.gz" -C "$RUNNER_TEMP/try"
           cd "$RUNNER_TEMP/try/core-pi5" && sha256sum -c --quiet SHA256SUMS
-          for t in threads hello shootdown; do
+          for t in threads hello shootdown resources; do
             for f in kernel8.img stage.img tryboot.txt test commit; do test -s "out/$t/$f"; done
           done
           bash -n pi5/install.sh pi5/report.sh pi5/check.sh pi5/setup-reporter.sh

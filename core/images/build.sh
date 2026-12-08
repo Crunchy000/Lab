@@ -23,7 +23,7 @@ out="$(cd "$out" && pwd)"
 commit="${COMMIT:-$(git -C "$core" rev-parse HEAD)}"
 when="$(git -C "$core" show -s --format=%cI "$commit" 2>/dev/null || date -u +%FT%TZ)"
 epoch="$(git -C "$core" show -s --format=%ct "$commit" 2>/dev/null || date +%s)"
-tests=(threads hello shootdown)
+tests=(threads hello shootdown resources)
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 info() { # bundle dir, what
