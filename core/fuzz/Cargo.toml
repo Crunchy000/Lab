@@ -17,6 +17,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # Must match the Verus release in ../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc", "std"] }
+# References for the signature check and the hash (lms, bundle and sha256
+# targets): an independent HSS/LMS (RFC 8554) that also signs, as in
+# ../tools/bundle, and an independent SHA-256.
+hbs-lms = { version = "=0.2.0-alpha.1", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 
 [lib]
 path = "src/lib.rs"
@@ -143,6 +148,13 @@ bench = false
 [[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lms"
+path = "fuzz_targets/lms.rs"
 test = false
 doc = false
 bench = false
