@@ -210,36 +210,22 @@ mod raw {
         crate::machine::raw_write(addr, &alloc::vec![0u8; len])
     }
 
-    // On the host there is no app memory. The unit tests (../unit) bring
-    // one of their own (`crate::machine`), so that the checked functions
-    // above can be run there; no other host build reaches these.
-    #[cfg(all(test, not(any(target_os = "none", target_arch = "wasm32"))))]
+    // On the host there is no app memory: the crate brings a model of its
+    // own (`crate::machine`). The unit tests (../unit) and the host fuzz
+    // targets (../fuzz) run the checked functions above against it; the
+    // host test binary (`main.rs`) never reaches these.
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn read(addr: u64, len: usize) -> Vec<u8> {
         crate::machine::raw_read(addr, len)
     }
 
-    #[cfg(all(test, not(any(target_os = "none", target_arch = "wasm32"))))]
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn write(addr: u64, src: &[u8]) {
         crate::machine::raw_write(addr, src)
     }
 
-    #[cfg(all(test, not(any(target_os = "none", target_arch = "wasm32"))))]
+    #[cfg(not(any(target_os = "none", target_arch = "wasm32")))]
     pub fn zero(addr: u64, len: usize) {
         crate::machine::raw_zero(addr, len)
-    }
-
-    #[cfg(not(any(test, target_os = "none", target_arch = "wasm32")))]
-    pub fn read(_addr: u64, _len: usize) -> Vec<u8> {
-        unreachable!("app memory exists only in the guest")
-    }
-
-    #[cfg(not(any(test, target_os = "none", target_arch = "wasm32")))]
-    pub fn write(_addr: u64, _src: &[u8]) {
-        unreachable!("app memory exists only in the guest")
-    }
-
-    #[cfg(not(any(test, target_os = "none", target_arch = "wasm32")))]
-    pub fn zero(_addr: u64, _len: usize) {
-        unreachable!("app memory exists only in the guest")
     }
 }

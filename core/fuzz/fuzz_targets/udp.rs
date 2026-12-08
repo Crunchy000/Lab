@@ -94,6 +94,26 @@ fuzz_target!(|data: &[u8]| {
             f[14] = 0x45;
         }
         fix(&mut f, mode & 4 == 4);
+        if mode & 16 == 16 && f.len() >= 42 {
+            // One field wrong in a frame otherwise right, checksum fixed after:
+            // each of `parse`'s refusals, not only the first that fails.
+            let total = ((f.len() - 14).min(65535) as u16).to_be_bytes();
+            f[16..18].copy_from_slice(&total);
+            f[20] &= 0x80;
+            f[21] = 0;
+            match mode >> 5 {
+                0 => f[16] ^= 0x80,                                      // total length
+                1 => f[20] |= 0x20,                                      // more fragments
+                2 => f[23] = 6,                                          // not UDP
+                3 => f[33] ^= 1,                                         // not for us
+                5 => {}                                                  // (below)
+                _ => f[14] = 0x46,                                       // options
+            }
+            fix(&mut f, false);
+            if mode >> 5 == 5 {
+                f[25] ^= 1; // the IP header checksum
+            }
+        }
     }
     let got = udp::parse(&f, OUR);
     let want = reference(&f, OUR);
@@ -113,12 +133,28 @@ fuzz_target!(|data: &[u8]| {
         let mut j = Input(data);
         let (sp, dp) = (j.u16(), j.u16());
         let payload = &data[data.len().min(4)..];
-        let payload = &payload[..payload.len().min(udp::MAX_UDP_PAYLOAD)];
+        let mut payload = payload[..payload.len().min(udp::MAX_UDP_PAYLOAD)].to_vec();
+        let n = payload.len();
+        if mode & 16 == 16 && n >= 2 && n % 2 == 0 {
+            // Choose the last word so the UDP checksum computes to 0, which
+            // RFC 768 says to send as 0xffff (0 means "no checksum").
+            let mut p = vec![10, 0, 2, 2, OUR[0], OUR[1], OUR[2], OUR[3], 0, 17];
+            p.extend_from_slice(&((8 + n) as u16).to_be_bytes());
+            p.extend_from_slice(&sp.to_be_bytes());
+            p.extend_from_slice(&dp.to_be_bytes());
+            p.extend_from_slice(&((8 + n) as u16).to_be_bytes());
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&payload[..n - 2]);
+            let w = !csum(0, &p);
+            payload[n - 2..].copy_from_slice(&w.to_be_bytes());
+        }
+        let payload = &payload[..];
         let v = udp::build([1, 2, 3, 4, 5, 6], [2, 2, 2, 2, 2, 2], [10, 0, 2, 2], OUR, sp, dp, payload);
         assert_eq!(v.len(), 42 + payload.len());
         let r = reference(&v, OUR).expect("a built frame is refused by the reference");
         let d = udp::parse(&v, OUR).expect("a built frame is refused by udp::parse");
         assert_eq!((d.src_port, d.dst_port, &v[d.off..d.off + d.len]), (sp, dp, payload));
         assert_eq!((r.2, r.3), (d.off, d.len));
+        assert_ne!(be16(&v, 40), 0, "a built datagram says it has no checksum");
     }
 });

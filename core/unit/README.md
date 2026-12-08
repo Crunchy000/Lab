@@ -199,17 +199,17 @@ work still to do.
 
 | Module | It decides | Host fuzz target | Unit tests |
 |---|---|---|---|
-| `policy.rs` | byte and entry budgets, the TCP port table, outgoing allow-lists, path normalisation, which secrets a tenant sees | `paths`, `tables` | yes |
-| `slots.rs` | handle tables | `tables` | yes |
+| `policy.rs` | byte and entry budgets, the TCP port table, outgoing allow-lists, path normalisation, which secrets a tenant sees | `policy`, `paths`, `tables` | yes |
+| `slots.rs` | handle tables | `slots`, `tables` | yes |
 | `tasks.rs` | task ids (slot and generation), never reused | none | yes |
 | `files.rs` | the overlay store and its limits | `files` | yes |
-| `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `files`, heap pieces only | yes |
+| `pages.rs` (trusted) | a file's bytes in 4 KiB pieces, on the heap or in the process's own memory (scratch disk) | `pages` (heap and scratch pieces), `files` | yes |
 | `netown.rs` | who owns a socket, UDP ports, which `netd` serves whom and what it may send | none | yes |
-| `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `tables` | yes |
+| `threads.rs` | which thread runs on which core under which page tables, futex wake and requeue | `threads`, `tables` | yes |
 | `chunks.rs` | who owns each 2 MiB of memory; wiped before it changes hands | none | yes |
 | `heap.rs` | each container's reserve of core heap | none | yes |
 | `envelope.rs` | who may load a program into whom, who may read whose logs | none | yes |
-| `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `page_map` (level 3 only) | yes |
+| `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `mmu` (all three levels, walked), `page_map` | yes |
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | none | yes |
 | `elf.rs` | which program images load | none | yes |
 | `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | none (the system-call fuzzer, in QEMU) | yes |

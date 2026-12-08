@@ -87,12 +87,20 @@ fuzz_target!(|data: &[u8]| {
             let c = !csum(0, &f[34..t]);
             f[36..38].copy_from_slice(&c.to_be_bytes());
         }
+        if f.len() % 2 == 1 {
+            f[33] ^= 1; // right in every way but not for us
+        }
         fix_ip(&mut f);
     }
     if mode & 128 == 128 && f.len() >= 42 {
         // ARP
         f[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1 + (mode & 1)]);
         f[38..42].copy_from_slice(&OUR);
+        if f.len() % 2 == 1 {
+            // One field of the ARP header wrong (its first byte picks which).
+            let k = [12, 15, 17, 18, 19, 21, 38, 41][f[0] as usize % 8];
+            f[k] ^= 1 + (f[1] & 0x80);
+        }
     }
 
     let r = ref_ip(&f);

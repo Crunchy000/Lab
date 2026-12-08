@@ -91,6 +91,48 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "threads"
+path = "fuzz_targets/threads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mmu"
+path = "fuzz_targets/mmu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slots"
+path = "fuzz_targets/slots.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pages"
+path = "fuzz_targets/pages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vdev"
+path = "fuzz_targets/vdev.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 # ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
 # (guest/Cargo.toml); this crate never sets it.
