@@ -3376,6 +3376,20 @@ pub fn gic_info() -> Option<GicInfo> {
 }
 pub const PI5_GIC: GicInfo = GicInfo { v3: false, dist: 0x3fff_9000, cpu: 0x3fff_a000, cpu_len: 0x2000, its: None };
 
+/// What described the machine at boot, for the console.
+#[cfg(target_os = "none")]
+pub fn firmware() -> &'static str {
+    // SAFETY: as for `platform::pci_host`.
+    let b: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
+    if Acpi::from_blob(b).is_some() {
+        "ACPI tables (booted through UEFI)"
+    } else if be32(b, 0) == Some(0xd00d_feed) {
+        "a device tree"
+    } else {
+        "nothing (no device tree or ACPI tables at 0x4000_0000)"
+    }
+}
+
 /// The machine's PCI host (see `PciHost`), as the transports find it.
 pub fn pci_host() -> Option<PciHost> {
     platform::pci_host()

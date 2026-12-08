@@ -355,6 +355,25 @@ jobs:
       - name: The guest tests on a GICv3
         run: guest/gic3.sh
 
+  uefi:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The core booted through UEFI firmware (QEMU's edk2) with a GICv3, as
+    # on AWS Graviton: the EFI loader (core/uefi) hands it the ACPI tables,
+    # and the core finds its GIC, ITS and PCI host there, with no device
+    # tree; the tokio server on four cores, at EL1 and at EL2.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and its UEFI firmware
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64
+      - name: The guest tests booted through UEFI
+        run: guest/uefi.sh
+
   el2:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

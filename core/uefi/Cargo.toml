@@ -1,0 +1,19 @@
+[package]
+name = "core-uefi"
+version = "0.1.0"
+edition = "2021"
+description = "Boots the core from UEFI firmware: an EFI application that hands it the ACPI tables and starts it as a direct boot would"
+
+[[bin]]
+name = "core-uefi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+
+[profile.dev]
+panic = "abort"

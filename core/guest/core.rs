@@ -642,6 +642,7 @@ static TICK_DUE: [core::sync::atomic::AtomicU64; arch::MAX_CORES] =
 fn watchdog_init() {
     gic::init();
     println!("ok    interrupts: {}", gic::describe());
+    println!("ok    firmware: {}", hw::firmware());
     gic_cpu_init();
 }
 
