@@ -10,6 +10,7 @@ export function makeConsole(termEl, onKey) {
       theme: { background: "#0c0d0e", cursor: "#ff4f00", yellow: "#ff8a4c" },
     });
     t.open(termEl);
+    t.write("\x1b[?45h"); // reverse wraparound: \b moves back across a wrapped row (line editing)
     t.onData((s) => onKey(s));
     t.focus();
     const fit = () => {

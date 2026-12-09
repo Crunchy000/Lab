@@ -115,7 +115,7 @@ async function browse(url) {
 }
 
 const termEl = document.getElementById("term");
-let line = "", ready = false;
+let line = "", cpos = 0, ready = false;
 const hist = [];
 let hpos = 0, sh, saved = null, busy = false;
 const con = makeConsole(termEl, key);
@@ -173,27 +173,49 @@ async function runLine(l) {
   prompt();
 }
 
+// The line being typed, edited in place: `cpos` is the cursor's index in it.
+// The terminal cursor moves back with \b (reverse wraparound is on, so this
+// crosses wrapped rows), and everything after an edit is redrawn.
+function redraw(from) { // cursor is at `from`: rewrite from there, clear the rest, back to cpos
+  con.write(line.slice(from) + "\x1b[J" + "\b".repeat(line.length - cpos));
+}
+function setLine(l) {
+  con.write("\b".repeat(cpos));
+  line = l; cpos = l.length;
+  redraw(0);
+}
+
 function key(s) {
   if (!ready || busy) return;
-  if (s === "\x1b[A" || s === "\x1b[B") {
-    hpos = Math.max(0, Math.min(hist.length, hpos + (s === "\x1b[A" ? -1 : 1)));
-    con.write("\b \b".repeat(line.length));
-    line = hist[hpos] ?? "";
-    con.write(line);
-    return;
-  }
-  for (const c of s) {
-    if (c === "\r") {
-      con.write("\r\n");
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\x1b") {
+      // A key's escape sequence (CSI or SS3): act on the ones we know, swallow the rest.
+      const m = /^\x1b(?:\[([0-9;]*)([~A-Za-z])|O([A-Za-z]))/.exec(s.slice(i));
+      if (!m) continue;
+      i += m[0].length - 1;
+      const k = m[3] ?? (m[2] === "~" ? { "1": "H", "7": "H", "4": "F", "8": "F", "3": "DEL" }[m[1]] : m[2]);
+      if (k === "A" || k === "B") {
+        hpos = Math.max(0, Math.min(hist.length, hpos + (k === "A" ? -1 : 1)));
+        setLine(hist[hpos] ?? "");
+      } else if (k === "D") { if (cpos > 0) { cpos--; con.write("\b"); } }
+      else if (k === "C") { if (cpos < line.length) con.write(line[cpos++]); }
+      else if (k === "H") { con.write("\b".repeat(cpos)); cpos = 0; }
+      else if (k === "F") { con.write(line.slice(cpos)); cpos = line.length; }
+      else if (k === "DEL") { if (cpos < line.length) { line = line.slice(0, cpos) + line.slice(cpos + 1); redraw(cpos); } }
+    } else if (c === "\r") {
+      con.write(line.slice(cpos) + "\r\n");
       if (line.trim()) hist.push(line);
       hpos = hist.length;
-      const l = line; line = "";
+      const l = line; line = ""; cpos = 0;
       busy = true;
       runLine(l);
     } else if (c === "\x7f" || c === "\b") {
-      if (line) { line = line.slice(0, -1); con.write("\b \b"); }
-    } else if (c === "\x03") { line = ""; con.write("^C\r\n"); prompt(); }
-    else if (c >= " ") { line += c; con.write(c); }
+      if (cpos > 0) { line = line.slice(0, cpos - 1) + line.slice(cpos); cpos--; con.write("\b"); redraw(cpos); }
+    } else if (c === "\x01") { con.write("\b".repeat(cpos)); cpos = 0; } // Ctrl-A
+    else if (c === "\x05") { con.write(line.slice(cpos)); cpos = line.length; } // Ctrl-E
+    else if (c === "\x03") { con.write(line.slice(cpos) + "^C\r\n"); line = ""; cpos = 0; prompt(); }
+    else if (c >= " ") { line = line.slice(0, cpos) + c + line.slice(cpos); cpos++; redraw(cpos - 1); }
   }
 }
 
@@ -201,8 +223,7 @@ function key(s) {
 function typeCmd(cmd, focus = true) {
   if (!ready || busy) return;
   if (cur.bottom !== "terminal") showTab("terminal", false, false);
-  con.write("\b \b".repeat(line.length));
-  line = cmd; con.write(cmd); key("\r");
+  setLine(cmd); key("\r");
   if (focus) con.focus();
 }
 
