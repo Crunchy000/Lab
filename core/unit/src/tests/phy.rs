@@ -250,6 +250,27 @@ fn sending_stops_when_no_buffer_is_free_and_resumes_as_buffers_come_back() {
     device::clean();
 }
 
+/// With every buffer in flight, `send_frame` waits for the device to give
+/// one back (up to `TX_WAIT_US`) instead of dropping the frame: a frame
+/// dropped here is a TCP segment its sender resends only after its
+/// retransmission timeout (a second, for netd's smoltcp). With a device
+/// that finishes some sends only later, a burst of twice the buffers all
+/// goes out, each frame once and in order.
+#[test]
+fn a_burst_longer_than_the_buffers_waits_for_them_instead_of_dropping() {
+    let mut n = nic(When::Notified, Finish::Mixed(7));
+    let room = n.tx_room();
+    for i in 0..2 * room {
+        assert!(n.send_frame(&frame(60, i as u64)), "frame {i} of {}", 2 * room);
+    }
+    let got = sent();
+    assert_eq!(got.len(), 2 * room);
+    for (i, f) in got.iter().enumerate() {
+        assert_eq!(f, &frame(60, i as u64), "frame {i}");
+    }
+    device::clean();
+}
+
 /// A transmit queue the device lies about stops sending (every later frame
 /// is refused, nothing sent) and nothing else: frames still come in.
 #[test]

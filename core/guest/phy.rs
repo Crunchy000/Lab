@@ -18,7 +18,16 @@ use crate::hw::{Bus, DmaAlloc, DmaBuf, EnaRegs, Transport};
 use crate::net::{self, NetDev, Rx, FRAME_MAX, NET_HDR, NET_QSIZE, RX_MIN};
 
 const BUF_LEN: u32 = 1536;
-const TX_BUFS: usize = 32;
+/// Transmit buffers: one per entry of the transmit queue, so a burst the
+/// size of the queue never finds them all in flight.
+const TX_BUFS: usize = NET_QSIZE as usize;
+/// How long `send_frame` waits for the card to give a transmit buffer back
+/// when every one is in flight. A frame refused here is lost, and a TCP
+/// segment lost here costs its sender a retransmission timeout: smoltcp's
+/// (netd's) is at least a second. The card returns buffers within
+/// microseconds (vhost-net on another core, or QEMU's I/O thread), so a
+/// short wait almost always gets one.
+const TX_WAIT_US: u64 = 2_000;
 /// Entries in each of an ENA's rings, and the receive buffers kept posted.
 const ENA_RING: u16 = 256;
 const ENA_RX_BUFS: usize = 128;
@@ -29,6 +38,8 @@ pub struct Stats {
     pub tx_frames: u64,
     /// Used-ring entries the verified queue refused (bad id, bad length...).
     pub device_faults: u64,
+    /// Frames dropped because no transmit buffer came back in time.
+    pub tx_dropped: u64,
 }
 
 /// The card under the frame interface.
@@ -217,7 +228,23 @@ impl VirtioNet {
         if frame.is_empty() || frame.len() > FRAME_MAX as usize {
             return false;
         }
-        let Some(mut buf) = self.tx_free.pop() else { return false };
+        let mut buf = match self.tx_free.pop() {
+            Some(b) => b,
+            None => {
+                let t0 = crate::arch::now_us();
+                loop {
+                    core::hint::spin_loop();
+                    self.reclaim_tx();
+                    if let Some(b) = self.tx_free.pop() {
+                        break b;
+                    }
+                    if crate::arch::now_us().saturating_sub(t0) > TX_WAIT_US {
+                        self.stats.tx_dropped = self.stats.tx_dropped.wrapping_add(1);
+                        return false;
+                    }
+                }
+            }
+        };
         // `write_at`'s precondition, checked rather than assumed: the frame
         // fits after the header (every buffer here is BUF_LEN >= RX_MIN).
         let hdr = self.hdr();
