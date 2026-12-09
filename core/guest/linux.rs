@@ -115,10 +115,10 @@ impl Proc {
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind; `outs` the only destinations it may connect to (none if
     /// unset); `conns` its cap on open connections, if not the default.
-    pub fn new(image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
+    pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
         crate::netstack::mark_netd(owner, is_netd);
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
+        Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -188,9 +188,9 @@ impl Proc {
     /// retried as a call can, so if the device does not answer within
     /// `START_WAIT_US` the bytes come from the seeded generator, and the core
     /// says so. `getrandom` never does that (below).
-    fn start_random(&mut self) -> [u8; 16] {
+    fn start_random(&mut self, held: crate::Held) -> [u8; 16] {
         let mut b = [0u8; 16];
-        match crate::entropy::fill(&mut b, crate::entropy::START_WAIT_US) {
+        match crate::entropy_locked(held, &mut b, crate::entropy::START_WAIT_US) {
             crate::entropy::Fill::Done => return b,
             crate::entropy::Fill::NoDevice => {} // said once, at boot
             crate::entropy::Fill::NotYet | crate::entropy::Fill::Failed => crate::println!(
@@ -226,13 +226,13 @@ impl Proc {
     /// `None` if it does not fit in the stack (the arguments are at most 4
     /// KiB of staged text and the environment at most `ENV_MAX`, so it
     /// always fits in the 1 MiB stack).
-    pub fn initial_stack(&mut self, phdr: u64, phent: u64, phnum: u64, entry: u64, vdso: Option<u64>) -> Option<u64> {
+    pub fn initial_stack(&mut self, held: crate::Held, phdr: u64, phent: u64, phnum: u64, entry: u64, vdso: Option<u64>) -> Option<u64> {
         let mut top = STACK_TOP;
         let put = |bytes: &[u8], top: &mut u64| -> Option<u64> {
             *top = top.checked_sub(bytes.len() as u64).filter(|&t| t >= STACK_BOTTOM)?;
             sys::write_user(crate::cur_pm(), *top, bytes.len() as u64, bytes).then_some(*top)
         };
-        let random = self.start_random();
+        let random = self.start_random(held);
         let at_random = put(&random, &mut top)?;
         let mut argv: Vec<u64> = Vec::new();
         for a in self.args.iter().rev() {
@@ -301,7 +301,25 @@ impl Proc {
         if self.rand_retry > arch::now_us() { d.min(self.rand_retry) } else { d }
     }
 
-    pub fn syscall(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> Out {
+    /// Call `n` of this process, on its own core. `big` is the lock, taken
+    /// only by the calls that reach the network, the logs, the entropy
+    /// device or a volume; the rest touch nothing but this process.
+    pub fn syscall(&mut self, big: &mut crate::Big, n: u64, a: [u64; 6]) -> Out {
+        // The calls that reach the network stack (a descriptor call only
+        // for a socket), and those that reach the logs (stdout, stderr), the
+        // entropy device (getrandom) or the volume (the syncs).
+        let on_net = match n {
+            63 | 64 | 65 | 66 | 57 => self.fds.on_net(a[0] as i64),
+            198 | 200 | 201 | 202 | 242 | 204 | 205 | 0x1000 | 0x1001 | 0x1101 | 203 | 206 | 207 | 209 | 210 | 211 | 212 | 22 => true,
+            _ => false,
+        };
+        let held = match n {
+            64 | 66 if a[0] <= 2 => big.held(),
+            278 | 81 | 82 | 83 | 267 => big.held(),
+            _ => None,
+        };
+        let mut none: Option<NetStack> = None;
+        let net: &mut Option<NetStack> = if on_net { big.net() } else { &mut none };
         let r: i64 = match n {
             // ---------------------------------------------------- process --
             // exit, exit_group, clone, futex, gettid, getpid, set_tid_address,
@@ -319,9 +337,15 @@ impl Proc {
             233 => self.mm.madvise(&mut Cur, a[0], a[1], a[2]),
             // ----------------------------------------------------- stdio ---
             64 if a[0] > 2 => self.fds.write(net, a[0] as i64, a[1], a[2], false),
-            64 => self.write(a[0], a[1], a[2]),
+            64 => match held {
+                Some(h) => self.write(h, a[0], a[1], a[2]),
+                None => -EIO,
+            },
             66 if a[0] > 2 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, true),
-            66 => self.writev(a[0], a[1], a[2]),
+            66 => match held {
+                Some(h) => self.writev(h, a[0], a[1], a[2]),
+                None => -EIO,
+            },
             63 => if a[0] == 0 { 0 } else { self.fds.read(net, a[0] as i64, a[1], a[2], false) }, // stdin is at EOF
             65 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, false),
             57 => self.fds.close(net, a[0] as i64),
@@ -376,7 +400,10 @@ impl Proc {
             34 => self.fds.mkdirat(a[1]),
             46 => self.fds.ftruncate(a[0] as i64, a[1]),
             // fsync, fdatasync, sync, syncfs: /data to the process's volume, if any
-            81 | 82 | 83 | 267 => self.fds.sync(),
+            81 | 82 | 83 | 267 => match held {
+                Some(h) => self.fds.sync(h),
+                None => -EIO,
+            },
             38 => self.fds.renameat(a[1], a[3], 0),
             276 => self.fds.renameat(a[1], a[3], a[4]),
             17 => self.fds.getcwd(a[0], a[1]),
@@ -389,7 +416,10 @@ impl Proc {
             113 => self.clock_gettime(a[0], a[1]),
             169 => self.gettimeofday(a[0]),
             // ------------------------------------------------------ random --
-            278 => self.getrandom(a[0], a[1], a[2]),
+            278 => match held {
+                Some(h) => self.getrandom(h, a[0], a[1], a[2]),
+                None => -EIO,
+            },
             // ------------------------------------------------------ misc ----
             134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
             167 => 0,             // prctl
@@ -410,7 +440,7 @@ impl Proc {
 
     // ------------------------------------------------------------- stdio ---
 
-    fn write(&mut self, fd: u64, buf: u64, len: u64) -> i64 {
+    fn write(&mut self, held: crate::Held, fd: u64, buf: u64, len: u64) -> i64 {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
@@ -423,14 +453,14 @@ impl Proc {
         match sys::read_user(crate::cur_pm(), buf, len) {
             Some(b) => {
                 crate::rt::console(|| b.iter().copied().for_each(arch::putc));
-                crate::proc_log(self.fds.owner() as usize, &b);
+                crate::log_locked(held, self.fds.owner() as usize, &b);
                 b.len() as i64
             }
             None => -EFAULT,
         }
     }
 
-    fn writev(&mut self, fd: u64, iov: u64, cnt: u64) -> i64 {
+    fn writev(&mut self, held: crate::Held, fd: u64, iov: u64, cnt: u64) -> i64 {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
@@ -440,7 +470,7 @@ impl Proc {
         };
         let mut total = 0i64;
         for (base, len) in v {
-            let r = self.write(fd, base, len);
+            let r = self.write(held, fd, base, len);
             if r < 0 {
                 return if total > 0 { total } else { r };
             }
@@ -499,7 +529,7 @@ impl Proc {
     /// generator's instead. On a machine with no entropy device at all,
     /// every caller does, and the core says so (at boot, and once per run of
     /// each process that asks).
-    fn getrandom(&mut self, buf: u64, len: u64, flags: u64) -> i64 {
+    fn getrandom(&mut self, held: crate::Held, buf: u64, len: u64, flags: u64) -> i64 {
         const GRND_NONBLOCK: u64 = 1;
         const GRND_INSECURE: u64 = 4;
         let len = len.min(crate::entropy::MAX_FILL as u64);
@@ -507,7 +537,7 @@ impl Proc {
             return -EFAULT;
         }
         let mut v = alloc::vec![0u8; len as usize];
-        match crate::entropy::fill(&mut v, crate::entropy::CALL_WAIT_US) {
+        match crate::entropy_locked(held, &mut v, crate::entropy::CALL_WAIT_US) {
             crate::entropy::Fill::Done => {}
             crate::entropy::Fill::NoDevice => {
                 self.weak(&mut v);

@@ -1705,14 +1705,14 @@ const _: () = assert!(
         && linux::STACK_TOP <= elf::APP_END
 );
 
-fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
+fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     if vm::is_vm(k) {
         // Its whole window is its RAM, open read-write (`open_window`).
         let pm = pm_of(k)?;
         let ram = pm.n_pages().saturating_mul(4096);
         let c = vm::load(k, im.img, mmu::APP_START, &pm.pbs, ram)?;
         let (args, ports, outs, conns) = cmdline(k);
-        let proc = linux::Proc::new(mmu::APP_START, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+        let proc = linux::Proc::new(held, mmu::APP_START, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
         return Some((c, proc));
     }
     // The window is open read-write here (`open_window`): place the segments.
@@ -1766,7 +1766,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+    let mut proc = linux::Proc::new(held, im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
     for path in cmd_words(k, "env=") {
         // The names only, never the values: they may be secrets.
         match proc.load_env(&path) {
@@ -1774,7 +1774,7 @@ fn load_app(k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
             Err(why) => println!("core: process {k}: environment file {path} not loaded: {why}"),
         }
     }
-    let sp = proc.initial_stack(im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
+    let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
     Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
 }
 
@@ -2061,7 +2061,15 @@ fn tid(i: usize) -> u64 {
 struct Process {
     /// Its staged image, checked at boot.
     image: Image,
-    proc: linux::Proc,
+    /// A TCP server (`netd` as its first argument): fixed for the slot,
+    /// since its command line is.
+    is_netd: bool,
+    /// The processes it serves, if it is a TCP server (`netd_serves`).
+    serves: Vec<u8>,
+    /// The ports its record allows it (`linux::Proc::allowed_ports`), kept
+    /// here for other cores (a lambda pool's leader listens for the whole
+    /// pool): the record itself is its own core's (`PROCS`).
+    ports: Option<Vec<u16>>,
     restarts: u64,
     last_fault: String,
     /// getpid: the tid of its first thread.
@@ -2174,6 +2182,77 @@ impl Drop for Shared {
             lockstats_held(self.1);
         }
     }
+}
+
+/// Proof that this core holds `BKL`, for what the lock guards outside
+/// `Core`: the logs (`LOGS`), the entropy device and the volumes. The system
+/// call glue takes it to touch them (`log_locked`, `entropy_locked`,
+/// `crate::vol` through `sock.rs`). Made from a guard (`Core::held`,
+/// `Big::held`), or at boot.
+#[derive(Clone, Copy)]
+pub struct Held(());
+
+impl Held {
+    /// # Safety
+    /// Only while this core holds `BKL`, or at boot before any other core runs.
+    pub unsafe fn assume() -> Held {
+        Held(())
+    }
+}
+
+impl Core {
+    fn held(&self) -> Held {
+        // SAFETY: `&self` is reached only through the guard (or at boot).
+        unsafe { Held::assume() }
+    }
+}
+
+/// `BKL` for one system call, taken only if the call needs it: a call that
+/// touches nothing but its own process (its record in `PROCS`, its memory,
+/// its threads) runs with no lock; one that reaches the network, the logs,
+/// the entropy device or a volume takes the lock the first time it does
+/// (`net`, `held`) and holds it to the end of the call.
+pub struct Big {
+    g: Option<Shared>,
+}
+
+impl Big {
+    fn new() -> Big {
+        Big { g: None }
+    }
+
+    /// The lock, taken now if not yet (as everywhere in `run`, a core
+    /// that cannot take it stops: `BKL` is set at boot, so it always can).
+    fn take(&mut self) -> &mut Shared {
+        if self.g.is_none() {
+            let Some(g) = shared() else { halt() };
+            self.g = Some(g);
+        }
+        match self.g.as_mut() {
+            Some(g) => g,
+            None => halt(),
+        }
+    }
+
+    /// The network stack (taking the lock).
+    pub fn net(&mut self) -> &mut Option<netstack::NetStack> {
+        &mut self.take().net
+    }
+
+    /// Proof of the lock (taking it).
+    pub fn held(&mut self) -> Option<Held> {
+        Some(self.take().held())
+    }
+}
+
+/// Append to process `k`'s log, from a system call: under the lock.
+pub fn log_locked(_: Held, k: usize, b: &[u8]) {
+    proc_log(k, b);
+}
+
+/// The entropy device, from a system call or a start: under the lock.
+pub fn entropy_locked(_: Held, buf: &mut [u8], wait_us: u64) -> entropy::Fill {
+    entropy::fill(buf, wait_us)
 }
 
 fn shared() -> Option<Shared> {
@@ -2307,6 +2386,43 @@ struct Fixed {
 }
 
 static FIXED: percore::BootOnce<Fixed> = percore::BootOnce::new();
+
+/// Each process's record (`linux::Proc`: its descriptors, sockets, files,
+/// memory map and arguments), reached only by its own core, with no lock:
+/// its system calls run there and nowhere else (`threads.rs`, `pinned`),
+/// and so does its lifecycle (restarts, reloads, a new program), which is
+/// done by its own core (`CHORES`). Core 0 fills them in at boot.
+/// Each process's pid (the tid of its first thread), for getpid with no lock.
+static PIDS: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+
+static PROCS: percore::PerProc<linux::Proc, MAX_PROCS> = percore::PerProc::new();
+
+/// Process `k`'s record, on its own core. `None`, said as a failure, on
+/// any other core or while it is already in use on this one: never two
+/// cores, or two `&mut`, on one record.
+fn proc_mut(k: usize) -> Option<percore::LocalGuard<'static, linux::Proc>> {
+    let g = PROCS.mine(k, proc_home(k));
+    if g.is_none() {
+        println!("FAIL  core: process {k}'s record was asked for on core {}, its core is {} (or it is in use)", arch::core_id(), proc_home(k));
+    }
+    g
+}
+
+/// Give process `k` a new record; the ports it allows (`Process::ports`).
+fn set_proc(k: usize, p: linux::Proc) -> Option<Vec<u16>> {
+    let ports = p.allowed_ports().map(<[u16]>::to_vec);
+    if let Some(mut g) = proc_mut(k) {
+        *g = p;
+    }
+    ports
+}
+
+/// Process `k` is gone: its sockets and files go back.
+fn teardown(net: &mut Option<netstack::NetStack>, k: usize) {
+    if let Some(mut g) = proc_mut(k) {
+        g.teardown(net);
+    }
+}
 
 /// Process `k`'s core.
 fn proc_home(k: usize) -> usize {
@@ -2668,10 +2784,10 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
 impl Core {
     /// "app" with one process, "app[k]" with several.
     fn tag(&self, k: usize) -> String {
-        if self.procs.get(k).is_some_and(|p| p.proc.is_netd) {
+        if self.procs.get(k).is_some_and(|p| p.is_netd) {
             return String::from("netd");
         }
-        let mut apps = self.procs.iter().filter(|p| !p.proc.is_netd);
+        let mut apps = self.procs.iter().filter(|p| !p.is_netd);
         if apps.next().is_some() && apps.next().is_none() { String::from("app") } else { format!("app[{k}]") }
     }
 
@@ -2761,12 +2877,11 @@ impl Core {
             End::Exit(0) => {
                 let tag = self.tag(k);
                 self.chunks.release_owner(k as u8);
-                let Core { net, procs, .. } = self;
-                let Some(p) = procs.get_mut(k) else { return };
+                let Some(p) = self.procs.get_mut(k) else { return };
                 p.done = true;
                 let r = p.restarts;
-                p.proc.teardown(net);
-                if self.procs.iter().all(|p| p.done || p.proc.is_netd) {
+                teardown(&mut self.net, k);
+                if self.procs.iter().all(|p| p.done || p.is_netd) {
                     let (i, o) = self.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
                     println!(
                         "core: heap: the most one call allocated was {} KiB (reserve segment {} KiB)",
@@ -2812,6 +2927,9 @@ impl Core {
         };
         if let Some(p) = self.procs.get_mut(k) {
             p.pid = tid(i);
+            if let Some(x) = PIDS.get(k) {
+                x.store(tid(i), Ordering::Relaxed);
+            }
             p.run_start = arch::now_us().max(1);
         }
         true
@@ -2885,9 +3003,9 @@ impl Core {
         p.last_fault = String::from(why.as_str());
         rt::op_end(prev);
         drop(why);
-        p.proc.teardown(&mut self.net);
+        teardown(&mut self.net, k);
         // Its files, sockets and tables go back to the heap now.
-        p.proc = linux::Proc::stopped(k as u8);
+        p.ports = set_proc(k, linux::Proc::stopped(k as u8));
         new_run(k);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
@@ -2921,8 +3039,8 @@ impl Core {
     fn recycle(&mut self, k: usize) {
         let Some(p) = self.procs.get_mut(k) else { return };
         p.served = p.served.saturating_add(1);
-        p.proc.teardown(&mut self.net);
-        p.proc = linux::Proc::stopped(k as u8);
+        teardown(&mut self.net, k);
+        p.ports = set_proc(k, linux::Proc::stopped(k as u8));
         new_run(k);
         self.chunks.release_owner(k as u8);
         self.reload(k);
@@ -2949,7 +3067,7 @@ impl Core {
                 continue;
             }
             let Some(lead) = self.pool_leader(k) else { continue };
-            let allowed = self.procs.get(lead).and_then(|q| q.proc.allowed_ports().map(|a| a.to_vec()));
+            let allowed = self.procs.get(lead).and_then(|q| q.ports.clone());
             let Some(n) = self.net.as_mut() else { return };
             if !n.lambda_listen(lead as u8, port, allowed.as_deref()) {
                 continue;
@@ -2959,15 +3077,14 @@ impl Core {
                 n.discard_for(h, lead as u8);
                 continue;
             }
-            let Some(p) = self.procs.get_mut(k) else { continue };
-            if p.proc.adopt_stream(h) != 3 {
+            if proc_mut(k).map_or(-1, |mut pr| pr.adopt_stream(h)) != 3 {
                 // Never in a fresh process; drop the connection rather than misnumber it.
                 if let Some(n) = self.net.as_mut() {
                     n.discard_for(h, k as u8);
                 }
                 continue;
             }
-            let Some(c) = p.held.take() else { continue };
+            let Some(c) = self.procs.get_mut(k).and_then(|p| p.held.take()) else { continue };
             if !self.first_thread(k, c) {
                 println!("FAIL  core: lambda process {k} has no free thread slot");
             }
@@ -3066,6 +3183,7 @@ impl Core {
     /// by the scheduler), so every run starts with a whole segment.
     fn reload(&mut self, k: usize) {
         let tag = self.tag(k);
+        let held = self.held();
         let Some(p) = self.procs.get_mut(k) else { return };
         if !rt::reserve_clear(k) {
             if !p.heap_wait {
@@ -3096,7 +3214,7 @@ impl Core {
         let loaded = if activate(k) {
             open_window(k);
             if claimed {
-                let l = load_app(k, &p.image);
+                let l = load_app(held, k, &p.image);
                 if l.is_none() {
                     why = "loading its image failed";
                 }
@@ -3120,13 +3238,13 @@ impl Core {
         let started = match loaded {
             Some((c, proc)) if p.lambda.is_some() => {
                 // A lambda waits for its next connection.
-                p.proc = proc;
+                p.ports = set_proc(k, proc);
                 new_run(k);
                 p.held = Some(c);
                 true
             }
             Some((c, proc)) => {
-                p.proc = proc;
+                p.ports = set_proc(k, proc);
                 new_run(k);
                 let ok = self.first_thread(k, c);
                 if !ok {
@@ -3138,20 +3256,20 @@ impl Core {
         };
         let Some(p) = self.procs.get_mut(k) else { return };
         if !started {
-            p.proc = linux::Proc::stopped(k as u8);
+            p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
             println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
             p.done = true;
             self.chunks.release_owner(k as u8);
             return;
         }
-        if p.proc.is_netd {
-            let serves = netd_serves(&p.proc);
+        if p.is_netd {
+            let serves = p.serves.clone();
             if let Some(n) = self.net.as_mut() {
                 n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
             }
         }
-        let ports = p.proc.allowed_ports().map(<[u16]>::to_vec);
+        let ports = p.ports.clone();
         vm_net(self.net.as_mut(), k, ports.as_deref(), false);
     }
 }
@@ -3272,140 +3390,14 @@ fn copy_ctx(p: &Ctx) -> Ctx {
 }
 
 impl Core {
-    /// The calls that are about threads, or that need to know which thread
-    /// is calling (thread `i` of container `k`, on core `c`). Everything
-    /// else goes to the Linux layer (`None`). Called under `BKL`; each takes
-    /// this core's scheduler (`LOCAL`) for the lines that change a thread.
-    fn thread_syscall(&mut self, i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
-        let k = u8::try_from(k).ok()?;
+    /// The control task's calls (LOAD, LOGS, STATS), under `BKL`.
+    fn control_call(&mut self, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
         Some(match n {
-            220 => self.clone_thread(i, k, a),
-            93 => TNext::ExitThread(a[0]),
-            94 => TNext::ExitGroup(a[0]),
-            96 => {
-                if let Some(mut s) = LOCAL.mine() {
-                    if let Some(t) = s.tinfo.get_mut(i) {
-                        t.clear_tid = a[0];
-                    }
-                }
-                TNext::Ret(tid(i))
-            }
-            178 => TNext::Ret(tid(i)),
-            172 => TNext::Ret(self.procs.get(k as usize).map_or(0, |p| p.pid)),
-            124 => TNext::Yield(0),
-            168 => {
-                // getcpu: which core this thread is on.
-                if (a[0] != 0 && !write_u32(a[0], c as u32)) || (a[1] != 0 && !write_u32(a[1], 0)) {
-                    err(linux::EFAULT)
-                } else {
-                    TNext::Ret(0)
-                }
-            }
-            98 => self.futex(i, c, k, a),
-            nr::LOAD => self.load(k as usize, a),
-            nr::LOGS => self.logs(k as usize, a),
-            nr::STATS => self.stats(k as usize, a),
-            101 => self.sleep(i, c, a[0], false),
-            115 => self.sleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
+            nr::LOAD => self.load(k, a),
+            nr::LOGS => self.logs(k, a),
+            nr::STATS => self.stats(k, a),
             _ => return None,
         })
-    }
-
-    /// clone(flags, stack, parent_tid, tls, child_tid): a new thread in the
-    /// caller's container, sharing its memory. No fork: a new process is
-    /// a new container.
-    fn clone_thread(&mut self, i: usize, k: u8, a: [u64; 6]) -> TNext {
-        let f = a[0];
-        let need = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
-        if f & need != need {
-            return err(linux::ENOSYS);
-        }
-        if a[1] == 0 || a[1] % 16 != 0 {
-            return err(linux::EINVAL);
-        }
-        if (f & CLONE_PARENT_SETTID != 0 && !user_can(a[2], 4, true))
-            || (f & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && !user_can(a[4], 4, true))
-        {
-            return err(linux::EFAULT);
-        }
-        // The child is ready as soon as `spawn_in` returns: its registers, its
-        // timing and its tid words are all in place before this core chooses
-        // again. It runs here: the table pins its process to this core.
-        let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
-        let Some(j) = s.threads.spawn_in(k) else {
-            return err(linux::EAGAIN); // this container's thread slots are all in use
-        };
-        let mut child = copy_ctx(ctx(i));
-        child.x[0] = 0;
-        child.sp = a[1];
-        if f & CLONE_SETTLS != 0 {
-            child.tpidr = a[3];
-        }
-        *ctx(j) = child;
-        if let Some(t) = s.tinfo.get_mut(j) {
-            *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
-        }
-        if f & CLONE_PARENT_SETTID != 0 {
-            write_u32(a[2], tid(j) as u32);
-        }
-        if f & CLONE_CHILD_SETTID != 0 {
-            write_u32(a[4], tid(j) as u32);
-        }
-        drop(s);
-        TNext::Ret(tid(j))
-    }
-
-    /// futex(uaddr, op, val, timeout | val2, uaddr2, val3), private or not
-    /// (a container's threads share one address space, so it is the same).
-    fn futex(&mut self, i: usize, c: usize, k: u8, a: [u64; 6]) -> TNext {
-        let (uaddr, op, val) = (a[0], a[1] & 0x7f, a[2] as u32);
-        if uaddr % 4 != 0 {
-            return err(linux::EINVAL);
-        }
-        match op {
-            // FUTEX_WAIT (relative timeout), FUTEX_WAIT_BITSET (absolute).
-            0 | 9 => {
-                if op == 9 && a[5] as u32 == 0 {
-                    return err(linux::EINVAL);
-                }
-                let deadline = if a[3] == 0 {
-                    u64::MAX
-                } else {
-                    match read_ts(a[3]) {
-                        Ok(t) if op == 0 => abi::deadline(arch::now_us(), t),
-                        Ok(t) => t, // the clocks count from boot (clock_gettime)
-                        Err(e) => return err(e),
-                    }
-                };
-                // Read and block under the lock: a wake (also under the lock)
-                // that follows the app's store cannot slip in between.
-                match read_u32(uaddr) {
-                    None => err(linux::EFAULT),
-                    Some(v) if v != val => err(linux::EAGAIN),
-                    Some(_) => self.block(i, c, uaddr, deadline, false),
-                }
-            }
-            // FUTEX_WAKE, FUTEX_WAKE_BITSET (every waiter matches any bitset).
-            1 | 10 => TNext::Ret(LOCAL.mine().map_or(0, |mut s| s.threads.wake(k, uaddr, count(a[2]))) as u64),
-            // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE.
-            3 | 4 => {
-                if a[4] % 4 != 0 {
-                    return err(linux::EINVAL);
-                }
-                if op == 4 {
-                    match read_u32(uaddr) {
-                        None => return err(linux::EFAULT),
-                        Some(v) if v != a[5] as u32 => return err(linux::EAGAIN),
-                        Some(_) => {}
-                    }
-                }
-                let Some(mut s) = LOCAL.mine() else { return TNext::Ret(0) };
-                let w = s.threads.wake(k, uaddr, count(a[2]));
-                let m = s.threads.requeue(k, uaddr, a[4], count(a[3]));
-                TNext::Ret((w as u64).saturating_add(m as u64))
-            }
-            _ => err(linux::ENOSYS),
-        }
     }
 
     /// LOAD(target, image, len) from process `k`: put the program `image`
@@ -3649,8 +3641,8 @@ impl Core {
             // Nothing of it is on a core (it was waiting or sleeping, exited,
             // waits for a connection or for its heap): drop what it holds
             // and load it afresh, as a restart does.
-            p.proc.teardown(net);
-            p.proc = linux::Proc::stopped(k as u8);
+            teardown(net, k);
+            p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
             p.held = None;
             p.done = false;
@@ -3665,35 +3657,171 @@ impl Core {
             p.ending = Some(End::Restart(why));
         }
     }
+}
 
-    /// nanosleep / clock_nanosleep: wait on nothing until the time is up.
-    fn sleep(&mut self, i: usize, c: usize, req: u64, absolute: bool) -> TNext {
-        let t = match read_ts(req) {
-            Ok(t) => t,
-            Err(e) => return err(e),
-        };
-        let deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
-        self.block(i, c, SLEEP, deadline, true)
-    }
+/// The calls that are about threads, or that need to know which thread
+/// is calling (thread `i` of container `k`, on core `c`). Everything
+/// else goes to the Linux layer (`None`). With no lock: each takes this
+/// core's scheduler (`LOCAL`) for the lines that change a thread, and a
+/// process's threads are all on this core, so a futex wake cannot slip
+/// in between another thread's read and its wait.
+fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
+    let k = u8::try_from(k).ok()?;
+    Some(match n {
+        220 => clone_thread(i, k, a),
+        93 => TNext::ExitThread(a[0]),
+        94 => TNext::ExitGroup(a[0]),
+        96 => {
+            if let Some(mut s) = LOCAL.mine() {
+                if let Some(t) = s.tinfo.get_mut(i) {
+                    t.clear_tid = a[0];
+                }
+            }
+            TNext::Ret(tid(i))
+        }
+        178 => TNext::Ret(tid(i)),
+        172 => TNext::Ret(PIDS.get(k as usize).map_or(0, |p| p.load(Ordering::Relaxed))),
+        124 => TNext::Yield(0),
+        168 => {
+            // getcpu: which core this thread is on.
+            if (a[0] != 0 && !write_u32(a[0], c as u32)) || (a[1] != 0 && !write_u32(a[1], 0)) {
+                err(linux::EFAULT)
+            } else {
+                TNext::Ret(0)
+            }
+        }
+        98 => futex(i, c, k, a),
+        101 => nanosleep(i, c, a[0], false),
+        115 => nanosleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
+        _ => return None,
+    })
+}
 
-    /// Thread `i`, running on core `c`, waits on `addr` until `deadline`.
-    /// (The verified table refuses only if `i` is not running on `c`, which
-    /// it is, since this is its system call; the call would then just
-    /// return EAGAIN.)
-    fn block(&mut self, i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext {
-        let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
-        // Its return value first: once it waits, another core may time it
-        // out (with a return value of its own) and run it.
-        ctx(i).x[0] = 0;
-        if !s.threads.wait(i, c, addr) {
-            return err(linux::EAGAIN);
-        }
-        if let Some(t) = s.tinfo.get_mut(i) {
-            t.deadline = deadline;
-            t.sleeping = sleeping;
-        }
-        TNext::Block
+/// clone(flags, stack, parent_tid, tls, child_tid): a new thread in the
+/// caller's container, sharing its memory. No fork: a new process is
+/// a new container.
+fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
+    let f = a[0];
+    let need = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    if f & need != need {
+        return err(linux::ENOSYS);
     }
+    if a[1] == 0 || a[1] % 16 != 0 {
+        return err(linux::EINVAL);
+    }
+    if (f & CLONE_PARENT_SETTID != 0 && !user_can(a[2], 4, true))
+        || (f & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && !user_can(a[4], 4, true))
+    {
+        return err(linux::EFAULT);
+    }
+    // The child is ready as soon as `spawn_in` returns: its registers, its
+    // timing and its tid words are all in place before this core chooses
+    // again. It runs here: the table pins its process to this core.
+    let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
+    let Some(j) = s.threads.spawn_in(k) else {
+        return err(linux::EAGAIN); // this container's thread slots are all in use
+    };
+    let mut child = copy_ctx(ctx(i));
+    child.x[0] = 0;
+    child.sp = a[1];
+    if f & CLONE_SETTLS != 0 {
+        child.tpidr = a[3];
+    }
+    *ctx(j) = child;
+    if let Some(t) = s.tinfo.get_mut(j) {
+        *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
+    }
+    if f & CLONE_PARENT_SETTID != 0 {
+        write_u32(a[2], tid(j) as u32);
+    }
+    if f & CLONE_CHILD_SETTID != 0 {
+        write_u32(a[4], tid(j) as u32);
+    }
+    drop(s);
+    TNext::Ret(tid(j))
+}
+
+/// futex(uaddr, op, val, timeout | val2, uaddr2, val3), private or not
+/// (a container's threads share one address space, so it is the same).
+fn futex(i: usize, c: usize, k: u8, a: [u64; 6]) -> TNext {
+    let (uaddr, op, val) = (a[0], a[1] & 0x7f, a[2] as u32);
+    if uaddr % 4 != 0 {
+        return err(linux::EINVAL);
+    }
+    match op {
+        // FUTEX_WAIT (relative timeout), FUTEX_WAIT_BITSET (absolute).
+        0 | 9 => {
+            if op == 9 && a[5] as u32 == 0 {
+                return err(linux::EINVAL);
+            }
+            let deadline = if a[3] == 0 {
+                u64::MAX
+            } else {
+                match read_ts(a[3]) {
+                    Ok(t) if op == 0 => abi::deadline(arch::now_us(), t),
+                    Ok(t) => t, // the clocks count from boot (clock_gettime)
+                    Err(e) => return err(e),
+                }
+            };
+            // Read and block in one go on this core: every thread that
+            // could wake it is a thread of this process, so on this core,
+            // which does one call at a time.
+            match read_u32(uaddr) {
+                None => err(linux::EFAULT),
+                Some(v) if v != val => err(linux::EAGAIN),
+                Some(_) => block(i, c, uaddr, deadline, false),
+            }
+        }
+        // FUTEX_WAKE, FUTEX_WAKE_BITSET (every waiter matches any bitset).
+        1 | 10 => TNext::Ret(LOCAL.mine().map_or(0, |mut s| s.threads.wake(k, uaddr, count(a[2]))) as u64),
+        // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE.
+        3 | 4 => {
+            if a[4] % 4 != 0 {
+                return err(linux::EINVAL);
+            }
+            if op == 4 {
+                match read_u32(uaddr) {
+                    None => return err(linux::EFAULT),
+                    Some(v) if v != a[5] as u32 => return err(linux::EAGAIN),
+                    Some(_) => {}
+                }
+            }
+            let Some(mut s) = LOCAL.mine() else { return TNext::Ret(0) };
+            let w = s.threads.wake(k, uaddr, count(a[2]));
+            let m = s.threads.requeue(k, uaddr, a[4], count(a[3]));
+            TNext::Ret((w as u64).saturating_add(m as u64))
+        }
+        _ => err(linux::ENOSYS),
+    }
+}
+
+/// nanosleep / clock_nanosleep: wait on nothing until the time is up.
+fn nanosleep(i: usize, c: usize, req: u64, absolute: bool) -> TNext {
+    let t = match read_ts(req) {
+        Ok(t) => t,
+        Err(e) => return err(e),
+    };
+    let deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
+    block(i, c, SLEEP, deadline, true)
+}
+
+/// Thread `i`, running on core `c`, waits on `addr` until `deadline`.
+/// (The verified table refuses only if `i` is not running on `c`, which
+/// it is, since this is its system call; the call would then just
+/// return EAGAIN.)
+fn block(i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext {
+    let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
+    // Its return value first: once it waits, another core may time it
+    // out (with a return value of its own) and run it.
+    ctx(i).x[0] = 0;
+    if !s.threads.wait(i, c, addr) {
+        return err(linux::EAGAIN);
+    }
+    if let Some(t) = s.tinfo.get_mut(i) {
+        t.deadline = deadline;
+        t.sleeping = sleeping;
+    }
+    TNext::Block
 }
 
 /// The processes a TCP server serves: `netd for=0,1`; none given means all.
@@ -3723,7 +3851,7 @@ fn describe(esr: u64, elr: u64) -> String {
 fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     let n = core.procs.len();
     let ncores = ncores.clamp(1, arch::MAX_CORES);
-    let netd = |k: usize| core.procs.get(k).is_some_and(|p| p.proc.is_netd);
+    let netd = |k: usize| core.procs.get(k).is_some_and(|p| p.is_netd);
     let asked = |k: usize| -> Option<usize> {
         let w = cmd_word(k, "core=")?;
         match w.parse::<usize>() {
@@ -3737,7 +3865,7 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
         let h = match asked(k) {
             Some(c) => c,
             None if netd(k) => {
-                let serves = core.procs.get(k).map(|p| netd_serves(&p.proc)).unwrap_or_default();
+                let serves = core.procs.get(k).map(|p| p.serves.clone()).unwrap_or_default();
                 match serves.first().map(|&j| j as usize).or_else(|| (0..n).find(|&j| !netd(j))) {
                     Some(j) => home.get(j).map_or(0, |&h| h as usize),
                     None => {
@@ -3967,6 +4095,7 @@ extern "C" fn guest_main() -> ! {
     };
     NCORES.store(ncores, Ordering::Relaxed);
     let mut firsts: Vec<(usize, Ctx)> = Vec::new();
+    let mut roles: Vec<envelope::Role> = Vec::new();
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
             fatal("no address space for a process");
@@ -3976,7 +4105,8 @@ extern "C" fn guest_main() -> ! {
             fatal("a process's memory chunks are taken");
         }
         let prev = rt::op_begin(k);
-        let loaded = load_app(k, &image);
+        // SAFETY: boot, on core 0, with no other core released.
+        let loaded = load_app(unsafe { Held::assume() }, k, &image);
         if rt::op_end(prev) {
             fatal("a process's start does not fit its share of the heap");
         }
@@ -3987,9 +4117,26 @@ extern "C" fn guest_main() -> ! {
             println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         }
         let is_netd = proc.is_netd;
+        let serves = if is_netd { netd_serves(&proc) } else { Vec::new() };
+        let ports = proc.allowed_ports().map(<[u16]>::to_vec);
+        let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
+        let tenant_arg = proc.arg("tenant").and_then(|v| v.parse::<u8>().ok());
+        roles.push(match (is_netd, proc.arg("role")) {
+            (true, _) => envelope::Role::Netd,
+            (false, Some("control")) => envelope::Role::Control,
+            _ => envelope::Role::Workload,
+        });
+        // Its record is its core's from here on (`PROCS`); core 0 sets it
+        // now, before any other core runs.
+        // SAFETY: boot, on core 0, with no other core released.
+        if let Some(slot) = unsafe { PROCS.boot(k) } {
+            *slot = Some(proc);
+        }
         core.procs.push(Process {
             image,
-            proc,
+            is_netd,
+            serves: serves.clone(),
+            ports: ports.clone(),
             restarts: 0,
             last_fault: String::new(),
             pid: 0,
@@ -4014,8 +4161,7 @@ extern "C" fn guest_main() -> ! {
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });
-        let lambda = core.procs.get(k).and_then(|p| p.proc.arg("lambda")?.parse::<u16>().ok());
-        if let Some(t) = core.procs.get(k).and_then(|p| p.proc.arg("tenant")?.parse::<u8>().ok()) {
+        if let Some(t) = tenant_arg {
             if let Some(p) = core.procs.get_mut(k) {
                 p.tenant = t;
             }
@@ -4030,10 +4176,8 @@ extern "C" fn guest_main() -> ! {
             // Started once every process is pinned to its core (`homes`).
             firsts.push((k, c));
         }
-        let ports = core.procs.get(k).and_then(|p| p.proc.allowed_ports().map(<[u16]>::to_vec));
         vm_net(core.net.as_mut(), k, ports.as_deref(), true);
         if is_netd {
-            let serves = core.procs.get(k).map(|p| netd_serves(&p.proc)).unwrap_or_default();
             if let Some(n) = core.net.as_mut() {
                 n.netd_start(k as u8, serves);
                 println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
@@ -4043,15 +4187,6 @@ extern "C" fn guest_main() -> ! {
     let tenants: Vec<u8> = core.procs.iter().map(|p| p.tenant).collect();
     // The envelope table: who is whose control task, and the slot each
     // process runs from. Fixed from here on.
-    let roles: Vec<envelope::Role> = core
-        .procs
-        .iter()
-        .map(|p| match (p.proc.is_netd, p.proc.arg("role")) {
-            (true, _) => envelope::Role::Netd,
-            (false, Some("control")) => envelope::Role::Control,
-            _ => envelope::Role::Workload,
-        })
-        .collect();
     let slots: Vec<Option<u8>> = (0..core.procs.len()).map(|k| image_slot(k).map(|s| s as u8)).collect();
     for (k, r) in roles.iter().enumerate() {
         if matches!(r, envelope::Role::Control) {
@@ -4102,7 +4237,7 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let home = homes(&core, ncores);
-    let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.proc.is_netd));
+    let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd));
     core.net_home = first_netd.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     if ncores > 1 && core.net.is_some() {
         let with = if first_netd.is_some() { ", with the TCP server" } else { "" };
@@ -4579,51 +4714,67 @@ fn run(c: usize) -> ! {
                 continue;
             }
         }
-        // The call, under `BKL`.
+        // The call: with no lock unless it needs one (`Big`). Its own
+        // process's record is this core's (`PROCS`), and so are its threads.
         if LOCKSTATS.load(Ordering::Relaxed) {
             if let Some(n) = CUR_CALL.get(c) {
                 n.store(call_slot(nr), Ordering::Relaxed);
             }
         }
-        let Some(mut g) = shared() else { halt() };
-        if g.procs.get(k).is_none_or(|p| p.ending.is_some()) {
-            // Its container ended (on another core) since it trapped: it is
-            // dying here, and its call is not made.
-            g.reap(i, c, 0);
+        if LOCAL.mine().is_none_or(|s| !s.runs_on(i, c)) {
+            // Its container ended since it trapped: it is dying here, and its
+            // call is not made.
+            if let Some(mut g) = shared() {
+                g.reap(i, c, 0);
+            }
             cur = after;
             continue;
         }
-        // Its CPU time, for clock_gettime.
-        if let (Some(p), Some(t)) = (g.procs.get_mut(k), PROC_CPU.get(k)) {
-            p.proc.cpu_us = t.load(Ordering::Relaxed);
-        }
+        let mut big = Big::new();
+        // Fuzz build: every call under the lock (the fuzz state is in `Core`).
+        #[cfg(feature = "fuzz")]
+        big.take();
         // The call works for container k: what it allocates comes from k's
         // share of the heap (`rt::op_begin`, `src/heap.rs`).
         let prev = rt::op_begin(k);
+        // When a call that would block must be tried again anyway (an epoll
+        // or entropy wait).
+        let mut hint = u64::MAX;
         let next = if esr & 0xffff == 0 {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
-            if let Some(r) = g.procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
+            if let Some(r) = big.take().procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
                 rt::op_end(prev);
                 ctx(i).x[0] = r as u64;
                 resume = Some((i, k));
                 going = Some(i);
                 continue;
             }
-            let n = match g.thread_syscall(i, c, k, nr, a) {
+            let n = match thread_syscall(i, c, k, nr, a) {
                 Some(n) => n,
-                None => {
-                    let Core { net, procs, .. } = &mut *g;
-                    match procs.get_mut(k).map(|p| p.proc.syscall(net, nr, a)) {
-                        Some(linux::Out::Ret(r)) => TNext::Ret(r as u64),
-                        Some(linux::Out::Exit(code)) => TNext::ExitGroup(code),
-                        Some(linux::Out::Yield) => TNext::Retry,
-                        None => err(linux::ENOSYS),
-                    }
+                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS) => {
+                    big.take().control_call(k, nr, a).unwrap_or(err(linux::ENOSYS))
                 }
+                None => match proc_mut(k) {
+                    Some(mut pr) => {
+                        // Its CPU time, for clock_gettime.
+                        if let Some(t) = PROC_CPU.get(k) {
+                            pr.cpu_us = t.load(Ordering::Relaxed);
+                        }
+                        match pr.syscall(&mut big, nr, a) {
+                            linux::Out::Ret(r) => TNext::Ret(r as u64),
+                            linux::Out::Exit(code) => TNext::ExitGroup(code),
+                            linux::Out::Yield => {
+                                hint = pr.wait_deadline();
+                                TNext::Retry
+                            }
+                        }
+                    }
+                    None => err(linux::ENOSYS),
+                },
             };
             #[cfg(feature = "fuzz")]
-            let n = match g.procs.get_mut(k) {
+            let n = match big.take().procs.get_mut(k) {
                 None => n,
                 Some(p) => {
                     let f = &mut p.fz;
@@ -4649,7 +4800,7 @@ fn run(c: usize) -> ! {
             };
             n
         } else {
-            let Core { net, procs, .. } = &mut *g;
+            let Core { net, procs, .. } = &mut **big.take();
             // Verified gate: the raw device only on a single-process machine.
             let sole = netown::device_call_allowed(procs.len());
             match procs.get(k).map(|p| native_syscall(net, p, sole, nr, [a[0], a[1], a[2]])) {
@@ -4661,18 +4812,19 @@ fn run(c: usize) -> ! {
         if rt::op_end(prev) {
             // Its share ran out and the call finished on its reserve segment:
             // it ends now and restarts once that segment is free again.
-            g.fail(i, c, End::Restart(String::from("used up its share of the core's heap")));
-            drop(g);
+            big.take().fail(i, c, End::Restart(String::from("used up its share of the core's heap")));
+            drop(big);
             wake_others(c);
             cur = after;
             continue;
         }
-        // A call polls the network on its way in. If that moved anything (a
-        // frame handed to a TCP server, a datagram queued for a process),
-        // the threads parked until something changes have work, whatever
-        // this call itself returned. The count moves here, in the same
-        // section as what the call did.
-        let moved = g.net.as_mut().is_some_and(|n| n.take_moved());
+        // A call that took the lock polled the network on its way in. If
+        // that moved anything (a frame handed to a TCP server, a datagram
+        // queued for a process), the threads parked until something changes
+        // have work, whatever this call itself returned. The count moves
+        // here, in the same section as what the call did. A call that took
+        // no lock changed only its own process, whose threads are all here.
+        let moved = big.g.as_mut().and_then(|g| g.net.as_mut()).is_some_and(|n| n.take_moved());
         let progressed = moved || !matches!(next, TNext::Retry);
         if progressed {
             PROGRESS.fetch_add(1, Ordering::SeqCst);
@@ -4681,25 +4833,24 @@ fn run(c: usize) -> ! {
         // moved during this very call, the one before, so it is tried once
         // more, after the others), and its own deadline, if it has one: an
         // epoll or entropy wait, or a TCP server's timers (its wait for a
-        // message ends then).
+        // message ends then). Read before the lock (if taken) goes.
         let parked_on = if matches!(next, TNext::Retry) {
-            let netd_wait = g.net.as_ref().map_or(u64::MAX, |n| n.netd_deadline(k as u8));
-            let hint = g.procs.get(k).map_or(u64::MAX, |p| p.proc.wait_deadline()).min(netd_wait);
+            let hint = hint.min(netstack::netd_wait(k as u8));
             let p = PROGRESS.load(Ordering::SeqCst);
             (if moved { p.wrapping_sub(1) } else { p }, hint)
         } else {
             (u64::MAX, u64::MAX)
         };
         match next {
-            TNext::ExitThread(code) => g.exit_thread(i, c, k, code),
-            TNext::ExitGroup(code) => g.fail(i, c, End::Exit(code)),
+            TNext::ExitThread(code) => big.take().exit_thread(i, c, k, code),
+            TNext::ExitGroup(code) => big.take().fail(i, c, End::Exit(code)),
             _ => {}
         }
         #[cfg(feature = "fuzz")]
-        if let Some(s) = LOCAL.mine() {
-            fuzz::after_trap(&g, &s, k, i, c);
+        if let (Some(s), Some(g)) = (LOCAL.mine(), big.g.as_ref()) {
+            fuzz::after_trap(g, &s, k, i, c);
         }
-        drop(g);
+        drop(big);
         // After the call, in this core's scheduler.
         let Some(mut s) = LOCAL.mine() else { halt() };
         if progressed {

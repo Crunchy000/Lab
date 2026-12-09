@@ -178,6 +178,15 @@ pub unsafe fn netd_take(proc: u8) -> Option<Vec<u8>> {
     INBOXES.get(proc as usize)?.pop()
 }
 
+/// When the TCP server `proc`'s wait for a message ends (`u64::MAX`: it is
+/// not waiting, or is no TCP server), with no lock: its own core's.
+pub fn netd_wait(proc: u8) -> u64 {
+    if !IS_NETD.get(proc as usize).is_some_and(|f| f.load(Ordering::Acquire)) {
+        return u64::MAX;
+    }
+    INBOXES.get(proc as usize).map_or(u64::MAX, |ib| ib.wait.load(Ordering::Relaxed))
+}
+
 impl Netd {
     fn new(proc: u8) -> Netd {
         Netd { proc, overflow: VecDeque::new(), frames_in: 0 }

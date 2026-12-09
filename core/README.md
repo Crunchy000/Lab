@@ -785,10 +785,14 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   for it by setting the core's bit in `CHORES` and waking it. Tenant CPU caps
   span cores, so their counts are atomics. Progress on one core wakes a
   napping core only if that core has a thread parked until progress
-  (`WANTS`) or lifecycle work waiting. What is left under the one lock over
-  the devices, the network stack, the files and the process records (`BKL`)
-  is the system calls themselves and the network: a call holds it for the
-  call itself (`PERCORE.md`, stage 3, takes it apart). A TCP server's
+  (`WANTS`) or lifecycle work waiting. Each process's record (descriptors,
+  files, memory map) is its own core's too (`PROCS`), so the thread calls
+  and the calls on its own memory, files and epoll lists take no lock. What
+  is left under the one lock over the devices, the network stack and the
+  processes' lifecycle (`BKL`) is the calls that reach the network, the
+  logs, the entropy device or a volume: such a call takes it the first time
+  it needs it and holds it to its end (`Big`; `PERCORE.md`, stage 3, takes
+  the rest apart). A TCP server's
   next message, when one is waiting, comes without it: its inbox is a
   ring its own core reads with no lock (`netstack::Inbox`). A call that returns goes straight back to its
   thread: the thread stays on its core, as the table records, and is not

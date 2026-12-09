@@ -95,6 +95,56 @@ impl<T> Drop for LocalGuard<'_, T> {
     }
 }
 
+/// A value for each process, reached only by the core the process is pinned
+/// to (its home, fixed at boot): no lock, for the same reason as `PerCore`.
+/// `mine(k, home)` hands out process `k`'s value only on core `home`, and
+/// one guard at a time. The caller passes `k`'s home as boot fixed it
+/// (`proc_home` in core.rs, from `BootOnce`); what stays trusted is that
+/// every caller does, and the `unsafe` lines below.
+pub struct PerProc<T, const N: usize> {
+    slots: [Slot<T>; N],
+}
+
+// SAFETY: each slot's value is reached only by its process's home core
+// (`mine`), or by core 0 at boot before any other core runs (`boot`).
+unsafe impl<T: Send, const N: usize> Sync for PerProc<T, N> {}
+
+impl<T, const N: usize> PerProc<T, N> {
+    pub const fn new() -> PerProc<T, N> {
+        PerProc { slots: [const { Slot { busy: core::sync::atomic::AtomicBool::new(false), value: UnsafeCell::new(None) } }; N] }
+    }
+
+    /// Process `k`'s value, from core 0 at boot.
+    ///
+    /// # Safety
+    /// Only before any other core is released, and with no guard alive.
+    pub unsafe fn boot(&self, k: usize) -> Option<&mut Option<T>> {
+        let slot = self.slots.get(k)?;
+        // SAFETY: no other core runs yet, and the caller holds no guard.
+        Some(unsafe { &mut *slot.value.get() })
+    }
+
+    /// Process `k`'s value, on its home core `home`. `None` on any other
+    /// core, if it was never set, or if a guard for it is alive.
+    pub fn mine(&self, k: usize, home: usize) -> Option<LocalGuard<'_, T>> {
+        if home != arch::core_id() {
+            return None;
+        }
+        let slot = self.slots.get(k)?;
+        if slot.busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: only `k`'s home core reaches `slot`, and it holds no other guard.
+        match unsafe { (*slot.value.get()).as_mut() } {
+            Some(v) => Some(LocalGuard { busy: &slot.busy, v: v as *mut T, _l: core::marker::PhantomData }),
+            None => {
+                slot.busy.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
 /// A value written once by core 0 at boot, then only read, by any core,
 /// with no lock.
 pub struct BootOnce<T> {

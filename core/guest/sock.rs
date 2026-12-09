@@ -184,7 +184,7 @@ impl Fds {
     /// `conns`: its cap on open connections, if not the default; a listener
     /// then keeps half of that ready (4 to 128): a connection arriving when
     /// none is ready is reset.
-    pub fn new(allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
+    pub fn new(_: crate::Held, allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
         let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
         let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
         let mut vfs = Vfs::new(disk_cap, tenant);
@@ -205,6 +205,18 @@ impl Fds {
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
     fn slot_of(&self, fd: i64) -> Option<usize> {
         policy::fd_index(fd.checked_sub(3)?, self.table.len())
+    }
+
+    /// Does a call on descriptor `fd` need the network stack (a socket, an
+    /// epoll set, or a dup of one)? A file, a directory, an eventfd or a
+    /// descriptor that is not open needs none, and its call takes no lock.
+    pub fn on_net(&self, fd: i64) -> bool {
+        let kind = |fd: i64| self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind);
+        let k = match kind(fd) {
+            Some(Kind::Alias { to }) => kind(*to),
+            k => k,
+        };
+        !matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. }))
     }
 
     /// A connection the core accepted for this process (a lambda task's):
@@ -1495,7 +1507,7 @@ impl Fds {
     /// fsync, fdatasync, sync, syncfs: save `/data` to the process's volume
     /// if it has one (`guest/vol.rs`), and return once the device has it.
     /// Everything else lives in memory and has nothing to sync.
-    pub fn sync(&mut self) -> i64 {
+    pub fn sync(&mut self, _: crate::Held) -> i64 {
         let k = self.owner as usize;
         if crate::vol::down(k) {
             // Its volume could not be read, or used whole, at this start,
