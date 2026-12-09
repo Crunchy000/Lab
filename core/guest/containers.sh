@@ -104,7 +104,7 @@ for k, c in home.items():
 print(f"ok    every process ran on its pinned core only: {sorted(home.items())}")
 PY
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
-  # The pool: some core ran more than one process, each with its own tables.
+  # Some core ran more than one process, each with its own tables.
   shared=$(grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | awk '{print $4}' | sort | uniq -c | awk '$1 > 1' | wc -l)
   [ "$shared" -ge 1 ] || { echo "FAIL  no core ran more than one process"; exit 1; }
   echo "ok    $shared core(s) ran several processes, each under its own page tables"

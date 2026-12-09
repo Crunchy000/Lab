@@ -21,7 +21,7 @@ check() {
 
 QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
 check "interrupts: GICv3" "web: the core drives a GICv3"
-check "smp: 4 core(s), one pool" "web: four cores started and joined the pool"
+check "smp: 4 core(s), each process pinned to one" "web: four cores started, each process pinned to one"
 grep -aE "the network card's interrupt \(GIC [0-9]+\) woke a sleeping core [1-9]" "$out" >/dev/null \
   || { echo "FAIL  web: the network card's interrupt never woke a sleeping core through the GICv3"; exit 1; }
 echo "ok    web: the network card's interrupt, routed by affinity, woke sleeping cores"
