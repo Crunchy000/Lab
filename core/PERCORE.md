@@ -117,6 +117,36 @@ it, as it calls `threads.rs` today. Covers today's `sched` and
 
 ### 3. Per-core process state: the big lock goes
 
+Where the lock goes now (`lockstats=on`, `LOCKSTATS=1 bench/vm.sh`; QEMU
+TCG, two web servers with their `netd`s on two cores, 16 connections
+each, about 6,000 requests a second in all). Per core, every 10 s: the
+lock is held about 3.1 s and waited for about 1.7 s. Of the time it is
+held:
+
+| Held by | Share | Calls a second |
+|---|---:|---:|
+| `netd` asking for its next message (`0x1000`) | 25% | 25,700 |
+| `netd` sending a frame or socket update (`0x1001`) | 38% | 18,300 |
+| the app's `writev` (66) | 21% | 6,100 |
+| the app's `recvfrom` (207) | 13% | 6,100 |
+| `epoll_wait` (22), everything else | 3% | |
+
+So the first thing out of the lock is the channel between a `netd` and
+the core, both ways (63%); the app's socket calls next (34%). A `netd`
+asks for a message about four times a request, and every ask polls the
+card under the lock. Order within this stage:
+
+* **3a. The `netd` inbox off the lock.** Each `netd`'s inbox becomes a
+  ring its own core reads with no lock. Its producers (the core polling
+  the card, an app's socket call) are serialized by `BKL` for now, so it
+  is a single-producer ring (the verified SPSC ring). An ask that finds a
+  message takes no lock; only an empty one goes on to poll the card.
+* **3b. Socket records per core.** A socket's record (state, receive
+  queue, send credit) belongs to its process's core, so the app's socket
+  calls and `netd`'s socket updates (both on that core) take no lock.
+  Only frames to the card and the port table stay shared.
+* **3c. Process records per core**, as below.
+
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`
 channel. A system call takes no lock: its core owns everything it
@@ -201,7 +231,28 @@ queues, no unbounded spinning). Measured on the Pi 5 under KVM
    queue it. Keeps cache locality (no stealing of running tasks, only new
    connections move) and cuts the p99 a busy core would otherwise add.
 4. **The forwarding queue itself**: one MPSC inbox per core (above)
-   against an SPSC ring per pair of cores.
+   against SPSC rings to a few peers. Each core gets K peers (K = 4, a
+   fixed random graph, so overload spreads across the machine in a few
+   hops) and an SPSC ring to each; P2C draws its two choices from them.
+   At 192 cores that is 768 rings rather than about 36,000 for every
+   pair, each the verified SPSC ring with no compare-and-swap. A core whose
+   whole neighbourhood is past the mark sheds.
+
+**Dispatch models as options.** Several of these can stay, chosen per
+service (`dispatch=local`, `dispatch=p2c`, ...), since workloads differ.
+The proofs do not depend on which core a policy picks: they cover what any
+policy may do (forward only to a replica of the same service and tenant,
+through a verified bounded queue, onto a core that replica is pinned to).
+Which core is a choice of speed, not of safety, so a new model is new
+policy code, not new proofs. Not an option: one process's threads on
+several cores (the old pool), which would break the pinning everything
+here rests on.
+
+**Async within a process.** A pinned process still serves many requests
+at once: an async server (tokio, say) interleaves them on its core, one
+running while the others wait on the network. One process gets at most
+one core's CPU; a CPU-heavy request delays the others in it, which is what
+replicas and P2C are for.
 
 What to report: requests a second and p50/p99/p99.9 per core count, with
 and without one noisy neighbour (a process spinning on one of the cores).
