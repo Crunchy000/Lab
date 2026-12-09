@@ -115,7 +115,7 @@ async function browse(url) {
 }
 
 const termEl = document.getElementById("term");
-let line = "", cpos = 0, ready = false;
+let line = "", cpos = 0, ready = false, paths = [];
 const hist = [];
 let hpos = 0, sh, saved = null, busy = false;
 const con = makeConsole(termEl, key);
@@ -127,13 +127,16 @@ con.write("\x1b[2mloading the core and rbox…\x1b[0m\r\n");
 async function files() {
   try {
     const r = await sh.exec(["ls", "-R1p", "/"]);
-    const list = [];
+    const list = [], all = [];
     let dir = "";
     for (const l of new TextDecoder().decode(r.stdout).split("\n")) {
       if (!l) continue;
       if (l.endsWith(":")) { dir = l.slice(0, -1).replace(/^\/+/, ""); continue; }
-      if (!l.endsWith("/")) list.push(dir ? `${dir}/${l}` : l);
+      const path = dir ? `${dir}/${l}` : l;
+      all.push(path);
+      if (!l.endsWith("/")) list.push(path);
     }
+    paths = all;
     st("st-files", [tx(`files: ${list.length}`)]);
     fillPicker(list.sort());
   } catch {}
@@ -185,6 +188,40 @@ function setLine(l) {
   redraw(0);
 }
 
+// Tab completion: the first word of a command from the commands in HELP,
+// any other word from the disk's paths (directories end in "/").
+const COMMANDS = [...new Set([
+  ...HELP.match(/applets:([\s\S]*?)\n  rg/)[1].trim().split(/\s+/),
+  "rg", "python", "ruby", "docker", "podman", "buildah", "kubectl", "yamllint", "curl", "http",
+  "help", "clear", "cls", "edit", "browse",
+])].sort();
+function complete() {
+  const before = line.slice(0, cpos);
+  const word = /[^\s|<>;'"]*$/.exec(before)[0];
+  const first = /(^|[|;])\s*$/.test(before.slice(0, before.length - word.length));
+  let cands;
+  if (first && !word.includes("/")) cands = COMMANDS.filter((c) => c.startsWith(word));
+  else {
+    const lead = /^(\.?\/)*/.exec(word)[0], w = word.slice(lead.length); // "/x" and "./x" are paths from the root
+    cands = [...new Set(paths.filter((f) => f !== w && f.startsWith(w)).map((f) => {
+      const rest = f.slice(w.length), j = rest.indexOf("/");
+      return lead + w + (j < 0 ? rest : rest.slice(0, j + 1));
+    }))].sort();
+  }
+  if (!cands.length) return;
+  let pre = cands[0];
+  for (const c of cands) while (!c.startsWith(pre)) pre = pre.slice(0, -1);
+  let add = pre.slice(word.length);
+  if (cands.length === 1 && !pre.endsWith("/")) add += " ";
+  if (add) {
+    line = line.slice(0, cpos) + add + line.slice(cpos); cpos += add.length;
+    redraw(cpos - add.length);
+  } else if (cands.length > 1) { // nothing more in common: list them, then the line again
+    con.write(line.slice(cpos) + "\r\n" + cands.map((c) => c.slice(c.lastIndexOf("/", c.length - 2) + 1)).join("  ") + "\r\n");
+    prompt(); con.write(line + "\b".repeat(line.length - cpos));
+  }
+}
+
 function key(s) {
   if (!ready || busy) return;
   for (let i = 0; i < s.length; i++) {
@@ -212,7 +249,8 @@ function key(s) {
       runLine(l);
     } else if (c === "\x7f" || c === "\b") {
       if (cpos > 0) { line = line.slice(0, cpos - 1) + line.slice(cpos); cpos--; con.write("\b"); redraw(cpos); }
-    } else if (c === "\x01") { con.write("\b".repeat(cpos)); cpos = 0; } // Ctrl-A
+    } else if (c === "\t") complete();
+    else if (c === "\x01") { con.write("\b".repeat(cpos)); cpos = 0; } // Ctrl-A
     else if (c === "\x05") { con.write(line.slice(cpos)); cpos = line.length; } // Ctrl-E
     else if (c === "\x03") { con.write(line.slice(cpos) + "^C\r\n"); line = ""; cpos = 0; prompt(); }
     else if (c >= " ") { line = line.slice(0, cpos) + c + line.slice(cpos); cpos++; redraw(cpos - 1); }

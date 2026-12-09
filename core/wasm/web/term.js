@@ -31,7 +31,7 @@ export function makeConsole(termEl, onKey) {
   pre.id = "plain"; pre.tabIndex = 0; termEl.append(pre);
   termEl.onclick = () => pre.focus();
   pre.addEventListener("keydown", (e) => {
-    let s = e.key.length === 1 ? e.key : { Enter: "\r", Backspace: "\x7f", ArrowUp: "\x1b[A", ArrowDown: "\x1b[B" }[e.key];
+    let s = e.key.length === 1 ? e.key : { Enter: "\r", Backspace: "\x7f", ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", Tab: "\t" }[e.key];
     if (e.ctrlKey && e.key === "c") s = "\x03";
     if (s) { e.preventDefault(); onKey(s); }
   });
