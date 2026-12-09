@@ -799,7 +799,13 @@ which modules have tests so far and the rules the tests are written by.
   the guard it returns (`rt::Locked`). Only the two `unsafe` lines in
   `rt::Locked` are trusted. Reviewed, not checked: that the scheduler lets
   both guards go before it enters EL0 (`run`). The per-process register
-  slots (`CTXS`) are touched only by the process's core. Beside the lock
+  slots (`CTXS`) are touched only by the process's core. A TCP server's
+  inbox (`netstack::Inbox`) is a single-producer, single-consumer ring:
+  messages go in under `BKL` (through the server's `&mut` record, so one
+  producer at a time), and the server takes the next one on its own core
+  without the lock when one is waiting. Tested, not proven yet (the
+  design is that of the verified ring in `verus-multicore/src/spsc.rs`):
+  the ring's `unsafe` slot accesses and its acquire/release ordering. Beside the lock
   are atomics: the progress count, which moves under `BKL` in the same
   section as the change it counts (so a thread that would block never parks
   on a count that already includes what it waits for), each process's CPU

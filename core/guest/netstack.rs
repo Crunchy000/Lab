@@ -17,10 +17,13 @@
 //! rip,rport}, 3 RxData{id,bytes}, 4 TxAck{id,n}.
 
 use alloc::collections::VecDeque;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arch;
+use crate::percore::Padded;
 use crate::phy::VirtioNet;
 use crate::netown::{self, NetdMap, Owned, Tag, Tenants, UdpTable};
 use crate::policy::{Budget, Grant, PortTable};
@@ -66,12 +69,180 @@ struct FragSlot {
 const FRAG_SLOTS: usize = 4;
 const FRAG_TIMEOUT_US: u64 = 30_000_000;
 
-/// One TCP server process's message queue. Which process it is and whom it
-/// serves are in the verified `NetdMap`.
+/// One TCP server process's side of its message queue, the side that puts
+/// messages in: only under `BKL`, through `&mut` (so one producer at a
+/// time). Which process it is and whom it serves are in the verified
+/// `NetdMap`. The messages go to the process's `Inbox`, a ring its own
+/// core takes them from without the lock; what does not fit waits here,
+/// in order, until there is room.
 struct Netd {
-    inbox: VecDeque<Vec<u8>>,
-    frames: usize,
-    wait: Option<u64>,
+    proc: u8,
+    overflow: VecDeque<Vec<u8>>,
+    /// Frames put in, ever (`Inbox::taken_frames` counts those taken out).
+    frames_in: usize,
+}
+
+/// Slots in a `netd`'s ring (a power of two).
+const RING: usize = 256;
+
+/// A `netd`'s inbox: a single-producer, single-consumer ring.
+///
+/// * The producer is whoever holds `BKL` and the `netd`'s `Netd` (`&mut`):
+///   a core taking frames from the card, an app's socket call. The lock
+///   orders one producer after the next, so to the ring there is one.
+/// * The consumer is the `netd` itself, asking for its next message
+///   (`0x1000`). The process is pinned to its core and a core runs one
+///   call at a time, so it too is one: with no lock when a message is
+///   waiting (`netd_take`), under `BKL` when it goes on to poll the card
+///   (`netd_recv`). `netd_start`, which empties it, runs on the same core
+///   with no thread of the process running (a restart happens where its
+///   last thread ended; at boot, no core runs threads yet).
+/// * `head` is written only by the consumer and `tail` only by the
+///   producer, on lines of their own. A slot between `head` and `tail` is
+///   the consumer's; the rest are the producer's. The producer writes a
+///   slot and then publishes it by a release store of `tail`; the consumer
+///   takes it out and then hands the slot back by a release store of
+///   `head`. Each loads the other's index with acquire before touching a
+///   slot. This is the design of the verified ring in
+///   `verus-multicore/src/spsc.rs`, without its batching; the proof here
+///   is still to do (PERCORE.md, stage 7).
+pub struct Inbox {
+    head: Padded<AtomicUsize>,
+    tail: Padded<AtomicUsize>,
+    /// Frames taken out, ever (the consumer's).
+    taken_frames: AtomicUsize,
+    /// When the `netd`'s wait for a message ends (`u64::MAX`: not waiting).
+    /// The consumer's, read under `BKL` on the same core.
+    wait: AtomicU64,
+    slots: [UnsafeCell<Option<Vec<u8>>>; RING],
+}
+
+// Safety: a slot is touched by one side at a time (above).
+unsafe impl Sync for Inbox {}
+
+impl Inbox {
+    const fn new() -> Inbox {
+        Inbox {
+            head: Padded(AtomicUsize::new(0)),
+            tail: Padded(AtomicUsize::new(0)),
+            taken_frames: AtomicUsize::new(0),
+            wait: AtomicU64::new(u64::MAX),
+            slots: [const { UnsafeCell::new(None) }; RING],
+        }
+    }
+
+    /// The consumer takes the next message, if one is published.
+    ///
+    /// # Safety
+    /// Only the consumer (see `Inbox`), never two at once.
+    unsafe fn pop(&self) -> Option<Vec<u8>> {
+        let h = self.head.load(Ordering::Relaxed);
+        if h == self.tail.load(Ordering::Acquire) {
+            return None;
+        }
+        let m = self.slots.get(h % RING).and_then(|c| (*c.get()).take());
+        self.head.store(h.wrapping_add(1), Ordering::Release);
+        if m.as_ref().is_some_and(|m| m.first() == Some(&2)) {
+            self.taken_frames.store(self.taken_frames.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+        }
+        self.wait.store(u64::MAX, Ordering::Relaxed);
+        m
+    }
+}
+
+static INBOXES: [Inbox; MAX_PROCS] = [const { Inbox::new() }; MAX_PROCS];
+/// Which processes are TCP servers (`linux::Proc::is_netd`), for the call
+/// that takes a message without the lock. Set whenever a process's record
+/// is made (`mark_netd`).
+static IS_NETD: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+const MAX_PROCS: usize = crate::mmu::MAX_PROCS as usize;
+
+/// Process `proc` is (or is no longer) a TCP server.
+pub fn mark_netd(proc: u8, on: bool) {
+    if let Some(f) = IS_NETD.get(proc as usize) {
+        f.store(on, Ordering::Release);
+    }
+}
+
+/// The TCP server `proc` asks for its next message, with no lock: the
+/// message if one is waiting in its ring. `None` if there is none, or
+/// `proc` is not a TCP server: then the call goes on under `BKL`
+/// (`netd_recv`), which looks at the card and the overflow.
+///
+/// # Safety
+/// Only from a call of process `proc` itself, on its own core.
+pub unsafe fn netd_take(proc: u8) -> Option<Vec<u8>> {
+    if !IS_NETD.get(proc as usize)?.load(Ordering::Acquire) {
+        return None;
+    }
+    INBOXES.get(proc as usize)?.pop()
+}
+
+impl Netd {
+    fn new(proc: u8) -> Netd {
+        Netd { proc, overflow: VecDeque::new(), frames_in: 0 }
+    }
+
+    fn inbox(&self) -> Option<&'static Inbox> {
+        INBOXES.get(self.proc as usize)
+    }
+
+    /// Frames put in and not yet taken out.
+    fn frames(&self) -> usize {
+        let out = self.inbox().map_or(0, |ib| ib.taken_frames.load(Ordering::Acquire));
+        self.frames_in.wrapping_sub(out)
+    }
+
+    /// Put one message into the ring, if it has room.
+    fn put(&mut self, m: Vec<u8>) -> Result<(), Vec<u8>> {
+        let Some(ib) = self.inbox() else { return Err(m) };
+        let t = ib.tail.load(Ordering::Relaxed);
+        if t.wrapping_sub(ib.head.load(Ordering::Acquire)) >= RING {
+            return Err(m);
+        }
+        let Some(c) = ib.slots.get(t % RING) else { return Err(m) };
+        // Safety: the slot is not between head and tail, so it is the producer's.
+        unsafe { *c.get() = Some(m) };
+        ib.tail.store(t.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Move what waits in the overflow into the ring, in order, while it fits.
+    fn flush(&mut self) {
+        while let Some(m) = self.overflow.pop_front() {
+            if let Err(m) = self.put(m) {
+                self.overflow.push_front(m);
+                return;
+            }
+        }
+    }
+
+    /// Queue a message for the `netd`, after everything already queued.
+    fn push(&mut self, m: Vec<u8>) {
+        self.flush();
+        if !self.overflow.is_empty() {
+            self.overflow.push_back(m);
+        } else if let Err(m) = self.put(m) {
+            self.overflow.push_back(m);
+        }
+    }
+
+    fn extend(&mut self, ms: impl IntoIterator<Item = Vec<u8>>) {
+        for m in ms {
+            self.push(m);
+        }
+    }
+
+    /// Forget every message. Only where the ring's consumer cannot be
+    /// running (`Inbox`): `netd_start`.
+    fn clear(&mut self) {
+        self.overflow.clear();
+        if let Some(ib) = self.inbox() {
+            // Safety: the consumer is not running (above).
+            while unsafe { ib.pop() }.is_some() {}
+            ib.wait.store(u64::MAX, Ordering::Relaxed);
+        }
+    }
 }
 
 pub struct NetStack {
@@ -217,7 +388,7 @@ impl NetStack {
             let cmds = core::mem::take(&mut s.out);
             busy |= !cmds.is_empty();
             if let Some(nd) = self.netds.get_mut(tag.link as usize) {
-                nd.inbox.extend(cmds);
+                nd.extend(cmds);
             }
         }
         if !self.closing.is_empty() {
@@ -285,14 +456,14 @@ impl NetStack {
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
         let Some(nd) = self.netds.get_mut(i) else { return };
-        if nd.frames >= INBOX_FRAMES {
+        if nd.frames() >= INBOX_FRAMES {
             return; // a flood: dropped
         }
         let mut m = Vec::with_capacity(frame.len().saturating_add(1));
         m.push(2);
         m.extend_from_slice(&frame);
-        nd.inbox.push_back(m);
-        nd.frames = nd.frames.saturating_add(1);
+        nd.push(m);
+        nd.frames_in = nd.frames_in.wrapping_add(1);
     }
 
     // --------------------------------------------------------------- netd --
@@ -314,26 +485,24 @@ impl NetStack {
     /// messages, tell it who we are, and replay what it lost: its listeners are
     /// recreated, its connections are gone.
     pub fn netd_start(&mut self, proc: u8, serves: Vec<u8>) {
-        let Some(i) = self.netds.start(proc, serves, Netd { inbox: VecDeque::new(), frames: 0, wait: None }) else { return };
+        let Some(i) = self.netds.start(proc, serves, Netd::new(proc)) else { return };
         let mac = self.dev.mac();
         let Some(nd) = self.netds.get_mut(i) else { return };
-        nd.inbox.clear();
-        nd.frames = 0;
-        nd.wait = None;
+        nd.clear();
         let mut hello = vec![1u8];
         hello.extend_from_slice(&mac);
-        nd.inbox.push_back(hello);
+        nd.push(hello);
         for h in 0..self.socks.len() {
             if !self.socks.tag(h).is_some_and(|t| t.link as usize == i) {
                 continue;
             }
             let Some(s) = self.socks.get_any_mut(h) else { continue };
             s.out.clear();
-            nd.inbox.push_back(msg_id(3, s.id));
+            nd.push(msg_id(3, s.id));
             if s.state == State::Listen {
                 let mut m = msg_id(4, s.id);
                 m.extend_from_slice(&s.local_port.to_le_bytes());
-                nd.inbox.push_back(m);
+                nd.push(m);
             } else {
                 s.state = State::Closed;
                 s.rx.clear();
@@ -344,21 +513,27 @@ impl NetStack {
 
     /// The TCP server `proc` asks for its next message. `Some(Some(msg))`:
     /// here it is; `Some(None)`: the timeout passed with nothing to do;
-    /// `None`: nothing yet, ask again later.
+    /// `None`: nothing yet, ask again later. A message already in its ring
+    /// was taken without the lock (`netd_take`); this is the rest: look at
+    /// the card, move the overflow in, and take what came.
     pub fn netd_recv(&mut self, proc: u8, timeout_us: u64) -> Option<Option<Vec<u8>>> {
         self.poll();
         let i = self.netd_link(proc)?;
         let nd = self.netds.get_mut(i)?;
-        if let Some(m) = nd.inbox.pop_front() {
-            if m.first() == Some(&2) {
-                nd.frames = nd.frames.saturating_sub(1);
-            }
-            nd.wait = None;
+        nd.flush();
+        let ib = nd.inbox()?;
+        // Safety: this is the call of the TCP server `proc` (linux.rs), on its own core.
+        if let Some(m) = unsafe { ib.pop() } {
             return Some(Some(m));
         }
-        let deadline = *nd.wait.get_or_insert_with(|| arch::now_us().saturating_add(timeout_us));
-        if arch::now_us() >= deadline {
-            nd.wait = None;
+        let now = arch::now_us();
+        let mut deadline = ib.wait.load(Ordering::Relaxed);
+        if deadline == u64::MAX {
+            deadline = now.saturating_add(timeout_us).min(u64::MAX - 1);
+            ib.wait.store(deadline, Ordering::Relaxed);
+        }
+        if now >= deadline {
+            ib.wait.store(u64::MAX, Ordering::Relaxed);
             return Some(None);
         }
         None
@@ -368,7 +543,7 @@ impl NetStack {
     /// timeout: its own TCP timers), if it is waiting; `u64::MAX` if not.
     /// The scheduler retries it then, not only when something changes.
     pub fn netd_deadline(&self, proc: u8) -> u64 {
-        self.netd_link(proc).and_then(|i| self.netds.get(i)).and_then(|nd| nd.wait).unwrap_or(u64::MAX)
+        self.netd_link(proc).and_then(|i| self.netds.get(i)).and_then(|nd| nd.inbox()).map_or(u64::MAX, |ib| ib.wait.load(Ordering::Relaxed))
     }
 
     /// A message from the TCP server `proc`. It is untrusted: every id and
@@ -885,7 +1060,7 @@ impl NetStack {
         let id = self.next_id;
         let i = self.socks.insert(Tag { owner, link: link as u8, key: id }, TcpSock::new(id)).ok()?;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.netds.get_mut(link)?.inbox.push_back(msg_id(3, id));
+        self.netds.get_mut(link)?.push(msg_id(3, id));
         Some(i)
     }
 
@@ -933,8 +1108,8 @@ impl NetStack {
         if let Some(mut s) = self.socks.remove(h) {
             self.release_eph(&s, tag.owner);
             let Some(nd) = self.netds.get_mut(tag.link as usize) else { return };
-            nd.inbox.extend(core::mem::take(&mut s.out));
-            nd.inbox.push_back(msg_id(6, s.id));
+            nd.extend(core::mem::take(&mut s.out));
+            nd.push(msg_id(6, s.id));
         }
     }
 
