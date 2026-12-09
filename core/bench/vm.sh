@@ -17,6 +17,19 @@
 # The Linux targets need linuxvm/out from linuxvm/build.sh. On an arm64 host
 # with KVM, QEMU_ACCEL=kvm QEMU_CPU=host runs both sides on real cores
 # (not yet tried: the published numbers are TCG).
+#
+# For kvm/kvm.py (the KVM benchmark on a Pi 5), all optional:
+#   NETDEV  the -netdev value instead of user-mode networking (keep id=n0),
+#           e.g. tap,id=n0,ifname=tap-bench,script=no,downscript=no,vhost=on
+#   QMP     a unix socket path for QMP (vCPU thread ids, for pinning)
+#   CONNS   conns=CONNS on each web server's command line (default: the core's 12)
+#   QEMU_ARGS  more QEMU arguments (word split), such as -S
+#   NETD_CORE  core=NETD_CORE on each netd's command line (default: its server's core)
+# and three more core apps, all staging each program once (image=0 is the
+# app, image=1 netd), so up to 16 processes fit in the four image slots:
+#   webs      N web servers (N <= 8), each with its own netd
+#   webshared N web servers (N <= 15) and one netd for all of them
+#   lambda    a lambda pool of N copies on port 8090 and one netd (as guest/pool.sh)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 guest="$here/../guest"
@@ -26,12 +39,15 @@ fwd=""
 for f in ${FWD:+${FWD//,/ }}; do fwd+=",hostfwd=$f"; done
 mon=()
 [ -n "${MONITOR:-}" ] && mon=(-monitor "unix:$MONITOR,server,nowait")
+[ -n "${QMP:-}" ] && mon+=(-qmp "unix:$QMP,server,nowait")
+conns="${CONNS:+conns=$CONNS }"
+ncore="${NETD_CORE:+core=$NETD_CORE }"
 serial=(-serial stdio)
 [ -n "${SERIAL:-}" ] && serial=(-serial "file:$SERIAL")
 qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-cortex-a57}" -m "$mem" -smp "$smp" -display none
       -nodefaults -no-reboot "${serial[@]}" "${mon[@]}" -semihosting-config enable=on,target=native
       -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0
-      -netdev "user,id=n0$fwd" -device virtio-net-pci,romfile=,netdev=n0)
+      -netdev "${NETDEV:-user,id=n0$fwd}" -device virtio-net-pci,romfile=,netdev=n0 ${QEMU_ARGS:-})
 
 case "$target" in
 core)
@@ -43,19 +59,35 @@ core)
   procs=()
   case "$app" in
     web) # each web server with its own netd (its TCP/IP stack), as in containers.sh
-      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) web $((8080 + i))"); done
-      for ((i = 0; i < n; i++)); do procs+=("netd|netd for=$i"); done ;;
+      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) ${conns}web $((8080 + i))"); done
+      for ((i = 0; i < n; i++)); do procs+=("netd|${ncore}netd for=$i"); done ;;
+    webs)
+      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 ${conns}web $((8080 + i))"); done
+      for ((i = 0; i < n; i++)); do procs+=("netd|image=1 ${ncore}netd for=$i"); done ;;
+    webshared)
+      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 ${conns}web $((8080 + i))"); done
+      procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;
+    lambda)
+      for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 lambda"); done
+      procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;
     udp)
       ports=$(seq -s, 9000 $((9000 + n - 1)))
       for ((i = 0; i < n; i++)); do procs+=("udp|net=$ports udp $((9000 + i))"); done ;;
     bench) procs+=("bench|bench ${BENCH_ARGS:-}") ;;
   esac
   dev=()
+  staged=" "
   for k in "${!procs[@]}"; do
     p="${procs[$k]}"
     printf '%s\0' "${p#*|}" > "$tmp/cmd$k"
-    dev+=(-device "loader,file=$(bin "${p%%|*}"),addr=$(printf '0x%x' $((0x47000000 + k * 0x400000))),force-raw=on"
-          -device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
+    # A command line with image=J runs the program staged in slot J: stage it once.
+    slot=$k
+    [[ " ${p#*|}" =~ \ image=([0-9]+) ]] && slot=${BASH_REMATCH[1]}
+    if [[ $staged != *" $slot "* ]]; then
+      staged+="$slot "
+      dev+=(-device "loader,file=$(bin "${p%%|*}"),addr=$(printf '0x%x' $((0x47000000 + slot * 0x400000))),force-raw=on")
+    fi
+    dev+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
   done
   "${qemu[@]}" -kernel "${CORE_KERNEL:-$guest/target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" "${dev[@]}"

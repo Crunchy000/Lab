@@ -300,6 +300,12 @@ fn main() {
         let mut gone = Vec::new();
         for (&id, s) in socks.iter_mut() {
             let t = sockets.get_mut::<tcp::Socket>(s.h);
+            // A listening socket still listening, as last reported, has
+            // nothing to say: most sockets are these (each listener keeps
+            // up to 128 waiting), so look no further at them.
+            if s.reported && s.last.0 == 1 && !s.closing && t.state() == State::Listen {
+                continue;
+            }
             let (rip, rport) = match t.remote_endpoint() {
                 Some(e) => match e.addr {
                     IpAddress::Ipv4(a) => (a.octets(), e.port),

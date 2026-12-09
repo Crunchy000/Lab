@@ -554,6 +554,20 @@ fn open_window(k: usize) {
     install(k, 0, n);
 }
 
+/// Open the pages of process `k`'s window that hold the `i`th chunk of its
+/// region read-write, as `open_window` does for the whole window.
+fn open_chunk(k: usize, i: usize) {
+    let Some(pm) = pm_of(k) else { return };
+    const PER_CHUNK: u64 = chunks::CHUNK_BYTES / 4096;
+    let lo = (i as u64).saturating_mul(PER_CHUNK);
+    let hi = lo.saturating_add(PER_CHUNK);
+    if hi > pm.n_pages() {
+        return;
+    }
+    pm.set(lo, hi, mmu::P_RW);
+    install(k, lo, hi);
+}
+
 /// Install the verified tables and move core 0 onto process 0's tables.
 /// Trusted: the hardware walk is what `mmu::walk` models, and these are the
 /// tables TTBR0 points at.
@@ -626,6 +640,51 @@ fn region_chunks(k: usize) -> core::ops::Range<usize> {
 /// any of them could not be had (owned by someone else, or not wiped).
 fn claim_region(t: &mut chunks::ChunkTable, k: usize) -> bool {
     region_chunks(k).all(|c| t.claim(c, k as u8))
+}
+
+/// How many of a region's chunks a restart wipes in one go (`claim_step`):
+/// 2 MiB each, a few hundred microseconds on a Raspberry Pi 5.
+const WIPE_STEP: usize = 1;
+/// How long a restart's wipe may wait for idle cores before the scheduler
+/// does it between threads anyway, so a busy machine still restarts it.
+const WIPE_LATE_US: u64 = 20_000;
+
+enum Claim {
+    /// Every chunk of the region is process `k`'s (and was wiped when granted).
+    Done,
+    /// Some are not yet: ask again.
+    More,
+    /// One is someone else's, or could not be wiped.
+    Refused,
+}
+
+/// `claim_region` a few chunks at a time: claim (so wipe) up to
+/// `WIPE_STEP` of process `k`'s region chunks it does not hold yet. A whole
+/// region is 64 MiB a unit, about 9 ms to wipe on a Pi 5, all under `BKL`:
+/// done at once, every restart (each lambda request) stopped every other
+/// container's calls and network for that long. The process starts only
+/// once it holds every chunk (`Done`), so it never sees a chunk unwiped.
+fn claim_step(t: &mut chunks::ChunkTable, k: usize) -> Claim {
+    let mut budget = WIPE_STEP;
+    let region = region_chunks(k);
+    let first = region.start;
+    for c in region {
+        if t.may_map(c, k as u8) {
+            continue;
+        }
+        if budget == 0 {
+            return Claim::More;
+        }
+        // The wipe reaches the chunk through `k`'s window (`zero_phys`):
+        // open just that chunk's pages of it. (Opening the whole window
+        // is a pass over every page of it, 2 ms for one unit on a Pi 5.)
+        open_chunk(k, c.wrapping_sub(first));
+        if !t.claim(c, k as u8) {
+            return Claim::Refused;
+        }
+        budget = budget.saturating_sub(1);
+    }
+    Claim::Done
 }
 
 /// Switch this core to process `k`'s address space. From here, every user
@@ -2038,6 +2097,11 @@ struct Process {
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
     heap_wait: bool,
+    /// Restarting, with its memory still being wiped a few chunks at a time
+    /// (`claim_step`) since this time: a core with nothing to run wipes
+    /// the next chunk (`idle`), and the scheduler does it between threads
+    /// (`chores`) once it has waited `WIPE_LATE_US`.
+    wiping: Option<u64>,
     /// The program it ran before the last LOAD, still in its image slot
     /// beside the current one (`Core::load`), for a rollback.
     prev_image: Option<Image>,
@@ -2567,7 +2631,9 @@ impl Core {
             if let Some(t) = p.retry_at {
                 due = due.min(t);
             }
-            if p.heap_wait {
+            if p.wiping.is_some() {
+                due = due.min(now);
+            } else if p.heap_wait {
                 due = due.min(now.saturating_add(NAP_US));
             }
         }
@@ -2851,11 +2917,32 @@ impl Core {
     /// Restart the containers waiting for their reserve segment, if it is
     /// empty now.
     fn retry_heap_waits(&mut self) {
+        let now = arch::now_us();
         for k in 0..self.procs.len() {
-            if self.procs.get(k).is_some_and(|p| p.heap_wait) {
+            // One whose memory is being wiped is left to the idle cores
+            // (`wipe_some`) until it is late: a wipe between every two
+            // threads stretched every request it overlapped.
+            let late = |p: &Process| p.wiping.is_none_or(|t| now.saturating_sub(t) >= WIPE_LATE_US);
+            if self.procs.get(k).is_some_and(|p| p.heap_wait && late(p)) {
                 self.reload(k);
             }
         }
+    }
+
+    /// A core has nothing to run: wipe the next chunk of a restarting
+    /// container's memory. False if none is being wiped.
+    fn wipe_some(&mut self) -> bool {
+        // The one that started first: it is closest to done, and a request
+        // waiting for a copy of a lambda gets one soonest.
+        let Some(k) = (0..self.procs.len())
+            .filter_map(|k| self.procs.get(k).filter(|p| p.heap_wait).and_then(|p| p.wiping).map(|t| (t, k)))
+            .min()
+            .map(|(_, k)| k)
+        else {
+            return false;
+        };
+        self.reload(k);
+        true
     }
 
     /// The scheduler's lifecycle work (`CHORES`): containers waiting for
@@ -2865,6 +2952,8 @@ impl Core {
     /// there, LLVM merged one of its bounds checks (verified, `netown`) with
     /// one of `run`'s, and the merged branch has no source line for
     /// `tools/panic_audit.py` to place.
+    /// Also true if it moved something on the network (counted as
+    /// progress), so the cores with work from it are woken.
     #[inline(never)]
     fn chores(&mut self) -> bool {
         let waiting = |core: &Core| {
@@ -2881,7 +2970,16 @@ impl Core {
         if self.procs.iter().any(|p| p.held.is_some()) {
             self.start_lambdas();
         }
-        waiting(self) < before
+        // Looking for a lambda's connection polls the network
+        // (`lambda_take`): a frame taken in there (for a TCP server, say) is
+        // progress, as in a call or `idle`. Uncounted, a thread parked until
+        // something changes (the TCP server the frame is for) could wait
+        // for its own timer instead.
+        let moved = self.net.as_mut().is_some_and(|n| n.take_moved());
+        if moved {
+            PROGRESS.fetch_add(1, Ordering::SeqCst);
+        }
+        waiting(self) < before || moved
     }
 
     /// Say whether the loop has lifecycle work (`CHORES`): at the end of
@@ -2905,13 +3003,27 @@ impl Core {
             return;
         }
         p.heap_wait = false;
+        // Its memory, wiped a chunk or so per pass of the scheduler, so
+        // the other containers run in between (`claim_step`).
+        let claimed = match claim_step(&mut self.chunks, k) {
+            Claim::More => {
+                p.heap_wait = true;
+                if p.wiping.is_none() {
+                    p.wiping = Some(arch::now_us());
+                }
+                return;
+            }
+            Claim::Done => true,
+            Claim::Refused => false,
+        };
+        p.wiping = None;
         // Nothing of its old run is left (teardown freed it): start on a fresh arena.
         rt::arena_reset_if_idle(k);
         let prev = rt::op_begin(k);
         let mut why = "";
         let loaded = if activate(k) {
             open_window(k);
-            if claim_region(&mut self.chunks, k) {
+            if claimed {
                 let l = load_app(k, &p.image);
                 if l.is_none() {
                     why = "loading its image failed";
@@ -3461,6 +3573,7 @@ impl Core {
             // A new program: its old crash loop is over.
             p.retry_at = None;
             chunks.release_owner(tgt as u8);
+            p.wiping = None; // its wipe (if one was under way) starts again
             p.heap_wait = true; // the scheduler reloads it (`retry_heap_waits`)
             drop(why);
         } else {
@@ -3808,6 +3921,7 @@ extern "C" fn guest_main() -> ! {
             served: 0,
             done: false,
             heap_wait: false,
+            wiping: None,
             prev_image: None,
             trial: false,
             trial_crashes: 0,
@@ -4024,6 +4138,9 @@ fn idle(c: usize) {
     };
     if busy {
         progressed(g, c);
+        return;
+    }
+    if g.wipe_some() {
         return;
     }
     sleep(g, c);

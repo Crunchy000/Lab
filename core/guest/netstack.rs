@@ -81,6 +81,8 @@ pub struct NetStack {
     socks: Owned<TcpSock>,
     /// What a bad handle resolves to (see `tcp`).
     dead: TcpSock,
+    /// What a bad handle resolves to for `tcp_ref`: never changed.
+    closed: TcpSock,
     next_id: u32,
     /// The TCP servers (netd processes): verified who serves whom, each with its own message queue.
     netds: NetdMap<Netd>,
@@ -108,6 +110,15 @@ pub struct NetStack {
     tenant_caps: Vec<(u8, TenantCaps)>,
     /// A `poll` moved something since the scheduler last asked (`take_moved`).
     moved: bool,
+    /// Sockets that may have commands queued for their TCP server: every
+    /// socket handed out to be changed (`tcp`) since the last `poll`, each
+    /// once (`TcpSock::listed`). `poll` looks only at these, not at every
+    /// socket: with hundreds of sockets (a listener's waiting sockets, many
+    /// containers) looking at all of them on every call was most of the
+    /// time a request took.
+    touched: Vec<usize>,
+    /// Sockets closing gracefully (`close_graceful`), to drop once finished.
+    closing: Vec<usize>,
 }
 
 /// A tenant's caps on what its processes hold together.
@@ -136,6 +147,7 @@ impl NetStack {
             dev,
             socks: Owned::new(MAX_SOCKETS),
             dead: TcpSock::new(0),
+            closed: TcpSock::new(0),
             next_id: 1,
             netds: NetdMap::new(),
             ports: PortTable::new(),
@@ -149,6 +161,8 @@ impl NetStack {
             next_eph: crate::policy::EPHEMERAL,
             tenant_caps: Vec::new(),
             moved: false,
+            touched: Vec::new(),
+            closing: Vec::new(),
         }
     }
 
@@ -193,24 +207,34 @@ impl NetStack {
                 }
             }
         }
-        for i in 0..self.socks.len() {
+        // In the order they were changed. A handle can be listed twice (its
+        // socket was dropped and the slot reused); the second look finds
+        // nothing more to send.
+        for i in core::mem::take(&mut self.touched) {
             let Some(tag) = self.socks.tag(i) else { continue };
             let Some(s) = self.socks.get_any_mut(i) else { continue };
+            s.listed = false;
             let cmds = core::mem::take(&mut s.out);
             busy |= !cmds.is_empty();
             if let Some(nd) = self.netds.get_mut(tag.link as usize) {
                 nd.inbox.extend(cmds);
             }
         }
-        for i in 0..self.socks.len() {
-            let drop_it = self.socks.get_any(i).is_some_and(|s| s.closing && matches!(s.state, State::Closed | State::TimeWait));
-            if drop_it {
-                let owner = self.socks.tag(i).map(|t| t.owner);
-                if let (Some(s), Some(o)) = (self.socks.remove(i), owner) {
-                    self.release_eph(&s, o);
+        if !self.closing.is_empty() {
+            let mut still = Vec::new();
+            for i in core::mem::take(&mut self.closing) {
+                let (closing, done) = self.socks.get_any(i).map_or((false, false), |s| (s.closing, matches!(s.state, State::Closed | State::TimeWait)));
+                if closing && done {
+                    let owner = self.socks.tag(i).map(|t| t.owner);
+                    if let (Some(s), Some(o)) = (self.socks.remove(i), owner) {
+                        self.release_eph(&s, o);
+                    }
+                    busy = true;
+                } else if closing {
+                    still.push(i);
                 }
-                busy = true;
             }
+            self.closing = still;
         }
         self.moved |= busy;
         busy
@@ -870,12 +894,30 @@ impl NetStack {
     /// reaches anyone), never someone else's connection and never a panic.
     pub fn tcp(&mut self, h: usize, owner: u8) -> &mut TcpSock {
         if self.socks.get(h, owner).is_some() {
+            self.list(h);
             if let Some(s) = self.socks.get_mut(h, owner) {
                 return s;
             }
         }
         self.dead = TcpSock::new(0);
         &mut self.dead
+    }
+
+    /// The TCP socket `h` of process `owner`, to look at only: as `tcp`,
+    /// but it queues nothing, so `poll` need not look at it. A handle that
+    /// is stale or another process's gets a closed socket.
+    pub fn tcp_ref(&self, h: usize, owner: u8) -> &TcpSock {
+        self.socks.get(h, owner).unwrap_or(&self.closed)
+    }
+
+    /// Socket `h` may queue commands: `poll` looks at it next time.
+    fn list(&mut self, h: usize) {
+        if let Some(s) = self.socks.get_any_mut(h) {
+            if !s.listed {
+                s.listed = true;
+                self.touched.push(h);
+            }
+        }
     }
 
     /// Drop process `owner`'s socket `h` at once; a handle it does not own is ignored.
@@ -914,6 +956,7 @@ impl NetStack {
             self.ports.release(lport, owner);
             return Err(-12); // ENOMEM
         };
+        self.list(h);
         let Some(s) = self.socks.get_mut(h, owner) else { return Err(-12) };
         s.state = State::SynSent;
         s.local_port = lport;
@@ -939,7 +982,10 @@ impl NetStack {
     pub fn close_graceful(&mut self, h: usize, owner: u8) {
         let s = self.tcp(h, owner);
         s.close();
-        s.closing = true;
+        let was = core::mem::replace(&mut s.closing, true);
+        if !was && self.socks.get(h, owner).is_some() {
+            self.closing.push(h);
+        }
     }
 }
 
@@ -998,6 +1044,8 @@ pub struct TcpSock {
     tx_free: usize,
     closing: bool,
     out: Vec<Vec<u8>>,
+    /// On `NetStack::touched`.
+    listed: bool,
     /// The ephemeral port an outgoing connection holds (0: none).
     eph: u16,
     /// An outgoing connection not yet established.
@@ -1006,7 +1054,7 @@ pub struct TcpSock {
 
 impl TcpSock {
     fn new(id: u32) -> TcpSock {
-        TcpSock { id, state: State::Closed, local_port: 0, remote: None, rx: VecDeque::new(), tx_free: BUF, closing: false, out: Vec::new(), eph: 0, connecting: false }
+        TcpSock { id, state: State::Closed, local_port: 0, remote: None, rx: VecDeque::new(), tx_free: BUF, closing: false, out: Vec::new(), listed: false, eph: 0, connecting: false }
     }
 
     pub fn state(&self) -> State {

@@ -410,7 +410,7 @@ impl Fds {
             };
             let ready = match self.get(fd) {
                 Some(Fd { kind: Kind::Listener { backlog, .. }, .. }) => {
-                    backlog.iter().position(|&h| matches!(n.tcp(h, owner).state(), State::Established | State::CloseWait))
+                    backlog.iter().position(|&h| matches!(n.tcp_ref(h, owner).state(), State::Established | State::CloseWait))
                 }
                 _ => return -EINVAL,
             };
@@ -439,7 +439,7 @@ impl Fds {
                         if let Some(b) = backlog.get_mut(i) {
                             *b = spare;
                         }
-                        *seen = count(backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait))) as usize;
+                        *seen = count(backlog.iter().filter(|&&b| matches!(n.tcp_ref(b, owner).state(), State::Established | State::CloseWait))) as usize;
                         h
                     }
                     _ => {
@@ -448,7 +448,7 @@ impl Fds {
                         return -EINVAL;
                     }
                 };
-                let (rip, rport) = n.tcp(h, owner).remote_endpoint().unwrap_or(([0; 4], 0));
+                let (rip, rport) = n.tcp_ref(h, owner).remote_endpoint().unwrap_or(([0; 4], 0));
                 put_sockaddr(addr, lenp, rip, rport);
                 return self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, flags & O_NONBLOCK != 0);
             }
@@ -477,7 +477,7 @@ impl Fds {
             }
             Some(Kind::Stream { h, .. }) => {
                 let Some(n) = net.as_mut() else { return -ENETDOWN };
-                let s = n.tcp(*h, owner);
+                let s = n.tcp_ref(*h, owner);
                 let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
                 match ep {
                     Some((ip, port)) => (ip, port),
@@ -513,7 +513,7 @@ impl Fds {
         }
         if level == 1 && opt == 4 && val != 0 {
             let refused = match (self.get(fd).map(|f| &f.kind), net.as_mut()) {
-                (Some(Kind::Stream { h, .. }), Some(n)) => n.tcp(*h, owner).refused(),
+                (Some(Kind::Stream { h, .. }), Some(n)) => n.tcp_ref(*h, owner).refused(),
                 _ => false,
             };
             let err: u32 = if refused { ECONNREFUSED as u32 } else { 0 };
@@ -937,7 +937,7 @@ impl Fds {
             Kind::Stream { h, .. } => {
                 let h = *h;
                 let Some(n) = net.as_mut() else { return -ENETDOWN };
-                let s = n.tcp(h, owner);
+                let s = n.tcp_ref(h, owner);
                 if s.refused() {
                     return -ECONNREFUSED;
                 }
@@ -1143,7 +1143,7 @@ impl Fds {
         let n = net.as_mut();
         match (&mut f.kind, n) {
             (Kind::Stream { h, seen_rq, out_armed, hup_seen }, Some(n)) => {
-                let s = n.tcp(*h, owner);
+                let s = n.tcp_ref(*h, owner);
                 let rq = s.recv_queue();
                 // An outgoing connection still being set up is not at its end of stream yet.
                 let opening = matches!(s.state(), State::SynSent | State::SynReceived);
@@ -1173,7 +1173,7 @@ impl Fds {
                 }
             }
             (Kind::Listener { backlog, seen, .. }, Some(n)) => {
-                let ready = count(backlog.iter().filter(|&&b| matches!(n.tcp(b, owner).state(), State::Established | State::CloseWait))) as usize;
+                let ready = count(backlog.iter().filter(|&&b| matches!(n.tcp_ref(b, owner).state(), State::Established | State::CloseWait))) as usize;
                 if ready > 0 && (!et || ready > *seen) {
                     m |= EPOLLIN;
                 }
