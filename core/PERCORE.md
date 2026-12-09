@@ -201,7 +201,28 @@ queues, no unbounded spinning). Measured on the Pi 5 under KVM
    queue it. Keeps cache locality (no stealing of running tasks, only new
    connections move) and cuts the p99 a busy core would otherwise add.
 4. **The forwarding queue itself**: one MPSC inbox per core (above)
-   against an SPSC ring per pair of cores.
+   against SPSC rings to a few peers. Each core gets K peers (K = 4, a
+   fixed random graph, so overload spreads across the machine in a few
+   hops) and an SPSC ring to each; P2C draws its two choices from them.
+   At 192 cores that is 768 rings rather than about 36,000 for every
+   pair, each the verified SPSC ring with no compare-and-swap. A core whose
+   whole neighbourhood is past the mark sheds.
+
+**Dispatch models as options.** Several of these can stay, chosen per
+service (`dispatch=local`, `dispatch=p2c`, ...), since workloads differ.
+The proofs do not depend on which core a policy picks: they cover what any
+policy may do (forward only to a replica of the same service and tenant,
+through a verified bounded queue, onto a core that replica is pinned to).
+Which core is a choice of speed, not of safety, so a new model is new
+policy code, not new proofs. Not an option: one process's threads on
+several cores (the old pool), which would break the pinning everything
+here rests on.
+
+**Async within a process.** A pinned process still serves many requests
+at once: an async server (tokio, say) interleaves them on its core, one
+running while the others wait on the network. One process gets at most
+one core's CPU; a CPU-heavy request delays the others in it, which is what
+replicas and P2C are for.
 
 What to report: requests a second and p50/p99/p99.9 per core count, with
 and without one noisy neighbour (a process spinning on one of the cores).
