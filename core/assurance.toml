@@ -243,7 +243,7 @@ id = "threads"
 layer = "core"
 name = "Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill"
 status = "proven"
-evidence = "src/threads.rs: pin, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_runs_in_own_space, wake, kill, quiet"
+evidence = "src/threads.rs: pin, for_core, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_tables_apart, lemma_runs_in_own_space, wake, kill, quiet"
 files = ["src/threads.rs"]
 relies = ["threadglue", "lock"]
 

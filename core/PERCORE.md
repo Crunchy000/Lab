@@ -38,7 +38,7 @@ container's `netd` scaled, because they run outside the lock.
 | Memory chunk table | `BKL` | changed only by core 0, on request by message |
 | Tenants, envelopes, images | `BKL` | read-only after boot (`verus-multicore`'s `ro_table`) |
 | Per-VM device lock | a lock per VM | the VM's core's (its vCPUs share that core) |
-| Cross-core messages | none | verified SPSC rings (`verus-multicore/src/spsc.rs`), one per pair of cores, plus a wake SGI |
+| Cross-core messages | flags and a wake SGI (stage 2) | one verified inbox per core: many producers (a slot claimed with one atomic add, published by its sequence number, as the disruptor's multi-producer ring), one reader, its own core; plus a wake SGI. SPSC rings (`verus-multicore/src/spsc.rs`) where there is one producer, as between an app and its `netd` |
 
 ## Stages
 
@@ -67,14 +67,35 @@ Cost: one process no longer uses more than one core. A multi-threaded
 server (tokio's multi-thread runtime) runs, but on one core; to use four
 cores, run four copies on one port through a lambda pool or `edge`.
 
-### 2. Per-core scheduler, verified
+### 2. Per-core scheduler, verified (done: the lock goes; the decisions' proof is next)
+
+Done: each core builds its own verified thread table at boot
+(`ThreadTable::for_core`: exactly the tasks whose home it is are pinned,
+to it; `lemma_tables_apart`: two cores' tables never pin the same task) and
+reaches it through `percore::PerCore` with no lock. `SCHED` is gone. Each core
+does its own processes' lifecycle work (`CHORES` is a bit per core); a
+LOAD into another core's process asks that core (`load_pending`, its
+`CHORES` bit, a wake SGI). CPU caps are atomics. A core that makes progress
+wakes a napping core only if that core has a thread parked until progress
+(`WANTS`) or lifecycle work. Still to do in this stage: the decisions'
+proof (`src/sched.rs`, below).
+
 
 Split `Sched` into one per core, reached only by that core: its threads,
 their timing, its run queue. The pins are the partition, so the thread
 table splits with them. `SCHED` goes.
 
-What still crosses cores becomes a message on the receiver's inbox (an SPSC
-ring per sender, verified in `verus-multicore`), followed by the wake SGI:
+What still crosses cores becomes a message on the receiver's inbox,
+followed by the wake SGI. One inbox per core rather than a ring per pair
+of cores (n(n-1) rings: about 4000 at 64 cores): any core may write to it,
+only its own core reads it. A writer claims a slot with one atomic add on
+the inbox's tail (`ldadd`), writes it and publishes it by the slot's
+sequence number; the reader takes slots in order while they are
+published, and never spins on one that is claimed but not yet published
+(under KVM the writer's vCPU may be descheduled there): it goes back to
+its own work and looks again next pass. Verified beside `spsc.rs` and
+`workq.rs` in `verus-multicore`: each slot written by exactly one claimant,
+read once, in order, nothing lost. What crosses cores:
 
 * a container killed or restarted from another core (`kill`, then the
   target core reaps),

@@ -774,12 +774,21 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   there (a futex round trip under QEMU takes about 8 µs on one core and
   about 100 µs across two). This is the first step to a core without a
   lock shared between cores (`PERCORE.md`).
-  The scheduler has a lock of its own (`SCHED`: the verified thread table,
-  each thread's timing, the CPU caps), apart from the one over the devices,
-  the network stack, the files and the process records (`BKL`). Choosing,
-  entering, parking and preempting a thread take only the scheduler's, so
-  they never wait for a system call on another core; a call holds the other
-  lock for the call itself. A call that returns goes straight back to its
+  Each core has a scheduler of its own and takes no lock for it: its own
+  verified thread table, which pins exactly the processes whose home it is
+  (`ThreadTable::for_core`; two cores' tables never pin the same process,
+  `lemma_tables_apart`), and its threads' timing (`percore::PerCore`: only the
+  core itself reaches it). Choosing, entering, parking and preempting a
+  thread, and futex waits and wakes, never wait for another core. Each
+  core also does its own processes' lifecycle work (restarts, a lambda's
+  next connection, a new program from the control task); another core asks
+  for it by setting the core's bit in `CHORES` and waking it. Tenant CPU caps
+  span cores, so their counts are atomics. Progress on one core wakes a
+  napping core only if that core has a thread parked until progress
+  (`WANTS`) or lifecycle work waiting. What is left under the one lock over
+  the devices, the network stack, the files and the process records (`BKL`)
+  is the system calls themselves and the network: a call holds it for the
+  call itself (`PERCORE.md`, stage 3, takes it apart). A call that returns goes straight back to its
   thread: the thread stays on its core, as the table records, and is not
   parked, chosen and placed again unless another should now come first (its
   tenant has used its CPU). Under QEMU on four cores this serves 26% more
