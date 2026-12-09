@@ -44,7 +44,7 @@ only read the other side's half:
 | `src/ena.rs` | ~640 | **Verified** ENA driver over generic PCI (the network card of an AWS Nitro instance): admin, transmit and receive rings, initialization order, one descriptor per frame covering exactly the frame or the receive buffer, received lengths checked |
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
-| `src/threads.rs` | ~820 | **Verified** thread table on a pool of cores: one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
+| `src/threads.rs` | ~900 | **Verified** thread table, each task pinned to one core (two threads of a task never on cores at once): one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
 | `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
@@ -751,30 +751,29 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   process's tables, overlapping unit plans, a misaligned base) are
   rejected. The core reaches a process's memory through that process's own
   tables (`activate(k)` switches `TTBR0`), so `sys.rs` is unchanged.
-* **Many per core (verified).** The started cores are one pool: any core
-  runs any process's threads, so several processes share each core one
-  after another. The verified thread table records which process's tables
-  each core has installed; it lets a core switch tables only when no thread
-  is on it, and puts a thread only on a core holding its own process's
-  tables (`threads.rs`, invariant `own_space`). With `lemma_no_cross_process`,
+* **Pinned, many per core (verified).** Each process is pinned to one core
+  and its threads run there only, so several processes share each core one
+  after another and no process runs on two cores at once (no multicore
+  threading: a program scales out by running more copies). The verified
+  thread table records which core each process is pinned to and which
+  process's tables each core has installed; it lets a core switch tables
+  only when no thread is on it, only to a process pinned to it, and puts a
+  thread only on its process's core while that core holds its tables
+  (`threads.rs`, invariants `pinned` and `own_space`). With `lemma_no_cross_process`,
   a process never reaches the memory of another one on the same core. The
   per-container `netd` is one more long-lived task in the pool.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
-  Each thread has a home core. A process's first thread has the process's:
-  the core its command line names (`core=N`, modulo the cores there are),
-  else, for a `netd`, the home of the process it serves, else the next core
-  in turn. A thread that a process starts goes to the core with the fewest
-  threads at home, so a process's busy threads start out on cores of their
-  own. A core runs its own threads first, and takes another core's only
-  once that thread has waited a tick (10 ms) for its own. So a server and
-  the `netd` it talks to share a core and hand off there (a futex round
-  trip under QEMU takes about 8 µs on one core and about 100 µs across
-  two), and a thread whose core stays busy for a whole tick still moves to
-  an idle one. Under QEMU on four cores one server answers 50% more
-  requests a second than without home cores at 1 connection, 95% more at 8
-  and 76% more at 16, with p99 at 8 connections down from 12.7 ms to
-  2.6 ms; two servers, and one core, are level.
+  Each process has its core, fixed at boot: the core its command line
+  names (`core=N`, modulo the cores there are), else, for a `netd`, the
+  core of the process it serves, else the next core in turn. It is pinned
+  there in the verified table before its first thread starts, and every
+  thread it starts runs there too (`threads::pin`, `dispatch`). A core runs
+  only its own processes' threads and never another core's, even when it
+  is idle. So a server and the `netd` it talks to share a core and hand off
+  there (a futex round trip under QEMU takes about 8 µs on one core and
+  about 100 µs across two). This is the first step to a core without a
+  lock shared between cores (`PERCORE.md`).
   The scheduler has a lock of its own (`SCHED`: the verified thread table,
   each thread's timing, the CPU caps), apart from the one over the devices,
   the network stack, the files and the process records (`BKL`). Choosing,
@@ -804,21 +803,20 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   Then it sleeps (WFI) until another core's progress gives it a thread to
-  run, or a nap ends. Progress wakes the home core of each thread it may
-  have unblocked, if that core sleeps; a thread that has waited a tick for
-  its busy home core wakes another sleeping core, which takes it over.
+  run, or a nap ends. Progress wakes the core of each thread it may have
+  unblocked, if that core sleeps.
   The network card has a home core too, its first `netd`'s (so the TCP
   server's). Only that core looks at the card when it has nothing to run,
   and when it sleeps it asks the card for an interrupt, so a frame wakes it
   at once (on a card with no interrupt it naps 0.5 ms instead). A core
-  sleeps until the next timeout of the threads whose home it is (at most
+  sleeps until the next timeout of its own threads (at most
   100 ms) with the scheduler tick off. Under QEMU's GICv2 an edge-triggered
   interrupt (the card's MSI) that arrives while the controller sends it to
   no core is lost, not kept pending, so the core turns the card's interrupt
   off without changing the core it goes to (`gic::watch`): before, a request
   on one connection could wait up to 100 ms for a sleeping core's timer.
-  A thread whose home core is busy when its timeout passes waits for that
-  core's next turn, or for another core once it has waited a tick. A nap that
+  A thread whose core is busy when its timeout passes waits for that
+  core's next turn. A nap that
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
@@ -1227,7 +1225,7 @@ and keeps the epoch time of boot:
 ## Task classes: lambda and service (`guest/lambda.sh`)
 
 A process is one of two classes, on the same task model (own page tables,
-any core of the pool, its own TCP ports and `netd`):
+pinned to one core, its own TCP ports and `netd`):
 
 * **Service** (the default): a long-running container, as above. It keeps
   its state, its sockets and its files until it exits or is restarted.

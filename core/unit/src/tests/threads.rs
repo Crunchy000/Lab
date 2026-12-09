@@ -2,8 +2,10 @@
 //! core holds, and who may wake whom.
 //!
 //! Proven (ASSURANCE.md): at most one thread on a core; every thread on a
-//! core belongs to the task whose page tables that core holds; a core's
-//! tables change only with no thread on it; a task's threads come from its
+//! core belongs to the task whose page tables that core holds; every task is
+//! pinned to one core and its threads run there only, so two threads of one
+//! task are never on cores at once; a task is pinned only while it has no
+//! thread; a core's tables change only with no thread on it; a task's threads come from its
 //! own `PER_PROC` slots; `wake` and `requeue` touch only the caller's threads
 //! waiting on exactly that address; after `kill` no thread of the task is
 //! ever dispatched again; `quiet` is exact.
@@ -35,7 +37,12 @@ fn state(t: &ThreadTable, i: usize) -> S {
 }
 
 /// A thread of `owner`, running on core `c` (which is given its tables).
+/// The task is pinned to `c` if it has no thread yet.
 fn running(t: &mut ThreadTable, owner: u8, c: usize) -> usize {
+    if t.quiet(owner) {
+        assert!(t.pin(owner, c), "task {owner} has no thread: it can be pinned");
+    }
+    assert_eq!(t.pinned_to(owner), Some(c), "task {owner} is pinned to core {c}");
     let i = t.spawn_in(owner).expect("a free slot");
     assert!(t.install(c, owner), "core {c} is free to take task {owner}'s tables");
     assert!(t.dispatch(i, c));
@@ -94,6 +101,7 @@ fn a_restarted_task_gets_its_first_thread_back() {
 #[test]
 fn a_thread_runs_only_on_a_core_holding_its_own_tasks_page_tables() {
     let mut t = ThreadTable::new();
+    assert!(t.pin(1, 0) && t.pin(2, 0), "two tasks sharing core 0");
     let i = t.spawn_in(1).expect("a free slot");
     assert!(!t.dispatch(i, 0), "a core with no task's tables yet");
     assert!(t.install(0, 2));
@@ -111,9 +119,54 @@ fn a_core_runs_one_thread_at_a_time() {
     let b = t.spawn_in(1).expect("a free slot");
     assert!(!t.dispatch(b, 0), "a second thread, even of the same task");
     assert!(!t.dispatch(a, 1), "and a running thread is not put on a second core");
-    assert!(t.install(1, 1));
-    assert!(t.dispatch(b, 1), "another core is free");
-    assert_eq!((state(&t, a), state(&t, b)), (S::Running(0), S::Running(1)));
+    assert!(t.park(a, 0));
+    assert!(t.dispatch(b, 0), "once the first has stepped off, the second runs there");
+    assert_eq!((state(&t, a), state(&t, b)), (S::Ready, S::Running(0)));
+}
+
+// ------------------------------------------------------------------- pins --
+
+/// No multicore threading: a task's threads all run on the one core it is
+/// pinned to, so its state is only ever worked on there, one thread at a time.
+#[test]
+fn a_tasks_threads_run_only_on_the_core_it_is_pinned_to() {
+    let mut t = ThreadTable::new();
+    let a = running(&mut t, 1, 0);
+    let b = t.spawn_in(1).expect("a free slot");
+    assert!(!t.install(1, 1), "another core may not even take its tables");
+    for c in [1, 2, MAX_CORES - 1] {
+        assert!(!t.dispatch(b, c), "a second thread of a running task, on core {c}");
+    }
+    assert_eq!(state(&t, b), S::Ready);
+    assert!(t.park(a, 0));
+    assert!(!t.dispatch(a, 1), "nor is a parked one moved to an idle core");
+    assert!(t.pin(2, 1) && t.install(1, 2), "core 1 is free for a task of its own");
+    assert!(!t.dispatch(b, 1), "a core holding another task's tables");
+    assert!(t.dispatch(b, 0));
+}
+
+#[test]
+fn a_task_is_pinned_only_while_it_has_no_thread() {
+    let mut t = ThreadTable::new();
+    assert_eq!(t.pinned_to(3), None, "nothing is pinned at first");
+    let i = t.spawn_in(3).expect("a free slot");
+    assert!(!t.install(0, 3), "a task that is not pinned has no core");
+    assert!(!t.dispatch(i, 0));
+    assert!(!t.pin(3, 1), "a ready thread: too late to pin");
+    t.kill(3);
+    assert!(t.pin(3, 1), "with none left it may be pinned");
+    let a = running(&mut t, 3, 1);
+    assert!(!t.pin(3, 2), "a running thread holds its pin");
+    t.kill(3);
+    assert_eq!(state(&t, a), S::Dying(1));
+    assert!(!t.pin(3, 2), "and so does a dying one, until its core reaps it");
+    assert!(t.exit(a, 1));
+    assert!(t.pin(3, 2), "a task with no thread may move to another core");
+    assert_eq!(t.pinned_to(3), Some(2));
+    for (o, c) in [(PROCS as u8, 0), (255, 0), (1, MAX_CORES), (1, usize::MAX)] {
+        assert!(!t.pin(o, c), "pin({o}, {c})");
+    }
+    assert_eq!(t.pinned_to(PROCS as u8), None);
 }
 
 /// With a thread on the core, new tables would be someone else's memory
@@ -122,8 +175,9 @@ fn a_core_runs_one_thread_at_a_time() {
 fn a_cores_page_tables_change_only_when_no_thread_is_on_it() {
     let mut t = ThreadTable::new();
     let a = running(&mut t, 1, 0);
+    assert!(t.pin(2, 0), "task 2 shares core 0");
     assert!(!t.install(0, 2), "a thread is running there");
-    assert!(t.install(1, 2), "another core is not affected");
+    assert!(t.pin(4, 1) && t.install(1, 4), "another core is not affected");
     assert!(t.park(a, 0));
     assert!(t.install(0, 2), "once it has stepped off");
     assert!(!t.dispatch(a, 0), "and now the core is not the old thread's any more");
@@ -131,14 +185,19 @@ fn a_cores_page_tables_change_only_when_no_thread_is_on_it() {
     let b = running(&mut t, 3, 2);
     t.kill(3);
     assert_eq!(state(&t, b), S::Dying(2));
-    assert!(!t.install(2, 4), "a dying thread is still there");
+    assert!(t.pin(5, 2));
+    assert!(!t.install(2, 5), "a dying thread is still there");
     assert!(t.exit(b, 2));
-    assert!(t.install(2, 4));
+    assert!(t.install(2, 5));
 }
 
 #[test]
 fn a_core_that_does_not_exist_runs_nothing() {
     let mut t = ThreadTable::new();
+    for c in [MAX_CORES, MAX_CORES + 1, usize::MAX] {
+        assert!(!t.pin(1, c), "core {c}");
+    }
+    assert!(t.pin(1, MAX_CORES - 1), "the last core that does exist");
     let i = t.spawn_in(1).expect("a free slot");
     for c in [MAX_CORES, MAX_CORES + 1, usize::MAX] {
         assert!(!t.install(c, 1), "core {c}");
@@ -219,9 +278,9 @@ fn a_requeue_moves_only_the_callers_waiters_and_at_most_as_many_as_asked() {
 #[test]
 fn a_killed_tasks_threads_are_never_dispatched_again() {
     let mut t = ThreadTable::new();
+    let asleep = waiting(&mut t, 1, 0, 0x1000);
     let on_core = running(&mut t, 1, 0);
     let ready = t.spawn_in(1).expect("a free slot");
-    let asleep = waiting(&mut t, 1, 1, 0x1000);
     let other = running(&mut t, 2, 2);
     assert!(!t.quiet(1));
 
@@ -234,7 +293,6 @@ fn a_killed_tasks_threads_are_never_dispatched_again() {
     // Nothing brings any of them back.
     assert!(!t.park(on_core, 0) && !t.wait(on_core, 0, 8) && !t.timeout(on_core));
     assert_eq!(t.wake(1, 0x1000, usize::MAX), 0);
-    assert!(t.install(1, 1));
     for i in [on_core, ready, asleep] {
         assert!(!t.dispatch(i, 1) && !t.dispatch(i, 0), "thread {i}");
     }
@@ -250,6 +308,7 @@ fn a_killed_tasks_threads_are_never_dispatched_again() {
 struct Model {
     th: Vec<(u8, S)>,
     tables: Vec<Option<u8>>,
+    pins: Vec<Option<usize>>,
 }
 
 impl Model {
@@ -260,13 +319,14 @@ impl Model {
 
 /// Any mix of calls from any caller, on a few tasks, cores and addresses so
 /// that everything collides. After every call the table and the model
-/// agree, and the two invariants hold: one thread per core, and every
-/// thread on a core belongs to the task whose page tables that core holds.
+/// agree, and the invariants hold: one thread per core, every thread on a
+/// core belongs to the task whose page tables that core holds and is on the
+/// core its task is pinned to, and no task has two threads on cores.
 #[test]
 fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
     cases(300, |r: &mut Rng| {
         let mut t = ThreadTable::new();
-        let mut m = Model { th: vec![(0, S::Free); MAX_THREADS], tables: vec![None; MAX_CORES] };
+        let mut m = Model { th: vec![(0, S::Free); MAX_THREADS], tables: vec![None; MAX_CORES], pins: vec![None; PROCS] };
         let owners = [0u8, 1, 2, (PROCS - 1) as u8, PROCS as u8, 255];
         let cores = [0usize, 1, 2, MAX_CORES - 1, MAX_CORES];
         let addrs = [0u64, 0x1000, 0x2000];
@@ -280,7 +340,8 @@ fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
                 _ => r.pick(&[0usize, 1, 2, (PROCS - 1)]) * PER_PROC + r.below(4) as usize,
             };
             let th = m.th.get(i).copied();
-            match r.below(12) {
+            let pin_of = |m: &Model, o: u8| m.pins.get(o as usize).copied().flatten();
+            match r.below(14) {
                 0 | 1 => {
                     let lo = owner as usize * PER_PROC;
                     let want = if (owner as usize) < PROCS { (lo..lo + PER_PROC).find(|&k| m.th[k].1 == S::Free) } else { None };
@@ -290,14 +351,16 @@ fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
                     }
                 }
                 2 => {
-                    let ok = c < MAX_CORES && !m.on(c);
+                    let ok = c < MAX_CORES && pin_of(&m, owner) == Some(c) && !m.on(c);
                     assert_eq!(t.install(c, owner), ok, "install({c}, {owner})");
                     if ok {
                         m.tables[c] = Some(owner);
                     }
                 }
                 3 | 4 => {
-                    let ok = c < MAX_CORES && th.is_some_and(|(o, s)| s == S::Ready && m.tables[c] == Some(o)) && !m.on(c);
+                    let ok = c < MAX_CORES
+                        && th.is_some_and(|(o, s)| s == S::Ready && m.tables[c] == Some(o) && pin_of(&m, o) == Some(c))
+                        && !m.on(c);
                     assert_eq!(t.dispatch(i, c), ok, "dispatch({i}, {c})");
                     if ok {
                         m.th[i].1 = S::Running(c);
@@ -359,6 +422,13 @@ fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
                         }
                     }
                 }
+                11 | 12 => {
+                    let ok = (owner as usize) < PROCS && c < MAX_CORES && !m.th.iter().any(|&(o, s)| o == owner && s != S::Free);
+                    assert_eq!(t.pin(owner, c), ok, "pin({owner}, {c})");
+                    if ok {
+                        m.pins[owner as usize] = Some(c);
+                    }
+                }
                 _ => {
                     t.kill(owner);
                     for e in m.th.iter_mut().filter(|e| e.0 == owner) {
@@ -382,13 +452,19 @@ fn the_scheduler_agrees_with_a_plain_model_and_keeps_its_invariants() {
             }
             // The invariants, read from the table alone.
             let mut on_core = vec![0usize; MAX_CORES];
+            let mut of_task = vec![0usize; 256];
             for k in 0..MAX_THREADS {
                 if let S::Running(c) | S::Dying(c) = state(&t, k) {
                     on_core[c] += 1;
-                    assert_eq!(t.sp[c], Some(t.get(k).expect("a slot").owner), "thread {k} is on core {c}, which holds another task's page tables");
+                    let o = t.get(k).expect("a slot").owner;
+                    of_task[o as usize] += 1;
+                    assert_eq!(t.sp[c], Some(o), "thread {k} is on core {c}, which holds another task's page tables");
+                    assert_eq!(t.pinned_to(o), Some(c), "thread {k} is on core {c}, not the core its task is pinned to");
                 }
             }
             assert!(on_core.iter().all(|&n| n <= 1), "two threads on one core");
+            assert!(of_task.iter().all(|&n| n <= 1), "two threads of one task on cores at once");
+            assert_eq!(t.pin, m.pins, "a task's pin changed without pin");
             assert_eq!(t.sp, m.tables, "a core's tables changed without install");
         }
     });

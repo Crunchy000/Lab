@@ -13,12 +13,13 @@
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
 //!               restart, watchdog, the lock), phy.rs (frame copies)
 //!
-//! SMP: the started cores are one pool. Every process (task) has its own
-//! page tables, and any core runs any task's threads, many tasks one after
-//! another on the same core: before a thread runs, its core installs its
-//! task's tables through the verified thread table (`threads::install`, only
-//! with no thread on that core), and `threads::dispatch` puts a thread only
-//! on a core holding its own task's tables. A task may have up to 16
+//! SMP: every process (task) has its own page tables and is pinned to one
+//! core (`threads::pin`, at boot): its threads run there only, many tasks one
+//! after another on the same core. Before a thread runs, its core installs
+//! its task's tables through the verified thread table (`threads::install`,
+//! only with no thread on that core, only a task pinned to it), and
+//! `threads::dispatch` puts a thread only on its task's core while that core
+//! holds the task's tables. A task may have up to 16
 //! threads (`clone`); each core has its own timer tick, and each thread its
 //! watchdog. All state the cores share (device, network stack, sockets,
 //! filesystem, process records) is behind one lock, `BKL`, held only while a
@@ -2005,13 +2006,8 @@ struct Tinfo {
     /// Since when it has been able to run without running (`u64::MAX`: it
     /// cannot, or the scheduler has not looked since it could): set when it
     /// is parked ready, else the first time the scheduler finds it able
-    /// (`Sched::able_since`). A core other than its home takes it only once
-    /// it has waited `STEAL_US` (`pick`).
+    /// (`Sched::able_since`).
     ready_at: u64,
-    /// Its home core, fixed when it starts: a process's first thread's is
-    /// the process's (`homes`), a new thread's the core with the fewest
-    /// threads at home (`Sched::new_home`).
-    home: u8,
 }
 const TINFO0: Tinfo = Tinfo {
     clear_tid: 0,
@@ -2022,19 +2018,7 @@ const TINFO0: Tinfo = Tinfo {
     retry_gen: u64::MAX,
     retry_at: 0,
     ready_at: u64::MAX,
-    home: 0,
 };
-
-/// How long a thread that can run waits for its home core, while that core
-/// is busy, before another core may take it (`Sched::pick`): a tick. Under
-/// QEMU a futex round trip between two threads takes about 8 us on one
-/// core and about 100 us across two, so a server and the netd it talks to
-/// stay on their core while it keeps up with them, and a thread whose core
-/// stays busy for a whole tick moves to an idle one. Measured on four
-/// cores: a tick served 13% more requests than 3 ms at 8 connections (1 ms
-/// 2% fewer than 3 ms), and at 16 connections its p99 was 80 ms against
-/// 240 ms at 3 ms.
-const STEAL_US: u64 = TICK_US;
 
 /// A thread whose call would block is tried again at least this often even
 /// when nothing seems to have changed (a safety net for a missed event).
@@ -2209,10 +2193,9 @@ struct Sched {
     /// Each process's tenant and its name in the log, fixed at boot.
     tenant: Vec<u8>,
     tags: Vec<String>,
-    /// Each process's home core, fixed at boot (`homes`): its first thread's
-    /// home, so a TCP server and its netd share one. Each thread runs on its
-    /// own home core (`Tinfo::home`), and another core takes it only after
-    /// it has waited there `STEAL_US` (`pick`).
+    /// Each process's core, fixed at boot (`homes`) and pinned in the
+    /// verified table (`threads::pin`): every thread of the process runs
+    /// there and nowhere else, so a TCP server and its netd share one.
     home: Vec<u8>,
 }
 
@@ -2278,30 +2261,10 @@ impl Sched {
         self.home.get(k).map_or(0, |&h| h as usize)
     }
 
-    /// Thread `i`'s home core.
+    /// Thread `i`'s core: its process's, the one the verified table has it
+    /// pinned to.
     fn thread_home(&self, i: usize) -> usize {
-        self.tinfo.get(i).map_or(0, |t| t.home as usize)
-    }
-
-    /// A home core for a new thread of process `k`: the core with the fewest
-    /// threads at home, the first such counting on from the process's home.
-    /// So a process's busy threads start out on cores of their own, and its
-    /// first thread keeps the process's home (and its netd's).
-    fn new_home(&self, k: usize) -> u8 {
-        let ncores = NCORES.load(Ordering::Relaxed).clamp(1, arch::MAX_CORES);
-        let mut at = [0usize; arch::MAX_CORES];
-        for i in 0..self.slots() {
-            if self.threads.get(i).is_some_and(|t| !matches!(t.st, threads::St::Free)) {
-                if let Some(n) = at.get_mut(self.thread_home(i)) {
-                    *n = n.saturating_add(1);
-                }
-            }
-        }
-        let from = self.home(k);
-        let best = (0..ncores)
-            .map(|d| from.wrapping_add(d).checked_rem(ncores).unwrap_or(0))
-            .min_by_key(|&h| at.get(h).copied().unwrap_or(usize::MAX));
-        best.unwrap_or(0) as u8 // < ncores <= MAX_CORES = 64
+        self.owner(i).map_or(0, |k| self.home(k))
     }
 
     /// If thread `i` can run at `now`, since when: a ready one (stamped when
@@ -2326,15 +2289,12 @@ impl Sched {
     }
 
     /// The thread core `c` should run at time `now`, looking from slot
-    /// `from` round-robin: the first of its own (its home is `c`) that can
-    /// run, made ready if it was waiting (`take`); else, of the threads
-    /// whose home is another core, the one that has waited longest, once it
-    /// has waited `STEAL_US`. So a thread stays on its home core while that
-    /// core has time for it, and a busy core's threads still run on an idle
-    /// one. (Taking a thread at once when its home core sleeps sped up a
-    /// futex hand-off between two threads of one process by about 10%, but
-    /// split a server from its netd: two servers on four cores served about
-    /// 15% fewer requests.)
+    /// `from` round-robin: the first of its own (its process is pinned to
+    /// `c`) that can run, made ready if it was waiting (`take`). A core
+    /// never runs another core's threads, even when it is idle and that one
+    /// is busy: the verified table would refuse it (`threads::dispatch`),
+    /// and a process scales out by running more copies of it, not more
+    /// cores under one.
     fn pick(&mut self, c: usize, from: usize, now: u64) -> Option<usize> {
         self.cpu_window(now);
         let n = self.slots();
@@ -2342,46 +2302,18 @@ impl Sched {
             return None;
         }
         let progress = PROGRESS.load(Ordering::SeqCst);
-        let mut other: Option<(usize, u64)> = None;
         for j in 0..n {
             let i = (from % n + j) % n;
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
-            if self.cpu_spent(k) {
-                continue; // its tenant has used this window's CPU
+            if self.home(k) != c || self.cpu_spent(k) {
+                continue; // another core's, or its tenant has used this window's CPU
             }
-            let Some(since) = self.able_since(i, progress, now) else { continue };
-            let home = self.thread_home(i);
-            if home == c {
-                if self.take(i) {
-                    return Some(i);
-                }
-            } else if now.saturating_sub(since) >= STEAL_US && other.is_none_or(|(_, s)| since < s) {
-                other = Some((i, since));
+            if self.able_since(i, progress, now).is_some() && self.take(i) {
+                return Some(i);
             }
         }
-        other.map(|(i, _)| i).filter(|&i| self.take(i))
-    }
-
-    /// Can a thread of core `c`'s own other than `i` run at `now`, and has
-    /// one of them waited `STEAL_US`?
-    fn others_wait(&mut self, c: usize, i: usize, now: u64) -> (bool, bool) {
-        let progress = PROGRESS.load(Ordering::SeqCst);
-        let mut able = false;
-        for j in 0..self.slots() {
-            let Some(th) = self.threads.get(j) else { continue };
-            let k = th.owner as usize;
-            if j == i || self.thread_home(j) != c || self.cpu_spent(k) {
-                continue;
-            }
-            if let Some(since) = self.able_since(j, progress, now) {
-                if now.saturating_sub(since) >= STEAL_US {
-                    return (true, true);
-                }
-                able = true;
-            }
-        }
-        (able, false)
+        None
     }
 
     /// Make thread `i`, which `pick` found able to run, ready: a waiting
@@ -2412,15 +2344,12 @@ impl Sched {
 
     /// When the next thing core `c` could run is due, if nothing happens
     /// first: one of its own threads that can run (now), its own threads'
-    /// timeouts and rechecks, another core's thread once it has waited
-    /// `STEAL_US` for its home core, a new CPU window for a tenant that used
-    /// its share.
+    /// timeouts and rechecks, a new CPU window for a tenant that used its
+    /// share.
     /// (A container's restart after its backoff, or one waiting for its
     /// heap reserve, is `Core::due_procs`.) Everything else that makes work
     /// is an event that wakes a sleeping core: progress (`wake_mask`) or the
-    /// network card's interrupt (`sleep`). A thread whose home core is busy
-    /// moves to a napping core when that core's calls or tick find it has
-    /// waited `STEAL_US` (`wake_mask`); the wait here is the net under that.
+    /// network card's interrupt (`sleep`).
     fn next_due(&mut self, c: usize, now: u64) -> u64 {
         let mut due = u64::MAX;
         let progress = PROGRESS.load(Ordering::SeqCst);
@@ -2430,19 +2359,15 @@ impl Sched {
             if self.cpu_spent(k) {
                 continue; // the next window covers it
             }
+            if self.home(k) != c {
+                continue;
+            }
             let Some(t) = self.tinfo.get(i) else { continue };
-            let home = t.home as usize;
-            if home == c {
-                match th.st {
-                    threads::St::Ready if t.retry_gen == progress => due = due.min(t.retry_at),
-                    threads::St::Ready => return now,
-                    threads::St::Waiting(_) => due = due.min(t.deadline),
-                    _ => {}
-                }
-            } else if matches!(th.st, threads::St::Ready) {
-                if let Some(since) = self.able_since(i, progress, now) {
-                    due = due.min(since.saturating_add(STEAL_US));
-                }
+            match th.st {
+                threads::St::Ready if t.retry_gen == progress => due = due.min(t.retry_at),
+                threads::St::Ready => return now,
+                threads::St::Waiting(_) => due = due.min(t.deadline),
+                _ => {}
             }
         }
         if self.cpu_caps.iter().any(|cap| cap.used_us >= cap.budget_us) {
@@ -2451,15 +2376,11 @@ impl Sched {
         due
     }
 
-    /// Something changed in the shared state (`PROGRESS` moved, a thread was
-    /// preempted while others wait): the napping cores that now have a
-    /// thread to run, not all of them. A thread that can run wakes its home
-    /// core if that one naps. If its home core is busy, it waits there,
-    /// and once it has waited `STEAL_US` it wakes a napping core, which
-    /// takes it over (`pick`). So a server and the netd it talks to stay on
-    /// their core, a request no longer wakes a core that finds nothing, and
-    /// a core that stays busy hands work to an idle one. No wake-up is
-    /// lost: a core counts as napping before it looks for work for the last
+    /// Something changed in the shared state (`PROGRESS` moved): the
+    /// napping cores that now have a thread to run, not all of them. A
+    /// thread that can run wakes its own core if that one naps; if its core
+    /// is busy, it waits there for its turn. So a request never wakes a
+    /// core that finds nothing. No wake-up is lost: a core counts as napping before it looks for work for the last
     /// time (`sleep`, `nap_short`), and the count moved before this looks at
     /// who naps.
     fn wake_mask(&mut self, c: usize, now: u64) -> u64 {
@@ -2475,27 +2396,16 @@ impl Sched {
         }
         let progress = PROGRESS.load(Ordering::SeqCst);
         let mut wake = 0u64;
-        let mut more = 0usize;
         for i in 0..self.slots() {
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
             if !matches!(th.st, threads::St::Ready) || self.cpu_spent(k) {
                 continue;
             }
-            let Some(since) = self.able_since(i, progress, now) else { continue };
-            let home = 1u64 << (self.thread_home(i) % arch::MAX_CORES);
-            if asleep & home != 0 {
+            let home = 1u64 << (self.home(k) % arch::MAX_CORES);
+            if asleep & home != 0 && self.able_since(i, progress, now).is_some() {
                 wake |= home;
-            } else if now.saturating_sub(since) >= STEAL_US {
-                more = more.saturating_add(1);
             }
-        }
-        let mut spare = asleep & !wake;
-        while more > 0 && spare != 0 {
-            let low = spare & spare.wrapping_neg();
-            wake |= low;
-            spare &= !low;
-            more -= 1;
         }
         wake
     }
@@ -2744,9 +2654,8 @@ impl Core {
             // Its registers and timing before `SCHED` goes: from then on
             // any core may choose it.
             *ctx(i) = c;
-            let home = s.home(k) as u8; // < MAX_CORES = 64
             if let Some(t) = s.tinfo.get_mut(i) {
-                *t = Tinfo { home, ..TINFO0 };
+                *t = TINFO0;
             }
             i
         };
@@ -3089,11 +2998,10 @@ impl Core {
 /// Its thread index, or `None` if the container's slots are all in use.
 pub(crate) fn spawn_vcpu(k: usize, c: Ctx) -> Option<usize> {
     let mut s = SCHED.lock()?;
-    let home = s.new_home(k);
     let j = s.threads.spawn_in(k as u8)?;
     *ctx(j) = c;
     if let Some(t) = s.tinfo.get_mut(j) {
-        *t = Tinfo { home, ..TINFO0 };
+        *t = TINFO0;
     }
     drop(s);
     wake_others(arch::core_id());
@@ -3265,7 +3173,6 @@ impl Core {
         // timing and its tid words are all in place before `SCHED` goes and
         // another core can choose it.
         let Some(mut s) = SCHED.lock() else { return err(linux::EAGAIN) };
-        let home = s.new_home(k as usize); // before its slot counts
         let Some(j) = s.threads.spawn_in(k) else {
             return err(linux::EAGAIN); // this container's thread slots are all in use
         };
@@ -3277,7 +3184,7 @@ impl Core {
         }
         *ctx(j) = child;
         if let Some(t) = s.tinfo.get_mut(j) {
-            *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, home, ..TINFO0 };
+            *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
         }
         if f & CLONE_PARENT_SETTID != 0 {
             write_u32(a[2], tid(j) as u32);
@@ -3630,8 +3537,8 @@ fn describe(esr: u64, elr: u64) -> String {
     }
 }
 
-/// Each process's home core, where its first thread runs (`Sched::pick`;
-/// the threads it starts go to the cores with the fewest, `new_home`):
+/// Each process's core, where all its threads run (it is pinned there in the
+/// verified table, `threads::pin`):
 /// `core=N` on its command line (the core number modulo the cores this
 /// machine has); else, for a TCP server (netd), the home of the first
 /// process it serves, so a server and its netd hand off on one core; else
@@ -3888,6 +3795,7 @@ extern "C" fn guest_main() -> ! {
     // process's tenant and name follow once they are all loaded.
     SCHED.set(Sched { threads, tinfo, cpu_caps: Vec::new(), cpu_win: 0, tenant: Vec::new(), tags: Vec::new(), home: Vec::new() });
     NCORES.store(ncores, Ordering::Relaxed);
+    let mut firsts: Vec<(usize, Ctx)> = Vec::new();
     for (k, image) in images.into_iter().enumerate() {
         if !activate(k) {
             fatal("no address space for a process");
@@ -3946,8 +3854,9 @@ extern "C" fn guest_main() -> ! {
                 p.held = Some(c);
             }
             println!("ok    lambda: process {k} is a lambda task on port {port}: started per connection, wiped after each");
-        } else if !core.first_thread(k, c) {
-            fatal("no thread slot for a process");
+        } else {
+            // Started once every process is pinned to its core (`homes`).
+            firsts.push((k, c));
         }
         let ports = core.procs.get(k).and_then(|p| p.proc.allowed_ports().map(<[u16]>::to_vec));
         vm_net(core.net.as_mut(), k, ports.as_deref(), true);
@@ -4031,14 +3940,19 @@ extern "C" fn guest_main() -> ! {
         s.cpu_caps = cpu_caps;
         s.tenant = tenants.clone();
         s.tags = (0..core.procs.len()).map(|k| core.tag(k)).collect();
+        // Each process is pinned to its core in the verified table before
+        // its first thread exists: from then on its threads run there only.
         s.home = home;
-        // Each process's first thread started above, before the homes were
-        // chosen: it takes its process's now, before any core runs.
-        for i in 0..s.slots() {
-            let h = s.owner(i).map_or(0, |k| s.home(k)) as u8; // < MAX_CORES = 64
-            if let Some(t) = s.tinfo.get_mut(i) {
-                t.home = h;
+        for k in 0..s.home.len() {
+            let h = s.home(k);
+            if !s.threads.pin(k as u8, h) {
+                fatal("a process could not be pinned to its core");
             }
+        }
+    }
+    for (k, c) in firsts {
+        if !core.first_thread(k, c) {
+            fatal("no thread slot for a process");
         }
     }
     if let Some(n) = core.net.as_mut() {
@@ -4046,7 +3960,7 @@ extern "C" fn guest_main() -> ! {
         n.set_tenant_caps(caps);
     }
     println!("ok    memory: each process's units came from the verified chunk table, wiped before they were handed over (again on every restart)");
-    println!("ok    smp: {ncores} core(s), one pool: each thread has a home core (a process's first, its process's; a new one, the core with the fewest), and another core runs it once it has waited there; each with its own page tables");
+    println!("ok    smp: {ncores} core(s), each process pinned to one (verified): its threads run there only, one at a time, with its own page tables");
     BKL.set(core);
     {
         let _g = BKL.lock();
@@ -4419,18 +4333,11 @@ fn run(c: usize) -> ! {
                     g.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));
                 }
             } else {
+                // It had its turn; it waits for its next one here, on its
+                // own core.
                 s.threads.park(i, c);
-                // It had its turn. If a thread of this core's own has
-                // waited `STEAL_US` meanwhile, that one runs here and this
-                // one may move to a napping core at once; if none of this
-                // core's own can run, it goes on here, wherever its home is.
-                let (able, waited) = s.others_wait(c, i, now);
-                let moves = waited || (s.thread_home(i) != c && !able);
                 if let Some(t) = s.tinfo.get_mut(i) {
-                    t.ready_at = if moves { now.saturating_sub(STEAL_US) } else { now };
-                }
-                if waited {
-                    wake |= s.wake_mask(c, now);
+                    t.ready_at = now;
                 }
                 held = Some(s);
             }

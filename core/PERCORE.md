@@ -1,0 +1,183 @@
+# Per-core ownership: a core with no lock shared between cores
+
+The goal, decided on 2026-12-09:
+
+* **No global lock.** Remove the big lock (`BKL` in `guest/core.rs`) and the
+  scheduler's lock (`SCHED`), and every other lock that can go. What the
+  cores must still share is lock-free (verified rings, verified atomic
+  tables) or changes by message to the core that owns it.
+* **Per-core ownership.** Each process is pinned to one core. That core owns
+  the process's state: its threads, process record, sockets, files, logs and
+  its `netd`. Nothing else ever touches it.
+* **No multicore threading.** A process's threads share its one core
+  (`clone` and futex still work, for compatibility). A program scales out by
+  running more copies of it, each on a core of its own.
+* **Zero-copy networking.** Frames and socket data move through shared
+  rings, not copies across system calls.
+* **SMP stays verified.** And more: everything in the core gets proof
+  coverage again, except TCP (smoltcp in `netd`), the drivers' unverified
+  glue and the system call glue (`linux.rs`, `sock.rs`, `vfs.rs`).
+* The Raspberry Pi 5 bare-metal build may be dropped where it costs work.
+
+Why: one lock over the network card, the sockets, the files and the
+process records means system-call-heavy work does not scale. On the Pi 5
+benchmark two cores served about what one does (`bench/`). Apps and each
+container's `netd` scaled, because they run outside the lock.
+
+## Where it ends up
+
+| State | Today | Per-core design |
+|---|---|---|
+| Threads, run queues, CPU time | `SCHED`, one table for all cores | each core's own table and run queue, no lock; cross-core events by message |
+| Process records, lifecycle, logs, scratch disk | `BKL` | the owning core's, no lock |
+| Sockets, epoll, files, overlays | `BKL` | the owning core's, no lock |
+| `netd` channel | `BKL` | the owning core's (a process and its `netd` share a core) |
+| Core heap | one allocator under `BKL` | an arena per core, carved from the containers' shares |
+| Network card | `BKL` | a queue pair per core, no lock; card setup by one core |
+| TCP/UDP port table | `BKL` | a verified lock-free table (one atomic owner word per port) |
+| Memory chunk table | `BKL` | changed only by core 0, on request by message |
+| Tenants, envelopes, images | `BKL` | read-only after boot (`verus-multicore`'s `ro_table`) |
+| Per-VM device lock | a lock per VM | the VM's core's (its vCPUs share that core) |
+| Cross-core messages | none | verified SPSC rings (`verus-multicore/src/spsc.rs`), one per pair of cores, plus a wake SGI |
+
+## Stages
+
+Each stage lands as its own pull request, keeps every test passing, and
+keeps the proofs green.
+
+### 1. Pin each process to one core (done in this change)
+
+The verified thread table (`src/threads.rs`) gains a pin per task. A task
+is pinned only while it has no thread at all; `install` takes only the
+tables of a task pinned to that core, and `dispatch` puts a thread only on
+its task's core. New invariant `pinned`: every thread on a core is on the
+core its task is pinned to. With one thread per core this gives
+`lemma_one_thread_per_task`: two threads of one task are never on cores at
+the same time. That is the fact every later stage builds on: a task's
+state is only ever worked on by one core, always the same one.
+
+The scheduler (`guest/core.rs`) pins every process at boot (`homes`:
+`core=N`, else its served process's core for a `netd`, else round robin)
+before its first thread starts. A thread a process starts runs on the
+process's core; a core never takes another core's thread, even when idle
+(no work stealing). The tests that wanted a process's threads on several
+cores now check the opposite (`threads.sh`, `pi5/check.sh`).
+
+Cost: one process no longer uses more than one core. A multi-threaded
+server (tokio's multi-thread runtime) runs, but on one core; to use four
+cores, run four copies on one port through a lambda pool or `edge`.
+
+### 2. Per-core scheduler, verified
+
+Split `Sched` into one per core, reached only by that core: its threads,
+their timing, its run queue. The pins are the partition, so the thread
+table splits with them. `SCHED` goes.
+
+What still crosses cores becomes a message on the receiver's inbox (an SPSC
+ring per sender, verified in `verus-multicore`), followed by the wake SGI:
+
+* a container killed or restarted from another core (`kill`, then the
+  target core reaps),
+* progress that may unblock a thread on another core (today `wake_mask`),
+* a vCPU kick, a lambda start for a connection that arrived elsewhere.
+
+Tenant CPU caps span cores: each core counts its own use against a
+per-core slice of the tenant's budget, settled at each window (no shared
+counter on the hot path).
+
+Proof: the scheduler's decisions move out of `core.rs` into a verified
+`src/sched.rs`: which thread runs next (round robin over able threads, so
+every able thread runs within a bounded number of turns), when a core may
+sleep and until when (no lost wake-up: a message posted before the core
+naps is seen before it sleeps), CPU caps (a tenant never runs past its
+budget by more than one tick per core). The loop in `core.rs` only calls
+it, as it calls `threads.rs` today. Covers today's `sched` and
+`threadglue` entries in `assurance.toml`.
+
+### 3. Per-core process state: the big lock goes
+
+`Core.procs` and everything per process move into a per-core `Local`:
+records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`
+channel. A system call takes no lock: its core owns everything it
+touches. The heap becomes an arena per core.
+
+What still needs another core goes by message: the control task's LOAD
+into a process on another core, a `netd` restart that resets its served
+apps' connections, a lambda connection.
+
+Proof: the process lifecycle becomes a verified state machine
+(`src/life.rs`): running, ending, quiet, wiping, backing off, restarting;
+memory is reloaded or wiped only once the task is quiet (from
+`threads.rs`), a restart only after its backoff, never past
+`restarts=N`. The per-container heap shares move under proof with the
+arena (`src/heap.rs`, `pages.rs`). Covers `watchdog`, `arenas`, `lock`.
+
+### 4. Shared tables without a lock
+
+* Ports: one atomic owner word per port; bind is a compare-and-swap from
+  free to the binding process, release a swap back, both verified with
+  Verus's atomic invariants (`vstd::atomic_ghost`), and the allow-list
+  check still `policy.rs`.
+* Memory chunks: changed only by core 0; other cores ask by message.
+* Tenants, envelopes, image slots: written once at boot, then read-only
+  (`ro_table`).
+* The few lock-free primitives get a litmus check against Arm's memory
+  model, as `tests/tlb_litmus.py` does for the TLB shootdown.
+
+### 5. The network card per core
+
+* Multiqueue virtio-net (`VIRTIO_NET_F_MQ`) and ENA: a transmit queue per
+  core, owned by that core, no lock.
+* A receive queue per core. Cards spread flows by a hash, not by our port
+  owner, so each core reads its own queue, looks the destination up in the
+  verified port table, and hands a frame for another core's process to that
+  core over the SPSC ring. Where a card can steer by destination port
+  (flow director, n-tuple filters), steer by the port owner's core instead
+  and skip the hand-off.
+* Card setup, resets and interrupt routing stay with one core.
+* Proof: the multiqueue setup in the verified drivers (`net.rs`, `ena.rs`,
+  `virtq.rs` already prove one queue pair); the hand-off is the verified
+  SPSC ring; the routing decision is `netown.rs`'s.
+
+### 5b. Replicas: one service on several cores
+
+No multicore threading means a service uses more cores by running more
+copies. Instances are declared ahead of time, not started on demand:
+memory is reserved per copy anyway (no overcommit, 16 process slots fixed
+at boot), and an idle copy only sleeps in `epoll`, so starting copies late
+would only put a cold start in front of the burst that asked for them.
+
+* `replicas=N` on a service: N copies, each pinned to a core of its own,
+  sharing one port as a port group in the verified port table (only
+  copies of the same image and tenant, as a lambda pool today).
+* Work is divided by connection: the card hashes a flow to a core's
+  receive queue (stage 5) and that core gives it to its own replica, so a
+  connection never crosses cores. A replica whose backlog is full spills
+  new connections to another core's replica over the SPSC ring.
+* Each replica has its own accept backlog, so the queue grows with N. The
+  backlog stops depending on `conns=` (today half of it, 4 to 128, so 6 by
+  default); a full backlog still drops the SYN for the client to retry.
+* Proof: the port group in `policy.rs` (a connection reaches only a copy
+  of the group, of the port's tenant), the spill on the verified ring.
+
+### 6. Zero-copy networking
+
+* Received frames land in buffers the card fills and the owning `netd`
+  reads in place: buffers from that container's own chunks, mapped into
+  its `netd`. Transmit the same way in reverse.
+* Between an app and its `netd` (same core, same tenant), sockets become
+  SPSC rings in a region mapped into both, so data never passes through
+  the core.
+* Proof: the page-table proofs gain a shared region mapped into exactly
+  two tasks of one tenant and nothing else (`mmu.rs`); a buffer is in
+  exactly one owner's hands at a time (the ownership tokens `virtq.rs`
+  already uses for the device).
+
+### 7. The rest of the proof coverage
+
+What is left outside proof today and is not TCP, a driver's glue or the
+system call glue: the table install (`ttbr`), the wipe (`zerophys`), the
+memory syscalls' space checks (`memglue`), the VM window (`vmwindow`), the
+UDP checksum (`checksum`, tested only), secondary start and idle wake
+(`smp`). Each gets a proof in Verus or, for assembly, in
+`tests/asm_proof.py`'s style.

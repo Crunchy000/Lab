@@ -39,7 +39,7 @@ case "$test" in
     need 'threads: all ok' "threads finished"
     need 'app exited normally after 0 restarts' "the core saw a clean exit"
     n=$(grep -a '^cores: ' "$log" | awk '{print $2}' | head -1)
-    if [[ -n $n && $n -ge 2 ]]; then ok "busy threads ran on $n cores"; else echo "FAIL  busy threads ran on ${n:-?} core(s)"; fail=1; fi
+    if [[ $n == 1 ]]; then ok "busy threads all ran on their process's one core (pinned)"; else echo "FAIL  a pinned process's busy threads ran on ${n:-?} cores"; fail=1; fi
     ;;
   hello)
     need 'hello from std: 1000 entries' "a std program ran"

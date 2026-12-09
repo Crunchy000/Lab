@@ -6,9 +6,10 @@ rough order. Tick an item when it lands.
 ## Design decisions so far
 
 * The Linux ABI stays in the core as long as the core is fully verified.
-* One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). The cores are one pool; a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
+* One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). Each task is pinned to one core (verified, `threads.rs`); a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
 * High-throughput I/O goes over shared rings on the verified UDP path; TCP stays in a per-container `netd` for compatibility.
-* Threads are required for compatibility with real software (`clone`, futex), scheduled on any core of the pool, each core switching page tables only between threads.
+* Threads are kept for compatibility with real software (`clone`, futex), but a process's threads share its one core: no multicore threading. A program scales out by running more copies of it, each pinned to a core of its own.
+* Per-core ownership, no lock shared between cores where it can be avoided: each core owns the state of the processes pinned to it (sockets, files, process records, their `netd`), and what the cores still share (the network card, ports, memory chunks, tenants) moves to per-core queues, lock-free tables or messages. Networking becomes zero-copy. The plan, in stages: `PERCORE.md`.
 * SMP must be verified, not just working. Shared state in the core is kept tiny (core table, chunk table, cross-core messages), each with a proof.
 
 ## Build order

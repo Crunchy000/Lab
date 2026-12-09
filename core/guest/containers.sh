@@ -90,11 +90,21 @@ n=$(grep -ac "core: netd panicked" "$log" || true)
 [ "$n" -ge 3 ] || { echo "FAIL  A's netd was not restarted at least 3 times (saw $n)"; exit 1; }
 echo "ok    the core contained $n crashes of A's netd; B's netd and both apps were never restarted"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
-  want=$(( QEMU_SMP - 1 < 4 ? QEMU_SMP - 1 : 4 ))
-  got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
-  [ "$got" -ge "$want" ] || { echo "FAIL  expected processes on $want secondary cores, saw $got"; exit 1; }
+  # Pinned: every process runs on its own core and on no other one.
+  python3 - "$log" <<'PY' || exit 1
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+home = {int(k): int(c) for k, c in re.findall(r"^ok    home: .* \(process (\d+)\) on core (\d+)", log, re.M)}
+ran = [(int(c), int(k)) for c, k in re.findall(r"^ok    smp: core (\d+) runs .* \(process (\d+)\)", log, re.M)]
+assert len(home) == 4, f"FAIL  expected the homes of 4 processes, saw {home}"
+for c, k in ran:
+    assert home.get(k) == c, f"FAIL  process {k} ran on core {c}, not its pinned core {home.get(k)}"
+for k, c in home.items():
+    assert c == 0 or (c, k) in ran, f"FAIL  process {k} never ran on its core {c}"
+print(f"ok    every process ran on its pinned core only: {sorted(home.items())}")
+PY
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
-  # The pool: some core ran more than one process, each with its own tables.
+  # Some core ran more than one process, each with its own tables.
   shared=$(grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | awk '{print $4}' | sort | uniq -c | awk '$1 > 1' | wc -l)
   [ "$shared" -ge 1 ] || { echo "FAIL  no core ran more than one process"; exit 1; }
   echo "ok    $shared core(s) ran several processes, each under its own page tables"
