@@ -2237,7 +2237,11 @@ fn lockstats_held(since: u64) {
 }
 
 /// Core 0, now and then: print the counts since the last print, and start again.
+/// `netd` messages taken without the lock since the last print.
+static NETD_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 fn lockstats_print(ncores: usize) {
+    println!("lockstats: netd messages taken without BKL: {}", NETD_TAKEN.swap(0, Ordering::Relaxed));
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
         let n = e[0].swap(0, Ordering::Relaxed);
@@ -4548,6 +4552,33 @@ fn run(c: usize) -> ! {
             let x = &ctx(i).x;
             (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
         };
+        // A TCP server asking for its next message, with one waiting in its
+        // ring: taken with no lock (`netstack::Inbox`). Nothing here is
+        // shared: the ring's consumer side, and the memory of this process,
+        // which only its own core changes. Taking a message makes no work
+        // for any other thread (the messages a socket's owner waits for come
+        // by `0x1001`), so it is not counted as progress.
+        #[cfg(not(feature = "fuzz"))]
+        if esr & 0xffff == 0 && nr == 0x1000 {
+            // Safety: this is a call of process k, on its own core c.
+            if let Some(m) = unsafe { netstack::netd_take(k as u8) } {
+                let r = if m.len() as u64 > a[1] {
+                    -90 // EMSGSIZE
+                } else if sys::write_user(cur_pm(), a[0], m.len() as u64, &m) {
+                    m.len() as i64
+                } else {
+                    -14 // EFAULT
+                };
+                if LOCKSTATS.load(Ordering::Relaxed) {
+                    NETD_TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                ctx(i).x[0] = r as u64;
+                resume = Some((i, k));
+                going = Some(i);
+                cur = i;
+                continue;
+            }
+        }
         // The call, under `BKL`.
         if LOCKSTATS.load(Ordering::Relaxed) {
             if let Some(n) = CUR_CALL.get(c) {

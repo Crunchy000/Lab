@@ -117,6 +117,7 @@ impl Proc {
     /// unset); `conns` its cap on open connections, if not the default.
     pub fn new(image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
+        crate::netstack::mark_netd(owner, is_netd);
         Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
     }
 
@@ -162,6 +163,7 @@ impl Proc {
     /// What a process holds between its end and its restart: nothing of its
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
+        crate::netstack::mark_netd(owner, false);
         Proc { is_netd: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
     }
 

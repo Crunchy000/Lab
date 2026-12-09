@@ -141,6 +141,14 @@ card under the lock. Order within this stage:
   the card, an app's socket call) are serialized by `BKL` for now, so it
   is a single-producer ring (the verified SPSC ring). An ask that finds a
   message takes no lock; only an empty one goes on to poll the card.
+  *Done.* The ring is `netstack::Inbox` (256 slots, the design of the
+  verified ring, proof still to do); what does not fit waits in an
+  overflow under the lock, in order. Measured as above: of about 265,000
+  asks in 10 s, 252,000 found a message and took no lock; the lock's
+  sections per core fell from about 290,000 to 168,000, and the asks'
+  share of the time it is held from 25% to 9%. Requests a second moved
+  only a little (2 cores: 6,550 to 6,790; 1 core: unchanged), because
+  `netd`'s sends and the app's socket calls still hold it.
 * **3b. Socket records per core.** A socket's record (state, receive
   queue, send credit) belongs to its process's core, so the app's socket
   calls and `netd`'s socket updates (both on that core) take no lock.

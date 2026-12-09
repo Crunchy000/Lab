@@ -788,7 +788,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   (`WANTS`) or lifecycle work waiting. What is left under the one lock over
   the devices, the network stack, the files and the process records (`BKL`)
   is the system calls themselves and the network: a call holds it for the
-  call itself (`PERCORE.md`, stage 3, takes it apart). A call that returns goes straight back to its
+  call itself (`PERCORE.md`, stage 3, takes it apart). A TCP server's
+  next message, when one is waiting, comes without it: its inbox is a
+  ring its own core reads with no lock (`netstack::Inbox`). A call that returns goes straight back to its
   thread: the thread stays on its core, as the table records, and is not
   parked, chosen and placed again unless another should now come first (its
   tenant has used its CPU). Under QEMU on four cores this serves 26% more
