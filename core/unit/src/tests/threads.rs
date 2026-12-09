@@ -145,6 +145,32 @@ fn a_tasks_threads_run_only_on_the_core_it_is_pinned_to() {
     assert!(t.dispatch(b, 0));
 }
 
+/// Each core keeps its own table, built from the machine's one pinning: a
+/// task is pinned in its own core's table and in no other, so only its core
+/// ever runs it, and no core needs another's table (or a lock).
+#[test]
+fn each_cores_table_holds_only_the_tasks_pinned_to_it() {
+    let home = vec![0usize, 1, 0, 2, 1, MAX_CORES + 5];
+    let mut tables: Vec<ThreadTable> = (0..3).map(|c| ThreadTable::for_core(&home, c)).collect();
+    for (c, t) in tables.iter().enumerate() {
+        for o in 0..PROCS {
+            let want = if o < home.len() && home[o] == c { Some(c) } else { None };
+            assert_eq!(t.pinned_to(o as u8), want, "core {c}'s table, task {o}");
+        }
+        assert!((0..MAX_THREADS).all(|i| state(t, i) == S::Free));
+    }
+    // Task 3 is core 2's: it runs there, and the other tables refuse it.
+    for c in 0..3 {
+        let t = &mut tables[c];
+        let i = t.spawn_in(3).expect("a free slot");
+        for d in [0, 1, 2] {
+            let ok = c == 2 && d == 2;
+            assert_eq!(t.install(d, 3) && t.dispatch(i, d), ok, "table {c}, core {d}");
+        }
+    }
+    assert!(ThreadTable::for_core(&home, MAX_CORES - 1).pinned_to(5).is_none(), "a home past the cores pins nothing");
+}
+
 #[test]
 fn a_task_is_pinned_only_while_it_has_no_thread() {
     let mut t = ThreadTable::new();

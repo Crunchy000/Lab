@@ -38,7 +38,7 @@ container's `netd` scaled, because they run outside the lock.
 | Memory chunk table | `BKL` | changed only by core 0, on request by message |
 | Tenants, envelopes, images | `BKL` | read-only after boot (`verus-multicore`'s `ro_table`) |
 | Per-VM device lock | a lock per VM | the VM's core's (its vCPUs share that core) |
-| Cross-core messages | none | verified SPSC rings (`verus-multicore/src/spsc.rs`), one per pair of cores, plus a wake SGI |
+| Cross-core messages | flags and a wake SGI (stage 2) | one verified inbox per core: many producers (a slot claimed with one atomic add, published by its sequence number, as the disruptor's multi-producer ring), one reader, its own core; plus a wake SGI. SPSC rings (`verus-multicore/src/spsc.rs`) where there is one producer, as between an app and its `netd` |
 
 ## Stages
 
@@ -67,14 +67,35 @@ Cost: one process no longer uses more than one core. A multi-threaded
 server (tokio's multi-thread runtime) runs, but on one core; to use four
 cores, run four copies on one port through a lambda pool or `edge`.
 
-### 2. Per-core scheduler, verified
+### 2. Per-core scheduler, verified (done: the lock goes; the decisions' proof is next)
+
+Done: each core builds its own verified thread table at boot
+(`ThreadTable::for_core`: exactly the tasks whose home it is are pinned,
+to it; `lemma_tables_apart`: two cores' tables never pin the same task) and
+reaches it through `percore::PerCore` with no lock. `SCHED` is gone. Each core
+does its own processes' lifecycle work (`CHORES` is a bit per core); a
+LOAD into another core's process asks that core (`load_pending`, its
+`CHORES` bit, a wake SGI). CPU caps are atomics. A core that makes progress
+wakes a napping core only if that core has a thread parked until progress
+(`WANTS`) or lifecycle work. Still to do in this stage: the decisions'
+proof (`src/sched.rs`, below).
+
 
 Split `Sched` into one per core, reached only by that core: its threads,
 their timing, its run queue. The pins are the partition, so the thread
 table splits with them. `SCHED` goes.
 
-What still crosses cores becomes a message on the receiver's inbox (an SPSC
-ring per sender, verified in `verus-multicore`), followed by the wake SGI:
+What still crosses cores becomes a message on the receiver's inbox,
+followed by the wake SGI. One inbox per core rather than a ring per pair
+of cores (n(n-1) rings: about 4000 at 64 cores): any core may write to it,
+only its own core reads it. A writer claims a slot with one atomic add on
+the inbox's tail (`ldadd`), writes it and publishes it by the slot's
+sequence number; the reader takes slots in order while they are
+published, and never spins on one that is claimed but not yet published
+(under KVM the writer's vCPU may be descheduled there): it goes back to
+its own work and looks again next pass. Verified beside `spsc.rs` and
+`workq.rs` in `verus-multicore`: each slot written by exactly one claimant,
+read once, in order, nothing lost. What crosses cores:
 
 * a container killed or restarted from another core (`kill`, then the
   target core reaps),
@@ -159,6 +180,31 @@ would only put a cold start in front of the burst that asked for them.
   default); a full backlog still drops the SYN for the client to retry.
 * Proof: the port group in `policy.rs` (a connection reaches only a copy
   of the group, of the port's tenant), the spill on the verified ring.
+
+### Benchmarks before proofs
+
+Each choice below is built unverified first and measured; the proof
+follows for the one kept (it must be one that can be proven: bounded
+queues, no unbounded spinning). Measured on the Pi 5 under KVM
+(`bench/kvm`), N web servers with their `netd`s on N cores, 1 to 4 cores:
+
+1. **Pool with work stealing** (before stage 1, `0c05f96`): the baseline.
+2. **Pinned, no forwarding** (stages 1 and 2): a connection is served on
+   the core the card's hash gives it.
+3. **Pinned, with overflow forwarding by the power of two choices (P2C)**:
+   thread-per-core and shared-nothing as in 2, but when the core a
+   connection arrives on is overloaded (its replica's backlog past a
+   mark, or its run queue long: a noisy neighbour), it picks two other
+   cores holding replicas at random and forwards to the less loaded one
+   over a bounded queue. If both are past the mark too, it sheds the
+   connection (the SYN is dropped for the client to retry) rather than
+   queue it. Keeps cache locality (no stealing of running tasks, only new
+   connections move) and cuts the p99 a busy core would otherwise add.
+4. **The forwarding queue itself**: one MPSC inbox per core (above)
+   against an SPSC ring per pair of cores.
+
+What to report: requests a second and p50/p99/p99.9 per core count, with
+and without one noisy neighbour (a process spinning on one of the cores).
 
 ### 6. Zero-copy networking
 

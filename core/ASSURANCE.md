@@ -37,7 +37,7 @@ The design properties behind the proven claims, in plain words:
 | **Outgoing TCP only where allowed.** A process opens a TCP connection only to an address and port on its `out=` list (none without one), from a local port in the ephemeral range (49152 and up) that nobody held, now held by it until the socket is gone; no one else's port changes | `policy.rs`: `dest_allowed`, `PortTable::claim_ephemeral` |
 | **Edge proxy routing (TLS passthrough, ECH).** For every byte string a client sends, the edge proxy's ClientHello parse never panics, reads outside its input or wraps, and buffers at most one TLS record; a server name it reads lies inside the record and inside the ClientHello, after its fixed fields, and is a valid host name of at most 253 bytes; an ECH `config_id` (RFC 9849) is the byte at its place in an outer `encrypted_client_hello` extension whose fields fill it exactly. The pool it picks depends only on the server name and ECH fields read (`selects`): the (outer name, `config_id`) rule, else the name rule, else the default; at most one pool per input, since the rule table never holds a (name, `config_id`) twice; an inner-type ECH extension on the wire is refused. The proxy holds no ECH key and decrypts nothing | `src/edge.rs`: `client_hello`, `Rules` (`add`, `lookup`, `lemma_one_pool`), `select`, `decide`, `lemma_selects_functional` |
 | **Restart releases everything.** When a process ends or is restarted, no port is left in its name, and every other process's ports are untouched | `policy.rs`: `release_owner` |
-| **Each task pinned to one core.** A task is pinned to one core (`pin`, only while it has no thread in any state), and `install` and `dispatch` act only on that core: every thread on a core is on the core its task is pinned to (invariant `pinned`). With one thread per core, two threads of one task are never on cores at the same time (`lemma_one_thread_per_task`): whatever a task's thread does in the core, no other thread of that task is doing it anywhere, and always on the same core. There is no multicore threading; a program scales out by running more copies of it | `src/threads.rs`: invariant `pinned`, `pin`, `install`, `dispatch`, `lemma_one_thread_per_task` |
+| **Each task pinned to one core.** A task is pinned to one core (`pin`, only while it has no thread in any state), and `install` and `dispatch` act only on that core: every thread on a core is on the core its task is pinned to (invariant `pinned`). With one thread per core, two threads of one task are never on cores at the same time (`lemma_one_thread_per_task`): whatever a task's thread does in the core, no other thread of that task is doing it anywhere, and always on the same core. Each core keeps its own table, built at boot for the machine's one pinning (`for_core`): a task is pinned in its own core's table and no other (`lemma_tables_apart`), so no core needs another's table or a lock for it. There is no multicore threading; a program scales out by running more copies of it | `src/threads.rs`: invariant `pinned`, `pin`, `for_core`, `install`, `dispatch`, `lemma_one_thread_per_task`, `lemma_tables_apart` |
 | **Many tasks per core, each under its own page tables.** Many tasks share a core, one after another. At any time at most one thread is on a core (running, or killed there and not yet reaped), and every thread on a core is a thread of the task whose page tables that core has installed (invariant `own_space`). A core's tables change only through `install`, and only when no thread is on it; `dispatch` puts a ready thread only on a core holding its own task's tables. Both decide "is this core free?" from one entry of a per-core record of the thread on it, which is proven exact (invariant `on_ok`: it names a thread only if that thread is on that core, and is empty only if none is), so they answer what a look at every thread would. With the page-table proofs (a task's tables reach only its own region, `lemma_no_cross_process`), a task never reaches the memory of another task on the same core, before or after it. Each task draws thread slots from its own range of 16, so it cannot use up another's | `src/threads.rs`: invariant `own_space`, `one_per_core` and `on_ok`, `install`, `dispatch`, `lemma_runs_in_own_space`, `lemma_shared_core`, `spawn_in` |
 | **Futex isolation.** A futex wake or requeue changes only threads of the calling container that wait on exactly that address, and wakes at most the number asked (when it wakes fewer, none is left waiting there); every other thread, in this container or another, is untouched. Every container's window is at the same virtual address, so without this a wake in one container could wake another's | `threads.rs`: `wake`, `requeue` |
 | **A killed container's threads stop.** After `kill`, none of its threads is ready, waiting or running: each is freed, or marked dying on the core it was on, and is never dispatched again. `quiet` is true exactly when it has no thread left in any state; the core wipes, reloads or releases a container's memory only then, so no thread of it can still run on another core | `threads.rs`: `kill`, `quiet`, `exit` |
@@ -760,10 +760,10 @@ which modules have tests so far and the rules the tests are written by.
   through the verified table (above). Trusted: that the glue asks it at each
   step (dispatch before entering EL0, reap a dying thread when its core comes
   back, wipe or reload memory only when `quiet`), that a thread's saved
-  registers are touched only by the core it is on, or under the scheduler's
-  lock (`SCHED`) while no core runs it (a new thread's are in place before it
-  can be chosen, a timeout's return value before it runs), and that the
-  other cores are interrupted when a container is killed. A TLB
+  registers are touched only by its process's core (pinned: every thread of
+  a process is in that core's own table, and no other core reaches it), and
+  that a container is killed only by its own core (another core asks it to,
+  `CHORES`). A TLB
   invalidation after a page-map change is broadcast to every core (the
   routine is proven on the binary, and that it stops a thread already
   running on another core is checked in Arm's memory model, both above);
@@ -785,25 +785,29 @@ which modules have tests so far and the rules the tests are written by.
   that comes while an interrupt is routed to no core) are tested, not
   proven, and not litmus-checked against Arm's memory model yet (the spinlock
   itself, its acquire/release ordering, is trusted). Which process a core may
-  run is proven (above); which of those threads it runs first (its home
-  core's, then one that has waited a tick elsewhere) is a choice of speed,
-  not of safety. Two locks guard what the cores share: `BKL` the
-  devices, the network stack, the files and the process records, and `SCHED`
-  the scheduler's state (the verified thread table, each thread's timing, the
-  CPU caps). That a core holds the right one whenever it touches either is
-  enforced by the compiler: each is only reachable through the guard its
-  lock returns (`rt::Locked`). Only the two `unsafe` lines in `rt::Locked` are
-  trusted. Reviewed, not checked: that the scheduler lets both guards go
-  before it enters EL0 (`run`), and the lock order, `BKL` before `SCHED`: a
-  core that holds `SCHED` never waits for `BKL`, and code under `BKL` takes
-  `SCHED` for a few lines at a time, never across a call to another `Core`
-  method. The per-process register slots (`CTXS`) and per-core flags are
-  deliberately outside the locks, each touched only by the core its process
-  runs on (or under `SCHED`, above). Beside the locks are atomics: the
-  progress count, which moves under `BKL` in the same section as the change
-  it counts (so a thread that would block never parks on a count that
-  already includes what it waits for), each process's CPU time, and the flag
-  that says a container waits for the scheduler's lifecycle work. The
+  run is proven (above); which of its own threads it runs first is a choice
+  of speed, not of safety. Each core's scheduler (its verified thread table
+  and its threads' timing) is its own, with no lock: `percore::PerCore` hands a
+  core only its own value, picked by the core number the core wrote into
+  `TPIDR_EL1` at boot, and one guard at a time on that core. Trusted: that
+  core number being unique, and the `unsafe` lines in `percore::PerCore` and
+  `percore::BootOnce` (what boot writes once and every core then only reads:
+  each process's core, tenant and name, the CPU caps). One lock, `BKL`,
+  guards the rest of what the cores share: the devices, the network stack,
+  the files and the process records. That a core holds it whenever it
+  touches them is enforced by the compiler: they are only reachable through
+  the guard it returns (`rt::Locked`). Only the two `unsafe` lines in
+  `rt::Locked` are trusted. Reviewed, not checked: that the scheduler lets
+  both guards go before it enters EL0 (`run`). The per-process register
+  slots (`CTXS`) are touched only by the process's core. Beside the lock
+  are atomics: the progress count, which moves under `BKL` in the same
+  section as the change it counts (so a thread that would block never parks
+  on a count that already includes what it waits for), each process's CPU
+  time, the tenants' CPU counts (added to by each core, reset by the first
+  core to see a new window), the cores with lifecycle work (`CHORES`) and
+  the cores with a thread parked until progress (`WANTS`): a core sets its
+  own bit before it says it naps, and a waker reads both after it sees the
+  nap, so no wake-up is lost. The
   serial console has a lock of its own, a leaf (nothing else is taken while
   it is held), so lines printed by two cores do not interleave. Cache
   maintenance assumes QEMU's coherent model: on real hardware the I-cache and

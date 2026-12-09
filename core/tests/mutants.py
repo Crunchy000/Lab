@@ -417,6 +417,8 @@ MUTANTS = [
      "        if !self.quiet(o) {\n            return false;\n        }\n", ""),
     ("threads.rs", "pin records the wrong task's core",
      "self.pin.set(o as usize, Some(c));", "self.pin.set(0, Some(c));"),
+    ("threads.rs", "for_core pins every task to this core (two cores' tables would both run it)",
+     "            if o < home.len() && home[o] == c {", "            if o < home.len() {"),
     ("threads.rs", "install switches a core's tables while a thread is on it",
      "        if busy {\n            return false;\n        }\n", ""),
     ("threads.rs", "kill marks a core free while a dying thread is still on it (install would switch its tables, dispatch put a second thread there)",

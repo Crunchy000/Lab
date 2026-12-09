@@ -300,6 +300,7 @@ impl ThreadTable {
         ensures
             r.wf(),
             forall|i: int| 0 <= i < MAX_THREADS ==> r.t@[i].st is Free,
+            forall|o: int| 0 <= o < PROCS ==> #[trigger] r.pin@[o] is None,
     {
         let mut t: Vec<Thread> = Vec::new();
         let mut i = 0;
@@ -342,6 +343,7 @@ impl ThreadTable {
             invariant
                 o <= PROCS,
                 pin@.len() == o,
+                forall|q: int| 0 <= q < o ==> #[trigger] pin@[q] is None,
             decreases PROCS - o,
         {
             pin.push(None);
@@ -352,6 +354,46 @@ impl ThreadTable {
         assert(on_ok(t@, on@));
         assert(pinned(t@, pin@));
         ThreadTable { t, sp, on, pin }
+    }
+
+    /// Core `c`'s own table, for a machine whose tasks are pinned as `home`
+    /// says (task `o` to core `home[o]`): a table with no thread yet, in
+    /// which exactly the tasks whose home is `c` are pinned, to `c`. Each
+    /// core keeps its own and no other core ever reaches it, so no lock:
+    /// built from the same `home`, two cores' tables never pin the same task
+    /// (`lemma_tables_apart`), and a table puts threads only on its own core.
+    pub fn for_core(home: &Vec<usize>, c: usize) -> (r: ThreadTable)
+        requires
+            c < MAX_CORES,
+        ensures
+            r.wf(),
+            forall|i: int| 0 <= i < MAX_THREADS ==> r.t@[i].st is Free,
+            forall|o: int| 0 <= o < PROCS ==> #[trigger] r.pin@[o] == (if o < home@.len() && home@[o] == c { Some(c) } else { None }),
+    {
+        let mut t = ThreadTable::new();
+        let mut o: usize = 0;
+        while o < PROCS
+            invariant
+                t.wf(),
+                c < MAX_CORES,
+                o <= PROCS,
+                forall|i: int| 0 <= i < MAX_THREADS ==> t.t@[i].st is Free,
+                forall|q: int| 0 <= q < o ==> #[trigger] t.pin@[q] == (if q < home@.len() && home@[q] == c { Some(c) } else { None }),
+                forall|q: int| o <= q < PROCS ==> #[trigger] t.pin@[q] is None,
+            decreases PROCS - o,
+        {
+            if o < home.len() && home[o] == c {
+                proof {
+                    assert forall|k: int| 0 <= k < MAX_THREADS implies !#[trigger] t.owns(k, o as u8) by {
+                        assert(t.t@[k].st is Free);
+                    }
+                }
+                let ok = t.pin(o as u8, c);
+                assert(ok);
+            }
+            o += 1;
+        }
+        t
     }
 
     /// The core task `o` is pinned to, if any.
@@ -379,6 +421,8 @@ impl ThreadTable {
                 && (forall|k: int| 0 <= k < MAX_THREADS ==> !#[trigger] old(self).owns(k, o))
                 && final(self).pin@ == old(self).pin@.update(o as int, Some(c)),
             !r ==> final(self).pin@ == old(self).pin@,
+            ((o as int) < PROCS && c < MAX_CORES
+                && forall|k: int| 0 <= k < MAX_THREADS ==> !#[trigger] old(self).owns(k, o)) ==> r,
     {
         if o as usize >= self.pin.len() || c >= MAX_CORES {
             return false;
@@ -932,6 +976,24 @@ pub proof fn lemma_one_thread_per_task(tt: ThreadTable, i: int, j: int, c: usize
         tt.pin@[tt.t@[i].owner as int] == Some(c),
 {
     assert(tt.pin@[tt.t@[j].owner as int] == Some(d));
+}
+
+/// Two cores' tables, built for the same pinning: no task is pinned in both,
+/// and a table pins tasks only to its own core. So every thread of a task
+/// is in its own core's table, and a table never puts a thread on another
+/// core (`dispatch` needs the task pinned to that core).
+pub proof fn lemma_tables_apart(home: Seq<usize>, a: ThreadTable, c: usize, b: ThreadTable, d: usize, o: int)
+    requires
+        c != d,
+        0 <= o < PROCS,
+        forall|q: int| 0 <= q < PROCS ==> #[trigger] a.pin@[q] == (if q < home.len() && home[q] == c { Some(c) } else { None }),
+        forall|q: int| 0 <= q < PROCS ==> #[trigger] b.pin@[q] == (if q < home.len() && home[q] == d { Some(d) } else { None }),
+    ensures
+        a.pin@[o] is None || b.pin@[o] is None,
+        a.pin@[o] is None || a.pin@[o] == Some(c),
+{
+    assert(a.pin@[o] == (if o < home.len() && home[o] == c { Some(c) } else { None }));
+    assert(b.pin@[o] == (if o < home.len() && home[o] == d { Some(d) } else { None }));
 }
 
 /// Two threads of different tasks on the same core, one after the other:
