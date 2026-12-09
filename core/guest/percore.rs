@@ -20,6 +20,9 @@ pub struct PerCore<T> {
     slots: [Slot<T>; arch::MAX_CORES],
 }
 
+/// Each core's slot on cache lines of its own (`Padded`): a core taking its
+/// guard writes `busy`, which must not evict another core's slot.
+#[repr(align(128))]
 struct Slot<T> {
     /// A guard for this core's value exists. Read and written only by this
     /// core.
@@ -127,3 +130,19 @@ impl<T> BootOnce<T> {
     }
 }
 
+
+/// A value on cache lines of its own: 128 bytes, two lines where lines are
+/// 64 bytes (the Pi 5's Cortex-A76, Graviton's Neoverse cores; the
+/// adjacent-line prefetcher pairs them), one where they are 128. For what
+/// one core writes often and the others seldom read: per-core flags,
+/// per-process counters. Without it, cores writing their own entries of
+/// one array would bounce a shared line between them (false sharing).
+#[repr(align(128))]
+pub struct Padded<T>(pub T);
+
+impl<T> core::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}

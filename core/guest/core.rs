@@ -373,7 +373,7 @@ fn units(k: usize) -> (u64, u64) {
 /// runs on, or by core 0 before the other cores are released.
 static mut PMS: [Option<mmu::PageMap>; MAX_PROCS] = [const { None }; MAX_PROCS];
 /// The address space each core has installed (`usize::MAX`: none yet).
-static ACTIVE: [AtomicUsize; arch::MAX_CORES] = [const { AtomicUsize::new(usize::MAX) }; arch::MAX_CORES];
+static ACTIVE: [percore::Padded<AtomicUsize>; arch::MAX_CORES] = [const { percore::Padded(AtomicUsize::new(usize::MAX)) }; arch::MAX_CORES];
 
 // Process numbers. Every `k` the core uses is below `nproc <= MAX_PROCS`
 // (one per staged image, `guest_main`); the accessors below still check, and
@@ -761,8 +761,8 @@ const TICK_US: u64 = 1_000_000 / TICK_HZ;
 
 /// When each core's tick falls due (`now_us`; 0 while it is off), as
 /// `tick_arm` last set it. Read by `turn_start` instead of the timer.
-static TICK_DUE: [core::sync::atomic::AtomicU64; arch::MAX_CORES] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; arch::MAX_CORES];
+static TICK_DUE: [percore::Padded<core::sync::atomic::AtomicU64>; arch::MAX_CORES] =
+    [const { percore::Padded(core::sync::atomic::AtomicU64::new(0)) }; arch::MAX_CORES];
 
 fn watchdog_init() {
     gic::init();
@@ -796,14 +796,14 @@ fn irq_ack() {
 }
 
 /// Cores asleep in `sleep`, to be woken when another core makes progress.
-static NAPPING: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
+static NAPPING: [percore::Padded<core::sync::atomic::AtomicBool>; arch::MAX_CORES] =
+    [const { percore::Padded(core::sync::atomic::AtomicBool::new(false)) }; arch::MAX_CORES];
 
 
 /// Cores whose nap timer may still run: `nap` set it and nothing has
 /// stopped it since. A turn stops it only then (`turn_start`).
-static NAP_ARMED: [core::sync::atomic::AtomicBool; arch::MAX_CORES] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; arch::MAX_CORES];
+static NAP_ARMED: [percore::Padded<core::sync::atomic::AtomicBool>; arch::MAX_CORES] =
+    [const { percore::Padded(core::sync::atomic::AtomicBool::new(false)) }; arch::MAX_CORES];
 
 /// Sleep (WFI) for at most `us` microseconds: until the nap timer, or any
 /// interrupt this core would take, ends it. The interrupt stays pending for
@@ -2241,8 +2241,8 @@ static NCORES: AtomicUsize = AtomicUsize::new(1);
 /// Each process's CPU time at EL0 (µs): in its current run (what
 /// CLOCK_PROCESS_CPUTIME_ID reads), and since boot. Counted by its core's
 /// scheduler, read under `BKL`.
-static PROC_CPU: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
-static PROC_CPU_TOTAL: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+static PROC_CPU: [percore::Padded<AtomicU64>; MAX_PROCS] = [const { percore::Padded(AtomicU64::new(0)) }; MAX_PROCS];
+static PROC_CPU_TOTAL: [percore::Padded<AtomicU64>; MAX_PROCS] = [const { percore::Padded(AtomicU64::new(0)) }; MAX_PROCS];
 
 /// Process `k` starts a new run (or has none): its CPU clock is 0 again.
 fn new_run(k: usize) {
