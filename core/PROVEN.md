@@ -198,10 +198,11 @@ the address was worked out from the wrong container's numbers.)
 
 ## 4. A thread runs only under its own container's page tables
 
-**The guarantee.** Cores are shared: any core can run any container's
-threads, one after another. At every moment, a thread on a core is running
-with its own container's page tables, and once a container is killed none of
-its threads runs again.
+**The guarantee.** Each container is pinned to one core, and its threads run
+there only. Many containers may share a core, one after another. At every
+moment, a thread on a core is running with its own container's page tables,
+no two threads of one container are on cores at once, and once a container
+is killed none of its threads runs again.
 
 **What is proven** (`src/threads.rs`)
 
@@ -216,6 +217,14 @@ its threads runs again.
   only if that thread is on that core, and is empty only if no thread is.
   Together with section 1 this means a container on a shared core reaches
   none of the memory of the containers that ran there before or after it.
+* **Pinned: one core per container.** A container is pinned to a core only
+  while it has no thread, and a core installs only the tables of a container
+  pinned to it and runs only its threads (`pinned`, `pin`, `install`,
+  `dispatch`). With one thread per core, two threads of one container are
+  never on cores at the same time (`lemma_one_thread_per_task`). So a
+  container's state in the core is only ever worked on by one core, always
+  the same one: the ground for giving each core its own containers' state
+  with no lock shared between cores.
 * **Thread slots are per container.** Each container has its own 16 slots,
   so one container cannot use up another's threads.
 * **Futex isolation.** A wake changes only threads of the calling container

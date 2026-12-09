@@ -74,7 +74,7 @@ flowchart TB
       files["Overlay storage: disk limits, in-bounds reads and writes"]:::proven
       tasks["Task table: a task reaches only its own state; ended ids name nothing"]:::proven
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
-      threads["Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill"]:::proven
+      threads["Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
@@ -138,7 +138,7 @@ flowchart TB
 | Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
-| Threads on a pool of cores: one per core, each under its own task's page tables, futex isolation, kill | proven | src/threads.rs: install, dispatch, invariants own_space and on_ok, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
+| Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill | proven | src/threads.rs: pin, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
 | EL0 and vCPU entry/exit assembly (235 instructions) | binary | tests/asm_proof.py (PR CI): run_user E1-E3, run_vcpu V1-V3, X1-X3 from each; tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |

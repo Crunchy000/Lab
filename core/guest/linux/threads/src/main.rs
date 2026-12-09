@@ -1,10 +1,11 @@
 //! Threads under the isolation core: plain `std` threads (musl's
-//! pthread_create, so clone, futex and exit), run on several cores at once.
+//! pthread_create, so clone, futex and exit). The core pins a process to one
+//! core, so they take turns there; `cores:` reports where they ran.
 //! Each check prints `<name>: ok`; the last line is `threads: all ok`.
 //!
-//! With the argument `shootdown` it instead checks that unmapping a page on
-//! one core is seen at once by a thread of the same process running on
-//! another: that thread's next read of the page must fault.
+//! With the argument `shootdown` it instead checks that unmapping a page is
+//! seen at once by another thread of the same process reading it: that
+//! thread's next read of the page must fault.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
@@ -201,8 +202,8 @@ fn main() {
     println!("threads: all ok");
 }
 
-/// One thread reads a page in a loop on its core; this thread unmaps the
-/// page from another core. The reader must fault on its next read.
+/// One thread reads a page in a loop; this thread unmaps the page. The
+/// reader must fault on its next read.
 fn shootdown() -> ! {
     let page = unsafe {
         let p = libc_mmap(4096);

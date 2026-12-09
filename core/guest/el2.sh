@@ -6,7 +6,7 @@
 #   * web.sh on four cores: EL0 processes, faults and restarts, the tick
 #     and nap timers, PSCI CPU_ON (SMC) for the other cores, wake-up SGIs
 #   * hostile.sh: containers crashing on four cores, restarted there
-#   * threads.sh on four cores: a cross-core unmap (TLB shootdown)
+#   * threads.sh on four cores: an unmap under a reading thread (TLB invalidation)
 #   * the same web.sh with a GICv3 (system registers at EL2)
 # and on a CPU without VHE (the Cortex-A57) the core drops to EL1 (run.sh).
 set -euo pipefail
@@ -29,9 +29,9 @@ check "core: app exited normally" "web: the server at EL0 ran to the end"
 check "one container could not stop the machine" "hostile: crashing containers on four cores, at EL2"
 
 QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
-grep -aE "ok    shootdown: unmapping on core [0-9]+ stopped a thread reading on core [0-9]+ at once" "$out" >/dev/null \
-  || { echo "FAIL  threads: a cross-core unmap, at EL2"; exit 1; }
-echo "ok    threads: a cross-core unmap, at EL2"
+grep -aE "ok    shootdown: unmapping stopped a thread reading on the same pinned core [0-9]+ at once" "$out" >/dev/null \
+  || { echo "FAIL  threads: an unmap under a reading thread, at EL2"; exit 1; }
+echo "ok    threads: an unmap under a reading thread, at EL2"
 
 QEMU_GIC3_REAL="$PWD/qemu-el2.sh" QEMU_AARCH64="$PWD/qemu-gic3.sh" QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
 check "level: EL2 with VHE" "web, GICv3: the core runs at EL2 with VHE"

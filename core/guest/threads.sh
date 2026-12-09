@@ -2,14 +2,13 @@
 # Threads under the isolation core: a plain Rust std program (linux/threads)
 # spawns threads (musl's pthread_create: clone, futex, exit), takes a
 # contended mutex, hands off through a condvar, meets at barriers, sleeps,
-# times out, hits its container's thread-slot limit, and runs busy threads on
-# several cores of the pool at once (with QEMU_SMP=N, N>2, they must
-# actually land on more than one core).
+# times out, hits its container's thread-slot limit, and runs busy threads.
+# A process is pinned to one core (verified, threads.rs): with QEMU_SMP=N its
+# busy threads must all land on that one core, never on another.
 #
-# Then the cross-core unmap check: one thread reads a page in a loop while
-# another, on a different core, unmaps it; the reader must fault at once
-# (the unmap's TLB invalidation is broadcast to every core) and the core
-# restarts the container.
+# Then the unmap check: one thread reads a page in a loop while another
+# unmaps it; the reader must fault at once and the core restarts the
+# container. Both are on the process's one core, taking turns on the tick.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -36,10 +35,8 @@ done
 grep -aq "threads: all ok" "$log" || { echo "FAIL  threads did not finish"; exit 1; }
 grep -aq "app exited normally after 0 restarts" "$log" || { echo "FAIL  core did not see a clean exit"; exit 1; }
 n=$(grep -a '^cores: ' "$log" | awk '{print $2}')
-if [ "$smp" -gt 2 ]; then
-  [ "$n" -ge 2 ] || { echo "FAIL  threads ran on $n core(s) with $smp started"; exit 1; }
-fi
-echo "ok    threads: clone, futex, condvar, barrier, sleeps and slot limit under the verified thread table; busy threads ran on $n core(s)"
+[ "$n" = 1 ] || { echo "FAIL  a pinned process's threads ran on $n cores with $smp started"; exit 1; }
+echo "ok    threads: clone, futex, condvar, barrier, sleeps and slot limit under the verified thread table; busy threads all ran on their process's one core ($smp started)"
 
 if [ "$smp" -gt 2 ]; then
   log="$tmp/shootdown.log"
@@ -56,8 +53,8 @@ if [ "$smp" -gt 2 ]; then
   page=$(echo "$line" | sed -n 's/.*unmapping \(0x[0-9a-f]*\) from core.*/\1/p')
   rc=$(echo "$line" | awk '{print $5}' | tr -d ,)
   mc=$(echo "$line" | awk '{print $NF}')
-  [ -n "$page" ] && [ "$rc" != "$mc" ] || { echo "FAIL  shootdown: reader and unmapper not on two cores ($line)"; exit 1; }
+  [ -n "$page" ] && [ "$rc" = "$mc" ] || { echo "FAIL  shootdown: reader and unmapper not on their process's one core ($line)"; exit 1; }
   ! grep -aq "shootdown: FAIL" "$log" || { echo "FAIL  shootdown: the reader kept reading an unmapped page"; exit 1; }
   grep -aq "data abort at $page" "$log" || { echo "FAIL  shootdown: no fault at $page"; exit 1; }
-  echo "ok    shootdown: unmapping on core $mc stopped a thread reading on core $rc at once (data abort at $page), container restarted"
+  echo "ok    shootdown: unmapping stopped a thread reading on the same pinned core $rc at once (data abort at $page), container restarted"
 fi

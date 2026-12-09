@@ -3,10 +3,10 @@
 //!
 //! A task (on this core: a process with its own address space) may have
 //! several threads. They share its address space and page map; each has its
-//! own registers. Cores are a pool: any core may run any task's threads, many
-//! tasks share a core one after another, and the scheduler goes through this
-//! table for every change of a thread's state and every switch of a core's
-//! page tables.
+//! own registers. Each task is pinned to one core (`pin`): its threads run
+//! there and nowhere else, one after another, and many tasks may share a
+//! core. The scheduler goes through this table for every change of a
+//! thread's state and every switch of a core's page tables.
 //!
 //! Proven here:
 //!
@@ -27,8 +27,16 @@
 //!   region), a task on a core it shares with others reaches none of their
 //!   memory. No operation but `install` changes any core's tables.
 //! * **Placement.** `dispatch` puts a thread on a core only if the thread is
-//!   ready, the core's tables are its task's, and no other thread is on
-//!   that core.
+//!   ready, the core is the one its task is pinned to, the core's tables
+//!   are its task's, and no other thread is on that core.
+//! * **Pinned: one core per task** (invariant `pinned`). Every thread on a
+//!   core is on the core its task is pinned to; `install` takes only the
+//!   tables of a task pinned to that core; a task is pinned (or moved) only
+//!   while it has no thread at all (`pin`). So at most one thread of a task
+//!   is ever on a core, anywhere (`lemma_one_thread_per_task`): a task's
+//!   state is only ever worked on by one core at a time, and always the
+//!   same core. That is what lets each core own its tasks' state without a
+//!   lock shared with the other cores.
 //! * **Slots.** `spawn_in` gives a task a free slot from its own range, so
 //!   one task cannot use up another's threads (and a restarted task always
 //!   gets its first thread back).
@@ -104,17 +112,27 @@ pub open spec fn own_space(s: Seq<Thread>, sp: Seq<Option<u8>>) -> bool {
         0 <= i < s.len() && occ(s[i], c) ==> (c as int) < sp.len() && sp[c as int] == Some(s[i].owner)
 }
 
+/// Every thread on a core is on the core its task is pinned to (`pin[o]`).
+pub open spec fn pinned(s: Seq<Thread>, pin: Seq<Option<usize>>) -> bool {
+    forall|i: int, c: usize|
+        #![trigger occ(s[i], c)]
+        0 <= i < s.len() && occ(s[i], c) ==> (s[i].owner as int) < pin.len() && pin[s[i].owner as int] == Some(c)
+}
+
 /// Fewer threads on cores than before (or the same): one-per-core still holds.
-/// (And no thread came onto a core or changed task: own-space still holds.)
-proof fn lemma_shrink(a: Seq<Thread>, b: Seq<Thread>, sp: Seq<Option<u8>>)
+/// (And no thread came onto a core or changed task: own-space and the pins
+/// still hold.)
+proof fn lemma_shrink(a: Seq<Thread>, b: Seq<Thread>, sp: Seq<Option<u8>>, pin: Seq<Option<usize>>)
     requires
         a.len() == b.len(),
         one_per_core(a),
         own_space(a, sp),
+        pinned(a, pin),
         forall|k: int, c: usize| #![trigger occ(b[k], c)] 0 <= k < b.len() && occ(b[k], c) ==> occ(a[k], c) && b[k].owner == a[k].owner,
     ensures
         one_per_core(b),
         own_space(b, sp),
+        pinned(b, pin),
 {
     assert forall|i: int, j: int, c: usize|
         0 <= i < b.len() && 0 <= j < b.len() && i != j && occ(b[i], c) implies !occ(b[j], c) by {
@@ -252,6 +270,9 @@ pub struct ThreadTable {
     /// a thread comes onto a core (`dispatch`) or leaves one (`park`, `wait`,
     /// `exit`).
     pub on: Vec<Option<usize>>,
+    /// The core each task is pinned to (`None`: not yet). Changed only by
+    /// `pin`, and only for a task with no thread.
+    pub pin: Vec<Option<usize>>,
 }
 
 impl ThreadTable {
@@ -259,9 +280,11 @@ impl ThreadTable {
         &&& self.t@.len() == MAX_THREADS
         &&& self.sp@.len() == MAX_CORES
         &&& self.on@.len() == MAX_CORES
+        &&& self.pin@.len() == PROCS
         &&& one_per_core(self.t@)
         &&& own_space(self.t@, self.sp@)
         &&& on_ok(self.t@, self.on@)
+        &&& pinned(self.t@, self.pin@)
     }
 
     /// Slot `i` is a thread of container `o` (in any state but free).
@@ -313,10 +336,70 @@ impl ThreadTable {
             on.push(None);
             c += 1;
         }
+        let mut pin: Vec<Option<usize>> = Vec::new();
+        let mut o = 0;
+        while o < PROCS
+            invariant
+                o <= PROCS,
+                pin@.len() == o,
+            decreases PROCS - o,
+        {
+            pin.push(None);
+            o += 1;
+        }
         assert(one_per_core(t@));
         assert(own_space(t@, sp@));
         assert(on_ok(t@, on@));
-        ThreadTable { t, sp, on }
+        assert(pinned(t@, pin@));
+        ThreadTable { t, sp, on, pin }
+    }
+
+    /// The core task `o` is pinned to, if any.
+    pub fn pinned_to(&self, o: u8) -> (r: Option<usize>)
+        requires
+            self.wf(),
+        ensures
+            (o as int) < PROCS ==> r == self.pin@[o as int],
+            (o as int) >= PROCS ==> r is None,
+    {
+        if (o as usize) < self.pin.len() { self.pin[o as usize] } else { None }
+    }
+
+    /// Pin task `o` to core `c`: only while it has no thread in any state
+    /// (at boot, before its first; or between two runs). Nothing else changes.
+    pub fn pin(&mut self, o: u8, c: usize) -> (r: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).t@ == old(self).t@,
+            final(self).sp@ == old(self).sp@,
+            final(self).on@ == old(self).on@,
+            r ==> (o as int) < PROCS && c < MAX_CORES
+                && (forall|k: int| 0 <= k < MAX_THREADS ==> !#[trigger] old(self).owns(k, o))
+                && final(self).pin@ == old(self).pin@.update(o as int, Some(c)),
+            !r ==> final(self).pin@ == old(self).pin@,
+    {
+        if o as usize >= self.pin.len() || c >= MAX_CORES {
+            return false;
+        }
+        if !self.quiet(o) {
+            return false;
+        }
+        let ghost a = self.pin@;
+        let ghost pre = *self;
+        self.pin.set(o as usize, Some(c));
+        proof {
+            let s = self.t@;
+            assert forall|i: int, d: usize| 0 <= i < s.len() && occ(s[i], d)
+                implies (s[i].owner as int) < self.pin@.len() && self.pin@[s[i].owner as int] == Some(d) by {
+                // A thread on a core is not free, so it is not one of `o`'s.
+                assert(!pre.owns(i, o));
+                assert(s[i].owner != o);
+                assert(self.pin@[s[i].owner as int] == a[s[i].owner as int]);
+            }
+        }
+        true
     }
 
     /// Slot `i`, if there is one.
@@ -340,6 +423,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             match r {
                 Some(i) => (owner as int) * PER_PROC <= i < (owner as int + 1) * PER_PROC
                     && i < MAX_THREADS
@@ -358,6 +442,7 @@ impl ThreadTable {
         while i < hi
             invariant
                 self.sp@ == old(self).sp@,
+                self.pin@ == old(self).pin@,
                 lo <= i <= hi,
                 lo == owner as int * PER_PROC,
                 hi == lo + PER_PROC,
@@ -370,7 +455,7 @@ impl ThreadTable {
                 let ghost a = self.t@;
                 self.t.set(i, Thread { owner, st: St::Ready });
                 proof {
-                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_shrink(a, self.t@, self.sp@, self.pin@);
                     lemma_same_cores(a, self.t@, self.on@);
                 }
                 return Some(i);
@@ -380,20 +465,26 @@ impl ThreadTable {
         None
     }
 
-    /// Core `c` installs task `o`'s page tables: only when no thread is on
-    /// `c` (so none is running with the old ones). Nothing else changes.
+    /// Core `c` installs task `o`'s page tables: only if `o` is pinned to
+    /// `c`, and only when no thread is on `c` (so none is running with the
+    /// old ones). Nothing else changes.
     pub fn install(&mut self, c: usize, o: u8) -> (r: bool)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).t@ == old(self).t@,
+            final(self).pin@ == old(self).pin@,
             r ==> c < MAX_CORES
+                && (o as int) < PROCS && old(self).pin@[o as int] == Some(c)
                 && (forall|k: int| 0 <= k < MAX_THREADS ==> !occ(#[trigger] old(self).t@[k], c))
                 && final(self).sp@ == old(self).sp@.update(c as int, Some(o)),
             !r ==> final(self).sp@ == old(self).sp@,
     {
         if c >= self.sp.len() {
+            return false;
+        }
+        if o as usize >= self.pin.len() || self.pin[o as usize] != Some(c) {
             return false;
         }
         // No thread is on `c` exactly when its entry of `on` is empty
@@ -419,16 +510,20 @@ impl ThreadTable {
         true
     }
 
-    /// Put ready thread `i` on core `c`: only if `c` has its task's page
-    /// tables installed, and only if no other thread is on `c`.
+    /// Put ready thread `i` on core `c`: only if its task is pinned to `c`,
+    /// `c` has its task's page tables installed, and no other thread is on
+    /// `c`.
     pub fn dispatch(&mut self, i: usize, c: usize) -> (r: bool)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && c < MAX_CORES
                 && old(self).t@[i as int].st is Ready
+                && (old(self).t@[i as int].owner as int) < PROCS
+                && old(self).pin@[old(self).t@[i as int].owner as int] == Some(c)
                 && old(self).sp@[c as int] == Some(old(self).t@[i as int].owner)
                 && (forall|k: int| 0 <= k < MAX_THREADS ==> !occ(#[trigger] old(self).t@[k], c))
                 && final(self).t@[i as int] == (Thread { owner: old(self).t@[i as int].owner, st: St::Running(c) })
@@ -440,6 +535,9 @@ impl ThreadTable {
         }
         let th = self.t[i];
         if !matches!(th.st, St::Ready) {
+            return false;
+        }
+        if th.owner as usize >= self.pin.len() || self.pin[th.owner as usize] != Some(c) {
             return false;
         }
         if self.sp[c] != Some(th.owner) {
@@ -480,6 +578,12 @@ impl ThreadTable {
                     assert(occ(a[x], d));
                 }
             }
+            assert forall|x: int, d: usize| 0 <= x < b.len() && occ(b[x], d)
+                implies (b[x].owner as int) < self.pin@.len() && self.pin@[b[x].owner as int] == Some(d) by {
+                if x != i {
+                    assert(occ(a[x], d));
+                }
+            }
         }
         true
     }
@@ -491,6 +595,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && old(self).t@[i as int].st == St::Running(c)
                 && final(self).t@[i as int] == (Thread { owner: old(self).t@[i as int].owner, st: St::Ready })
                 && (forall|k: int| k != i ==> final(self).t@[k] == old(self).t@[k]),
@@ -506,6 +611,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && old(self).t@[i as int].st == St::Running(c)
                 && final(self).t@[i as int] == (Thread { owner: old(self).t@[i as int].owner, st: St::Waiting(addr) })
                 && (forall|k: int| k != i ==> final(self).t@[k] == old(self).t@[k]),
@@ -521,6 +627,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && old(self).t@[i as int].st == St::Running(c)
                 && final(self).t@[i as int] == (Thread { owner: old(self).t@[i as int].owner, st: to })
                 && (forall|k: int| k != i ==> final(self).t@[k] == old(self).t@[k]),
@@ -543,7 +650,7 @@ impl ThreadTable {
         self.t.set(i, Thread { owner: th.owner, st: to });
         self.on.set(c, None);
         proof {
-            lemma_shrink(a, self.t@, self.sp@);
+            lemma_shrink(a, self.t@, self.sp@, self.pin@);
             lemma_left(a, self.t@, on0, i as int, c);
         }
         true
@@ -556,6 +663,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && old(self).t@[i as int].st is Waiting
                 && final(self).t@[i as int] == (Thread { owner: old(self).t@[i as int].owner, st: St::Ready })
                 && (forall|k: int| k != i ==> final(self).t@[k] == old(self).t@[k]),
@@ -571,7 +679,7 @@ impl ThreadTable {
         let ghost a = self.t@;
         self.t.set(i, Thread { owner: th.owner, st: St::Ready });
         proof {
-            lemma_shrink(a, self.t@, self.sp@);
+            lemma_shrink(a, self.t@, self.sp@, self.pin@);
             lemma_same_cores(a, self.t@, self.on@);
         }
         true
@@ -584,6 +692,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r ==> i < MAX_THREADS && occ(old(self).t@[i as int], c)
                 && final(self).t@[i as int].st is Free
                 && final(self).t@[i as int].owner == old(self).t@[i as int].owner
@@ -608,7 +717,7 @@ impl ThreadTable {
         self.t.set(i, Thread { owner: th.owner, st: St::Free });
         self.on.set(c, None);
         proof {
-            lemma_shrink(a, self.t@, self.sp@);
+            lemma_shrink(a, self.t@, self.sp@, self.pin@);
             lemma_left(a, self.t@, on0, i as int, c);
         }
         true
@@ -622,6 +731,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r <= n,
             forall|k: int| 0 <= k < MAX_THREADS ==> #[trigger] final(self).t@[k] == old(self).t@[k]
                 || (Self::waits(old(self).t@[k], owner, addr) && final(self).t@[k] == (Thread { owner, st: St::Ready })),
@@ -632,6 +742,7 @@ impl ThreadTable {
         while k < self.t.len() && woke < n
             invariant
                 self.sp@ == old(self).sp@,
+                self.pin@ == old(self).pin@,
                 self.wf(),
                 k <= MAX_THREADS,
                 woke <= n,
@@ -650,7 +761,7 @@ impl ThreadTable {
                 let ghost a = self.t@;
                 self.t.set(k, Thread { owner, st: St::Ready });
                 proof {
-                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_shrink(a, self.t@, self.sp@, self.pin@);
                     lemma_same_cores(a, self.t@, self.on@);
                 }
                 woke += 1;
@@ -668,6 +779,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             r <= n,
             forall|k: int| 0 <= k < MAX_THREADS ==> #[trigger] final(self).t@[k] == old(self).t@[k]
                 || (Self::waits(old(self).t@[k], owner, from) && final(self).t@[k] == (Thread { owner, st: St::Waiting(to) })),
@@ -677,6 +789,7 @@ impl ThreadTable {
         while k < self.t.len() && moved < n
             invariant
                 self.sp@ == old(self).sp@,
+                self.pin@ == old(self).pin@,
                 self.wf(),
                 k <= MAX_THREADS,
                 moved <= n,
@@ -694,7 +807,7 @@ impl ThreadTable {
                 let ghost a = self.t@;
                 self.t.set(k, Thread { owner, st: St::Waiting(to) });
                 proof {
-                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_shrink(a, self.t@, self.sp@, self.pin@);
                     lemma_same_cores(a, self.t@, self.on@);
                 }
                 moved += 1;
@@ -713,6 +826,7 @@ impl ThreadTable {
         ensures
             final(self).wf(),
             final(self).sp@ == old(self).sp@,
+            final(self).pin@ == old(self).pin@,
             forall|k: int| 0 <= k < MAX_THREADS && !old(self).owns(k, owner) ==> #[trigger] final(self).t@[k] == old(self).t@[k],
             forall|k: int| 0 <= k < MAX_THREADS && #[trigger] final(self).owns(k, owner) ==> final(self).t@[k].st is Dying,
             forall|k: int, c: usize| 0 <= k < MAX_THREADS ==> (#[trigger] occ(final(self).t@[k], c) <==> occ(old(self).t@[k], c)),
@@ -721,6 +835,7 @@ impl ThreadTable {
         while k < self.t.len()
             invariant
                 self.sp@ == old(self).sp@,
+                self.pin@ == old(self).pin@,
                 self.wf(),
                 old(self).wf(),
                 k <= MAX_THREADS,
@@ -742,7 +857,7 @@ impl ThreadTable {
                 let ghost pre = *self;
                 self.t.set(k, Thread { owner, st: to });
                 proof {
-                    lemma_shrink(a, self.t@, self.sp@);
+                    lemma_shrink(a, self.t@, self.sp@, self.pin@);
                     lemma_same_cores(a, self.t@, self.on@);
                     assert(old(self).owns(k as int, owner));
                     assert(to is Dying || to is Free);
@@ -796,6 +911,27 @@ pub proof fn lemma_runs_in_own_space(tt: ThreadTable, i: int, c: usize)
         (c as int) < MAX_CORES,
         tt.sp@[c as int] == Some(tt.t@[i].owner),
 {
+}
+
+/// No multicore threading: two threads of one task are never on cores at
+/// the same time. Both would be on the core the task is pinned to, and a
+/// core has one thread at a time. So whatever a task's thread does in the
+/// core, no other thread of that task is doing it anywhere, and it is done
+/// on the same core every time.
+pub proof fn lemma_one_thread_per_task(tt: ThreadTable, i: int, j: int, c: usize, d: usize)
+    requires
+        tt.wf(),
+        0 <= i < MAX_THREADS,
+        0 <= j < MAX_THREADS,
+        occ(tt.t@[i], c),
+        occ(tt.t@[j], d),
+        tt.t@[i].owner == tt.t@[j].owner,
+    ensures
+        i == j,
+        c == d,
+        tt.pin@[tt.t@[i].owner as int] == Some(c),
+{
+    assert(tt.pin@[tt.t@[j].owner as int] == Some(d));
 }
 
 /// Two threads of different tasks on the same core, one after the other:
