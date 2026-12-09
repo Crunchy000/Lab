@@ -1,0 +1,10 @@
+# state before the KVM benchmark (2026-12-08T22:57:10Z)
+fuzz-campaign: active / enabled
+governor: ondemand ondemand ondemand ondemand
+lab-exp.service: disabled ; queue: none
+lab-pi5-chain.service: disabled
+# state after (2026-12-09T02:05:45Z), from host.sh down
+fuzz-campaign: active / enabled
+governor: ondemand ondemand ondemand ondemand
+tap-bench: removed
+lab-exp.service: disabled
