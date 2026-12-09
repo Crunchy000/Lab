@@ -2254,9 +2254,13 @@ fn lockstats_print(ncores: usize) {
             calls.push((t, n, nr));
         }
     }
-    calls.sort_unstable_by(|a, b| b.cmp(a));
     let mut line = String::from("lockstats: held longest by (call: count, ms):");
-    for &(t, n, nr) in calls.iter().take(10) {
+    // The ten longest, longest first (picked out by hand: the library's
+    // sort has a panic `tools/panic_audit.py` cannot rule out).
+    for _ in 0..10 {
+        let Some(e) = calls.iter_mut().filter(|e| e.1 > 0).max_by_key(|e| e.0) else { break };
+        let (t, n, nr) = *e;
+        e.1 = 0; // printed
         let name = match nr {
             NO_CALL => String::from("not a call"),
             400..=499 => format!("{:#x}", 0x1000 + nr - 400),
