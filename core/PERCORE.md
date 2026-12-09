@@ -149,11 +149,36 @@ card under the lock. Order within this stage:
   share of the time it is held from 25% to 9%. Requests a second moved
   only a little (2 cores: 6,550 to 6,790; 1 core: unchanged), because
   `netd`'s sends and the app's socket calls still hold it.
+
+  What holds the lock after 3a (same setup, with the time inside `netd`'s
+  sends split by kind): sending a frame on the card, about 30 µs each
+  under QEMU (54,000 frames, 1.6 s of the 2.9 s `netd`'s sends hold it);
+  socket updates are cheap (0.15 s). Most of a frame's cost is QEMU
+  emulating the card (the notify that hands it over), so it is far
+  smaller under KVM. Two shortcuts were tried and dropped: app socket
+  calls not polling the card (fewer polls left frames waiting: 6,790 to
+  5,970 requests a second on 2 cores) and ringing the card's doorbell
+  after the lock is let go (2 cores fell to 3,600). The card leaves the
+  lock in stage 4/5, which first needs the port table without a lock
+  (`netd`'s sends are checked against it, `netown::netd_egress`).
+* **3c. Process records per core** (this step, done): each process's
+  `linux::Proc` (descriptors, files, memory map, arguments) moves out of
+  `Core` into `PROCS`, a `percore::PerProc` its own core reaches with no
+  lock. A system call takes `BKL` only when it reaches the network, the
+  logs, the entropy device or a volume (`Big`, taken on first use); the
+  logs, entropy device and volumes ask for a `Held` token made from the
+  guard. The thread calls (clone, futex, sleeps, gettid, getpid, getcpu)
+  and the calls on the process's own memory, files, eventfds and epoll
+  lists take no lock. `Core.procs` keeps what other cores read (whether a
+  process is a TCP server, whom it serves, the ports it may hold).
 * **3b. Socket records per core.** A socket's record (state, receive
   queue, send credit) belongs to its process's core, so the app's socket
   calls and `netd`'s socket updates (both on that core) take no lock.
-  Only frames to the card and the port table stay shared.
-* **3c. Process records per core**, as below.
+  Only frames to the card and the port table stay shared. After stage 4.
+
+Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
+backoff, lambda), the logs (a per-process ring its core writes and LOGS
+reads), the heap as an arena per core.
 
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`

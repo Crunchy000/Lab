@@ -328,7 +328,7 @@ fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), Strin
         // Every port any process may hold, plus the ones nobody is allowed.
         let mut ports: Vec<u16> = alloc::vec![80, 443, 8080, 8081, 8443];
         for p in &core.procs {
-            if let Some(a) = p.proc.allowed_ports() {
+            if let Some(a) = p.ports.as_deref() {
                 ports.extend_from_slice(a);
             }
         }
@@ -339,7 +339,7 @@ fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), Strin
                 if o >= n || core.procs[o].done {
                     return Err(alloc::format!("{kind} port {port} is held by process {o}, which has ended"));
                 }
-                if let Some(a) = core.procs[o].proc.allowed_ports() {
+                if let Some(a) = core.procs[o].ports.as_deref() {
                     if !a.contains(&port) {
                         return Err(alloc::format!("{kind} port {port} is held by process {o}, whose allow-list is {a:?}"));
                     }

@@ -792,13 +792,25 @@ which modules have tests so far and the rules the tests are written by.
   `TPIDR_EL1` at boot, and one guard at a time on that core. Trusted: that
   core number being unique, and the `unsafe` lines in `percore::PerCore` and
   `percore::BootOnce` (what boot writes once and every core then only reads:
-  each process's core, tenant and name, the CPU caps). One lock, `BKL`,
-  guards the rest of what the cores share: the devices, the network stack,
-  the files and the process records. That a core holds it whenever it
-  touches them is enforced by the compiler: they are only reachable through
-  the guard it returns (`rt::Locked`). Only the two `unsafe` lines in
-  `rt::Locked` are trusted. Reviewed, not checked: that the scheduler lets
-  both guards go before it enters EL0 (`run`). The per-process register
+  each process's core, tenant and name, the CPU caps). Each process's
+  record (`linux::Proc`: its descriptors, files, memory map and arguments)
+  is its own core's, with no lock (`PROCS`, a `percore::PerProc`, which
+  hands it out only on the core boot pinned the process to, one guard at
+  a time): its system calls and its lifecycle run there and nowhere else.
+  One lock, `BKL`, guards the rest of what the cores share: the devices,
+  the network stack and the processes' lifecycle state. A system call takes
+  it only if it reaches them (`Big`): the thread calls (clone, futex,
+  sleeps, gettid, getpid) and the calls on a process's own memory, files,
+  eventfds and epoll lists take none. That a core holds it whenever it
+  touches the network stack or `Core` is enforced by the compiler: they are
+  only reachable through the guard it returns (`rt::Locked`). The logs, the
+  entropy device and the volumes, which are statics, are reached by the
+  system call glue only with a `Held` token, made from the guard (or at
+  boot, `unsafe`). Only the two `unsafe` lines in `rt::Locked` and the
+  `unsafe` lines in `percore` are trusted. Reviewed, not checked: that the
+  scheduler lets every guard go before it enters EL0 (`run`), and that
+  every caller of `PerProc::mine` passes the process's home as boot fixed
+  it (`proc_home`). The per-process register
   slots (`CTXS`) are touched only by the process's core. A TCP server's
   inbox (`netstack::Inbox`) is a single-producer, single-consumer ring:
   messages go in under `BKL` (through the server's `&mut` record, so one
