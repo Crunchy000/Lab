@@ -117,6 +117,36 @@ it, as it calls `threads.rs` today. Covers today's `sched` and
 
 ### 3. Per-core process state: the big lock goes
 
+Where the lock goes now (`lockstats=on`, `LOCKSTATS=1 bench/vm.sh`; QEMU
+TCG, two web servers with their `netd`s on two cores, 16 connections
+each, about 6,000 requests a second in all). Per core, every 10 s: the
+lock is held about 3.1 s and waited for about 1.7 s. Of the time it is
+held:
+
+| Held by | Share | Calls a second |
+|---|---:|---:|
+| `netd` asking for its next message (`0x1000`) | 25% | 25,700 |
+| `netd` sending a frame or socket update (`0x1001`) | 38% | 18,300 |
+| the app's `writev` (66) | 21% | 6,100 |
+| the app's `recvfrom` (207) | 13% | 6,100 |
+| `epoll_wait` (22), everything else | 3% | |
+
+So the first thing out of the lock is the channel between a `netd` and
+the core, both ways (63%); the app's socket calls next (34%). A `netd`
+asks for a message about four times a request, and every ask polls the
+card under the lock. Order within this stage:
+
+* **3a. The `netd` inbox off the lock.** Each `netd`'s inbox becomes a
+  ring its own core reads with no lock. Its producers (the core polling
+  the card, an app's socket call) are serialized by `BKL` for now, so it
+  is a single-producer ring (the verified SPSC ring). An ask that finds a
+  message takes no lock; only an empty one goes on to poll the card.
+* **3b. Socket records per core.** A socket's record (state, receive
+  queue, send credit) belongs to its process's core, so the app's socket
+  calls and `netd`'s socket updates (both on that core) take no lock.
+  Only frames to the card and the port table stay shared.
+* **3c. Process records per core**, as below.
+
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`
 channel. A system call takes no lock: its core owns everything it

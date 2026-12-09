@@ -25,6 +25,8 @@
 #   CONNS   conns=CONNS on each web server's command line (default: the core's 12)
 #   QEMU_ARGS  more QEMU arguments (word split), such as -S
 #   NETD_CORE  core=NETD_CORE on each netd's command line (default: its server's core)
+#   LOCKSTATS  set: lockstats=on, so the core prints how long the big lock is
+#              waited for and held, and by which calls, every 10 s
 # and three more core apps, all staging each program once (image=0 is the
 # app, image=1 netd), so up to 16 processes fit in the four image slots:
 #   webs      N web servers (N <= 8), each with its own netd
@@ -40,7 +42,7 @@ for f in ${FWD:+${FWD//,/ }}; do fwd+=",hostfwd=$f"; done
 mon=()
 [ -n "${MONITOR:-}" ] && mon=(-monitor "unix:$MONITOR,server,nowait")
 [ -n "${QMP:-}" ] && mon+=(-qmp "unix:$QMP,server,nowait")
-conns="${CONNS:+conns=$CONNS }"
+conns="${CONNS:+conns=$CONNS }${LOCKSTATS:+lockstats=on }"
 ncore="${NETD_CORE:+core=$NETD_CORE }"
 serial=(-serial stdio)
 [ -n "${SERIAL:-}" ] && serial=(-serial "file:$SERIAL")

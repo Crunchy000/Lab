@@ -1678,7 +1678,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") || w.starts_with("lockstats=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2152,7 +2152,7 @@ static BKL: rt::Locked<Core> = rt::Locked::new();
 /// `BKL`, taken by the scheduler (`shared`). When the section ends it says
 /// whether the loop has lifecycle work (`CHORES`), so no section can leave
 /// that out of date.
-struct Shared(rt::Guard<'static, Core>);
+struct Shared(rt::Guard<'static, Core>, u64);
 
 impl core::ops::Deref for Shared {
     type Target = Core;
@@ -2170,11 +2170,102 @@ impl core::ops::DerefMut for Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         self.0.note_chores();
+        if LOCKSTATS.load(Ordering::Relaxed) {
+            lockstats_held(self.1);
+        }
     }
 }
 
 fn shared() -> Option<Shared> {
-    BKL.lock().map(Shared)
+    if !LOCKSTATS.load(Ordering::Relaxed) {
+        return BKL.lock().map(|g| Shared(g, 0));
+    }
+    let t0 = arch::ticks();
+    let g = BKL.lock()?;
+    let t1 = arch::ticks();
+    lockstats_waited(t1.saturating_sub(t0));
+    Some(Shared(g, t1))
+}
+
+// ------------------------------------------------------------ lock stats --
+// `lockstats=on` on any process's command line: how long the cores wait for
+// and hold `BKL`, and which system calls hold it longest, printed every
+// `LOCKSTATS_US` by core 0. For deciding what leaves the lock first
+// (`PERCORE.md`, stage 3); off, it costs one relaxed load per section.
+
+static LOCKSTATS: AtomicBool = AtomicBool::new(false);
+const LOCKSTATS_US: u64 = 10_000_000;
+/// The system call this core is making under `BKL` (`NO_CALL`: none).
+static CUR_CALL: [percore::Padded<AtomicUsize>; arch::MAX_CORES] = [const { percore::Padded(AtomicUsize::new(NO_CALL)) }; arch::MAX_CORES];
+const NO_CALL: usize = 511;
+/// Per core: sections, timer counts waited, timer counts held.
+static LOCK_CORE: [percore::Padded<[AtomicU64; 3]>; arch::MAX_CORES] =
+    [const { percore::Padded([const { AtomicU64::new(0) }; 3]) }; arch::MAX_CORES];
+/// Per system call number (`NO_CALL`: sections that are not a call): how
+/// many, and timer counts held.
+static LOCK_CALL: [[AtomicU64; 2]; 512] = [const { [const { AtomicU64::new(0) }; 2] }; 512];
+
+/// A system call's row: Linux numbers below 400 as they are, the core's own
+/// (`0x1000..`: netd's, `0x1100..`: the rings) from 400 and 500.
+fn call_slot(nr: u64) -> usize {
+    match nr {
+        0..=399 => nr as usize,
+        0x1000..=0x1063 => 400 + (nr - 0x1000) as usize,
+        0x1100..=0x110a => 500 + (nr - 0x1100) as usize,
+        _ => 399,
+    }
+}
+
+fn lockstats_waited(t: u64) {
+    if let Some(c) = LOCK_CORE.get(arch::core_id()) {
+        c[0].fetch_add(1, Ordering::Relaxed);
+        c[1].fetch_add(t, Ordering::Relaxed);
+    }
+}
+
+fn lockstats_held(since: u64) {
+    let t = arch::ticks().saturating_sub(since);
+    let me = arch::core_id();
+    if let Some(c) = LOCK_CORE.get(me) {
+        c[2].fetch_add(t, Ordering::Relaxed);
+    }
+    let nr = CUR_CALL.get(me).map_or(NO_CALL, |n| n.load(Ordering::Relaxed)).min(NO_CALL);
+    if let Some(e) = LOCK_CALL.get(nr) {
+        e[0].fetch_add(1, Ordering::Relaxed);
+        e[1].fetch_add(t, Ordering::Relaxed);
+    }
+}
+
+/// Core 0, now and then: print the counts since the last print, and start again.
+fn lockstats_print(ncores: usize) {
+    let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
+    for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
+        let n = e[0].swap(0, Ordering::Relaxed);
+        let w = arch::ticks_ns(e[1].swap(0, Ordering::Relaxed)) / 1_000_000;
+        let h = arch::ticks_ns(e[2].swap(0, Ordering::Relaxed)) / 1_000_000;
+        line.push_str(&format!(" c{c} {n} {w} {h};"));
+    }
+    println!("{line}");
+    let mut calls: Vec<(u64, u64, usize)> = Vec::new();
+    for (nr, e) in LOCK_CALL.iter().enumerate() {
+        let n = e[0].swap(0, Ordering::Relaxed);
+        let t = e[1].swap(0, Ordering::Relaxed);
+        if n > 0 {
+            calls.push((t, n, nr));
+        }
+    }
+    calls.sort_unstable_by(|a, b| b.cmp(a));
+    let mut line = String::from("lockstats: held longest by (call: count, ms):");
+    for &(t, n, nr) in calls.iter().take(10) {
+        let name = match nr {
+            NO_CALL => String::from("not a call"),
+            400..=499 => format!("{:#x}", 0x1000 + nr - 400),
+            500..=510 => format!("{:#x}", 0x1100 + nr - 500),
+            _ => format!("{nr}"),
+        };
+        line.push_str(&format!(" {name}: {n}, {};", arch::ticks_ns(t) / 1_000_000));
+    }
+    println!("{line}");
 }
 
 /// One core's scheduler: its own verified thread table, which holds the
@@ -4013,6 +4104,10 @@ extern "C" fn guest_main() -> ! {
     // processes whose home it is, before any of their threads exists, so
     // from then on their threads run there only (`ThreadTable::for_core`).
     let pins: Vec<usize> = home.iter().map(|&h| h as usize).collect();
+    if (0..core.procs.len()).any(|k| cmd_text(k).is_some_and(|t| t.split_whitespace().any(|w| w == "lockstats=on"))) {
+        LOCKSTATS.store(true, Ordering::Relaxed);
+        println!("ok    lockstats: the big lock's waits and holds, and the calls that hold it longest, every {} s", LOCKSTATS_US / 1_000_000);
+    }
     for c in 0..ncores.min(arch::MAX_CORES) {
         let sched = Sched { threads: threads::ThreadTable::for_core(&pins, c), tinfo: alloc::vec![TINFO0; MAX_THREADS] };
         // SAFETY: no other core is released yet, and no guard exists.
@@ -4257,8 +4352,18 @@ fn run(c: usize) -> ! {
     // This core's scheduler, kept from the end of one trap to the choice of
     // the next thread.
     let mut held: Option<percore::LocalGuard<'static, Sched>> = None;
+    let mut stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
     loop {
         let same_turn = going.take();
+        if LOCKSTATS.load(Ordering::Relaxed) {
+            if let Some(n) = CUR_CALL.get(c) {
+                n.store(NO_CALL, Ordering::Relaxed);
+            }
+            if c == 0 && arch::now_us() >= stats_at {
+                stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
+                lockstats_print(NCORES.load(Ordering::Relaxed));
+            }
+        }
         if CHORES.load(Ordering::Acquire) & (1u64 << (c % arch::MAX_CORES)) != 0 {
             // Its lifecycle work: under `BKL`, with its scheduler let go.
             drop(held.take());
@@ -4440,6 +4545,11 @@ fn run(c: usize) -> ! {
             (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
         };
         // The call, under `BKL`.
+        if LOCKSTATS.load(Ordering::Relaxed) {
+            if let Some(n) = CUR_CALL.get(c) {
+                n.store(call_slot(nr), Ordering::Relaxed);
+            }
+        }
         let Some(mut g) = shared() else { halt() };
         if g.procs.get(k).is_none_or(|p| p.ending.is_some()) {
             // Its container ended (on another core) since it trapped: it is

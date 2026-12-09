@@ -601,6 +601,18 @@ pub fn count_us(cnt: u64) -> u64 {
     }
 }
 
+/// The generic timer's virtual counter, raw (finer than `now_us`).
+pub fn ticks() -> u64 {
+    let cnt: u64;
+    unsafe { core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack)) };
+    cnt
+}
+
+/// Nanoseconds for a count of the generic timer (a measure, not a clock).
+pub fn ticks_ns(cnt: u64) -> u64 {
+    (cnt as u128 * 1_000_000_000 / timer_hz() as u128) as u64
+}
+
 /// Microseconds since boot, from the generic timer's virtual counter.
 pub fn now_us() -> u64 {
     let cnt: u64;
