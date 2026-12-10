@@ -68,7 +68,8 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=8080 tcp=own web 8080\0' > "$tmp/cmd0"
 
 # run NAME "<process 1's command line>" "<process 2's, or empty>" "<line process 1 must print>" [qemu args...]
-# (MEM=<size> before it: the machine's RAM, 512M unless a case needs more.)
+# (MEM=<size> before it: the machine's RAM, 512M unless a case needs more;
+# WANT_N=<n>: wait until the line is printed n times, by n processes.)
 run() {
   local name="$1" want="$4"
   printf '%s\0' "$2" > "$tmp/cmd1"
@@ -98,6 +99,7 @@ run() {
   python3 - "$port" "$log" "$want" "$qpid" "$name" <<'PY' || { echo "--- serial log, last 30 lines"; grep -av "unsupported syscall" "$log" | tail -n 30; echo "FAIL  $name: the machine did not survive"; exit 1; }
 import http.client, os, sys, time
 port, log, want, qpid, name = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+need = int(os.environ.get("WANT_N", "1"))
 def get():
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
     try:
@@ -119,7 +121,7 @@ end = time.time() + 240
 while time.time() < end and after < 10:
     if not running():
         sys.exit(f"{name}: the machine stopped")
-    done = want in text()
+    done = text().count(want) >= need
     try:
         good = get()
     except (OSError, http.client.HTTPException):
@@ -131,7 +133,7 @@ while time.time() < end and after < 10:
         fail += 1          # only once it has answered at all: it takes a moment to come up
     else:
         time.sleep(0.2)
-assert want in text(), f"{name}: process 1 never printed {want!r}"
+assert text().count(want) >= need, f"{name}: {want!r} printed fewer than {need} times"
 assert after >= 10 and fail == 0, f"{name}: the web server answered {ok} requests ({after} after process 1 was done) and failed {fail}"
 print(f"ok    {name}: the web server answered {ok} requests, {after} of them after the attack was over, none failed")
 PY
@@ -205,7 +207,7 @@ echo "ok    protect: a process cannot unmap its own scratch region under the cor
 # 1 is the one that counts: it has an odd number, and two units of memory.
 # (A run that finds the marker of the one before says FAIL, which `run`
 # looks for.)
-RESTARTS=yes run crash "mem=128 hostile crash 12 backoff=off" "hostile crash 12 backoff=off" \
+RESTARTS=yes WANT_N=2 run crash "mem=128 hostile crash 12 backoff=off" "hostile crash 12 backoff=off" \
   "hostile crash: done, it crashed at every start until 12 s after boot, and no run found the marker of the one before" -smp 4
 for k in 1 2; do
   n="$(grep -ac "^core: app\[$k\] .*; restarting it (restart #" "$LOG" || true)"
