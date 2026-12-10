@@ -832,7 +832,10 @@ which modules have tests so far and the rules the tests are written by.
   network card is outside the lock too (`guest/card.rs`): one core at a
   time drives it (`busy`, taken with a swap, never waited on), and a core
   that finds it taken leaves its frame in a ring of its own for the core
-  that has it, which looks again after letting the card go (a set bit per
+  that has it (the verified single-producer, single-consumer ring,
+  `src/spsc.rs`: no data race on a slot, and what the card's holder takes
+  out is a prefix of what the core put in, in order, nothing lost or
+  repeated), which looks again after letting the card go (a set bit per
   core with frames, and a sequentially consistent fence on each side, so
   no frame is left behind). A TCP server's frame goes out with no lock: the
   verified parse decides what it is (`netown::netd_frame_kind`: refused,
@@ -840,7 +843,9 @@ which modules have tests so far and the rules the tests are written by.
   `ensures`), and the port's holder and whom the server serves are read
   from copies of the verified tables (`PORT_OWNER`, `SERVES` in
   `netstack.rs`) written under `BKL` right after each change. Tested, not
-  proven yet: the card's `unsafe` lines and ordering, and that the copies
+  proven yet: the card's `busy` hand-over and its pending bits, that each
+  ring's producer end is reached only by its own core and its consumer end
+  only by the card's holder (the `unsafe` lines in `card.rs`), and that the copies
   match the tables (each is written from the table it copies, after every
   change to it). Beside the lock
   are atomics: the progress count, which moves under `BKL` in the same

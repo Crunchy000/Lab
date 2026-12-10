@@ -29,6 +29,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch;
+use crate::spsc;
 use crate::percore::Padded;
 use crate::phy::VirtioNet;
 
@@ -37,62 +38,35 @@ const TXQ: usize = 64;
 /// How long a core waits for room in its full ring before dropping a frame.
 const FULL_WAIT_US: u64 = 2_000;
 
-/// One core's frames to send: single producer (the core), single consumer
-/// (whoever has the card, one at a time: `busy`).
-struct TxRing {
-    head: Padded<AtomicUsize>,
-    tail: Padded<AtomicUsize>,
-    slots: [UnsafeCell<Option<Vec<u8>>>; TXQ],
-}
+/// One core's frames to send: the verified single-producer,
+/// single-consumer ring (`spsc.rs`: no slot is read before it is written or
+/// reused while unread, and what comes out is a prefix of what went in, in
+/// order). The producer end is its core's; the consumer end is the card
+/// holder's (`busy`).
+type Frame = Vec<u8>;
 
-impl TxRing {
-    const fn new() -> TxRing {
-        TxRing { head: Padded(AtomicUsize::new(0)), tail: Padded(AtomicUsize::new(0)), slots: [const { UnsafeCell::new(None) }; TXQ] }
-    }
-
-    fn len(&self) -> usize {
-        self.tail.load(Ordering::Acquire).wrapping_sub(self.head.load(Ordering::Acquire))
-    }
-
-    /// The producer (this ring's core) adds a frame, if there is room.
-    fn push(&self, f: Vec<u8>) -> Result<(), Vec<u8>> {
-        let t = self.tail.load(Ordering::Relaxed);
-        if t.wrapping_sub(self.head.load(Ordering::Acquire)) >= TXQ {
-            return Err(f);
-        }
-        let Some(c) = self.slots.get(t % TXQ) else { return Err(f) };
-        // SAFETY: the slot is not between head and tail: the producer's.
-        unsafe { *c.get() = Some(f) };
-        self.tail.store(t.wrapping_add(1), Ordering::Release);
-        Ok(())
-    }
-
-    /// The consumer (the card's holder) takes the oldest frame.
-    fn pop(&self) -> Option<Vec<u8>> {
-        let h = self.head.load(Ordering::Relaxed);
-        if h == self.tail.load(Ordering::Acquire) {
-            return None;
-        }
-        // SAFETY: the slot is between head and tail: the consumer's, and the
-        // card's holder is the only consumer.
-        let f = self.slots.get(h % TXQ).and_then(|c| unsafe { (*c.get()).take() });
-        self.head.store(h.wrapping_add(1), Ordering::Release);
-        f
-    }
-}
+/// Each core's producer end, reached only by that core (`send`). Set once,
+/// at `install`, before the card is said to be present.
+struct Producers([Padded<UnsafeCell<Option<spsc::Producer<Frame>>>>; arch::MAX_CORES]);
+// SAFETY: slot `c` is reached only by core `c`, after `install` wrote it
+// (published by the release store of `MAC`).
+unsafe impl Sync for Producers {}
+static PRODUCERS: Producers = Producers([const { Padded(UnsafeCell::new(None)) }; arch::MAX_CORES]);
+/// Frames in each core's ring (pushed, not yet taken), for `room`.
+static QUEUED: [Padded<AtomicUsize>; arch::MAX_CORES] = [const { Padded(AtomicUsize::new(0)) }; arch::MAX_CORES];
 
 struct Card {
     busy: AtomicBool,
     dev: UnsafeCell<Option<VirtioNet>>,
-    tx: [TxRing; arch::MAX_CORES],
+    /// Each core's ring, consumer end.
+    rx: UnsafeCell<Vec<Option<spsc::Consumer<Frame>>>>,
 }
 
-// SAFETY: `dev` and the rings' consumer side are reached only by the holder
-// of `busy` (acquired with a swap, given back with a release store); each
-// ring's producer side only by its own core.
+// SAFETY: `dev` and the rings' consumer ends are reached only by the holder
+// of `busy` (acquired with a swap, given back with a release store).
 unsafe impl Sync for Card {}
 
-static CARD: Card = Card { busy: AtomicBool::new(false), dev: UnsafeCell::new(None), tx: [const { TxRing::new() }; arch::MAX_CORES] };
+static CARD: Card = Card { busy: AtomicBool::new(false), dev: UnsafeCell::new(None), rx: UnsafeCell::new(Vec::new()) };
 /// The card's MAC address (fixed), as a number: 0 if there is no card.
 static MAC: AtomicU64 = AtomicU64::new(0);
 /// The card's receive interrupts are to go off (`quiet`), by whoever has
@@ -119,8 +93,16 @@ pub fn install(dev: VirtioNet) {
     if CARD.busy.swap(true, Ordering::Acquire) {
         return;
     }
-    // SAFETY: `busy` is ours.
-    unsafe { *CARD.dev.get() = Some(dev) };
+    // SAFETY: `busy` is ours; boot, before any other core sends.
+    unsafe {
+        *CARD.dev.get() = Some(dev);
+        let rx = &mut *CARD.rx.get();
+        for p in PRODUCERS.0.iter() {
+            let (tx, c) = crate::rt::as_core(|| spsc::channel::<Frame>(TXQ, 1));
+            *p.0.get() = Some(tx);
+            rx.push(Some(c));
+        }
+    }
     MAC.store(u64::from_le_bytes(v) | 1 << 63, Ordering::Release);
     CARD.busy.store(false, Ordering::Release);
 }
@@ -143,7 +125,7 @@ pub fn dropped() -> u64 {
 
 /// Room in this core's ring.
 pub fn room() -> usize {
-    CARD.tx.get(arch::core_id()).map_or(0, |r| TXQ.saturating_sub(r.len()))
+    QUEUED.get(arch::core_id()).map_or(0, |q| (TXQ - 1).saturating_sub(q.0.load(Ordering::Relaxed)))
 }
 
 /// Send `frame` (it goes out now, or when the core that has the card next
@@ -155,7 +137,8 @@ pub fn send(frame: &[u8]) -> bool {
         return false;
     }
     let me = arch::core_id();
-    let Some(ring) = CARD.tx.get(me) else { return false };
+    // SAFETY: this core's own producer end (`Producers`).
+    let Some(ring) = PRODUCERS.0.get(me).and_then(|p| unsafe { (*p.0.get()).as_mut() }) else { return false };
     if !CARD.busy.swap(true, Ordering::Acquire) {
         // SAFETY: `busy` is ours.
         let sent = match unsafe { (*CARD.dev.get()).as_mut() } {
@@ -173,8 +156,12 @@ pub fn send(frame: &[u8]) -> bool {
     let mut f = crate::rt::as_core(|| frame.to_vec());
     let mut since = None;
     loop {
-        match ring.push(f) {
+        match ring.try_push(f) {
             Ok(()) => {
+                ring.flush();
+                if let Some(q) = QUEUED.get(me) {
+                    q.0.fetch_add(1, Ordering::Relaxed);
+                }
                 PENDING.fetch_or(1u64 << (me % 64), Ordering::SeqCst);
                 kick();
                 return true;
@@ -224,10 +211,15 @@ fn drain(d: &mut VirtioNet) {
     while m != 0 {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
-        let Some(r) = CARD.tx.get(c) else { continue };
-        while let Some(f) = r.pop() {
+        // SAFETY: `busy` is ours (the caller's).
+        let Some(r) = (unsafe { (&mut *CARD.rx.get()).get_mut(c) }).and_then(|r| r.as_mut()) else { continue };
+        while let Some(f) = r.try_pop() {
+            if let Some(q) = QUEUED.get(c) {
+                q.0.fetch_sub(1, Ordering::Relaxed);
+            }
             d.send_frame(&f);
         }
+        r.release();
     }
 }
 

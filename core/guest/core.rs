@@ -46,6 +46,9 @@ pub mod bundle;
 pub mod lms;
 #[path = "../src/sha256.rs"]
 pub mod sha256;
+#[path = "../src/spsc.rs"]
+#[allow(dead_code, non_snake_case)]
+pub mod spsc;
 #[path = "../src/chunks.rs"]
 pub mod chunks;
 #[path = "../src/elf.rs"]
