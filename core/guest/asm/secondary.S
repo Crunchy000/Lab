@@ -6,7 +6,6 @@ _secondary:
     // passed: 0, or the page table (TTBR0) to turn the MMU on with before
     // touching any memory, with the same MAIR/TCR/SCTLR settings as core 0.
     mov     x19, x0
-    bl      el2_setup            // as core 0 (asm/el2.S); keeps x19
     mrs     x20, mpidr_el1       // the core number: Aff1 if MT, else Aff1 * 16 + Aff0
     ubfx    x21, x20, #8, #8     // (arch::core_of, arch::mpidr_of)
     tst     x20, #(1 << 24)

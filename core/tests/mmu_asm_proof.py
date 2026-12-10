@@ -31,8 +31,8 @@ scratch x3, and writes no memory.
 
 Also checked, on the bytes of the binary and the source: the boot map.
 Every guest turns the MMU on in `_start` (guest/asm/boot.S), before its
-first store, with `BOOT_L1`: the first gigabyte as `mmu::DEV_BLOCK` (with the
-Pi 5's `mmu::DEV_PA` in a binary built with the feature `pi5`), the last as
+first store, with `BOOT_L1`: the first gigabyte as `mmu::DEV_BLOCK` (the
+devices, at `mmu::DEV_PA`), the last as
 `mmu::DEV2_BLOCK` (the second device gigabyte at `mmu::DEV2_PA`), a table
 descriptor to `BOOT_L2`, and nothing else; `BOOT_L2` maps the core region
 (`mmu::CORE_BLOCKS` blocks of 2 MiB) exactly as `mmu::build` does
@@ -74,18 +74,17 @@ def mmu_consts():
     return c("SCTLR_SET"), c("SCTLR_CLR"), c("MAIR_EL1"), c("TCR_EL1")
 
 
-def map_consts(pi5):
-    """mmu::DEV_BLOCK (`DEV_ATTRS | DEV_PA`, with the Pi 5's DEV_PA for a
-    Pi 5 build), CORE_FLAGS and CORE_BLOCKS, read from src/mmu.rs."""
+def map_consts():
+    """mmu::DEV_BLOCK (`DEV_ATTRS | DEV_PA`), DEV2_BLOCK, CORE_FLAGS and
+    CORE_BLOCKS, read from src/mmu.rs."""
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "mmu.rs")).read()
-    def c(name, cfg=None):
-        pre = r'#\[cfg\(%s\)\]\s*' % re.escape(cfg) if cfg else ""
-        m = re.search(pre + r"pub const %s: u64 = (0x[0-9a-fA-F_]+|[0-9]+);" % name, src)
+    def c(name):
+        m = re.search(r"pub const %s: u64 = (0x[0-9a-fA-F_]+|[0-9]+);" % name, src)
         return int(m.group(1).replace("_", ""), 0)
     assert re.search(r"pub const DEV_BLOCK: u64 = DEV_ATTRS \| DEV_PA;", src), "mmu::DEV_BLOCK is no longer DEV_ATTRS | DEV_PA"
-    dev_pa = c("DEV_PA", 'feature = "pi5"' if pi5 else 'not(feature = "pi5")')
+    dev_pa = c("DEV_PA")
     assert re.search(r'pub const DEV2_BLOCK: u64 = DEV_ATTRS \| DEV2_PA;', src), "mmu::DEV2_BLOCK is no longer DEV_ATTRS | DEV2_PA"
-    dev2 = c("DEV_ATTRS") | c("DEV2_PA", 'feature = "pi5"' if pi5 else 'not(feature = "pi5")')
+    dev2 = c("DEV_ATTRS") | c("DEV2_PA")
     return c("DEV_ATTRS") | dev_pa, dev2, c("CORE_FLAGS"), c("CORE_BLOCKS")
 
 
@@ -108,8 +107,7 @@ def boot_ok(syms, read, mair, tcr):
         bad.append("BOOT_L1 / BOOT_L2 are not page-aligned")
     l1 = struct.unpack("<512Q", read(l1a, 4096))
     l2 = struct.unpack("<512Q", read(l2a, 4096))
-    # A Pi 5 build is the one with the relocation stub (guest/asm/pi5.S).
-    dev, dev2, flags, blocks = map_consts("pi5_relocate" in syms)
+    dev, dev2, flags, blocks = map_consts()
     if list(l1) != [dev, l2a | 3, 0, dev2] + [0] * 508:
         bad.append("BOOT_L1 is not [DEV_BLOCK, BOOT_L2 | 3, 0, DEV2_BLOCK, 0, ...]")
     want = [(0x4000_0000 | (j << 21)) | flags if j < blocks else 0 for j in range(512)]

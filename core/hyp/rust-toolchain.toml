@@ -1,4 +1,0 @@
-[toolchain]
-channel = "1.100.0"
-targets = ["aarch64-unknown-none-softfloat"]
-profile = "minimal"

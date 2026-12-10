@@ -67,11 +67,11 @@ pub const APP_SIZE: u64 = 0x0400_0000;
 /// the 1 GiB at 0x4000_0000 (896 MiB).
 pub const MAX_UNITS: u64 = 14;
 /// The physical addresses a unit may be at: below 2^40, the physical
-/// address size `TCR_EL1` (and the stage-2 `VTCR`) set. Units are reached
+/// address size `TCR_EL1` sets. Units are reached
 /// only through level-3 page descriptors, whose output address holds any
 /// such address, so a unit may be above the 4 GiB of *virtual* addresses
-/// the tables translate: RAM above 4 GiB (QEMU `-m` over 3G, an 8 GB
-/// Raspberry Pi 5, a Graviton instance) is process memory like the rest.
+/// the tables translate: RAM above 4 GiB (QEMU `-m` over 3G, a Graviton
+/// instance) is process memory like the rest.
 pub const PA_LIMIT: u64 = 0x100_0000_0000;
 /// The most units in the machine: every 64 MiB from `APP_PHYS0` up to
 /// `PA_LIMIT` (about 1 TiB). Which of them are RAM the firmware says
@@ -116,17 +116,10 @@ pub const TBL: u64 = 0x0000_ffff_ffff_f000;  // next-level table / page output a
 pub const CORE_FLAGS: u64 = 0x0040_0000_0000_0705;
 /// Where the first gigabyte of virtual addresses, the devices, is in
 /// physical memory. On QEMU `-M virt` it is the identity: the GIC, UART and
-/// virtio-mmio slots are below 1 GiB. On a Raspberry Pi 5 (BCM2712) RAM
-/// starts at 0 and the devices are the gigabyte at 0x10_4000_0000 (the
-/// debug UART at 0x10_7d00_1000, the GIC-400 at 0x10_7fff_9000), so the
-/// first gigabyte of virtual addresses is that gigabyte, and the RAM below
-/// 1 GiB (where the firmware's BL31 lives) is reached by nothing. Either
-/// value is 1 GiB aligned and below 2^40, the physical address size
-/// `TCR_EL1` sets.
-#[cfg(not(feature = "pi5"))]
+/// virtio-mmio slots are below 1 GiB. The proofs take it as a parameter
+/// (`phys`, `lemma_dev_pa`): any value that is 1 GiB aligned and below
+/// 2^40, the physical address size `TCR_EL1` sets, would do.
 pub const DEV_PA: u64 = 0x0;
-#[cfg(feature = "pi5")]
-pub const DEV_PA: u64 = 0x10_4000_0000;
 /// The attributes of the device gigabyte: Device-nGnRnE (MAIR attr 0),
 /// accessed, EL1 only, never executable.
 pub const DEV_ATTRS: u64 = 0x0060_0000_0000_0401;
@@ -138,19 +131,13 @@ pub const DEV_BLOCK: u64 = DEV_ATTRS | DEV_PA;
 /// process window and no core memory is above 2 GiB, so the core's own
 /// addresses there were unused.
 pub const DEV2_BLOCK: u64 = DEV_ATTRS | DEV2_PA;
-/// Where the second device gigabyte is. Elsewhere than on a Pi 5, the
-/// identity: physical 0xc000_0000..0x1_0000_0000, the top of the PCI
+/// Where the second device gigabyte is, the identity: physical 0xc000_0000..0x1_0000_0000, the top of the PCI
 /// window AWS Graviton's host bridge decodes (0x8000_0000..0xffff_ffff,
 /// with its RAM at 0x4000_0000..0x8000_0000 and from 4 GiB), where the
 /// core puts the BARs of its devices (`hw::PCI_HIGH`). On QEMU, RAM can
 /// be there (`-m` over 3G); the core never touches a process's memory
-/// through this mapping, only through the process's window. On a Pi 5,
-/// physical 0x10_0000_0000..0x10_4000_0000: the SD card's controller
-/// (0x10_00ff_f000) and the PCIe root complexes.
-#[cfg(not(feature = "pi5"))]
+/// through this mapping, only through the process's window.
 pub const DEV2_PA: u64 = 0xc000_0000;
-#[cfg(feature = "pi5")]
-pub const DEV2_PA: u64 = 0x10_0000_0000;
 
 /// Where virtual address `va` outside a process's window is in physical
 /// memory: the device gigabyte at `DEV_PA`, the second one (if there is
@@ -181,9 +168,9 @@ pub const MAIR_EL1: u64 = 0xff00;
 /// with four entries), 4 KiB granule, inner-shareable write-back table walks,
 /// EPD1 = 1 (no walks through TTBR1: every address above 2^32 faults), a
 /// 40-bit physical address size (IPS = 2: every output address the tables
-/// hold is below 2^40, `lemma_dev_pa`; a Raspberry Pi 5's devices are above
-/// 4 GiB, and its Cortex-A76 has 40 physical address bits, as many as any
-/// CPU the core runs on), no top-byte-ignore, no hardware updates of the
+/// hold is below 2^40, `lemma_dev_pa`; RAM above 4 GiB is process memory,
+/// and 40 physical address bits are as many as any CPU the core runs on
+/// has), no top-byte-ignore, no hardware updates of the
 /// access flag or dirty state. These are the assumptions `walk` makes.
 pub const TCR_EL1: u64 = 0x2_0080_3520;
 /// SCTLR_EL1 bits the core turns on (M: MMU, C: data cache, I: instruction

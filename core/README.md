@@ -62,7 +62,7 @@ only read the other side's half:
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3 with its ITS, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
-| `tests/mutants.py` | | Plants 294 bugs and requires Verus to reject each one |
+| `tests/mutants.py` | | Plants 304 bugs and requires Verus to reject each one |
 | `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
@@ -169,11 +169,11 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 771  errors: 0`.
+Result: `verified: 800  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
-`tests/mutants.py` plants 294 realistic bugs, one at a time, and requires
+`tests/mutants.py` plants 304 realistic bugs, one at a time, and requires
 Verus to reject each one with a verification error:
 
 | Area | Planted bug |
@@ -250,7 +250,7 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 
 Ready-built images, from `main` every night: the
 [`nightly` release](https://github.com/Crunchy000/Lab/releases/tag/nightly) has
-the core for a bare Raspberry Pi 5 and for KVM/QEMU on any arm64 host, with
+the core for KVM/QEMU on any arm64 host, with
 checksums and deploy steps ([`images/README.md`](images/README.md)).
 
 | Guest | Machine | Transport | Console / exit | Barriers |

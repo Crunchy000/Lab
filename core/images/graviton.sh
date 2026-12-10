@@ -7,7 +7,7 @@
 #                             the core and the programs built in. 1 GiB, the
 #                             least an EBS volume holds; sparse.
 #   OUT/BOOTAA64.EFI          the loader on its own
-#   OUT/stage.img             the programs (pi5/mkstage.py)
+#   OUT/stage.img             the programs (images/mkstage.py)
 #   OUT/test                  which test, and the deadline it runs under
 #
 #   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, or
@@ -68,7 +68,7 @@ case "$test" in
   *) echo "graviton.sh: unknown test $test (hello, threads, crash, hang)"; exit 1 ;;
 esac
 cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
-python3 "$core/pi5/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
 (( $(stat -c %s "$out/stage.img") <= 0x2000000 )) || { echo "graviton.sh: stage.img is over the 32 MiB at 0x4600_0000"; exit 1; }
 
 (cd "$core/uefi" && CORE_ELF="$elf" STAGE_IMG="$out/stage.img" BOOT_LIMIT="${BOOT_LIMIT:-3}" \

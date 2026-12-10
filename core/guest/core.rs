@@ -62,10 +62,6 @@ pub mod uring;
 pub mod hw;
 #[path = "../src/mmu.rs"]
 pub mod mmu;
-#[path = "../src/stage2.rs"]
-pub mod stage2;
-#[path = "../src/vdev.rs"]
-pub mod vdev;
 #[path = "../src/net.rs"]
 pub mod net;
 #[path = "../src/nvme.rs"]
@@ -88,8 +84,6 @@ pub mod netd_msg;
 pub mod policy;
 #[path = "../src/rng.rs"]
 pub mod rng;
-#[path = "../src/ramlog.rs"]
-pub mod ramlog;
 #[path = "../src/slots.rs"]
 pub mod slots;
 #[path = "../src/sys.rs"]
@@ -118,13 +112,9 @@ mod percore;
 mod card;
 mod slots_ext;
 mod sock;
-#[cfg(feature = "pi5")]
-#[path = "ramlog.rs"]
-mod ramlog_glue;
 mod vfs;
 mod vol;
 mod linux;
-mod vm;
 #[cfg(feature = "fuzz")]
 mod fuzz;
 
@@ -139,11 +129,7 @@ const APP_IMAGE: usize = 0x4700_0000;
 const APP_IMAGE_STRIDE: usize = 0x0040_0000;
 /// The staged-image area: the 16 MiB below the app regions. The largest
 /// slot, and so the largest program, is all of it.
-/// On a Pi 5 the area ends at the RAM log (`ramlog::AT`), the core's last MiB.
-#[cfg(not(feature = "pi5"))]
 const APP_IMAGE_MAX: usize = mmu::APP_PHYS0 as usize - APP_IMAGE;
-#[cfg(feature = "pi5")]
-const APP_IMAGE_MAX: usize = ramlog::AT as usize - APP_IMAGE;
 
 /// The public half of the release key (an HSS/LMS key): the only key whose
 /// signed bundles this core runs. Built in from the file `CORE_RELEASE_KEY`
@@ -178,13 +164,9 @@ const QUICK_US: u64 = 2_000_000;
 /// `restarts=N` on a command line: that process may be restarted N times;
 /// the crash after that ends the run, `arch::exit(RESTARTS_EXIT)`. With
 /// `restarts=0` the first crash ends it: a test whose program is meant to
-/// fault (`pi5/build.sh shootdown`) then hands the board back. On a Pi 5 a
-/// process with no `restarts=` may restart `PI5_RESTARTS` times, so that no
-/// run can crash-loop for ever there: nothing but its exit hands the board
-/// back to Linux, and the timer keeps the watchdog from doing it. Elsewhere
-/// there is no limit unless one is given.
+/// fault (`images/stage.sh shootdown`) then ends the run. There is no
+/// limit unless one is given.
 const RESTARTS_EXIT: u64 = 3;
-const PI5_RESTARTS: u64 = 10;
 
 /// `deadline=SECS` on process 0's command line: the whole run may last
 /// that long, then the core ends it, `arch::exit(DEADLINE_EXIT)`, whatever
@@ -310,7 +292,6 @@ extern "C" {
 }
 
 core::arch::global_asm!(include_str!("asm/el0.S"));
-core::arch::global_asm!(include_str!("asm/vcpu.S"));
 
 /// An exception taken from the core itself (EL1): a bug in the core, not
 /// something an app or a device can cause (the panic audit shows the core
@@ -342,7 +323,7 @@ extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
         "core: fault class {ec:#x}: {what}; fault status {dfsc:#x}{}; core {}, {}, SPSR {spsr:#x}, SP {sp:#x}",
         if ec == 0x24 || ec == 0x25 { if esr & (1 << 6) != 0 { " (a write)" } else { " (a read)" } } else { "" },
         arch::core_id(),
-        if arch::at_el2() { "EL2" } else { "EL1" }
+        "EL1"
     );
     arch::exit(1)
 }
@@ -723,12 +704,8 @@ fn fatal(why: &str) -> ! {
 
 // ------------------------------------------------- watchdog (GICv2/v3) --
 
-/// The tick (`arch::vtimer_start`): PPI 27 at EL1, 26 at EL2.
-fn tick_irq() -> usize {
-    arch::tick_irq()
-}
-/// At EL2, a guest's virtual timer: it ends the guest's run (`vm.rs`).
-const GUEST_VTIMER_IRQ: usize = 27;
+/// The tick (`arch::vtimer_start`): the EL1 virtual timer.
+const TICK_IRQ: usize = arch::TICK_IRQ;
 /// The EL1 physical timer: the short nap of an idle core.
 const NAP_IRQ: usize = 30;
 /// Software interrupt one core sends another to end its nap early.
@@ -744,7 +721,6 @@ const IDLE_US: u64 = RECHECK_US;
 
 /// Set this core's tick a whole period ahead.
 fn tick_arm() {
-    arch::wdog_kick();
     let now = arch::now_us();
     deadline_check(now);
     let frq: u64;
@@ -775,20 +751,15 @@ fn watchdog_init() {
 /// This core's side of the GIC: PPI enables and priorities are banked per
 /// core, as are the CPU interface and the virtual timer.
 fn gic_cpu_init() {
-    // Enable the tick, the nap timer (PPI 30) and the wake SGI; at EL2
-    // also the guests' virtual timer.
-    if arch::at_el2() {
-        gic::cpu_init(arch::core_id(), &[tick_irq(), NAP_IRQ, WAKE_SGI, GUEST_VTIMER_IRQ]);
-    } else {
-        gic::cpu_init(arch::core_id(), &[tick_irq(), NAP_IRQ, WAKE_SGI]);
-    }
+    // Enable the tick, the nap timer (PPI 30) and the wake SGI.
+    gic::cpu_init(arch::core_id(), &[TICK_IRQ, NAP_IRQ, WAKE_SGI]);
     tick_arm();
 }
 
 fn irq_ack() {
     let iar = gic::ack();
     match gic::intid(iar) {
-        i if i == tick_irq() => tick_arm(),
+        TICK_IRQ => tick_arm(),
         NAP_IRQ => nap_stop(),
         1020..=1023 => return, // spurious
         _ => {}
@@ -1038,15 +1009,10 @@ fn cmd_text(k: usize) -> Option<&'static str> {
 }
 
 /// The value of `name...` on process `k`'s staged command line.
-/// Process `k`'s restart limit (`RESTARTS_EXIT`): its `restarts=N`, or on a
-/// Pi 5 `PI5_RESTARTS`. A value that is not a number stops the boot
-/// (`check_restarts`).
+/// Process `k`'s restart limit (`RESTARTS_EXIT`): its `restarts=N`, if it
+/// has one. A value that is not a number stops the boot (`check_restarts`).
 fn max_restarts(k: usize) -> Option<u64> {
-    match cmd_word(k, "restarts=") {
-        Some(w) => w.parse().ok(),
-        None if cfg!(feature = "pi5") => Some(PI5_RESTARTS),
-        None => None,
-    }
+    cmd_word(k, "restarts=").and_then(|w| w.parse().ok())
 }
 
 fn cmd_word(k: usize, name: &str) -> Option<String> {
@@ -1139,7 +1105,7 @@ fn mem_units(k: usize, grant: Option<&bundle::Admitted>) -> u64 {
 }
 
 /// The device tree firmware left at the start of RAM (QEMU's is at most
-/// 1 MiB, below the core's image; a Pi 5's is moved there by `asm/pi5.S`).
+/// 1 MiB, below the core's image).
 fn dtb() -> &'static [u8] {
     // SAFETY: the core region is mapped from the first store on, and
     // nothing writes this MiB.
@@ -1148,8 +1114,7 @@ fn dtb() -> &'static [u8] {
 
 /// The end of the run of RAM the core's own memory is in, from the device
 /// tree (`/memory`'s ranges, merged where they touch: QEMU has one range
-/// from 0x4000_0000; a Pi 5 of 8 GB has 0x4000_0000..4 GiB and 4..8 GiB,
-/// one run) or the UEFI memory map. `None` if there is neither, or no
+/// from 0x4000_0000) or the UEFI memory map. `None` if there is neither, or no
 /// run holds `CORE_START`.
 fn ram_end() -> Option<u64> {
     ram_runs().into_iter().find(|&(s, e)| s <= mmu::CORE_START && mmu::CORE_START < e).map(|(_, e)| e)
@@ -1240,9 +1205,7 @@ fn describe_firmware() {
 /// Stop the boot if firmware keeps memory for itself (the tree's
 /// reservations and `/reserved-memory`) inside the core's own memory,
 /// `CORE_START..CORE_END`, or the RAM there is not RAM. Memory it keeps
-/// elsewhere is simply not handed to processes (`unit_runs`). On a Pi 5
-/// the firmware's own memory (BL31 at 0) is below 1 GiB; this says so
-/// plainly if a firmware ever puts something in the way.
+/// elsewhere is simply not handed to processes (`unit_runs`).
 fn check_reserved() {
     if let Some((a, e)) = reserved_ranges().into_iter().find(|&(a, e)| a < mmu::CORE_END && e > mmu::CORE_START) {
         fatal(&format!("the firmware keeps {a:#x}..{e:#x} for itself, inside the core's memory {:#x}..{:#x}", mmu::CORE_START, mmu::CORE_END));
@@ -1252,73 +1215,11 @@ fn check_reserved() {
     }
 }
 
-/// A Pi 5's firmware loads the staged programs (`stage.img`, built by
-/// `pi5/mkstage.py`) where tryboot.txt's `initramfs` line says, and names
-/// the place in `/chosen`. It loads nothing above 1 GiB, so the line says
-/// `STAGE_LOAD`, and `asm/pi5.S` (`pi5_stage`) has already copied
-/// `STAGE_MAX` bytes from there to `STAGE_AT`, where QEMU's loaders put the
-/// same bytes. Only the part the file covers counts (`STAGE_END`).
-#[cfg(feature = "pi5")]
-fn check_stage() {
-    match fdt::initrd(dtb()) {
-        Some((a, e)) if a == STAGE_LOAD as u64 && e > a && e.saturating_sub(a) <= STAGE_MAX as u64 => {
-            let len = e.saturating_sub(a) as usize; // at most STAGE_MAX
-            STAGE_END.store(STAGE_AT.saturating_add(len), Ordering::Relaxed);
-            println!("ok    staged: {} KiB of programs, loaded at {a:#x}, copied to {STAGE_AT:#x} (initramfs)", len >> 10)
-        }
-        Some((a, e)) if a == STAGE_LOAD as u64 => fatal(&format!("stage.img is {} bytes; at most {STAGE_MAX:#x} fit below the RAM log", e.saturating_sub(a))),
-        Some((a, _)) => fatal(&format!("the firmware put stage.img at {a:#x}, not {STAGE_LOAD:#x}: tryboot.txt needs `initramfs core/stage.img {STAGE_LOAD:#x}`")),
-        None => fatal(&format!("no staged programs: tryboot.txt needs `initramfs core/stage.img {STAGE_LOAD:#x}` (look for /chosen/user-warnings: the firmware loads nothing above 1 GiB)")),
-    }
-}
-#[cfg(not(feature = "pi5"))]
-fn check_stage() {}
-
-/// On a Pi 5: the run number for the log `exit` leaves in RAM
-/// (`ramlog=RUN` on the command line, `pi5/install.sh`; `ramlog_glue`).
-#[cfg(feature = "pi5")]
-fn ramlog_setup() {
-    let mut run = None;
-    let _ = fdt::walk(dtb(), |path, prop, val| {
-        if path.len() == 1 && path.first() == Some(&&b"chosen"[..]) && prop == b"bootargs" {
-            run = ramlog::parse(val);
-        }
-    });
-    match run {
-        Some(run) => {
-            ramlog_glue::set_run(run);
-            println!("ok    log: run {run}, left in RAM at {:#x} at exit for Linux to read", ramlog::AT);
-        }
-        None => println!("core: no ramlog= on the command line; the log left in RAM at {:#x} says run 0", ramlog::AT),
-    }
-}
-#[cfg(not(feature = "pi5"))]
-fn ramlog_setup() {}
-
-/// Where a Pi's `stage.img` ends (`check_stage`; 0 until then, and on QEMU,
-/// which `has_image` does not ask).
-static STAGE_END: AtomicUsize = AtomicUsize::new(0);
-
-/// Where `stage.img` starts: the rootfs tar slot, then the command lines
-/// (`CMDLINE`), then the images (`APP_IMAGE`).
+/// Where the staged programs start (a stage image, `images/mkstage.py`, or
+/// QEMU's loader devices one by one): the rootfs tar slot, then the command
+/// lines (`CMDLINE`), then the images (`APP_IMAGE`).
 const STAGE_AT: usize = vfs::BASE_ADDR;
-const _: () = assert!(STAGE_AT < CMDLINE && CMDLINE < APP_IMAGE);
-/// On a Pi 5: where the firmware loads `stage.img` (below 1 GiB, the most it
-/// loads an initramfs at), and how much `asm/pi5.S` copies up from there:
-/// all the room up to the RAM log. The constants in `pi5_stage` are these.
-const STAGE_LOAD: usize = 0x2000_0000;
-const STAGE_MAX: usize = 0x1f0_0000;
-// The RAM log's MiB is the last of the core's memory, and nothing else of
-// the core's reaches it: the heap, the staged programs (as QEMU puts them,
-// and as pi5_stage copies them), the image area on a Pi, the image and its
-// stacks.
-const _: () = assert!(
-    ramlog::AT + ramlog::SIZE == mmu::CORE_END
-        && arch::HEAP.1 as u64 <= ramlog::AT
-        && STAGE_AT + STAGE_MAX == ramlog::AT as usize
-        && (!cfg!(feature = "pi5") || APP_IMAGE + APP_IMAGE_MAX == ramlog::AT as usize)
-        && STAGE_LOAD + STAGE_MAX <= mmu::CORE_START as usize
-);
+const _: () = assert!(STAGE_AT < CMDLINE && CMDLINE < APP_IMAGE && arch::HEAP.1 <= STAGE_AT);
 
 /// Give every process its memory units, at boot: as many as each asks
 /// (`mem_units`), within its tenant's `tenant_mem=<MiB>` if one is set, all
@@ -1448,7 +1349,6 @@ fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
         (0x1af4, 0x1001 | 0x1042) => "virtio disk",
         (0x1af4, 0x1005 | 0x1044) => "virtio entropy source",
         (0x1d0f, 0xec20 | 0xec21 | 0x0ec2) => "AWS ENA network card",
-        (0x1de4, 0x0001) => "Raspberry Pi RP1 south bridge (Ethernet, USB, GPIO)",
         _ => match class >> 8 {
             0x0108 => "NVMe disk controller",
             0x0200 => "Ethernet controller",
@@ -1463,10 +1363,6 @@ fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
 /// Say every function the core reaches on the PCI host: on bus 0, and
 /// behind each root port (`hw::PciHost::function`, which sets the port up).
 fn describe_pci() {
-    if cfg!(feature = "pi5") {
-        describe_pi5_pcie();
-        return;
-    }
     let Some(host) = hw::pci_host() else { return };
     let mut bus = unsafe { hw::Bus::guest() };
     let mut n = 0usize;
@@ -1495,54 +1391,6 @@ fn describe_pci() {
     println!("ok    resources: PCI {n} device(s) reached (bus 0 and behind root ports)");
 }
 
-/// A Raspberry Pi 5's PCIe (`hw::brcm_scan`): for each controller the
-/// device tree enables, its root port's link and what is behind it.
-fn describe_pi5_pcie() {
-    let mut bus = unsafe { hw::Bus::guest() };
-    let mut n = 0usize;
-    let gen = |l: u16| l & 0xf;
-    let width = |l: u16| (l >> 4) & 0x3f;
-    for (base, node, name) in hw::PI5_PCIE {
-        if !fdt::enabled(dtb(), &[b"axi", node]) {
-            println!("core: pci: {name}: off in the device tree; not touched");
-            continue;
-        }
-        let p = hw::brcm_scan(&mut bus, base);
-        let id = p.port_id;
-        if p.status & 0x30 != 0x30 {
-            println!(
-                "core: pci: {name}: root port {:04x}:{:04x}, link down (status {:#x}); tryboot.txt's pciex4_reset=0 keeps the firmware's link to RP1",
-                id as u16,
-                id >> 16,
-                p.status
-            );
-            continue;
-        }
-        match p.ep {
-            Some(f) => {
-                let (v, d) = (f.id as u16, (f.id >> 16) as u16);
-                println!(
-                    "ok    pci: {name}: root port {:04x}:{:04x}, link up Gen{} x{}; bus {:02x} behind it: {:02x}:00.0 {v:04x}:{d:04x} {} (class {:06x}), its link Gen{} x{}, BARs {:x?}",
-                    id as u16,
-                    id >> 16,
-                    gen(p.port_link),
-                    width(p.port_link),
-                    f.bus,
-                    f.bus,
-                    pci_what(v, d, f.class),
-                    f.class,
-                    gen(f.link),
-                    width(f.link),
-                    f.bars
-                );
-                n = n.saturating_add(1);
-            }
-            None => println!("core: pci: {name}: root port {:04x}:{:04x}, link up, nothing answers behind it", id as u16, id >> 16),
-        }
-    }
-    println!("ok    resources: PCI {n} device(s) reached (behind the BCM2712's root ports)");
-}
-
 /// The MiB tenant `t`'s processes ask for, of `sizes` (units per process).
 fn tenant_mib(sizes: &[u64], t: u8) -> u64 {
     let unit = mmu::APP_SIZE >> 20;
@@ -1558,13 +1406,8 @@ fn tenant_mib(sizes: &[u64], t: u8) -> u64 {
 /// Is there an ELF image, or a bundle, staged for process `k`?
 fn has_image(k: usize) -> bool {
     let Some(base) = image_base(k) else { return false };
-    // On a Pi, RAM past the end of stage.img holds whatever Linux left in
-    // it, which may well be an ELF file: only slots stage.img covers count.
-    if cfg!(feature = "pi5") && base >= STAGE_END.load(Ordering::Relaxed) {
-        return false;
-    }
     let img = unsafe { core::slice::from_raw_parts(base as *const u8, 64) };
-    img.starts_with(b"\x7fELF\x02") || img.get(..8) == Some(&bundle::MAGIC[..]) || vm::is_linux_image(img)
+    img.starts_with(b"\x7fELF\x02") || img.get(..8) == Some(&bundle::MAGIC[..])
 }
 
 fn le<const N: usize>(img: &[u8], o: usize) -> Option<[u8; N]> {
@@ -1576,15 +1419,6 @@ fn parse_image(k: usize) -> Result<Image, String> {
     let base = image_base(k).ok_or_else(|| format!("no image slot for process {k}"))?;
     let slot: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, slot_size(k)) };
     let bad = |what: &str| format!("process {k}: {what}");
-    // A VM's Linux kernel: copied whole into the guest's RAM at each start
-    // (`vm::load`), nothing to parse here.
-    if cmd_word(k, "vm=").is_some() {
-        if !vm::is_linux_image(slot) {
-            return Err(bad("vm= but its slot holds no arm64 Linux Image"));
-        }
-        vm::mark(k, true).map_err(|why| bad(why))?;
-        return Ok(Image { img: slot, entry: vm::RAM_IPA, phdr: 0, phent: 0, phnum: 0, image_end: mmu::APP_START, segs: Vec::new(), grant: None, want: Vec::new() });
-    }
     // A signed bundle: the verified check (`bundle::admit`) decides, and
     // only the payload it vouches for is parsed as the ELF.
     let (img, grant) = if slot.starts_with(&bundle::MAGIC) {
@@ -1679,7 +1513,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("vm=") || w.starts_with("vmarg=") || w.starts_with("vcpus=") || w.starts_with("lockstats=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1707,15 +1541,6 @@ const _: () = assert!(
 );
 
 fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
-    if vm::is_vm(k) {
-        // Its whole window is its RAM, open read-write (`open_window`).
-        let pm = pm_of(k)?;
-        let ram = pm.n_pages().saturating_mul(4096);
-        let c = vm::load(k, im.img, mmu::APP_START, &pm.pbs, ram)?;
-        let (args, ports, outs, conns) = cmdline(k);
-        let proc = linux::Proc::new(held, mmu::APP_START, pm.window_end(), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
-        return Some((c, proc));
-    }
     // The window is open read-write here (`open_window`): place the segments.
     for s in &im.segs {
         let bytes = im.img.get(s.off..s.off.checked_add(s.filesz)?)?;
@@ -3281,55 +3106,6 @@ impl Core {
                 n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
             }
         }
-        let ports = p.ports.clone();
-        vm_net(self.net.as_mut(), k, ports.as_deref(), false);
-    }
-}
-
-/// A new thread of VM `k`, a vCPU the guest started (PSCI CPU_ON), with
-/// registers `c`: as `clone_thread` makes one, on the VM's core.
-/// Its thread index, or `None` if the container's slots are all in use.
-pub(crate) fn spawn_vcpu(k: usize, c: Ctx) -> Option<usize> {
-    let mut s = LOCAL.mine()?;
-    let j = s.threads.spawn_in(k as u8)?;
-    *ctx(j) = c;
-    if let Some(t) = s.tinfo.get_mut(j) {
-        *t = TINFO0;
-    }
-    drop(s);
-    wake_others(arch::core_id());
-    Some(j)
-}
-
-/// Thread `j` (a vCPU) has an interrupt waiting: if its VM's core is
-/// another, interrupt that core, so a vCPU running there comes out and
-/// takes it. (Every vCPU of a VM is on the VM's core.)
-pub(crate) fn kick_thread(j: usize) {
-    let c = proc_home(j / threads::PER_PROC);
-    if c != arch::core_id() && c < arch::MAX_CORES {
-        gic::sgi(1 << c, WAKE_SGI);
-    }
-}
-
-/// VM `k` (re)started: if its process has ports (`net=`), the guest is its
-/// own TCP server. It is started as a `netd` serving its own process and
-/// holds each of those ports from now on, so the verified rules for a
-/// `netd` decide what reaches it and what it may send (`vm.rs`).
-fn vm_net(net: Option<&mut netstack::NetStack>, k: usize, ports: Option<&[u16]>, boot: bool) {
-    let (Some(n), Some(ports)) = (net, ports) else { return };
-    if !vm::is_vm(k) {
-        return;
-    }
-    n.netd_start(k as u8, alloc::vec![k as u8]);
-    let mut held = Vec::new();
-    for &port in ports {
-        if n.claim_port(port, k as u8, Some(ports)) == policy::Grant::Granted {
-            held.push(port);
-        }
-    }
-    vm::start_net(k, card::mac());
-    if boot {
-        println!("ok    process {k} (a VM) has a network card: the guest is its own TCP server, holding port(s) {held:?}");
     }
 }
 
@@ -3914,30 +3690,20 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
 
 #[no_mangle]
 extern "C" fn guest_main() -> ! {
-    arch::wdog_kick();
-    // Every way out from here on leaves the console log in RAM for the
-    // Pi's Linux (`ramlog_glue`), a stop at boot included.
-    #[cfg(feature = "pi5")]
-    arch::set_exit_hook(ramlog_glue::write);
     let console = arch::console_init();
     println!("core: verified isolation core, running inside the VM");
     if let Some(c) = console {
         println!("ok    console: {c}");
     }
     println!("ok    machine: {}", if hw::on_qemu() { arch::MACHINE } else { "booted through UEFI, not QEMU's -M virt" });
-    println!("ok    level: {}", if arch::at_el2() { "EL2 with VHE (the core can host VMs)" } else { "EL1" });
+    println!("ok    level: EL1");
     println!("ok    clock: {}", arch::timer_init());
     match arch::rtc_init() {
         0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),
         s => println!("ok    wall clock: PL031 real-time clock, {s} s since the epoch at boot"),
     }
-    if cfg!(feature = "pi5") && !fdt::root_compatible(dtb(), b"brcm,bcm2712") {
-        fatal("this core is built for a Raspberry Pi 5 (feature pi5), and the device tree is not a BCM2712's");
-    }
-    ramlog_setup();
     describe_firmware();
     check_reserved();
-    check_stage();
     if !has_image(0) {
         fatal("no ELF image staged for process 0");
     }
@@ -3993,9 +3759,7 @@ extern "C" fn guest_main() -> ! {
         Err(_) => fatal("network card init failed"),
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
-    // A VM's volume is its raw disk (`vm.rs`), `vol=` KiB of it.
-    let raw: Vec<bool> = (0..nproc).map(|k| cmd_word(k, "vm=").is_some()).collect();
-    match vol::init(&mut alloc, &vols, &raw) {
+    match vol::init(&mut alloc, &vols) {
         Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync"),
         Err(why) if vols.iter().any(|v| v.is_some()) => fatal(why),
         Err(_) => {}
@@ -4126,11 +3890,7 @@ extern "C" fn guest_main() -> ! {
             fatal("a process's start does not fit its share of the heap");
         }
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
-        if vm::is_vm(k) {
-            println!("ok    process {k} is a VM: its kernel runs at EL1 under stage-2 translation onto its own memory units, entry IPA {:#x}", c.elr);
-        } else {
-            println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
-        }
+        println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         let is_netd = proc.is_netd;
         let serves = if is_netd { netd_serves(&proc) } else { Vec::new() };
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
@@ -4191,7 +3951,6 @@ extern "C" fn guest_main() -> ! {
             // Started once every process is pinned to its core (`homes`).
             firsts.push((k, c));
         }
-        vm_net(core.net.as_mut(), k, ports.as_deref(), true);
         if is_netd {
             if let Some(n) = core.net.as_mut() {
                 n.netd_start(k as u8, serves);
@@ -4360,7 +4119,7 @@ fn irq_drain() {
             return; // spurious: nothing pending
         }
         match id {
-            i if i == tick_irq() => tick_arm(),
+            TICK_IRQ => tick_arm(),
             NAP_IRQ => nap_stop(),
             _ => {}
         }
@@ -4638,7 +4397,7 @@ fn run(c: usize) -> ! {
         if same_turn != Some(i) {
             turn_start(now);
         }
-        let esr = if vm::is_vm(k) { vm::run(k, i, ctx(i)) } else { unsafe { run_user(ctx(i)) } };
+        let esr = unsafe { run_user(ctx(i)) };
         if esr == IRQ {
             irq_ack();
         }
@@ -4665,8 +4424,7 @@ fn run(c: usize) -> ! {
         s.cpu_charge(k, ran, now);
         if esr == IRQ {
             cur = after; // preemption: round robin
-            // A vCPU makes no system calls: it is never hung by this measure.
-            if cpu_us > WATCHDOG_US && !vm::is_vm(k) {
+            if cpu_us > WATCHDOG_US {
                 drop(s);
                 if let Some(mut g) = shared() {
                     g.fail(i, c, End::Restart(format!("hung: no syscall for {} s", WATCHDOG_US / 1_000_000)));

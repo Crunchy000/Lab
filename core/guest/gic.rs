@@ -1,6 +1,6 @@
 //! The interrupt controller, GICv2 or GICv3, whichever the device tree
 //! names (`hw::GicInfo`): QEMU's `-M virt` has a GICv2 unless asked for
-//! `gic-version=3`, a Raspberry Pi 5 a GIC-400 (GICv2), and an AWS Graviton
+//! `gic-version=3`, KVM on a Raspberry Pi 5 a GICv2, and an AWS Graviton
 //! machine a GICv3. The core uses the same few things of either:
 //!
 //! * per core: the tick and nap timers (PPIs) and a wake-up SGI, enabled

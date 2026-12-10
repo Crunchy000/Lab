@@ -78,9 +78,6 @@ pub mod policy;
 #[path = "../../src/rng.rs"]
 pub mod rng;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
-#[path = "../../src/ramlog.rs"]
-pub mod ramlog;
-#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/sha256.rs"]
 pub mod sha256;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
@@ -151,10 +148,6 @@ pub mod entropy;
 #[allow(unused_imports, unused_variables, dead_code)]
 #[path = "../../guest/phy.rs"]
 pub mod phy;
-#[cfg(test)]
-#[allow(unused_imports, unused_variables, dead_code)]
-#[path = "../../guest/ramlog.rs"]
-pub mod ramlog_glue;
 #[cfg(test)]
 #[allow(unused_imports, unused_variables, dead_code)]
 #[path = "../../guest/vfs.rs"]

@@ -1,22 +1,19 @@
 name: images nightly
 
-# Deployable images, built from main every night and published as the
+# The deployable image, built from main every night and published as the
 # rolling `nightly` pre-release (https://github.com/Crunchy000/Lab/releases/tag/nightly),
 # with checksums. How to deploy them: core/images/README.md.
 #
-#   core-pi5.tar.gz         a bare Raspberry Pi 5 (kernel8.img, stage.img,
-#                           tryboot.txt per test; the install, RAM-log and
-#                           report scripts)
 #   core-kvm-arm64.tar.gz   the core for KVM/QEMU on any arm64 host: direct
-#                           kernel boot, and UEFI (edk2) once core/uefi is
-#                           on main; run.sh runs and checks it
-#   SHA256SUMS              the checksums of both
+#                           kernel boot, and UEFI (edk2); run.sh runs and
+#                           checks it
+#   SHA256SUMS              its checksum
 #
 # Other nightly images (the Graviton AMI) can be added as jobs of their own:
 # `publish` replaces only the assets named above, so another job may upload
 # its own files to the same release with `gh release upload nightly --clobber`.
 #
-# On a pull request that changes this file, core/images/ or core/pi5/, the
+# On a pull request that changes this file or core/images/, the
 # images are built and run (QEMU's emulation) but not published; a push to
 # main that changes this file or core/images/ publishes them straight away.
 
@@ -34,7 +31,6 @@ on:
     paths:
       - ".github/workflows/images-nightly.yml"
       - "core/images/**"
-      - "core/pi5/**"
 
 concurrency:
   group: images-nightly-${{ github.event.pull_request.number || github.ref }}
@@ -52,36 +48,21 @@ jobs:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM (objcopy, nm), QEMU and edk2, and Unicorn for the Pi boot stub test
+      - name: Install QEMU and edk2
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends llvm qemu-system-arm qemu-efi-aarch64
-          pip install unicorn
-      - name: Build both bundles
+          sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64
+      - name: Build the bundle
         run: images/build.sh "$RUNNER_TEMP/images"
-      - name: The Pi 5 image moves itself and the device tree into place from any load address (Unicorn)
-        run: python3 tests/pi5_boot_test.py guest/target/pi5/aarch64-unknown-none/release/core
       - name: The KVM bundle, unpacked, runs every test (QEMU's emulation, direct kernel boot)
         run: |
           mkdir -p "$RUNNER_TEMP/try" && tar -xzf "$RUNNER_TEMP/images/core-kvm-arm64.tar.gz" -C "$RUNNER_TEMP/try"
           cd "$RUNNER_TEMP/try/core-kvm-arm64" && sha256sum -c --quiet SHA256SUMS && ./run.sh all
-      - name: The same through UEFI (edk2), GICv2 as on a Pi 5 and GICv3 as on Graviton
+      - name: The same through UEFI (edk2), GICv2 as under KVM on a Pi 5 and GICv3 as on Graviton
         run: |
           cd "$RUNNER_TEMP/try/core-kvm-arm64"
-          if [ -f uefi/core-uefi.efi ]; then
-            ./run.sh --uefi all
-            GIC=3 RESULTS=results-gic3 ./run.sh --uefi threads
-          else
-            echo "no core/uefi on this commit: direct kernel boot only" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: The Pi 5 bundle, unpacked, is whole
-        run: |
-          mkdir -p "$RUNNER_TEMP/try" && tar -xzf "$RUNNER_TEMP/images/core-pi5.tar.gz" -C "$RUNNER_TEMP/try"
-          cd "$RUNNER_TEMP/try/core-pi5" && sha256sum -c --quiet SHA256SUMS
-          for t in threads hello shootdown resources; do
-            for f in kernel8.img stage.img tryboot.txt test commit; do test -s "out/$t/$f"; done
-          done
-          bash -n pi5/install.sh pi5/report.sh pi5/check.sh pi5/setup-reporter.sh
+          ./run.sh --uefi all
+          GIC=3 RESULTS=results-gic3 ./run.sh --uefi threads
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -133,8 +114,7 @@ jobs:
             echo
             echo '| File | What |'
             echo '|---|---|'
-            echo '| `core-pi5.tar.gz` | a bare Raspberry Pi 5: `kernel8.img`, `stage.img`, `tryboot.txt` for threads, hello and shootdown, and the install, RAM-log and report scripts |'
-            echo '| `core-kvm-arm64.tar.gz` | the core under KVM or QEMU on an arm64 host (`./run.sh`); direct kernel boot, and UEFI when `uefi/core-uefi.efi` is in it |'
+            echo '| `core-kvm-arm64.tar.gz` | the core under KVM or QEMU on an arm64 host (`./run.sh`); direct kernel boot, and UEFI (`./run.sh --uefi`) |'
             echo '| `SHA256SUMS` | `sha256sum -c SHA256SUMS` |'
             echo
             echo '```'
@@ -147,5 +127,7 @@ jobs:
           else
             gh release create nightly --prerelease --target "$GITHUB_SHA" --title "Nightly images ($short)" --notes-file "$RUNNER_TEMP/notes.md"
           fi
-          gh release upload nightly core-pi5.tar.gz core-kvm-arm64.tar.gz SHA256SUMS --clobber
+          gh release upload nightly core-kvm-arm64.tar.gz SHA256SUMS --clobber
+          # The bare Raspberry Pi 5 bundle is no longer built: take the last one down.
+          gh release delete-asset nightly core-pi5.tar.gz --yes 2>/dev/null || true
           echo "Published https://github.com/$GH_REPO/releases/tag/nightly ($short)" >> "$GITHUB_STEP_SUMMARY"

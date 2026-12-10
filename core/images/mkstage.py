@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build stage.img: the programs a bare Raspberry Pi 5 core runs, in one
-file the firmware loads at 0x4600_0000 (config.txt: `initramfs stage.img
-0x46000000`). It holds the same bytes, at the same addresses, as the QEMU
-loader devices the test scripts use:
+"""Build stage.img: the programs the core runs, in one file loaded at
+0x4600_0000 (QEMU: `-device loader,file=stage.img,addr=0x46000000`; the
+EFI loader copies it there). It holds the same bytes, at the same
+addresses, as the separate QEMU loader devices the guest test scripts use:
 
   0x4600_0000  the container filesystem's base tar (vfs::BASE_ADDR), or
                zeros (an empty tar)
@@ -10,8 +10,7 @@ loader devices the test scripts use:
                (core.rs CMDLINE); zeros for the 16 - n unused
   0x4700_0000  process k's ELF image at + k * 4 MiB (APP_IMAGE, _STRIDE)
 
-The file ends with the last image: the core counts only the slots the file
-covers (on a Pi, RAM past it holds whatever Linux left there).
+The file ends with the last image.
 
 usage: mkstage.py OUT [--tar base.tar] --proc "CMDLINE" ELF [--proc ...]
 

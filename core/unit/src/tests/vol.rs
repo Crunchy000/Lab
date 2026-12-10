@@ -99,7 +99,7 @@ fn boot(m: Disk, disk: Bytes, kib: &[Option<u64>]) -> Result<String, &'static st
     d.blk().disk = disk;
     device::plug(SLOT, d);
     let mut alloc = DmaAlloc::guest_ram();
-    let r = vol::init(&mut alloc, kib, &[]);
+    let r = vol::init(&mut alloc, kib);
     device::clean();
     r
 }
@@ -240,13 +240,13 @@ fn volumes_that_cannot_work_are_refused_at_boot_and_nothing_is_written() {
 
     device::fresh();
     device::plug(SLOT, device::rng());
-    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one, &[]).is_err(), "no disk");
+    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one).is_err(), "no disk");
 
     device::fresh();
     let mut d = device::blk(cap);
     d.refuse_features = true;
     device::plug(SLOT, d);
-    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one, &[]).is_err(), "the disk turns its features down");
+    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one).is_err(), "the disk turns its features down");
 
     for leave in [0u32, 100, 4096] {
         device::fresh();
@@ -254,7 +254,7 @@ fn volumes_that_cannot_work_are_refused_at_boot_and_nothing_is_written() {
         let mut alloc = DmaAlloc::guest_ram();
         let window = (device::DMA.end - device::DMA.start) as u32;
         let _all_but = alloc.alloc(window - leave, 1).unwrap();
-        assert!(vol::init(&mut alloc, &one, &[]).is_err(), "{leave} bytes of DMA memory left");
+        assert!(vol::init(&mut alloc, &one).is_err(), "{leave} bytes of DMA memory left");
         assert!(device::with(SLOT, |d| d.blk().written.is_empty()));
     }
 
@@ -557,73 +557,6 @@ fn every_start_loads_each_process_its_own_last_copy() {
                     }
                 }
             }
-        }
-        device::clean();
-    });
-}
-
-/// A VM's volume (`vol=<KiB>` on a `vm=` process) is its raw disk: exactly
-/// that many KiB in whole 4 KiB blocks, read and written only inside its
-/// own region, a block at a time, at a multiple of 8 sectors. It is not a
-/// `/data` volume: nothing to load, no room, a save refused. Beside it, the
-/// other processes' volumes keep their copies: a VM writing every block of
-/// its disk changes none of their sectors, and what it wrote it reads back.
-#[test]
-fn a_vms_volume_is_a_raw_disk_inside_its_own_region() {
-    let _t = turn();
-    cases(20, |r| {
-        let vm_kib = r.pick(&[4, 8, 12, 64]);
-        let n = 2 + r.below(3) as usize;
-        let vmk = r.below(n as u64) as usize;
-        let kib: Vec<Option<u64>> = (0..n).map(|k| if k == vmk { Some(vm_kib) } else { r.chance(1, 2).then_some(4) }).collect();
-        let raw: Vec<bool> = (0..n).map(|k| k == vmk).collect();
-        device::fresh();
-        arch::reset();
-        let cap = capacity_for(&kib) + vm_kib * 2;
-        device::plug(SLOT, device::blk(cap));
-        vol::init(&mut DmaAlloc::guest_ram(), &kib, &raw).expect("the volumes fit");
-        assert_eq!(vol::raw_sectors(vmk), Some(vm_kib * 2), "{vm_kib} KiB of raw disk");
-        assert_eq!((vol::has(vmk), vol::room(vmk), vol::load(vmk), vol::save(vmk, b"x")), (false, 0, None, Err(-EINVAL)));
-        for k in (0..n).filter(|&k| k != vmk) {
-            assert_eq!(vol::raw_sectors(k), None);
-            assert!(!vol::raw(k, false, 0, &mut [0; 4096]), "process {k} is not a VM");
-            if kib[k].is_some() {
-                assert_eq!(vol::save(k, b"theirs"), Ok(()));
-            }
-        }
-        let theirs = written();
-        let sectors = vm_kib * 2;
-        let mut blocks = Vec::new();
-        for s in (0..sectors).step_by(8) {
-            let b = r.bytes(4096);
-            let mut w = b.clone();
-            assert!(vol::raw(vmk, true, s, &mut w), "block at {s}");
-            blocks.push(b);
-        }
-        // Not a block, not inside, not 4 KiB: refused, nothing written.
-        let before = written().len();
-        for (s, len) in [(sectors, 4096), (sectors + 8, 4096), (u64::MAX - 7, 4096), (1, 4096), (4, 4096), (0, 512), (0, 4097)] {
-            assert!(!vol::raw(vmk, true, s, &mut vec![0; len]), "sector {s}, {len} bytes");
-            assert!(!vol::raw(vmk, false, s, &mut vec![0; len]), "sector {s}, {len} bytes");
-        }
-        assert_eq!(written().len(), before);
-        // Its writes are all inside one run of sectors none of the others'
-        // writes touched.
-        let mine: Vec<(u64, Vec<u8>)> = written()[theirs.len()..].to_vec();
-        let lo = mine.iter().map(|w| w.0).min().unwrap();
-        assert!(mine.iter().all(|(s, b)| *s >= lo && s + b.len().div_ceil(512) as u64 <= lo + sectors));
-        for (s, b) in &theirs {
-            let end = s + b.len().div_ceil(512) as u64;
-            assert!(end <= lo || *s >= lo + sectors, "another volume's sector {s} is in the VM's disk");
-        }
-        for (i, b) in blocks.iter().enumerate() {
-            let mut got = vec![0; 4096];
-            assert!(vol::raw(vmk, false, i as u64 * 8, &mut got));
-            assert_eq!(&got, b, "block {i}");
-        }
-        // And the others' copies are still there.
-        for k in (0..n).filter(|&k| k != vmk && kib[k].is_some()) {
-            assert_eq!(vol::load(k).as_deref(), Some(&b"theirs"[..]), "process {k}");
         }
         device::clean();
     });

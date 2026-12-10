@@ -12,7 +12,6 @@ cd "$(dirname "$0")"
 VERUS="${VERUS:-$(tools/get-verus.sh)}"
 
 echo "== verifying (Verus + Z3) =="
-# VERUS_CFG='feature="pi5"' verifies the Raspberry Pi 5 layout (mmu::DEV_PA).
 "$VERUS" src/main.rs ${VERUS_CFG:+--cfg "$VERUS_CFG"} --output-json > target.verify.json 2> target.verify.log || {
   cat target.verify.log; exit 1; }
 python3 - <<'PY'

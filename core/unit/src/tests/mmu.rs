@@ -203,8 +203,8 @@ fn check_every_address(t: &Tables, model: &[u8]) {
             assert_eq!(a.pa, at, "{va:#x} is outside the window and maps somewhere else");
             assert!(va < 0x4000_0000 || va >= 0xc000_0000 || !a.device, "{va:#x}: devices only in the first gigabyte and the last");
             assert!(va >= CORE_START || a.device, "{va:#x}: below the core's memory are devices");
-            assert!(va < 0xc000_0000 || a.device, "{va:#x}: the last gigabyte is devices (the top of Graviton's PCI window; a Pi 5's second device gigabyte)");
-            assert!(cfg!(feature = "pi5") || va < 0xc000_0000 || a.pa == va, "{va:#x}: off a Pi 5 the last gigabyte is itself");
+            assert!(va < 0xc000_0000 || a.device, "{va:#x}: the last gigabyte is devices (the top of Graviton's PCI window)");
+            assert!(va < 0xc000_0000 || a.pa == va, "{va:#x}: the last gigabyte is itself");
             assert!(!(a.device && a.el1_x), "{va:#x}: a device's registers can be run as code");
         }
     }
@@ -249,15 +249,7 @@ fn only_the_three_permissions_map_a_page() {
 // Where QEMU's `virt` machine puts the devices the core drives
 // (hw/arm/virt.c): the interrupt controller, the UART, 32 virtio slots.
 // Virtual address, physical address, length.
-#[cfg(not(feature = "pi5"))]
 const DEVICES: [(u64, u64, u64); 3] = [(0x0800_0000, 0x0800_0000, 0x2_0000), (0x0900_0000, 0x0900_0000, 0x1000), (0x0a00_0000, 0x0a00_0000, 32 * 0x200)];
-// And where a Raspberry Pi 5's are (BCM2712, Linux's bcm2712.dtsi: the
-// soc bus's 0x7xxx_xxxx is 0x10_7xxx_xxxx): the GIC-400, the debug UART
-// (UART10), the power manager's watchdog. The core reaches them 0x10_4000_0000 lower.
-// The SD card's controller (host and cfg registers) is in the second
-// device gigabyte, 0x10_0000_0000 reached at 0xc000_0000.
-#[cfg(feature = "pi5")]
-const DEVICES: [(u64, u64, u64); 4] = [(0x3fff_9000, 0x10_7fff_9000, 0x7000), (0x3d00_1000, 0x10_7d00_1000, 0x200), (0x3d20_0000, 0x10_7d20_0000, 0x308), (0xc0ff_f000, 0x10_00ff_f000, 0x600)];
 
 #[test]
 fn the_devices_are_mapped_for_the_core_alone_and_never_as_code() {
@@ -463,7 +455,7 @@ fn the_system_registers_say_what_the_tables_assume() {
     assert_eq!(field(tcr, 7, 7), 0, "EPD0: walks through TTBR0 are on");
     assert_eq!(field(tcr, 15, 14), 0, "TG0: 4 KiB pages");
     assert_eq!(field(tcr, 23, 23), 1, "EPD1: no walks through TTBR1, so every address above 4 GiB faults");
-    assert_eq!(field(tcr, 34, 32), 2, "IPS: 40-bit physical addresses (a Pi 5's devices are above 4 GiB)");
+    assert_eq!(field(tcr, 34, 32), 2, "IPS: 40-bit physical addresses (RAM above 4 GiB is process memory)");
     assert!(DEV_PA < 1 << 40 && DEV_PA % (1 << 30) == 0, "the device gigabyte is a 1 GiB block the physical address size reaches");
     assert_eq!(field(tcr, 38, 37), 0, "TBI: no address byte is ignored");
     assert_eq!(field(tcr, 40, 39), 0, "HA, HD: the hardware never rewrites a descriptor");

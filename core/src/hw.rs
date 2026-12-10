@@ -1142,12 +1142,7 @@ mod platform {
     /// QEMU `-M virt` (aarch64): 32 virtio-mmio slots of 0x200 bytes; RAM
     /// starts at 0x4000_0000.
     pub const MMIO_BASE: u64 = 0x0a00_0000;
-    #[cfg(not(feature = "pi5"))]
     pub const MMIO_SLOTS: u64 = 32;
-    /// A Raspberry Pi 5 has no virtio-mmio slots: at 0x0a00_0000 (physical
-    /// 0x10_4a00_0000, `mmu::DEV_PA`) there is nothing to probe.
-    #[cfg(feature = "pi5")]
-    pub const MMIO_SLOTS: u64 = 0;
     /// The slots to probe: none on a machine that is not QEMU's (AWS
     /// Graviton, booted through UEFI), where 0x0a00_0000 may hold nothing.
     #[cfg(target_os = "none")]
@@ -1301,12 +1296,8 @@ pub const PCI_LIMIT: u64 = 0x4000_0000;
 /// Graviton's is 0x8000_0000..0xffff_ffff (its RAM below it, from
 /// 0x4000_0000, and above 4 GiB), and the core then puts BARs in the part
 /// from 0xc000_0000. ECAM, the MSI frames and the interrupt controller
-/// stay below `PCI_LIMIT`. Not on a Pi 5, whose second device gigabyte is
-/// elsewhere (and which has no PCI host here).
-#[cfg(not(feature = "pi5"))]
+/// stay below `PCI_LIMIT`.
 pub const PCI_HIGH: (u64, u64) = (0xc000_0000, 0x1_0000_0000);
-#[cfg(feature = "pi5")]
-pub const PCI_HIGH: (u64, u64) = (0, 0);
 
 /// The part of a memory window `[min, end)` the core can put BARs in: all
 /// of it, if it is below `PCI_LIMIT`; else its part in `PCI_HIGH`, if it
@@ -3549,23 +3540,13 @@ fn fdt_each(fdt: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<()> {
 
 /// The machine's interrupt controller (see `GicInfo`), from the device
 /// tree QEMU puts at the start of RAM.
-#[cfg(all(target_os = "none", not(feature = "pi5")))]
+#[cfg(target_os = "none")]
 pub fn gic_info() -> Option<GicInfo> {
     // SAFETY: as for `platform::pci_host`.
     let fdt: &[u8] = unsafe { core::slice::from_raw_parts(0x4000_0000 as *const u8, 0x10_0000) };
     GicInfo::from_firmware(fdt)
 }
 
-/// A Raspberry Pi 5's GIC-400 (Linux's `bcm2712.dtsi`): the distributor at
-/// physical 0x10_7fff_9000, the CPU interface at 0x10_7fff_a000, reached
-/// `mmu::DEV_PA` lower. Fixed in the SoC, so not read from the device
-/// tree, whose `soc` bus gives it in one-cell addresses that `from_fdt`
-/// does not translate.
-#[cfg(all(target_os = "none", feature = "pi5"))]
-pub fn gic_info() -> Option<GicInfo> {
-    Some(PI5_GIC)
-}
-pub const PI5_GIC: GicInfo = GicInfo { v3: false, dist: 0x3fff_9000, cpu: 0x3fff_a000, cpu_len: 0x2000, its: None };
 
 /// What firmware left at the start of RAM: a device tree, or the blob of
 /// ACPI tables (and the UEFI memory map) the EFI loader leaves there.
@@ -3612,9 +3593,8 @@ pub fn on_qemu() -> bool {
     }
 }
 
-/// QEMU's own description of a machine: its device tree (a Pi 5's firmware
-/// also leaves one, but the Pi build never asks), or ACPI tables QEMU made
-/// (their OEM id is "BOCHS "). AWS Graviton's say "AMAZON".
+/// QEMU's own description of a machine: its device tree, or ACPI tables
+/// QEMU made (their OEM id is "BOCHS "). AWS Graviton's say "AMAZON".
 pub fn firmware_is_qemu(b: &[u8]) -> bool {
     match Acpi::from_blob(b) {
         Some(a) => a.oem() == Some(*b"BOCHS "),
@@ -3973,133 +3953,11 @@ impl<'a> EfiMap<'a> {
     }
 }
 
-// ------------------------------------ Raspberry Pi 5 PCIe (brcmstb) ---
-//
-// The BCM2712's three PCIe root complexes are not ECAM: each has its root
-// port's own configuration space at the start of its registers, and every
-// other function's behind an index register (PCIE_EXT_CFG_INDEX, bus <<
-// 20 | device << 15 | function << 12) and a 4 KiB data window
-// (PCIE_EXT_CFG_DATA), as Linux's pcie-brcmstb.c drives them. RP1 (the
-// Pi 5's Ethernet, USB and GPIO) is behind pcie2's port; pcie1's is the
-// PCIe connector (an NVMe HAT). The firmware trains pcie2's link; with
-// `pciex4_reset=0` in tryboot.txt it leaves it up for the core. Nothing
-// behind a port is touched unless the controller says its link is up:
-// a config read through a port whose link is down may never complete.
-
-/// The controllers' registers, as the core reaches them: in the second
-/// device gigabyte (`mmu::DEV2_PA` = 0x10_0000_0000 on a Pi 5 is virtual
-/// 0xc000_0000), with their device-tree node names.
-pub const PI5_PCIE: [(u64, &[u8], &str); 3] = [
-    (0xc010_0000, b"pcie@1000100000", "pcie0"),
-    (0xc011_0000, b"pcie@1000110000", "pcie1 (the PCIe connector)"),
-    (0xc012_0000, b"pcie@1000120000", "pcie2 (RP1)"),
-];
-const BRCM_EXT_CFG_DATA: u64 = 0x8000;
-const BRCM_EXT_CFG_INDEX: u64 = 0x9000;
-/// PCIE_MISC_PCIE_STATUS: the PHY's link (bit 4) and the data link
-/// layer (bit 5) are up.
-const BRCM_MISC_STATUS: u64 = 0x4068;
-const BRCM_LINK_UP: u32 = 0x30;
-
-/// What is behind one brcmstb root port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BrcmPort {
-    /// PCIE_MISC_PCIE_STATUS.
-    pub status: u32,
-    /// The root port's vendor and device ids, and its PCIe link status
-    /// (speed in bits 3:0, width in bits 9:4; 0 if it has no PCIe
-    /// capability).
-    pub port_id: u32,
-    pub port_link: u16,
-    /// The function at device 0 of the bus behind the port, if the link is
-    /// up and one answers: (bus, ids, class code, its link status, BARs).
-    pub ep: Option<BrcmFn>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BrcmFn {
-    pub bus: u8,
-    pub id: u32,
-    pub class: u32,
-    pub link: u16,
-    pub bars: [u32; 6],
-}
-
-/// The link status register of the PCIe capability (id 0x10) of the
-/// configuration space whose 16-bit word at `o` `rd16` reads; 0 if none.
-fn pcie_link(rd16: &mut dyn FnMut(u64) -> u16) -> u16 {
-    if rd16(PCI_STATUS) & (1 << 4) == 0 {
-        return 0;
-    }
-    let mut at = (rd16(PCI_CAPS) & 0xfc) as u64;
-    for _ in 0..48 {
-        if at < 0x40 {
-            return 0;
-        }
-        let w = rd16(at);
-        if w & 0xff == 0x10 {
-            return rd16(at.wrapping_add(0x12));
-        }
-        at = ((w >> 8) & 0xfc) as u64;
-    }
-    0
-}
-
-/// 32-bit register access: `Bus`, or a unit test playing a device.
-pub trait Reg32 {
-    fn r32(&mut self, a: u64) -> u32;
-    fn w32(&mut self, a: u64, v: u32);
-}
-
-impl Reg32 for Bus {
-    fn r32(&mut self, a: u64) -> u32 {
-        Bus::r32(self, a)
-    }
-    fn w32(&mut self, a: u64, v: u32) {
-        Bus::w32(self, a, v)
-    }
-}
-
-/// Look behind the root port of the brcmstb controller whose registers
-/// are at `base`: its link, and the function at device 0 of the bus behind
-/// it. If the port has no bus numbers yet, it is given 0, 1, 1 (as Linux
-/// would). Only configuration reads and that one write.
-pub fn brcm_scan<R: Reg32>(r: &mut R, base: u64) -> BrcmPort {
-    let status = r.r32(base.wrapping_add(BRCM_MISC_STATUS));
-    let port_id = r.r32(base);
-    // 32-bit reads only, as the controller's registers are read.
-    let port_link = pcie_link(&mut |o| (r.r32(base.wrapping_add(o & !3)) >> ((o & 2) * 8)) as u16);
-    let mut p = BrcmPort { status, port_id, port_link, ep: None };
-    if status & BRCM_LINK_UP != BRCM_LINK_UP || port_id as u16 == 0xffff {
-        return p;
-    }
-    let buses = r.r32(base.wrapping_add(BR_BUSES));
-    let mut sec = (buses >> 8) as u8;
-    if sec == 0 {
-        r.w32(base.wrapping_add(BR_BUSES), (buses & 0xff00_0000) | 1 << 8 | 1 << 16);
-        sec = 1;
-    }
-    r.w32(base.wrapping_add(BRCM_EXT_CFG_INDEX), (sec as u32) << 20);
-    let cfg = base.wrapping_add(BRCM_EXT_CFG_DATA);
-    let id = r.r32(cfg);
-    if id as u16 == 0xffff || id == 0 {
-        return p;
-    }
-    let class = r.r32(cfg.wrapping_add(PCI_CLASS)) >> 8;
-    let link = pcie_link(&mut |o| (r.r32(cfg.wrapping_add(o & !3)) >> ((o & 2) * 8)) as u16);
-    let mut bars = [0u32; 6];
-    for (i, b) in bars.iter_mut().enumerate() {
-        *b = r.r32(cfg.wrapping_add(PCI_BAR0).wrapping_add(4 * i as u64));
-    }
-    p.ep = Some(BrcmFn { bus: sec, id, class, link, bars });
-    p
-}
-
 // ------------------------------------------------ RAM as runs of units ---
 
 /// `ranges` (start, end) sorted and merged where they touch or overlap,
 /// empty ones left out: the runs of RAM firmware describes, however it
-/// splits them (a Pi 5 of 8 GB: 0x4000_0000..4 GiB and 4..8 GiB, one run;
+/// splits them (a device tree with 0x4000_0000..4 GiB and 4..8 GiB: one run;
 /// edk2: many descriptors of free and boot-services memory, end to end).
 pub fn merge_runs(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(s, e)| s < e).collect();

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Devices behind PCIe root ports, as on an AWS Graviton metal instance
-# (and a Raspberry Pi 5, whose RP1 is behind its root complex's port):
+# Devices behind PCIe root ports, as on an AWS Graviton metal instance:
 # each guest test runs through qemu-rootport.sh, which puts every PCI
 # device behind a `pcie-root-port` of its own, so bus 0 has only the host
 # bridge and the ports. The core gives each port bus `slot + 1` and the

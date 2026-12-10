@@ -54,14 +54,10 @@ pub mod pages;
 pub mod policy;
 #[path = "../../src/rng.rs"]
 pub mod rng;
-#[path = "../../src/ramlog.rs"]
-pub mod ramlog;
 #[path = "../../src/sha256.rs"]
 pub mod sha256;
 #[path = "../../src/slots.rs"]
 pub mod slots;
-#[path = "../../src/stage2.rs"]
-pub mod stage2;
 #[path = "../../src/sys.rs"]
 pub mod sys;
 #[path = "../../src/threads.rs"]
@@ -70,8 +66,6 @@ pub mod threads;
 pub mod udp;
 #[path = "../../src/uring.rs"]
 pub mod uring;
-#[path = "../../src/vdev.rs"]
-pub mod vdev;
 #[path = "../../src/virtq.rs"]
 pub mod virtq;
 #[path = "../../src/vmem.rs"]
@@ -81,8 +75,7 @@ pub mod volume;
 
 /// What the modules ask of the machine: the physical memory `chunks.rs`
 /// wipes (`zero_phys`), and the memory of the process the core is serving,
-/// which `sys.rs` and a VM's devices (`vdev.rs`) read and write once they
-/// have checked an address. The unit tests' model (`../unit`), per thread:
+/// which `sys.rs` reads and writes once it has checked an address. The unit tests' model (`../unit`), per thread:
 /// a target can see every wipe and every access (`take_wipes`,
 /// `take_touched`) and put bytes in the process's memory (`poke`).
 #[path = "../../unit/src/machine.rs"]

@@ -22,9 +22,8 @@
 #   RESULTS=DIR         where the logs and the summary go, default ./results
 #   TIMEOUT=SECONDS     per test, default 600
 #
-# Each test is the core with one stage image (stage/TEST.img, the same file
-# a bare Pi 5 boots, loaded at 0x4600_0000), checked by check.sh as on the
-# Pi, without the lines only a Pi prints. Exit status 0 if every test passed.
+# Each test is the core with one stage image (stage/TEST.img, loaded at
+# 0x4600_0000), checked by check.sh. Exit status 0 if every test passed.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
@@ -55,7 +54,7 @@ kernel="$here/core"
 fw=()
 if [[ $boot == uefi ]]; then
   kernel="$here/uefi/core-uefi.efi"
-  [[ -f $kernel ]] || { echo "run.sh: no uefi/core-uefi.efi in this build (UEFI boot is in it from the first nightly after it reached main)"; exit 2; }
+  [[ -f $kernel ]] || { echo "run.sh: no uefi/core-uefi.efi in this build"; exit 2; }
   efi="${QEMU_EFI_FD:-}"
   if [[ -z $efi ]]; then
     for f in /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/edk2/aarch64/QEMU_EFI.fd; do
@@ -77,11 +76,11 @@ echo "run.sh: $boot boot, $accel, $smp vCPU(s), $mem0 (resources: ${VM_MEM:-8G})
 fail=0
 for t in "${tests[@]}"; do
   stage="$here/stage/$t.img"
-  [[ -f $stage ]] || { echo "run.sh: no test $t (threads, hello, shootdown, all)"; exit 2; }
+  [[ -f $stage ]] || { echo "run.sh: no test $t (threads, hello, shootdown, resources, all)"; exit 2; }
   log="$results/$boot-$t.log"
   # resources: the most RAM, and a network card and an NVMe disk each
   # behind a PCIe root port, as on a Graviton metal instance: the core
-  # lists what it found (pi5/check.sh resources).
+  # lists what it found (check.sh resources).
   mem=$mem0
   devs=()
   m=virt,highmem-ecam=off,gic-version=$gic
@@ -104,7 +103,7 @@ for t in "${tests[@]}"; do
   secs=$(( $(date +%s) - start ))
   [[ $rc == 124 ]] && echo "run.sh: $t timed out after ${TIMEOUT:-600} s" >> "$log"
   verdict=pass
-  CHECK_BOARD=vm "$here/check.sh" "$t" "$log" > "$results/$boot-$t.check" 2>&1 || verdict=FAIL
+  "$here/check.sh" "$t" "$log" > "$results/$boot-$t.check" 2>&1 || verdict=FAIL
   if [[ $boot == uefi ]]; then
     if grep -aq '^ok    firmware: ACPI tables (booted through UEFI)' "$log"; then
       echo "ok    the core found the machine in the ACPI tables the EFI loader copied" >> "$results/$boot-$t.check"

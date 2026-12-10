@@ -5,8 +5,8 @@
 #   C panics after 2.5 s each run: never a quick crash, never waits.
 # Each run prints when it started (ms since boot); the gaps are checked.
 # Then the restart limit: D panics at once with restarts=2, so it runs
-# three times and its third panic ends the run, exit code 3, as a Pi 5
-# shootdown run ends (pi5/build.sh).
+# three times and its third panic ends the run, exit code 3, as the
+# nightly shootdown run ends (images/stage.sh).
 #
 # On one core this is also the check that B does not take the others' turns.
 # The core restarts B with interrupts masked (the wipe of its memory takes

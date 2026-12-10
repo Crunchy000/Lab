@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Check a bare Raspberry Pi 5 run's console log (captured from the debug
-# UART) the way the QEMU scripts check theirs.
+# Check the console log of a run of one of the nightly tests in a VM
+# (images/run.sh), the way the QEMU scripts check theirs.
 #
-#   pi5/check.sh TEST LOG       TEST: threads, hello, shootdown, resources
-#
-# CHECK_BOARD=vm checks a log from the same programs in a VM instead
-# (images/run.sh): the lines only a Pi 5 prints are not asked for.
+#   images/check.sh TEST LOG    TEST: threads, hello, shootdown, resources
 #
 # Prints one line per check and exits non-zero if any failed.
 set -uo pipefail
@@ -18,20 +15,10 @@ need() { # pattern, what
 never() { # pattern, what
   if grep -aqE "$1" "$log"; then echo "FAIL  $2: $(grep -aE "$1" "$log" | head -1)"; fail=1; else ok "$2"; fi
 }
-if [[ ${CHECK_BOARD:-pi5} == pi5 ]]; then
-  need '^ok    machine: Raspberry Pi 5' "the Pi 5 build booted"
-  need '^ok    level: EL2 with VHE' "the firmware entered it at EL2, and it kept EL2 with VHE"
-  need '^ok    clock: generic timer at 54 MHz' "the generic timer runs at the Pi's 54 MHz"
-  need '^ok    MMU on' "the MMU is on with the core's verified tables"
-  need '^ok    interrupts: GICv2' "the GIC-400 is up"
-  need '^ok    smp: 4 core\(s\)' "PSCI CPU_ON started all four Cortex-A76 cores"
-else
-  # CHECK_BOARD=vm: the same programs in a VM (the nightly KVM/QEMU
-  # bundle's run.sh), on whatever GIC and number of vCPUs it was given.
-  need '^ok    MMU on' "the MMU is on with the core's verified tables"
-  need '^ok    interrupts: GICv' "the GIC is up"
-  need '^ok    smp: [0-9]+ core\(s\)' "PSCI CPU_ON started the vCPUs"
-fi
+# On whatever GIC and number of vCPUs the VM was given.
+need '^ok    MMU on' "the MMU is on with the core's verified tables"
+need '^ok    interrupts: GICv' "the GIC is up"
+need '^ok    smp: [0-9]+ core\(s\)' "PSCI CPU_ON started the vCPUs"
 never '^FAIL ' "no FAIL line"
 case "$test" in
   threads)
@@ -64,14 +51,8 @@ case "$test" in
     done
     need '^res-probe P0: cpu 4 threads did 4x the work' "four threads timed against one"
     need '^ok    resources: PCI [0-9]+ device' "the PCI devices are listed"
-    if [[ ${CHECK_BOARD:-pi5} == vm ]]; then
-      need '^ok    volumes: .*NVMe disk' "the NVMe disk behind the root port holds the first process's volume"
-      need '^res-probe P0: disk 1 MiB written and synced to the volume in .* read back intact' "the first process wrote 1 MiB to its volume, synced it and read it back"
-    fi
-    if [[ ${CHECK_BOARD:-pi5} == pi5 ]]; then
-      need "^ok    memory: process [0-9]+'s units are at 0x[0-9a-f]+\.\.0x1[0-9a-f]{8}, above 4 GiB" "processes ran from RAM above 4 GiB"
-      need '^ok    pci: pcie2 \(RP1\): root port 14e4:2712, link up Gen2 x4; bus 01 behind it: 01:00.0 1de4:0001' "RP1 is reached behind pcie2's root port, its link up at Gen2 x4"
-    fi
+    need '^ok    volumes: .*NVMe disk' "the NVMe disk behind the root port holds the first process's volume"
+    need '^res-probe P0: disk 1 MiB written and synced to the volume in .* read back intact' "the first process wrote 1 MiB to its volume, synced it and read it back"
     python3 - "$log" <<'PY' || true
 import re, sys
 log = open(sys.argv[1], errors="replace").read()
@@ -85,8 +66,8 @@ PY
   *) echo "unknown test $test"; exit 2 ;;
 esac
 if [[ $test == shootdown ]]; then
-  need '^=== exit 3' "the core finished with status 3 (the reader's fault, restarts=0), then reset the board"
+  need '^=== exit 3' "the core finished with status 3 (the reader's fault, restarts=0)"
 else
-  need '^=== exit 0' "the core finished with status 0, then reset the board"
+  need '^=== exit 0' "the core finished with status 0"
 fi
 exit $fail

@@ -1,6 +1,6 @@
 // The core's ELF, built into the loader: CORE_ELF, or the guest's release
 // build. The programs it runs, optionally: STAGE_IMG (a stage image,
-// pi5/mkstage.py), else none. BOOT_LIMIT: the most boots (default 0, no
+// images/mkstage.py), else none. BOOT_LIMIT: the most boots (default 0, no
 // limit).
 fn main() {
     let elf = std::env::var("CORE_ELF").unwrap_or_else(|_| "../guest/target/aarch64-unknown-none/release/core".into());

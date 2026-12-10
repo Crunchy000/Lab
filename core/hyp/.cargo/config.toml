@@ -1,4 +1,0 @@
-# softfloat: the hypervisor's own code never touches the FP/SIMD registers,
-# which hold the guest's state and are not saved on a trap.
-[build]
-target = "aarch64-unknown-none-softfloat"

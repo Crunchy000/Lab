@@ -1,8 +1,8 @@
 //! Boots the core from UEFI firmware (AWS Graviton; QEMU with edk2), as an
 //! EFI application. The core itself expects what QEMU's direct boot gives
 //! it: its image at its link address, a description of the machine at the
-//! start of RAM (0x4000_0000), the MMU and caches off, at EL2 or EL1. This
-//! gives it that:
+//! start of RAM (0x4000_0000), the MMU and caches off, at EL1. This gives
+//! it that:
 //!
 //! 1. checks that nothing in the core's memory, 0x4000_0000..0x4c00_0000
 //!    (its image, DMA, heap and the app window), is the firmware's after
@@ -15,8 +15,11 @@
 //! 3. copies the core's ELF segments to where they are linked;
 //! 4. leaves boot services (ExitBootServices), cleans the data caches over
 //!    the core's memory to the point of coherency, turns the MMU and
-//!    caches off and jumps to the core's entry, at the exception level the
-//!    firmware ran at.
+//!    caches off and jumps to the core's entry, at EL1.
+//!
+//! The core runs at EL1 only, as a guest (KVM, an AWS instance, QEMU). On
+//! firmware that runs at EL2 (bare metal, or QEMU with virtualization=on)
+//! the loader says so and powers the machine off.
 //!
 //! The firmware's other secondary cores stay off until the core starts
 //! them with PSCI, as on a direct boot. Everything is checked before boot
@@ -28,7 +31,7 @@
 //! Built for a disk image (`images/graviton.sh`), it also carries:
 //!
 //! * the programs the core runs, as a stage image (`STAGE_IMG` at build,
-//!   `pi5/mkstage.py`), which QEMU's loader devices put at 0x4600_0000 in
+//!   `images/mkstage.py`), which QEMU's loader devices put at 0x4600_0000 in
 //!   the tests: it is copied there once boot services have ended, over
 //!   zeros, since firmware memory there is only free from then on;
 //! * a limit on boots (`BOOT_LIMIT`): a count kept in a UEFI variable, so
@@ -488,6 +491,11 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
     let u = Uefi { st: unsafe { &*st } };
     unsafe { RUNTIME = u.st.runtime };
     u.print("core-uefi: the lab core's EFI loader");
+    let el: u64;
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+    if el >> 2 & 3 != 1 {
+        return u.fail("the firmware runs at EL2; the core runs at EL1 only, as a guest");
+    }
     if !u.count_boot() {
         u.print("core-uefi: this machine has booted the core more times than BOOT_LIMIT: it keeps resetting, so not again");
         u.power_off();
@@ -570,7 +578,8 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
 
 /// Clean the data caches over the core's memory to the point of coherency
 /// (and over the stage image, the source of a copy below), turn the MMU
-/// and caches off at this exception level, and jump to the core's entry.
+/// and caches off (at EL1: `efi_main` refuses any other level), and jump
+/// to the core's entry.
 /// Only registers from here: once the MMU is off, memory is Device memory
 /// and the stack the firmware's. With a stage image, first zero the
 /// staging area and copy the image in, 8 bytes at a time with the MMU off:
@@ -598,22 +607,13 @@ unsafe fn start(entry: u64, stage: &[u8]) -> ! {
         "add x5, x5, x4",
         "b 4b",
         "5: dsb sy",
-        // SCTLR at the current level: M (0), C (2), I (12) off.
-        "mrs x4, CurrentEL",
-        "cmp x4, #(2 << 2)",
-        "b.eq 2f",
+        // SCTLR_EL1: M (0), C (2), I (12) off.
         "mrs x4, sctlr_el1",
         "bic x4, x4, #1",
         "bic x4, x4, #(1 << 2)",
         "bic x4, x4, #(1 << 12)",
         "msr sctlr_el1, x4",
-        "b 3f",
-        "2: mrs x4, sctlr_el2",
-        "bic x4, x4, #1",
-        "bic x4, x4, #(1 << 2)",
-        "bic x4, x4, #(1 << 12)",
-        "msr sctlr_el2, x4",
-        "3: isb",
+        "isb",
         "ic iallu",
         "tlbi vmalle1",
         "dsb sy",

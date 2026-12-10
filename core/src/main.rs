@@ -20,8 +20,6 @@ pub mod envelope;
 pub mod hw;
 pub mod ip;
 pub mod mmu;
-pub mod stage2;
-pub mod vdev;
 pub mod net;
 pub mod nvme;
 pub mod ena;
@@ -39,7 +37,6 @@ pub mod uring;
 pub mod chunks;
 pub mod netd_msg;
 pub mod rng;
-pub mod ramlog;
 pub mod scenario;
 pub mod sys;
 pub mod udp;
@@ -54,8 +51,8 @@ pub fn zero_phys(_pa: u64, _len: u64) -> bool {
     false
 }
 
-/// App memory (`sys.rs`) and a VM's RAM (`vdev.rs`): only the guest has
-/// them, and this binary runs no process and no VM.
+/// App memory (`sys.rs`): only the guest has it, and this binary runs no
+/// process.
 pub mod machine {
     use alloc::vec::Vec;
 

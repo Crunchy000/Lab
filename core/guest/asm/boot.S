@@ -1,13 +1,12 @@
 // Part of the aarch64 boot path; see arch/aarch64.rs.
 //
-// Its own section, which the linker script puts first: on a Pi 5 the first
-// byte of kernel8.img is where the firmware jumps.
+// Its own section, which the linker script puts first.
     .section .text.boot.start, "ax"
     .global _start
 _start:
     // QEMU starts every vCPU here; park all but CPU 0. The core number is
     // MPIDR's Aff1 where MPIDR.MT says the cores are threads of one cluster
-    // numbered by Aff1 (the Pi 5's Cortex-A76: 0x8100_0n00), else Aff1 * 16
+    // numbered by Aff1 (a Cortex-A76: 0x8100_0n00), else Aff1 * 16
     // + Aff0 (QEMU's GICv3 clusters of 16; Aff0 alone where Aff1 is 0).
     mrs     x1, mpidr_el1
     ubfx    x2, x1, #8, #8
@@ -16,16 +15,12 @@ _start:
     add     x3, x1, x2, lsl #4
     csel    x1, x2, x3, ne
     cbnz    x1, 2f
-.if PI5
-    // A Pi 5's firmware loads kernel8.img wherever it likes and leaves the
-    // device tree where it likes: move both to where the core is linked
-    // (asm/pi5.S). Returns into the moved copy, with nothing else written.
-    bl      pi5_relocate
-    // The firmware loads stage.img (the programs) below 1 GiB: copy it up
-    // to where QEMU's loaders put the same bytes (asm/pi5.S).
-    bl      pi5_stage
-.endif
-    bl      el2_setup            // EL2: stay there with VHE, or drop to EL1 (asm/el2.S)
+    // The core runs at EL1, as a guest under KVM or QEMU. Started at any
+    // other level (EL2: QEMU with virtualization=on, or bare metal) it
+    // stops here, before it writes anything.
+    mrs     x1, CurrentEL
+    cmp     x1, #(1 << 2)
+    b.ne    2f
     // This core's number for `arch::core_id`. QEMU's emulation resets
     // TPIDR_EL1 to 0, KVM to a poison value: set it before any Rust runs.
     msr     tpidr_el1, xzr
@@ -66,11 +61,11 @@ _start:
 // writes them.
 //
 //   level 1: [0] 0..1 GiB    Device-nGnRnE, EL1 only, never executable (mmu::DEV_BLOCK):
-//                            physical 0..1 GiB on QEMU, 0x10_4000_0000.. on a Pi 5 (mmu::DEV_PA)
+//                            physical 0..1 GiB (mmu::DEV_PA)
 //            [1] 1..2 GiB    -> BOOT_L2
 //            [2]             invalid
 //            [3] 3..4 GiB    the second device gigabyte (mmu::DEV2_BLOCK), like [0]: physical
-//                            3..4 GiB (the top of Graviton's PCI window), 0x10_0000_0000.. on a Pi 5
+//                            3..4 GiB (the top of Graviton's PCI window)
 //   level 2: [j], j < 64     0x4000_0000 + j * 2 MiB, normal write-back, inner
 //                            shareable, EL1 read/write and execute (mmu::CORE_FLAGS):
 //                            the core region 0x4000_0000..0x4800_0000
@@ -83,10 +78,10 @@ _start:
     .balign 4096
     .global BOOT_L1
 BOOT_L1:
-    .quad   0x0060000000000401 + DEV_PA
+    .quad   0x0060000000000401
     .quad   BOOT_L2 + 3
     .quad   0
-    .quad   DEV2_BLOCK
+    .quad   0x00600000c0000401
     .fill   508, 8, 0
     .balign 4096
     .global BOOT_L2
