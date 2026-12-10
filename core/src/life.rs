@@ -9,9 +9,7 @@
 //!    │  ▲            │ quiet: restart now                                  │
 //!    │  │            ▼                                                     ▼
 //!    │  └──────── Reloading (memory being wiped, heap waited for) ◄────────┘
-//!    │  started       │  ▲   started (lambda)
-//!    │                ▼  │ quiet: served its connection
-//!    │               Held (a lambda waiting for a connection) ── go ──► Running
+//!    │  started
 //!    └─ quiet: exited ──► Done
 //! ```
 //!
@@ -38,7 +36,7 @@
 //!
 //! Trusted (`guest/core.rs`): that the core asks `may_load` before it wipes
 //! or loads a container's memory, and starts its first thread only after
-//! `started` or `go`.
+//! `started`.
 
 #![allow(unused_imports)]
 
@@ -70,8 +68,6 @@ pub enum Phase {
     /// Quiet, to be loaded again: its memory is being wiped (since this
     /// time, once the wipe has started) or its heap waited for.
     Reloading(Option<u64>),
-    /// A lambda task, loaded, waiting for its next connection.
-    Held,
     /// Exited normally, or could not be started again.
     Done,
 }
@@ -201,16 +197,15 @@ impl Life {
         self.no_backoff
     }
 
-    /// A container at boot: a lambda waits for its first connection; any
-    /// other is started by boot.
-    pub fn new(lambda: bool, max_restarts: Option<u64>, no_backoff: bool) -> (l: Life)
+    /// A container at boot, started by boot.
+    pub fn new(max_restarts: Option<u64>, no_backoff: bool) -> (l: Life)
         ensures
             l.wf(),
-            l.phase_spec() == (if lambda { Phase::Held } else { Phase::Running }),
+            l.phase_spec() == Phase::Running,
             l.restarts_spec() == 0,
     {
         Life {
-            phase: if lambda { Phase::Held } else { Phase::Running },
+            phase: Phase::Running,
             restarts: 0,
             max_restarts,
             no_backoff,
@@ -260,10 +255,10 @@ impl Life {
     /// Waiting for the core's lifecycle work: to be reloaded, its backoff
     /// to end, or a connection.
     pub fn waits(&self) -> bool {
-        matches!(self.phase, Phase::Reloading(_) | Phase::Backoff(_) | Phase::Held)
+        matches!(self.phase, Phase::Reloading(_) | Phase::Backoff(_))
     }
 
-    /// Its first thread starts (at boot, after `started`, or after `go`):
+    /// Its first thread starts (at boot, or after `started`):
     /// the run is timed from here.
     pub fn begin_run(&mut self, now: u64)
         requires old(self).wf(),
@@ -386,9 +381,8 @@ impl Life {
         false
     }
 
-    /// Its last thread is off after a normal exit. A lambda goes back to be
-    /// reloaded for its next connection; anything else is done.
-    pub fn exited(&mut self, t: &ThreadTable, k: u8, lambda: bool) -> (r: bool)
+    /// Its last thread is off after a normal exit: it is done.
+    pub fn exited(&mut self, t: &ThreadTable, k: u8) -> (r: bool)
         requires
             old(self).wf(),
             t.wf(),
@@ -396,7 +390,7 @@ impl Life {
             final(self).wf(),
             final(self).restarts_spec() == old(self).restarts_spec(),
             r == (quiet(*t, k) && (old(self).phase_spec() is Running || old(self).phase_spec() is Ending)),
-            r ==> final(self).phase_spec() == (if lambda { Phase::Reloading(None) } else { Phase::Done }),
+            r ==> final(self).phase_spec() == Phase::Done,
             !r ==> *final(self) == *old(self),
     {
         if !(matches!(self.phase, Phase::Running) || matches!(self.phase, Phase::Ending)) {
@@ -405,7 +399,7 @@ impl Life {
         if !t.quiet(k) {
             return false;
         }
-        self.phase = if lambda { Phase::Reloading(None) } else { Phase::Done };
+        self.phase = Phase::Done;
         true
     }
 
@@ -482,35 +476,18 @@ impl Life {
         }
     }
 
-    /// Loaded again: a lambda waits for a connection, anything else runs.
-    /// False (nothing changed) if it was not being reloaded.
-    pub fn started(&mut self, lambda: bool) -> (r: bool)
+    /// Loaded again: it runs. False (nothing changed) if it was not being
+    /// reloaded.
+    pub fn started(&mut self) -> (r: bool)
         requires old(self).wf(),
         ensures
             final(self).wf(),
             final(self).restarts_spec() == old(self).restarts_spec(),
             r == (old(self).phase_spec() is Reloading),
-            r ==> final(self).phase_spec() == (if lambda { Phase::Held } else { Phase::Running }),
+            r ==> final(self).phase_spec() == Phase::Running,
             !r ==> *final(self) == *old(self),
     {
         if matches!(self.phase, Phase::Reloading(_)) {
-            self.phase = if lambda { Phase::Held } else { Phase::Running };
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A lambda copy got its connection: it runs.
-    pub fn go(&mut self) -> (r: bool)
-        requires old(self).wf(),
-        ensures
-            final(self).wf(),
-            r == (old(self).phase_spec() is Held),
-            r ==> final(self).phase_spec() is Running,
-            !r ==> *final(self) == *old(self),
-    {
-        if matches!(self.phase, Phase::Held) {
             self.phase = Phase::Running;
             true
         } else {

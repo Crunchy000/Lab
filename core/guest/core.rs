@@ -2765,7 +2765,7 @@ impl Core {
                 let Some(p) = self.procs.get_mut(k) else { return };
                 // Verified: only with no thread of it left. (A lambda copy is
                 // a long-running process like any other: done when it exits.)
-                let quiet = LOCAL.mine().is_some_and(|s| p.life.exited(&s.threads, k as u8, false));
+                let quiet = LOCAL.mine().is_some_and(|s| p.life.exited(&s.threads, k as u8));
                 if !quiet {
                     println!("FAIL  core: {tag} exited with threads left; not finished");
                     return;
@@ -3088,7 +3088,7 @@ impl Core {
             release_chunks(k);
             return;
         }
-        p.life.started(false);
+        p.life.started();
         if p.own_tcp {
             // What waited for its last run goes; it takes its group's
             // connections again once it listens.
@@ -3255,7 +3255,6 @@ impl Core {
             life::Phase::Reloading(_) => 2,
             life::Phase::Done if p.last_fault.is_empty() => 3,
             life::Phase::Done => 5,
-            life::Phase::Held => 4,
             life::Phase::Running | life::Phase::Ending => 0,
         };
         let up = if state == 0 && p.life.run_start() != 0 { now.saturating_sub(p.life.run_start()) } else { 0 };
@@ -3875,7 +3874,6 @@ extern "C" fn guest_main() -> ! {
             load_pending: None,
             ending: None,
             life: life::Life::new(
-                false, // a lambda copy runs from the start, as any process
                 max_restarts(k),
                 cfg!(feature = "fuzz") || cmd_word(k, "backoff=").as_deref() == Some("off"),
             ),
