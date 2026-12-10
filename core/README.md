@@ -794,7 +794,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   it needs it and holds it to its end (`Big`; `PERCORE.md`, stage 3, takes
   the rest apart). A TCP server's
   next message, when one is waiting, comes without it: its inbox is a
-  ring its own core reads with no lock (`netstack::Inbox`), and the frames
+  ring its own core reads with no lock (`netstack::Inbox`; any core fills
+  it, also with no lock: a network call looks at the card before it takes
+  the lock and hands each TCP segment straight to its server), and the frames
   it sends go to the card without it: the card is driven by one core at a
   time, and a core that finds it busy leaves its frame in its own ring for
   the core that has it (`guest/card.rs`); the frame is checked by the

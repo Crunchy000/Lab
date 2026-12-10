@@ -78,42 +78,45 @@ const FRAG_TIMEOUT_US: u64 = 30_000_000;
 struct Netd {
     proc: u8,
     overflow: VecDeque<Vec<u8>>,
-    /// Frames put in, ever (`Inbox::taken_frames` counts those taken out).
-    frames_in: usize,
 }
 
 /// Slots in a `netd`'s ring (a power of two).
 const RING: usize = 256;
 
-/// A `netd`'s inbox: a single-producer, single-consumer ring.
+/// A `netd`'s inbox: a bounded ring with many producers and one consumer
+/// (the design of Dmitry Vyukov's bounded queue, each slot with a
+/// sequence number).
 ///
-/// * The producer is whoever holds `BKL` and the `netd`'s `Netd` (`&mut`):
-///   a core taking frames from the card, an app's socket call. The lock
-///   orders one producer after the next, so to the ring there is one.
+/// * The producers are any core, with or without `BKL`: a core that took
+///   frames from the card (`poll_card`, with no lock), an app's socket call
+///   and the stack's own messages (under `BKL`, which keeps those in order
+///   through the overflow, `Netd`).
 /// * The consumer is the `netd` itself, asking for its next message
 ///   (`0x1000`). The process is pinned to its core and a core runs one
-///   call at a time, so it too is one: with no lock when a message is
-///   waiting (`netd_take`), under `BKL` when it goes on to poll the card
-///   (`netd_recv`). `netd_start`, which empties it, runs on the same core
-///   with no thread of the process running (a restart happens where its
-///   last thread ended; at boot, no core runs threads yet).
-/// * `head` is written only by the consumer and `tail` only by the
-///   producer, on lines of their own. A slot between `head` and `tail` is
-///   the consumer's; the rest are the producer's. The producer writes a
-///   slot and then publishes it by a release store of `tail`; the consumer
-///   takes it out and then hands the slot back by a release store of
-///   `head`. Each loads the other's index with acquire before touching a
-///   slot. This is the design of the verified ring in
-///   `verus-multicore/src/spsc.rs`, without its batching; the proof here
-///   is still to do (PERCORE.md, stage 7).
+///   call at a time, so it is one: with no lock when a message is waiting
+///   (`netd_take`), under `BKL` when it goes on (`netd_recv`). `netd_start`,
+///   which empties it, runs on the same core with no thread of the process
+///   running (a restart happens where its last thread ended; at boot, no
+///   core runs threads yet).
+/// * A producer claims position `p` by a compare-and-swap of `tail` from
+///   `p` to `p + 1`, but only once slot `p % RING` says it is free for that
+///   lap (its sequence is `p`); it writes the slot and then publishes it by
+///   a release store of the sequence `p + 1`. The consumer at `head` takes
+///   a slot only when it says `head + 1` (acquire), and hands it back for
+///   the next lap by a release store of `head + RING`. So a slot is written
+///   by the one producer that claimed it and read by the consumer only
+///   after it was published. Sequences are kept less the slot's index, so
+///   the ring starts all zeros. Tested, not proven (PERCORE.md, stage 7).
 pub struct Inbox {
     head: Padded<AtomicUsize>,
     tail: Padded<AtomicUsize>,
-    /// Frames taken out, ever (the consumer's).
+    /// Frames put in, ever (by the producers), and taken out (the consumer).
+    frames_in: AtomicUsize,
     taken_frames: AtomicUsize,
     /// When the `netd`'s wait for a message ends (`u64::MAX`: not waiting).
     /// The consumer's, read under `BKL` on the same core.
     wait: AtomicU64,
+    seq: [AtomicUsize; RING],
     slots: [UnsafeCell<Option<Vec<u8>>>; RING],
 }
 
@@ -125,10 +128,45 @@ impl Inbox {
         Inbox {
             head: Padded(AtomicUsize::new(0)),
             tail: Padded(AtomicUsize::new(0)),
+            frames_in: AtomicUsize::new(0),
             taken_frames: AtomicUsize::new(0),
             wait: AtomicU64::new(u64::MAX),
+            seq: [const { AtomicUsize::new(0) }; RING],
             slots: [const { UnsafeCell::new(None) }; RING],
         }
+    }
+
+    /// Any producer adds a message, if there is room.
+    fn push(&self, m: Vec<u8>) -> Result<(), Vec<u8>> {
+        let frame = m.first() == Some(&2);
+        loop {
+            let p = self.tail.load(Ordering::Relaxed);
+            let i = p % RING;
+            let (Some(sq), Some(c)) = (self.seq.get(i), self.slots.get(i)) else { return Err(m) };
+            let lap = p.wrapping_sub(i);
+            let d = sq.load(Ordering::Acquire).wrapping_sub(lap) as isize;
+            if d == 0 {
+                if self.tail.compare_exchange_weak(p, p.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    // Safety: position p is ours alone (the swap), and the
+                    // consumer is done with the slot (its sequence says so).
+                    unsafe { *c.get() = Some(m) };
+                    sq.store(lap.wrapping_add(1), Ordering::Release);
+                    if frame {
+                        self.frames_in.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+            } else if d < 0 {
+                return Err(m); // full: the slot is a lap behind
+            }
+            // Another producer took p: look again.
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Frames put in and not yet taken out.
+    fn frames(&self) -> usize {
+        self.frames_in.load(Ordering::Relaxed).wrapping_sub(self.taken_frames.load(Ordering::Relaxed))
     }
 
     /// The consumer takes the next message, if one is published.
@@ -137,13 +175,17 @@ impl Inbox {
     /// Only the consumer (see `Inbox`), never two at once.
     unsafe fn pop(&self) -> Option<Vec<u8>> {
         let h = self.head.load(Ordering::Relaxed);
-        if h == self.tail.load(Ordering::Acquire) {
+        let i = h % RING;
+        let (sq, c) = (self.seq.get(i)?, self.slots.get(i)?);
+        let lap = h.wrapping_sub(i);
+        if sq.load(Ordering::Acquire) != lap.wrapping_add(1) {
             return None;
         }
-        let m = self.slots.get(h % RING).and_then(|c| (*c.get()).take());
-        self.head.store(h.wrapping_add(1), Ordering::Release);
+        let m = (*c.get()).take();
+        sq.store(lap.wrapping_add(RING), Ordering::Release);
+        self.head.store(h.wrapping_add(1), Ordering::Relaxed);
         if m.as_ref().is_some_and(|m| m.first() == Some(&2)) {
-            self.taken_frames.store(self.taken_frames.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+            self.taken_frames.fetch_add(1, Ordering::Relaxed);
         }
         self.wait.store(u64::MAX, Ordering::Relaxed);
         m
@@ -190,6 +232,105 @@ const FREE: u8 = 0xff;
 /// when a server starts (`sync_serves`).
 static SERVES: [AtomicU32; MAX_PROCS] = [const { AtomicU32::new(0) }; MAX_PROCS];
 
+/// Which TCP server's inbox gets the frames for each process's ports: the
+/// verified `NetdMap::serving` (`FREE`: none). Written under `BKL` when a
+/// server starts (`sync_serves`).
+static ROUTE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(FREE) }; MAX_PROCS];
+
+/// What each core took from the card with no lock and could not hand on
+/// itself (ARP, UDP, ICMP, fragments: they need the stack), for its next
+/// `poll` under `BKL`; and whether it just looked at the card, so that poll
+/// need not look again.
+struct Stash {
+    frames: UnsafeCell<Vec<Vec<u8>>>,
+    fresh: AtomicBool,
+}
+// Safety: each core touches only its own (`stash`), one thing at a time.
+unsafe impl Sync for Stash {}
+static STASH: [Padded<Stash>; crate::arch::MAX_CORES] =
+    [const { Padded(Stash { frames: UnsafeCell::new(Vec::new()), fresh: AtomicBool::new(false) }) }; crate::arch::MAX_CORES];
+
+/// Is there anything in this core's stash (for `poll`, under `BKL`)?
+pub fn stashed() -> bool {
+    // Safety: this core's own (`stash_take`).
+    STASH.get(arch::core_id()).is_some_and(|st| unsafe { !(*st.0.frames.get()).is_empty() })
+}
+
+/// This core's stash, to take what is in it.
+fn stash_take() -> Vec<Vec<u8>> {
+    match STASH.get(arch::core_id()) {
+        // Safety: this core's own, and a core runs one thing at a time
+        // (no interrupt handler takes frames).
+        Some(st) => unsafe { core::mem::take(&mut *st.0.frames.get()) },
+        None => Vec::new(),
+    }
+}
+
+/// Did this core just look at the card (`poll_card`)?
+pub fn fresh() -> bool {
+    STASH.get(arch::core_id()).is_some_and(|st| st.0.fresh.load(Ordering::Relaxed))
+}
+
+/// This call looked at the card before the lock (`Big::net_polled`): its
+/// polls under the lock need not look again.
+pub fn mark_fresh() {
+    if let Some(st) = STASH.get(arch::core_id()) {
+        st.0.fresh.store(true, Ordering::Relaxed);
+    }
+}
+
+/// This core's last look at the card is no longer fresh: its next `poll`
+/// looks again.
+pub fn stale() {
+    if let Some(st) = STASH.get(arch::core_id()) {
+        st.0.fresh.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Frames for a TCP server dropped because its inbox was full.
+pub static INBOX_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Take what the card has, with no lock, if no other core has it now (it
+/// is then sending, and the next look takes these), and hand each TCP
+/// segment to its server's inbox: the port's holder from the copy of the
+/// port table, the server from the copy of the verified routing
+/// (`netown::tcp_route`), in the order they came (still holding the card).
+/// What needs the stack waits in this core's stash for its next `poll`
+/// under `BKL`. True if a frame went to a server (progress for whoever
+/// waits for one) or waits in the stash.
+pub fn poll_card() -> bool {
+    // What it allocates (frames, messages) outlives the call: the core's
+    // own arena, not the container's whose call this may be.
+    crate::rt::as_core(poll_card_now)
+}
+
+fn poll_card_now() -> bool {
+    let Some(st) = STASH.get(arch::core_id()) else { return false };
+    card::with(|d| {
+        let mut moved = false;
+        for _ in 0..64 {
+            let Some(f) = d.recv_frame() else { break };
+            moved = true;
+            match ip::parse_tcp_route(&f, OUR_IP) {
+                Some(t) => {
+                    let o = PORT_OWNER.get(t.dst_port as usize).map_or(FREE, |x| x.load(Ordering::Acquire));
+                    let nd = ROUTE.get(o as usize).map_or(FREE, |x| x.load(Ordering::Acquire));
+                    if let Some(ib) = INBOXES.get(nd as usize) {
+                        // Full: dropped, as a flood is (TCP sends it again).
+                        if ib.frames() >= INBOX_FRAMES || ib.push(frame_msg(&f)).is_err() {
+                            INBOX_DROPS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // Safety: this core's own (above).
+                None => unsafe { (*st.0.frames.get()).push(f) },
+            }
+        }
+        moved
+    })
+    .unwrap_or(false)
+}
+
 /// In `SERVES`: the server has started (`netd_start`); the other bits are
 /// the processes it serves.
 const STARTED: u32 = 1 << 31;
@@ -226,31 +367,19 @@ pub fn netd_wait(proc: u8) -> u64 {
 
 impl Netd {
     fn new(proc: u8) -> Netd {
-        Netd { proc, overflow: VecDeque::new(), frames_in: 0 }
+        Netd { proc, overflow: VecDeque::new() }
     }
 
     fn inbox(&self) -> Option<&'static Inbox> {
         INBOXES.get(self.proc as usize)
     }
 
-    /// Frames put in and not yet taken out.
-    fn frames(&self) -> usize {
-        let out = self.inbox().map_or(0, |ib| ib.taken_frames.load(Ordering::Acquire));
-        self.frames_in.wrapping_sub(out)
-    }
-
     /// Put one message into the ring, if it has room.
     fn put(&mut self, m: Vec<u8>) -> Result<(), Vec<u8>> {
-        let Some(ib) = self.inbox() else { return Err(m) };
-        let t = ib.tail.load(Ordering::Relaxed);
-        if t.wrapping_sub(ib.head.load(Ordering::Acquire)) >= RING {
-            return Err(m);
+        match self.inbox() {
+            Some(ib) => ib.push(m),
+            None => Err(m),
         }
-        let Some(c) = ib.slots.get(t % RING) else { return Err(m) };
-        // Safety: the slot is not between head and tail, so it is the producer's.
-        unsafe { *c.get() = Some(m) };
-        ib.tail.store(t.wrapping_add(1), Ordering::Release);
-        Ok(())
     }
 
     /// Move what waits in the overflow into the ring, in order, while it fits.
@@ -394,16 +523,13 @@ impl NetStack {
         let mut busy = false;
         // What the card has, if no other core has it now (it is then
         // sending, and the next poll takes these).
-        let frames = card::with(|d| {
-            let mut v = Vec::new();
-            for _ in 0..64 {
-                let Some(f) = d.recv_frame() else { break };
-                v.push(f);
-            }
-            v
-        })
-        .unwrap_or_default();
-        for frame in frames {
+        // Look at the card (TCP goes straight to the servers), unless this
+        // call looked with no lock on its way here (`Big::net_polled`: the
+        // look is fresh until the call ends).
+        if !fresh() {
+            busy |= poll_card();
+        }
+        for frame in stash_take() {
             busy = true;
             if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
                 // Who has our address? We do (verified parse and reply). Replies go to the TCP servers.
@@ -466,6 +592,11 @@ impl NetStack {
         busy
     }
 
+    /// The card was looked at before the lock and that moved something.
+    pub fn mark_moved(&mut self) {
+        self.moved = true;
+    }
+
     /// Did a `poll` move anything since this was last asked? A system call
     /// polls on its way in, whatever it then returns: a frame it handed to a
     /// TCP server, or a datagram it queued for another process, is work for
@@ -517,14 +648,10 @@ impl NetStack {
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
         let Some(nd) = self.netds.get_mut(i) else { return };
-        if nd.frames() >= INBOX_FRAMES {
+        if nd.inbox().is_some_and(|ib| ib.frames() >= INBOX_FRAMES) {
             return; // a flood: dropped
         }
-        let mut m = Vec::with_capacity(frame.len().saturating_add(1));
-        m.push(2);
-        m.extend_from_slice(&frame);
-        nd.push(m);
-        nd.frames_in = nd.frames_in.wrapping_add(1);
+        nd.push(frame_msg(&frame));
     }
 
     // --------------------------------------------------------------- netd --
@@ -693,6 +820,12 @@ impl NetStack {
             }
             if let Some(x) = SERVES.get(nd.proc as usize) {
                 x.store(mask, Ordering::Release);
+            }
+        }
+        for o in 0..MAX_PROCS {
+            let to = self.netds.serving(o as u8).and_then(|i| self.netds.get(i)).map_or(FREE, |nd| nd.proc);
+            if let Some(x) = ROUTE.get(o) {
+                x.store(to, Ordering::Release);
             }
         }
     }
@@ -1302,6 +1435,14 @@ impl State {
             _ => return None,
         })
     }
+}
+
+/// A frame from the wire, as a message for a `netd` (kind 2).
+fn frame_msg(frame: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(frame.len().saturating_add(1));
+    m.push(2);
+    m.extend_from_slice(frame);
+    m
 }
 
 fn msg_id(kind: u8, id: u32) -> Vec<u8> {

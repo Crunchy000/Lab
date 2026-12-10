@@ -2042,6 +2042,13 @@ pub struct Big {
     g: Option<Shared>,
 }
 
+impl Drop for Big {
+    fn drop(&mut self) {
+        // The look before the lock was for this call's poll only.
+        netstack::stale();
+    }
+}
+
 impl Big {
     fn new() -> Big {
         Big { g: None }
@@ -2060,7 +2067,35 @@ impl Big {
         }
     }
 
-    /// The network stack (taking the lock).
+    /// The network stack (taking the lock), for a call that looks at the
+    /// card (`NetStack::poll`). Before the lock, the card is
+    /// looked at with none (`netstack::poll_card`: TCP segments go straight
+    /// to their servers), so the call's own look under the lock is spared.
+    pub fn net_polled(&mut self) -> &mut Option<netstack::NetStack> {
+        // Only a look made here (or just before, `run`) spares the polls under
+        // the lock; a call that already holds it looks under it.
+        let mut moved = false;
+        if self.g.is_none() && !netstack::fresh() {
+            moved = netstack::poll_card();
+            netstack::mark_fresh();
+        }
+        let net = &mut self.take().net;
+        if let Some(n) = net.as_mut() {
+            // What it handed on is progress, counted in this section (`run`).
+            if moved {
+                n.mark_moved();
+            }
+            // What it could not hand on (ARP, UDP, ICMP) is dealt with now,
+            // whether or not the call polls.
+            if netstack::stashed() {
+                rt::as_core(|| n.poll());
+            }
+        }
+        net
+    }
+
+    /// The network stack (taking the lock), for a call that does not look
+    /// at the card.
     pub fn net(&mut self) -> &mut Option<netstack::NetStack> {
         &mut self.take().net
     }
@@ -2149,9 +2184,10 @@ static NETD_SENT: AtomicU64 = AtomicU64::new(0);
 
 fn lockstats_print(ncores: usize) {
     println!(
-        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}",
+        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}",
         NETD_TAKEN.swap(0, Ordering::Relaxed),
-        NETD_SENT.swap(0, Ordering::Relaxed)
+        NETD_SENT.swap(0, Ordering::Relaxed),
+        netstack::INBOX_DROPS.swap(0, Ordering::Relaxed)
     );
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
@@ -4134,7 +4170,11 @@ fn idle(c: usize) {
     let Some(mut g) = shared() else { return };
     let home = c == g.net_home;
     let busy = match g.net.as_mut() {
-        Some(n) if home => rt::as_core(|| n.poll()) | n.take_moved(),
+        Some(n) if home => {
+            // Outside any call: a look before the lock is never fresh here.
+            netstack::stale();
+            rt::as_core(|| n.poll()) | n.take_moved()
+        }
         _ => false,
     };
     if busy {
@@ -4456,6 +4496,9 @@ fn run(c: usize) -> ! {
         // The immediate of `svc` picks the ABI: #0 is Linux (what musl
         // emits), #1 is the core's own five calls.
         // The call's number and arguments (not a copy of every register).
+        // A new call: no look at the card is fresh for it yet (one that
+        // ended without its `Big` being dropped leaves none behind).
+        netstack::stale();
         let (nr, a) = {
             let x = &ctx(i).x;
             (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
@@ -4469,7 +4512,27 @@ fn run(c: usize) -> ! {
         #[cfg(not(feature = "fuzz"))]
         if esr & 0xffff == 0 && nr == 0x1000 {
             // Safety: this is a call of process k, on its own core c.
-            if let Some(m) = unsafe { netstack::netd_take(k as u8) } {
+            let mut got = unsafe { netstack::netd_take(k as u8) };
+            if got.is_none() && netstack::is_netd(k as u8) {
+                // Nothing waiting: look at the card, with no lock. What it
+                // hands to a server is progress (for this one, or another
+                // core's): counted, and its napping cores woken. A server
+                // that finds its inbox empty reads the count after it
+                // looked (in its section, below), so it cannot miss it.
+                if netstack::poll_card() {
+                    PROGRESS.fetch_add(1, Ordering::SeqCst);
+                    send_wake(wake_mask(c));
+                }
+                // Safety: as above.
+                // Frames that need the stack: the call goes on under the
+                // lock, which deals with them first.
+                got = if netstack::stashed() { None } else { unsafe { netstack::netd_take(k as u8) } };
+                if got.is_none() {
+                    // The call goes on under the lock: no need to look again.
+                    netstack::mark_fresh();
+                }
+            }
+            if let Some(m) = got {
                 let r = if m.len() as u64 > a[1] {
                     -90 // EMSGSIZE
                 } else if sys::write_user(cur_pm(), a[0], m.len() as u64, &m) {
