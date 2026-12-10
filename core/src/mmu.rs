@@ -805,7 +805,7 @@ proof fn lemma_core_block(b: u64)
 
 
 /// Page `i` of a window of `n` units is in unit `i >> 14 < n`.
-proof fn lemma_unit_index(i: u64, n: nat)
+pub proof fn lemma_unit_index(i: u64, n: nat)
     requires
         i < n * UNIT_PAGES,
         n <= MAX_UNITS,
@@ -821,7 +821,7 @@ proof fn lemma_unit_index(i: u64, n: nat)
 
 /// Inside the 1 GiB at 0x4000_0000: the level-2 index of `va`, and which
 /// region `va` is in, in terms of that index.
-proof fn lemma_index(va: u64, n: nat)
+pub proof fn lemma_index(va: u64, n: nat)
     requires
         va >> 30u64 == 1,
         n <= MAX_UNITS,
@@ -862,7 +862,7 @@ proof fn lemma_index(va: u64, n: nat)
 
 /// Where an address inside a window of `n` units lies: its page, and the
 /// unit and the page of that unit it is in.
-proof fn lemma_win_page(va: u64, n: nat)
+pub proof fn lemma_win_page(va: u64, n: nat)
     requires
         in_win(va, n),
         n <= MAX_UNITS,
@@ -897,7 +897,7 @@ proof fn lemma_win_page(va: u64, n: nat)
 }
 
 /// The pages a non-empty buffer inside the window touches are app pages.
-proof fn lemma_pages_in_window(addr: u64, len: u64, n: nat)
+pub proof fn lemma_pages_in_window(addr: u64, len: u64, n: nat)
     requires
         APP_START <= addr,
         addr + len <= win_end(n),
@@ -1327,7 +1327,7 @@ pub fn plan_units(sizes: &Vec<u64>, runs: &Vec<(u64, u64)>) -> (r: Option<Vec<u6
 }
 
 /// Two 64 MiB-aligned units that share an address are the same unit.
-proof fn lemma_same_unit(p: u64, q: u64, pa: u64)
+pub proof fn lemma_same_unit(p: u64, q: u64, pa: u64)
     requires
         p & 0x3ff_ffff == 0,
         q & 0x3ff_ffff == 0,

@@ -19,6 +19,7 @@ mod ip;
 mod limits;
 mod mmio;
 mod mmu;
+mod mmu_x86;
 mod net;
 mod netown;
 mod nvme;

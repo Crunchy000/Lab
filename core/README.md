@@ -15,7 +15,8 @@ virtual machines** (QEMU `-M virt`; the two driver guests on x86-64 too, QEMU `-
 **virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame or a GICv3 ITS). The same verified source is built once with Verus for the
 proofs and once as a bare-metal guest. The port of the isolation core to
 x86-64 has started ([`ROADMAP.md`](ROADMAP.md)): so far the two driver
-guests run there.
+guests run there, and its four-level page tables have their proof of the
+same isolation policy (`src/mmu_x86.rs`).
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
 web server runs inside the VM and the host fetches pages from it
 ([below](#picoserve-over-the-verified-virtio-net-driver)). And a small
@@ -173,7 +174,7 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 876  errors: 0`.
+Result: `verified: 930  errors: 0`.
 
 ## Proofs have teeth: mutation check
 

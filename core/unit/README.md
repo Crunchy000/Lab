@@ -103,7 +103,9 @@ keeps the `unreachable!` it had, and the guest is the same binary as before.
 The page tables are checked the same way from below: `tests/mmu.rs` has a
 walker written from the Arm ARM (not from the proof's model of the walk)
 that translates every page of the 4 GiB address space through the tables the
-core builds.
+core builds. `tests/mmu_x86.rs` does the same for the x86-64 tables with a
+walker written from the Intel SDM: every page below 4 GiB, every gigabyte of
+the 48-bit address space above, and addresses that are not canonical.
 
 The virtio drivers are checked from below too. `hw.rs`, the trusted layer
 under them, sends every register access, every access to device memory and
@@ -210,6 +212,7 @@ work still to do.
 | `heap.rs` | each container's reserve of core heap | `heap` | yes |
 | `envelope.rs` | who may load a program into whom, who may read whose logs | `envelope` | yes |
 | `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `mmu` (all three levels, walked), `page_map` | yes |
+| `mmu_x86.rs` | the same policy for x86-64's four-level tables (the port; no core installs them yet) | none yet | yes |
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | `vmem` | yes |
 | `elf.rs` | which program images load | `elf` | yes |
 | `fdt.rs` | the RAM range, the firmware's reservations and the initrd, from the device tree | `fdt` | yes |
