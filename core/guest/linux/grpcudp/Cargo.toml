@@ -1,0 +1,42 @@
+[package]
+name = "grpcudp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "gRPC over UDP for apps on the core: tonic over HTTP/3 over QUIC (quinn), linked into the app"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "macros", "sync"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false }
+libc = "0.2"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+# The example on the core links the app's own TCP (`tcp=own`), as sqlrep
+# does, to show both in one process: gRPC on the core's UDP sockets, HTTP on
+# the in-app TCP, one tokio runtime. Its system calls are aarch64's.
+[target.'cfg(target_arch = "aarch64")'.dev-dependencies]
+apptcp = { path = "../apptcp" }

@@ -1066,6 +1066,18 @@ connections at once, and is refused when it offers only `h2`. With
 pool. `ring` has some C and assembly, built with clang
 (`.cargo/config.toml`).
 
+**gRPC over UDP (`guest/linux/grpcudp`, `guest/grpcudp.sh`).** A library an
+app links in: tonic (services from `.proto` files) over HTTP/3 (h3) over
+QUIC (quinn), on the core's ordinary UDP sockets, so a gRPC call gets QUIC's
+ordered streams, loss recovery, flow and congestion control and TLS 1.3
+without any of it in the core. Servers and channels pin each other's
+certificates; a program on a `poll` loop uses it through a background
+runtime and an eventfd inbox. In `guest/grpcudp.sh` the host and an app in
+the VM call each other's echo servers (every kind of call, a 4 MiB message,
+an error status, a deadline), and the VM's server answers HTTP on its own
+TCP (`tcp=own`) from the same runtime. A lambda pool cannot share a UDP
+port yet: port groups are TCP only.
+
 ## Environment variables and tenant secrets (`guest/secrets.sh`)
 
 * **Environment.** `env=PATH` on a process's command line (several may be
