@@ -32,7 +32,7 @@
 //!   it. So whatever image a control task loads, the only process whose
 //!   program changes is `t`, and `t` keeps the memory, ports and heap share
 //!   it had: those tables are separate and LOAD never calls into them,
-//!   except to end `t`'s run and start it again (`chunks::release_owner`
+//!   except to end `t`'s run and start it again (`chunks::Region::release`
 //!   and `claim` for `t` only, both verified to leave every other owner's
 //!   chunks untouched).
 //! * **Logs stay inside the tenant.** The core keeps each process's

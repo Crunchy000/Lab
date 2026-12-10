@@ -43,7 +43,7 @@ fn ledger() -> Vec<Line> {
         limit!(mmu::TOTAL_UNITS, 16366, "units a machine may have, from the core's memory up to 2^40 (1 TiB less 1.125 GiB); which are RAM the firmware says"),
         limit!(mmu::PA_LIMIT, 1 << 40, "physical addresses a unit may be at (the 40 bits TCR_EL1.IPS sets)"),
         limit!(chunks::CHUNK_BYTES, 2 * MIB, "memory changes hands, and is wiped, in chunks of this size"),
-        limit!(chunks::MAX_CHUNKS, 1 << 21, "chunks the owner table tracks (4 TiB of physical memory)"),
+        limit!(chunks::MAX_CHUNKS, 1 << 21, "chunks a region may reach (4 TiB of physical memory)"),
         limit!(vmem::PAGE, 4 * KIB, "a page: the unit of mmap, mprotect and munmap"),
         limit!(vmem::MMAP_PAGES, 7680, "pages of mmap area in a process of one unit (30 MiB)"),
         limit!(elf::MAX_IMAGE, GIB, "the largest program image the loader's check will read"),

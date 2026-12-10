@@ -193,7 +193,10 @@ echo "ok    reload: a saved /data too large for the share or the disk limit at t
 
 # (Tenant 5: a number no process here has by default. The web server names
 # no tenant, so it is tenant 0.)
-run load "hostile load 2 3145728 role=control tenant=5" "hostile idle tenant=5" "hostile load: done, LOAD returned -1, errno 12"
+# Its share pinned (heap=): the files fill three quarters of it (the disk
+# limit), so what is left plus its reserve segment cannot hold 3 MiB, however
+# much heap the core itself leaves the containers.
+run load "heap=11584 hostile load 2 3145728 role=control tenant=5" "hostile idle tenant=5" "hostile load: done, LOAD returned -1, errno 12"
 echo "ok    load: a control task with a full heap share gets ENOMEM for a 3 MiB program"
 # Process 1's window is 128 MiB from 0x48000000; its scratch region is the
 # top 32 MiB, from 0x4e000000.

@@ -1,93 +1,102 @@
-//! Who owns each 2 MiB chunk of memory (`chunks.rs`) against a plain map:
-//! `claim`, `claim_any` (the lowest free chunk), `release_owner` and
-//! `may_map` give the model's answers; a chunk is wiped (the host model's
-//! `zero_phys`, which can be told to refuse) exactly when it changes hands
-//! and is not known clean, and a refused wipe hands nothing out and changes
-//! nothing. The table covers all 2^21 chunks, as in the core.
+//! Each container's chunk table (`chunks.rs`) against a plain map: a fuzzed
+//! layout of up to four regions, which `all_apart` accepts exactly when no
+//! chunk is in two of them; then `claim`, `release` and `may_map` on the
+//! regions' tables give the model's answers, a chunk is wiped (the host
+//! model's `zero_phys`, which can be told to refuse) exactly when it is
+//! granted (no chunk is ever known clean in a fresh table), a refused wipe
+//! hands nothing out, and no chunk is ever held by two tables.
 #![no_main]
 
-use core_fuzz::chunks::{ChunkTable, CHUNK_BYTES, MAX_CHUNKS};
+use core_fuzz::chunks::{all_apart, Region, CHUNK_BYTES, MAX_CHUNKS};
 use core_fuzz::machine::{refuse_wipes, take_wipes};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-fn chunk(i: &mut Input, m: &BTreeMap<usize, u8>) -> usize {
-    match i.below(6) {
-        0 => i.below(8),
-        1 => MAX_CHUNKS - 1 - i.below(2),
-        2 => MAX_CHUNKS + i.below(2),
-        3 => usize::MAX,
-        4 => *m.keys().nth(i.below(m.len().max(1))).unwrap_or(&0),
-        _ => i.u64() as usize % (MAX_CHUNKS + 4),
+fn start(i: &mut Input) -> usize {
+    match i.below(5) {
+        0 => MAX_CHUNKS - i.below(8),
+        1 => MAX_CHUNKS + i.below(2),
+        2 => usize::MAX - i.below(2),
+        _ => i.below(24),
     }
 }
 
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
-    let mut t = ChunkTable::new();
     let _ = take_wipes();
     refuse_wipes(false);
-    let mut own: BTreeMap<usize, u8> = BTreeMap::new();
-    // Chunks known to hold zeros and owned by no one (`clean`). The core
-    // never marks one (memory at boot is unknown), but the table allows it.
-    let mut clean: BTreeSet<usize> = BTreeSet::new();
+    // The layout.
+    let n = i.below(5);
+    let rs: Vec<(usize, usize)> = (0..n).map(|_| (start(&mut i), i.below(10))).collect();
+    let fits = rs.iter().all(|&(f, l)| f.checked_add(l).is_some_and(|e| e <= MAX_CHUNKS));
+    let mut count: BTreeMap<usize, u32> = BTreeMap::new();
+    if fits {
+        for &(f, l) in &rs {
+            for c in f..f + l {
+                *count.entry(c).or_default() += 1;
+            }
+        }
+    }
+    let apart = all_apart(&rs);
+    if apart {
+        assert!(fits && count.values().all(|&k| k == 1), "accepted overlapping or oversized regions {rs:?}");
+    } else if fits && count.values().all(|&k| k == 1) {
+        // Refused although no chunk is shared: only for an empty region
+        // lying inside another (stricter than needed, never looser).
+        assert!(rs.iter().any(|&(f, l)| l == 0 && rs.iter().any(|&(g, m)| g < f && f < g + m)), "refused {rs:?}");
+    }
+    let mut ts: Vec<Option<Region>> = rs.iter().map(|&(f, l)| Region::new(f, l)).collect();
+    for (t, &(f, l)) in ts.iter().zip(&rs) {
+        assert_eq!(t.is_some(), f.checked_add(l).is_some_and(|e| e <= MAX_CHUNKS));
+    }
+    if !apart {
+        return;
+    }
+    // Who holds each chunk, by table.
+    let mut held: BTreeMap<usize, usize> = BTreeMap::new();
     let mut steps = 0;
-    while !i.done() && steps < 64 {
+    while !i.done() && steps < 64 && n > 0 {
         steps += 1;
-        let o = i.u8() % 4;
+        let k = i.below(n);
+        let (f, l) = rs[k];
         let refuse = i.below(5) == 0;
         refuse_wipes(refuse);
-        match i.u8() % 8 {
+        let Some(t) = ts[k].as_mut() else { return };
+        match i.u8() % 4 {
             0 | 1 => {
-                let c = chunk(&mut i, &own);
-                let free = c < MAX_CHUNKS && !own.contains_key(&c);
-                let wipe = free && !clean.contains(&c);
-                let ok = free && !(wipe && refuse);
-                assert_eq!(t.claim(c, o), ok, "claim {c} for {o}");
+                let c = match i.below(4) {
+                    0 => f.wrapping_sub(1),
+                    1 => f + l,
+                    _ => f + i.below(l.max(1)),
+                };
+                let ok = c >= f && c < f + l && !held.contains_key(&c) && !refuse;
+                assert_eq!(t.claim(c), ok, "claim {c} in table {k}");
                 let w = take_wipes();
-                assert_eq!(w, if wipe && !refuse { vec![(c as u64 * CHUNK_BYTES, CHUNK_BYTES)] } else { vec![] });
+                let wiped = c >= f && c < f + l && !held.contains_key(&c) && !refuse;
+                assert_eq!(w, if wiped { vec![(c as u64 * CHUNK_BYTES, CHUNK_BYTES)] } else { vec![] });
                 if ok {
-                    own.insert(c, o);
-                    clean.remove(&c);
+                    held.insert(c, k);
                 }
             }
-            2 | 3 => {
-                let c = (0..).find(|c| !own.contains_key(c)).unwrap();
-                let wipe = !clean.contains(&c);
-                let ok = !(wipe && refuse);
-                assert_eq!(t.claim_any(o), if ok { Some(c) } else { None }, "claim_any for {o}");
-                assert_eq!(take_wipes(), if wipe && !refuse { vec![(c as u64 * CHUNK_BYTES, CHUNK_BYTES)] } else { vec![] });
-                if ok {
-                    own.insert(c, o);
-                    clean.remove(&c);
-                }
-            }
-            4 => {
-                t.release_owner(o);
-                own.retain(|_, w| *w != o);
+            2 => {
+                t.release();
+                held.retain(|_, w| *w != k);
                 assert!(take_wipes().is_empty(), "release wipes nothing");
             }
-            5 => {
-                // Mark a free chunk clean, as if it were known to hold zeros.
-                let c = chunk(&mut i, &own);
-                if c < MAX_CHUNKS && !own.contains_key(&c) {
-                    t.clean[c] = true;
-                    clean.insert(c);
-                }
-            }
             _ => {
-                let c = chunk(&mut i, &own);
-                assert_eq!(t.may_map(c, o), own.get(&c) == Some(&o));
+                let c = f + i.below(l + 2);
+                assert_eq!(t.may_map(c), held.get(&c) == Some(&k));
             }
         }
-        // Spot checks of the whole table against the model.
-        for (&c, &w) in &own {
-            assert_eq!(t.e[c], Some(w));
-            assert!(!t.clean[c]);
+        // No chunk in two tables, and each table agrees with the model.
+        for (j, t) in ts.iter().enumerate() {
+            let Some(t) = t else { continue };
+            let (f, l) = rs[j];
+            for c in f..f + l {
+                assert_eq!(t.may_map(c), held.get(&c) == Some(&j), "chunk {c} in table {j}");
+            }
         }
-        assert_eq!(t.e.iter().take(64).filter(|e| e.is_some()).count(), own.range(..64).count());
     }
     refuse_wipes(false);
-    assert_eq!(t.e.iter().filter(|e| e.is_some()).count(), own.len());
 });

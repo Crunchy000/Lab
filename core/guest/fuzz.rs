@@ -293,17 +293,15 @@ fn check_upper(k: usize) -> Result<(), String> {
 fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), String> {
     let n = core.procs.len();
     for k in 0..n {
-        if core.procs[k].life.is_done() {
+        // Another core's processes' tables are that core's to look at; no
+        // chunk is in two tables (verified, `chunks::all_apart` at boot).
+        if core.procs[k].life.is_done() || !crate::is_mine(k) {
             continue;
         }
+        let Some(t) = crate::REGIONS.mine(k, crate::proc_home(k)) else { continue };
         for c in crate::region_chunks(k) {
-            if !core.chunks.may_map(c, k as u8) {
+            if !t.may_map(c) {
                 return Err(alloc::format!("process {k} runs but does not own its memory chunk {c}"));
-            }
-            for j in 0..n {
-                if j != k && core.chunks.may_map(c, j as u8) {
-                    return Err(alloc::format!("chunk {c} of process {k} may also be mapped by process {j}"));
-                }
             }
         }
     }

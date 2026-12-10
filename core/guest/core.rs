@@ -620,8 +620,30 @@ fn region_chunks(k: usize) -> core::ops::Range<usize> {
 /// Give process `k` its region's chunks through the verified table, which
 /// wipes each one that is not known clean before handing it over. False if
 /// any of them could not be had (owned by someone else, or not wiped).
-fn claim_region(t: &mut chunks::ChunkTable, k: usize) -> bool {
-    region_chunks(k).all(|c| t.claim(c, k as u8))
+fn claim_region(t: &mut chunks::Region, k: usize) -> bool {
+    region_chunks(k).all(|c| t.claim(c))
+}
+
+/// Each process's chunk table (verified, `src/chunks.rs`): its own region's
+/// chunks, reached only by its home core, with no lock. Made at boot from
+/// the layout `chunks::all_apart` checked, so no chunk is in two tables.
+static REGIONS: percore::PerProc<chunks::Region, MAX_PROCS> = percore::PerProc::new();
+
+/// Process `k`'s chunk table, on its own core.
+fn region_mut(k: usize) -> Option<percore::LocalGuard<'static, chunks::Region>> {
+    let g = REGIONS.mine(k, proc_home(k));
+    if g.is_none() {
+        println!("FAIL  core: process {k}'s chunk table was asked for on core {}, its core is {} (or it is in use)", arch::core_id(), proc_home(k));
+    }
+    g
+}
+
+/// Process `k` ended: its chunks go back, to be wiped before it holds them
+/// again.
+fn release_chunks(k: usize) {
+    if let Some(mut r) = region_mut(k) {
+        r.release();
+    }
 }
 
 /// How many of a region's chunks a restart wipes in one go (`claim_step`):
@@ -646,12 +668,13 @@ enum Claim {
 /// done at once, every restart (each lambda request) stopped every other
 /// container's calls and network for that long. The process starts only
 /// once it holds every chunk (`Done`), so it never sees a chunk unwiped.
-fn claim_step(t: &mut chunks::ChunkTable, k: usize) -> Claim {
+fn claim_step(k: usize) -> Claim {
+    let Some(mut t) = region_mut(k) else { return Claim::Refused };
     let mut budget = WIPE_STEP;
     let region = region_chunks(k);
     let first = region.start;
     for c in region {
-        if t.may_map(c, k as u8) {
+        if t.may_map(c) {
             continue;
         }
         if budget == 0 {
@@ -661,7 +684,7 @@ fn claim_step(t: &mut chunks::ChunkTable, k: usize) -> Claim {
         // open just that chunk's pages of it. (Opening the whole window
         // is a pass over every page of it, 2 ms for one unit on a Pi 5.)
         open_chunk(k, c.wrapping_sub(first));
-        if !t.claim(c, k as u8) {
+        if !t.claim(c) {
             return Claim::Refused;
         }
         budget = budget.saturating_sub(1);
@@ -1955,9 +1978,6 @@ struct Core {
     /// The network stack on the device, if QEMU gave us one.
     net: Option<netstack::NetStack>,
     procs: Vec<Process>,
-    /// Verified: which process owns which 2 MiB of memory; a chunk is handed
-    /// over only once wiped.
-    chunks: chunks::ChunkTable,
     /// Verified, fixed at boot: each process's tenant, role and image slot;
     /// the gate for LOAD (`envelope::Envelopes::may_load`).
     env: envelope::Envelopes,
@@ -2751,7 +2771,7 @@ impl Core {
                     return;
                 }
                 let r = p.life.restarts();
-                self.chunks.release_owner(k as u8);
+                release_chunks(k);
                 teardown(&mut self.net, k);
                 if self.procs.iter().all(|p| p.life.is_done()) {
                     let (i, o) = card::with(|d| (d.stats.rx_frames, d.stats.tx_frames)).unwrap_or((0, 0));
@@ -2884,7 +2904,7 @@ impl Core {
         new_run(k);
         // Its memory goes back to the table and is handed over again, wiped:
         // the new run sees nothing the old one left behind.
-        self.chunks.release_owner(k as u8);
+        release_chunks(k);
         if wait != 0 {
             // Its memory and heap are already back; the scheduler reloads it
             // when the time comes (`retry_backoffs`).
@@ -3009,7 +3029,7 @@ impl Core {
         }
         // Its memory, wiped a chunk or so per pass of the scheduler, so
         // the other containers run in between (`claim_step`).
-        let claimed = match claim_step(&mut self.chunks, k) {
+        let claimed = match claim_step(k) {
             Claim::More => {
                 p.heap_told = true;
                 p.life.wiping(arch::now_us());
@@ -3065,7 +3085,7 @@ impl Core {
             new_run(k);
             println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
             p.life.failed();
-            self.chunks.release_owner(k as u8);
+            release_chunks(k);
             return;
         }
         p.life.started(false);
@@ -3375,7 +3395,7 @@ impl Core {
     /// the last one off, which finishes the restart.
     fn apply_load(&mut self, k: usize) {
         let Some(why) = self.procs.get_mut(k).and_then(|p| p.load_pending.take()) else { return };
-        let Core { net, procs, chunks, .. } = self;
+        let Core { net, procs, .. } = self;
         let Some(p) = procs.get_mut(k) else { return };
         // Verified (`life.rs`): reloaded at once only with no thread of it
         // left; otherwise it ends first.
@@ -3398,7 +3418,7 @@ impl Core {
             p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
             p.ending = None;
-            chunks.release_owner(k as u8);
+            release_chunks(k);
             // Now `Reloading` (its wipe, if one was under way, starts
             // again): the scheduler reloads it (`retry_heap_waits`).
             drop(why);
@@ -3740,9 +3760,21 @@ extern "C" fn guest_main() -> ! {
         }
         println!("ok    udp: the core parses and builds UDP/IP with the verified code (self-test: every flipped bit refused)");
     }
-    // The core's own tables, before the heap is split (the chunk table alone
-    // is several MiB).
-    let chunks = chunks::ChunkTable::new();
+    // The core's own tables, before the heap is split: each process's
+    // chunk table, from a layout checked to give no two processes a chunk.
+    let ranges: Vec<(usize, usize)> =
+        (0..nproc).map(|k| region_chunks(k)).map(|r| (r.start, r.end.saturating_sub(r.start))).collect();
+    if !chunks::all_apart(&ranges) {
+        fatal("two processes' memory regions overlap");
+    }
+    for (k, &(first, n)) in ranges.iter().enumerate() {
+        let Some(t) = chunks::Region::new(first, n) else { fatal("a process's memory region is past the machine's chunks") };
+        // SAFETY: boot, on core 0, with no other core released.
+        if let Some(slot) = unsafe { REGIONS.boot(k) } {
+            *slot = Some(t);
+        }
+    }
+    drop(ranges);
     // Split the heap: the core keeps what it has used and CORE_HEAP more,
     // then the reserve, then one share per container (`rt::partition`).
     if !rt::partition(CORE_HEAP, nproc, arch::core_id) {
@@ -3791,7 +3823,6 @@ extern "C" fn guest_main() -> ! {
     let mut core = Core {
         net,
         procs: Vec::new(),
-        chunks,
         env: match envelope::Envelopes::new(Vec::new(), Vec::new(), Vec::new()) {
             Some(e) => e,
             None => fatal("no envelope table"),
@@ -3808,7 +3839,9 @@ extern "C" fn guest_main() -> ! {
             fatal("no address space for a process");
         }
         open_window(k);
-        if !claim_region(&mut core.chunks, k) {
+        // SAFETY: boot, on core 0, with no other core released.
+        let claimed = unsafe { REGIONS.boot(k) }.and_then(|t| t.as_mut()).is_some_and(|t| claim_region(t, k));
+        if !claimed {
             fatal("a process's memory chunks are taken");
         }
         let prev = rt::op_begin(k);
