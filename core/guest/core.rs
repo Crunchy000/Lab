@@ -68,6 +68,9 @@ pub mod uring;
 pub mod hw;
 #[path = "../src/mmu.rs"]
 pub mod mmu;
+#[cfg(target_arch = "x86_64")]
+#[path = "../src/mmu_x86.rs"]
+pub mod mmu_x86;
 #[path = "../src/net.rs"]
 pub mod net;
 #[path = "../src/nvme.rs"]
@@ -106,18 +109,21 @@ pub mod vmem;
 pub mod abi;
 
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 mod arch;
 #[macro_use]
 mod rt;
 /// The boundary between the core and a process: saved registers, entering
 /// a thread and the trap that ends its run, the installed tables.
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64_user.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64_user.rs")]
 mod user;
 use user::Ctx;
 mod phy;
 mod vdso;
 /// The interrupt controller.
 #[cfg_attr(target_arch = "aarch64", path = "gic.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64_apic.rs")]
 mod intc;
 mod entropy;
 mod netstack;
@@ -274,6 +280,11 @@ struct Table([u64; 512]);
 /// boot from the core's heap, `build_tables`).
 static mut L1: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
 static mut L2: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
+/// On x86-64 there is a fourth level above them, the PML4 the walk starts
+/// at (its one entry points at `L1`, the page-directory-pointer table;
+/// `L2` is the page directory and the level-3 tables are the page tables).
+#[cfg(target_arch = "x86_64")]
+static mut L0: [Table; MAX_PROCS] = [const { Table([0; 512]) }; MAX_PROCS];
 static mut L3: [u64; MAX_PROCS] = [0; MAX_PROCS];
 /// Each process's memory: its first unit of the machine and how many
 /// (`mmu::plan_units` at boot; fixed after).
@@ -297,9 +308,61 @@ static ACTIVE: [percore::Padded<AtomicUsize>; arch::MAX_CORES] = [const { percor
 // (one per staged image, `guest_main`); the accessors below still check, and
 // do nothing (or refuse) for any other number, so none of them can panic.
 
-/// Process `k`'s level-1 table, if `k` is a process number.
-fn l1_addr(k: usize) -> Option<u64> {
+/// Process `k`'s top table, the one the processor's walk starts at (its
+/// level-1 table; on x86-64 its PML4), if `k` is a process number.
+fn root_addr(k: usize) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    return (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L0[k % MAX_PROCS]) as u64 });
+    #[cfg(not(target_arch = "x86_64"))]
     (k < MAX_PROCS).then(|| unsafe { core::ptr::addr_of!(L1[k % MAX_PROCS]) as u64 })
+}
+
+/// The level-3 descriptor the verified page map gives page `i`, in this
+/// architecture's format.
+fn pte_at(pm: &mmu::PageMap, i: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return mmu_x86::pte_at(pm, i);
+    #[cfg(not(target_arch = "x86_64"))]
+    pm.pte_at(i)
+}
+
+/// Fill process `k`'s tables above its level-3 tables with what the
+/// verified builder makes for a window of `n` units whose level-3 tables
+/// are at `l3` (`l2_addr`: its level-2 table, checked by the caller).
+///
+/// # Safety
+/// Boot, on core 0, before any core walks these tables; `k < MAX_PROCS`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn build_upper(k: usize, l2_addr: u64, l3: u64, n: u64) {
+    let (l1, l2) = mmu::build(l2_addr, l3, n);
+    let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
+    let t2 = &mut (*core::ptr::addr_of_mut!(L2[k])).0;
+    for (d, s) in t1.iter_mut().zip(l1.iter()) {
+        *d = *s;
+    }
+    for (d, s) in t2.iter_mut().zip(l2.iter()) {
+        *d = *s;
+    }
+}
+
+/// The same on x86-64, with `mmu_x86::build`: the PML4, the
+/// page-directory-pointer table and the page directory.
+#[cfg(target_arch = "x86_64")]
+unsafe fn build_upper(k: usize, l2_addr: u64, l3: u64, n: u64) {
+    let l1_addr = core::ptr::addr_of!(L1[k]) as u64;
+    // `mmu_x86::build`'s precondition for this table too.
+    if l1_addr & 0xfff != 0 || l1_addr >= 0x1_0000_0000 {
+        fatal("page tables are not page-aligned below 4 GiB");
+    }
+    let (pml4, pdpt, pd) = mmu_x86::build(l1_addr, l2_addr, l3, n);
+    let t0 = &mut (*core::ptr::addr_of_mut!(L0[k])).0;
+    let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
+    let t2 = &mut (*core::ptr::addr_of_mut!(L2[k])).0;
+    for (t, v) in [(t0, pml4), (t1, pdpt), (t2, pd)] {
+        for (d, s) in t.iter_mut().zip(v.iter()) {
+            *d = *s;
+        }
+    }
 }
 
 /// Process `k`'s level-3 tables, once `build_tables(k)` has made them.
@@ -374,7 +437,7 @@ fn install(k: usize, lo: u64, hi: u64) {
     let (mut changed, mut last) = (0u64, 0u64);
     for i in lo..hi {
         // `hi` is at most the window's pages: `pte_at`'s precondition.
-        let d = pm.pte_at(i);
+        let d = pte_at(pm, i);
         let p = unsafe { t.add(i as usize) };
         if unsafe { core::ptr::read_volatile(p) } != d {
             unsafe { core::ptr::write_volatile(p, d) };
@@ -437,7 +500,7 @@ pub fn page_perm(addr: u64) -> u8 {
 /// points at its own level-3 tables) and an empty page map: nothing of the
 /// window is mapped until the loader says so.
 fn build_tables(k: usize) {
-    let Some(_) = l1_addr(k) else { return };
+    let Some(_) = root_addr(k) else { return };
     let k = k % MAX_PROCS;
     let (first, n) = units(k);
     if !(1..=mmu::MAX_UNITS).contains(&n) || first.saturating_add(n) > mmu::TOTAL_UNITS {
@@ -455,16 +518,8 @@ fn build_tables(k: usize) {
     if l2_addr & 0xfff != 0 || !below_4g(l2_addr, 1) || l3 & 0xfff != 0 || !below_4g(l3, n * mmu::UNIT_L3_BYTES) {
         fatal("page tables are not page-aligned below 4 GiB");
     }
-    let (l1, l2) = mmu::build(l2_addr, l3, n);
     unsafe {
-        let t1 = &mut (*core::ptr::addr_of_mut!(L1[k])).0;
-        let t2 = &mut (*core::ptr::addr_of_mut!(L2[k])).0;
-        for (d, s) in t1.iter_mut().zip(l1.iter()) {
-            *d = *s;
-        }
-        for (d, s) in t2.iter_mut().zip(l2.iter()) {
-            *d = *s;
-        }
+        build_upper(k, l2_addr, l3, n);
         *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::unit_bases(first, n)));
     }
     install(k, 0, n * mmu::UNIT_PAGES);
@@ -508,7 +563,7 @@ fn mmu_on(nproc: usize) {
     for k in 0..nproc {
         build_tables(k);
     }
-    let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
+    let Some(l1) = root_addr(0) else { fatal("no level-1 table for process 0") };
     // The table stores, visible to the walker before it may use them.
     user::tables_written();
     unsafe { user::switch_tables(l1) };
@@ -644,7 +699,7 @@ fn activate(k: usize) -> bool {
     if me.load(Ordering::Relaxed) == k {
         return true;
     }
-    let Some(l1) = l1_addr(k) else { return false };
+    let Some(l1) = root_addr(k) else { return false };
     unsafe { user::switch_tables(l1) };
     me.store(k, Ordering::Relaxed);
     true
@@ -1121,7 +1176,11 @@ fn describe_firmware() {
         println!("core: no UEFI memory map from the loader");
         return;
     };
-    println!("core: UEFI memory map (types: 1-4 loader and boot services, 7 free: the core's to use; 5-6 runtime, 9-10 ACPI, 11 MMIO, others the firmware's):");
+    if cfg!(target_arch = "x86_64") {
+        println!("core: memory map from the loader (its E820 entries, as UEFI types: 7 free: the core's to use; 9-10 ACPI, others the firmware's):");
+    } else {
+        println!("core: UEFI memory map (types: 1-4 loader and boot services, 7 free: the core's to use; 5-6 runtime, 9-10 ACPI, 11 MMIO, others the firmware's):");
+    }
     let mut run: Option<(u32, u64, u64)> = None;
     let mut lines = 0u32;
     let mut show = |r: (u32, u64, u64)| {
@@ -1275,8 +1334,10 @@ fn describe_memory(runs: &[(u64, u64)], free: u64) {
 fn describe_cpus(running: usize) {
     let listed = match hw::Acpi::from_blob(dtb()) {
         Some(a) => {
+            // Arm's tables list GIC CPU interfaces, a PC's local APICs.
             let mut n = 0usize;
             a.cpus(|_| n = n.saturating_add(1));
+            a.lapics(|_| n = n.saturating_add(1));
             n
         }
         None => fdt::cpus(dtb()),
@@ -1564,6 +1625,10 @@ mod nr {
     pub const RECV: u64 = 2;
     pub const SEND: u64 = 3;
     pub const INFO: u64 = 4;
+    /// x86-64 only: the rate of the time stamp counter in kHz, which a
+    /// program cannot read from the processor as it can on aarch64.
+    #[cfg(target_arch = "x86_64")]
+    pub const TSC_KHZ: u64 = 5;
     /// LOAD(target, image, len), Linux ABI (`svc #0`): a control task puts
     /// a new program into one of its own tenant's processes.
     pub const LOAD: u64 = 0x1200;
@@ -2584,6 +2649,8 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool,
             None => EFAULT,
             Some(net) => native_net(net, p, n, a),
         },
+        #[cfg(target_arch = "x86_64")]
+        nr::TSC_KHZ => arch::timer_hz() / 1000,
         _ => EFAULT,
     })
 }
@@ -3637,11 +3704,14 @@ extern "C" fn guest_main() -> ! {
         println!("ok    console: {c}");
     }
     println!("ok    machine: {}", if hw::on_qemu() { arch::MACHINE } else { "booted through UEFI, not QEMU's -M virt" });
-    println!("ok    level: EL1");
+    match user::cpu_setup() {
+        Ok(level) => println!("ok    level: {level}"),
+        Err(why) => fatal(&why),
+    }
     println!("ok    clock: {}", arch::timer_init());
     match arch::rtc_init() {
         0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),
-        s => println!("ok    wall clock: PL031 real-time clock, {s} s since the epoch at boot"),
+        s => println!("ok    wall clock: {}, {s} s since the epoch at boot", arch::RTC),
     }
     describe_firmware();
     check_reserved();
@@ -3711,10 +3781,10 @@ extern "C" fn guest_main() -> ! {
     watchdog_init();
     println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run (unless yield_us= says otherwise), watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
-    let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
+    let Some(l1) = root_addr(0) else { fatal("no level-1 table for process 0") };
     // As many as the GIC can wake: a GICv2 reaches eight.
     let ncores = arch::start_secondaries(intc::max_cores(), l1);
-    println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
+    println!("ok    smp: {ncores} core(s) running ({}), each with its MMU on; secondaries join the pool", arch::CPU_ON);
     describe_cpus(ncores);
     let mut net = dev.map(|d| {
         card::install(d);
@@ -3827,7 +3897,7 @@ extern "C" fn guest_main() -> ! {
             fatal("a process's start does not fit its share of the heap");
         }
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
-        println!("ok    process {k} loaded at EL0, entry {:#x}", c.pc());
+        println!("ok    process {k} loaded at {}, entry {:#x}", arch::USER, c.pc());
         let own_tcp = proc.own_tcp;
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
         let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
@@ -4060,8 +4130,8 @@ fn irq_drain() {
     loop {
         let iar = intc::ack();
         let id = intc::intid(iar);
-        if (1020..=1023).contains(&id) {
-            return; // spurious: nothing pending
+        if intc::spurious(id) {
+            return; // nothing pending
         }
         match id {
             TICK_IRQ => tick_arm(),
@@ -4328,7 +4398,7 @@ fn run(c: usize) -> ! {
         if c != 0 && k < MAX_PROCS && !seen[k % MAX_PROCS] {
             seen[k % MAX_PROCS] = true;
             let tag = FIXED.get().and_then(|f| f.tags.get(k)).map_or("app", |t| t.as_str());
-            println!("ok    smp: core {c} runs {tag} (process {k}) at EL0 with its own page tables");
+            println!("ok    smp: core {c} runs {tag} (process {k}) at {} with its own page tables", arch::USER);
             now = arch::now_us(); // printing took a while
         }
         // When this turn starts, and when the thread's vDSO clock should

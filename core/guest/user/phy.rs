@@ -50,9 +50,10 @@ impl Phy {
         let n = i.last_fault.iter().position(|&b| b == 0).unwrap_or(64);
         let last = core::str::from_utf8(&i.last_fault[..n]).unwrap_or("?");
         format!(
-            "isolation: app at EL0, verified core owns the device\n\
+            "isolation: app at {}, verified core owns the device\n\
              app restarts: {}\n\
              last app fault: {}\n",
+            crate::arch::LEVEL,
             i.restarts,
             if last.is_empty() { "none" } else { last }
         )

@@ -158,6 +158,13 @@ pub fn describe(f: &Fault, pc: u64) -> String {
     }
 }
 
+/// What level the core runs at, for the boot log. Nothing to set up here:
+/// `_start` (asm/boot.S) has loaded the system registers the tables' proof
+/// assumes, before the first store.
+pub fn cpu_setup() -> Result<String, String> {
+    Ok(String::from("EL1"))
+}
+
 /// This core takes its traps through the core's vector table, and EL0 may
 /// read the counters (the vDSO clock). Once on each core, before it enters
 /// any thread.

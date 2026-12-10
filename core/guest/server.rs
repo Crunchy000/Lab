@@ -399,6 +399,14 @@ pub fn serve(mut dev: phy::Phy) -> ! {
                 "reset the network device\n"
             }),
         )
+        .route(
+            "/attack-privileged",
+            get(|| async {
+                // Run an instruction that only the core may.
+                arch::privileged();
+                "ran a privileged instruction\n"
+            }),
+        )
         .route("/attack-syscalls", get(move || async move { s.net.borrow_mut().dev.attack_syscalls() }))
         .route(
             "/hang",

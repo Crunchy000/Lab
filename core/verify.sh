@@ -42,6 +42,8 @@ if command -v qemu-system-x86_64 >/dev/null; then
   echo "== the same two guests on x86-64 (QEMU -M q35; KVM where the host has it) =="
   guest/run.sh x86_64
   guest/httpd.sh x86_64
+  echo "== the isolation core on x86-64, its app in ring 3, attacked from the host =="
+  guest/isolation.sh x86_64
 else
   echo "== x86-64 guests skipped: no qemu-system-x86_64 (apt install qemu-system-x86) =="
 fi

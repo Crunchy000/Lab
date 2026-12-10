@@ -39,6 +39,8 @@ pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> u64 {
 /// (see link-app.ld and `core.rs`).
 /// Who is running, for the panic message.
 pub const WHO: &str = "app";
+/// Where the app runs, for its status page.
+pub const LEVEL: &str = "EL0";
 
 pub const HEAP: (usize, usize) = (0x4900_0000, 0x4be0_0000);
 
@@ -63,4 +65,10 @@ pub fn now_us() -> u64 {
 
 pub fn timer_init() -> alloc::string::String {
     "generic timer, read at EL0".into()
+}
+
+/// An instruction for the core alone: read a system register of EL1. At
+/// EL0 it is an undefined instruction (`/attack-privileged`, `server.rs`).
+pub fn privileged() {
+    unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) _, options(nomem, nostack)) };
 }
