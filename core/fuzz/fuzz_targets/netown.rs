@@ -8,7 +8,7 @@
 #![no_main]
 
 use core_fuzz::netown::{self, NetdMap, Owned, Tag, Tenants, UdpTable, EPHEMERAL, MAX_NETDS};
-use core_fuzz::policy::{Grant, PortTable, MAX_PORTS};
+use core_fuzz::policy::{self, Grant, PortBlocks, PortTable, BLOCKS, BLOCK_BASE, BLOCK_PORTS, MAX_PORTS};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeMap;
@@ -263,6 +263,8 @@ fuzz_target!(|data: &[u8]| {
     let mut next = EPHEMERAL;
     let mut tports = PortTable::new();
     let mut tpm: BTreeMap<u16, u8> = BTreeMap::new();
+    let mut blocks = PortBlocks::new();
+    let mut bm: [Option<u8>; BLOCKS] = [None; BLOCKS];
     let mut netds: NetdMap<u32> = NetdMap::new();
     let mut nd = Netds::default();
     let allow: [&[u16]; 4] = [&[53, 80], &[80, 443, 65535], &[], &[1, 53, EPHEMERAL]];
@@ -273,7 +275,7 @@ fuzz_target!(|data: &[u8]| {
         step += 1;
         let who = i.below(9) as u8;
         let h = i.below(tm.s.len().max(um.s.len()) + 2);
-        match i.u8() % 24 {
+        match i.u8() % 26 {
             // ---- the TCP sockets (`Owned`) ----
             0 | 1 => {
                 let t = Tag { owner: who, link: i.below(4) as u8, key: i.below(6) as u32 };
@@ -484,28 +486,67 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             20 => {
-                let p = if i.bool() { [80, 443, 7001][i.below(3)] } else { i.u16() };
+                let p = match i.u8() % 4 {
+                    0 => [80, 443, 7001][i.below(3)],
+                    1 => BLOCK_BASE + i.below(BLOCKS * BLOCK_PORTS as usize + 2) as u16,
+                    _ => i.u16(),
+                };
                 let restricted = i.bool();
                 let al = allow[i.below(4)];
-                let want = claim(&mut tpm, p, who, restricted, al);
-                assert!(tports.claim(p, who, restricted, al) == want, "tcp claim");
+                if i.bool() {
+                    // A listen: refused in a block someone else holds.
+                    let want = match block_owner(&bm, p) {
+                        Some(o) if o != who => Grant::InUse,
+                        _ => claim(&mut tpm, p, who, restricted, al),
+                    };
+                    let g = policy::claim_listen(&mut tports, &blocks, p, who, restricted, al);
+                    assert!(g == want, "claim_listen({p}, {who}): {} not {}", grant_str(g), grant_str(want));
+                } else {
+                    let want = claim(&mut tpm, p, who, restricted, al);
+                    assert!(tports.claim(p, who, restricted, al) == want, "tcp claim");
+                }
+            }
+            25 => {
+                // A block: the first free one with no listened port in it.
+                let want = (0..BLOCKS).find(|&k| {
+                    let lo = BLOCK_BASE + (k as u16) * BLOCK_PORTS;
+                    bm[k].is_none() && !tpm.range(lo..lo + BLOCK_PORTS).any(|_| true)
+                });
+                if let Some(k) = want {
+                    bm[k] = Some(who);
+                }
+                let got = blocks.claim(who, &tports);
+                assert_eq!(got, want.map(|k| BLOCK_BASE + (k as u16) * BLOCK_PORTS), "block claim({who})");
+                let p = i.u16();
+                assert_eq!(blocks.owner_of(p), block_owner(&bm, p), "block owner_of({p})");
             }
             21 => {
                 if i.bool() {
                     tpm.retain(|_, o| *o != who);
                     tports.release_owner(who);
+                    for b in bm.iter_mut() {
+                        if *b == Some(who) {
+                            *b = None;
+                        }
+                    }
+                    blocks.release_owner(who);
                 } else if let Some((&p, &o)) = tpm.iter().nth(i.below(tpm.len() + 1)) {
                     tpm.remove(&p);
                     tports.release(p, o);
                 }
             }
             22 => {
-                let dst = if i.bool() && !tpm.is_empty() { *tpm.keys().nth(i.below(tpm.len())).unwrap() } else { i.u16() };
-                let want = tpm.get(&dst).and_then(|&o| nd.serving(o));
-                let r = netown::tcp_route(&tports, &netds, dst);
+                let dst = match i.u8() % 3 {
+                    0 if !tpm.is_empty() => *tpm.keys().nth(i.below(tpm.len())).unwrap(),
+                    1 => BLOCK_BASE + i.below(BLOCKS * BLOCK_PORTS as usize + 2) as u16,
+                    _ => i.u16(),
+                };
+                let holder = tpm.get(&dst).copied().or_else(|| block_owner(&bm, dst));
+                let want = holder.and_then(|o| nd.serving(o));
+                let r = netown::tcp_route(&tports, &blocks, &netds, dst);
                 assert_eq!(r, want, "tcp_route({dst})");
                 if let Some(k) = r {
-                    assert!(nd.serves(k, tpm[&dst]));
+                    assert!(nd.serves(k, holder.unwrap()));
                 }
             }
             _ => {
@@ -520,6 +561,14 @@ fuzz_target!(|data: &[u8]| {
         um.check(udp.len(), |h| udp.tag(h), "udp");
     }
 });
+
+/// Who holds `p` through a block in the model.
+fn block_owner(bm: &[Option<u8>; BLOCKS], p: u16) -> Option<u8> {
+    if p < BLOCK_BASE {
+        return None;
+    }
+    bm.get(((p - BLOCK_BASE) / BLOCK_PORTS) as usize).copied().flatten()
+}
 
 /// A new, unbound UDP socket (`open`): a slot with key 0.
 fn tm_open(um: &mut Slots, who: u8, x: u32) -> Option<usize> {

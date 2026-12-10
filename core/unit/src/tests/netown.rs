@@ -13,7 +13,7 @@
 //! restart of a `netd` may and may not change.
 
 use crate::netown::*;
-use crate::policy::{Grant, PortTable, MAX_PORTS};
+use crate::policy::{claim_listen, Grant, PortBlocks, PortTable, BLOCK_BASE, BLOCK_PORTS, BLOCKS, MAX_PORTS};
 use crate::support::{cases, Rng};
 
 fn tag(owner: u8, link: u8, key: u32) -> Tag {
@@ -538,21 +538,55 @@ fn there_are_at_most_max_netds_tcp_servers() {
 #[test]
 fn a_tcp_frame_goes_to_the_netd_serving_the_holder_of_its_port() {
     let mut ports = PortTable::new();
+    let blocks = PortBlocks::new();
     let mut m: NetdMap<()> = NetdMap::new();
     let all = m.start(10, vec![], ()).expect("room");
     let one = m.start(11, vec![1], ()).expect("room");
     assert!(matches!(ports.claim(80, 1, false, &[]), Grant::Granted));
     assert!(matches!(ports.claim(8080, 2, false, &[]), Grant::Granted));
-    assert_eq!(tcp_route(&ports, &m, 80), Some(one));
-    assert_eq!(tcp_route(&ports, &m, 8080), Some(all));
-    assert_eq!(tcp_route(&ports, &m, 81), None, "a port nobody holds goes to no one");
+    assert_eq!(tcp_route(&ports, &blocks, &m, 80), Some(one));
+    assert_eq!(tcp_route(&ports, &blocks, &m, 8080), Some(all));
+    assert_eq!(tcp_route(&ports, &blocks, &m, 81), None, "a port nobody holds goes to no one");
     ports.release_owner(1);
-    assert_eq!(tcp_route(&ports, &m, 80), None, "and stops going there when its holder ends");
+    assert_eq!(tcp_route(&ports, &blocks, &m, 80), None, "and stops going there when its holder ends");
     for o in 0..8u8 {
         if let Some(i) = m.serving(o) {
             assert!(m.does_serve(i, o), "serving({o}) picked a netd that does not serve it");
         }
     }
+}
+
+/// A block of outgoing ports routes to its holder's server like a port
+/// held one at a time, and goes when its holder ends.
+#[test]
+fn a_frame_to_a_port_in_a_block_goes_to_the_blocks_holder() {
+    let mut ports = PortTable::new();
+    let mut blocks = PortBlocks::new();
+    let mut m: NetdMap<()> = NetdMap::new();
+    let a = m.start(3, vec![3], ()).expect("room");
+    let b = m.start(4, vec![4], ()).expect("room");
+    let s3 = blocks.claim(3, &ports).expect("a free block");
+    let s4 = blocks.claim(4, &ports).expect("another");
+    assert_eq!((s3, s4), (BLOCK_BASE, BLOCK_BASE + BLOCK_PORTS));
+    assert_eq!(tcp_route(&ports, &blocks, &m, s3), Some(a));
+    assert_eq!(tcp_route(&ports, &blocks, &m, s3 + BLOCK_PORTS - 1), Some(a), "the last port of the block");
+    assert_eq!(tcp_route(&ports, &blocks, &m, s4), Some(b), "the first port of the next");
+    assert_eq!(tcp_route(&ports, &blocks, &m, s4 + BLOCK_PORTS), None, "a block nobody holds");
+    assert_eq!(tcp_route(&ports, &blocks, &m, BLOCK_BASE - 1), None, "below the blocks");
+    blocks.release_owner(3);
+    assert_eq!(tcp_route(&ports, &blocks, &m, s3), None, "a dead process keeps no block");
+    assert_eq!(tcp_route(&ports, &blocks, &m, s4), Some(b));
+    // No one else may listen inside a held block; its holder may.
+    assert!(matches!(claim_listen(&mut ports, &blocks, s4 + 5, 3, false, &[]), Grant::InUse));
+    assert!(matches!(claim_listen(&mut ports, &blocks, s4 + 5, 4, false, &[]), Grant::Granted));
+    // A block with a listened port in it is not handed out.
+    assert!(matches!(ports.claim(BLOCK_BASE + 7, 9, false, &[]), Grant::Granted));
+    assert_eq!(blocks.claim(5, &ports), Some(BLOCK_BASE + 2 * BLOCK_PORTS), "the freed block 0 has a listener");
+    let mut n = 3;
+    while blocks.claim(6, &ports).is_some() {
+        n += 1;
+    }
+    assert_eq!(n, BLOCKS, "every block but the one with a listener");
 }
 
 // ------------------------------------------------------- what a netd sends --
@@ -711,4 +745,38 @@ fn only_a_frame_message_is_sent() {
         assert!(!may_send(&m, &ports, &netds, mine), "message kind {kind}");
     }
     assert!(!may_send(&[], &ports, &netds, mine));
+}
+
+// ----------------------------------------- what an app with its own TCP sends --
+
+/// `app_frame_kind` reads the source port, the destination address and
+/// port, and whether a segment opens a connection (SYN without ACK), past
+/// any IP options; anything a `netd` may not send it refuses.
+#[test]
+fn an_apps_frame_is_read_for_its_ports_destination_and_whether_it_opens() {
+    let with = |ihl: u8, flags: u8| {
+        let mut m = Segment { ihl, ..Segment::tcp(32800) }.message();
+        let off = 15 + ihl as usize * 4;
+        m[31..35].copy_from_slice(&[93, 184, 216, 34]);
+        m[off + 13] = flags;
+        m
+    };
+    for ihl in [5u8, 6, 15] {
+        for (flags, opens) in [(0x02u8, true), (0x12, false), (0x10, false), (0x11, false), (0x03, true)] {
+            match app_frame_kind(&with(ihl, flags), OUR_IP, OUR_MAC) {
+                AppEgress::Tcp { sport, dst, dport, opens: o } => {
+                    assert_eq!((sport, dst, dport, o), (32800, [93, 184, 216, 34], 443, opens), "ihl {ihl} flags {flags:#x}")
+                }
+                _ => panic!("ihl {ihl} flags {flags:#x}: not read as TCP"),
+            }
+        }
+    }
+    assert!(matches!(app_frame_kind(&arp(OUR_MAC, OUR_IP), OUR_IP, OUR_MAC), AppEgress::Arp));
+    assert!(matches!(app_frame_kind(&arp(OUR_MAC, [10, 0, 2, 16]), OUR_IP, OUR_MAC), AppEgress::Refuse));
+    let not_us = Segment { src_ip: [10, 0, 2, 16], ..Segment::tcp(32800) }.message();
+    assert!(matches!(app_frame_kind(&not_us, OUR_IP, OUR_MAC), AppEgress::Refuse), "from someone else's address");
+    let frag = Segment { frag: 0x2000, ..Segment::tcp(32800) }.message();
+    assert!(matches!(app_frame_kind(&frag, OUR_IP, OUR_MAC), AppEgress::Refuse), "a fragment");
+    let udp = Segment { proto: 17, ..Segment::tcp(32800) }.message();
+    assert!(matches!(app_frame_kind(&udp, OUR_IP, OUR_MAC), AppEgress::Refuse), "not TCP");
 }
