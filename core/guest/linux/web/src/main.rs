@@ -10,6 +10,9 @@
 //! process's memory), /bind-other and /bind-self, /attack-other, /hang, /quit.
 //! The port is the first argument (default 8080).
 
+// The libc socket calls answered in this process when the core starts it
+// with tcp=own (its own TCP); otherwise the core's sockets, unchanged.
+use apptcp as _;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

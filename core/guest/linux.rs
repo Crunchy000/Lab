@@ -90,6 +90,10 @@ const UNKNOWN_LOGGED: usize = 32;
 pub struct Proc {
     /// This process is the TCP server (`netd`): it may call the core's two netd calls.
     pub is_netd: bool,
+    /// This process runs its own TCP (`tcp=own`): the frames for its ports
+    /// come to it, and it sends its own, through the calls `0x1002..0x1008`
+    /// (`own_call`).
+    pub own_tcp: bool,
     /// The brk heap and the mmap area (verified, `vmem.rs`).
     mm: crate::vmem::Mm,
     rng: u64,
@@ -117,8 +121,10 @@ impl Proc {
     /// unset); `conns` its cap on open connections, if not the default.
     pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         let is_netd = args.first().is_some_and(|a| a == "netd");
+        let own_tcp = !is_netd && args.iter().any(|a| a == "tcp=own");
         crate::netstack::mark_netd(owner, is_netd);
-        Proc { is_netd, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
+        crate::netstack::mark_own(owner, own_tcp);
+        Proc { is_netd, own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -164,7 +170,8 @@ impl Proc {
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
         crate::netstack::mark_netd(owner, false);
-        Proc { is_netd: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
+        crate::netstack::mark_own(owner, false);
+        Proc { is_netd: false, own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
     }
 
     /// The value of an argument written `name=value` (the container manager's
@@ -310,7 +317,11 @@ impl Proc {
         // entropy device (getrandom) or the volume (the syncs).
         let on_net = match n {
             63 | 64 | 65 | 66 | 57 => self.fds.on_net(a[0] as i64),
-            198 | 200 | 201 | 202 | 242 | 204 | 205 | 0x1000 | 0x1001 | 0x1101 | 203 | 206 | 207 | 209 | 210 | 211 | 212 | 22 => true,
+            198 | 200 | 201 | 202 | 242 | 204 | 205 | 0x1000 | 0x1001 | 0x1101 | 203 | 206 | 207 | 209 | 210 | 211 | 212 => true,
+            // An epoll set that watches only this process's own descriptors
+            // needs no stack, unless frames wait for it in this core's stash.
+            22 => self.fds.on_net(a[0] as i64) || crate::netstack::stashed(),
+            0x1002 | 0x1003 | 0x1004 | 0x1007 => self.own_tcp,
             _ => false,
         };
         let held = match n {
@@ -382,6 +393,7 @@ impl Proc {
                 (_, None) => -EFAULT,
                 _ => -ENOSYS,
             },
+            0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // UDP rings (this core's own ABI, see `sock.rs`).
             0x1100 => self.fds.ring_setup(a[0] as i64, a[1], a[2]),
             0x1101 => self.fds.ring_enter(net, a[0] as i64, a[1]),
@@ -446,6 +458,89 @@ impl Proc {
             }
         };
         if r == YIELD { Out::Yield } else { Out::Ret(r) }
+    }
+
+    // ---------------------------------------------------------- own TCP ---
+
+    /// The calls of an app that runs its own TCP (`tcp=own`; its library,
+    /// `linux/apptcp`, makes them). Ports are claimed in the verified port
+    /// table, as a bind would; the frames go in and out through the verified
+    /// routing and frame check (`netstack::own_may_send`).
+    ///
+    /// * `0x1002 (port)`: hold `port` to listen on (its `net=` list applies).
+    /// * `0x1003 (port)`: give it back.
+    /// * `0x1004 (buf, len)`: take the messages waiting (frames, and a hello
+    ///   with our MAC after each start), each as a two-byte length and its
+    ///   bytes; the bytes written, 0 if none. Never waits: wait on `0x1006`.
+    /// * `0x1005 (buf, len)`: send frames, each as a two-byte length and a
+    ///   message (kind 1, the frame); those the check refuses are dropped.
+    ///   The count sent.
+    /// * `0x1006`: a descriptor, readable while messages wait.
+    /// * `0x1007`: a block of `policy::BLOCK_PORTS` local ports for
+    ///   outgoing connections: its first port.
+    /// * `0x1008 (buf)`: our address, prefix length, gateway and MAC (16
+    ///   bytes: 4, 1, 1 unused, 4, 6).
+    fn own_call(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> i64 {
+        let owner = self.fds.owner();
+        match n {
+            0x1002 => {
+                let Some(st) = net.as_mut() else { return -ENOSYS };
+                let Ok(port) = u16::try_from(a[0]) else { return -EINVAL };
+                if port == 0 {
+                    return -EINVAL;
+                }
+                match st.claim_port(port, owner, self.fds.allowed_ports()) {
+                    crate::policy::Grant::Granted => 0,
+                    crate::policy::Grant::InUse => -98,     // EADDRINUSE
+                    crate::policy::Grant::NotAllowed => -13, // EACCES
+                    crate::policy::Grant::Full => -105,     // ENOBUFS
+                }
+            }
+            0x1003 => {
+                let Some(st) = net.as_mut() else { return -ENOSYS };
+                let Ok(port) = u16::try_from(a[0]) else { return -EINVAL };
+                st.release_port(port, owner);
+                0
+            }
+            0x1004 => {
+                let Some(st) = net.as_mut() else { return -ENOSYS };
+                crate::rt::as_core(|| st.poll());
+                // Safety: this call is process `owner`'s, on its own core.
+                unsafe { own_batch(owner, a[0], a[1]) }
+            }
+            0x1005 => {
+                let len = a[1].min(256 * 1024);
+                let Some(b) = sys::read_user(crate::cur_pm(), a[0], len) else { return -EFAULT };
+                let out = self.fds.allowed_out();
+                let mut at = 0usize;
+                let mut sent = 0i64;
+                while let Some(h) = b.get(at..at.saturating_add(2)).and_then(|h| <[u8; 2]>::try_from(h).ok()) {
+                    let k = u16::from_le_bytes(h) as usize;
+                    let from = at.saturating_add(2);
+                    let Some(m) = b.get(from..from.saturating_add(k)) else { break };
+                    if m.first() == Some(&1) && crate::netstack::own_may_send(owner, m, out) {
+                        crate::card::send(m.get(1..).unwrap_or(&[]));
+                        sent = sent.saturating_add(1);
+                    }
+                    at = from.saturating_add(k);
+                }
+                sent
+            }
+            0x1006 => self.fds.own_fd(),
+            0x1007 => match net.as_mut().and_then(|st| st.claim_block(owner)) {
+                Some(p) => p as i64,
+                None => -99, // EADDRNOTAVAIL
+            },
+            0x1008 => {
+                let mut b = [0u8; 16];
+                b[0..4].copy_from_slice(&crate::netstack::OUR_IP);
+                b[4] = 24;
+                b[6..10].copy_from_slice(&crate::netstack::GATEWAY_IP);
+                b[10..16].copy_from_slice(&crate::card::mac());
+                if sys::write_user(crate::cur_pm(), a[0], 16, &b) { 0 } else { -EFAULT }
+            }
+            _ => -ENOSYS,
+        }
     }
 
     // ------------------------------------------------------------- stdio ---
@@ -587,4 +682,25 @@ impl Proc {
         }
         if sys::write_user(crate::cur_pm(), buf, len, &v) { len as i64 } else { -EFAULT }
     }
+}
+
+/// Process `owner`, which runs its own TCP, takes the messages waiting for
+/// it into its buffer at `buf` (`len` bytes): each as a two-byte length and
+/// its bytes, while they fit. The bytes written.
+///
+/// # Safety
+/// Only from a call of process `owner` itself, on its own core.
+pub unsafe fn own_batch(owner: u8, buf: u64, len: u64) -> i64 {
+    let room = len.min(1 << 20) as usize;
+    let mut at = 0u64;
+    let mut fault = false;
+    crate::netstack::own_take(owner, room, |m| {
+        let h = (m.len() as u16).to_le_bytes();
+        let ok = sys::write_user(crate::cur_pm(), buf.wrapping_add(at), 2, &h)
+            && sys::write_user(crate::cur_pm(), buf.wrapping_add(at).wrapping_add(2), m.len() as u64, m);
+        at = at.saturating_add(2).saturating_add(m.len() as u64);
+        fault |= !ok;
+        ok
+    });
+    if fault { -EFAULT } else { at as i64 }
 }

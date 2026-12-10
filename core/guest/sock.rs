@@ -98,6 +98,11 @@ enum Kind {
     /// `PAIR_BUF`). Interpreters use one to wake their own event loop
     /// (asyncio's self-pipe).
     Pair { peer: Option<usize>, buf: VecDeque<u8>, seen: bool },
+    /// An app that runs its own TCP (`tcp=own`) waits on this: readable
+    /// while a message (a frame for one of its ports) waits for it in the
+    /// core (`netstack::own_pending`). Its library puts it in its epoll sets
+    /// beside the app's own descriptors.
+    Own,
 }
 
 /// The most bytes one end of a socket pair holds unread.
@@ -182,6 +187,11 @@ impl Fds {
         self.waiting.unwrap_or(u64::MAX)
     }
 
+    /// The destinations it may open connections to (`out=`).
+    pub fn allowed_out(&self) -> &[u64] {
+        &self.allowed_out
+    }
+
     pub fn allowed_ports(&self) -> Option<&[u16]> {
         self.allowed_ports.as_deref()
     }
@@ -222,11 +232,19 @@ impl Fds {
     /// descriptor that is not open needs none, and its call takes no lock.
     pub fn on_net(&self, fd: i64) -> bool {
         let kind = |fd: i64| self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind);
-        let k = match kind(fd) {
-            Some(Kind::Alias { to }) => kind(*to),
-            k => k,
-        };
-        !matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. }))
+        fn deref<'a>(kind: &impl Fn(i64) -> Option<&'a Kind>, k: Option<&'a Kind>) -> Option<&'a Kind> {
+            match k {
+                Some(Kind::Alias { to }) => kind(*to),
+                k => k,
+            }
+        }
+        let local = |k: Option<&Kind>| matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. } | Kind::Own));
+        match deref(&kind, kind(fd)) {
+            // An epoll set needs the stack only if it watches a socket (an
+            // app that runs its own TCP watches only its own descriptors).
+            Some(Kind::Epoll { interest }) => interest.iter().any(|it| !local(deref(&kind, kind(it.fd as i64)))),
+            k => !local(k),
+        }
     }
 
     /// A connection the core accepted for this process (a lambda task's):
@@ -618,7 +636,7 @@ impl Fds {
                     }
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -ENOTCONN,
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -695,7 +713,7 @@ impl Fds {
                     }
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -EPIPE,
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -1167,6 +1185,11 @@ impl Fds {
         self.alloc(Kind::EventFd { count: init & 0xffff_ffff, seen: false }, flags & O_NONBLOCK != 0)
     }
 
+    /// The descriptor an app that runs its own TCP waits on (`Kind::Own`).
+    pub fn own_fd(&mut self) -> i64 {
+        self.alloc(Kind::Own, true)
+    }
+
     pub fn epoll_create(&mut self) -> i64 {
         self.alloc(Kind::Epoll { interest: Vec::new() }, false)
     }
@@ -1277,6 +1300,11 @@ impl Fds {
                 if !et || *out_armed {
                     m |= EPOLLOUT;
                     *out_armed = false;
+                }
+            }
+            (Kind::Own, _) => {
+                if crate::netstack::own_pending(owner) {
+                    m |= EPOLLIN;
                 }
             }
             (Kind::EventFd { count, seen }, _) => {

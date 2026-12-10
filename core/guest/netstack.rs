@@ -44,6 +44,9 @@ pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
 pub const MAX_UDP: usize = 16;
 const UDP_QUEUE_BYTES: u64 = 64 * 1024;
 const UDP_QUEUE_LEN: usize = 64;
+/// QEMU user networking's gateway (and the host's side of the tap the
+/// benchmarks use).
+pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 /// QEMU user networking's gateway, used when we have not heard from a peer.
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 const EMSGSIZE: i64 = 90;
@@ -167,6 +170,28 @@ impl Inbox {
     /// Frames put in and not yet taken out.
     fn frames(&self) -> usize {
         self.frames_in.load(Ordering::Relaxed).wrapping_sub(self.taken_frames.load(Ordering::Relaxed))
+    }
+
+    /// The length of the next message, if one is published (the consumer's
+    /// look before it takes it).
+    ///
+    /// # Safety
+    /// Only the consumer (see `Inbox`), never two at once.
+    unsafe fn next_len(&self) -> Option<usize> {
+        let h = self.head.load(Ordering::Relaxed);
+        let i = h % RING;
+        let (sq, c) = (self.seq.get(i)?, self.slots.get(i)?);
+        if sq.load(Ordering::Acquire) != h.wrapping_sub(i).wrapping_add(1) {
+            return None;
+        }
+        (*c.get()).as_ref().map(Vec::len)
+    }
+
+    /// Is a message published and not yet taken? (Any core may ask.)
+    fn pending(&self) -> bool {
+        let h = self.head.load(Ordering::Acquire);
+        let i = h % RING;
+        self.seq.get(i).is_some_and(|sq| sq.load(Ordering::Acquire) == h.wrapping_sub(i).wrapping_add(1))
     }
 
     /// The consumer takes the next message, if one is published.
@@ -351,6 +376,74 @@ pub fn netd_may_send(proc: u8, m: &[u8]) -> bool {
     }
 }
 
+/// Process `proc` runs its own TCP (`tcp=own`): it takes the frames for
+/// its ports itself, in batches (`own_take`), and sends its own
+/// (`own_may_send`). Written when its record is made, like `IS_NETD`.
+static OWN_TCP: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+pub fn mark_own(proc: u8, on: bool) {
+    if let Some(f) = OWN_TCP.get(proc as usize) {
+        f.store(on, Ordering::Release);
+    }
+}
+
+pub fn is_own(proc: u8) -> bool {
+    OWN_TCP.get(proc as usize).is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+/// Has the app `proc` that runs its own TCP a message waiting (its
+/// descriptor's readiness, `sock.rs`)? Any core may ask.
+pub fn own_pending(proc: u8) -> bool {
+    INBOXES.get(proc as usize).is_some_and(Inbox::pending)
+}
+
+/// The app `proc` that runs its own TCP takes what waits in its ring, with
+/// no lock: each message goes to `put` while it fits in `room` bytes with
+/// its two-byte length (a message that does not fit stays for the next
+/// call), until `put` says no. The count taken.
+///
+/// # Safety
+/// Only from a call of process `proc` itself, on its own core.
+pub unsafe fn own_take(proc: u8, room: usize, mut put: impl FnMut(&[u8]) -> bool) -> usize {
+    if !is_own(proc) {
+        return 0;
+    }
+    let Some(ib) = INBOXES.get(proc as usize) else { return 0 };
+    let mut n: usize = 0;
+    let mut used = 0usize;
+    while let Some(len) = ib.next_len() {
+        if used.saturating_add(len).saturating_add(2) > room || len > u16::MAX as usize {
+            break;
+        }
+        let Some(m) = ib.pop() else { break };
+        used = used.saturating_add(len).saturating_add(2);
+        n = n.saturating_add(1);
+        if !put(&m) {
+            break;
+        }
+    }
+    n
+}
+
+/// May the app `proc` that runs its own TCP put frame message `m` on the
+/// wire? The verified parse (`netown::app_frame_kind`): our ARP, or a TCP
+/// segment from a port `proc` holds (the copy of the port table and its
+/// blocks, `PORT_OWNER`); a segment that opens a connection only to a
+/// destination on its `out=` list (`out`, verified `policy::dest_allowed`).
+pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> bool {
+    if !is_own(proc) {
+        return false;
+    }
+    match netown::app_frame_kind(m, OUR_IP, card::mac()) {
+        netown::AppEgress::Refuse => false,
+        netown::AppEgress::Arp => true,
+        netown::AppEgress::Tcp { sport, dst, dport, opens } => {
+            PORT_OWNER.get(sport as usize).is_some_and(|o| o.load(Ordering::Acquire) == proc)
+                && (!opens || crate::policy::dest_allowed(out, u32::from_be_bytes(dst), dport))
+        }
+    }
+}
+
 /// Is process `proc` a TCP server (`mark_netd`)?
 pub fn is_netd(proc: u8) -> bool {
     IS_NETD.get(proc as usize).is_some_and(|f| f.load(Ordering::Acquire))
@@ -433,6 +526,9 @@ pub struct NetStack {
     netds: NetdMap<Netd>,
     /// TCP ports some process has bound: one owner per port, machine-wide.
     ports: PortTable,
+    /// Blocks of local ports for the outgoing connections of apps that run
+    /// their own TCP; never a port `ports` has (`policy::claim_listen`).
+    blocks: crate::policy::PortBlocks,
     /// UDP: its own port table (a UDP port is separate from a TCP port) and
     /// the sockets, kept together by the verified `UdpTable`; and the
     /// link-layer addresses we have heard.
@@ -496,6 +592,7 @@ impl NetStack {
             next_id: 1,
             netds: NetdMap::new(),
             ports: PortTable::new(),
+            blocks: crate::policy::PortBlocks::new(),
             udp: UdpTable::new(MAX_UDP),
             neighbors: Vec::new(),
             frags: Vec::new(),
@@ -553,7 +650,7 @@ impl NetStack {
                 } else if let Some(t) = ip::parse_tcp_route(&frame, OUR_IP) {
                     // Only a netd serving the process that owns the port ever sees this
                     // connection's frames (verified `netown::tcp_route`).
-                    if let Some(i) = netown::tcp_route(&self.ports, &self.netds, t.dst_port) {
+                    if let Some(i) = netown::tcp_route(&self.ports, &self.blocks, &self.netds, t.dst_port) {
                         self.to_netd(i, frame);
                     }
                 }
@@ -794,7 +891,8 @@ impl NetStack {
     /// the verified table has it now.
     fn sync_port(&self, port: u16) {
         if let Some(x) = PORT_OWNER.get(port as usize) {
-            x.store(self.ports.owner_of(port).unwrap_or(FREE), Ordering::Release);
+            let o = self.ports.owner_of(port).or_else(|| self.blocks.owner_of(port));
+            x.store(o.unwrap_or(FREE), Ordering::Release);
         }
     }
 
@@ -803,7 +901,8 @@ impl NetStack {
         for p in 0..PORT_OWNER.len() {
             let Some(x) = PORT_OWNER.get(p) else { continue };
             if x.load(Ordering::Relaxed) == owner {
-                x.store(self.ports.owner_of(p as u16).unwrap_or(FREE), Ordering::Release);
+                let o = self.ports.owner_of(p as u16).or_else(|| self.blocks.owner_of(p as u16));
+                x.store(o.unwrap_or(FREE), Ordering::Release);
             }
         }
     }
@@ -832,9 +931,20 @@ impl NetStack {
 
     /// Claim a TCP port for process `owner` (see `policy::PortTable::claim`).
     pub fn claim_port(&mut self, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
-        let g = self.ports.claim(port, owner, allowed.is_some(), allowed.unwrap_or(&[]));
+        let g = crate::policy::claim_listen(&mut self.ports, &self.blocks, port, owner, allowed.is_some(), allowed.unwrap_or(&[]));
         self.sync_port(port);
         g
+    }
+
+    /// A block of local ports for `owner`'s outgoing connections (an app
+    /// that runs its own TCP picks each connection's port in it): its first
+    /// port, or `None` if every block is taken.
+    pub fn claim_block(&mut self, owner: u8) -> Option<u16> {
+        let start = self.blocks.claim(owner, &self.ports)?;
+        for p in start..start.saturating_add(crate::policy::BLOCK_PORTS) {
+            self.sync_port(p);
+        }
+        Some(start)
     }
 
     pub fn release_port(&mut self, port: u16, owner: u8) {
@@ -847,6 +957,7 @@ impl NetStack {
     /// arrive while it is wiped and reloaded wait for its next run.
     pub fn release_owner(&mut self, owner: u8) {
         self.ports.release_owner(owner);
+        self.blocks.release_owner(owner);
         self.sync_owner(owner);
         let keep: Vec<usize> = self.lambdas.iter().filter(|l| l.owner == owner).flat_map(|l| l.backlog.iter().copied()).collect();
         // Every other TCP socket the process still holds is dropped (the peer sees a reset).

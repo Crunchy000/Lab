@@ -1890,6 +1890,10 @@ struct Process {
     /// A TCP server (`netd` as its first argument): fixed for the slot,
     /// since its command line is.
     is_netd: bool,
+    /// It runs its own TCP (`tcp=own` on its command line): it is its own
+    /// TCP server, serving only itself (`netd_start` with itself), and no
+    /// `netd` serves it.
+    own_tcp: bool,
     /// The processes it serves, if it is a TCP server (`netd_serves`).
     serves: Vec<u8>,
     /// The ports its record allows it (`linux::Proc::allowed_ports`), kept
@@ -3142,6 +3146,11 @@ impl Core {
                 n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
             }
         }
+        if p.own_tcp {
+            if let Some(n) = self.net.as_mut() {
+                n.netd_start(k as u8, alloc::vec![k as u8]); // its frames from now on, and a hello
+            }
+        }
     }
 }
 
@@ -3928,6 +3937,7 @@ extern "C" fn guest_main() -> ! {
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
         let is_netd = proc.is_netd;
+        let own_tcp = proc.own_tcp;
         let serves = if is_netd { netd_serves(&proc) } else { Vec::new() };
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
         let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
@@ -3946,6 +3956,7 @@ extern "C" fn guest_main() -> ! {
         core.procs.push(Process {
             image,
             is_netd,
+            own_tcp,
             serves: serves.clone(),
             ports: ports.clone(),
             restarts: 0,
@@ -3991,6 +4002,12 @@ extern "C" fn guest_main() -> ! {
             if let Some(n) = core.net.as_mut() {
                 n.netd_start(k as u8, serves);
                 println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
+            }
+        }
+        if own_tcp {
+            if let Some(n) = core.net.as_mut() {
+                n.netd_start(k as u8, alloc::vec![k as u8]);
+                println!("ok    own tcp: process {k} runs its own TCP; the frames for its ports come to it, and it may send only from them (verified check)");
             }
         }
     }
@@ -4047,10 +4064,15 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let home = homes(&core, ncores);
-    let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd));
+    let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd))
+        .or_else(|| (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp)));
     core.net_home = first_netd.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     if ncores > 1 && core.net.is_some() {
-        let with = if first_netd.is_some() { ", with the TCP server" } else { "" };
+        let with = match first_netd.and_then(|k| core.procs.get(k)) {
+            Some(p) if p.own_tcp => ", with the first app that runs its own TCP",
+            Some(_) => ", with the TCP server",
+            None => "",
+        };
         println!("ok    home: the network card on core {}{with}", core.net_home);
     }
     // Each core's own scheduler: its verified thread table pins exactly the
@@ -4549,6 +4571,49 @@ fn run(c: usize) -> ! {
                 cur = i;
                 continue;
             }
+        }
+        // An app that runs its own TCP taking its frames: with no lock, as a
+        // TCP server's message above. If none waits, it looks at the card
+        // (no lock); frames that need the stack send the call on under the
+        // lock (`own_call`), which deals with them first.
+        #[cfg(not(feature = "fuzz"))]
+        if esr & 0xffff == 0 && nr == 0x1004 && netstack::is_own(k as u8) {
+            // Safety: this is a call of process k, on its own core c.
+            let mut r = unsafe { linux::own_batch(k as u8, a[0], a[1]) };
+            if r == 0 {
+                if netstack::poll_card() {
+                    PROGRESS.fetch_add(1, Ordering::SeqCst);
+                    send_wake(wake_mask(c));
+                }
+                if !netstack::stashed() {
+                    // Safety: as above.
+                    r = unsafe { linux::own_batch(k as u8, a[0], a[1]) };
+                } else {
+                    r = -1; // on under the lock
+                }
+            }
+            if r != -1 {
+                if LOCKSTATS.load(Ordering::Relaxed) {
+                    NETD_TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                ctx(i).x[0] = r as u64;
+                resume = Some((i, k));
+                going = Some(i);
+                cur = i;
+                continue;
+            }
+            netstack::mark_fresh();
+        }
+        // An app that runs its own TCP waiting on its descriptors (an epoll
+        // wait): it looks at the card first, with no lock, so its frames
+        // reach it even when no other call does.
+        #[cfg(not(feature = "fuzz"))]
+        if esr & 0xffff == 0 && nr == 22 && netstack::is_own(k as u8) {
+            if netstack::poll_card() {
+                PROGRESS.fetch_add(1, Ordering::SeqCst);
+                send_wake(wake_mask(c));
+            }
+            netstack::mark_fresh();
         }
         // A TCP server sending a frame: checked against the copies of the
         // port table and of whom it serves that any core reads with no lock

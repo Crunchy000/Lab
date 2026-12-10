@@ -157,7 +157,7 @@ id = "policy"
 layer = "core"
 name = "Filesystem paths, tenant secrets, caps, descriptors, ports"
 status = "proven"
-evidence = "src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets)"
+evidence = "src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral, any_in), PortBlocks (claim, owner_of, release_owner), claim_listen, dest_allowed, visible (tenant secrets)"
 files = ["src/policy.rs"]
 relies = ["glue"]
 
@@ -190,7 +190,7 @@ id = "netown"
 layer = "core"
 name = "Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"
 status = "proven"
-evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed"
+evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, app_frame_kind, device_call_allowed"
 files = ["src/netown.rs", "guest/netstack.rs"]
 relies = ["glue"]
 

@@ -12,6 +12,8 @@ opt-level = 2
 
 [dependencies]
 libc = "0.2"
+# TCP inside the app when the core starts it with tcp=own (else the core's sockets, unchanged).
+apptcp = { path = "../apptcp" }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
 hyper = { version = "1", default-features = false, features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "http1", "http2"] }

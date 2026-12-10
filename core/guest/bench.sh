@@ -5,6 +5,7 @@
 #   guest/bench.sh                                  production build
 #   CORE_KERNEL=target/fuzz-cov/aarch64-unknown-none/release/core guest/bench.sh
 #   BENCH_SECS=20 BENCH_CONNS=4 QEMU_SMP=4 guest/bench.sh
+#   OWN=1 guest/bench.sh          the app running its own TCP (tcp=own), no netd
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -15,14 +16,16 @@ netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 kernel="${CORE_KERNEL:-target/aarch64-unknown-none/release/core}"
 tmp="$(mktemp -d)"
 printf 'netd\0' > "$tmp/cmdn"
+printf '%s' "${OWN:+tcp=own}" > "$tmp/cmd0"
+nd=(-device "loader,file=$netd,addr=0x47400000,force-raw=on" -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on")
+[ -n "${OWN:-}" ] && nd=(-device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on")
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$tmp/serial.log" -semihosting-config enable=on,target=native \
   -kernel "$kernel" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
-  -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
+  "${nd[@]}" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \

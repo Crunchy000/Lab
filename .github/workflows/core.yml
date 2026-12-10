@@ -272,6 +272,8 @@ jobs:
         run: guest/isolation.sh
       - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
+      - name: The same server running its own TCP (smoltcp linked into the app, tcp=own), no netd, on four cores
+        run: QEMU_SMP=4 guest/owntcp.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
       - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks

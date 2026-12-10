@@ -32,6 +32,7 @@
 #   webs      N web servers (N <= 8), each with its own netd
 #   webshared N web servers (N <= 15) and one netd for all of them
 #   lambda    a lambda pool of N copies on port 8090 and one netd (as guest/pool.sh)
+#   webown    N web servers (N <= 16), each running its own TCP (tcp=own): no netd
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 guest="$here/../guest"
@@ -69,6 +70,8 @@ core)
     webshared)
       for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 ${conns}web $((8080 + i))"); done
       procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;
+    webown)
+      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 tcp=own ${conns}web $((8080 + i))"); done ;;
     lambda)
       for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 lambda"); done
       procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;

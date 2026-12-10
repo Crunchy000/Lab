@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use crate::netd_msg::{parse_netd, NetdMsg};
-use crate::policy::{Grant, PortTable};
+use crate::policy::{Grant, PortBlocks, PortTable};
 
 verus! {
 
@@ -1219,16 +1219,22 @@ impl<T> NetdMap<T> {
 
 /// Which `netd` gets a TCP frame for port `dst`: one that serves the process
 /// holding `dst`, or none (nobody holds it, or nobody serves its holder).
-pub fn tcp_route<T>(ports: &PortTable, netds: &NetdMap<T>, dst: u16) -> (r: Option<usize>)
+/// A port held through a block (`PortBlocks`) counts as held: the local
+/// port of an outgoing connection of an app that runs its own TCP.
+pub fn tcp_route<T>(ports: &PortTable, blocks: &PortBlocks, netds: &NetdMap<T>, dst: u16) -> (r: Option<usize>)
     requires
         ports.wf(),
+        blocks.wf(),
         netds.wf(),
     ensures
-        r matches Some(i) ==> exists|o: u8| ports.held(dst, o) && netds.serves(i as int, o),
+        r matches Some(i) ==> exists|o: u8| (ports.held(dst, o) || blocks.holds(dst, o)) && netds.serves(i as int, o),
 {
     match ports.owner_of(dst) {
         Some(o) => netds.serving(o),
-        None => None,
+        None => match blocks.owner_of(dst) {
+            Some(o) => netds.serving(o),
+            None => None,
+        },
     }
 }
 
@@ -1294,6 +1300,52 @@ pub fn netd_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egres
     let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
     assert(tcp_from(m@, sport));
     Egress::Tcp(sport)
+}
+
+/// The frame in message `m` (bytes `m[1..]`, an IPv4 TCP segment as
+/// `tcp_from` says) is for `ip`:`dport`.
+pub open spec fn tcp_to(m: Seq<u8>, ip: [u8; 4], dport: u16) -> bool {
+    &&& m.len() >= 35
+    &&& 15 + (m[15] & 0x0fu8) as int * 4 + 20 <= m.len()
+    &&& crate::netd_msg::ip_at(m, 31, ip)
+    &&& dport as int == m[17 + (m[15] & 0x0fu8) as int * 4] as int * 256 + m[18 + (m[15] & 0x0fu8) as int * 4] as int
+}
+
+/// The segment opens a connection: SYN without ACK.
+pub open spec fn opens(m: Seq<u8>) -> bool {
+    (m[28 + (m[15] & 0x0fu8) as int * 4] & 0x12u8) == 0x02u8
+}
+
+/// What a frame from an app that runs its own TCP (`tcp=own`) is: refused,
+/// our own ARP, or an IPv4 TCP segment from `sport` to `dst`:`dport` that
+/// opens a connection or not. The glue allows a segment only from a port
+/// the app holds, and one that opens a connection only to a destination its
+/// `out=` list names (`policy::dest_allowed`): an app cannot reach a host
+/// the operator did not let it connect to.
+pub enum AppEgress {
+    Refuse,
+    Arp,
+    Tcp { sport: u16, dst: [u8; 4], dport: u16, opens: bool },
+}
+
+pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgress)
+    ensures
+        r is Arp ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
+        r matches AppEgress::Tcp { sport, dst, dport, opens: o } ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac)
+            && tcp_from(m@, sport) && tcp_to(m@, dst, dport) && o == opens(m@),
+{
+    match netd_frame_kind(m, our_ip, our_mac) {
+        Egress::Refuse => AppEgress::Refuse,
+        Egress::Arp => AppEgress::Arp,
+        Egress::Tcp(sport) => {
+            let ihl: usize = (m[15] & 0x0f) as usize * 4;
+            let off: usize = 15 + ihl;
+            let dst = [m[31], m[32], m[33], m[34]];
+            let dport: u16 = (m[off + 2] as u16) * 256 + m[off + 3] as u16;
+            let o = (m[off + 13] & 0x12) == 0x02;
+            AppEgress::Tcp { sport, dst, dport, opens: o }
+        },
+    }
 }
 
 /// Decide whether `netd` `link`'s frame (message `m`) may go on the wire.

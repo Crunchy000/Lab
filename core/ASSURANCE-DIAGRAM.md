@@ -124,11 +124,11 @@ flowchart TB
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | NVMe queues, init and I/O commands (AWS Nitro disks) | proven | src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ | QEMU virt hardware, coherent caches |
 | ENA rings, init and descriptors (AWS Nitro network card) | proven | src/ena.rs: Queue (submit, poll), EnaDev (init, tx_send, tx_poll, rx_post, rx_poll), tx_ok, rx_ok; hw.rs: EnaRegs, EnaQ | The ENA card behaves as the Linux driver's headers describe (no QEMU model) |
-| Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral), dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral, any_in), PortBlocks (claim, owner_of, release_owner), claim_listen, dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
 | netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
-| Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, app_frame_kind, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |

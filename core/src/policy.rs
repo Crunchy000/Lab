@@ -402,6 +402,32 @@ impl PortTable {
         None
     }
 
+    /// Does anyone hold a port in `[lo, lo + n)`?
+    pub fn any_in(&self, lo: u16, n: u16) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            !r ==> forall|p: u16| lo as int <= p as int && (p as int) < lo as int + n as int ==> !self.taken(p),
+    {
+        let mut i: usize = 0;
+        while i < self.e.len()
+            invariant
+                i <= self.e@.len(),
+                self.wf(),
+                forall|j: int| 0 <= j < i ==> !(self.e@[j] is Some && lo as int <= self.e@[j]->Some_0.port as int
+                    && (self.e@[j]->Some_0.port as int) < lo as int + n as int),
+            decreases self.e.len() - i,
+        {
+            if let Some(c) = self.e[i] {
+                if c.port >= lo && (c.port as u32) < lo as u32 + n as u32 {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// `owner` gives `port` back. Only a claim by that owner is removed.
     pub fn release(&mut self, port: u16, owner: u8)
         requires
@@ -465,6 +491,205 @@ impl PortTable {
             }
             i += 1;
         }
+    }
+}
+
+// ------------------------------------------------------ port blocks --
+
+/// Local ports of the outgoing connections of apps that run their own TCP
+/// (`tcp=own`): handed out a block at a time, so an app picks each
+/// connection's port itself with no call to the core. The blocks lie below
+/// the ephemeral range `PortTable::claim_ephemeral` uses (49152 and up).
+pub const BLOCK_BASE: u16 = 32768;
+pub const BLOCK_PORTS: u16 = 1024;
+pub const BLOCKS: usize = 16;
+
+/// Which process holds each block (`None`: free).
+pub struct PortBlocks {
+    pub b: Vec<Option<u8>>,
+}
+
+/// Port `port` lies in block `i`.
+pub open spec fn in_block(port: u16, i: int) -> bool {
+    &&& 0 <= i < BLOCKS
+    &&& BLOCK_BASE as int + i * BLOCK_PORTS as int <= port as int
+    &&& (port as int) < BLOCK_BASE as int + (i + 1) * BLOCK_PORTS as int
+}
+
+impl PortBlocks {
+    pub open spec fn wf(self) -> bool {
+        self.b@.len() == BLOCKS
+    }
+
+    /// `owner` holds `port` through a block.
+    pub open spec fn holds(self, port: u16, owner: u8) -> bool {
+        exists|i: int| in_block(port, i) && self.b@[i] == Some(owner)
+    }
+
+    pub fn new() -> (t: PortBlocks)
+        ensures
+            t.wf(),
+            forall|p: u16, o: u8| !t.holds(p, o),
+    {
+        let mut b: Vec<Option<u8>> = Vec::new();
+        let mut i = 0;
+        while i < BLOCKS
+            invariant
+                i <= BLOCKS,
+                b@.len() == i,
+                forall|j: int| 0 <= j < i ==> b@[j] is None,
+            decreases BLOCKS - i,
+        {
+            b.push(None);
+            i += 1;
+        }
+        PortBlocks { b }
+    }
+
+    /// Who holds `port` through a block, if anyone.
+    pub fn owner_of(&self, port: u16) -> (r: Option<u8>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                Some(o) => self.holds(port, o),
+                None => forall|o: u8| !self.holds(port, o),
+            },
+    {
+        if port < BLOCK_BASE {
+            return None;
+        }
+        let i = ((port - BLOCK_BASE) / BLOCK_PORTS) as usize;
+        if i >= BLOCKS {
+            proof {
+                assert forall|o: u8| !self.holds(port, o) by {
+                    assert forall|j: int| !(in_block(port, j) && self.b@[j] == Some(o)) by {}
+                }
+            }
+            return None;
+        }
+        proof {
+            assert(in_block(port, i as int));
+            assert forall|j: int| in_block(port, j) implies j == i as int by {}
+        }
+        self.b[i]
+    }
+
+    /// `owner` asks for a block. Granted (its first port) only for a block
+    /// nobody holds and no port of which anyone holds in `ports`; no one
+    /// else's block is touched.
+    pub fn claim(&mut self, owner: u8, ports: &PortTable) -> (r: Option<u16>)
+        requires
+            old(self).wf(),
+            ports.wf(),
+        ensures
+            final(self).wf(),
+            r matches Some(start) ==> exists|i: int| 0 <= i < BLOCKS && start as int == BLOCK_BASE as int + i
+                * BLOCK_PORTS as int && old(self).b@[i] is None && final(self).b@[i] == Some(owner)
+                && forall|p: u16| in_block(p, i) ==> !ports.taken(p),
+            forall|p: u16, o: u8| old(self).holds(p, o) ==> final(self).holds(p, o),
+            forall|p: u16, o: u8| final(self).holds(p, o) && o != owner ==> old(self).holds(p, o),
+            r is None ==> final(self).b@ == old(self).b@,
+    {
+        let mut i: usize = 0;
+        while i < BLOCKS
+            invariant
+                self.wf(),
+                self.b@ == old(self).b@,
+                ports.wf(),
+                i <= BLOCKS,
+            decreases BLOCKS - i,
+        {
+            assert((i as int) * (BLOCK_PORTS as int) <= 15 * 1024) by (nonlinear_arith)
+                requires i < BLOCKS;
+            let start: u16 = BLOCK_BASE + (i as u16) * BLOCK_PORTS;
+            if self.b[i].is_none() && !ports.any_in(start, BLOCK_PORTS) {
+                let ghost before = self.b@;
+                self.b.set(i, Some(owner));
+                proof {
+                    assert(start as int == BLOCK_BASE as int + (i as int) * BLOCK_PORTS as int);
+                    assert(old(self).b@[i as int] is None && self.b@[i as int] == Some(owner));
+                    assert forall|p: u16| in_block(p, i as int) implies !ports.taken(p) by {
+                        assert(start as int <= p as int && (p as int) < start as int + BLOCK_PORTS as int);
+                    }
+                    assert forall|p: u16, o: u8| old(self).holds(p, o) implies self.holds(p, o) by {
+                        let j = choose|j: int| in_block(p, j) && before[j] == Some(o);
+                        assert(j != i as int);
+                        assert(self.b@[j] == Some(o));
+                    }
+                    assert forall|p: u16, o: u8| self.holds(p, o) && o != owner implies old(self).holds(p, o) by {
+                        let j = choose|j: int| in_block(p, j) && self.b@[j] == Some(o);
+                        assert(j != i as int);
+                        assert(before[j] == Some(o));
+                    }
+                }
+                return Some(start);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// A process ended: every block it held goes, every other block stays.
+    pub fn release_owner(&mut self, owner: u8)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            forall|p: u16| !final(self).holds(p, owner),
+            forall|p: u16, o: u8| final(self).holds(p, o) ==> old(self).holds(p, o),
+            forall|p: u16, o: u8| old(self).holds(p, o) && o != owner ==> final(self).holds(p, o),
+    {
+        let mut i: usize = 0;
+        while i < BLOCKS
+            invariant
+                i <= BLOCKS,
+                self.b@.len() == BLOCKS,
+                forall|j: int| 0 <= j < i ==> (self.b@[j] == old(self).b@[j] && self.b@[j] != Some(owner))
+                    || (self.b@[j] is None && old(self).b@[j] == Some(owner)),
+                forall|j: int| i <= j < BLOCKS ==> self.b@[j] == old(self).b@[j],
+                old(self).wf(),
+            decreases BLOCKS - i,
+        {
+            if self.b[i] == Some(owner) {
+                self.b.set(i, None);
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|p: u16| !self.holds(p, owner) by {
+                assert forall|j: int| !(in_block(p, j) && self.b@[j] == Some(owner)) by {}
+            }
+            assert forall|p: u16, o: u8| self.holds(p, o) implies old(self).holds(p, o) by {
+                let j = choose|j: int| in_block(p, j) && self.b@[j] == Some(o);
+                assert(old(self).b@[j] == Some(o));
+            }
+            assert forall|p: u16, o: u8| old(self).holds(p, o) && o != owner implies self.holds(p, o) by {
+                let j = choose|j: int| in_block(p, j) && old(self).b@[j] == Some(o);
+                assert(self.b@[j] == Some(o));
+            }
+        }
+    }
+}
+
+/// `owner` asks for `port` to listen on (a `PortTable` claim), but not a
+/// port in a block someone else holds: so no port has two holders across
+/// the two tables.
+pub fn claim_listen(ports: &mut PortTable, blocks: &PortBlocks, port: u16, owner: u8, restricted: bool,
+    allowed: &[u16]) -> (r: Grant)
+    requires
+        old(ports).wf(),
+        blocks.wf(),
+    ensures
+        final(ports).wf(),
+        r == Grant::Granted ==> final(ports).held(port, owner) && !old(ports).taken(port)
+            && forall|o: u8| o != owner ==> !blocks.holds(port, o),
+        r == Grant::Granted ==> (!restricted || exists|k: int| 0 <= k < allowed@.len() && allowed@[k] == port),
+        forall|p: u16, o: u8| (p != port || r != Grant::Granted) ==> (final(ports).held(p, o) == old(ports).held(p, o)),
+{
+    match blocks.owner_of(port) {
+        Some(o) if o != owner => Grant::InUse,
+        _ => ports.claim(port, owner, restricted, allowed),
     }
 }
 
