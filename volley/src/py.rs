@@ -437,7 +437,7 @@ enum Yielded {
 
 const MAX_TRACEBACKS: usize = 3;
 
-async fn drive(sess: &mut Session, coro: Py<PyAny>, printed: &mut usize, sockets: &mut Vec<Option<crate::ws::Ws>>) {
+async fn drive(sess: &mut Session, coro: Py<PyAny>, sockets: &mut Vec<Option<crate::ws::Ws>>) {
     let authority = sess.ctx.dialer.authority.clone();
     loop {
         let y = Python::attach(|py| {
@@ -473,8 +473,8 @@ async fn drive(sess: &mut Session, coro: Py<PyAny>, printed: &mut usize, sockets
                 Err(e) if e.is_instance_of::<PyStopIteration>(py) => Yielded::Done,
                 Err(e) => {
                     let t = e.get_type(py).name().map(|n| n.to_string()).unwrap_or_default();
-                    if *printed < MAX_TRACEBACKS {
-                        *printed += 1;
+                    if sess.ctx.printed.get() < MAX_TRACEBACKS {
+                        sess.ctx.printed.set(sess.ctx.printed.get() + 1);
                         eprintln!("volley: worker {}: {}", sess.ctx.worker, fmt_err(py, &e));
                     }
                     Yielded::Error(format!("python {t}"))
@@ -538,7 +538,6 @@ impl VuRunner for PyRunner {
         Box::pin(async move {
             let mut rng = fastrand::Rng::with_seed(vu as u64 * 0x9E37_79B9_7F4A_7C15 + 7);
             let uc = &users[engine::pick(&mut rng, &cum)];
-            let mut printed = 0;
             let made = Python::attach(|py| -> PyResult<(Py<PyAny>, Vec<Py<PyAny>>)> {
                 let c = client.bind(py).call0()?;
                 let u = uc.cls.bind(py).call1((c, vu))?;
@@ -556,15 +555,15 @@ impl VuRunner for PyRunner {
             let mut sess = Session::new(ctx.clone());
             let mut sockets = Vec::new();
             if uc.has_on_start {
-                if let Some(c) = start(&user, None, &ctx, &mut printed) {
-                    drive(&mut sess, c, &mut printed, &mut sockets).await;
+                if let Some(c) = start(&user, None, &ctx) {
+                    drive(&mut sess, c, &mut sockets).await;
                 }
             }
             while let Some(due) = ctx.next_iteration().await {
                 sess.due = due;
                 let t = engine::pick(&mut rng, &uc.cum);
-                if let Some(c) = start(&user, Some(&methods[t]), &ctx, &mut printed) {
-                    drive(&mut sess, c, &mut printed, &mut sockets).await;
+                if let Some(c) = start(&user, Some(&methods[t]), &ctx) {
+                    drive(&mut sess, c, &mut sockets).await;
                 }
                 ctx.stats.borrow_mut().iterations += 1;
                 match uc.wait {
@@ -584,7 +583,7 @@ impl VuRunner for PyRunner {
 }
 
 /// Call a task method (or on_start) and return its coroutine, if any.
-fn start(user: &Py<PyAny>, method: Option<&Py<PyAny>>, ctx: &Ctx, printed: &mut usize) -> Option<Py<PyAny>> {
+fn start(user: &Py<PyAny>, method: Option<&Py<PyAny>>, ctx: &Ctx) -> Option<Py<PyAny>> {
     Python::attach(|py| {
         let r = match method {
             Some(m) => m.bind(py).call0(),
@@ -595,8 +594,8 @@ fn start(user: &Py<PyAny>, method: Option<&Py<PyAny>>, ctx: &Ctx, printed: &mut 
             Ok(_) => None, // a plain function: it ran already
             Err(e) => {
                 let t = e.get_type(py).name().map(|n| n.to_string()).unwrap_or_default();
-                if *printed < MAX_TRACEBACKS {
-                    *printed += 1;
+                if ctx.printed.get() < MAX_TRACEBACKS {
+                    ctx.printed.set(ctx.printed.get() + 1);
                     eprintln!("volley: worker {}: {}", ctx.worker, fmt_err(py, &e));
                 }
                 ctx.stats.borrow_mut().error(None, format!("python {t}"));

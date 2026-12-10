@@ -6,8 +6,9 @@ description = "A fast HTTP load generator: a Rust engine with one pinned event l
 license = "MIT"
 
 [features]
-default = ["python"]
+default = ["python", "js"]
 python = ["dep:pyo3"]
+js = ["dep:rquickjs"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
@@ -22,6 +23,7 @@ fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 url = "2"
 pyo3 = { version = "0.30", optional = true }
+rquickjs = { version = "0.15", optional = true, features = ["loader", "macro", "classes", "properties"] }
 bytes = "1"
 http = "1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }

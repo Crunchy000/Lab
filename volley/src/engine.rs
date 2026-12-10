@@ -154,6 +154,9 @@ pub struct Ctx {
     pub interval: Option<Duration>,
     pub phase: f64,
     next_slot: Cell<u64>,
+    /// Script tracebacks printed so far by this worker (a few are enough).
+    #[cfg_attr(not(any(feature = "python", feature = "js")), allow(dead_code))]
+    pub printed: Cell<usize>,
 }
 
 impl Ctx {
@@ -169,6 +172,7 @@ impl Ctx {
             interval: rate.filter(|r| *r > 0.0).map(|r| Duration::from_secs_f64(1.0 / r)),
             phase: worker as f64 / workers.max(1) as f64,
             next_slot: Cell::new(0),
+            printed: Cell::new(0),
         }
     }
 

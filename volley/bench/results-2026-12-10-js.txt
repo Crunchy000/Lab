@@ -1,0 +1,33 @@
+round 1  GET /                    volley, Python user               82661/s  p99 1.37ms
+round 1  GET /                    volley, JS user                   53664/s  p99 2.02ms
+round 1  GET /                    k6                                17521/s  p99 8.24ms
+round 1  login, then 80/20 mix    volley, Python user               57832/s  p99 1.93ms
+round 1  login, then 80/20 mix    volley, JS declared scenario     112586/s  p99 0.89ms
+round 1  login, then 80/20 mix    volley, JS user                   44323/s  p99 2.46ms
+round 1  login, then 80/20 mix    k6                                14329/s  p99 10.89ms
+round 2  GET /                    volley, Python user               87998/s  p99 1.10ms
+round 2  GET /                    volley, JS user                   48087/s  p99 2.69ms
+round 2  GET /                    k6                                16637/s  p99 9.46ms
+round 2  login, then 80/20 mix    volley, Python user               60462/s  p99 1.70ms
+round 2  login, then 80/20 mix    volley, JS declared scenario     107621/s  p99 1.03ms
+round 2  login, then 80/20 mix    volley, JS user                   40650/s  p99 2.56ms
+round 2  login, then 80/20 mix    k6                                14272/s  p99 11.26ms
+round 3  GET /                    volley, Python user               81196/s  p99 1.46ms
+round 3  GET /                    volley, JS user                   43550/s  p99 2.67ms
+round 3  GET /                    k6                                16275/s  p99 8.85ms
+round 3  login, then 80/20 mix    volley, Python user               47736/s  p99 2.80ms
+round 3  login, then 80/20 mix    volley, JS declared scenario     106054/s  p99 0.88ms
+round 3  login, then 80/20 mix    volley, JS user                   45061/s  p99 2.60ms
+round 3  login, then 80/20 mix    k6                                12748/s  p99 12.27ms
+
+One generator core, 64 connections, 10s per run, median of 3 runs.
+
+| workload | tool | req/s on one core | p99 latency |
+|---|---|---:|---:|
+| GET / | volley, Python user | 82,661 | 1.37 ms |
+| GET / | volley, JS user | 48,087 | 2.67 ms |
+| GET / | k6 | 16,637 | 8.85 ms |
+| login, then 80/20 mix | volley, Python user | 57,832 | 1.93 ms |
+| login, then 80/20 mix | volley, JS declared scenario | 107,621 | 0.89 ms |
+| login, then 80/20 mix | volley, JS user | 44,323 | 2.56 ms |
+| login, then 80/20 mix | k6 | 14,272 | 11.26 ms |

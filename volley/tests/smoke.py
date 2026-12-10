@@ -139,6 +139,61 @@ try:
               and r["failures"] == 0 and not r["errors"]
               # A message sent as the clock ran out may have had no reply yet.
               and 0 <= r["ws_sent"] - r["ws_received"] <= 8)
+    # JavaScript.
+    for label, args in [("HTTP/1.1", [URL]), ("HTTP/2", [URL, "--http", "2"]), ("HTTP/3", [TLS, "-k", "--http", "3"])]:
+        _, r = run(*args, "-s", os.path.join(ROOT, "examples/users.js"), "-c", "8", "-d", "1s", "-w", "2")
+        n = names(r)
+        check(f"JS users over {label}: one login per VU, no failures",
+              n["POST /login"]["requests"] == 8 and r["failures"] == 0 and not r["errors"] and r["iterations"] > 500)
+        _, r = run(*args, "-s", os.path.join(ROOT, "examples/declared.js"), "-c", "8", "-d", "1s", "-w", "2")
+        n = names(r)
+        check(f"JS declared over {label}: one login per VU, no failures",
+              n["POST /login"]["requests"] == 8 and r["failures"] == 0 and not r["errors"])
+        g, j = n["GET /"]["requests"], n["GET /json"]["requests"]
+        check(f"JS declared over {label}: weights 8:2 hold", 3.0 < g / max(j, 1) < 5.0)
+
+    for label, base in [("ws://", [URL]), ("wss://", [TLS, "-k"])]:
+        _, r = run(*base, "-s", os.path.join(ROOT, "examples/websocket.js"), "-c", "8", "-d", "1s", "-w", "2")
+        n = names(r)
+        check(f"JS WebSocket {label}: 8 handshakes, text and binary echoes, no failures",
+              n["WS connect /ws"]["requests"] == 8 and n["WS /ws"]["requests"] > 500
+              and r["failures"] == 0 and not r["errors"])
+
+    d = tempfile.mkdtemp()
+
+    def js(name, src):
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            f.write(src)
+        return p
+
+    js("lib.js", 'export const path = "/json";\n')
+    script = js("imports.js",
+                'import { http, sleep, check } from "volley";\n'
+                'import { path } from "./lib.js";\n'
+                'export const options = { thinkTime: 0.01 };\n'
+                'export default async function () {\n'
+                '  console.log("to stderr", { vu: __VU });\n'
+                '  const r = await http.get("/status/404", { expect: 404, name: "missing" });\n'
+                '  check(r.status === 404 && !r.ok, "404");\n'
+                '  await sleep(0.01);\n'
+                '  check((await http.get(path)).json().message === "Hello, World!", "relative import");\n'
+                '}\n')
+    _, r = run(URL, "-s", script, "-c", "4", "-d", "1s", "-w", "1")
+    n = names(r)
+    check("JS: expect=, sleep, think time, relative imports, console.log",
+          n["missing"]["failures"] == 0 and 100 < r["iterations"] < 260 and r["failures"] == 0 and not r["errors"])
+
+    _, r = run(URL, "-s", js("throw.js", 'export default async function () { throw new TypeError("boom"); }\n'),
+               "-c", "2", "-d", "300ms", "-w", "1")
+    check("JS: an exception is counted under its type, not fatal", r["errors"].get("js TypeError", 0) > 10)
+
+    _, r = run(URL, "-s", js("stall.js", "export default async function () { await new Promise(() => {}); }\n"),
+               "-c", "2", "-d", "300ms", "-w", "1")
+    check("JS: a VU awaiting something volley does not run stops, counted", r["errors"].get("js stalled") == 2)
+
+    p, _ = run(URL, "-s", js("syntax.js", "export default async function ( {\n"), "-c", "2", "-d", "1s", ok=False)
+    check("JS: a broken script stops the run with its error", p.returncode != 0 and "SyntaxError" in p.stderr)
 finally:
     srv.terminate()
     tls_srv.terminate()

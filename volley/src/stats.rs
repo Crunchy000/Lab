@@ -81,6 +81,7 @@ impl Stats {
     }
 
     /// A timed exchange with no HTTP status (a WebSocket round trip).
+    #[cfg_attr(not(any(feature = "python", feature = "js")), allow(dead_code))]
     pub fn record_msg(&mut self, id: usize, us: u64, failed: bool) {
         let n = &mut self.names[id];
         n.requests += 1;
