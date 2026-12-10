@@ -210,15 +210,32 @@ pub struct Stack {
     pub tx: usize,
 }
 
+/// A thread's wake-up eventfd and wait set, closed when the thread ends.
+/// (They were not: a program with a thread per connection, the lambda,
+/// leaked two descriptors for each connection whose thread had to wait,
+/// until it had none left and every read failed with `ENOMEM`.)
+struct Wait(Cell<Option<(i32, i32)>>);
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Some((k, ep)) = self.0.take() {
+            sys::close(ep);
+            sys::close(k);
+        }
+    }
+}
+
 thread_local! {
     /// This thread's wake-up eventfd and its own wait set (the process's
     /// descriptor and that eventfd): made on its first wait.
-    static WAIT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static WAIT: Wait = const { Wait(Cell::new(None)) };
 }
 
-/// This thread's (wake-up eventfd, wait set).
+/// This thread's (wake-up eventfd, wait set). `None` if they cannot be
+/// made, or the thread is ending.
 pub fn my_wait(own_fd: i32) -> Option<(i32, i32)> {
-    if let Some(w) = WAIT.with(Cell::get) {
+    let have = WAIT.try_with(|w| w.0.get()).ok()?;
+    if let Some(w) = have {
         return Some(w);
     }
     let k = sys::eventfd(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
@@ -235,7 +252,11 @@ pub fn my_wait(own_fd: i32) -> Option<(i32, i32)> {
     let mut e = libc::epoll_event { events: EPOLLIN, u64: MAGIC_KICK };
     sys::epoll_ctl(ep as i32, libc::EPOLL_CTL_ADD, k as i32, &mut e);
     let w = (k as i32, ep as i32);
-    WAIT.with(|c| c.set(Some(w)));
+    if WAIT.try_with(|c| c.0.set(Some(w))).is_err() {
+        sys::close(ep as i32);
+        sys::close(k as i32);
+        return None;
+    }
     Some(w)
 }
 
