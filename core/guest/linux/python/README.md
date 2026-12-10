@@ -48,13 +48,16 @@ aarch64 core the native build is the practical route:
 
 | | native (this) | WASI CPython + a Wasm runtime |
 |---|---|---|
-| Speed | native | an interpreter is several times slower; a JIT needs W^X switching and a large runtime |
+| Speed | native | about 20x slower in Wasmi (measured, `../wasm/README.md`); a JIT needs W^X switching and a large runtime |
 | Threads, sockets, epoll | the core's own, as for every program | WASI 0.1 has neither threads nor sockets |
 | Isolation | EL0 and the verified page tables, as for every program | the same, plus the runtime's (redundant here) |
 | Size | 8 MiB + 4.5 MiB | the runtime + a 25 MiB `python.wasm` |
 
-A Wasm runtime on the core is still worth having for running unmodified
-Wasm programs, and to measure the difference; that is separate work.
+A Wasm runtime is on the core too, for unmodified Wasm programs:
+[`../wasm/`](../wasm/README.md) runs this same CPython, built for WASI
+(`out/python.wasm`), in the Wasmi interpreter. On the same five workloads
+it is about 20 times slower than this native build (QEMU's emulation:
+ratios only; the `interp-bench` workflow also times both on arm64 Linux).
 
 ## QuickJS
 
