@@ -1,30 +1,37 @@
-//! Verified memory ownership: which container owns which 2 MiB chunk of RAM.
+//! Verified memory ownership: which 2 MiB chunks of RAM a container holds.
 //!
-//! A container reserves whole chunks at start and owns them exclusively (no
-//! memory overcommit, no lending). The core maps a chunk into a container's
-//! address space only if this table says the container owns it; how the
-//! container carves up its own chunks is its own business, so fragmentation
-//! stays inside the container.
+//! Each container has a region of RAM, fixed at boot (its memory units, laid
+//! out apart from every other container's). It holds the chunks of its
+//! region exclusively (no memory overcommit, no lending). The core maps a
+//! chunk into a container's address space only if that container's table
+//! says it holds it; how the container carves up its chunks is its own
+//! business, so fragmentation stays inside the container.
+//!
+//! Each container's table is its own, reached only by its home core with no
+//! lock (`REGIONS` in `guest/core.rs`): a restart releases and wipes its
+//! chunks without stopping any other core. (It was one table of every chunk
+//! of a 4 TiB machine under `BKL`: several MiB, and a pass over all of it on
+//! every restart.)
 //!
 //! Proven here:
 //!
-//! * One owner per chunk, by construction: a chunk is a slot that is empty or
-//!   holds one container.
-//! * `claim`: grants only a free chunk and touches no other slot, so one
-//!   container can never take a chunk another container holds.
-//! * `claim_any`: grants a free chunk, or nothing; never one already owned.
-//! * `release_owner`: a container that ends holds no chunk afterwards and
-//!   every other container's chunks are untouched.
-//! * `may_map`: true only for the container that owns the chunk.
-//! * **Zero on transfer.** A chunk is handed to a container only when its
-//!   memory is all zeros at that moment: `claim` and `claim_any` wipe a
-//!   chunk that is not known clean before granting it, and a released chunk
-//!   is never known clean (its last owner could have written anything). So a
-//!   container never sees what the previous owner of a chunk left behind.
+//! * **One owner per chunk.** A table holds only chunks of its own region
+//!   (`held`), and the boot check `all_apart` accepts a layout only if no
+//!   two regions share a chunk, so no chunk is ever held by two containers
+//!   (`lemma_one_owner`).
+//! * `claim`: grants only a free chunk of the region and touches no other.
+//! * `release`: a container that ends holds no chunk afterwards.
+//! * `may_map`: true only for a chunk the table holds.
+//! * **Zero on transfer.** A chunk is handed to its container only when its
+//!   memory is all zeros at that moment: `claim` wipes a chunk that is not
+//!   known clean before granting it, and a released chunk is never known
+//!   clean (its last run could have written anything). So a new run never
+//!   sees what the previous one left behind.
 //!
 //! The model of memory is ghost: `Ram::z[c]` says chunk `c` is all zeros.
 //! `Ram::zero` is the one trusted step (a `memset` of the chunk's 2 MiB),
-//! and it is what makes `z[c]` true; nothing else can.
+//! and it is what makes `z[c]` true; nothing else can. Trusted in the glue:
+//! that each container's table is made from the layout `all_apart` checked.
 
 #![allow(unused_imports)]
 
@@ -59,181 +66,221 @@ impl Ram {
     }
 }
 
-pub struct ChunkTable {
-    pub e: Vec<Option<u8>>,
+/// One container's chunks: the region `[first, first + n)`.
+pub struct Region {
+    first: usize,
+    n: usize,
+    /// Held by the container, per chunk of the region.
+    held: Vec<bool>,
     /// Free and known to be all zeros (so no wipe is needed before granting it).
-    pub clean: Vec<bool>,
-    pub ram: Ram,
+    clean: Vec<bool>,
+    ram: Ram,
 }
 
-impl ChunkTable {
-    pub open spec fn wf(self) -> bool {
-        &&& self.e@.len() == MAX_CHUNKS
-        &&& self.clean@.len() == MAX_CHUNKS
+/// Regions `[fa, fa + na)` and `[fb, fb + nb)` share no chunk.
+pub open spec fn apart(fa: int, na: int, fb: int, nb: int) -> bool {
+    fa + na <= fb || fb + nb <= fa
+}
+
+impl Region {
+    pub closed spec fn wf(self) -> bool {
+        &&& self.first + self.n <= MAX_CHUNKS
+        &&& self.held@.len() == self.n
+        &&& self.clean@.len() == self.n
         &&& self.ram.z@.len() == MAX_CHUNKS
         // "clean" is never a lie: a free chunk marked clean is all zeros.
-        &&& forall|c: int| 0 <= c < MAX_CHUNKS && self.e@[c] is None && self.clean@[c] ==> self.ram.z@[c]
-        // An owned chunk is never marked clean: its owner may have written to it.
-        &&& forall|c: int| 0 <= c < MAX_CHUNKS && self.e@[c] is Some ==> !self.clean@[c]
+        &&& forall|i: int| 0 <= i < self.n && !self.held@[i] && self.clean@[i] ==> self.ram.z@[self.first + i]
+        // A held chunk is never marked clean: its container may have written to it.
+        &&& forall|i: int| 0 <= i < self.n && self.held@[i] ==> !self.clean@[i]
     }
 
-    /// `owner` holds `chunk`.
-    pub open spec fn held(self, chunk: int, owner: u8) -> bool {
-        0 <= chunk < self.e@.len() && self.e@[chunk] == Some(owner)
+    pub closed spec fn first_spec(self) -> int {
+        self.first as int
+    }
+
+    pub closed spec fn n_spec(self) -> int {
+        self.n as int
+    }
+
+    /// The container holds chunk `c`.
+    pub closed spec fn held_spec(self, c: int) -> bool {
+        self.first <= c < self.first + self.n && self.held@[c - self.first]
     }
 
     /// Chunk `c`'s memory is all zeros.
-    pub open spec fn zeroed(self, c: int) -> bool {
+    pub closed spec fn zeroed(self, c: int) -> bool {
         0 <= c < self.ram.z@.len() && self.ram.z@[c]
     }
 
-    pub fn new() -> (t: ChunkTable)
-        ensures
-            t.wf(),
-            forall|c: int, o: u8| !t.held(c, o),
+    /// A container's chunk is in its region.
+    pub proof fn lemma_in_region(self, c: int)
+        requires self.held_spec(c),
+        ensures self.first_spec() <= c < self.first_spec() + self.n_spec(),
     {
-        let mut e: Vec<Option<u8>> = Vec::new();
+    }
+
+    /// Two containers whose regions are apart never hold the same chunk.
+    pub proof fn lemma_one_owner(a: Region, b: Region, c: int)
+        requires apart(a.first_spec(), a.n_spec(), b.first_spec(), b.n_spec()),
+        ensures !(a.held_spec(c) && b.held_spec(c)),
+    {
+    }
+
+    /// The table of region `[first, first + n)`, holding nothing. `None` if
+    /// the region does not fit the machine's chunks.
+    pub fn new(first: usize, n: usize) -> (r: Option<Region>)
+        ensures
+            r matches Some(t) ==> t.wf() && t.first_spec() == first && t.n_spec() == n
+                && forall|c: int| !t.held_spec(c),
+            r is None ==> first + n > MAX_CHUNKS,
+    {
+        if first > MAX_CHUNKS || n > MAX_CHUNKS - first {
+            return None;
+        }
+        let mut held: Vec<bool> = Vec::new();
         let mut clean: Vec<bool> = Vec::new();
         let mut i = 0;
-        while i < MAX_CHUNKS
+        while i < n
             invariant
-                i <= MAX_CHUNKS,
-                e@.len() == i,
+                i <= n,
+                held@.len() == i,
                 clean@.len() == i,
-                forall|j: int| 0 <= j < i ==> e@[j] is None,
+                forall|j: int| 0 <= j < i ==> !held@[j],
                 forall|j: int| 0 <= j < i ==> !clean@[j],
-            decreases MAX_CHUNKS - i,
+            decreases n - i,
         {
-            e.push(None);
+            held.push(false);
             clean.push(false); // what is in memory at boot is unknown
             i += 1;
         }
-        ChunkTable { e, clean, ram: Ram { z: Ghost(Seq::new(MAX_CHUNKS as nat, |i: int| false)) } }
+        Some(Region { first, n, held, clean, ram: Ram { z: Ghost(Seq::new(MAX_CHUNKS as nat, |i: int| false)) } })
     }
 
-    /// May `owner` map `chunk`? Only if it owns it.
-    pub fn may_map(&self, chunk: usize, owner: u8) -> (r: bool)
+    /// May the container map `chunk`? Only if it holds it.
+    pub fn may_map(&self, chunk: usize) -> (r: bool)
         requires
             self.wf(),
         ensures
-            r == self.held(chunk as int, owner),
+            r == self.held_spec(chunk as int),
     {
-        chunk < self.e.len() && self.e[chunk] == Some(owner)
+        chunk >= self.first && chunk - self.first < self.n && self.held[chunk - self.first]
     }
 
-    /// Hand the free chunk `c` to `owner`, wiping it first unless it is known
-    /// clean. If the wipe is refused, nothing changes and the answer is false.
-    fn grant(&mut self, c: usize, owner: u8) -> (ok: bool)
+    /// The container asks for `chunk`. Granted only if it is a free chunk of
+    /// its region, and then only once its memory is all zeros; nothing else
+    /// changes. If the wipe is refused, nothing changes and the answer is false.
+    pub fn claim(&mut self, chunk: usize) -> (r: bool)
         requires
             old(self).wf(),
-            c < MAX_CHUNKS,
-            old(self).e@[c as int] is None,
         ensures
             final(self).wf(),
-            ok ==> final(self).held(c as int, owner),
-            ok ==> final(self).zeroed(c as int),
-            !ok ==> final(self).e@ == old(self).e@,
-            forall|k: int| k != c as int ==> final(self).e@[k] == old(self).e@[k],
-            forall|k: int| k != c as int ==> final(self).clean@[k] == old(self).clean@[k],
-            forall|k: int| k != c as int ==> final(self).ram.z@[k] == old(self).ram.z@[k],
+            final(self).first_spec() == old(self).first_spec(),
+            final(self).n_spec() == old(self).n_spec(),
+            r ==> final(self).held_spec(chunk as int),
+            r ==> !old(self).held_spec(chunk as int),
+            r ==> final(self).zeroed(chunk as int),
+            forall|c: int| c != chunk as int ==> final(self).held_spec(c) == old(self).held_spec(c),
+            !r ==> forall|c: int| final(self).held_spec(c) == old(self).held_spec(c),
     {
-        if !self.clean[c] && !self.ram.zero(c) {
+        if chunk < self.first || chunk - self.first >= self.n {
             return false;
         }
-        self.clean.set(c, false);
-        self.e.set(c, Some(owner));
+        let i = chunk - self.first;
+        if self.held[i] {
+            return false;
+        }
+        if !self.clean[i] && !self.ram.zero(chunk) {
+            return false;
+        }
+        self.clean.set(i, false);
+        self.held.set(i, true);
         true
     }
 
-    /// `owner` asks for `chunk`. Granted only if it is free, and then only
-    /// once its memory is all zeros; nothing else changes hands.
-    pub fn claim(&mut self, chunk: usize, owner: u8) -> (r: bool)
+    /// The container ended: every chunk it held is free (and not known clean,
+    /// so it is wiped before it is granted again).
+    pub fn release(&mut self)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            r ==> final(self).held(chunk as int, owner),
-            r ==> old(self).e@[chunk as int] is None,
-            r ==> final(self).zeroed(chunk as int),
-            !r ==> final(self).e@ == old(self).e@,
-            forall|c: int| c != chunk as int ==> final(self).e@[c] == old(self).e@[c],
+            final(self).first_spec() == old(self).first_spec(),
+            final(self).n_spec() == old(self).n_spec(),
+            forall|c: int| !final(self).held_spec(c),
     {
-        if chunk >= self.e.len() || self.e[chunk].is_some() {
+        let mut i: usize = 0;
+        while i < self.n
+            invariant
+                i <= self.n,
+                self.first == old(self).first,
+                self.n == old(self).n,
+                self.held@.len() == self.n,
+                self.clean@ == old(self).clean@,
+                self.ram.z@ == old(self).ram.z@,
+                old(self).wf(),
+                forall|j: int| 0 <= j < i ==> !self.held@[j],
+                forall|j: int| i <= j < self.n ==> self.held@[j] == old(self).held@[j],
+            decreases self.n - i,
+        {
+            // Held chunks are never marked clean (wf), so none becomes so.
+            self.held.set(i, false);
+            i += 1;
+        }
+    }
+}
+
+/// The boot layout: every container's region, as `(first, n)`. True only
+/// if every region fits the machine's chunks and no two share a chunk.
+pub fn all_apart(rs: &Vec<(usize, usize)>) -> (r: bool)
+    ensures
+        r ==> forall|i: int| 0 <= i < rs@.len() ==> rs@[i].0 + rs@[i].1 <= MAX_CHUNKS,
+        r ==> forall|i: int, j: int| 0 <= i < rs@.len() && 0 <= j < rs@.len() && i != j ==>
+            #[trigger] apart(rs@[i].0 as int, rs@[i].1 as int, rs@[j].0 as int, rs@[j].1 as int),
+{
+    let mut i: usize = 0;
+    while i < rs.len()
+        invariant
+            i <= rs@.len(),
+            forall|a: int| 0 <= a < i ==> rs@[a].0 + rs@[a].1 <= MAX_CHUNKS,
+            forall|a: int, b: int| 0 <= a < i && 0 <= b < rs@.len() && a != b ==>
+                #[trigger] apart(rs@[a].0 as int, rs@[a].1 as int, rs@[b].0 as int, rs@[b].1 as int),
+        decreases rs@.len() - i,
+    {
+        let (fa, na) = rs[i];
+        if fa > MAX_CHUNKS || na > MAX_CHUNKS - fa {
             return false;
         }
-        self.grant(chunk, owner)
-    }
-
-    /// Give `owner` any free chunk (the lowest), wiped. Never one that is
-    /// owned. `None` when every chunk is owned, or the lowest free one could
-    /// not be wiped.
-    pub fn claim_any(&mut self, owner: u8) -> (r: Option<usize>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            match r {
-                Some(c) => c < MAX_CHUNKS && final(self).held(c as int, owner)
-                    && old(self).e@[c as int] is None
-                    && final(self).zeroed(c as int)
-                    && (forall|k: int| k != c as int ==> final(self).e@[k] == old(self).e@[k]),
-                None => final(self).e@ == old(self).e@,
-            },
-    {
-        let mut i: usize = 0;
-        while i < self.e.len()
+        let mut j: usize = 0;
+        while j < rs.len()
             invariant
-                i <= self.e@.len(),
-                self.wf(),
-                self.e@ == old(self).e@,
-                self.clean@ == old(self).clean@,
-                self.ram.z@ == old(self).ram.z@,
-                forall|j: int| 0 <= j < i ==> self.e@[j] is Some,
-            decreases self.e.len() - i,
+                i < rs@.len(),
+                j <= rs@.len(),
+                (fa, na) == rs@[i as int],
+                fa + na <= MAX_CHUNKS,
+                forall|b: int| 0 <= b < j && b != i ==>
+                    #[trigger] apart(fa as int, na as int, rs@[b].0 as int, rs@[b].1 as int),
+            decreases rs@.len() - j,
         {
-            if self.e[i].is_none() {
-                if self.grant(i, owner) {
-                    return Some(i);
+            if j != i {
+                let (fb, nb) = rs[j];
+                // fa + na <= MAX_CHUNKS, so no sum below wraps unless fb + nb does.
+                let a_before = fa + na <= fb;
+                let b_before = fb <= fa && nb <= fa - fb;
+                if !(a_before || b_before) {
+                    return false;
                 }
-                return None;
             }
-            i += 1;
+            j += 1;
         }
-        None
-    }
-
-    /// A container ended: every chunk it held is free (and not known clean,
-    /// so it is wiped before anyone gets it), every other container's stays.
-    pub fn release_owner(&mut self, owner: u8)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            forall|c: int| !final(self).held(c, owner),
-            forall|c: int, o: u8| o != owner && old(self).held(c, o) ==> final(self).held(c, o),
-            forall|c: int, o: u8| final(self).held(c, o) ==> old(self).held(c, o),
-    {
-        let mut i: usize = 0;
-        while i < self.e.len()
-            invariant
-                i <= self.e@.len(),
-                self.e@.len() == MAX_CHUNKS,
-                self.clean@.len() == MAX_CHUNKS,
-                self.ram.z@ == old(self).ram.z@,
-                forall|j: int|
-                    0 <= j < i ==> (self.e@[j] == old(self).e@[j] && self.e@[j] != Some(owner))
-                        || (self.e@[j] is None && old(self).e@[j] == Some(owner)),
-                self.clean@ == old(self).clean@,
-                forall|j: int| i <= j < MAX_CHUNKS ==> self.e@[j] == old(self).e@[j],
-                old(self).wf(),
-            decreases self.e.len() - i,
-        {
-            if self.e[i] == Some(owner) {
-                self.e.set(i, None); // owned chunks are never marked clean (wf)
+        assert forall|a: int, b: int| 0 <= a < i + 1 && 0 <= b < rs@.len() && a != b implies
+            #[trigger] apart(rs@[a].0 as int, rs@[a].1 as int, rs@[b].0 as int, rs@[b].1 as int) by {
+            if a == i as int {
+                assert(apart(fa as int, na as int, rs@[b].0 as int, rs@[b].1 as int));
             }
-            i += 1;
         }
+        i += 1;
     }
+    true
 }
 
 } // verus!
