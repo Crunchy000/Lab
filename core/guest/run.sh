@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Build the verified driver as a bare-metal aarch64 guest and run it in QEMU
-# -M virt,highmem-ecam=off (virtio-blk-pci, PL011, semihosting exit). The guest reads the disk,
-# rewrites it and checks it; afterwards this script checks the disk image
-# from the host.
+# Build the verified driver as a bare-metal guest and run it in QEMU: on
+# aarch64 -M virt,highmem-ecam=off (virtio-blk-pci, PL011, semihosting
+# exit), or with `run.sh x86_64` on x86-64 -M q35 (virtio-blk-pci, COM1,
+# isa-debug-exit; under KVM where the host has it: qemu-x86_64.sh). The
+# guest reads the disk, rewrites it and checks it; afterwards this script
+# checks the disk image from the host.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release -q
-elf="target/aarch64-unknown-none/release/guest"
+arch="${1:-aarch64}"
+case "$arch" in
+  aarch64) qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57
+                 -semihosting-config enable=on,target=native) ;;
+  x86_64) qemu=(./qemu-x86_64.sh) ;;
+  *) echo "run.sh: unknown architecture $arch (aarch64, x86_64)"; exit 2 ;;
+esac
+cargo build --release -q --target "$arch-unknown-none" --bin guest
+elf="target/$arch-unknown-none/release/guest"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -18,8 +27,7 @@ open(sys.argv[1], "wb").write(bytes(((o * 31) ^ (o >> 9) ^ 0xA5) & 0xff for o in
 PY
 
 set +e
-timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 \
-  -semihosting-config enable=on,target=native -m 256M -display none -nodefaults \
+timeout 600 "${qemu[@]}" -m 256M -display none -nodefaults \
   -no-reboot -serial stdio -kernel "$elf" -drive "if=none,id=d0,file=$disk,format=raw" \
   -device virtio-blk-pci,drive=d0
 rc=$?

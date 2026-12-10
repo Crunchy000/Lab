@@ -857,6 +857,44 @@ pub mod mmio {
     }
 }
 
+/// The same on x86-64: each access is one `mov` of that width from or to
+/// the register, a form every hypervisor's MMIO emulation decodes.
+///
+/// Safety: as above.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub mod mmio {
+    #[inline(always)]
+    pub unsafe fn r32(a: usize) -> u32 {
+        let v: u32;
+        core::arch::asm!("mov {v:e}, dword ptr [{a}]", a = in(reg) a, v = out(reg) v, options(nostack, preserves_flags, readonly));
+        v
+    }
+    #[inline(always)]
+    pub unsafe fn r16(a: usize) -> u16 {
+        let v: u16;
+        core::arch::asm!("mov {v:x}, word ptr [{a}]", a = in(reg) a, v = out(reg) v, options(nostack, preserves_flags, readonly));
+        v
+    }
+    #[inline(always)]
+    pub unsafe fn r8(a: usize) -> u8 {
+        let v: u8;
+        core::arch::asm!("mov {v}, byte ptr [{a}]", a = in(reg) a, v = out(reg_byte) v, options(nostack, preserves_flags, readonly));
+        v
+    }
+    #[inline(always)]
+    pub unsafe fn w32(a: usize, v: u32) {
+        core::arch::asm!("mov dword ptr [{a}], {v:e}", a = in(reg) a, v = in(reg) v, options(nostack, preserves_flags));
+    }
+    #[inline(always)]
+    pub unsafe fn w16(a: usize, v: u16) {
+        core::arch::asm!("mov word ptr [{a}], {v:x}", a = in(reg) a, v = in(reg) v, options(nostack, preserves_flags));
+    }
+    #[inline(always)]
+    pub unsafe fn w8(a: usize, v: u8) {
+        core::arch::asm!("mov byte ptr [{a}], {v}", a = in(reg) a, v = in(reg_byte) v, options(nostack, preserves_flags));
+    }
+}
+
 /// Guest transport. Guest RAM and the device windows (PCI, virtio-mmio) are
 /// identity-mapped: RAM as normal write-back memory, the registers as
 /// Device-nGnRnE (`guest/asm/boot.S` turns the MMU on before any Rust runs).
@@ -909,11 +947,16 @@ impl Bus {
     }
 
     /// Order earlier stores before later ones (as seen by the device).
+    /// x86-64 keeps stores in order and loads in order by itself (TSO):
+    /// there the two one-way barriers only stop the compiler moving an
+    /// access across them.
     pub fn wmb(&mut self) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("dmb oshst")
         }
+        #[cfg(target_arch = "x86_64")]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Order earlier loads before later ones.
@@ -922,14 +965,20 @@ impl Bus {
         unsafe {
             core::arch::asm!("dmb oshld")
         }
+        #[cfg(target_arch = "x86_64")]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Order every earlier access before every later one (a store before a
-    /// later load included).
+    /// later load included: the one order x86-64 does not keep by itself).
     pub fn mb(&mut self) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("dmb osh")
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("mfence", options(nostack, preserves_flags))
         }
     }
 }
@@ -1135,9 +1184,95 @@ impl Bus {
     pub fn quit(self) {}
 }
 
+/// QEMU `-M q35` (x86-64), as a guest sees it: RAM from 0, no virtio-mmio
+/// slots, and a PCI host whose configuration space is reached through
+/// memory (ECAM) once the host bridge is told where to put it.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+mod platform {
+    /// No virtio-mmio slots on this machine.
+    pub const MMIO_BASE: u64 = 0;
+    pub fn mmio_slots() -> u64 {
+        0
+    }
+    /// Not used: there are no slots, and PCI devices are polled or use
+    /// MSI-X, never the legacy INTx pins.
+    pub const IRQ_BASE: u32 = 0;
+    pub const PCI_INTX: u32 = 0;
+    /// 16 MiB of RAM for DMA buffers, above the guest image at 1 MiB.
+    pub const DMA: (u64, u64) = (0x0100_0000, 0x0200_0000);
+    /// Where this guest has the host bridge put the configuration space:
+    /// 256 MiB (256 buses) at 0xb000_0000, QEMU's own firmware's choice.
+    /// RAM below 4 GiB ends at or before it on q35.
+    pub const ECAM: u64 = 0xb000_0000;
+    /// The memory window devices' BARs are put in: 32 slots of
+    /// `PCI_SLOT_WINDOW`, below the I/O APIC and local APIC pages.
+    pub const PCI_MEM: (u64, u64) = (0xc000_0000, 0xe000_0000);
+
+    unsafe fn outl(port: u16, v: u32) {
+        core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags));
+    }
+
+    unsafe fn inl(port: u16) -> u32 {
+        let v: u32;
+        core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags));
+        v
+    }
+
+    /// Whether `disown_firmware_bars` has run.
+    static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// QEMU's firmware runs before a PVH guest and leaves every device on
+    /// bus 0 decoding BARs at addresses of its choosing. Turn memory
+    /// decoding and bus mastering off on each endpoint, once, before any
+    /// transport looks: `PciDev::enable` then puts the BARs of the devices
+    /// the guest uses in its own window, as on a machine with no firmware.
+    /// Bridges (the host bridge, the ISA bridge, root ports) are left as
+    /// they are; a root port is set up again by `bridge_setup`.
+    ///
+    /// Safety: ECAM is enabled at `ECAM` and identity-mapped.
+    unsafe fn disown_firmware_bars() {
+        let mut slot = 1u64;
+        while slot < 32 {
+            let cfg = (ECAM.wrapping_add(slot << 15)) as usize;
+            let id = super::mmio::r32(cfg);
+            let class = super::mmio::r32(cfg.wrapping_add(8)) >> 24;
+            if id as u16 != 0xffff && id != 0 && class != 0x06 {
+                let cmd = super::mmio::r16(cfg.wrapping_add(4));
+                super::mmio::w16(cfg.wrapping_add(4), cmd & !0x6);
+            }
+            slot = slot.wrapping_add(1);
+        }
+    }
+
+    /// The machine's PCI host. q35's host bridge (00:00.0, 8086:29c0) maps
+    /// the configuration space at the address in its PCIEXBAR register
+    /// (offset 0x60), which is written here through the legacy
+    /// configuration ports (0xcf8, 0xcfc): the only port I/O the PCI
+    /// transport does. None on any other host bridge.
+    pub fn pci_host() -> Option<super::PciHost> {
+        // SAFETY: ports 0xcf8 and 0xcfc are the PCI configuration ports on
+        // every PC; the guest owns the PCI host.
+        unsafe {
+            outl(0xcf8, 0x8000_0000);
+            if inl(0xcfc) != 0x29c0_8086 {
+                return None;
+            }
+            outl(0xcf8, 0x8000_0064);
+            outl(0xcfc, 0);
+            outl(0xcf8, 0x8000_0060);
+            outl(0xcfc, ECAM as u32 | 1); // enabled, 256 MiB
+            if !CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                disown_firmware_bars();
+            }
+        }
+        Some(super::PciHost { ecam: ECAM, mem: PCI_MEM.0, mem_end: PCI_MEM.1, msi: None, its: None, its_ids: 0, buses: 256 })
+    }
+}
+
 /// Where the machine's PCI host and virtio-mmio slots are and which RAM
 /// this driver may use for DMA. The host qtest harness drives an aarch64
 /// `virt` machine.
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
 mod platform {
     /// QEMU `-M virt` (aarch64): 32 virtio-mmio slots of 0x200 bytes; RAM
     /// starts at 0x4000_0000.

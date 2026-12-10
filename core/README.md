@@ -11,10 +11,11 @@ native wasm tasks in a web page.
 
 virtio-blk and virtio-net drivers written in safe Rust and formally verified
 with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
-virtual machines** (QEMU `-M virt`) and drive QEMU's real devices over
+virtual machines** (QEMU `-M virt`; the two driver guests on x86-64 too, QEMU `-M q35`) and drive QEMU's real devices over
 **virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame or a GICv3 ITS). The same verified source is built once with Verus for the
-proofs and once as a bare-metal guest. (x86_64 support is
-[archived](archive/x86_64/README.md).)
+proofs and once as a bare-metal guest. The port of the isolation core to
+x86-64 has started ([`ROADMAP.md`](ROADMAP.md)): so far the two driver
+guests run there.
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
 web server runs inside the VM and the host fetches pages from it
 ([below](#picoserve-over-the-verified-virtio-net-driver)). And a small
@@ -244,6 +245,8 @@ Verus to reject each one with a verification error:
 ./verify.sh --verify       # proofs only
 guest/run.sh               # blk driver in a VM guest
 guest/httpd.sh             # picoserve guest
+guest/run.sh x86_64        # the same two on x86-64 (QEMU -M q35; under KVM on an x86-64 host that has it)
+guest/httpd.sh x86_64
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
@@ -259,6 +262,7 @@ checksums and deploy steps ([`images/README.md`](images/README.md)).
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus, or virtio-mmio (32 slots at `0x0a00_0000`; `guest/mmio.sh`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
+| x86-64 (`main.rs` and `httpd.rs` only, so far) | QEMU `-M q35`, entered through PVH (`guest/qemu-x86_64.sh`) | virtio-pci on the PCI root bus, its configuration space through ECAM at `0xb000_0000` | COM1, `isa-debug-exit` | none needed for store-store and load-load (TSO); `mfence` for the full barrier |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -267,7 +271,8 @@ the guest runs exactly the exec code Verus verified. Everything that differs
 the machine (boot, console, exit, clock) is outside the verified code:
 
 * `guest/arch/aarch64.rs`: entry at EL1, FP enabled, MMU and caches on with an identity map before the first store (`asm/boot.S`), stack and BSS set up, PL011, exit by semihosting or (under KVM) PSCI, generic timer. Under KVM on a Raspberry Pi 5: [`guest/kvm/README.md`](guest/kvm/README.md).
-* `src/hw.rs`: `dmb` barriers, the machine's PCI host (from the device tree), virtio-mmio window and DMA region, and the register layouts behind `Transport`.
+* `guest/arch/x86_64.rs`: the PVH entry in 32-bit protected mode, an identity map of the first 4 GiB, long mode, stack and BSS, COM1, exit through `isa-debug-exit`, the TSC measured against the PIT. Interrupts stay off.
+* `src/hw.rs`: `dmb` barriers (`mfence` on x86-64), the machine's PCI host (from the device tree; on q35 the host bridge is told where to put the configuration space, and the BARs QEMU's firmware assigned are dropped), virtio-mmio window and DMA region, and the register layouts behind `Transport`.
 
 **Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state
 machine and the specs that `blk.rs` and `net.rs` are verified against. Behind
@@ -641,8 +646,9 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
 
 ## Not done yet
 
-* **aarch64 PCIe.** `virt` has a PCIe host (ECAM); the archived x86 PCI
-  transport (`archive/x86_64/pci.rs`) would need an ECAM config accessor.
+* **PCIe.** `virt` has a PCIe host (ECAM), and so has q35 on x86-64. The
+  archived x86 PCI transport for machines without one
+  (`archive/x86_64/pci.rs`, configuration through ports) is not built.
 * **Interrupts.** The drivers poll (`VIRTQ_AVAIL_F_NO_INTERRUPT`). The network
   card's interrupt only wakes a sleeping core; no handler runs for it, and
   the disk and the transmit queue never interrupt.

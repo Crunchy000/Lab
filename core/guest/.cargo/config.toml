@@ -1,2 +1,7 @@
 [build]
 target = "aarch64-unknown-none"
+
+# x86-64 (`--target x86_64-unknown-none`): linked at fixed addresses from
+# 1 MiB (link-x86_64.ld), so no position-independent code.
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=small"]
