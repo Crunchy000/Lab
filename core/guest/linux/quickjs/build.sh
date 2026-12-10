@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Build QuickJS (Fabrice Bellard's) for the core: `qjs`, one static aarch64
 # Linux (musl) ELF linked at the app window (0x4800_0000), like every other
-# guest/linux program. Its std and os modules are built in.
+# guest/linux program. Its std and os modules are built in, and a small
+# "net" module of our own (net.c: TCP listen, accept, connect, as fds for
+# os.read/os.write/os.setReadHandler), since QuickJS has no sockets.
+#
+# Linked with ../apptcp, the TCP stack an app runs inside itself under
+# tcp=own (smoltcp behind the libc socket calls; without tcp=own the calls
+# pass through to the core).
 #
 #   build.sh   -> out/qjs         the interpreter with its std and os modules
 #                 out/jsrun       the engine alone (jsrun.c: print and now)
@@ -28,13 +34,23 @@ obj="$cache/obj-aarch64"
 rm -rf "$obj" && mkdir -p "$obj" "$out"
 flags=(-O2 -D_GNU_SOURCE "-DCONFIG_VERSION=\"$QJS_VER\"" -Wno-date-time -fwrapv)
 pids=()
-for f in qjs repl quickjs dtoa libregexp libunicode cutils quickjs-libc; do
+for f in repl quickjs dtoa libregexp libunicode cutils quickjs-libc; do
   "$tc/cc" "${flags[@]}" -c "$src/$f.c" -o "$obj/$f.o" & pids+=($!)
 done
+# qjs.c registers the net module with std and os.
+sed 's|^\( *\)js_init_module_os(ctx, "os");|&\n\1js_init_module_net(ctx, "net");|; s|^static JSContext \*JS_NewCustomContext|JSModuleDef *js_init_module_net(JSContext *ctx, const char *module_name);\n&|' \
+  "$src/qjs.c" > "$obj/qjs-net.c"
+grep -q 'js_init_module_net(ctx, "net")' "$obj/qjs-net.c" || { echo "qjs.c: could not add the net module" >&2; exit 1; }
+"$tc/cc" "${flags[@]}" -I"$src" -c "$obj/qjs-net.c" -o "$obj/qjs.o" & pids+=($!)
+"$tc/cc" "${flags[@]}" -I"$src" -c "$here/net.c" -o "$obj/net.o" & pids+=($!)
+(cd "$here/../apptcp" && cargo build --release -q) & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 "$tc/cc" "${flags[@]}" -I"$src" -c "$here/jsrun.c" -o "$obj/jsrun.o"
 eng=("$obj"/{quickjs,dtoa,libregexp,libunicode,cutils}.o)
-"$tc/cc" -static -Wl,--image-base=0x48000000 -o "$obj/qjs" "$obj"/{qjs,repl,quickjs-libc}.o "${eng[@]}" -lm
+# qjs: apptcp before libc, so its socket calls are the ones linked;
+# libunwind for the Rust standard library inside it.
+"$tc/cc" -static -Wl,--image-base=0x48000000 -o "$obj/qjs" "$obj"/{qjs,net,repl,quickjs-libc}.o "${eng[@]}" \
+  "$here/../apptcp/target/aarch64-unknown-linux-musl/release/libapptcp.a" -lunwind -lm
 "$tc/cc" -static -Wl,--image-base=0x48000000 -o "$obj/jsrun" "$obj/jsrun.o" "${eng[@]}" -lm
 "${LLVM_STRIP:-llvm-strip}" -o "$out/qjs" "$obj/qjs"
 "${LLVM_STRIP:-llvm-strip}" -o "$out/jsrun" "$obj/jsrun"

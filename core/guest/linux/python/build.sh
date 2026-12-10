@@ -13,6 +13,10 @@
 #                          out/wasm-rootfs/ its stdlib zip (guest/wasm.sh,
 #                                          guest/interp-bench.sh)
 #
+# Linked with ../apptcp, the TCP stack an app runs inside itself under
+# tcp=own (smoltcp behind the libc socket calls; without tcp=own the calls
+# pass through to the core).
+#
 # Cross-compiled on any x86_64 Linux host with Zig's C compiler (../zig.sh:
 # it ships musl and compiler-rt for aarch64), so no aarch64 toolchain or
 # machine is needed.
@@ -56,7 +60,11 @@ if [[ ! -f $sysroot/lib/libz.a ]]; then
      || { tail -40 "$work/zlib.log"; exit 1; }
 fi
 
-# 3. CPython for aarch64-linux-musl, static, every module built in.
+# 3. CPython for aarch64-linux-musl, static, every module built in, with
+#    apptcp ahead of libc (LIBC, empty otherwise, comes last on the link
+#    line) and libunwind for the Rust standard library inside it.
+(cd "$here/../apptcp" && cargo build --release -q)
+apptcp="$here/../apptcp/target/aarch64-unknown-linux-musl/release/libapptcp.a"
 bld="$work/build-aarch64"
 rm -rf "$bld" && mkdir -p "$bld"
 (cd "$bld" &&
@@ -71,7 +79,7 @@ rm -rf "$bld" && mkdir -p "$bld"
     --with-build-python="$hostpy" \
     --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules \
     --without-static-libpython --with-pymalloc --disable-ipv6 &&
-  make -s -j"$jobs" python pybuilddir.txt) > "$work/build-aarch64.log" 2>&1 || { tail -60 "$work/build-aarch64.log"; exit 1; }
+  make -s -j"$jobs" python pybuilddir.txt LIBC="$apptcp -lunwind") > "$work/build-aarch64.log" 2>&1 || { tail -60 "$work/build-aarch64.log"; exit 1; }
 "${LLVM_STRIP:-llvm-strip}" -o "$out/python" "$bld/python"
 
 # 4. The stdlib: compiled (no sources), in one zip, minus what cannot run on
