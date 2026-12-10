@@ -1,0 +1,22 @@
+[package]
+name = "wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "wasm"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[dependencies]
+wasmi = "2.0.5"
+wasmi_wasi = "2.0.5"

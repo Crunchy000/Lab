@@ -236,8 +236,9 @@ jobs:
     # musl with Zig's C compiler (guest/linux/zig.sh): CPython 3.14 (every
     # module built in) runs a script using the container's files, threads,
     # asyncio and socket pairs; QuickJS runs a module using files, timers
-    # and promises. Each build is cached on its inputs (CPython takes about
-    # 8 minutes without the cache, QuickJS one).
+    # and promises; and the Wasmi interpreter runs both again as unmodified
+    # WASI programs (guest/wasm.sh). Each build is cached on its inputs
+    # (CPython, native and WASI, takes about 10 minutes without the cache).
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -254,11 +255,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/quickjs/out
-          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh') }}
+          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*') }}
       - name: CPython runs a script at EL0 under the core (aarch64)
         run: guest/python.sh
       - name: QuickJS runs a module at EL0 under the core (aarch64)
         run: guest/quickjs.sh
+      - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
+        run: guest/wasm.sh
 
   contain:
     needs: changes
