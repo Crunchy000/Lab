@@ -36,8 +36,9 @@ rough order. Tick an item when it lands.
 - Dropped (2026-12): hosting virtual machines (the core at EL2, a VM as a process) and the bare-metal build for a Raspberry Pi 5. The core is a guest under KVM or QEMU, at EL1, and nothing else; both are in the history before this change
 - [ ] x86-64, as a guest under KVM or QEMU with virtio devices (QEMU `-M q35`; no bare metal, no hypervisor). Proofs are shared except where they have to be per architecture: the page tables and the entry code get x86 proofs of their own:
   - [x] Boot to a console and run the verified disk and network drivers: PVH entry, long mode, COM1, the TSC, PCI through ECAM (`guest/arch/x86_64.rs`, `hw.rs` `platform`; `guest/run.sh x86_64`, `guest/httpd.sh x86_64`, under KVM in CI where the runner has it)
-  - [ ] The architecture layer split out of `guest/core.rs` and `src/mmu.rs` on Arm, with no change in behaviour
-  - [ ] Four-level page tables with their own Verus proof of the same isolation policy (`PageMap` stays shared)
+  - [x] The architecture layer split out of `guest/core.rs` on Arm, with no change in behaviour: a thread's saved registers, entering it and the trap that ends its run, the installed tables and the TLB are `mod user` (`guest/arch/aarch64_user.rs`); the timers, the idle wait and the interrupt numbers are in `arch`; the interrupt controller is `mod intc` (`guest/gic.rs`). `core.rs` has no instruction of its own left
+  - [x] One memory layout for both: the x86-64 guests are linked at the aarch64 guests' addresses (from 0x4000_0000; the machine's first gigabyte of RAM is left alone) and every device register is in the gigabyte from 0xc000_0000, so the layout in `src/mmu.rs`, the loader addresses and the process window need no x86 variant
+  - [ ] Four-level page tables with their own Verus proof of the same isolation policy (the layout and `PageMap` stay shared; the entry format and the walk are per architecture)
   - [ ] One process on one core: GDT, IDT, TSS, `syscall`/`sysret`, the x86-64 Linux system call numbers, `arch_prctl`, the vDSO; the web server answers
   - [ ] x2APIC, the TSC-deadline timer, MSI-X, starting the other cores, IPIs; the guest tests under KVM in CI
   - [ ] The entry and MMU proofs on the x86 binary, their planted bugs, and the panic audit

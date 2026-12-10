@@ -15,6 +15,23 @@ core::arch::global_asm!(include_str!("../asm/boot.S"));
 /// 27), the nap the EL1 physical timer (PPI 30). TVAL is a signed 32-bit
 /// count of ticks from now.
 pub const TICK_IRQ: usize = 27;
+pub const NAP_IRQ: usize = 30;
+/// Software interrupt one core sends another to end its nap early.
+pub const WAKE_SGI: usize = 0;
+
+/// Sleep until an interrupt this core would take is pending (WFI). The
+/// interrupt stays pending.
+pub fn wait_for_interrupt() {
+    unsafe { core::arch::asm!("dsb sy", "wfi") };
+}
+
+/// Whether an interrupt is pending at this core (ISR_EL1.I).
+pub fn irq_pending() -> bool {
+    let isr: u64;
+    unsafe { core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
+    isr & (1 << 7) != 0
+}
+
 pub fn vtimer_start(tval: u64) {
     unsafe {
         core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
@@ -377,7 +394,7 @@ static US_MULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 
 /// The generic timer's frequency. Set by firmware (QEMU: 62.5 MHz); never
 /// 0, but say so.
-fn timer_hz() -> u64 {
+pub fn timer_hz() -> u64 {
     let frq: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };
     frq.max(1)

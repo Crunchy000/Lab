@@ -6,7 +6,7 @@ usage: asm_proof.py [--mutants] path/to/core.elf
 The isolation proofs in `src/mmu.rs` say what a process can reach once it
 runs at EL0 with its own registers. This checks the assembly that gets it
 there and back: `run_user`, the trap save (`SAVE_APP`), `back_to_core` and
-the vector table in `guest/core.rs`. The machine code is decoded from the
+the vector table in `guest/asm/el0.S`. The machine code is decoded from the
 ELF the core is built into (Capstone, independent of the LLVM assembler that
 produced it) and executed on Z3 terms for every value of every register, of
 memory and of the saved context. Z3 proves each obligation below.
@@ -47,10 +47,10 @@ run_user's first instruction, as AArch64 code is compiled to keep it:
 
 Assumptions: the app cannot write the core's memory (that is what
 `lemma_no_cross_process` proves for its tables) and cannot change SP_EL1;
-VBAR_EL1 = `vectors` (set at boot in core.rs); IRQs are masked while the
+VBAR_EL1 = `vectors` (set at boot, `user::init`); IRQs are masked while the
 core runs; ctx and the frame do not overlap (ctx is a static, the frame
 is on the core's stack); ctx is a multiple of 16 (its type is aligned to
-16 in core.rs). The register state an EL0 program can change is
+16, `guest/arch/aarch64_user.rs`). The register state an EL0 program can change is
 taken to be x0..x30, SP_EL0, PC, PSTATE (NZCV, DIT, SSBS, TCO), the
 SIMD/FP registers, FPCR, FPSR and TPIDR_EL0 (the PMU, debug and SVE are
 not enabled for EL0).
@@ -69,7 +69,7 @@ import sys
 import capstone
 import z3
 
-CTX_SIZE = 816          # size_of::<Ctx>(), checked by a const assert in core.rs
+CTX_SIZE = 816          # size_of::<Ctx>(), checked by a const assert in arch/aarch64_user.rs
 OFF = {"sp": 248, "elr": 256, "spsr": 264, "fpcr": 272, "fpsr": 280, "q": 288, "tpidr": 800}
 FRAME = 176             # run_user's frame
 NOP = 0xD503201F

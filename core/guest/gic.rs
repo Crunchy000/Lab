@@ -258,6 +258,11 @@ pub fn intid(iar: u32) -> usize {
     }
 }
 
+/// Whether `intid` is the GIC saying there was nothing to acknowledge.
+pub fn spurious(intid: usize) -> bool {
+    (1020..=1023).contains(&intid)
+}
+
 /// End the interrupt `ack` returned.
 pub fn eoi(iar: u32) {
     if is_v3() {

@@ -1,6 +1,8 @@
-/* QEMU -M q35: RAM at 0. The guest image sits at 1 MiB (QEMU loads it
-   there and enters it through the PVH note), DMA buffers at 0x0100_0000
-   (DmaAlloc::guest_ram), heap at 0x0200_0000..0x0600_0000. */
+/* QEMU -M q35: RAM at 0, but the guest uses it from 0x4000_0000, at the
+   addresses the aarch64 guests have (link-aarch64.ld): one layout for both.
+   The image sits at 0x4010_0000 (QEMU loads it there and enters it through
+   the PVH note), DMA buffers at 0x4100_0000 (DmaAlloc::guest_ram), heap at
+   0x4200_0000..0x4600_0000. */
 ENTRY(_start32)
 PHDRS
 {
@@ -9,7 +11,7 @@ PHDRS
 }
 SECTIONS
 {
-    . = 0x100000;
+    . = 0x40100000;
     .note : { KEEP(*(.note.Xen)) } :text :note
     .text : ALIGN(16) { KEEP(*(.text.boot)) *(.text .text.*) } :text
     .rodata : ALIGN(16) { *(.rodata .rodata.*) } :text
@@ -24,6 +26,6 @@ SECTIONS
     . = ALIGN(16);
     . += 0x100000;
     __stack_top = .;
-    ASSERT(__stack_top <= 0x01000000, "guest image overlaps the DMA region")
+    ASSERT(__stack_top <= 0x41000000, "guest image overlaps the DMA region")
     /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.gnu*) }
 }

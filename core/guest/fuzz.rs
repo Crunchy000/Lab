@@ -367,8 +367,7 @@ pub fn after_trap(core: &crate::Core, sched: &crate::Sched, k: usize, i: usize, 
         // blocked may already be running on another.
         let here = matches!(sched.threads.get(i).map(|t| t.st), Some(crate::threads::St::Running(x)) if x == c);
         if matches!(p.life.phase(), crate::life::Phase::Running) && here {
-            let spsr = crate::ctx(i).spsr;
-            if spsr & !0xf000_0000 != 0 {
+            if let Err(spsr) = crate::ctx(i).resume_state() {
                 return Err(alloc::format!("process {k}'s thread {i} would resume with SPSR {spsr:#x} (only NZCV may be set)"));
             }
         }

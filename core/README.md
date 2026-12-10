@@ -262,7 +262,7 @@ checksums and deploy steps ([`images/README.md`](images/README.md)).
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus, or virtio-mmio (32 slots at `0x0a00_0000`; `guest/mmio.sh`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
-| x86-64 (`main.rs` and `httpd.rs` only, so far) | QEMU `-M q35`, entered through PVH (`guest/qemu-x86_64.sh`) | virtio-pci on the PCI root bus, its configuration space through ECAM at `0xb000_0000` | COM1, `isa-debug-exit` | none needed for store-store and load-load (TSO); `mfence` for the full barrier |
+| x86-64 (`main.rs` and `httpd.rs` only, so far) | QEMU `-M q35`, entered through PVH (`guest/qemu-x86_64.sh`) | virtio-pci on the PCI root bus, its configuration space through ECAM at `0xe000_0000`; linked at the aarch64 guests' addresses, above the machine's first gigabyte of RAM | COM1, `isa-debug-exit` | none needed for store-store and load-load (TSO); `mfence` for the full barrier |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every

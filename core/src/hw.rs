@@ -1198,14 +1198,17 @@ mod platform {
     /// MSI-X, never the legacy INTx pins.
     pub const IRQ_BASE: u32 = 0;
     pub const PCI_INTX: u32 = 0;
-    /// 16 MiB of RAM for DMA buffers, above the guest image at 1 MiB.
-    pub const DMA: (u64, u64) = (0x0100_0000, 0x0200_0000);
+    /// 16 MiB of RAM for DMA buffers, where the aarch64 guests have theirs
+    /// (the guest is linked at the same addresses on both).
+    pub const DMA: (u64, u64) = (0x4100_0000, 0x4200_0000);
     /// Where this guest has the host bridge put the configuration space:
-    /// 256 MiB (256 buses) at 0xb000_0000, QEMU's own firmware's choice.
-    /// RAM below 4 GiB ends at or before it on q35.
-    pub const ECAM: u64 = 0xb000_0000;
+    /// 256 MiB (256 buses) at 0xe000_0000, above the memory window, so
+    /// that every device register is in the one gigabyte from 0xc000_0000
+    /// (`PCI_HIGH`, the core's second device gigabyte on aarch64 too). RAM
+    /// below 4 GiB ends at 0xb000_0000 or lower on q35.
+    pub const ECAM: u64 = 0xe000_0000;
     /// The memory window devices' BARs are put in: 32 slots of
-    /// `PCI_SLOT_WINDOW`, below the I/O APIC and local APIC pages.
+    /// `PCI_SLOT_WINDOW`, below the configuration space.
     pub const PCI_MEM: (u64, u64) = (0xc000_0000, 0xe000_0000);
 
     unsafe fn outl(port: u16, v: u32) {
