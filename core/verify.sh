@@ -38,6 +38,14 @@ guest/run.sh
 echo "== picoserve over virtio-net inside an aarch64 VM guest =="
 guest/httpd.sh
 
+if command -v qemu-system-x86_64 >/dev/null; then
+  echo "== the same two guests on x86-64 (QEMU -M q35; KVM where the host has it) =="
+  guest/run.sh x86_64
+  guest/httpd.sh x86_64
+else
+  echo "== x86-64 guests skipped: no qemu-system-x86_64 (apt install qemu-system-x86) =="
+fi
+
 echo "== isolation core: picoserve at EL0, attacked from the host (aarch64) =="
 guest/isolation.sh
 

@@ -369,6 +369,40 @@ jobs:
       - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/web.sh
 
+  x86:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # The x86-64 port, as far as it has come: the verified disk and network
+    # drivers as bare-metal guests on QEMU -M q35 (guest/arch/x86_64.rs),
+    # under KVM where the runner has it (GitHub's x86-64 runners usually
+    # do), and always under QEMU's emulation too.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+      - name: Let the runner's user open /dev/kvm, if there is one
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sleep 1
+          fi
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then echo "x86 guests: under KVM, then under emulation"; else echo "x86 guests: no usable /dev/kvm on this runner, emulation only"; fi | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The blk guest and the picoserve guest on x86-64 (KVM if the runner has it)
+        run: |
+          guest/run.sh x86_64
+          guest/httpd.sh x86_64
+      - name: The same under QEMU's emulation
+        run: |
+          X86_ACCEL=tcg guest/run.sh x86_64
+          X86_ACCEL=tcg guest/httpd.sh x86_64
+
   gic3:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

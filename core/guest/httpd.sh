@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Boot the picoserve guest (httpd.rs) on aarch64 -M virt,highmem-ecam=off with a virtio-net
+# Boot the picoserve guest (httpd.rs) on aarch64 -M virt,highmem-ecam=off, or with
+# `httpd.sh x86_64` on x86-64 -M q35 (qemu-x86_64.sh), with a virtio-net
 # device on QEMU user networking, then talk HTTP to it from the host.
 # Checks: the index page, 20 keep-alive requests on one connection, 8
 # parallel connections, a 256 KiB download, then GET /quit, which makes the
 # guest exit with success.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release -q
-elf="target/aarch64-unknown-none/release/httpd"
+what="${1:-aarch64}"
+case "$what" in
+  aarch64) machine=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57
+                    -semihosting-config enable=on,target=native) ;;
+  x86_64) machine=(./qemu-x86_64.sh) ;;
+  *) echo "httpd.sh: unknown architecture $what (aarch64, x86_64)"; exit 2 ;;
+esac
+cargo build --release -q --target "$what-unknown-none" --bin httpd
+elf="target/$what-unknown-none/release/httpd"
 port="${HTTPD_PORT:-$(./port.sh)}"
-what="aarch64"
 
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
-qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57
-      -semihosting-config enable=on,target=native
+qemu=("${machine[@]}"
       -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,romfile=,netdev=n0
       -m 256M -display none -nodefaults -no-reboot -serial "file:$log" -kernel "$elf")
 ok=0

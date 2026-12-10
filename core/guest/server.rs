@@ -359,7 +359,7 @@ pub fn serve(mut dev: phy::Phy) -> ! {
                      frames sent: {}\n\
                      device faults caught: {}\n\
                      {}",
-                    "aarch64",
+                    if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" },
                     (arch::now_us() - started) / 1000,
                     s.requests.get(),
                     st.rx_frames,
