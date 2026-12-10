@@ -1,0 +1,67 @@
+name: interp-bench
+# Python and JavaScript native vs in Wasm (core/guest/interp-bench.sh): the
+# same CPython 3.14.11 and QuickJS engine, built static for aarch64 and for
+# WASI, run the same five workloads. First on the verified core under
+# QEMU's emulation (ratios only), then the same binaries natively on an
+# arm64 Linux runner (real times). Both tables go to the run's summary.
+
+on:
+  pull_request:
+    paths:
+      - "core/guest/linux/python/**"
+      - "core/guest/linux/quickjs/**"
+      - "core/guest/linux/wasm/**"
+      - "core/guest/linux/interp-bench/**"
+      - "core/guest/linux/zig.sh"
+      - "core/guest/interp-bench.sh"
+      - ".github/workflows/interp-bench.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: interp-bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and llvm-strip
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm llvm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/python/out
+          key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py') }}
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/quickjs/out
+          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*') }}
+      - name: Native vs Wasm on the core (QEMU)
+        run: BENCH_OUT="$GITHUB_STEP_SUMMARY" guest/interp-bench.sh
+      - name: Gather the binaries for the arm64 runner
+        run: |
+          d=guest/target/interp-bench && mkdir -p "$d"
+          cp -r guest/linux/python/out/{python,python.wasm,rootfs,wasm-rootfs} guest/linux/quickjs/out/{jsrun,jsrun.wasm} "$d/"
+          cp guest/linux/wasm/target/aarch64-unknown-linux-musl/release/wasm "$d/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interp-bench-aarch64
+          path: core/guest/target/interp-bench
+          retention-days: 7
+
+  arm64:
+    needs: core
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: interp-bench-aarch64
+          path: bin
+      - name: Native vs Wasm on arm64 Linux, the same binaries
+        run: BENCH_OUT="$GITHUB_STEP_SUMMARY" core/guest/linux/interp-bench/linux.sh bin
