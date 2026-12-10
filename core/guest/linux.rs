@@ -394,7 +394,7 @@ impl Proc {
             67 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], false),
             68 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], true),
             61 => self.fds.getdents(a[0] as i64, a[1], a[2]),
-            79 => self.fds.statat(a[1], a[2]),
+            79 => self.fds.statat(a[0] as i32 as i64, a[1], a[2], a[3]),
             80 => self.fds.fstat(a[0] as i64, a[1]),
             35 => self.fds.unlinkat(a[1], a[2]),
             34 => self.fds.mkdirat(a[1]),
@@ -407,13 +407,16 @@ impl Proc {
             38 => self.fds.renameat(a[1], a[3], 0),
             276 => self.fds.renameat(a[1], a[3], a[4]),
             17 => self.fds.getcwd(a[0], a[1]),
+            78 => self.fds.readlinkat(a[1]),
             19 => self.fds.eventfd(a[0], a[1]),
+            199 => self.fds.socketpair(a[0], a[1], a[3]),
             20 => self.fds.epoll_create(),
             21 => self.fds.epoll_ctl(a[0] as i64, a[1], a[2] as i64, a[3]),
             22 => self.fds.epoll_wait(net, a[0] as i64, a[1], a[2], a[3] as i32 as i64),
             73 => self.ppoll(a[0], a[1]),
             // ------------------------------------------------------- time --
             113 => self.clock_gettime(a[0], a[1]),
+            114 => self.clock_getres(a[1]),
             169 => self.gettimeofday(a[0]),
             // ------------------------------------------------------ random --
             278 => match held {
@@ -423,6 +426,7 @@ impl Proc {
             // ------------------------------------------------------ misc ----
             134 | 135 | 132 => 0, // rt_sigaction, rt_sigprocmask, sigaltstack
             167 => 0,             // prctl
+            160 => self.uname(a[0]),
             261 => -ENOSYS,       // prlimit64
             _ => {
                 if self.seen_unknown.len() < UNKNOWN_LOGGED && !self.seen_unknown.contains(&n) {
@@ -502,6 +506,25 @@ impl Proc {
         b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
         if sys::write_user(crate::cur_pm(), tp, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    /// clock_getres: every clock is kept in microseconds (`clock_gettime`).
+    /// A null `res` only asks whether the clock exists.
+    fn clock_getres(&mut self, res: u64) -> i64 {
+        let mut b = [0u8; 16];
+        b[8..].copy_from_slice(&1000u64.to_le_bytes());
+        if res == 0 || sys::write_user(crate::cur_pm(), res, 16, &b) { 0 } else { -EFAULT }
+    }
+
+    /// uname(buf): what this machine is, as six 65-byte fields: the core
+    /// answers to Linux system calls on aarch64, so programs that check
+    /// (CPython's `platform`, `os.uname`) see that.
+    fn uname(&mut self, buf: u64) -> i64 {
+        let mut u = [0u8; 6 * 65];
+        for (i, f) in [&b"Linux"[..], b"core", b"6.1.0-lab-core", b"#1 lab isolation core", b"aarch64", b"(none)"].iter().enumerate() {
+            u[i * 65..i * 65 + f.len()].copy_from_slice(f);
+        }
+        if sys::write_user(crate::cur_pm(), buf, u.len() as u64, &u) { 0 } else { -EFAULT }
     }
 
     /// gettimeofday(tv, tz): wall-clock seconds and microseconds; the time

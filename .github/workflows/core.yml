@@ -229,6 +229,29 @@ jobs:
           pip install capstone z3-solver
           python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core
 
+  python:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # CPython 3.14, cross-built static for aarch64 musl (Zig's C compiler,
+    # every module built in), runs a script at EL0 under the core: the
+    # container's files, threads, asyncio and socket pairs. The build is
+    # cached on its inputs (about 8 minutes without the cache).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and llvm-strip
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm llvm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/python/out
+          key: cpython-aarch64-${{ hashFiles('core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py') }}
+      - name: CPython runs a script at EL0 under the core (aarch64)
+        run: guest/python.sh
+
   contain:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
