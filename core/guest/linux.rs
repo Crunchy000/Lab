@@ -394,6 +394,10 @@ impl Proc {
                 _ => -ENOSYS,
             },
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
+            // Not running its own TCP: ENOSYS, but known, so not reported as
+            // unsupported (apptcp, linked into a program, asks with 0x1006 at
+            // its first socket call whether to run TCP or pass the calls on).
+            0x1002..=0x1008 => -ENOSYS,
             // UDP rings (this core's own ABI, see `sock.rs`).
             0x1100 => self.fds.ring_setup(a[0] as i64, a[1], a[2]),
             0x1101 => self.fds.ring_enter(net, a[0] as i64, a[1]),
