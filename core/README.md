@@ -60,7 +60,7 @@ only read the other side's half:
 | `src/test.rs` | ~30 | Host harness: runs the scenario over QEMU's qtest port |
 | `uefi/` | ~450 | The EFI loader: boots the core from UEFI firmware (AWS Graviton, QEMU's edk2), handing it the ACPI tables and the memory map in place of a device tree (`guest/uefi.sh`, `guest/uefi-memory.sh`) |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3 with its ITS, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
-| `src/life.rs` | ~520 | **Verified** process lifecycle: running, ending, backing off, reloading, held, done; a container's memory is reloaded only once the thread table says no thread of it is left; crash-loop backoff (1 s doubling to 60 s after 3 quick crashes); never past `restarts=N`; rollback of a program on trial only to a kept one |
+| `src/life.rs` | ~520 | **Verified** process lifecycle: running, ending, backing off, reloading, done; a container's memory is reloaded only once the thread table says no thread of it is left; crash-loop backoff (1 s doubling to 60 s after 3 quick crashes); never past `restarts=N`; rollback of a program on trial only to a kept one |
 | `src/spsc.rs` | ~810 | **Verified** lock-free single-producer, single-consumer ring (from `verus-multicore`): no slot read before it is written or reused while unread; what comes out is a prefix of what went in, in order. The network card's per-core send rings |
 | `src/rfree.rs` | ~260 | **Verified** lock-free stack of blocks freed by a core that does not own them (many pushers, one taker who takes all): a block's link is written before it is published and never after, and the owner's walk visits each published block once, in order, and ends. Each heap arena's and core cache's remote frees (`guest/rt.rs`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
@@ -172,7 +172,7 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 877  errors: 0`.
+Result: `verified: 876  errors: 0`.
 
 ## Proofs have teeth: mutation check
 

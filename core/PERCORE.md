@@ -256,6 +256,14 @@ two lambda copies on two cores, every request a restart, three paired
 runs of 10 s): 19.2, 17.8, 20.3 requests a second before, 21.6, 20.8, 22.1
 after (+12%).
 
+**Where the lock stands after `netd` went (#190).** Two web servers on
+two cores, each running its own TCP (QEMU TCG, `LOCKSTATS=1`, 10 s, 7,730
+requests a second): `BKL` taken in about 2,000 sections, held 34 ms in all
+(0.2% of the two cores' time) and waited for 4 ms. Almost all of it is the
+scheduler's own sections ("not a call": an idle core looking at the card,
+lifecycle chores); the calls that take it are a server binding its ports
+(`0x1002`) and the odd file call. The lock no longer limits throughput.
+
 Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`
 because a restart also drops the process's sockets in the network stack,
 still under the lock (and being reshaped by TCP moving into the apps).
