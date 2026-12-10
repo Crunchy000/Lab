@@ -194,8 +194,11 @@ jobs:
     # module built in) runs a script using the container's files, threads,
     # asyncio and socket pairs; QuickJS runs a module using files, timers
     # and promises; and the Wasmi interpreter runs both again as unmodified
-    # WASI programs (guest/wasm.sh). Each build is cached on its inputs
-    # (CPython, native and WASI, takes about 10 minutes without the cache).
+    # WASI programs (guest/wasm.sh). Then the two native ones run their own
+    # TCP (tcp=own: linux/apptcp, smoltcp linked in, no netd), serving HTTP
+    # and making a request out (guest/apptcp.sh). Each build is cached on
+    # its inputs (CPython, native and WASI, takes about 10 minutes without
+    # the cache).
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -208,17 +211,19 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/python/out
-          key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py') }}
+          key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/quickjs/out
-          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*') }}
+          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*', 'core/guest/linux/quickjs/net.c', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
       - name: CPython runs a script at EL0 under the core (aarch64)
         run: guest/python.sh
       - name: QuickJS runs a module at EL0 under the core (aarch64)
         run: guest/quickjs.sh
       - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
         run: guest/wasm.sh
+      - name: QuickJS and CPython run their own TCP, no netd (aarch64)
+        run: guest/apptcp.sh
 
   contain:
     needs: changes
