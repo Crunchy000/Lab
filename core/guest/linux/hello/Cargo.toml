@@ -16,4 +16,5 @@ opt-level = 2
 big = []
 
 [dependencies]
+apptcp = { path = "../apptcp" }
 libc = "0.2"

@@ -140,7 +140,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: guest/udp.sh
 
-      - name: One TCP server per container, one crashing, the other unaffected
+      - name: One TCP server per container, one crashing every 4 s, the other unaffected
         if: ${{ !cancelled() }}
         run: guest/containers.sh
 
@@ -190,11 +190,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/entropy.sh
 
-      - name: Pool of 4 cores - web app and netd, each with its own page tables
+      - name: Pool of 4 cores - the web app running its own TCP
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/web.sh
 
-      - name: Pool of 4 cores - two containers, four processes sharing every core
+      - name: Pool of 4 cores - two containers sharing a core, one crashing, the other unaffected
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/containers.sh
 
@@ -266,7 +266,7 @@ jobs:
       - name: A burst of connections larger than the backlog waits for it; none is refused
         if: ${{ !cancelled() }}
         run: guest/burst.sh
-      - name: The same burst on four cores, where more than 256 messages wait for netd at once; every answer whole
+      - name: The same burst on four cores; every answer whole
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/burst.sh
       - name: A persistent volume survives crashes and reboots; a corrupt copy falls back

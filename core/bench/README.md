@@ -4,7 +4,7 @@ The same apps, run three ways on the same emulated machine:
 
 | Target | Guest | The app runs as |
 |---|---|---|
-| **Core** | the verified isolation core (this repo) | a container at EL0. The web app gets its own netd (its TCP/IP stack) |
+| **Core** | the verified isolation core (this repo) | a container at EL0. The web app runs its own TCP (smoltcp linked in, `tcp=own`) |
 | **Linux + Docker** | Alpine 3.20, Linux 6.6 (`linux-virt`), Docker from Alpine's packages | a Docker container: default bridge network, port published with `-p`, `--restart always` |
 | **Linux process** | the same Linux VM | a plain process with no container. This separates Docker's cost from Linux's |
 
@@ -131,7 +131,7 @@ What this says, under emulation:
 ```
 apt-get install qemu-system-arm wrk cpio e2fsprogs   # and Docker, Rust (see guest/)
 (cd ../guest && cargo build --release --features isolation)
-for a in web netd udp bench; do (cd ../guest/linux/$a && cargo build --release); done
+for a in web udp bench; do (cd ../guest/linux/$a && cargo build --release); done
 linuxvm/build.sh          # the Linux VM: Alpine aarch64 packages (signatures checked), disk with images loaded
 ./run.py                  # everything, about 1.5 hours without KVM; or: ./run.py http udp
 ```

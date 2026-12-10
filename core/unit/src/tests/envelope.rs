@@ -19,7 +19,6 @@ use crate::support::{cases, Rng};
 enum R {
     Workload,
     Control,
-    Netd,
 }
 
 /// One process as the operator configured it.
@@ -34,7 +33,6 @@ fn table(ps: &[P]) -> Envelopes {
     let role = |r: R| match r {
         R::Workload => Role::Workload,
         R::Control => Role::Control,
-        R::Netd => Role::Netd,
     };
     Envelopes::new(ps.iter().map(|p| p.tenant).collect(), ps.iter().map(|p| role(p.role)).collect(), ps.iter().map(|p| p.slot).collect())
         .expect("three lists of one length")
@@ -57,14 +55,14 @@ fn may_read_log(ps: &[P], c: usize, t: usize) -> bool {
     caller.role == R::Control && caller.tenant == target.tenant
 }
 
-/// Tenant 1: a control task, two workloads and a netd. Tenant 2: a control
-/// task and a workload.
+/// Tenant 1: a control task, two workloads and a workload with no slot of
+/// its own. Tenant 2: a control task and a workload.
 fn two_tenants() -> Vec<P> {
     vec![
         P { tenant: 1, role: R::Control, slot: Some(0) },
         P { tenant: 1, role: R::Workload, slot: Some(1) },
         P { tenant: 1, role: R::Workload, slot: Some(2) },
-        P { tenant: 1, role: R::Netd, slot: Some(3) },
+        P { tenant: 1, role: R::Workload, slot: None },
         P { tenant: 2, role: R::Control, slot: Some(4) },
         P { tenant: 2, role: R::Workload, slot: Some(5) },
     ]
@@ -89,8 +87,8 @@ fn nobody_loads_into_another_tenant() {
 fn only_a_control_task_loads_and_only_into_a_workload() {
     let e = table(&two_tenants());
     assert!(!e.may_load_exec(1, 2), "a workload loads into nothing");
-    assert!(!e.may_load_exec(3, 1), "nor does a netd");
-    assert!(!e.may_load_exec(0, 3), "a netd is never replaced");
+    assert!(!e.may_load_exec(3, 1), "nor does a workload with no slot");
+    assert!(!e.may_load_exec(0, 3), "a process with no slot of its own is never replaced");
     assert!(!e.may_load_exec(0, 0), "a control task does not replace itself");
     for outside in [6usize, 7, usize::MAX] {
         assert!(!e.may_load_exec(0, outside) && !e.may_load_exec(outside, 1), "process {outside} does not exist");
@@ -125,7 +123,7 @@ fn a_control_task_reads_its_own_tenants_logs_and_no_others() {
     assert!(!e.may_read_log_exec(0, 4) && !e.may_read_log_exec(0, 5), "tenant 2's logs");
     assert!(e.may_read_log_exec(4, 4) && e.may_read_log_exec(4, 5));
     assert!(!e.may_read_log_exec(4, 0) && !e.may_read_log_exec(4, 3));
-    // A workload or a netd reads nobody's log, not even its own.
+    // A workload reads nobody's log, not even its own.
     for c in [1usize, 2, 3, 5] {
         for t in 0..6 {
             assert!(!e.may_read_log_exec(c, t), "process {c} reading process {t}'s log");
@@ -144,7 +142,6 @@ fn the_table_is_what_boot_gave_it() {
         let role = match e.role(k).expect("a process") {
             Role::Workload => R::Workload,
             Role::Control => R::Control,
-            Role::Netd => R::Netd,
         };
         assert_eq!(role, p.role);
     }
@@ -170,7 +167,7 @@ fn both_gates_are_exactly_the_rule() {
         let ps: Vec<P> = (0..n)
             .map(|_| P {
                 tenant: r.below(3) as u8,
-                role: r.pick(&[R::Workload, R::Workload, R::Control, R::Netd]),
+                role: r.pick(&[R::Workload, R::Workload, R::Control]),
                 slot: if r.chance(1, 5) { None } else { Some(r.below(6) as u8) },
             })
             .collect();

@@ -7,9 +7,9 @@ rough order. Tick an item when it lands.
 
 * The Linux ABI stays in the core as long as the core is fully verified.
 * One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). Each task is pinned to one core (verified, `threads.rs`); a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
-* High-throughput I/O goes over shared rings on the verified UDP path; TCP stays in a per-container `netd` for compatibility.
+* High-throughput I/O goes over shared rings on the verified UDP path; TCP runs in each app (smoltcp linked in behind the libc socket calls, `tcp=own`).
 * Threads are kept for compatibility with real software (`clone`, futex), but a process's threads share its one core: no multicore threading. A program scales out by running more copies of it, each pinned to a core of its own.
-* Per-core ownership, no lock shared between cores where it can be avoided: each core owns the state of the processes pinned to it (sockets, files, process records, their `netd`), and what the cores still share (the network card, ports, memory chunks, tenants) moves to per-core queues, lock-free tables or messages. Networking becomes zero-copy. The plan, in stages: `PERCORE.md`.
+* Per-core ownership, no lock shared between cores where it can be avoided: each core owns the state of the processes pinned to it (sockets, files, process records), and what the cores still share (the network card, ports, memory chunks, tenants) moves to per-core queues, lock-free tables or messages. Networking becomes zero-copy. The plan, in stages: `PERCORE.md`.
 * SMP must be verified, not just working. Shared state in the core is kept tiny (core table, chunk table, cross-core messages), each with a proof.
 
 ## Build order
@@ -40,8 +40,8 @@ rough order. Tick an item when it lands.
 
 1. [x] **Copy-in-once.** Holds by construction: the glue (`linux.rs`, `sock.rs`, `vfs.rs`) touches app memory only through the verified `sys.rs` (`read_user` returns an owned copy; `write_user`/`clear_user` write bounded ranges), and has no raw pointer to user memory. Keep it so: a grep in CI that fails if the glue gains an `unsafe` user pointer is still to add.
 2. [ ] **Residual data between containers.** FP/SIMD state is saved per process already; add a test that a restarted process starts with zeroed FP state. Zero struct padding copied to the app (`stat`, `sockaddr`, `epoll_event`). ASID reuse only after a flush.
-3. [ ] **Unverified glue.** Done so far: the gate for untrusted `netd` messages (`netd_msg.rs`, verified); owner-checked socket handles (tested at boot, not proved). Still to do: fd/socket state machines, filesystem overlay structure, syscall argument decoding. Move syscall argument decoding under proof; fuzz the syscall ABI from EL0.
-4. [ ] **Resource exhaustion inside the core.** Every core allocation made on a container's behalf is charged to a per-container budget (socket buffers, overlay, reassembly, netd messages); flood limits for interrupts and packets.
+3. [ ] **Unverified glue.** Done so far: the gate for the frames an app sends (`netd_msg.rs`, verified); owner-checked socket handles (tested at boot, not proved). Still to do: fd/socket state machines, filesystem overlay structure, syscall argument decoding. Move syscall argument decoding under proof; fuzz the syscall ABI from EL0.
+4. [ ] **Resource exhaustion inside the core.** Every core allocation made on a container's behalf is charged to a per-container budget (socket buffers, overlay, reassembly); flood limits for interrupts and packets.
 5. [ ] **Speculation (Spectre v1).** Index masking or `csdb` inside the verified index helpers (`fd_index`, port lookup, ring indices).
 6. [ ] **Concurrency bugs in the core.** Fixed global lock order, small shared state, each shared structure proved; litmus-check the few shared primitives against Arm's memory model.
 7. [ ] **Trusted base.** Reproducible builds; a written list of what is trusted rather than proved (Verus, rustc, assembly, QEMU, device).

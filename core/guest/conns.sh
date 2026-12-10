@@ -1,31 +1,26 @@
 #!/usr/bin/env bash
-# Many connections at once. One tokio + hyper server with conns=400 and its
-# own netd; from the host, 300 keep-alive connections are opened, 5 ms
-# apart, and held open together; each sends a request, and every one must
-# be answered, then each sends a second request on the same connection. The
-# core's limits used to be 64 descriptors and 96 connections per process and
-# 160 sockets on the machine.
+# Many connections at once. One tokio + hyper server running its own TCP
+# (tcp=own), with 128 MiB (mem=128: each connection's buffers, 32 KiB each
+# way, are in its own memory now); from the host, 300 keep-alive
+# connections are opened, 5 ms apart, and held open together; each sends a
+# request, and every one must be answered, then each sends a second request
+# on the same connection.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/web && cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=8080 conns=400 web 8080\0' > "$tmp/cmd0"
-printf 'netd for=0\0' > "$tmp/cmd1"
+printf 'net=8080 mem=128 tcp=own web 8080\0' > "$tmp/cmd0"
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
 timeout 600 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &

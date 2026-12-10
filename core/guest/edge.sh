@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The edge proxy: TLS passthrough on one port, routed by server name and by
 # the ECH config_id, without decrypting. `edge` (linux/edge) is an ordinary
-# tenant process with its own netd; the ClientHello parse and the routing
+# tenant process running its own TCP (tcp=own); the ClientHello parse and the routing
 # decision are the verified ../src/edge.rs. Its backends are real TLS servers
 # on the host (edgetest/, Go's crypto/tls), two of them holding different ECH
 # keys under the same public name. The core lets edge open connections only
@@ -28,11 +28,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/edge && cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
 (cd edgetest && go build -o "${EDGETEST:-/tmp/edgetest}" .)
 et="${EDGETEST:-/tmp/edgetest}"
 edge=linux/edge/target/aarch64-unknown-linux-musl/release/edge
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 tmp="$(mktemp -d)"
 "$et" gen "$tmp/keys"
 port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
@@ -57,8 +55,7 @@ maxconn 24
 EOF
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 # $pstray is deliberately not on the out= list.
-printf 'net=8443 conns=64 out=10.0.2.2:%s,10.0.2.2:%s,10.0.2.2:%s,10.0.2.2:%s edge\0' "$pa" "$pb" "$pc" "$pdead" > "$tmp/cmd0"
-printf 'netd\0' > "$tmp/cmdn"
+printf 'net=8443 out=10.0.2.2:%s,10.0.2.2:%s,10.0.2.2:%s,10.0.2.2:%s tcp=own edge\0' "$pa" "$pb" "$pc" "$pdead" > "$tmp/cmd0"
 log="$tmp/serial.log"
 "$et" serve "$tmp/keys" "A:$pa:7" "B:$pb:9" "C:$pc" > "$tmp/backends.log" 2>&1 &
 bpid=$!
@@ -75,8 +72,6 @@ timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$edge,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
-  -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   \

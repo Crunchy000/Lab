@@ -37,12 +37,12 @@ files = ["guest/linux"]
 relies = ["mmu", "usercopy"]
 
 [[component]]
-id = "netd"
+id = "apptcp"
 layer = "el0"
-name = "netd: TCP (smoltcp), one per container"
+name = "Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port"
 status = "contained"
-evidence = "guest/netd.sh, containers.sh"
-files = ["guest/linux/netd", "guest/netd.sh"]
+evidence = "guest/web.sh, apptcp.sh, containers.sh, lambda.sh, pool.sh"
+files = ["guest/linux/apptcp", "guest/web.sh", "guest/apptcp.sh", "guest/lambda.sh", "guest/pool.sh"]
 relies = ["netdmsg", "netown", "ip"]
 
 [[component]]
@@ -180,7 +180,7 @@ files = ["src/ip.rs"]
 [[component]]
 id = "netdmsg"
 layer = "core"
-name = "netd message gate (no spoofing)"
+name = "App frame gate (no spoofing)"
 status = "proven"
 evidence = "src/netd_msg.rs: parse_netd"
 files = ["src/netd_msg.rs"]
@@ -188,9 +188,9 @@ files = ["src/netd_msg.rs"]
 [[component]]
 id = "netown"
 layer = "core"
-name = "Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"
+name = "Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device"
 status = "proven"
-evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, app_frame_kind, device_call_allowed"
+evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), Groups, tcp_target, may_use_port, app_frame_kind, device_call_allowed"
 files = ["src/netown.rs", "guest/netstack.rs"]
 relies = ["glue"]
 

@@ -19,6 +19,7 @@ panic = "abort"
 opt-level = 2
 
 [dependencies]
+apptcp = { path = "../apptcp" }
 # The tenant's signature check runs here, at EL0 in the tenant's own
 # envelope, not in the core: the same verified HSS/LMS check as the core's
 # boot check (src/lms.rs, src/sha256.rs), so no crypto library at all.

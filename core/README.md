@@ -46,7 +46,7 @@ only read the other side's half:
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
 | `src/threads.rs` | ~900 | **Verified** thread table, each task pinned to one core (two threads of a task never on cores at once): one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
 | `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
-| `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a `netd` serves and sends only for its own containers, the raw device only on a single-process machine |
+| `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a TCP frame reaches only its port's holder or a member of the one-tenant group that holds it, an app sends TCP only from its own ports or its group's, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
 | `src/bundle.rs` | ~260 | **Verified** signed task bundles: admitted exactly when signed by the pinned release key over every signed byte and inside the core's limits; never reads outside the bytes |
 | `src/lms.rs`, `src/sha256.rs` | ~450, ~240 | **Verified total** post-quantum signature check, HSS/LMS (RFC 8554) over SHA-256: no out-of-bounds read, overflow, panic or unbounded loop for any key or signature; correctness tested against the RFC's vectors |
@@ -172,7 +172,7 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 882  errors: 0`.
+Result: `verified: 877  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
@@ -232,9 +232,9 @@ Verus to reject each one with a verification error:
 | rings | an unknown operation, or a length above the largest UDP payload, accepted |
 | rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
-| network | a TCP frame routed by port number, not owner; a process falling through to a `netd` dedicated to others; a `netd` sending TCP from any port, UDP or fragments, or reading the source port without the IP header length; a `netd` message reaching another `netd`'s socket |
+| network | a TCP frame routed by port number, not holder; a group's port routed to another group, or a block's to a group number; a port group taking in another tenant's process; a process using another's port or any group's; an app sending UDP or fragments, or its source port read without the IP header length |
 | disk | a file growing past the per-file limit, a write or truncate past the total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
-| tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a `netd` or a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
+| tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
 | ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
 
 ## Running in VMs
@@ -763,18 +763,15 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   only when no thread is on it, only to a process pinned to it, and puts a
   thread only on its process's core while that core holds its tables
   (`threads.rs`, invariants `pinned` and `own_space`). With `lemma_no_cross_process`,
-  a process never reaches the memory of another one on the same core. The
-  per-container `netd` is one more long-lived task in the pool.
+  a process never reaches the memory of another one on the same core.
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
   Each process has its core, fixed at boot: the core its command line
-  names (`core=N`, modulo the cores there are), else, for a `netd`, the
-  core of the process it serves, else the next core in turn. It is pinned
+  names (`core=N`, modulo the cores there are), else the next core in turn. It is pinned
   there in the verified table before its first thread starts, and every
   thread it starts runs there too (`threads::pin`, `dispatch`). A core runs
   only its own processes' threads and never another core's, even when it
-  is idle. So a server and the `netd` it talks to share a core and hand off
-  there (a futex round trip under QEMU takes about 8 µs on one core and
+  is idle (a futex round trip under QEMU takes about 8 µs on one core and
   about 100 µs across two). This is the first step to a core without a
   lock shared between cores (`PERCORE.md`).
   Each core has a scheduler of its own and takes no lock for it: its own
@@ -783,8 +780,8 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   `lemma_tables_apart`), and its threads' timing (`percore::PerCore`: only the
   core itself reaches it). Choosing, entering, parking and preempting a
   thread, and futex waits and wakes, never wait for another core. Each
-  core also does its own processes' lifecycle work (restarts, a lambda's
-  next connection, a new program from the control task); another core asks
+  core also does its own processes' lifecycle work (restarts, a new program
+  from the control task); another core asks
   for it by setting the core's bit in `CHORES` and waking it. Tenant CPU caps
   span cores, so their counts are atomics. Progress on one core wakes a
   napping core only if that core has a thread parked until progress
@@ -796,15 +793,15 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   entropy device or a volume (writes to stdout and the logs take none: each
   log is a lock-free ring): such a call takes it the first time
   it needs it and holds it to its end (`Big`; `PERCORE.md`, stage 3, takes
-  the rest apart). A TCP server's
-  next message, when one is waiting, comes without it: its inbox is a
+  the rest apart). An app's own TCP takes
+  its waiting frames without it: its inbox is a
   ring its own core reads with no lock (`netstack::Inbox`; any core fills
   it, also with no lock: a network call looks at the card before it takes
-  the lock and hands each TCP segment straight to its server), and the frames
+  the lock and hands each TCP segment straight to the app it is for), and the frames
   it sends go to the card without it: the card is driven by one core at a
   time, and a core that finds it busy leaves its frame in its own ring for
   the core that has it (`guest/card.rs`); the frame is checked by the
-  verified `netd_frame_kind` against lock-free copies of the port table. A call that returns goes straight back to its
+  verified `app_frame_kind` against lock-free copies of the port table. A call that returns goes straight back to its
   thread: the thread stays on its core, as the table records, and is not
   parked, chosen and placed again unless another should now come first (its
   tenant has used its CPU). Under QEMU on four cores this serves 26% more
@@ -820,18 +817,17 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   touches no interrupt controller unless one needs it (under QEMU each such
   access takes QEMU's one global lock).
   A blocked call is not retried in a loop: it waits until some other call
-  finishes or the network does something (a frame arrives, a command goes to
-  `netd`, a socket closes; whichever call's poll took it in, even one that
-  then found nothing for itself), or its own timeout passes (`epoll_wait`'s,
-  or `netd`'s next TCP timer: it waits for a message at most until then, and
-  a second when it has none), with a 100 ms recheck as a safety net. An idle
+  finishes or the network does something (a frame arrives, a socket closes;
+  whichever call's poll took it in, even one that then found nothing for
+  itself), or its own timeout passes (`epoll_wait`'s, or the app's next TCP
+  timer), with a 100 ms recheck as a safety net. An idle
   core polls the network itself, so
   many processes sleeping in `epoll_wait` cost nothing until traffic comes.
   Then it sleeps (WFI) until another core's progress gives it a thread to
   run, or a nap ends. Progress wakes the core of each thread it may have
   unblocked, if that core sleeps.
-  The network card has a home core too, its first `netd`'s (so the TCP
-  server's). Only that core looks at the card when it has nothing to run,
+  The network card has a home core too, that of the first app that runs
+  its own TCP. Only that core looks at the card when it has nothing to run,
   and when it sleeps it asks the card for an interrupt, so a frame wakes it
   at once (on a card with no interrupt it naps 0.5 ms instead). A core
   sleeps until the next timeout of its own threads (at most
@@ -954,7 +950,7 @@ harms only that process.
 `edge` (`guest/linux/edge`) is an HAProxy-style TCP-mode front door: one
 port, each TLS connection sent to a backend pool by its server name or by its
 [Encrypted ClientHello](https://datatracker.ietf.org/doc/rfc9849/) `config_id`,
-without decrypting anything. It is an ordinary tenant with its own `netd`;
+without decrypting anything. It is an ordinary tenant running its own TCP;
 other tenants keep their own ports.
 
 * **Routing.** It reads the outer ClientHello: the server name (with ECH,
@@ -1250,58 +1246,59 @@ and keeps the epoch time of boot:
 ## Task classes: lambda and service (`guest/lambda.sh`)
 
 A process is one of two classes, on the same task model (own page tables,
-pinned to one core, its own TCP ports and `netd`):
+pinned to one core, its own TCP in its own memory):
 
 * **Service** (the default): a long-running container, as above. It keeps
   its state, its sockets and its files until it exits or is restarted.
-* **Lambda** (`lambda=PORT` on its command line): the core claims the port
-  for it (its `net=` allow-list applies) and keeps the listening sockets.
-  When a connection arrives the core starts the task with that connection
-  on descriptor 3 (`linux/lambda`). When the task exits, or crashes, its
-  memory goes back to the verified chunk table and is wiped, its files and
-  sockets are dropped, and a fresh copy is loaded to wait for the next
-  connection. Connections that arrive meanwhile wait in the core's backlog
-  (8 listening sockets per port; more than that at once wait for the
-  client's next try, as below).
+* **Lambda** (`lambda=PORT` on its command line): a copy of a lambda task.
+  It runs its own TCP and listens on `PORT` like a service, and it keeps
+  its memory and its files from one request to the next; only a crash
+  restarts it, and then with its memory wiped (back to the verified chunk
+  table) and its files dropped. Isolation is between tasks, not between
+  the requests one task serves.
 * **Lambda pool**: several lambda processes with the same `tenant=T` and
-  the same `lambda=PORT` are one pool. The first holds the port and the
-  core's listening sockets; each connection passes to an idle copy, which
-  is wiped and reloaded from the staged image after it. The socket passes
-  only between processes of the same tenant (verified
-  `netown::pass_within`; the tenant table is fixed at boot from the
-  operator's configuration). A copy is a whole process with its own memory
-  (64 MiB unless `mem=`), so a pool of N copies needs N times that, and the machine
-  holds up to 16 processes. `guest/pool.sh` (`POOL=N`, 1 to 15 copies plus
-  their `netd`): with 8 copies, 8 slow requests (1.5 s each) at once are
-  answered in 1.7 s by 8 different copies, each fresh; then 8 at once and 60
-  in a row, all from fresh copies. Also run with 15 copies.
+  the same `lambda=PORT` are the copies of one task, a port group. The
+  core holds the port for the group and gives each connection to a copy
+  that listens, by a hash of the client's address and port, so a
+  connection stays with its copy. A group has the processes of one tenant
+  only (verified `netown::Groups`; the tenant table is fixed at boot from
+  the operator's configuration), and a copy may send only from its own
+  ports or its group's (verified `may_use_port`). A copy is a whole process
+  with its own memory (64 MiB unless `mem=`), so a pool of N copies needs N
+  times that, and the machine holds up to 16 processes. `guest/pool.sh`
+  (`POOL=N`, 1 to 16 copies): every copy answers and counts its own
+  requests, slow requests (1.5 s each) at once are answered together by
+  different copies, and a copy that crashes comes back wiped while the
+  others go on serving.
 
-`guest/lambda.sh` runs one of each, each with its own `netd`: every lambda
-answer comes from a fresh copy (its static counter is 1 and it sees no file
-an earlier run wrote), for connections in a row, at once, and after a
-crash, while the service's request counter keeps growing.
+`guest/lambda.sh` runs one of each: the lambda's request counter keeps
+growing and it finds the file an earlier request wrote, for requests in a
+row and at once, until a crash, after which its counter starts again at 1;
+the service's counter keeps growing throughout.
 
-## TCP out of the core (`guest/linux/netd`, `guest/netd.sh`)
+## TCP in the app (`guest/linux/apptcp`, `guest/web.sh`)
 
-The core no longer contains a TCP stack. TCP runs in `netd`, a normal process
-at EL0 with its own address space and the smoltcp library. The core gives it
-the frames it does not handle itself (ARP, TCP), keeps a small record per socket
-(state, receive queue, send credit) and relays socket calls as messages. Which
-process may bind which port is still decided in the core by the verified port
-table, before `netd` hears of it. If `netd` crashes or hangs, the core restarts
-it, listeners are replayed and open connections are reset; the apps and the
-core keep running (`netd.sh` makes it crash every 4 s under load). With one `netd` per container (`netd for=0` on its command line), the core
-routes each TCP frame to the `netd` of the container that owns the destination
-port (verified header parse, verified port table), so a crash or compromise of
-one container's TCP stack cannot reach another's (`containers.sh`).
+The core contains no TCP stack. An app started with `tcp=own` runs
+smoltcp in its own process: `apptcp`, linked in ahead of libc, answers the
+libc socket calls (`socket`, `bind`, `listen`, `accept`, `connect`, `read`,
+`write`, `poll`, `epoll`, ...) for TCP and passes everything else through.
+Rust programs (`use apptcp as _;`), CPython and QuickJS (`guest/apptcp.sh`)
+use it unchanged. The core claims each port for the app through the
+verified port table (its `net=` allow-list applies), gives it the frames
+for its ports (verified header parse, verified port table), and lets its
+frames out only from its own ports, an opening segment only to a
+destination on its `out=` list. A crash of one app's TCP is a crash of
+that app: the core restarts it and no other container notices
+(`containers.sh`). Until December 2026 TCP ran in `netd`, a separate
+process per container; an app's own TCP serves about 1.6 times as many
+requests on KVM.
 
-A listener's connections wait in a backlog of listening sockets (half the
-process's connection cap, from 4 to 128). When a burst takes all of them,
-`netd` drops the next connection attempts instead of answering them with a
-reset, as Linux does when an accept queue is full, and each client sends
-its attempt again a moment later (`burst.sh`, on one core or four: 300 at
-once on a backlog of 128, every one answered in full, none refused). A
-port nobody listens on is still refused at once.
+A listener's connections wait in its backlog. When a burst fills it, the
+app's TCP leaves the next connection attempts unanswered instead of
+answering them with a reset, as Linux does when an accept queue is full,
+and each client sends its attempt again a moment later (`burst.sh`, on
+one core or four: 300 at once, every one answered in full, none refused).
+A port nobody listens on is still refused at once.
 
 ## Per-tenant control (`guest/linux/control`, `guest/control.sh`)
 
@@ -1319,7 +1316,7 @@ checks only two things, both verified:
 
 * the caller may load into the target (`src/envelope.rs`): the caller is its
   tenant's control task, the target is one of that tenant's workloads (not
-  a control task, not a `netd`), and the target runs from an image slot no
+  a control task), and the target runs from an image slot no
   other process shares. The table is fixed at boot.
 * the image is a program that fits (`src/elf.rs`): every segment inside the
   bytes and inside the app window, none both writable and executable, the
@@ -1337,10 +1334,9 @@ Creating tenants and changing envelopes stays at boot (signed bundles, above).
 A third call, **STATS** (`0x1202`: target process, buffer, length), gives a
 control task the state and counters of one of its tenant's processes, behind
 the same verified gate as LOGS: state (running, waiting to restart after a
-crash loop, waiting for heap, exited, idle lambda, stopped), restarts, quick
+crash loop, waiting for heap, exited, stopped), restarts, quick
 crashes in a row, rollbacks, uptime of this run, CPU time (this run and since
-boot), memory, core heap in use and its share, log bytes, lambda connections
-served, and the tenant's CPU cap and how often it ran out.
+boot), memory, core heap in use and its share, log bytes, and the tenant's CPU cap and how often it ran out.
 
 A connection to the control task that starts `STAT` is answered, after the
 same nonce and tenant-signed request as for logs (`bundle statreq KEY NONCE
@@ -1417,11 +1413,11 @@ is not newer than the last it loaded into that target (in memory only, so a
 restarted control task forgets it).
 
 `guest/control.sh` boots a control task for tenant 1, a workload of tenant 1
-and one of tenant 2 (both `job v1`), and `netd`. From the host: an update to
+and one of tenant 2 (both `job v1`). From the host: an update to
 `job v2` signed by tenant 1's key for its workload loads, and only that
 workload changes; an update signed by another key is refused by the control
-task; correctly signed updates aimed at tenant 2's workload, at the control
-task itself and at `netd` are passed on by the control task and refused by
+task; correctly signed updates aimed at tenant 2's workload and at the control
+task itself are passed on by the control task and refused by
 the core (EPERM); a correctly signed image with a segment below the window
 is refused by the core (ENOEXEC); an older version is refused. Both
 workloads keep running throughout.
@@ -1434,8 +1430,8 @@ and what they found is in [ASSURANCE.md](ASSURANCE.md#fuzzed-guestfuzzsh-fuzzrun
 * **System calls, from inside a container.** `guest/fuzz.sh` boots the *fuzz
   build* of the core (`--features fuzz-cov`, `guest/fuzz.rs`; never
   production) with two containers: `guest/linux/fuzz`, a coverage-guided
-  system-call fuzzer, and the tokio web app as a canary, each with its own
-  `netd`. The fuzz build counts edges with SanitizerCoverage inline 8-bit
+  system-call fuzzer, and the tokio web app as a canary, running its own
+  TCP. The fuzz build counts edges with SanitizerCoverage inline 8-bit
   counters and hands the fuzzer the edges each call reached (`FUZZ_COV`), and
   re-checks the proven invariants (page tables, W^X, chunk, core and port
   ownership) after every call. The host checks the canary answers throughout.

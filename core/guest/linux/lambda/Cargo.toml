@@ -11,3 +11,4 @@ panic = "abort"
 opt-level = 2
 
 [dependencies]
+apptcp = { path = "../apptcp" }

@@ -40,7 +40,7 @@ if __name__ == "__main__":
         kvm.wait_up(vm, [a])
         time.sleep(1)
         show("web", [phases(a, "/") for _ in range(200)])
-    with kvm.VM("lambda", smp, n=pool, tcp=[8090], conns=None, tag="diag-lambda") as vm:
+    with kvm.VM("lambda", smp, n=pool, tcp=[8090], tag="diag-lambda") as vm:
         a = vm.addr("tcp", 8090)
         kvm.wait_up(vm, [a], path="/up")
         time.sleep(1)

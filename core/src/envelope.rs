@@ -21,8 +21,8 @@
 //! Proven, for every table and every pair of process numbers:
 //!
 //! * **Exact gate.** `may_load` answers true exactly when the caller is its
-//!   tenant's control task, the target is a workload (not a control task,
-//!   not a `netd`) of the *same* tenant, the target is not the caller, and
+//!   tenant's control task, the target is a workload (not a control task)
+//!   of the *same* tenant, the target is not the caller, and
 //!   the target has a staged-image slot of its own that no other process
 //!   uses.
 //! * **A load stays inside the caller's tenant.** If `may_load(c, t)`, then
@@ -57,8 +57,6 @@ pub enum Role {
     Workload,
     /// Its tenant's control task: may load into its tenant's workloads.
     Control,
-    /// A TCP server (`netd`): serves processes but is never loaded into.
-    Netd,
 }
 
 pub struct Envelopes {

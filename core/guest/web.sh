@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # A tokio + hyper server (HTTP/1.1 and HTTP/2 cleartext) (linux/web, plain std + sockets + epoll) at EL0
-# under the isolation core, on the verified virtio-net driver. From the host:
+# under the isolation core, on the verified virtio-net driver, running its
+# own TCP (tcp=own): smoltcp inside the app, linked behind the libc socket
+# calls (linux/apptcp). The core hands the app the frames for its ports and
+# checks every frame it sends (verified: our address, a port it holds, a
+# connection opened only to a destination it may reach). From the host:
 # serve pages, refuse bad pointers, survive and restart after a panic, an
 # out-of-bounds read and a hang, and serve a 256 KiB download intact.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/web && cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
-printf 'netd\0' > "$tmp/cmdn"
-# The app asks for core 2 (modulo the cores there are): its netd and the
-# network card's interrupt follow it there.
-printf 'core=2\0' > "$tmp/cmd0"
+# The app asks for core 2 (modulo the cores there are): the network card's
+# interrupt follows it there.
+printf 'tcp=own core=2\0' > "$tmp/cmd0"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
@@ -22,9 +23,7 @@ timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-  -device "loader,file=$tmp/cmdn,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
@@ -120,20 +119,15 @@ echo "ok    the core reported and restarted every fault"
 grep -aq "^core: idle: the network card's interrupt (GIC [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
 echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
-  want=$(( QEMU_SMP - 1 < 2 ? QEMU_SMP - 1 : 2 ))
+  want=1 # one process: the app
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)
   [ "$got" -ge "$want" ] || { echo "FAIL  expected processes on $want secondary cores, saw $got"; exit 1; }
   grep -a "^ok    smp: core [1-9][0-9]* runs " "$log" | sort -u | sed 's/^ok    /ok    /'
-  # Home cores: the app on the core it asked for, netd with it, and the
-  # network card (its interrupt) with netd.
+  # Home cores: the app on the core it asked for, and the network card
+  # (its interrupt) with it.
   h=$(( 2 % QEMU_SMP ))
   grep -aq "^ok    home: app (process 0) on core $h (core=" "$log" || { echo "FAIL  the app asked for core=2 and is not at home on core $h"; exit 1; }
-  grep -aq "^ok    home: netd (process 1) on core $h, with the process it serves" "$log" || { echo "FAIL  netd is not at home with the app it serves"; exit 1; }
-  grep -aq "^ok    home: the network card on core $h, with the TCP server" "$log" || { echo "FAIL  the network card's home is not netd's"; exit 1; }
-  if [ "$h" -ne 0 ]; then
-    for p in "app (process 0)" "netd (process 1)"; do
-      grep -aqF "ok    smp: core $h runs $p" "$log" || { echo "FAIL  $p never ran on its home core $h"; exit 1; }
-    done
-  fi
-  echo "ok    home: the app on core $h (core=2), with its netd and the network card's interrupt"
+  grep -aq "^ok    home: the network card on core $h, with the first app that runs its own TCP" "$log" || { echo "FAIL  the network card's home is not the app's"; exit 1; }
+  echo "ok    home: the app on core $h (core=2), with the network card's interrupt"
 fi
+grep -aq "^ok    own tcp: process 0 runs its own TCP" "$log" || { echo "FAIL  the core did not start the app with its own TCP"; exit 1; }

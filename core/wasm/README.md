@@ -27,9 +27,9 @@ The aarch64 core (QEMU, Raspberry Pi) uses the same model: its cores are
 one pool, and many tasks share each core one after another, each a
 **process** with its own page tables (proven: a thread runs only on a core
 holding its own task's tables, `src/threads.rs`). A **container** owns
-memory, ports and a disk overlay for one or more processes. TCP lives in a
-per-container `netd`, which is just a long-lived service task in the same
-pool, serving only its own container's tasks (proven in `src/netown.rs`).
+memory, ports and a disk overlay for one or more processes. TCP lives in
+each app (`tcp=own`, smoltcp linked in), and the core gives each TCP frame
+only to the holder of its port (proven in `src/netown.rs`).
 See [../README.md](../README.md).
 
 ## How it works

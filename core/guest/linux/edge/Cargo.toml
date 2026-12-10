@@ -15,6 +15,7 @@ panic = "abort"
 opt-level = 2
 
 [dependencies]
+apptcp = { path = "../apptcp" }
 # Must match ../../Cargo.toml and ../../../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
