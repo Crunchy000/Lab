@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Build CPython for the core: one static aarch64 Linux (musl) ELF, linked
+# at the app window (0x4800_0000) like every other guest/linux program,
+# with every stdlib extension module built in (MODULE_BUILDTYPE=static, as
+# CPython's own WASI build does), and the pure-Python stdlib as a
+# compiled zip the interpreter imports from the container's base tar.
+#
+#   build.sh            -> out/python      the interpreter (stripped)
+#                          out/rootfs/     /usr/lib/python314.zip and
+#                                          /usr/lib/python3.14/lib-dynload/
+#
+# Cross-compiled on any x86_64 Linux host with Zig's C compiler (../zig.sh:
+# it ships musl and compiler-rt for aarch64), so no aarch64 toolchain or
+# machine is needed.
+# Sources are fetched once into $PY_CACHE (default: ./cache) and checked
+# against the hashes below.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cache="${PY_CACHE:-$here/cache}"
+out="$here/out"
+jobs="$(nproc)"
+
+PY_VER=3.14.11
+PY_SHA=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
+ZLIB_VER=1.3.1
+ZLIB_SHA=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+mm="${PY_VER%.*}"                  # 3.14
+
+source "$here/../zig.sh"           # fetch, and $tc: Zig as an aarch64 musl cross toolchain
+mkdir -p "$out"
+fetch "https://www.python.org/ftp/python/$PY_VER/Python-$PY_VER.tar.xz" "$PY_SHA"
+fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.gz" "$ZLIB_SHA"
+
+work="$cache/work"
+mkdir -p "$work"
+[[ -d $work/Python-$PY_VER ]] || tar -C "$work" -xf "$cache/Python-$PY_VER.tar.xz"
+[[ -d $work/zlib-$ZLIB_VER ]] || tar -C "$work" -xf "$cache/zlib-$ZLIB_VER.tar.gz"
+
+# 1. The build Python: a cross build needs the same version on the host.
+hostpy="$work/hostpy/bin/python$mm"
+if [[ ! -x $hostpy ]]; then
+  mkdir -p "$work/build-host"
+  (cd "$work/build-host" && "../Python-$PY_VER/configure" -q --prefix="$work/hostpy" --without-ensurepip &&
+     make -s -j"$jobs" && make -s install) > "$work/build-host.log" 2>&1 || { tail -40 "$work/build-host.log"; exit 1; }
+fi
+
+# 2. zlib for aarch64 (zlib and zipimport of compressed archives).
+sysroot="$work/sysroot"
+if [[ ! -f $sysroot/lib/libz.a ]]; then
+  (cd "$work/zlib-$ZLIB_VER" && CC="$tc/cc" AR="$tc/ar" RANLIB="$tc/ranlib" CFLAGS="-O2" \
+     ./configure --static --prefix="$sysroot" && make -s -j"$jobs" libz.a && make -s install) > "$work/zlib.log" 2>&1 \
+     || { tail -40 "$work/zlib.log"; exit 1; }
+fi
+
+# 3. CPython for aarch64-linux-musl, static, every module built in.
+bld="$work/build-aarch64"
+rm -rf "$bld" && mkdir -p "$bld"
+(cd "$bld" &&
+  CONFIG_SITE="$here/config.site" MODULE_BUILDTYPE=static \
+  PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$sysroot/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR= \
+  CC="$tc/cc" AR="$tc/ar" RANLIB="$tc/ranlib" \
+  CFLAGS="-O2 -Wno-date-time" CPPFLAGS="-I$sysroot/include" \
+  LDFLAGS="-static -L$sysroot/lib -Wl,--image-base=0x48000000" \
+  ZLIB_CFLAGS="-I$sysroot/include" ZLIB_LIBS="-L$sysroot/lib -lz" \
+  "../Python-$PY_VER/configure" -q \
+    --host=aarch64-linux-musl --build="$(uname -m)-linux-gnu" \
+    --with-build-python="$hostpy" \
+    --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules \
+    --without-static-libpython --with-pymalloc --disable-ipv6 &&
+  make -s -j"$jobs" python) > "$work/build-aarch64.log" 2>&1 || { tail -60 "$work/build-aarch64.log"; exit 1; }
+"${LLVM_STRIP:-llvm-strip}" -o "$out/python" "$bld/python"
+
+# 4. The stdlib: compiled (no sources), in one zip, minus what cannot run on
+#    the core (no Tk, no subprocesses' helpers, no test suite, no ensurepip).
+rm -rf "$out/rootfs" && mkdir -p "$out/rootfs/usr/lib/python$mm/lib-dynload"
+"$hostpy" "$here/stdlib_zip.py" "$work/Python-$PY_VER/Lib" "$bld" "$out/rootfs/usr/lib/python${mm/./}.zip"
+ls -la "$out/python" "$out/rootfs/usr/lib/python${mm/./}.zip"

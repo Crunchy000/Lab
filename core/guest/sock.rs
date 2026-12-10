@@ -16,6 +16,7 @@
 //! stack in the core until the condition holds; there is one process, so
 //! nothing else could run meanwhile.
 
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -91,7 +92,16 @@ enum Kind {
     Dir { path: String, pos: usize },
     /// A UDP socket: `h` indexes the core's table; the queue lives in the core.
     Udp { h: usize, peer: Option<([u8; 4], u16)>, seen: usize, out_armed: bool },
+    /// One end of a `socketpair` (AF_UNIX, SOCK_STREAM), all inside this
+    /// process: `peer` is the other end's slot (`None` once it is closed),
+    /// `buf` the bytes written to this end and not yet read here (at most
+    /// `PAIR_BUF`). Interpreters use one to wake their own event loop
+    /// (asyncio's self-pipe).
+    Pair { peer: Option<usize>, buf: VecDeque<u8>, seen: bool },
 }
+
+/// The most bytes one end of a socket pair holds unread.
+const PAIR_BUF: usize = 64 * 1024;
 
 struct Fd {
     kind: Kind,
@@ -216,7 +226,7 @@ impl Fds {
             Some(Kind::Alias { to }) => kind(*to),
             k => k,
         };
-        !matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. }))
+        !matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. }))
     }
 
     /// A connection the core accepted for this process (a lambda task's):
@@ -594,6 +604,19 @@ impl Fds {
                     }
                     return -EAGAIN; // one thread: nothing could ever fill it
                 }
+                Kind::Pair { peer, buf: q, seen } => {
+                    if !q.is_empty() {
+                        let k = q.len().min(len as usize);
+                        let v: Vec<u8> = q.drain(..k).collect();
+                        *seen = false;
+                        // Checked writable above, before anything was consumed.
+                        let _ = sys::write_user(crate::cur_pm(), buf, k as u64, &v);
+                        return k as i64;
+                    }
+                    if peer.is_none() {
+                        return 0; // the other end is closed: end of stream
+                    }
+                }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -ENOTCONN,
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
             }
@@ -658,6 +681,18 @@ impl Fds {
                     *count = count.saturating_add(v);
                     *seen = false;
                     return 8;
+                }
+                Kind::Pair { peer, .. } => {
+                    let Some(p) = *peer else { return -EPIPE };
+                    let Some(Fd { kind: Kind::Pair { buf: q, seen, .. }, .. }) = self.table.get_mut(p) else { return -EPIPE };
+                    let room = PAIR_BUF.saturating_sub(q.len());
+                    if room > 0 {
+                        let n = (len as usize).min(room);
+                        let Some(v) = sys::read_user(crate::cur_pm(), buf, n as u64) else { return -EFAULT };
+                        q.extend(v);
+                        *seen = false;
+                        return n as i64;
+                    }
                 }
                 Kind::Unbound { .. } | Kind::Listener { .. } => return -EPIPE,
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } => return -EINVAL,
@@ -1067,6 +1102,12 @@ impl Fds {
         if let Kind::Udp { h, .. } = f.kind {
             self.rings.retain(|r| r.h != h);
         }
+        if let Kind::Pair { peer: Some(p), .. } = f.kind {
+            if let Some(Fd { kind: Kind::Pair { peer, seen, .. }, .. }) = self.table.get_mut(p) {
+                *peer = None; // its reads now end, its writes fail
+                *seen = false;
+            }
+        }
         // A socket exists only on a machine with a network stack.
         let Some(n) = net.as_mut() else { return 0 };
         match f.kind {
@@ -1086,6 +1127,41 @@ impl Fds {
     }
 
     // ----------------------------------------------- eventfd and epoll ------
+
+    /// socketpair(AF_UNIX, SOCK_STREAM, 0, sv): two connected ends, both
+    /// this process's (`Kind::Pair`). Other domains and types are refused.
+    pub fn socketpair(&mut self, domain: u64, ty: u64, sv: u64) -> i64 {
+        if domain != 1 {
+            return -EAFNOSUPPORT;
+        }
+        if ty & 0xf != 1 {
+            return -EPROTONOSUPPORT;
+        }
+        if !crate::user_can(sv, 8, true) {
+            return -EFAULT;
+        }
+        let nb = ty & O_NONBLOCK != 0;
+        let a = self.alloc(Kind::Pair { peer: None, buf: VecDeque::new(), seen: false }, nb);
+        if a < 0 {
+            return a;
+        }
+        let b = self.alloc(Kind::Pair { peer: None, buf: VecDeque::new(), seen: false }, nb);
+        let (Some(ia), Some(ib)) = (self.slot_of(a), self.slot_of(b)) else {
+            let _ = self.table.remove((a - 3) as usize);
+            return if b < 0 { b } else { -EMFILE };
+        };
+        for (i, other) in [(ia, ib), (ib, ia)] {
+            if let Some(Fd { kind: Kind::Pair { peer, .. }, .. }) = self.table.get_mut(i) {
+                *peer = Some(other);
+            }
+        }
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&(a as i32).to_le_bytes());
+        out[4..].copy_from_slice(&(b as i32).to_le_bytes());
+        // Checked writable above.
+        let _ = sys::write_user(crate::cur_pm(), sv, 8, &out);
+        0
+    }
 
     pub fn eventfd(&mut self, init: u64, flags: u64) -> i64 {
         self.alloc(Kind::EventFd { count: init & 0xffff_ffff, seen: false }, flags & O_NONBLOCK != 0)
@@ -1115,6 +1191,7 @@ impl Fds {
             }
             Some(Kind::Listener { seen, .. }) => *seen = 0,
             Some(Kind::EventFd { seen, .. }) => *seen = false,
+            Some(Kind::Pair { seen, .. }) => *seen = false,
             _ => {}
         }
         let Some(Fd { kind: Kind::Epoll { interest }, .. }) = self.get(epfd) else { return -EINVAL };
@@ -1209,6 +1286,19 @@ impl Fds {
                 }
                 m |= EPOLLOUT;
             }
+            (Kind::Pair { peer, buf, seen }, _) => {
+                let closed = peer.is_none();
+                if (!buf.is_empty() || closed) && (!et || !*seen) {
+                    m |= EPOLLIN;
+                    if closed {
+                        m |= EPOLLRDHUP | EPOLLHUP;
+                    }
+                    *seen = true;
+                }
+                if !closed {
+                    m |= EPOLLOUT;
+                }
+            }
             _ => {}
         }
         m & (it.events | EPOLLHUP)
@@ -1277,9 +1367,20 @@ fn user_path(addr: u64) -> Result<String, i64> {
     if addr < APP_START || addr >= APP_END {
         return Err(-EFAULT);
     }
-    let n = PATH_MAX.min(APP_END - addr);
-    let b = sys::read_user(crate::cur_pm(), addr, n).ok_or(-EFAULT)?;
-    let name = b.split(|&c| c == 0).next().filter(|t| t.len() < b.len()).ok_or(-ENAMETOOLONG)?;
+    // A page at a time, up to the NUL: a path near the end of mapped
+    // memory (an argument at the top of the stack) is not cut off by the
+    // unmapped page after it.
+    let mut b: Vec<u8> = Vec::new();
+    let mut at = addr;
+    while !b.contains(&0) {
+        if b.len() as u64 >= PATH_MAX || at >= APP_END {
+            return Err(-ENAMETOOLONG);
+        }
+        let n = (4096 - at % 4096).min(APP_END - at).min(PATH_MAX - b.len() as u64);
+        b.extend(sys::read_user(crate::cur_pm(), at, n).ok_or(-EFAULT)?);
+        at = at.saturating_add(n);
+    }
+    let name = b.split(|&c| c == 0).next().ok_or(-ENAMETOOLONG)?;
     let s = core::str::from_utf8(name).map_err(|_| -EINVAL)?;
     Ok(vfs::normalize(s))
 }
@@ -1299,8 +1400,12 @@ fn count<I: Iterator>(it: I) -> u64 {
 }
 
 fn stat_bytes(dir: bool, size: u64, ino: u64) -> [u8; 128] {
+    stat_mode(if dir { 0o040755 } else { 0o100644 }, size, ino)
+}
+
+/// A `struct stat` (aarch64) of a file of type and permissions `mode`.
+fn stat_mode(mode: u32, size: u64, ino: u64) -> [u8; 128] {
     let mut b = [0u8; 128];
-    let mode: u32 = if dir { 0o040755 } else { 0o100644 };
     put(&mut b, 8, &ino.to_le_bytes());
     put(&mut b, 16, &mode.to_le_bytes());
     put(&mut b, 20, &1u32.to_le_bytes());
@@ -1424,6 +1529,13 @@ impl Fds {
     }
 
     pub fn fstat(&mut self, fd: i64, out: u64) -> i64 {
+        if (0..=2).contains(&fd) {
+            // stdin, stdout, stderr: a character device (the console), as
+            // on Linux; not a file, so C libraries and interpreters do not
+            // try to seek or size it.
+            let st = stat_mode(0o020620, 0, 1 + fd as u64);
+            return if sys::write_user(crate::cur_pm(), out, 128, &st) { 0 } else { -EFAULT };
+        }
         let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind) {
             Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
             Some(Kind::Dir { path, .. }) => (true, 0, path.clone()),
@@ -1433,7 +1545,13 @@ impl Fds {
         if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
     }
 
-    pub fn statat(&mut self, path: u64, out: u64) -> i64 {
+    /// newfstatat. `AT_EMPTY_PATH` with an empty path is `fstat(dirfd)`
+    /// (musl's `fstat` is that call); any other path is resolved from `/`.
+    pub fn statat(&mut self, dirfd: i64, path: u64, out: u64, flags: u64) -> i64 {
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if flags & AT_EMPTY_PATH != 0 && sys::read_user(crate::cur_pm(), path, 1).is_some_and(|b| b[0] == 0) {
+            return self.fstat(dirfd, out);
+        }
         let p = match user_path(path) {
             Ok(p) => p,
             Err(e) => return e,
@@ -1550,6 +1668,16 @@ impl Fds {
         match self.vfs.truncate(&p, len) {
             Ok(()) => 0,
             Err(e) => e.wrapping_neg(),
+        }
+    }
+
+    /// readlinkat: the container's files hold no symbolic links, so a path
+    /// that exists is not one (`EINVAL`) and any other is not there.
+    pub fn readlinkat(&mut self, path: u64) -> i64 {
+        match user_path(path) {
+            Ok(p) if self.vfs.stat(&p).is_some() => -EINVAL,
+            Ok(_) => -ENOENT,
+            Err(e) => e,
         }
     }
 
