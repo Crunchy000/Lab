@@ -314,8 +314,14 @@ impl Server {
             fds.clear();
             tags.clear();
             let pf = |fd: i32, ev: i16| libc::pollfd { fd, events: ev, revents: 0 };
-            fds.push(pf(self.node.listener.as_raw_fd(), libc::POLLIN));
-            tags.push((0, 0));
+            if let Some(l) = &self.node.listener {
+                fds.push(pf(l.as_raw_fd(), libc::POLLIN));
+                tags.push((0, 0));
+            }
+            if let Some(g) = &self.node.grpc {
+                fds.push(pf(g.inbox.fd(), libc::POLLIN));
+                tags.push((5, 0));
+            }
             fds.push(pf(self.http.as_raw_fd(), libc::POLLIN));
             tags.push((1, 0));
             if self.node.role == Role::Primary {
@@ -375,7 +381,7 @@ impl Server {
                 }
                 match kind {
                     0 => {
-                        while let Ok((s, _)) = self.node.listener.accept() {
+                        while let Some(Ok((s, _))) = self.node.listener.as_ref().map(|l| l.accept()) {
                             self.node.add_sock(Sock::new(s, None));
                         }
                     }
@@ -408,6 +414,7 @@ impl Server {
                             a.on_event(ev);
                         }
                     }
+                    5 => self.node.on_grpc(),
                     _ => {
                         if let Some(c) = self.conns[i].as_mut() {
                             if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {

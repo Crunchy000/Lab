@@ -237,6 +237,9 @@ jobs:
     # newer term. On the core: three VMs (the apps' own TCP, volumes), a
     # replica VM and then the primary VM killed and booted again; then the
     # same VMs with the KVM command line (kvm/qemu, under emulation here).
+    # All of it again with the nodes on gRPC over UDP (transport=grpc:
+    # guest/linux/grpcudp, each node's certificate pinned by the others),
+    # where a false primary must also be refused.
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     defaults:
@@ -256,6 +259,8 @@ jobs:
         run: cd guest/linux/sqlrep && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: Three nodes on Linux - catch-up, snapshot rebuild, chain hash check, failover, fencing
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
+      - name: The same three nodes over gRPC on UDP, and a false primary refused (no pinned certificate; another node's)
+        run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" grpc
       - name: Restore drills - archive to S3, time travel, uploads killed half way, a killed primary, damaged and missing objects
         run: python3 guest/linux/sqlrep/test/archive.py "$(guest/linux/sqlrep/build.sh host)" /tmp/moto/bin/moto_server
       - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion, archive to S3
@@ -264,6 +269,10 @@ jobs:
         run: SQLREP_SYNC=normal guest/sqlrep.sh
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
         run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
+      - name: Three VMs on the core over gRPC on the core's UDP - VM restarts, promotion
+        run: SQLREP_TRANSPORT=grpc guest/sqlrep.sh
+      - name: The same, commits fsynced only at checkpoints
+        run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
 
   grpcudp:
     needs: changes
