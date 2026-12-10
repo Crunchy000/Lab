@@ -9,4 +9,4 @@ Benchmarks the core as a QEMU + KVM guest: spin-up, one web service under wrk, l
 
 Settings (environment): `CORES` (default `1 2 3 4`), `REPS` (3), `SECS` (15), `WARM` (3), `NET` (`tap` or `slirp`), `MULTI_CONNS` (48). Needs `wrk` on the host. `diag.py` times the phases of one request. `prof.py` samples guest PCs over QMP (`SMP=2 ./prof.py webs 2 48 16`).
 
-The guest is started by `../vm.sh` (with `NETDEV`, `QMP`, `APPMEM`, `QEMU_ARGS` and the `lambda` app). vCPU threads are pinned with `sched_setaffinity` while QEMU waits under `-S`, and everything else goes on the other host cores.
+The guest is started by `../vm.sh` (with `NETDEV`, `QMP`, `APPMEM`, `YIELD_US`, `QEMU_ARGS` and the `lambda` app). vCPU threads are pinned with `sched_setaffinity` while QEMU waits under `-S`, and everything else goes on the other host cores.
