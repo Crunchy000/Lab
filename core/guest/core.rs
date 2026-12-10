@@ -254,7 +254,14 @@ const TICK_HZ: u64 = 100;
 /// a thread that blocks sooner is not affected. `yield_us=N` on any
 /// process's command line sets it for the machine (0 to 10000; 10000 is the
 /// tick, so a thread keeps its whole turn).
-const YIELD_US: u64 = 250;
+///
+/// 500 us from a sweep on the Pi (KVM, 16 connections a server): on one
+/// core p99 is about (servers - 1) x this time, and the shorter it is the
+/// more throughput the switches cost. With 16 servers on one core, 250 us
+/// gave p99 4.2 ms and lost 26% of the requests a second against 10 ms;
+/// 500 us gave 7.8 ms and lost 14%; 1000 us 15 ms and 8%. On two cores 500
+/// us had the lowest p99 with 16 servers (3.3 ms) and lost about 5%.
+const YIELD_US: u64 = 500;
 static YIELD: AtomicU64 = AtomicU64::new(YIELD_US);
 
 // --------------------------------------------------------- MMU (trusted) --
@@ -3702,7 +3709,7 @@ extern "C" fn guest_main() -> ! {
     }
     describe_pci();
     watchdog_init();
-    println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run (yield_us=), watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
+    println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run (unless yield_us= says otherwise), watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     // As many as the GIC can wake: a GICv2 reaches eight.
@@ -3948,7 +3955,7 @@ extern "C" fn guest_main() -> ! {
             match v.parse::<u64>() {
                 Ok(us) if us <= TICK_US => {
                     YIELD.store(us, Ordering::Relaxed);
-                    println!("ok    scheduler: a thread gives way at a call after {us} us when another can run (yield_us=, process {k})");
+                    println!("ok    scheduler: yield_us={us} (process {k}): a thread gives way at a call after {us} us, not {YIELD_US}");
                 }
                 _ => fatal(&format!("process {k}: yield_us={v}: give a number of microseconds from 0 to {TICK_US}")),
             }

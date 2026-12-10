@@ -419,7 +419,7 @@ def host():
         "dmesg_kvm": fw("sudo dmesg | grep -iE 'kvm|vgic' | grep -v 'nv:'").splitlines(),
         "wrk": fw("wrk -v 2>&1 | head -1"), "os": fw(". /etc/os-release; echo $PRETTY_NAME"),
         "commit": fw(f"git -C {BENCH} rev-parse --short HEAD"), "date": time.strftime("%Y-%m-%d %H:%M %Z"),
-        "reps": REPS, "secs": SECS, "net": NET, "yield_us": os.environ.get("YIELD_US", "250"),
+        "reps": REPS, "secs": SECS, "net": NET, "yield_us": os.environ.get("YIELD_US", "500"),
         "layouts": {str(n): layout(n) for n in (1, 2, 3, 4)},
     }
     save()

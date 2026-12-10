@@ -27,7 +27,7 @@
 #   LOCKSTATS  set: lockstats=on, so the core prints how long the big lock is
 #              waited for and held, and by which calls, every 10 s
 #   YIELD_US   yield_us=YIELD_US: after how long a thread gives way at a call
-#              to another that can run on its core (default 250; 10000: never)
+#              to another that can run on its core (default 500; 10000: never)
 # On the core every app runs its own TCP (tcp=own: smoltcp linked into the
 # app), and each program is staged once (image=0), so up to 16 processes fit:
 #   web       N web servers (N <= 16) on 8080+i (webs, webown: the same)
