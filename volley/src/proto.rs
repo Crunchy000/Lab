@@ -11,12 +11,15 @@
 //! Every link reports into the same per-worker stats.
 
 use crate::http::{Conn, Resp};
-use bytes::{Buf, Bytes};
+#[cfg(feature = "tls")]
+use bytes::Buf;
+use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -44,6 +47,7 @@ pub enum H1Client {
 
 pub enum Io {
     Plain(TcpStream),
+    #[cfg(feature = "tls")]
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
@@ -51,6 +55,7 @@ impl AsyncRead for Io {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Io::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
@@ -60,30 +65,35 @@ impl AsyncWrite for Io {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Io::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Io::Plain(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Io::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Io::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
     fn is_write_vectored(&self) -> bool {
         match self {
             Io::Plain(s) => s.is_write_vectored(),
+            #[cfg(feature = "tls")]
             Io::Tls(s) => s.is_write_vectored(),
         }
     }
@@ -91,9 +101,11 @@ impl AsyncWrite for Io {
 
 // ---------------------------------------------------------------- TLS config
 
+#[cfg(feature = "tls")]
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
 
+#[cfg(feature = "tls")]
 impl rustls::client::danger::ServerCertVerifier for NoVerify {
     fn verify_server_cert(
         &self,
@@ -126,6 +138,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
+#[cfg(feature = "tls")]
 pub fn client_tls(alpn: &[&[u8]], insecure: bool) -> Arc<rustls::ClientConfig> {
     // ring: no cmake or C toolchain beyond cc (the post-quantum key exchange
     // needs aws-lc-rs).
@@ -149,17 +162,30 @@ pub struct Dialer {
     pub addr: SocketAddr,
     /// host[:port], for Host, :authority and SNI.
     pub authority: String,
+    #[cfg(feature = "tls")]
     pub server_name: rustls::pki_types::ServerName<'static>,
     pub https: bool,
     pub proto: Proto,
     pub h1: H1Client,
+    #[cfg(feature = "tls")]
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// TLS for WebSocket links (ALPN http/1.1 whatever the HTTP version).
+    #[cfg(feature = "tls")]
     pub ws_tls: Option<Arc<rustls::ClientConfig>>,
+    #[cfg(feature = "tls")]
     pub quic: Option<quinn::Endpoint>,
 }
 
 impl Dialer {
+    #[cfg(not(feature = "tls"))]
+    pub fn new(addr: SocketAddr, authority: String, _host: &str, https: bool, proto: Proto, h1: H1Client, _insecure: bool) -> Result<Dialer, String> {
+        if https || proto == Proto::H3 {
+            return Err("this build of volley has no TLS or HTTP/3 (built without the `tls` feature)".into());
+        }
+        Ok(Dialer { addr, authority, https, proto, h1 })
+    }
+
+    #[cfg(feature = "tls")]
     pub fn new(addr: SocketAddr, authority: String, host: &str, https: bool, proto: Proto, h1: H1Client, insecure: bool) -> Result<Dialer, String> {
         let server_name = rustls::pki_types::ServerName::try_from(host.trim_matches(|c| c == '[' || c == ']').to_string())
             .map_err(|e| format!("bad server name {host}: {e}"))?;
@@ -189,7 +215,13 @@ impl Dialer {
     pub async fn stream(&self, ws: bool) -> io::Result<Io> {
         let s = TcpStream::connect(self.addr).await?;
         s.set_nodelay(true)?;
+        #[cfg(not(feature = "tls"))]
+        let _ = ws;
+        #[cfg(not(feature = "tls"))]
+        return Ok(Io::Plain(s));
+        #[cfg(feature = "tls")]
         let tls = if ws { &self.ws_tls } else { &self.tls };
+        #[cfg(feature = "tls")]
         match tls {
             None => Ok(Io::Plain(s)),
             Some(cfg) => {
@@ -218,6 +250,9 @@ impl Dialer {
                 });
                 Ok(Link::H2(send))
             }
+            #[cfg(not(feature = "tls"))]
+            (Proto::H3, _) => Err("no HTTP/3 in this build".into()),
+            #[cfg(feature = "tls")]
             (Proto::H3, _) => {
                 let ep = self.quic.as_ref().unwrap();
                 let name = match &self.server_name {
@@ -282,6 +317,7 @@ pub enum Link {
     H1(Conn<Io>),
     Hyper1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
     H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+    #[cfg(feature = "tls")]
     H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>),
 }
 
@@ -311,7 +347,9 @@ impl Link {
     /// Can this link take another request?
     pub fn usable(&self) -> bool {
         match self {
-            Link::H1(_) | Link::H3(_) => true,
+            Link::H1(_) => true,
+            #[cfg(feature = "tls")]
+            Link::H3(_) => true,
             Link::Hyper1(s) => !s.is_closed(),
             Link::H2(s) => !s.is_closed(),
         }
@@ -335,6 +373,7 @@ impl Link {
                 let r = s.send_request(req).await.map_err(|e| e.to_string())?;
                 hyper_body(r, keep, true).await
             }
+            #[cfg(feature = "tls")]
             Link::H3(s) => {
                 let mut st = s.send_request(p.request(d, true)?).await.map_err(|e| e.to_string())?;
                 if let Some(b) = &p.body {

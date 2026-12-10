@@ -68,7 +68,7 @@ pub fn print(a: &RunArgs, workers: usize, cpus: &[Option<usize>], m: &Merged) {
         match a.rate {
             Some(r) => format!("open model at {r}/s"),
             None => "closed model".into(),
-        }
+        } + &if a.warmup.is_zero() { String::new() } else { format!(", after {:.0?} unrecorded", a.warmup) }
     );
     println!("  requests   {}  ({:.1}/s)", thousands(reqs), reqs as f64 / secs);
     println!(

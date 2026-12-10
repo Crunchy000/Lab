@@ -20,6 +20,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -28,6 +29,7 @@ use tokio::net::TcpListener;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+#[cfg(feature = "tls")]
 fn tls_configs() -> io::Result<(Arc<rustls::ServerConfig>, quinn::ServerConfig)> {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -53,12 +55,21 @@ fn tls_configs() -> io::Result<(Arc<rustls::ServerConfig>, quinn::ServerConfig)>
 
 pub fn serve(addr: SocketAddr, cpus: Vec<Option<usize>>, tls: bool) -> io::Result<()> {
     let mut threads = Vec::new();
-    let tls = if tls { Some(tls_configs()?) } else { None };
-    if let Some((_, qcfg)) = &tls {
-        let qcfg = qcfg.clone();
-        threads.push(std::thread::spawn(move || h3_serve(addr, qcfg)));
-    }
-    let acceptor = tls.map(|(t, _)| tokio_rustls::TlsAcceptor::from(t));
+    #[cfg(feature = "tls")]
+    let acceptor = {
+        let tls = if tls { Some(tls_configs()?) } else { None };
+        if let Some((_, qcfg)) = &tls {
+            let qcfg = qcfg.clone();
+            threads.push(std::thread::spawn(move || h3_serve(addr, qcfg)));
+        }
+        tls.map(|(t, _)| tokio_rustls::TlsAcceptor::from(t))
+    };
+    #[cfg(not(feature = "tls"))]
+    let acceptor: Option<NoTls> = if tls {
+        return Err(io::Error::other("this build of volley has no TLS (built without the `tls` feature)"));
+    } else {
+        None
+    };
     for cpu in cpus {
         let l = listener(addr)?;
         let acceptor = acceptor.clone();
@@ -79,6 +90,9 @@ pub fn serve(addr: SocketAddr, cpus: Vec<Option<usize>>, tls: bool) -> io::Resul
                                 None => {
                                     let _ = conn(s, false).await;
                                 }
+                                #[cfg(not(feature = "tls"))]
+                                Some(n) => match n {},
+                                #[cfg(feature = "tls")]
                                 Some(a) => {
                                     if let Ok(t) = a.accept(s).await {
                                         let h2 = t.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -106,6 +120,11 @@ pub fn serve(addr: SocketAddr, cpus: Vec<Option<usize>>, tls: bool) -> io::Resul
     }
     Ok(())
 }
+
+/// Stands in for the TLS acceptor in a build without TLS: there is none.
+#[cfg(not(feature = "tls"))]
+#[derive(Clone)]
+enum NoTls {}
 
 fn listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     use socket2::{Domain, Socket, Type};
@@ -243,6 +262,7 @@ async fn ws_echo<S: AsyncRead + AsyncWrite + Unpin>(io: S) {
     }
 }
 
+#[cfg(feature = "tls")]
 fn h3_serve(addr: SocketAddr, cfg: quinn::ServerConfig) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();

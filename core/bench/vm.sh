@@ -32,6 +32,10 @@
 # app), and each program is staged once (image=0), so up to 16 processes fit:
 #   web       N web servers (N <= 16) on 8080+i (webs, webown: the same)
 #   lambda    a lambda pool of N copies sharing port 8090 (as guest/pool.sh)
+#   volley    the volley load generator (../../volley/core/build.sh), N parts,
+#             part i on core i, as `volley run VOLLEY_ARGS --part i/N`; it
+#             may connect out to VOLLEY_OUT (IP:PORT), and the machine powers
+#             off when every part has printed its result
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 guest="$here/../guest"
@@ -52,7 +56,10 @@ qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -accel "${
 
 case "$target" in
 core)
-  bin() { echo "$guest/linux/$1/target/aarch64-unknown-linux-musl/release/$1"; }
+  bin() {
+    if [ "$1" = volley ]; then echo "$here/../../volley/core/out/volley"
+    else echo "$guest/linux/$1/target/aarch64-unknown-linux-musl/release/$1"; fi
+  }
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   tar --format=ustar --owner=0 --group=0 -C "$guest/linux/rootfs" -cf "$tmp/base.tar" .
@@ -67,6 +74,8 @@ core)
       ports=$(seq -s, 9000 $((9000 + n - 1)))
       for ((i = 0; i < n; i++)); do procs+=("udp|net=$ports udp $((9000 + i))"); done ;;
     bench) procs+=("bench|bench ${BENCH_ARGS:-}") ;;
+    volley)
+      for ((i = 0; i < n; i++)); do procs+=("volley|image=0 core=$i tcp=own out=$VOLLEY_OUT ${conns}volley run $VOLLEY_ARGS --part $i/$n"); done ;;
   esac
   dev=()
   staged=" "
