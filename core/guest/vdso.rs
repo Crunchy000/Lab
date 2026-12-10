@@ -51,18 +51,28 @@ pub const PAGE_INDEX: u64 = (ADDR - crate::mmu::APP_START) / PAGE as u64;
 /// calls a second of CPU time, and none for a thread that makes others.
 pub const CHECKIN_US: u64 = 100_000;
 
+#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(include_str!("asm/vdso.S"));
 
+#[cfg(target_arch = "aarch64")]
 extern "C" {
     static vdso_clock_gettime: u8;
     static vdso_clock_gettime_end: u8;
 }
 
 /// The code, as assembled into the core's read-only data.
+#[cfg(target_arch = "aarch64")]
 fn code() -> &'static [u8] {
     let start = core::ptr::addr_of!(vdso_clock_gettime);
     let end = core::ptr::addr_of!(vdso_clock_gettime_end) as usize;
     unsafe { core::slice::from_raw_parts(start, end.saturating_sub(start as usize)) }
+}
+
+/// The x86-64 core has no vDSO yet (`arch::clock_params` says so, and
+/// `image` gives none): a program there reads the clock with a system call.
+#[cfg(not(target_arch = "aarch64"))]
+fn code() -> &'static [u8] {
+    &[]
 }
 
 // The page's layout: offsets from its start, which is the image's virtual

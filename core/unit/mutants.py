@@ -72,6 +72,8 @@ TRUSTED = [
      "        if space != 0 || base == 0 || base.checked_add(0x1000)? > PCI_LIMIT {", "        if space != 0 || base == 0 {"),
     ("hw.rs", "trusted: a 16550's 32-bit registers taken for bytes",
      "            0 => width == 32,\n            a => a == 3,", "            0 => width == 32,\n            a => a == 4,"),
+    ("hw.rs", "trusted: a local APIC that can only be brought online later counted as a core",
+     "                if flags & 1 != 0 {\n                    f(id);", "                if flags & 3 != 0 {\n                    f(id);"),
     # ---- hw.rs: NVMe registers and queue memory (NvmeRegs, NvmeQ)
     ("hw.rs", "trusted: NVMe tail doorbell written before the entry is visible",
      "        // The entry must be visible before the doorbell (NVMe §4.1).\n        bus.wmb();\n", ""),

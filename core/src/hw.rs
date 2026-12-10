@@ -3699,7 +3699,11 @@ pub fn boot_blob() -> &'static [u8] {
 pub fn firmware() -> &'static str {
     let b = boot_blob();
     if Acpi::from_blob(b).is_some() {
-        "ACPI tables (booted through UEFI)"
+        if cfg!(target_arch = "x86_64") {
+            "ACPI tables (from the PVH loader, with its memory map)"
+        } else {
+            "ACPI tables (booted through UEFI)"
+        }
     } else if be32(b, 0) == Some(0xd00d_feed) {
         "a device tree"
     } else {
@@ -3831,6 +3835,25 @@ impl<'a> Acpi<'a> {
                     if flags & 1 != 0 {
                         f(mpidr & 0xff_00ff_ffff);
                     }
+                }
+            }
+        });
+    }
+
+    /// Each enabled core's local APIC id on a PC, from the MADT's
+    /// processor structures (type 0, an 8-bit id; type 9, an x2APIC's
+    /// 32-bit id), in their order. A core that is merely "online capable"
+    /// (flags bit 1 without bit 0) is not enabled.
+    pub fn lapics(&self, mut f: impl FnMut(u32)) {
+        let _ = self.madt_each(|ty, e| {
+            let (id, flags) = match ty {
+                0 => (e.get(3).map(|&b| b as u32), rd32(e, 4)),
+                9 => (rd32(e, 4), rd32(e, 8)),
+                _ => (None, None),
+            };
+            if let (Some(id), Some(flags)) = (id, flags) {
+                if flags & 1 != 0 {
+                    f(id);
                 }
             }
         });

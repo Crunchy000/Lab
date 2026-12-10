@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 # Boot the isolation core (core.rs) with the web app (app.rs) at EL0 on
-# aarch64 `-M virt,highmem-ecam=off`, then attack the app from the host and check that the
+# aarch64 `-M virt,highmem-ecam=off` (or, with `x86_64` as the argument, in
+# ring 3 on x86-64 `-M q35`, through qemu-x86_64.sh: under KVM where the
+# host has it), then attack the app from the host and check that the
 # core contains every attack:
 #   * the app asks the core to read/write memory it may not: refused (EFAULT)
 #   * the app panics, reads core memory and scribbles on the DMA region,
-#     pokes the virtio device's registers, or hangs: each time the core
+#     pokes the virtio device's registers, runs an instruction only the core
+#     may, or hangs: each time the core
 #     reports the fault, restarts the app, and the web server is back
 #   * a 256 KiB download is still intact afterwards, and GET /quit powers off
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --target aarch64-unknown-none --features isolation -q
-rel=target/aarch64-unknown-none/release
+arch="${1:-aarch64}"
+case "$arch" in
+  aarch64) qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -semihosting-config enable=on,target=native)
+           level="EL0"; fault="data abort"; refused="undefined instruction" ;;
+  x86_64)  qemu=(./qemu-x86_64.sh); level="ring 3"; fault="page fault"; refused="general protection fault" ;;
+  *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
+esac
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+rel=target/$arch-unknown-none/release
 port="${HTTPD_PORT:-$(./port.sh)}"
 tmp="$(mktemp -d)"
 log="$tmp/serial.log"
 
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M \
+timeout 300 "${qemu[@]}" -m 256M \
   -display none -nodefaults -no-reboot -serial "file:$log" \
-  -semihosting-config enable=on,target=native \
   -kernel "$rel/core" -device "loader,file=$rel/app,addr=0x47000000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
@@ -25,9 +34,9 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
 
-python3 - "$port" <<'PY'
+python3 - "$port" "$level" "$fault" "$refused" <<'PY'
 import http.client, re, sys, time
-port = int(sys.argv[1])
+port, level, fault_word, refused = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 
 def get(path, timeout=20):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -47,8 +56,8 @@ def status(deadline=60):
             time.sleep(0.5)
 
 page = status(120)
-assert "isolation: app at EL0" in page, page
-print("ok    web app is up at EL0:\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
+assert f"isolation: app at {level}" in page, page
+print(f"ok    web app is up at {level}:\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
 
 out = get("/attack-syscalls")
 assert "ALLOWED" not in out and out.count("refused") == 5, out
@@ -57,8 +66,9 @@ print("".join("        " + l + "\n" for l in out.splitlines()), end="")
 
 attacks = [
     ("/panic", "panicked"),
-    ("/attack", "data abort at 0x40080000"),
-    ("/attack-device", "data abort at 0x3f010004"),
+    ("/attack", f"{fault_word} at 0x40080000"),
+    ("/attack-device", f"{fault_word} at 0x3f010004"),
+    ("/attack-privileged", f"{refused} at 0x"),
     ("/hang", "hung"),
 ]
 for n, (path, fault) in enumerate(attacks, 1):
@@ -75,11 +85,11 @@ for n, (path, fault) in enumerate(attacks, 1):
         time.sleep(0.5)
     last = re.search(r"last app fault: (.*)", page).group(1)
     assert fault in last, page
-    print(f"ok    GET {path:<15} contained: {last}; app restarted, server back")
+    print(f"ok    GET {path:<18} contained: {last}; app restarted, server back")
 
 big = get("/big").encode()
 assert big == bytes(ord("a") + i % 26 for i in range(256 * 1024)), "256 KiB download corrupted"
-print("ok    256 KiB download intact after 4 restarts")
+print("ok    256 KiB download intact after 5 restarts")
 assert get("/quit") == "bye\n"
 PY
 
@@ -90,5 +100,5 @@ set -e
 trap 'rm -rf "$tmp"' EXIT
 cat "$log"
 [[ $rc == 0 ]] || { echo "FAIL  core exited with status $rc"; exit 1; }
-grep -q "after 4 restarts" "$log" || { echo "FAIL  core did not report 4 restarts"; exit 1; }
+grep -q "after 5 restarts" "$log" || { echo "FAIL  core did not report 5 restarts"; exit 1; }
 echo "ok    the verified core contained every attack and powered off cleanly"

@@ -14,9 +14,11 @@ with [Verus](https://github.com/verus-lang/verus). They run **inside aarch64
 virtual machines** (QEMU `-M virt`; the two driver guests on x86-64 too, QEMU `-M q35`) and drive QEMU's real devices over
 **virtio-pci** (with an MSI-X vector per queue, through the GICv2m frame or a GICv3 ITS). The same verified source is built once with Verus for the
 proofs and once as a bare-metal guest. The port of the isolation core to
-x86-64 has started ([`ROADMAP.md`](ROADMAP.md)): so far the two driver
-guests run there, and its four-level page tables have their proof of the
-same isolation policy (`src/mmu_x86.rs`).
+x86-64 has started ([`ROADMAP.md`](ROADMAP.md)): the two driver guests run
+there, its four-level page tables have their proof of the same isolation
+policy (`src/mmu_x86.rs`), and the core itself runs its native web app in
+ring 3 on one core and contains the same attacks (`guest/isolation.sh
+x86_64`). Linux programs, interrupts from devices and more cores are next.
 On top of the network driver, a [picoserve](https://github.com/sammhicks/picoserve)
 web server runs inside the VM and the host fetches pages from it
 ([below](#picoserve-over-the-verified-virtio-net-driver)). And a small
@@ -249,6 +251,7 @@ guest/httpd.sh             # picoserve guest
 guest/run.sh x86_64        # the same two on x86-64 (QEMU -M q35; under KVM on an x86-64 host that has it)
 guest/httpd.sh x86_64
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
+guest/isolation.sh x86_64  # the same on x86-64, the app in ring 3
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
 guest/procs.sh             # two such processes, isolated from each other, one attacked
@@ -263,7 +266,7 @@ checksums and deploy steps ([`images/README.md`](images/README.md)).
 | Guest | Machine | Transport | Console / exit | Barriers |
 |---|---|---|---|---|
 | aarch64 | QEMU `-M virt,highmem-ecam=off` | virtio-pci on the PCI root bus, or virtio-mmio (32 slots at `0x0a00_0000`; `guest/mmio.sh`) | PL011, semihosting (PSCI `SYSTEM_OFF` under KVM: [`guest/kvm/`](guest/kvm/README.md)) | `dmb oshst` / `dmb oshld` |
-| x86-64 (`main.rs` and `httpd.rs` only, so far) | QEMU `-M q35`, entered through PVH (`guest/qemu-x86_64.sh`) | virtio-pci on the PCI root bus, its configuration space through ECAM at `0xe000_0000`; linked at the aarch64 guests' addresses, above the machine's first gigabyte of RAM | COM1, `isa-debug-exit` | none needed for store-store and load-load (TSO); `mfence` for the full barrier |
+| x86-64 (`main.rs`, `httpd.rs`, and `core.rs` with its native app on one core, so far) | QEMU `-M q35`, entered through PVH (`guest/qemu-x86_64.sh`) | virtio-pci on the PCI root bus, its configuration space through ECAM at `0xe000_0000`; linked at the aarch64 guests' addresses, above the machine's first gigabyte of RAM | COM1, `isa-debug-exit` | none needed for store-store and load-load (TSO); `mfence` for the full barrier |
 
 `guest/` is a small `no_std` crate that includes `src/virtq.rs`, `src/blk.rs`
 and `src/hw.rs` unchanged. Plain `rustc` compiles `verus!` code with every
@@ -272,7 +275,7 @@ the guest runs exactly the exec code Verus verified. Everything that differs
 the machine (boot, console, exit, clock) is outside the verified code:
 
 * `guest/arch/aarch64.rs`: entry at EL1, FP enabled, MMU and caches on with an identity map before the first store (`asm/boot.S`), stack and BSS set up, PL011, exit by semihosting or (under KVM) PSCI, generic timer. Under KVM on a Raspberry Pi 5: [`guest/kvm/README.md`](guest/kvm/README.md).
-* `guest/arch/x86_64.rs`: the PVH entry in 32-bit protected mode, an identity map of the first 4 GiB, long mode, stack and BSS, COM1, exit through `isa-debug-exit`, the TSC measured against the PIT. Interrupts stay off.
+* `guest/arch/x86_64.rs`: the PVH entry in 32-bit protected mode, an identity map of the first 4 GiB, long mode, stack and BSS, COM1, exit through `isa-debug-exit`, the TSC measured against the PIT. The driver guests leave interrupts off. For the isolation core it also copies what the loader described (the ACPI tables and the memory map, in the form the EFI loader leaves them on aarch64), and has each core's record and the local APIC's timer; `guest/arch/x86_64_user.rs` and `guest/asm/x86_user.S` are the core's way into ring 3 and back (GDT, TSS, IDT, `syscall`), and `guest/arch/x86_64_apic.rs` its interrupt controller.
 * `src/hw.rs`: `dmb` barriers (`mfence` on x86-64), the machine's PCI host (from the device tree; on q35 the host bridge is told where to put the configuration space, and the BARs QEMU's firmware assigned are dropped), virtio-mmio window and DMA region, and the register layouts behind `Transport`.
 
 **Transport.** `Transport` (in `hw.rs`) carries the ghost device-status state
@@ -513,20 +516,27 @@ ok    app asked the core to touch memory it may not; every syscall refused:
         refused: WRITE a buffer straddling the end of app memory
         refused: SEND with a length that wraps the address space
         refused: INFO into device memory
-ok    GET /panic          contained: panicked (exit code 1); app restarted, server back
-ok    GET /attack         contained: data abort at 0x40080000 (pc 0x48005a04); app restarted, server back
-ok    GET /attack-device  contained: data abort at 0xa003e70 (pc 0x48005db0); app restarted, server back
-ok    GET /hang           contained: hung: no syscall for 3 s; app restarted, server back
-ok    256 KiB download intact after 4 restarts
+ok    GET /panic             contained: panicked (exit code 1); app restarted, server back
+ok    GET /attack            contained: data abort at 0x40080000 (pc 0x480029d4); app restarted, server back
+ok    GET /attack-device     contained: data abort at 0x3f010004 (pc 0x48002cf0); app restarted, server back
+ok    GET /attack-privileged contained: undefined instruction at 0x48002f3c; app restarted, server back
+ok    GET /hang              contained: hung: no syscall for 3 s; app restarted, server back
+ok    256 KiB download intact after 5 restarts
 ...
-core: app exited normally after 4 restarts; 260 frames in, 239 out; powering off
+core: app exited normally after 5 restarts; 268 frames in, 243 out; powering off
 ok    the verified core contained every attack and powered off cleanly
 ```
 
 `/attack` reads the core's code and then writes over the DMA region where
 the virtio rings live. `/attack-device` writes the virtio-net status
-register, which would reset the device. Under `httpd.rs`, with no core,
-both succeed.
+register, which would reset the device. `/attack-privileged` reads a
+register only the core's level may read (`SCTLR_EL1`; on x86-64 it runs
+`cli`). Under `httpd.rs`, with no core, the first two succeed.
+
+`guest/isolation.sh x86_64` runs the same attacks against the x86-64 core
+with the app in ring 3: there the faults read `page fault at 0x40080000`
+and `general protection fault`, and the watchdog is the local APIC's
+timer.
 
 **Trusted, in addition to the list below.** The hardware walk matches
 `mmu::walk`, and `mmu_on` installs the built tables where TTBR0 points.

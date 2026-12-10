@@ -461,3 +461,39 @@ fn the_card_comes_up_with_its_bars_above_3_gib() {
     }
     assert_eq!(n.queue_interrupt(RXQ), (its_lpi(2, 0), true));
 }
+
+/// A PC's MADT lists local APICs, not GIC CPU interfaces: each enabled
+/// one's id, 8-bit (type 0) or x2APIC (type 9), in order. One that is only
+/// "online capable", and a structure cut short, are not cores.
+#[test]
+fn a_pcs_cores_are_the_madts_enabled_local_apics() {
+    let mut madt = Vec::new();
+    madt.extend_from_slice(b"APIC");
+    madt.extend_from_slice(&[0; 40]); // the rest of the header, the APIC address and flags
+    for (id, flags) in [(0u8, 1u32), (1, 1), (2, 2), (3, 0), (5, 1)] {
+        madt.extend_from_slice(&[0, 8, id, id]);
+        madt.extend_from_slice(&flags.to_le_bytes());
+    }
+    madt.extend_from_slice(&[1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]); // an I/O APIC: not a core
+    for (id, flags) in [(300u32, 1u32), (301, 0)] {
+        madt.extend_from_slice(&[9, 16, 0, 0]);
+        madt.extend_from_slice(&id.to_le_bytes());
+        madt.extend_from_slice(&flags.to_le_bytes());
+        madt.extend_from_slice(&[0; 4]);
+    }
+    let len = madt.len() as u32;
+    madt[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_checksums(&mut madt);
+    let blob = acpi_blob(&madt);
+    let a = Acpi::from_blob(&blob).unwrap();
+    let mut ids = Vec::new();
+    a.lapics(|id| ids.push(id));
+    assert_eq!(ids, [0, 1, 5, 300]);
+    let mut gicc = 0;
+    a.cpus(|_| gicc += 1);
+    assert_eq!(gicc, 0, "no GIC CPU interface in a PC's table");
+    // Arm's tables have no local APIC.
+    let mut n = 0;
+    Acpi::from_blob(&acpi_blob(VIRT_GICV3_ACPI)).unwrap().lapics(|_| n += 1);
+    assert_eq!(n, 0);
+}

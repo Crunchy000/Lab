@@ -10,7 +10,10 @@
 # The guests are linked where the aarch64 ones are, from 0x4000_0000 (one
 # memory layout for both architectures), and a PC's RAM starts at 0: the
 # RAM asked for with `-m` is given on top of that first gigabyte, which the
-# guests leave alone (`-m 256M` becomes `-m 1280M`).
+# guests leave alone, and 16 MiB more, because the firmware keeps the last
+# pages of RAM below 4 GiB for its ACPI tables and the isolation core hands
+# out memory in whole 64 MiB units (`-m 256M` becomes `-m 1296M`, and the
+# core has the same units to hand out as on aarch64).
 #
 # The guest leaves through isa-debug-exit: QEMU then ends with status
 # ((code + 16) << 1) | 1, which no failure of QEMU's own gives, and this
@@ -32,10 +35,10 @@ for a in "$@"; do
   if [[ $mem == 1 ]]; then
     mem=0
     case "$a" in
-      *G) a="$(( ${a%G} * 1024 + 1024 ))M" ;;
-      *M) a="$(( ${a%M} + 1024 ))M" ;;
+      *G) a="$(( ${a%G} * 1024 + 1040 ))M" ;;
+      *M) a="$(( ${a%M} + 1040 ))M" ;;
       *[!0-9]*) echo "qemu-x86_64.sh: -m $a: a size in M or G" >&2; exit 2 ;;
-      *) a="$(( a + 1024 ))M" ;;
+      *) a="$(( a + 1040 ))M" ;;
     esac
   elif [[ $a == -m ]]; then
     mem=1

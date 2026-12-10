@@ -9,7 +9,8 @@
 
 extern crate alloc;
 
-#[path = "user/arch.rs"]
+#[cfg_attr(target_arch = "aarch64", path = "user/arch.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "user/arch_x86_64.rs")]
 mod arch;
 #[macro_use]
 mod rt;
@@ -19,7 +20,7 @@ mod server;
 
 #[no_mangle]
 extern "C" fn app_main() -> ! {
-    println!("app: picoserve at EL0, started");
+    println!("app: picoserve at {}, started", arch::LEVEL);
     let dev = phy::Phy::new();
     server::serve(dev)
 }

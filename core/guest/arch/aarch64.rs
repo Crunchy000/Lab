@@ -6,6 +6,11 @@ const UART: usize = 0x0900_0000;
 
 /// Which machine this build is for, for the boot banner.
 pub const MACHINE: &str = "QEMU -M virt";
+/// The clock `rtc_init` reads, for the boot log.
+pub const RTC: &str = "PL031 real-time clock";
+/// Where a program runs, and how the other cores are started, for the log.
+pub const USER: &str = "EL0";
+pub const CPU_ON: &str = "PSCI CPU_ON";
 
 // ------------------------------------------------------------------ boot ----
 
@@ -501,4 +506,10 @@ pub fn timer_init() -> alloc::string::String {
     let frq: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack)) };
     alloc::format!("generic timer at {} MHz", frq / 1_000_000)
+}
+
+/// An instruction for the core alone: read a system register of EL1. Here, at
+/// EL1, it is allowed; at EL0 it is an undefined instruction (`/attack-privileged`, `server.rs`).
+pub fn privileged() {
+    unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) _, options(nomem, nostack)) };
 }
