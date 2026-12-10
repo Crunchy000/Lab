@@ -239,6 +239,13 @@ struct CpuCap {
 const CORE_HEAP: usize = 4 << 20;
 /// Scheduler tick: also the preemption slice (10 ms).
 const TICK_HZ: u64 = 100;
+/// A thread whose turn has lasted this long gives way at its next call to
+/// another thread of its core that can run (`Sched::other_able`), instead of
+/// keeping the core until the tick. Servers that never block (each always
+/// has a request waiting) share a core this way: with a 10 ms slice, 16 of
+/// them on one core made a request wait up to 15 slices, 148 ms (KVM, Pi 5);
+/// a thread that blocks sooner is not affected.
+const YIELD_US: u64 = 250;
 
 // ------------------------------------------------- EL0 entry and traps ---
 
@@ -2535,6 +2542,26 @@ impl Sched {
         true
     }
 
+    /// Can a thread of core `c` other than `i` run at `now` (`pick` would
+    /// find one)?
+    fn other_able(&mut self, i: usize, c: usize, now: u64) -> bool {
+        let progress = PROGRESS.load(Ordering::SeqCst);
+        for j in 0..self.slots() {
+            if j == i {
+                continue;
+            }
+            let Some(th) = self.threads.get(j) else { continue };
+            let k = th.owner as usize;
+            if self.home(k) != c || self.cpu_spent(k) {
+                continue;
+            }
+            if self.able_since(j, progress, now).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Thread `i` of container `k`, whose call just returned on core `c`
     /// and which is still running there, goes on: `pick`, looking from `i`
     /// once `i` was parked, would choose it first (it is ready and last ran
@@ -3733,7 +3760,7 @@ extern "C" fn guest_main() -> ! {
     }
     describe_pci();
     watchdog_init();
-    println!("ok    scheduler: {TICK_HZ} Hz preemption, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
+    println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     // As many as the GIC can wake: a GICv2 reaches eight.
@@ -4224,6 +4251,9 @@ fn run(c: usize) -> ! {
     // The thread this core last ran, if its turn goes on: its call returned
     // and nothing else has happened here since.
     let mut going = None;
+    // When the turn of the thread on this core began (`YIELD_US`), or when
+    // it was last found alone with work here.
+    let mut turn_at = 0u64;
     let mut yielded = None;
     let mut seen = [false; MAX_PROCS];
     // That thread and its container while it is still on this core: it was
@@ -4267,12 +4297,20 @@ fn run(c: usize) -> ! {
         let Some(mut s) = held.take().or_else(|| LOCAL.mine()) else { halt() };
         let mut chosen = None;
         if let Some((i, k)) = resume.take() {
-            if s.goes_on(i, c, k, now) {
+            // Its turn has been long: it gives way if another thread here
+            // can run (looked at once a `YIELD_US`, not at every call).
+            let long = now.saturating_sub(turn_at) >= YIELD_US;
+            let give_way = long && s.other_able(i, c, now);
+            if long && !give_way {
+                turn_at = now;
+            }
+            if !give_way && s.goes_on(i, c, k, now) {
                 chosen = Some((i, k));
             } else if s.threads.park(i, c) {
                 if let Some(t) = s.tinfo.get_mut(i) {
                     t.ready_at = now;
                 }
+                cur = (i + 1) % MAX_THREADS; // round robin, from the next
             } else {
                 // Its container ended (on another core) since its call
                 // returned: it is dying here.
@@ -4363,6 +4401,7 @@ fn run(c: usize) -> ! {
         arch::set_checkin(checkin);
         if same_turn != Some(i) {
             turn_start(now);
+            turn_at = now;
         }
         let esr = unsafe { run_user(ctx(i)) };
         if esr == IRQ {
