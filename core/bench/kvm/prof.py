@@ -5,6 +5,9 @@ exception level; PCs are looked up in the core's and the apps' symbol
 tables. EL1 is the core; EL0 is the app (web, running its own TCP).
 
     ./prof.py APP N APPMEM WRKCONNS [seconds]     e.g. ./prof.py web 8 64 16
+
+APP `lambda` profiles a lambda pool of N copies on port 8090 under wrk with
+Connection: close. Each vCPU's share of samples per level is printed too.
 """
 import bisect, collections, os, re, subprocess, sys, threading, time
 
@@ -13,7 +16,8 @@ import kvm  # noqa: E402
 
 G = kvm.GUEST
 BINS = {"core": f"{G}/target/aarch64-unknown-none/release/core",
-        "web": f"{G}/linux/web/target/aarch64-unknown-linux-musl/release/web"}
+        "web": f"{G}/linux/web/target/aarch64-unknown-linux-musl/release/web",
+        "lambda": f"{G}/linux/lambda/target/aarch64-unknown-linux-musl/release/lambda"}
 
 
 def symtab(path):
@@ -39,23 +43,25 @@ def main():
     app, n, appmem, wc = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
     secs = int(sys.argv[5]) if len(sys.argv) > 5 else 10
     smp = int(os.environ.get("SMP", "1"))
-    tabs = {k: symtab(v) for k, v in BINS.items()}
-    ports = [8080 + i for i in range(n)]
+    tabs = {k: symtab(v) for k, v in BINS.items() if os.path.exists(v)}
+    pool = app == "lambda"
+    ports = [8090] if pool else [8080 + i for i in range(n)]
     with kvm.VM(app, smp, n=n, tcp=ports, appmem=appmem, tag=f"prof-{app}{n}") as vm:
-        got = kvm.wait_up(vm, [vm.addr("tcp", p) for p in ports], 60)
-        assert len(got) == n, got
+        got = kvm.wait_up(vm, [vm.addr("tcp", p) for p in ports], 60, path="/up" if pool else "/")
+        assert len(got) == len(ports), got
         time.sleep(1)
         res = {}
-        t = threading.Thread(target=lambda: res.update(kvm.wrk(vm, ports, wc, secs + 2, threads=1 if n > 1 else None)))
+        t = threading.Thread(target=lambda: res.update(kvm.wrk(vm, ports, wc, secs + 2, close=pool, threads=1 if n > 1 else None)))
         t.start()
         time.sleep(1)
         el = collections.Counter()
         hits = collections.Counter()
+        per_cpu = collections.defaultdict(collections.Counter)
         end = time.monotonic() + secs
         samples = 0
         while time.monotonic() < end:
             out = vm.qmp.cmd("human-monitor-command", **{"command-line": "info registers -a"})
-            for cpu in out.split("CPU#")[1:] if "CPU#" in out else [out]:
+            for ci, cpu in enumerate(out.split("CPU#")[1:] if "CPU#" in out else [out]):
                 m = re.search(r"PC=([0-9a-f]+)", cpu)
                 s = re.search(r"PSTATE=[0-9a-f]+ \S+ (EL\d)", cpu)
                 if not m:
@@ -64,12 +70,18 @@ def main():
                 samples += 1
                 el[lvl] += 1
                 if lvl == "EL1":
-                    hits[("core", lookup(tabs["core"], pc) or hex(pc))] += 1
+                    name = lookup(tabs["core"], pc) or hex(pc)
+                    hits[("core", name)] += 1
+                    per_cpu[ci]["idle" if re.search(r"nap|wfi|sleep|idle", name) else "EL1"] += 1
                 else:
-                    hits[("EL0", f"web:{lookup(tabs['web'], pc)}")] += 1
+                    hits[("EL0", f"{app}:{lookup(tabs[app], pc) if app in tabs else hex(pc)}")] += 1
+                    per_cpu[ci]["EL0"] += 1
             time.sleep(0.001)
         t.join()
     print(f"{app} x{n} mem={appmem} wrk c{wc}: {res.get('rps', 0):.0f} req/s, p99 {res.get('p99_ms')} ms; {samples} samples: {dict(el)}")
+    for ci in sorted(per_cpu):
+        tot = sum(per_cpu[ci].values()) or 1
+        print(f"cpu{ci}: " + ", ".join(f"{k} {v / tot * 100:.0f}%" for k, v in per_cpu[ci].most_common()))
     for (where, name), c in hits.most_common(40):
         print(f"{c / samples * 100:5.1f}%  {where:5} {name}")
 
