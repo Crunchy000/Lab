@@ -1812,6 +1812,9 @@ struct Tinfo {
     /// is parked ready, else the first time the scheduler finds it able
     /// (`Sched::able_since`).
     ready_at: u64,
+    /// Its last system call's number (for the report when a container
+    /// runs out of thread slots).
+    last_call: u64,
 }
 const TINFO0: Tinfo = Tinfo {
     clear_tid: 0,
@@ -1822,6 +1825,7 @@ const TINFO0: Tinfo = Tinfo {
     retry_gen: u64::MAX,
     retry_at: 0,
     ready_at: u64::MAX,
+    last_call: u64::MAX,
 };
 
 /// A thread whose call would block is tried again at least this often even
@@ -3411,6 +3415,38 @@ fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<T
 /// clone(flags, stack, parent_tid, tls, child_tid): a new thread in the
 /// caller's container, sharing its memory. No fork: a new process is
 /// a new container.
+/// How many times each process has been told it has no free thread slot
+/// (reported the first few times only).
+static SLOTS_FULL: [AtomicUsize; MAX_PROCS] = [const { AtomicUsize::new(0) }; MAX_PROCS];
+
+/// Process `k` asked for a thread with all its slots in use: one line on
+/// what each of its threads is doing (its state and its last call).
+fn slots_full_report(s: &Sched, k: u8) {
+    let Some(n) = SLOTS_FULL.get(k as usize) else { return };
+    if n.fetch_add(1, Ordering::Relaxed) >= 3 {
+        return;
+    }
+    let mut line = String::new();
+    let base = (k as usize).saturating_mul(threads::PER_PROC);
+    for i in base..base.saturating_add(threads::PER_PROC) {
+        let Some(t) = s.threads.get(i) else { continue };
+        if t.owner != k {
+            continue;
+        }
+        let call = s.tinfo.get(i).map_or(u64::MAX, |x| x.last_call);
+        let st = match t.st {
+            threads::St::Free => continue,
+            threads::St::Ready => String::from("ready"),
+            threads::St::Running(c) => format!("on{c}"),
+            threads::St::Waiting(u64::MAX) => String::from("asleep"),
+            threads::St::Waiting(a) => format!("futex@{a:x}"),
+            threads::St::Dying(_) => String::from("dying"),
+        };
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}:{st}/{call}", tid(i)));
+    }
+    println!("FAIL  core: process {k} has no free thread slot for clone (EAGAIN); its threads (tid:state/last call):{line}");
+}
+
 fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
     let f = a[0];
     let need = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
@@ -3428,9 +3464,15 @@ fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
     // The child is ready as soon as `spawn_in` returns: its registers, its
     // timing and its tid words are all in place before this core chooses
     // again. It runs here: the table pins its process to this core.
-    let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
+    let Some(mut s) = LOCAL.mine() else {
+        println!("FAIL  core: process {k}: clone with this core's scheduler taken; EAGAIN");
+        return err(linux::EAGAIN);
+    };
     let Some(j) = s.threads.spawn_in(k) else {
-        return err(linux::EAGAIN); // this container's thread slots are all in use
+        // This container's thread slots are all in use: say what they are
+        // doing (the first few times a run of it hits this).
+        slots_full_report(&s, k);
+        return err(linux::EAGAIN);
     };
     let mut child = ctx(i).copy();
     child.set_ret(0);
@@ -4425,7 +4467,12 @@ fn run(c: usize) -> ! {
                 n.store(call_slot(nr), Ordering::Relaxed);
             }
         }
-        if LOCAL.mine().is_none_or(|s| !s.runs_on(i, c)) {
+        if LOCAL.mine().is_none_or(|mut s| {
+            if let Some(t) = s.tinfo.get_mut(i) {
+                t.last_call = nr;
+            }
+            !s.runs_on(i, c)
+        }) {
             // Its container ended since it trapped: it is dying here, and its
             // call is not made.
             if let Some(mut g) = shared() {

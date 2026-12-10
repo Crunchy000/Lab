@@ -15,6 +15,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static SERVED: AtomicU32 = AtomicU32::new(0);
+/// A connection's thread's stack (`serve` needs a few KiB).
+const STACK: usize = 256 * 1024;
+/// Connections being served now (one thread each).
+static LIVE: AtomicU32 = AtomicU32::new(0);
 
 fn serve(mut s: TcpStream) {
     let _ = s.set_nodelay(true);
@@ -74,7 +78,29 @@ fn main() {
         .unwrap_or(8090);
     let l = TcpListener::bind(("0.0.0.0", port)).expect("listen on the lambda port");
     eprintln!("lambda: pid {} listening on port {port}", std::process::id());
+    let mut refused = 0u64;
     for s in l.incoming().flatten() {
-        std::thread::spawn(move || serve(s));
+        // A thread per connection, as many as the core gives this copy (15
+        // besides this one). Each with a small stack: a copy of one 64 MiB
+        // unit has 30 MiB to map, which the default 2 MiB stacks used up at
+        // 14 threads, less once the TCP buffers fragment it. With no thread
+        // to be had the connection is closed, not the copy: it is busy, not
+        // broken (a panic here would wipe what it keeps for every request).
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        let r = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+            serve(s);
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        });
+        if let Err(e) = r {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+            refused += 1;
+            if refused.is_power_of_two() {
+                eprintln!(
+                    "lambda: pid {}: no thread for a connection ({e}); {} being served; closed it ({refused} so far)",
+                    std::process::id(),
+                    LIVE.load(Ordering::Relaxed)
+                );
+            }
+        }
     }
 }
