@@ -99,7 +99,9 @@ impl<T> Inbox<T> {
         self.inner.fd.as_raw_fd()
     }
 
-    fn push(&self, v: T) {
+    /// Add a result from any thread (a server's handler passing work to the
+    /// program's loop); `start` does this with a call's output.
+    pub fn push(&self, v: T) {
         self.inner.q.lock().unwrap().push_back(v);
         let one: u64 = 1;
         unsafe { libc::write(self.fd(), &one as *const u64 as *const libc::c_void, 8) };

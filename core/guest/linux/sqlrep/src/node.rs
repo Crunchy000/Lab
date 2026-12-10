@@ -51,6 +51,9 @@ pub struct Config {
     /// fsync every commit (synchronous=FULL); false: only at checkpoints.
     pub full_sync: bool,
     pub verbose: bool,
+    /// `transport=grpc`: the directory of the nodes' certificates and this
+    /// node's key (`grpc.rs`). None: framed TCP (`proto.rs`).
+    pub tls: Option<String>,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -63,6 +66,8 @@ pub struct Peer {
     pub id: u8,
     addr: SocketAddr,
     sock: Option<usize>,
+    /// The same, with `transport=grpc`.
+    link: Option<crate::grpc::Link>,
     pub connected: bool,
     next_try: Instant,
     /// The next position to send it (0: not streaming to it yet).
@@ -141,6 +146,12 @@ impl Sock {
     }
 }
 
+/// A message ready to send, in the form of the node's transport.
+enum Out {
+    Tcp(Vec<u8>),
+    Grpc(crate::grpc::pb::ToReplica),
+}
+
 struct Entry {
     b: Batch,
     /// The chain hash after this batch.
@@ -172,7 +183,10 @@ pub struct Node {
     seq: u64,
     pub peers: Vec<Peer>,
     pub socks: Vec<Option<Sock>>,
-    pub listener: TcpListener,
+    /// Where primaries connect (TCP; None with `transport=grpc`).
+    pub listener: Option<TcpListener>,
+    /// `transport=grpc`: the links and the server are here instead.
+    pub grpc: Option<crate::grpc::Transport>,
     pub snapshots_installed: u64,
     /// Bumped whenever positions already handed out may stop meaning the
     /// same commits (this node's log is replaced by a snapshot).
@@ -276,8 +290,17 @@ impl Node {
                 }
             }
         };
-        let listener = TcpListener::bind(("0.0.0.0", cfg.rep_port)).map_err(|e| format!("listen on {}: {e}", cfg.rep_port))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let (listener, grpc) = match &cfg.tls {
+            None => {
+                let l = TcpListener::bind(("0.0.0.0", cfg.rep_port)).map_err(|e| format!("listen on {}: {e}", cfg.rep_port))?;
+                l.set_nonblocking(true).map_err(|e| e.to_string())?;
+                (Some(l), None)
+            }
+            Some(tls) => {
+                let ids: Vec<u8> = cfg.peers.iter().map(|p| p.0).collect();
+                (None, Some(crate::grpc::Transport::start(cfg.id, &ids, tls, cfg.rep_port, cfg.hb)?))
+            }
+        };
         let t = Instant::now();
         let peers = cfg
             .peers
@@ -286,6 +309,7 @@ impl Node {
                 id,
                 addr,
                 sock: None,
+                link: None,
                 connected: false,
                 next_try: t,
                 next_lsn: 0,
@@ -315,6 +339,7 @@ impl Node {
             peers,
             socks: Vec::new(),
             listener,
+            grpc,
             snapshots_installed: 0,
             epoch: 0,
             archive: None,
@@ -420,8 +445,7 @@ impl Node {
         for i in 0..self.peers.len() {
             if self.peers[i].connected && self.peers[i].next_lsn == lsn {
                 let seq = self.next_seq();
-                let mut out = Vec::new();
-                proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &[&self.ring.back().unwrap().b], &mut out);
+                let out = self.append_out(seq, &prev, &[&self.ring.back().unwrap().b]);
                 self.send_raw(i, out);
                 self.peers[i].next_lsn = lsn + 1;
             }
@@ -452,18 +476,43 @@ impl Node {
 
     // --------------------------------------------------------- messages --
 
-    fn send_raw(&mut self, peer: usize, bytes: Vec<u8>) {
-        let Some(si) = self.peers[peer].sock else { return };
-        if let Some(s) = self.socks[si].as_mut() {
-            s.wbuf.extend_from_slice(&bytes);
-            s.flush();
+    fn send_raw(&mut self, peer: usize, out: Out) {
+        match out {
+            Out::Tcp(bytes) => {
+                let Some(si) = self.peers[peer].sock else { return };
+                if let Some(s) = self.socks[si].as_mut() {
+                    s.wbuf.extend_from_slice(&bytes);
+                    s.flush();
+                }
+            }
+            Out::Grpc(m) => {
+                if let Some(l) = &self.peers[peer].link {
+                    l.send(m);
+                }
+            }
         }
     }
 
     fn send(&mut self, peer: usize, m: &Msg) {
+        if let Some(l) = &self.peers[peer].link {
+            l.send_msg(m);
+            return;
+        }
         let mut out = Vec::new();
         proto::encode(m, &mut out);
-        self.send_raw(peer, out);
+        self.send_raw(peer, Out::Tcp(out));
+    }
+
+    /// An `Append` of borrowed batches (the ring's), as this node's
+    /// transport sends it.
+    fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), batches: &[&Batch]) -> Out {
+        if self.grpc.is_some() {
+            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches))
+        } else {
+            let mut out = Vec::new();
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches, &mut out);
+            Out::Tcp(out)
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -724,8 +773,7 @@ impl Node {
                 first = seq;
             }
             let bs: Vec<&Batch> = self.ring.range(j..end).map(|e| &e.b).collect();
-            let mut out = Vec::new();
-            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &bs, &mut out);
+            let out = self.append_out(seq, &prev, &bs);
             let last = &self.ring[end - 1];
             prev = (last.b.lsn, last.b.term, last.chain);
             self.send_raw(i, out);
@@ -811,9 +859,12 @@ impl Node {
             self.next_hb = t + self.cfg.hb;
         }
         for i in 0..self.peers.len() {
-            if self.peers[i].sock.is_none() && t >= self.peers[i].next_try {
+            if self.peers[i].sock.is_none() && self.peers[i].link.is_none() && t >= self.peers[i].next_try {
                 self.peers[i].next_try = t + Duration::from_millis(200);
-                if let Ok(s) = connect_nb(&self.peers[i].addr) {
+                if let Some(g) = self.grpc.as_mut() {
+                    self.peers[i].link = Some(g.connect(i, self.peers[i].id, self.peers[i].addr));
+                    self.peers[i].connected = false;
+                } else if let Ok(s) = connect_nb(&self.peers[i].addr) {
                     let si = self.add_sock(Sock::new(s, Some(i)));
                     self.peers[i].sock = Some(si);
                     self.peers[i].connected = false;
@@ -838,7 +889,7 @@ impl Node {
         if self.role == Role::Primary {
             w = w.min(self.next_hb);
             for p in &self.peers {
-                if p.sock.is_none() {
+                if p.sock.is_none() && p.link.is_none() {
                     w = w.min(p.next_try);
                 }
             }
@@ -874,6 +925,50 @@ impl Node {
                 p.sock = None;
                 p.connected = false;
                 p.next_lsn = 0;
+            }
+        }
+    }
+
+    /// `transport=grpc`: take what the QUIC thread has left in the inbox
+    /// (the loop polls its fd).
+    pub fn on_grpc(&mut self) {
+        use crate::grpc::Ev;
+        let Some(g) = self.grpc.as_ref() else { return };
+        for ev in g.inbox.drain() {
+            match ev {
+                Ev::Up { peer, gen } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) != Some(gen) || self.peers[peer].connected {
+                        continue;
+                    }
+                    self.peers[peer].connected = true;
+                    self.log(format!("connected to {}", self.peers[peer].id));
+                    if self.role == Role::Primary {
+                        self.probe(peer);
+                    }
+                }
+                Ev::Down { peer, gen, why } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) != Some(gen) {
+                        continue;
+                    }
+                    if self.peers[peer].connected {
+                        self.log(format!("lost the connection to {}: {why}", self.peers[peer].id));
+                    }
+                    let p = &mut self.peers[peer];
+                    p.link = None;
+                    p.connected = false;
+                    p.next_lsn = 0;
+                    p.next_try = Instant::now() + Duration::from_millis(200);
+                }
+                Ev::Reply { peer, gen, msg } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) == Some(gen) {
+                        self.on_msg(msg);
+                    }
+                }
+                Ev::In { msg, reply } => {
+                    if let Some(r) = self.on_msg(msg) {
+                        reply.send(&r);
+                    }
+                }
             }
         }
     }

@@ -1,0 +1,81 @@
+// Replication between sqlrep nodes, as a gRPC service (transport=grpc):
+// the same messages as src/proto.rs sends over TCP.
+syntax = "proto3";
+package sqlrep.v1;
+
+service Replica {
+  // One call per link from a primary to a replica, open for as long as the
+  // link is. The primary's messages arrive in the order it sent them, and
+  // the replica answers each Append, and each finished snapshot, with one
+  // Reply, in that order. One stream rather than a call per batch: appends
+  // must be taken in order, and the primary sends the next without waiting
+  // for the answer to the last.
+  rpc Replicate(stream ToReplica) returns (stream Reply);
+}
+
+message ToReplica {
+  oneof m {
+    Append append = 1;
+    SnapshotChunk snapshot = 2;
+  }
+}
+
+// One commit: its position, the term of the primary that made it, and its
+// WAL frames (24-byte header and page each).
+message Batch {
+  uint64 lsn = 1;
+  uint64 term = 2;
+  bytes frames = 3;
+}
+
+// The batches after (prev_lsn, prev_term), taken only by a replica whose
+// log ends exactly there with the chain hash prev_chain (empty: not
+// known). No batches: a heartbeat. commit is reserved for the durable mode.
+message Append {
+  uint64 term = 1;
+  uint32 leader = 2;
+  uint64 seq = 3;
+  uint64 prev_lsn = 4;
+  uint64 prev_term = 5;
+  bytes prev_chain = 6;
+  uint64 commit = 7;
+  repeated Batch batches = 8;
+}
+
+// The whole database at (lsn, lsn_term), in pieces: every piece carries the
+// same header, `data` is the next bytes, and `last` ends it.
+message SnapshotChunk {
+  uint64 term = 1;
+  uint32 leader = 2;
+  uint64 seq = 3;
+  uint64 lsn = 4;
+  uint64 lsn_term = 5;
+  bytes chain = 6;
+  uint64 size = 7;
+  bytes data = 8;
+  bool last = 9;
+}
+
+message Reply {
+  uint64 term = 1;
+  uint32 from = 2;
+  uint64 seq = 3;
+  oneof r {
+    Ack ack = 4;
+    Nack nack = 5;
+  }
+}
+
+// The replica's log ends at lsn, durably, with this chain hash.
+message Ack {
+  uint64 lsn = 1;
+  bytes chain = 2;
+}
+
+// The replica's log ends at (last_lsn, last_term), not where the Append
+// asked; diverged: it ends there with a different chain hash.
+message Nack {
+  uint64 last_lsn = 1;
+  uint64 last_term = 2;
+  bool diverged = 3;
+}
