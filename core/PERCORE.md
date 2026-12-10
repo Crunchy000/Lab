@@ -36,7 +36,7 @@ container's `netd` scaled, because they run outside the lock.
 | Core heap | one allocator under its own lock | done: each container's arena its home core's, a cache per core for the core's own, remote frees by a lock-free list |
 | Network card | `BKL` | a queue pair per core, no lock; card setup by one core |
 | TCP/UDP port table | `BKL` | a verified lock-free table (one atomic owner word per port) |
-| Memory chunk table | `BKL` | changed only by core 0, on request by message |
+| Memory chunk table | `BKL` | done: one verified table per process, its region's chunks only, its home core's, no lock |
 | Tenants, envelopes, images | `BKL` | read-only after boot (`verus-multicore`'s `ro_table`) |
 | Cross-core messages | flags and a wake SGI (stage 2) | one verified inbox per core: many producers (a slot claimed with one atomic add, published by its sequence number, as the disruptor's multi-producer ring), one reader, its own core; plus a wake SGI. SPSC rings (`verus-multicore/src/spsc.rs`) where there is one producer, as between an app and its `netd` |
 
@@ -238,10 +238,23 @@ entered the same way), and the core asks `may_load`, which checks the
 table again, before it wipes or loads its memory; a crash loop waits its
 backoff, and a restart never passes `restarts=N`.
 
+**The chunk table per process (done).** One table of every 2 MiB chunk
+of a 4 TiB machine (two million entries, about 4 MiB of the core's heap)
+under `BKL`, with a pass over all of it on every restart (every lambda
+request), became one small table per process: the chunks of its own
+region, reached only by its home core (`REGIONS`, a `percore::PerProc`),
+with no lock. Verified (`src/chunks.rs`): a table holds only chunks of its
+region, and boot accepts the layout only if no two regions share a chunk
+(`all_apart`), so no chunk has two owners; zero on transfer as before. A
+restart's release and wipe no longer need the lock (they still run inside
+its section until the rest of the lifecycle leaves it). Measured (QEMU TCG,
+two lambda copies on two cores, every request a restart, three paired
+runs of 10 s): 19.2, 17.8, 20.3 requests a second before, 21.6, 20.8, 22.1
+after (+12%).
+
 Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`
-because a restart also wipes and hands over memory through the chunk
-table and drops the process's sockets in the network stack, both still
-under the lock; moving it needs those per core first.
+because a restart also drops the process's sockets in the network stack,
+still under the lock (and being reshaped by TCP moving into the apps).
 
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`
