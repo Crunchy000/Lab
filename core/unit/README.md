@@ -216,7 +216,7 @@ work still to do.
 | `sys.rs`, `abi.rs` | copies to and from a process, decoding its arguments | `abi`, `vmem` (and the system-call fuzzer, in QEMU) | yes |
 | `uring.rs` | the UDP rings shared with a process | `uring` | yes |
 | `bundle.rs`, `lms.rs`, `sha256.rs` | signed bundles: admission, HSS/LMS, SHA-256 | `bundle`, `lms`, `sha256` | in `../tools/bundle` (where the signer is) |
-| `netd_msg.rs` | the frames an app hands the core to send | `netd_msg` | yes |
+| `egress.rs` | the frames an app hands the core to send | `egress` | yes |
 | `udp.rs`, `ip.rs` | UDP, IPv4, ICMP, ARP, fragments | `udp`, `ip`, `reasm` | yes |
 | `edge.rs` | where the edge proxy sends a TLS connection | `edge` | yes |
 | `volume.rs` | where each persistent volume lies on the disk | `volume` | yes |

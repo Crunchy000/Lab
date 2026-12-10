@@ -62,8 +62,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "netd_msg"
-path = "fuzz_targets/netd_msg.rs"
+name = "egress"
+path = "fuzz_targets/egress.rs"
 test = false
 doc = false
 bench = false

@@ -42,8 +42,8 @@ pub mod lms;
 pub mod mmu;
 #[path = "../../src/net.rs"]
 pub mod net;
-#[path = "../../src/netd_msg.rs"]
-pub mod netd_msg;
+#[path = "../../src/egress.rs"]
+pub mod egress;
 #[path = "../../src/netown.rs"]
 pub mod netown;
 #[path = "../../src/nvme.rs"]

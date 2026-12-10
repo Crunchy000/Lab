@@ -58,8 +58,8 @@ pub mod mmu;
 #[path = "../../src/net.rs"]
 pub mod net;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
-#[path = "../../src/netd_msg.rs"]
-pub mod netd_msg;
+#[path = "../../src/egress.rs"]
+pub mod egress;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/netown.rs"]
 pub mod netown;

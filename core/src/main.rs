@@ -35,7 +35,7 @@ pub mod tasks;
 pub mod threads;
 pub mod uring;
 pub mod chunks;
-pub mod netd_msg;
+pub mod egress;
 pub mod rng;
 pub mod scenario;
 pub mod life;

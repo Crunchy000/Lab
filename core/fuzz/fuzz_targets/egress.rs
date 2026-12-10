@@ -1,10 +1,10 @@
-//! `netd_msg::parse_netd`: a message from the (untrusted) TCP server becomes a
-//! frame on the wire exactly when the reference says it is our own: from our
-//! MAC, and IPv4 from our address or ARP with us as the sender. Anything else
-//! is a state, data or ack message of the right length, or ignored.
+//! `egress::frame_ok`: a message an app hands the core to send (`0x1005`: a
+//! kind byte, 1, then an Ethernet frame) is let out exactly when the
+//! reference says it is our own: no longer than one Ethernet frame, from our
+//! MAC, and IPv4 from our address or ARP with us as the sender.
 #![no_main]
 
-use core_fuzz::{netd_msg::{self, NetdMsg}, Input};
+use core_fuzz::{egress, Input};
 use libfuzzer_sys::fuzz_target;
 
 const OUR: [u8; 4] = [10, 0, 2, 15];
@@ -36,12 +36,5 @@ fuzz_target!(|data: &[u8]| {
         if mode & 64 == 64 { m[27..31].copy_from_slice(&OUR) }
         if mode & 128 == 128 { m[23..29].copy_from_slice(&MAC); m[29..33].copy_from_slice(&OUR) }
     }
-    let r = netd_msg::parse_netd(&m, OUR, MAC);
-    assert_eq!(matches!(r, NetdMsg::Frame), frame_ok(&m), "frame decision for {:02x?}", &m[..m.len().min(48)]);
-    match r {
-        NetdMsg::State { .. } => assert!(m[0] == 2 && m.len() >= 14),
-        NetdMsg::Data { id } => assert!(m[0] == 3 && m.len() > 5 && id == u32::from_le_bytes(m[1..5].try_into().unwrap())),
-        NetdMsg::Ack { id, n } => assert!(m[0] == 4 && m.len() >= 9 && n == u32::from_le_bytes(m[5..9].try_into().unwrap()) && id == u32::from_le_bytes(m[1..5].try_into().unwrap())),
-        _ => {}
-    }
+    assert_eq!(egress::frame_ok(&m, OUR, MAC), frame_ok(&m), "frame decision for {:02x?}", &m[..m.len().min(48)]);
 });

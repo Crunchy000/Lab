@@ -36,7 +36,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use crate::netd_msg::{parse_netd, NetdMsg};
+use crate::egress::frame_ok;
 use crate::policy::{Grant, PortBlocks, PortTable};
 
 verus! {
@@ -1187,12 +1187,11 @@ pub enum Egress {
 
 pub fn frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
     ensures
-        r is Arp ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
-        r matches Egress::Tcp(sport) ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && tcp_from(m@, sport),
+        r is Arp ==> crate::egress::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
+        r matches Egress::Tcp(sport) ==> crate::egress::egress_ok(m@, our_ip, our_mac) && tcp_from(m@, sport),
 {
-    match parse_netd(m, our_ip, our_mac) {
-        NetdMsg::Frame => {},
-        _ => return Egress::Refuse,
+    if !frame_ok(m, our_ip, our_mac) {
+        return Egress::Refuse;
     }
     if m[13] == 0x08 && m[14] == 0x06 {
         return Egress::Arp;
@@ -1215,7 +1214,7 @@ pub fn frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
 pub open spec fn tcp_to(m: Seq<u8>, ip: [u8; 4], dport: u16) -> bool {
     &&& m.len() >= 35
     &&& 15 + (m[15] & 0x0fu8) as int * 4 + 20 <= m.len()
-    &&& crate::netd_msg::ip_at(m, 31, ip)
+    &&& crate::egress::ip_at(m, 31, ip)
     &&& dport as int == m[17 + (m[15] & 0x0fu8) as int * 4] as int * 256 + m[18 + (m[15] & 0x0fu8) as int * 4] as int
 }
 
@@ -1238,8 +1237,8 @@ pub enum AppEgress {
 
 pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgress)
     ensures
-        r is Arp ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
-        r matches AppEgress::Tcp { sport, dst, dport, opens: o } ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac)
+        r is Arp ==> crate::egress::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
+        r matches AppEgress::Tcp { sport, dst, dport, opens: o } ==> crate::egress::egress_ok(m@, our_ip, our_mac)
             && tcp_from(m@, sport) && tcp_to(m@, dst, dport) && o == opens(m@),
 {
     match frame_kind(m, our_ip, our_mac) {

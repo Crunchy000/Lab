@@ -84,8 +84,8 @@ pub mod blk;
 pub mod pages;
 #[path = "../src/netown.rs"]
 pub mod netown;
-#[path = "../src/netd_msg.rs"]
-pub mod netd_msg;
+#[path = "../src/egress.rs"]
+pub mod egress;
 #[path = "../src/policy.rs"]
 pub mod policy;
 #[path = "../src/rng.rs"]

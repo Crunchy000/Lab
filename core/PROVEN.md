@@ -277,7 +277,7 @@ code is trusted to keep it so.
 sends only from ports it holds, connects out only where it is allowed to,
 and cannot pretend to be another container or another host.
 
-**What is proven** (`src/policy.rs`, `src/netown.rs`, `src/netd_msg.rs`)
+**What is proven** (`src/policy.rs`, `src/netown.rs`, `src/egress.rs`)
 
 * **Ports.** Each port has one owner, machine-wide. A port outside a
   container's allow-list is never granted when it asks by number. A
