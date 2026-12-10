@@ -1,0 +1,49 @@
+round 1  GET /                    wrk                              118110/s  p99 0.68ms
+round 1  GET /                    volley, URL only                 115731/s  p99 0.83ms
+round 1  GET /                    volley, declared scenario        105044/s  p99 0.91ms
+round 1  GET /                    volley, Python user               84285/s  p99 1.25ms
+round 1  GET /                    k6                                17365/s  p99 8.11ms
+round 1  GET /                    Locust FastHttpUser                8618/s  p99 11.00ms
+round 1  GET /                    Locust HttpUser                    2243/s  p99 38.00ms
+round 1  login, then 80/20 mix    volley, declared scenario        115382/s  p99 0.90ms
+round 1  login, then 80/20 mix    volley, Python user               57341/s  p99 2.06ms
+round 1  login, then 80/20 mix    k6                                14077/s  p99 11.25ms
+round 1  login, then 80/20 mix    Locust FastHttpUser                7805/s  p99 12.00ms
+round 2  GET /                    wrk                              120842/s  p99 0.64ms
+round 2  GET /                    volley, URL only                 114776/s  p99 1.12ms
+round 2  GET /                    volley, declared scenario        113746/s  p99 0.94ms
+round 2  GET /                    volley, Python user               84540/s  p99 1.62ms
+round 2  GET /                    k6                                15494/s  p99 9.65ms
+round 2  GET /                    Locust FastHttpUser                9391/s  p99 9.00ms
+round 2  GET /                    Locust HttpUser                    2464/s  p99 44.00ms
+round 2  login, then 80/20 mix    volley, declared scenario        101542/s  p99 0.91ms
+round 2  login, then 80/20 mix    volley, Python user               56199/s  p99 2.14ms
+round 2  login, then 80/20 mix    k6                                11974/s  p99 13.24ms
+round 2  login, then 80/20 mix    Locust FastHttpUser                7195/s  p99 14.00ms
+round 3  GET /                    wrk                              101466/s  p99 0.80ms
+round 3  GET /                    volley, URL only                 112843/s  p99 0.93ms
+round 3  GET /                    volley, declared scenario        107810/s  p99 0.87ms
+round 3  GET /                    volley, Python user               74349/s  p99 1.45ms
+round 3  GET /                    k6                                16536/s  p99 8.48ms
+round 3  GET /                    Locust FastHttpUser                9182/s  p99 9.00ms
+round 3  GET /                    Locust HttpUser                    2642/s  p99 35.00ms
+round 3  login, then 80/20 mix    volley, declared scenario        107858/s  p99 0.89ms
+round 3  login, then 80/20 mix    volley, Python user               55882/s  p99 1.73ms
+round 3  login, then 80/20 mix    k6                                13541/s  p99 11.68ms
+round 3  login, then 80/20 mix    Locust FastHttpUser                7854/s  p99 13.00ms
+
+One generator core, 64 connections, 10s per run, median of 3 runs.
+
+| workload | tool | req/s on one core | p99 latency |
+|---|---|---:|---:|
+| GET / | wrk | 118,110 | 0.68 ms |
+| GET / | volley, URL only | 114,776 | 0.93 ms |
+| GET / | volley, declared scenario | 107,810 | 0.91 ms |
+| GET / | volley, Python user | 84,285 | 1.45 ms |
+| GET / | k6 | 16,536 | 8.48 ms |
+| GET / | Locust FastHttpUser | 9,182 | 9.00 ms |
+| GET / | Locust HttpUser | 2,464 | 38.00 ms |
+| login, then 80/20 mix | volley, declared scenario | 107,858 | 0.90 ms |
+| login, then 80/20 mix | volley, Python user | 56,199 | 2.06 ms |
+| login, then 80/20 mix | k6 | 13,541 | 11.68 ms |
+| login, then 80/20 mix | Locust FastHttpUser | 7,805 | 13.00 ms |

@@ -1,0 +1,53 @@
+name: volley
+# The load generator (volley/): unit tests, then every mode end to end
+# against its own `volley serve`.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "volley/**"
+      - ".github/workflows/volley.yml"
+  pull_request:
+    paths:
+      - "volley/**"
+      - ".github/workflows/volley.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: volley-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: volley
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            volley/target
+          key: volley-${{ hashFiles('volley/Cargo.lock') }}
+      - name: The embedded Python's library is found at run time
+        run: echo "LD_LIBRARY_PATH=$pythonLocation/lib" >> "$GITHUB_ENV"
+      - name: Unit tests
+        run: cargo test --release
+      - name: Builds without Python too
+        run: cargo check --no-default-features
+      - name: Build
+        run: cargo build --release
+      - name: End to end, every mode
+        run: python3 tests/smoke.py
