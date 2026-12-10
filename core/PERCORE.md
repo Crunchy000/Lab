@@ -174,8 +174,33 @@ card under the lock. Order within this stage:
 * **3b. Socket records per core.** A socket's record (state, receive
   queue, send credit) belongs to its process's core, so the app's socket
   calls and `netd`'s socket updates (both on that core) take no lock.
-  Only frames to the card and the port table stay shared. Next, now that
-  the card is off the lock (stage 4).
+  Only frames to the card and the port table stay shared.
+
+  *Step 1, done: frames in without the lock.* Looking at the card was
+  36% of the time the lock is held (two web servers on two cores: 1.07 s
+  of 2.97 s per 10 s, about 6 looks per request, most finding nothing).
+  Now a network call looks before it takes the lock (`poll_card`, once
+  per call: its polls under the lock skip the card), and so does a `netd`
+  that finds its inbox empty. Each TCP segment goes straight to its
+  server's inbox, routed by lock-free copies of the port table and of the
+  verified routing (`PORT_OWNER`, `ROUTE`), in the order the card gave
+  them (the core still holds the card). The inbox has many producers now
+  (Vyukov's bounded queue: a compare-and-swap to claim a slot, a sequence
+  number to publish it), since any core may fill it. ARP, UDP, ICMP and
+  fragments wait in the core's stash for the stack under the lock, which
+  takes them at once. Measured (QEMU TCG, two web servers on two cores,
+  `LOCKSTATS=1`, per 10 s, the same number of requests): the lock held
+  3.44 s, now 2.19 s (-36%); waited for 0.94 s, now 0.62 s. Requests a
+  second are even under TCG (five paired runs of 15 s: 1 core 6,029 and
+  5,943; 2 cores 6,169 and 6,209): what limits them there is QEMU
+  emulating the card, not the lock. Two bugs found on the way: what a
+  lock-free path allocates must come from the core's arena, not the
+  calling container's (stage 4's copy into a busy card's ring had this
+  too); and a call that already held the lock must still look at the card
+  under it (the fuzzer's canary slowed to seconds a request).
+
+  *Step 2, next:* the socket records themselves (the app's `writev` and
+  `recvfrom` now hold the lock longest: 0.9 s and 0.6 s per 10 s).
 
 Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
 backoff, lambda), the logs (a per-process ring its core writes and LOGS

@@ -812,12 +812,20 @@ which modules have tests so far and the rules the tests are written by.
   every caller of `PerProc::mine` passes the process's home as boot fixed
   it (`proc_home`). The per-process register
   slots (`CTXS`) are touched only by the process's core. A TCP server's
-  inbox (`netstack::Inbox`) is a single-producer, single-consumer ring:
-  messages go in under `BKL` (through the server's `&mut` record, so one
-  producer at a time), and the server takes the next one on its own core
-  without the lock when one is waiting. Tested, not proven yet (the
-  design is that of the verified ring in `verus-multicore/src/spsc.rs`):
-  the ring's `unsafe` slot accesses and its acquire/release ordering. The
+  inbox (`netstack::Inbox`) is a bounded ring with many producers and one
+  consumer (Vyukov's design: a producer claims a position by a
+  compare-and-swap and publishes the slot by its sequence number): any core
+  puts messages in, with or without `BKL`, and the server takes the next
+  one on its own core without the lock when one is waiting. Tested, not
+  proven yet: the ring's `unsafe` slot accesses and its acquire/release
+  ordering. A core looks at the card before it takes the lock for a
+  network call (`netstack::poll_card`) and hands each TCP segment to its
+  server's inbox with no lock: the port's holder from `PORT_OWNER`, the
+  server from `ROUTE`, a copy of the verified `NetdMap::serving` written
+  under `BKL` when a server starts; the rest (ARP, UDP, ICMP, fragments)
+  waits in that core's stash for the stack under the lock. What it
+  allocates comes from the core's arena (`rt::as_core`), not the calling
+  container's. The
   network card is outside the lock too (`guest/card.rs`): one core at a
   time drives it (`busy`, taken with a swap, never waited on), and a core
   that finds it taken leaves its frame in a ring of its own for the core

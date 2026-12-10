@@ -319,7 +319,13 @@ impl Proc {
             _ => None,
         };
         let mut none: Option<NetStack> = None;
-        let net: &mut Option<NetStack> = if on_net { big.net() } else { &mut none };
+        // A TCP server's message (0x1001) does not look at the card; the rest
+        // do, and look before the lock (`Big::net_polled`).
+        let net: &mut Option<NetStack> = match (on_net, n) {
+            (false, _) => &mut none,
+            (true, 0x1001) => big.net(),
+            (true, _) => big.net_polled(),
+        };
         let r: i64 = match n {
             // ---------------------------------------------------- process --
             // exit, exit_group, clone, futex, gettid, getpid, set_tid_address,

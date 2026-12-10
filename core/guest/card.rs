@@ -169,7 +169,8 @@ pub fn send(frame: &[u8]) -> bool {
         kick();
         return sent;
     }
-    let mut f = frame.to_vec();
+    // It outlives the call: the core's own arena, not the container's.
+    let mut f = crate::rt::as_core(|| frame.to_vec());
     let mut since = None;
     loop {
         match ring.push(f) {
