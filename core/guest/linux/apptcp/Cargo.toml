@@ -1,0 +1,21 @@
+[package]
+name = "apptcp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TCP inside the app: smoltcp behind the libc socket calls, for an app that runs its own TCP on the isolation core (tcp=own)"
+
+[workspace]
+
+[lib]
+# rlib for Rust programs (a dependency, `use apptcp as _;`), staticlib for
+# C programs (CPython, QuickJS: linked before musl's libc).
+crate-type = ["rlib", "staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+libc = "0.2"
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }

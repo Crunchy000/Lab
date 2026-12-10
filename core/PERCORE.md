@@ -368,6 +368,42 @@ replicas and P2C are for.
 What to report: requests a second and p50/p99/p99.9 per core count, with
 and without one noisy neighbour (a process spinning on one of the cores).
 
+### 6a. TCP inside the app: no netd (decided 2026-12-10)
+
+The apps the core runs are HTTP servers and load generators, never
+ordinary socket programs that need a shared TCP server, so `netd` goes:
+each app runs its own TCP, as a library OS (DPDK, Seastar). Before, a
+request went from the app to the core, to its `netd` (another process on
+the same core), back to the core and to the app, a copy at each step.
+
+* **First step (this change).** An app started with `tcp=own` is its own
+  TCP server in the verified `NetdMap`, serving only itself: the frames for
+  its ports go straight to its inbox (`poll_card`, no lock, as for a
+  `netd`). It takes them in batches (`0x1004`, no lock) and sends its own
+  (`0x1005`, no lock), each checked by the verified `app_frame_kind`: our
+  ARP, or TCP from a port it holds, and a connection opened only to a
+  destination on its `out=` list. It waits on a descriptor of its own
+  (`0x1006`, readable while frames wait) beside its other descriptors, so
+  an epoll set that watches only its own takes no lock. Local ports for
+  outgoing connections come a block of 1,024 at a time (`0x1007`, the
+  verified `PortBlocks`), so a load generator opens a connection with no
+  call to the core.
+* **The library**: `guest/linux/apptcp`, smoltcp behind the libc socket
+  calls (socket, accept4, read, write, epoll, poll, select and the rest),
+  linked into the program ahead of musl. Rust programs depend on it; C
+  programs (CPython, QuickJS) link `libapptcp.a`. Nothing else in the
+  program changes. A process started without `tcp=own` gets the core's
+  sockets as before.
+* Measured (QEMU TCG, the tokio web server, wrk with 16 connections for
+  15 s, one run each): 1 core 4,792 req/s with `netd`, 5,696 with its own
+  TCP; 2 cores 3,677 and 7,195. Under TCG the emulated card limits both;
+  KVM on the Pi is next.
+* Next: CPython and QuickJS on it; copies of a server sharing one port (a
+  port group, the core picking a copy by a hash of the client's address,
+  in place of lambda pools, which pass a live connection between processes
+  and cannot once TCP lives in the app); then `netd` and the core's TCP
+  socket records go. Stage 6 becomes rings between the core and each app.
+
 ### 6. Zero-copy networking
 
 * Received frames land in buffers the card fills and the owning `netd`
