@@ -134,6 +134,12 @@ impl<T> Drop for Guard<'_, T> {
 #[allow(dead_code)]
 mod heap;
 
+/// The verified stack of blocks freed by CPUs that do not own them
+/// (`src/rfree.rs`).
+#[path = "../src/rfree.rs"]
+#[allow(dead_code)]
+mod rfree;
+
 /// The global allocator over `arch::HEAP`.
 ///
 /// Until `partition` is called (only the isolation core calls it, first
@@ -208,47 +214,39 @@ struct Line<T>(T);
 struct Owned {
     arena: UnsafeCell<Arena>,
     /// Blocks freed by other CPUs: each holds `[next, size | align log2 << 56]`.
-    remote: AtomicUsize,
+    remote: rfree::Stack,
     /// The bump pointer's offset, for others to read (`arena_use`).
     used: AtomicUsize,
 }
 
 impl Owned {
     const fn new() -> Owned {
-        Owned { arena: UnsafeCell::new(Arena::new(0, 0)), remote: AtomicUsize::new(0), used: AtomicUsize::new(0) }
+        Owned { arena: UnsafeCell::new(Arena::new(0, 0)), remote: rfree::Stack::new(), used: AtomicUsize::new(0) }
     }
 
     /// Hand back a block freed by a CPU that does not own it.
+    ///
+    /// Trusted: the block's permission is made here. The allocator's
+    /// bookkeeping is what says the caller was the block's last user.
     unsafe fn push_remote(&self, p: usize, l: &Layout) {
         let tag = l.size() | ((l.align().trailing_zeros() as usize) << 56);
-        *(p as *mut usize).add(1) = tag;
-        let mut head = self.remote.load(Ordering::Relaxed);
-        loop {
-            *(p as *mut usize) = head;
-            match self.remote.compare_exchange_weak(head, p, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => return,
-                Err(h) => head = h,
-            }
-        }
+        self.remote.push(p, tag, vstd::prelude::Tracked::assume_new());
     }
 
     /// The owner takes back every block others freed.
     unsafe fn take_remote(&self) {
-        if self.remote.load(Ordering::Relaxed) == 0 {
+        if self.remote.is_empty() {
             return;
         }
-        let mut p = self.remote.swap(0, Ordering::Acquire);
+        let mut t = self.remote.take_all();
         let a = &mut *self.arena.get();
-        while p != 0 {
-            let next = *(p as *const usize);
-            let tag = *(p as *const usize).add(1);
+        while let Some((p, tag)) = t.next() {
             let size = tag & ((1usize << 56) - 1);
             let align = 1usize << ((tag >> 56) & 63);
             if let Ok(l) = Layout::from_size_align(size, align) {
                 a.dealloc(p, l);
                 a.live = a.live.saturating_sub(size);
             }
-            p = next;
         }
     }
 }
