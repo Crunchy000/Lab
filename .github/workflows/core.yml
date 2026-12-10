@@ -229,14 +229,16 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # Replicated SQLite (guest/linux/sqlrep, libSQL): the primary streams
-    # each commit's WAL frames to its replicas, asynchronously. On Linux:
+    # each commit's WAL frames to its replicas, asynchronously, and to an
+    # S3 bucket (logship: hash-chained, write-once batches and snapshots;
+    # restores checked against the running primary). On Linux:
     # three processes through catch-up, a snapshot rebuild, a wrong chain
     # hash, a killed primary and a promotion, a frozen primary fenced by the
     # newer term. On the core: three VMs (the apps' own TCP, volumes), a
     # replica VM and then the primary VM killed and booted again; then the
     # same VMs with the KVM command line (kvm/qemu, under emulation here).
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: core
@@ -248,10 +250,16 @@ jobs:
         with:
           path: core/guest/linux/sqlrep/cache
           key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
+      - name: An S3 server for the archive tests (moto)
+        run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
+      - name: Unit tests (SigV4 against AWS's worked example, UTC dates)
+        run: cd guest/linux/sqlrep && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: Three nodes on Linux - catch-up, snapshot rebuild, chain hash check, failover, fencing
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
-      - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion
-        run: guest/sqlrep.sh
+      - name: Restore drills - archive to S3, time travel, uploads killed half way, a killed primary, damaged and missing objects
+        run: python3 guest/linux/sqlrep/test/archive.py "$(guest/linux/sqlrep/build.sh host)" /tmp/moto/bin/moto_server
+      - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion, archive to S3
+        run: SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
         run: SQLREP_SYNC=normal guest/sqlrep.sh
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)

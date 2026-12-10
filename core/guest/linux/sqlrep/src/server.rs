@@ -318,6 +318,17 @@ impl Server {
             tags.push((0, 0));
             fds.push(pf(self.http.as_raw_fd(), libc::POLLIN));
             tags.push((1, 0));
+            if self.node.role == Role::Primary {
+                let n = &mut self.node;
+                if let Some(a) = n.archive.as_mut() {
+                    let db = &mut n.db;
+                    a.tick((n.last_lsn, n.last_term, n.chain), &mut || db.snapshot());
+                    if let Some((fd, ev)) = a.poll_fd() {
+                        fds.push(pf(fd, ev));
+                        tags.push((4, 0));
+                    }
+                }
+            }
             for (i, s) in self.node.socks.iter().enumerate() {
                 if let Some(s) = s {
                     let connecting = s.peer.map(|p| !self.node.peers[p].connected).unwrap_or(false);
@@ -330,6 +341,10 @@ impl Server {
                 }
             }
             let mut soonest = self.node.next_wake();
+            if self.node.archive.is_some() && self.node.role == Role::Primary {
+                // Groups of batches are sealed and retries made on time.
+                soonest = soonest.min(Instant::now() + Duration::from_millis(50));
+            }
             for (i, c) in self.conns.iter().enumerate() {
                 if let Some(c) = c {
                     let mut ev = libc::POLLIN;
@@ -386,6 +401,11 @@ impl Server {
                                 self.node.on_connected(i);
                             }
                             self.node.on_readable(i);
+                        }
+                    }
+                    4 => {
+                        if let Some(a) = self.node.archive.as_mut() {
+                            a.on_event(ev);
                         }
                     }
                     _ => {

@@ -9,7 +9,8 @@ about a second, in the worst case, is accepted. A synchronous "durable" mode
 
 The code: `guest/linux/sqlrep` (an app, Rust, libSQL linked in, its own TCP
 on the core). The tests: `guest/linux/sqlrep/test/linux.py` (three
-processes) and `guest/sqlrep.sh` (three VMs), both in CI (`sqlite` job).
+processes), `guest/linux/sqlrep/test/archive.py` (the archive's restore
+drills) and `guest/sqlrep.sh` (three VMs), all in CI (`sqlite` job).
 
 ## Why libSQL, and what it is used for
 
@@ -19,7 +20,7 @@ Options checked on 2026-12-10:
 |---|---|---|
 | **libSQL** (Turso's SQLite fork) | `libsql_wal_get_frame` and `libsql_wal_insert_begin/frame/end`: read a commit's WAL frames on one database, append them to another's WAL. Embedded replicas, and sqld (primary and replicas), are built on them. Maintained; new features go to Turso's rewrite | **Used.** We need only the frame calls; the shipping is ours, over the app's own TCP |
 | Turso (Rust rewrite) | `push()` / `pull()`: logical, local-first, multi-writer, against Turso Cloud. Its docs name no open-source sync server. Beta | No: the model is different (row changes, many writers) and the server is closed |
-| Litestream | WAL to S3, from a separate process watching files | No separate processes on the core; the idea (WAL to object storage) is PR 2 |
+| Litestream | WAL to S3, from a separate process watching files | No separate processes on the core; its idea (WAL to object storage) is in `logship.rs`, below |
 | LiteFS | FUSE | No FUSE on the core |
 | rqlite, dqlite | Raft over SQL statements, or over pages | A whole server each; the durable mode below takes the parts it needs |
 
@@ -59,8 +60,8 @@ their own; page images do not care where the WAL is.
 hash at the point it follows, and every acknowledgement carries the
 replica's. A replica that ever diverges, by a bug or a damaged disk, is
 caught on the next message and rebuilt from a snapshot (test 4 edits a
-replica's hash file to prove it). The same hash will let a restore from
-object storage prove it rebuilt exactly the primary's history (PR 2).
+replica's hash file to prove it). The same hash lets a restore from
+object storage prove it rebuilt exactly the primary's history (below).
 
 **A replica that falls behind** (down, slow, disconnected) is told apart by
 where its log ends:
@@ -94,7 +95,7 @@ What a crash loses, with `sync=full` (the default):
 | The app or the core restarts, the disk survives | Nothing: every acknowledged commit was fsynced |
 | A replica | Nothing; it catches up when back |
 | The primary's machine, with its disk, and a replica is promoted | The acknowledged commits not yet on that replica: its lag at that moment. Measured on Linux with 4 writers at ~550 fsynced commits/s: median lag 5 commits, max 42 (about 10 to 80 ms). In the kill test, 0 of 585 acknowledged writes were lost |
-| All three machines at once | Nothing that reached a disk on the node promoted afterwards; with PR 2, also nothing older than the last upload to object storage (about 1 s) |
+| All three machines, disks and all | What the archive had not yet uploaded: a group is sealed 1 s after its first commit (`flush=`) and uploaded at once, so about 1 s plus one upload. `/status` shows the archive's lag |
 
 `sync=normal` fsyncs only at checkpoints (each 1000 frames by default): the
 primary's own crash can then lose its last commits too, unless a replica
@@ -119,21 +120,64 @@ request. That is the first thing to change for real use (an incremental
 volume: append the WAL's new bytes, rewrite only changed pages at a
 checkpoint). KVM numbers on the Pi 5 are still to be taken.
 
-## Next
+## The archive: object storage and time travel
 
-**PR 2: object storage and time travel.** The primary also hands each
-batch to an archiver on its own loop: write-once objects in an S3 bucket,
-`log/<first>-<last>` (a group of batches every ~1 s or 4 MiB, each with its
-position, term, time and chain hash) and `snap/<position>` (the database
-from `sqlite3_serialize`, with its position, chain hash and SHA-256),
-periodically and whenever the log has a gap (an archiver restart). A
-restore to a position or a time takes the newest snapshot at or before it,
-checks its SHA-256, replays the log while checking the chain, runs
-`PRAGMA integrity_check`, and compares position and chain with the
-primary's before serving. A replica can be rebuilt the same way. Restore
-drills in CI inject faults: a torn object, a missing one, an upload
-killed half way. libSQL's bottomless (its S3 backup) is the reference for
-the object layout.
+`archive=` on the primary streams every commit, and snapshots, to object
+storage, so the database can be rebuilt as it was at any position or time
+the archive covers, as D1's Time Travel does. It is built as a general
+library, `logship.rs`, a batched, hash-chained, write-once log for any
+stream with one writer: SQLite is its first user, and process logs and
+metrics are meant to plug into the same library (a record is an opaque
+payload with a position, a tag and a time). It talks to storage through
+`objstore.rs`, a small interface (put once, get, list) backed by S3 (AWS
+Signature Version 4, checked against AWS's worked example) or a directory;
+our own object store can take S3's place behind the same three calls.
+
+* **Objects**, each written once, each ending in a SHA-256 of its bytes:
+  `log/<first>-<last>-<time>-<time>-<chain>` (a group of records, with the
+  chain hash before the first and after each), and
+  `snap/<position>-<time>-<chain>` (the whole database). The chain prefix
+  in the name keeps two histories (a failover, a writer that lost its last
+  commits in a crash) from ever sharing one.
+* **Writing** never blocks a commit: records are grouped for up to 1 s or
+  4 MiB and uploaded on the owner's event loop, one request at a time,
+  retried until they land. A snapshot goes first each time the primary
+  starts or is promoted, and every 10000 commits (`snapevery=`), so every
+  history begins with one whatever was lost before it.
+* **The chain hash is one hash** from the primary through the replicas to
+  the archive: the replication protocol and the archive compute the same
+  SHA-256 per commit.
+* **Restoring** (`sqlrep restore archive=... dir=... [lsn=N | time=MS]
+  [check=host:port]`): the newest snapshot at or before the target (an
+  older one if it is damaged or missing), then each group whose chain hash
+  follows on, every record's hash checked; where histories fork, the
+  higher term wins. Then SQLite's `integrity_check`, and the position
+  recorded inside the database must equal the log's. `check=` compares the
+  result page for page with a running node at the same position. The
+  directory it writes is a node's: started as a replica, it joins the
+  primary and catches up, its chain hash checked by the primary.
+* **It fails loudly**: a damaged or missing object past the snapshot, or a
+  gap in the log, is an error naming the object, never a silently shorter
+  database.
+
+The restore drills (`test/archive.py`, in CI) run against an S3 server
+(moto) through a proxy that can kill uploads half way: the newest restore
+equals the running primary page for page; restores to a position and to
+a time hold the rows written by then; uploads killed half way for 2 s make
+the archive fall behind and catch up, nothing lost; a primary killed during
+writes and restarted begins a new history with a snapshot; a restored
+database joins as a replica; a damaged snapshot makes the restore take the
+one before and replay further, to the same bytes; a damaged, then a
+deleted, log object makes a restore past it fail naming it, while restores
+before it, and the newest, still work. On the core (`guest/sqlrep.sh` with
+`SQLREP_MOTO`), the primary VM uploads over its own TCP, and the restore on
+the host equals the primary in its VM page for page.
+
+A crash between a commit and the chain file's update is repaired at start
+from the commit's frames, still the last in the WAL, so a restarted
+primary continues its chain instead of rebuilding its replicas.
+
+## Next
 
 **The durable mode** (opt-in, per database). The parts were written and
 then set aside for version 1 (kept outside the repository):
@@ -153,7 +197,11 @@ then set aside for version 1 (kept outside the repository):
 **A shared, D1-style database**: an owner process per database that other
 apps query over the network, with the same replication and bookmarks.
 
-**Before production**: authenticate the replication connection (today any
+**Before production**: TLS to object storage (plain HTTP to the S3
+endpoint for now; rustls is already linked by the web app), conditional
+writes (`If-None-Match: *`) to enforce write-once on the server too,
+retention (deleting objects older than the restore window, a snapshot
+boundary at a time), authenticate the replication connection (today any
 host that can reach its port can send frames; an HMAC key per database, or
 TLS with the tenant's key), stream snapshots instead of holding one in
 memory, and bindings for CPython and QuickJS (a C ABI over the same node).

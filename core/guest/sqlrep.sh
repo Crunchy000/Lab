@@ -16,6 +16,9 @@
 #   4. write rate and replica lag, under QEMU (printed, not checked).
 #
 # SQLREP_SYNC=normal fsyncs only at checkpoints (sqlrep sync=normal).
+# SQLREP_MOTO=<moto_server>: the primary also archives to an S3 server on
+# the host (moto), and at the end the newest restore from the bucket, on
+# the host, must be identical page for page to the primary in its VM.
 # KVM: QEMU_AARCH64=$PWD/kvm/qemu runs the same VMs under KVM on an arm64
 # host (kvm/README.md), or in CI under emulation with the same command line.
 set -euo pipefail
@@ -31,6 +34,22 @@ trap cleanup EXIT
 
 mkdir -p "$tmp/root"
 cp -r linux/rootfs/. "$tmp/root/"
+arch="" archout=""
+if [[ -n ${SQLREP_MOTO:-} ]]; then
+  s3port=$(./port.sh)
+  "$SQLREP_MOTO" -p "$s3port" > "$tmp/moto.log" 2>&1 &
+  pids[9]=$!
+  for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$s3port/" && break; sleep 0.2; done
+  python3 - "$s3port" <<'PY'
+import http.client, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]))
+c.request("PUT", "/lab")
+assert c.getresponse().status == 200
+PY
+  printf 'AWS_ACCESS_KEY_ID=lab\nAWS_SECRET_ACCESS_KEY=lab-secret\n' > "$tmp/root/etc/sqlrep.env"
+  arch=" archive=s3://lab/core1?endpoint=10.0.2.2:$s3port flush=300 snapevery=100 env=/etc/sqlrep.env"
+  archout=",10.0.2.2:$s3port"
+fi
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 declare -a HTTP REP
 for i in 0 1 2; do
@@ -47,8 +66,8 @@ boot() { # node primary
     peers+=" peer=$j@10.0.2.2:${REP[$j]}"
     outs+="${outs:+,}10.0.2.2:${REP[$j]}"
   done
-  printf 'net=8080,7000 sqlrep id=%s primary=%s dir=/data/db rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s tcp=own out=%s vol=8192 mem=64 restarts=0\0' \
-    "$i" "$primary" "${SQLREP_SYNC:-full}" "$peers" "$outs" > "$tmp/cmd$i"
+  printf 'net=8080,7000 sqlrep id=%s primary=%s dir=/data/db rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s%s tcp=own out=%s%s vol=8192 mem=64 restarts=0\0' \
+    "$i" "$primary" "${SQLREP_SYNC:-full}" "$peers" "$arch" "$outs" "$archout" > "$tmp/cmd$i"
   "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp 1 -display none \
     -nodefaults -no-reboot -serial "file:$tmp/vm$i.log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -64,7 +83,8 @@ boot() { # node primary
 
 for i in 0 1 2; do boot "$i" 0; done
 
-export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}"
+export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}" S3PORT="${s3port:-}"
+export HOSTBIN="$(linux/sqlrep/build.sh host | tail -1)"
 if ! python3 - <<'PY'
 import http.client, json, os, subprocess, time
 HTTP = [int(os.environ[f"HTTP{i}"]) for i in range(3)]
@@ -190,6 +210,22 @@ t1 = time.time()
 settle([0, 1, 2])
 sync = os.environ.get("SQLREP_SYNC", "full")
 how = "each commit saved to the volume" if sync == "full" else "saved to the volume at checkpoints"
+if os.environ["S3PORT"]:
+    end = time.time() + 120
+    while True:
+        a = status(best)["archive"]
+        if a and a["lag"] == 0 and a["queued"] == 0:
+            break
+        if time.time() > end:
+            raise SystemExit(f"FAIL  the primary's archive did not catch up: {a}")
+        time.sleep(0.3)
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="lab", AWS_SECRET_ACCESS_KEY="lab-secret")
+    p = subprocess.run([os.environ["HOSTBIN"], "restore", f"archive=s3://lab/core1?endpoint=127.0.0.1:{os.environ['S3PORT']}",
+                        f"dir={os.environ['TMP']}/restored", f"check=127.0.0.1:{HTTP[best]}"], capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        raise SystemExit(f"FAIL  restore from the archive: {p.stdout} {p.stderr}")
+    print(f"ok    archive: the primary VM uploaded to S3 ({a['uploads']} objects); restored on the host, identical page for page "
+          f"to the primary in its VM ({p.stdout.splitlines()[0].split(';')[0]})")
 print(f"ok    4. under QEMU's emulation, sync={sync}: {n / dt:.0f} writes/s on the primary (one client, {how}); "
       f"replicas level {1000 * (time.time() - t1):.0f} ms after the last write")
 PY

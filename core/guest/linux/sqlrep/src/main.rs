@@ -4,7 +4,13 @@
 //!   sqlrep id=0 primary=0 dir=/data/db rep=7000 http=8080 \
 //!          peer=1@10.0.0.2:7000 peer=2@10.0.0.3:7000 [v] [core]
 //!
-//! Optional: hb=MS (heartbeat, 200), maxlag=N (commits before a replica is
+//!   sqlrep restore archive=STORE dir=OUT [lsn=N | time=UNIX_MS] [check=HOST:PORT]
+//!
+//! Optional: archive=STORE (dir:/path, or s3://bucket/prefix?endpoint=
+//! host:port&region=R with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: the
+//! primary uploads every batch and snapshots; see logship.rs), flush=MS (a
+//! group of batches is uploaded at most this long after its first, 1000),
+//! snapevery=N (a snapshot each N commits, 10000), hb=MS (heartbeat, 200), maxlag=N (commits before a replica is
 //! reported as behind, 1000), ring=MiB (recent batches kept for replicas,
 //! 64), ckpt=FRAMES (checkpoint size, 1000), sync=full|normal (fsync every
 //! commit, the default, or only at checkpoints), v (log), core (on the
@@ -14,7 +20,10 @@
 #[cfg(target_arch = "aarch64")]
 use apptcp as _;
 
+mod archive;
+mod logship;
 mod node;
+mod objstore;
 mod proto;
 mod server;
 mod sql;
@@ -38,7 +47,14 @@ fn main() {
         verbose: false,
     };
     let mut http = 8080;
-    for a in std::env::args().skip(1) {
+    let mut store = None;
+    let mut flush = Duration::from_millis(1000);
+    let mut snap_every = 10000;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "restore").unwrap_or(false) {
+        restore(&args[1..]);
+    }
+    for a in args {
         let (k, v) = a.split_once('=').unwrap_or((&a, ""));
         let num = || v.parse::<u64>().unwrap_or_else(|_| usage(&a));
         match k {
@@ -52,6 +68,9 @@ fn main() {
             "ring" => cfg.ring_bytes = (num() as usize) << 20,
             "ckpt" => cfg.ckpt_frames = num() as u32,
             "v" => cfg.verbose = true,
+            "archive" => store = Some(objstore::Store::parse(v).unwrap_or_else(|e| fail(&e))),
+            "flush" => flush = Duration::from_millis(num()),
+            "snapevery" => snap_every = num(),
             "core" => cfg.fsync_side = false,
             "sync" => match v {
                 "full" => cfg.full_sync = true,
@@ -71,16 +90,72 @@ fn main() {
         }
     }
     let id = cfg.id;
-    let n = node::Node::open(cfg).unwrap_or_else(|e| {
+    let mut n = node::Node::open(cfg).unwrap_or_else(|e| {
         eprintln!("sqlrep {id}: {e}");
         std::process::exit(1)
     });
+    n.archive = store.map(|s| logship::Shipper::new(s, flush, snap_every));
+    n.start();
     let mut s = server::Server::new(n, http).unwrap_or_else(|e| {
         eprintln!("sqlrep {id}: {e}");
         std::process::exit(1)
     });
     println!("sqlrep {id}: serving HTTP on {http}");
     s.run()
+}
+
+fn fail(e: &str) -> ! {
+    eprintln!("sqlrep: {e}");
+    std::process::exit(1)
+}
+
+/// `sqlrep restore archive=STORE dir=OUT [lsn=N | time=UNIX_MS] [check=HOST:PORT]`:
+/// rebuild the database as it was at a position or time (default: the
+/// newest the archive holds) into OUT, checking every object, the chain
+/// hash and SQLite's integrity check; with `check=`, compare it page for
+/// page with a running node at the same position.
+fn restore(args: &[String]) -> ! {
+    let (mut store, mut dir, mut target, mut check) = (None, None, logship::Target::Latest, None);
+    for a in args {
+        let (k, v) = a.split_once('=').unwrap_or((a, ""));
+        match k {
+            "archive" => store = Some(objstore::Store::parse(v).unwrap_or_else(|e| fail(&e))),
+            "dir" => dir = Some(v.to_string()),
+            "lsn" => target = logship::Target::Seq(v.parse().unwrap_or_else(|_| usage(a))),
+            "time" => target = logship::Target::Time(v.parse().unwrap_or_else(|_| usage(a))),
+            "check" => check = Some(v.to_string()),
+            _ => usage(a),
+        }
+    }
+    let (Some(store), Some(dir)) = (store, dir) else { usage("restore: archive= and dir= are needed") };
+    let r = archive::restore(&store, &target, &dir, &mut |m| eprintln!("restore: {m}")).unwrap_or_else(|e| fail(&format!("restore: {e}")));
+    println!(
+        "restored position {} (term {}, time {} ms) from the snapshot at {} and {} batches; chain {}; database sha256 {}",
+        r.lsn,
+        r.term,
+        r.time,
+        r.from_snapshot,
+        r.batches,
+        node::hex(&r.chain),
+        node::hex(&r.db_sha)
+    );
+    if let Some(c) = check {
+        use std::io::{Read, Write};
+        let get = |path: &str| -> String {
+            let mut s = std::net::TcpStream::connect(&c).unwrap_or_else(|e| fail(&format!("{c}: {e}")));
+            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut b = String::new();
+            let _ = s.read_to_string(&mut b);
+            b.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string()
+        };
+        let theirs = get("/dbhash");
+        let ours = format!("{} {}", r.lsn, node::hex(&r.db_sha));
+        if theirs != ours {
+            fail(&format!("check: {c} has {theirs:?}, the restore {ours:?}"));
+        }
+        println!("check: identical to {c} at position {}, page for page", r.lsn);
+    }
+    std::process::exit(0)
 }
 
 fn usage(a: &str) -> ! {
