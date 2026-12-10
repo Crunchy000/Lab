@@ -16,7 +16,7 @@ claim shows up as a disagreement.
 `src/lib.rs` compiles every module the deployed core links (`guest/core.rs`)
 and `edge.rs` (the edge proxy's routing), with the unit tests' model of the
 machine under them (`../unit/src/machine.rs`): the process memory that
-`sys.rs` and a VM's devices read and write, which records every access so a
+`sys.rs` reads and writes, which records every access so a
 target can check where the core reached, and the physical memory
 `chunks.rs` wipes. The drivers run against the unit tests' devices
 (`../unit/src/device.rs`, written from the virtio, PCI, NVMe and ENA
@@ -39,8 +39,6 @@ the unit tests do.
 | `pages` | `pages.rs` | the trusted piece storage with pieces on the heap and in a scratch backing that refuses or hands out null blocks: bytes match a `Vec`; while the owner is not live, block pieces read as zeros and no block is written; every block given back once |
 | `page_map` | `mmu.rs` | every level-3 descriptor decoded independently: own unit, W^X, PXN, the model's permission; `range_ok` |
 | `mmu` | `mmu.rs` | a process's whole tables (`build` over a `PageMap`) walked as the MMU walks them from `TCR_EL1`: EL0 reaches only its own units with the model's permission, never the core or a device; everything else faults. `plan_units`, `get` |
-| `stage2` | `stage2.rs` | `may_build` exactly the legal units; the tables walked from `VTCR`'s fields: every IPA faults or lands in its own unit |
-| `vdev` | `vdev.rs` | a VM's devices against a guest writing anything into its rings: walk, avail and used rings, gather, scatter, frame, disk spans, SGI targets, PSCI, data-abort decoding, each against a reference from the virtio, GICv3, PSCI and Arm ARM texts; every byte a device touches is in the guest's RAM |
 | `fdt` | `fdt.rs` | the device-tree reader on any bytes and on trees built around the nodes the core reads, against a reader from the devicetree specification: `walk`, `ram_end`, `reserved`, `initrd`, `root_compatible` |
 | `elf` | `elf.rs` | the program image check against one from the ELF-64 specification and the loader's rules: the same plan or the same refusal; `plan_ok` at run time |
 | `lms` | `lms.rs`, `sha256.rs` | HSS/LMS verification against one written from RFC 8554 (`src/rfc8554.rs`, on `sha2`): valid signatures from `hbs-lms` (every LM-OTS type, heights 5 and 10, one to three levels, the RFC's test cases) broken a field or bit at a time, cut, lengthened, swapped between keys, anywhere in their buffers |
@@ -51,7 +49,6 @@ the unit tests do.
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
 | `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
-| `ramlog` | `ramlog.rs` | the layout of the Pi 5's log in RAM: `parse` (unverified) against a reader of `ramlog=RUN` written here; `span` keeps the newest bytes that fit; `header`'s layout |
 | `uring` | `uring.rs` | the UDP rings against the ring protocol, with the process honest or writing any indices: `Ring::new` exactly the legal sizes and bases; a submission only when one is waiting, from the core's own head; a completion slot only with room, never one the process has not consumed; every address inside its half of the area; `parse_sqe`, `build_cqe` |
 | `vmem` | `vmem.rs`, `sys.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the same glue the core uses (the verified page map and user-copy checks, the scratch region), against a model of Linux's semantics for anonymous private memory: the answer, every page's permission, which slots are held, the break and every byte the program can see; a failed call changes nothing |
 | `abi` | `abi.rs`, `sys.rs` | every system-call structure decoder and encoder in a process whose pages have any permissions: the exact little-endian fields, only when the process could read (write) every byte itself, the documented errno for the first thing wrong; `load_segment`, `clear_user`; every byte the core touched was one the process may touch so |

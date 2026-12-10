@@ -37,7 +37,7 @@ import argparse, os, pathlib, queue, shutil, signal, subprocess, sys, threading,
 UNIT = pathlib.Path(__file__).resolve().parent
 CORE = UNIT.parent
 # The guest's glue that src/lib.rs builds here.
-GLUE_FILES = ["entropy.rs", "phy.rs", "ramlog.rs", "vfs.rs", "vol.rs"]
+GLUE_FILES = ["entropy.rs", "phy.rs", "vfs.rs", "vol.rs"]
 
 # Bugs no unit test can catch, and why. Keyed by (file, description) as in
 # ../tests/mutants.py; an entry that no longer matches a planted bug is
@@ -248,10 +248,6 @@ TRUSTED = [
      "return (its_lpi(self.slot, 0), nvec);", "return (its_lpi(self.slot.wrapping_add(1), 0), nvec);"),
     ("hw.rs", "trusted: an LPI maps back to the device number, not its requester id",
      "Some((pci_rid((i / PCI_VECTORS as u32) as u8), i % PCI_VECTORS as u32))", "Some((i / PCI_VECTORS as u32, i % PCI_VECTORS as u32))"),
-    ("hw.rs", "trusted: behind a Pi 5 root port whose link is down, configuration is read",
-     "if status & BRCM_LINK_UP != BRCM_LINK_UP || port_id as u16 == 0xffff {", "if port_id as u16 == 0xffff {"),
-    ("hw.rs", "trusted: a Pi 5 root port the firmware numbered is renumbered",
-     "    if sec == 0 {\n        r.w32(base.wrapping_add(BR_BUSES)", "    if sec != 1 {\n        r.w32(base.wrapping_add(BR_BUSES)"),
     ("hw.rs", "trusted: the ITS in the device tree is not looked for",
      "if compatible(c, b\"arm,gic-v3-its\") && its.is_none() {\n                        its = be64(reg, 0);", "if false {\n                        its = be64(reg, 0);"),
     ("hw.rs", "trusted: asking for an interrupt stores the flag that declines one",
@@ -436,15 +432,6 @@ GLUE = [
      "            d.ack_interrupts(&mut self.bus);\n", ""),
     ("guest/phy.rs", "glue: the interrupt line is the next slot's",
      "            Card::Virtio(d) => d.interrupt_id(),\n", "            Card::Virtio(d) => d.interrupt_id() + 1,\n"),
-    # ---- guest/ramlog.rs: the core's log into RAM at exit on a Pi 5
-    ("guest/ramlog.rs", "glue: the header counts the kept bytes as all of them",
-     "ramlog::header(run, code, kept, len.saturating_add(dropped))", "ramlog::header(run, code, kept, kept)"),
-    ("guest/ramlog.rs", "glue: a long log keeps its oldest bytes",
-     "arch::conlog::read(skip + done, dst, n);", "arch::conlog::read(done, dst, n);"),
-    ("guest/ramlog.rs", "glue: the log starts over the header",
-     "let at = (HDR + done) as usize;", "let at = done as usize;"),
-    ("guest/ramlog.rs", "glue: a region shorter than a MiB is written anyway",
-     "if (out.len() as u64) < SIZE {", "if false {"),
     # ---- guest/vfs.rs: the file system view
     ("guest/vfs.rs", "glue: every tenant sees every secret",
      "if !crate::policy::visible(path.as_bytes(), own.as_bytes()) {", "if false {"),

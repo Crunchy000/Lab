@@ -1,6 +1,6 @@
 //! `hw.rs`, `GicInfo`: which interrupt controller the machine has, from its
-//! device tree. The core drives a GICv2 (QEMU's default `-M virt`, the
-//! Raspberry Pi 5's GIC-400) or a GICv3 (AWS Graviton, QEMU's
+//! device tree. The core drives a GICv2 (QEMU's default `-M virt`, and
+//! KVM on a Raspberry Pi 5) or a GICv3 (AWS Graviton, QEMU's
 //! `gic-version=3`) through `guest/gic.rs`, which runs only on the machine.
 //!
 //! Proven: nothing; it is trusted. Tested here: QEMU's own device trees

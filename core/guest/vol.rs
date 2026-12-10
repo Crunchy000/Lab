@@ -55,8 +55,6 @@ struct Vol {
     /// hold it). It runs without `/data` until its next start, so that
     /// nothing is saved over that copy.
     down: Vec<bool>,
-    /// Per process: a VM's raw disk (`raw`), not copies of `/data`.
-    raw: Vec<bool>,
 }
 
 static mut VOL: Option<Vol> = None;
@@ -67,10 +65,9 @@ fn vol() -> Option<&'static mut Vol> {
 }
 
 /// Bring up the disk and lay out the volumes: `kib[k]` for process `k`
-/// (`None`: no volume); for a VM (`raw[k]`) that many KiB of raw disk,
-/// otherwise room for two copies of that much `/data`. A message for the
-/// boot log, or why not.
-pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], raw: &[bool]) -> Result<alloc::string::String, &'static str> {
+/// (`None`: no volume), room for two copies of that much `/data`. A
+/// message for the boot log, or why not.
+pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>]) -> Result<alloc::string::String, &'static str> {
     if kib.iter().all(|k| k.is_none()) {
         return Err("no process asked for a volume");
     }
@@ -100,13 +97,8 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], raw: &[bool]) -> Result<a
     };
     let mut sizes = Vec::new();
     let mut slot_of = Vec::new();
-    for (p, k) in kib.iter().enumerate() {
+    for k in kib.iter() {
         match k {
-            Some(kib) if raw.get(p).copied().unwrap_or(false) => {
-                slot_of.push(Some(sizes.len()));
-                // Whole 4 KiB requests, at least one.
-                sizes.push(kib.saturating_mul(1024).div_ceil(CHUNK as u64).max(1).saturating_mul(CHUNK as u64 / 512));
-            }
             Some(kib) => {
                 slot_of.push(Some(sizes.len()));
                 // Two halves, each a header sector plus the payload, rounded
@@ -123,13 +115,13 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], raw: &[bool]) -> Result<a
     };
     let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the volumes do not fit on the disk")?;
     let n = kib.len();
-    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n], raw: (0..n).map(|k| raw.get(k).copied().unwrap_or(false)).collect() }) };
+    unsafe { *core::ptr::addr_of_mut!(VOL) = Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n] }) };
     Ok(alloc::format!("{what}, {} sectors, {} volume(s)", cap, sizes.len()))
 }
 
-/// Process `k` has a volume for `/data` (a VM's raw disk is not one).
+/// Process `k` has a volume for `/data`.
 pub fn has(k: usize) -> bool {
-    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false) && !v.raw.get(k).copied().unwrap_or(false))
+    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false))
 }
 
 /// Process `k` has a volume whose saved copy could not be read or used at
@@ -150,55 +142,9 @@ pub fn refuse(k: usize) {
     }
 }
 
-/// VM `k`'s volume as a raw disk: its whole region, in sectors (a multiple
-/// of 8). A VM's volume holds no saved copies: the guest's own file system
-/// is on it.
-pub fn raw_sectors(k: usize) -> Option<u64> {
-    let v = vol()?;
-    if !v.raw.get(k).copied().unwrap_or(false) {
-        return None;
-    }
-    let i = v.slot_of.get(k).copied().flatten()?;
-    v.layout.region(i).map(|(_, n)| n)
-}
-
-/// One 4 KiB block of VM `k`'s raw disk at `sector` (from the start of its
-/// region; a multiple of 8, the block inside the region) read into or
-/// written from `buf`. False if not, or the device fails.
-pub fn raw(k: usize, write: bool, sector: u64, buf: &mut [u8]) -> bool {
-    if buf.len() != CHUNK as usize || sector % 8 != 0 {
-        return false;
-    }
-    let Some(v) = vol() else { return false };
-    if !v.raw.get(k).copied().unwrap_or(false) {
-        return false;
-    }
-    let Some((s, n)) = v.slot_of.get(k).copied().flatten().and_then(|i| v.layout.region(i)) else { return false };
-    if sector.checked_add(8).is_none_or(|e| e > n) {
-        return false;
-    }
-    let Some(at) = s.checked_add(sector) else { return false };
-    if write {
-        v.io(Kind::Write, at, buf).is_some()
-    } else {
-        match v.io(Kind::Read, at, &[]) {
-            Some(b) if b.len() == buf.len() => {
-                for (d, x) in buf.iter_mut().zip(b) {
-                    *d = x;
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
 /// Bytes process `k`'s volume holds at most.
 pub fn room(k: usize) -> u64 {
     let Some(v) = vol() else { return 0 };
-    if v.raw.get(k).copied().unwrap_or(false) {
-        return 0;
-    }
     let Some((_, n)) = v.halves(k).and_then(|h| h.first().copied()) else { return 0 };
     if n > volume::MAX_SECTORS {
         return 0;
@@ -333,10 +279,6 @@ impl Vol {
 /// The process then has no `/data` this run (`None`, and `has` is false).
 pub fn load(k: usize) -> Option<Vec<u8>> {
     let v = vol()?;
-    // A VM's volume is its raw disk (`raw`), not saved copies of /data.
-    if v.raw.get(k).copied().unwrap_or(false) {
-        return None;
-    }
     if let Some(d) = v.down.get_mut(k) {
         *d = false;
     }
@@ -396,9 +338,6 @@ pub fn load(k: usize) -> Option<Vec<u8>> {
 /// completed every write.
 pub fn save(k: usize, payload: &[u8]) -> Result<(), i64> {
     let v = vol().ok_or(-22i64)?; // EINVAL: no volume
-    if v.raw.get(k).copied().unwrap_or(false) {
-        return Err(-22);
-    }
     // A volume whose copy could not be read at this start keeps it: with no
     // newest copy known, a save would go to the first half with sequence
     // number 1, over what may be the newest copy, and the next start would

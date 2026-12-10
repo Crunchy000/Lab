@@ -1,12 +1,11 @@
 //! What the core reads from the flattened device tree firmware leaves at
-//! the start of its RAM (QEMU's `-M virt`, or a Raspberry Pi 5's firmware,
-//! which `guest/asm/pi5.S` moves there): the RAM around the core, the memory
-//! firmware keeps for itself, and where firmware put the initrd.
+//! the start of its RAM (QEMU's `-M virt`): the RAM around the core, the
+//! memory firmware keeps for itself, and where firmware put the initrd.
 //!
 //! Unverified, but every read is bounds-checked: for any bytes, nothing here
 //! reads outside `fdt` or panics (no indexing, no unchecked arithmetic). A
 //! malformed tree gives `None` or stops the walk early; the caller decides
-//! what that means. Tested on QEMU's and the Pi 5's own trees, and on random
+//! what that means. Tested on QEMU's and a Raspberry Pi 5's own trees, and on random
 //! bytes (`unit/src/tests/fdt.rs`).
 //!
 //! Addresses are read with two cells for the address and two for the size,

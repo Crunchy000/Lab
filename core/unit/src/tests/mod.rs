@@ -27,7 +27,6 @@ mod pci;
 mod phy;
 mod policy;
 mod rng;
-mod ramlog;
 mod slots;
 mod sys;
 mod tasks;

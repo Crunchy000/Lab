@@ -44,10 +44,6 @@ isolation = []
 # SanitizerCoverage counters (needs the RUSTFLAGS fuzz.sh sets).
 fuzz = ["isolation"]
 fuzz-cov = ["fuzz"]
-# The core for a bare Raspberry Pi 5 instead of QEMU `-M virt` (pi5/README.md):
-# devices at mmu::DEV_PA, the debug UART, the GIC-400, PSCI reset at exit,
-# the watchdog, kernel8.img that moves itself into place.
-pi5 = ["isolation"]
 
 [dependencies]
 # Must match the Verus release in ../tools/get-verus.sh.

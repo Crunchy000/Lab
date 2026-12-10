@@ -91,24 +91,6 @@ files = ["src/mmu.rs"]
 relies = ["ttbr", "hwwalk"]
 
 [[component]]
-id = "stage2"
-layer = "core"
-name = "VM stage-2 tables: a guest reaches only its own units"
-status = "proven"
-evidence = "src/stage2.rs: lemma_confined (every IPA faults or lands at its offset in the unit that backs it), build, may_build, lemma_vtcr"
-files = ["src/stage2.rs", "guest/vm.rs"]
-relies = ["mmu", "hws2walk"]
-
-[[component]]
-id = "vdev"
-layer = "core"
-name = "VM devices: a guest's virtio rings, disk requests, SGIs and PSCI act only on its own RAM, disk and vCPUs"
-status = "proven"
-evidence = "src/vdev.rs: Gmem::at/rd/wr (every byte in the guest's RAM, window_rd/window_wr demand it), walk, next_avail, put_used, gather, scatter, frame, blk_span, blk_sector, sgi_targets, psci_target, decode_abort"
-files = ["src/vdev.rs", "guest/vm.rs"]
-relies = ["vmwindow", "stage2"]
-
-[[component]]
 id = "pagemap"
 layer = "core"
 name = "Per-process page map, 4 KiB pages, W^X (#28)"
@@ -261,10 +243,10 @@ relies = ["zerophys"]
 [[component]]
 id = "el0asm"
 layer = "core"
-name = "EL0 and vCPU entry/exit assembly (235 instructions)"
+name = "EL0 entry/exit assembly (174 instructions)"
 status = "binary"
-evidence = "tests/asm_proof.py (PR CI): run_user E1-E3, run_vcpu V1-V3, X1-X3 from each; tests/isla_check.py (nightly)"
-files = ["guest/asm/el0.S", "guest/asm/vcpu.S", "tests/asm_proof.py", "tests/isla_check.py"]
+evidence = "tests/asm_proof.py (PR CI): run_user E1-E3, X1-X3; tests/isla_check.py (nightly)"
+files = ["guest/asm/el0.S", "tests/asm_proof.py", "tests/isla_check.py"]
 relies = ["sail"]
 
 [[component]]
@@ -299,7 +281,7 @@ name = "No panic after boot: every panic site proven unreachable, library-intern
 status = "binary"
 evidence = "tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md"
 files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
-relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas", "vdev"]
+relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas"]
 
 [[component]]
 id = "shootdown"
@@ -418,15 +400,6 @@ files = ["guest/linux.rs"]
 relies = ["ttbr"]
 
 [[component]]
-id = "vmwindow"
-layer = "core"
-name = "A VM's window is open over exactly its RAM, on its own units, while its devices run"
-status = "trusted"
-evidence = "guest/vm.rs: load checks ram against its units (the same ones stage2::build maps); src/vdev.rs: window_rd, window_wr; guest/vm.sh"
-files = ["guest/vm.rs", "src/vdev.rs"]
-relies = ["mmu"]
-
-[[component]]
 id = "zerophys"
 layer = "core"
 name = "zero_phys (the memset behind a wipe)"
@@ -451,14 +424,6 @@ evidence = "not litmus-checked against Arm's memory model"
 files = ["guest/core.rs"]
 
 # ---- Hardware and reference models -----------------------------------------
-
-[[component]]
-id = "hws2walk"
-layer = "base"
-name = "Hardware stage-2 walk matches stage2::walk under VTCR"
-status = "trusted"
-evidence = "Arm ARM D8.3; src/stage2.rs: lemma_vtcr checks the VTCR fields the model relies on"
-files = ["src/stage2.rs"]
 
 [[component]]
 id = "hwwalk"

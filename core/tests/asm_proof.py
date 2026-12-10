@@ -32,17 +32,6 @@ exception), continuing the same symbolic run:
 Every other vector (an exception taken from EL1, FIQ, SError, AArch32)
 reaches `core_fault`, which stops the machine.
 
-A guest's vCPU (`run_vcpu`, guest/asm/vcpu.S, at EL2 with VHE, where the
-`_el1` names are the EL2 registers) is entered the same way, for every ctx:
-  V1. SPSR = ctx.spsr with M[4] and M[3] cleared: the eret enters AArch64
-      at EL1 or EL0 (or makes an illegal return, which traps back to the
-      core), never EL2, whatever ctx holds; the rest is the guest's own.
-  V2. As E2: every register the guest can write comes from its ctx.
-  V3. As E3: memory is written only inside its 176-byte frame.
-A trap from the guest is an exception from a lower EL, so it arrives at
-the same two vectors, with run_vcpu's frame laid out as run_user's: X1-X3
-are proved again from where run_vcpu left the machine.
-
 All of this is proved for a stack pointer that is a multiple of 16 at
 run_user's first instruction, as AArch64 code is compiled to keep it:
   S0. The stack pointer every core starts with is a multiple of 16: core 0
@@ -368,9 +357,8 @@ def inside(a, n, lo, hi):
     return z3.And(z3.ULE(lo, a), z3.ULE(a + n, hi), z3.ULE(a, a + n))
 
 
-def prove(syms, fetch, quiet=False, entry="run_user"):
-    """All obligations, entering through `entry` (run_user: E1-E3, run_vcpu:
-    V1-V3), then X1-X3. Returns the list of failed ones (empty: proved)."""
+def prove(syms, fetch, quiet=False):
+    """All obligations: E1-E3 from `run_user`, then X1-X3. Returns the list of failed ones (empty: proved)."""
     s = State()
     X = [z3.BitVec(f"x{i}", 64) for i in range(31)]
     Q = [z3.BitVec(f"q{i}", 128) for i in range(32)]
@@ -391,21 +379,17 @@ def prove(syms, fetch, quiet=False, entry="run_user"):
     c = lambda off, n=8: ld(M0, ctx + off, n)
 
     # ---- entry -------------------------------------------------------
-    t = run(s, syms[entry], fetch, lambda t: t[0] == "eret")
-    E = "E" if entry == "run_user" else "V"
-    if entry == "run_user":
-        P.ok("E1 SPSR = ctx.spsr & NZCV", s.sys["spsr_el1"] == c(OFF["spsr"]) & NZCV)
-    else:
-        P.ok("V1 SPSR = ctx.spsr with M[4:3] = 0", s.sys["spsr_el1"] == c(OFF["spsr"]) & BV(2**64 - 1 - 0x18))
+    t = run(s, syms["run_user"], fetch, lambda t: t[0] == "eret")
+    P.ok("E1 SPSR = ctx.spsr & NZCV", s.sys["spsr_el1"] == c(OFF["spsr"]) & NZCV)
     for i in range(31):
-        P.ok(f"{E}2 x{i}", s.x[i] == c(8 * i))
+        P.ok(f"E2 x{i}", s.x[i] == c(8 * i))
     for k, r in (("sp", "sp_el0"), ("elr", "elr_el1"), ("fpcr", "fpcr"), ("fpsr", "fpsr"),
                  ("tpidr", "tpidr_el0")):
-        P.ok(f"{E}2 {r}", s.sys[r] == c(OFF[k]))
+        P.ok(f"E2 {r}", s.sys[r] == c(OFF[k]))
     for i in range(32):
-        P.ok(f"{E}2 q{i}", s.q[i] == c(OFF["q"] + 16 * i, 16))
+        P.ok(f"E2 q{i}", s.q[i] == c(OFF["q"] + 16 * i, 16))
     for (b, o), (n, _) in s.mem.w.items():
-        P.ok(f"{E}3 store to {b}{o:+} inside the frame", z3.BoolVal(b == "sp" and -FRAME <= o and o + n <= 0))
+        P.ok(f"E3 store to {b}{o:+} inside the frame", z3.BoolVal(b == "sp" and -FRAME <= o and o + n <= 0))
     for b in s.spchecks:
         P.ok("sp aligned", b & 15 == 0)
     entry = s
@@ -527,15 +511,9 @@ def stacks(syms, read, patch=None):
 
 
 def checked_range(syms, read):
-    """The instructions the proof covers: run_user .. back_to_core's ret,
-    and run_vcpu up to its eret."""
+    """The instructions the proof covers: run_user .. back_to_core's ret."""
     lo, hi = syms["run_user"], syms["core_trap"]
-    out = [a for a in range(lo, hi, 4)]
-    a = syms["run_vcpu"]
-    while struct.unpack("<I", read(a, 4))[0] != 0xD69F03E0:      # eret
-        out.append(a)
-        a += 4
-    return out + [a]
+    return [a for a in range(lo, hi, 4)]
 
 
 def main():
@@ -555,7 +533,6 @@ def main():
         return fetch
 
     failed, _ = prove(syms, fetcher())
-    failed += prove(syms, fetcher(), entry="run_vcpu")[0]
     bad, s0 = stacks(syms, read)
     failed += bad
     if failed:
@@ -564,8 +541,8 @@ def main():
             print("  ", f)
         sys.exit(1)
     n = checked_range(syms, read)
-    print(f"asm proof: run_user, run_vcpu, trap save, back_to_core and 16 vectors proved "
-          f"({len(n)} instructions, E1-E3, V1-V3, X1-X3 from each)")
+    print(f"asm proof: run_user, trap save, back_to_core and 16 vectors proved "
+          f"({len(n)} instructions, E1-E3, X1-X3)")
     print(f"asm proof: every core starts on a stack pointer that is a multiple of 16 "
           f"(S0: __stack_top = {syms['__stack_top']:#x}, SEC_STACKS = {syms['SEC_STACKS']:#x})")
     if not mutants:
@@ -577,7 +554,6 @@ def main():
             continue
         try:
             f, _ = prove(syms, fetcher(a))
-            f += prove(syms, fetcher(a), entry="run_vcpu")[0]
         except (Unsupported, KeyError):
             f = ["control flow left the checked code"]
         if not f:

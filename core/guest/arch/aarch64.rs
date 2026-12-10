@@ -1,114 +1,47 @@
-//! aarch64 glue for QEMU `-M virt` and, with the feature `pi5`, a bare
-//! Raspberry Pi 5 (`pi5/README.md`): boot, PL011 UART, exit (semihosting
-//! under QEMU's emulation, PSCI under KVM and on the Pi), clock, cache
-//! maintenance, the Pi's watchdog.
+//! aarch64 glue for QEMU `-M virt`: boot, PL011 UART, exit (semihosting
+//! under QEMU's emulation, PSCI under KVM), clock, cache maintenance.
 
-// -------------------------------------------------------------- platform ----
-
-/// What differs between the machines, as the assembly sees it: whether
-/// this is the Pi 5 build, where the device gigabyte is in physical
-/// memory (`mmu::DEV_PA`), and the level-1 entry for the last gigabyte
-/// (`mmu::DEV2_BLOCK`); `tests/mmu_asm_proof.py` checks `BOOT_L1` against
-/// both.
-#[cfg(not(feature = "pi5"))]
-macro_rules! plat_asm {
-    () => {
-        ".set PI5, 0\n.set DEV_PA, 0x0\n.set DEV2_BLOCK, 0x00600000c0000401\n"
-    };
-}
-#[cfg(feature = "pi5")]
-macro_rules! plat_asm {
-    () => {
-        ".set PI5, 1\n.set DEV_PA, 0x1040000000\n.set DEV2_BLOCK, 0x0060001000000401\n"
-    };
-}
-
-/// The PL011 the console is on: QEMU's at 0x0900_0000; on a Pi 5 the debug
-/// UART (UART10, the 3-pin connector between the HDMI ports), physical
-/// 0x10_7d00_1000, which the device gigabyte puts at 0x3d00_1000.
-#[cfg(not(feature = "pi5"))]
+/// The PL011 the console is on: QEMU's at 0x0900_0000.
 const UART: usize = 0x0900_0000;
-#[cfg(feature = "pi5")]
-const UART: usize = 0x3d00_1000;
 
 /// Which machine this build is for, for the boot banner.
-#[cfg(not(feature = "pi5"))]
 pub const MACHINE: &str = "QEMU -M virt";
-#[cfg(feature = "pi5")]
-pub const MACHINE: &str = "Raspberry Pi 5 (BCM2712), bare metal";
 
 // ------------------------------------------------------------------ boot ----
 
-core::arch::global_asm!(concat!(plat_asm!(), include_str!("../asm/boot.S")));
-core::arch::global_asm!(include_str!("../asm/el2.S"));
-#[cfg(feature = "pi5")]
-core::arch::global_asm!(include_str!("../asm/pi5.S"));
+core::arch::global_asm!(include_str!("../asm/boot.S"));
 
-/// Whether this core runs at EL2 (with VHE, `asm/el2.S`) rather than EL1.
-pub fn at_el2() -> bool {
-    let el: u64;
-    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
-    el >> 2 & 3 == 2
-}
-
-/// The core's two per-core timers. The nap is the EL1 physical timer (PPI
-/// 30) at either level. The tick is the EL1 virtual timer (PPI 27) at EL1;
-/// at EL2 that timer belongs to the guest a core is running (it goes with
-/// the vCPU, `vm.rs`), so the tick is the EL2 physical timer (PPI 26)
-/// there. At EL2 with VHE the `cntp_*_el0` names reach the EL2 physical
-/// timer, and the EL1 ones are reached by their `_el02` names. TVAL is a
-/// signed 32-bit count of ticks from now.
-pub fn tick_irq() -> usize {
-    if at_el2() { 26 } else { 27 }
-}
+/// The core's two per-core timers: the tick is the EL1 virtual timer (PPI
+/// 27), the nap the EL1 physical timer (PPI 30). TVAL is a signed 32-bit
+/// count of ticks from now.
+pub const TICK_IRQ: usize = 27;
 pub fn vtimer_start(tval: u64) {
     unsafe {
-        if at_el2() {
-            core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTHP_TVAL_EL2, CNTHP_CTL_EL2
-        } else {
-            core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
-        }
+        core::arch::asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
     }
 }
 pub fn vtimer_stop() {
     unsafe {
-        if at_el2() {
-            core::arch::asm!("msr cntp_ctl_el0, xzr", "isb");
-        } else {
-            core::arch::asm!("msr cntv_ctl_el0, xzr", "isb");
-        }
+        core::arch::asm!("msr cntv_ctl_el0, xzr", "isb");
     }
 }
 pub fn ptimer_start(tval: u64) {
     unsafe {
-        if at_el2() {
-            core::arch::asm!("msr S3_5_C14_C2_0, {}", "msr S3_5_C14_C2_1, {}", "isb", in(reg) tval, in(reg) 1u64); // CNTP_TVAL_EL02, CNTP_CTL_EL02
-        } else {
-            core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
-        }
+        core::arch::asm!("msr cntp_tval_el0, {}", "msr cntp_ctl_el0, {}", "isb", in(reg) tval, in(reg) 1u64);
     }
 }
 pub fn ptimer_stop() {
     unsafe {
-        if at_el2() {
-            core::arch::asm!("msr S3_5_C14_C2_1, xzr", "isb");
-        } else {
-            core::arch::asm!("msr cntp_ctl_el0, xzr", "isb");
-        }
+        core::arch::asm!("msr cntp_ctl_el0, xzr", "isb");
     }
 }
 
-/// A PSCI call: over HVC at EL1 (QEMU and KVM provide PSCI as the
-/// hypervisor), over SMC at EL2 (no hypervisor above; QEMU's emulation or
-/// the firmware answers).
+/// A PSCI call, over HVC: the hypervisor the core runs under (KVM, or
+/// QEMU's emulation) answers.
 fn psci(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let r: i64;
     unsafe {
-        if at_el2() {
-            core::arch::asm!("smc #0", inout("x0") fid as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
-        } else {
-            core::arch::asm!("hvc #0", inout("x0") fid as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
-        }
+        core::arch::asm!("hvc #0", inout("x0") fid as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
     }
     r
 }
@@ -181,8 +114,8 @@ extern "C" {
 }
 
 /// The MPIDRs core `n` may have: where this core's MPIDR.MT is set (the
-/// cores are numbered by Aff1, as the Pi 5's Cortex-A76s and Graviton's
-/// Neoverse cores are: 0x8100_0n00), Aff1 = n; otherwise Aff0 = n (a
+/// cores are numbered by Aff1, as a Cortex-A76's and Graviton's Neoverse
+/// cores are: 0x8100_0n00), Aff1 = n; otherwise Aff0 = n (a
 /// hypervisor that numbers its vCPUs by Aff0 alone), or, from 16 on, Aff1 =
 /// n / 16 and Aff0 = n % 16 (QEMU's GICv3 machines: clusters of 16).
 /// `_start` and `_secondary` number a core from its MPIDR so that either
@@ -257,7 +190,6 @@ const UART_POLLS: u32 = 1_000_000;
 /// Take the console from the firmware's SPCR, when the core was booted
 /// through UEFI; before any other output. Says what it chose, for the
 /// boot log (None: the fixed PL011 at `UART`).
-#[cfg(not(feature = "pi5"))]
 pub fn console_init() -> Option<alloc::string::String> {
     use core::sync::atomic::Ordering::Relaxed;
     let u = crate::hw::Acpi::from_blob(crate::hw::boot_blob())?.console()?;
@@ -273,15 +205,9 @@ pub fn console_init() -> Option<alloc::string::String> {
     let baud = if u.baud == 0 { alloc::string::String::from("as the firmware left it") } else { alloc::format!("{} baud", u.baud) };
     Some(alloc::format!("{what} at {:#x}, {baud}, from the ACPI SPCR", u.base))
 }
-#[cfg(feature = "pi5")]
-pub fn console_init() -> Option<alloc::string::String> {
-    None
-}
 
 pub fn putc(b: u8) {
     use core::sync::atomic::Ordering::Relaxed;
-    #[cfg(feature = "pi5")]
-    conlog::push(b);
     let base = CON_BASE.load(Relaxed);
     unsafe {
         match CON_KIND.load(Relaxed) {
@@ -336,98 +262,6 @@ pub fn flush() {
     }
 }
 
-/// On a Pi 5, everything `putc` prints, kept for `sd.rs` to write to the SD
-/// card at exit (the newest `CAP` bytes): a run needs no serial cable.
-#[cfg(feature = "pi5")]
-pub mod conlog {
-    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-
-    pub const CAP: usize = 512 * 1024;
-    static BUF: [AtomicU8; CAP] = [const { AtomicU8::new(0) }; CAP];
-    /// Bytes ever pushed; byte `n` is at `BUF[n % CAP]`.
-    static POS: AtomicU64 = AtomicU64::new(0);
-
-    pub fn push(b: u8) {
-        let n = POS.fetch_add(1, Ordering::Relaxed);
-        if let Some(c) = BUF.get((n % CAP as u64) as usize) {
-            c.store(b, Ordering::Relaxed);
-        }
-    }
-
-    /// The bytes kept, and how many older ones were overwritten.
-    pub fn len() -> (u64, u64) {
-        let n = POS.load(Ordering::Acquire);
-        let kept = n.min(CAP as u64);
-        (kept, n - kept)
-    }
-
-    /// Copy kept bytes from `off` (0: the oldest kept), at most `avail`,
-    /// into `out`; the rest of `out` stays as it is.
-    pub fn read(off: u64, out: &mut [u8], avail: u64) {
-        let n = POS.load(Ordering::Acquire);
-        let kept = n.min(CAP as u64);
-        let first = n - kept;
-        for (i, o) in out.iter_mut().enumerate() {
-            let k = off.saturating_add(i as u64);
-            if i as u64 >= avail || k >= kept {
-                break;
-            }
-            if let Some(c) = BUF.get((first.wrapping_add(k) % CAP as u64) as usize) {
-                *o = c.load(Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-/// What `exit` calls on a Pi 5 once it has printed `=== exit <code>`
-/// (`core.rs` sets it: the log into RAM, `ramlog_glue`), as a `fn(u64)`
-/// address; 0 for none.
-#[cfg(feature = "pi5")]
-static EXIT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(feature = "pi5")]
-pub fn set_exit_hook(f: fn(u64)) {
-    EXIT_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
-}
-
-// -------------------------------------------------------------- watchdog ----
-
-/// The Pi 5's watchdog: the power manager (`brcm,bcm2712-pm`, physical
-/// 0x10_7d20_0000, so 0x3d20_0000 here), with the BCM2835 layout Linux's
-/// `bcm2835_wdt` drives: PM_RSTC (+0x1c) arms a full reset when PM_WDOG
-/// (+0x24) counts down to 0, in 1/65536 s, at most 0xf_ffff (16 s). Every
-/// write carries the password 0x5a in the top byte.
-#[cfg(feature = "pi5")]
-mod wdog {
-    const PM: usize = 0x3d20_0000;
-    const RSTC: usize = PM + 0x1c;
-    const WDOG: usize = PM + 0x24;
-    const PASSWORD: u32 = 0x5a00_0000;
-    const WRCFG_CLR: u32 = 0xffff_ffcf;
-    const WRCFG_FULL_RESET: u32 = 0x20;
-    /// The time a kick buys: 15 s (`SECS << 16` ticks).
-    const TICKS: u32 = 15 << 16;
-    const _: () = assert!(TICKS <= 0xf_ffff);
-
-    pub fn kick() {
-        unsafe {
-            crate::hw::mmio::w32(WDOG, PASSWORD | TICKS);
-            let r = crate::hw::mmio::r32(RSTC);
-            crate::hw::mmio::w32(RSTC, PASSWORD | (r & WRCFG_CLR) | WRCFG_FULL_RESET);
-        }
-    }
-}
-
-/// Start the watchdog, or put off its reset by another 15 s: on a Pi 5, a
-/// core that stops making progress (no core takes a timer tick for 15 s)
-/// resets the board, which boots Linux again (`pi5/README.md`). The tick
-/// (`tick_arm`, `core.rs`) kicks it. Elsewhere it does nothing: QEMU's
-/// `timeout` and the test scripts see a hung guest.
-pub fn wdog_kick() {
-    #[cfg(feature = "pi5")]
-    wdog::kick();
-}
-
 /// QEMU's firmware configuration device on `-M virt` (data at +0, the
 /// big-endian 16-bit selector at +8).
 const FW_CFG: usize = 0x0902_0000;
@@ -439,11 +273,6 @@ const PSCI_EXIT_FILE: &[u8] = b"opt/lab/psci-exit";
 /// directory (selector 0x19: a big-endian count, then 64-byte entries:
 /// size, selector, reserved, a 56-byte NUL-padded name). Byte reads only,
 /// each one plain load (`hw::mmio`).
-#[cfg(feature = "pi5")]
-fn psci_exit_wanted() -> bool {
-    true // a Pi has no semihosting and no fw_cfg: always PSCI
-}
-#[cfg(not(feature = "pi5"))]
 fn psci_exit_wanted() -> bool {
     use crate::hw::mmio;
     // Not QEMU (AWS Graviton): no fw_cfg to ask, and no semihosting.
@@ -474,9 +303,6 @@ fn psci_exit_wanted() -> bool {
 
 /// Stop the machine with `code` as QEMU's exit status.
 ///
-/// On a Pi 5: the `=== exit <code>` line below, the exit hook (the console
-/// log, that line included, into RAM for Linux), then PSCI SYSTEM_RESET.
-///
 /// Under QEMU's emulation (TCG) with `-semihosting-config enable=on`: Arm
 /// semihosting SYS_EXIT. Under KVM there is no semihosting (the `hlt` is an
 /// undefined instruction in the guest), so the wrapper adds the fw_cfg file
@@ -506,24 +332,8 @@ pub fn exit(code: u64) -> ! {
             putc(d);
         }
         putc(b'\n');
-        // On a Pi 5: the log into RAM for Linux (`ramlog_glue`), now that it
-        // ends with the `=== exit` line `pi5/check.sh` looks for.
-        #[cfg(feature = "pi5")]
-        {
-            let f = EXIT_HOOK.swap(0, core::sync::atomic::Ordering::AcqRel);
-            if f != 0 {
-                // SAFETY: only `set_exit_hook` stores here, a `fn(u64)`.
-                let f: fn(u64) = unsafe { core::mem::transmute::<usize, fn(u64)>(f) };
-                f(code);
-            }
-        }
         // Wait until the last byte has left the UART.
         flush();
-        if cfg!(feature = "pi5") {
-            // On a Pi the next boot is Linux again (a tryboot is for one
-            // boot only): reset rather than wait for hands on the power.
-            psci(0x8400_0009, 0, 0, 0); // SYSTEM_RESET
-        }
         psci(0x8400_0008, 0, 0, 0); // SYSTEM_OFF
     } else {
         let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
@@ -628,11 +438,6 @@ static BOOT_EPOCH_US: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// Read the real-time clock once, at boot: its whole seconds, less the time
 /// since boot. Returns the seconds read (0: no clock).
-#[cfg(feature = "pi5")]
-pub fn rtc_init() -> u64 {
-    0 // the Pi 5's real-time clock is the PMIC's, behind the firmware: not read
-}
-#[cfg(not(feature = "pi5"))]
 pub fn rtc_init() -> u64 {
     // PL031: RTCDR (offset 0) is seconds since the epoch; the peripheral ID
     // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for

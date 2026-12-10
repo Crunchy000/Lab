@@ -6,7 +6,6 @@
 # PCI host, the network card's MSI-X vectors) in those tables, with no
 # device tree:
 #   * web.sh on four cores, the loader started at EL1
-#   * the same at EL2, on a CPU with VHE (qemu-el2.sh), as on bare metal
 #   * uefi-memory.sh: the core's memory from the UEFI memory map, at
 #     several RAM sizes
 set -euo pipefail
@@ -42,8 +41,5 @@ QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
 check "level: EL1" "web: the loader started the core at EL1"
 run web
 
-QEMU_UEFI_REAL="$PWD/qemu-el2.sh" QEMU_SMP=4 ./web.sh 2>&1 | tee "$out"
-check "level: EL2 with VHE" "web at EL2: the firmware and the loader ran at EL2, and the core stays there"
-run "web at EL2"
 echo "ok    the core boots through UEFI, finds the machine in its ACPI tables and runs as from a device tree"
 ./uefi-memory.sh

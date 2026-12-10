@@ -117,17 +117,6 @@ container's memory.
 * **The MMU is programmed the way the proof assumes.** The control register
   values the core writes decode to the page size, address width and
   permissions model the proof uses (`lemma_sysregs`).
-* **A VM reaches only its own memory** (`src/stage2.rs`). For a container
-  that is a VM, the stage-2 tables the core builds send every guest
-  physical address, all 2^64 of them, either to a fault (which stops the
-  guest) or to the same offset in the memory unit that backs it: the
-  guest's RAM is its own units one after the other, and nothing else is
-  mapped, no table the core did not build is reachable
-  (`lemma_confined`). With `lemma_no_cross_process`, no VM reaches the
-  core, another container or another VM. The stage-2 control register
-  value decodes to the walk the proof models (`lemma_vtcr`). The devices
-  the core emulates for a VM, which act with the core's privileges, are
-  confined to its RAM and its disk as well (section 7).
 
 **Why it matters.** This is the wall between tenants. A bug or an attacker
 inside one container cannot read another tenant's data, change the core, or
@@ -251,17 +240,14 @@ one of them back on the way out, and touches nothing else.
 
 **What is proven, on the machine code of the built core**
 
-* **Entry and exit** (`tests/asm_proof.py`, 235 instructions). Entering a
+* **Entry and exit** (`tests/asm_proof.py`, 174 instructions). Entering a
   container loads exactly that container's saved registers, floating point
   included, and can only land in unprivileged mode with interrupts on. A
   system call, fault or interrupt saves every register into that
   container's own save area and returns to the core with the core's own
   registers intact, writing nothing outside the save area. So register
   contents never leak between containers, and a container cannot keep the
-  CPU by masking interrupts. Entering a VM's vCPU (`run_vcpu`) likewise
-  loads exactly its saved registers, and can only land at EL1 or EL0 in
-  AArch64, never at the core's EL2, whatever the saved state holds; its
-  traps come back through the same proven exit.
+  CPU by masking interrupts.
 * **MMU and TLB routines** (`tests/mmu_asm_proof.py`, 32 instructions).
   Turning on the MMU writes exactly the proven register values, in the
   required order. Switching tables flushes the core's cached translations.
@@ -360,20 +346,6 @@ did not check.
   core touches lies inside the area the container registered, whatever
   indices it writes. The core keeps its own copies of the indices it owns.
   A completion is never written over one the container has not read.
-* **A VM's devices act only for it** (`src/vdev.rs`). Stage 2 keeps a
-  guest's own loads and stores in its RAM, but the console, disk and
-  network card the core emulates for it read and write guest memory with
-  the core's privileges, at addresses the guest wrote into its rings. Every
-  byte they touch is inside that guest's RAM, through its own window: the
-  one bounds check (`Gmem::at`) is exact, and the two routines that touch
-  the window demand it at every call. A descriptor chain has at most 16
-  buffers and no more than the queue has, each inside the guest's RAM, and
-  indirect descriptors are refused. The rings are read and written only at
-  their own slots. A disk request is whole 4 KiB blocks inside the guest's
-  own disk. An interrupt a guest sends between its vCPUs, or a vCPU it
-  starts with PSCI, is one of its own. Every loop ends, so no ring a guest
-  builds keeps a core in its device. A ring that is wrong stops the device
-  until the guest resets it, never the core.
 
 **Why it matters.** Parsers of attacker-controlled bytes are the most common
 source of remote memory-safety bugs. Here "malformed input is refused, in
@@ -382,11 +354,6 @@ bounds" is proven for every possible frame.
 **Rests on.** That the checksum is the right algorithm is tested (a
 self-test at every boot, and fuzzing against independent parsers), not
 proven.
-For a VM's devices: that the guest's window is open over exactly its RAM,
-on its own units in order, while its device runs (`guest/vm.rs`, `load`
-checks the size against its units), and the unverified device code around
-the verified pieces (the register file, the disk and network glue) going
-through them, which `guest/vm.sh` runs with a Linux guest.
 
 ## 8. Files, disk and secrets stay with their owner
 
@@ -565,8 +532,7 @@ seeded generator). The quality of the bytes is the host's, and trusted.
 ## 12. The core does not crash
 
 **The guarantee.** Once the core has booted, nothing a container does (any
-system call with any arguments, or, for a VM, anything its guest does to
-its emulated devices, interrupt controller and PSCI) and nothing a device
+system call with any arguments) and nothing a device
 does makes the core panic. A panic would stop every tenant at once, so this is the stability
 counterpart of isolation.
 

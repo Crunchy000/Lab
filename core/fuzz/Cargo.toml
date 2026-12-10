@@ -90,13 +90,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "stage2"
-path = "fuzz_targets/stage2.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "threads"
 path = "fuzz_targets/threads.rs"
 test = false
@@ -127,13 +120,6 @@ bench = false
 [[bin]]
 name = "pages"
 path = "fuzz_targets/pages.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "vdev"
-path = "fuzz_targets/vdev.rs"
 test = false
 doc = false
 bench = false
@@ -204,13 +190,6 @@ bench = false
 [[bin]]
 name = "edge"
 path = "fuzz_targets/edge.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "ramlog"
-path = "fuzz_targets/ramlog.rs"
 test = false
 doc = false
 bench = false
@@ -298,8 +277,3 @@ path = "fuzz_targets/firmware.rs"
 test = false
 doc = false
 bench = false
-
-[lints.rust]
-# ../src/mmu.rs and ../src/hw.rs read the Raspberry Pi 5 build's feature
-# (guest/Cargo.toml); this crate never sets it.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pi5"))'] }

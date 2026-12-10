@@ -17,7 +17,8 @@ The goal, decided on 2026-12-09:
 * **SMP stays verified.** And more: everything in the core gets proof
   coverage again, except TCP (smoltcp in `netd`), the drivers' unverified
   glue and the system call glue (`linux.rs`, `sock.rs`, `vfs.rs`).
-* The Raspberry Pi 5 bare-metal build may be dropped where it costs work.
+* The Raspberry Pi 5 bare-metal build and the hypervisor are gone: the core
+  is a KVM or QEMU guest only.
 
 Why: one lock over the network card, the sockets, the files and the
 process records means system-call-heavy work does not scale. On the Pi 5
@@ -37,7 +38,6 @@ container's `netd` scaled, because they run outside the lock.
 | TCP/UDP port table | `BKL` | a verified lock-free table (one atomic owner word per port) |
 | Memory chunk table | `BKL` | changed only by core 0, on request by message |
 | Tenants, envelopes, images | `BKL` | read-only after boot (`verus-multicore`'s `ro_table`) |
-| Per-VM device lock | a lock per VM | the VM's core's (its vCPUs share that core) |
 | Cross-core messages | flags and a wake SGI (stage 2) | one verified inbox per core: many producers (a slot claimed with one atomic add, published by its sequence number, as the disruptor's multi-producer ring), one reader, its own core; plus a wake SGI. SPSC rings (`verus-multicore/src/spsc.rs`) where there is one producer, as between an app and its `netd` |
 
 ## Stages
@@ -61,7 +61,7 @@ The scheduler (`guest/core.rs`) pins every process at boot (`homes`:
 before its first thread starts. A thread a process starts runs on the
 process's core; a core never takes another core's thread, even when idle
 (no work stealing). The tests that wanted a process's threads on several
-cores now check the opposite (`threads.sh`, `pi5/check.sh`).
+cores now check the opposite (`threads.sh`, `images/check.sh`).
 
 Cost: one process no longer uses more than one core. A multi-threaded
 server (tokio's multi-thread runtime) runs, but on one core; to use four
@@ -100,7 +100,7 @@ read once, in order, nothing lost. What crosses cores:
 * a container killed or restarted from another core (`kill`, then the
   target core reaps),
 * progress that may unblock a thread on another core (today `wake_mask`),
-* a vCPU kick, a lambda start for a connection that arrived elsewhere.
+* a lambda start for a connection that arrived elsewhere.
 
 Tenant CPU caps span cores: each core counts its own use against a
 per-core slice of the tenant's budget, settled at each window (no shared
@@ -335,7 +335,7 @@ and without one noisy neighbour (a process spinning on one of the cores).
 
 What is left outside proof today and is not TCP, a driver's glue or the
 system call glue: the table install (`ttbr`), the wipe (`zerophys`), the
-memory syscalls' space checks (`memglue`), the VM window (`vmwindow`), the
+memory syscalls' space checks (`memglue`), the
 UDP checksum (`checksum`, tested only), secondary start and idle wake
 (`smp`). Each gets a proof in Verus or, for assembly, in
 `tests/asm_proof.py`'s style.

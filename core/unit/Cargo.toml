@@ -18,10 +18,6 @@ vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features 
 [lib]
 path = "src/lib.rs"
 
-[features]
-# The Raspberry Pi 5 layout of the sources (`mmu::DEV_PA`, the devices).
-pi5 = []
-
 [workspace]
 
 [lints.rust]
