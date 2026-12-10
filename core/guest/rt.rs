@@ -6,7 +6,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::arch;
 
@@ -137,17 +137,34 @@ mod heap;
 /// The global allocator over `arch::HEAP`.
 ///
 /// Until `partition` is called (only the isolation core calls it, first
-/// thing at boot) the whole heap is one arena. After it, the heap is one
-/// arena per container, one for the core, and the verified reserve
-/// (`src/heap.rs`). Each allocation comes from the arena of whoever the core
-/// is working for on this CPU (`op_begin`); if that arena cannot serve it,
-/// from that container's segment of the reserve, and the container is marked
-/// as having spilled (`op_end` tells the core, which restarts it).
+/// thing at boot) the whole heap is one arena, the pool, and every
+/// allocation takes the heap's lock. After it, the heap is one arena per
+/// container, the core's pool, and the verified reserve (`src/heap.rs`), and
+/// the common paths take no lock:
+///
+/// * **A container's arena belongs to its home core** (`set_home`, from
+///   boot's placement): only that core allocates from it (a container's
+///   calls and its starts run there) and frees into it. A block freed on
+///   another core goes on the arena's list of remote frees (a lock-free
+///   stack: a compare-and-swap to push, a swap to take the whole list), and
+///   its home core takes them back on its next allocation.
+/// * **The core's own allocations** (`as_core`) come from a cache per CPU:
+///   64 KiB chunks taken from the pool under the lock, then carved by that
+///   CPU alone. Which CPU owns each chunk is kept in `CHUNK_OWNER`; a block
+///   freed by another CPU goes on the owner's list of remote frees.
+/// * **Under the lock** only: the pool (boot's allocations, chunks, blocks
+///   of 64 KiB and more for the core), the reserve, and boot's set-up.
 ///
 /// Inside an arena: blocks of 16 B .. 64 KiB are recycled through one free
 /// list per power-of-two class. Anything larger is a whole number of 64 KiB
 /// units: freed ones go on an address-ordered list where neighbours merge,
 /// and a free block at the top gives its space back to the bump pointer.
+///
+/// Trusted, not proven: the ownership discipline above (each arena and
+/// cache reached without the lock only by its owner), the remote-free
+/// stacks' ordering (release on push, acquire on take), and that a block is
+/// big enough for the two words a remote free writes into it (16 B, the
+/// smallest class).
 pub struct Heap {
     lock: SpinLock,
     inner: UnsafeCell<HeapInner>,
@@ -172,18 +189,104 @@ pub const HEAP_SEG: usize = heap::SEG;
 /// Per-CPU context slots (at least the core's `MAX_CORES`).
 const CPUS: usize = 64;
 
+/// What only the lock reaches.
 struct HeapInner {
-    arenas: [Arena; ARENAS],
+    /// The core's pool (before `partition`, the whole heap).
+    pool: Arena,
     reserve: heap::Reserve,
     /// Where the reserve starts (0 until `partition`).
     rbase: usize,
-    /// Which CPU is asking (set by `partition`; until then everything is the core's).
-    who: Option<fn() -> usize>,
-    ctx: [usize; CPUS],
-    spilled: [bool; ARENAS],
-    /// Bytes allocated in each context's current call, and the most any call took.
-    op: [usize; ARENAS],
-    peak: usize,
+}
+
+/// A value on cache lines of its own, so one owner's writes do not evict
+/// another's.
+#[repr(align(128))]
+struct Line<T>(T);
+
+/// An arena (or a CPU's cache) reached without the lock by its owner only,
+/// and its list of blocks freed by others.
+struct Owned {
+    arena: UnsafeCell<Arena>,
+    /// Blocks freed by other CPUs: each holds `[next, size | align log2 << 56]`.
+    remote: AtomicUsize,
+    /// The bump pointer's offset, for others to read (`arena_use`).
+    used: AtomicUsize,
+}
+
+impl Owned {
+    const fn new() -> Owned {
+        Owned { arena: UnsafeCell::new(Arena::new(0, 0)), remote: AtomicUsize::new(0), used: AtomicUsize::new(0) }
+    }
+
+    /// Hand back a block freed by a CPU that does not own it.
+    unsafe fn push_remote(&self, p: usize, l: &Layout) {
+        let tag = l.size() | ((l.align().trailing_zeros() as usize) << 56);
+        *(p as *mut usize).add(1) = tag;
+        let mut head = self.remote.load(Ordering::Relaxed);
+        loop {
+            *(p as *mut usize) = head;
+            match self.remote.compare_exchange_weak(head, p, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(h) => head = h,
+            }
+        }
+    }
+
+    /// The owner takes back every block others freed.
+    unsafe fn take_remote(&self) {
+        if self.remote.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut p = self.remote.swap(0, Ordering::Acquire);
+        let a = &mut *self.arena.get();
+        while p != 0 {
+            let next = *(p as *const usize);
+            let tag = *(p as *const usize).add(1);
+            let size = tag & ((1usize << 56) - 1);
+            let align = 1usize << ((tag >> 56) & 63);
+            if let Ok(l) = Layout::from_size_align(size, align) {
+                a.dealloc(p, l);
+                a.live = a.live.saturating_sub(size);
+            }
+            p = next;
+        }
+    }
+}
+
+/// The containers' arenas.
+static ARENA: [Line<Owned>; CORE] = [const { Line(Owned::new()) }; CORE];
+/// Each CPU's cache of the core's memory.
+static CACHE: [Line<Owned>; CPUS] = [const { Line(Owned::new()) }; CPUS];
+/// Each container's home CPU, owner of its arena (boot's CPU until `set_home`).
+static HOME: [AtomicUsize; CORE] = [const { AtomicUsize::new(0) }; CORE];
+/// Which CPU's cache owns each 64 KiB chunk of the heap (`NO_CPU`: the pool).
+const UNITS: usize = (arch::HEAP.1 - arch::HEAP.0) / LARGE;
+static CHUNK_OWNER: [AtomicU8; UNITS] = [const { AtomicU8::new(NO_CPU) }; UNITS];
+const NO_CPU: u8 = 0xff;
+/// What each CPU allocates for (a container, or `CORE`), set by that CPU.
+static CTX: [AtomicUsize; CPUS] = [const { AtomicUsize::new(CORE) }; CPUS];
+/// Which CPU is asking (0 until `partition`: everything goes to the pool).
+static WHO: AtomicUsize = AtomicUsize::new(0);
+/// Each container's spill into the reserve (`op_end`).
+static SPILLED: [AtomicBool; ARENAS] = [const { AtomicBool::new(false) }; ARENAS];
+/// Bytes allocated in each context's current call, and the most any call took.
+static OP: [AtomicUsize; ARENAS] = [const { AtomicUsize::new(0) }; ARENAS];
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Allocations for a container on a CPU that is not its home (never expected).
+static FOREIGN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many allocations were made for a container away from its home.
+pub fn foreign() -> usize {
+    FOREIGN.load(Ordering::Relaxed)
+}
+
+/// This CPU's number, once the heap is split (`None` before).
+fn cpu() -> Option<usize> {
+    match WHO.load(Ordering::Acquire) {
+        0 => None,
+        // SAFETY: `WHO` holds only a `fn() -> usize` (`partition`).
+        f => Some(unsafe { core::mem::transmute::<usize, fn() -> usize>(f) }() % CPUS),
+    }
 }
 
 /// Large blocks are multiples of this, aligned to it.
@@ -192,8 +295,10 @@ const LARGE: usize = 64 * 1024;
 const MIN_SHIFT: u32 = 4;
 const CLASSES: usize = 13; // 16 B .. 64 KiB
 
-// SAFETY: every access to `inner` holds `lock`.
+// SAFETY: `inner` is reached only under `lock`; each `Owned` arena only by
+// its owner (above).
 unsafe impl Sync for Heap {}
+unsafe impl Sync for Owned {}
 
 /// The size class of `l`, if it has one: `16 << c` is at least its size and
 /// its alignment.
@@ -211,55 +316,167 @@ fn round_up(x: usize, a: usize) -> Option<usize> {
     Some(x.checked_add(a - 1)? & !(a - 1))
 }
 
-unsafe impl GlobalAlloc for Heap {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+/// Count `size` bytes against context `a`'s current call.
+fn count_op(a: usize, size: usize) {
+    if a < CORE {
+        if let Some(o) = OP.get(a) {
+            let n = o.load(Ordering::Relaxed).saturating_add(size);
+            o.store(n, Ordering::Relaxed);
+            PEAK.fetch_max(n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Heap {
+    /// Under the lock: the pool, or the reserve segment of context `a`.
+    unsafe fn alloc_locked(&self, a: usize, l: Layout) -> *mut u8 {
         self.lock.lock();
         let h = &mut *self.inner.get();
-        let a = h.current();
-        let mut p = h.arenas[a].alloc(l);
-        if !p.is_null() {
-            let ar = &mut h.arenas[a];
-            ar.live = ar.live.saturating_add(l.size());
-        }
+        let mut p = if a == CORE {
+            let p = h.pool.alloc(l);
+            if !p.is_null() {
+                h.pool.live = h.pool.live.saturating_add(l.size());
+            }
+            p
+        } else {
+            core::ptr::null_mut()
+        };
         if p.is_null() && h.rbase != 0 && l.align() <= heap::SEG {
             // The verified reserve: this context's own segment.
             if let Some(off) = h.reserve.alloc(a, l.size().max(1), l.align()) {
                 p = heap::seg_addr(h.rbase, a, off, l.size().max(1)) as *mut u8;
-                h.spilled[a] = true;
+                if let Some(s) = SPILLED.get(a) {
+                    s.store(true, Ordering::Relaxed);
+                }
             }
-        }
-        if !p.is_null() && a < CORE {
-            h.op[a] = h.op[a].saturating_add(l.size());
-            h.peak = h.peak.max(h.op[a]);
         }
         self.lock.unlock();
         p
     }
 
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+    /// A new 64 KiB chunk for CPU `c`'s cache, from the pool.
+    unsafe fn new_chunk(&self, c: usize) -> Option<(usize, usize)> {
         self.lock.lock();
         let h = &mut *self.inner.get();
-        let a = p as usize;
-        match (h.rbase != 0).then(|| heap::seg_of(h.rbase, a)).flatten() {
-            Some(s) => h.reserve.free(s),
-            None => {
-                if let Some(ar) = h.arenas.iter_mut().find(|ar| ar.lo <= a && a < ar.hi) {
-                    ar.dealloc(a, l);
-                    ar.live = ar.live.saturating_sub(l.size());
-                }
+        let p = Layout::from_size_align(LARGE, LARGE).ok().map_or(core::ptr::null_mut(), |l| h.pool.alloc(l)) as usize;
+        self.lock.unlock();
+        if p == 0 {
+            return None;
+        }
+        let u = p.checked_sub(arch::HEAP.0)? / LARGE;
+        CHUNK_OWNER.get(u)?.store(c as u8, Ordering::Release);
+        Some((p, p.checked_add(LARGE)?))
+    }
+
+    /// CPU `c` allocates for the core from its cache.
+    unsafe fn alloc_cached(&self, c: usize, l: Layout) -> *mut u8 {
+        let Some(own) = CACHE.get(c) else { return self.alloc_locked(CORE, l) };
+        let own = &own.0;
+        own.take_remote();
+        let a = &mut *own.arena.get();
+        let mut p = a.alloc(l);
+        if p.is_null() {
+            // The chunk is used up: a new one (the rest of the old one is
+            // left; its freed blocks still come back through the classes).
+            if let Some((lo, hi)) = self.new_chunk(c) {
+                a.lo = lo;
+                a.hi = hi;
+                a.next = lo;
+                p = a.alloc(l);
             }
         }
-        self.lock.unlock();
+        if p.is_null() {
+            return self.alloc_locked(CORE, l);
+        }
+        a.live = a.live.saturating_add(l.size());
+        p
     }
 }
 
-impl HeapInner {
-    /// Whose arena this CPU allocates from.
-    fn current(&self) -> usize {
-        match self.who {
-            Some(f) => self.ctx.get(f() % CPUS).copied().unwrap_or(CORE).min(CORE),
-            None => CORE,
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let Some(c) = cpu() else { return self.alloc_locked(CORE, l) };
+        let a = CTX.get(c).map_or(CORE, |x| x.load(Ordering::Relaxed)).min(CORE);
+        if a == CORE {
+            // The core's own: small blocks from this CPU's cache, the rest
+            // from the pool.
+            return if class(&l).is_some() { self.alloc_cached(c, l) } else { self.alloc_locked(CORE, l) };
         }
+        let (Some(own), Some(home)) = (ARENA.get(a), HOME.get(a)) else { return self.alloc_locked(CORE, l) };
+        if home.load(Ordering::Acquire) != c {
+            // Not its home: never touch the arena from here. Counted as a
+            // spill, so the container is restarted (it should never happen:
+            // a container's calls and starts run on its home).
+            FOREIGN.fetch_add(1, Ordering::Relaxed);
+            return self.alloc_locked(a, l);
+        }
+        let own = &own.0;
+        own.take_remote();
+        let ar = &mut *own.arena.get();
+        let mut p = ar.alloc(l);
+        if p.is_null() {
+            p = self.alloc_locked(a, l);
+        } else {
+            ar.live = ar.live.saturating_add(l.size());
+            own.used.store(ar.next.saturating_sub(ar.lo), Ordering::Relaxed);
+        }
+        if !p.is_null() {
+            count_op(a, l.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let x = p as usize;
+        let me = cpu();
+        // The reserve: under the lock.
+        let rbase = if me.is_some() { (*self.inner.get()).rbase } else { 0 };
+        if rbase != 0 {
+            if let Some(s) = heap::seg_of(rbase, x) {
+                self.lock.lock();
+                (*self.inner.get()).reserve.free(s);
+                self.lock.unlock();
+                return;
+            }
+        }
+        if let Some(c) = me {
+            // A container's arena: its home frees it, others hand it back.
+            for (k, own) in ARENA.iter().enumerate() {
+                let (lo, hi) = (LO.get(k).map_or(0, |v| v.load(Ordering::Relaxed)), HI.get(k).map_or(0, |v| v.load(Ordering::Relaxed)));
+                if lo <= x && x < hi {
+                    if HOME.get(k).map_or(0, |h| h.load(Ordering::Acquire)) == c {
+                        let ar = &mut *own.0.arena.get();
+                        ar.dealloc(x, l);
+                        ar.live = ar.live.saturating_sub(l.size());
+                    } else {
+                        own.0.push_remote(x, &l);
+                    }
+                    return;
+                }
+            }
+            // A CPU's chunk: its owner frees it, others hand it back.
+            if class(&l).is_some() {
+                let owner = x.checked_sub(arch::HEAP.0).and_then(|o| CHUNK_OWNER.get(o / LARGE)).map_or(NO_CPU, |o| o.load(Ordering::Acquire));
+                if let Some(own) = (owner != NO_CPU).then(|| CACHE.get(owner as usize)).flatten() {
+                    if owner as usize == c {
+                        let ar = &mut *own.0.arena.get();
+                        ar.dealloc(x, l);
+                        ar.live = ar.live.saturating_sub(l.size());
+                    } else {
+                        own.0.push_remote(x, &l);
+                    }
+                    return;
+                }
+            }
+        }
+        // The pool.
+        self.lock.lock();
+        let h = &mut *self.inner.get();
+        if h.pool.lo <= x && x < h.pool.hi {
+            h.pool.dealloc(x, l);
+            h.pool.live = h.pool.live.saturating_sub(l.size());
+        }
+        self.lock.unlock();
     }
 }
 
@@ -385,22 +602,13 @@ impl Arena {
 #[global_allocator]
 static HEAP: Heap = Heap {
     lock: SpinLock::new(),
-    inner: UnsafeCell::new(HeapInner {
-        arenas: {
-            // The containers' arenas are empty until `partition`; the core's is the whole heap.
-            let mut a = [const { Arena::new(0, 0) }; ARENAS];
-            a[CORE] = Arena::new(arch::HEAP.0, arch::HEAP.1);
-            a
-        },
-        reserve: heap::Reserve::new(),
-        rbase: 0,
-        who: None,
-        ctx: [CORE; CPUS],
-        spilled: [false; ARENAS],
-        op: [0; ARENAS],
-        peak: 0,
-    }),
+    inner: UnsafeCell::new(HeapInner { pool: Arena::new(arch::HEAP.0, arch::HEAP.1), reserve: heap::Reserve::new(), rbase: 0 }),
 };
+
+/// The containers' arenas' bounds, for any CPU to find a block's arena
+/// (set at boot, before the other CPUs allocate).
+static LO: [AtomicUsize; CORE] = [const { AtomicUsize::new(0) }; CORE];
+static HI: [AtomicUsize; CORE] = [const { AtomicUsize::new(0) }; CORE];
 
 fn with_heap<R>(f: impl FnOnce(&mut HeapInner) -> R) -> R {
     HEAP.lock.lock();
@@ -410,13 +618,21 @@ fn with_heap<R>(f: impl FnOnce(&mut HeapInner) -> R) -> R {
     r
 }
 
+/// Container `a`'s arena, reached by its owner only (or at boot).
+///
+/// # Safety
+/// Only on `a`'s home CPU, or at boot before other CPUs allocate.
+unsafe fn arena_mut(a: usize) -> Option<&'static mut Arena> {
+    ARENA.get(a).map(|o| &mut *o.0.arena.get())
+}
+
 /// Split the heap (isolation core only, at boot): the core keeps what it has
 /// used plus `core_bytes`, then the reserve, then the rest in equal arenas,
 /// one per container that is running (`n`; the others get none). `who` says
 /// which CPU is running. False (nothing changed) if it does not fit.
 pub fn partition(core_bytes: usize, n: usize, who: fn() -> usize) -> bool {
-    with_heap(|h| {
-        let c = &h.arenas[CORE];
+    let ok = with_heap(|h| {
+        let c = &h.pool;
         let Some(core_end) = round_up(c.next, LARGE).and_then(|e| e.checked_add(core_bytes)) else { return false };
         let Some(rend) = (heap::SEGS * heap::SEG).checked_add(core_end) else { return false };
         let Some(first) = round_up(rend, LARGE) else { return false };
@@ -428,61 +644,76 @@ pub fn partition(core_bytes: usize, n: usize, who: fn() -> usize) -> bool {
         if each == 0 {
             return false;
         }
-        h.arenas[CORE].hi = core_end;
+        h.pool.hi = core_end;
         for k in 0..CORE {
             let lo = first + k.min(n) * each;
-            h.arenas[k] = Arena::new(lo, if k < n { lo + each } else { lo });
+            let hi = if k < n { lo + each } else { lo };
+            // SAFETY: boot: no other CPU allocates yet (`WHO` is not set).
+            if let Some(a) = unsafe { arena_mut(k) } {
+                *a = Arena::new(lo, hi);
+            }
+            if let (Some(l), Some(x)) = (LO.get(k), HI.get(k)) {
+                l.store(lo, Ordering::Relaxed);
+                x.store(hi, Ordering::Relaxed);
+            }
         }
         h.rbase = core_end;
-        h.who = Some(who);
         true
-    })
+    });
+    if ok {
+        // Published last: a CPU that sees `WHO` sees the arenas above.
+        WHO.store(who as usize, Ordering::Release);
+    }
+    ok
+}
+
+/// Container `a`'s home CPU, owner of its arena from now on (boot, after
+/// placing the processes and before the other CPUs run them).
+pub fn set_home(a: usize, cpu: usize) {
+    if let Some(h) = HOME.get(a) {
+        h.store(cpu % CPUS, Ordering::Release);
+    }
 }
 
 /// Shrink container `a`'s arena to at most `bytes` (its command line's
 /// `heap=`, in KiB): the rest of its share goes unused. False if it has
-/// already used more.
+/// already used more. Boot only.
 pub fn limit(a: usize, bytes: usize) -> bool {
-    with_heap(|h| {
-        let Some(ar) = h.arenas.get_mut(a) else { return false };
-        let Some(hi) = round_up(bytes, LARGE).and_then(|b| ar.lo.checked_add(b)) else { return false };
-        if a >= CORE || hi < ar.next || hi > ar.hi {
-            return false;
-        }
-        ar.hi = hi;
-        true
-    })
+    if a >= CORE {
+        return false;
+    }
+    // SAFETY: boot, on the boot CPU, before the other CPUs allocate.
+    let Some(ar) = (unsafe { arena_mut(a) }) else { return false };
+    let Some(hi) = round_up(bytes, LARGE).and_then(|b| ar.lo.checked_add(b)) else { return false };
+    if hi < ar.next || hi > ar.hi {
+        return false;
+    }
+    ar.hi = hi;
+    if let Some(x) = HI.get(a) {
+        x.store(hi, Ordering::Relaxed);
+    }
+    true
 }
 
 /// Start a call on behalf of context `a` (a container, or `CORE`): this
 /// CPU's allocations go to its arena until `op_end`. Returns the previous
-/// context, for `op_end`.
+/// context, for `op_end`. Each CPU writes only its own slot.
 pub fn op_begin(a: usize) -> usize {
-    with_heap(|h| {
-        let a = a.min(CORE);
-        let cpu = h.who.map_or(0, |f| f() % CPUS);
-        let prev = h.ctx.get(cpu).copied().unwrap_or(CORE);
-        if let Some(x) = h.ctx.get_mut(cpu) {
-            *x = a;
-        }
-        if let Some(o) = h.op.get_mut(a) {
-            *o = 0;
-        }
-        prev
-    })
+    let a = a.min(CORE);
+    let c = cpu().unwrap_or(0);
+    let prev = CTX.get(c).map_or(CORE, |x| x.swap(a, Ordering::Relaxed));
+    if let Some(o) = OP.get(a) {
+        o.store(0, Ordering::Relaxed);
+    }
+    prev
 }
 
 /// End the call: back to context `prev`. True if the call's context took
 /// memory from the reserve (its arena ran out): the core then restarts it.
 pub fn op_end(prev: usize) -> bool {
-    with_heap(|h| {
-        let cpu = h.who.map_or(0, |f| f() % CPUS);
-        let a = h.ctx.get(cpu).copied().unwrap_or(CORE);
-        if let Some(x) = h.ctx.get_mut(cpu) {
-            *x = prev.min(CORE);
-        }
-        h.spilled.get(a).copied().unwrap_or(false)
-    })
+    let c = cpu().unwrap_or(0);
+    let a = CTX.get(c).map_or(CORE, |x| x.swap(prev.min(CORE), Ordering::Relaxed));
+    SPILLED.get(a).is_some_and(|s| s.load(Ordering::Relaxed))
 }
 
 /// Container `a`'s segment of the reserve is empty again: it may start
@@ -492,8 +723,8 @@ pub fn reserve_clear(a: usize) -> bool {
         if a >= ARENAS || !h.reserve.is_empty(a) {
             return false;
         }
-        if let Some(s) = h.spilled.get_mut(a) {
-            *s = false;
+        if let Some(s) = SPILLED.get(a) {
+            s.store(false, Ordering::Relaxed);
         }
         true
     })
@@ -517,37 +748,47 @@ pub fn as_core<R>(f: impl FnOnce() -> R) -> R {
 /// the size classes the last runs happened to use (blocks are recycled only
 /// within their class), and after enough restarts a start can find no block
 /// of the class it needs although the arena is empty. False (nothing
-/// changed) if anything of the arena is still live.
+/// changed) if anything of the arena is still live, or this is not its home.
 pub fn arena_reset_if_idle(a: usize) -> bool {
-    with_heap(|h| match h.arenas.get_mut(a) {
-        Some(ar) if a < CORE && ar.live == 0 => {
-            *ar = Arena::new(ar.lo, ar.hi);
-            true
+    let (Some(own), Some(home)) = (ARENA.get(a), HOME.get(a)) else { return false };
+    if a >= CORE || cpu().is_some_and(|c| c != home.load(Ordering::Acquire)) {
+        return false;
+    }
+    // SAFETY: on its home CPU (checked), its owner.
+    unsafe {
+        own.0.take_remote();
+        let ar = &mut *own.0.arena.get();
+        if ar.live != 0 {
+            return false;
         }
-        _ => false,
-    })
+        *ar = Arena::new(ar.lo, ar.hi);
+    }
+    own.0.used.store(0, Ordering::Relaxed);
+    true
 }
 
 /// Bytes allocated so far in context `a`'s current call.
 pub fn op_bytes(a: usize) -> usize {
-    with_heap(|h| h.op.get(a).copied().unwrap_or(0))
+    OP.get(a).map_or(0, |o| o.load(Ordering::Relaxed))
 }
 
 /// The most any single call of a container has allocated so far, in bytes
 /// (counting every allocation, not net of frees).
 pub fn op_peak() -> usize {
-    with_heap(|h| h.peak)
+    PEAK.load(Ordering::Relaxed)
 }
 
-/// Bytes in use (bump) and size of each arena.
+/// Bytes in use (bump) and size of each arena (the core's: its pool).
 pub fn arena_use() -> [(usize, usize); ARENAS] {
-    with_heap(|h| {
-        let mut r = [(0, 0); ARENAS];
-        for (x, a) in r.iter_mut().zip(h.arenas.iter()) {
-            *x = (a.next.saturating_sub(a.lo), a.hi.saturating_sub(a.lo));
-        }
-        r
-    })
+    let mut r = [(0, 0); ARENAS];
+    for (k, x) in r.iter_mut().enumerate().take(CORE) {
+        let size = HI.get(k).map_or(0, |v| v.load(Ordering::Relaxed)).saturating_sub(LO.get(k).map_or(0, |v| v.load(Ordering::Relaxed)));
+        *x = (ARENA.get(k).map_or(0, |o| o.0.used.load(Ordering::Relaxed)), size);
+    }
+    if let Some(x) = r.get_mut(CORE) {
+        *x = with_heap(|h| (h.pool.next.saturating_sub(h.pool.lo), h.pool.hi.saturating_sub(h.pool.lo)));
+    }
+    r
 }
 
 // ------------------------------------------------------------ console -----

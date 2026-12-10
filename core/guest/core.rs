@@ -2184,10 +2184,11 @@ static NETD_SENT: AtomicU64 = AtomicU64::new(0);
 
 fn lockstats_print(ncores: usize) {
     println!(
-        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}",
+        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}; heap blocks for a container away from its home: {}",
         NETD_TAKEN.swap(0, Ordering::Relaxed),
         NETD_SENT.swap(0, Ordering::Relaxed),
-        netstack::INBOX_DROPS.swap(0, Ordering::Relaxed)
+        netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
+        rt::foreign()
     );
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
@@ -4047,6 +4048,11 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let home = homes(&core, ncores);
+    // Each container's heap arena belongs to its home core from now on: only
+    // that core allocates from it with no lock (`rt::set_home`).
+    for (k, &h) in home.iter().enumerate() {
+        rt::set_home(k, h as usize);
+    }
     let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd));
     core.net_home = first_netd.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     if ncores > 1 && core.net.is_some() {
