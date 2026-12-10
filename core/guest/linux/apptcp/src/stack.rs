@@ -345,7 +345,11 @@ impl Stack {
     fn take_in(&mut self) -> bool {
         let mut used = 0usize;
         let mut any = false;
-        let mut batch_syns: HashSet<([u8; 4], u16, u16)> = HashSet::new();
+        // A plain list, not a `HashSet`: a set's `RandomState` costs each new
+        // thread a `getrandom`, which waits for the core's entropy device
+        // under its lock (a lambda's thread per connection paid it on every
+        // request). A batch holds a few SYNs at most.
+        let mut batch_syns: Vec<([u8; 4], u16, u16)> = Vec::new();
         loop {
             if RXBUF - used < 16 * 1024 {
                 break;
@@ -382,12 +386,13 @@ impl Stack {
     /// backlog is full, or when it repeats one under way (its socket sends
     /// its SYN-ACK again by itself; given to smoltcp, it could take a second
     /// listening socket and make a second connection).
-    fn syn_waits(&mut self, off: usize, len: usize, batch: &mut HashSet<([u8; 4], u16, u16)>) -> bool {
+    fn syn_waits(&mut self, off: usize, len: usize, batch: &mut Vec<([u8; 4], u16, u16)>) -> bool {
         let Some((ip, sport, port)) = syn_of(&self.dev.rxbuf[off..off + len]) else { return false };
         let Some(&id) = self.listen.get(&port) else { return false };
-        if !batch.insert((ip, sport, port)) {
+        if batch.contains(&(ip, sport, port)) {
             return true;
         }
+        batch.push((ip, sport, port));
         let Some(Obj { sock: Sock::Listener { pool, backlog, .. }, .. }) = self.objs.get_mut(&id) else { return false };
         let backlog = *backlog;
         // Connections reset before they were accepted leave closed sockets.

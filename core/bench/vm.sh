@@ -69,7 +69,7 @@ core)
     web | webs | webown) # each web server running its own TCP, as in containers.sh
       for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 tcp=own ${conns}web $((8080 + i))"); done ;;
     lambda) # copies of one lambda task, sharing its port (a port group)
-      for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 lambda"); done ;;
+      for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 ${conns}lambda"); done ;;
     udp)
       ports=$(seq -s, 9000 $((9000 + n - 1)))
       for ((i = 0; i < n; i++)); do procs+=("udp|net=$ports udp $((9000 + i))"); done ;;
