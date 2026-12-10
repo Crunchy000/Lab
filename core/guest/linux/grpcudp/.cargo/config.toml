@@ -1,0 +1,18 @@
+[build]
+# The parent directory builds the core (aarch64-unknown-none): build for this
+# machine instead unless --target says otherwise.
+target = "host-tuple"
+
+# `cargo test` and `cargo build` build for this machine;
+# `--target aarch64-unknown-linux-musl` builds programs the core runs.
+[target.aarch64-unknown-linux-musl]
+# Static, non-PIE, loaded at the bottom of the app region (src/mmu.rs).
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "relocation-model=static",
+             "-C", "target-feature=+crt-static", "-C", "link-self-contained=yes",
+             "-C", "link-arg=--image-base=0x48000000"]
+
+[env]
+# ring (rustls's crypto) has some C and assembly: build it with clang.
+CC_aarch64_unknown_linux_musl = "clang"
+CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-linux-musl"

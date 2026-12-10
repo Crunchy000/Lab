@@ -265,6 +265,30 @@ jobs:
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
         run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
 
+  grpcudp:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # gRPC over UDP for apps (guest/linux/grpcudp): tonic over HTTP/3 over
+    # QUIC (quinn), linked into the app. On Linux: every kind of call,
+    # deadlines, status codes, a 32 MiB message, 500 calls at once, pinned
+    # and client certificates, 10% packet loss each way, a server restart,
+    # a program on a poll loop. On the core: the host and an app in the VM
+    # call each other's servers; the VM's server also serves HTTP on its
+    # own TCP.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: On Linux - every kind of call, deadlines, errors, large messages, certificates, packet loss, a restart
+        run: cd guest/linux/grpcudp && cargo test --release -q
+      - name: On the core (aarch64) - the host and an app call each other over UDP; HTTP on the app's own TCP beside it
+        run: guest/grpcudp.sh
+
   contain:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

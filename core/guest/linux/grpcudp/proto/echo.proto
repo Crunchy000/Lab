@@ -1,0 +1,34 @@
+// The service the tests and the example use: every kind of gRPC call.
+syntax = "proto3";
+package grpcudp.echo;
+
+service Echo {
+  // One request, one reply: the payload back.
+  rpc Unary(EchoRequest) returns (EchoReply);
+  // `count` replies of `size` bytes each.
+  rpc ServerStream(StreamRequest) returns (stream EchoReply);
+  // Many requests, one reply: all their payloads, joined.
+  rpc ClientStream(stream EchoRequest) returns (EchoReply);
+  // Each request answered as it arrives.
+  rpc Bidi(stream EchoRequest) returns (stream EchoReply);
+}
+
+message EchoRequest {
+  bytes payload = 1;
+  // Answer after this many milliseconds.
+  uint32 delay_ms = 2;
+  // Fail with this gRPC status code (0: succeed).
+  uint32 fail_code = 3;
+}
+
+message EchoReply {
+  bytes payload = 1;
+  uint64 seq = 2;
+  // The caller's address as the server saw it.
+  string peer = 3;
+}
+
+message StreamRequest {
+  uint32 count = 1;
+  uint32 size = 2;
+}
