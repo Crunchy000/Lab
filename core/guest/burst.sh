@@ -1,33 +1,27 @@
 #!/usr/bin/env bash
-# A burst of connections larger than the listener's backlog. One tokio +
-# hyper server with conns=400 (a backlog of 128 listening sockets) and its
-# own netd, on a network that is a UDP socket to this script (QEMU's dgram
-# netdev, no host TCP stack in between): 300 SYNs from 300 ports are sent
-# at once, as many clients arriving together would, and each client sends
-# its SYN again after a second without an answer, as a client's TCP does.
+# A burst of connections. One tokio + hyper server running its own TCP
+# (tcp=own, 128 MiB), on a network that is a UDP socket to this script
+# (QEMU's dgram netdev, no host TCP stack in between): 300 SYNs from 300
+# ports are sent at once, as many clients arriving together would, and each
+# client sends its SYN again after a second without an answer, as a
+# client's TCP does.
 #
-# Every one must be answered in full with 200, and none refused. The 128
-# listening sockets take the first 128; the others must wait for the next
-# try, as a full accept queue makes them wait on Linux. Until December 2026
-# netd answered them with a reset (no listening socket free), which a
-# client takes as the connection refused: 172 of these 300 were refused.
-# (conns.sh opens 300 through QEMU's user network, which spaces them out:
-# it saw this only on GitHub's runners, never locally.)
-#
-# On four cores (QEMU_SMP=4) more than 256 messages wait for netd at once.
-# Until December 2026 netd lost one each time that happened; here it cost
-# one or two answers in every run their header (the body came alone).
+# Every one must be answered in full with 200, and none refused. The app's
+# own TCP takes each SYN while its listen backlog has room; the others must
+# wait for the next try, as a full accept queue makes them wait on Linux.
+# (Until December 2026 netd answered them with a reset, which a client
+# takes as the connection refused; conns.sh opens 300 through QEMU's user
+# network, which spaces them out.) On four cores (QEMU_SMP=4) the frames
+# for the app arrive faster than it takes them: a full ring drops them, and
+# TCP sends them again.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/web && cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=8080 conns=400 web 8080\0' > "$tmp/cmd0"
-printf 'netd for=0\0' > "$tmp/cmd1"
+printf 'net=8080 mem=128 tcp=own web 8080\0' > "$tmp/cmd0"
 # The VM's end and ours of the dgram network.
 vm="$(./port.sh udp)"
 us="$(./port.sh udp)"
@@ -36,10 +30,8 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -netdev "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$vm,remote.type=inet,remote.host=127.0.0.1,remote.port=$us" \

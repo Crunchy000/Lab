@@ -116,7 +116,7 @@ if "sizes" in raw:
     s = raw["sizes"]
     mb = lambda b: f"{b / 1e6:.1f} MB"
     out.append("### What boots\n")
-    out.append(f"- Core: kernel {mb(s['core_kernel'])}, plus the app ({mb(s['web'])}) and its netd ({mb(s['netd'])}).")
+    out.append(f"- Core: kernel {mb(s['core_kernel'])}, plus the app ({mb(s['web'])}), which runs its own TCP.")
     out.append(f"- Linux + Docker: kernel {mb(s['linux_kernel'])}, initramfs {mb(s['linux_initramfs'])}, "
                f"root filesystem {mb(s['linux_rootfs_used'])} used (Alpine 3.20, Docker, containerd, runc, kernel modules), "
                f"plus the same app as a {mb(s['web'])} image.\n")
@@ -124,7 +124,7 @@ if "scaling" in raw:
     out.append("### Scaling on 1, 2 and 4 cores\n")
     out.append("HTTP at 16 connections per server instance. One instance: one tokio server (current-thread "
                "runtime, as written). Two instances: two servers on two ports, each with 16 connections, "
-               "requests/s summed (on the core each has its own netd). CPU: the same work on N threads, "
+               "requests/s summed (on the core each runs its own TCP). CPU: the same work on N threads, "
                "speedup over one thread.\n")
     out.append("| Cores | " + " | ".join(f"{NAMES[t]}: 1 server" for t in T) + " | " +
                " | ".join(f"{NAMES[t]}: 2 servers" for t in T) + " | " +

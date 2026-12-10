@@ -1504,18 +1504,17 @@ fn out_list(w: &str) -> Vec<u64> {
         .collect()
 }
 
-fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option<usize>) {
+fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
     let mut words: Vec<String> = Vec::new();
     let mut ports = None;
     let mut outs = None;
-    let mut conns = None;
     if let Some(text) = cmd_text(k) {
         let mut first = true;
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
-                _ if w.starts_with("conns=") => conns = w.strip_prefix("conns=").and_then(|v| v.parse().ok()),
+                _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
                 _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
@@ -1525,7 +1524,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>, Option
     if words.is_empty() {
         words.push(String::from("app"));
     }
-    (words, ports, outs, conns)
+    (words, ports, outs)
 }
 
 /// Load process `k` (its address space must be the active one, with its
@@ -1591,11 +1590,13 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // above has pushed them out to where instruction fetches look);
     // QEMU's own emulation has no caches and needs neither step.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
-    let (args, mut ports, outs, conns) = cmdline(k);
+    let (args, mut ports, outs) = cmdline(k);
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
     }
-    let mut proc = linux::Proc::new(held, im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, args, ports, outs, conns, k as u8, tenant_of(k), disk_cap(k));
+    // A lambda's copies run their own TCP on their group's port.
+    let own_tcp = cmd_word(k, "tcp=").as_deref() == Some("own") || args.iter().any(|a| a.starts_with("lambda="));
+    let mut proc = linux::Proc::new(held, im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, own_tcp, args, ports, outs, k as u8, tenant_of(k), disk_cap(k));
     for path in cmd_words(k, "env=") {
         // The names only, never the values: they may be secrets.
         match proc.load_env(&path) {
@@ -1887,7 +1888,7 @@ const TINFO0: Tinfo = Tinfo {
 /// when nothing seems to have changed (a safety net for a missed event).
 /// Every event that can unblock a call counts as progress (a call that
 /// returns, anything the network poll takes in), and a call with a
-/// deadline of its own gives it (`wait_deadline`, `netd_deadline`), so this
+/// deadline of its own gives it (`wait_deadline`), so this
 /// is only ever the wait for an event that was missed. At 10 ms it woke an
 /// idle machine a hundred times a second per waiting process.
 const RECHECK_US: u64 = 100_000;
@@ -1918,18 +1919,12 @@ fn tid(i: usize) -> u64 {
 struct Process {
     /// Its staged image, checked at boot.
     image: Image,
-    /// A TCP server (`netd` as its first argument): fixed for the slot,
-    /// since its command line is.
-    is_netd: bool,
-    /// It runs its own TCP (`tcp=own` on its command line): it is its own
-    /// TCP server, serving only itself (`netd_start` with itself), and no
-    /// `netd` serves it.
+    /// It runs its own TCP (`tcp=own` on its command line, or a lambda):
+    /// the frames for its ports come to it (`netstack::own_take`).
     own_tcp: bool,
-    /// The processes it serves, if it is a TCP server (`netd_serves`).
-    serves: Vec<u8>,
     /// The ports its record allows it (`linux::Proc::allowed_ports`), kept
-    /// here for other cores (a lambda pool's leader listens for the whole
-    /// pool): the record itself is its own core's (`PROCS`).
+    /// here for other cores (a lambda pool's group port is held with its
+    /// leader's): the record itself is its own core's (`PROCS`).
     ports: Option<Vec<u16>>,
     restarts: u64,
     last_fault: String,
@@ -1941,14 +1936,13 @@ struct Process {
     /// Ending (restart or exit), waiting for its threads on other cores to
     /// come off them before its memory is wiped or released.
     ending: Option<End>,
-    /// A lambda task (`lambda=PORT`): the core listens on its port, starts it
-    /// for one connection (descriptor 3), and wipes and reloads it when it
-    /// exits. `held` is its loaded first thread, waiting for a connection.
+    /// A copy of a lambda task (`lambda=PORT`): it shares the port with the
+    /// other copies of its task and tenant (a port group, verified
+    /// `netown::Groups`), keeps its memory between requests, and is wiped
+    /// only when it restarts.
     lambda: Option<u16>,
-    held: Option<Ctx>,
     /// Its tenant (`tenant=T`; its own number if not given).
     tenant: u8,
-    served: u64,
     done: bool,
     /// Ended after using up its heap share, and waiting for the blocks it
     /// took from its reserve segment to be freed before it restarts.
@@ -2002,8 +1996,8 @@ struct Core {
     /// The idle core that has asked the network card for an interrupt and
     /// sleeps until it comes, if any: one at a time (`sleep`).
     watcher: Option<usize>,
-    /// The network card's home core: the home of the first TCP server
-    /// (netd), whose frames it takes in, or core 0. Only it looks at the
+    /// The network card's home core: the home of the first app that runs
+    /// its own TCP, whose frames it takes in, or core 0. Only it looks at the
     /// card when it has nothing to run (`idle`) and is woken by the card
     /// when it sleeps (`sleep`); a busy core's calls look at the card on
     /// their way in, wherever they run.
@@ -2181,7 +2175,7 @@ static LOCK_CORE: [percore::Padded<[AtomicU64; 3]>; arch::MAX_CORES] =
 static LOCK_CALL: [[AtomicU64; 2]; 512] = [const { [const { AtomicU64::new(0) }; 2] }; 512];
 
 /// A system call's row: Linux numbers below 400 as they are, the core's own
-/// (`0x1000..`: netd's, `0x1100..`: the rings) from 400 and 500.
+/// (`0x1000..`: an app's own TCP, `0x1100..`: the rings) from 400 and 500.
 fn call_slot(nr: u64) -> usize {
     match nr {
         0..=399 => nr as usize,
@@ -2211,17 +2205,15 @@ fn lockstats_held(since: u64) {
     }
 }
 
-/// Core 0, now and then: print the counts since the last print, and start again.
-/// `netd` messages taken without the lock since the last print.
-static NETD_TAKEN: AtomicU64 = AtomicU64::new(0);
-/// `netd` frames sent without the lock since the last print.
-static NETD_SENT: AtomicU64 = AtomicU64::new(0);
+/// Frame batches an app that runs its own TCP took without the lock since
+/// the last print.
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// Core 0, now and then: print the counts since the last print, and start again.
 fn lockstats_print(ncores: usize) {
     println!(
-        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}; heap blocks for a container away from its home: {}",
-        NETD_TAKEN.swap(0, Ordering::Relaxed),
-        NETD_SENT.swap(0, Ordering::Relaxed),
+        "lockstats: own-TCP frame batches taken without BKL: {}; frames dropped, inbox full: {}; heap blocks for a container away from its home: {}",
+        OWN_TAKEN.swap(0, Ordering::Relaxed),
         netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
         rt::foreign()
     );
@@ -2280,8 +2272,7 @@ static LOCAL: percore::PerCore<Sched> = percore::PerCore::new();
 
 /// What every core reads and none changes after boot: each process's
 /// tenant, its name in the log and its core (`homes`: every thread of the
-/// process runs there and nowhere else, so a TCP server and its netd share
-/// one), and the tenants' CPU caps (their counts are atomics).
+/// process runs there and nowhere else), and the tenants' CPU caps (their counts are atomics).
 struct Fixed {
     tenant: Vec<u8>,
     tags: Vec<String>,
@@ -2693,10 +2684,7 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
 impl Core {
     /// "app" with one process, "app[k]" with several.
     fn tag(&self, k: usize) -> String {
-        if self.procs.get(k).is_some_and(|p| p.is_netd) {
-            return String::from("netd");
-        }
-        let mut apps = self.procs.iter().filter(|p| !p.is_netd);
+        let mut apps = self.procs.iter();
         if apps.next().is_some() && apps.next().is_none() { String::from("app") } else { format!("app[{k}]") }
     }
 
@@ -2782,7 +2770,6 @@ impl Core {
     fn finish(&mut self, k: usize, end: End) {
         match end {
             End::Restart(why) => self.restart(k, why),
-            End::Exit(0) if self.procs.get(k).is_some_and(|p| p.lambda.is_some()) => self.recycle(k),
             End::Exit(0) => {
                 let tag = self.tag(k);
                 self.chunks.release_owner(k as u8);
@@ -2790,7 +2777,7 @@ impl Core {
                 p.done = true;
                 let r = p.restarts;
                 teardown(&mut self.net, k);
-                if self.procs.iter().all(|p| p.done || p.is_netd) {
+                if self.procs.iter().all(|p| p.done) {
                     let (i, o) = card::with(|d| (d.stats.rx_frames, d.stats.tx_frames)).unwrap_or((0, 0));
                     println!(
                         "core: heap: the most one call allocated was {} KiB (reserve segment {} KiB)",
@@ -2942,64 +2929,6 @@ impl Core {
         }
     }
 
-    /// A lambda task served its connection and exited: everything of that
-    /// run goes (files, sockets, memory, wiped through the verified chunk
-    /// table), and a fresh copy is loaded to wait for the next connection.
-    fn recycle(&mut self, k: usize) {
-        let Some(p) = self.procs.get_mut(k) else { return };
-        p.served = p.served.saturating_add(1);
-        teardown(&mut self.net, k);
-        p.ports = set_proc(k, linux::Proc::stopped(k as u8));
-        new_run(k);
-        self.chunks.release_owner(k as u8);
-        self.reload(k);
-    }
-
-    /// The process that listens for lambda copy `k`'s pool: the first
-    /// process of the same tenant that is a lambda on the same port.
-    fn pool_leader(&self, k: usize) -> Option<usize> {
-        let p = self.procs.get(k)?;
-        let (port, t) = (p.lambda?, p.tenant);
-        self.procs.iter().position(|q| q.lambda == Some(port) && q.tenant == t)
-    }
-
-    /// Start every lambda copy that is waiting, with a connection from its
-    /// pool's port if one has arrived. A pool is the lambda processes of one
-    /// tenant on one port; its first process holds the port and the core's
-    /// listening sockets, and each connection passes to an idle copy
-    /// (verified: only within the tenant).
-    fn start_lambdas(&mut self) {
-        for k in (0..self.procs.len()).filter(|&k| is_mine(k)) {
-            let Some(p) = self.procs.get(k) else { continue };
-            let (Some(port), true) = (p.lambda, p.held.is_some()) else { continue };
-            if p.done || p.ending.is_some() || p.heap_wait {
-                continue;
-            }
-            let Some(lead) = self.pool_leader(k) else { continue };
-            let allowed = self.procs.get(lead).and_then(|q| q.ports.clone());
-            let Some(n) = self.net.as_mut() else { return };
-            if !n.lambda_listen(lead as u8, port, allowed.as_deref()) {
-                continue;
-            }
-            let Some(h) = n.lambda_take(lead as u8) else { continue };
-            if !n.lambda_pass(h, lead as u8, k as u8) {
-                n.discard_for(h, lead as u8);
-                continue;
-            }
-            if proc_mut(k).map_or(-1, |mut pr| pr.adopt_stream(h)) != 3 {
-                // Never in a fresh process; drop the connection rather than misnumber it.
-                if let Some(n) = self.net.as_mut() {
-                    n.discard_for(h, k as u8);
-                }
-                continue;
-            }
-            let Some(c) = self.procs.get_mut(k).and_then(|p| p.held.take()) else { continue };
-            if !self.first_thread(k, c) {
-                println!("FAIL  core: lambda process {k} has no free thread slot");
-            }
-        }
-    }
-
     /// Restart the containers waiting for their reserve segment, if it is
     /// empty now.
     fn retry_heap_waits(&mut self) {
@@ -3033,8 +2962,8 @@ impl Core {
     }
 
     /// The scheduler's lifecycle work (`CHORES`): containers waiting for
-    /// their heap reserve, restarts whose backoff is over, lambdas waiting
-    /// for a connection. True if one of them started (its first thread may
+    /// their heap reserve, restarts whose backoff is over, new programs.
+    /// True if one of them started (its first thread may
     /// be another core's to run). Rare, so kept out of `run`'s loop: inlined
     /// there, LLVM merged one of its bounds checks (verified, `netown`) with
     /// one of `run`'s, and the merged branch has no source line for
@@ -3044,7 +2973,7 @@ impl Core {
     #[inline(never)]
     fn chores(&mut self) -> bool {
         let waiting = |core: &Core| {
-            let waits = |p: &Process| p.heap_wait || p.retry_at.is_some() || p.held.is_some();
+            let waits = |p: &Process| p.heap_wait || p.retry_at.is_some();
             (0..core.procs.len()).filter(|&k| is_mine(k) && core.procs.get(k).is_some_and(waits)).fold(0usize, |n, _| n.saturating_add(1))
         };
         let before = waiting(self);
@@ -3059,14 +2988,10 @@ impl Core {
         if self.procs.iter().any(|p| p.retry_at.is_some()) {
             self.retry_backoffs();
         }
-        if self.procs.iter().any(|p| p.held.is_some()) {
-            self.start_lambdas();
-        }
-        // Looking for a lambda's connection polls the network
-        // (`lambda_take`): a frame taken in there (for a TCP server, say) is
-        // progress, as in a call or `idle`. Uncounted, a thread parked until
-        // something changes (the TCP server the frame is for) could wait
-        // for its own timer instead.
+        // A frame taken in on the way (for an app, say) is progress, as in a
+        // call or `idle`. Uncounted, a thread parked until something
+        // changes (the app the frame is for) could wait for its own timer
+        // instead.
         let moved = self.net.as_mut().is_some_and(|n| n.take_moved());
         if moved {
             PROGRESS.fetch_add(1, Ordering::SeqCst);
@@ -3080,7 +3005,7 @@ impl Core {
         let mut mask = 0u64;
         for k in 0..self.procs.len() {
             let Some(p) = self.procs.get(k) else { continue };
-            if p.heap_wait || p.retry_at.is_some() || p.held.is_some() || p.load_pending.is_some() {
+            if p.heap_wait || p.retry_at.is_some() || p.load_pending.is_some() {
                 mask |= 1u64 << (proc_home(k) % arch::MAX_CORES);
             }
         }
@@ -3145,13 +3070,6 @@ impl Core {
             loaded
         };
         let started = match loaded {
-            Some((c, proc)) if p.lambda.is_some() => {
-                // A lambda waits for its next connection.
-                p.ports = set_proc(k, proc);
-                new_run(k);
-                p.held = Some(c);
-                true
-            }
             Some((c, proc)) => {
                 p.ports = set_proc(k, proc);
                 new_run(k);
@@ -3172,16 +3090,11 @@ impl Core {
             self.chunks.release_owner(k as u8);
             return;
         }
-        if p.is_netd {
-            let serves = p.serves.clone();
-            if let Some(n) = self.net.as_mut() {
-                n.netd_start(k as u8, serves); // a fresh TCP server: replay its listeners
-            }
-        }
         if p.own_tcp {
-            if let Some(n) = self.net.as_mut() {
-                n.netd_start(k as u8, alloc::vec![k as u8]); // its frames from now on, and a hello
-            }
+            // What waited for its last run goes; it takes its group's
+            // connections again once it listens.
+            // SAFETY: on k's own core, before its first thread runs.
+            unsafe { netstack::own_reset(k as u8) };
         }
     }
 }
@@ -3319,11 +3232,13 @@ impl Core {
     /// processes (verified, `may_read_log_exec`).
     ///
     /// The words: state (0 running, 1 waiting to restart after a crash
-    /// loop, 2 waiting for heap, 3 exited, 4 a lambda waiting for a
-    /// connection, 5 stopped: could not be restarted), restarts, quick
+    /// loop, 2 waiting for heap, 3 exited, 4 unused (a lambda waiting for a
+    /// connection, when they ran per connection), 5 stopped: could not be
+    /// restarted), restarts, quick
     /// crashes in a row, rollbacks, µs since this run started, CPU µs this
     /// run, CPU µs since boot, memory bytes, heap bytes in use, heap share
-    /// bytes, log bytes written, lambda connections served, windows in
+    /// bytes, log bytes written, 0 (lambda connections served, when they
+    /// ran per connection), windows in
     /// which its tenant ran out of CPU, the tenant's CPU cap in µs per
     /// 100 ms window (0: none).
     fn stats(&mut self, k: usize, a: [u64; 6]) -> TNext {
@@ -3344,8 +3259,6 @@ impl Core {
             3
         } else if p.done {
             5
-        } else if p.held.is_some() {
-            4
         } else {
             0
         };
@@ -3366,7 +3279,7 @@ impl Core {
             heap_used as u64,
             heap_share as u64,
             log_total,
-            p.served,
+            0,
             throttled,
             budget,
         ];
@@ -3509,7 +3422,6 @@ impl Core {
             teardown(net, k);
             p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
-            p.held = None;
             p.done = false;
             p.ending = None;
             // A new program: its old crash loop is over.
@@ -3689,11 +3601,6 @@ fn block(i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext 
     TNext::Block
 }
 
-/// The processes a TCP server serves: `netd for=0,1`; none given means all.
-fn netd_serves(p: &linux::Proc) -> Vec<u8> {
-    p.arg("for").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default()
-}
-
 fn describe(esr: u64, elr: u64) -> String {
     let far: u64;
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far) };
@@ -3709,14 +3616,11 @@ fn describe(esr: u64, elr: u64) -> String {
 /// Each process's core, where all its threads run (it is pinned there in the
 /// verified table, `threads::pin`):
 /// `core=N` on its command line (the core number modulo the cores this
-/// machine has); else, for a TCP server (netd), the home of the first
-/// process it serves, so a server and its netd hand off on one core; else
-/// the next core in turn, so containers spread over the cores. Said in the
+/// machine has); else the next core in turn, so containers spread over the cores. Said in the
 /// log when there is more than one core.
 fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     let n = core.procs.len();
     let ncores = ncores.clamp(1, arch::MAX_CORES);
-    let netd = |k: usize| core.procs.get(k).is_some_and(|p| p.is_netd);
     let asked = |k: usize| -> Option<usize> {
         let w = cmd_word(k, "core=")?;
         match w.parse::<usize>() {
@@ -3726,19 +3630,9 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     };
     let mut home = alloc::vec![0u8; n];
     let mut next = 0usize;
-    for k in (0..n).filter(|&k| !netd(k)).chain((0..n).filter(|&k| netd(k))) {
+    for k in 0..n {
         let h = match asked(k) {
             Some(c) => c,
-            None if netd(k) => {
-                let serves = core.procs.get(k).map(|p| p.serves.clone()).unwrap_or_default();
-                match serves.first().map(|&j| j as usize).or_else(|| (0..n).find(|&j| !netd(j))) {
-                    Some(j) => home.get(j).map_or(0, |&h| h as usize),
-                    None => {
-                        next = next.saturating_add(1);
-                        next - 1
-                    }
-                }
-            }
             None => {
                 next = next.saturating_add(1);
                 next - 1
@@ -3754,7 +3648,6 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
             let why = match asked(k) {
                 Some(c) if c != h as usize => format!(" (core={c} on a machine of {ncores} cores)"),
                 Some(_) => String::from(" (core=)"),
-                None if netd(k) => String::from(", with the process it serves"),
                 None => String::new(),
             };
             println!("ok    home: {} (process {k}) on core {h}{why}", core.tag(k));
@@ -3865,9 +3758,9 @@ extern "C" fn guest_main() -> ! {
         }
         println!("ok    handles: a socket handle works only for the process that opened it; a stale or foreign handle is a dead socket");
         if !n.egress_selftest() {
-            fatal("netd egress self-test failed");
+            fatal("app egress self-test failed");
         }
-        println!("ok    netd egress: a TCP server may send only ARP and TCP from ports of the processes it serves (verified)");
+        println!("ok    app egress: an app that runs its own TCP may send only ARP and TCP from its own ports or its group's (verified)");
     }
     if net.is_some() {
         if !netstack::NetStack::udp_selftest() {
@@ -3902,20 +3795,6 @@ extern "C" fn guest_main() -> ! {
         }
         let cap = disk_cap(k).min(files::MAX_BYTES);
         println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
-        // A connection's buffers in the core (up to netstack::BUF each way)
-        // come from the process's heap share: say so when `conns=` could
-        // fill it, since filling it restarts the process.
-        if let Some(c) = cmd_word(k, "conns=").and_then(|v| v.parse::<usize>().ok()) {
-            let need = c.min(sock::MAX_CONNS).saturating_mul(2 * netstack::BUF);
-            let share = rt::arena_use().get(k).map_or(0, |a| a.1);
-            if need > share {
-                println!(
-                    "core: process {k}: conns={c} could hold {} KiB of socket buffers in the core, more than its {} KiB heap share; give it fewer conns or more heap",
-                    need >> 10,
-                    share >> 10
-                );
-            }
-        }
     }
     let shares = rt::arena_use();
     println!(
@@ -3968,15 +3847,12 @@ extern "C" fn guest_main() -> ! {
         }
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
         println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
-        let is_netd = proc.is_netd;
         let own_tcp = proc.own_tcp;
-        let serves = if is_netd { netd_serves(&proc) } else { Vec::new() };
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
         let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
         let tenant_arg = proc.arg("tenant").and_then(|v| v.parse::<u8>().ok());
-        roles.push(match (is_netd, proc.arg("role")) {
-            (true, _) => envelope::Role::Netd,
-            (false, Some("control")) => envelope::Role::Control,
+        roles.push(match proc.arg("role") {
+            Some("control") => envelope::Role::Control,
             _ => envelope::Role::Workload,
         });
         // Its record is its core's from here on (`PROCS`); core 0 sets it
@@ -3987,9 +3863,7 @@ extern "C" fn guest_main() -> ! {
         }
         core.procs.push(Process {
             image,
-            is_netd,
             own_tcp,
-            serves: serves.clone(),
             ports: ports.clone(),
             restarts: 0,
             last_fault: String::new(),
@@ -3997,9 +3871,7 @@ extern "C" fn guest_main() -> ! {
             load_pending: None,
             ending: None,
             lambda: None,
-            held: None,
             tenant: k as u8,
-            served: 0,
             done: false,
             heap_wait: false,
             wiping: None,
@@ -4023,24 +3895,12 @@ extern "C" fn guest_main() -> ! {
         if let Some(port) = lambda {
             if let Some(p) = core.procs.get_mut(k) {
                 p.lambda = Some(port);
-                p.held = Some(c);
-            }
-            println!("ok    lambda: process {k} is a lambda task on port {port}: started per connection, wiped after each");
-        } else {
-            // Started once every process is pinned to its core (`homes`).
-            firsts.push((k, c));
-        }
-        if is_netd {
-            if let Some(n) = core.net.as_mut() {
-                n.netd_start(k as u8, serves);
-                println!("ok    netd: process {k} is the TCP server; the core holds no TCP code, only the verified policy");
             }
         }
-        if own_tcp {
-            if let Some(n) = core.net.as_mut() {
-                n.netd_start(k as u8, alloc::vec![k as u8]);
-                println!("ok    own tcp: process {k} runs its own TCP; the frames for its ports come to it, and it may send only from them (verified check)");
-            }
+        // Started once every process is pinned to its core (`homes`).
+        firsts.push((k, c));
+        if own_tcp && core.net.is_some() {
+            println!("ok    own tcp: process {k} runs its own TCP; the frames for its ports come to it, and it may send only from them (verified check)");
         }
     }
     let tenants: Vec<u8> = core.procs.iter().map(|p| p.tenant).collect();
@@ -4078,20 +3938,24 @@ extern "C" fn guest_main() -> ! {
             CPU_WINDOW_US / 1000
         );
     }
-    // Per-tenant caps on sockets, summed over the tenant's processes.
+    // Per-tenant caps on UDP sockets, summed over the tenant's processes.
+    // (TCP sockets are in the apps' own memory, under their heap shares.)
+    for k in 0..MAX_PROCS {
+        if cmd_word(k, "conns=").is_some() {
+            fatal(&format!("process {k}: conns= is gone with netd: an app's connections are in its own memory (give it more with mem=)"));
+        }
+    }
     let mut caps: Vec<(u8, netstack::TenantCaps)> = Vec::new();
     for &t in &tenants {
         if caps.iter().any(|(u, _)| *u == t) {
             continue;
         }
-        let c = netstack::TenantCaps { tcp: tenant_word(t, "tenant_tcp="), udp: tenant_word(t, "tenant_udp=") };
-        if c.tcp.is_some() || c.udp.is_some() {
-            println!(
-                "ok    tenant {t}: its {} processes hold at most {} TCP and {} UDP sockets together (tenant_tcp=, tenant_udp=)",
-                tenant_size(t),
-                c.tcp.map_or(String::from("any"), |v| format!("{v}")),
-                c.udp.map_or(String::from("any"), |v| format!("{v}"))
-            );
+        if tenant_word(t, "tenant_tcp=").is_some() {
+            fatal(&format!("tenant {t}: tenant_tcp= is gone with netd: an app's TCP sockets are in its own memory, under its heap share (tenant_heap=, mem=)"));
+        }
+        let c = netstack::TenantCaps { udp: tenant_word(t, "tenant_udp=") };
+        if let Some(v) = c.udp {
+            println!("ok    tenant {t}: its {} processes hold at most {v} UDP sockets together (tenant_udp=)", tenant_size(t));
             caps.push((t, c));
         }
     }
@@ -4101,15 +3965,10 @@ extern "C" fn guest_main() -> ! {
     for (k, &h) in home.iter().enumerate() {
         rt::set_home(k, h as usize);
     }
-    let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd))
-        .or_else(|| (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp)));
-    core.net_home = first_netd.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
+    let first_own = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp));
+    core.net_home = first_own.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     if ncores > 1 && core.net.is_some() {
-        let with = match first_netd.and_then(|k| core.procs.get(k)) {
-            Some(p) if p.own_tcp => ", with the first app that runs its own TCP",
-            Some(_) => ", with the TCP server",
-            None => "",
-        };
+        let with = if first_own.is_some() { ", with the first app that runs its own TCP" } else { "" };
         println!("ok    home: the network card on core {}{with}", core.net_home);
     }
     // Each core's own scheduler: its verified thread table pins exactly the
@@ -4140,6 +3999,16 @@ extern "C" fn guest_main() -> ! {
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
         n.set_tenant_caps(caps);
+        // The lambda pools: the copies of one task and tenant share its port.
+        let port_of: Vec<u16> = core.procs.iter().map(|p| p.lambda.unwrap_or(0)).collect();
+        let allowed: Vec<Option<Vec<u16>>> = core.procs.iter().map(|p| p.ports.clone()).collect();
+        for k in n.set_groups(&port_of, &allowed) {
+            fatal(&format!("process {k}: its lambda port could not be held for its pool (taken, or not on its net= list)"));
+        }
+        for (k, p) in core.procs.iter().enumerate() {
+            let (Some(port), Some(g)) = (p.lambda, n.group_of(k as u8)) else { continue };
+            println!("ok    lambda: process {k} is a copy of lambda task {g} on port {port}: the core spreads the port's connections over the copies (verified: one tenant), each keeps its memory between requests");
+        }
     }
     println!("ok    memory: each process's units came from the verified chunk table, wiped before they were handed over (again on every restart)");
     println!("ok    smp: {ncores} core(s), each process pinned to one (verified): its threads run there only, one at a time, with its own page tables");
@@ -4562,55 +4431,10 @@ fn run(c: usize) -> ! {
             let x = &ctx(i).x;
             (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
         };
-        // A TCP server asking for its next message, with one waiting in its
-        // ring: taken with no lock (`netstack::Inbox`). Nothing here is
-        // shared: the ring's consumer side, and the memory of this process,
-        // which only its own core changes. Taking a message makes no work
-        // for any other thread (the messages a socket's owner waits for come
-        // by `0x1001`), so it is not counted as progress.
-        #[cfg(not(feature = "fuzz"))]
-        if esr & 0xffff == 0 && nr == 0x1000 {
-            // Safety: this is a call of process k, on its own core c.
-            let mut got = unsafe { netstack::netd_take(k as u8) };
-            if got.is_none() && netstack::is_netd(k as u8) {
-                // Nothing waiting: look at the card, with no lock. What it
-                // hands to a server is progress (for this one, or another
-                // core's): counted, and its napping cores woken. A server
-                // that finds its inbox empty reads the count after it
-                // looked (in its section, below), so it cannot miss it.
-                if netstack::poll_card() {
-                    PROGRESS.fetch_add(1, Ordering::SeqCst);
-                    send_wake(wake_mask(c));
-                }
-                // Safety: as above.
-                // Frames that need the stack: the call goes on under the
-                // lock, which deals with them first.
-                got = if netstack::stashed() { None } else { unsafe { netstack::netd_take(k as u8) } };
-                if got.is_none() {
-                    // The call goes on under the lock: no need to look again.
-                    netstack::mark_fresh();
-                }
-            }
-            if let Some(m) = got {
-                let r = if m.len() as u64 > a[1] {
-                    -90 // EMSGSIZE
-                } else if sys::write_user(cur_pm(), a[0], m.len() as u64, &m) {
-                    m.len() as i64
-                } else {
-                    -14 // EFAULT
-                };
-                if LOCKSTATS.load(Ordering::Relaxed) {
-                    NETD_TAKEN.fetch_add(1, Ordering::Relaxed);
-                }
-                ctx(i).x[0] = r as u64;
-                resume = Some((i, k));
-                going = Some(i);
-                cur = i;
-                continue;
-            }
-        }
-        // An app that runs its own TCP taking its frames: with no lock, as a
-        // TCP server's message above. If none waits, it looks at the card
+        // An app that runs its own TCP taking its frames: with no lock, from
+        // its ring (`netstack::Inbox`): the ring's consumer side, and the
+        // memory of this process, which only its own core changes; not
+        // counted as progress (it makes no work for any other thread). If none waits, it looks at the card
         // (no lock); frames that need the stack send the call on under the
         // lock (`own_call`), which deals with them first.
         #[cfg(not(feature = "fuzz"))]
@@ -4631,7 +4455,7 @@ fn run(c: usize) -> ! {
             }
             if r != -1 {
                 if LOCKSTATS.load(Ordering::Relaxed) {
-                    NETD_TAKEN.fetch_add(1, Ordering::Relaxed);
+                    OWN_TAKEN.fetch_add(1, Ordering::Relaxed);
                 }
                 ctx(i).x[0] = r as u64;
                 resume = Some((i, k));
@@ -4651,37 +4475,6 @@ fn run(c: usize) -> ! {
                 send_wake(wake_mask(c));
             }
             netstack::mark_fresh();
-        }
-        // A TCP server sending a frame: checked against the copies of the
-        // port table and of whom it serves that any core reads with no lock
-        // (`netstack::netd_may_send`, the verified rule), and handed to the
-        // card with no lock (`card::send`). Its other messages change
-        // sockets: those go on under `BKL`. Not counted as progress: a frame
-        // going out makes no thread here runnable (the answer comes in by a
-        // poll, which counts).
-        #[cfg(not(feature = "fuzz"))]
-        if esr & 0xffff == 0
-            && nr == 0x1001
-            && netstack::is_netd(k as u8)
-            && sys::read_user(cur_pm(), a[0], 1).is_some_and(|b| b.first() == Some(&1))
-        {
-            let r = match sys::read_user(cur_pm(), a[0], a[1].min(20_000)) {
-                Some(m) => {
-                    if netstack::netd_may_send(k as u8, &m) {
-                        card::send(m.get(1..).unwrap_or(&[]));
-                    }
-                    0
-                }
-                None => -linux::EFAULT,
-            };
-            if LOCKSTATS.load(Ordering::Relaxed) {
-                NETD_SENT.fetch_add(1, Ordering::Relaxed);
-            }
-            ctx(i).x[0] = r as u64;
-            resume = Some((i, k));
-            going = Some(i);
-            cur = i;
-            continue;
         }
         // The call: with no lock unless it needs one (`Big`). Its own
         // process's record is this core's (`PROCS`), and so are its threads.
@@ -4801,10 +4594,8 @@ fn run(c: usize) -> ! {
         // A call that would block: the count it parks on (if the network
         // moved during this very call, the one before, so it is tried once
         // more, after the others), and its own deadline, if it has one: an
-        // epoll or entropy wait, or a TCP server's timers (its wait for a
-        // message ends then). Read before the lock (if taken) goes.
+        // epoll or entropy wait. Read before the lock (if taken) goes.
         let parked_on = if matches!(next, TNext::Retry) {
-            let hint = hint.min(netstack::netd_wait(k as u8));
             let p = PROGRESS.load(Ordering::SeqCst);
             (if moved { p.wrapping_sub(1) } else { p }, hint)
         } else {

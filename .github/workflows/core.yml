@@ -195,7 +195,7 @@ jobs:
     # asyncio and socket pairs; QuickJS runs a module using files, timers
     # and promises; and the Wasmi interpreter runs both again as unmodified
     # WASI programs (guest/wasm.sh). Then the two native ones run their own
-    # TCP (tcp=own: linux/apptcp, smoltcp linked in, no netd), serving HTTP
+    # TCP (tcp=own: linux/apptcp, smoltcp linked in), serving HTTP
     # and making a request out (guest/apptcp.sh). Each build is cached on
     # its inputs (CPython, native and WASI, takes about 10 minutes without
     # the cache).
@@ -222,7 +222,7 @@ jobs:
         run: guest/quickjs.sh
       - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
         run: guest/wasm.sh
-      - name: QuickJS and CPython run their own TCP, no netd (aarch64)
+      - name: QuickJS and CPython run their own TCP (aarch64)
         run: guest/apptcp.sh
 
   contain:
@@ -280,8 +280,6 @@ jobs:
         run: guest/isolation.sh
       - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
-      - name: The same server running its own TCP (smoltcp linked into the app, tcp=own), no netd, on four cores
-        run: QEMU_SMP=4 guest/owntcp.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
       - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks

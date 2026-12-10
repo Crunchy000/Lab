@@ -1,5 +1,6 @@
 //! A plain Rust std program, built for aarch64-unknown-linux-musl, run at EL0
 //! by the verified isolation core through its Linux-style syscall layer.
+use apptcp as _;
 use std::collections::HashMap;
 use std::time::Instant;
 

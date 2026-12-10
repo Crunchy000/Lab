@@ -11,7 +11,7 @@ NET=slirp uses QEMU's user-mode NAT instead, as ../run.py does.
     CORES="1 3" REPS=3 SECS=15 ./kvm.py http capacity
     ./kvm.py report
 
-Sections: host spinup http lambda capacity udp slirp own report (own: tcp=own against netd).
+Sections: host spinup http lambda capacity udp slirp report. Every app runs its own TCP (tcp=own).
 Results go to results/raw.json (merged), report() writes results/results.md.
 """
 import json, os, re, socket, statistics, struct, subprocess, sys, threading, time
@@ -28,12 +28,10 @@ NET = os.environ.get("NET", "tap")
 GUEST_IP = "10.0.2.15"
 TAP = "tap,id=n0,ifname=tap-bench,script=no,downscript=no,vhost=on"
 NCPU = os.cpu_count()
-# conns= for the multi-task runs. The core splits its heap evenly between the
-# processes, and each connection (and each of a listener's conns/2 waiting
-# sockets) holds 2 x 16 KiB of buffers from its process's share. With 16
-# processes the share is about 1.9 MiB, so conns=400 (4 MiB of listener
-# buffers) leaves a server unable to accept anything; 48 fits.
-MULTI_CONNS = int(os.environ.get("MULTI_CONNS", "48"))
+# Each connection's buffers (2 x 16 KiB) are in the app's own memory (it runs
+# its own TCP): 256 connections need more than the default 64 MiB (mem=128,
+# as guest/conns.sh).
+BIG_MEM = 128
 os.makedirs(OUT, exist_ok=True)
 raw_path = os.path.join(OUT, "raw.json")
 raw = json.load(open(raw_path)) if os.path.exists(raw_path) else {}
@@ -122,16 +120,17 @@ class QMP:
                 return r.get("return", r.get("error"))
 
 
-def procs_of(app, n):
-    return {"web": 2 * n, "webs": 2 * n, "webshared": n + 1, "lambda": n + 1, "udp": n, "webown": n}[app]
+def units_of(n, appmem):
+    """64 MiB units of process memory: n processes of appmem MiB (default 64)."""
+    return n * max(1, (appmem or 64) // 64)
 
 
 class VM:
-    def __init__(self, app, smp, n=1, conns=400, net=None, tcp=(), udp=(), tag=None, netd_core=None):
+    def __init__(self, app, smp, n=1, appmem=None, net=None, tcp=(), udp=(), tag=None):
         self.net = net or NET
         self.app, self.smp, self.n = app, smp, n
         self.lay = layout(smp)
-        self.mem = 128 + 64 * max(2, procs_of(app, n))  # guest/pool.sh's formula
+        self.mem = 128 + 64 * max(2, units_of(n, appmem))  # guest/pool.sh's formula
         tag = tag or f"{app}{n}-smp{smp}-{self.net}"
         self.serial = os.path.join(OUT, f"serial-{tag}.log")
         self.qmp_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), f"lab-bench-qmp-{tag}")
@@ -141,10 +140,8 @@ class VM:
         self.addrs = {}
         env = dict(os.environ, QEMU_AARCH64=os.path.join(GUEST, "kvm", "qemu"), QEMU_SMP=str(smp),
                    QEMU_MEM=f"{self.mem}M", N=str(n), SERIAL=self.serial, QMP=self.qmp_path, QEMU_ARGS="-S")
-        if conns:
-            env["CONNS"] = str(conns)
-        if netd_core is not None:
-            env["NETD_CORE"] = str(netd_core)
+        if appmem:
+            env["APPMEM"] = str(appmem)
         if self.net == "tap":
             env["NETDEV"] = TAP
             for proto, ports in (("tcp", tcp), ("udp", udp)):
@@ -429,7 +426,7 @@ def host():
 
 
 def spinup(smp):
-    """QEMU exec to first 200 (1, 4, 8 web tasks, each with its own netd), and
+    """QEMU exec to first 200 (1, 4, 8 web tasks, each running its own TCP), and
     to all of them answering."""
     res = {}
     for n in (1, 4, 8):
@@ -437,7 +434,7 @@ def spinup(smp):
         for _ in range(REPS):
           try:
             ports = [8080 + i for i in range(n)]
-            with VM("webs", smp, n=n, tcp=ports, conns=MULTI_CONNS) as vm:
+            with VM("web", smp, n=n, tcp=ports) as vm:
                 got = wait_up(vm, [vm.addr("tcp", p) for p in ports])
                 if len(got) != n:
                     raise RuntimeError(f"spinup: {len(got)} of {n} answered\n{vm.serial_text()[-1500:]}")
@@ -447,18 +444,18 @@ def spinup(smp):
             res.setdefault("errors", []).append(f"tasks{n}: {str(e)[:1500]}")
         if not firsts:
             continue
-        res[f"tasks{n}"] = {"conns": MULTI_CONNS, "first_200_s": statistics.median(firsts), "all_200_s": statistics.median(alls),
+        res[f"tasks{n}"] = {"first_200_s": statistics.median(firsts), "all_200_s": statistics.median(alls),
                             "first_all": firsts, "all_all": alls}
         log("spinup", smp, n, res[f"tasks{n}"])
     put(f"spinup/{smp}", res)
 
 
 def http(smp, net=None, tag="http"):
-    """One web service (conns=400, its own netd): boot, idle CPU, wrk keep-alive at
+    """One web service (its own TCP, mem=128): boot, idle CPU, wrk keep-alive at
     1/16/64/256 connections, a new connection per request, sequential requests,
     restart after a crash."""
     res = {}
-    with VM("web", smp, n=1, tcp=[8080], net=net) as vm:
+    with VM("web", smp, n=1, tcp=[8080], net=net, appmem=BIG_MEM) as vm:
         a = vm.addr("tcp", 8080)
         got = wait_up(vm, [a])
         if not got:
@@ -493,12 +490,13 @@ def http(smp, net=None, tag="http"):
 
 
 def lambda_(smp):
-    """Lambda pools of 1, 4, 8, 15 copies (one staged image, one netd):
-    sequential Connection: close requests, then wrk at concurrency = pool size."""
+    """Lambda pools of 1, 4, 8, 15 copies (one staged image, sharing port 8090;
+    each copy keeps its memory between requests): sequential Connection: close
+    requests, then wrk at concurrency = pool size."""
     res = {}
     for pool in (1, 4, 8, 15):
         r = {}
-        with VM("lambda", smp, n=pool, tcp=[8090], conns=None) as vm:
+        with VM("lambda", smp, n=pool, tcp=[8090]) as vm:
             a = vm.addr("tcp", 8090)
             got = wait_up(vm, [a], path="/up")
             if not got:
@@ -519,50 +517,25 @@ def lambda_(smp):
 
 
 def capacity(smp):
-    """M web tasks at once: each with its own netd (M = 1, 2, 4, 8) and sharing one
-    netd (M = 1, 4, 8, 15). One wrk per task's port, 16 connections, 1 thread each."""
+    """M web tasks at once, each running its own TCP (M = 1, 2, 4, 8, 16).
+    One wrk per task's port, 16 connections, 1 thread each."""
     res = {}
-    for app, ms in (("webs", (1, 2, 4, 8)), ("webshared", (1, 4, 8, 15))):
-        for m in ms:
-            ports = [8080 + i for i in range(m)]
-            try:
-                with VM(app, smp, n=m, tcp=ports, conns=MULTI_CONNS) as vm:
-                    got = wait_up(vm, [vm.addr("tcp", p) for p in ports], 90)
-                    if len(got) != m:
-                        raise RuntimeError(f"{len(got)} of {m} answered\n" + vm.serial_text()[-1500:])
-                    time.sleep(2)
-                    wrk(vm, ports, 16, WARM, threads=1)
-                    r = median_of([wrk(vm, ports, 16, threads=1) for _ in range(REPS)])
-                    r["mem_mib"] = vm.mem
-            except Exception as e:
-                r = {"error": str(e)[:2000]}
-            res[f"{app}{m}"] = r
-            log("capacity", smp, app, m, round(r.get("rps", 0)), r.get("p99_ms"), r.get("errors"), r.get("error", "")[:200])
+    for m in (1, 2, 4, 8, 16):
+        ports = [8080 + i for i in range(m)]
+        try:
+            with VM("web", smp, n=m, tcp=ports) as vm:
+                got = wait_up(vm, [vm.addr("tcp", p) for p in ports], 90)
+                if len(got) != m:
+                    raise RuntimeError(f"{len(got)} of {m} answered\n" + vm.serial_text()[-1500:])
+                time.sleep(2)
+                wrk(vm, ports, 16, WARM, threads=1)
+                r = median_of([wrk(vm, ports, 16, threads=1) for _ in range(REPS)])
+                r["mem_mib"] = vm.mem
+        except Exception as e:
+            r = {"error": str(e)[:2000]}
+        res[f"web{m}"] = r
+        log("capacity", smp, "web", m, round(r.get("rps", 0)), r.get("p50_ms"), r.get("p99_ms"), r.get("errors"), r.get("error", "")[:200])
     put(f"capacity/{smp}", res)
-
-
-def own(smp):
-    """TCP inside the app (tcp=own, no netd) against each server with its own
-    netd: N = smp web servers, one per core, one wrk per port, 16
-    connections each; then 64 connections on one server."""
-    res = {}
-    for app in ("webs", "webown"):
-        for m, conns in ((smp, 16), (1, 64)):
-            ports = [8080 + i for i in range(m)]
-            key = f"{app}{m}-c{conns}"
-            try:
-                with VM(app, smp, n=m, tcp=ports, conns=MULTI_CONNS, tag=f"own-{key}-smp{smp}") as vm:
-                    got = wait_up(vm, [vm.addr("tcp", p) for p in ports], 90)
-                    if len(got) != m:
-                        raise RuntimeError(f"{len(got)} of {m} answered\n" + vm.serial_text()[-1500:])
-                    time.sleep(2)
-                    wrk(vm, ports, conns, WARM, threads=1)
-                    r = median_of([wrk(vm, ports, conns, threads=1) for _ in range(REPS)])
-            except Exception as e:
-                r = {"error": str(e)[:2000]}
-            res[key] = r
-            log("own", smp, key, round(r.get("rps", 0)), r.get("p50_ms"), r.get("p99_ms"), r.get("errors"), r.get("error", "")[:200])
-    put(f"own/{smp}", res)
 
 
 UDP_CLIENT = r"""
@@ -592,9 +565,9 @@ print(len(rtt) / secs, q(0.5), q(0.99), lost)
 
 
 def udp(smp):
-    """UDP echo (linux/udp, the core's own UDP path, no netd): 1 and 16 datagrams in flight."""
+    """UDP echo (linux/udp, the core's own UDP path): 1 and 16 datagrams in flight."""
     res = {}
-    with VM("udp", smp, udp=[9000], conns=None) as vm:
+    with VM("udp", smp, udp=[9000]) as vm:
         h, p = vm.addr("udp", 9000)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(0.2)
@@ -622,24 +595,6 @@ def udp(smp):
     put(f"udp/{smp}", res)
 
 
-def split(smp):
-    """One web service with its netd on another core (`core=1`), not on its
-    server's: can a TCP server and its app pipeline over two cores?"""
-    if smp < 2:
-        return
-    res = {}
-    with VM("web", smp, n=1, tcp=[8080], netd_core=1, tag=f"split-smp{smp}") as vm:
-        a = vm.addr("tcp", 8080)
-        if not wait_up(vm, [a]):
-            raise RuntimeError("web never answered\n" + vm.serial_text()[-1500:])
-        time.sleep(2)
-        wrk(vm, [8080], 16, WARM)
-        for c in (1, 16, 64):
-            res[f"c{c}"] = median_of([wrk(vm, [8080], c) for _ in range(REPS)])
-            log("split", smp, f"c{c}", round(res[f"c{c}"]["rps"]), res[f"c{c}"]["p99_ms"], res[f"c{c}"]["vcpu_pct"])
-    put(f"split/{smp}", res)
-
-
 def slirp():
     """The main HTTP configuration on QEMU's user-mode NAT, to show what it costs."""
     for smp in CORES[:1] if 1 not in CORES else [1]:
@@ -647,7 +602,7 @@ def slirp():
 
 
 def run_matrix(sections):
-    per_core = {"spinup": spinup, "http": http, "lambda": lambda_, "capacity": capacity, "udp": udp, "split": split, "own": own}
+    per_core = {"spinup": spinup, "http": http, "lambda": lambda_, "capacity": capacity, "udp": udp}
     for smp in CORES:
         for s in sections:
             if s in per_core:
@@ -664,7 +619,7 @@ if __name__ == "__main__":
     args = sys.argv[1:] or ["host", "spinup", "http", "lambda", "capacity", "udp", "slirp", "report"]
     if "host" in args:
         host()
-    run_matrix([a for a in args if a in ("spinup", "http", "lambda", "capacity", "udp", "split", "own")])
+    run_matrix([a for a in args if a in ("spinup", "http", "lambda", "capacity", "udp")])
     if "slirp" in args:
         temps("before slirp")
         try:

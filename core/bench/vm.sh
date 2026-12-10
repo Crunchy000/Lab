@@ -22,17 +22,14 @@
 #   NETDEV  the -netdev value instead of user-mode networking (keep id=n0),
 #           e.g. tap,id=n0,ifname=tap-bench,script=no,downscript=no,vhost=on
 #   QMP     a unix socket path for QMP (vCPU thread ids, for pinning)
-#   CONNS   conns=CONNS on each web server's command line (default: the core's 12)
+#   APPMEM  mem=APPMEM on each web server's command line (MiB; default 64)
 #   QEMU_ARGS  more QEMU arguments (word split), such as -S
-#   NETD_CORE  core=NETD_CORE on each netd's command line (default: its server's core)
 #   LOCKSTATS  set: lockstats=on, so the core prints how long the big lock is
 #              waited for and held, and by which calls, every 10 s
-# and three more core apps, all staging each program once (image=0 is the
-# app, image=1 netd), so up to 16 processes fit in the four image slots:
-#   webs      N web servers (N <= 8), each with its own netd
-#   webshared N web servers (N <= 15) and one netd for all of them
-#   lambda    a lambda pool of N copies on port 8090 and one netd (as guest/pool.sh)
-#   webown    N web servers (N <= 16), each running its own TCP (tcp=own): no netd
+# On the core every app runs its own TCP (tcp=own: smoltcp linked into the
+# app), and each program is staged once (image=0), so up to 16 processes fit:
+#   web       N web servers (N <= 16) on 8080+i (webs, webown: the same)
+#   lambda    a lambda pool of N copies sharing port 8090 (as guest/pool.sh)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 guest="$here/../guest"
@@ -43,8 +40,7 @@ for f in ${FWD:+${FWD//,/ }}; do fwd+=",hostfwd=$f"; done
 mon=()
 [ -n "${MONITOR:-}" ] && mon=(-monitor "unix:$MONITOR,server,nowait")
 [ -n "${QMP:-}" ] && mon+=(-qmp "unix:$QMP,server,nowait")
-conns="${CONNS:+conns=$CONNS }${LOCKSTATS:+lockstats=on }"
-ncore="${NETD_CORE:+core=$NETD_CORE }"
+conns="${APPMEM:+mem=$APPMEM }${LOCKSTATS:+lockstats=on }"
 serial=(-serial stdio)
 [ -n "${SERIAL:-}" ] && serial=(-serial "file:$SERIAL")
 qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-cortex-a57}" -m "$mem" -smp "$smp" -display none
@@ -61,20 +57,10 @@ core)
   # Process k: its image at 0x4700_0000 + k * 4 MiB, its command line at 0x46ff_0000 + k * 4 KiB.
   procs=()
   case "$app" in
-    web) # each web server with its own netd (its TCP/IP stack), as in containers.sh
-      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) ${conns}web $((8080 + i))"); done
-      for ((i = 0; i < n; i++)); do procs+=("netd|${ncore}netd for=$i"); done ;;
-    webs)
-      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 ${conns}web $((8080 + i))"); done
-      for ((i = 0; i < n; i++)); do procs+=("netd|image=1 ${ncore}netd for=$i"); done ;;
-    webshared)
-      for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 ${conns}web $((8080 + i))"); done
-      procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;
-    webown)
+    web | webs | webown) # each web server running its own TCP, as in containers.sh
       for ((i = 0; i < n; i++)); do procs+=("web|net=$((8080 + i)) image=0 tcp=own ${conns}web $((8080 + i))"); done ;;
-    lambda)
-      for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 lambda"); done
-      procs+=("netd|image=1 netd for=$(seq -s, 0 $((n - 1)))") ;;
+    lambda) # copies of one lambda task, sharing its port (a port group)
+      for ((i = 0; i < n; i++)); do procs+=("lambda|image=0 net=8090 lambda=8090 tenant=0 lambda"); done ;;
     udp)
       ports=$(seq -s, 9000 $((9000 + n - 1)))
       for ((i = 0; i < n; i++)); do procs+=("udp|net=$ports udp $((9000 + i))"); done ;;

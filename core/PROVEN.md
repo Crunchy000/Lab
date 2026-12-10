@@ -72,8 +72,8 @@ listed per section ("rests on") and together at the end.
 ```
    tenant A                    tenant B
  ┌──────────┐ ┌────────┐     ┌──────────┐ ┌────────┐
- │ workload │ │  netd  │     │ workload │ │  netd  │    containers: unprivileged (EL0),
- │ (any app)│ │ (TCP)  │     │ (any app)│ │ (TCP)  │    not trusted, restarted if they fail
+ │ workload │ │ lambda │     │ workload │ │ control│    containers: unprivileged (EL0),
+ │ app + TCP│ │ copies │     │ app + TCP│ │  task  │    not trusted, restarted if they fail
  └────┬─────┘ └───┬────┘     └────┬─────┘ └───┬────┘
 ══════╪═══════════╪═══════════════╪═══════════╪══════  system calls, faults, interrupts
  ┌────┴───────────┴───────────────┴───────────┴────┐
@@ -84,9 +84,8 @@ listed per section ("rests on") and together at the end.
 ```
 
 A *container* is one process with its own address space. A *tenant* is the
-owner of one or more containers. `netd` is the TCP stack: an ordinary
-container, one per tenant if you start one for each, so the core itself
-contains no TCP code.
+owner of one or more containers. Each app runs its own TCP stack, linked
+into it, so the core itself contains no TCP code.
 
 ## 1. A container reaches only its own memory
 
@@ -291,19 +290,19 @@ and cannot pretend to be another container or another host.
   owner holds, and no two sockets share a port. So a datagram is queued only
   for the container that holds its destination port, and a container sends
   only from a port it holds.
-* **TCP servers are confined.** TCP runs in `netd`, outside the core. A TCP
-  frame is handed only to the `netd` that serves the container holding the
-  destination port. A message from a `netd` changes only the sockets that
-  `netd` runs. A frame from a `netd` goes on the wire only with this
+* **Each app's TCP is confined to it.** TCP runs inside each app, outside
+  the core. A TCP frame is handed only to the container holding the
+  destination port, or, for a port shared by the copies of one lambda task,
+  to one of those copies. A frame from an app goes on the wire only with this
   machine's own hardware and IP address, and only if it is ARP or TCP from a
-  port of a container that `netd` serves. A compromised `netd` cannot
-  impersonate another host, poison ARP, or send as another container.
+  port it or its group holds. A compromised app cannot impersonate another
+  host, poison ARP, or send as another container.
 * **Outgoing connections.** A container opens a TCP connection only to an
   address and port on its `out=` list (none without one), from a local port
   nobody else held.
-* **Connections stay with their tenant.** A socket changes owner only from
-  its owner and only to a container of the same tenant (a pool of copies
-  serving one port).
+* **Connections stay with their tenant.** The copies that share a port (a
+  lambda pool) are containers of one tenant only, so a connection to a
+  tenant's port reaches only that tenant's containers.
 * **The raw network device** is handed to a program only on a machine that
   runs a single container.
 
@@ -312,9 +311,9 @@ after memory: without these, one tenant could read another's requests,
 answer in its name, or reach internal services it was never allowed to.
 
 **Rests on.** The unverified network glue passing the true caller's number
-and acting on the verified answers. Which container is a `netd`, whom it
-serves, and each container's tenant come from the machine's configuration,
-which is trusted.
+and acting on the verified answers. Which containers are copies of one
+lambda task, and each container's tenant, come from the machine's
+configuration, which is trusted.
 
 ## 7. No packet or shared ring can push the core out of bounds
 
@@ -339,7 +338,7 @@ did not check.
   (a classic firewall-evasion trick). A datagram is complete exactly when
   every block is there.
 * **Routing decisions use checked bytes.** ARP replies and the choice of
-  which `netd` gets a TCP frame are made from bytes proven to be inside a
+  which container gets a TCP frame are made from bytes proven to be inside a
   whole, valid packet.
 * **Shared UDP rings.** For fast UDP (used by HTTP/3) a container shares a
   ring with the core and may scribble on it at any time. Every field the
@@ -469,8 +468,8 @@ that tenant's own workloads.
   container's window, never asks for write and execute together, and gets
   exactly the permission its flags ask for.
 * **Updates stay inside the tenant.** A tenant's control task may load a new
-  program only into a workload of its own tenant, never into itself, a
-  `netd` or another control task, and only when the target's image slot is
+  program only into a workload of its own tenant, never into itself or
+  another control task, and only when the target's image slot is
   the target's alone. So an update never reaches another tenant's container
   (`lemma_load_within_tenant`, `lemma_other_tenant_untouchable`,
   `lemma_slot_exclusive`).
@@ -647,7 +646,7 @@ tested, in rough order of how much rests on them:
   page map and the chunk, port and thread tables) have public fields, and
   there the glue is trusted, by review, not to write them directly.
 * **The machine's configuration is trusted.** Which container is which
-  tenant, which is a control task or a `netd`, and most limits come from
+  tenant, which is a control task, which are copies of one lambda task, and most limits come from
   the command line the operator provides.
 * **The heap bound** of section 12 is measured, not proven.
 * **Liveness is not proven.** The proofs say the core does not crash and
@@ -680,7 +679,7 @@ proofs.
 | core | The small privileged kernel (runs at EL1, the Arm kernel level) |
 | container, process | One isolated program with its own address space (runs at EL0, the unprivileged level) |
 | tenant | The owner of one or more containers |
-| `netd` | The TCP stack, itself an ordinary container |
+| lambda copies | Copies of one task of one tenant that share a port; each keeps its memory between requests |
 | glue | Code in the core that is not verified, connecting the verified pieces |
 | page tables, MMU | The hardware mechanism that decides which memory a program can reach |
 | TLB | The processor's cache of page-table lookups, which must be flushed when the tables change |

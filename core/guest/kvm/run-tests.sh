@@ -50,7 +50,7 @@ fi
 # ---- the tests ---------------------------------------------------------
 tests=(run.sh httpd.sh isolation.sh linux.sh procs.sh threads.sh "QEMU_SMP=$smp threads.sh"
       "QEMU_SMP=$smp hostile.sh" "QEMU_SMP=$smp web.sh" "QEMU_SMP=$smp containers.sh"
-      heap.sh entropy.sh backoff.sh bundle.sh control.sh secrets.sh udp.sh clock.sh netd.sh persist.sh)
+      heap.sh entropy.sh backoff.sh bundle.sh control.sh secrets.sh udp.sh clock.sh persist.sh)
 (($#)) && tests=("$@")
 
 run() { # "VAR=value script.sh"

@@ -13,7 +13,7 @@ flowchart TB
     subgraph el0_contained["Untrusted at EL0, contained by the proofs"]
       direction LR
       apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
-      netd["netd: TCP (smoltcp), one per container"]:::contained
+      apptcp["Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port"]:::contained
       control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
       tls["TLS (rustls)"]:::contained
       edge["Edge proxy: forwarding, pools, health checks"]:::contained
@@ -66,8 +66,8 @@ flowchart TB
       policy["Filesystem paths, tenant secrets, caps, descriptors, ports"]:::proven
       udp["UDP/IP parse and build"]:::proven
       ip["ICMP, IP fragments, ARP, TCP routing"]:::proven
-      netdmsg["netd message gate (no spoofing)"]:::proven
-      netown["Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device"]:::proven
+      netdmsg["App frame gate (no spoofing)"]:::proven
+      netown["Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device"]:::proven
       files["Overlay storage: disk limits, in-bounds reads and writes"]:::proven
       tasks["Task table: a task reaches only its own state; ended ids name nothing"]:::proven
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
@@ -111,11 +111,11 @@ flowchart TB
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
-| netd: TCP (smoltcp), one per container | contained | guest/netd.sh, containers.sh | netd message gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; ICMP, IP fragments, ARP, TCP routing |
+| Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port | contained | guest/web.sh, apptcp.sh, containers.sh, lambda.sh, pool.sh | App frame gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; ICMP, IP fragments, ARP, TCP routing |
 | Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
-| Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device |
+| Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
@@ -127,8 +127,8 @@ flowchart TB
 | Filesystem paths, tenant secrets, caps, descriptors, ports | proven | src/policy.rs: normalize, Budget, fd_index, PortTable (claim, claim_ephemeral, any_in), PortBlocks (claim, owner_of, release_owner), claim_listen, dest_allowed, visible (tenant secrets) | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | UDP/IP parse and build | proven | src/udp.rs: parse, build |  |
 | ICMP, IP fragments, ARP, TCP routing | proven | src/ip.rs: Reasm::add, parse_tcp_route |  |
-| netd message gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
-| Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), NetdMap, tcp_route, netd_egress, app_frame_kind, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
+| App frame gate (no spoofing) | proven | src/netd_msg.rs: parse_netd |  |
+| Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device | proven | src/netown.rs: Owned, UdpTable (bind, target, port_of), Groups, tcp_target, may_use_port, app_frame_kind, device_call_allowed | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Overlay storage: disk limits, in-bounds reads and writes | proven | src/files.rs: Store (create, read, write, truncate, remove), span | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
@@ -138,7 +138,7 @@ flowchart TB
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
 | Heap shares per container, charging each call, restart on spill | tested | guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build | Heap reserve: one segment per container, never overlapping, room for a whole call |
-| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, netd routing and egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
+| No panic after boot: every panic site proven unreachable, library-internal, or out of heap (a container restart) | binary | tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound; Virtqueues, virtio init, blk/net/rng drivers; UDP/IP parse and build; ICMP, IP fragments, ARP, TCP routing; UDP rings: bounds, untrusted indices, entries; Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; Overlay storage: disk limits, in-bounds reads and writes; Syscall dispatch, sockets, epoll, VFS, policy glue; Thread glue (clone, futex, scheduler loop); Heap shares per container, charging each call, restart on spill |
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |

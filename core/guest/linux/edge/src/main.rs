@@ -1,7 +1,7 @@
 //! edge: a TLS passthrough proxy, routed by server name and ECH config_id.
 //!
-//! An ordinary process at EL0 under the isolation core, with its own `netd`,
-//! like any tenant. It listens on one port, reads each client's ClientHello,
+//! An ordinary process at EL0 under the isolation core, running its own TCP
+//! (tcp=own), like any tenant. It listens on one port, reads each client's ClientHello,
 //! and asks the verified `edge::decide` (../../../src/edge.rs) which backend
 //! pool the connection belongs to. Then it opens a connection to a healthy
 //! member of that pool and copies bytes both ways, starting with the
@@ -35,6 +35,7 @@ extern crate alloc;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod edge;
 
+use apptcp as _;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -78,8 +79,8 @@ fn parse_conf(text: &str) -> Result<Conf, String> {
     let mut check_ms = 1000;
     let mut hello_ms = 5000;
     let mut idle_s = 300;
-    // 0: no cap of its own. Set it below half the process's `conns=`: each
-    // client takes two connections (client and backend), and health checks one.
+    // 0: no cap of its own. Each client takes two connections (client and
+    // backend), and health checks one; each costs the app's own memory.
     let mut maxconn = 0;
     let mut perclient = 0;
     let mut rule_lines: Vec<(String, u16, String)> = Vec::new();

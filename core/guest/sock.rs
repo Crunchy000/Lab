@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
-use crate::netstack::{NetStack, State, OUR_IP};
+use crate::netstack::{NetStack, OUR_IP};
 use crate::vfs::{self, Vfs};
 use crate::policy::{self, Budget, Grant};
 use crate::slots::Slots;
@@ -65,11 +65,6 @@ const MAX_FDS: usize = 1024;
 
 /// Most bytes one file read or write copies through the core's heap.
 const IO_CHUNK: u64 = 64 * 1024;
-const BACKLOG: usize = 4;
-/// Per-process cap on open connections (the machine-wide cap is `netstack::MAX_SOCKETS`),
-/// unless its command line gives another (`conns=N`, at most `MAX_CONNS`).
-const MAX_STREAMS: usize = 12;
-pub const MAX_CONNS: usize = 480;
 const IO_MAX: u64 = 1 << 20;
 
 #[derive(Clone, Copy)]
@@ -80,9 +75,6 @@ struct Interest {
 }
 
 enum Kind {
-    Unbound { port: u16 },
-    Listener { port: u16, backlog: Vec<usize>, seen: usize },
-    Stream { h: usize, seen_rq: usize, out_armed: bool, hup_seen: bool },
     Epoll { interest: Vec<Interest> },
     EventFd { count: u64, seen: bool },
     /// dup/F_DUPFD of another descriptor (mio clones its epoll fd).
@@ -116,16 +108,12 @@ struct Fd {
 pub struct Fds {
     /// Descriptor `n` (n >= 3) is `table[n - 3]`.
     table: Slots<Fd>,
-    next_port: u16,
     /// The container's files: base image plus this run's overlay.
     pub vfs: Vfs,
     /// If set, the only TCP ports this process may bind.
     allowed_ports: Option<Vec<u16>>,
     /// The only destinations it may open TCP connections to (`out=`; as `policy::dest`).
     allowed_out: Vec<u64>,
-    /// Its cap on open connections, and how many a listener keeps ready.
-    max_streams: usize,
-    backlog: usize,
     /// Which process this is: the key under which the machine-wide port table records its ports.
     owner: u8,
     /// An `epoll_wait` that has gone to sleep: its absolute deadline (`u64::MAX` = none).
@@ -198,15 +186,10 @@ impl Fds {
 
     /// No descriptors and an empty filesystem (a stopped process).
     pub fn stopped(owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), max_streams: MAX_STREAMS, backlog: BACKLOG, waiting: None, epoll_next: 0, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), waiting: None, epoll_next: 0, rings: Vec::new() }
     }
 
-    /// `conns`: its cap on open connections, if not the default; a listener
-    /// then keeps half of that ready (4 to 128): a connection arriving when
-    /// none is ready is reset.
-    pub fn new(_: crate::Held, allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
-        let max_streams = conns.unwrap_or(MAX_STREAMS).clamp(1, MAX_CONNS);
-        let backlog = if conns.is_some() { (max_streams / 2).clamp(BACKLOG, 128) } else { BACKLOG };
+    pub fn new(_: crate::Held, allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
         let mut vfs = Vfs::new(disk_cap, tenant);
         // A persistent volume: /data as it was last synced, whole or not at
         // all. With part of it (its disk limit was made smaller than what is
@@ -219,7 +202,7 @@ impl Fds {
                 crate::println!("core: process {owner}: its volume's saved /data does not fit in its disk limit or is malformed; it runs without /data, and nothing will be saved over the volume, until its next start");
             }
         }
-        Fds { owner, table: Slots::new(MAX_FDS), next_port: 49152, vfs, allowed_ports, allowed_out, max_streams, backlog, waiting: None, epoll_next: 0, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), vfs, allowed_ports, allowed_out, waiting: None, epoll_next: 0, rings: Vec::new() }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
@@ -245,12 +228,6 @@ impl Fds {
             Some(Kind::Epoll { interest }) => interest.iter().any(|it| !local(deref(&kind, kind(it.fd as i64)))),
             k => !local(k),
         }
-    }
-
-    /// A connection the core accepted for this process (a lambda task's):
-    /// its socket `h` becomes the next descriptor (3 in a fresh process).
-    pub fn adopt_stream(&mut self, h: usize) -> i64 {
-        self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, false)
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
@@ -305,9 +282,6 @@ impl Fds {
             return -EAFNOSUPPORT;
         }
         let Some(n) = net.as_mut() else { return -ENETDOWN };
-        if ty & 0xf == 1 && !n.has_netd_for(self.owner) {
-            return -ENETDOWN; // no TCP server process is running
-        }
         if ty & 0xf == 2 {
             let mine = count(self.table.live().filter(|f| matches!(f.kind, Kind::Udp { .. })));
             if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine }).take(1) {
@@ -323,10 +297,9 @@ impl Fds {
             }
             return fd;
         }
-        if ty & 0xf != 1 {
-            return -EPROTONOSUPPORT;
-        }
-        self.alloc(Kind::Unbound { port: 0 }, ty & O_NONBLOCK != 0)
+        // TCP runs in the app itself (`tcp=own`, `linux/apptcp`): the core
+        // has no TCP sockets.
+        -EPROTONOSUPPORT
     }
 
     pub fn bind(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, len: u64) -> i64 {
@@ -347,163 +320,18 @@ impl Fds {
                 Grant::Full => -ENOMEM,
             };
         }
-        match self.get(fd).map(|f| &f.kind) {
-            Some(Kind::Unbound { port: 0 }) => {}
-            Some(Kind::Unbound { .. }) => return -EINVAL, // already bound
-            Some(_) => return -EINVAL,
-            None => return -EBADF,
-        }
-        if port != 0 {
-            match n.claim_port(port, self.owner, self.allowed_ports.as_deref()) {
-                Grant::Granted => {}
-                Grant::NotAllowed => return -EACCES, // this process may not use that port
-                Grant::InUse => return -EADDRINUSE,
-                Grant::Full => return -ENOMEM,
-            }
-        }
-        match self.get(fd) {
-            None => -EBADF,
-            Some(Fd { kind: Kind::Unbound { port: p }, .. }) => {
-                *p = port;
-                0
-            }
-            Some(_) => -EINVAL,
-        }
+        if self.has(fd) { -EINVAL } else { -EBADF }
     }
 
-    pub fn listen(&mut self, net: &mut Option<NetStack>, fd: i64) -> i64 {
-        let owner = self.owner;
-        let Some(n) = net.as_mut() else { return -ENETDOWN };
-        let mut port = match self.get(fd) {
-            None => return -EBADF,
-            Some(Fd { kind: Kind::Unbound { port }, .. }) => *port,
-            Some(Fd { kind: Kind::Listener { .. }, .. }) => return 0,
-            Some(_) => return -EINVAL,
-        };
-        let fresh = port == 0;
-        if fresh {
-            // An ephemeral port nobody holds, and this process may use.
-            let mut tries = 0;
-            loop {
-                port = self.next_port;
-                self.next_port = self.next_port.wrapping_add(1).max(49152);
-                match n.claim_port(port, self.owner, self.allowed_ports.as_deref()) {
-                    Grant::Granted => break,
-                    Grant::Full => return -ENOMEM,
-                    _ => {}
-                }
-                tries += 1u32;
-                if tries >= 4096 {
-                    return -EADDRINUSE; // nothing it may use is free
-                }
-            }
-        }
-        let mut backlog = Vec::new();
-        for _ in 0..self.backlog {
-            let Some(h) = n.tcp_new(self.owner) else {
-                for h in backlog {
-                    n.discard_for(h, owner);
-                }
-                if fresh {
-                    n.release_port(port, self.owner);
-                }
-                return -ENOMEM;
-            };
-            if n.tcp(h, owner).listen(port).is_err() {
-                n.discard_for(h, owner);
-                for h in backlog {
-                    n.discard_for(h, owner);
-                }
-                if fresh {
-                    n.release_port(port, self.owner);
-                }
-                return -EADDRINUSE;
-            }
-            backlog.push(h);
-        }
-        match self.get(fd) {
-            Some(f) => {
-                f.kind = Kind::Listener { port, backlog, seen: 0 };
-                0
-            }
-            None => {
-                // Not reached: `fd` was checked above and nothing closed it.
-                for h in backlog {
-                    n.discard_for(h, owner);
-                }
-                if fresh {
-                    n.release_port(port, self.owner);
-                }
-                -EBADF
-            }
-        }
-    }
-
-    pub fn accept(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, flags: u64) -> i64 {
-        let owner = self.owner;
-        let Some(n) = net.as_mut() else { return -ENETDOWN };
-        loop {
-            crate::rt::as_core(|| n.poll());
-            let nonblock = match self.get(fd) {
-                None => return -EBADF,
-                Some(f) => f.nonblock,
-            };
-            let ready = match self.get(fd) {
-                Some(Fd { kind: Kind::Listener { backlog, .. }, .. }) => {
-                    backlog.iter().position(|&h| matches!(n.tcp_ref(h, owner).state(), State::Established | State::CloseWait))
-                }
-                _ => return -EINVAL,
-            };
-            if let Some(i) = ready {
-                // Make sure there is room for the reply before taking the connection.
-                if addr != 0 && !crate::user_can(addr, 16, true) {
-                    return -EFAULT;
-                }
-                if addr != 0 && !crate::user_can(lenp, 4, true) {
-                    return -EFAULT;
-                }
-                let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
-                if !(Budget { cap: self.max_streams as u64, used: streams }).take(1) {
-                    return -EMFILE; // this process's share of the sockets is used up
-                }
-                if !n.tenant_tcp_room(self.owner) {
-                    return -EMFILE; // its tenant's TCP sockets are used up (tenant_tcp=)
-                }
-                let Some(spare) = n.tcp_new(self.owner) else { return -ENOMEM };
-                let h = match self.get(fd).map(|f| &mut f.kind) {
-                    Some(Kind::Listener { port, backlog, seen }) => {
-                        let (Some(&h), true) = (backlog.get(i), n.tcp(spare, owner).listen(*port).is_ok()) else {
-                            n.discard_for(spare, owner);
-                            return -ENOMEM;
-                        };
-                        if let Some(b) = backlog.get_mut(i) {
-                            *b = spare;
-                        }
-                        *seen = count(backlog.iter().filter(|&&b| matches!(n.tcp_ref(b, owner).state(), State::Established | State::CloseWait))) as usize;
-                        h
-                    }
-                    _ => {
-                        // Not reached: the listener was found just above.
-                        n.discard_for(spare, owner);
-                        return -EINVAL;
-                    }
-                };
-                let (rip, rport) = n.tcp_ref(h, owner).remote_endpoint().unwrap_or(([0; 4], 0));
-                put_sockaddr(addr, lenp, rip, rport);
-                return self.alloc(Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false }, flags & O_NONBLOCK != 0);
-            }
-            if nonblock {
-                return -EAGAIN;
-            }
-            return crate::linux::YIELD; // not ready: let netd and the others run
-        }
+    /// listen and accept: on no socket the core has (TCP is the app's own).
+    pub fn listen(&mut self, fd: i64) -> i64 {
+        if self.has(fd) { -EOPNOTSUPP } else { -EBADF }
     }
 
     pub fn getsockname(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, peer: bool) -> i64 {
         let owner = self.owner;
         let (ip, port) = match self.get(fd).map(|f| &f.kind) {
             None => return -EBADF,
-            Some(Kind::Unbound { port }) | Some(Kind::Listener { port, .. }) if !peer => (OUR_IP, *port),
             Some(Kind::Udp { h, peer: p, .. }) => {
                 if peer {
                     match *p {
@@ -515,48 +343,22 @@ impl Fds {
                     (OUR_IP, n.udp_port(*h, owner))
                 }
             }
-            Some(Kind::Stream { h, .. }) => {
-                let Some(n) = net.as_mut() else { return -ENETDOWN };
-                let s = n.tcp_ref(*h, owner);
-                let ep = if peer { s.remote_endpoint() } else { s.local_endpoint() };
-                match ep {
-                    Some((ip, port)) => (ip, port),
-                    None => return -ENOTCONN,
-                }
-            }
             Some(_) => return -ENOTCONN,
         };
         if put_sockaddr(addr, lenp, ip, port) { 0 } else { -EFAULT }
     }
 
-    pub fn shutdown(&mut self, net: &mut Option<NetStack>, fd: i64, how: u64) -> i64 {
-        let owner = self.owner;
-        match self.get(fd).map(|f| &f.kind) {
-            None => -EBADF,
-            Some(Kind::Stream { h, .. }) => {
-                if let (true, Some(n)) = (how != 0, net.as_mut()) {
-                    n.tcp(*h, owner).close();
-                }
-                poll(net);
-                0
-            }
-            Some(_) => -ENOTCONN,
-        }
+    pub fn shutdown(&mut self, fd: i64) -> i64 {
+        if self.has(fd) { -ENOTCONN } else { -EBADF }
     }
 
-    /// getsockopt(SO_ERROR) is "no error", or "refused" for an outgoing
-    /// connection that never got through; the rest is accepted and ignored.
-    pub fn getsockopt(&mut self, net: &mut Option<NetStack>, fd: i64, level: u64, opt: u64, val: u64, lenp: u64) -> i64 {
-        let owner = self.owner;
+    /// getsockopt(SO_ERROR) is "no error"; the rest is accepted and ignored.
+    pub fn getsockopt(&mut self, fd: i64, level: u64, opt: u64, val: u64, lenp: u64) -> i64 {
         if !self.has(fd) {
             return -EBADF;
         }
         if level == 1 && opt == 4 && val != 0 {
-            let refused = match (self.get(fd).map(|f| &f.kind), net.as_mut()) {
-                (Some(Kind::Stream { h, .. }), Some(n)) => n.tcp_ref(*h, owner).refused(),
-                _ => false,
-            };
-            let err: u32 = if refused { ECONNREFUSED as u32 } else { 0 };
+            let err: u32 = 0;
             if !(sys::write_user(crate::cur_pm(), val, 4, &err.to_le_bytes()) && sys::write_user(crate::cur_pm(), lenp, 4, &4u32.to_le_bytes())) {
                 return -EFAULT;
             }
@@ -569,7 +371,6 @@ impl Fds {
     /// read/recv on one buffer. `nb` forces non-blocking (MSG_DONTWAIT, or a
     /// later vector element).
     pub fn read(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
-        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -592,24 +393,6 @@ impl Fds {
             let Some(f) = self.get(fd) else { return -EBADF };
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
-                Kind::Stream { h, seen_rq, .. } => {
-                    let Some(n) = net.as_mut() else { return -ENETDOWN };
-                    let s = n.tcp(*h, owner);
-                    let rq = s.recv_queue();
-                    if rq > 0 {
-                        let mut v = vec![0u8; rq.min(len as usize)];
-                        let k = s.recv_slice(&mut v);
-                        *seen_rq = s.recv_queue();
-                        // Checked writable above, before anything was consumed.
-                        let _ = sys::write_user(crate::cur_pm(), buf, k as u64, v.get(..k).unwrap_or(&v));
-                        poll(net); // window update
-                        return k as i64;
-                    }
-                    if !s.may_recv() && !matches!(s.state(), State::SynSent | State::SynReceived) {
-                        return 0; // end of stream (a connection still opening is not)
-                    }
-                    *seen_rq = 0;
-                }
                 Kind::EventFd { count, seen } => {
                     if len < 8 {
                         return -EINVAL;
@@ -635,18 +418,16 @@ impl Fds {
                         return 0; // the other end is closed: end of stream
                     }
                 }
-                Kind::Unbound { .. } | Kind::Listener { .. } => return -ENOTCONN,
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
             }
-            return crate::linux::YIELD; // not ready: let netd and the others run
+            return crate::linux::YIELD; // not ready: let the others run
         }
     }
 
     pub fn write(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
-        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -668,25 +449,6 @@ impl Fds {
             let Some(f) = self.get(fd) else { return -EBADF };
             let nonblock = nb || f.nonblock;
             match &mut f.kind {
-                Kind::Stream { h, out_armed, .. } => {
-                    let Some(n) = net.as_mut() else { return -ENETDOWN };
-                    let s = n.tcp(*h, owner);
-                    if !s.may_send() {
-                        return -EPIPE;
-                    }
-                    let room = s.send_capacity().saturating_sub(s.send_queue());
-                    if room > 0 {
-                        let n = (len as usize).min(room);
-                        let Some(v) = sys::read_user(crate::cur_pm(), buf, n as u64) else { return -EFAULT };
-                        let k = s.send_slice(&v);
-                        if (k as u64) < len {
-                            *out_armed = true; // buffer full: report writable again when it drains
-                        }
-                        poll(net);
-                        return k as i64;
-                    }
-                    *out_armed = true;
-                }
                 Kind::EventFd { count, seen } => {
                     if len != 8 {
                         return -EINVAL;
@@ -712,13 +474,12 @@ impl Fds {
                         return n as i64;
                     }
                 }
-                Kind::Unbound { .. } | Kind::Listener { .. } => return -EPIPE,
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
             }
-            return crate::linux::YIELD; // not ready: let netd and the others run
+            return crate::linux::YIELD; // not ready: let the others run
         }
     }
 
@@ -961,56 +722,17 @@ impl Fds {
         self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap_or(-EBADF)
     }
 
-    pub fn connect(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, alen: u64) -> i64 {
+    /// connect: a UDP socket's peer. (TCP is the app's own.)
+    pub fn connect(&mut self, fd: i64, addr: u64, alen: u64) -> i64 {
         let to = match parse_sockaddr(addr, alen) {
             Ok(t) => t,
             Err(e) => return e,
         };
-        let owner = self.owner;
-        let allowed = self.allowed_out.clone();
-        let max_streams = self.max_streams;
-        let streams = count(self.table.live().filter(|f| matches!(f.kind, Kind::Stream { .. })));
         let Some(f) = self.get(fd) else { return -EBADF };
-        let nonblock = f.nonblock;
         match &mut f.kind {
             Kind::Udp { peer, .. } => {
                 *peer = Some(to);
                 0
-            }
-            // Outgoing TCP: only to a destination on the process's `out=` list
-            // (verified `policy::dest_allowed`), from an ephemeral port
-            // (verified `PortTable::claim_ephemeral`).
-            Kind::Unbound { port: 0 } => {
-                let Some(n) = net.as_mut() else { return -ENETDOWN };
-                if !(Budget { cap: max_streams as u64, used: streams }).take(1) {
-                    return -EMFILE; // this process's share of the sockets is used up
-                }
-                if !n.tenant_tcp_room(owner) {
-                    return -EMFILE; // its tenant's TCP sockets are used up (tenant_tcp=)
-                }
-                match n.tcp_connect(owner, to, &allowed) {
-                    Ok(h) => {
-                        f.kind = Kind::Stream { h, seen_rq: 0, out_armed: true, hup_seen: false };
-                        poll(net);
-                        if nonblock { -EINPROGRESS } else { crate::linux::YIELD }
-                    }
-                    Err(e) => e,
-                }
-            }
-            Kind::Unbound { .. } => -EOPNOTSUPP, // bind, then connect: not supported
-            // A connect under way (a blocking one is retried here after YIELD).
-            Kind::Stream { h, .. } => {
-                let h = *h;
-                let Some(n) = net.as_mut() else { return -ENETDOWN };
-                let s = n.tcp_ref(h, owner);
-                if s.refused() {
-                    return -ECONNREFUSED;
-                }
-                match s.state() {
-                    State::SynSent | State::SynReceived => if nonblock { -EALREADY } else { crate::linux::YIELD },
-                    _ if s.was_connect() && !nonblock => 0,
-                    _ => -EISCONN,
-                }
             }
             _ => -EOPNOTSUPP,
         }
@@ -1129,7 +851,6 @@ impl Fds {
     }
 
     pub fn close(&mut self, net: &mut Option<NetStack>, fd: i64) -> i64 {
-        let owner = self.owner;
         if fd < 3 {
             return 0;
         }
@@ -1147,14 +868,6 @@ impl Fds {
         // A socket exists only on a machine with a network stack.
         let Some(n) = net.as_mut() else { return 0 };
         match f.kind {
-            Kind::Stream { h, .. } => n.close_graceful(h, owner),
-            Kind::Listener { backlog, port, .. } => {
-                for h in backlog {
-                    n.discard_for(h, owner);
-                }
-                n.release_port(port, self.owner);
-            }
-            Kind::Unbound { port } if port != 0 => n.release_port(port, self.owner),
             Kind::Udp { h, .. } => n.udp_close(h, self.owner),
             _ => {}
         }
@@ -1225,12 +938,6 @@ impl Fds {
         }
         // A new or modified registration reports current readiness once.
         match self.get(fd).map(|f| &mut f.kind) {
-            Some(Kind::Stream { seen_rq, out_armed, hup_seen, .. }) => {
-                *seen_rq = 0;
-                *out_armed = true;
-                *hup_seen = false;
-            }
-            Some(Kind::Listener { seen, .. }) => *seen = 0,
             Some(Kind::EventFd { seen, .. }) => *seen = false,
             Some(Kind::Pair { seen, .. }) => *seen = false,
             _ => {}
@@ -1272,43 +979,6 @@ impl Fds {
         // A socket exists only on a machine with a network stack.
         let n = net.as_mut();
         match (&mut f.kind, n) {
-            (Kind::Stream { h, seen_rq, out_armed, hup_seen }, Some(n)) => {
-                let s = n.tcp_ref(*h, owner);
-                let rq = s.recv_queue();
-                // An outgoing connection still being set up is not at its end of stream yet.
-                let opening = matches!(s.state(), State::SynSent | State::SynReceived);
-                let eof = !s.may_recv() && !opening;
-                let dead = matches!(s.state(), State::Closed | State::TimeWait);
-                let can_out = s.may_send() && s.can_send();
-                if (rq > 0 || eof) && (!et || rq > *seen_rq || (eof && !*hup_seen)) {
-                    m |= EPOLLIN;
-                }
-                if can_out && (!et || *out_armed) {
-                    m |= EPOLLOUT;
-                }
-                if eof && (!et || !*hup_seen) {
-                    m |= EPOLLRDHUP;
-                }
-                if dead && (!et || !*hup_seen) {
-                    m |= EPOLLHUP;
-                }
-                if et {
-                    *seen_rq = rq;
-                    if m & EPOLLOUT != 0 {
-                        *out_armed = false;
-                    }
-                    if eof {
-                        *hup_seen = true;
-                    }
-                }
-            }
-            (Kind::Listener { backlog, seen, .. }, Some(n)) => {
-                let ready = count(backlog.iter().filter(|&&b| matches!(n.tcp_ref(b, owner).state(), State::Established | State::CloseWait))) as usize;
-                if ready > 0 && (!et || ready > *seen) {
-                    m |= EPOLLIN;
-                }
-                *seen = ready;
-            }
             (Kind::Udp { h, seen, out_armed, .. }, Some(n)) => {
                 let q = n.udp_queued(*h, owner);
                 if q > 0 && (!et || q > *seen) {

@@ -56,6 +56,7 @@
 //! this task restarts it accepts any version again (a rollback counter that
 //! survives restarts is follow-up work).
 
+use apptcp as _;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 

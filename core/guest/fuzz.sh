@@ -2,8 +2,8 @@
 # Fuzz the core's system calls from inside a container, with a second
 # container as a canary.
 #
-#   container A: linux/fuzz (coverage-guided syscall fuzzer) + its own netd
-#   container B: linux/web (the tokio server, port 8081) + its own netd
+#   container A: linux/fuzz (coverage-guided syscall fuzzer)
+#   container B: linux/web (the tokio server, port 8081), running its own TCP
 #
 # The core is the fuzz build (fuzz.rs; never production): SanitizerCoverage
 # inline 8-bit counters give A the edges each call reached, and the proven
@@ -41,10 +41,8 @@ else
 fi
 (cd linux/fuzz && cargo build --release -q)
 (cd linux/web && cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
 fuzz=linux/fuzz/target/aarch64-unknown-linux-musl/release/fuzz
 web=linux/web/target/aarch64-unknown-linux-musl/release/web
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/root"
 cp -r linux/rootfs/. "$tmp/root/"
@@ -66,9 +64,7 @@ if [[ -n "${FUZZ_REPLAY:-}" ]]; then
 fi
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 printf 'net=9000,9001 fuzz %s\0' "$args" > "$tmp/cmd0"
-printf 'net=8081 web 8081\0' > "$tmp/cmd1"
-printf 'netd for=0\0' > "$tmp/cmd2"
-printf 'netd for=1\0' > "$tmp/cmd3"
+printf 'net=8081 tcp=own web 8081\0' > "$tmp/cmd1"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
 echo "fuzz.sh: seed $seed, $secs s, coverage $cov, checks ${FUZZ_CHECKS:-1}${FUZZ_REPLAY:+, replaying $FUZZ_REPLAY}"
@@ -77,13 +73,9 @@ timeout $((secs + 240)) "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-e
   -kernel "$kernel" \
   -device "loader,file=$fuzz,addr=0x47000000,force-raw=on" \
   -device "loader,file=$web,addr=0x47400000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47800000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47c00000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
-  -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
-  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$pb-:8081" -device virtio-net-pci,romfile=,netdev=n0 &

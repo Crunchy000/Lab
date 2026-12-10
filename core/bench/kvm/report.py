@@ -68,10 +68,10 @@ if BEFORE and os.path.exists(os.path.join(BEFORE, "raw.json")):
         ("lambda, pool of 1, sequential p50 ms", "lambda/{n}/pool1/sequential_close/p50_ms", 2),
         ("lambda, pool of 1, 30 ms gaps p50 ms", "lambda/{n}/pool1/sequential_think30ms/p50_ms", 2),
         ("lambda, pool of 15, req/s", "lambda/{n}/pool15/concurrent/rps", 0),
-        ("8 tasks, own netd: total req/s", "capacity/{n}/webs8/rps", 0),
-        ("8 tasks, own netd: worst p99 ms", "capacity/{n}/webs8/p99_ms", 1),
-        ("15 tasks, one netd: total req/s", "capacity/{n}/webshared15/rps", 0),
-        ("15 tasks, one netd: worst p99 ms", "capacity/{n}/webshared15/p99_ms", 1),
+        ("8 tasks: total req/s", "capacity/{n}/web8/rps", 0),
+        ("8 tasks: worst p99 ms", "capacity/{n}/web8/p99_ms", 1),
+        ("16 tasks: total req/s", "capacity/{n}/web16/rps", 0),
+        ("16 tasks: worst p99 ms", "capacity/{n}/web16/p99_ms", 1),
         ("UDP 16 in flight, dgram/s", "udp/{n}/w16/pps", 0),
         ("boot to first 200, s", "http/{n}/boot_to_first_200_s", 3),
     ]
@@ -135,7 +135,7 @@ table(["guest cores", "boot to first 200 (s)", "HTTP c1 req/s", "c16", "c64", "c
 # ---------------------------------------------------------------- http
 w("## One web service")
 w("")
-w("`linux/web` (tokio + hyper, current-thread) with `conns=400` and its own netd. wrk keep-alive `GET /`, threads = min(connections, client cores). Median of the runs; latencies are wrk's (from the client cores), p99.9 from wrk's histogram. vCPU % is each vCPU thread's host CPU time over the run (100 = that core never idles); wrk % is wrk's own CPU (100 = one core).")
+w("`linux/web` (tokio + hyper, current-thread) running its own TCP (`tcp=own`, smoltcp linked in), with `mem=128` for 256 connections' buffers. wrk keep-alive `GET /`, threads = min(connections, client cores). Median of the runs; latencies are wrk's (from the client cores), p99.9 from wrk's histogram. vCPU % is each vCPU thread's host CPU time over the run (100 = that core never idles); wrk % is wrk's own CPU (100 = one core).")
 w("")
 for n in cores("http"):
     hh = r["http"][n]
@@ -154,7 +154,7 @@ for n in cores("http"):
 # ---------------------------------------------------------------- spinup
 w("## Spin-up")
 w("")
-w("Boot: from starting QEMU (exec of `vm.sh`) to the first HTTP 200, less the pause while the vCPUs were pinned. N web tasks each with its own netd (`webs`, `conns=48`). Polled every 2 ms per port with 50 ms connect timeouts.")
+w("Boot: from starting QEMU (exec of `vm.sh`) to the first HTTP 200, less the pause while the vCPUs were pinned. N web tasks, each running its own TCP. Polled every 2 ms per port with 50 ms connect timeouts.")
 w("")
 rows = []
 for n in cores("spinup"):
@@ -172,7 +172,7 @@ table(["guest cores", "1 task: first 200 (s)", "all", "4 tasks: first", "all", "
 
 w("### Lambda tasks: per-request spin-up")
 w("")
-w("A lambda pool (`vm.sh core lambda`, as `guest/pool.sh`: one staged image, `image=0`, one netd for all copies): every connection gets a freshly loaded copy, wiped after it. Sequential: 300 requests one after another, each on a new connection, timed by the client from connect to the server's close. The same client against the long-running web service gives the baseline; the difference is the per-request cost of starting a task. Concurrent: wrk with `Connection: close` at concurrency = pool size.")
+w("A lambda pool (`vm.sh core lambda`, as `guest/pool.sh`: one staged image, `image=0`, the copies sharing port 8090 as a port group): the core picks a copy for each connection by a hash of the client's address and port, and a copy keeps its memory between requests (it is wiped only when it crashes). Sequential: 300 requests one after another, each on a new connection, timed by the client from connect to the server's close. The same client against the long-running web service gives the baseline. Concurrent: wrk with `Connection: close` at concurrency = pool size.")
 w("")
 rows = []
 for n in cores("lambda"):
@@ -189,7 +189,7 @@ table(["guest cores", "server", "back-to-back p50 ms", "p99 ms", "req/s", "30 ms
 # ---------------------------------------------------------------- capacity
 w("## Capacity: many web tasks at once")
 w("")
-w("M web tasks, each on its own port, `conns=48`. `webs`: each with its own netd (2 processes per task, so 8 tasks fill the 16 process slots). `webshared`: one netd for all (M + 1 processes). VM RAM = 128 + 64 × processes MiB. One wrk per port at 16 connections, 1 thread each, all wrks on the client cores at once. Aggregate req/s, the worst task's p99, and the spread of per-task req/s.")
+w("M web tasks, each on its own port, each running its own TCP (one process per task, so 16 tasks fill the 16 process slots). VM RAM = 128 + 64 × processes MiB. One wrk per port at 16 connections, 1 thread each, all wrks on the client cores at once. Aggregate req/s, the worst task's p99, and the spread of per-task req/s.")
 w("")
 for n in cores("capacity"):
     rows = []
@@ -217,26 +217,12 @@ table(["guest cores", "each vCPU %", "QEMU other %", "QEMU total %"],
 # ---------------------------------------------------------------- udp
 w("## UDP echo")
 w("")
-w("`linux/udp` (std UDP echo; UDP goes through the core's own verified UDP path, no netd). 64-byte datagrams, round trip per datagram, the client of `../run.py` pinned to the client cores.")
+w("`linux/udp` (std UDP echo; UDP goes through the core's own verified UDP path). 64-byte datagrams, round trip per datagram, the client of `../run.py` pinned to the client cores.")
 w("")
 table(["guest cores", "1 in flight: dgram/s", "p50 ms", "p99 ms", "16 in flight: dgram/s", "p50 ms", "p99 ms", "lost"],
       [[label(n)] + [f(r["udp"][n].get(k, {}).get(m), d) for k in ("w1",) for m, d in (("pps", 0), ("p50_ms", 3), ("p99_ms", 3))]
        + [f(r["udp"][n].get("w16", {}).get(m), d) for m, d in (("pps", 0), ("p50_ms", 3), ("p99_ms", 3), ("lost", 0))]
        for n in cores("udp")])
-
-# ---------------------------------------------------------------- split
-if r.get("split"):
-    w("## netd on a core of its own")
-    w("")
-    w("The one web service again, with its netd started with `core=1` (so the web task and its TCP server run on different guest cores), against the same run with both on one core (above). wrk keep-alive.")
-    w("")
-    rows = []
-    for n in cores("split"):
-        for c in ("c1", "c16", "c64"):
-            x, same = r["split"][n].get(c, {}), r.get("http", {}).get(n, {}).get(c, {})
-            rows.append([label(n), c[1:], f(same.get("rps")), f(x.get("rps")), f(same.get("p99_ms"), 3), f(x.get("p99_ms"), 3),
-                         " / ".join(f(v) for v in x.get("vcpu_pct", []))])
-    table(["guest cores", "connections", "same core req/s", "own core req/s", "same core p99 ms", "own core p99 ms", "own core: vCPU %"], rows)
 
 # ---------------------------------------------------------------- slirp
 if r.get("http_slirp"):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The interpreters running their own TCP (tcp=own), no netd: QuickJS
+# The interpreters running their own TCP (tcp=own): QuickJS
 # (linux/quickjs/test/http.js, through its "net" module) and CPython
 # (linux/python/test/serve.py: asyncio and http.client), each linked with
 # linux/apptcp, smoltcp behind the libc socket calls. Each first makes a
@@ -109,8 +109,7 @@ PY
   served=$(grep -ao "$tag: served [0-9]*" "$log" | head -1 | cut -d' ' -f3)
   [[ ${served:-0} -ge 203 ]] || { cat "$log"; echo "FAIL  $what: it counted ${served:-no} requests, not 203"; exit 1; }
   need "app exited normally after 0 restarts" "it did not exit cleanly"
-  if grep -a "netd" "$log" | grep -vq "netd egress"; then echo "FAIL  $what: a netd ran"; exit 1; fi
-  echo "ok    $what: no netd; it exited cleanly"
+  echo "ok    $what: it exited cleanly"
 }
 
 for w in "${which[@]}"; do

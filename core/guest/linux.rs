@@ -88,8 +88,6 @@ const UNKNOWN_LOGGED: usize = 32;
 
 /// Per-run state of the Linux process: reset on every (re)start of the app.
 pub struct Proc {
-    /// This process is the TCP server (`netd`): it may call the core's two netd calls.
-    pub is_netd: bool,
     /// This process runs its own TCP (`tcp=own`): the frames for its ports
     /// come to it, and it sends its own, through the calls `0x1002..0x1008`
     /// (`own_call`).
@@ -116,15 +114,13 @@ pub struct Proc {
 pub const ENV_MAX: usize = 256 * 1024;
 
 impl Proc {
+    /// `own_tcp`: the app runs its own TCP (tcp=own, or a lambda's copy).
     /// `args` is the program's argv; `ports`, if set, are the only TCP ports
     /// it may bind; `outs` the only destinations it may connect to (none if
-    /// unset); `conns` its cap on open connections, if not the default.
-    pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, conns: Option<usize>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
-        let is_netd = args.first().is_some_and(|a| a == "netd");
-        let own_tcp = !is_netd && args.iter().any(|a| a == "tcp=own");
-        crate::netstack::mark_netd(owner, is_netd);
+    /// unset).
+    pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, own_tcp: bool, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         crate::netstack::mark_own(owner, own_tcp);
-        Proc { is_netd, own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), conns, owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
+        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -169,9 +165,8 @@ impl Proc {
     /// What a process holds between its end and its restart: nothing of its
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
-        crate::netstack::mark_netd(owner, false);
         crate::netstack::mark_own(owner, false);
-        Proc { is_netd: false, own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
+        Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
     }
 
     /// The value of an argument written `name=value` (the container manager's
@@ -179,11 +174,6 @@ impl Proc {
     /// The TCP and UDP ports this process may bind, if it is restricted.
     pub fn allowed_ports(&self) -> Option<&[u16]> {
         self.fds.allowed_ports()
-    }
-
-    /// Give this process the connection `h` the core accepted for it.
-    pub fn adopt_stream(&mut self, h: usize) -> i64 {
-        self.fds.adopt_stream(h)
     }
 
     pub fn arg(&self, name: &str) -> Option<&str> {
@@ -317,7 +307,7 @@ impl Proc {
         // entropy device (getrandom) or the volume (the syncs).
         let on_net = match n {
             63 | 64 | 65 | 66 | 57 => self.fds.on_net(a[0] as i64),
-            198 | 200 | 201 | 202 | 242 | 204 | 205 | 0x1000 | 0x1001 | 0x1101 | 203 | 206 | 207 | 209 | 210 | 211 | 212 => true,
+            198 | 200 | 204 | 205 | 0x1101 | 206 | 207 | 211 | 212 => true,
             // An epoll set that watches only this process's own descriptors
             // needs no stack, unless frames wait for it in this core's stash.
             22 => self.fds.on_net(a[0] as i64) || crate::netstack::stashed(),
@@ -329,13 +319,8 @@ impl Proc {
             _ => None,
         };
         let mut none: Option<NetStack> = None;
-        // A TCP server's message (0x1001) does not look at the card; the rest
-        // do, and look before the lock (`Big::net_polled`).
-        let net: &mut Option<NetStack> = match (on_net, n) {
-            (false, _) => &mut none,
-            (true, 0x1001) => big.net(),
-            (true, _) => big.net_polled(),
-        };
+        // They look at the card before the lock (`Big::net_polled`).
+        let net: &mut Option<NetStack> = if on_net { big.net_polled() } else { &mut none };
         let r: i64 = match n {
             // ---------------------------------------------------- process --
             // exit, exit_group, clone, futex, gettid, getpid, set_tid_address,
@@ -364,28 +349,9 @@ impl Proc {
             // ------------------------------------------- sockets, epoll ----
             198 => self.fds.socket(net, a[0], a[1]),
             200 => self.fds.bind(net, a[0] as i64, a[1], a[2]),
-            201 => self.fds.listen(net, a[0] as i64),
-            202 => self.fds.accept(net, a[0] as i64, a[1], a[2], 0),
-            242 => self.fds.accept(net, a[0] as i64, a[1], a[2], a[3]),
+            201 | 202 | 242 => self.fds.listen(a[0] as i64), // listen, accept, accept4
             204 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], false),
             205 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], true),
-            0x1000 if self.is_netd => match net.as_mut() {
-                None => -ENOSYS,
-                Some(n) => match n.netd_recv(self.fds.owner(), a[2]) {
-                    None => YIELD,
-                    Some(None) => 0,
-                    Some(Some(m)) if m.len() as u64 <= a[1] => if sys::write_user(crate::cur_pm(), a[0], m.len() as u64, &m) { m.len() as i64 } else { -EFAULT },
-                    Some(Some(_)) => -90, // EMSGSIZE
-                },
-            },
-            0x1001 if self.is_netd => match (net.as_mut(), sys::read_user(crate::cur_pm(), a[0], a[1].min(20_000))) {
-                (Some(n), Some(m)) => {
-                    n.netd_send(self.fds.owner(), &m);
-                    0
-                }
-                (_, None) => -EFAULT,
-                _ => -ENOSYS,
-            },
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // Not running its own TCP: ENOSYS, but known, so not reported as
             // unsupported (apptcp, linked into a program, asks with 0x1006 at
@@ -394,12 +360,12 @@ impl Proc {
             // UDP rings (this core's own ABI, see `sock.rs`).
             0x1100 => self.fds.ring_setup(a[0] as i64, a[1], a[2]),
             0x1101 => self.fds.ring_enter(net, a[0] as i64, a[1]),
-            203 => self.fds.connect(net, a[0] as i64, a[1], a[2]),
+            203 => self.fds.connect(a[0] as i64, a[1], a[2]),
             206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
-            209 => self.fds.getsockopt(net, a[0] as i64, a[1], a[2], a[3], a[4]),
-            210 => self.fds.shutdown(net, a[0] as i64, a[1]),
+            209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
+            210 => self.fds.shutdown(a[0] as i64),
             211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
             23 => self.fds.dup(a[0] as i64),

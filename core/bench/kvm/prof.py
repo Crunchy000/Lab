@@ -2,11 +2,9 @@
 """A sampling profile of the guest under load, with no guest support: the
 QEMU monitor's `info registers` (through QMP) gives each vCPU's PC and
 exception level; PCs are looked up in the core's and the apps' symbol
-tables. EL1 is the core; EL0 is an app (web or netd: both are linked at
-the same addresses, so a PC is shown with the symbol from each binary that
-has one there).
+tables. EL1 is the core; EL0 is the app (web, running its own TCP).
 
-    ./prof.py APP N CONNS WRKCONNS [seconds]     e.g. ./prof.py webs 8 48 16
+    ./prof.py APP N APPMEM WRKCONNS [seconds]     e.g. ./prof.py web 8 64 16
 """
 import bisect, collections, os, re, subprocess, sys, threading, time
 
@@ -15,8 +13,7 @@ import kvm  # noqa: E402
 
 G = kvm.GUEST
 BINS = {"core": f"{G}/target/aarch64-unknown-none/release/core",
-        "web": f"{G}/linux/web/target/aarch64-unknown-linux-musl/release/web",
-        "netd": f"{G}/linux/netd/target/aarch64-unknown-linux-musl/release/netd"}
+        "web": f"{G}/linux/web/target/aarch64-unknown-linux-musl/release/web"}
 
 
 def symtab(path):
@@ -39,12 +36,12 @@ def lookup(tab, pc):
 
 
 def main():
-    app, n, conns, wc = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+    app, n, appmem, wc = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
     secs = int(sys.argv[5]) if len(sys.argv) > 5 else 10
     smp = int(os.environ.get("SMP", "1"))
     tabs = {k: symtab(v) for k, v in BINS.items()}
     ports = [8080 + i for i in range(n)]
-    with kvm.VM(app, smp, n=n, tcp=ports, conns=conns, tag=f"prof-{app}{n}") as vm:
+    with kvm.VM(app, smp, n=n, tcp=ports, appmem=appmem, tag=f"prof-{app}{n}") as vm:
         got = kvm.wait_up(vm, [vm.addr("tcp", p) for p in ports], 60)
         assert len(got) == n, got
         time.sleep(1)
@@ -69,11 +66,10 @@ def main():
                 if lvl == "EL1":
                     hits[("core", lookup(tabs["core"], pc) or hex(pc))] += 1
                 else:
-                    w, d = lookup(tabs["web"], pc), lookup(tabs["netd"], pc)
-                    hits[("EL0", f"web:{w} | netd:{d}")] += 1
+                    hits[("EL0", f"web:{lookup(tabs['web'], pc)}")] += 1
             time.sleep(0.001)
         t.join()
-    print(f"{app} x{n} conns={conns} wrk c{wc}: {res.get('rps', 0):.0f} req/s, p99 {res.get('p99_ms')} ms; {samples} samples: {dict(el)}")
+    print(f"{app} x{n} mem={appmem} wrk c{wc}: {res.get('rps', 0):.0f} req/s, p99 {res.get('p99_ms')} ms; {samples} samples: {dict(el)}")
     for (where, name), c in hits.most_common(40):
         print(f"{c / samples * 100:5.1f}%  {where:5} {name}")
 

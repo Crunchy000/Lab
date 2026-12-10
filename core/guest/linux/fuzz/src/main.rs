@@ -314,9 +314,15 @@ const CALLS: &[(u32, &[K])] = &[
     (134, &[Int(&[2, 11, 13]), Ptr, Out]),
     (135, &[Int(&[0, 1, 2]), Ptr, Out]),
     (261, &[Int(&[0]), Int(&[3, 7]), Ptr, Out]),
-    // The netd-only calls (refused for anyone else) and the native ABI.
-    (0x1000, &[Out, Len, Int(&[0, 1])]),
-    (0x1001, &[In, Len]),
+    // The calls of an app that runs its own TCP (refused for anyone else:
+    // the fuzzer does not run with tcp=own) and the native ABI.
+    (0x1002, &[Int(&[0, 80, 8080, 9000, 65535])]),
+    (0x1003, &[Int(&[0, 80, 9000])]),
+    (0x1004, &[Out, Len]),
+    (0x1005, &[In, Len]),
+    (0x1006, &[]),
+    (0x1007, &[]),
+    (0x1008, &[Out]),
     (NATIVE | 1, &[In, Len]),
     (NATIVE | 2, &[Out, Len]),
     (NATIVE | 3, &[In, Len]),

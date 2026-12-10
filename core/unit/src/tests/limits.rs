@@ -67,9 +67,9 @@ fn ledger() -> Vec<Line> {
         // ---- network
         limit!(policy::MAX_PORTS, 160, "TCP ports held at once on one machine"),
         limit!(policy::EPHEMERAL, 49152, "the first port the core picks by itself (RFC 6335); below it a port is asked for by number"),
-        limit!(netown::MAX_NETDS, 16, "TCP servers (netd) on one machine"),
+        limit!(netown::MAX_GROUPS, 16, "port groups (lambda tasks whose copies share a port) on one machine"),
         limit!(net::FRAME_MAX, 1514, "the longest Ethernet frame sent or received (a 1500-byte MTU)"),
-        limit!(netd_msg::MAX_FRAME, 1514, "the longest frame a netd may hand the core to send"),
+        limit!(netd_msg::MAX_FRAME, 1514, "the longest frame an app may hand the core to send"),
         limit!(udp::MAX_PAYLOAD, 1472, "the longest UDP payload that goes out as one frame"),
         limit!(udp::MAX_UDP_PAYLOAD, 8184, "the longest UDP payload sent or received (as IP fragments)"),
         limit!(ip::MAX_IP_PAYLOAD, 8192, "the longest IP payload reassembled from fragments"),
@@ -108,7 +108,8 @@ fn every_process_has_its_row_in_every_table() {
     assert_eq!(threads::PROCS, procs, "the scheduler's tasks are the processes");
     assert_eq!(threads::MAX_THREADS, threads::PROCS * threads::PER_PROC, "every process can have all its threads at once");
     assert_eq!(heap::SEGS, procs + 1, "a reserve for each process, and the last for the core");
-    assert!(netown::MAX_NETDS <= procs, "a netd is a process");
+    assert_eq!(netown::MAX_GROUPS, procs, "a group is led by a process");
+    assert_eq!(netown::GROUP_BASE as usize, procs, "a group's number in the port table is never a process's");
     assert!(volume::MAX_VOLS >= procs, "every process can have a volume");
 }
 
@@ -185,7 +186,7 @@ fn every_layer_of_the_network_fits_the_next() {
     assert_eq!(ip::BLOCKS * 8, ip::MAX_IP_PAYLOAD, "a block for every 8 bytes that can be reassembled");
     assert_eq!(udp::UDP_HDR + udp::MAX_UDP_PAYLOAD, ip::MAX_IP_PAYLOAD, "the longest datagram is the longest reassembled payload");
     assert_eq!(uring::MAX_LEN as usize, udp::MAX_UDP_PAYLOAD, "a ring entry carries any datagram the core does");
-    assert_eq!(netd_msg::MAX_FRAME, frame, "a netd's frame is one the device takes");
+    assert_eq!(netd_msg::MAX_FRAME, frame, "an app's frame is one the device takes");
     assert_eq!(net::RX_MIN, net::NET_HDR + net::FRAME_MAX, "a receive buffer holds the device's header and a full frame");
     assert_eq!(policy::EPHEMERAL, netown::EPHEMERAL, "TCP and UDP agree where the ephemeral ports start");
 }

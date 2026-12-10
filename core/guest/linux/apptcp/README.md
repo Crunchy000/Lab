@@ -1,8 +1,8 @@
 # apptcp: TCP inside the app
 
 smoltcp running in the app's own process, behind the libc socket calls, for
-apps the isolation core starts with `tcp=own` on their command line. No
-`netd`: the core hands the app the frames for its ports and checks every
+apps the isolation core starts with `tcp=own` on their command line (every
+app that uses TCP: there is no other TCP). The core hands the app the frames for its ports and checks every
 frame it sends (`netown::app_frame_kind`, the port table, the `out=` list).
 See `PERCORE.md`, stage 6a.
 
