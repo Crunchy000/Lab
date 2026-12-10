@@ -52,6 +52,13 @@ the JS rows come from a later run of the same benchmark (k6 16,637 and
 
 The VM is noisy: single runs of the same tool vary by up to about 15%.
 
+**On the isolation core** (a Raspberry Pi 5, the core under KVM, against a
+server on the Pi; [core/results-2026-12-10.md](core/results-2026-12-10.md)):
+volley as one process per core, each running its own TCP, does 115,453
+req/s on one core and 218,469 on two. The same binary on the Pi's Linux,
+with no VM, does 161,177 and 326,724 (0.72x and 0.67x), and wrk 179,866 and
+352,471. p99 on the core is 0.58 and 0.56 ms.
+
 ## Use
 
 ```sh
