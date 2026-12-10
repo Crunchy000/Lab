@@ -18,13 +18,13 @@
 
 use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arch;
+use crate::card;
 use crate::percore::Padded;
-use crate::phy::VirtioNet;
 use crate::netown::{self, NetdMap, Owned, Tag, Tenants, UdpTable};
 use crate::policy::{Budget, Grant, PortTable};
 use crate::ip;
@@ -178,6 +178,43 @@ pub unsafe fn netd_take(proc: u8) -> Option<Vec<u8>> {
     INBOXES.get(proc as usize)?.pop()
 }
 
+/// A copy of the TCP port table any core reads with no lock: the process
+/// holding each port (`FREE`: none). Written under `BKL`, right after each
+/// change to the verified table (`sync_port`, `sync_owner`), so it is the
+/// table as of the last change; trusted to be (the proof of the copy is
+/// still to do: `PERCORE.md`, stage 4).
+static PORT_OWNER: [AtomicU8; 65536] = [const { AtomicU8::new(FREE) }; 65536];
+const FREE: u8 = 0xff;
+/// Whom each TCP server serves, by its process: bit `o` set if it serves
+/// process `o` (the verified `NetdMap::does_serve`). Written under `BKL`
+/// when a server starts (`sync_serves`).
+static SERVES: [AtomicU32; MAX_PROCS] = [const { AtomicU32::new(0) }; MAX_PROCS];
+
+/// In `SERVES`: the server has started (`netd_start`); the other bits are
+/// the processes it serves.
+const STARTED: u32 = 1 << 31;
+
+/// May the TCP server `proc` put message `m` (a frame, kind 1) on the
+/// wire? The verified rule (`netown::netd_egress`): the verified parse of
+/// the frame (`netd_frame_kind`), then the port's holder must be served by
+/// `proc`, looked up in the copies above with no lock.
+pub fn netd_may_send(proc: u8, m: &[u8]) -> bool {
+    match netown::netd_frame_kind(m, OUR_IP, card::mac()) {
+        netown::Egress::Refuse => false,
+        // As under the lock: only from a server that has started.
+        netown::Egress::Arp => SERVES.get(proc as usize).is_some_and(|m| m.load(Ordering::Acquire) & STARTED != 0),
+        netown::Egress::Tcp(sport) => {
+            let o = PORT_OWNER.get(sport as usize).map_or(FREE, |x| x.load(Ordering::Acquire));
+            (o as usize) < MAX_PROCS.min(31) && SERVES.get(proc as usize).is_some_and(|m| m.load(Ordering::Acquire) & (1u32 << (o % 32)) != 0)
+        }
+    }
+}
+
+/// Is process `proc` a TCP server (`mark_netd`)?
+pub fn is_netd(proc: u8) -> bool {
+    IS_NETD.get(proc as usize).is_some_and(|f| f.load(Ordering::Acquire))
+}
+
 /// When the TCP server `proc`'s wait for a message ends (`u64::MAX`: it is
 /// not waiting, or is no TCP server), with no lock: its own core's.
 pub fn netd_wait(proc: u8) -> u64 {
@@ -255,7 +292,6 @@ impl Netd {
 }
 
 pub struct NetStack {
-    pub dev: VirtioNet,
     /// TCP sockets (records only; the protocol runs in netd). Slot = handle.
     /// Verified: each slot's owner, its netd and its id (`netown::Owned`).
     socks: Owned<TcpSock>,
@@ -322,9 +358,9 @@ struct Lambda {
 const LAMBDA_BACKLOG: usize = 8;
 
 impl NetStack {
-    pub fn new(dev: VirtioNet) -> NetStack {
+    /// The stack on the card (`card::install`, at boot).
+    pub fn new() -> NetStack {
         NetStack {
-            dev,
             socks: Owned::new(MAX_SOCKETS),
             dead: TcpSock::new(0),
             closed: TcpSock::new(0),
@@ -356,15 +392,25 @@ impl NetStack {
     /// server, or a socket was dropped.
     pub fn poll(&mut self) -> bool {
         let mut busy = false;
-        for _ in 0..64 {
-            let Some(frame) = self.dev.recv_frame() else { break };
+        // What the card has, if no other core has it now (it is then
+        // sending, and the next poll takes these).
+        let frames = card::with(|d| {
+            let mut v = Vec::new();
+            for _ in 0..64 {
+                let Some(f) = d.recv_frame() else { break };
+                v.push(f);
+            }
+            v
+        })
+        .unwrap_or_default();
+        for frame in frames {
             busy = true;
             if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
                 // Who has our address? We do (verified parse and reply). Replies go to the TCP servers.
                 self.learn(a.sender_ip, a.sender_mac);
                 if a.op == 1 {
-                    let r = ip::arp_reply(a, self.dev.mac(), OUR_IP);
-                    self.dev.send_frame(&r);
+                    let r = ip::arp_reply(a, card::mac(), OUR_IP);
+                    card::send(&r);
                 } else {
                     // ARP replies go to every TCP server (they carry no container's traffic).
                     for i in 0..self.netds.len() {
@@ -376,8 +422,8 @@ impl NetStack {
             } else if let Some(info) = ip::parse_ip(&frame, OUR_IP) {
                 if info.proto == 17 && info.flags_off & 0x3fff != 0 {
                     self.reassemble(info, &frame);
-                } else if let Some(r) = (info.proto == 1).then(|| ip::echo_reply(&frame, OUR_IP, self.dev.mac())).flatten() {
-                    self.dev.send_frame(&r);
+                } else if let Some(r) = (info.proto == 1).then(|| ip::echo_reply(&frame, OUR_IP, card::mac())).flatten() {
+                    card::send(&r);
                 } else if let Some(t) = ip::parse_tcp_route(&frame, OUR_IP) {
                     // Only a netd serving the process that owns the port ever sees this
                     // connection's frames (verified `netown::tcp_route`).
@@ -436,8 +482,15 @@ impl NetStack {
     /// was taken in (`take_moved` says so) and the card is back to no
     /// interrupts.
     pub fn watch(&mut self) -> bool {
-        self.dev.ack_interrupts();
-        self.dev.rx_interrupts(true);
+        // Another core has the card: it is busy, so no sleep now.
+        if card::with(|d| {
+            d.ack_interrupts();
+            d.rx_interrupts(true);
+        })
+        .is_none()
+        {
+            return false;
+        }
         if self.poll() {
             self.unwatch();
             return false;
@@ -448,19 +501,18 @@ impl NetStack {
     /// The sleep is over: no more interrupts from the card, and its line is
     /// low until it is asked again.
     pub fn unwatch(&mut self) {
-        self.dev.rx_interrupts(false);
-        self.dev.ack_interrupts();
+        card::quiet();
     }
 
     /// The GIC's number for the card's interrupt line.
     pub fn interrupt_id(&self) -> u32 {
-        self.dev.interrupt_id()
+        card::with(|d| d.interrupt_id()).unwrap_or(0)
     }
 
     /// The GIC's number for queue `q`'s interrupt (0: none), and whether it
     /// is edge-triggered (an MSI-X vector) or a level line.
     pub fn queue_interrupt(&self, q: u16) -> (u32, bool) {
-        self.dev.queue_interrupt(q)
+        card::with(|d| d.queue_interrupt(q)).unwrap_or((0, false))
     }
 
     fn to_netd(&mut self, i: usize, frame: Vec<u8>) {
@@ -495,7 +547,8 @@ impl NetStack {
     /// recreated, its connections are gone.
     pub fn netd_start(&mut self, proc: u8, serves: Vec<u8>) {
         let Some(i) = self.netds.start(proc, serves, Netd::new(proc)) else { return };
-        let mac = self.dev.mac();
+        self.sync_serves();
+        let mac = card::mac();
         let Some(nd) = self.netds.get_mut(i) else { return };
         nd.clear();
         let mut hello = vec![1u8];
@@ -563,10 +616,10 @@ impl NetStack {
     pub fn netd_send(&mut self, proc: u8, m: &[u8]) {
         use crate::netd_msg::{parse_netd, NetdMsg};
         let Some(link) = self.netd_link(proc) else { return };
-        match parse_netd(m, OUR_IP, self.dev.mac()) {
+        match parse_netd(m, OUR_IP, card::mac()) {
             NetdMsg::Frame => {
-                if netown::netd_egress(m, OUR_IP, self.dev.mac(), &self.ports, &self.netds, link) {
-                    self.dev.send_frame(m.get(1..).unwrap_or(&[]));
+                if netown::netd_egress(m, OUR_IP, card::mac(), &self.ports, &self.netds, link) {
+                    card::send(m.get(1..).unwrap_or(&[]));
                 }
             }
             NetdMsg::State { id, st, lport, rip, rport } => {
@@ -610,13 +663,50 @@ impl NetStack {
         self.udp.owner_of(port)
     }
 
+    /// Port `port`'s entry in the copy other cores read (`PORT_OWNER`), as
+    /// the verified table has it now.
+    fn sync_port(&self, port: u16) {
+        if let Some(x) = PORT_OWNER.get(port as usize) {
+            x.store(self.ports.owner_of(port).unwrap_or(FREE), Ordering::Release);
+        }
+    }
+
+    /// Every entry of `owner`'s in the copy, after it released ports.
+    fn sync_owner(&self, owner: u8) {
+        for p in 0..PORT_OWNER.len() {
+            let Some(x) = PORT_OWNER.get(p) else { continue };
+            if x.load(Ordering::Relaxed) == owner {
+                x.store(self.ports.owner_of(p as u16).unwrap_or(FREE), Ordering::Release);
+            }
+        }
+    }
+
+    /// Whom each TCP server serves, in the copy (`SERVES`).
+    fn sync_serves(&self) {
+        for i in 0..self.netds.len() {
+            let Some(nd) = self.netds.get(i) else { continue };
+            let mut mask = STARTED;
+            for o in 0..MAX_PROCS.min(31) {
+                if self.netds.does_serve(i, o as u8) {
+                    mask |= 1u32 << o;
+                }
+            }
+            if let Some(x) = SERVES.get(nd.proc as usize) {
+                x.store(mask, Ordering::Release);
+            }
+        }
+    }
+
     /// Claim a TCP port for process `owner` (see `policy::PortTable::claim`).
     pub fn claim_port(&mut self, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
-        self.ports.claim(port, owner, allowed.is_some(), allowed.unwrap_or(&[]))
+        let g = self.ports.claim(port, owner, allowed.is_some(), allowed.unwrap_or(&[]));
+        self.sync_port(port);
+        g
     }
 
     pub fn release_port(&mut self, port: u16, owner: u8) {
         self.ports.release(port, owner);
+        self.sync_port(port);
     }
 
     /// A process ended: it holds no port any more. A lambda task keeps its
@@ -624,6 +714,7 @@ impl NetStack {
     /// arrive while it is wiped and reloaded wait for its next run.
     pub fn release_owner(&mut self, owner: u8) {
         self.ports.release_owner(owner);
+        self.sync_owner(owner);
         let keep: Vec<usize> = self.lambdas.iter().filter(|l| l.owner == owner).flat_map(|l| l.backlog.iter().copied()).collect();
         // Every other TCP socket the process still holds is dropped (the peer sees a reset).
         for i in 0..self.socks.len() {
@@ -635,6 +726,7 @@ impl NetStack {
         let ports: Vec<u16> = self.lambdas.iter().filter(|l| l.owner == owner).map(|l| l.port).collect();
         for port in ports {
             self.ports.claim(port, owner, false, &[]);
+            self.sync_port(port);
         }
     }
 
@@ -809,8 +901,8 @@ impl NetStack {
             let now = arch::now_us();
             if now.wrapping_sub(self.last_icmp_us) >= 1000 {
                 self.last_icmp_us = now;
-                if let Some(r) = ip::port_unreachable(frame, OUR_IP, self.dev.mac()) {
-                    self.dev.send_frame(&r);
+                if let Some(r) = ip::port_unreachable(frame, OUR_IP, card::mac()) {
+                    card::send(&r);
                 }
             }
             return;
@@ -857,7 +949,7 @@ impl NetStack {
                 if data.len() > ip::MAX_IP_PAYLOAD {
                     return;
                 }
-                let full = ip::build_ip(self.dev.mac(), s.mac, s.src, OUR_IP, 17, s.id, 0, data);
+                let full = ip::build_ip(card::mac(), s.mac, s.src, OUR_IP, 17, s.id, 0, data);
                 if let Some(d) = udp::parse(&full, OUR_IP) {
                     self.udp_deliver(d, &full);
                 }
@@ -886,10 +978,10 @@ impl NetStack {
             return Err(EMSGSIZE);
         }
         let dst_mac = self.neighbors.iter().find(|e| e.0 == dst_ip).map_or(GATEWAY_MAC, |e| e.1);
-        let mac = self.dev.mac();
+        let mac = card::mac();
         let frame = udp::build(dst_mac, mac, OUR_IP, dst_ip, port, dst_port, payload);
         if payload.len() <= udp::MAX_PAYLOAD {
-            return if self.dev.send_frame(&frame) { Ok(payload.len()) } else { Err(EAGAIN) };
+            return if card::send(&frame) { Ok(payload.len()) } else { Err(EAGAIN) };
         }
         // Too big for one frame: send the IP payload as fragments (all or none).
         let Some(body) = frame.get(udp::ETH_HDR + udp::IP_MIN..) else { return Err(EMSGSIZE) };
@@ -899,7 +991,7 @@ impl NetStack {
             return Err(EMSGSIZE);
         }
         let n = ip::frag_count(body.len());
-        if self.dev.tx_room() < n {
+        if card::room() < n {
             return Err(EAGAIN);
         }
         let id = self.next_ip_id;
@@ -910,7 +1002,7 @@ impl NetStack {
             let Some(piece) = off.checked_add(len).and_then(|e| body.get(off..e)) else { break };
             let flags_off = (off / 8) as u16 | if more { 0x2000 } else { 0 };
             let fr = ip::build_ip(dst_mac, mac, OUR_IP, dst_ip, 17, id, flags_off, piece);
-            self.dev.send_frame(&fr);
+            card::send(&fr);
         }
         Ok(payload.len())
     }
@@ -939,7 +1031,7 @@ impl NetStack {
     /// may send TCP from 0's port and ARP, and nothing else: not TCP from 1's
     /// port, from a port nobody holds, as a fragment, or any UDP.
     pub fn egress_selftest(&self) -> bool {
-        let me = self.dev.mac();
+        let me = card::mac();
         let mut ports = PortTable::new();
         let mut netds: NetdMap<()> = NetdMap::new();
         let (Some(a), Some(_b)) = (netds.start(200, vec![0], ()), netds.start(201, vec![1], ())) else { return false };
@@ -1135,9 +1227,11 @@ impl NetStack {
             return Err(-100); // ENETDOWN: no TCP server for it
         }
         let Some(lport) = self.ports.claim_ephemeral(owner, self.next_eph) else { return Err(-99) }; // EADDRNOTAVAIL
+        self.sync_port(lport);
         self.next_eph = lport.checked_add(1).unwrap_or(crate::policy::EPHEMERAL);
         let Some(h) = self.tcp_new(owner) else {
             self.ports.release(lport, owner);
+            self.sync_port(lport);
             return Err(-12); // ENOMEM
         };
         self.list(h);
@@ -1159,6 +1253,7 @@ impl NetStack {
     fn release_eph(&mut self, s: &TcpSock, owner: u8) {
         if s.eph != 0 {
             self.ports.release(s.eph, owner);
+            self.sync_port(s.eph);
         }
     }
 

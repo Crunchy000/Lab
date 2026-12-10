@@ -1260,6 +1260,42 @@ pub open spec fn netd_may_send<T>(m: Seq<u8>, our_ip: [u8; 4], our_mac: [u8; 6],
         tcp_from(m, sport) && ports.held(sport, o) && netds.serves(link, o))
 }
 
+/// What a frame from `netd` is, before anyone looks at the port table:
+/// refused, ARP (always allowed), or TCP from a source port (allowed if the
+/// port's holder is served by this `netd`). The part of `netd_egress` that
+/// needs no shared state, for a core that checks the rest against a copy
+/// of the port table it reads with no lock (`guest/netstack.rs`).
+pub enum Egress {
+    Refuse,
+    Arp,
+    Tcp(u16),
+}
+
+pub fn netd_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
+    ensures
+        r is Arp ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
+        r matches Egress::Tcp(sport) ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && tcp_from(m@, sport),
+{
+    match parse_netd(m, our_ip, our_mac) {
+        NetdMsg::Frame => {},
+        _ => return Egress::Refuse,
+    }
+    if m[13] == 0x08 && m[14] == 0x06 {
+        return Egress::Arp;
+    }
+    if m.len() < 35 || !(m[13] == 0x08 && m[14] == 0x00) || (m[15] >> 4u8) != 4 || (m[15] & 0x0f) < 5
+        || (m[21] & 0x3f) != 0 || m[22] != 0 || m[24] != 6 {
+        return Egress::Refuse;
+    }
+    let off: usize = 15 + (m[15] & 0x0f) as usize * 4;
+    if off + 20 > m.len() {
+        return Egress::Refuse;
+    }
+    let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
+    assert(tcp_from(m@, sport));
+    Egress::Tcp(sport)
+}
+
 /// Decide whether `netd` `link`'s frame (message `m`) may go on the wire.
 pub fn netd_egress<T>(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6], ports: &PortTable, netds: &NetdMap<T>,
     link: usize) -> (r: bool)
