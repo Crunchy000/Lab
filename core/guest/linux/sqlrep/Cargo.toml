@@ -1,0 +1,24 @@
+[package]
+name = "sqlrep"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "SQLite (libSQL) for an app on the core, replicated to two other machines: each commit's WAL frames held until one of them has them (2 of 3)"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+libc = "0.2"
+sha2 = { version = "0.10", default-features = false }
+# libSQL's amalgamation (SQLite plus the WAL frame calls: libsql_wal_get_frame,
+# libsql_wal_insert_frame), compiled by its build script with the target's C compiler.
+libsql-ffi = { version = "=0.10.0", default-features = false }
+
+# TCP inside the app when the core starts it with tcp=own (on Linux the
+# calls pass through unchanged). Its system calls are aarch64's.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+apptcp = { path = "../apptcp" }

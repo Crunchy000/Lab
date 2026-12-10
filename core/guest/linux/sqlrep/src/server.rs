@@ -1,0 +1,419 @@
+//! The owner's event loop: the replication sockets and the app's HTTP, on
+//! one thread, with `poll`. The demo app is a key-value store plus raw SQL:
+//!
+//! * `PUT /kv/KEY` (body: the value), `POST /exec` (body: SQL): writes, on
+//!   the primary only (else 421, with `X-Leader` naming the primary).
+//!   Answered once committed and fsynced here; on their way to the replicas.
+//! * `GET /kv/KEY`, `POST /query` (body: SQL): reads, on any node.
+//!   Every answer carries `X-Lsn`, the position it reflects (a bookmark);
+//!   `?after=N` waits (up to 5 s) until this node holds position N, so a
+//!   client reads its own writes on a replica.
+//! * `POST /promote`: make this replica the primary (failover by hand).
+//! * `GET /status`: role, term, position, chain hash, each replica's lag (JSON).
+//! * `GET /dbhash`: position and SHA-256 of every page of the database.
+
+use crate::node::{Node, Role, Sock};
+use crate::sql::{Rows, Value};
+use sha2::Digest;
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+const HOLD: Duration = Duration::from_secs(5);
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)";
+
+struct Req {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    body: Vec<u8>,
+    close: bool,
+}
+
+impl Req {
+    fn param(&self, k: &str) -> Option<&str> {
+        self.query.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+    }
+}
+
+struct Resp {
+    status: u16,
+    body: String,
+    lsn: Option<u64>,
+    leader: Option<u8>,
+}
+
+fn resp(status: u16, body: impl Into<String>) -> Resp {
+    Resp { status, body: body.into(), lsn: None, leader: None }
+}
+
+struct Http {
+    s: Sock,
+    /// A read waiting for its bookmark, and until when.
+    wait: Option<(Req, Instant)>,
+    close_after: bool,
+}
+
+pub struct Server {
+    pub node: Node,
+    http: TcpListener,
+    conns: Vec<Option<Http>>,
+    /// The term the demo app's table was last made in.
+    schema_term: Option<u64>,
+}
+
+fn status_text(s: u16) -> &'static str {
+    match s {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        421 => "Misdirected Request",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+fn unpercent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut o = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                o.push(x);
+                i += 3;
+                continue;
+            }
+        }
+        o.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&o).into_owned()
+}
+
+/// One request off the front of the buffer, if it has all arrived.
+fn parse(s: &mut Sock) -> Result<Option<Req>, String> {
+    let buf = &s.rbuf[s.rat..];
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > 64 << 10 {
+            return Err("header too long".into());
+        }
+        return Ok(None);
+    };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| "header not UTF-8")?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut it = first.split(' ');
+    let method = it.next().unwrap_or("").to_string();
+    let target = it.next().unwrap_or("/").to_string();
+    let version = it.next().unwrap_or("HTTP/1.1");
+    let mut len = 0usize;
+    let mut close = version == "HTTP/1.0";
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            if k == "content-length" {
+                len = v.parse().map_err(|_| "bad Content-Length")?;
+            } else if k == "connection" {
+                close = v.eq_ignore_ascii_case("close");
+            }
+        }
+    }
+    if len > 64 << 20 {
+        return Err("body too long".into());
+    }
+    if buf.len() < end + 4 + len {
+        return Ok(None);
+    }
+    let body = buf[end + 4..end + 4 + len].to_vec();
+    s.rat += end + 4 + len;
+    if s.rat == s.rbuf.len() {
+        s.rbuf.clear();
+        s.rat = 0;
+    }
+    let (path, q) = target.split_once('?').unwrap_or((&target, ""));
+    let query = q
+        .split('&')
+        .filter(|x| !x.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (unpercent(k), unpercent(v))
+        })
+        .collect();
+    Ok(Some(Req { method, path: unpercent(path), query, body, close }))
+}
+
+fn rows_text(rows: &Rows) -> String {
+    let mut s = String::new();
+    for r in rows {
+        let cols: Vec<String> = r.iter().map(|v| v.to_text()).collect();
+        s.push_str(&cols.join("\t"));
+        s.push('\n');
+    }
+    s
+}
+
+impl Server {
+    pub fn new(node: Node, http_port: u16) -> Result<Server, String> {
+        let http = TcpListener::bind(("0.0.0.0", http_port)).map_err(|e| format!("listen on {http_port}: {e}"))?;
+        http.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Server { node, http, conns: Vec::new(), schema_term: None })
+    }
+
+    /// The answer, or the request back if it must wait for its bookmark.
+    fn handle(&mut self, q: Req) -> Result<Resp, Req> {
+        let n = &mut self.node;
+        let path = q.path.clone();
+        match (q.method.as_str(), path.as_str()) {
+            ("GET", "/status") => Ok(resp(200, n.status())),
+            // SHA-256 of the whole database as it stands (every page): equal
+            // on two nodes at the same position when the copies are identical.
+            ("GET", "/dbhash") => match n.db.snapshot() {
+                Ok(d) => {
+                    let mut r = resp(200, format!("{} {}\n", n.last_lsn, crate::node::hex(&sha2::Sha256::digest(&d))));
+                    r.lsn = Some(n.last_lsn);
+                    Ok(r)
+                }
+                Err(e) => Ok(resp(400, format!("{e}\n"))),
+            },
+            ("GET", "/") => Ok(resp(200, format!("sqlrep node {}: {:?}\n", n.cfg.id, n.role))),
+            ("POST", "/promote") => match n.promote() {
+                Ok(t) => Ok(resp(200, format!("primary in term {t}\n"))),
+                Err(e) => Ok(resp(400, format!("{e}\n"))),
+            },
+            ("PUT", p) | ("POST", p) if p.starts_with("/kv/") || p == "/exec" => {
+                if n.role != Role::Primary {
+                    let mut r = resp(421, "not the primary\n");
+                    r.leader = n.primary;
+                    return Ok(r);
+                }
+                let res = if let Some(k) = p.strip_prefix("/kv/") {
+                    n.write("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", &[Value::Text(k.to_string()), Value::Text(String::from_utf8_lossy(&q.body).into_owned())])
+                } else {
+                    n.write(&String::from_utf8_lossy(&q.body), &[])
+                };
+                match res {
+                    Ok((lsn, rows)) => {
+                        let mut r = resp(200, format!("{lsn}\n{}", rows_text(&rows)));
+                        r.lsn = Some(lsn);
+                        Ok(r)
+                    }
+                    Err(e) => Ok(resp(400, format!("{e}\n"))),
+                }
+            }
+            ("GET", p) | ("POST", p) if p.starts_with("/kv/") || p == "/query" => {
+                let after: u64 = q.param("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+                if n.last_lsn < after {
+                    return Err(q);
+                }
+                let res = if let Some(k) = p.strip_prefix("/kv/") {
+                    n.db.query_with("SELECT v FROM kv WHERE k = ?", &[Value::Text(k.to_string())]).map(|rows| match rows.first() {
+                        Some(r) => (200, r[0].to_text()),
+                        None => (404, String::new()),
+                    })
+                } else {
+                    n.db.query(&String::from_utf8_lossy(&q.body)).map(|rows| (200, rows_text(&rows)))
+                };
+                let (status, body) = match res {
+                    Ok(x) => x,
+                    Err(e) if e.contains("no such table") && p.starts_with("/kv/") => (404, String::new()),
+                    Err(e) => (400, format!("{e}\n")),
+                };
+                let mut r = resp(status, body);
+                r.lsn = Some(n.last_lsn);
+                Ok(r)
+            }
+            _ => Ok(resp(404, "not found\n")),
+        }
+    }
+
+    fn send(c: &mut Http, r: Resp, role: Role) {
+        let mut h = format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nX-Role: {}\r\n",
+            r.status,
+            status_text(r.status),
+            r.body.len(),
+            match role {
+                Role::Primary => "primary",
+                Role::Replica => "replica",
+            }
+        );
+        if let Some(l) = r.lsn {
+            h.push_str(&format!("X-Lsn: {l}\r\n"));
+        }
+        if let Some(l) = r.leader {
+            h.push_str(&format!("X-Leader: {l}\r\n"));
+        }
+        if c.close_after {
+            h.push_str("Connection: close\r\n");
+        }
+        h.push_str("\r\n");
+        c.s.wbuf.extend_from_slice(h.as_bytes());
+        c.s.wbuf.extend_from_slice(r.body.as_bytes());
+        c.s.flush();
+    }
+
+    /// Answer what can be answered on connection `k`: a read waiting for
+    /// its bookmark, then the requests in its buffer, one at a time.
+    fn progress(&mut self, k: usize) {
+        loop {
+            let Some(mut c) = self.conns[k].take() else { return };
+            let (q, deadline) = match c.wait.take() {
+                Some(w) => w,
+                None => {
+                    if c.close_after {
+                        self.conns[k] = Some(c);
+                        return;
+                    }
+                    match parse(&mut c.s) {
+                        Ok(Some(q)) => {
+                            c.close_after = q.close;
+                            (q, Instant::now() + HOLD)
+                        }
+                        Ok(None) => {
+                            self.conns[k] = Some(c);
+                            return;
+                        }
+                        Err(e) => {
+                            c.close_after = true;
+                            Self::send(&mut c, resp(400, format!("{e}\n")), self.node.role);
+                            self.conns[k] = Some(c);
+                            return;
+                        }
+                    }
+                }
+            };
+            match self.handle(q) {
+                Ok(r) => Self::send(&mut c, r, self.node.role),
+                Err(_) if Instant::now() > deadline => {
+                    let mut r = resp(503, "this node had not reached the bookmark (?after=) in time\n");
+                    r.lsn = Some(self.node.last_lsn);
+                    Self::send(&mut c, r, self.node.role);
+                }
+                Err(q) => {
+                    c.wait = Some((q, deadline));
+                    self.conns[k] = Some(c);
+                    return;
+                }
+            }
+            self.conns[k] = Some(c);
+        }
+    }
+
+    pub fn run(&mut self) -> ! {
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        let mut tags: Vec<(u8, usize)> = Vec::new();
+        loop {
+            self.node.tick();
+            // The demo app's table, once per term as primary.
+            if self.node.role == Role::Primary && self.schema_term != Some(self.node.term) && self.node.write(SCHEMA, &[]).is_ok() {
+                self.schema_term = Some(self.node.term);
+            }
+            fds.clear();
+            tags.clear();
+            let pf = |fd: i32, ev: i16| libc::pollfd { fd, events: ev, revents: 0 };
+            fds.push(pf(self.node.listener.as_raw_fd(), libc::POLLIN));
+            tags.push((0, 0));
+            fds.push(pf(self.http.as_raw_fd(), libc::POLLIN));
+            tags.push((1, 0));
+            for (i, s) in self.node.socks.iter().enumerate() {
+                if let Some(s) = s {
+                    let connecting = s.peer.map(|p| !self.node.peers[p].connected).unwrap_or(false);
+                    let mut ev = libc::POLLIN;
+                    if connecting || s.pending() > 0 {
+                        ev |= libc::POLLOUT;
+                    }
+                    fds.push(pf(s.s.as_raw_fd(), ev));
+                    tags.push((2, i));
+                }
+            }
+            let mut soonest = self.node.next_wake();
+            for (i, c) in self.conns.iter().enumerate() {
+                if let Some(c) = c {
+                    let mut ev = libc::POLLIN;
+                    if c.s.pending() > 0 {
+                        ev |= libc::POLLOUT;
+                    }
+                    fds.push(pf(c.s.s.as_raw_fd(), ev));
+                    tags.push((3, i));
+                    if c.wait.is_some() {
+                        // Reads waiting for a bookmark are looked at again soon.
+                        soonest = soonest.min(Instant::now() + Duration::from_millis(5));
+                    }
+                }
+            }
+            let ms = soonest.saturating_duration_since(Instant::now()).as_millis().min(200) as i32;
+            let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+            if r < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    eprintln!("sqlrep: poll: {e}");
+                }
+                continue;
+            }
+            for (f, &(kind, i)) in fds.iter().zip(tags.iter()) {
+                let ev = f.revents;
+                if ev == 0 {
+                    continue;
+                }
+                match kind {
+                    0 => {
+                        while let Ok((s, _)) = self.node.listener.accept() {
+                            self.node.add_sock(Sock::new(s, None));
+                        }
+                    }
+                    1 => {
+                        while let Ok((s, _)) = self.http.accept() {
+                            let c = Http { s: Sock::new(s, None), wait: None, close_after: false };
+                            match self.conns.iter().position(|x| x.is_none()) {
+                                Some(k) => self.conns[k] = Some(c),
+                                None => self.conns.push(Some(c)),
+                            }
+                        }
+                    }
+                    2 => {
+                        if ev & libc::POLLOUT != 0 {
+                            self.node.on_connected(i);
+                            if let Some(s) = self.node.socks[i].as_mut() {
+                                s.flush();
+                            }
+                        }
+                        if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                            let connecting = self.node.socks[i].as_ref().and_then(|s| s.peer).map(|p| !self.node.peers[p].connected).unwrap_or(false);
+                            if connecting {
+                                self.node.on_connected(i);
+                            }
+                            self.node.on_readable(i);
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = self.conns[i].as_mut() {
+                            if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                                c.s.fill();
+                            }
+                            if ev & libc::POLLOUT != 0 {
+                                c.s.flush();
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..self.node.socks.len() {
+                if self.node.socks[i].as_ref().map(|s| s.dead).unwrap_or(false) {
+                    self.node.drop_sock(i);
+                }
+            }
+            for k in 0..self.conns.len() {
+                self.progress(k);
+                if let Some(c) = &self.conns[k] {
+                    let done = c.s.dead || (c.close_after && c.wait.is_none() && c.s.pending() == 0);
+                    if done {
+                        self.conns[k] = None;
+                    }
+                }
+            }
+        }
+    }
+}
