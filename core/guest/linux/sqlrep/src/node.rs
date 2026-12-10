@@ -19,7 +19,6 @@
 
 use crate::proto::{self, Batch, Msg};
 use crate::sql::{Conn, Rows, Value};
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -178,15 +177,14 @@ pub struct Node {
     /// Bumped whenever positions already handed out may stop meaning the
     /// same commits (this node's log is replaced by a snapshot).
     pub epoch: u64,
+    /// The archive (object storage, `logship`), written by the primary.
+    pub archive: Option<crate::logship::Shipper>,
 }
 
+/// The chain hash after a batch: the same as the archive's (`logship`), so
+/// one hash runs from the primary through the replicas to object storage.
 fn hash_batch(prev: &[u8; 32], b: &Batch) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(prev);
-    h.update(b.lsn.to_le_bytes());
-    h.update(b.term.to_le_bytes());
-    h.update(&b.frames);
-    h.finalize().into()
+    crate::logship::chain_next(prev, b.lsn, b.term, &b.frames)
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -221,7 +219,7 @@ fn fatal(what: String) -> ! {
 }
 
 /// A non-blocking connect: the socket is writable once it is done.
-fn connect_nb(addr: &SocketAddr) -> io::Result<TcpStream> {
+pub fn connect_nb(addr: &SocketAddr) -> io::Result<TcpStream> {
     let SocketAddr::V4(a) = addr else { return Err(io::Error::other("IPv4 only")) };
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -247,7 +245,7 @@ fn connect_nb(addr: &SocketAddr) -> io::Result<TcpStream> {
     }
 }
 
-fn so_error(s: &TcpStream) -> i32 {
+pub fn so_error(s: &TcpStream) -> i32 {
     let mut e: libc::c_int = 0;
     let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, &mut e as *mut _ as *mut libc::c_void, &mut l) };
@@ -270,7 +268,7 @@ impl Node {
         let (chain, chain_known) = if last_lsn == 0 {
             (ZERO, true)
         } else {
-            match read_side(&cfg.dir, last_lsn) {
+            match read_side(&cfg.dir, last_lsn).or_else(|| recover_chain(&cfg.dir, &mut db, last_lsn, last_term)) {
                 Some(c) => (c, true),
                 None => {
                     eprintln!("sqlrep {}: chain hash at {last_lsn} lost in a crash; taking the primary's", cfg.id);
@@ -298,7 +296,7 @@ impl Node {
                 lag_reported: false,
             })
             .collect();
-        let mut n = Node {
+        let n = Node {
             db,
             role: Role::Replica,
             term,
@@ -319,13 +317,18 @@ impl Node {
             listener,
             snapshots_installed: 0,
             epoch: 0,
+            archive: None,
             cfg,
         };
         n.log(format!("start: log ends at {last_lsn} (term {last_term})"));
-        if n.cfg.primary == n.cfg.id {
-            n.become_primary(n.term.max(1));
-        }
         Ok(n)
+    }
+
+    /// Take up the configured role (after `archive` is set).
+    pub fn start(&mut self) {
+        if self.cfg.primary == self.cfg.id {
+            self.become_primary(self.term.max(1));
+        }
     }
 
     fn log(&self, m: String) {
@@ -410,6 +413,9 @@ impl Node {
         self.last_term = self.term;
         self.chain = chain;
         self.chain_known = true;
+        if let Some(a) = self.archive.as_mut() {
+            a.add(b.lsn, b.term, &b.frames, chain, prev.2);
+        }
         self.push_ring(b, chain);
         for i in 0..self.peers.len() {
             if self.peers[i].connected && self.peers[i].next_lsn == lsn {
@@ -518,6 +524,9 @@ impl Node {
             eprintln!("sqlrep {}: another node is the primary in term {term}: now a replica", self.cfg.id);
             self.role = Role::Replica;
             self.primary = None;
+            if let Some(a) = self.archive.as_mut() {
+                a.restart();
+            }
             for p in &mut self.peers {
                 p.next_lsn = 0;
             }
@@ -755,6 +764,9 @@ impl Node {
         self.persist_term();
         self.role = Role::Primary;
         self.primary = Some(self.cfg.id);
+        if let Some(a) = self.archive.as_mut() {
+            a.restart();
+        }
         // Frames already in the WAL were shipped by whoever wrote them.
         self.shipped = self.db.frame_count().unwrap_or_else(|e| fatal(e));
         for i in 0..self.peers.len() {
@@ -909,7 +921,7 @@ impl Node {
             })
             .collect();
         format!(
-            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"peers\":[{}]}}\n",
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"archive\":{},\"peers\":[{}]}}\n",
             self.cfg.id,
             match self.role {
                 Role::Primary => "primary",
@@ -922,6 +934,10 @@ impl Node {
             if self.chain_known { hex(&self.chain) } else { String::new() },
             self.last_heard.map(|t| t.elapsed().as_millis() as i64).unwrap_or(-1),
             self.snapshots_installed,
+            match (&self.archive, self.role) {
+                (Some(a), Role::Primary) => a.status(self.last_lsn),
+                _ => "null".into(),
+            },
             if self.role == Role::Primary { peers.join(",") } else { String::new() }
         )
     }
@@ -937,6 +953,29 @@ fn read_rep(db: &mut Conn) -> (u64, u64) {
         },
         Err(_) => (0, 0),
     }
+}
+
+/// A crash between a commit and the chain file's update leaves the file one
+/// commit behind. That commit's frames are still the last ones in the WAL
+/// (the WAL is checkpointed only after the file is written): hash them on.
+fn recover_chain(dir: &str, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 32]> {
+    let prev = read_side(dir, lsn.checked_sub(1)?)?;
+    let fc = db.frame_count().ok()?;
+    if fc == 0 {
+        return None;
+    }
+    let mut all = Vec::new();
+    db.read_frames(1, fc, &mut all).ok()?;
+    let fl = db.frame_len();
+    // Commit frames carry the database size (bytes 4..8, big-endian), others 0.
+    let commits: Vec<usize> = (0..fc as usize).filter(|&i| all[i * fl + 4..i * fl + 8] != [0, 0, 0, 0]).collect();
+    if commits.last() != Some(&(fc as usize - 1)) {
+        return None;
+    }
+    let start = if commits.len() >= 2 { commits[commits.len() - 2] + 1 } else { 0 };
+    let b = Batch { lsn, term, frames: all[start * fl..].to_vec() };
+    eprintln!("sqlrep: chain hash at {lsn} rebuilt from the WAL (the chain file had {})", lsn - 1);
+    Some(hash_batch(&prev, &b))
 }
 
 fn read_side(dir: &str, lsn: u64) -> Option<[u8; 32]> {
