@@ -225,6 +225,38 @@ jobs:
       - name: QuickJS and CPython run their own TCP (aarch64)
         run: guest/apptcp.sh
 
+  sqlite:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # Replicated SQLite (guest/linux/sqlrep, libSQL): the primary streams
+    # each commit's WAL frames to its replicas, asynchronously. On Linux:
+    # three processes through catch-up, a snapshot rebuild, a wrong chain
+    # hash, a killed primary and a promotion, a frozen primary fenced by the
+    # newer term. On the core: three VMs (the apps' own TCP, volumes), a
+    # replica VM and then the primary VM killed and booted again; then the
+    # same VMs with the KVM command line (kvm/qemu, under emulation here).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/sqlrep/cache
+          key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
+      - name: Three nodes on Linux - catch-up, snapshot rebuild, chain hash check, failover, fencing
+        run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
+      - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion
+        run: guest/sqlrep.sh
+      - name: The same, commits fsynced only at checkpoints
+        run: SQLREP_SYNC=normal guest/sqlrep.sh
+      - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
+        run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
+
   contain:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

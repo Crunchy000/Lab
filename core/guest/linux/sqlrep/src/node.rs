@@ -1,0 +1,951 @@
+//! One node of a replicated SQLite (libSQL): the primary runs the app's
+//! writes, each committed locally (fsynced) and answered at once, and
+//! streams each commit's WAL frames to the replicas as they happen. A
+//! replica applies the frames to its own WAL, so its database is the
+//! primary's page for page, and serves reads. Nothing waits for a replica:
+//! a crash of the primary's machine loses what had not yet reached a
+//! replica (usually well under a second; see `core/SQLITE.md`).
+//!
+//! Each batch carries a running SHA-256 chain hash; every acknowledgement
+//! carries the replica's, so a replica that diverged is caught on the spot
+//! and rebuilt from a snapshot. A replica that fell behind is replayed from
+//! the primary's recent batches, or rebuilt from a snapshot when those are
+//! gone. `promote` makes a replica the primary in a new term; an old
+//! primary that hears of a newer term becomes a replica (its commits that
+//! never reached the new primary are dropped, by a snapshot).
+//!
+//! Everything runs on one thread, the owner's event loop (`server.rs`
+//! drives it): no locks.
+
+use crate::proto::{self, Batch, Msg};
+use crate::sql::{Conn, Rows, Value};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::time::{Duration, Instant};
+
+pub const ZERO: [u8; 32] = [0; 32];
+
+pub struct Config {
+    pub id: u8,
+    /// The node that starts as the primary (until a `promote` elsewhere).
+    pub primary: u8,
+    /// Every other node: the primary streams to each.
+    pub peers: Vec<(u8, SocketAddr)>,
+    pub dir: String,
+    pub rep_port: u16,
+    /// Heartbeat interval (an empty `Append`: liveness, and where each
+    /// replica's log ends).
+    pub hb: Duration,
+    /// A replica this many commits behind is reported (status, log).
+    pub max_lag: u64,
+    /// Recent batches kept for replicas that fall behind (bytes); past
+    /// them a replica gets a snapshot.
+    pub ring_bytes: usize,
+    /// Checkpoint when the WAL holds this many frames.
+    pub ckpt_frames: u32,
+    /// fsync the chain file (not needed where every fsync saves all of
+    /// `/data` at once, as on the core).
+    pub fsync_side: bool,
+    /// fsync every commit (synchronous=FULL); false: only at checkpoints.
+    pub full_sync: bool,
+    pub verbose: bool,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Role {
+    Primary,
+    Replica,
+}
+
+pub struct Peer {
+    pub id: u8,
+    addr: SocketAddr,
+    sock: Option<usize>,
+    pub connected: bool,
+    next_try: Instant,
+    /// The next position to send it (0: not streaming to it yet).
+    next_lsn: u64,
+    /// The last position it acknowledged.
+    pub match_lsn: u64,
+    /// Answers to messages sent before this one are stale.
+    resync_seq: u64,
+    pub snapshots: u64,
+    pub chain_mismatch: u64,
+    lag_reported: bool,
+}
+
+pub struct Sock {
+    pub s: TcpStream,
+    pub rbuf: Vec<u8>,
+    pub rat: usize,
+    pub wbuf: Vec<u8>,
+    pub wat: usize,
+    pub dead: bool,
+    /// Index into `peers` for an outgoing connection; None for incoming.
+    pub peer: Option<usize>,
+}
+
+impl Sock {
+    pub fn new(s: TcpStream, peer: Option<usize>) -> Sock {
+        let _ = s.set_nonblocking(true);
+        let _ = s.set_nodelay(true);
+        Sock { s, rbuf: Vec::new(), rat: 0, wbuf: Vec::new(), wat: 0, dead: false, peer }
+    }
+    /// Read what is there; false once the other end has closed.
+    pub fn fill(&mut self) -> bool {
+        let mut b = [0u8; 65536];
+        loop {
+            match self.s.read(&mut b) {
+                Ok(0) => {
+                    self.dead = true;
+                    return false;
+                }
+                Ok(n) => self.rbuf.extend_from_slice(&b[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.dead = true;
+                    return false;
+                }
+            }
+        }
+    }
+    pub fn flush(&mut self) {
+        while self.wat < self.wbuf.len() {
+            match self.s.write(&self.wbuf[self.wat..]) {
+                Ok(0) => {
+                    self.dead = true;
+                    return;
+                }
+                Ok(n) => self.wat += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+        }
+        if self.wat == self.wbuf.len() {
+            self.wbuf.clear();
+            self.wat = 0;
+        } else if self.wat > 1 << 20 {
+            self.wbuf.drain(..self.wat);
+            self.wat = 0;
+        }
+    }
+    pub fn pending(&self) -> usize {
+        self.wbuf.len() - self.wat
+    }
+}
+
+struct Entry {
+    b: Batch,
+    /// The chain hash after this batch.
+    chain: [u8; 32],
+}
+
+pub struct Node {
+    pub cfg: Config,
+    pub db: Conn,
+    pub role: Role,
+    /// Bumped by each promotion; a batch carries the term it was made in.
+    pub term: u64,
+    pub primary: Option<u8>,
+    /// Where this node's log ends (what its database holds).
+    pub last_lsn: u64,
+    pub last_term: u64,
+    /// Running hash of every batch up to `last_lsn` (ZERO with
+    /// `chain_known` false: lost in a crash, taken from the primary next).
+    pub chain: [u8; 32],
+    pub chain_known: bool,
+    /// Primary: WAL frames already read into batches.
+    shipped: u32,
+    ring: VecDeque<Entry>,
+    ring_size: usize,
+    /// The position and chain just before the oldest kept batch.
+    ring_base: (u64, u64, [u8; 32]),
+    pub last_heard: Option<Instant>,
+    next_hb: Instant,
+    seq: u64,
+    pub peers: Vec<Peer>,
+    pub socks: Vec<Option<Sock>>,
+    pub listener: TcpListener,
+    pub snapshots_installed: u64,
+    /// Bumped whenever positions already handed out may stop meaning the
+    /// same commits (this node's log is replaced by a snapshot).
+    pub epoch: u64,
+}
+
+fn hash_batch(prev: &[u8; 32], b: &Batch) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(prev);
+    h.update(b.lsn.to_le_bytes());
+    h.update(b.term.to_le_bytes());
+    h.update(&b.frames);
+    h.finalize().into()
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut o = [0u8; 32];
+    for (i, c) in o.iter_mut().enumerate() {
+        *c = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(o)
+}
+
+fn write_file(path: &str, data: &[u8], sync: bool) -> io::Result<()> {
+    let tmp = format!("{path}.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    if sync {
+        f.sync_all()?;
+    }
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+fn fatal(what: String) -> ! {
+    eprintln!("sqlrep: fatal: {what}");
+    std::process::exit(70)
+}
+
+/// A non-blocking connect: the socket is writable once it is done.
+fn connect_nb(addr: &SocketAddr) -> io::Result<TcpStream> {
+    let SocketAddr::V4(a) = addr else { return Err(io::Error::other("IPv4 only")) };
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let s = TcpStream::from_raw_fd(fd);
+        s.set_nonblocking(true)?;
+        let sin = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: a.port().to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) },
+            sin_zero: [0; 8],
+        };
+        let r = libc::connect(fd, &sin as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32);
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(e);
+            }
+        }
+        Ok(s)
+    }
+}
+
+fn so_error(s: &TcpStream) -> i32 {
+    let mut e: libc::c_int = 0;
+    let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, &mut e as *mut _ as *mut libc::c_void, &mut l) };
+    if r < 0 {
+        return libc::EIO;
+    }
+    e
+}
+
+impl Node {
+    pub fn open(cfg: Config) -> Result<Node, String> {
+        std::fs::create_dir_all(&cfg.dir).map_err(|e| format!("{}: {e}", cfg.dir))?;
+        let mut db = Conn::open(&format!("{}/db", cfg.dir), cfg.full_sync)?;
+        let (last_lsn, last_term) = read_rep(&mut db);
+        let term = std::fs::read_to_string(format!("{}/meta", cfg.dir))
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok()))
+            .unwrap_or(0u64)
+            .max(last_term);
+        let (chain, chain_known) = if last_lsn == 0 {
+            (ZERO, true)
+        } else {
+            match read_side(&cfg.dir, last_lsn) {
+                Some(c) => (c, true),
+                None => {
+                    eprintln!("sqlrep {}: chain hash at {last_lsn} lost in a crash; taking the primary's", cfg.id);
+                    (ZERO, false)
+                }
+            }
+        };
+        let listener = TcpListener::bind(("0.0.0.0", cfg.rep_port)).map_err(|e| format!("listen on {}: {e}", cfg.rep_port))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let peers = cfg
+            .peers
+            .iter()
+            .map(|&(id, addr)| Peer {
+                id,
+                addr,
+                sock: None,
+                connected: false,
+                next_try: t,
+                next_lsn: 0,
+                match_lsn: 0,
+                resync_seq: 0,
+                snapshots: 0,
+                chain_mismatch: 0,
+                lag_reported: false,
+            })
+            .collect();
+        let mut n = Node {
+            db,
+            role: Role::Replica,
+            term,
+            primary: None,
+            last_lsn,
+            last_term,
+            chain,
+            chain_known,
+            shipped: 0,
+            ring: VecDeque::new(),
+            ring_size: 0,
+            ring_base: (last_lsn, last_term, chain),
+            last_heard: None,
+            next_hb: t,
+            seq: 0,
+            peers,
+            socks: Vec::new(),
+            listener,
+            snapshots_installed: 0,
+            epoch: 0,
+            cfg,
+        };
+        n.log(format!("start: log ends at {last_lsn} (term {last_term})"));
+        if n.cfg.primary == n.cfg.id {
+            n.become_primary(n.term.max(1));
+        }
+        Ok(n)
+    }
+
+    fn log(&self, m: String) {
+        if self.cfg.verbose {
+            eprintln!("sqlrep {} [{:?} t{}]: {m}", self.cfg.id, self.role, self.term);
+        }
+    }
+
+    fn persist_term(&self) {
+        if let Err(e) = write_file(&format!("{}/meta", self.cfg.dir), format!("{}\n", self.term).as_bytes(), true) {
+            fatal(format!("saving the term: {e}"));
+        }
+    }
+
+    fn save_side(&self, lsn: u64, chain: &[u8; 32]) {
+        // Two lines: this position and the one before, so that a crash
+        // between this write and the database's own leaves one that matches.
+        let prev = if self.chain_known { format!("{} {}\n", self.last_lsn, hex(&self.chain)) } else { String::new() };
+        let s = format!("{lsn} {}\n{prev}", hex(chain));
+        if let Err(e) = write_file(&format!("{}/chain", self.cfg.dir), s.as_bytes(), self.cfg.fsync_side) {
+            fatal(format!("saving the chain hash: {e}"));
+        }
+    }
+
+    /// Commits each replica is behind (connected ones; None while unknown).
+    pub fn lag(&self, p: &Peer) -> Option<u64> {
+        (self.role == Role::Primary && p.connected && p.next_lsn != 0).then(|| self.last_lsn.saturating_sub(p.match_lsn))
+    }
+
+    // ------------------------------------------------------------ writes --
+
+    /// Run `sql` as one transaction on the primary: committed (and fsynced)
+    /// here on return, and on its way to the replicas. Its position is the
+    /// bookmark a read on a replica can wait for.
+    pub fn write(&mut self, sql: &str, params: &[Value]) -> Result<(u64, Rows), String> {
+        if self.role != Role::Primary {
+            return Err("not the primary".into());
+        }
+        self.commit(sql, params)
+    }
+
+    fn commit(&mut self, sql: &str, params: &[Value]) -> Result<(u64, Rows), String> {
+        let lsn = self.last_lsn + 1;
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let r = self.db.query_with(sql, params).and_then(|rows| {
+            if !self.db.in_txn() {
+                return Err("transaction control (BEGIN/COMMIT) is not allowed here".into());
+            }
+            // The position goes in the same commit as the data, so the two
+            // can never disagree, on any node.
+            self.db.query_with(
+                "INSERT OR REPLACE INTO _rep(id, lsn, term) VALUES(0, ?, ?)",
+                &[Value::Int(lsn as i64), Value::Int(self.term as i64)],
+            )?;
+            Ok(rows)
+        });
+        let rows = match r {
+            Ok(rows) => rows,
+            Err(e) => {
+                if self.db.in_txn() {
+                    let _ = self.db.exec("ROLLBACK");
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.db.exec("COMMIT") {
+            if self.db.in_txn() {
+                let _ = self.db.exec("ROLLBACK");
+            }
+            return Err(e);
+        }
+        // Committed here: from now on its frames must reach the replicas.
+        let fc = self.db.frame_count().unwrap_or_else(|e| fatal(e));
+        let mut frames = Vec::new();
+        self.db.read_frames(self.shipped + 1, fc, &mut frames).unwrap_or_else(|e| fatal(e));
+        self.shipped = fc;
+        let b = Batch { lsn, term: self.term, frames };
+        let chain = hash_batch(&self.chain, &b);
+        self.save_side(lsn, &chain);
+        let prev = (self.last_lsn, self.last_term, if self.chain_known { self.chain } else { ZERO });
+        self.last_lsn = lsn;
+        self.last_term = self.term;
+        self.chain = chain;
+        self.chain_known = true;
+        self.push_ring(b, chain);
+        for i in 0..self.peers.len() {
+            if self.peers[i].connected && self.peers[i].next_lsn == lsn {
+                let seq = self.next_seq();
+                let mut out = Vec::new();
+                proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &[&self.ring.back().unwrap().b], &mut out);
+                self.send_raw(i, out);
+                self.peers[i].next_lsn = lsn + 1;
+            }
+        }
+        // The frames are in hand: the WAL can be emptied.
+        if self.shipped >= self.cfg.ckpt_frames {
+            self.db.checkpoint().unwrap_or_else(|e| fatal(e));
+            self.shipped = 0;
+        }
+        Ok((lsn, rows))
+    }
+
+    fn push_ring(&mut self, b: Batch, chain: [u8; 32]) {
+        self.ring_size += b.frames.len() + 64;
+        self.ring.push_back(Entry { b, chain });
+        while self.ring_size > self.cfg.ring_bytes && self.ring.len() > 1 {
+            let e = self.ring.pop_front().unwrap();
+            self.ring_size -= e.b.frames.len() + 64;
+            self.ring_base = (e.b.lsn, e.b.term, e.chain);
+        }
+    }
+
+    fn reset_ring(&mut self) {
+        self.ring.clear();
+        self.ring_size = 0;
+        self.ring_base = (self.last_lsn, self.last_term, self.chain);
+    }
+
+    // --------------------------------------------------------- messages --
+
+    fn send_raw(&mut self, peer: usize, bytes: Vec<u8>) {
+        let Some(si) = self.peers[peer].sock else { return };
+        if let Some(s) = self.socks[si].as_mut() {
+            s.wbuf.extend_from_slice(&bytes);
+            s.flush();
+        }
+    }
+
+    fn send(&mut self, peer: usize, m: &Msg) {
+        let mut out = Vec::new();
+        proto::encode(m, &mut out);
+        self.send_raw(peer, out);
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// An empty `Append` that asks where replica `i`'s log ends; answers to
+    /// anything sent before it are stale from now on.
+    fn probe(&mut self, i: usize) {
+        let seq = self.heartbeat(i);
+        self.peers[i].resync_seq = seq;
+        self.peers[i].next_lsn = self.last_lsn + 1;
+    }
+
+    fn heartbeat(&mut self, peer: usize) -> u64 {
+        let seq = self.next_seq();
+        let m = Msg::Append {
+            term: self.term,
+            leader: self.cfg.id,
+            seq,
+            prev_lsn: self.last_lsn,
+            prev_term: self.last_term,
+            prev_chain: if self.chain_known { self.chain } else { ZERO },
+            commit: 0,
+            batches: Vec::new(),
+        };
+        self.send(peer, &m);
+        seq
+    }
+
+    /// A message from a peer; the answer, if any, goes back on the same
+    /// connection.
+    pub fn on_msg(&mut self, m: Msg) -> Option<Msg> {
+        match m {
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, batches, .. } => {
+                Some(self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches))
+            }
+            Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => Some(self.on_snapshot(term, leader, seq, lsn, lsn_term, chain, data)),
+            Msg::Ack { term, from, seq, lsn, chain } => {
+                self.on_ack(term, from, seq, lsn, chain);
+                None
+            }
+            Msg::Nack { term, from, seq, last_lsn, last_term, diverged } => {
+                self.on_nack(term, from, seq, last_lsn, last_term, diverged);
+                None
+            }
+        }
+    }
+
+    /// Take up a newer term heard from another node.
+    fn adopt(&mut self, term: u64) {
+        if term > self.term {
+            self.term = term;
+            self.persist_term();
+        }
+        if self.role == Role::Primary {
+            eprintln!("sqlrep {}: another node is the primary in term {term}: now a replica", self.cfg.id);
+            self.role = Role::Replica;
+            self.primary = None;
+            for p in &mut self.peers {
+                p.next_lsn = 0;
+            }
+        }
+    }
+
+    fn nack(&self, seq: u64, diverged: bool) -> Msg {
+        Msg::Nack { term: self.term, from: self.cfg.id, seq, last_lsn: self.last_lsn, last_term: self.last_term, diverged }
+    }
+
+    fn on_append(&mut self, term: u64, leader: u8, seq: u64, prev: (u64, u64, [u8; 32]), batches: Vec<Batch>) -> Msg {
+        if term < self.term || (term == self.term && self.role == Role::Primary) {
+            // From an old primary: tell it the term it is behind.
+            return self.nack(seq, false);
+        }
+        self.adopt(term);
+        if self.primary != Some(leader) {
+            self.log(format!("following {leader}"));
+        }
+        self.primary = Some(leader);
+        self.last_heard = Some(Instant::now());
+        if (self.last_lsn, self.last_term) != (prev.0, prev.1) {
+            return self.nack(seq, false);
+        }
+        if prev.2 != ZERO {
+            if !self.chain_known {
+                self.log(format!("chain hash at {} taken from the primary", self.last_lsn));
+                self.chain = prev.2;
+                self.chain_known = true;
+                self.ring_base.2 = prev.2;
+            } else if self.chain != prev.2 {
+                eprintln!(
+                    "sqlrep {}: chain hash at {} differs from the primary's ({} here, {} there): asking for a snapshot",
+                    self.cfg.id,
+                    self.last_lsn,
+                    hex(&self.chain),
+                    hex(&prev.2)
+                );
+                return self.nack(seq, true);
+            }
+        }
+        for b in batches {
+            let chain = hash_batch(&self.chain, &b);
+            self.save_side(b.lsn, &chain);
+            if let Err(e) = self.db.apply_frames(&b.frames) {
+                fatal(format!("applying batch {}: {e}", b.lsn));
+            }
+            self.last_lsn = b.lsn;
+            self.last_term = b.term;
+            self.chain = chain;
+            self.push_ring(b, chain);
+            if self.db.frame_count().unwrap_or(0) >= self.cfg.ckpt_frames {
+                self.db.checkpoint().unwrap_or_else(|e| fatal(e));
+            }
+        }
+        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn: self.last_lsn, chain: if self.chain_known { self.chain } else { ZERO } }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_snapshot(&mut self, term: u64, leader: u8, seq: u64, lsn: u64, lsn_term: u64, chain: [u8; 32], data: Vec<u8>) -> Msg {
+        if term < self.term || (term == self.term && self.role == Role::Primary) {
+            return self.nack(seq, false);
+        }
+        self.adopt(term);
+        self.primary = Some(leader);
+        self.last_heard = Some(Instant::now());
+        self.log(format!("installing a snapshot at {lsn} ({} KiB), replacing {} (term {})", data.len() / 1024, self.last_lsn, self.last_term));
+        let dir = self.cfg.dir.clone();
+        let path = format!("{dir}/db");
+        // Close, put the copy in place (the old WAL goes first: its frames
+        // must never be replayed onto the new file), reopen.
+        let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
+        drop(std::mem::replace(&mut self.db, placeholder));
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        if let Err(e) = write_file(&path, &data, true) {
+            fatal(format!("writing the snapshot: {e}"));
+        }
+        let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
+        drop(std::mem::replace(&mut self.db, fresh));
+        let _ = std::fs::remove_file(format!("{dir}/swap"));
+        let _ = std::fs::remove_file(format!("{dir}/swap-wal"));
+        let (l, t) = read_rep(&mut self.db);
+        if (l, t) != (lsn, lsn_term) {
+            fatal(format!("the snapshot says it is at {l} (term {t}), the primary said {lsn} (term {lsn_term})"));
+        }
+        let s = format!("{lsn} {}\n", hex(&chain));
+        if let Err(e) = write_file(&format!("{dir}/chain"), s.as_bytes(), self.cfg.fsync_side) {
+            fatal(format!("saving the chain hash: {e}"));
+        }
+        self.chain_known = chain != ZERO;
+        self.last_lsn = lsn;
+        self.last_term = lsn_term;
+        self.chain = chain;
+        self.reset_ring();
+        self.snapshots_installed += 1;
+        self.epoch += 1;
+        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn, chain }
+    }
+
+    fn peer_of(&self, id: u8) -> Option<usize> {
+        self.peers.iter().position(|p| p.id == id)
+    }
+
+    fn on_ack(&mut self, term: u64, from: u8, seq: u64, lsn: u64, chain: [u8; 32]) {
+        if term > self.term {
+            self.adopt(term);
+            return;
+        }
+        if self.role != Role::Primary {
+            return;
+        }
+        let Some(i) = self.peer_of(from) else { return };
+        if seq < self.peers[i].resync_seq {
+            return;
+        }
+        if lsn > self.peers[i].match_lsn || seq == self.peers[i].resync_seq {
+            self.peers[i].match_lsn = lsn;
+        }
+        // Check its chain hash against ours at the same position.
+        if chain != ZERO {
+            let ours = if lsn == self.last_lsn && self.chain_known {
+                Some(self.chain)
+            } else {
+                self.ring.iter().find(|e| e.b.lsn == lsn).map(|e| e.chain)
+            };
+            if let Some(o) = ours {
+                if o != chain {
+                    self.peers[i].chain_mismatch += 1;
+                    eprintln!("sqlrep {}: replica {from}'s chain hash at {lsn} differs from ours: sending it a snapshot", self.cfg.id);
+                    self.send_snapshot(i);
+                    return;
+                }
+            }
+        }
+        let lag = self.last_lsn.saturating_sub(self.peers[i].match_lsn);
+        let p = &mut self.peers[i];
+        if lag > self.cfg.max_lag && !p.lag_reported {
+            p.lag_reported = true;
+            eprintln!("sqlrep {}: replica {from} is {lag} commits behind (limit {})", self.cfg.id, self.cfg.max_lag);
+        } else if lag <= self.cfg.max_lag / 2 && p.lag_reported {
+            p.lag_reported = false;
+            eprintln!("sqlrep {}: replica {from} has caught up ({lag} behind)", self.cfg.id);
+        }
+    }
+
+    fn on_nack(&mut self, term: u64, from: u8, seq: u64, last_lsn: u64, last_term: u64, diverged: bool) {
+        if term > self.term {
+            self.adopt(term);
+            return;
+        }
+        if self.role != Role::Primary {
+            return;
+        }
+        let Some(i) = self.peer_of(from) else { return };
+        if seq < self.peers[i].resync_seq {
+            return; // answered before our last resend reached it
+        }
+        if diverged {
+            self.send_snapshot(i);
+            return;
+        }
+        self.resync(i, last_lsn, last_term);
+    }
+
+    /// Bring replica `i`, whose log ends at (`l`, `t`), up to ours: the
+    /// batches after it if we still hold them and it matches, else a snapshot.
+    fn resync(&mut self, i: usize, l: u64, t: u64) {
+        if (l, t) == (self.last_lsn, self.last_term) {
+            self.probe(i);
+            return;
+        }
+        let from = if (l, t) == (self.ring_base.0, self.ring_base.1) {
+            Some((0, self.ring_base.2))
+        } else {
+            self.ring.iter().position(|e| e.b.lsn == l && e.b.term == t).map(|k| (k + 1, self.ring[k].chain))
+        };
+        let Some((k, prev_chain)) = from else {
+            self.send_snapshot(i);
+            return;
+        };
+        self.log(format!("replica {} is at {l}: resending {} batches", self.peers[i].id, self.ring.len() - k));
+        // In messages of up to about 4 MiB.
+        let mut prev = (l, t, prev_chain);
+        let mut first = 0;
+        let mut j = k;
+        while j < self.ring.len() {
+            let mut size = 0;
+            let mut end = j;
+            while end < self.ring.len() && (end == j || size + self.ring[end].b.frames.len() < 4 << 20) {
+                size += self.ring[end].b.frames.len();
+                end += 1;
+            }
+            let seq = self.next_seq();
+            if first == 0 {
+                first = seq;
+            }
+            let bs: Vec<&Batch> = self.ring.range(j..end).map(|e| &e.b).collect();
+            let mut out = Vec::new();
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &bs, &mut out);
+            let last = &self.ring[end - 1];
+            prev = (last.b.lsn, last.b.term, last.chain);
+            self.send_raw(i, out);
+            j = end;
+        }
+        self.peers[i].resync_seq = first;
+        self.peers[i].next_lsn = self.last_lsn + 1;
+    }
+
+    fn send_snapshot(&mut self, i: usize) {
+        let data = self.db.snapshot().unwrap_or_else(|e| fatal(e));
+        let seq = self.next_seq();
+        eprintln!("sqlrep {}: replica {}: sending a snapshot at {} ({} KiB)", self.cfg.id, self.peers[i].id, self.last_lsn, data.len() / 1024);
+        let m = Msg::Snapshot {
+            term: self.term,
+            leader: self.cfg.id,
+            seq,
+            lsn: self.last_lsn,
+            lsn_term: self.last_term,
+            chain: if self.chain_known { self.chain } else { ZERO },
+            data,
+        };
+        self.send(i, &m);
+        let p = &mut self.peers[i];
+        p.resync_seq = seq;
+        p.next_lsn = self.last_lsn + 1;
+        p.snapshots += 1;
+    }
+
+    /// Become the primary in `term`: at start for the configured primary,
+    /// or by `promote` (the operator's failover: the old primary must be
+    /// down or cut off; commits it made that never reached this node are
+    /// lost, and it is rebuilt by a snapshot when it comes back).
+    pub fn become_primary(&mut self, term: u64) {
+        self.term = term;
+        self.persist_term();
+        self.role = Role::Primary;
+        self.primary = Some(self.cfg.id);
+        // Frames already in the WAL were shipped by whoever wrote them.
+        self.shipped = self.db.frame_count().unwrap_or_else(|e| fatal(e));
+        for i in 0..self.peers.len() {
+            self.peers[i].match_lsn = 0;
+            self.peers[i].next_lsn = 0;
+            if self.peers[i].connected {
+                self.probe(i);
+            }
+        }
+        self.next_hb = Instant::now() + self.cfg.hb;
+        if self.last_lsn == 0 {
+            // A new database: its first commit makes the table that records
+            // the position.
+            self.commit("CREATE TABLE IF NOT EXISTS _rep(id INTEGER PRIMARY KEY, lsn INTEGER NOT NULL, term INTEGER NOT NULL)", &[])
+                .unwrap_or_else(|e| fatal(format!("first commit: {e}")));
+        }
+        self.log(format!("primary (log ends at {} t{})", self.last_lsn, self.last_term));
+    }
+
+    pub fn promote(&mut self) -> Result<u64, String> {
+        if self.role == Role::Primary {
+            return Err("already the primary".into());
+        }
+        self.become_primary(self.term + 1);
+        Ok(self.term)
+    }
+
+    // ------------------------------------------------------------- time --
+
+    /// Timers: heartbeats, reconnecting.
+    pub fn tick(&mut self) {
+        if self.role != Role::Primary {
+            return;
+        }
+        let t = Instant::now();
+        if t >= self.next_hb {
+            for i in 0..self.peers.len() {
+                if self.peers[i].connected && self.peers[i].next_lsn != 0 {
+                    self.heartbeat(i);
+                }
+            }
+            self.next_hb = t + self.cfg.hb;
+        }
+        for i in 0..self.peers.len() {
+            if self.peers[i].sock.is_none() && t >= self.peers[i].next_try {
+                self.peers[i].next_try = t + Duration::from_millis(200);
+                if let Ok(s) = connect_nb(&self.peers[i].addr) {
+                    let si = self.add_sock(Sock::new(s, Some(i)));
+                    self.peers[i].sock = Some(si);
+                    self.peers[i].connected = false;
+                }
+            }
+        }
+    }
+
+    pub fn add_sock(&mut self, s: Sock) -> usize {
+        if let Some(k) = self.socks.iter().position(|x| x.is_none()) {
+            self.socks[k] = Some(s);
+            k
+        } else {
+            self.socks.push(Some(s));
+            self.socks.len() - 1
+        }
+    }
+
+    /// The soonest a timer needs `tick`.
+    pub fn next_wake(&self) -> Instant {
+        let mut w = Instant::now() + Duration::from_millis(200);
+        if self.role == Role::Primary {
+            w = w.min(self.next_hb);
+            for p in &self.peers {
+                if p.sock.is_none() {
+                    w = w.min(p.next_try);
+                }
+            }
+        }
+        w
+    }
+
+    /// An outgoing connection finished connecting (or failed).
+    pub fn on_connected(&mut self, si: usize) {
+        let Some(s) = self.socks[si].as_mut() else { return };
+        let Some(i) = s.peer else { return };
+        if self.peers[i].connected {
+            return;
+        }
+        if so_error(&s.s) != 0 {
+            s.dead = true;
+            return;
+        }
+        self.peers[i].connected = true;
+        self.log(format!("connected to {}", self.peers[i].id));
+        if self.role == Role::Primary {
+            self.probe(i);
+        }
+    }
+
+    pub fn drop_sock(&mut self, si: usize) {
+        if let Some(s) = self.socks[si].take() {
+            if let Some(i) = s.peer {
+                if self.peers[i].connected {
+                    self.log(format!("lost the connection to {}", self.peers[i].id));
+                }
+                let p = &mut self.peers[i];
+                p.sock = None;
+                p.connected = false;
+                p.next_lsn = 0;
+            }
+        }
+    }
+
+    /// Read and handle the messages waiting on socket `si`.
+    pub fn on_readable(&mut self, si: usize) {
+        let Some(s) = self.socks[si].as_mut() else { return };
+        s.fill();
+        loop {
+            let Some(s) = self.socks[si].as_mut() else { return };
+            let m = match proto::decode(&mut s.rbuf, &mut s.rat) {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("sqlrep {}: bad message: {e}", self.cfg.id);
+                    s.dead = true;
+                    break;
+                }
+            };
+            if let Some(reply) = self.on_msg(m) {
+                if let Some(s) = self.socks[si].as_mut() {
+                    proto::encode(&reply, &mut s.wbuf);
+                }
+            }
+        }
+        if let Some(s) = self.socks[si].as_mut() {
+            s.flush();
+        }
+    }
+
+    pub fn status(&self) -> String {
+        let peers: Vec<String> = self
+            .peers
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"id\":{},\"connected\":{},\"acked\":{},\"lag\":{},\"snapshots\":{},\"chain_mismatch\":{}}}",
+                    p.id,
+                    p.connected,
+                    p.match_lsn,
+                    self.lag(p).map(|l| l as i64).unwrap_or(-1),
+                    p.snapshots,
+                    p.chain_mismatch
+                )
+            })
+            .collect();
+        format!(
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"peers\":[{}]}}\n",
+            self.cfg.id,
+            match self.role {
+                Role::Primary => "primary",
+                Role::Replica => "replica",
+            },
+            self.term,
+            self.primary.map(|l| l as i64).unwrap_or(-1),
+            self.last_lsn,
+            self.last_term,
+            if self.chain_known { hex(&self.chain) } else { String::new() },
+            self.last_heard.map(|t| t.elapsed().as_millis() as i64).unwrap_or(-1),
+            self.snapshots_installed,
+            if self.role == Role::Primary { peers.join(",") } else { String::new() }
+        )
+    }
+}
+
+/// The position recorded in the database itself (in the same commits as
+/// the data, so they can never disagree).
+fn read_rep(db: &mut Conn) -> (u64, u64) {
+    match db.query("SELECT lsn, term FROM _rep WHERE id = 0") {
+        Ok(rows) => match rows.first().map(|r| (&r[0], &r[1])) {
+            Some((Value::Int(l), Value::Int(t))) => (*l as u64, *t as u64),
+            _ => (0, 0),
+        },
+        Err(_) => (0, 0),
+    }
+}
+
+fn read_side(dir: &str, lsn: u64) -> Option<[u8; 32]> {
+    let s = std::fs::read_to_string(format!("{dir}/chain")).ok()?;
+    for line in s.lines() {
+        let mut it = line.split_whitespace();
+        if it.next()?.parse::<u64>().ok()? == lsn {
+            return unhex(it.next()?);
+        }
+    }
+    None
+}
