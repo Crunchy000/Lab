@@ -245,7 +245,11 @@ same panic), and the fuzzer reaches neither volumes nor control tasks, so
 a new call that grows a buffer with the app's data has to be found by
 reading or by a test like `hostile.sh`. Trusted: the arenas in `guest/rt.rs` (size
 classes, the large-block list), that every allocation while working for a
-container happens between `op_begin` and `op_end`, and `pages.rs` (plain
+container happens between `op_begin` and `op_end`, the heap's ownership
+rule (a container's arena and a core's cache are reached without a lock
+only by their own core; a block freed elsewhere goes back by a lock-free
+list of remote frees; an allocation for a container away from its home is
+never served from its arena, and is counted), and `pages.rs` (plain
 index arithmetic and the copy inside one piece, fuzzed against a model in
 `fuzz/fuzz_targets/files.rs` and unit-tested around every piece boundary
 for both kinds of piece in `unit/src/tests/pages.rs`, with bugs planted in
