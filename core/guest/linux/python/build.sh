@@ -9,8 +9,9 @@
 #                          out/rootfs/     /usr/lib/python314.zip and
 #                                          /usr/lib/python3.14/lib-dynload/
 #
-# Cross-compiled on any host with Zig's C compiler (it ships musl and
-# compiler-rt for aarch64), so no aarch64 toolchain or machine is needed.
+# Cross-compiled on any x86_64 Linux host with Zig's C compiler (../zig.sh:
+# it ships musl and compiler-rt for aarch64), so no aarch64 toolchain or
+# machine is needed.
 # Sources are fetched once into $PY_CACHE (default: ./cache) and checked
 # against the hashes below.
 set -euo pipefail
@@ -21,38 +22,19 @@ jobs="$(nproc)"
 
 PY_VER=3.14.11
 PY_SHA=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
-ZIG_VER=0.17.1
-ZIG_SHA=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 ZLIB_VER=1.3.1
 ZLIB_SHA=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
 mm="${PY_VER%.*}"                  # 3.14
-[[ $(uname -m) == x86_64 ]] && zarch=x86_64 || zarch=aarch64
 
-mkdir -p "$cache" "$out"
-fetch() { # URL SHA256 -> $cache/<name>
-  local f="$cache/${1##*/}"
-  [[ -f $f ]] || curl -sSfL --retry 4 -o "$f.part" "$1" && { [[ -f $f ]] || mv "$f.part" "$f"; }
-  echo "$2  $f" | sha256sum -c --quiet - || { rm -f "$f"; echo "bad hash: $1" >&2; exit 1; }
-}
+source "$here/../zig.sh"           # fetch, and $tc: Zig as an aarch64 musl cross toolchain
+mkdir -p "$out"
 fetch "https://www.python.org/ftp/python/$PY_VER/Python-$PY_VER.tar.xz" "$PY_SHA"
-fetch "https://ziglang.org/download/$ZIG_VER/zig-$zarch-linux-$ZIG_VER.tar.xz" \
-  "$([[ $zarch == x86_64 ]] && echo "$ZIG_SHA" || echo "${ZIG_SHA_AARCH64:?set ZIG_SHA_AARCH64 to build on an arm64 host}")"
 fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.gz" "$ZLIB_SHA"
 
 work="$cache/work"
 mkdir -p "$work"
-[[ -d $work/zig ]] || { mkdir -p "$work/zig" && tar -C "$work/zig" --strip-components=1 -xf "$cache/zig-$zarch-linux-$ZIG_VER.tar.xz"; }
 [[ -d $work/Python-$PY_VER ]] || tar -C "$work" -xf "$cache/Python-$PY_VER.tar.xz"
 [[ -d $work/zlib-$ZLIB_VER ]] || tar -C "$work" -xf "$cache/zlib-$ZLIB_VER.tar.gz"
-export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
-
-# Zig's driver, as a plain cc/ar/ranlib for configure.
-tc="$work/tc"
-mkdir -p "$tc"
-for t in cc:"cc -target aarch64-linux-musl" ar:ar ranlib:ranlib; do
-  printf '#!/bin/sh\nexec "%s" %s "$@"\n' "$work/zig/zig" "${t#*:}" > "$tc/${t%%:*}"
-  chmod +x "$tc/${t%%:*}"
-done
 
 # 1. The build Python: a cross build needs the same version on the host.
 hostpy="$work/hostpy/bin/python$mm"
