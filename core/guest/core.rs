@@ -244,8 +244,11 @@ const TICK_HZ: u64 = 100;
 /// keeping the core until the tick. Servers that never block (each always
 /// has a request waiting) share a core this way: with a 10 ms slice, 16 of
 /// them on one core made a request wait up to 15 slices, 148 ms (KVM, Pi 5);
-/// a thread that blocks sooner is not affected.
+/// a thread that blocks sooner is not affected. `yield_us=N` on any
+/// process's command line sets it for the machine (0 to 10000; 10000 is the
+/// tick, so a thread keeps its whole turn).
 const YIELD_US: u64 = 250;
+static YIELD: AtomicU64 = AtomicU64::new(YIELD_US);
 
 // ------------------------------------------------- EL0 entry and traps ---
 
@@ -1535,7 +1538,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("yield_us=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3759,7 +3762,7 @@ extern "C" fn guest_main() -> ! {
     }
     describe_pci();
     watchdog_init();
-    println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run, watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
+    println!("ok    scheduler: {TICK_HZ} Hz preemption, a thread gives way at a call after {YIELD_US} us when another can run (yield_us=), watchdog: a process must make a syscall every {} s of CPU time", WATCHDOG_US / 1_000_000);
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     // As many as the GIC can wake: a GICv2 reaches eight.
@@ -3999,6 +4002,18 @@ extern "C" fn guest_main() -> ! {
     // processes whose home it is, before any of their threads exists, so
     // from then on their threads run there only (`ThreadTable::for_core`).
     let pins: Vec<usize> = home.iter().map(|&h| h as usize).collect();
+    for k in 0..core.procs.len() {
+        let Some(t) = cmd_text(k) else { continue };
+        if let Some(v) = t.split_whitespace().find_map(|w| w.strip_prefix("yield_us=")) {
+            match v.parse::<u64>() {
+                Ok(us) if us <= TICK_US => {
+                    YIELD.store(us, Ordering::Relaxed);
+                    println!("ok    scheduler: a thread gives way at a call after {us} us when another can run (yield_us=, process {k})");
+                }
+                _ => fatal(&format!("process {k}: yield_us={v}: give a number of microseconds from 0 to {TICK_US}")),
+            }
+        }
+    }
     if (0..core.procs.len()).any(|k| cmd_text(k).is_some_and(|t| t.split_whitespace().any(|w| w == "lockstats=on"))) {
         LOCKSTATS.store(true, Ordering::Relaxed);
         println!("ok    lockstats: the big lock's waits and holds, and the calls that hold it longest, every {} s", LOCKSTATS_US / 1_000_000);
@@ -4297,7 +4312,7 @@ fn run(c: usize) -> ! {
         if let Some((i, k)) = resume.take() {
             // Its turn has been long: it gives way if another thread here
             // can run (looked at once a `YIELD_US`, not at every call).
-            let long = now.saturating_sub(turn_at) >= YIELD_US;
+            let long = now.saturating_sub(turn_at) >= YIELD.load(Ordering::Relaxed);
             let give_way = long && s.other_able(i, c, now);
             if long && !give_way {
                 turn_at = now;

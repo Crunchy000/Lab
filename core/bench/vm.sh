@@ -26,6 +26,8 @@
 #   QEMU_ARGS  more QEMU arguments (word split), such as -S
 #   LOCKSTATS  set: lockstats=on, so the core prints how long the big lock is
 #              waited for and held, and by which calls, every 10 s
+#   YIELD_US   yield_us=YIELD_US: after how long a thread gives way at a call
+#              to another that can run on its core (default 250; 10000: never)
 # On the core every app runs its own TCP (tcp=own: smoltcp linked into the
 # app), and each program is staged once (image=0), so up to 16 processes fit:
 #   web       N web servers (N <= 16) on 8080+i (webs, webown: the same)
@@ -40,7 +42,7 @@ for f in ${FWD:+${FWD//,/ }}; do fwd+=",hostfwd=$f"; done
 mon=()
 [ -n "${MONITOR:-}" ] && mon=(-monitor "unix:$MONITOR,server,nowait")
 [ -n "${QMP:-}" ] && mon+=(-qmp "unix:$QMP,server,nowait")
-conns="${APPMEM:+mem=$APPMEM }${LOCKSTATS:+lockstats=on }"
+conns="${APPMEM:+mem=$APPMEM }${LOCKSTATS:+lockstats=on }${YIELD_US:+yield_us=$YIELD_US }"
 serial=(-serial stdio)
 [ -n "${SERIAL:-}" ] && serial=(-serial "file:$SERIAL")
 qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-cortex-a57}" -m "$mem" -smp "$smp" -display none
