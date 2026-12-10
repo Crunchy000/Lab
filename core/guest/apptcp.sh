@@ -103,7 +103,11 @@ PY
   need "$tag: client 200 host saw /from-$name" "its request out to the host did not come back"
   echo "ok    $what made a request out with its own TCP: $(grep -ao "$tag: client .*" "$log" | head -1 | cut -d' ' -f3-)"
   need "ok    own tcp: process 0 runs its own TCP" "the core did not start it with its own TCP"
-  need "$tag: served 203" "it did not count every request"
+  # 203 requests: the first, 200, /big and /quit (more if a first try at
+  # the first timed out while it started).
+  local served
+  served=$(grep -ao "$tag: served [0-9]*" "$log" | head -1 | cut -d' ' -f3)
+  [[ ${served:-0} -ge 203 ]] || { cat "$log"; echo "FAIL  $what: it counted ${served:-no} requests, not 203"; exit 1; }
   need "app exited normally after 0 restarts" "it did not exit cleanly"
   if grep -a "netd" "$log" | grep -vq "netd egress"; then echo "FAIL  $what: a netd ran"; exit 1; fi
   echo "ok    $what: no netd; it exited cleanly"
