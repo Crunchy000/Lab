@@ -20,6 +20,7 @@ pub mod envelope;
 pub mod hw;
 pub mod ip;
 pub mod mmu;
+pub mod mmu_x86;
 pub mod net;
 pub mod nvme;
 pub mod ena;

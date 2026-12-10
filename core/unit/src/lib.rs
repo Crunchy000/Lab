@@ -55,6 +55,9 @@ pub mod lms;
 #[path = "../../src/mmu.rs"]
 pub mod mmu;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/mmu_x86.rs"]
+pub mod mmu_x86;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/net.rs"]
 pub mod net;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
