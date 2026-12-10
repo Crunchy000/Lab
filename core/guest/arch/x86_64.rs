@@ -6,8 +6,8 @@
 //! QEMU loads the ELF and jumps to the PVH entry (`_start32`) in 32-bit
 //! protected mode with paging off (the PVH boot protocol; the firmware has
 //! run before it and is not used again). The entry identity-maps the first
-//! 4 GiB with 2 MiB pages (RAM from 0, the PCI configuration space and
-//! memory window from 0xb000_0000), enters long mode and calls
+//! 4 GiB with 2 MiB pages (RAM, and the PCI memory window and configuration
+//! space from 0xc000_0000), enters long mode and calls
 //! `guest_main`. Interrupts stay off: the drivers here poll.
 
 core::arch::global_asm!(
@@ -116,9 +116,10 @@ pub const MACHINE: &str = "QEMU -M q35";
 /// Who is running, for the panic message.
 pub const WHO: &str = "guest";
 
-/// The image is at 1 MiB and the DMA buffers at 0x0100_0000
-/// (`hw::platform::DMA`): the heap follows them.
-pub const HEAP: (usize, usize) = (0x0200_0000, 0x0600_0000);
+/// As on aarch64 (one memory layout for both): the image is at 0x4010_0000
+/// and the DMA buffers at 0x4100_0000 (`hw::platform::DMA`); the heap
+/// follows them. The machine's first gigabyte of RAM is left alone.
+pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 
 /// One core for now: the others are never started.
 pub const MAX_CORES: usize = 64;

@@ -66,7 +66,7 @@ t = time.time()
 big = get("/big")
 want = bytes(ord("a") + i % 26 for i in range(256 * 1024))
 assert big == want, f"/big: {len(big)} bytes, content differs"
-print(f"ok    256 KiB download intact ({len(big) / 1024 / (time.time() - t):.0f} KiB/s under TCG)")
+print(f"ok    256 KiB download intact ({len(big) / 1024 / (time.time() - t):.0f} KiB/s)")
 
 print("ok    " + get("/").decode().splitlines()[-1].strip())
 assert get("/quit") == b"bye\n"

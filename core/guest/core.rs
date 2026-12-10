@@ -105,13 +105,20 @@ pub mod vmem;
 #[path = "../src/abi.rs"]
 pub mod abi;
 
-#[path = "arch/aarch64.rs"]
+#[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 mod arch;
 #[macro_use]
 mod rt;
+/// The boundary between the core and a process: saved registers, entering
+/// a thread and the trap that ends its run, the installed tables.
+#[cfg_attr(target_arch = "aarch64", path = "arch/aarch64_user.rs")]
+mod user;
+use user::Ctx;
 mod phy;
 mod vdso;
-mod gic;
+/// The interrupt controller.
+#[cfg_attr(target_arch = "aarch64", path = "gic.rs")]
+mod intc;
 mod entropy;
 mod netstack;
 mod percore;
@@ -247,87 +254,6 @@ const TICK_HZ: u64 = 100;
 /// a thread that blocks sooner is not affected.
 const YIELD_US: u64 = 250;
 
-// ------------------------------------------------- EL0 entry and traps ---
-
-/// The app's registers while it is not running.
-#[repr(C, align(16))]
-struct Ctx {
-    x: [u64; 31],
-    sp: u64,
-    elr: u64,
-    spsr: u64,
-    fpcr: u64,
-    fpsr: u64,
-    q: [u128; 32],
-    /// TPIDR_EL0: the app's thread pointer (TLS).
-    tpidr: u64,
-}
-
-// The assembly below addresses these fields by offset; tests/asm_proof.py
-// checks that code against exactly these numbers.
-const _: () = {
-    assert!(core::mem::size_of::<Ctx>() == 816);
-    assert!(core::mem::offset_of!(Ctx, sp) == 248);
-    assert!(core::mem::offset_of!(Ctx, elr) == 256);
-    assert!(core::mem::offset_of!(Ctx, spsr) == 264);
-    assert!(core::mem::offset_of!(Ctx, fpcr) == 272);
-    assert!(core::mem::offset_of!(Ctx, fpsr) == 280);
-    assert!(core::mem::offset_of!(Ctx, q) == 288);
-    assert!(core::mem::offset_of!(Ctx, tpidr) == 800);
-};
-
-/// `run_user` returns this instead of an ESR when an IRQ ended the run.
-const IRQ: u64 = u64::MAX;
-
-extern "C" {
-    /// Enter the app with `ctx` and return when it traps: the ESR for a
-    /// synchronous exception (syscall or fault), or `IRQ`.
-    fn run_user(ctx: *mut Ctx) -> u64;
-    static vectors: u8;
-    /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py
-    /// (`mmu_enable` is called from asm/boot.S and asm/secondary.S only).
-    fn ttbr_switch(ttbr: u64);
-    fn tlb_inval_page(page: u64);
-    fn tlb_inval_all();
-}
-
-core::arch::global_asm!(include_str!("asm/el0.S"));
-
-/// An exception taken from the core itself (EL1): a bug in the core, not
-/// something an app or a device can cause (the panic audit shows the core
-/// has no panic sites, and the binary proofs that EL0 traps return here).
-#[no_mangle]
-extern "C" fn core_fault(esr: u64, elr: u64, far: u64) -> ! {
-    println!("FAIL  core fault: ESR {esr:#x} at {elr:#x}, address {far:#x}");
-    // What a first boot on new hardware needs to read the fault without a
-    // debugger: what kind, on which core, at which level, and where from.
-    let (spsr, sp): (u64, u64);
-    unsafe {
-        core::arch::asm!("mrs {}, spsr_el1", "mov {}, sp", out(reg) spsr, out(reg) sp, options(nomem, nostack));
-    }
-    let ec = esr >> 26 & 0x3f;
-    let what = match ec {
-        0x00 => "unknown reason (an undefined instruction)",
-        0x15 | 0x16 | 0x17 => "a system call or monitor call",
-        0x18 => "a trapped system register access",
-        0x20 | 0x21 => "an instruction abort",
-        0x22 => "a misaligned PC",
-        0x24 | 0x25 => "a data abort",
-        0x26 => "a misaligned stack pointer",
-        0x2f => "an SError (an external abort: often a read of an address with no device behind it)",
-        0x3c => "a BRK instruction",
-        _ => "another exception class",
-    };
-    let dfsc = esr & 0x3f;
-    println!(
-        "core: fault class {ec:#x}: {what}; fault status {dfsc:#x}{}; core {}, {}, SPSR {spsr:#x}, SP {sp:#x}",
-        if ec == 0x24 || ec == 0x25 { if esr & (1 << 6) != 0 { " (a write)" } else { " (a read)" } } else { "" },
-        arch::core_id(),
-        "EL1"
-    );
-    arch::exit(1)
-}
-
 // --------------------------------------------------------- MMU (trusted) --
 
 #[repr(C, align(4096))]
@@ -450,8 +376,8 @@ fn install(k: usize, lo: u64, hi: u64) {
         match changed {
             0 => {}
             // last < the window's pages: the address is inside it, far below 2^64.
-            1 => tlb_inval_page(mmu::APP_START.wrapping_add(last.wrapping_mul(4096)) >> 12),
-            _ => tlb_inval_all(),
+            1 => user::inval_page(mmu::APP_START.wrapping_add(last.wrapping_mul(4096))),
+            _ => user::inval_all(),
         }
     }
 }
@@ -574,8 +500,8 @@ fn mmu_on(nproc: usize) {
     }
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     // The table stores, visible to the walker before it may use them.
-    unsafe { core::arch::asm!("dsb ishst") };
-    unsafe { ttbr_switch(l1) };
+    user::tables_written();
+    unsafe { user::switch_tables(l1) };
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
@@ -709,7 +635,7 @@ fn activate(k: usize) -> bool {
         return true;
     }
     let Some(l1) = l1_addr(k) else { return false };
-    unsafe { ttbr_switch(l1) };
+    unsafe { user::switch_tables(l1) };
     me.store(k, Ordering::Relaxed);
     true
 }
@@ -727,12 +653,12 @@ fn fatal(why: &str) -> ! {
 
 // ------------------------------------------------- watchdog (GICv2/v3) --
 
-/// The tick (`arch::vtimer_start`): the EL1 virtual timer.
+/// The tick (`arch::vtimer_start`).
 const TICK_IRQ: usize = arch::TICK_IRQ;
-/// The EL1 physical timer: the short nap of an idle core.
-const NAP_IRQ: usize = 30;
+/// The timer for the short nap of an idle core (`arch::ptimer_start`).
+const NAP_IRQ: usize = arch::NAP_IRQ;
 /// Software interrupt one core sends another to end its nap early.
-const WAKE_SGI: usize = 0;
+const WAKE_SGI: usize = arch::WAKE_SGI;
 /// How long a core sleeps when the thread it has would block at once
 /// (`run`), or when it has nothing to run and the network card is not
 /// watched (`sleep`).
@@ -746,11 +672,7 @@ const IDLE_US: u64 = RECHECK_US;
 fn tick_arm() {
     let now = arch::now_us();
     deadline_check(now);
-    let frq: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
-    }
-    arch::vtimer_start(frq / TICK_HZ);
+    arch::vtimer_start(arch::timer_hz() / TICK_HZ);
     if let Some(due) = TICK_DUE.get(arch::core_id()) {
         due.store(now.saturating_add(TICK_US), Ordering::Relaxed);
     }
@@ -765,8 +687,8 @@ static TICK_DUE: [percore::Padded<core::sync::atomic::AtomicU64>; arch::MAX_CORE
     [const { percore::Padded(core::sync::atomic::AtomicU64::new(0)) }; arch::MAX_CORES];
 
 fn watchdog_init() {
-    gic::init();
-    println!("ok    interrupts: {}", gic::describe());
+    intc::init();
+    println!("ok    interrupts: {}", intc::describe());
     println!("ok    firmware: {}", hw::firmware());
     gic_cpu_init();
 }
@@ -775,19 +697,19 @@ fn watchdog_init() {
 /// core, as are the CPU interface and the virtual timer.
 fn gic_cpu_init() {
     // Enable the tick, the nap timer (PPI 30) and the wake SGI.
-    gic::cpu_init(arch::core_id(), &[TICK_IRQ, NAP_IRQ, WAKE_SGI]);
+    intc::cpu_init(arch::core_id(), &[TICK_IRQ, NAP_IRQ, WAKE_SGI]);
     tick_arm();
 }
 
 fn irq_ack() {
-    let iar = gic::ack();
-    match gic::intid(iar) {
+    let iar = intc::ack();
+    match intc::intid(iar) {
         TICK_IRQ => tick_arm(),
         NAP_IRQ => nap_stop(),
-        1020..=1023 => return, // spurious
+        n if intc::spurious(n) => return,
         _ => {}
     }
-    gic::eoi(iar);
+    intc::eoi(iar);
 }
 
 /// Cores asleep in `sleep`, to be woken when another core makes progress.
@@ -808,17 +730,13 @@ static NAP_ARMED: [percore::Padded<core::sync::atomic::AtomicBool>; arch::MAX_CO
 /// four cores under QEMU: the register write is emulated under QEMU's one
 /// big lock, and idle cores nap dozens of times a request.)
 fn nap(us: u64) {
-    let frq: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
-        // TVAL is a signed 32-bit count.
-        let ticks = (frq / 1_000_000).saturating_mul(us).min(i32::MAX as u64);
-        arch::ptimer_start(ticks);
-    }
+    // The timer takes a signed 32-bit count.
+    let ticks = (arch::timer_hz() / 1_000_000).saturating_mul(us).min(i32::MAX as u64);
+    arch::ptimer_start(ticks);
     if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
         armed.store(true, Ordering::Relaxed);
     }
-    unsafe { core::arch::asm!("dsb sy", "wfi") };
+    arch::wait_for_interrupt();
 }
 
 /// Stop this core's nap timer.
@@ -842,7 +760,7 @@ fn nap_long(us: u64) {
 
 /// How many interrupt numbers this GIC has (GICD_TYPER.ITLinesNumber).
 fn gic_lines() -> usize {
-    gic::lines()
+    intc::lines()
 }
 
 /// Set up shared peripheral interrupt `irq`, a device's line: level
@@ -852,19 +770,19 @@ fn gic_lines() -> usize {
 /// is kept pending until it is enabled. Disabled and sent to no core until
 /// a core asks for it (`gic_watch`).
 fn gic_spi_init(irq: usize, edge: bool) {
-    gic::spi_init(irq, edge);
+    intc::spi_init(irq, edge);
 }
 
 /// Let `irq` reach core `c` alone (`Some`), or no core (`None`). The enable
 /// bit, not the target, is what keeps it off the rest of the time: a GIC
 /// with one core ignores the target and sends everything to that core.
 fn gic_watch(irq: usize, c: Option<usize>) {
-    gic::watch(irq, c);
+    intc::watch(irq, c);
 }
 
 /// Was `irq` raised (and not yet cleared)?
 fn gic_pending(irq: usize) -> bool {
-    gic::pending(irq)
+    intc::pending(irq)
 }
 
 /// How often the network card's interrupt ended a core's sleep.
@@ -873,14 +791,14 @@ static NET_WAKES: AtomicUsize = AtomicUsize::new(0);
 /// Forget that `irq` was raised. Its line must be low already, or (level
 /// triggered) it is pending again at once.
 fn gic_clear(irq: usize) {
-    gic::clear(irq);
+    intc::clear(irq);
 }
 
 /// Wake the cores in `mask` (bit `j`: core `j`) from their naps: one GIC
 /// write, sent once this core's scheduler is let go (`wake_mask` chose them).
 fn send_wake(mask: u64) {
     if mask != 0 {
-        gic::sgi(mask, WAKE_SGI);
+        intc::sgi(mask, WAKE_SGI);
     }
 }
 
@@ -893,7 +811,7 @@ fn wake_others(c: usize) {
         }
     }
     if targets != 0 {
-        gic::sgi(targets, WAKE_SGI);
+        intc::sgi(targets, WAKE_SGI);
     }
 }
 
@@ -1609,7 +1527,7 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     // The segments were written through the data cache (`arch::clean_dcache`
     // above has pushed them out to where instruction fetches look);
     // QEMU's own emulation has no caches and needs neither step.
-    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb") };
+    user::code_written();
     let (args, mut ports, outs) = cmdline(k);
     if let Some(g) = &im.grant {
         ports = Some(g.ports.clone()); // the signed manifest, not the command line
@@ -1625,7 +1543,7 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
         }
     }
     let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
-    Some((Ctx { x: [0; 31], sp, elr: im.entry, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 }, proc))
+    Some((Ctx::start(im.entry, sp), proc))
 }
 
 // ------------------------------------------------------------- syscalls --
@@ -1852,12 +1770,11 @@ const MAX_THREADS: usize = threads::MAX_THREADS;
 /// core its thread is running on (the verified table puts it on one core at
 /// a time), or under the lock while the thread is on no core; so it lives
 /// outside the locked core state.
-static mut CTXS: [Ctx; MAX_THREADS] =
-    [const { Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 } }; MAX_THREADS];
+static mut CTXS: [Ctx; MAX_THREADS] = [const { Ctx::ZERO }; MAX_THREADS];
 
 /// Where a thread number that is not a slot (never: the verified table
 /// hands out only slots below MAX_THREADS) would have its registers.
-static mut NO_CTX: Ctx = Ctx { x: [0; 31], sp: 0, elr: 0, spsr: 0, fpcr: 0, fpsr: 0, q: [0; 32], tpidr: 0 };
+static mut NO_CTX: Ctx = Ctx::ZERO;
 
 /// Thread `i`'s registers.
 fn ctx(i: usize) -> &'static mut Ctx {
@@ -2444,7 +2361,7 @@ fn cap_of(t: u8) -> (u64, u64) {
 /// Never: the scheduler's state is set before any core runs `run`.
 fn halt() -> ! {
     loop {
-        unsafe { core::arch::asm!("wfi") };
+        arch::wait_for_interrupt();
     }
 }
 
@@ -2538,7 +2455,7 @@ impl Sched {
         if !self.threads.timeout(i) {
             return false;
         }
-        ctx(i).x[0] = if sleeping { 0 } else { -linux::ETIMEDOUT as u64 };
+        ctx(i).set_ret(if sleeping { 0 } else { -linux::ETIMEDOUT as u64 });
         true
     }
 
@@ -3189,10 +3106,6 @@ fn count(v: u64) -> usize {
     (v as u32 as i32).max(0) as usize
 }
 
-fn copy_ctx(p: &Ctx) -> Ctx {
-    Ctx { x: p.x, sp: p.sp, elr: p.elr, spsr: p.spsr, fpcr: p.fpcr, fpsr: p.fpsr, q: p.q, tpidr: p.tpidr }
-}
-
 impl Core {
     /// The control task's calls (LOAD, LOGS, STATS), under `BKL`.
     fn control_call(&mut self, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
@@ -3410,7 +3323,7 @@ impl Core {
         } else {
             let h = proc_home(tgt) % arch::MAX_CORES;
             CHORES.fetch_or(1u64 << h, Ordering::SeqCst);
-            gic::sgi(1 << h, WAKE_SGI);
+            intc::sgi(1 << h, WAKE_SGI);
         }
         TNext::Ret(0)
     }
@@ -3516,11 +3429,11 @@ fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
     let Some(j) = s.threads.spawn_in(k) else {
         return err(linux::EAGAIN); // this container's thread slots are all in use
     };
-    let mut child = copy_ctx(ctx(i));
-    child.x[0] = 0;
-    child.sp = a[1];
+    let mut child = ctx(i).copy();
+    child.set_ret(0);
+    child.set_sp(a[1]);
     if f & CLONE_SETTLS != 0 {
-        child.tpidr = a[3];
+        child.set_tls(a[3]);
     }
     *ctx(j) = child;
     if let Some(t) = s.tinfo.get_mut(j) {
@@ -3608,7 +3521,7 @@ fn block(i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext 
     let Some(mut s) = LOCAL.mine() else { return err(linux::EAGAIN) };
     // Its return value first: once it waits, another core may time it
     // out (with a return value of its own) and run it.
-    ctx(i).x[0] = 0;
+    ctx(i).set_ret(0);
     if !s.threads.wait(i, c, addr) {
         return err(linux::EAGAIN);
     }
@@ -3617,18 +3530,6 @@ fn block(i: usize, c: usize, addr: u64, deadline: u64, sleeping: bool) -> TNext 
         t.sleeping = sleeping;
     }
     TNext::Block
-}
-
-fn describe(esr: u64, elr: u64) -> String {
-    let far: u64;
-    unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far) };
-    match esr >> 26 {
-        0x24 => format!("data abort at {far:#x} (pc {elr:#x})"),
-        0x20 => format!("instruction abort at {far:#x}"),
-        0x00 => format!("undefined instruction at {elr:#x}"),
-        0x22 | 0x26 => format!("alignment fault at {elr:#x}"),
-        ec => format!("exception class {ec:#x} at {elr:#x}"),
-    }
 }
 
 /// Each process's core, where all its threads run (it is pinned there in the
@@ -3729,10 +3630,7 @@ extern "C" fn guest_main() -> ! {
     pages::set_backing(&SCRATCH_BACKING);
     mmu_on(nproc);
     println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own memory units ({} MiB each), page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE >> 20);
-    unsafe {
-        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
-        core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
-    }
+    user::init();
     let bus = unsafe { hw::Bus::guest() };
     let mut alloc = hw::DmaAlloc::guest_ram();
     let dev = match phy::VirtioNet::new(bus, &mut alloc) {
@@ -3763,7 +3661,7 @@ extern "C" fn guest_main() -> ! {
 
     let Some(l1) = l1_addr(0) else { fatal("no level-1 table for process 0") };
     // As many as the GIC can wake: a GICv2 reaches eight.
-    let ncores = arch::start_secondaries(gic::max_cores(), l1);
+    let ncores = arch::start_secondaries(intc::max_cores(), l1);
     println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
     describe_cpus(ncores);
     let mut net = dev.map(|d| {
@@ -3840,7 +3738,7 @@ extern "C" fn guest_main() -> ! {
     // An SPI the distributor has, or an LPI through the ITS.
     let net_irq = net_int
         .map(|(i, _)| i as usize)
-        .filter(|&i| (32..gic_lines().min(1020)).contains(&i) || gic::has_its() && hw::its_event(i as u32).is_some());
+        .filter(|&i| (32..gic_lines().min(1020)).contains(&i) || intc::has_its() && hw::its_event(i as u32).is_some());
     if let (Some(irq), Some((_, edge))) = (net_irq, net_int) {
         gic_spi_init(irq, edge);
         let how = if edge { "MSI-X vector" } else { "interrupt" };
@@ -3877,7 +3775,7 @@ extern "C" fn guest_main() -> ! {
             fatal("a process's start does not fit its share of the heap");
         }
         let Some((c, proc)) = loaded else { fatal("a process image does not fit its window") };
-        println!("ok    process {k} loaded at EL0, entry {:#x}", c.elr);
+        println!("ok    process {k} loaded at EL0, entry {:#x}", c.pc());
         let own_tcp = proc.own_tcp;
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
         let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
@@ -4047,10 +3945,7 @@ extern "C" fn guest_main() -> ! {
 /// A secondary core, released by core 0: its MMU is already on (with process
 /// 0's tables, whose core half is the same in every process's tables).
 extern "C" fn secondary(c: usize) -> ! {
-    unsafe {
-        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
-        core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64);
-    }
+    user::init();
     gic_cpu_init();
     run(c)
 }
@@ -4086,10 +3981,8 @@ fn turn_start(now: u64) {
     if NAP_ARMED.get(c).is_some_and(|armed| armed.load(Ordering::Relaxed)) {
         nap_stop();
     }
-    let isr: u64;
-    unsafe { core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
-    if isr & (1 << 7) != 0 {
-        irq_drain(); // ISR_EL1.I: an interrupt is pending at this core
+    if arch::irq_pending() {
+        irq_drain();
     }
     let due = TICK_DUE.get(c).map_or(0, |d| d.load(Ordering::Relaxed));
     if due < now.saturating_add(TICK_US - TICK_US / 4) {
@@ -4101,8 +3994,8 @@ fn turn_start(now: u64) {
 /// (with one, the pending interrupt is taken at EL0 instead).
 fn irq_drain() {
     loop {
-        let iar = gic::ack();
-        let id = gic::intid(iar);
+        let iar = intc::ack();
+        let id = intc::intid(iar);
         if (1020..=1023).contains(&id) {
             return; // spurious: nothing pending
         }
@@ -4111,7 +4004,7 @@ fn irq_drain() {
             NAP_IRQ => nap_stop(),
             _ => {}
         }
-        gic::eoi(iar);
+        intc::eoi(iar);
     }
 }
 
@@ -4401,8 +4294,8 @@ fn run(c: usize) -> ! {
             turn_start(now);
             turn_at = now;
         }
-        let esr = unsafe { run_user(ctx(i)) };
-        if esr == IRQ {
+        let trap = unsafe { user::enter(ctx(i)) };
+        if matches!(trap, user::Trap::Irq) {
             irq_ack();
         }
         let now = arch::now_us();
@@ -4426,7 +4319,7 @@ fn run(c: usize) -> ! {
             None => (0, 0),
         };
         s.cpu_charge(k, ran, now);
-        if esr == IRQ {
+        if matches!(trap, user::Trap::Irq) {
             cur = after; // preemption: round robin
             if cpu_us > WATCHDOG_US {
                 drop(s);
@@ -4444,9 +4337,9 @@ fn run(c: usize) -> ! {
             }
             continue;
         }
-        if esr >> 26 != 0x15 {
+        if let user::Trap::Fault(f) = &trap {
             drop(s);
-            let why = describe(esr, ctx(i).elr);
+            let why = user::describe(f, ctx(i).pc());
             if let Some(mut g) = shared() {
                 g.fail(i, c, End::Restart(why));
             }
@@ -4457,16 +4350,14 @@ fn run(c: usize) -> ! {
             t.cpu_us = 0;
         }
         drop(s);
-        // The immediate of `svc` picks the ABI: #0 is Linux (what musl
-        // emits), #1 is the core's own five calls.
+        // Which ABI the call is in: Linux (what musl emits), or the core's
+        // own five calls.
+        let linux_abi = matches!(trap, user::Trap::Call(0));
         // The call's number and arguments (not a copy of every register).
         // A new call: no look at the card is fresh for it yet (one that
         // ended without its `Big` being dropped leaves none behind).
         netstack::stale();
-        let (nr, a) = {
-            let x = &ctx(i).x;
-            (x[8], [x[0], x[1], x[2], x[3], x[4], x[5]])
-        };
+        let (nr, a) = ctx(i).call();
         // An app that runs its own TCP taking its frames: with no lock, from
         // its ring (`netstack::Inbox`): the ring's consumer side, and the
         // memory of this process, which only its own core changes; not
@@ -4474,7 +4365,7 @@ fn run(c: usize) -> ! {
         // (no lock); frames that need the stack send the call on under the
         // lock (`own_call`), which deals with them first.
         #[cfg(not(feature = "fuzz"))]
-        if esr & 0xffff == 0 && nr == 0x1004 && netstack::is_own(k as u8) {
+        if linux_abi && nr == 0x1004 && netstack::is_own(k as u8) {
             // Safety: this is a call of process k, on its own core c.
             let mut r = unsafe { linux::own_batch(k as u8, a[0], a[1]) };
             if r == 0 {
@@ -4493,7 +4384,7 @@ fn run(c: usize) -> ! {
                 if LOCKSTATS.load(Ordering::Relaxed) {
                     OWN_TAKEN.fetch_add(1, Ordering::Relaxed);
                 }
-                ctx(i).x[0] = r as u64;
+                ctx(i).set_ret(r as u64);
                 resume = Some((i, k));
                 going = Some(i);
                 cur = i;
@@ -4505,7 +4396,7 @@ fn run(c: usize) -> ! {
         // wait): it looks at the card first, with no lock, so its frames
         // reach it even when no other call does.
         #[cfg(not(feature = "fuzz"))]
-        if esr & 0xffff == 0 && nr == 22 && netstack::is_own(k as u8) {
+        if linux_abi && nr == 22 && netstack::is_own(k as u8) {
             if netstack::poll_card() {
                 PROGRESS.fetch_add(1, Ordering::SeqCst);
                 send_wake(wake_mask(c));
@@ -4538,12 +4429,12 @@ fn run(c: usize) -> ! {
         // When a call that would block must be tried again anyway (an epoll
         // or entropy wait).
         let mut hint = u64::MAX;
-        let next = if esr & 0xffff == 0 {
+        let next = if linux_abi {
             // Fuzz build: the fuzz calls, and coverage around every other call.
             #[cfg(feature = "fuzz")]
             if let Some(r) = big.take().procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
                 rt::op_end(prev);
-                ctx(i).x[0] = r as u64;
+                ctx(i).set_ret(r as u64);
                 resume = Some((i, k));
                 going = Some(i);
                 continue;
@@ -4668,25 +4559,23 @@ fn run(c: usize) -> ! {
                 continue;
             }
             TNext::Ret(r) => {
-                ctx(i).x[0] = r;
+                ctx(i).set_ret(r);
                 // Its turn goes on: it stays on this core.
                 resume = Some((i, k));
                 going = Some(i);
                 cur = i;
             }
             TNext::Yield(r) => {
-                ctx(i).x[0] = r;
+                ctx(i).set_ret(r);
                 s.threads.park(i, c);
                 if let Some(t) = s.tinfo.get_mut(i) {
                     t.ready_at = arch::now_us();
                 }
             }
             TNext::Retry => {
-                // Would block: retry the same `svc` after the others have had
-                // a turn. ELR is just past the `svc` the app executed, so it
-                // is at least 4.
-                let e = &mut ctx(i).elr;
-                *e = e.wrapping_sub(4);
+                // Would block: retry the same call after the others have had
+                // a turn.
+                ctx(i).redo_call();
                 s.threads.park(i, c);
                 // Parked until the progress count moves past the one it read:
                 // a core that moves it wakes this one if it naps.

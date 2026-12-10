@@ -19,7 +19,7 @@ TARGET = os.path.join(GUEST, "target-mutants")
 BIN = os.path.join(TARGET, "aarch64-unknown-none", "release", "core")
 
 MUTANTS = [
-    ("guest/core.rs", "the return address stepped back without wrapping",
+    ("guest/arch/aarch64_user.rs", "the return address stepped back without wrapping",
      "*e = e.wrapping_sub(4);", "*e -= 4;"),
     ("guest/core.rs", "an unchecked index into the per-thread bookkeeping",
      "        let checkin = s.tinfo.get_mut(i).map_or(0, |t| {",
