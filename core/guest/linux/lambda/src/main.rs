@@ -19,11 +19,14 @@ static SERVED: AtomicU32 = AtomicU32::new(0);
 const STACK: usize = 256 * 1024;
 /// Connections being served now (one thread each).
 static LIVE: AtomicU32 = AtomicU32::new(0);
+/// Connections that ended before their first request (diagnostic).
+static EMPTY: AtomicU32 = AtomicU32::new(0);
 
 fn serve(mut s: TcpStream) {
     let _ = s.set_nodelay(true);
     let mut req = Vec::new();
     let mut buf = [0u8; 2048];
+    let mut first = true;
     loop {
         // One request: up to the blank line.
         let end = loop {
@@ -34,6 +37,22 @@ fn serve(mut s: TcpStream) {
                 return;
             }
             match s.read(&mut buf) {
+                Ok(0) | Err(_) if first && req.is_empty() => {
+                    let n = EMPTY.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        let why = match s.read(&mut buf) {
+                            Ok(k) => format!("eof (again: {k})"),
+                            Err(e) => format!("{e}"),
+                        };
+                        eprintln!(
+                            "lambda: pid {}: {n} connections ended before a request; last: {why}, peer {:?}, {} being served",
+                            std::process::id(),
+                            s.peer_addr().ok(),
+                            LIVE.load(Ordering::Relaxed)
+                        );
+                    }
+                    return;
+                }
                 Ok(0) | Err(_) => return,
                 Ok(n) => req.extend_from_slice(&buf[..n]),
             }
@@ -66,6 +85,7 @@ fn serve(mut s: TcpStream) {
             eprintln!("lambda: /crash: aborting");
             std::process::abort();
         }
+        first = false;
         if close {
             return;
         }
