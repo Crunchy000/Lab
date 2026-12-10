@@ -1090,7 +1090,25 @@ impl Fds {
         }
         let Some(f) = self.get(fd) else { return -EBADF };
         match cmd {
-            3 => 2 | if f.nonblock { O_NONBLOCK as i64 } else { 0 }, // F_GETFL
+            // F_GETFL: the access mode a descriptor was opened with (a
+            // directory's is read-only: runtimes that reopen a directory
+            // with its own flags, as rustix's directory reader does, must
+            // not ask for write access to it), and its status flags.
+            3 => {
+                let mode = match &f.kind {
+                    Kind::Dir { .. } => vfs::O_DIRECTORY as i64,
+                    Kind::File { read, write, append, .. } => {
+                        let acc = match (*read, *write) {
+                            (true, true) => 2,
+                            (false, true) => 1,
+                            _ => 0,
+                        };
+                        acc | if *append { vfs::O_APPEND as i64 } else { 0 }
+                    }
+                    _ => 2,
+                };
+                mode | if f.nonblock { O_NONBLOCK as i64 } else { 0 }
+            }
             4 => {
                 f.nonblock = arg & O_NONBLOCK != 0; // F_SETFL
                 0
@@ -1390,7 +1408,8 @@ const PATH_MAX: u64 = 255;
 
 /// A NUL-terminated path from app memory, resolved against `/`. The whole
 /// read goes through the verified `read_user`.
-fn user_path(addr: u64) -> Result<String, i64> {
+/// The path at `addr` as the app wrote it (not yet resolved).
+fn user_path_raw(addr: u64) -> Result<String, i64> {
     use crate::mmu::{APP_END, APP_START};
     if addr < APP_START || addr >= APP_END {
         return Err(-EFAULT);
@@ -1410,7 +1429,7 @@ fn user_path(addr: u64) -> Result<String, i64> {
     }
     let name = b.split(|&c| c == 0).next().ok_or(-ENAMETOOLONG)?;
     let s = core::str::from_utf8(name).map_err(|_| -EINVAL)?;
-    Ok(vfs::normalize(s))
+    Ok(String::from(s))
 }
 const ENAMETOOLONG: i64 = 36;
 const EISDIR_: i64 = vfs::EISDIR;
@@ -1517,8 +1536,32 @@ impl Fds {
         }
     }
 
-    pub fn openat(&mut self, path: u64, flags: u64) -> i64 {
-        let p = match user_path(path) {
+    /// The path at `path` for an `*at` call: relative to directory
+    /// descriptor `dirfd` unless it is absolute or `dirfd` is `AT_FDCWD`
+    /// (the working directory is always `/`). Resolved lexically by the
+    /// verified `policy::normalize`, so never above the container's root.
+    /// (Runtimes that sandbox file access, such as WASI's cap-std, open
+    /// every path one directory at a time this way.)
+    fn at_path(&self, dirfd: i64, path: u64) -> Result<String, i64> {
+        const AT_FDCWD: i64 = -100;
+        let raw = user_path_raw(path)?;
+        if raw.starts_with('/') || dirfd == AT_FDCWD {
+            return Ok(vfs::normalize(&raw));
+        }
+        let mut fd = dirfd;
+        if let Some(Fd { kind: Kind::Alias { to }, .. }) = self.slot_of(fd).and_then(|i| self.table.get(i)) {
+            fd = *to;
+        }
+        match self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind) {
+            Some(Kind::Dir { path: d, .. }) if raw.is_empty() => Ok(d.clone()),
+            Some(Kind::Dir { path: d, .. }) => Ok(vfs::normalize(&alloc::format!("{d}/{raw}"))),
+            Some(_) => Err(-ENOTDIR_),
+            None => Err(-EBADF),
+        }
+    }
+
+    pub fn openat(&mut self, dirfd: i64, path: u64, flags: u64) -> i64 {
+        let p = match self.at_path(dirfd, path) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1580,7 +1623,7 @@ impl Fds {
         if flags & AT_EMPTY_PATH != 0 && sys::read_user(crate::cur_pm(), path, 1).is_some_and(|b| b[0] == 0) {
             return self.fstat(dirfd, out);
         }
-        let p = match user_path(path) {
+        let p = match self.at_path(dirfd, path) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1625,8 +1668,8 @@ impl Fds {
         if sys::write_user(crate::cur_pm(), buf, out.len() as u64, &out) { out.len() as i64 } else { -EFAULT }
     }
 
-    pub fn unlinkat(&mut self, path: u64, flags: u64) -> i64 {
-        match user_path(path) {
+    pub fn unlinkat(&mut self, dirfd: i64, path: u64, flags: u64) -> i64 {
+        match self.at_path(dirfd, path) {
             Ok(p) => match self.vfs.remove(&p, flags & AT_REMOVEDIR != 0) {
                 Ok(()) => 0,
                 Err(e) => e.wrapping_neg(),
@@ -1636,11 +1679,11 @@ impl Fds {
     }
 
     /// renameat / renameat2 (no flags): rename a file within the filesystem.
-    pub fn renameat(&mut self, from: u64, to: u64, flags: u64) -> i64 {
+    pub fn renameat(&mut self, fromfd: i64, from: u64, tofd: i64, to: u64, flags: u64) -> i64 {
         if flags != 0 {
             return -EINVAL;
         }
-        let (f, t) = match (user_path(from), user_path(to)) {
+        let (f, t) = match (self.at_path(fromfd, from), self.at_path(tofd, to)) {
             (Ok(f), Ok(t)) => (f, t),
             (Err(e), _) | (_, Err(e)) => return e,
         };
@@ -1678,8 +1721,8 @@ impl Fds {
         }
     }
 
-    pub fn mkdirat(&mut self, path: u64) -> i64 {
-        match user_path(path) {
+    pub fn mkdirat(&mut self, dirfd: i64, path: u64) -> i64 {
+        match self.at_path(dirfd, path) {
             Ok(p) => match self.vfs.mkdir(&p) {
                 Ok(()) => 0,
                 Err(e) => e.wrapping_neg(),
@@ -1701,8 +1744,8 @@ impl Fds {
 
     /// readlinkat: the container's files hold no symbolic links, so a path
     /// that exists is not one (`EINVAL`) and any other is not there.
-    pub fn readlinkat(&mut self, path: u64) -> i64 {
-        match user_path(path) {
+    pub fn readlinkat(&mut self, dirfd: i64, path: u64) -> i64 {
+        match self.at_path(dirfd, path) {
             Ok(p) if self.vfs.stat(&p).is_some() => -EINVAL,
             Ok(_) => -ENOENT,
             Err(e) => e,

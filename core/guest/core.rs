@@ -121,7 +121,7 @@ mod fuzz;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
@@ -1757,40 +1757,68 @@ const LOG_BYTES: usize = 32 * 1024;
 /// good: what has scrolled out is skipped, never repeated. It survives the
 /// process's restarts (that is when it is most wanted).
 struct Log {
-    buf: [u8; LOG_BYTES],
-    total: u64,
+    buf: [AtomicU8; LOG_BYTES],
+    /// Bytes claimed by writers, ever; and bytes written, ever (`total`
+    /// trails `claimed` while a write is under way).
+    claimed: AtomicU64,
+    total: AtomicU64,
 }
 
-/// The logs, by process. Written and read only under the lock (`BKL`): from
-/// the write calls, from restarts and from LOGS.
-static mut LOGS: [Log; MAX_PROCS] = [const { Log { buf: [0; LOG_BYTES], total: 0 } }; MAX_PROCS];
+/// The logs, by process, with no lock. Written mostly by the process's own
+/// core (its write calls, its restarts), but any core may append (a line
+/// about a new program): a writer claims its range of byte numbers with one
+/// `fetch_add`, writes the bytes, then waits for the writers before it to
+/// finish (rare: two cores writing one process's log at once) and moves
+/// `total` past its range (release). A reader (LOGS, STATS, any core) reads
+/// `total` (acquire), copies, and then drops from the front whatever a
+/// writer may have overwritten meanwhile (anything `claimed` has passed by
+/// more than the ring's size), so it never returns a byte that is not the
+/// one its number names.
+static LOGS: [Log; MAX_PROCS] =
+    [const { Log { buf: [const { AtomicU8::new(0) }; LOG_BYTES], claimed: AtomicU64::new(0), total: AtomicU64::new(0) } }; MAX_PROCS];
 
-/// Append `b` to process `k`'s log. Only under the lock.
+/// Append `b` to process `k`'s log, from any core, with no lock.
 pub fn proc_log(k: usize, b: &[u8]) {
-    let Some(l) = (unsafe { (*core::ptr::addr_of_mut!(LOGS)).get_mut(k) }) else { return };
-    for &c in b {
-        if let Some(d) = l.buf.get_mut((l.total % LOG_BYTES as u64) as usize) {
-            *d = c;
+    let Some(l) = LOGS.get(k) else { return };
+    let n = b.len() as u64;
+    let start = l.claimed.fetch_add(n, Ordering::Relaxed);
+    for (i, &c) in b.iter().enumerate() {
+        if let Some(d) = l.buf.get((start.wrapping_add(i as u64) % LOG_BYTES as u64) as usize) {
+            d.store(c, Ordering::Relaxed);
         }
-        l.total = l.total.wrapping_add(1);
     }
+    // In order: after every writer that claimed bytes before these.
+    while l.total.load(Ordering::Acquire) != start {
+        core::hint::spin_loop();
+    }
+    l.total.store(start.wrapping_add(n), Ordering::Release);
+}
+
+/// Bytes ever written to process `k`'s log.
+fn log_total(k: usize) -> u64 {
+    LOGS.get(k).map_or(0, |l| l.total.load(Ordering::Acquire))
 }
 
 /// Up to `max` bytes of process `k`'s log from byte `cursor` (or from the
 /// oldest byte still kept, if that is later): where they start, and them.
-/// Only under the lock.
+/// From any core, with no lock.
 fn log_read(k: usize, cursor: u64, max: usize) -> (u64, Vec<u8>) {
-    let Some(l) = (unsafe { (*core::ptr::addr_of!(LOGS)).get(k) }) else { return (cursor, Vec::new()) };
-    let first = l.total.saturating_sub(LOG_BYTES as u64);
-    let start = cursor.max(first).min(l.total);
-    let n = (l.total.saturating_sub(start) as usize).min(max);
+    let Some(l) = LOGS.get(k) else { return (cursor, Vec::new()) };
+    let total = l.total.load(Ordering::Acquire);
+    let first = total.saturating_sub(LOG_BYTES as u64);
+    let start = cursor.max(first).min(total);
+    let n = (total.saturating_sub(start) as usize).min(max);
     let mut v = Vec::with_capacity(n);
     let mut at = start;
     for _ in 0..n {
-        v.push(l.buf.get((at % LOG_BYTES as u64) as usize).copied().unwrap_or(0));
+        v.push(l.buf.get((at % LOG_BYTES as u64) as usize).map_or(0, |d| d.load(Ordering::Relaxed)));
         at = at.wrapping_add(1);
     }
-    (start, v)
+    // What a writer may have overwritten while we copied: dropped.
+    core::sync::atomic::fence(Ordering::Acquire);
+    let kept = l.claimed.load(Ordering::Relaxed).saturating_sub(LOG_BYTES as u64);
+    let skip = (kept.saturating_sub(start) as usize).min(v.len());
+    (start.wrapping_add(skip as u64), v.get(skip..).map(|s| s.to_vec()).unwrap_or_default())
 }
 const EFAULT: u64 = u64::MAX;
 
@@ -2015,8 +2043,8 @@ impl Drop for Shared {
 }
 
 /// Proof that this core holds `BKL`, for what the lock guards outside
-/// `Core`: the logs (`LOGS`), the entropy device and the volumes. The system
-/// call glue takes it to touch them (`log_locked`, `entropy_locked`,
+/// `Core`: the entropy device and the volumes (the logs need none: `LOGS`).
+/// The system call glue takes it to touch them (`entropy_locked`,
 /// `crate::vol` through `sock.rs`). Made from a guard (`Core::held`,
 /// `Big::held`), or at boot.
 #[derive(Clone, Copy)]
@@ -2110,8 +2138,8 @@ impl Big {
     }
 }
 
-/// Append to process `k`'s log, from a system call: under the lock.
-pub fn log_locked(_: Held, k: usize, b: &[u8]) {
+/// Append to process `k`'s log, from a system call (no lock: `proc_log`).
+pub fn log_write(k: usize, b: &[u8]) {
     proc_log(k, b);
 }
 
@@ -2188,10 +2216,11 @@ static NETD_SENT: AtomicU64 = AtomicU64::new(0);
 
 fn lockstats_print(ncores: usize) {
     println!(
-        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}",
+        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}; frames dropped, inbox full: {}; heap blocks for a container away from its home: {}",
         NETD_TAKEN.swap(0, Ordering::Relaxed),
         NETD_SENT.swap(0, Ordering::Relaxed),
-        netstack::INBOX_DROPS.swap(0, Ordering::Relaxed)
+        netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
+        rt::foreign()
     );
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
@@ -3321,7 +3350,7 @@ impl Core {
         let (heap_used, heap_share) = rt::arena_use().get(tgt).copied().unwrap_or((0, 0));
         let (throttled, budget) =
             cap_of(p.tenant);
-        let log_total = unsafe { (*core::ptr::addr_of!(LOGS)).get(tgt).map_or(0, |l| l.total) };
+        let log_total = log_total(tgt);
         let words: [u64; STATS_FIELDS] = [
             state,
             p.restarts,
@@ -4064,6 +4093,11 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let home = homes(&core, ncores);
+    // Each container's heap arena belongs to its home core from now on: only
+    // that core allocates from it with no lock (`rt::set_home`).
+    for (k, &h) in home.iter().enumerate() {
+        rt::set_home(k, h as usize);
+    }
     let first_netd = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.is_netd))
         .or_else(|| (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp)));
     core.net_home = first_netd.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);

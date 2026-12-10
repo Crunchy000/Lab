@@ -33,7 +33,7 @@ container's `netd` scaled, because they run outside the lock.
 | Process records, lifecycle, logs, scratch disk | `BKL` | the owning core's, no lock |
 | Sockets, epoll, files, overlays | `BKL` | the owning core's, no lock |
 | `netd` channel | `BKL` | the owning core's (a process and its `netd` share a core) |
-| Core heap | one allocator under `BKL` | an arena per core, carved from the containers' shares |
+| Core heap | one allocator under its own lock | done: each container's arena its home core's, a cache per core for the core's own, remote frees by a lock-free list |
 | Network card | `BKL` | a queue pair per core, no lock; card setup by one core |
 | TCP/UDP port table | `BKL` | a verified lock-free table (one atomic owner word per port) |
 | Memory chunk table | `BKL` | changed only by core 0, on request by message |
@@ -199,12 +199,37 @@ card under the lock. Order within this stage:
   too); and a call that already held the lock must still look at the card
   under it (the fuzzer's canary slowed to seconds a request).
 
-  *Step 2, next:* the socket records themselves (the app's `writev` and
-  `recvfrom` now hold the lock longest: 0.9 s and 0.6 s per 10 s).
+  *Step 2, dropped:* the socket records themselves. TCP moves into each
+  app (smoltcp linked in, no `netd`), so the records go with it; that work
+  has a thread of its own.
+
+**The heap without its lock (done).** Every allocation on every core took
+the heap's spinlock: about 2.1 million times per 10 s with two web
+servers on two cores (fifteen times as often as `BKL`), 3.4% of them
+finding it taken. Now (`guest/rt.rs`) a container's arena belongs to its
+home core (`rt::set_home`, from boot's placement): only that core
+allocates from it, with no lock. The core's own allocations come from a
+cache per core, 64 KiB chunks taken from the core's pool under the lock
+and then carved by that core alone. A block freed on a core that does not
+own it goes on its owner's list of remote frees (a lock-free stack), and
+the owner takes them back on its next allocation. The lock is left for the
+pool (chunks, the core's blocks of 64 KiB and more, boot), the verified
+reserve, and boot's set-up. Measured (QEMU TCG, five paired runs of 15 s
+against main): two web servers on 1 core 5,346 to 5,678 requests a second
+(+6%), on 2 cores 5,867 to 5,930 (+1%, within noise); the system call
+micro-benchmarks unchanged once the host's own speed (`cpu_single`) is
+taken out. No allocation for a container away from its home in any test
+(`lockstats` counts them).
+
+**The logs without the lock (done).** Each process's log is a ring any
+core appends to and LOGS reads with no lock: a writer claims its range of
+byte numbers with one `fetch_add`, writes the bytes, and publishes them in
+order; a reader drops whatever a writer may have overwritten while it
+copied. A process's writes to stdout and stderr no longer take `BKL` (the
+serial console keeps its own leaf lock).
 
 Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
-backoff, lambda), the logs (a per-process ring its core writes and LOGS
-reads), the heap as an arena per core.
+backoff, lambda).
 
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`

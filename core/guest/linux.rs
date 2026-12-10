@@ -325,7 +325,6 @@ impl Proc {
             _ => false,
         };
         let held = match n {
-            64 | 66 if a[0] <= 2 => big.held(),
             278 | 81 | 82 | 83 | 267 => big.held(),
             _ => None,
         };
@@ -354,15 +353,9 @@ impl Proc {
             233 => self.mm.madvise(&mut Cur, a[0], a[1], a[2]),
             // ----------------------------------------------------- stdio ---
             64 if a[0] > 2 => self.fds.write(net, a[0] as i64, a[1], a[2], false),
-            64 => match held {
-                Some(h) => self.write(h, a[0], a[1], a[2]),
-                None => -EIO,
-            },
+            64 => self.write(a[0], a[1], a[2]),
             66 if a[0] > 2 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, true),
-            66 => match held {
-                Some(h) => self.writev(h, a[0], a[1], a[2]),
-                None => -EIO,
-            },
+            66 => self.writev(a[0], a[1], a[2]),
             63 => if a[0] == 0 { 0 } else { self.fds.read(net, a[0] as i64, a[1], a[2], false) }, // stdin is at EOF
             65 => self.fds.vectored(net, a[0] as i64, a[1], a[2], false, false),
             57 => self.fds.close(net, a[0] as i64),
@@ -411,25 +404,25 @@ impl Proc {
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
             23 => self.fds.dup(a[0] as i64),
             // --------------------------------------- the container's files --
-            56 => self.fds.openat(a[1], a[2]),
+            56 => self.fds.openat(a[0] as i32 as i64, a[1], a[2]),
             62 => self.fds.lseek(a[0] as i64, a[1] as i64, a[2]),
             67 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], false),
             68 => self.fds.pio(a[0] as i64, a[1], a[2], a[3], true),
             61 => self.fds.getdents(a[0] as i64, a[1], a[2]),
             79 => self.fds.statat(a[0] as i32 as i64, a[1], a[2], a[3]),
             80 => self.fds.fstat(a[0] as i64, a[1]),
-            35 => self.fds.unlinkat(a[1], a[2]),
-            34 => self.fds.mkdirat(a[1]),
+            35 => self.fds.unlinkat(a[0] as i32 as i64, a[1], a[2]),
+            34 => self.fds.mkdirat(a[0] as i32 as i64, a[1]),
             46 => self.fds.ftruncate(a[0] as i64, a[1]),
             // fsync, fdatasync, sync, syncfs: /data to the process's volume, if any
             81 | 82 | 83 | 267 => match held {
                 Some(h) => self.fds.sync(h),
                 None => -EIO,
             },
-            38 => self.fds.renameat(a[1], a[3], 0),
-            276 => self.fds.renameat(a[1], a[3], a[4]),
+            38 => self.fds.renameat(a[0] as i32 as i64, a[1], a[2] as i32 as i64, a[3], 0),
+            276 => self.fds.renameat(a[0] as i32 as i64, a[1], a[2] as i32 as i64, a[3], a[4]),
             17 => self.fds.getcwd(a[0], a[1]),
-            78 => self.fds.readlinkat(a[1]),
+            78 => self.fds.readlinkat(a[0] as i32 as i64, a[1]),
             19 => self.fds.eventfd(a[0], a[1]),
             199 => self.fds.socketpair(a[0], a[1], a[3]),
             20 => self.fds.epoll_create(),
@@ -549,7 +542,7 @@ impl Proc {
 
     // ------------------------------------------------------------- stdio ---
 
-    fn write(&mut self, held: crate::Held, fd: u64, buf: u64, len: u64) -> i64 {
+    fn write(&mut self, fd: u64, buf: u64, len: u64) -> i64 {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
@@ -562,14 +555,14 @@ impl Proc {
         match sys::read_user(crate::cur_pm(), buf, len) {
             Some(b) => {
                 crate::rt::console(|| b.iter().copied().for_each(arch::putc));
-                crate::log_locked(held, self.fds.owner() as usize, &b);
+                crate::log_write(self.fds.owner() as usize, &b);
                 b.len() as i64
             }
             None => -EFAULT,
         }
     }
 
-    fn writev(&mut self, held: crate::Held, fd: u64, iov: u64, cnt: u64) -> i64 {
+    fn writev(&mut self, fd: u64, iov: u64, cnt: u64) -> i64 {
         if fd != 1 && fd != 2 {
             return -EBADF;
         }
@@ -579,7 +572,7 @@ impl Proc {
         };
         let mut total = 0i64;
         for (base, len) in v {
-            let r = self.write(held, fd, base, len);
+            let r = self.write(fd, base, len);
             if r < 0 {
                 return if total > 0 { total } else { r };
             }

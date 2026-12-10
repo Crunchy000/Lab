@@ -246,7 +246,11 @@ same panic), and the fuzzer reaches neither volumes nor control tasks, so
 a new call that grows a buffer with the app's data has to be found by
 reading or by a test like `hostile.sh`. Trusted: the arenas in `guest/rt.rs` (size
 classes, the large-block list), that every allocation while working for a
-container happens between `op_begin` and `op_end`, and `pages.rs` (plain
+container happens between `op_begin` and `op_end`, the heap's ownership
+rule (a container's arena and a core's cache are reached without a lock
+only by their own core; a block freed elsewhere goes back by a lock-free
+list of remote frees; an allocation for a container away from its home is
+never served from its arena, and is counted), and `pages.rs` (plain
 index arithmetic and the copy inside one piece, fuzzed against a model in
 `fuzz/fuzz_targets/files.rs` and unit-tested around every piece boundary
 for both kinds of piece in `unit/src/tests/pages.rs`, with bugs planted in
@@ -799,10 +803,14 @@ which modules have tests so far and the rules the tests are written by.
   sleeps, gettid, getpid) and the calls on a process's own memory, files,
   eventfds and epoll lists take none. That a core holds it whenever it
   touches the network stack or `Core` is enforced by the compiler: they are
-  only reachable through the guard it returns (`rt::Locked`). The logs, the
-  entropy device and the volumes, which are statics, are reached by the
-  system call glue only with a `Held` token, made from the guard (or at
-  boot, `unsafe`). Only the two `unsafe` lines in `rt::Locked` and the
+  only reachable through the guard it returns (`rt::Locked`). The entropy
+  device and the volumes, which are statics, are reached by the system call
+  glue only with a `Held` token, made from the guard (or at boot,
+  `unsafe`). The logs take no lock (`LOGS` in `core.rs`): a writer claims
+  its byte numbers with one `fetch_add`, writes them, and publishes them in
+  order (`total`, release); a reader drops from what it copied any byte a
+  writer may have overwritten meanwhile, so a cursor always names the byte
+  it returns. Tested, not proven (`control.sh`, `backoff.sh`). Only the two `unsafe` lines in `rt::Locked` and the
   `unsafe` lines in `percore` are trusted. Reviewed, not checked: that the
   scheduler lets every guard go before it enters EL0 (`run`), and that
   every caller of `PerProc::mine` passes the process's home as boot fixed
