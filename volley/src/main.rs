@@ -12,12 +12,15 @@
 
 mod engine;
 mod http;
+#[cfg(feature = "js")]
+mod js;
 mod proto;
 #[cfg(feature = "python")]
 mod py;
 mod report;
 mod server;
 mod stats;
+#[cfg(any(feature = "python", feature = "js"))]
 mod ws;
 
 use clap::{Args, Parser, Subcommand};
@@ -68,8 +71,9 @@ pub struct RunArgs {
     /// next iteration when the last one ends (closed model).
     #[arg(short = 'R', long)]
     pub rate: Option<f64>,
-    /// A Python script: a `scenario` (declared once, looped natively) or
-    /// `volley.User` classes with async tasks.
+    /// A script. Python (.py): a `scenario` (declared once, looped natively)
+    /// or `volley.User` classes with async tasks. JavaScript (.js, .mjs): an
+    /// exported `scenario`, or a default async function (one iteration).
     #[arg(short = 's', long)]
     pub script: Option<PathBuf>,
     /// Method, without a script.
@@ -392,13 +396,24 @@ fn worker_main() -> i32 {
                 Err(e) => return fail(e),
             }
         }
-        #[cfg(feature = "python")]
-        Some(p) => match py::load(p, &ctx, job.index) {
-            Ok(r) => r,
-            Err(e) => return fail(e),
-        },
-        #[cfg(not(feature = "python"))]
-        Some(_) => return fail("this build of volley has no Python (built without the `python` feature)".into()),
+        Some(p) if matches!(p.extension().and_then(|e| e.to_str()), Some("js" | "mjs")) => {
+            #[cfg(feature = "js")]
+            match js::load(p, &ctx, job.index) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            }
+            #[cfg(not(feature = "js"))]
+            return fail("this build of volley has no JavaScript (built without the `js` feature)".into());
+        }
+        Some(p) => {
+            #[cfg(feature = "python")]
+            match py::load(p, &ctx, job.index) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            }
+            #[cfg(not(feature = "python"))]
+            return fail(format!("this build of volley has no Python (built without the `python` feature): {}", p.display()));
+        }
     };
 
     println!("ready");
@@ -426,7 +441,8 @@ fn worker_main() -> i32 {
     let w = ctx.stats.borrow().to_wire();
     println!("result {}", serde_json::to_string(&w).unwrap());
     let _ = std::io::stdout().flush();
-    0
+    // Leave now: the scripting runtimes need not be torn down VU by VU.
+    std::process::exit(0)
 }
 
 #[cfg(test)]

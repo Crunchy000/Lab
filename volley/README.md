@@ -1,7 +1,7 @@
 # volley
 
-A fast HTTP load generator, scripted in Python, meant as a faster
-replacement for Locust and k6.
+A fast HTTP load generator, scripted in Python or JavaScript, meant as a
+faster replacement for Locust and k6.
 
 The design follows the per-core shape of the core's redesign: one worker
 process per core, pinned to it, running one current-thread tokio loop with
@@ -31,18 +31,24 @@ k6 1.8.3, Locust 2.48.0 on Python 3.13.
 | GET / | volley, URL only | 114,776 | 0.93 ms |
 | GET / | volley, declared scenario | 107,810 | 0.91 ms |
 | GET / | volley, Python user | 84,285 | 1.45 ms |
+| GET / | volley, JS user | 48,087 | 2.67 ms |
 | GET / | k6 | 16,536 | 8.48 ms |
 | GET / | Locust FastHttpUser | 9,182 | 9.00 ms |
 | GET / | Locust HttpUser | 2,464 | 38.00 ms |
 | login, then 80/20 mix | volley, declared scenario | 107,858 | 0.90 ms |
 | login, then 80/20 mix | volley, Python user | 56,199 | 2.06 ms |
+| login, then 80/20 mix | volley, JS declared scenario | 107,621 | 0.89 ms |
+| login, then 80/20 mix | volley, JS user | 44,323 | 2.56 ms |
 | login, then 80/20 mix | k6 | 13,541 | 11.68 ms |
 | login, then 80/20 mix | Locust FastHttpUser | 7,805 | 13.00 ms |
 
 On one core, volley with no script runs at about 97% of wrk's rate, and a
 declared scenario keeps close to that. A Python user that runs a coroutine
 per request does about 5x k6 and 9x Locust's FastHttpUser on the plain GET,
-and on the login-then-mix flow about 4x k6 and 7x FastHttpUser.
+and on the login-then-mix flow about 4x k6 and 7x FastHttpUser. A
+JavaScript user (QuickJS, an interpreter like k6's goja) does about 3x k6;
+the JS rows come from a later run of the same benchmark (k6 16,637 and
+14,272 req/s in it, the Python user 82,661 and 57,832).
 
 The VM is noisy: single runs of the same tool vary by up to about 15%.
 
@@ -64,7 +70,7 @@ $B run http://127.0.0.1:8080 -s examples/users.py -c 200 -d 1m
 | `-d 10s` | duration (`ms`, `s`, `m`, `h`) |
 | `-w N`, `--cpus 0,1` | worker count, or the exact CPUs (one worker each); default one per CPU |
 | `-R N` | open model: N iterations per second in all, on a fixed schedule |
-| `-s script.py` | a Python script (below) |
+| `-s script` | a Python (`.py`) or JavaScript (`.js`) script (below) |
 | `--http 1\|2\|3` | HTTP/1.1 (default), HTTP/2 (h2c on `http://`), HTTP/3 (`https://` only) |
 | `--h1 volley\|hyper` | which HTTP/1.1 client (volley's own is faster) |
 | `-k` | do not verify the server's TLS certificate |
@@ -81,7 +87,8 @@ omission). The report then shows the start lag too.
 
 ## Scripts
 
-Two ways to write one. Both run the same engine.
+Python (`.py`) or JavaScript (`.js`, `.mjs`), each in two styles. All run
+the same engine.
 
 **Declared** (fastest). The script runs once per worker to build a
 `Scenario`; the engine then loops through it natively and calls Python only
@@ -145,6 +152,56 @@ awaited in a task: asyncio is not running. An exception in a task is
 counted under its type and the VU carries on; the first few tracebacks are
 printed. A script's `print` goes to stderr.
 
+### JavaScript
+
+QuickJS (rquickjs), one runtime per worker and one context per VU, so
+module-level variables are per VU, as in k6. `http.get()` returns a promise
+that the engine settles; the VU's driver runs the jobs that follow until
+the iteration's promise settles. Import from `"volley"`; relative imports
+(`./lib.js`) work; `console.log` goes to stderr; `__VU` and `__WORKER` are
+globals.
+
+```js
+import { http, check, sleep } from "volley";
+
+export const options = { thinkTime: [0.5, 2] };   // seconds after each iteration
+
+export async function onStart() {
+  const r = await http.post("/login", { json: { user: `u${__VU}` } });
+  http.headers["Authorization"] = "Bearer " + r.json().token;
+}
+
+// One iteration. Or weighted: export const tasks = [[8, async () => ...], [2, ...]];
+export default async function () {
+  const r = await http.get("/items", { name: "items", expect: [200, 304] });
+  check(r.ok, "items");                    // throws: the iteration counts as a failure
+  const ws = await http.websocket("/ws");
+  await ws.request("ping");
+  await ws.close();
+  await sleep(1);
+}
+```
+
+Declared, the same as Python's:
+
+```js
+import { scenario as declare, get, post } from "volley";
+
+export const scenario = declare({
+  onStart: [post("/login", { json: { user: "u${vu}" }, extract: (r) => ({ token: r.json().token }) })],
+  headers: { Authorization: "Bearer ${token}" },
+  tasks: [[8, get("/")], [2, [get("/json"), post("/json", { json: { n: 1 } })]]],
+});
+```
+
+`http` has `get`, `post`, `put`, `patch`, `del`, `head` and
+`request(method, path, opts)`, with `opts` of `headers`, `json`, `body`,
+`name` and `expect`. A response has `status`, `ok`, `body` (text),
+`headers`, `json()`, `elapsed` and `error`. A WebSocket message is a string
+or an ArrayBuffer (send a Uint8Array or ArrayBuffer for binary). Only
+volley's promises can be awaited: an iteration waiting on anything else
+(a bare `new Promise`) is counted as stalled and its VU stops.
+
 ## Protocols
 
 | | client | notes |
@@ -153,7 +210,7 @@ printed. A script's `print` goes to stderr.
 | HTTP/2 | hyper | one connection per VU; h2c by prior knowledge on `http://`, ALPN h2 on `https://` |
 | HTTP/3 | h3 + quinn | one QUIC endpoint (UDP socket) per worker, a connection per VU |
 | TLS | rustls (ring) | webpki roots; `-k` to skip verification |
-| WebSocket | tokio-tungstenite | Python users only, so far |
+| WebSocket | tokio-tungstenite | Python and JavaScript users |
 
 volley's own HTTP/1.1 client stays the default because hyper's measured
 about 15% slower on one core against nginx (`--h1 hyper` to compare).
@@ -168,7 +225,7 @@ same port over UDP, and a WebSocket echo at `/ws`. Routes: `/login`
 
 ```sh
 cargo test --release           # unit tests: HTTP parsing, templates, weights, stats merging
-python3 tests/smoke.py         # every mode and protocol against volley serve
+python3 tests/smoke.py         # every mode, language and protocol against volley serve
 ```
 
 CI runs both (`.github/workflows/volley.yml`). The embedded Python is the
@@ -177,8 +234,6 @@ path at run time.
 
 ## Not yet
 
-- JavaScript scripts (QuickJS through rquickjs), on the same engine: the
-  runner interface (`VuRunner` in `src/engine.rs`) does not depend on Python.
 - WebSocket steps in declared scenarios.
 - Distributed runs (a coordinator on another machine), which the core
   needs since it has no loopback.
