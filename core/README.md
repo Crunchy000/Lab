@@ -171,7 +171,7 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 831  errors: 0`.
+Result: `verified: 846  errors: 0`.
 
 ## Proofs have teeth: mutation check
 
