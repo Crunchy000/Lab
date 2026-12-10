@@ -77,6 +77,8 @@ $B run http://127.0.0.1:8080 -s examples/users.py -c 200 -d 1m
 | `-X`, `-H`, `--body` | method, headers and body for the one-URL mode |
 | `--timeout 30s` | per request |
 | `--json out.json` | the results as JSON too |
+| `--warmup 3s` | run this long first, unrecorded |
+| `--part I/N` | run only part I of N, in this process, and print one `volley-part` line; `volley merge` adds the parts up (for machines with no fork, such as the core) |
 
 Without `-R`, each VU starts its next iteration when the last ends (the
 closed model of wrk, k6's default and Locust). With `-R`, iterations start
@@ -221,6 +223,23 @@ same port over UDP, and a WebSocket echo at `/ws`. Routes: `/login`
 (a JSON token), `/json`, `/status/<code>`, `/delay/<ms>`, anything else
 "Hello, World!".
 
+## On the isolation core
+
+`core/build.sh` builds volley for the core (`../core`): a static aarch64
+musl binary, pure Rust (no TLS, HTTP/3 or scripting: `--no-default-features
+--features core`), linked with apptcp, so each process runs its own TCP
+(`tcp=own`). The core has no fork, so each part is a process of its own,
+pinned to its core, and the parts print their results to the console:
+
+    volley image=0 core=0 tcp=own out=10.0.2.2:8090 run http://10.0.2.2:8090/ -c 32 -d 15s --part 0/2
+    volley image=0 core=1 tcp=own out=10.0.2.2:8090 run http://10.0.2.2:8090/ -c 32 -d 15s --part 1/2
+    volley merge serial.log
+
+`core/check.sh` does that under QEMU (CI). `core/bench.py` compares it on
+a Raspberry Pi 5 under KVM with volley, wrk and k6 on the Pi's Linux
+(`core/README.md`). The same static binary runs on aarch64 Linux too: with
+no core underneath, apptcp's calls go straight to the kernel.
+
 ## Tests
 
 ```sh
@@ -237,6 +256,5 @@ path at run time.
 - WebSocket steps in declared scenarios.
 - Distributed runs (a coordinator on another machine), which the core
   needs since it has no loopback.
-- Running on the core: after the lock-free stages (3b to 5), and with the
-  connection caps raised (480 per process, 1,024 per machine today). See
-  "Load tester on the core: does it fit?" for the plan.
+- TLS, HTTP/3 and scripts on the core: they need ring and the interpreters
+  cross-built for aarch64 musl (`../core/guest/linux/zig.sh` can do it).

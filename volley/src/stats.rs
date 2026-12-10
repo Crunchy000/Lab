@@ -50,6 +50,22 @@ impl Stats {
         }
     }
 
+    /// Back to zero (after a warm-up), keeping the names and their ids.
+    pub fn reset(&mut self) {
+        for n in &mut self.names {
+            n.requests = 0;
+            n.failures = 0;
+            n.hist.reset();
+        }
+        self.status.iter_mut().for_each(|c| *c = 0);
+        self.errors.clear();
+        self.bytes = 0;
+        self.iterations = 0;
+        self.ws_sent = 0;
+        self.ws_received = 0;
+        self.lag.reset();
+    }
+
     pub fn name_id(&mut self, name: &str) -> usize {
         if let Some(&i) = self.index.get(name) {
             return i;

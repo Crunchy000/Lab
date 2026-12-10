@@ -1,16 +1,19 @@
 name: volley
 # The load generator (volley/): unit tests, then every mode end to end
-# against its own `volley serve`.
+# against its own `volley serve`; and its build for the isolation core,
+# run there under QEMU (one part per core, each with its own TCP).
 
 on:
   push:
     branches: [main]
     paths:
       - "volley/**"
+      - "core/guest/linux/apptcp/**"
       - ".github/workflows/volley.yml"
   pull_request:
     paths:
       - "volley/**"
+      - "core/guest/linux/apptcp/**"
       - ".github/workflows/volley.yml"
   workflow_dispatch:
 
@@ -51,3 +54,29 @@ jobs:
         run: cargo build --release
       - name: End to end, every mode
         run: python3 tests/smoke.py
+
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: volley
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            volley/target
+            core/guest/target
+          key: volley-core-${{ hashFiles('volley/Cargo.lock', 'core/guest/Cargo.lock', 'core/guest/rust-toolchain.toml') }}
+      - name: Build for the core (static aarch64, pure Rust, apptcp)
+        run: core/build.sh
+      - name: Host build (volley serve, volley merge)
+        run: cargo build --release --no-default-features
+      - name: Under QEMU, 2 parts on 2 cores load a server on the host
+        run: core/check.sh

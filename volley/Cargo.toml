@@ -6,9 +6,16 @@ description = "A fast HTTP load generator: a Rust engine with one pinned event l
 license = "MIT"
 
 [features]
-default = ["python", "js"]
+default = ["python", "js", "tls"]
 python = ["dep:pyo3"]
 js = ["dep:rquickjs"]
+# HTTPS, wss:// and HTTP/3 (rustls with ring, quinn, h3). Without it volley
+# is pure Rust (no C compiler needed), for core/build.sh.
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rcgen"]
+# For the isolation core (core/build.sh): TCP inside the process (apptcp,
+# smoltcp behind the libc socket calls) when the core starts it with
+# tcp=own; on Linux the calls pass straight through to the kernel.
+core = ["dep:apptcp"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
@@ -29,14 +36,15 @@ http = "1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
 http-body-util = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-webpki-roots = "1"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"], optional = true }
+apptcp = { path = "../core/guest/linux/apptcp", optional = true }
 
 [profile.release]
 opt-level = 3
