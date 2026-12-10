@@ -322,11 +322,14 @@ try:
     want = p.stdout.split("database sha256 ")[1].strip()
     snaps = sorted(k for k in keys() if "/snap/" in k)
     logs = sorted(k for k in keys() if "/log/" in k)
-    # a. damage a snapshot (the newest one with a whole log behind it):
-    #    a restore to a point after it takes the one before and replays on.
+    # a. damage a snapshot: a restore to a point after it takes the one
+    #    before and replays on. The second snapshot: the first 900 commits
+    #    ran without a break, so the log behind it and 30 after it are whole.
     seqs = [int(k.split("/")[-1].split("-")[0]) for k in snaps]
-    sv = snaps[-2]
-    at = seqs[-2] + 30
+    sv = snaps[1]
+    at = seqs[1] + 30
+    if at >= marks[-1][0]:
+        fail(f"6a: the second snapshot ({seqs[1]}) is not well inside the first {marks[-1][0]} commits")
     p, _ = restore(f"lsn={at}")
     want_at = p.stdout.split("database sha256 ")[1].strip()
     st, body = s3("GET", f"/lab/{sv}")
@@ -335,30 +338,34 @@ try:
     if p.stdout.split("database sha256 ")[1].strip() != want_at or "trying an older snapshot" not in p.stderr:
         fail(f"6a: {p.stdout} {p.stderr}")
     s3("PUT", f"/lab/{sv}", body)
-    # b. damage a log object between the first two snapshots
+    # b, c. a log object between the first two snapshots, damaged, then
+    # lost: one in the middle, and the last before the second snapshot (a
+    # target inside it, with the next object starting past the target).
     s0, s1 = [int(k.split("/")[-1].split("-")[0]) for k in snaps[:2]]
     mid = [k for k in logs if s0 < int(k.split("/")[-1].split("-")[0]) < s1]
-    victim = mid[len(mid) // 2]
-    first = int(victim.split("/")[-1].split("-")[0])
-    st, body = s3("GET", f"/lab/{victim}")
-    s3("PUT", f"/lab/{victim}", body[: len(body) // 2])
-    p, _ = restore(f"lsn={s1 - 1}", ok=False)
-    if victim.split("/")[-1] not in p.stderr or "damaged" not in p.stderr and "not a whole" not in p.stderr:
-        fail(f"6b: the error does not name the damaged object: {p.stderr}")
-    restore(f"lsn={first - 1}")
-    s3("PUT", f"/lab/{victim}", body)
-    # c. lose it
-    s3("DELETE", f"/lab/{victim}")
-    p, _ = restore(f"lsn={s1 - 1}", ok=False)
-    if "gap" not in p.stderr:
-        fail(f"6c: no gap reported: {p.stderr}")
-    restore(f"lsn={first - 1}")
-    p, _ = restore()
-    if p.stdout.split("database sha256 ")[1].strip() != want:
-        fail("6c: the newest restore changed with an old object gone")
+    for victim in dict.fromkeys([mid[len(mid) // 2], mid[-1]]):
+        first = int(victim.split("/")[-1].split("-")[0])
+        last = int(victim.split("/")[-1].split("-")[1])
+        target = min(s1 - 1, last)
+        st, body = s3("GET", f"/lab/{victim}")
+        s3("PUT", f"/lab/{victim}", body[: len(body) // 2])
+        p, _ = restore(f"lsn={target}", ok=False)
+        if victim.split("/")[-1] not in p.stderr or "damaged" not in p.stderr and "not a whole" not in p.stderr:
+            fail(f"6b: the error does not name the damaged object: {p.stderr}")
+        restore(f"lsn={first - 1}")
+        s3("PUT", f"/lab/{victim}", body)
+        s3("DELETE", f"/lab/{victim}")
+        p, _ = restore(f"lsn={target}", ok=False)
+        if "gap" not in p.stderr:
+            fail(f"6c: no gap reported for a restore to {target} with {victim} gone: {p.stderr}")
+        restore(f"lsn={first - 1}")
+        p, _ = restore()
+        if p.stdout.split("database sha256 ")[1].strip() != want:
+            fail("6c: the newest restore changed with an old object gone")
+        s3("PUT", f"/lab/{victim}", body)
     print(f"ok    6. faults: a snapshot damaged, the restore took the one before and replayed further, identical; "
-          f"a log object damaged, then deleted: a restore past it fails naming it (damaged, then a gap at {first}), "
-          f"one to just before it works, and the newest is unaffected")
+          f"log objects damaged, then deleted (one mid-log, one the last before a snapshot): a restore past each fails naming it "
+          f"(damaged, then a gap), one to just before it works, and the newest is unaffected")
     cleanup()
 except SystemExit:
     raise
