@@ -59,6 +59,9 @@ pub mod fdt;
 pub mod envelope;
 #[path = "../src/threads.rs"]
 pub mod threads;
+#[path = "../src/life.rs"]
+#[allow(dead_code)]
+pub mod life;
 #[path = "../src/uring.rs"]
 pub mod uring;
 #[path = "../src/hw.rs"]
@@ -162,7 +165,7 @@ const WATCHDOG_US: u64 = 3_000_000;
 /// in a row the core waits before each restart, 1 s doubling to
 /// `BACKOFF_MAX_US`. A run that lasts longer starts the count again.
 /// `backoff=off` on a command line restarts that process at once, always.
-const QUICK_US: u64 = 2_000_000;
+/// The rule and its constants are verified (`src/life.rs`).
 
 /// `restarts=N` on a command line: that process may be restarted N times;
 /// the crash after that ends the run, `arch::exit(RESTARTS_EXIT)`. With
@@ -206,9 +209,8 @@ fn deadline_check(now: u64) {
 /// Deploy rollback. A program a control task loads is on trial: if it ends
 /// (crash, panic, hang) within `TRIAL_US` of its start `TRIAL_CRASHES` times
 /// in a row, the core puts the previous program back. A run that lasts
-/// longer ends the trial.
-const TRIAL_US: u64 = 10_000_000;
-const TRIAL_CRASHES: u32 = 3;
+/// longer ends the trial (`src/life.rs`).
+const TRIAL_CRASHES: u32 = life::TRIAL_CRASHES;
 
 /// CPU caps. `tenant_cpu=<percent>` on a tenant's command lines (the
 /// smallest wins) caps the CPU time its processes' threads use at EL0, all
@@ -231,18 +233,6 @@ struct CpuCap {
     used_us: AtomicU64,
     /// Windows in which it ran out.
     throttled: AtomicU64,
-}
-const FREE_RESTARTS: u32 = 3;
-const BACKOFF_BASE_US: u64 = 1_000_000;
-const BACKOFF_MAX_US: u64 = 60_000_000;
-
-/// How long to wait before restarting after `streak` quick crashes in a row.
-fn backoff_us(streak: u32) -> u64 {
-    if streak <= FREE_RESTARTS {
-        return 0;
-    }
-    let n = streak.saturating_sub(FREE_RESTARTS).saturating_sub(1).min(16);
-    BACKOFF_BASE_US.saturating_mul(1u64 << n).min(BACKOFF_MAX_US)
 }
 /// The core's own share of the heap after boot (on top of what boot used):
 /// its tables, messages and the work it does for no container in particular.
@@ -1931,16 +1921,18 @@ struct Process {
     /// here for other cores (a lambda pool's leader listens for the whole
     /// pool): the record itself is its own core's (`PROCS`).
     ports: Option<Vec<u16>>,
-    restarts: u64,
     last_fault: String,
     /// getpid: the tid of its first thread.
     pid: u64,
     /// A new program from its tenant's control task, loaded into its image
     /// slot: its core stops it and starts it again with it (`apply_load`).
     load_pending: Option<String>,
-    /// Ending (restart or exit), waiting for its threads on other cores to
-    /// come off them before its memory is wiped or released.
+    /// Why it is ending (restart or exit), while its threads come off their
+    /// core before its memory is wiped or released (`life::Phase::Ending`).
     ending: Option<End>,
+    /// Where it is in its lifecycle, and its restart count, crash streak and
+    /// trial (verified, `src/life.rs`).
+    life: life::Life,
     /// A lambda task (`lambda=PORT`): the core listens on its port, starts it
     /// for one connection (descriptor 3), and wipes and reloads it when it
     /// exits. `held` is its loaded first thread, waiting for a connection.
@@ -1949,35 +1941,15 @@ struct Process {
     /// Its tenant (`tenant=T`; its own number if not given).
     tenant: u8,
     served: u64,
-    done: bool,
-    /// Ended after using up its heap share, and waiting for the blocks it
-    /// took from its reserve segment to be freed before it restarts.
-    heap_wait: bool,
-    /// Restarting, with its memory still being wiped a few chunks at a time
-    /// (`claim_step`) since this time: a core with nothing to run wipes
-    /// the next chunk (`idle`), and the scheduler does it between threads
-    /// (`chores`) once it has waited `WIPE_LATE_US`.
-    wiping: Option<u64>,
+    /// Being reloaded (`life::Phase::Reloading`) and has said it waits for
+    /// the blocks it took from its reserve segment to be freed, or for its
+    /// memory to be wiped a few chunks at a time (`claim_step`: a core with
+    /// nothing to run wipes the next chunk, `idle`, and the scheduler does
+    /// it between threads, `chores`, once it has waited `WIPE_LATE_US`).
+    heap_told: bool,
     /// The program it ran before the last LOAD, still in its image slot
     /// beside the current one (`Core::load`), for a rollback.
     prev_image: Option<Image>,
-    /// The current program came by LOAD and has not yet run for
-    /// `TRIAL_US`; and how often it has ended sooner, in a row.
-    trial: bool,
-    trial_crashes: u32,
-    /// Rollbacks since boot.
-    rollbacks: u64,
-    /// When its current run started (µs since boot; 0: a new image, so the
-    /// next end does not count as a quick crash).
-    run_start: u64,
-    /// Quick crashes in a row (`backoff_us`).
-    streak: u32,
-    /// Backing off: restart it at this time (µs since boot).
-    retry_at: Option<u64>,
-    /// `backoff=off`: never wait.
-    no_backoff: bool,
-    /// `restarts=N`: the most restarts before a crash ends the run.
-    max_restarts: Option<u64>,
     /// Fuzz build only: coverage and the last call (`fuzz.rs`).
     #[cfg(feature = "fuzz")]
     fz: fuzz::ProcFuzz,
@@ -2676,7 +2648,7 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
             let msg = p.last_fault.as_bytes();
             let parts: [&[u8]; 4] = [
                 &card::mac(),
-                &p.restarts.to_le_bytes(),
+                &p.life.restarts().to_le_bytes(),
                 &card::with(|d| d.stats.device_faults).unwrap_or(0).to_le_bytes(),
                 msg.get(..63).unwrap_or(msg),
             ];
@@ -2705,13 +2677,11 @@ impl Core {
     fn due_procs(&self, now: u64) -> u64 {
         let mut due = u64::MAX;
         for p in (0..self.procs.len()).filter(|&k| is_mine(k)).filter_map(|k| self.procs.get(k)) {
-            if let Some(t) = p.retry_at {
-                due = due.min(t);
-            }
-            if p.wiping.is_some() {
-                due = due.min(now);
-            } else if p.heap_wait {
-                due = due.min(now.saturating_add(NAP_US));
+            match p.life.phase() {
+                life::Phase::Backoff(t) => due = due.min(t),
+                life::Phase::Reloading(Some(_)) => due = due.min(now),
+                life::Phase::Reloading(None) => due = due.min(now.saturating_add(NAP_US)),
+                _ => {}
             }
         }
         due
@@ -2733,7 +2703,7 @@ impl Core {
             s.threads.kill(k as u8);
         }
         if let Some(p) = self.procs.get_mut(k) {
-            if p.ending.is_none() {
+            if p.life.end() {
                 p.ending = Some(end);
             }
         }
@@ -2782,15 +2752,24 @@ impl Core {
     fn finish(&mut self, k: usize, end: End) {
         match end {
             End::Restart(why) => self.restart(k, why),
-            End::Exit(0) if self.procs.get(k).is_some_and(|p| p.lambda.is_some()) => self.recycle(k),
             End::Exit(0) => {
                 let tag = self.tag(k);
-                self.chunks.release_owner(k as u8);
                 let Some(p) = self.procs.get_mut(k) else { return };
-                p.done = true;
-                let r = p.restarts;
+                let lambda = p.lambda.is_some();
+                // Verified: only with no thread of it left (a lambda goes back
+                // to be reloaded, anything else is done).
+                let quiet = LOCAL.mine().is_some_and(|s| p.life.exited(&s.threads, k as u8, lambda));
+                if !quiet {
+                    println!("FAIL  core: {tag} exited with threads left; not finished");
+                    return;
+                }
+                if lambda {
+                    return self.recycle(k);
+                }
+                let r = p.life.restarts();
+                self.chunks.release_owner(k as u8);
                 teardown(&mut self.net, k);
-                if self.procs.iter().all(|p| p.done || p.is_netd) {
+                if self.procs.iter().all(|p| p.life.is_done() || p.is_netd) {
                     let (i, o) = card::with(|d| (d.stats.rx_frames, d.stats.tx_frames)).unwrap_or((0, 0));
                     println!(
                         "core: heap: the most one call allocated was {} KiB (reserve segment {} KiB)",
@@ -2839,7 +2818,7 @@ impl Core {
             if let Some(x) = PIDS.get(k) {
                 x.store(tid(i), Ordering::Relaxed);
             }
-            p.run_start = arch::now_us().max(1);
+            p.life.begin_run(arch::now_us());
         }
         true
     }
@@ -2851,49 +2830,52 @@ impl Core {
     /// memory and cores released; nothing else is disturbed.
     fn restart(&mut self, k: usize, why: String) {
         let tag = self.tag(k);
-        let Some(p) = self.procs.get_mut(k) else { return };
-        if let Some(m) = p.max_restarts.filter(|&m| p.restarts >= m) {
-            println!("core: {tag} {why}; no restarts left (restarts={m}, {} made): ending the run with exit code {RESTARTS_EXIT}", p.restarts);
-            arch::exit(RESTARTS_EXIT);
-        }
-        p.restarts = p.restarts.saturating_add(1);
         let now = arch::now_us();
-        let quick = p.run_start != 0 && now.saturating_sub(p.run_start) < QUICK_US;
-        p.streak = if quick { p.streak.saturating_add(1) } else { 1 };
-        // A program on trial (it came by LOAD): count the runs that end
-        // early, and go back to the previous program after too many.
-        let mut rolled_back = false;
-        if p.trial && p.run_start != 0 {
-            if now.saturating_sub(p.run_start) < TRIAL_US {
-                p.trial_crashes = p.trial_crashes.saturating_add(1);
-            } else {
-                p.trial = false;
+        let Some(p) = self.procs.get_mut(k) else { return };
+        // Verified (`life.rs`): only with no thread of it left; never past
+        // `restarts=N`; the backoff after a crash loop; the rollback of a
+        // program on trial.
+        let has_prev = p.prev_image.is_some();
+        let d = match LOCAL.mine() {
+            Some(s) => p.life.restart(&s.threads, k as u8, now, has_prev),
+            None => return,
+        };
+        let wait = match d.what {
+            life::Restart::NotQuiet => {
+                println!("FAIL  core: {tag} {why}; not restarted: threads of it are left");
+                return;
             }
-            if p.trial && p.trial_crashes >= TRIAL_CRASHES {
-                p.trial = false;
-                if let Some(mut old) = p.prev_image.take() {
-                    // The envelope stays with the process, whichever program runs.
-                    old.grant = p.image.grant.take();
-                    p.image = old;
-                    p.rollbacks = p.rollbacks.saturating_add(1);
-                    p.streak = 0;
-                    rolled_back = true;
-                }
+            life::Restart::NoneLeft => {
+                let m = p.life.max_restarts().unwrap_or(u64::MAX);
+                println!(
+                    "core: {tag} {why}; no restarts left (restarts={m}, {} made): ending the run with exit code {RESTARTS_EXIT}",
+                    p.life.restarts()
+                );
+                arch::exit(RESTARTS_EXIT);
+            }
+            life::Restart::Now => 0,
+            life::Restart::After(at) => at.saturating_sub(now).max(1),
+        };
+        let rolled_back = d.rolled_back;
+        if rolled_back {
+            if let Some(mut old) = p.prev_image.take() {
+                // The envelope stays with the process, whichever program runs.
+                old.grant = p.image.grant.take();
+                p.image = old;
             }
         }
-        let wait = if p.no_backoff { 0 } else { backoff_us(p.streak) };
         if rolled_back {
             println!(
                 "core: {tag} {why}; its new program ended early {TRIAL_CRASHES} times in a row: rolled back to the previous program (restart #{})",
-                p.restarts
+                p.life.restarts()
             );
         } else if wait == 0 {
-            println!("core: {tag} {why}; restarting it (restart #{})", p.restarts);
+            println!("core: {tag} {why}; restarting it (restart #{})", p.life.restarts());
         } else {
             println!(
                 "core: {tag} {why}; crash loop ({} quick crashes in a row): restart #{} in {} ms",
-                p.streak,
-                p.restarts,
+                p.life.streak(),
+                p.life.restarts(),
                 wait / 1000
             );
         }
@@ -2922,9 +2904,6 @@ impl Core {
         if wait != 0 {
             // Its memory and heap are already back; the scheduler reloads it
             // when the time comes (`retry_backoffs`).
-            if let Some(p) = self.procs.get_mut(k) {
-                p.retry_at = Some(now.saturating_add(wait));
-            }
             return;
         }
         self.reload(k);
@@ -2935,8 +2914,7 @@ impl Core {
         let now = arch::now_us();
         for k in (0..self.procs.len()).filter(|&k| is_mine(k)) {
             let Some(p) = self.procs.get_mut(k) else { continue };
-            if p.retry_at.is_some_and(|t| now >= t) {
-                p.retry_at = None;
+            if p.life.due(now) {
                 self.reload(k);
             }
         }
@@ -2972,7 +2950,7 @@ impl Core {
         for k in (0..self.procs.len()).filter(|&k| is_mine(k)) {
             let Some(p) = self.procs.get(k) else { continue };
             let (Some(port), true) = (p.lambda, p.held.is_some()) else { continue };
-            if p.done || p.ending.is_some() || p.heap_wait {
+            if !matches!(p.life.phase(), life::Phase::Held) {
                 continue;
             }
             let Some(lead) = self.pool_leader(k) else { continue };
@@ -2993,7 +2971,9 @@ impl Core {
                 }
                 continue;
             }
-            let Some(c) = self.procs.get_mut(k).and_then(|p| p.held.take()) else { continue };
+            let Some(p) = self.procs.get_mut(k) else { continue };
+            let Some(c) = p.held.take() else { continue };
+            p.life.go();
             if !self.first_thread(k, c) {
                 println!("FAIL  core: lambda process {k} has no free thread slot");
             }
@@ -3008,8 +2988,9 @@ impl Core {
             // One whose memory is being wiped is left to the idle cores
             // (`wipe_some`) until it is late: a wipe between every two
             // threads stretched every request it overlapped.
-            let late = |p: &Process| p.wiping.is_none_or(|t| now.saturating_sub(t) >= WIPE_LATE_US);
-            if self.procs.get(k).is_some_and(|p| p.heap_wait && late(p)) {
+            let late = |p: &Process| p.life.wipe_since().is_none_or(|t| now.saturating_sub(t) >= WIPE_LATE_US);
+            let reloading = |p: &Process| matches!(p.life.phase(), life::Phase::Reloading(_));
+            if self.procs.get(k).is_some_and(|p| reloading(p) && late(p)) {
                 self.reload(k);
             }
         }
@@ -3022,7 +3003,7 @@ impl Core {
         // waiting for a copy of a lambda gets one soonest.
         let Some(k) = (0..self.procs.len())
             .filter(|&k| is_mine(k))
-            .filter_map(|k| self.procs.get(k).filter(|p| p.heap_wait).and_then(|p| p.wiping).map(|t| (t, k)))
+            .filter_map(|k| self.procs.get(k).and_then(|p| p.life.wipe_since()).map(|t| (t, k)))
             .min()
             .map(|(_, k)| k)
         else {
@@ -3044,7 +3025,7 @@ impl Core {
     #[inline(never)]
     fn chores(&mut self) -> bool {
         let waiting = |core: &Core| {
-            let waits = |p: &Process| p.heap_wait || p.retry_at.is_some() || p.held.is_some();
+            let waits = |p: &Process| p.life.waits();
             (0..core.procs.len()).filter(|&k| is_mine(k) && core.procs.get(k).is_some_and(waits)).fold(0usize, |n, _| n.saturating_add(1))
         };
         let before = waiting(self);
@@ -3053,10 +3034,10 @@ impl Core {
                 self.apply_load(k);
             }
         }
-        if self.procs.iter().any(|p| p.heap_wait) {
+        if self.procs.iter().any(|p| matches!(p.life.phase(), life::Phase::Reloading(_))) {
             self.retry_heap_waits();
         }
-        if self.procs.iter().any(|p| p.retry_at.is_some()) {
+        if self.procs.iter().any(|p| matches!(p.life.phase(), life::Phase::Backoff(_))) {
             self.retry_backoffs();
         }
         if self.procs.iter().any(|p| p.held.is_some()) {
@@ -3080,7 +3061,7 @@ impl Core {
         let mut mask = 0u64;
         for k in 0..self.procs.len() {
             let Some(p) = self.procs.get(k) else { continue };
-            if p.heap_wait || p.retry_at.is_some() || p.held.is_some() || p.load_pending.is_some() {
+            if p.life.waits() || p.load_pending.is_some() {
                 mask |= 1u64 << (proc_home(k) % arch::MAX_CORES);
             }
         }
@@ -3088,34 +3069,36 @@ impl Core {
     }
 
     /// Load container `k` again and start it. Only once its reserve segment
-    /// is empty (`rt::reserve_clear`): until then it waits (`heap_wait`, retried
-    /// by the scheduler), so every run starts with a whole segment.
+    /// is empty (`rt::reserve_clear`): until then it waits (still
+    /// `Reloading`, retried by the scheduler), so every run starts with a
+    /// whole segment. Only while it is to be reloaded and has no thread left
+    /// anywhere (verified, `life::Life::may_load`).
     fn reload(&mut self, k: usize) {
         let tag = self.tag(k);
         let held = self.held();
         let Some(p) = self.procs.get_mut(k) else { return };
-        if !rt::reserve_clear(k) {
-            if !p.heap_wait {
-                println!("core: {tag} waits for the heap it borrowed to be freed before it restarts");
-            }
-            p.heap_wait = true;
+        if !LOCAL.mine().is_some_and(|s| p.life.may_load(&s.threads, k as u8)) {
             return;
         }
-        p.heap_wait = false;
+        if !rt::reserve_clear(k) {
+            if !p.heap_told {
+                println!("core: {tag} waits for the heap it borrowed to be freed before it restarts");
+            }
+            p.heap_told = true;
+            return;
+        }
         // Its memory, wiped a chunk or so per pass of the scheduler, so
         // the other containers run in between (`claim_step`).
         let claimed = match claim_step(&mut self.chunks, k) {
             Claim::More => {
-                p.heap_wait = true;
-                if p.wiping.is_none() {
-                    p.wiping = Some(arch::now_us());
-                }
+                p.heap_told = true;
+                p.life.wiping(arch::now_us());
                 return;
             }
             Claim::Done => true,
             Claim::Refused => false,
         };
-        p.wiping = None;
+        p.heap_told = false;
         // Nothing of its old run is left (teardown freed it): start on a fresh arena.
         rt::arena_reset_if_idle(k);
         let prev = rt::op_begin(k);
@@ -3168,10 +3151,12 @@ impl Core {
             p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
             println!("FAIL  core: {tag} could not be restarted ({why}); it stays stopped");
-            p.done = true;
+            p.life.failed();
             self.chunks.release_owner(k as u8);
             return;
         }
+        let lambda = p.lambda.is_some();
+        p.life.started(lambda);
         if p.is_netd {
             let serves = p.serves.clone();
             if let Some(n) = self.net.as_mut() {
@@ -3336,29 +3321,24 @@ impl Core {
         }
         let Some(p) = self.procs.get(tgt) else { return err(EPERM) };
         let now = arch::now_us();
-        let state = if p.retry_at.is_some() {
-            1
-        } else if p.heap_wait {
-            2
-        } else if p.done && p.last_fault.is_empty() {
-            3
-        } else if p.done {
-            5
-        } else if p.held.is_some() {
-            4
-        } else {
-            0
+        let state = match p.life.phase() {
+            life::Phase::Backoff(_) => 1,
+            life::Phase::Reloading(_) => 2,
+            life::Phase::Done if p.last_fault.is_empty() => 3,
+            life::Phase::Done => 5,
+            life::Phase::Held => 4,
+            life::Phase::Running | life::Phase::Ending => 0,
         };
-        let up = if state == 0 && p.run_start != 0 { now.saturating_sub(p.run_start) } else { 0 };
+        let up = if state == 0 && p.life.run_start() != 0 { now.saturating_sub(p.life.run_start()) } else { 0 };
         let (heap_used, heap_share) = rt::arena_use().get(tgt).copied().unwrap_or((0, 0));
         let (throttled, budget) =
             cap_of(p.tenant);
         let log_total = log_total(tgt);
         let words: [u64; STATS_FIELDS] = [
             state,
-            p.restarts,
-            p.streak as u64,
-            p.rollbacks,
+            p.life.restarts(),
+            p.life.streak() as u64,
+            p.life.rollbacks(),
             up,
             PROC_CPU.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
             PROC_CPU_TOTAL.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
@@ -3459,10 +3439,7 @@ impl Core {
         let Some(p) = self.procs.get_mut(tgt) else { return err(EPERM) };
         let old = core::mem::replace(&mut p.image, image);
         p.prev_image = keep.then_some(old);
-        p.trial = keep;
-        p.trial_crashes = 0;
-        p.streak = 0;
-        p.run_start = 0;
+        p.life.new_program(keep);
         println!("ok    control: process {k} (tenant {tenant}'s control task) loaded a {n}-byte program into process {tgt}; it restarts with it, in the envelope boot gave it");
         if keep {
             println!("ok    control: process {tgt}'s previous program stays in its slot: the core rolls back to it if the new one ends early {TRIAL_CRASHES} times in a row");
@@ -3489,15 +3466,17 @@ impl Core {
     /// the last one off, which finishes the restart.
     fn apply_load(&mut self, k: usize) {
         let Some(why) = self.procs.get_mut(k).and_then(|p| p.load_pending.take()) else { return };
+        let Core { net, procs, chunks, .. } = self;
+        let Some(p) = procs.get_mut(k) else { return };
+        // Verified (`life.rs`): reloaded at once only with no thread of it
+        // left; otherwise it ends first.
         let quiet = match LOCAL.mine() {
             Some(mut s) => {
                 s.threads.kill(k as u8);
-                s.threads.quiet(k as u8)
+                p.life.load(&s.threads, k as u8)
             }
             None => false,
         };
-        let Core { net, procs, chunks, .. } = self;
-        let Some(p) = procs.get_mut(k) else { return };
         if quiet {
             // (Otherwise `restart` logs why, when its last thread is off.)
             proc_log(k, b"[core] ");
@@ -3510,13 +3489,10 @@ impl Core {
             p.ports = set_proc(k, linux::Proc::stopped(k as u8));
             new_run(k);
             p.held = None;
-            p.done = false;
             p.ending = None;
-            // A new program: its old crash loop is over.
-            p.retry_at = None;
             chunks.release_owner(k as u8);
-            p.wiping = None; // its wipe (if one was under way) starts again
-            p.heap_wait = true; // the scheduler reloads it (`retry_heap_waits`)
+            // Now `Reloading` (its wipe, if one was under way, starts
+            // again): the scheduler reloads it (`retry_heap_waits`).
             drop(why);
         } else {
             p.ending = Some(End::Restart(why));
@@ -3991,27 +3967,21 @@ extern "C" fn guest_main() -> ! {
             own_tcp,
             serves: serves.clone(),
             ports: ports.clone(),
-            restarts: 0,
             last_fault: String::new(),
             pid: 0,
             load_pending: None,
             ending: None,
+            life: life::Life::new(
+                lambda.is_some(),
+                max_restarts(k),
+                cfg!(feature = "fuzz") || cmd_word(k, "backoff=").as_deref() == Some("off"),
+            ),
             lambda: None,
             held: None,
             tenant: k as u8,
             served: 0,
-            done: false,
-            heap_wait: false,
-            wiping: None,
+            heap_told: false,
             prev_image: None,
-            trial: false,
-            trial_crashes: 0,
-            rollbacks: 0,
-            run_start: 0,
-            streak: 0,
-            retry_at: None,
-            no_backoff: cfg!(feature = "fuzz") || cmd_word(k, "backoff=").as_deref() == Some("off"),
-            max_restarts: max_restarts(k),
             #[cfg(feature = "fuzz")]
             fz: Default::default(),
         });

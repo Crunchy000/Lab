@@ -293,7 +293,7 @@ fn check_upper(k: usize) -> Result<(), String> {
 fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), String> {
     let n = core.procs.len();
     for k in 0..n {
-        if core.procs[k].done {
+        if core.procs[k].life.is_done() {
             continue;
         }
         for c in crate::region_chunks(k) {
@@ -336,7 +336,7 @@ fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), Strin
             for (kind, o) in [("TCP", net.tcp_owner(port)), ("UDP", net.udp_owner(port))] {
                 let Some(o) = o else { continue };
                 let o = o as usize;
-                if o >= n || core.procs[o].done {
+                if o >= n || core.procs[o].life.is_done() {
                     return Err(alloc::format!("{kind} port {port} is held by process {o}, which has ended"));
                 }
                 if let Some(a) = core.procs[o].ports.as_deref() {
@@ -359,7 +359,7 @@ pub fn after_trap(core: &crate::Core, sched: &crate::Sched, k: usize, i: usize, 
     let last = core.procs[k].fz.last;
     let r = (|| {
         let p = &core.procs[k];
-        if !p.done && p.ending.is_none() {
+        if matches!(p.life.phase(), crate::life::Phase::Running) {
             let active = crate::ACTIVE[c].load(Ordering::Relaxed);
             if active != k {
                 return Err(alloc::format!("core {c} has process {active}'s tables installed after handling process {k}"));
@@ -368,7 +368,7 @@ pub fn after_trap(core: &crate::Core, sched: &crate::Sched, k: usize, i: usize, 
         // Its registers only while it is still on this core: a thread that
         // blocked may already be running on another.
         let here = matches!(sched.threads.get(i).map(|t| t.st), Some(crate::threads::St::Running(x)) if x == c);
-        if !p.done && p.ending.is_none() && here {
+        if matches!(p.life.phase(), crate::life::Phase::Running) && here {
             let spsr = crate::ctx(i).spsr;
             if spsr & !0xf000_0000 != 0 {
                 return Err(alloc::format!("process {k}'s thread {i} would resume with SPSR {spsr:#x} (only NZCV may be set)"));

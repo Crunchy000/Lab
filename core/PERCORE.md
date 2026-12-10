@@ -228,8 +228,20 @@ order; a reader drops whatever a writer may have overwritten while it
 copied. A process's writes to stdout and stderr no longer take `BKL` (the
 serial console keeps its own leaf lock).
 
-Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
-backoff, lambda).
+**The lifecycle, verified (done).** The restart logic in `core.rs`
+(ending, restarts, backoff, trial and rollback, the wait for the heap and
+the wipe, a lambda's wait for a connection) is now one verified state
+machine, `src/life.rs`: running, ending, backing off, reloading, held,
+done. A container goes to be reloaded only from a call that has just found
+no thread of it left in the verified thread table (or from backing off,
+entered the same way), and the core asks `may_load`, which checks the
+table again, before it wipes or loads its memory; a crash loop waits its
+backoff, and a restart never passes `restarts=N`.
+
+Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`
+because a restart also wipes and hands over memory through the chunk
+table and drops the process's sockets in the network stack, both still
+under the lock; moving it needs those per core first.
 
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`

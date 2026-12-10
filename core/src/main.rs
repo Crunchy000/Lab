@@ -38,6 +38,7 @@ pub mod chunks;
 pub mod netd_msg;
 pub mod rng;
 pub mod scenario;
+pub mod life;
 pub mod rfree;
 pub mod spsc;
 pub mod sys;
