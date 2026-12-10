@@ -11,7 +11,7 @@ NET=slirp uses QEMU's user-mode NAT instead, as ../run.py does.
     CORES="1 3" REPS=3 SECS=15 ./kvm.py http capacity
     ./kvm.py report
 
-Sections: host spinup http lambda capacity udp slirp report.
+Sections: host spinup http lambda capacity udp slirp own report (own: tcp=own against netd).
 Results go to results/raw.json (merged), report() writes results/results.md.
 """
 import json, os, re, socket, statistics, struct, subprocess, sys, threading, time
@@ -123,7 +123,7 @@ class QMP:
 
 
 def procs_of(app, n):
-    return {"web": 2 * n, "webs": 2 * n, "webshared": n + 1, "lambda": n + 1, "udp": n}[app]
+    return {"web": 2 * n, "webs": 2 * n, "webshared": n + 1, "lambda": n + 1, "udp": n, "webown": n}[app]
 
 
 class VM:
@@ -541,6 +541,30 @@ def capacity(smp):
     put(f"capacity/{smp}", res)
 
 
+def own(smp):
+    """TCP inside the app (tcp=own, no netd) against each server with its own
+    netd: N = smp web servers, one per core, one wrk per port, 16
+    connections each; then 64 connections on one server."""
+    res = {}
+    for app in ("webs", "webown"):
+        for m, conns in ((smp, 16), (1, 64)):
+            ports = [8080 + i for i in range(m)]
+            key = f"{app}{m}-c{conns}"
+            try:
+                with VM(app, smp, n=m, tcp=ports, conns=MULTI_CONNS, tag=f"own-{key}-smp{smp}") as vm:
+                    got = wait_up(vm, [vm.addr("tcp", p) for p in ports], 90)
+                    if len(got) != m:
+                        raise RuntimeError(f"{len(got)} of {m} answered\n" + vm.serial_text()[-1500:])
+                    time.sleep(2)
+                    wrk(vm, ports, conns, WARM, threads=1)
+                    r = median_of([wrk(vm, ports, conns, threads=1) for _ in range(REPS)])
+            except Exception as e:
+                r = {"error": str(e)[:2000]}
+            res[key] = r
+            log("own", smp, key, round(r.get("rps", 0)), r.get("p50_ms"), r.get("p99_ms"), r.get("errors"), r.get("error", "")[:200])
+    put(f"own/{smp}", res)
+
+
 UDP_CLIENT = r"""
 import socket, struct, sys, time
 host, port, window, secs = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
@@ -623,7 +647,7 @@ def slirp():
 
 
 def run_matrix(sections):
-    per_core = {"spinup": spinup, "http": http, "lambda": lambda_, "capacity": capacity, "udp": udp, "split": split}
+    per_core = {"spinup": spinup, "http": http, "lambda": lambda_, "capacity": capacity, "udp": udp, "split": split, "own": own}
     for smp in CORES:
         for s in sections:
             if s in per_core:
@@ -640,7 +664,7 @@ if __name__ == "__main__":
     args = sys.argv[1:] or ["host", "spinup", "http", "lambda", "capacity", "udp", "slirp", "report"]
     if "host" in args:
         host()
-    run_matrix([a for a in args if a in ("spinup", "http", "lambda", "capacity", "udp", "split")])
+    run_matrix([a for a in args if a in ("spinup", "http", "lambda", "capacity", "udp", "split", "own")])
     if "slirp" in args:
         temps("before slirp")
         try:
