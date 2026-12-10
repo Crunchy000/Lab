@@ -54,7 +54,7 @@ The design properties behind the proven claims, in plain words:
 | **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `bind`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `readv`, `writev` on sockets, `epoll_ctl`, `epoll_wait`, `accept`, `getsockname` and the UDP rings | `src/abi.rs` |
 | **Sockets belong to their process.** Every TCP and UDP socket slot carries the process that opened it (and, for TCP, the `netd` that runs it and its id), set when the slot is filled and out of the glue's reach. A lookup, change, bind or close on behalf of a process finds only that process's own sockets; a process that ends loses exactly its own | `src/netown.rs`: `Owned` (`get`, `get_mut`, `remove_own`, `set_key`, `release_owner`) |
 | **UDP: delivery and source ports.** A UDP socket is bound only to a port the port table grants its owner (by number only if the allow-list has it; an ephemeral port is picked by the core), and stays bound only while its owner holds the port; no two sockets share a port. So a datagram is queued only on a socket bound to its destination port whose process holds that port, and a process sends only from a port it holds (the frame is then built by the verified `udp::build`, with our address) | `netown.rs`: `UdpTable` (invariant `wf`, `bind`, `target`, `port_of`, `close`, `release_owner`) |
-| **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress` |
+| **TCP servers serve only their containers.** A TCP frame goes only to a `netd` that serves the process holding its destination port; a message from a `netd` changes only sockets that `netd` runs; and a frame from a `netd` goes on the wire only if it is our own ARP, or an unfragmented TCP segment whose source port (read at the offset its IP header length gives) is held by a process that `netd` serves. So one container's `netd` cannot send as another container (before this, any IPv4 frame from our address passed) | `netown.rs`: `NetdMap` (`serving`, `does_serve`), `tcp_route`, `Owned::find_link_key`, `netd_egress`, `netd_frame_kind` |
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
 | **Persistent volumes.** Each process's region of the disk lies on the disk and shares no sector with another's; the two halves of a region lie inside it and apart, each with room for its header; a header from the disk is believed only if it carries the magic and its own check and its payload fits in its half, so the payload read back is inside that process's region, whatever the disk holds | `src/volume.rs`: `Layout::new`, `region`, `lemma_disjoint`, `half`, `room`, `decode` (the SHA-256 self-check is named, not modelled); 5 mutants |
 | **Disk limits.** A container's writable overlay never holds more than its cap in all (16 MiB unless the core asks for more, and never over 1 GiB; on arm the core sets it to three quarters of the container's heap share, or what `disk=` says, at most 16 MiB, so a full overlay is `ENOSPC` rather than a restart, `guest/heap.sh`, or to its scratch region's size when it has one, `scratch=`), no file is longer than the store's own limit (8 MiB; 1 GiB in a store of more than 16 MiB), and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
@@ -817,7 +817,21 @@ which modules have tests so far and the rules the tests are written by.
   producer at a time), and the server takes the next one on its own core
   without the lock when one is waiting. Tested, not proven yet (the
   design is that of the verified ring in `verus-multicore/src/spsc.rs`):
-  the ring's `unsafe` slot accesses and its acquire/release ordering. Beside the lock
+  the ring's `unsafe` slot accesses and its acquire/release ordering. The
+  network card is outside the lock too (`guest/card.rs`): one core at a
+  time drives it (`busy`, taken with a swap, never waited on), and a core
+  that finds it taken leaves its frame in a ring of its own for the core
+  that has it, which looks again after letting the card go (a set bit per
+  core with frames, and a sequentially consistent fence on each side, so
+  no frame is left behind). A TCP server's frame goes out with no lock: the
+  verified parse decides what it is (`netown::netd_frame_kind`: refused,
+  our ARP, or TCP from a given port, with `netd_egress`'s rule in its
+  `ensures`), and the port's holder and whom the server serves are read
+  from copies of the verified tables (`PORT_OWNER`, `SERVES` in
+  `netstack.rs`) written under `BKL` right after each change. Tested, not
+  proven yet: the card's `unsafe` lines and ordering, and that the copies
+  match the tables (each is written from the table it copies, after every
+  change to it). Beside the lock
   are atomics: the progress count, which moves under `BKL` in the same
   section as the change it counts (so a thread that would block never parks
   on a count that already includes what it waits for), each process's CPU
@@ -898,7 +912,8 @@ which modules have tests so far and the rules the tests are written by.
   above, whose fields the glue cannot reach. Trusted: that the glue passes
   the calling process's own number (the core knows which process trapped),
   queues a delivered datagram on the socket the verified `target` named,
-  sends a `netd` frame only when `netd_egress` said yes, and that each
+  sends a `netd` frame only when `netd_egress` said yes (or, without the
+  lock, `netd_frame_kind` with the copies of the tables), and that each
   container's `Vfs`, and so its `Store`, is its own. The map from file names
   to the store's file numbers, whiteouts and the directory tree are tested,
   not proven; whatever they do, the limits and bounds above hold. On the

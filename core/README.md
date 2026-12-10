@@ -794,7 +794,11 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   it needs it and holds it to its end (`Big`; `PERCORE.md`, stage 3, takes
   the rest apart). A TCP server's
   next message, when one is waiting, comes without it: its inbox is a
-  ring its own core reads with no lock (`netstack::Inbox`). A call that returns goes straight back to its
+  ring its own core reads with no lock (`netstack::Inbox`), and the frames
+  it sends go to the card without it: the card is driven by one core at a
+  time, and a core that finds it busy leaves its frame in its own ring for
+  the core that has it (`guest/card.rs`); the frame is checked by the
+  verified `netd_frame_kind` against lock-free copies of the port table. A call that returns goes straight back to its
   thread: the thread stays on its core, as the table records, and is not
   parked, chosen and placed again unless another should now come first (its
   tenant has used its CPU). Under QEMU on four cores this serves 26% more

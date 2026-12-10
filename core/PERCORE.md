@@ -174,7 +174,8 @@ card under the lock. Order within this stage:
 * **3b. Socket records per core.** A socket's record (state, receive
   queue, send credit) belongs to its process's core, so the app's socket
   calls and `netd`'s socket updates (both on that core) take no lock.
-  Only frames to the card and the port table stay shared. After stage 4.
+  Only frames to the card and the port table stay shared. Next, now that
+  the card is off the lock (stage 4).
 
 Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
 backoff, lambda), the logs (a per-process ring its core writes and LOGS
@@ -198,7 +199,34 @@ arena (`src/heap.rs`, `pages.rs`). Covers `watchdog`, `arenas`, `lock`.
 
 ### 4. Shared tables without a lock
 
-* Ports: one atomic owner word per port; bind is a compare-and-swap from
+**Done first: the network card and `netd`'s frames.** The card leaves the
+lock (`guest/card.rs`). With one queue pair only one core can drive it at
+a time, so the cores take turns without waiting: a core that finds it free
+(one swap) puts its frame straight on, after any frames waiting; one that
+finds it taken copies the frame into a ring of its own (64 slots, single
+producer) and goes on, and the core that has the card sends those too and
+looks again after it lets it go. Nobody spins on the card. A TCP server's
+frames (`0x1001`, kind 1) then go out with no lock at all: the verified
+parse (`netown::netd_frame_kind`, with `netd_egress`'s rule in its
+`ensures`) and lock-free copies of the port table and of whom each server
+serves (`PORT_OWNER`, `SERVES`), written under `BKL` after each change to
+the verified tables. Its socket updates still take the lock (stage 3b).
+
+Measured (QEMU TCG, `bench.sh`, two web servers on two cores, 16
+connections each, 15 s, four runs each, against 3c): 2 cores 5,713 to
+6,185 requests a second (+8%); 1 core even (5,678 and 5,650). With
+`LOCKSTATS=1`, 2 cores, per 10 s: `netd`'s sends held the lock 1,845 ms
+(108,600 sections), now 294 ms (82,000 socket updates; 40,900 frames went
+out with no lock); the time cores waited for the lock fell from 1.9 s to
+0.9 s. The lock is now held longest by the app's `writev` and `recvfrom`
+(1.3 s and 0.9 s, which poll the card and queue for `netd`): stage 3b. A
+first version scanned all 64 cores' rings on every send and cost 7% on
+one core; a bit per core with frames waiting fixed it.
+
+Still to do here:
+
+* Ports: the lock-free copy (`PORT_OWNER`) becomes the table itself, one
+  atomic owner word per port; bind is a compare-and-swap from
   free to the binding process, release a swap back, both verified with
   Verus's atomic invariants (`vstd::atomic_ghost`), and the allow-list
   check still `policy.rs`.

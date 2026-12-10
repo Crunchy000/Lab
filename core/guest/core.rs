@@ -115,6 +115,7 @@ mod gic;
 mod entropy;
 mod netstack;
 mod percore;
+mod card;
 mod slots_ext;
 mod sock;
 #[cfg(feature = "pi5")]
@@ -2318,9 +2319,15 @@ fn lockstats_held(since: u64) {
 /// Core 0, now and then: print the counts since the last print, and start again.
 /// `netd` messages taken without the lock since the last print.
 static NETD_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// `netd` frames sent without the lock since the last print.
+static NETD_SENT: AtomicU64 = AtomicU64::new(0);
 
 fn lockstats_print(ncores: usize) {
-    println!("lockstats: netd messages taken without BKL: {}", NETD_TAKEN.swap(0, Ordering::Relaxed));
+    println!(
+        "lockstats: netd messages taken without BKL: {}; frames sent without it: {}",
+        NETD_TAKEN.swap(0, Ordering::Relaxed),
+        NETD_SENT.swap(0, Ordering::Relaxed)
+    );
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
         let n = e[0].swap(0, Ordering::Relaxed);
@@ -2747,7 +2754,7 @@ fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool,
 fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) -> u64 {
     match n {
         nr::RECV if !user_can(a[0], a[1], true) => EFAULT,
-        nr::RECV => match rt::as_core(|| net.dev.recv_frame()) {
+        nr::RECV => match rt::as_core(|| card::with(|d| d.recv_frame()).flatten()) {
             None => 0,
             Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
             Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
@@ -2757,8 +2764,13 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
         nr::SEND if !user_can(a[0], a[1], false) => EFAULT,
         nr::SEND if a[1] > net::FRAME_MAX as u64 => 1,
         nr::SEND => match sys::read_user(crate::cur_pm(), a[0], a[1]) {
-            Some(f) if net.dev.send_frame(&f) => 0,
-            Some(_) => 1,
+            Some(f) => {
+                if card::send(&f) {
+                    0
+                } else {
+                    1
+                }
+            }
             None => EFAULT,
         },
         _ => {
@@ -2766,9 +2778,9 @@ fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) ->
             let mut info = [0u8; 88];
             let msg = p.last_fault.as_bytes();
             let parts: [&[u8]; 4] = [
-                &net.dev.mac(),
+                &card::mac(),
                 &p.restarts.to_le_bytes(),
-                &net.dev.stats.device_faults.to_le_bytes(),
+                &card::with(|d| d.stats.device_faults).unwrap_or(0).to_le_bytes(),
                 msg.get(..63).unwrap_or(msg),
             ];
             for (at, part) in [0usize, 8, 16, 24].into_iter().zip(parts) {
@@ -2882,7 +2894,7 @@ impl Core {
                 let r = p.restarts;
                 teardown(&mut self.net, k);
                 if self.procs.iter().all(|p| p.done || p.is_netd) {
-                    let (i, o) = self.net.as_ref().map_or((0, 0), |n| (n.dev.stats.rx_frames, n.dev.stats.tx_frames));
+                    let (i, o) = card::with(|d| (d.stats.rx_frames, d.stats.tx_frames)).unwrap_or((0, 0));
                     println!(
                         "core: heap: the most one call allocated was {} KiB (reserve segment {} KiB)",
                         rt::op_peak() >> 10,
@@ -3315,7 +3327,7 @@ fn vm_net(net: Option<&mut netstack::NetStack>, k: usize, ports: Option<&[u16]>,
             held.push(port);
         }
     }
-    vm::start_net(k, n.dev.mac());
+    vm::start_net(k, card::mac());
     if boot {
         println!("ok    process {k} (a VM) has a network card: the guest is its own TCP server, holding port(s) {held:?}");
     }
@@ -4002,7 +4014,10 @@ extern "C" fn guest_main() -> ! {
     let ncores = arch::start_secondaries(gic::max_cores(), l1);
     println!("ok    smp: {ncores} core(s) running (PSCI CPU_ON), each with its MMU on; secondaries join the pool");
     describe_cpus(ncores);
-    let mut net = dev.map(netstack::NetStack::new);
+    let mut net = dev.map(|d| {
+        card::install(d);
+        netstack::NetStack::new()
+    });
     if let Some(n) = net.as_mut() {
         if !n.handle_selftest() {
             fatal("socket handle ownership self-test failed");
@@ -4713,6 +4728,37 @@ fn run(c: usize) -> ! {
                 cur = i;
                 continue;
             }
+        }
+        // A TCP server sending a frame: checked against the copies of the
+        // port table and of whom it serves that any core reads with no lock
+        // (`netstack::netd_may_send`, the verified rule), and handed to the
+        // card with no lock (`card::send`). Its other messages change
+        // sockets: those go on under `BKL`. Not counted as progress: a frame
+        // going out makes no thread here runnable (the answer comes in by a
+        // poll, which counts).
+        #[cfg(not(feature = "fuzz"))]
+        if esr & 0xffff == 0
+            && nr == 0x1001
+            && netstack::is_netd(k as u8)
+            && sys::read_user(cur_pm(), a[0], 1).is_some_and(|b| b.first() == Some(&1))
+        {
+            let r = match sys::read_user(cur_pm(), a[0], a[1].min(20_000)) {
+                Some(m) => {
+                    if netstack::netd_may_send(k as u8, &m) {
+                        card::send(m.get(1..).unwrap_or(&[]));
+                    }
+                    0
+                }
+                None => -linux::EFAULT,
+            };
+            if LOCKSTATS.load(Ordering::Relaxed) {
+                NETD_SENT.fetch_add(1, Ordering::Relaxed);
+            }
+            ctx(i).x[0] = r as u64;
+            resume = Some((i, k));
+            going = Some(i);
+            cur = i;
+            continue;
         }
         // The call: with no lock unless it needs one (`Big`). Its own
         // process's record is this core's (`PROCS`), and so are its threads.
