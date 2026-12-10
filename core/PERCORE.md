@@ -221,9 +221,15 @@ micro-benchmarks unchanged once the host's own speed (`cpu_single`) is
 taken out. No allocation for a container away from its home in any test
 (`lockstats` counts them).
 
+**The logs without the lock (done).** Each process's log is a ring any
+core appends to and LOGS reads with no lock: a writer claims its range of
+byte numbers with one `fetch_add`, writes the bytes, and publishes them in
+order; a reader drops whatever a writer may have overwritten while it
+copied. A process's writes to stdout and stderr no longer take `BKL` (the
+serial console keeps its own leaf lock).
+
 Still to do in 3c: the lifecycle state (`Core.procs`: ending, restarts,
-backoff, lambda), the logs (a per-process ring its core writes and LOGS
-reads).
+backoff, lambda).
 
 `Core.procs` and everything per process move into a per-core `Local`:
 records, lifecycle, logs, scratch, sockets, epoll, overlays, the `netd`
