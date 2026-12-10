@@ -55,3 +55,13 @@ aarch64 core the native build is the practical route:
 
 A Wasm runtime on the core is still worth having for running unmodified
 Wasm programs, and to measure the difference; that is separate work.
+
+## QuickJS
+
+`../quickjs/build.sh` builds [QuickJS](https://bellard.org/quickjs/)
+(2026-06-04) the same way: `qjs`, 1.3 MiB, static, with its `std` and `os`
+modules. `guest/quickjs.sh` runs `../quickjs/test/smoke.js` on the core.
+It needed one fix in the core: a path argument near the top of the stack
+(as `qjs FILE` passes its `argv`) was refused, because the path was read
+as one 255-byte block that ran into the unmapped page above; paths are
+now read a page at a time up to their NUL.

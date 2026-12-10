@@ -1367,9 +1367,20 @@ fn user_path(addr: u64) -> Result<String, i64> {
     if addr < APP_START || addr >= APP_END {
         return Err(-EFAULT);
     }
-    let n = PATH_MAX.min(APP_END - addr);
-    let b = sys::read_user(crate::cur_pm(), addr, n).ok_or(-EFAULT)?;
-    let name = b.split(|&c| c == 0).next().filter(|t| t.len() < b.len()).ok_or(-ENAMETOOLONG)?;
+    // A page at a time, up to the NUL: a path near the end of mapped
+    // memory (an argument at the top of the stack) is not cut off by the
+    // unmapped page after it.
+    let mut b: Vec<u8> = Vec::new();
+    let mut at = addr;
+    while !b.contains(&0) {
+        if b.len() as u64 >= PATH_MAX || at >= APP_END {
+            return Err(-ENAMETOOLONG);
+        }
+        let n = (4096 - at % 4096).min(APP_END - at).min(PATH_MAX - b.len() as u64);
+        b.extend(sys::read_user(crate::cur_pm(), at, n).ok_or(-EFAULT)?);
+        at = at.saturating_add(n);
+    }
+    let name = b.split(|&c| c == 0).next().ok_or(-ENAMETOOLONG)?;
     let s = core::str::from_utf8(name).map_err(|_| -EINVAL)?;
     Ok(vfs::normalize(s))
 }
