@@ -1305,29 +1305,18 @@ pub fn netd_egress<T>(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6], ports: &PortT
     ensures
         r ==> netd_may_send(m@, our_ip, our_mac, *ports, *netds, link as int),
 {
-    match parse_netd(m, our_ip, our_mac) {
-        NetdMsg::Frame => {},
-        _ => return false,
-    }
-    if m[13] == 0x08 && m[14] == 0x06 {
-        return true;
-    }
-    if m.len() < 35 || !(m[13] == 0x08 && m[14] == 0x00) || (m[15] >> 4u8) != 4 || (m[15] & 0x0f) < 5
-        || (m[21] & 0x3f) != 0 || m[22] != 0 || m[24] != 6 {
-        return false;
-    }
-    let off: usize = 15 + (m[15] & 0x0f) as usize * 4;
-    if off + 20 > m.len() {
-        return false;
-    }
-    let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
-    assert(tcp_from(m@, sport));
-    match ports.owner_of(sport) {
-        Some(o) => {
-            let ok = netds.does_serve(link, o);
-            ok
+    // The frame's kind is decided once, by `netd_frame_kind` (also used with
+    // no lock, against copies of the tables); then the port's holder.
+    match netd_frame_kind(m, our_ip, our_mac) {
+        Egress::Refuse => false,
+        Egress::Arp => true,
+        Egress::Tcp(sport) => match ports.owner_of(sport) {
+            Some(o) => {
+                let ok = netds.does_serve(link, o);
+                ok
+            },
+            None => false,
         },
-        None => false,
     }
 }
 
