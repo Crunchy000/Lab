@@ -419,6 +419,11 @@ the same core), back to the core and to the app, a copy at each step.
 
 ### 7. The rest of the proof coverage
 
+Done so far: the network card's per-core send rings are the verified
+SPSC ring (`src/spsc.rs`, brought over from `verus-multicore`, with its
+FIFO theorem); what stays trusted in `card.rs` is the hand-over of the
+card (`busy`) and the pending bits.
+
 What is left outside proof today and is not TCP, a driver's glue or the
 system call glue: the table install (`ttbr`), the wipe (`zerophys`), the
 memory syscalls' space checks (`memglue`), the

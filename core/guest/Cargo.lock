@@ -400,6 +400,7 @@ version = "0.1.0"
 dependencies = [
  "picoserve",
  "smoltcp",
+ "verus_state_machines_macros",
  "vstd",
 ]
 
