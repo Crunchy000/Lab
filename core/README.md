@@ -61,6 +61,7 @@ only read the other side's half:
 | `uefi/` | ~450 | The EFI loader: boots the core from UEFI firmware (AWS Graviton, QEMU's edk2), handing it the ACPI tables and the memory map in place of a device tree (`guest/uefi.sh`, `guest/uefi-memory.sh`) |
 | `guest/` | ~2200 | Bare-metal VM guests: per-arch boot, console, exit and clock, the interrupt controller (GICv2 or GICv3 with its ITS, `gic.rs`), a heap, the blk test (`main.rs`), the web app (`server.rs`) run directly (`httpd.rs`, `phy.rs`) or at EL0 under the isolation core (`core.rs`, `app.rs`, `user/`) |
 | `src/spsc.rs` | ~810 | **Verified** lock-free single-producer, single-consumer ring (from `verus-multicore`): no slot read before it is written or reused while unread; what comes out is a prefix of what went in, in order. The network card's per-core send rings |
+| `src/rfree.rs` | ~260 | **Verified** lock-free stack of blocks freed by a core that does not own them (many pushers, one taker who takes all): a block's link is written before it is published and never after, and the owner's walk visits each published block once, in order, and ends. Each heap arena's and core cache's remote frees (`guest/rt.rs`) |
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
 | `tests/mutants.py` | | Plants 304 bugs and requires Verus to reject each one |
@@ -170,7 +171,7 @@ against a model of the card, `unit/src/device/ena.rs`)
 **Isolation core (`mmu.rs`, `sys.rs`)**: see
 [below](#isolation-core-the-app-at-el0).
 
-Result: `verified: 800  errors: 0`.
+Result: `verified: 831  errors: 0`.
 
 ## Proofs have teeth: mutation check
 

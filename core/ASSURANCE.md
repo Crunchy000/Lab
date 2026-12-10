@@ -248,8 +248,9 @@ reading or by a test like `hostile.sh`. Trusted: the arenas in `guest/rt.rs` (si
 classes, the large-block list), that every allocation while working for a
 container happens between `op_begin` and `op_end`, the heap's ownership
 rule (a container's arena and a core's cache are reached without a lock
-only by their own core; a block freed elsewhere goes back by a lock-free
-list of remote frees; an allocation for a container away from its home is
+only by their own core; a block freed elsewhere goes back by the lock-free
+list of remote frees, itself verified in `src/rfree.rs`, with only the
+making of each freed block's permission trusted; an allocation for a container away from its home is
 never served from its arena, and is counted), and `pages.rs` (plain
 index arithmetic and the copy inside one piece, fuzzed against a model in
 `fuzz/fuzz_targets/files.rs` and unit-tested around every piece boundary
