@@ -24,7 +24,7 @@ const TX_BUFS: usize = NET_QSIZE as usize;
 /// How long `send_frame` waits for the card to give a transmit buffer back
 /// when every one is in flight. A frame refused here is lost, and a TCP
 /// segment lost here costs its sender a retransmission timeout: smoltcp's
-/// (netd's) is at least a second. The card returns buffers within
+/// (in the app) is at least a second. The card returns buffers within
 /// microseconds (vhost-net on another core, or QEMU's I/O thread), so a
 /// short wait almost always gets one.
 const TX_WAIT_US: u64 = 2_000;

@@ -7,15 +7,15 @@ The goal, decided on 2026-12-09:
   cores must still share is lock-free (verified rings, verified atomic
   tables) or changes by message to the core that owns it.
 * **Per-core ownership.** Each process is pinned to one core. That core owns
-  the process's state: its threads, process record, sockets, files, logs and
-  its `netd`. Nothing else ever touches it.
+  the process's state: its threads, process record, sockets, files and
+  logs. Nothing else ever touches it.
 * **No multicore threading.** A process's threads share its one core
   (`clone` and futex still work, for compatibility). A program scales out by
   running more copies of it, each on a core of its own.
 * **Zero-copy networking.** Frames and socket data move through shared
   rings, not copies across system calls.
 * **SMP stays verified.** And more: everything in the core gets proof
-  coverage again, except TCP (smoltcp in `netd`), the drivers' unverified
+  coverage again, except TCP (smoltcp, in each app), the drivers' unverified
   glue and the system call glue (`linux.rs`, `sock.rs`, `vfs.rs`).
 * The Raspberry Pi 5 bare-metal build and the hypervisor are gone: the core
   is a KVM or QEMU guest only.
@@ -23,7 +23,11 @@ The goal, decided on 2026-12-09:
 Why: one lock over the network card, the sockets, the files and the
 process records means system-call-heavy work does not scale. On the Pi 5
 benchmark two cores served about what one does (`bench/`). Apps and each
-container's `netd` scaled, because they run outside the lock.
+container's `netd` (its TCP server then) scaled, because they run outside
+the lock.
+
+Since stage 6a there is no `netd`: each app runs its own TCP. The stages
+before it describe the machine as it was when they were done.
 
 ## Where it ends up
 
@@ -32,7 +36,7 @@ container's `netd` scaled, because they run outside the lock.
 | Threads, run queues, CPU time | `SCHED`, one table for all cores | each core's own table and run queue, no lock; cross-core events by message |
 | Process records, lifecycle, logs, scratch disk | `BKL` | the owning core's, no lock |
 | Sockets, epoll, files, overlays | `BKL` | the owning core's, no lock |
-| `netd` channel | `BKL` | the owning core's (a process and its `netd` share a core) |
+| An app's frames | `BKL` (through `netd`) | done: the app's own inbox, no lock (stage 6a) |
 | Core heap | one allocator under its own lock | done: each container's arena its home core's, a cache per core for the core's own, remote frees by a lock-free list |
 | Network card | `BKL` | a queue pair per core, no lock; card setup by one core |
 | TCP/UDP port table | `BKL` | a verified lock-free table (one atomic owner word per port) |
@@ -388,10 +392,8 @@ each app runs its own TCP, as a library OS (DPDK, Seastar). Before, a
 request went from the app to the core, to its `netd` (another process on
 the same core), back to the core and to the app, a copy at each step.
 
-* **First step (this change).** An app started with `tcp=own` is its own
-  TCP server in the verified `NetdMap`, serving only itself: the frames for
-  its ports go straight to its inbox (`poll_card`, no lock, as for a
-  `netd`). It takes them in batches (`0x1004`, no lock) and sends its own
+* **First step.** An app started with `tcp=own` gets the frames for its
+  ports straight in its inbox (`poll_card`, no lock). It takes them in batches (`0x1004`, no lock) and sends its own
   (`0x1005`, no lock), each checked by the verified `app_frame_kind`: our
   ARP, or TCP from a port it holds, and a connection opened only to a
   destination on its `out=` list. It waits on a descriptor of its own
@@ -404,28 +406,32 @@ the same core), back to the core and to the app, a copy at each step.
   calls (socket, accept4, read, write, epoll, poll, select and the rest),
   linked into the program ahead of musl. Rust programs depend on it; C
   programs (CPython, QuickJS) link `libapptcp.a`. Nothing else in the
-  program changes. A process started without `tcp=own` gets the core's
-  sockets as before.
+  program changes.
 * Measured (QEMU TCG, the tokio web server, wrk with 16 connections for
   15 s, one run each): 1 core 4,792 req/s with `netd`, 5,696 with its own
-  TCP; 2 cores 3,677 and 7,195. Under TCG the emulated card limits both;
-  KVM on the Pi is next.
-* Next: CPython and QuickJS on it; copies of a server sharing one port (a
-  port group, the core picking a copy by a hash of the client's address,
-  in place of lambda pools, which pass a live connection between processes
-  and cannot once TCP lives in the app); then `netd` and the core's TCP
-  socket records go. Stage 6 becomes rings between the core and each app.
+  TCP; 2 cores 3,677 and 7,195. Under TCG the emulated card limits both.
+  Under KVM on the Pi 5 (tap + vhost-net, wrk): one server on one core
+  70,513 req/s with `netd` and 114,359 with its own TCP at 16 connections
+  (p99 0.24 and 0.15 ms); at 64 connections 75,951 and 92,122, but p99
+  0.65 against 1.33 ms.
+* **Done**: CPython and QuickJS run on it (`guest/apptcp.sh`). Lambda
+  pools are port groups: the copies of one tenant's lambda task share its
+  port, the core gives each connection to a copy that listens by a hash of
+  the client's address and port (verified `netown::Groups`, `tcp_target`),
+  and a copy keeps its memory between requests (it was wiped after every
+  connection, about 10 ms each on KVM). `netd`, the core's TCP socket
+  records and the messages between them are gone. Stage 6 becomes rings
+  between the core and each app.
 
 ### 6. Zero-copy networking
 
-* Received frames land in buffers the card fills and the owning `netd`
+* Received frames land in buffers the card fills and the app they are for
   reads in place: buffers from that container's own chunks, mapped into
-  its `netd`. Transmit the same way in reverse.
-* Between an app and its `netd` (same core, same tenant), sockets become
-  SPSC rings in a region mapped into both, so data never passes through
-  the core.
-* Proof: the page-table proofs gain a shared region mapped into exactly
-  two tasks of one tenant and nothing else (`mmu.rs`); a buffer is in
+  it. Transmit the same way in reverse. In place of the batch calls
+  (`0x1004`, `0x1005`), an rx and a tx ring shared between the core and
+  each app.
+* Proof: the page-table proofs gain a ring region mapped into exactly one
+  app and the core and nothing else (`mmu.rs`); a buffer is in
   exactly one owner's hands at a time (the ownership tokens `virtq.rs`
   already uses for the device).
 

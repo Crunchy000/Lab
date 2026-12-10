@@ -1,16 +1,17 @@
 //! `netown.rs`: whose socket a handle names, which socket a datagram goes
-//! to, which TCP server runs whose sockets and what it may put on the wire.
+//! to, which process gets a TCP frame and what an app may put on the wire.
 //!
 //! Proven (ASSURANCE.md): a lookup on behalf of a process finds only that
 //! process's sockets; a process binds, changes and closes only its own; a
 //! datagram is delivered only to a socket of the process holding its port;
-//! a socket changes hands only inside a tenant; a `netd` sends only its own
-//! ARP or TCP from a port held by a process it serves; the raw device calls
-//! work only on a machine with one process.
+//! a TCP frame goes only to the holder of its port, or to a member of the
+//! port group holding it, and a group has the processes of one tenant only;
+//! an app sends only its own ARP or TCP from a port it or its group holds;
+//! the raw device calls work only on a machine with one process.
 //!
 //! Added here: the same against plain models and real frames, including the
-//! trusted `get_mut`s; which refusal each failed bind gives; and what a
-//! restart of a `netd` may and may not change.
+//! trusted `get_mut`s; which refusal each failed bind gives; and how a group
+//! spreads connections over its members.
 
 use crate::netown::*;
 use crate::policy::{claim_listen, Grant, PortBlocks, PortTable, BLOCK_BASE, BLOCK_PORTS, BLOCKS, MAX_PORTS};
@@ -20,7 +21,7 @@ fn tag(owner: u8, link: u8, key: u32) -> Tag {
     Tag { owner, link, key }
 }
 
-/// A slot's tag as plain numbers: (owner, netd, key).
+/// A slot's tag as plain numbers: (owner, link, key).
 fn tag_at<T>(s: &Owned<T>, h: usize) -> Option<(u8, u8, u32)> {
     s.tag(h).map(|t| (t.owner, t.link, t.key))
 }
@@ -67,7 +68,7 @@ fn a_process_reaches_only_its_own_sockets() {
     // Its own it may change, re-key and close.
     *s.get_mut(a, 1).expect("its own") = "changed";
     assert!(s.set_key(a, 1, 7));
-    assert_eq!(tag_at(&s, a), Some((1, 0, 7)), "a new key, the same owner and netd");
+    assert_eq!(tag_at(&s, a), Some((1, 0, 7)), "a new key, the same owner and link");
     assert_eq!(s.remove_own(a, 1), Some("changed"));
     assert_eq!(s.get(a, 1), None);
 }
@@ -104,28 +105,8 @@ fn a_full_socket_table_refuses_and_gives_the_socket_back() {
     assert_eq!(s.get(0, 3), Some(&"c"));
 }
 
-/// A lambda pool hands a connection from one copy to another. That is the
-/// only way a socket changes owner, and it never leaves the tenant.
 #[test]
-fn a_socket_changes_hands_only_from_its_owner_and_only_inside_its_tenant() {
-    let tenants = Tenants::new(vec![1, 1, 2]);
-    let mut s: Owned<&str> = Owned::new(4);
-    let h = s.insert(tag(0, 9, 77), "conn").expect("room");
-    assert!(!s.pass_within(h, 0, 2, &tenants), "to another tenant");
-    assert!(!s.pass_within(h, 1, 0, &tenants), "by a process that does not own it");
-    assert!(!s.pass_within(h, 1, 1, &tenants));
-    assert!(!s.pass_within(h, 0, 7, &tenants), "to a process that does not exist");
-    assert!(!s.pass_within(h + 1, 0, 1, &tenants), "a handle that names nothing");
-    assert_eq!(tag_at(&s, h), Some((0, 9, 77)), "every refusal left it where it was");
-
-    assert!(s.pass_within(h, 0, 1, &tenants));
-    assert_eq!(tag_at(&s, h), Some((1, 9, 77)), "a new owner, the same netd and id");
-    assert_eq!((s.get(h, 0), s.get(h, 1)), (None, Some(&"conn")), "the old owner has let go of it");
-    assert!(!s.pass_within(h, 0, 1, &tenants), "and cannot pass it again");
-}
-
-#[test]
-fn a_socket_is_found_by_its_owner_and_key_or_by_its_netd_and_id() {
+fn a_socket_is_found_by_its_owner_and_key_or_by_its_link_and_id() {
     let mut s: Owned<u8> = Owned::new(8);
     let a = s.insert(tag(1, 4, 100), 0).expect("room");
     let b = s.insert(tag(2, 4, 101), 0).expect("room");
@@ -134,8 +115,8 @@ fn a_socket_is_found_by_its_owner_and_key_or_by_its_netd_and_id() {
     assert_eq!(s.find_owner_key(2, 101), Some(b));
     assert_eq!(s.find_owner_key(2, 100), None, "another process's key");
     assert_eq!(s.find_link_key(4, 100), Some(a));
-    assert_eq!(s.find_link_key(5, 100), Some(c), "the same id under another netd is another socket");
-    assert_eq!(s.find_link_key(5, 101), None, "a netd cannot name a socket another netd runs");
+    assert_eq!(s.find_link_key(5, 100), Some(c), "the same id under another link is another socket");
+    assert_eq!(s.find_link_key(5, 101), None, "a link cannot name a socket under another");
     assert_eq!(s.remove(a), Some(0));
     assert_eq!(s.find_owner_key(1, 100), Some(c));
     assert_eq!(s.find_link_key(4, 100), None);
@@ -162,7 +143,6 @@ fn a_process_that_ends_loses_every_socket_and_nobody_elses() {
 fn the_socket_table_agrees_with_a_plain_model() {
     cases(300, |r: &mut Rng| {
         let cap = r.below(7) as usize;
-        let tenants = Tenants::new(vec![0, 0, 1, 1]);
         let mut s: Owned<u64> = Owned::new(cap);
         let mut model: Vec<Option<(Tag, u64)>> = Vec::new();
         for step in 0..200u64 {
@@ -170,7 +150,7 @@ fn the_socket_table_agrees_with_a_plain_model() {
             let who = r.below(5) as u8;
             let key = r.below(3) as u32;
             let live = |m: &Vec<Option<(Tag, u64)>>| m.get(h).copied().flatten();
-            match r.below(9) {
+            match r.below(8) {
                 0..=2 => {
                     let tg = tag(who, r.below(2) as u8, key);
                     let want = match model.iter().position(Option::is_none) {
@@ -208,14 +188,6 @@ fn the_socket_table_agrees_with_a_plain_model() {
                     }
                 }
                 6 => {
-                    let to = r.below(5) as u8;
-                    let ok = who < 4 && to < 4 && who / 2 == to / 2 && live(&model).is_some_and(|(t, _)| t.owner == who);
-                    assert_eq!(s.pass_within(h, who, to, &tenants), ok);
-                    if ok {
-                        model[h].as_mut().expect("live").0.owner = to;
-                    }
-                }
-                7 => {
                     if let Some(x) = s.get_mut(h, who) {
                         *x += 1_000_000;
                     }
@@ -480,102 +452,132 @@ fn every_datagram_target_belongs_to_the_holder_of_the_port() {
     });
 }
 
-// ------------------------------------------------------------------- netd --
+// ------------------------------------------------------------ port groups --
 
-#[test]
-fn a_netd_serves_the_processes_it_names_or_everyone_nobody_names() {
-    let mut m: NetdMap<&str> = NetdMap::new();
-    let all = m.start(10, vec![], "the catch-all").expect("room");
-    let ab = m.start(11, vec![1, 2], "for 1 and 2").expect("room");
-    assert_eq!((m.link_of(10), m.link_of(11), m.link_of(12)), (Some(all), Some(ab), None));
-    assert_eq!((m.serving(1), m.serving(2)), (Some(ab), Some(ab)));
-    assert_eq!(m.serving(3), Some(all), "nobody names 3: the catch-all serves it");
-    assert!(m.does_serve(ab, 1) && m.does_serve(ab, 2));
-    assert!(!m.does_serve(ab, 3), "a netd that names its processes serves only those");
-    assert!(m.does_serve(all, 3));
-    assert!(!m.does_serve(all, 1), "the catch-all does not serve a process another netd names");
-    assert!(!m.does_serve(2, 1), "a netd that does not exist serves nobody");
-    assert_eq!((m.get(all), m.get(ab), m.get(2)), (Some(&"the catch-all"), Some(&"for 1 and 2"), None));
+/// Processes 0..=3 of tenant 1, 4..=5 of tenant 2. Processes 1, 2 and 3
+/// are copies of one lambda on 8090; 4 and 5 copies of another on 8090
+/// (another tenant: another group); 0 has no lambda port.
+fn pools() -> (Tenants, Groups) {
+    let tenants = Tenants::new(vec![1, 1, 1, 1, 2, 2]);
+    let groups = Groups::new(&tenants, &[0, 8090, 8090, 8090, 8090, 8090]);
+    (tenants, groups)
 }
 
 #[test]
-fn without_a_catch_all_an_unnamed_process_has_no_netd() {
-    let mut m: NetdMap<()> = NetdMap::new();
-    assert_eq!(m.serving(1), None, "no netd at all");
-    let n = m.start(10, vec![1], ()).expect("room");
-    assert_eq!((m.serving(1), m.serving(2)), (Some(n), None));
-}
-
-/// A `netd` is an ordinary process and may be restarted. Whatever it says
-/// when it comes back, it is the same `netd` serving the same processes.
-#[test]
-fn a_restarted_netd_keeps_its_place_and_whom_it_serves() {
-    let mut m: NetdMap<&str> = NetdMap::new();
-    let a = m.start(10, vec![1], "first run").expect("room");
-    let b = m.start(11, vec![2], "other").expect("room");
-    assert_eq!(m.start(10, vec![2, 3], "second run"), Some(a), "the same entry");
-    assert_eq!(m.len(), 2);
-    assert_eq!(m.get(a), Some(&"first run"), "with the state it had");
-    assert!(m.does_serve(a, 1) && !m.does_serve(a, 2) && !m.does_serve(a, 3), "and it did not take over process 2 or 3");
-    assert_eq!(m.serving(2), Some(b));
-    *m.get_mut(a).expect("live") = "changed in place";
-    assert_eq!((m.get(a), m.link_of(10)), (Some(&"changed in place"), Some(a)));
-}
-
-#[test]
-fn there_are_at_most_max_netds_tcp_servers() {
-    let mut m: NetdMap<u8> = NetdMap::new();
-    for p in 0..MAX_NETDS as u8 {
-        assert_eq!(m.start(100 + p, vec![p], p), Some(p as usize));
+fn a_group_is_the_copies_of_one_task_of_one_tenant() {
+    let (_, g) = pools();
+    for p in 0..8u8 {
+        assert_eq!(g.is_member(1, p), [1, 2, 3].contains(&p), "group 1, process {p}");
+        assert_eq!(g.is_member(4, p), [4, 5].contains(&p), "group 4, process {p}");
     }
-    assert_eq!(m.start(200, vec![50], 0), None, "one too many");
-    assert_eq!((m.len(), m.link_of(200), m.serving(50)), (MAX_NETDS, None, None));
-    assert_eq!(m.start(100, vec![], 0), Some(0), "one that is already there may still restart");
+    assert!(g.leads(1) && g.leads(4));
+    for p in [0u8, 2, 3, 5, 6, 15, 16, 200] {
+        assert!(!g.leads(p), "process {p} leads nothing");
+    }
+    assert!(!g.is_member(MAX_GROUPS, 1), "past the last group");
 }
 
-/// Whoever `serving` picks for a process does serve it, and a frame is
-/// routed by who holds its destination port.
 #[test]
-fn a_tcp_frame_goes_to_the_netd_serving_the_holder_of_its_port() {
-    let mut ports = PortTable::new();
-    let blocks = PortBlocks::new();
-    let mut m: NetdMap<()> = NetdMap::new();
-    let all = m.start(10, vec![], ()).expect("room");
-    let one = m.start(11, vec![1], ()).expect("room");
-    assert!(matches!(ports.claim(80, 1, false, &[]), Grant::Granted));
-    assert!(matches!(ports.claim(8080, 2, false, &[]), Grant::Granted));
-    assert_eq!(tcp_route(&ports, &blocks, &m, 80), Some(one));
-    assert_eq!(tcp_route(&ports, &blocks, &m, 8080), Some(all));
-    assert_eq!(tcp_route(&ports, &blocks, &m, 81), None, "a port nobody holds goes to no one");
-    ports.release_owner(1);
-    assert_eq!(tcp_route(&ports, &blocks, &m, 80), None, "and stops going there when its holder ends");
-    for o in 0..8u8 {
-        if let Some(i) = m.serving(o) {
-            assert!(m.does_serve(i, o), "serving({o}) picked a netd that does not serve it");
+fn processes_of_two_tenants_never_share_a_group() {
+    cases(300, |r: &mut Rng| {
+        let n = r.below(MAX_GROUPS as u64 + 1) as usize;
+        let of: Vec<u8> = (0..n).map(|_| r.below(3) as u8).collect();
+        let port: Vec<u16> = (0..n).map(|_| [0u16, 8090, 8091][r.below(3) as usize]).collect();
+        let tenants = Tenants::new(of.clone());
+        let g = Groups::new(&tenants, &port);
+        for k in 0..MAX_GROUPS {
+            for p in 0..n as u8 {
+                let want = k < n && port[k] != 0
+                    && (0..k).all(|j| !(port[j] == port[k] && of[j] == of[k]))
+                    && port[p as usize] == port[k] && of[p as usize] == of[k];
+                assert_eq!(g.is_member(k, p), want, "group {k}, process {p}, tenants {of:?}, ports {port:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_connection_goes_to_a_member_that_is_up_and_stays_there() {
+    let (_, g) = pools();
+    let all = [true; 8];
+    let mut seen = [0usize; 8];
+    for h in 0..300u32 {
+        let p = g.pick(1, h, &all).expect("someone is up");
+        assert!([1, 2, 3].contains(&p));
+        assert_eq!(g.pick(1, h, &all), Some(p), "the same hash, the same copy");
+        seen[p as usize] += 1;
+    }
+    assert!(seen[1] == 100 && seen[2] == 100 && seen[3] == 100, "spread evenly: {seen:?}");
+    let mut up = all;
+    up[2] = false;
+    for h in 0..300u32 {
+        let p = g.pick(1, h, &up).expect("two are up");
+        assert!(p == 1 || p == 3, "a copy that is down gets nothing: {p}");
+        if g.pick(1, h, &all) != Some(2) {
+            assert_eq!(g.pick(1, h, &all), Some(p), "a connection whose copy is up stays with it");
         }
     }
+    assert_eq!(g.pick(1, 7, &[false; 8]), None, "none up, no one");
+    assert_eq!(g.pick(1, 7, &[]), None);
+    assert_eq!(g.pick(0, 7, &all), None, "process 0 leads no group");
+    assert_eq!(g.pick(MAX_GROUPS + 3, 7, &all), None);
 }
 
-/// A block of outgoing ports routes to its holder's server like a port
-/// held one at a time, and goes when its holder ends.
+/// A frame goes to the holder of its port, alone or through a block, or to
+/// a member of the group that holds it; a member uses its group's port.
+#[test]
+fn a_tcp_frame_goes_to_the_holder_of_its_port_or_a_member_of_its_group() {
+    let (_, g) = pools();
+    let mut ports = PortTable::new();
+    let blocks = PortBlocks::new();
+    let up = [true; 8];
+    assert!(matches!(ports.claim(80, 0, false, &[]), Grant::Granted));
+    assert!(matches!(ports.claim(8090, GROUP_BASE + 1, false, &[]), Grant::Granted));
+    assert_eq!(tcp_target(&ports, &blocks, &g, 80, 5, &up), Some(0));
+    for h in 0..50u32 {
+        let p = tcp_target(&ports, &blocks, &g, 8090, h, &up).expect("a member");
+        assert!([1, 2, 3].contains(&p), "{p}");
+    }
+    assert_eq!(tcp_target(&ports, &blocks, &g, 81, 5, &up), None, "a port nobody holds goes to no one");
+    // A group number past the last group, or a group with no members.
+    assert!(matches!(ports.claim(9000, GROUP_BASE + MAX_GROUPS as u8, false, &[]), Grant::Granted));
+    assert!(matches!(ports.claim(9001, GROUP_BASE + 2, false, &[]), Grant::Granted));
+    assert_eq!(tcp_target(&ports, &blocks, &g, 9000, 5, &up), None);
+    assert_eq!(tcp_target(&ports, &blocks, &g, 9001, 5, &up), None);
+    ports.release_owner(0);
+    assert_eq!(tcp_target(&ports, &blocks, &g, 80, 5, &up), None, "and stops going there when its holder ends");
+
+    assert!(may_use_port(&g, 0, 0), "its own port");
+    assert!(!may_use_port(&g, 0, 1), "another process's");
+    for p in 0..8u8 {
+        assert_eq!(may_use_port(&g, GROUP_BASE + 1, p), [1, 2, 3].contains(&p), "group 1's port, process {p}");
+        assert_eq!(may_use_port(&g, GROUP_BASE + 4, p), [4, 5].contains(&p), "group 4's port, process {p}");
+        assert!(!may_use_port(&g, GROUP_BASE + 2, p), "a group with no members");
+    }
+    assert!(!may_use_port(&g, GROUP_BASE, GROUP_BASE), "a group's number is not a process");
+    assert!(!may_use_port(&g, 255, 1));
+}
+
+/// A block of outgoing ports routes to its holder like a port held one at
+/// a time, and goes when its holder ends.
 #[test]
 fn a_frame_to_a_port_in_a_block_goes_to_the_blocks_holder() {
+    let (_, g) = pools();
+    let up = [true; 8];
     let mut ports = PortTable::new();
     let mut blocks = PortBlocks::new();
-    let mut m: NetdMap<()> = NetdMap::new();
-    let a = m.start(3, vec![3], ()).expect("room");
-    let b = m.start(4, vec![4], ()).expect("room");
     let s3 = blocks.claim(3, &ports).expect("a free block");
     let s4 = blocks.claim(4, &ports).expect("another");
     assert_eq!((s3, s4), (BLOCK_BASE, BLOCK_BASE + BLOCK_PORTS));
-    assert_eq!(tcp_route(&ports, &blocks, &m, s3), Some(a));
-    assert_eq!(tcp_route(&ports, &blocks, &m, s3 + BLOCK_PORTS - 1), Some(a), "the last port of the block");
-    assert_eq!(tcp_route(&ports, &blocks, &m, s4), Some(b), "the first port of the next");
-    assert_eq!(tcp_route(&ports, &blocks, &m, s4 + BLOCK_PORTS), None, "a block nobody holds");
-    assert_eq!(tcp_route(&ports, &blocks, &m, BLOCK_BASE - 1), None, "below the blocks");
+    let to = |ports: &PortTable, blocks: &PortBlocks, p: u16| tcp_target(ports, blocks, &g, p, 0, &up);
+    assert_eq!(to(&ports, &blocks, s3), Some(3));
+    assert_eq!(to(&ports, &blocks, s3 + BLOCK_PORTS - 1), Some(3), "the last port of the block");
+    assert_eq!(to(&ports, &blocks, s4), Some(4), "the first port of the next");
+    assert_eq!(to(&ports, &blocks, s4 + BLOCK_PORTS), None, "a block nobody holds");
+    assert_eq!(to(&ports, &blocks, BLOCK_BASE - 1), None, "below the blocks");
     blocks.release_owner(3);
-    assert_eq!(tcp_route(&ports, &blocks, &m, s3), None, "a dead process keeps no block");
-    assert_eq!(tcp_route(&ports, &blocks, &m, s4), Some(b));
+    assert_eq!(to(&ports, &blocks, s3), None, "a dead process keeps no block");
+    assert_eq!(to(&ports, &blocks, s4), Some(4));
     // No one else may listen inside a held block; its holder may.
     assert!(matches!(claim_listen(&mut ports, &blocks, s4 + 5, 3, false, &[]), Grant::InUse));
     assert!(matches!(claim_listen(&mut ports, &blocks, s4 + 5, 4, false, &[]), Grant::Granted));
@@ -589,12 +591,12 @@ fn a_frame_to_a_port_in_a_block_goes_to_the_blocks_holder() {
     assert_eq!(n, BLOCKS, "every block but the one with a listener");
 }
 
-// ------------------------------------------------------- what a netd sends --
+// --------------------------------------------------------- what an app sends --
 
 const OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const OUR_IP: [u8; 4] = [10, 0, 2, 15];
 
-/// A frame as a `netd` hands it to the core: a kind byte, then Ethernet.
+/// A frame as an app hands it to the core: a kind byte, then Ethernet.
 struct Segment {
     src_mac: [u8; 6],
     src_ip: [u8; 4],
@@ -630,12 +632,13 @@ impl Segment {
         let mut tcp = vec![0u8; 20];
         tcp[0..2].copy_from_slice(&self.sport.to_be_bytes());
         tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[13] = 0x10; // ACK: not an opening segment
         m.extend_from_slice(&tcp);
         m
     }
 }
 
-/// An ARP reply as a `netd` hands it to the core.
+/// An ARP reply as an app hands it to the core.
 fn arp(sender_mac: [u8; 6], sender_ip: [u8; 4]) -> Vec<u8> {
     let mut m = vec![1u8];
     m.extend_from_slice(&[0xff; 6]);
@@ -649,109 +652,113 @@ fn arp(sender_mac: [u8; 6], sender_ip: [u8; 4]) -> Vec<u8> {
     m
 }
 
-/// Process 1 holds port 80 and is served by netd 0 (`mine`); process 2
-/// holds port 8080 and is served by netd 1 (`theirs`).
-fn two_containers() -> (PortTable, NetdMap<()>, usize, usize) {
+/// Process 0 holds port 80; group 1 (processes 1, 2, 3) holds 8090.
+fn two_containers() -> (PortTable, Groups) {
+    let (_, g) = pools();
     let mut ports = PortTable::new();
-    let mut netds: NetdMap<()> = NetdMap::new();
-    let mine = netds.start(10, vec![1], ()).expect("room");
-    let theirs = netds.start(11, vec![2], ()).expect("room");
-    assert!(matches!(ports.claim(80, 1, false, &[]), Grant::Granted));
-    assert!(matches!(ports.claim(8080, 2, false, &[]), Grant::Granted));
-    (ports, netds, mine, theirs)
+    assert!(matches!(ports.claim(80, 0, false, &[]), Grant::Granted));
+    assert!(matches!(ports.claim(8090, GROUP_BASE + 1, false, &[]), Grant::Granted));
+    (ports, g)
 }
 
-fn may_send(m: &[u8], ports: &PortTable, netds: &NetdMap<()>, link: usize) -> bool {
-    netd_egress(m, OUR_IP, OUR_MAC, ports, netds, link)
-}
-
-#[test]
-fn a_netd_sends_tcp_from_a_port_its_own_container_holds() {
-    let (ports, netds, mine, theirs) = two_containers();
-    assert!(may_send(&Segment::tcp(80).message(), &ports, &netds, mine));
-    assert!(may_send(&Segment::tcp(8080).message(), &ports, &netds, theirs));
+/// The core's check on a frame an app sends (`netstack::own_may_send`, for
+/// a segment that opens nothing): its own ARP, or TCP from a port it or its
+/// group holds.
+fn may_send(m: &[u8], ports: &PortTable, g: &Groups, who: u8) -> bool {
+    match app_frame_kind(m, OUR_IP, OUR_MAC) {
+        AppEgress::Arp => true,
+        AppEgress::Tcp { sport, .. } => ports.owner_of(sport).is_some_and(|o| may_use_port(g, o, who)),
+        AppEgress::Refuse => false,
+    }
 }
 
 #[test]
-fn one_containers_netd_cannot_send_as_another_container() {
-    let (ports, netds, mine, theirs) = two_containers();
-    assert!(!may_send(&Segment::tcp(8080).message(), &ports, &netds, mine), "from the other container's port");
-    assert!(!may_send(&Segment::tcp(80).message(), &ports, &netds, theirs));
-    assert!(!may_send(&Segment::tcp(81).message(), &ports, &netds, mine), "from a port nobody holds");
-    assert!(!may_send(&Segment::tcp(80).message(), &ports, &netds, 2), "from a netd that does not exist");
+fn an_app_sends_tcp_from_a_port_it_or_its_group_holds() {
+    let (ports, g) = two_containers();
+    assert!(may_send(&Segment::tcp(80).message(), &ports, &g, 0));
+    for p in [1u8, 2, 3] {
+        assert!(may_send(&Segment::tcp(8090).message(), &ports, &g, p), "copy {p}");
+    }
+}
+
+#[test]
+fn one_container_cannot_send_as_another() {
+    let (ports, g) = two_containers();
+    assert!(!may_send(&Segment::tcp(8090).message(), &ports, &g, 0), "from a group it is not in");
+    assert!(!may_send(&Segment::tcp(80).message(), &ports, &g, 1));
+    assert!(!may_send(&Segment::tcp(8090).message(), &ports, &g, 4), "another tenant's copy of a lambda on the same port");
+    assert!(!may_send(&Segment::tcp(81).message(), &ports, &g, 0), "from a port nobody holds");
 }
 
 /// The source port is read where the TCP header really starts: IPv4
 /// options cannot be used to show the check one port and the wire another.
 #[test]
 fn ip_options_do_not_move_the_port_that_is_checked() {
-    let (ports, netds, mine, _) = two_containers();
+    let (ports, g) = two_containers();
     for ihl in 5..=15u8 {
         let ok = Segment { ihl, ..Segment::tcp(80) }.message();
-        assert!(may_send(&ok, &ports, &netds, mine), "ihl {ihl}");
+        assert!(may_send(&ok, &ports, &g, 0), "ihl {ihl}");
         // The other container's port in the TCP header, our own port number
         // planted where a header without options would have it.
-        let mut forged = Segment { ihl, ..Segment::tcp(8080) }.message();
+        let mut forged = Segment { ihl, ..Segment::tcp(8090) }.message();
         if ihl > 5 {
             forged[35..37].copy_from_slice(&80u16.to_be_bytes());
-            assert!(!may_send(&forged, &ports, &netds, mine), "ihl {ihl}");
+            assert!(!may_send(&forged, &ports, &g, 0), "ihl {ihl}");
         }
     }
-    assert!(!may_send(&Segment { ihl: 4, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "a header shorter than IPv4 allows");
+    assert!(!may_send(&Segment { ihl: 4, ..Segment::tcp(80) }.message(), &ports, &g, 0), "a header shorter than IPv4 allows");
 }
 
 #[test]
-fn a_netd_sends_only_whole_tcp_segments() {
-    let (ports, netds, mine, _) = two_containers();
+fn an_app_sends_only_whole_tcp_segments() {
+    let (ports, g) = two_containers();
     let good = Segment::tcp(80);
-    assert!(may_send(&Segment { frag: 0, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "with or without don't-fragment");
+    assert!(may_send(&Segment { frag: 0, ..Segment::tcp(80) }.message(), &ports, &g, 0), "with or without don't-fragment");
     // A fragment: the port check would see one piece and the peer reassemble another.
     for frag in [0x2000u16, 0x0001, 0x00ff, 0x1fff, 0x2001, 0x6000] {
-        assert!(!may_send(&Segment { frag, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "flags and offset {frag:#06x}");
+        assert!(!may_send(&Segment { frag, ..Segment::tcp(80) }.message(), &ports, &g, 0), "flags and offset {frag:#06x}");
     }
     // Anything that is not TCP has no port to check.
     for proto in [1u8, 17, 47, 50, 0, 255] {
-        assert!(!may_send(&Segment { proto, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "protocol {proto}");
+        assert!(!may_send(&Segment { proto, ..Segment::tcp(80) }.message(), &ports, &g, 0), "protocol {proto}");
     }
-    assert!(!may_send(&Segment { ethertype: 0x86dd, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "IPv6");
+    assert!(!may_send(&Segment { ethertype: 0x86dd, ..Segment::tcp(80) }.message(), &ports, &g, 0), "IPv6");
     // A segment cut before the end of its TCP header.
     let m = good.message();
     for len in 0..m.len() {
-        assert!(!may_send(&m[..len], &ports, &netds, mine), "cut to {len} bytes");
+        assert!(!may_send(&m[..len], &ports, &g, 0), "cut to {len} bytes");
     }
-    assert!(may_send(&m, &ports, &netds, mine));
+    assert!(may_send(&m, &ports, &g, 0));
 }
 
 #[test]
-fn a_netd_cannot_send_as_another_machine() {
-    let (ports, netds, mine, _) = two_containers();
+fn an_app_cannot_send_as_another_machine() {
+    let (ports, g) = two_containers();
     let other_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
-    assert!(!may_send(&Segment { src_mac: other_mac, ..Segment::tcp(80) }.message(), &ports, &netds, mine), "another source MAC");
-    assert!(!may_send(&Segment { src_ip: [10, 0, 2, 16], ..Segment::tcp(80) }.message(), &ports, &netds, mine), "another source address");
+    assert!(!may_send(&Segment { src_mac: other_mac, ..Segment::tcp(80) }.message(), &ports, &g, 0), "another source MAC");
+    assert!(!may_send(&Segment { src_ip: [10, 0, 2, 16], ..Segment::tcp(80) }.message(), &ports, &g, 0), "another source address");
     // Its own ARP may go out; ARP that claims to be someone else may not.
-    assert!(may_send(&arp(OUR_MAC, OUR_IP), &ports, &netds, mine));
-    assert!(!may_send(&arp(other_mac, OUR_IP), &ports, &netds, mine), "our address at another MAC");
-    assert!(!may_send(&arp(OUR_MAC, [10, 0, 2, 2]), &ports, &netds, mine), "the gateway's address at our MAC");
+    assert!(may_send(&arp(OUR_MAC, OUR_IP), &ports, &g, 0));
+    assert!(!may_send(&arp(other_mac, OUR_IP), &ports, &g, 0), "our address at another MAC");
+    assert!(!may_send(&arp(OUR_MAC, [10, 0, 2, 2]), &ports, &g, 0), "the gateway's address at our MAC");
 }
 
-/// Only a frame goes on the wire: the messages a `netd` uses to report
-/// socket state are never mistaken for one.
+/// Only a frame (kind 1) goes on the wire.
 #[test]
 fn only_a_frame_message_is_sent() {
-    let (ports, netds, mine, _) = two_containers();
+    let (ports, g) = two_containers();
     let mut m = Segment::tcp(80).message();
     for kind in [0u8, 2, 3, 4, 5, 255] {
         m[0] = kind;
-        assert!(!may_send(&m, &ports, &netds, mine), "message kind {kind}");
+        assert!(!may_send(&m, &ports, &g, 0), "message kind {kind}");
     }
-    assert!(!may_send(&[], &ports, &netds, mine));
+    assert!(!may_send(&[], &ports, &g, 0));
 }
 
-// ----------------------------------------- what an app with its own TCP sends --
 
 /// `app_frame_kind` reads the source port, the destination address and
 /// port, and whether a segment opens a connection (SYN without ACK), past
-/// any IP options; anything a `netd` may not send it refuses.
+/// any IP options; anything else it refuses.
 #[test]
 fn an_apps_frame_is_read_for_its_ports_destination_and_whether_it_opens() {
     let with = |ihl: u8, flags: u8| {

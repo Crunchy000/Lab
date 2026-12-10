@@ -1,13 +1,14 @@
 //! `netown.rs` against plain models: the socket slots (`Owned`, with a
 //! value per slot so a wrong slot shows), the UDP table (sockets plus the
 //! port table, binds by number and ephemeral, closes, a dead process,
-//! delivery), the `netd` map (who serves whom, with and without names), TCP
-//! routing, the device call, tenants and `pass_within`, and what a `netd`
-//! may put on the wire, checked against a frame reader written from the
-//! Ethernet, ARP (RFC 826), IPv4 (RFC 791) and TCP (RFC 9293) layouts.
+//! delivery), port groups (which copies share a lambda's port, and which
+//! one a connection goes to), TCP routing, the device call, tenants, and
+//! what an app may put on the wire, checked against a frame reader written
+//! from the Ethernet, ARP (RFC 826), IPv4 (RFC 791) and TCP (RFC 9293)
+//! layouts.
 #![no_main]
 
-use core_fuzz::netown::{self, NetdMap, Owned, Tag, Tenants, UdpTable, EPHEMERAL, MAX_NETDS};
+use core_fuzz::netown::{self, AppEgress, Groups, Owned, Tag, Tenants, UdpTable, EPHEMERAL, GROUP_BASE, MAX_GROUPS};
 use core_fuzz::policy::{self, Grant, PortBlocks, PortTable, BLOCKS, BLOCK_BASE, BLOCK_PORTS, MAX_PORTS};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
@@ -105,22 +106,39 @@ fn claim(pm: &mut BTreeMap<u16, u8>, p: u16, o: u8, restricted: bool, allowed: &
     }
 }
 
-/// The `netd` map: process, the processes it names, its value.
-#[derive(Default)]
-struct Netds {
-    d: Vec<(u8, Vec<u8>, u32)>,
+/// Port groups: for each group `g`, its members in order. Group `g` has
+/// members only if process `g` has a lambda port and is the first process
+/// of its tenant with that port; its members are every process of that
+/// tenant with that port.
+struct Gm {
+    m: Vec<Vec<u8>>,
 }
 
-impl Netds {
-    /// From the description of `serves`: `netd` `i` names `o`, or names
-    /// nobody while no `netd` names `o`.
-    fn serves(&self, i: usize, o: u8) -> bool {
-        i < self.d.len()
-            && (self.d[i].1.contains(&o) || (self.d[i].1.is_empty() && self.d.iter().all(|e| !e.1.contains(&o))))
+impl Gm {
+    fn new(of: &[u8], port: &[u16]) -> Gm {
+        let n = of.len().min(port.len());
+        let m = (0..MAX_GROUPS)
+            .map(|g| {
+                if g >= n || port[g] == 0 || (0..g).any(|j| port[j] == port[g] && of[j] == of[g]) {
+                    return Vec::new();
+                }
+                (0..port.len()).filter(|&p| port[p] == port[g] && of.get(p) == Some(&of[g])).map(|p| p as u8).collect()
+            })
+            .collect();
+        Gm { m }
     }
-    /// The one `serving` picks: one that names `o`, else one that names nobody.
-    fn serving(&self, o: u8) -> Option<usize> {
-        self.d.iter().position(|e| e.1.contains(&o)).or_else(|| (0..self.d.len()).find(|&i| self.serves(i, o)))
+    fn member(&self, g: usize, p: u8) -> bool {
+        self.m.get(g).is_some_and(|v| v.contains(&p))
+    }
+    /// The first member that is up, from `hash % n` on, round the members.
+    fn pick(&self, g: usize, hash: u32, up: &[bool]) -> Option<u8> {
+        let v = self.m.get(g)?;
+        let n = v.len();
+        (0..n).map(|i| v[(hash as usize % n.max(1) + i) % n]).find(|&p| up.get(p as usize) == Some(&true))
+    }
+    /// `p` may use a port held by `o`: its own, or its group's.
+    fn may_use(&self, o: u8, p: u8) -> bool {
+        (o == p && p < GROUP_BASE) || (o >= GROUP_BASE && self.member((o - GROUP_BASE) as usize, p))
     }
 }
 
@@ -128,7 +146,7 @@ fn be16(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
 }
 
-/// What a `netd` may put on the wire, read field by field. A message is a
+/// What app `who` may put on the wire, read field by field. A message is a
 /// type byte (1: a frame) and an Ethernet frame (destination, source,
 /// EtherType, payload), at most 1514 bytes. It goes out only if it is from
 /// our MAC and is either ARP with our MAC and address as the sender (RFC
@@ -136,9 +154,9 @@ fn be16(b: &[u8], at: usize) -> u16 {
 /// IPv4 datagram from our address (RFC 791: version and IHL at 0, flags and
 /// fragment offset at 6, protocol at 9, source at 12) that is not a
 /// fragment (MF clear, offset 0) and carries a whole TCP header (RFC 9293:
-/// source port at 0, 20 bytes at least) whose source port is held by a
-/// process `link` serves.
-fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, nd: &Netds, link: usize) -> bool {
+/// source port at 0, 20 bytes at least) whose source port is held by `who`
+/// or by a group `who` is a member of.
+fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, gm: &Gm, who: u8) -> bool {
     if m.first() != Some(&1) || m.len() > 1515 {
         return false;
     }
@@ -161,7 +179,7 @@ fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, nd: &Netds, link: usize) -> boo
                 return false;
             }
             match ports.get(&be16(p, ihl)) {
-                Some(&o) => nd.serves(link, o),
+                Some(&o) => gm.may_use(o, who),
                 None => false,
             }
         }
@@ -169,7 +187,7 @@ fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, nd: &Netds, link: usize) -> boo
     }
 }
 
-/// A message from a `netd`: mostly a frame close to one it may send, with
+/// A frame as an app hands it to the core: mostly close to one it may send, with
 /// one thing off now and then.
 fn message(i: &mut Input, held: &[u16]) -> Vec<u8> {
     let kind = i.u8();
@@ -265,8 +283,11 @@ fuzz_target!(|data: &[u8]| {
     let mut tpm: BTreeMap<u16, u8> = BTreeMap::new();
     let mut blocks = PortBlocks::new();
     let mut bm: [Option<u8>; BLOCKS] = [None; BLOCKS];
-    let mut netds: NetdMap<u32> = NetdMap::new();
-    let mut nd = Netds::default();
+    // Each process's lambda port (0: none), and which processes are up.
+    let lport: Vec<u16> = (0..i.below(MAX_GROUPS + 2)).map(|_| [0u16, 0, 8090, 8091][i.below(4)]).collect();
+    let groups = Groups::new(&tenants, &lport[..lport.len().min(MAX_GROUPS)]);
+    let gm = Gm::new(&of, &lport[..lport.len().min(MAX_GROUPS)]);
+    let mut up = [false; 20];
     let allow: [&[u16]; 4] = [&[53, 80], &[80, 443, 65535], &[], &[1, 53, EPHEMERAL]];
 
     let mut serial: u32 = 1;
@@ -326,11 +347,8 @@ fuzz_target!(|data: &[u8]| {
                 let same = ten(who).is_some() && ten(who) == ten(to);
                 assert_eq!(tenants.tenant_of(who), ten(who));
                 assert_eq!(tenants.same_tenant(who, to), same);
-                let want = same && tm.owns(h, who);
-                assert_eq!(tcp.pass_within(h, who, to, &tenants), want, "pass_within({h}, {who}, {to})");
-                if want {
-                    tm.s[h].as_mut().unwrap().0.owner = to;
-                }
+                // A process goes up or down (claims or lets go of its group's port).
+                up[who as usize] = i.bool();
             }
             7 => {
                 let key = i.below(6) as u32;
@@ -452,38 +470,24 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(udp.len(), um.s.len());
             }
 
-            // ---- the netds, TCP ports, routing and egress ----
+            // ---- port groups, TCP ports, routing and egress ----
             18 => {
-                let serves: Vec<u8> = if i.bool() { Vec::new() } else { (0..i.below(4)).map(|_| i.below(9) as u8).collect() };
-                serial += 1;
-                // Up to 20 processes, more than the map holds.
-                let who = if i.bool() { who } else { i.below(20) as u8 };
-                let want = match nd.d.iter().position(|e| e.0 == who) {
-                    Some(k) => Some(k),
-                    None if nd.d.len() >= MAX_NETDS => None,
-                    None => {
-                        nd.d.push((who, serves.clone(), serial));
-                        Some(nd.d.len() - 1)
+                for g in 0..MAX_GROUPS + 2 {
+                    for p in 0..20u8 {
+                        assert_eq!(groups.is_member(g, p), gm.member(g, p), "is_member({g}, {p})");
+                        if gm.member(g, p) {
+                            assert_eq!(ten(g as u8), ten(p), "group {g} has two tenants");
+                        }
                     }
-                };
-                assert_eq!(netds.start(who, serves, serial), want, "start({who})");
+                    assert_eq!(groups.leads(g as u8), gm.m.get(g).is_some_and(|v| !v.is_empty()), "leads({g})");
+                }
             }
             19 => {
-                let k = i.below(nd.d.len() + 2);
-                assert_eq!(netds.len(), nd.d.len());
-                assert_eq!(netds.link_of(who), nd.d.iter().position(|e| e.0 == who), "link_of");
-                assert_eq!(netds.serving(who), nd.serving(who), "serving({who})");
-                assert_eq!(netds.does_serve(k, who), nd.serves(k, who), "does_serve({k}, {who})");
-                assert_eq!(netds.get(k).copied(), nd.d.get(k).map(|e| e.2));
-                let d = i.u8() as u32;
-                match netds.get_mut(k) {
-                    Some(x) => {
-                        assert_eq!(*x, nd.d[k].2);
-                        *x += d;
-                        nd.d[k].2 += d;
-                    }
-                    None => assert!(k >= nd.d.len()),
-                }
+                let g = i.below(MAX_GROUPS + 2);
+                let hash = i.u16() as u32 | (i.u16() as u32) << 16;
+                assert_eq!(groups.pick(g, hash, &up), gm.pick(g, hash, &up), "pick({g}, {hash})");
+                let o = if i.bool() { GROUP_BASE + i.below(MAX_GROUPS + 2) as u8 } else { i.u8() };
+                assert_eq!(netown::may_use_port(&groups, o, who), gm.may_use(o, who), "may_use_port({o}, {who})");
             }
             20 => {
                 let p = match i.u8() % 4 {
@@ -502,8 +506,10 @@ fuzz_target!(|data: &[u8]| {
                     let g = policy::claim_listen(&mut tports, &blocks, p, who, restricted, al);
                     assert!(g == want, "claim_listen({p}, {who}): {} not {}", grant_str(g), grant_str(want));
                 } else {
-                    let want = claim(&mut tpm, p, who, restricted, al);
-                    assert!(tports.claim(p, who, restricted, al) == want, "tcp claim");
+                    // Now and then for a group, as `netstack::set_groups` does.
+                    let o = if i.u8() % 4 == 0 { GROUP_BASE + i.below(MAX_GROUPS + 1) as u8 } else { who };
+                    let want = claim(&mut tpm, p, o, restricted, al);
+                    assert!(tports.claim(p, o, restricted, al) == want, "tcp claim");
                 }
             }
             25 => {
@@ -541,20 +547,25 @@ fuzz_target!(|data: &[u8]| {
                     1 => BLOCK_BASE + i.below(BLOCKS * BLOCK_PORTS as usize + 2) as u16,
                     _ => i.u16(),
                 };
-                let holder = tpm.get(&dst).copied().or_else(|| block_owner(&bm, dst));
-                let want = holder.and_then(|o| nd.serving(o));
-                let r = netown::tcp_route(&tports, &blocks, &netds, dst);
-                assert_eq!(r, want, "tcp_route({dst})");
-                if let Some(k) = r {
-                    assert!(nd.serves(k, holder.unwrap()));
-                }
+                let hash = i.u16() as u32 | (i.u16() as u32) << 16;
+                let want = match tpm.get(&dst) {
+                    Some(&o) if o < GROUP_BASE => Some(o),
+                    Some(&o) => gm.pick((o - GROUP_BASE) as usize, hash, &up),
+                    None => block_owner(&bm, dst).filter(|&o| o < GROUP_BASE),
+                };
+                let r = netown::tcp_target(&tports, &blocks, &groups, dst, hash, &up);
+                assert_eq!(r, want, "tcp_target({dst}, {hash})");
             }
             _ => {
                 let held: Vec<u16> = tpm.keys().copied().collect();
                 let m = message(&mut i, &held);
-                let link = i.below(nd.d.len() + 2);
-                let want = may_send(&m, &tpm, &nd, link);
-                assert_eq!(netown::netd_egress(&m, OUR_IP, OUR_MAC, &tports, &netds, link), want, "netd_egress(link {link}) of {m:02x?}");
+                let want = may_send(&m, &tpm, &gm, who);
+                let got = match netown::app_frame_kind(&m, OUR_IP, OUR_MAC) {
+                    AppEgress::Arp => true,
+                    AppEgress::Tcp { sport, .. } => tports.owner_of(sport).is_some_and(|o| netown::may_use_port(&groups, o, who)),
+                    AppEgress::Refuse => false,
+                };
+                assert_eq!(got, want, "app {who} sending {m:02x?}");
             }
         }
         tm.check(tcp.len(), |h| tcp.tag(h), "tcp");

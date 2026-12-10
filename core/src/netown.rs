@@ -1,33 +1,31 @@
 //! Verified ownership of the core's network state: whose socket a handle
 //! names, which socket a datagram is delivered to, which source port a
-//! container may send from, which TCP server (`netd`) runs which container's
-//! sockets and what it may put on the wire, and who may use the raw device.
+//! container may send from, which app gets a TCP frame (apps run their own
+//! TCP, `tcp=own`) and what it may put on the wire, and who may use the raw
+//! device.
 //!
 //! Everything here has private fields, so the unverified glue in
 //! `guest/netstack.rs` can only go through the functions below.
 //!
-//! Proven, whatever the apps and the `netd` processes send:
+//! Proven, whatever the apps send:
 //!
-//! * `Owned`: every socket slot carries the process that opened it (and, for
-//!   TCP, the `netd` that runs it and its id), fixed when the slot is filled.
-//!   A lookup on behalf of a process finds only that process's sockets; a
-//!   process can bind, change or close only its own; `release_owner` drops
-//!   exactly the dead process's sockets.
+//! * `Owned`: every socket slot carries the process that opened it, fixed
+//!   when the slot is filled. A lookup on behalf of a process finds only
+//!   that process's sockets; a process can bind, change or close only its
+//!   own; `release_owner` drops exactly the dead process's sockets.
 //! * `UdpTable`: a UDP socket is bound only to a port the port table grants
 //!   its owner, and stays bound only while the owner holds that port. So a
 //!   datagram is delivered only to a socket of the process that holds its
 //!   destination port, and a process sends only from a port it holds.
-//! * `NetdMap`: a TCP frame goes only to a `netd` that serves the process
-//!   that owns its destination port; a message from a `netd` changes only
-//!   the sockets it runs; and a frame from a `netd` goes on the wire only if
-//!   it is our own ARP, or an unfragmented TCP segment whose source port is
-//!   held by a process that `netd` serves. One container's `netd` cannot
-//!   send as another container.
-//! * `Tenants` and `pass_within`: every process belongs to one tenant, fixed
-//!   when the table is built from the operator's configuration. A socket
-//!   changes hands only through `pass_within`, only from its owner, and only
-//!   to another process of the same tenant (a lambda pool's copies), so a
-//!   connection to a tenant's port never reaches another tenant's task.
+//! * `tcp_target`: a TCP frame goes only to the process that holds its
+//!   destination port (alone, or through a block of outgoing ports), or to
+//!   a member of the port group that holds it. `Groups`: a group's members
+//!   are all of one tenant (the copies of one lambda task), so a connection
+//!   to a tenant's port never reaches another tenant's task.
+//! * `app_frame_kind`, with `may_use_port`: a frame an app puts on the wire
+//!   is our own ARP or an unfragmented TCP segment, read for its source port
+//!   (which must be the app's own or its group's), its destination, and
+//!   whether it opens a connection (which the app's `out=` list must allow).
 //! * `device_call_allowed`: the native calls that hand over the raw device
 //!   (`svc #1` RECV, SEND, INFO) are allowed only on a machine running a
 //!   single process. With two or more processes no process gets a frame
@@ -102,24 +100,11 @@ impl Tenants {
     }
 }
 
-/// Whatever sockets pass around a pool, each stays with its tenant: a socket
-/// owned by a process of tenant `t` before `pass_within` is owned by a
-/// process of tenant `t` after it.
-pub proof fn lemma_pass_keeps_tenant<T>(before: Owned<T>, after: Owned<T>, h: int, from: u8, to: u8, tenants: Tenants)
-    requires
-        before.owns(h, from),
-        tenants.same(from, to),
-        after.owns(h, to),
-    ensures
-        tenants.tenant(after.tags()[h]->Some_0.owner) == tenants.tenant(before.tags()[h]->Some_0.owner),
-{
-}
-
 // ------------------------------------------------------- owned slots --
 
-/// Who a socket slot belongs to. `owner` is the process; `link` is the
-/// `netd` that runs a TCP socket (0 for UDP); `key` is a TCP socket's id or
-/// a UDP socket's bound port (0: unbound).
+/// Who a socket slot belongs to. `owner` is the process; `link` is a
+/// further tag under the owner (0 for UDP); `key` is a socket's id or a
+/// UDP socket's bound port (0: unbound).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Tag {
     pub owner: u8,
@@ -402,38 +387,6 @@ impl<T> Owned<T> {
         false
     }
 
-    /// Socket `h` passes from process `from` to process `to` of the same
-    /// tenant, keeping its netd and id. Anything else changes nothing.
-    pub fn pass_within(&mut self, h: usize, from: u8, to: u8, tenants: &Tenants) -> (r: bool)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).cap_of() == old(self).cap_of(),
-            r <==> old(self).owns(h as int, from) && tenants.same(from, to),
-            r ==> final(self).tags() == old(self).tags().update(
-                h as int,
-                Some(Tag { owner: to, ..old(self).tags()[h as int]->Some_0 }),
-            ),
-            !r ==> final(self).tags() == old(self).tags(),
-    {
-        if !tenants.same_tenant(from, to) {
-            return false;
-        }
-        if h < self.t.len() {
-            match self.t[h] {
-                Some(tg) => {
-                    if tg.owner == from {
-                        self.t.set(h, Some(Tag { owner: to, ..tg }));
-                        return true;
-                    }
-                },
-                None => {},
-            }
-        }
-        false
-    }
-
     /// The first live slot of `owner` with key `key`.
     pub fn find_owner_key(&self, owner: u8, key: u32) -> (r: Option<usize>)
         requires
@@ -468,8 +421,7 @@ impl<T> Owned<T> {
         None
     }
 
-    /// The first live slot run by `link` with key `key` (a `netd` naming one
-    /// of its sockets by id).
+    /// The first live slot tagged `link` with key `key`.
     pub fn find_link_key(&self, link: u8, key: u32) -> (r: Option<usize>)
         requires
             self.wf(),
@@ -955,286 +907,254 @@ impl<T> UdpTable<T> {
     }
 }
 
-// ---------------------------------------------------------------- netd --
+// -------------------------------------------------------- port groups --
 
-/// Most TCP servers on a machine.
-pub const MAX_NETDS: usize = 16;
+/// Port table owners from `GROUP_BASE` on are port groups, not processes:
+/// group `g`'s port is held by owner `GROUP_BASE + g` (processes are
+/// `0..MAX_GROUPS`, `mmu::MAX_PROCS`).
+pub const GROUP_BASE: u8 = 16;
+pub const MAX_GROUPS: usize = 16;
 
-/// The TCP servers: for each, the process it runs as, the processes it
-/// serves (empty: every process no other `netd` names), and the glue's
-/// per-`netd` state `T` (its message queue). Set when it first starts and
-/// never changed (a restart keeps its entry).
-pub struct NetdMap<T> {
-    procs: Vec<u8>,
-    serves: Vec<Vec<u8>>,
-    v: Vec<T>,
+/// The copies of one task that share a port (a lambda pool: the processes
+/// of one tenant with one `lambda=` port). Group `g` is led by process `g`,
+/// the first of them; it has no members unless `g` leads one. Fixed once
+/// built: there is no call that changes it.
+pub struct Groups {
+    m: Vec<Vec<u8>>,
 }
 
-impl<T> NetdMap<T> {
-    pub closed spec fn wf(self) -> bool {
-        &&& self.procs@.len() == self.serves@.len()
-        &&& self.procs@.len() == self.v@.len()
-        &&& self.procs@.len() <= MAX_NETDS
-        &&& forall|i: int, j: int| 0 <= i < self.procs@.len() && 0 <= j < self.procs@.len() && i != j
-                ==> self.procs@[i] != self.procs@[j]
+impl Groups {
+    pub closed spec fn members(self, g: int) -> Seq<u8> {
+        self.m@[g]@
     }
 
-    pub closed spec fn len_spec(self) -> nat {
-        self.procs@.len()
+    pub open spec fn wf(self) -> bool {
+        self.len() == MAX_GROUPS
     }
 
-    pub closed spec fn proc_spec(self, i: int) -> u8 {
-        self.procs@[i]
+    pub closed spec fn len(self) -> int {
+        self.m@.len() as int
     }
 
-    /// The processes `netd` `i` names.
-    pub closed spec fn names(self, i: int) -> Seq<u8> {
-        self.serves@[i]@
+    /// Process `p` is a member of group `g`.
+    pub open spec fn member(self, g: int, p: u8) -> bool {
+        0 <= g < MAX_GROUPS && self.members(g).contains(p)
     }
 
-    /// `netd` `i` serves process `o`: it names `o`, or it names nobody and no
-    /// `netd` names `o`.
-    pub open spec fn serves(self, i: int, o: u8) -> bool {
-        &&& 0 <= i < self.len_spec()
-        &&& (self.names(i).contains(o) || (self.names(i).len() == 0 && forall|j: int|
-            0 <= j < self.len_spec() ==> !(#[trigger] self.names(j)).contains(o)))
-    }
-
-    pub fn new() -> (m: NetdMap<T>)
-        ensures
-            m.wf(),
-            m.len_spec() == 0,
-    {
-        NetdMap { procs: Vec::new(), serves: Vec::new(), v: Vec::new() }
-    }
-
-    pub fn len(&self) -> (n: usize)
+    /// From each process's tenant and `lambda=` port (0: none): the group
+    /// of each process that is the first of its tenant with its port, with
+    /// every process of that tenant with that port. Only processes of one
+    /// tenant ever share a group.
+    pub fn new(tenants: &Tenants, port_of: &[u16]) -> (r: Groups)
         requires
-            self.wf(),
+            port_of@.len() <= MAX_GROUPS,
         ensures
-            n == self.len_spec(),
+            r.wf(),
+            forall|g: int, p: u8| #[trigger] r.member(g, p) ==> tenants.same(g as u8, p),
     {
-        self.procs.len()
-    }
-
-    /// Which `netd` runs as process `proc`.
-    pub fn link_of(&self, proc: u8) -> (r: Option<usize>)
-        requires
-            self.wf(),
-        ensures
-            match r {
-                Some(i) => i < self.len_spec() && self.proc_spec(i as int) == proc,
-                None => forall|i: int| 0 <= i < self.len_spec() ==> self.proc_spec(i) != proc,
-            },
-    {
-        let mut i: usize = 0;
-        while i < self.procs.len()
+        let mut m: Vec<Vec<u8>> = Vec::new();
+        let mut g: usize = 0;
+        while g < MAX_GROUPS
             invariant
-                self.wf(),
-                i <= self.procs@.len(),
-                forall|j: int| 0 <= j < i ==> self.procs@[j] != proc,
-            decreases self.procs@.len() - i,
+                g <= MAX_GROUPS,
+                port_of@.len() <= MAX_GROUPS,
+                m@.len() == g,
+                forall|j: int, p: u8| 0 <= j < g && #[trigger] m@[j]@.contains(p) ==> tenants.same(j as u8, p),
+            decreases MAX_GROUPS - g,
         {
-            if self.procs[i] == proc {
-                return Some(i);
+            let mut v: Vec<u8> = Vec::new();
+            if g < port_of.len() && port_of[g] != 0 {
+                // Is g the first of its tenant with its port?
+                let mut first = true;
+                let mut j: usize = 0;
+                while j < g
+                    invariant
+                        j <= g,
+                        g < port_of@.len(),
+                        g < MAX_GROUPS,
+                    decreases g - j,
+                {
+                    if port_of[j] == port_of[g] && tenants.same_tenant(j as u8, g as u8) {
+                        first = false;
+                    }
+                    j += 1;
+                }
+                if first {
+                    let mut p: usize = 0;
+                    while p < port_of.len()
+                        invariant
+                            p <= port_of@.len(),
+                            port_of@.len() <= MAX_GROUPS,
+                            g < MAX_GROUPS,
+                            g < port_of@.len(),
+                            forall|q: u8| #[trigger] v@.contains(q) ==> tenants.same(g as u8, q),
+                        decreases port_of@.len() - p,
+                    {
+                        if port_of[p] == port_of[g] && tenants.same_tenant(g as u8, p as u8) {
+                            proof {
+                                assert forall|q: u8| #[trigger] v@.push(p as u8).contains(q) implies tenants.same(g as u8, q) by {
+                                    if q != p as u8 {
+                                        assert(v@.contains(q));
+                                    }
+                                }
+                            }
+                            v.push(p as u8);
+                        }
+                        p += 1;
+                    }
+                }
+            }
+            let ghost before = m@;
+            m.push(v);
+            proof {
+                assert forall|j: int, p: u8| 0 <= j < g + 1 && #[trigger] m@[j]@.contains(p) implies tenants.same(j as u8, p) by {
+                    if j < g {
+                        assert(m@[j] == before[j]);
+                    }
+                }
+            }
+            g += 1;
+        }
+        let r = Groups { m };
+        proof {
+            assert forall|g: int, p: u8| #[trigger] r.member(g, p) implies tenants.same(g as u8, p) by {
+                assert(r.members(g) == m@[g]@);
+            }
+        }
+        r
+    }
+
+    /// Process `p` leads a group with members (the copies of its task).
+    pub fn leads(&self, p: u8) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r ==> (p as int) < MAX_GROUPS,
+    {
+        (p as usize) < self.m.len() && self.m[p as usize].len() > 0
+    }
+
+    /// Is process `p` a member of group `g`?
+    pub fn is_member(&self, g: usize, p: u8) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.member(g as int, p),
+    {
+        if g >= self.m.len() {
+            return false;
+        }
+        let v = &self.m[g];
+        let mut i: usize = 0;
+        while i < v.len()
+            invariant
+                i <= v@.len(),
+                v@ == self.members(g as int),
+                g < MAX_GROUPS,
+                forall|k: int| 0 <= k < i ==> v@[k] != p,
+            decreases v@.len() - i,
+        {
+            if v[i] == p {
+                assert(v@[i as int] == p);
+                return true;
             }
             i += 1;
         }
-        None
-    }
-
-    /// Process `proc` starts as a `netd` serving `serves`. A `netd` that ran
-    /// before keeps its entry (and what it serves); a new one is added below
-    /// the cap. Existing entries never change.
-    pub fn start(&mut self, proc: u8, serves: Vec<u8>, x: T) -> (r: Option<usize>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).len_spec() >= old(self).len_spec(),
-            forall|i: int| 0 <= i < old(self).len_spec() ==> final(self).names(i) == old(self).names(i)
-                && final(self).proc_spec(i) == old(self).proc_spec(i),
-            r matches Some(i) ==> i < final(self).len_spec() && final(self).proc_spec(i as int) == proc,
-    {
-        match self.link_of(proc) {
-            Some(i) => Some(i),
-            None => {
-                if self.procs.len() >= MAX_NETDS {
-                    return None;
-                }
-                let ghost before = self.procs@;
-                self.procs.push(proc);
-                self.serves.push(serves);
-                self.v.push(x);
-                proof {
-                    assert forall|i: int, j: int| 0 <= i < self.procs@.len() && 0 <= j < self.procs@.len() && i != j
-                        implies self.procs@[i] != self.procs@[j] by {
-                        if i < before.len() && j < before.len() {
-                            assert(self.procs@[i] == before[i] && self.procs@[j] == before[j]);
-                        } else if i < before.len() {
-                            assert(self.procs@[i] == old(self).proc_spec(i));
-                        } else {
-                            assert(self.procs@[j] == old(self).proc_spec(j));
-                        }
-                    }
-                }
-                Some(self.procs.len() - 1)
-            },
-        }
-    }
-
-    fn names_has(&self, i: usize, o: u8) -> (r: bool)
-        requires
-            self.wf(),
-            i < self.len_spec(),
-        ensures
-            r == self.names(i as int).contains(o),
-    {
-        let s = &self.serves[i];
-        let mut k: usize = 0;
-        while k < s.len()
-            invariant
-                k <= s@.len(),
-                s@ == self.names(i as int),
-                forall|m: int| 0 <= m < k ==> s@[m] != o,
-            decreases s@.len() - k,
-        {
-            if s[k] == o {
-                return true;
-            }
-            k += 1;
-        }
+        assert(!v@.contains(p));
         false
     }
 
-    /// The `netd` that serves process `o`, if any.
-    pub fn serving(&self, o: u8) -> (r: Option<usize>)
+    /// Group `g`'s member that gets a connection with hash `hash`: the first
+    /// one that is `up`, looking from `hash` on round the members; none if
+    /// none is up. The same connection keeps going to the same member while
+    /// who is up stays the same.
+    pub fn pick(&self, g: usize, hash: u32, up: &[bool]) -> (r: Option<u8>)
         requires
             self.wf(),
         ensures
-            match r {
-                Some(i) => self.serves(i as int, o),
-                None => forall|i: int| !self.serves(i, o),
-            },
+            r matches Some(p) ==> self.member(g as int, p),
     {
-        let n = self.procs.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                n == self.len_spec(),
-                i <= n,
-                forall|j: int| 0 <= j < i ==> !(#[trigger] self.names(j)).contains(o),
-            decreases n - i,
-        {
-            if self.names_has(i, o) {
-                return Some(i);
-            }
-            i += 1;
+        if g >= self.m.len() {
+            return None;
         }
+        let v = &self.m[g];
+        let n = v.len();
+        if n == 0 {
+            return None;
+        }
+        let start = (hash as usize) % n;
         let mut i: usize = 0;
         while i < n
             invariant
-                self.wf(),
-                n == self.len_spec(),
-                i <= n,
-                forall|j: int| 0 <= j < n ==> !(#[trigger] self.names(j)).contains(o),
-                forall|j: int| 0 <= j < i ==> self.names(j).len() != 0,
+                n == v@.len(),
+                n > 0,
+                start < n,
+                v@ == self.members(g as int),
+                g < MAX_GROUPS,
             decreases n - i,
         {
-            if self.serves[i].len() == 0 {
-                return Some(i);
+            let k = if i < n - start { start + i } else { i - (n - start) };
+            let p = v[k];
+            if (p as usize) < up.len() && up[p as usize] {
+                assert(v@.contains(p));
+                return Some(p);
             }
             i += 1;
         }
         None
     }
-
-    /// Does `netd` `i` serve process `o`?
-    pub fn does_serve(&self, i: usize, o: u8) -> (r: bool)
-        requires
-            self.wf(),
-        ensures
-            r == self.serves(i as int, o),
-    {
-        if i >= self.procs.len() {
-            return false;
-        }
-        if self.names_has(i, o) {
-            return true;
-        }
-        if self.serves[i].len() != 0 {
-            return false;
-        }
-        let n = self.procs.len();
-        let mut j: usize = 0;
-        while j < n
-            invariant
-                self.wf(),
-                n == self.len_spec(),
-                j <= n,
-                i < n,
-                self.names(i as int).len() == 0,
-                !self.names(i as int).contains(o),
-                forall|k: int| 0 <= k < j ==> !(#[trigger] self.names(k)).contains(o),
-            decreases n - j,
-        {
-            if self.names_has(j, o) {
-                return false;
-            }
-            j += 1;
-        }
-        true
-    }
-
-    /// `netd` `i`'s own state (its queue). Trusted like `Slots::get_mut`: a
-    /// `&mut T` cannot reach which process it is or whom it serves.
-    #[verifier::external_body]
-    pub fn get_mut(&mut self, i: usize) -> (r: Option<&mut T>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).len_spec() == old(self).len_spec(),
-            forall|j: int| 0 <= j < old(self).len_spec() ==> final(self).names(j) == old(self).names(j)
-                && final(self).proc_spec(j) == old(self).proc_spec(j),
-            r is Some <==> i < old(self).len_spec(),
-    {
-        self.v.get_mut(i)
-    }
-
-    pub fn get(&self, i: usize) -> (r: Option<&T>)
-        requires
-            self.wf(),
-        ensures
-            r is Some <==> i < self.len_spec(),
-    {
-        if i < self.v.len() {
-            Some(&self.v[i])
-        } else {
-            None
-        }
-    }
 }
 
-/// Which `netd` gets a TCP frame for port `dst`: one that serves the process
-/// holding `dst`, or none (nobody holds it, or nobody serves its holder).
-/// A port held through a block (`PortBlocks`) counts as held: the local
-/// port of an outgoing connection of an app that runs its own TCP.
-pub fn tcp_route<T>(ports: &PortTable, blocks: &PortBlocks, netds: &NetdMap<T>, dst: u16) -> (r: Option<usize>)
+/// Who gets a TCP frame for port `dst`: the process that holds it, alone or
+/// through a block of an app's outgoing ports (`PortBlocks`), or, when a
+/// port group holds it, the member `Groups::pick` chooses for the
+/// connection's hash. Nobody else.
+pub fn tcp_target(ports: &PortTable, blocks: &PortBlocks, groups: &Groups, dst: u16, hash: u32, up: &[bool]) -> (r: Option<u8>)
     requires
         ports.wf(),
         blocks.wf(),
-        netds.wf(),
+        groups.wf(),
     ensures
-        r matches Some(i) ==> exists|o: u8| (ports.held(dst, o) || blocks.holds(dst, o)) && netds.serves(i as int, o),
+        r matches Some(p) ==> (p < GROUP_BASE && (ports.held(dst, p) || blocks.holds(dst, p)))
+            || exists|g: int| 0 <= g < MAX_GROUPS && #[trigger] ports.held(dst, (GROUP_BASE as int + g) as u8)
+                && groups.member(g, p),
 {
     match ports.owner_of(dst) {
-        Some(o) => netds.serving(o),
-        None => match blocks.owner_of(dst) {
-            Some(o) => netds.serving(o),
-            None => None,
+        Some(o) => {
+            if o < GROUP_BASE {
+                Some(o)
+            } else if ((o - GROUP_BASE) as usize) < MAX_GROUPS {
+                let g = (o - GROUP_BASE) as usize;
+                let r = groups.pick(g, hash, up);
+                proof {
+                    assert(o == (GROUP_BASE as int + g as int) as u8);
+                }
+                r
+            } else {
+                None
+            }
         },
+        None => match blocks.owner_of(dst) {
+            Some(o) if o < GROUP_BASE => Some(o),
+            _ => None,
+        },
+    }
+}
+
+/// May process `p` use a port whose holder is `o` (to send from it, or to
+/// listen on it): its own, or its group's.
+pub fn may_use_port(groups: &Groups, o: u8, p: u8) -> (r: bool)
+    requires
+        groups.wf(),
+    ensures
+        r ==> o == p || exists|g: int| 0 <= g < MAX_GROUPS && o as int == GROUP_BASE as int + g && groups.member(g, p),
+{
+    if o == p && p < GROUP_BASE {
+        true
+    } else if o >= GROUP_BASE && ((o - GROUP_BASE) as usize) < MAX_GROUPS {
+        groups.is_member((o - GROUP_BASE) as usize, p)
+    } else {
+        false
     }
 }
 
@@ -1256,28 +1176,16 @@ pub open spec fn is_arp(m: Seq<u8>) -> bool {
     m.len() >= 15 && m[13] == 0x08u8 && m[14] == 0x06u8
 }
 
-/// What `netd` `link` may put on the wire: what `parse_netd` accepts (our
-/// MAC, and our address or our ARP), and then only ARP or an unfragmented
-/// TCP segment from a port held by a process this `netd` serves.
-pub open spec fn netd_may_send<T>(m: Seq<u8>, our_ip: [u8; 4], our_mac: [u8; 6], ports: PortTable,
-    netds: NetdMap<T>, link: int) -> bool {
-    &&& crate::netd_msg::egress_ok(m, our_ip, our_mac)
-    &&& (is_arp(m) || exists|sport: u16, o: u8| #![trigger ports.held(sport, o), netds.serves(link, o)]
-        tcp_from(m, sport) && ports.held(sport, o) && netds.serves(link, o))
-}
-
-/// What a frame from `netd` is, before anyone looks at the port table:
-/// refused, ARP (always allowed), or TCP from a source port (allowed if the
-/// port's holder is served by this `netd`). The part of `netd_egress` that
-/// needs no shared state, for a core that checks the rest against a copy
-/// of the port table it reads with no lock (`guest/netstack.rs`).
+/// What a frame an app put out is, before anyone looks at the port table:
+/// refused, our ARP, or an unfragmented IPv4 TCP segment from a source
+/// port (`app_frame_kind` reads the rest).
 pub enum Egress {
     Refuse,
     Arp,
     Tcp(u16),
 }
 
-pub fn netd_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
+pub fn frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
     ensures
         r is Arp ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
         r matches Egress::Tcp(sport) ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac) && tcp_from(m@, sport),
@@ -1334,7 +1242,7 @@ pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgr
         r matches AppEgress::Tcp { sport, dst, dport, opens: o } ==> crate::netd_msg::egress_ok(m@, our_ip, our_mac)
             && tcp_from(m@, sport) && tcp_to(m@, dst, dport) && o == opens(m@),
 {
-    match netd_frame_kind(m, our_ip, our_mac) {
+    match frame_kind(m, our_ip, our_mac) {
         Egress::Refuse => AppEgress::Refuse,
         Egress::Arp => AppEgress::Arp,
         Egress::Tcp(sport) => {
@@ -1344,30 +1252,6 @@ pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgr
             let dport: u16 = (m[off + 2] as u16) * 256 + m[off + 3] as u16;
             let o = (m[off + 13] & 0x12) == 0x02;
             AppEgress::Tcp { sport, dst, dport, opens: o }
-        },
-    }
-}
-
-/// Decide whether `netd` `link`'s frame (message `m`) may go on the wire.
-pub fn netd_egress<T>(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6], ports: &PortTable, netds: &NetdMap<T>,
-    link: usize) -> (r: bool)
-    requires
-        ports.wf(),
-        netds.wf(),
-    ensures
-        r ==> netd_may_send(m@, our_ip, our_mac, *ports, *netds, link as int),
-{
-    // The frame's kind is decided once, by `netd_frame_kind` (also used with
-    // no lock, against copies of the tables); then the port's holder.
-    match netd_frame_kind(m, our_ip, our_mac) {
-        Egress::Refuse => false,
-        Egress::Arp => true,
-        Egress::Tcp(sport) => match ports.owner_of(sport) {
-            Some(o) => {
-                let ok = netds.does_serve(link, o);
-                ok
-            },
-            None => false,
         },
     }
 }

@@ -10,7 +10,7 @@ use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
 
 fn is(r: Role, w: u8) -> bool {
-    matches!((r, w), (Role::Workload, 0) | (Role::Control, 1) | (Role::Netd, 2))
+    matches!((r, w), (Role::Workload, 0) | (Role::Control, 1))
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
     let n = i.below(12);
     let tenants = 1 + i.below(4) as u8;
     let mut tenant: Vec<u8> = (0..n).map(|_| i.u8() % tenants).collect();
-    let mut role: Vec<u8> = (0..n).map(|_| i.u8() % 3).collect();
+    let mut role: Vec<u8> = (0..n).map(|_| i.u8() % 2).collect();
     let mut slot: Vec<Option<u8>> = (0..n).map(|_| if i.below(4) == 0 { None } else { Some(i.u8() % 6) }).collect();
     // Sometimes lists of different lengths: `new` must refuse them.
     match i.below(16) {
@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {}
     }
-    let roles: Vec<Role> = role.iter().map(|&r| [Role::Workload, Role::Control, Role::Netd][r as usize]).collect();
+    let roles: Vec<Role> = role.iter().map(|&r| [Role::Workload, Role::Control][r as usize]).collect();
     let e = Envelopes::new(tenant.clone(), roles, slot.clone());
     if tenant.len() != role.len() || slot.len() != tenant.len() {
         assert!(e.is_none());

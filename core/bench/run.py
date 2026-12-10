@@ -367,7 +367,6 @@ def sizes():
     """What has to be shipped to boot each target."""
     g = os.path.join(HERE, "..", "guest")
     core = os.path.getsize(os.path.join(g, "target/aarch64-unknown-none/release/core"))
-    netd = os.path.getsize(os.path.join(g, "linux/netd/target/aarch64-unknown-linux-musl/release/netd"))
     web = os.path.getsize(os.path.join(g, "linux/web/target/aarch64-unknown-linux-musl/release/web"))
     lo = os.path.join(HERE, "linuxvm/out")
     du = lambda p: int(subprocess.run(["du", "-sk", p], capture_output=True, text=True).stdout.split()[0]) * 1024
@@ -376,7 +375,7 @@ def sizes():
     bc = int(re.search(r"Block count:\s+(\d+)", used).group(1))
     fb = int(re.search(r"Free blocks:\s+(\d+)", used).group(1))
     bs = int(re.search(r"Block size:\s+(\d+)", used).group(1))
-    raw["sizes"] = {"core_kernel": core, "netd": netd, "web": web,
+    raw["sizes"] = {"core_kernel": core, "web": web,
                     "linux_kernel": du(os.path.join(lo, "Image")), "linux_initramfs": du(os.path.join(lo, "initramfs.cpio.gz")),
                     "linux_rootfs_used": (bc - fb) * bs}
     save()

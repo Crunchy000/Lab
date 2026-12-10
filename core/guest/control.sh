@@ -8,14 +8,13 @@
 #   process 0  tenant 1's control task, on port 7000 (holds tenant 1's key)
 #   process 1  tenant 1's workload "a" (job v1)
 #   process 2  tenant 2's workload "b" (job v1)
-#   process 3  netd, for the control task
 #
 # Then, from the host:
 #   * job v2 signed by tenant 1's key, for process 1: loaded; "a" runs v2
 #     while "b" keeps running v1
 #   * an update signed by another key: refused by the control task
-#   * correctly signed updates for process 2 (another tenant), for the
-#     control task itself and for netd: the control task asks, the core
+#   * correctly signed updates for process 2 (another tenant) and for the
+#     control task itself: the control task asks, the core
 #     refuses (EPERM) - the gate holds even if the control task is subverted
 #   * a correctly signed image with a segment outside the window: the core
 #     refuses it (ENOEXEC)
@@ -42,14 +41,11 @@ $tool keygen "$tmp/tenant.key"
 $tool keygen "$tmp/other.key"
 cargo build --release --features isolation --bin core -q
 (cd linux/control && TENANT_KEY="$tmp/tenant.key.pub" cargo build --release -q)
-(cd linux/netd && cargo build --release -q)
 bin=linux/control/target/aarch64-unknown-linux-musl/release
-netd=linux/netd/target/aarch64-unknown-linux-musl/release/netd
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=7000 control 7000 role=control tenant=1\0' > "$tmp/cmd0"
+printf 'net=7000 control 7000 role=control tenant=1 tcp=own\0' > "$tmp/cmd0"
 printf 'job a tenant=1\0' > "$tmp/cmd1"
 printf 'job b tenant=2\0' > "$tmp/cmd2"
-printf 'netd for=0\0' > "$tmp/cmd3"
 
 python3 - "$bin/job-v1" "$tmp/outside.elf" <<'PY'
 import struct, sys
@@ -67,7 +63,6 @@ $tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/v2.upd" --target 1 --version 
 $tool update "$tmp/other.key" "$bin/job-v2" "$tmp/otherkey.upd" --target 1 --version 3
 $tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/cross.upd" --target 2 --version 5
 $tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/self.upd" --target 0 --version 5
-$tool update "$tmp/tenant.key" "$bin/job-v2" "$tmp/netd.upd" --target 3 --version 5
 $tool update "$tmp/tenant.key" "$tmp/outside.elf" "$tmp/outside.upd" --target 1 --version 6
 $tool update "$tmp/tenant.key" "$bin/job-v1" "$tmp/rollback.upd" --target 1 --version 1
 $tool update "$tmp/tenant.key" "$bin/job-bad" "$tmp/bad.upd" --target 1 --version 7
@@ -81,11 +76,9 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -device "loader,file=$bin/control,addr=0x47000000,force-raw=on" \
   -device "loader,file=$bin/job-v1,addr=0x47400000,force-raw=on" \
   -device "loader,file=$bin/job-v1,addr=0x47800000,force-raw=on" \
-  -device "loader,file=$netd,addr=0x47c00000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
-  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
@@ -121,8 +114,8 @@ def send(name, t=60):
             s = socket.create_connection(("127.0.0.1", port), timeout=30)
             s.sendall(struct.pack("<I", len(msg)) + msg)
             # Half-close at once, before the answer: the end of the data must
-            # still arrive whole ahead of the FIN (netd holds the end-of-stream
-            # state until its queued bytes have reached the core).
+            # still arrive whole ahead of the FIN (the app's TCP holds the
+            # end-of-stream state until its queued bytes are read).
             s.shutdown(socket.SHUT_WR)
             out = b""
             while True:
@@ -163,7 +156,6 @@ expect("otherkey.upd", "refused: bad signature", "signed by another key")
 expect("cross.upd", "refused by the core: errno 1", "signed by the tenant, for another tenant's process")
 wait_for("core: process 0 may not load into process 2")
 expect("self.upd", "refused by the core: errno 1", "signed by the tenant, for the control task itself")
-expect("netd.upd", "refused by the core: errno 1", "signed by the tenant, for netd")
 expect("outside.upd", "refused by the core: errno 8", "signed by the tenant, a segment outside the window")
 wait_for("refused: not a program this core loads (Window)")
 expect("rollback.upd", "refused: version 1 is not newer than 2", "an older version (rollback)")

@@ -3,7 +3,8 @@
 //! call.
 //!
 //! Clock reads were a third of the system calls a request cost (on one core,
-//! 8 of about 24: 4 from the web server and 4 from `netd`), each a trap into
+//! 8 of about 24: 4 from the web server and 4 from `netd`, its TCP server then),
+//! each a trap into
 //! the core and a turn of its lock. Linux passes programs the address of an
 //! ELF image as `AT_SYSINFO_EHDR` in the auxiliary vector; musl, Go's runtime
 //! and glibc look the function up there and call it instead of making the
