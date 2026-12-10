@@ -102,9 +102,9 @@ impl Tenants {
 
 // ------------------------------------------------------- owned slots --
 
-/// Who a socket slot belongs to. `owner` is the process; `link` is the
-/// `netd` that runs a TCP socket (0 for UDP); `key` is a TCP socket's id or
-/// a UDP socket's bound port (0: unbound).
+/// Who a socket slot belongs to. `owner` is the process; `link` is a
+/// further tag under the owner (0 for UDP); `key` is a socket's id or a
+/// UDP socket's bound port (0: unbound).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Tag {
     pub owner: u8,
@@ -421,8 +421,7 @@ impl<T> Owned<T> {
         None
     }
 
-    /// The first live slot run by `link` with key `key` (a `netd` naming one
-    /// of its sockets by id).
+    /// The first live slot tagged `link` with key `key`.
     pub fn find_link_key(&self, link: u8, key: u32) -> (r: Option<usize>)
         requires
             self.wf(),

@@ -343,7 +343,7 @@ fn poll_card_now() -> bool {
 
 /// Process `proc` runs its own TCP (`tcp=own`): it takes the frames for
 /// its ports itself, in batches (`own_take`), and sends its own
-/// (`own_may_send`). Written when its record is made, like `IS_NETD`.
+/// (`own_may_send`). Written when its record is made.
 static OWN_TCP: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
 
 pub fn mark_own(proc: u8, on: bool) {
