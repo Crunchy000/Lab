@@ -533,7 +533,14 @@ pub fn replay(store: &Store, target: &Target, sink: &mut dyn Sink, log: &mut dyn
     }
     // Parts of the log past where we stopped, with none to lead to them: a
     // missing object (or one lost with its upload), not the end.
-    if let Some(s) = segs.iter().filter(|s| s.first > seq + 1 && want(s.first, s.t0)).min_by_key(|s| s.first) {
+    // For a position target short of it, any later part means a gap, even
+    // one that starts past the target.
+    let short = |s: &Seg| match target {
+        Target::Latest => true,
+        Target::Seq(x) => seq < *x,
+        Target::Time(x) => s.t0 <= *x,
+    };
+    if let Some(s) = segs.iter().filter(|s| s.first > seq + 1 && short(s)).min_by_key(|s| s.first) {
         if !segs.iter().any(|t| t.first <= seq + 1 && t.last > seq) {
             return Err(format!("the log has a gap: it stops at {seq} and resumes at {} ({})", s.first, s.key));
         }
