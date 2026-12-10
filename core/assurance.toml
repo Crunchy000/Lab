@@ -182,8 +182,8 @@ id = "netdmsg"
 layer = "core"
 name = "App frame gate (no spoofing)"
 status = "proven"
-evidence = "src/netd_msg.rs: parse_netd"
-files = ["src/netd_msg.rs"]
+evidence = "src/egress.rs: frame_ok"
+files = ["src/egress.rs"]
 
 [[component]]
 id = "netown"

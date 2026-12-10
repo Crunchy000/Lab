@@ -29,7 +29,7 @@ the unit tests do.
 | `udp` | `udp.rs` | `parse` accepts exactly what an independent RFC 768/791/1071 parser accepts, same fields, each refusal reached; `build` round-trips, and a checksum that computes to 0 goes out as 0xffff |
 | `ip` | `ip.rs` | IPv4, ICMP echo and port unreachable, ARP, TCP routing: same accept decisions and fields as independent parsers; replies have valid checksums, go back to the sender and quote the right bytes |
 | `reasm` | `ip.rs` | fragment reassembly against a block model; fragmentation tiles |
-| `netd_msg` | `netd_msg.rs` | a frame from an app goes on the wire exactly when it is from our MAC and address |
+| `egress` | `egress.rs` | a frame from an app goes on the wire exactly when it is from our MAC and address |
 | `paths` | `policy.rs` | `normalize` resolves like a plain resolver; idempotent |
 | `policy` | `policy.rs` | the port table (claims, allow-lists, ephemeral ports with wrap-around, a full table, releases), destination allow-lists, budgets from any state, `fd_index`, `first_free`, which tenant sees which path under `/secrets/` (and no two tenants one path) |
 | `tables` | `policy.rs`, `slots.rs`, `threads.rs` | the ownership tables together, against plain models |
