@@ -2438,6 +2438,45 @@ fn new_run(k: usize) {
 /// a core takes `BKL` at the top of its loop only when its bit is set.
 static CHORES: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// `Core::net_home`, for a core that has no lock: set at boot, before the
+/// other cores run.
+static NET_HOME: AtomicUsize = AtomicUsize::new(0);
+
+/// What each process's lifecycle is waiting for, for its own core to read
+/// with no lock when it has nothing to run (`sleep_free`): when its backoff
+/// ends (`u64::MAX`: it is not backing off), and whether it is being
+/// reloaded (`RELOAD_NONE`, `RELOAD_WAITS` for its heap reserve,
+/// `RELOAD_WIPES` for its memory). Written at the end of every section
+/// under `BKL` (`Core::note_chores`), from the records the lock guards; a
+/// process's lifecycle changes only on its own core, or at a LOAD, which
+/// sets `CHORES` for its core.
+static LIFE_AT: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(u64::MAX) }; MAX_PROCS];
+static LIFE_RELOAD: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(RELOAD_NONE) }; MAX_PROCS];
+const RELOAD_NONE: u8 = 0;
+const RELOAD_WAITS: u8 = 1;
+const RELOAD_WIPES: u8 = 2;
+
+/// When the next lifecycle work of this core's processes is due (as
+/// `Core::due_procs`, from what `note_chores` published), and whether one
+/// is being wiped (that work needs `BKL`: `idle`).
+fn life_due(now: u64) -> (u64, bool) {
+    let n = FIXED.get().map_or(0, |f| f.home.len()).min(MAX_PROCS);
+    let mut due = u64::MAX;
+    let mut wiping = false;
+    for k in (0..n).filter(|&k| is_mine(k)) {
+        due = due.min(LIFE_AT.get(k).map_or(u64::MAX, |a| a.load(Ordering::Acquire)));
+        match LIFE_RELOAD.get(k).map_or(RELOAD_NONE, |a| a.load(Ordering::Acquire)) {
+            RELOAD_WIPES => {
+                wiping = true;
+                due = due.min(now);
+            }
+            RELOAD_WAITS => due = due.min(now.saturating_add(NAP_US)),
+            _ => {}
+        }
+    }
+    (due, wiping)
+}
+
 /// The napping cores that core `c`'s progress may give a thread to run: one
 /// with a thread parked until progress (`WANTS`), or with lifecycle work
 /// waiting (`CHORES`, a lambda's connection, say). A core that is busy sees
@@ -3088,6 +3127,16 @@ impl Core {
             let Some(p) = self.procs.get(k) else { continue };
             if p.life.waits() || p.load_pending.is_some() {
                 mask |= 1u64 << (proc_home(k) % arch::MAX_CORES);
+            }
+            let (at, reload) = match p.life.phase() {
+                life::Phase::Backoff(t) => (t, RELOAD_NONE),
+                life::Phase::Reloading(Some(_)) => (u64::MAX, RELOAD_WIPES),
+                life::Phase::Reloading(None) => (u64::MAX, RELOAD_WAITS),
+                _ => (u64::MAX, RELOAD_NONE),
+            };
+            if let (Some(a), Some(r)) = (LIFE_AT.get(k), LIFE_RELOAD.get(k)) {
+                a.store(at, Ordering::Release);
+                r.store(reload, Ordering::Release);
             }
         }
         CHORES.store(mask, Ordering::SeqCst);
@@ -4087,6 +4136,7 @@ extern "C" fn guest_main() -> ! {
     }
     let first_own = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp));
     core.net_home = first_own.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
+    NET_HOME.store(core.net_home, Ordering::Relaxed);
     if ncores > 1 && core.net.is_some() {
         let with = if first_own.is_some() { ", with the first app that runs its own TCP" } else { "" };
         println!("ok    home: the network card on core {}{with}", core.net_home);
@@ -4233,6 +4283,12 @@ fn irq_drain() {
 /// the network move (the calls waiting on it are not being retried); sleep
 /// if it did not (`sleep`).
 fn idle(c: usize) {
+    // Not the card's home, and no memory of its own to wipe: it has nothing
+    // to look at under the lock, so it sleeps without taking it.
+    if c != NET_HOME.load(Ordering::Relaxed) && !life_due(arch::now_us()).1 {
+        sleep_free(c);
+        return;
+    }
     let Some(mut g) = shared() else { return };
     let home = c == g.net_home;
     let busy = match g.net.as_mut() {
@@ -4362,6 +4418,33 @@ fn sleep(mut g: Shared, c: usize) {
         gic_clear(irq);
         g.watcher = None;
     }
+}
+
+/// `sleep` for a core that is not the card's home and has no memory to
+/// wipe: the same decision and the same wake-ups, with no lock. What it
+/// reads is its own (its thread table) or published for it (`life_due`);
+/// progress and lifecycle work made by other cores after this look see the
+/// mark that it naps (`wake_mask`), and are looked at once more after the
+/// mark, so none is missed.
+fn sleep_free(c: usize) {
+    let Some(me) = NAPPING.get(c) else { return };
+    let bit = 1u64 << (c % arch::MAX_CORES);
+    let now = arch::now_us();
+    let seen = PROGRESS.load(Ordering::SeqCst);
+    let chores = CHORES.load(Ordering::SeqCst) & bit;
+    let threads = LOCAL.mine().map_or(now, |mut s| s.next_due(c, now));
+    let until = life_due(now).0.min(threads).min(now.saturating_add(IDLE_US));
+    if until <= now {
+        return;
+    }
+    me.store(true, Ordering::SeqCst);
+    if PROGRESS.load(Ordering::SeqCst) != seen || CHORES.load(Ordering::SeqCst) & bit != chores {
+        me.store(false, Ordering::SeqCst);
+        return;
+    }
+    nap_long(until.saturating_sub(now));
+    me.store(false, Ordering::SeqCst);
+    irq_drain();
 }
 
 /// The thread core `c` would run next would block at once, and nothing
