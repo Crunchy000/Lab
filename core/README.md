@@ -1344,6 +1344,17 @@ that app: the core restarts it and no other container notices
 process per container; an app's own TCP serves about 1.6 times as many
 requests on KVM.
 
+The address is the machine's, set once at boot from the words of the
+first process: `ip=A.B.C.D/N` (and `gw=G`, by default the subnet's first
+address) for a fixed one, `ip=dhcp` to ask the network's DHCP server
+(`guest/dhcp.rs`: DISCOVER, OFFER, REQUEST, ACK, eight tries a second
+apart, and a failure ends the boot), and on QEMU without `ip=` QEMU's
+10.0.2.15/24 via 10.0.2.2. On any other card, no `ip=` means DHCP: that
+is how an AWS instance gets its private address. Every app's TCP reads
+the result through its info call. `web.sh` boots with `ip=dhcp` and checks
+QEMU's server gave 10.0.2.15; `images/graviton-test.sh` does the same on
+aarch64, and `aws/lab-aws ami web` on an instance.
+
 A listener's connections wait in its backlog. When a burst fills it, the
 app's TCP leaves the next connection attempts unanswered instead of
 answering them with a reset, as Linux does when an accept queue is full,

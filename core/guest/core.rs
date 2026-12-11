@@ -126,6 +126,7 @@ mod vdso;
 mod intc;
 mod entropy;
 mod netstack;
+mod dhcp;
 mod percore;
 mod card;
 mod slots_ext;
@@ -1441,6 +1442,39 @@ fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
             0x0600 => "host bridge",
             0x0100..=0x01ff => "storage controller",
             _ => "device",
+        },
+    }
+}
+
+/// The machine's IPv4 address, before the network is used: `ip=A.B.C.D/N`
+/// (and `gw=A.B.C.D`, default the subnet's first address) on process 0's
+/// command line; else, on QEMU, user networking's fixed 10.0.2.15/24 via
+/// 10.0.2.2; else (an AWS instance), or with `ip=dhcp`, from DHCP. No
+/// address on a machine that needs one ends the run.
+fn net_address(d: &mut phy::VirtioNet) {
+    let show = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let ip = cmd_word(0, "ip=");
+    let gw = cmd_word(0, "gw=");
+    match ip.as_deref() {
+        Some(w) if w != "dhcp" => {
+            let Some((a, n)) = dhcp::parse_cidr(w) else { fatal(&format!("ip={w} is not A.B.C.D/N")) };
+            let first = (u32::from_be_bytes(a) & u32::MAX.checked_shl(32u32.saturating_sub(n as u32)).unwrap_or(0)).wrapping_add(1).to_be_bytes();
+            let g = match gw.as_deref() {
+                Some(g) => dhcp::parse_ip(g).unwrap_or_else(|| fatal(&format!("gw={g} is not A.B.C.D"))),
+                None => first,
+            };
+            netstack::set_address(a, n, g);
+            println!("ok    address: {}/{n}, gateway {} (ip=, gw=)", show(a), show(g));
+        }
+        None if hw::on_qemu() => {
+            println!("ok    address: {}/24, gateway {} (QEMU user networking)", show(netstack::QEMU_IP), show(netstack::QEMU_GATEWAY));
+        }
+        _ => match dhcp::lease(d) {
+            Ok(l) => {
+                netstack::set_address(l.ip, l.prefix, l.gw);
+                println!("ok    address: {}/{}, gateway {}, from DHCP (server {})", show(l.ip), l.prefix, show(l.gw), show(l.server));
+            }
+            Err(why) => fatal(&format!("network address: {why}")),
         },
     }
 }
@@ -3948,6 +3982,10 @@ extern "C" fn guest_main() -> ! {
             fatal(&format!("network card init failed: {}", e.describe()))
         }
     };
+    let mut dev = dev;
+    if let Some(d) = dev.as_mut() {
+        net_address(d);
+    }
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
     let regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
     match vol::init(&mut alloc, &vols, &regions) {
@@ -4062,7 +4100,10 @@ extern "C" fn guest_main() -> ! {
     NCORES.store(ncores, Ordering::Relaxed);
     let mut firsts: Vec<(usize, Ctx)> = Vec::new();
     let mut roles: Vec<envelope::Role> = Vec::new();
-    for (k, image) in images.into_iter().enumerate() {
+    // A bounded range, not enumerate(): its counter cannot overflow, so
+    // the panic audit has nothing to prove (enumerate's add is checked).
+    let nimages = images.len();
+    for (k, image) in (0..nimages).zip(images) {
         if !activate(k) {
             fatal("no address space for a process");
         }

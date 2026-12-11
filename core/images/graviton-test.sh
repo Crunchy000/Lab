@@ -11,6 +11,8 @@
 #   * boot limit: the same instance booted again and again: the loader
 #     starts the core BOOT_LIMIT times (3), then powers off at once
 #   * threads, on 4 cores
+#   * web: the tokio + hyper server on a virtio-net card, its address from
+#     DHCP (ip=dhcp, as on an instance), serving the host until GET /quit
 #   * resources: hello on 6 GiB with its NVMe disk behind a PCIe root port,
 #     as on a metal instance: the core reports all 4 cores, the RAM above
 #     4 GiB as process memory, and the disk found behind the port
@@ -99,4 +101,51 @@ hi=$(sed -E 's/.*process memory [0-9]+ MiB \([0-9]+ units, ([0-9]+) MiB of them 
 need "$([[ -n $m && ${hi:-0} -ge 1024 ]]; echo $?)" "resources: the RAM above 4 GiB is process memory: ${m#ok    resources: }" "$l"
 need "$(has 'root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00.0 1b36:0010 NVMe disk controller' "$l")" "resources: the core reaches the NVMe disk behind the root port" "$l"
 [[ $rc == 0 ]]; need $? "resources: exit 0 (got $rc)" "$l"
+
+# web: the server on the network card, from the host through QEMU's user
+# networking (port 8080 forwarded), its address from QEMU's DHCP server.
+# ECAM below 1 GiB, as for the root port (hw::PCI_LIMIT).
+d=$(EXTRA_CMD=ip=dhcp fresh web)
+l="$d/boot.log"
+webport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+timeout 300 qemu-system-aarch64 -M virt,gic-version=3,highmem-ecam=off -cpu neoverse-n1 -m 1G -smp 2 -display none \
+  -nodefaults -no-reboot -serial "file:$l" -semihosting-config enable=on,target=native \
+  -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$d/vars.fd" \
+  -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device "nvme,drive=d0,serial=lab0" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$webport-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+web=0
+python3 - "$webport" <<'PY' || web=$?
+import http.client, sys, time
+port = int(sys.argv[1])
+def get(path, timeout=20):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    c.request("GET", path)
+    r = c.getresponse()
+    return r.status, r.read()
+end = time.time() + 240
+while True:
+    try:
+        st, page = get("/", 5)
+        break
+    except (OSError, http.client.HTTPException):
+        if time.time() > end:
+            raise
+        time.sleep(1)
+assert st == 200 and b"tokio and hyper" in page, (st, page[:200])
+st, big = get("/big")
+assert st == 200 and len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
+try:
+    get("/quit", 10)
+except (OSError, http.client.HTTPException):
+    pass
+PY
+rc=0
+wait $qpid || rc=$?
+tr -d '\r' < "$l" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$l.txt"
+l="$l.txt"
+need "$web" "web: the server answered the host (the page, a 256 KiB download intact), then /quit" "$l"
+need "$(has 'ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP' "$l")" "web: the core took its address from DHCP" "$l"
+need "$(has 'web: quit requested' "$l")" "web: /quit ended the server" "$l"
+[[ $rc == 0 ]]; need $? "web: exit 0 (got $rc)" "$l"
 echo "ok    the Graviton disk image boots through edk2 from NVMe, and no run can go on for ever"

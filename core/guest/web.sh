@@ -27,7 +27,9 @@ elf=linux/web/target/$arch-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
 # The app asks for core 2 (modulo the cores there are): the network card's
 # interrupt follows it there.
-printf 'tcp=own core=2\0' > "$tmp/cmd0"
+# ip=dhcp: the core asks QEMU's DHCP server for its address, as on an AWS
+# instance (where it is the default), and must be given 10.0.2.15.
+printf 'tcp=own core=2 ip=dhcp\0' > "$tmp/cmd0"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
@@ -122,6 +124,8 @@ except (OSError, http.client.HTTPException):
     pass
 PY
 wait $qpid || true
+grep -aq "ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP" "$log" || { echo "FAIL  no address from DHCP"; exit 1; }
+echo "ok    the core took its address from DHCP (10.0.2.15/24 via 10.0.2.2)"
 grep -aq "core: app panicked" "$log" || { echo "FAIL  panic not reported"; exit 1; }
 grep -aq "$fault at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
 grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }

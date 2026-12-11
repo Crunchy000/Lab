@@ -159,7 +159,14 @@ close it), `skip` or `note` (a measurement), and goes to `results.jsonl`.
 core/aws/lab-aws ami                 # the nightly Graviton disk image, written to a volume by the
                                      # client, snapshotted, registered as an arm64 UEFI AMI with ENA
 core/aws/lab-aws boot-native         # c7g.medium; or boot-native c8g.medium, c7g.metal
+core/aws/lab-aws ami web             # the web server image instead: boot-native then talks HTTP to it
 ```
+
+`boot-native` launches at 10.42.1.50 in the first subnet. With `ami web`
+the core takes that address from the VPC's DHCP server and serves HTTP on
+port 8080 over the ENA card; the client fetches `/` 51 times, downloads
+256 KiB from `/big` and checks every byte, then sends `/quit`, which ends
+the run. Its results go to `results/native-TYPE-ID.web`.
 
 The image runs `hello` and powers off (deadline 300 s, at most 3 boots, any
 failure powers off; see [images/README.md](../images/README.md)). The
@@ -218,13 +225,11 @@ Found and closed while building this:
 
 Still open, none blocking the first run:
 
-1. **The core has no address of its own on AWS.** Its IPv4 address
-   (10.0.2.15) and gateway (10.0.2.2) are compiled in, for QEMU's user
-   networking, and there is no DHCP. A core booted natively as an instance
-   cannot talk to the other instances, so `boot-native` checks the boot
-   and the devices, and the cluster runs on Linux on the instances. Needed:
-   the address, mask and gateway from DHCP (or the instance metadata, or the
-   command line), and ARP for the VPC's router.
+1. **The cluster does not run on the core natively yet.** The core takes
+   its address from DHCP (`ip=dhcp`) or the command line (`ip=A.B.C.D/N
+   gw=G`), and `ami web` serves HTTP natively, but sqlrep and objstore
+   still run on Linux on the instances, each node told its peers' private
+   addresses by the driver.
 2. **ENA has not run on an instance.** The driver is tested against a
    model of the card; `boot-native` is its first contact. The low-latency
    queue (LLQ), which AWS recommends on Nitro v4 and later, is still to do.

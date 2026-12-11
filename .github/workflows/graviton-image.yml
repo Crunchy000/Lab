@@ -9,8 +9,12 @@ name: graviton image
 #                           (core/images/graviton.sh), printing what a first
 #                           boot needs on the serial console, ending every
 #                           run within its deadline, and powering off
-#   BOOTAA64.EFI            the loader on its own
-#   SHA256SUMS-graviton     the checksums of both
+#   core-graviton-web.raw.zst  the same disk with the web server in place
+#                           of the test program: it takes its address
+#                           from DHCP and serves HTTP on port 8080 over the
+#                           instance's network card until GET /quit
+#   BOOTAA64.EFI            the loader on its own (the test program's)
+#   SHA256SUMS-graviton     the checksums of all three
 #
 # Every run builds the image and boots it the way an instance does (edk2
 # from an NVMe disk, core/images/graviton-test.sh), and keeps it as a
@@ -79,7 +83,9 @@ jobs:
           images/graviton.sh "${{ inputs.test || 'hello' }}" "$out"
           cd "$out"
           zstd -q -19 -T0 core-graviton.raw -o core-graviton.raw.zst
-          sha256sum core-graviton.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
+          EXTRA_CMD=ip=dhcp "$GITHUB_WORKSPACE/core/images/graviton.sh" web "$RUNNER_TEMP/graviton-web"
+          zstd -q -19 -T0 "$RUNNER_TEMP/graviton-web/core-graviton.raw" -o core-graviton-web.raw.zst
+          sha256sum core-graviton.raw.zst core-graviton-web.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
           {
             echo "### Graviton disk image"
             echo
@@ -101,6 +107,7 @@ jobs:
           name: core-graviton
           path: |
             ${{ runner.temp }}/graviton/core-graviton.raw.zst
+            ${{ runner.temp }}/graviton/core-graviton-web.raw.zst
             ${{ runner.temp }}/graviton/BOOTAA64.EFI
             ${{ runner.temp }}/graviton/SHA256SUMS-graviton
             ${{ runner.temp }}/graviton/test
@@ -123,7 +130,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view nightly > /dev/null 2>&1; then
-            gh release upload nightly core-graviton.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
+            gh release upload nightly core-graviton.raw.zst core-graviton-web.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
             echo "Uploaded to https://github.com/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No nightly release yet (images-nightly.yml makes it): the image is in this run's artifacts" >> "$GITHUB_STEP_SUMMARY"
