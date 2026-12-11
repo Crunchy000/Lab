@@ -12,8 +12,9 @@
 //! SHA-256 matches the header.
 //!
 //! The disk is a virtio-blk device or, where there is none (an AWS Nitro
-//! instance), the first namespace of an NVMe controller (verified
-//! `src/nvme.rs`).
+//! instance), the first namespace of the first NVMe controller whose disk
+//! holds no GPT header (verified `src/nvme.rs`): an instance's boot disk is
+//! partitioned, and is never written; its data volume is the next one.
 //!
 //! Raw regions (`region=<MiB>`): a process may also have a region of the
 //! disk that it reads and writes itself, at any byte offset, through one
@@ -108,27 +109,49 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
     }
     // SAFETY: this bus touches only the block device's registers.
     let mut bus = unsafe { Bus::guest() };
-    let (dev, what) = match Transport::find_blk(&mut bus) {
-        Some(t) => (Disk::Virtio(BlkDev::init(&mut bus, t, alloc).map_err(|_| "virtio-blk init failed")?), "virtio-blk disk"),
-        None => {
-            let r = NvmeRegs::find(&mut bus).ok_or("no virtio-blk device and no NVMe controller")?;
-            let d = NvmeDev::init(&mut bus, r, alloc).map_err(|e| match e {
-                nvme::InitErr::NotReady => "NVMe: the controller did not reset or come up",
-                nvme::InitErr::AdminFailed => "NVMe: an admin command failed",
-                nvme::InitErr::BadNamespace => "NVMe: namespace 1 is missing, or not 512 B to 4 KiB blocks without metadata",
-                nvme::InitErr::OutOfDmaMemory => "NVMe: no DMA memory",
-            })?;
-            // The volumes' 4 KiB requests start on any sector.
-            if d.block_size() != SECTOR as u64 {
-                return Err("NVMe: namespace 1's blocks are not 512 bytes");
-            }
-            (Disk::Nvme(d), "NVMe disk")
-        }
-    };
-    let req = Req {
+    let mut req = Req {
         hdr: alloc.alloc(16, 16).ok_or("no DMA memory")?,
         data: alloc.alloc(CHUNK, 4096).ok_or("no DMA memory")?,
         status: alloc.alloc(1, 1).ok_or("no DMA memory")?,
+    };
+    let (dev, what) = match Transport::find_blk(&mut bus) {
+        Some(t) => (Disk::Virtio(BlkDev::init(&mut bus, t, alloc).map_err(|_| "virtio-blk init failed")?), alloc::string::String::from("virtio-blk disk")),
+        None => {
+            // An AWS instance boots from an NVMe disk too (its root EBS
+            // volume, partitioned: GPT). A disk with a GPT header is never
+            // written; the volumes go on the first NVMe disk without one
+            // (a data volume attached for them).
+            let mut nth = 0usize;
+            loop {
+                let Some(r) = NvmeRegs::find_nth(&mut bus, nth) else {
+                    return Err(if nth == 0 {
+                        "no virtio-blk device and no NVMe controller"
+                    } else {
+                        "every NVMe disk holds a partition table (GPT): none is free for the volumes (attach a data volume)"
+                    });
+                };
+                // (Behind a root port, the device is 00 on the bus behind it.)
+                let at = alloc::format!("{:02x}:{:02x}.0", r.dev.bus, if r.dev.bus == 0 { r.dev.slot } else { 0 });
+                let d = NvmeDev::init(&mut bus, r, alloc).map_err(|e| match e {
+                    nvme::InitErr::NotReady => "NVMe: the controller did not reset or come up",
+                    nvme::InitErr::AdminFailed => "NVMe: an admin command failed",
+                    nvme::InitErr::BadNamespace => "NVMe: namespace 1 is missing, or not 512 B to 4 KiB blocks without metadata",
+                    nvme::InitErr::OutOfDmaMemory => "NVMe: no DMA memory",
+                })?;
+                // The volumes' 4 KiB requests start on any sector.
+                if d.block_size() != SECTOR as u64 {
+                    return Err("NVMe: namespace 1's blocks are not 512 bytes");
+                }
+                let (d, r, gpt) = has_gpt(Disk::Nvme(d), req)?;
+                req = r;
+                if !gpt {
+                    let skipped = if nth == 0 { alloc::string::String::new() } else { alloc::format!(", after {nth} with a partition table") };
+                    break (d, alloc::format!("NVMe disk at {at}{skipped}"));
+                }
+                crate::println!("core: volumes: the NVMe disk at {at} has a partition table (GPT): not written");
+                nth = nth.wrapping_add(1);
+            }
+        }
     };
     let mut sizes = Vec::new();
     let mut slot_of = Vec::new();
@@ -185,6 +208,29 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
             Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n], region_of, slots, rbroken: false })
     };
     Ok(alloc::format!("{what}, {} sectors, {nvols} volume(s), {nregions} raw region(s){flush}", cap))
+}
+
+/// Whether `dev`'s sector 1 begins a GPT header ("EFI PART"): a
+/// partitioned disk, such as the one the machine booted from. The disk and
+/// the request buffers back. `Err` if it cannot be read.
+fn has_gpt(dev: Disk, req: Req) -> Result<(Disk, Req, bool), &'static str> {
+    let mut v = Vol {
+        // SAFETY: as in `init`: only the block device's registers.
+        bus: unsafe { Bus::guest() },
+        dev,
+        req: Some(req),
+        spare: None,
+        layout: Layout::new(&[], 0).ok_or("no layout")?,
+        newest: Vec::new(),
+        slot_of: Vec::new(),
+        down: Vec::new(),
+        region_of: Vec::new(),
+        slots: Vec::new(),
+        rbroken: false,
+    };
+    let first = v.io(Kind::Read, 0, &[]).ok_or("the disk for the volumes could not be read")?;
+    let req = v.req.take().ok_or("the disk for the volumes could not be read")?;
+    Ok((v.dev, req, first.get(512..520) == Some(&b"EFI PART"[..])))
 }
 
 /// Process `k` has a volume for `/data`.

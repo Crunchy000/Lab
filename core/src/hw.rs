@@ -1949,13 +1949,36 @@ impl PciDev {
 
     /// Turn on memory decoding and bus mastering (and INTx off, if
     /// `intx_off`), first putting the BARs in the window if decoding was
-    /// off (nothing has placed them yet: there is no firmware here).
+    /// off (nothing has placed them yet: there is no firmware here), or if
+    /// firmware left a BAR outside the function's part of it (UEFI puts a
+    /// 64-bit BAR in its 64-bit window, out of the core's reach: the NVMe
+    /// disk it read the loader from, under QEMU's edk2).
     pub fn enable(&self, bus: &mut Bus, intx_off: bool) {
         let cmd = bus.r16(self.cfg.wrapping_add(PCI_COMMAND));
-        if cmd & CMD_MEM == 0 {
+        if cmd & CMD_MEM == 0 || !self.bars_in_window(bus) {
             self.assign_bars(bus);
         }
         bus.w16(self.cfg.wrapping_add(PCI_COMMAND), CMD_MEM | CMD_MASTER | if intx_off { CMD_INTX_OFF } else { 0 });
+    }
+
+    /// Every memory BAR that decodes an address (not 0) decodes one in the
+    /// function's part of the window. Read only: nothing is sized.
+    fn bars_in_window(&self, bus: &mut Bus) -> bool {
+        let mut i = 0u64;
+        while i < 6 {
+            let reg = self.cfg.wrapping_add(PCI_BAR0 + 4 * i);
+            let lo = bus.r32(reg);
+            let wide = lo & 1 == 0 && (lo >> 1) & 3 == 2 && i < 5;
+            if lo & 1 == 0 {
+                let hi = if wide { bus.r32(reg.wrapping_add(4)) } else { 0 };
+                let at = (hi as u64) << 32 | (lo & !0xf) as u64;
+                if at != 0 && (at < self.win || at >= self.win_end) {
+                    return false;
+                }
+            }
+            i += if wide { 2 } else { 1 };
+        }
+        true
     }
 
     /// Size each memory BAR and put it in the function's part of the
@@ -2610,7 +2633,7 @@ pub const NVME_QMAX: u16 = 64;
 /// addresses, and each queue's doorbells.
 #[verifier::external_body]
 pub struct NvmeRegs {
-    dev: PciDev,
+    pub dev: PciDev,
     base: u64,
     len: u64,
     dstrd: u32,
@@ -2938,7 +2961,26 @@ impl NvmeRegs {
     }
 
     pub fn find_on(bus: &mut Bus, host: &PciHost) -> Option<NvmeRegs> {
-        let dev = PciDev::find(bus, host, |bus, d| d.cfg_r32(bus, 0x08) >> 8 == NVME_CLASS)?;
+        Self::find_nth_on(bus, host, 0)
+    }
+
+    /// The `nth` (from 0) NVMe controller on bus 0, by device number, as
+    /// `find`: an AWS instance has one per EBS volume, its boot disk first.
+    /// Only the one found is switched on.
+    pub fn find_nth(bus: &mut Bus, nth: usize) -> Option<NvmeRegs> {
+        let host = platform::pci_host()?;
+        Self::find_nth_on(bus, &host, nth)
+    }
+
+    pub fn find_nth_on(bus: &mut Bus, host: &PciHost, nth: usize) -> Option<NvmeRegs> {
+        let mut seen = 0usize;
+        let dev = PciDev::find(bus, host, |bus, d| {
+            if d.cfg_r32(bus, 0x08) >> 8 != NVME_CLASS {
+                return false;
+            }
+            seen = seen.wrapping_add(1);
+            seen > nth
+        })?;
         dev.enable(bus, true);
         // The registers up to the admin queue's doorbells at least.
         let base = dev.region(bus, 0, 0, nvme_reg::DOORBELLS + 8)?;

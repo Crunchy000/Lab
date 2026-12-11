@@ -19,10 +19,12 @@
 #   lab-aws status                     the run's instances, and every lab resource left in the region
 #   lab-aws extend MINUTES             push every instance's self-termination back
 #   lab-aws ami [IMAGE]                an AMI of the core's Graviton disk image (nightly), built in the VPC:
-#                                      hello (default: boots, runs a program, powers off) or web (an HTTP
-#                                      server on the network card, its address from DHCP)
+#                                      hello (default: boots, runs a program, powers off), web (an HTTP
+#                                      server on the network card, its address from DHCP) or disk (a raw
+#                                      region on a data volume, checked across a stop and start, and timed)
 #   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium, at 10.42.1.50) and
-#                                      read its console; with web, the helper talks HTTP to it, then /quit
+#                                      read its console; with web, the helper talks HTTP to it, then /quit;
+#                                      with disk, a data volume is attached and the instance booted twice
 #   lab-aws down [RUN]                 delete everything of a run (the current one by default)
 #   lab-aws sweep                      delete everything any lab run left in the region
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
@@ -544,7 +546,8 @@ cmd_ami() {
   case "$img" in
     hello) file="core-graviton.raw.zst" ;;
     web) file="core-graviton-web.raw.zst" ;;
-    *) die "lab-aws ami [hello|web]" ;;
+    disk) file="core-graviton-disk.raw.zst" ;;
+    *) die "lab-aws ami [hello|web|disk]" ;;
   esac
   local end=$((SECONDS + 600))
   until on client test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
@@ -617,6 +620,60 @@ if m:
 PY
 }
 
+native_serial() { # native_serial ID LOG: stream instance ID's serial console to LOG.serial (and .timed) in the background; its pid in $serial
+  serial=""
+  # The EC2 serial console (when the account allows it), streamed live:
+  # get-console-output is a snapshot that lags, and is gone once the
+  # instance has terminated (the first native boot looked silent after
+  # the loader for that reason alone). It attaches once the instance runs,
+  # so it misses the loader's first lines; the snapshot has those.
+  if [[ $(txt ec2 get-serial-console-access-status --query SerialConsoleAccessEnabled 2>/dev/null) != True ]]; then
+    say "serial console access is off for this account (EC2 > Settings > EC2 Serial Console): the console snapshot only, which can miss the end"
+    return 0
+  fi
+  # Every second, not ec2 wait's 15 s: a core that fails early powers off
+  # within seconds of running, before a slow attach sees anything.
+  local _
+  for _ in $(seq 120); do
+    [[ $(txt ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name' 2>/dev/null) == pending ]] || break
+    sleep 1
+  done
+  if aws --region "$REGION" ec2-instance-connect send-serial-console-ssh-public-key --instance-id "$1" --serial-port 0 \
+       --ssh-public-key "$(ssh-keygen -y -f "$S/key")" > /dev/null; then
+    # The sleep holds ssh's stdin open: its stdout is that pipe, so it
+    # must stay (with stdin at EOF, ssh ends the session and the far end
+    # closes it at once). Its stderr must not hold the caller's pipe open,
+    # or boot-native never returns.
+    ssh -T -i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts.serial" -o ConnectTimeout=10 \
+        -o ServerAliveInterval=15 -o LogLevel=ERROR "$1.port0@serial-console.ec2-instance-connect.$REGION.aws" \
+        < <(exec sleep 1000 2> /dev/null) > >(serial_stamp "$2.serial" "$2.serial.timed") 2>&1 &
+    serial=$!
+    say "serial console: streaming to $2.serial"
+  else
+    say "serial console: could not send the key; the console snapshot only"
+  fi
+}
+
+native_end() { # native_end ID LOG: wait (15 min at most) for the run to end and the instance to be stopped or gone; its state in $st, the console in LOG
+  local end=$((SECONDS + 900))
+  while (( SECONDS < end )); do
+    txt ec2 get-console-output --instance-id "$1" --latest --query Output 2>/dev/null | nonone > "$2.tmp" || true
+    [[ -s $2.tmp ]] && mv "$2.tmp" "$2"
+    st="$(txt ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name')"
+    [[ $st == stopped || $st == terminated || $st == shutting-down ]] && break
+    sleep 10
+  done
+  if [[ -n $serial ]]; then
+    sleep 5
+    kill "$serial" 2>/dev/null || true
+    wait "$serial" 2>/dev/null || true
+    say "serial console: $2.serial ($(wc -l < "$2.serial") lines)"
+    # The live stream has the end the snapshot may lack.
+    [[ -s $2.serial ]] && cat "$2.serial" >> "$2"
+  fi
+  say "console: $2"
+}
+
 cmd_boot_native() {
   load
   [[ -n ${AMI:-} ]] || die "no AMI yet: lab-aws ami"
@@ -625,42 +682,22 @@ cmd_boot_native() {
   local id
   # A fixed address in the first subnet (DHCP gives it to the core), so
   # the helper knows where to find it.
-  local ip=10.42.1.50 t0
+  local ip=10.42.1.50 t0 st="" serial=""
+  # The disk image: a 1 GiB data volume beside the boot disk (the core
+  # never writes a disk with a partition table), and a power-off that stops
+  # the instance rather than ending it, so that it can boot again with the
+  # same volumes.
+  local disk=() halt=terminate
+  if [[ ${IMAGE:-hello} == disk ]]; then
+    disk=(--block-device-mappings 'DeviceName=/dev/sdf,Ebs={VolumeSize=1,VolumeType=gp3,DeleteOnTermination=true}')
+    halt=stop
+  fi
   t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
-         --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
-  say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so terminates"
-  local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st serial=""
-  # The EC2 serial console (when the account allows it), streamed live to
-  # $log.serial: get-console-output is a snapshot that lags, and is gone
-  # once the instance has terminated (the first native boot looked silent
-  # after the loader for that reason alone). It attaches once the instance
-  # runs, so it misses the loader's first lines; the snapshot has those.
-  if [[ $(txt ec2 get-serial-console-access-status --query SerialConsoleAccessEnabled 2>/dev/null) == True ]]; then
-    # Every second, not ec2 wait's 15 s: a core that fails early powers
-    # off within seconds of running, before a slow attach sees anything.
-    local _
-    for _ in $(seq 120); do
-      [[ $(txt ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' 2>/dev/null) == pending ]] || break
-      sleep 1
-    done
-    if aws --region "$REGION" ec2-instance-connect send-serial-console-ssh-public-key --instance-id "$id" --serial-port 0 \
-         --ssh-public-key "$(ssh-keygen -y -f "$S/key")" > /dev/null; then
-      # The sleep holds ssh's stdin open: its stdout is that pipe, so it
-      # must stay (with stdin at EOF, ssh ends the session and the far end
-      # closes it at once). Its stderr must not hold the caller's pipe
-      # open, or boot-native never returns.
-      ssh -T -i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts.serial" -o ConnectTimeout=10 \
-          -o ServerAliveInterval=15 -o LogLevel=ERROR "$id.port0@serial-console.ec2-instance-connect.$REGION.aws" \
-          < <(exec sleep 1000 2> /dev/null) > >(serial_stamp "$log.serial" "$log.serial.timed") 2>&1 &
-      serial=$!
-      say "serial console: streaming to $log.serial"
-    else
-      say "serial console: could not send the key; the console snapshot only"
-    fi
-  else
-    say "serial console access is off for this account (EC2 > Settings > EC2 Serial Console): the console snapshot only, which can miss the end"
-  fi
+         "${disk[@]}" --instance-initiated-shutdown-behavior "$halt" --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
+  say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so ${halt}s"
+  local log="$S/results/native-$t-$id.console"
+  native_serial "$id" "$log"
   local webres=""
   if [[ ${IMAGE:-hello} == web ]]; then
     # The server on the core, from the helper: the page, a 256 KiB download
@@ -721,25 +758,36 @@ PY
 )"
     echo "$webres" >&2
   fi
-  while (( SECONDS < end )); do
-    txt ec2 get-console-output --instance-id "$id" --latest --query Output 2>/dev/null | nonone > "$log.tmp" || true
-    [[ -s $log.tmp ]] && mv "$log.tmp" "$log"
-    st="$(txt ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name')"
-    if grep -aq '=== exit' "$log" 2>/dev/null || [[ $st == terminated || $st == shutting-down ]]; then break; fi
-    sleep 10
-  done
-  [[ $st == terminated || $st == shutting-down ]] || { say "still $st after 15 min: terminating it"; ec2 terminate-instances --instance-ids "$id" > /dev/null; }
-  if [[ -n $serial ]]; then
-    sleep 5
-    kill "$serial" 2>/dev/null || true
-    wait "$serial" 2>/dev/null || true
-    say "serial console: $log.serial ($(wc -l < "$log.serial") lines)"
-    # The live stream has the end the snapshot may lack.
-    [[ -s $log.serial ]] && cat "$log.serial" >> "$log"
-  fi
-  say "console: $log"
+  native_end "$id" "$log"
   [[ -s $log.serial.timed ]] && boot_timeline "$t0" "$log.serial.timed" "$webres" | tee "$S/results/native-$t-$id.timeline" >&2
   grep -aE '^(ok|FAIL)|core:|core-uefi:|=== exit|ena|ENA|nvme' "$log" | tail -40 >&2 || true
+  local fail=""
+  if [[ ${IMAGE:-hello} == disk ]]; then
+    # Boot 2 of the same instance, with the same volumes: run 1's bytes
+    # must be there.
+    local log2="$S/results/native-$t-$id.boot2.console" t1
+    if [[ $st == stopped ]]; then
+      t1="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+      ec2 start-instances --instance-ids "$id" > /dev/null
+      say "boot 2: started $id again, with the same volumes"
+      native_serial "$id" "$log2"
+      native_end "$id" "$log2"
+      [[ -s $log2.serial.timed ]] && boot_timeline "$t1" "$log2.serial.timed" "" | tee "$S/results/native-$t-$id.boot2.timeline" >&2
+      grep -aE '^(ok|FAIL)|core:|disk|=== exit' "$log2" | tail -30 >&2 || true
+    else
+      say "FAIL: after boot 1 the instance is $st, not stopped"
+      fail=1
+    fi
+    [[ $st == terminated || $st == shutting-down ]] || { ec2 terminate-instances --instance-ids "$id" > /dev/null; say "terminated $id (its data volume goes with it)"; }
+    grep -aq 'disk: a blank region; saved run 1' "$log" || { say "FAIL: boot 1 did not start from a blank region and save run 1 (see $log)"; fail=1; }
+    grep -aq 'has a partition table (GPT): not written' "$log" || { say "FAIL: boot 1 did not pass over the boot disk (see $log)"; fail=1; }
+    grep -aq "disk: run 1's 2 MiB came back whole; saved run 2" "$log2" 2>/dev/null || { say "FAIL: boot 2 did not find run 1's bytes (see $log2)"; fail=1; }
+    grep -ah 'ok    volumes:\|disk-bench:\|disk: ' "$log" "$log2" 2>/dev/null | sort -u > "$S/results/native-$t-$id.disk" || true
+    cat "$S/results/native-$t-$id.disk" >&2
+    [[ -z $fail ]] && say "pass: the region on the data volume kept run 1 across a stop and start of $t" || return 1
+    return 0
+  fi
+  [[ $st == terminated || $st == shutting-down ]] || { say "still $st after 15 min: terminating it"; ec2 terminate-instances --instance-ids "$id" > /dev/null; }
   [[ -z $webres ]] || echo "$webres" > "$S/results/native-$t-$id.web"
   if grep -q '^FAIL' <<< "$webres"; then say "FAIL: web (see $S/results/native-$t-$id.web)"; return 1; fi
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }

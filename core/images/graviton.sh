@@ -10,12 +10,18 @@
 #   OUT/stage.img             the programs (images/mkstage.py)
 #   OUT/test                  which test, and the deadline it runs under
 #
-#   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, web, or
-#                                       crash and hang, which must end early
+#   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, web,
+#                                       disk, or crash and hang, which must
+#                                       end early
 #
 # web: the tokio + hyper server (linux/web) on port 8080, running its own
 # TCP over the network card (ENA on an instance), its address from DHCP;
 # GET /quit ends the run. lab-aws boot-native talks to it from the helper.
+#
+# disk: a 64 MiB raw region on the instance's data volume (the second NVMe
+# disk: the boot disk, partitioned, is never written), checked from boot to
+# boot of one instance and timed (hello disk). lab-aws boot-native attaches
+# the volume, lets the instance stop, starts it again, and reads both runs.
 #
 # What a first boot on an instance must show, on its serial console (EC2:
 # the serial console, or get-console-output afterwards), is all built in:
@@ -71,12 +77,19 @@ case "$test" in
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
     tar=(--tar "$work/base.tar")
     ;;
+  disk)
+    (cd linux/hello && cargo build --release -q)
+    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+    cmd="hello disk region=64"
+    tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
+    tar=(--tar "$work/base.tar")
+    ;;
   threads)
     (cd linux/threads && cargo build --release -q)
     prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
     cmd="threads"
     ;;
-  *) echo "graviton.sh: unknown test $test (hello, threads, web, crash, hang)"; exit 1 ;;
+  *) echo "graviton.sh: unknown test $test (hello, threads, web, disk, crash, hang)"; exit 1 ;;
 esac
 cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
 python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"

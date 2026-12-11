@@ -160,6 +160,7 @@ core/aws/lab-aws ami                 # the nightly Graviton disk image, written 
                                      # client, snapshotted, registered as an arm64 UEFI AMI with ENA
 core/aws/lab-aws boot-native         # c7g.medium; or boot-native c8g.medium, c7g.metal
 core/aws/lab-aws ami web             # the web server image instead: boot-native then talks HTTP to it
+core/aws/lab-aws ami disk            # a raw region on a data volume, across a stop and start
 ```
 
 `boot-native` launches at 10.42.1.50 in the first subnet. With `ami web`
@@ -168,6 +169,13 @@ port 8080 over the ENA card; the client fetches `/` 51 times, downloads
 256 KiB from `/big` and checks every byte, measures 16 MiB downloads
 (`/mib/16`) three times one after another and four at once, then sends
 `/quit`, which ends the run. Its results go to `results/native-TYPE-ID.web`.
+With `ami disk`, `boot-native` attaches a 1 GiB gp3 data volume and lets
+the instance stop (not terminate) when the core powers off, then starts it
+again: boot 1 finds a blank 64 MiB raw region on the data volume (the core
+passes over the boot disk, which holds a GPT, and never writes it) and
+leaves a 2 MiB pattern; boot 2 must find it whole. Both runs time the
+volume (sequential write and read, 4 KiB writes each made stable) into
+`results/native-TYPE-ID.disk`; then the instance and its volume go.
 The serial console is kept with the time each line came
 (`.console.serial.timed`), and `.timeline` says when the loader, the
 card, the address and the app came, counted from the launch (first run,

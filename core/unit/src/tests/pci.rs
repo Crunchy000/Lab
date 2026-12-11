@@ -217,6 +217,33 @@ fn finding_a_device_again_does_not_move_its_bars() {
     device::clean();
 }
 
+/// A device firmware left decoding with a BAR outside its part of the
+/// window (UEFI puts a 64-bit BAR in its 64-bit window, out of the core's
+/// reach) has its BARs put back in it; one left inside keeps them.
+#[test]
+fn a_bar_firmware_left_outside_the_window_is_put_back_in_it() {
+    device::fresh();
+    device::plug(2, device::blk(8));
+    device::pci_firmware_placed(2, 0, 0x80_0000_0000);
+    let mut bus = Bus::model();
+    let mut alloc = DmaAlloc::guest_ram();
+    let t = Transport::find_blk(&mut bus).expect("the disk is found");
+    let (s, e) = host().slot_window(2);
+    let (_, bar4, decoding) = device::pci_bars(2);
+    assert!(decoding && (s..e).contains(&bar4), "BAR4 at {bar4:#x}, not in {s:#x}..{e:#x}");
+    let mut d = BlkDev::init(&mut bus, t, &mut alloc).unwrap_or_else(|_| panic!("the disk comes up"));
+    assert!(d.capacity() == 8);
+    device::clean();
+
+    device::fresh();
+    device::plug(2, device::blk(8));
+    let inside = s + 0x10_0000;
+    device::pci_firmware_placed(2, 0, inside);
+    let _t = Transport::find_blk(&mut Bus::model()).expect("the disk is found");
+    assert_eq!(device::pci_bars(2).1, inside, "a BAR firmware left in the window was moved");
+    device::clean();
+}
+
 // ---------------------------------------------------------- interrupts --
 
 /// With `gic-version=3` QEMU's device tree names the same host, an ITS and
