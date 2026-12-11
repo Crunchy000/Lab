@@ -3993,10 +3993,10 @@ extern "C" fn guest_main() -> ! {
         Err(why) if vols.iter().chain(regions.iter()).any(|v| v.is_some()) => fatal(why),
         Err(_) => {}
     }
-    if entropy::init(&mut alloc) {
-        println!("ok    entropy: virtio-rng, getrandom is seeded by the host");
-    } else {
-        println!("core: no virtio-rng device; getrandom is NOT cryptographically secure");
+    match entropy::init(&mut alloc) {
+        entropy::Source::Device => println!("ok    entropy: virtio-rng, getrandom is seeded by the host"),
+        entropy::Source::Cpu(name) => println!("ok    entropy: no virtio-rng; getrandom comes from the CPU's own generator ({name})"),
+        entropy::Source::None => println!("core: no virtio-rng device and no CPU generator; getrandom is NOT cryptographically secure"),
     }
     describe_pci();
     watchdog_init();

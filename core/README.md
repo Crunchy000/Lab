@@ -948,9 +948,14 @@ caller. `getrandom` gives those bytes or none (`guest/entropy.sh`):
   answered within 20 ms the start goes ahead with the seeded generator's
   bytes and the core says so.
 
-With no virtio-rng device at all (`-device virtio-rng-device`), `getrandom`
-is the seeded generator and the core says it is **not cryptographically
-secure**, at boot and when a process first asks.
+With no virtio-rng device (an AWS instance has none), `getrandom` comes
+from the CPU's own generator if it has one: RNDR on Arm (FEAT_RNG,
+Graviton3 and later), RDRAND on x86; each call's bytes are drawn for it,
+and a generator that runs dry for 64 tries makes the call wait like a slow
+device (`guest/entropy.sh` boots QEMU's `-cpu max`, which has RNDR). With
+neither (Graviton2, or QEMU's older CPUs), `getrandom` is the seeded
+generator and the core says it is **not cryptographically secure**, at boot
+and when a process first asks.
 
 The device is shared: where the host limits its rate (`max-bytes=`,
 `period=`), one container that asks for a great deal makes the others wait.

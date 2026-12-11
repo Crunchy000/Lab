@@ -270,6 +270,20 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     (a, b, c, d)
 }
 
+/// The CPU's own random number generator, if it has one (CPUID.1:ECX bit
+/// 30, RDRAND).
+pub fn cpu_rng() -> Option<&'static str> {
+    (cpuid(1, 0).2 & (1 << 30) != 0).then_some("RDRAND")
+}
+
+/// 64 random bits from RDRAND (only once `cpu_rng` said there is one):
+/// `None` if it had none this time (CF clear; the next try may have some).
+pub fn cpu_random() -> Option<u64> {
+    let (v, ok): (u64, u8);
+    unsafe { core::arch::asm!("rdrand {v}", "setc {ok}", v = out(reg) v, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    (ok != 0).then_some(v)
+}
+
 const MSR_GS_BASE: u32 = 0xc000_0101;
 
 /// Point this core's GS base at record `n`: from then on `core_id` and the

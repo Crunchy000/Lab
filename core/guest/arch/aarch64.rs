@@ -447,6 +447,23 @@ pub fn ticks_ns(cnt: u64) -> u64 {
     (cnt as u128 * 1_000_000_000 / timer_hz() as u128) as u64
 }
 
+/// The CPU's own random number generator, if it has one (FEAT_RNG:
+/// ID_AA64ISAR0_EL1.RNDR, bits 63:60, is 1 or more; Graviton3 and later).
+pub fn cpu_rng() -> Option<&'static str> {
+    let isar0: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags)) };
+    (isar0 >> 60 != 0).then_some("RNDR")
+}
+
+/// 64 random bits from RNDR (only once `cpu_rng` said there is one): `None`
+/// if it had none this time (it sets Z then; the next try may have some).
+pub fn cpu_random() -> Option<u64> {
+    let (v, ok): (u64, u64);
+    // RNDR is s3_3_c2_c4_0; NZCV is 0b0000 on success, 0b0100 on failure.
+    unsafe { core::arch::asm!("mrs {v}, s3_3_c2_c4_0", "cset {ok}, ne", v = out(reg) v, ok = out(reg) ok, options(nomem, nostack)) };
+    (ok != 0).then_some(v)
+}
+
 /// Microseconds since boot, from the generic timer's virtual counter.
 pub fn now_us() -> u64 {
     let cnt: u64;

@@ -35,12 +35,14 @@ trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 log="$tmp/serial.log"
 
-# boot SECONDS "<command line>" [the entropy device's properties | none]
+# boot SECONDS "<command line>" [the entropy device's properties | none | cpu]
+# (cpu: no device, on a CPU that has RNDR, as Graviton3 does)
 boot() {
   printf '%s\0' "$2" > "$tmp/cmd0"
-  local rng=(-object rng-random,id=rng0,filename=/dev/urandom -device "virtio-rng-pci,rng=rng0${3:+,$3}")
+  local rng=(-object rng-random,id=rng0,filename=/dev/urandom -device "virtio-rng-pci,rng=rng0${3:+,$3}") cpu=cortex-a57
   if [ "${3:-}" = none ]; then rng=(); fi
-  timeout "$1" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  if [ "${3:-}" = cpu ]; then rng=(); cpu=max; fi
+  timeout "$1" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu "$cpu" -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
@@ -79,8 +81,21 @@ echo "ok    silent device at a restart: the start goes ahead with the seeded gen
 
 boot 60 "hello entropy none" none
 never "entropy-probe: FAILED" "none: the probe failed"
-need "core: no virtio-rng device; getrandom is NOT cryptographically secure" "none: the core did not say at boot that it has no entropy device"
-need "linux: getrandom without virtio-rng is NOT cryptographically secure" "none: the core did not say so when the process asked"
-need "entropy-probe: with no device getrandom gave 64 bytes twice, not the same" "none: getrandom did not answer"
-echo "ok    no device: the seeded generator, and the core says it is not secure"
+if grep -aqF "getrandom comes from the CPU's own generator (RDRAND)" "$log"; then
+  # (As the x86-64 core, guest/x86.sh: QEMU's x86 CPU has RDRAND.)
+  need "entropy-probe: with no device getrandom gave 64 bytes twice, not the same" "none: getrandom did not answer"
+  echo "skip  no device: this x86-64 CPU has RDRAND, so the seeded generator is checked on aarch64 only"
+else
+  need "core: no virtio-rng device and no CPU generator; getrandom is NOT cryptographically secure" "none: the core did not say at boot that it has no entropy device"
+  need "linux: getrandom without virtio-rng is NOT cryptographically secure" "none: the core did not say so when the process asked"
+  need "entropy-probe: with no device getrandom gave 64 bytes twice, not the same" "none: getrandom did not answer"
+  echo "ok    no device: the seeded generator, and the core says it is not secure"
+fi
+
+boot 60 "hello entropy none" cpu
+never "entropy-probe: FAILED" "cpu: the probe failed"
+need "ok    entropy: no virtio-rng; getrandom comes from the CPU's own generator (" "cpu: the core did not take the CPU's generator"
+never "NOT cryptographically secure" "cpu: bytes that are not the generator's were given out"
+need "entropy-probe: with no device getrandom gave 64 bytes twice, not the same" "cpu: getrandom did not answer"
+echo "ok    no device, a CPU with a generator (RNDR; RDRAND as the x86-64 core): getrandom comes from it"
 echo "ok    getrandom gives the entropy device's bytes or says that it does not"

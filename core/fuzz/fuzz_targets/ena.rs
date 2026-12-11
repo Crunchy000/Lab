@@ -34,7 +34,7 @@ fn err_name(e: &InitErr) -> &'static str {
     match e {
         InitErr::NotReady => "NotReady",
         InitErr::OutOfDmaMemory => "OutOfDmaMemory",
-        InitErr::AdminFailed => "AdminFailed",
+        InitErr::AdminFailed { .. } => "AdminFailed",
         InitErr::MtuTooSmall => "MtuTooSmall",
         InitErr::BadDoorbell => "BadDoorbell",
     }
@@ -153,13 +153,16 @@ fuzz_target!(|data: &[u8]| {
     } else if fatal {
         // Seen once the reset is over, when the admin queue is set.
         "NotReady"
-    } else if matches!(admin_lie, EnaLie::Id(x) if x != 0) || fails(8) {
+    } else if matches!(admin_lie, EnaLie::Id(x) if x != 0) || admin_lie == EnaLie::Twice || fails(8) {
+        // (The lie is on the first command, the host information page,
+        // whose own answer the driver does not need: Get Feature after it
+        // meets the lie, a stale completion for Twice.)
         "AdminFailed"
     } else if max_mtu < 1500 {
         "MtuTooSmall"
     } else if !depth.is_power_of_two() || !room(4) {
         "OutOfDmaMemory"
-    } else if admin_lie == EnaLie::Twice || fails(3) || fails(1) {
+    } else if fails(3) || fails(1) {
         "AdminFailed"
     } else if bad_doorbell {
         "BadDoorbell"

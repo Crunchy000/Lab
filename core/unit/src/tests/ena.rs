@@ -417,8 +417,9 @@ fn a_card_that_takes_its_time_over_admin_commands_or_register_reads_is_waited_fo
 
 #[test]
 fn an_admin_completion_naming_another_command_or_posted_twice_is_an_error() {
-    // Get Feature's completion names another id; Get Feature's is posted
-    // twice, so Set Feature (MTU) sees a stale one, and Create CQ after it.
+    // The first command's completion (the host information page's, which
+    // the driver does not need) names another id, so Get Feature's never
+    // comes; or it is posted twice, so Get Feature sees a stale one.
     for lie in [EnaLie::Id(7), EnaLie::Id(0xfff), EnaLie::Twice] {
         match up_with(16, |e| e.admin_lie = lie) {
             Ok(_) => panic!("{lie:?}: the driver came up"),

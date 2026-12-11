@@ -8,10 +8,13 @@
 //! waits by being retried, like any call that would block, so a slow device
 //! costs the caller time and nobody else. (It used to wait up to a second
 //! with the core's lock held and then, for good, hand every process bytes
-//! from a seeded generator.) Only a machine with no virtio-rng device at all
-//! has that generator, and the core says so at boot.
+//! from a seeded generator.) A machine with no virtio-rng device (an AWS
+//! instance) uses the CPU's own generator instead, RNDR on Graviton3 and
+//! later or RDRAND on x86, each call's bytes drawn fresh. Only a machine with
+//! neither has the seeded generator, and the core says so at boot.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch;
 use crate::hw::{Bus, DmaAlloc, DmaBuf, Transport};
@@ -68,10 +71,42 @@ pub struct Rng {
 }
 
 static mut RNG: Option<Rng> = None;
+/// No entropy device, but the CPU has its own generator (RNDR, RDRAND): an
+/// AWS instance has no virtio-rng. Set once, at boot.
+static CPU: AtomicBool = AtomicBool::new(false);
+/// How many times a fill asks the CPU for 64 bits that it did not have, in
+/// all, before it says `NotYet` (each try is a few hundred cycles).
+pub const CPU_TRIES: usize = 64;
 
-/// Bring up the device if QEMU gave us one, and ask it for the first bytes.
-/// True if the machine has an entropy device.
-pub fn init(alloc: &mut DmaAlloc) -> bool {
+/// Where `getrandom`'s bytes come from.
+pub enum Source {
+    /// The host's, through virtio-rng.
+    Device,
+    /// The CPU's own generator, named.
+    Cpu(&'static str),
+    /// None: the seeded generator, which is not cryptographically secure.
+    None,
+}
+
+/// Bring up the device if QEMU gave us one, and ask it for the first bytes;
+/// else use the CPU's generator, if it has one.
+pub fn init(alloc: &mut DmaAlloc) -> Source {
+    CPU.store(false, Ordering::Relaxed);
+    if init_device(alloc) {
+        return Source::Device;
+    }
+    match arch::cpu_rng() {
+        // One draw first: a generator that never gives a number is none.
+        Some(name) if (0..CPU_TRIES).any(|_| arch::cpu_random().is_some()) => {
+            CPU.store(true, Ordering::Relaxed);
+            Source::Cpu(name)
+        }
+        _ => Source::None,
+    }
+}
+
+fn init_device(alloc: &mut DmaAlloc) -> bool {
+    unsafe { *core::ptr::addr_of_mut!(RNG) = None };
     // SAFETY: this bus touches only the rng device's own registers, and
     // everything here runs with the core's lock held (or before the other
     // cores start); no interrupt handler uses any bus.
@@ -83,6 +118,32 @@ pub fn init(alloc: &mut DmaAlloc) -> bool {
     r.ask();
     unsafe { *core::ptr::addr_of_mut!(RNG) = Some(r) };
     true
+}
+
+/// Fill `out` from the CPU's generator: all of it, or `NotYet` with `out`
+/// as it was if the generator ran dry for `CPU_TRIES` tries.
+fn fill_cpu(out: &mut [u8]) -> Fill {
+    let mut got: Vec<u8> = Vec::with_capacity(out.len().saturating_add(8));
+    let mut misses = 0usize;
+    while got.len() < out.len() {
+        match arch::cpu_random() {
+            Some(v) => got.extend_from_slice(&v.to_le_bytes()),
+            None => {
+                misses = misses.saturating_add(1);
+                if misses >= CPU_TRIES {
+                    return Fill::NotYet;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+    for (d, s) in out.iter_mut().zip(got.iter_mut()) {
+        *d = *s;
+    }
+    for s in got.iter_mut() {
+        *s = 0;
+    }
+    Fill::Done
 }
 
 impl Rng {
@@ -165,10 +226,12 @@ pub fn retry_us() -> Option<u64> {
 /// slow costs the machine one short wait for each answer it does give, not
 /// one for each call made (or retried) while it is silent.
 pub fn fill(out: &mut [u8], wait_us: u64) -> Fill {
-    let Some(r) = (unsafe { (*core::ptr::addr_of_mut!(RNG)).as_mut() }) else { return Fill::NoDevice };
     if out.len() > MAX_FILL {
         return Fill::Failed;
     }
+    let Some(r) = (unsafe { (*core::ptr::addr_of_mut!(RNG)).as_mut() }) else {
+        return if CPU.load(Ordering::Relaxed) { fill_cpu(out) } else { Fill::NoDevice };
+    };
     let start = arch::now_us();
     loop {
         if r.have >= out.len() {

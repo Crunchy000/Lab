@@ -24,14 +24,17 @@
 //! last in, first out today); whether the bytes a device gave before it
 //! broke its queue are still handed out (they are today); how soon a caller
 //! is told to try again (only that it is told while the request is fresh,
-//! and not once it is old); what a machine without the device gives (`init`
-//! says false, and the core says so at boot; `fill` then answers `NoDevice`,
-//! which a test cannot reach here once another test has brought a device up,
-//! because the source is one static, as in the core).
+//! and not once it is old).
+//!
+//! Also here, a machine with no device: with no CPU generator `fill` answers
+//! `NoDevice` (and the core says so at boot); with one (RNDR, RDRAND; `arch.rs`
+//! models it) `fill` gives the generator's numbers, drawn for that call; one
+//! that runs dry for a while makes a call `NotYet`, with nothing written; one
+//! that never gives a number is no source; a device comes before the CPU.
 
 use crate::arch;
 use crate::device::{self, When};
-use crate::entropy::{self, Fill, CALL_WAIT_US, MAX_FILL, START_WAIT_US};
+use crate::entropy::{self, Fill, Source, CALL_WAIT_US, CPU_TRIES, MAX_FILL, START_WAIT_US};
 use crate::hw::DmaAlloc;
 use crate::support::{cases, Rng};
 use std::sync::{Mutex, MutexGuard};
@@ -56,9 +59,18 @@ fn source(when: When, most: Option<u32>) -> bool {
     d.when = when;
     d.rng().most = most;
     device::plug(SLOT, d);
-    let up = entropy::init(&mut DmaAlloc::guest_ram());
+    let up = matches!(entropy::init(&mut DmaAlloc::guest_ram()), Source::Device);
     device::clean();
     up
+}
+
+/// What `init` found, as a word.
+fn found(s: Source) -> &'static str {
+    match s {
+        Source::Device => "Device",
+        Source::Cpu(_) => "Cpu",
+        Source::None => "None",
+    }
 }
 
 /// Every byte the device has given, in order.
@@ -151,19 +163,19 @@ fn a_source_comes_up_on_an_entropy_device_and_only_on_one() {
 
     device::fresh();
     device::plug(SLOT, device::blk(8));
-    assert!(!entropy::init(&mut DmaAlloc::guest_ram()), "a disk is no entropy device");
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "None", "a disk is no entropy device");
     device::fresh();
     let mut d = device::rng();
     d.refuse_features = true;
     device::plug(SLOT, d);
-    assert!(!entropy::init(&mut DmaAlloc::guest_ram()), "the device turns its features down");
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "None", "the device turns its features down");
     for leave in [0, 64] {
         device::fresh();
         device::plug(SLOT, device::rng());
         let mut alloc = DmaAlloc::guest_ram();
         let window = (device::DMA.end - device::DMA.start) as u32;
         let _all_but = alloc.alloc(window - leave, 1).unwrap();
-        assert!(!entropy::init(&mut alloc), "{leave} bytes of DMA memory left");
+        assert_eq!(found(entropy::init(&mut alloc)), "None", "{leave} bytes of DMA memory left");
     }
 }
 
@@ -353,4 +365,85 @@ fn every_byte_given_is_the_devices_and_goes_to_one_caller() {
         assert_eq!(counts(&handed), counts(&given()), "every byte the device gave, once");
         device::clean();
     });
+}
+
+/// The bytes of the CPU generator's numbers `from..`, in order.
+fn cpu_bytes(from: u64, n: usize) -> Vec<u8> {
+    (from..).flat_map(|k| arch::cpu_number(k).to_le_bytes()).take(n).collect()
+}
+
+/// A machine with no entropy device and no CPU generator: `fill` says so,
+/// and writes nothing.
+#[test]
+fn with_neither_a_device_nor_a_cpu_generator_there_is_no_source() {
+    let _t = turn();
+    device::fresh();
+    arch::reset();
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "None");
+    assert_eq!(fill(16, CALL_WAIT_US).0, "NoDevice");
+}
+
+/// No device, but the CPU has a generator (an AWS instance): every call's
+/// bytes are numbers the generator gave for that call, in order, none
+/// given twice; a short call uses a whole number and leaves its other
+/// bytes to no one.
+#[test]
+fn with_no_device_the_cpus_generator_gives_the_bytes() {
+    let _t = turn();
+    device::fresh();
+    arch::reset();
+    arch::cpu_rng_on(true);
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "Cpu");
+    let first = arch::cpu_draws();
+    assert_eq!(first, 1, "init draws once, to see that the generator gives");
+    let (f, a) = fill(MAX_FILL, CALL_WAIT_US);
+    assert_eq!((f, a), ("Done", cpu_bytes(first, MAX_FILL)));
+    let after = arch::cpu_draws();
+    assert_eq!(after - first, (MAX_FILL / 8) as u64);
+    let (f, b) = fill(3, CALL_WAIT_US);
+    assert_eq!((f, b), ("Done", cpu_bytes(after, 3)));
+    let (f, c) = fill(9, CALL_WAIT_US);
+    assert_eq!((f, c), ("Done", cpu_bytes(after + 1, 9)), "the rest of a number a call did not use goes to no one");
+    assert_eq!(arch::cpu_draws(), after + 3);
+    assert_eq!(fill(MAX_FILL + 1, CALL_WAIT_US).0, "Failed", "more than MAX_FILL is refused whole");
+    assert_eq!(fill(0, CALL_WAIT_US).0, "Done");
+}
+
+/// A generator that runs dry: a few misses cost nothing, but `CPU_TRIES` of
+/// them in a call make it `NotYet`, with nothing written; the next call,
+/// once it gives again, is `Done`. One that never gives is no source.
+#[test]
+fn a_cpu_generator_that_runs_dry_makes_a_call_wait_and_one_that_never_gives_is_none() {
+    let _t = turn();
+    device::fresh();
+    arch::reset();
+    arch::cpu_rng_on(true);
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "Cpu");
+    arch::cpu_rng_dry(CPU_TRIES as u64 - 1);
+    assert_eq!(fill(64, CALL_WAIT_US).0, "Done", "fewer misses than CPU_TRIES");
+    arch::cpu_rng_dry(CPU_TRIES as u64);
+    assert_eq!(fill(64, CALL_WAIT_US).0, "NotYet", "CPU_TRIES misses");
+    assert_eq!(fill(64, CALL_WAIT_US).0, "Done", "and then it gives again");
+
+    arch::cpu_rng_on(true);
+    arch::cpu_rng_dry(u64::MAX);
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "None", "a generator that never gives a number");
+    assert_eq!(fill(16, CALL_WAIT_US).0, "NoDevice");
+}
+
+/// With both, the device is the source, and the CPU's generator is not
+/// drawn from.
+#[test]
+fn a_device_comes_before_the_cpus_generator() {
+    let _t = turn();
+    arch::reset();
+    arch::cpu_rng_on(true);
+    device::fresh();
+    device::plug(SLOT, device::rng());
+    assert_eq!(found(entropy::init(&mut DmaAlloc::guest_ram())), "Device");
+    let (f, out) = fill(64, CALL_WAIT_US);
+    assert_eq!(f, "Done");
+    from_the_device(&out);
+    device::clean();
+    assert_eq!(arch::cpu_draws(), 0);
 }

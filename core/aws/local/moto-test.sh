@@ -35,7 +35,7 @@ azs="$(aws ec2 describe-instances "${f[@]}" --query 'Reservations[].Instances[].
 for id in $(aws ec2 describe-instances "${f[@]}" --query 'Reservations[].Instances[].InstanceId' --output text); do
   b="$(aws ec2 describe-instance-attribute --instance-id "$id" --attribute instanceInitiatedShutdownBehavior --query 'InstanceInitiatedShutdownBehavior.Value' --output text)"
   [[ $b == terminate ]] || fail "$id: shutdown behaviour $b, not terminate"
-  aws ec2 describe-instance-attribute --instance-id "$id" --attribute userData --query UserData.Value --output text | base64 -d | grep -q '^shutdown -h +240' \
+  aws ec2 describe-instance-attribute --instance-id "$id" --attribute userData --query UserData.Value --output text | base64 -d | grep -q '^shutdown -h +60' \
     || fail "$id: no self-termination in its user data"
 done
 [[ $(count describe-vpcs "${f[@]}" --query 'Vpcs[].VpcId') == 1 ]] || fail "no VPC of the run's own"
