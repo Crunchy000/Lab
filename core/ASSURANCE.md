@@ -1047,5 +1047,9 @@ which modules have tests so far and the rules the tests are written by.
   every process then got a seeded generator's bytes.) Two cases are not the
   device's bytes, and the core says so each time: a process's `AT_RANDOM`
   bytes when the device has not answered within 20 ms of its start, and
-  everything on a machine without a virtio-rng device. A caller that passes
+  everything on a machine with neither a virtio-rng device nor a CPU
+  generator. Without the device (an AWS instance), the CPU's generator is
+  trusted instead: RNDR (Graviton3 and later) or RDRAND, numbers drawn for
+  each call and given to it alone (`unit/src/tests/entropy.rs`, against a
+  model generator that can run dry or never give). A caller that passes
   `GRND_INSECURE` asks for no more than the seeded generator.

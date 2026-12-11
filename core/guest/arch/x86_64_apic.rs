@@ -62,7 +62,8 @@ fn end_of_interrupt() {
 }
 
 /// Take the next interrupt: one of the core's two timers, a vector, or
-/// `NOTHING`.
+/// `NOTHING`. Never inlined, as `eoi`.
+#[inline(never)]
 pub fn ack() -> u32 {
     match arch::take_vector(end_of_interrupt) {
         Some(v) if v as u32 != SPURIOUS_VECTOR => {
@@ -86,7 +87,9 @@ pub fn spurious(intid: usize) -> bool {
 
 /// The core is done with the interrupt `ack` returned. The timers were
 /// finished when they were taken (`arch::take_vector`); a vector is
-/// finished here.
+/// finished here. Never inlined: `tests/mmu_asm_proof_x86.py` counts its
+/// MSR write here, in one place, not in each caller.
+#[inline(never)]
 pub fn eoi(iar: u32) {
     if iar < 256 {
         end_of_interrupt();
@@ -131,7 +134,9 @@ pub fn clear(irq: usize) {
     }
 }
 
-/// Send interrupt `sgi` (a vector) to the cores in `cores`.
+/// Send interrupt `sgi` (a vector) to the cores in `cores`. Never inlined,
+/// as `eoi`: the MSR writes are counted here.
+#[inline(never)]
 pub fn sgi(cores: u64, sgi: usize) {
     arch::send_ipi(cores, sgi as u32);
 }
