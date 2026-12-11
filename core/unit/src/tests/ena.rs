@@ -245,6 +245,21 @@ fn a_length_that_does_not_fit_or_a_split_frame_gives_the_buffer_back_and_no_fram
     }
 }
 
+/// AWS Graviton's ENA firmware refuses Create CQ (status 6, "unknown
+/// error") until it has a host information page; the model's does too, by
+/// default. The driver gives one first, as Linux and iPXE do: the card
+/// comes up, with the page in the DMA window and filled in (the model
+/// checks its OS type, driver version 2 and spec 2.0).
+#[test]
+fn the_card_gets_its_host_information_page_before_its_queues() {
+    let _ = up(16);
+    let page = device::with_ena(|e| e.host_info).expect("the host information page was given");
+    assert_eq!(page % 4096, 0);
+    let f = device::faults();
+    assert!(f.is_empty(), "{f:?}");
+    device::clean();
+}
+
 #[test]
 fn each_way_a_card_can_turn_initialisation_down_is_an_error() {
     let cases: Vec<(&str, fn(&mut device::Ena), fn(&InitErr) -> bool)> = vec![

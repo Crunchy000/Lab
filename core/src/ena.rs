@@ -465,6 +465,14 @@ impl EnaDev {
         }
         let mut admin: Queue<()> = Queue::new(amem);
 
+        // The host information page, before anything else (as Linux and
+        // iPXE): firmware may refuse to create queues without it. A card
+        // that does not take it is not refused for that.
+        let host = regs.get_host_info();
+        if host < ENA_ADDR_LIMIT {
+            let _ = admin_run(bus, &mut admin, EnaSqe::SetHostInfo { addr: host });
+        }
+
         // Device attributes (ENA `ena_admin_device_attr_feature_desc`):
         // the supported features (dword 4), the MAC address (dwords 8, 9)
         // and the largest MTU (dword 10).

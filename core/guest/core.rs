@@ -1435,6 +1435,7 @@ fn pci_what(vendor: u16, device: u16, class: u32) -> &'static str {
         (0x1d0f, 0xec20 | 0xec21 | 0x0ec2) => "AWS ENA network card",
         _ => match class >> 8 {
             0x0108 => "NVMe disk controller",
+            0x0700 => "serial port (16550)",
             0x0200 => "Ethernet controller",
             0x0604 => "PCI bridge",
             0x0600 => "host bridge",

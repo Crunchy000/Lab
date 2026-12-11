@@ -523,6 +523,15 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
     };
     u.print(if n > 0 { "core-uefi: ACPI tables copied to 0x4000_0000" } else { "core-uefi: no ACPI tables" });
     let blob = unsafe { core::slice::from_raw_parts_mut(BLOB_AT as *mut u8, BLOB_MAX) };
+    // On an AWS instance (tables made by "AMAZON"), wait before the rest:
+    // the EC2 serial console attaches only once the instance runs, a few
+    // seconds in, and a run that fails early is over before then, its
+    // output lost (EC2's console snapshot lags, and is gone once the
+    // instance terminates).
+    if blob.get(16 + 10..16 + 16) == Some(&b"AMAZON"[..]) {
+        u.print("core-uefi: on AWS: waiting 15 s, so the serial console can attach before the tables and the core");
+        (u.boot().stall)(15_000_000);
+    }
     print_tables(&u, blob);
     dump_tables(&u, blob);
     let uart = spcr(blob);
