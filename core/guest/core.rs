@@ -4588,7 +4588,19 @@ fn run(c: usize) -> ! {
         }
         if let user::Trap::Fault(f) = &trap {
             drop(s);
-            let why = user::describe(f, ctx(i).pc());
+            let mut why = user::describe(f, ctx(i).pc());
+            // The log of a fault says what the core knew of it: the
+            // registers, and what its page map and the table the processor
+            // walks held for the page at that moment.
+            let more = user::detail(f, ctx(i));
+            if !more.is_empty() {
+                why = format!("{why} [{more}]");
+            }
+            if let Some(a) = user::fault_addr(f) {
+                let off = a.wrapping_sub(mmu::APP_START) / 4096;
+                let walked = l3_addr(active()).filter(|_| a >= mmu::APP_START && off < cur_pm().n_pages()).map(|t| unsafe { core::ptr::read_volatile((t as *const u64).add(off as usize)) });
+                why = format!("{why} [page map: {}, descriptor {}]", page_perm(a), walked.map_or(String::from("none"), |d| format!("{d:#x}")));
+            }
             if let Some(mut g) = shared() {
                 g.fail(i, c, End::Restart(why));
             }

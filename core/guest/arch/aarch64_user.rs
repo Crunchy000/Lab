@@ -146,6 +146,15 @@ pub unsafe fn enter(ctx: &mut Ctx) -> Trap {
 }
 
 /// What fault `f` was, for the log; `pc` is where the thread was.
+pub fn fault_addr(_: &Fault) -> Option<u64> {
+    None
+}
+
+/// Nothing more to say of a fault here (the log has its class and address).
+pub fn detail(_: &Fault, _: &Ctx) -> String {
+    String::new()
+}
+
 pub fn describe(f: &Fault, pc: u64) -> String {
     let far: u64;
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far) };
