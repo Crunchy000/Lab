@@ -2178,6 +2178,34 @@ pub fn entropy_locked(_: Held, buf: &mut [u8], wait_us: u64) -> entropy::Fill {
     entropy::fill(buf, wait_us)
 }
 
+/// Thread `i` is off core `c` for good: in this core's own thread table, no
+/// lock. `Some(k)` if it was container `k`'s last thread, which is then to
+/// be finished (`Core::finish_quiet`, under `BKL`); `None` if others are
+/// left, or the table says `i` is not on `c`.
+fn reap_local(i: usize, c: usize) -> Option<usize> {
+    let mut s = LOCAL.mine()?;
+    let k = s.owner(i)?;
+    if !s.threads.exit(i, c) {
+        return None;
+    }
+    s.threads.quiet(k as u8).then_some(k)
+}
+
+/// Thread `i` of container `k` exits on core `c` (its own call):
+/// CLONE_CHILD_CLEARTID zeroes its tid word and wakes a joiner. All in this
+/// core's own state, so a thread that is not its container's last takes no
+/// lock (a lambda's thread for each connection ends this way); `Some(k)` if
+/// it was the last, to be finished under `BKL`.
+fn exit_thread(i: usize, c: usize, k: usize) -> Option<usize> {
+    let ct = LOCAL.mine().and_then(|s| s.tinfo.get(i).map(|t| t.clear_tid)).unwrap_or(0);
+    if ct != 0 && ct % 4 == 0 && write_u32(ct, 0) {
+        if let Some(mut s) = LOCAL.mine() {
+            s.threads.wake(k as u8, ct, 1);
+        }
+    }
+    reap_local(i, c)
+}
+
 fn shared() -> Option<Shared> {
     if !LOCKSTATS.load(Ordering::Relaxed) {
         return BKL.lock().map(|g| Shared(g, 0));
@@ -2793,18 +2821,16 @@ impl Core {
     /// only now may its memory be wiped or handed back. (If the table says
     /// `i` is not on `c`, which the callers rule out, nothing happens.)
     fn reap(&mut self, i: usize, c: usize, code: u64) {
-        let (k, quiet) = {
-            let Some(mut s) = LOCAL.mine() else { return };
-            let Some(k) = s.owner(i) else { return };
-            if !s.threads.exit(i, c) {
-                return;
-            }
-            (k, s.threads.quiet(k as u8))
-        };
-        if quiet {
-            let end = self.procs.get_mut(k).and_then(|p| p.ending.take()).unwrap_or(End::Exit(code));
-            self.finish(k, end);
+        if let Some(k) = reap_local(i, c) {
+            self.finish_quiet(k, code);
         }
+    }
+
+    /// Container `k`'s last thread is off its core: it ends as it was told
+    /// to (`ending`), or by exiting with `code`.
+    fn finish_quiet(&mut self, k: usize, code: u64) {
+        let end = self.procs.get_mut(k).and_then(|p| p.ending.take()).unwrap_or(End::Exit(code));
+        self.finish(k, end);
     }
 
     /// Thread `i` on core `c` takes its whole container down (fault,
@@ -2813,18 +2839,6 @@ impl Core {
         let Some(k) = LOCAL.mine().and_then(|s| s.owner(i)) else { return };
         self.end_proc(k, end);
         self.reap(i, c, 0);
-    }
-
-    /// Thread `i` of container `k` exits on core `c` (its own call):
-    /// CLONE_CHILD_CLEARTID zeroes its tid word and wakes a joiner.
-    fn exit_thread(&mut self, i: usize, c: usize, k: usize, code: u64) {
-        let ct = LOCAL.mine().and_then(|s| s.tinfo.get(i).map(|t| t.clear_tid)).unwrap_or(0);
-        if ct != 0 && ct % 4 == 0 && write_u32(ct, 0) {
-            if let Some(mut s) = LOCAL.mine() {
-                s.threads.wake(k as u8, ct, 1);
-            }
-        }
-        self.reap(i, c, code);
     }
 
     /// Container `k` has no thread left anywhere.
@@ -4777,7 +4791,11 @@ fn run(c: usize) -> ! {
             (u64::MAX, u64::MAX)
         };
         match next {
-            TNext::ExitThread(code) => big.take().exit_thread(i, c, k, code),
+            TNext::ExitThread(code) => {
+                if let Some(k) = exit_thread(i, c, k) {
+                    big.take().finish_quiet(k, code);
+                }
+            }
             TNext::ExitGroup(code) => big.take().fail(i, c, End::Exit(code)),
             _ => {}
         }
