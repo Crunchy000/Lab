@@ -1,0 +1,22 @@
+[package]
+name = "objstore"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "S3-compatible object storage for an app on the core: immutable chunks in append-only extents on a raw disk region (/dev/region)"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+libc = "0.2"
+sha2 = { version = "0.10", default-features = false }
+md-5 = { version = "0.10", default-features = false }
+
+# TCP inside the app when the core starts it with tcp=own (on Linux the
+# calls pass through unchanged).
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+apptcp = { path = "../apptcp" }
