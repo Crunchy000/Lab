@@ -15,11 +15,21 @@ need() { # pattern, what
 never() { # pattern, what
   if grep -aqE "$1" "$log"; then echo "FAIL  $2: $(grep -aE "$1" "$log" | head -1)"; fail=1; else ok "$2"; fi
 }
-# On whatever GIC and number of vCPUs the VM was given.
+# On whatever interrupt controller (a GIC on arm64, the local APIC on
+# x86-64) and number of vCPUs the VM was given.
 need '^ok    MMU on' "the MMU is on with the core's verified tables"
-need '^ok    interrupts: GICv' "the GIC is up"
-need '^ok    smp: [0-9]+ core\(s\)' "PSCI CPU_ON started the vCPUs"
-never '^FAIL ' "no FAIL line"
+need '^ok    interrupts: (GICv|local APIC)' "the interrupt controller is up"
+need '^ok    smp: [0-9]+ core\(s\)' "the other vCPUs were started"
+# The threads test asks for a 16th thread on purpose, to see it refused.
+# The core reports a refused clone on a FAIL line (it is a fault anywhere
+# else), so that one line is expected there, and only there.
+if [[ $test == threads ]]; then
+  need '^FAIL  core: process 0 has no free thread slot for clone \(EAGAIN\)' "the core reported the 16th thread it refused"
+  other="$(grep -aE '^FAIL ' "$log" | grep -avE 'has no free thread slot for clone \(EAGAIN\)' | head -1)"
+  if [[ -n $other ]]; then echo "FAIL  no other FAIL line: $other"; fail=1; else ok "no other FAIL line"; fi
+else
+  never '^FAIL ' "no FAIL line"
+fi
 case "$test" in
   threads)
     for c in spawn/join atomics mutex condvar barrier sleep timeout slots; do need "^$c: ok" "threads: $c"; done
@@ -38,7 +48,7 @@ case "$test" in
   shootdown)
     need '^shootdown: reader on core' "reader and unmapper started"
     never 'shootdown: FAIL' "the reader stopped at once"
-    need 'data abort at' "the reader faulted on the unmapped page"
+    need '(data abort|page fault) at' "the reader faulted on the unmapped page"
     need 'no restarts left \(restarts=0' "the fault ended the run (restarts=0)"
     ;;
   resources)

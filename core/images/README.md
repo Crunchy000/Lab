@@ -10,7 +10,8 @@ publishes again as soon as it is merged.
 | File | What it is |
 |---|---|
 | `core-kvm-arm64.tar.gz` | The core as a **VM under KVM or QEMU**, on a Pi 5 running Linux or any other arm64 host. Has the core for a direct kernel boot, the test programs, and `run.sh`, which runs and checks them. Also has the EFI loader in `uefi/` for a **UEFI (edk2) boot**, as on Graviton. |
-| `SHA256SUMS` | Its checksum. The bundle also has its own `SHA256SUMS` for every file in it, and a `COMMIT` file that says which commit it was built from. |
+| `core-kvm-x86_64.tar.gz` | The same for an **x86-64 host** (any Intel or AMD Linux box with `/dev/kvm`): the x86-64 core for a direct kernel boot, the same four test programs built for x86-64, and the same `run.sh`. No UEFI loader yet. |
+| `SHA256SUMS` | Their checksums. Each bundle also has its own `SHA256SUMS` for every file in it, and a `COMMIT` file that says which commit it was built from. |
 
 Every build, pull requests included, also keeps the same files for 14 days
 as the `images-<commit>` artifact of its workflow run.
@@ -21,7 +22,7 @@ as the `images-<commit>` artifact of its workflow run.
 mkdir lab-nightly && cd lab-nightly
 base=https://github.com/Crunchy000/Lab/releases/download/nightly
 curl -fLO $base/SHA256SUMS
-curl -fLO $base/core-kvm-arm64.tar.gz
+curl -fLO $base/core-kvm-arm64.tar.gz     # or core-kvm-x86_64.tar.gz
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
@@ -78,6 +79,48 @@ Each test prints its checks and one line such as
 The logs and a `summary` go in `results/`, and the exit status is 0 only
 when every test passed. Under emulation `run.sh` says `tcg` where it would
 say `kvm`. Check that before reading anything into the timings.
+
+### On an x86-64 host
+
+The x86-64 bundle runs the same way, with the x86-64 core (a KVM guest on
+QEMU's `-M q35`, entered through its PVH note):
+
+```sh
+sudo apt install -y qemu-system-x86
+ls -l /dev/kvm && sudo usermod -aG kvm "$USER"         # then log out and back in
+tar -xzf core-kvm-x86_64.tar.gz && cd core-kvm-x86_64
+sha256sum -c --quiet SHA256SUMS
+./run.sh all                 # threads, hello, shootdown and resources
+KVM_ACCEL=tcg ./run.sh all   # force emulation
+```
+
+What differs from the arm64 bundle:
+
+* `run.sh` uses KVM when the host is x86-64 and `/dev/kvm` is usable
+  (`-cpu host`), and QEMU's emulation otherwise (`-cpu max`). Its first line
+  says which.
+* There is no `--uefi` yet, and `GIC=` means nothing: the interrupt
+  controller is the local APIC (x2APIC with the TSC-deadline timer under
+  KVM), and the network card and the disk interrupt through MSI-X.
+* The core leaves through QEMU's exit device, not PSCI, so `run.sh` writes
+  the `=== exit N` line from the status QEMU ended with.
+* A PC's RAM starts at 0 and the core is linked at 1 GiB, as on arm64, so
+  the wrapper gives the VM 1040 MiB more than `VM_MEM` says, which the core
+  leaves alone.
+* In `shootdown` the reader and the unmapper are on the same core: an
+  x86-64 process's threads all run on its one core, and nothing needs to
+  reach another core's TLB.
+
+By hand, for the threads test:
+
+```sh
+qemu-system-x86_64 -M q35 -accel kvm -cpu host -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  -m 1296M -smp 4 -display none -nodefaults -no-reboot -serial stdio \
+  -kernel core -device loader,file=stage/threads.img,addr=0x46000000,force-raw=on
+```
+
+QEMU then ends with status `((N + 16) << 1) | 1` for the core's exit code
+`N` (33 for 0).
 
 ### By hand
 

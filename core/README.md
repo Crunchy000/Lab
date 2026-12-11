@@ -269,7 +269,7 @@ python3 tests/mutants.py "$(tools/get-verus.sh)"
 
 Ready-built images, from `main` every night: the
 [`nightly` release](https://github.com/Crunchy000/Lab/releases/tag/nightly) has
-the core for KVM/QEMU on any arm64 host, with
+the core for KVM/QEMU on any arm64 host and on any x86-64 host, with
 checksums and deploy steps ([`images/README.md`](images/README.md)).
 
 | Guest | Machine | Transport | Console / exit | Barriers |
