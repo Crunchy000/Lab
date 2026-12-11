@@ -30,9 +30,6 @@ const TX_BUFS: usize = NET_QSIZE as usize;
 const TX_WAIT_US: u64 = 2_000;
 /// Entries in each of an ENA's rings, and the receive buffers kept posted.
 const ENA_RING: u16 = 256;
-/// Frames queued to send before the device is told even mid-batch, so it
-/// can start on a long batch while the rest are copied in.
-const TX_KICK_EVERY: u16 = 32;
 const ENA_RX_BUFS: usize = 128;
 
 #[derive(Default, Clone, Copy)]
@@ -60,13 +57,6 @@ pub struct VirtioNet {
     tx_free: Vec<DmaBuf>,
     pub stats: Stats,
     broken: bool,
-    /// In a batch (`batch`): receive buffers posted, and frames queued to
-    /// send, are told to the device once, at `flush`, not once a frame (each
-    /// notification is a VM exit under KVM; at 64 connections the per-frame
-    /// ones were two thirds of the core's time). Outside one, at once.
-    batching: bool,
-    rx_untold: bool,
-    tx_untold: u16,
 }
 
 pub enum Err {
@@ -110,7 +100,7 @@ impl VirtioNet {
             tx_free.push(alloc.alloc(BUF_LEN, 64).ok_or(Err::OutOfDmaMemory)?);
         }
         let stats = Stats::default();
-        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false, batching: false, rx_untold: false, tx_untold: 0 }, what))
+        Ok((VirtioNet { bus, dev, tx_free, stats, broken: false }, what))
     }
 
     pub fn mac(&self) -> [u8; 6] {
@@ -225,42 +215,21 @@ impl VirtioNet {
         }
     }
 
-    /// Give a receive buffer back to the card (it is told at `flush`).
+    /// Give a receive buffer back to the card, and tell it unless it needs
+    /// no telling (`VIRTQ_USED_F_NO_NOTIFY`: it is already working through
+    /// the queue, and a notification would be a VM exit under KVM for
+    /// nothing). Holding the notification back to the end of a batch as
+    /// well gained nothing on the Pi with keep-alive load and cost 11% with a
+    /// new connection per request, so each buffer and frame is told at once.
     fn rx_post(&mut self, buf: DmaBuf) {
         let _ = match &mut self.dev {
             Card::Virtio(d) => {
-                self.rx_untold = true;
-                d.rx_post(&mut self.bus, buf).map(|_| ())
+                let r = d.rx_post(&mut self.bus, buf).map(|_| ());
+                d.kick_rx(&mut self.bus);
+                r
             }
             Card::Ena(d) => d.rx_post(&mut self.bus, buf).map(|_| ()),
         };
-        if !self.batching {
-            self.flush();
-        }
-    }
-
-    /// From here until `flush`, the device is told of new buffers and
-    /// frames once, at the end (`card.rs` while it holds the card).
-    pub fn batch(&mut self) {
-        self.batching = true;
-    }
-
-    /// Tell the device of every receive buffer posted and frame queued since
-    /// the last time, and end the batch. Whoever batches calls it before
-    /// letting the card go (`card.rs`); a send that waits for a buffer calls
-    /// it first.
-    pub fn flush(&mut self) {
-        self.batching = false;
-        if let Card::Virtio(d) = &mut self.dev {
-            if self.rx_untold {
-                d.kick_rx(&mut self.bus);
-            }
-            if self.tx_untold > 0 {
-                d.kick_tx(&mut self.bus);
-            }
-        }
-        self.rx_untold = false;
-        self.tx_untold = 0;
     }
 
     /// Send one frame; false if no transmit buffer is free or it is too long.
@@ -272,10 +241,6 @@ impl VirtioNet {
         let mut buf = match self.tx_free.pop() {
             Some(b) => b,
             None => {
-                // The device gives buffers back only for frames it was told of.
-                let batching = self.batching;
-                self.flush();
-                self.batching = batching;
                 let t0 = crate::arch::now_us();
                 loop {
                     core::hint::spin_loop();
@@ -305,14 +270,9 @@ impl VirtioNet {
         match sent {
             Ok(_) => {
                 self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);
-                if matches!(self.dev, Card::Virtio(_)) {
-                    self.tx_untold = self.tx_untold.saturating_add(1);
-                    if !self.batching {
-                        self.flush();
-                    } else if self.tx_untold >= TX_KICK_EVERY {
-                        self.flush();
-                        self.batching = true;
-                    }
+                if let Card::Virtio(d) = &mut self.dev {
+                    // As `rx_post`: at once, unless the device needs no telling.
+                    d.kick_tx(&mut self.bus);
                 }
                 true
             }

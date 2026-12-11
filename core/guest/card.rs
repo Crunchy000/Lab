@@ -143,11 +143,8 @@ pub fn send(frame: &[u8]) -> bool {
         // SAFETY: `busy` is ours.
         let sent = match unsafe { (*CARD.dev.get()).as_mut() } {
             Some(d) => {
-                d.batch();
                 drain(d);
-                let sent = d.send_frame(frame);
-                d.flush();
-                sent
+                d.send_frame(frame)
             }
             None => false,
         };
@@ -183,9 +180,9 @@ pub fn send(frame: &[u8]) -> bool {
     }
 }
 
-/// Send `frames`, in order, as `send` does each, but with the device told
-/// once for all of them when the card is free. The count that went out or
-/// waits in this core's ring.
+/// Send `frames`, in order, as `send` does each, but taking the card once
+/// for all of them when it is free. The count that went out or waits in
+/// this core's ring.
 pub fn send_all(frames: &[&[u8]]) -> usize {
     if !present() || frames.is_empty() {
         return 0;
@@ -194,7 +191,6 @@ pub fn send_all(frames: &[&[u8]]) -> usize {
         // SAFETY: `busy` is ours.
         let n = match unsafe { (*CARD.dev.get()).as_mut() } {
             Some(d) => {
-                d.batch();
                 drain(d);
                 let mut n = 0usize;
                 for f in frames {
@@ -202,7 +198,6 @@ pub fn send_all(frames: &[&[u8]]) -> usize {
                         n = n.saturating_add(1);
                     }
                 }
-                d.flush();
                 n
             }
             None => 0,
@@ -230,9 +225,7 @@ pub fn kick() {
         }
         // SAFETY: `busy` is ours.
         if let Some(d) = unsafe { (*CARD.dev.get()).as_mut() } {
-            d.batch();
             drain(d);
-            d.flush();
         }
         CARD.busy.store(false, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -281,10 +274,8 @@ pub fn with<R>(f: impl FnOnce(&mut VirtioNet) -> R) -> Option<R> {
     // SAFETY: `busy` is ours.
     let r = match unsafe { (*CARD.dev.get()).as_mut() } {
         Some(d) => {
-            d.batch();
             drain(d);
             let r = f(d);
-            d.flush();
             Some(r)
         }
         None => None,
