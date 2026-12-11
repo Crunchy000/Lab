@@ -1822,6 +1822,17 @@ pub fn pci_bars(d: usize) -> (u64, u64, bool) {
     with_pci(d, |f| (f.bar1(), f.bar4(), f.command & 2 != 0))
 }
 
+/// Device `d` as firmware left it: decoding memory, with its 64-bit BAR4
+/// at `bar4` (UEFI's 64-bit window, say) and BAR1 at `bar1`.
+pub fn pci_firmware_placed(d: usize, bar1: u32, bar4: u64) {
+    with_pci(d, |f| {
+        f.bars[1] = bar1;
+        f.bars[4] = bar4 as u32;
+        f.bars[5] = (bar4 >> 32) as u32;
+        f.command = 2 | 4;
+    });
+}
+
 /// The interrupt device `d` raises for queue `q`: its MSI-X vector's
 /// message, as (GIC interrupt number, edge-triggered), if it is enabled,
 /// unmasked and written to the GICv2m frame (on the GICv3 machine: event

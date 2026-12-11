@@ -429,6 +429,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("volbench") {
         volbench();
     }
+    if std::env::args().nth(1).as_deref() == Some("disk") {
+        disk();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -885,6 +888,88 @@ fn region_bench(f: &std::fs::File, size: u64) {
         4.0 / r.as_secs_f64(),
         n as f64 / s
     );
+}
+
+/// `disk`: the raw region (`region=` at least 16 MiB) across boots of one
+/// machine, as on an AWS instance stopped and started with its data volume
+/// (images/graviton.sh disk, lab-aws boot-native). Each run checks the
+/// 2 MiB pattern the run before left at 1 MiB, and its number in the first
+/// block; writes its own, syncs, then its number, syncs; and then times the
+/// disk in the region from 8 MiB on, which the pattern never uses. A blank
+/// disk is run 0.
+fn disk() -> ! {
+    use std::os::unix::fs::FileExt;
+    fn fail(why: String) -> ! {
+        println!("disk: FAILED: {why}");
+        std::process::exit(1)
+    }
+    let f = std::fs::OpenOptions::new().read(true).write(true).open("/dev/region").unwrap_or_else(|e| fail(format!("open: {e}")));
+    let size = f.metadata().unwrap().len();
+    if size < 16 << 20 {
+        fail(format!("the region is {size} bytes, not 16 MiB or more"));
+    }
+    let (off, len) = (1u64 << 20, 2u64 << 20);
+    let mut sb = [0u8; 16];
+    f.read_exact_at(&mut sb, 0).unwrap_or_else(|e| fail(format!("read the first block: {e}")));
+    let prev = if &sb[..8] == b"LABDISK1" { u64::from_le_bytes(sb[8..16].try_into().unwrap()) } else { 0 };
+    if prev > 0 {
+        let mut b = vec![0u8; len as usize];
+        f.read_exact_at(&mut b, off).unwrap_or_else(|e| fail(format!("read the pattern: {e}")));
+        if let Some(i) = (0..len).find(|&i| b[i as usize] != pat(prev, off + i)) {
+            fail(format!("run {prev}'s byte at {} came back wrong", off + i));
+        }
+    }
+    let run = prev + 1;
+    let b: Vec<u8> = (0..len).map(|i| pat(run, off + i)).collect();
+    f.write_all_at(&b, off).unwrap_or_else(|e| fail(format!("write the pattern: {e}")));
+    f.sync_all().unwrap_or_else(|e| fail(format!("fsync: {e}")));
+    let mut sb = *b"LABDISK1\0\0\0\0\0\0\0\0";
+    sb[8..].copy_from_slice(&run.to_le_bytes());
+    f.write_all_at(&sb, 0).unwrap_or_else(|e| fail(format!("write the first block: {e}")));
+    f.sync_all().unwrap_or_else(|e| fail(format!("fsync: {e}")));
+    if prev > 0 {
+        println!("disk: run {prev}'s 2 MiB came back whole; saved run {run} (region {} MiB)", size >> 20);
+    } else {
+        println!("disk: a blank region; saved run {run} (region {} MiB)", size >> 20);
+    }
+    // Timings, from 8 MiB on: 4 MiB in 1 MiB writes and one sync, read
+    // back; then 4 KiB writes at scattered blocks, each made stable, for 2 s.
+    let base = 8u64 << 20;
+    let t = Instant::now();
+    let buf = vec![0x5au8; 1 << 20];
+    for i in 0..4u64 {
+        f.write_all_at(&buf, base + i * (1 << 20)).unwrap();
+    }
+    f.sync_all().unwrap();
+    let w = t.elapsed();
+    let t = Instant::now();
+    let mut rb = vec![0u8; 1 << 20];
+    for i in 0..4u64 {
+        f.read_exact_at(&mut rb, base + i * (1 << 20)).unwrap();
+    }
+    let r = t.elapsed();
+    let blocks = ((size - base) / 4096).max(1);
+    let b4 = [0x33u8; 4096];
+    let t = Instant::now();
+    let mut n = 0u64;
+    let mut worst = std::time::Duration::ZERO;
+    while t.elapsed().as_millis() < 2000 {
+        let blk = (n.wrapping_mul(2654435761) >> 3) % blocks;
+        let one = Instant::now();
+        f.write_all_at(&b4, base + blk * 4096).unwrap();
+        f.sync_data().unwrap();
+        worst = worst.max(one.elapsed());
+        n += 1;
+    }
+    let s = t.elapsed().as_secs_f64();
+    println!(
+        "disk-bench: sequential write+sync {:.1} MiB/s, sequential read {:.1} MiB/s, 4 KiB write+fdatasync {:.0}/s (slowest {:.2} ms)",
+        4.0 / w.as_secs_f64(),
+        4.0 / r.as_secs_f64(),
+        n as f64 / s,
+        worst.as_secs_f64() * 1000.0
+    );
+    std::process::exit(0)
 }
 
 /// `volbench`: what the `/data` volume costs per sync, for comparison: a

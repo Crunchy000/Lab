@@ -102,6 +102,29 @@ need "$([[ -n $m && ${hi:-0} -ge 1024 ]]; echo $?)" "resources: the RAM above 4 
 need "$(has 'root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00.0 1b36:0010 NVMe disk controller' "$l")" "resources: the core reaches the NVMe disk behind the root port" "$l"
 [[ $rc == 0 ]]; need $? "resources: exit 0 (got $rc)" "$l"
 
+# disk: the raw region on a second NVMe disk, as an instance's data volume,
+# across two boots of the same machine; the boot disk (GPT) is never
+# written by the core.
+d=$(fresh disk)
+truncate -s 128M "$d/data.raw"
+for k in 1 2; do
+  timeout 300 qemu-system-aarch64 -M virt,gic-version=3,highmem-ecam=off -cpu neoverse-n1 -m 1G -smp 2 -display none \
+    -nodefaults -no-reboot -serial "file:$d/boot$k.log" -semihosting-config enable=on,target=native \
+    -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$d/vars.fd" \
+    -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device "nvme,drive=d0,serial=lab0" \
+    -drive "if=none,file=$d/data.raw,format=raw,id=d1" -device "nvme,drive=d1,serial=lab1" || true
+  tr -d '\r' < "$d/boot$k.log" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$d/boot$k.log.txt"
+done
+l="$d/boot1.log.txt"
+need "$(has 'has a partition table (GPT): not written' "$l")" "disk: the core passed over the boot disk (GPT)" "$l"
+need "$(has 'ok    volumes: NVMe disk at 00:0[0-9a-f].0, after 1 with a partition table' "$l")" "disk: the region is on the second NVMe disk" "$l"
+need "$(has 'disk: a blank region; saved run 1 (region 64 MiB)' "$l")" "disk: boot 1 found a blank region and saved run 1" "$l"
+need "$(has 'core: app exited normally' "$l")" "disk: boot 1 ended cleanly" "$l"
+l="$d/boot2.log.txt"
+need "$(has "disk: run 1's 2 MiB came back whole; saved run 2" "$l")" "disk: boot 2 of the same machine found run 1's bytes" "$l"
+grep -ah "disk-bench:" "$d/boot2.log.txt" | sed 's/^/      /'
+cmp -s "$d/disk.raw" "$out/disk/core-graviton.raw" && echo "ok    disk: the boot disk is as built: the core never wrote it" || { echo "FAIL  disk: the boot disk changed"; exit 1; }
+
 # web: the server on the network card, from the host through QEMU's user
 # networking (port 8080 forwarded), its address from QEMU's DHCP server.
 # ECAM below 1 GiB, as for the root port (hw::PCI_LIMIT).

@@ -13,8 +13,11 @@ name: graviton image
 #                           of the test program: it takes its address
 #                           from DHCP and serves HTTP on port 8080 over the
 #                           instance's network card until GET /quit
+#   core-graviton-disk.raw.zst  the same disk with a raw region on the
+#                           instance's data volume, checked across a stop
+#                           and start of the instance, and timed
 #   BOOTAA64.EFI            the loader on its own (the test program's)
-#   SHA256SUMS-graviton     the checksums of all three
+#   SHA256SUMS-graviton     the checksums of all four
 #
 # Every run builds the image and boots it the way an instance does (edk2
 # from an NVMe disk, core/images/graviton-test.sh), and keeps it as a
@@ -75,7 +78,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64 gdisk dosfstools mtools zstd
-      - name: Boot the image as an instance would (hello, a crash, a hang, the boot limit, four cores)
+      - name: Boot the image as an instance would (hello, a crash, a hang, the boot limit, four cores, the web server, a data disk)
         run: images/graviton-test.sh "$RUNNER_TEMP/test"
       - name: Build the image
         run: |
@@ -85,7 +88,9 @@ jobs:
           zstd -q -19 -T0 core-graviton.raw -o core-graviton.raw.zst
           EXTRA_CMD=ip=dhcp "$GITHUB_WORKSPACE/core/images/graviton.sh" web "$RUNNER_TEMP/graviton-web"
           zstd -q -19 -T0 "$RUNNER_TEMP/graviton-web/core-graviton.raw" -o core-graviton-web.raw.zst
-          sha256sum core-graviton.raw.zst core-graviton-web.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
+          "$GITHUB_WORKSPACE/core/images/graviton.sh" disk "$RUNNER_TEMP/graviton-disk"
+          zstd -q -19 -T0 "$RUNNER_TEMP/graviton-disk/core-graviton.raw" -o core-graviton-disk.raw.zst
+          sha256sum core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
           {
             echo "### Graviton disk image"
             echo
@@ -108,6 +113,7 @@ jobs:
           path: |
             ${{ runner.temp }}/graviton/core-graviton.raw.zst
             ${{ runner.temp }}/graviton/core-graviton-web.raw.zst
+            ${{ runner.temp }}/graviton/core-graviton-disk.raw.zst
             ${{ runner.temp }}/graviton/BOOTAA64.EFI
             ${{ runner.temp }}/graviton/SHA256SUMS-graviton
             ${{ runner.temp }}/graviton/test
@@ -130,7 +136,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view nightly > /dev/null 2>&1; then
-            gh release upload nightly core-graviton.raw.zst core-graviton-web.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
+            gh release upload nightly core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
             echo "Uploaded to https://github.com/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No nightly release yet (images-nightly.yml makes it): the image is in this run's artifacts" >> "$GITHUB_STEP_SUMMARY"

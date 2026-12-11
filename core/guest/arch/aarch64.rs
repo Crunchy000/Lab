@@ -204,6 +204,8 @@ pub const HEAP: (usize, usize) = (0x4200_0000, 0x4600_0000);
 /// `CON_KIND`: 0 a PL011, 1 a 16550 with byte registers, 2 a 16550 with
 /// 32-bit registers 4 bytes apart.
 static CON_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// A byte has been written to the console (so there may be some to flush).
+static CON_USED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static CON_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(UART);
 
 /// How long `putc` waits for room in the UART before it drops the byte, in
@@ -222,8 +224,14 @@ pub fn console_init() -> Option<alloc::string::String> {
         (crate::hw::UartKind::Ns16550, false) => (1, "16550 (byte registers)"),
         (crate::hw::UartKind::Ns16550, true) => (2, "16550 (32-bit registers)"),
     };
-    // Let the old UART finish before output moves to the new one.
-    flush();
+    // Let the old UART finish before output moves to the new one, if
+    // anything was written to it. QEMU's PL011, where output starts, is
+    // not on an AWS instance: each read of it there takes about 74 us, and
+    // a flush that waits its full bound for a BUSY bit that reads as set
+    // cost the first native boots 74 s before the core's first line.
+    if CON_USED.load(Relaxed) {
+        flush();
+    }
     CON_BASE.store(u.base as usize, Relaxed);
     CON_KIND.store(kind, Relaxed);
     let baud = if u.baud == 0 { alloc::string::String::from("as the firmware left it") } else { alloc::format!("{} baud", u.baud) };
@@ -232,6 +240,7 @@ pub fn console_init() -> Option<alloc::string::String> {
 
 pub fn putc(b: u8) {
     use core::sync::atomic::Ordering::Relaxed;
+    CON_USED.store(true, Relaxed);
     let base = CON_BASE.load(Relaxed);
     unsafe {
         match CON_KIND.load(Relaxed) {
