@@ -211,6 +211,22 @@ pub fn describe(f: &Fault, pc: u64) -> String {
     }
 }
 
+/// The address a page fault was at, if it was one.
+pub fn fault_addr(f: &Fault) -> Option<u64> {
+    (f.vector == 14).then_some(f.addr)
+}
+
+/// What else the log says of a fault: the error code (bit 0 the page was
+/// present, 1 a write, 2 from ring 3, 4 an instruction fetch), the thread's
+/// stack pointer and the registers a call or a bad pointer would be in.
+pub fn detail(f: &Fault, c: &Ctx) -> String {
+    let r = &c.r;
+    format!(
+        "error code {:#x}, rsp {:#x}, rax {:#x}, rcx {:#x}, rdx {:#x}, rsi {:#x}, rdi {:#x}, fs {:#x}",
+        f.error, r[7], r[RAX], r[2], r[RDX], r[RSI], r[RDI], c.fs_base
+    )
+}
+
 // ----------------------------------------------------- the processor's setup --
 
 const MSR_EFER: u32 = 0xc000_0080;
