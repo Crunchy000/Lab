@@ -1,0 +1,154 @@
+name: aws lab
+
+# The staged AWS tests (core/aws/README.md), checked without AWS:
+#
+#   apps        sqlrep and objstore for Linux on x86-64 and on arm64 (the
+#               AWS nodes' lab-apps bundles), built on each architecture
+#   rehearse    every stage and scenario on three network namespaces, the
+#               same driver and node agent the AWS run uses; again with the
+#               stores on raw block devices (loop devices); and on arm64
+#   lab-aws     the controller against a mock AWS (moto): up creates what it
+#               should, down and sweep leave nothing; shellcheck
+#   publish     main only: lab-apps-linux-{x86_64,aarch64}.tar.gz and
+#               SHA256SUMS-apps on the rolling `nightly` release, beside the
+#               core's images (images-nightly.yml), where lab-aws install
+#               takes them from
+
+on:
+  schedule:
+    - cron: "50 4 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/aws-lab.yml"
+      - "core/aws/**"
+      - "core/guest/linux/sqlrep/**"
+      - "core/guest/linux/objstore/**"
+      - "core/guest/linux/writeall/**"
+      - "core/guest/linux/grpcudp/**"
+  pull_request:
+    paths:
+      - ".github/workflows/aws-lab.yml"
+      - "core/aws/**"
+      - "core/guest/linux/sqlrep/**"
+      - "core/guest/linux/objstore/**"
+      - "core/guest/linux/writeall/**"
+      - "core/guest/linux/grpcudp/**"
+
+concurrency:
+  group: aws-lab-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  apps:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sqlrep and objstore for Linux
+        run: core/aws/build-apps.sh "$RUNNER_TEMP/apps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-apps-${{ matrix.runner }}
+          path: ${{ runner.temp }}/apps/
+          retention-days: 14
+
+  rehearse:
+    needs: apps
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            what: all
+            raw: ""
+          - runner: ubuntu-24.04
+            what: stage objstore sqlite app
+            raw: "1"
+          - runner: ubuntu-24.04
+            what: scenario kill-replica failover replace-node
+            raw: "1"
+          - runner: ubuntu-24.04-arm
+            what: stage sqlite app
+            raw: ""
+          - runner: ubuntu-24.04-arm
+            what: scenario failover cut-primary
+            raw: ""
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-apps-${{ matrix.runner }}
+          path: ${{ runner.temp }}/apps
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends iperf3 fio iproute2 iptables iputils-ping python3-boto3
+          sudo modprobe sch_netem || true
+          sudo modprobe sch_prio || true
+          mkdir -p "$RUNNER_TEMP/bin" && tar -C "$RUNNER_TEMP/bin" -xzf "$RUNNER_TEMP"/apps/lab-apps-linux-*.tar.gz
+      - name: "Rehearse on three network namespaces: ${{ matrix.what }}${{ matrix.raw && ' (raw block devices)' || '' }}"
+        env:
+          LAB_LOAD_SECS: "5"
+          LAB_STEADY_SECS: "10"
+          LAB_FIO_SECS: "3"
+        run: |
+          sudo --preserve-env=LAB_LOAD_SECS,LAB_STEADY_SECS,LAB_FIO_SECS \
+            LAB_RAW="${{ matrix.raw }}" LAB_RESULTS="$RUNNER_TEMP/results" \
+            LAB_SQLREP="$RUNNER_TEMP/bin/bin/sqlrep" LAB_OBJSTORE="$RUNNER_TEMP/bin/bin/objstore" \
+            core/aws/local/rehearse.sh ${{ matrix.what }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: rehearse-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  lab-aws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning core/aws/lab-aws core/aws/node/install.sh core/aws/local/*.sh core/aws/build-apps.sh
+      - name: Python checks
+        run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q pyflakes && /tmp/v/bin/pyflakes core/aws/driver core/aws/node
+      - name: up, down and sweep against a mock AWS (moto)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server,ec2]' awscli
+          PATH="/tmp/moto/bin:$PATH" core/aws/local/moto-test.sh
+
+  publish:
+    needs: [apps, rehearse, lab-aws]
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lab-apps-*
+          merge-multiple: true
+          path: apps
+      - name: Upload the lab-apps bundles to the nightly release
+        run: |
+          cd apps
+          cat SHA256SUMS-apps-* > SHA256SUMS-apps
+          sha256sum -c SHA256SUMS-apps
+          gh release view nightly > /dev/null || { echo "no nightly release yet (images-nightly.yml makes it)"; exit 1; }
+          gh release upload nightly lab-apps-linux-x86_64.tar.gz lab-apps-linux-aarch64.tar.gz SHA256SUMS-apps --clobber
+          echo "Published the lab-apps bundles to https://github.com/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"

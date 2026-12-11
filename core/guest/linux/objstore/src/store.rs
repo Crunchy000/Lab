@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt};
 
 pub const BLOCK: u64 = 4096;
 
@@ -365,11 +365,24 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// `/dev/region` (its size is the file's), or a file on Linux of `size`
-    /// bytes (made if missing).
+    /// `/dev/region` (its size is the file's), a block device on Linux (its
+    /// whole size; `size=` may only ask for less), or a file on Linux of
+    /// `size` bytes (made if missing).
     pub fn open(path: &str, size: Option<u64>) -> io::Result<Disk> {
         let f = std::fs::OpenOptions::new().read(true).write(true).create(size.is_some()).truncate(false).open(path)?;
         let mut len = f.metadata()?.len();
+        if f.metadata()?.file_type().is_block_device() {
+            // A block device's metadata says 0 bytes: its end says how big it is.
+            use std::io::Seek;
+            len = (&f).seek(io::SeekFrom::End(0))?;
+            if let Some(s) = size {
+                if s > len {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{path} holds {len} bytes, not the {s} asked for")));
+                }
+                len = s;
+            }
+            return Ok(Disk { f, size: len });
+        }
         if let Some(s) = size {
             if len < s {
                 f.set_len(s)?;
