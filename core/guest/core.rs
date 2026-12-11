@@ -801,7 +801,32 @@ fn nap(us: u64) {
     if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
         armed.store(true, Ordering::Relaxed);
     }
+    if LOCKSTATS.load(Ordering::Relaxed) {
+        let t0 = arch::now_us();
+        arch::wait_for_interrupt();
+        wake_stat(WS_NAPS, 1);
+        wake_stat(WS_ASLEEP_US, arch::now_us().saturating_sub(t0));
+        return;
+    }
     arch::wait_for_interrupt();
+}
+
+/// What ended each core's naps and how long they were (`LOCKSTATS`), per
+/// core, reset at each print: naps, microseconds asleep, ended by the nap
+/// timer, by a wake-up SGI, by the scheduler tick, by anything else (the
+/// card's interrupt).
+const WS_NAPS: usize = 0;
+const WS_ASLEEP_US: usize = 1;
+const WS_TIMER: usize = 2;
+const WS_SGI: usize = 3;
+const WS_TICK: usize = 4;
+const WS_OTHER: usize = 5;
+static WAKE_STATS: [[AtomicU64; 6]; arch::MAX_CORES] = [const { [const { AtomicU64::new(0) }; 6] }; arch::MAX_CORES];
+
+fn wake_stat(what: usize, n: u64) {
+    if let Some(e) = WAKE_STATS.get(arch::core_id()).and_then(|c| c.get(what)) {
+        e.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Stop this core's nap timer.
@@ -2212,6 +2237,14 @@ fn lockstats_print(ncores: usize) {
         netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
         rt::foreign()
     );
+    let mut line = String::from("lockstats: naps per core (naps, ms asleep; ended by nap timer, wake SGI, tick, other):");
+    for (c, e) in WAKE_STATS.iter().enumerate().take(ncores) {
+        let g = |i: usize| e.get(i).map_or(0, |x| x.swap(0, Ordering::Relaxed));
+        let (n, us) = (g(WS_NAPS), g(WS_ASLEEP_US));
+        let (t, sgi, tick, other) = (g(WS_TIMER), g(WS_SGI), g(WS_TICK), g(WS_OTHER));
+        line.push_str(&format!(" c{c} {n} {}; {t} {sgi} {tick} {other};", us / 1000));
+    }
+    println!("{line}");
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
         let n = e[0].swap(0, Ordering::Relaxed);
@@ -4132,6 +4165,17 @@ fn irq_drain() {
         let id = intc::intid(iar);
         if intc::spurious(id) {
             return; // nothing pending
+        }
+        if LOCKSTATS.load(Ordering::Relaxed) {
+            wake_stat(
+                match id {
+                    TICK_IRQ => WS_TICK,
+                    NAP_IRQ => WS_TIMER,
+                    WAKE_SGI => WS_SGI,
+                    _ => WS_OTHER,
+                },
+                1,
+            );
         }
         match id {
             TICK_IRQ => tick_arm(),
