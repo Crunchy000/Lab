@@ -12,6 +12,7 @@ python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, a
 python3 test/linux.py "$(./build.sh host)" region   # each database on a raw region (a file here) instead of a directory
 python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
 SQLREP_STORE=region ../../sqlrep.sh   # three VMs, each database on its raw region (/dev/region)
+python3 test/writeall.py "$(./build.sh host)"   # write-all, read-one: on every node when answered, a node removed and rejoining
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
 python3 test/durable.py "$(./build.sh host)" [../objstore/target/<host>/release/objstore [3]]
                                  # the durable mode: answered only once archived, takeover, an old primary
@@ -39,6 +40,7 @@ The two are compared in [`core/SQLITE.md`](../../../SQLITE.md#the-transport-betw
 | `src/proto.rs` | The messages between nodes, and their framing on TCP |
 | `proto/replica.proto`, `src/grpc.rs` | The same messages as a gRPC service over UDP (`../grpcudp`), certificates |
 | `src/node.rs` | Primary and replica: batches, chain hash, catch-up, snapshots, promotion |
+| `../writeall` | Write-all, read-one (`writeall`): the set a write waits for, read leases, removal and rejoining; shared with `../objstore` |
 | `src/logship.rs` | A batched, hash-chained, write-once log in object storage, for any stream with one writer; `replay` |
 | `src/objstore.rs` | Object storage behind put-once, get, list: S3 (SigV4) or a directory |
 | `src/archive.rs` | Restoring the database from its stream, with its checks |

@@ -9,6 +9,8 @@
 //!   `?after=N` waits (up to 5 s) until this node holds position N, so a
 //!   client reads its own writes on a replica.
 //! * `POST /promote`: make this replica the primary (failover by hand).
+//! * `POST /remove?node=ID` (write-all, on the primary): writes stop
+//!   waiting for that node (it is down); it rejoins by itself once back.
 //! * `GET /status`: role, term, position, chain hash, each replica's lag (JSON).
 //! * `GET /dbhash`: position and SHA-256 of every page of the database.
 
@@ -198,6 +200,18 @@ impl Server {
                 Err(e) => Ok(resp(400, format!("{e}\n"))),
             },
             ("GET", "/") => Ok(resp(200, format!("sqlrep node {}: {:?}\n", n.cfg.id, n.role))),
+            ("POST", "/remove") => match q.param("node").and_then(|v| v.parse::<u8>().ok()) {
+                None => Ok(resp(400, "remove?node=ID\n")),
+                Some(id) => match n.remove(id) {
+                    Ok(m) => Ok(resp(200, m)),
+                    Err(e) if e == "not the primary" => {
+                        let mut r = resp(421, "not the primary\n");
+                        r.leader = n.primary;
+                        Ok(r)
+                    }
+                    Err(e) => Ok(resp(400, format!("{e}\n"))),
+                },
+            },
             ("POST", "/promote") => match n.promote() {
                 Ok(t) => Ok(resp(200, format!("primary in term {t}\n"))),
                 Err(e) => Ok(resp(400, format!("{e}\n"))),
@@ -207,6 +221,9 @@ impl Server {
                     let mut r = resp(421, "not the primary\n");
                     r.leader = n.primary;
                     return Ok(r);
+                }
+                if let Some(why) = n.write_blocked() {
+                    return Ok(resp(503, format!("{why}\n")));
                 }
                 let res = if let Some(k) = p.strip_prefix("/kv/") {
                     n.write("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", &[Value::Text(k.to_string()), Value::Text(String::from_utf8_lossy(&q.body).into_owned())])
@@ -287,10 +304,18 @@ impl Server {
                     let mut r = resp(503, "this node's term or history changed before the archive held this position: the outcome is not known here\n");
                     r.leader = n.primary;
                     Self::send(&mut c, r, n.role);
-                } else if n.durable() >= h.lsn {
+                } else if n.safe() >= h.lsn {
                     Self::send(&mut c, h.r, n.role);
                 } else if Instant::now() > h.deadline {
-                    let r = resp(503, format!("committed here at {}, but the archive holds only up to {}: the outcome is not known yet\n", h.lsn, n.durable()));
+                    let r = if n.role != Role::Primary {
+                        resp(503, format!("this replica cannot show position {} yet (it may show {}): it holds no lease from the primary, or has not heard that every node holds it\n", h.lsn, n.safe()))
+                    } else if n.cfg.writeall && n.safe() == 0 && n.commit_pos() >= h.lsn {
+                        resp(503, "this primary has no lease: no replica of the set has answered it lately\n".to_string())
+                    } else if n.cfg.writeall {
+                        resp(503, format!("committed here at {}, but {} only up to {}: the outcome is not known yet\n", h.lsn, if n.cfg.durable { "every node and the archive hold" } else { "every node holds" }, n.commit_pos()))
+                    } else {
+                        resp(503, format!("committed here at {}, but the archive holds only up to {}: the outcome is not known yet\n", h.lsn, n.commit_pos()))
+                    };
                     Self::send(&mut c, r, n.role);
                 } else {
                     c.held = Some(h);
@@ -326,7 +351,7 @@ impl Server {
                 }
             };
             match self.handle(q) {
-                Ok(r) if self.node.cfg.durable && r.gated && r.lsn.unwrap_or(0) > self.node.durable() => {
+                Ok(r) if self.node.gated() && r.gated && r.lsn.unwrap_or(0) > self.node.safe() => {
                     let n = &self.node;
                     c.held = Some(Held { lsn: r.lsn.unwrap_or(0), r, term: n.term, epoch: n.epoch, primary: n.role == Role::Primary, deadline: Instant::now() + HOLD });
                 }

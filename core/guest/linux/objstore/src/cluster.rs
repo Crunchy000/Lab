@@ -29,6 +29,15 @@
 //! stored on two nodes before the raise, where the new writer's listing
 //! (also two nodes) sees it.
 //!
+//! **Write-all, read-one** (`writeall`, `Wa` below, the rules in
+//! `../writeall`): a change is acknowledged only once *every* node of the
+//! set has synced it, and a node answers from its own disk with no peer
+//! asked, while it holds a lease: a recent word from a peer that is in its
+//! set that it is still in theirs. A node that is down stops writes until
+//! it is back or a person removes it (`/_objstore/remove?node=N`, sent on
+//! to the others); a removed node that is back rejoins by itself, after
+//! catching up from each peer.
+//!
 //! Peers talk HTTP/1.1 on a port of their own (`cport=`, the S3 port + 1
 //! by default), with the cluster secret in `x-objstore-cluster`. A thread
 //! per peer connection reads the requests and hands them to the server's
@@ -51,12 +60,15 @@ const WAIT: Duration = Duration::from_secs(10);
 const BACKOFF: Duration = Duration::from_secs(2);
 /// How often each bucket is compared with each peer.
 const CATCH_UP: Duration = Duration::from_secs(20);
+/// Write-all: how often each peer is asked for a lease.
+const HB: Duration = Duration::from_millis(250);
 
 /// What the server's thread waits on: a peer's answer to one of its
 /// requests, or a peer's request to it.
 enum Ev {
     Reply { round: u64, peer: usize, r: Result<Vec<u8>, String> },
-    Peer { what: String, body: Vec<u8>, tx: Sender<Result<Vec<u8>, String>> },
+    /// `from`: the node id the peer named (`x-objstore-node`).
+    Peer { what: String, body: Vec<u8>, from: Option<u8>, tx: Sender<Result<Vec<u8>, String>> },
 }
 
 struct Job {
@@ -79,6 +91,56 @@ pub struct Cluster {
     /// Written by the peer-serving threads to wake the server's poll.
     pub wake: i32,
     last_catch_up: Option<Instant>,
+    /// Write-all, read-one; None: 2 of 3.
+    pub wa: Option<Wa>,
+}
+
+/// Write-all, read-one: this node's view of the set, and its leases.
+pub struct Wa {
+    pub set: writeall::Set,
+    me: u8,
+    /// Each peer's node id, from its answers.
+    ids: Vec<Option<u8>>,
+    /// Each peer's view of the set as of its last answer: (node id, state).
+    views: Vec<Vec<(u8, u8)>>,
+    /// This node's lease from each peer.
+    hold: Vec<writeall::Holder>,
+    /// The round of the lease request out to each peer.
+    hb_out: Vec<Option<(u64, Instant)>>,
+    next_hb: Instant,
+    /// Marks handed out to joining nodes.
+    gen: u64,
+    /// Per peer: the mark it gave this node while it joins there, and the
+    /// last mark this node caught up to (everything the peer held).
+    want: Vec<u64>,
+    caught: Vec<u64>,
+}
+
+/// A state on the wire.
+fn code(s: writeall::State) -> u8 {
+    match s {
+        writeall::State::In => 0,
+        writeall::State::Joining(_) => 1,
+        writeall::State::Removing(_) => 2,
+        writeall::State::Expired => 3,
+        writeall::State::Out => 4,
+    }
+}
+
+impl Wa {
+    fn peer(&self, id: u8) -> Option<usize> {
+        self.ids.iter().position(|x| *x == Some(id))
+    }
+
+    /// Peer `j`'s state for node `id`, as it last said.
+    fn view(&self, j: usize, id: u8) -> Option<u8> {
+        self.views[j].iter().find(|(n, _)| *n == id).map(|(_, c)| *c)
+    }
+
+    /// Peer `i` is fully in the set here (a lease from it counts).
+    fn member(&self, i: usize) -> bool {
+        matches!(self.set.state[i], writeall::State::In | writeall::State::Joining(_))
+    }
 }
 
 /// One change's fate on the peers.
@@ -93,7 +155,7 @@ pub enum Outcome {
 impl Cluster {
     /// Connect to the peers (`host:port` of their cluster ports) and serve
     /// them on `port`.
-    pub fn new(peers: &[String], port: u16, secret: String) -> std::io::Result<Cluster> {
+    pub fn new(peers: &[String], port: u16, secret: String, me: u8, writeall: Option<Duration>) -> std::io::Result<Cluster> {
         let (ev_tx, ev) = channel::<Ev>();
         let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if wake < 0 {
@@ -107,18 +169,190 @@ impl Cluster {
                 std::thread::spawn(move || serve_peer(s, t, sec, wake));
             }
         });
-        let peers = peers
+        let peers: Vec<Peer> = peers
             .iter()
             .enumerate()
             .map(|(i, a)| {
                 let (tx, rx) = sync_channel::<Job>(64);
                 let down = Arc::new(AtomicBool::new(false));
                 let (addr, sec, t, d) = (a.clone(), secret.clone(), ev_tx.clone(), down.clone());
-                std::thread::spawn(move || worker(i, addr, sec, rx, t, d));
+                std::thread::spawn(move || worker(i, me, addr, sec, rx, t, d));
                 Peer { addr: a.clone(), tx, down }
             })
             .collect();
-        Ok(Cluster { peers, ev, round: 0, wake, last_catch_up: None })
+        let n = peers.len();
+        let wa = writeall.map(|lease| Wa {
+            set: writeall::Set::new(n, lease),
+            me,
+            ids: vec![None; n],
+            views: vec![Vec::new(); n],
+            hold: (0..n).map(|_| writeall::Holder::default()).collect(),
+            hb_out: vec![None; n],
+            next_hb: Instant::now(),
+            gen: 0,
+            want: vec![0; n],
+            caught: vec![0; n],
+        });
+        Ok(Cluster { peers, ev, round: 0, wake, last_catch_up: None, wa })
+    }
+
+    /// A peer's request, answered by the server's thread.
+    fn answer(&mut self, store: &mut Store, what: &str, body: &[u8], from: Option<u8>) -> Result<Vec<u8>, String> {
+        if let Some(wa) = self.wa.as_mut() {
+            match what {
+                "hb" => return Ok(serve_hb(wa, body)),
+                "remove" => {
+                    let id = *body.first().ok_or("a bad request")?;
+                    return remove_here(wa, id).map(|m| m.into_bytes());
+                }
+                // A node removed here does not store its changes here: it
+                // must not complete a write without the nodes still in.
+                "apply" if from.and_then(|f| wa.peer(f)).is_some_and(|i| !wa.set.required(i)) => {
+                    let n = Dec(body).u32().unwrap_or(0) as usize;
+                    let mut e = Enc::default();
+                    for _ in 0..n {
+                        e.u8(3).u64(0);
+                    }
+                    return Ok(e.0);
+                }
+                _ => {}
+            }
+        }
+        serve(store, what, body)
+    }
+
+    /// An answer to a request nobody waits on: a lease request's.
+    fn on_reply(&mut self, round: u64, peer: usize, r: Result<Vec<u8>, String>) {
+        let Some(wa) = self.wa.as_mut() else { return };
+        if wa.hb_out[peer].map(|(r, _)| r) != Some(round) {
+            return;
+        }
+        wa.hb_out[peer] = None;
+        let Ok(b) = r else { return };
+        let mut d = Dec(&b);
+        let (Some(id), Some(granted), Some(st), Some(gen), Some(n)) = (d.u8(), d.u8(), d.u8(), d.u64(), d.u8()) else { return };
+        wa.ids[peer] = Some(id);
+        wa.views[peer] = (0..n).filter_map(|_| Some((d.u8()?, d.u8()?))).collect();
+        if granted == 1 {
+            let l = wa.set.lease;
+            wa.hold[peer].granted(round, l);
+        }
+        if st == 1 && gen > wa.caught[peer] {
+            wa.want[peer] = gen;
+        }
+    }
+
+    // ---------------------------------------------------- write-all --
+
+    /// Write-all, each turn of the server's loop: ask each peer for a
+    /// lease, move removals on, and catch up from a peer this node is
+    /// joining.
+    pub fn writeall_tick(&mut self, store: &mut Store) {
+        let Some(wa) = self.wa.as_mut() else { return };
+        let now = Instant::now();
+        // Removals: out once every other node still in has it expired too.
+        let ids = wa.ids.clone();
+        let views = wa.views.clone();
+        let req: Vec<bool> = (0..wa.set.state.len()).map(|j| wa.set.required(j)).collect();
+        let agree = |i: usize| {
+            let Some(id) = ids[i] else { return false };
+            (0..req.len()).filter(|&j| j != i && req[j]).all(|j| views[j].iter().any(|&(n, c)| n == id && c >= 3))
+        };
+        for i in wa.set.tick(now, agree) {
+            println!("objstore: node {} is out of the set: writes no longer wait for it", ids[i].map_or(-1, |x| x as i32));
+        }
+        if now >= wa.next_hb {
+            wa.next_hb = now + HB;
+            for i in 0..self.peers.len() {
+                if wa.hb_out[i].is_some_and(|(_, t)| now.duration_since(t) < WAIT) {
+                    continue;
+                }
+                self.round += 1;
+                let mut b = Enc::default();
+                b.u8(wa.me).u64(wa.caught[i]);
+                if self.peers[i].tx.try_send(Job { path: "/_cluster/hb", body: b.0, round: self.round }).is_ok() {
+                    let l = wa.set.lease;
+                    wa.hold[i].sent(self.round, now, l);
+                    wa.hb_out[i] = Some((self.round, now));
+                }
+            }
+        }
+        // Joining a peer's set again: everything it holds, then say so.
+        for i in 0..self.peers.len() {
+            let Some(wa) = self.wa.as_ref() else { return };
+            let (want, caught) = (wa.want[i], wa.caught[i]);
+            if want > caught {
+                match self.catch_up_from(store, i) {
+                    Ok(()) => {
+                        println!("objstore: caught up from {} to rejoin its set", self.peers[i].addr);
+                        if let Some(wa) = self.wa.as_mut() {
+                            wa.caught[i] = want;
+                        }
+                    }
+                    Err(e) => eprintln!("objstore: rejoining {}: {e}", self.peers[i].addr),
+                }
+            }
+        }
+    }
+
+    /// Write-all: this node may answer from its own disk (it holds a lease
+    /// from a peer fully in its set, or no peer is in it).
+    pub fn read_lease(&self) -> bool {
+        let Some(wa) = &self.wa else { return true };
+        let now = Instant::now();
+        let mut any = false;
+        for i in 0..self.peers.len() {
+            if wa.member(i) {
+                if wa.hold[i].valid(now) {
+                    return true;
+                }
+                any = true;
+            }
+        }
+        !any && (0..self.peers.len()).all(|i| !wa.set.required(i))
+    }
+
+    /// Write-all: why a write would not be acknowledged now.
+    pub fn write_blocked(&self) -> Option<String> {
+        let wa = self.wa.as_ref()?;
+        for (i, p) in self.peers.iter().enumerate() {
+            if wa.member(i) && p.down.load(Ordering::Relaxed) {
+                let id = wa.ids[i].map_or_else(|| "?".to_string(), |x| x.to_string());
+                return Some(format!(
+                    "node {id} ({}) is not reachable: writes wait for every node, so they stop until it is back or removed (/_objstore/remove?node={id})",
+                    p.addr
+                ));
+            }
+        }
+        None
+    }
+
+    /// Write-all: a person removes node `id`, here and on every other node
+    /// still in the set.
+    pub fn remove(&mut self, store: &mut Store, id: u8) -> Result<String, String> {
+        let wa = self.wa.as_mut().ok_or("remove is for writeall")?;
+        let mut said = vec![remove_here(wa, id)?];
+        let others: Vec<usize> = (0..self.peers.len()).filter(|&j| wa.ids[j] != Some(id) && wa.set.required(j)).collect();
+        for j in others {
+            match self.ask(store, j, "/_cluster/remove", &[id]) {
+                Ok(m) => said.push(format!("{}: {}", self.peers[j].addr, String::from_utf8_lossy(&m))),
+                Err(e) => said.push(format!("{}: not told ({e}); writes go on waiting for node {id} until it is", self.peers[j].addr)),
+            }
+        }
+        Ok(said.join("
+") + "
+")
+    }
+
+    /// Write-all in `/_objstore/stats`.
+    pub fn status_json(&self) -> String {
+        let Some(wa) = &self.wa else { return "null".into() };
+        format!(
+            "{{\"node\":{},\"lease\":{},\"set\":{}}}",
+            wa.me,
+            self.read_lease(),
+            wa.set.json(|i| wa.ids[i].map_or_else(|| format!("\"{}\"", self.peers[i].addr), |x| x.to_string()))
+        )
     }
 
     /// Answer the peers' requests that are waiting (the server's loop
@@ -128,8 +362,11 @@ impl Cluster {
         let mut n = 0u64;
         unsafe { libc::eventfd_read(self.wake, &mut n) };
         while let Ok(e) = self.ev.try_recv() {
-            if let Ev::Peer { what, body, tx } = e {
-                let _ = tx.send(serve(store, &what, &body));
+            match e {
+                Ev::Peer { what, body, from, tx } => {
+                    let _ = tx.send(self.answer(store, &what, &body, from));
+                }
+                Ev::Reply { round, peer, r } => self.on_reply(round, peer, r),
             }
         }
     }
@@ -140,9 +377,9 @@ impl Cluster {
             let left = deadline.checked_duration_since(Instant::now())?;
             match self.ev.recv_timeout(left).ok()? {
                 Ev::Reply { round: r, peer, r: res } if r == round => return Some((peer, res)),
-                Ev::Reply { .. } => {}
-                Ev::Peer { what, body, tx } => {
-                    let _ = tx.send(serve(store, &what, &body));
+                Ev::Reply { round: r, peer, r: res } => self.on_reply(r, peer, res),
+                Ev::Peer { what, body, from, tx } => {
+                    let _ = tx.send(self.answer(store, &what, &body, from));
                 }
             }
         }
@@ -191,9 +428,14 @@ impl Cluster {
             body.bytes(u);
         }
         let round = self.ask_all("/_cluster/apply", &body.0);
-        // Per change: stored on a peer; the highest fence that refused it.
-        let mut stored = vec![false; units.len()];
+        // The peers a change must be on: one of them (2 of 3), or every
+        // one still in the set (write-all).
+        let need: Vec<bool> = (0..self.peers.len()).map(|i| self.wa.as_ref().is_some_and(|w| w.set.required(i))).collect();
+        let all = self.wa.is_some();
+        // Per change: the peers that stored it; the highest fence that refused it.
+        let mut stored = vec![vec![false; self.peers.len()]; units.len()];
         let mut fenced = vec![0u64; units.len()];
+        let done = |stored: &Vec<Vec<bool>>, u: usize| if all { (0..need.len()).all(|i| !need[i] || stored[u][i]) } else { stored[u].iter().any(|s| *s) };
         let deadline = Instant::now() + WAIT;
         for _ in 0..self.peers.len() {
             let Some((i, r)) = self.wait(store, round, deadline) else { break };
@@ -201,7 +443,7 @@ impl Cluster {
                 Ok(rs) => {
                     for (u, r) in rs.into_iter().enumerate() {
                         match r {
-                            (0, _) => stored[u] = true,
+                            (0, _) => stored[u][i] = true,
                             (1, e) => fenced[u] = fenced[u].max(e),
                             _ => {}
                         }
@@ -209,25 +451,39 @@ impl Cluster {
                 }
                 Err(e) => eprintln!("objstore: peer {}: {e}", self.peers[i].addr),
             }
-            if stored.iter().all(|s| *s) {
+            if (0..units.len()).all(|u| done(&stored, u)) {
                 break;
             }
         }
-        stored.iter().zip(fenced).map(|(s, f)| if *s { Outcome::Stored } else if f > 0 { Outcome::Fenced(f) } else { Outcome::Unknown }).collect()
+        (0..units.len()).map(|u| if done(&stored, u) { Outcome::Stored } else if fenced[u] > 0 { Outcome::Fenced(fenced[u]) } else { Outcome::Unknown }).collect()
     }
 
     /// Send a chunk of an object being written to the peers ahead of its
     /// version (a peer keeps it a while for the version to name). Not
     /// waited for: a peer that misses it refuses the version, and the
     /// other peer or the catching up covers it.
-    pub fn ship_chunk(&self, data: &[u8]) {
+    pub fn ship_chunk(&mut self, store: &mut Store, data: &[u8]) {
         let mut unit = Enc::default();
         unit.u8(J_CHUNK).bytes(data);
         let mut body = Enc::default();
         body.u32(1).bytes(&unit.0);
-        for p in &self.peers {
+        for i in 0..self.peers.len() {
             // Round 0: nobody waits for the answers.
-            let _ = p.tx.try_send(Job { path: "/_cluster/apply", body: body.0.clone(), round: 0 });
+            let mut job = Job { path: "/_cluster/apply", body: body.0.clone(), round: 0 };
+            // Write-all: a peer that misses a chunk could not store the
+            // version, so a peer still in the set is waited for (serving
+            // the peers meanwhile), not skipped.
+            let wait = self.wa.as_ref().is_some_and(|w| w.member(i));
+            loop {
+                match self.peers[i].tx.try_send(job) {
+                    Err(std::sync::mpsc::TrySendError::Full(j)) if wait => {
+                        job = j;
+                        self.serve_waiting(store);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    _ => break,
+                }
+            }
         }
     }
 
@@ -317,32 +573,107 @@ impl Cluster {
         }
         self.last_catch_up = Some(Instant::now());
         for i in 0..self.peers.len() {
-            let mut q = Enc::default();
-            q.str("").str("").u8(1);
-            let Ok(m) = self.ask(store, i, "/_cluster/meta", &q.0) else { continue };
-            if let Err(e) = self.pull_from(store, i, "", &m) {
+            if let Err(e) = self.catch_up_from(store, i) {
                 eprintln!("objstore: catch up from {}: {e}", self.peers[i].addr);
-                continue;
-            }
-            let names: Vec<String> = store.buckets.keys().cloned().collect();
-            for b in names {
-                let mut q = Enc::default();
-                q.str(&b);
-                match self.ask(store, i, "/_cluster/digest", &q.0) {
-                    Ok(d) if d == digest(store, &b) => continue,
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-                let mut q = Enc::default();
-                q.str(&b).str("").u8(0);
-                let r = self.ask(store, i, "/_cluster/meta", &q.0).and_then(|m| self.pull_from(store, i, &b, &m));
-                match r {
-                    Ok(()) => println!("objstore: caught up on {b} from {}", self.peers[i].addr),
-                    Err(e) => eprintln!("objstore: catch up {b} from {}: {e}", self.peers[i].addr),
-                }
             }
         }
     }
+
+    /// Copy from peer `i` everything it has that this node lacks: its
+    /// bucket records, then each bucket whose digest differs. An error:
+    /// some of it may not have been copied.
+    pub fn catch_up_from(&mut self, store: &mut Store, i: usize) -> Result<(), String> {
+        let mut q = Enc::default();
+        q.str("").str("").u8(1);
+        let m = self.ask(store, i, "/_cluster/meta", &q.0)?;
+        self.pull_from(store, i, "", &m)?;
+        let names: Vec<String> = store.buckets.keys().cloned().collect();
+        for b in names {
+            let mut q = Enc::default();
+            q.str(&b);
+            if self.ask(store, i, "/_cluster/digest", &q.0)? == digest(store, &b) {
+                continue;
+            }
+            let mut q = Enc::default();
+            q.str(&b).str("").u8(0);
+            let m = self.ask(store, i, "/_cluster/meta", &q.0)?;
+            self.pull_from(store, i, &b, &m).map_err(|e| format!("{b}: {e}"))?;
+            println!("objstore: caught up on {b} from {}", self.peers[i].addr);
+        }
+        Ok(())
+    }
+}
+
+/// A peer asks for a lease (`[its id][the mark it has caught up to here]`).
+/// The answer: `[this node's id][granted][its state here][mark][n]` and n
+/// of `[node id][state]`, this node's view of the set.
+fn serve_hb(wa: &mut Wa, body: &[u8]) -> Vec<u8> {
+    let mut d = Dec(body);
+    let (from, caught) = (d.u8(), d.u64().unwrap_or(0));
+    let now = Instant::now();
+    let i = from.and_then(|f| wa.peer(f));
+    let (mut granted, mut st, mut gen) = (0u8, 0u8, 0u64);
+    if let (Some(i), Some(f)) = (i, from) {
+        if wa.set.state[i] == writeall::State::Out {
+            // Back: writes wait for it from now on; it is granted nothing
+            // until it has caught up from here.
+            wa.gen += 1;
+            wa.set.join(i, wa.gen);
+            println!("objstore: node {f} is back: writes wait for it again");
+        }
+        if wa.set.joined(i, caught) {
+            println!("objstore: node {f} has caught up: in the set again");
+        }
+        // A lease only if every other node still in this node's set has it
+        // fully in theirs too: then no write leaves it out.
+        let others_agree = (0..wa.set.state.len()).filter(|&j| j != i && wa.set.required(j)).all(|j| wa.view(j, f) == Some(0));
+        if wa.set.grantable(i) && others_agree {
+            wa.set.granted(i, now);
+            granted = 1;
+        }
+        st = code(wa.set.state[i]);
+        if let writeall::State::Joining(g) = wa.set.state[i] {
+            gen = g;
+        }
+    }
+    let mut e = Enc::default();
+    e.u8(wa.me).u8(granted).u8(st).u64(gen);
+    let known: Vec<(u8, u8)> = (0..wa.set.state.len()).filter_map(|j| Some((wa.ids[j]?, code(wa.set.state[j])))).collect();
+    e.u8(known.len() as u8);
+    for (n, c) in known {
+        e.u8(n).u8(c);
+    }
+    e.0
+}
+
+/// Start removing node `id` here.
+fn remove_here(wa: &mut Wa, id: u8) -> Result<String, String> {
+    if id == wa.me {
+        return Err("a node does not remove itself".into());
+    }
+    // Its id is learned from its answers; a node never heard from since
+    // this one started is the one peer whose id is not known.
+    let i = match wa.peer(id) {
+        Some(i) => i,
+        None => {
+            let unknown: Vec<usize> = (0..wa.ids.len()).filter(|&j| wa.ids[j].is_none()).collect();
+            if unknown.len() != 1 {
+                return Err(format!("no node {id} known here"));
+            }
+            wa.ids[unknown[0]] = Some(id);
+            unknown[0]
+        }
+    };
+    let now = Instant::now();
+    if !wa.set.remove(i, now) {
+        return Ok(format!("node {id} is already {}", wa.set.state[i].name()));
+    }
+    let ms = match wa.set.state[i] {
+        writeall::State::Removing(u) => u.saturating_duration_since(now).as_millis(),
+        _ => 0,
+    };
+    println!("objstore: node {id} removed by hand: its lease runs out in {ms} ms");
+    Ok(format!("node {id} removed: out of the set once its lease has run out ({ms} ms) and every node still in agrees"))
 }
 
 fn parse_results(b: &[u8], n: usize) -> Result<Vec<(u8, u64)>, String> {
@@ -502,7 +833,7 @@ pub fn apply(store: &mut Store, units: &[Vec<u8>]) -> Vec<(u8, u64)> {
 // ------------------------------------------------------------ client --
 
 /// One peer's connection: requests in order, one at a time.
-fn worker(i: usize, addr: String, secret: String, rx: Receiver<Job>, ev: Sender<Ev>, down: Arc<AtomicBool>) {
+fn worker(i: usize, me: u8, addr: String, secret: String, rx: Receiver<Job>, ev: Sender<Ev>, down: Arc<AtomicBool>) {
     let mut conn: Option<BufReader<TcpStream>> = None;
     let mut down_until: Option<Instant> = None;
     for job in rx {
@@ -523,7 +854,7 @@ fn worker(i: usize, addr: String, secret: String, rx: Receiver<Job>, ev: Sender<
                 r = Err(format!("{addr}: no connection"));
                 break;
             };
-            r = call(c, &addr, &secret, job.path, &job.body);
+            r = call(c, me, &addr, &secret, job.path, &job.body);
             match &r {
                 Ok(_) => break,
                 Err(_) => conn = None,
@@ -550,7 +881,7 @@ fn serve_peer(s: TcpStream, ev: Sender<Ev>, secret: String, wake: i32) {
             return;
         }
         let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-        let (mut len, mut ok) = (0usize, false);
+        let (mut len, mut ok, mut from) = (0usize, false, None);
         loop {
             line.clear();
             if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -564,6 +895,7 @@ fn serve_peer(s: TcpStream, ev: Sender<Ev>, secret: String, wake: i32) {
                 match k.trim().to_ascii_lowercase().as_str() {
                     "content-length" => len = v.trim().parse().unwrap_or(0),
                     "x-objstore-cluster" => ok = v.trim() == secret,
+                    "x-objstore-node" => from = v.trim().parse::<u8>().ok(),
                     _ => {}
                 }
             }
@@ -580,7 +912,7 @@ fn serve_peer(s: TcpStream, ev: Sender<Ev>, secret: String, wake: i32) {
         } else {
             let (tx, rx) = channel();
             let what = path.trim_start_matches("/_cluster/").to_string();
-            if ev.send(Ev::Peer { what, body, tx }).is_err() {
+            if ev.send(Ev::Peer { what, body, from, tx }).is_err() {
                 return;
             }
             let one: u64 = 1;
@@ -607,9 +939,9 @@ fn connect(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
-fn call(c: &mut BufReader<TcpStream>, addr: &str, secret: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+fn call(c: &mut BufReader<TcpStream>, me: u8, addr: &str, secret: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let e = |x: std::io::Error| format!("{addr}: {x}");
-    let head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nx-objstore-cluster: {secret}\r\nContent-Length: {}\r\n\r\n", body.len());
+    let head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nx-objstore-cluster: {secret}\r\nx-objstore-node: {me}\r\nContent-Length: {}\r\n\r\n", body.len());
     let s = c.get_mut();
     s.write_all(head.as_bytes()).map_err(e)?;
     s.write_all(body).map_err(e)?;

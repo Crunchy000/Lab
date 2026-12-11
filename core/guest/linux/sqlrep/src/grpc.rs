@@ -76,9 +76,9 @@ impl Link {
     /// pieces).
     pub fn send_msg(&self, m: &Msg) {
         match m {
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, batches } => {
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches } => {
                 let bs: Vec<&Batch> = batches.iter().collect();
-                self.send(append(*term, *leader, *seq, (*prev_lsn, *prev_term), prev_chain, *commit, &bs));
+                self.send(append(*term, *leader, *seq, (*prev_lsn, *prev_term), prev_chain, *commit, *lease, &bs));
             }
             Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => {
                 let mut at = 0;
@@ -116,7 +116,8 @@ impl Drop for Link {
 }
 
 /// An `Append` from borrowed batches (the primary's ring).
-pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, batches: &[&Batch]) -> pb::ToReplica {
+#[allow(clippy::too_many_arguments)]
+pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, lease: u64, batches: &[&Batch]) -> pb::ToReplica {
     pb::ToReplica {
         m: Some(pb::to_replica::M::Append(pb::Append {
             term,
@@ -126,6 +127,7 @@ pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u
             prev_term: prev.1,
             prev_chain: prev_chain.to_vec(),
             commit,
+            lease,
             batches: batches.iter().map(|b| pb::Batch { lsn: b.lsn, term: b.term, frames: b.frames.clone() }).collect(),
         })),
     }
@@ -144,8 +146,8 @@ fn node_id(v: u32) -> Result<u8, Status> {
 
 fn reply_to_pb(m: &Msg) -> Option<pb::Reply> {
     Some(match m {
-        Msg::Ack { term, from, seq, lsn, chain } => {
-            pb::Reply { term: *term, from: *from as u32, seq: *seq, r: Some(pb::reply::R::Ack(pb::Ack { lsn: *lsn, chain: chain.to_vec() })) }
+        Msg::Ack { term, from, seq, lsn, chain, settled } => {
+            pb::Reply { term: *term, from: *from as u32, seq: *seq, r: Some(pb::reply::R::Ack(pb::Ack { lsn: *lsn, chain: chain.to_vec(), settled: *settled })) }
         }
         Msg::Nack { term, from, seq, last_lsn, last_term, diverged } => pb::Reply {
             term: *term,
@@ -160,7 +162,7 @@ fn reply_to_pb(m: &Msg) -> Option<pb::Reply> {
 fn reply_from_pb(r: pb::Reply) -> Result<Msg, Status> {
     let from = node_id(r.from)?;
     Ok(match r.r {
-        Some(pb::reply::R::Ack(a)) => Msg::Ack { term: r.term, from, seq: r.seq, lsn: a.lsn, chain: chain_of(&a.chain)? },
+        Some(pb::reply::R::Ack(a)) => Msg::Ack { term: r.term, from, seq: r.seq, lsn: a.lsn, chain: chain_of(&a.chain)?, settled: a.settled },
         Some(pb::reply::R::Nack(n)) => Msg::Nack { term: r.term, from, seq: r.seq, last_lsn: n.last_lsn, last_term: n.last_term, diverged: n.diverged },
         None => return Err(Status::invalid_argument("a reply with neither an ack nor a nack")),
     })
@@ -311,6 +313,7 @@ impl pb::replica_server::Replica for Svc {
                             prev_term: a.prev_term,
                             prev_chain: chain_of(&a.prev_chain)?,
                             commit: a.commit,
+                            lease: a.lease,
                             batches: a.batches.into_iter().map(|b| Batch { lsn: b.lsn, term: b.term, frames: b.frames }).collect(),
                         })
                     })(),

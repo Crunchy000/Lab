@@ -6,7 +6,9 @@ other machines. Version 1 replicates **asynchronously**: a commit is local
 and instant, and its pages stream to read-only replicas. A loss window of
 about a second, in the worst case, is accepted. The opt-in **durable mode**
 answers a write only once the archive (object storage) holds it, so nothing
-acknowledged is lost ("The durable mode", below).
+acknowledged is lost ("The durable mode", below). The opt-in
+**write-all** mode answers a write only once every node holds it, and lets
+any one node answer a read ("Write-all, read-one", below).
 
 The code: `guest/linux/sqlrep` (an app, Rust, libSQL linked in, its own TCP
 on the core). The tests: `guest/linux/sqlrep/test/linux.py` (three
@@ -383,6 +385,92 @@ What it costs (December 2026):
 A write waits for one put on a connection that stays open: the request,
 the store's 2 of 3 sync, its answer. All of it is on one machine here:
 three machines add the network between them.
+
+## Write-all, read-one
+
+`writeall` (chosen on 2026-12-11, for consistency and persistence first):
+**a write is answered only once every node of the set holds its commit on
+disk, and any one node answers a read on its own.** There is no quorum:
+nothing answered is ever on fewer than all the nodes of the set, so any of
+them can be promoted and any of them can answer. The rules are a small
+library with no I/O, [`guest/linux/writeall`](guest/linux/writeall/src/lib.rs),
+which the object store uses too (OBJSTORE.md).
+
+There is still **one writer per database**: a commit is a step in one
+ordered log, so a write sent to a replica is answered 421 with `X-Leader`
+naming the primary (the client sends it there; replicas do not forward
+writes). Reads go to any node.
+
+* **Writes.** The primary commits (fsynced) and sends the frames as
+  before, and holds the answer until every replica of the set has said
+  its log holds them (each replica fsyncs each commit with `sync=full`).
+  With a replica of the set not connected, a write is refused at once with
+  503 naming it, before anything is committed.
+* **Reads.** Every answer shows a position, and goes out only once every
+  node of the set holds that position (the primary says how far that is
+  on every message, `commit`), so a read never shows a commit that could
+  still be lost. A read on any replica after a write's answer sees the
+  write, with no bookmark.
+* **Leases.** A node answers only while it holds a lease: a replica from
+  the primary (each grant names one of the replica's answers and lasts
+  `lease=` (1 s) from when that answer was sent), the primary from any
+  replica of its set (from when it sent what the replica answered). Timed
+  from the holder's own sending, a slow network only shortens a lease;
+  clocks may run up to an eighth apart. A replica cut off from the
+  primary stops answering reads within a second (503), as does a primary
+  cut off from every replica.
+* **A node down** stops writes until it is back, or a person removes it:
+  `POST /remove?node=N` on the primary. The primary stops granting it
+  leases, and leaves it out of writes once the last lease it granted has
+  run out (the lease and an eighth: 1.1 s). It keeps trying to reach it:
+  once it is back, sent each commit as it happens and within 64 commits,
+  writes wait for it again; once it holds everything up to then it is in
+  the set, with leases. Nothing removes a node by itself: a person decides
+  when the data runs on fewer copies, as failover is already by hand. A
+  removal is not saved: a restarted or newly promoted primary waits for
+  every node again.
+* **Failover** (`POST /promote`, by hand). Every answered write is on
+  every node of the set, so any replica of the set can be promoted. The
+  new primary commits nothing, and refuses writes (503), until every
+  replica of its set has answered it, so the dead primary must be removed
+  on it (`POST /remove`). A replica of the set that holds more of the old
+  history than the new primary had (the old primary died part way through
+  a write, which reached one replica and not the other; or the new primary
+  had been removed) is never overwritten: the new primary stops, naming it
+  ("promote node N instead"), with nothing of its own committed. Its
+  commits then count only once each replica has followed the new term for
+  twice the lease and its margin (2.25 s): by then the old primary's
+  lease, and any it granted, have run out. A node a person removed is
+  overwritten when it comes back, as before.
+* **With `durable`** too: answered once on every node and in the archive.
+
+What it does not cover: a person removing nodes that are in fact alive and
+cut off, on both sides of a cut (each side then writes without the other).
+Remove only nodes that are down.
+
+Checked by `test/writeall.py` (three processes; the links to one replica go
+through a proxy that can cut them while it stays up), in CI:
+
+1. Each of 200 writes is on all three nodes when its answer arrives, and a
+   read on a replica right after it, with no bookmark, sees it. Then 4
+   clients: 770 to 780 writes/s, all on every node (asynchronous on the
+   same machine: 870 to 950).
+2. A replica killed: writes refused at once (503), reads go on. Removed by
+   hand: the next write is answered after 1.1 s. Started again: it catches
+   up, rejoins by itself, and writes wait for it again.
+3. The link to a live replica cut: writes stop; once it is removed its
+   reads are refused (503), never the old value, while the primary takes
+   a new one. The link back: it rejoins and reads the new value.
+4. The primary killed during writes from 4 clients (about 1100 answered),
+   one replica frozen just before and killed with it, so the other holds
+   a few commits it lacks (none answered). The frozen one is promoted and
+   stops, naming the other; that one is promoted, the dead primary removed,
+   and its first write is answered 2.3 s later. Every answered write is on
+   both nodes left; the old primary started again rejoins, all three
+   identical page for page.
+
+Not yet: the test over `transport=grpc` (the code is the same; the cut
+needs a UDP proxy), and on the core (three VMs).
 
 ## Next
 

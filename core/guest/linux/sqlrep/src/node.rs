@@ -19,6 +19,13 @@
 //! shuts the old primary out of the archive and takes from it what it
 //! lacks (`take_over_archive`): nothing answered is lost.
 //!
+//! With `writeall`, a write's answer waits until every replica of the set
+//! holds its commit durably, and any one node answers a read, while it
+//! holds a lease (`../writeall`): replicas from the primary, the primary
+//! from its replicas. A replica that is down stops writes until it is back
+//! or removed by hand (`remove`); a removed one rejoins by itself once it
+//! has caught up. See `core/SQLITE.md`, "Write-all, read-one".
+//!
 //! Everything runs on one thread, the owner's event loop (`server.rs`
 //! drives it): no locks.
 
@@ -67,7 +74,17 @@ pub struct Config {
     /// refuses a primary that has been replaced, and a promoted replica
     /// first takes from the archive what it lacks. Needs `archive`.
     pub durable: bool,
+    /// Write-all, read-one: a write is answered only once every replica
+    /// of the set holds it, and a node answers reads only while it holds a
+    /// lease (`../writeall`).
+    pub writeall: bool,
+    /// How long a read lease lasts (write-all).
+    pub lease: Duration,
 }
+
+/// A replica's log ends past where this node's did when it was promoted:
+/// commits are at that position or later that this node lacks.
+const AHEAD_SLACK: u64 = 64;
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Role {
@@ -92,6 +109,14 @@ pub struct Peer {
     pub snapshots: u64,
     pub chain_mismatch: u64,
     lag_reported: bool,
+    /// Write-all: this node's read lease from the replica (its answers to
+    /// our appends, timed from when we sent them).
+    hold: writeall::Holder,
+    /// Write-all: the `seq` of its latest answer, echoed as its lease.
+    last_ack_seq: u64,
+    /// Write-all: the last position it holds that counts towards a write
+    /// (answered once it had settled in this term).
+    safe_lsn: u64,
 }
 
 pub struct Sock {
@@ -206,9 +231,28 @@ pub struct Node {
     pub epoch: u64,
     /// The archive (object storage, `logship`), written by the primary.
     pub archive: Option<crate::logship::Shipper>,
-    /// A replica, durable mode: the last position the primary said the
-    /// archive holds (0 after a change of term, until the new primary says).
+    /// A replica, durable mode or write-all: the last position the primary
+    /// said a read may show (0 after a change of term, until the new
+    /// primary says).
     pub commit: u64,
+    /// Write-all, on the primary: the replicas a write waits for.
+    pub set: writeall::Set,
+    /// Write-all, on a replica: its read lease from the primary.
+    rep_hold: writeall::Holder,
+    /// Write-all: when this node took up its term (None: at start), so it
+    /// does not count towards writes until older leases have run out.
+    term_since: Option<Instant>,
+    /// Write-all, on the primary: the last position every replica of the
+    /// set holds.
+    pub all_acked: u64,
+    /// Write-all: `all_acked` moved; the replicas are told at once.
+    commit_dirty: bool,
+    /// Write-all: where this node's log ended (position, term) when it was
+    /// promoted; a replica holding more of the old history stops it.
+    promo_end: Option<(u64, u64)>,
+    /// Write-all: a promoted primary commits nothing until every replica
+    /// of its set has answered it (so none holds more than it does).
+    established: bool,
 }
 
 /// The chain hash after a batch: the same as the archive's (`logship`), so
@@ -361,8 +405,12 @@ impl Node {
                 snapshots: 0,
                 chain_mismatch: 0,
                 lag_reported: false,
+                hold: writeall::Holder::default(),
+                last_ack_seq: 0,
+                safe_lsn: 0,
             })
             .collect();
+        let set = writeall::Set::new(cfg.peers.len(), cfg.lease);
         let n = Node {
             db,
             role: Role::Replica,
@@ -387,6 +435,13 @@ impl Node {
             epoch: 0,
             archive: None,
             commit: 0,
+            set,
+            rep_hold: writeall::Holder::default(),
+            term_since: None,
+            all_acked: 0,
+            commit_dirty: false,
+            promo_end: None,
+            established: true,
             cfg,
         };
         n.log(format!("start: log ends at {last_lsn} (term {last_term})"));
@@ -429,12 +484,124 @@ impl Node {
 
     // ------------------------------------------------------------ writes --
 
+    /// Write-all: why a write would not be answered now (a replica of the
+    /// set is not connected), so it is refused before it is committed here.
+    pub fn write_blocked(&self) -> Option<String> {
+        if !self.cfg.writeall || self.role != Role::Primary {
+            return None;
+        }
+        if !self.established {
+            return Some("just promoted: waiting to hear from every node of the set (remove one that is down: POST /remove?node=ID)".into());
+        }
+        for (i, p) in self.peers.iter().enumerate() {
+            if matches!(self.set.state[i], writeall::State::In | writeall::State::Joining(_)) && !p.connected {
+                return Some(format!(
+                    "node {} is not reachable: writes wait for every node, so they stop until it is back or removed (POST /remove?node={})",
+                    p.id, p.id
+                ));
+            }
+        }
+        None
+    }
+
+    /// Write-all, on the primary: a person removes node `id` (it is down
+    /// for good, or to be replaced). Writes stop waiting for it once every
+    /// lease it was granted has run out; it rejoins by itself when it is
+    /// back and has caught up.
+    pub fn remove(&mut self, id: u8) -> Result<String, String> {
+        if !self.cfg.writeall {
+            return Err("remove is for writeall".into());
+        }
+        if self.role != Role::Primary {
+            return Err("not the primary".into());
+        }
+        let i = self.peer_of(id).ok_or_else(|| format!("no node {id}"))?;
+        let now = Instant::now();
+        if !self.set.remove(i, now) {
+            return Err(format!("node {id} is already {}", self.set.state[i].name()));
+        }
+        let wait = match self.set.state[i] {
+            writeall::State::Removing(u) => u.saturating_duration_since(now),
+            _ => Duration::ZERO,
+        };
+        eprintln!("sqlrep {}: node {id} removed by hand: writes stop waiting for it in {} ms", self.cfg.id, wait.as_millis());
+        self.tick();
+        Ok(format!("node {id} removed: writes stop waiting for it in {} ms\n", wait.as_millis()))
+    }
+
+    /// Write-all: this node has followed its term long enough that every
+    /// lease granted under an older one has run out.
+    fn settled(&self) -> bool {
+        !self.cfg.writeall || self.term_since.is_none_or(|t| t.elapsed() >= self.set.settle())
+    }
+
+    /// Write-all, on the primary: it holds a read lease from at least one
+    /// replica of the set (or the set is only itself). A new primary needs
+    /// every replica of its set settled before a write counts, so this
+    /// runs out before anything is written without this node.
+    fn primary_lease(&self, now: Instant) -> bool {
+        let mut any = false;
+        for (i, p) in self.peers.iter().enumerate() {
+            if self.set.required(i) {
+                if p.hold.valid(now) {
+                    return true;
+                }
+                any = true;
+            }
+        }
+        !any
+    }
+
+    /// Write-all, on the primary: the lease to send replica `i` with the
+    /// next append (0: none).
+    fn lease_for(&mut self, i: usize) -> u64 {
+        if !self.cfg.writeall || self.role != Role::Primary {
+            return 0;
+        }
+        let now = Instant::now();
+        let k = self.peers[i].last_ack_seq;
+        if k == 0 || !self.set.grantable(i) || !self.primary_lease(now) {
+            return 0;
+        }
+        self.set.granted(i, now);
+        k
+    }
+
+    /// An append with `seq` is going to replica `i` now.
+    fn note_sent(&mut self, i: usize, seq: u64) {
+        if self.cfg.writeall {
+            let l = self.cfg.lease;
+            self.peers[i].hold.sent(seq, Instant::now(), l);
+        }
+    }
+
+    /// Write-all, on the primary: move `all_acked` to the last position
+    /// every replica of the set holds.
+    fn update_commit(&mut self) {
+        if !self.cfg.writeall || self.role != Role::Primary || !self.settled() {
+            return;
+        }
+        let mut m = self.last_lsn;
+        for (i, p) in self.peers.iter().enumerate() {
+            if self.set.required(i) {
+                m = m.min(p.safe_lsn);
+            }
+        }
+        if m > self.all_acked {
+            self.all_acked = m;
+            self.commit_dirty = true;
+        }
+    }
+
     /// Run `sql` as one transaction on the primary: committed (and fsynced)
     /// here on return, and on its way to the replicas. Its position is the
     /// bookmark a read on a replica can wait for.
     pub fn write(&mut self, sql: &str, params: &[Value]) -> Result<(u64, Rows), String> {
         if self.role != Role::Primary {
             return Err("not the primary".into());
+        }
+        if !self.established {
+            return Err("just promoted: waiting to hear from every node of the set".into());
         }
         self.commit(sql, params)
     }
@@ -489,11 +656,15 @@ impl Node {
         for i in 0..self.peers.len() {
             if self.peers[i].connected && self.peers[i].next_lsn == lsn {
                 let seq = self.next_seq();
-                let out = self.append_out(seq, &prev, &[&self.ring.back().unwrap().b]);
+                let lease = self.lease_for(i);
+                let out = self.append_out(seq, &prev, lease, &[&self.ring.back().unwrap().b]);
+                self.note_sent(i, seq);
                 self.send_raw(i, out);
                 self.peers[i].next_lsn = lsn + 1;
             }
         }
+        // A set of only this node: the commit is already everywhere.
+        self.update_commit();
         // The frames are in hand: the WAL can be emptied.
         if self.shipped >= self.cfg.ckpt_frames {
             self.db.checkpoint().unwrap_or_else(|e| fatal(e));
@@ -549,12 +720,12 @@ impl Node {
 
     /// An `Append` of borrowed batches (the ring's), as this node's
     /// transport sends it.
-    fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), batches: &[&Batch]) -> Out {
+    fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), lease: u64, batches: &[&Batch]) -> Out {
         if self.grpc.is_some() {
-            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.durable(), batches))
+            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, batches))
         } else {
             let mut out = Vec::new();
-            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.durable(), batches, &mut out);
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, batches, &mut out);
             Out::Tcp(out)
         }
     }
@@ -574,6 +745,7 @@ impl Node {
 
     fn heartbeat(&mut self, peer: usize) -> u64 {
         let seq = self.next_seq();
+        let lease = self.lease_for(peer);
         let m = Msg::Append {
             term: self.term,
             leader: self.cfg.id,
@@ -581,9 +753,11 @@ impl Node {
             prev_lsn: self.last_lsn,
             prev_term: self.last_term,
             prev_chain: if self.chain_known { self.chain } else { ZERO },
-            commit: self.durable(),
+            commit: self.commit_pos(),
+            lease,
             batches: Vec::new(),
         };
+        self.note_sent(peer, seq);
         self.send(peer, &m);
         seq
     }
@@ -592,18 +766,32 @@ impl Node {
     /// connection.
     pub fn on_msg(&mut self, m: Msg) -> Option<Msg> {
         match m {
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, batches } => {
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches } => {
                 let r = self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches);
-                // What the archive holds, from the primary of this term, once
+                // What a read may show, from the primary of this term, once
                 // this log is known to be a part of the primary's.
                 if matches!(r, Msg::Ack { .. }) {
                     self.commit = self.commit.max(commit);
+                    if self.cfg.writeall {
+                        let l = self.cfg.lease;
+                        if lease != 0 {
+                            self.rep_hold.granted(lease, l);
+                        }
+                        self.rep_hold.sent(seq, Instant::now(), l);
+                    }
                 }
                 Some(r)
             }
-            Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => Some(self.on_snapshot(term, leader, seq, lsn, lsn_term, chain, data)),
-            Msg::Ack { term, from, seq, lsn, chain } => {
-                self.on_ack(term, from, seq, lsn, chain);
+            Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => {
+                let r = self.on_snapshot(term, leader, seq, lsn, lsn_term, chain, data);
+                if self.cfg.writeall && matches!(r, Msg::Ack { .. }) {
+                    let l = self.cfg.lease;
+                    self.rep_hold.sent(seq, Instant::now(), l);
+                }
+                Some(r)
+            }
+            Msg::Ack { term, from, seq, lsn, chain, settled } => {
+                self.on_ack(term, from, seq, lsn, chain, settled);
                 None
             }
             Msg::Nack { term, from, seq, last_lsn, last_term, diverged } => {
@@ -619,6 +807,11 @@ impl Node {
             self.term = term;
             self.persist_term();
             self.commit = 0;
+            // Leases from the old primary end here, and this node does not
+            // count towards the new one's writes until any lease the old one
+            // granted has run out.
+            self.rep_hold.clear();
+            self.term_since = Some(Instant::now());
         }
         if self.role == Role::Primary {
             eprintln!("sqlrep {}: another node is the primary in term {term}: now a replica", self.cfg.id);
@@ -682,7 +875,7 @@ impl Node {
                 self.db.checkpoint().unwrap_or_else(|e| fatal(e));
             }
         }
-        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn: self.last_lsn, chain: if self.chain_known { self.chain } else { ZERO } }
+        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn: self.last_lsn, chain: if self.chain_known { self.chain } else { ZERO }, settled: self.settled() }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -695,7 +888,7 @@ impl Node {
         self.last_heard = Some(Instant::now());
         self.log(format!("installing a snapshot at {lsn} ({} KiB), replacing {} (term {})", data.len() / 1024, self.last_lsn, self.last_term));
         self.install(lsn, lsn_term, chain, &data);
-        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn, chain }
+        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn, chain, settled: self.settled() }
     }
 
     /// Put a whole database (at `lsn`, `lsn_term`, with chain hash `chain`)
@@ -746,7 +939,7 @@ impl Node {
         self.peers.iter().position(|p| p.id == id)
     }
 
-    fn on_ack(&mut self, term: u64, from: u8, seq: u64, lsn: u64, chain: [u8; 32]) {
+    fn on_ack(&mut self, term: u64, from: u8, seq: u64, lsn: u64, chain: [u8; 32], settled: bool) {
         if term > self.term {
             self.adopt(term);
             return;
@@ -777,6 +970,9 @@ impl Node {
                 }
             }
         }
+        if self.cfg.writeall {
+            self.on_ack_writeall(i, seq, lsn, settled);
+        }
         let lag = self.last_lsn.saturating_sub(self.peers[i].match_lsn);
         let p = &mut self.peers[i];
         if lag > self.cfg.max_lag && !p.lag_reported {
@@ -786,6 +982,50 @@ impl Node {
             p.lag_reported = false;
             eprintln!("sqlrep {}: replica {from} has caught up ({lag} behind)", self.cfg.id);
         }
+    }
+
+    /// Write-all: an answer from replica `i` that holds our log up to `lsn`.
+    fn on_ack_writeall(&mut self, i: usize, seq: u64, lsn: u64, settled: bool) {
+        let l = self.cfg.lease;
+        let p = &mut self.peers[i];
+        p.hold.granted(seq, l);
+        p.last_ack_seq = p.last_ack_seq.max(seq);
+        if settled {
+            p.safe_lsn = p.safe_lsn.max(lsn);
+        }
+        let (id, m, streaming) = (p.id, p.match_lsn, p.next_lsn == self.last_lsn + 1);
+        // A removed replica that is back: once it is sent each commit as it
+        // happens and is nearly level, writes wait for it again; once it
+        // holds everything up to then, it is in the set again.
+        if self.set.state[i] == writeall::State::Out && streaming && self.last_lsn.saturating_sub(m) <= AHEAD_SLACK && self.set.join(i, self.last_lsn) {
+            eprintln!("sqlrep {}: node {id} is back ({m} of {}): writes wait for it again", self.cfg.id, self.last_lsn);
+        }
+        if self.set.joined(i, m) {
+            eprintln!("sqlrep {}: node {id} has caught up: in the set again", self.cfg.id);
+        }
+        self.establish();
+        self.update_commit();
+    }
+
+    /// Write-all, a promoted primary: once every replica of its set has
+    /// answered in this term (its log a part of ours), it may commit.
+    fn establish(&mut self) {
+        if self.established || self.role != Role::Primary {
+            return;
+        }
+        if (0..self.peers.len()).all(|i| !self.set.required(i) || self.peers[i].last_ack_seq != 0) {
+            self.established = true;
+            self.log("every node of the set has answered: taking writes".into());
+            if self.last_lsn == 0 {
+                self.first_commit();
+            }
+        }
+    }
+
+    /// A new database's first commit: the table that records the position.
+    fn first_commit(&mut self) {
+        self.commit("CREATE TABLE IF NOT EXISTS _rep(id INTEGER PRIMARY KEY, lsn INTEGER NOT NULL, term INTEGER NOT NULL)", &[])
+            .unwrap_or_else(|e| fatal(format!("first commit: {e}")));
     }
 
     fn on_nack(&mut self, term: u64, from: u8, seq: u64, last_lsn: u64, last_term: u64, diverged: bool) {
@@ -810,6 +1050,23 @@ impl Node {
     /// Bring replica `i`, whose log ends at (`l`, `t`), up to ours: the
     /// batches after it if we still hold them and it matches, else a snapshot.
     fn resync(&mut self, i: usize, l: u64, t: u64) {
+        if let (true, Some((pl, pt))) = (self.cfg.writeall, self.promo_end) {
+            // Write-all: every answered write is on every node of the set,
+            // so a replica holding more of the old history than this node
+            // did when promoted may hold answered writes this node lacks
+            // (this node had been removed, or the old primary died part way
+            // through a write). Never overwrite it: stop leading. Unless a
+            // person removed it here: then what only it holds is given up.
+            if t < self.term && (t, l) > (pt, pl) && self.set.required(i) {
+                let id = self.peers[i].id;
+                eprintln!(
+                    "sqlrep {}: node {id}'s log ends at {l} (term {t}), past this node's at promotion ({pl}, term {pt}): it may hold answered writes this node lacks. No longer the primary: promote node {id} instead",
+                    self.cfg.id
+                );
+                self.step_down();
+                return;
+            }
+        }
         if (l, t) == (self.last_lsn, self.last_term) {
             self.probe(i);
             return;
@@ -840,9 +1097,10 @@ impl Node {
                 first = seq;
             }
             let bs: Vec<&Batch> = self.ring.range(j..end).map(|e| &e.b).collect();
-            let out = self.append_out(seq, &prev, &bs);
+            let out = self.append_out(seq, &prev, 0, &bs);
             let last = &self.ring[end - 1];
             prev = (last.b.lsn, last.b.term, last.chain);
+            self.note_sent(i, seq);
             self.send_raw(i, out);
             j = end;
         }
@@ -875,11 +1133,21 @@ impl Node {
     /// down or cut off; commits it made that never reached this node are
     /// lost, and it is rebuilt by a snapshot when it comes back).
     pub fn become_primary(&mut self, term: u64) {
+        if term != self.term {
+            // Write-all: nothing counts until the old primary's leases, and
+            // any it granted, have run out.
+            self.term_since = Some(Instant::now());
+        }
         self.term = term;
         self.persist_term();
         self.role = Role::Primary;
         self.primary = Some(self.cfg.id);
         self.commit = 0;
+        self.all_acked = 0;
+        self.rep_hold.clear();
+        // Every replica is in the set again: a new or restarted primary
+        // waits for all of them (one removed before is removed again by hand).
+        self.set = writeall::Set::new(self.peers.len(), self.cfg.lease);
         let durable = self.cfg.durable;
         if let Some(a) = self.archive.as_mut() {
             a.restart();
@@ -893,16 +1161,18 @@ impl Node {
         for i in 0..self.peers.len() {
             self.peers[i].match_lsn = 0;
             self.peers[i].next_lsn = 0;
+            self.peers[i].safe_lsn = 0;
+            self.peers[i].last_ack_seq = 0;
+            self.peers[i].hold.clear();
             if self.peers[i].connected {
                 self.probe(i);
             }
         }
         self.next_hb = Instant::now() + self.cfg.hb;
-        if self.last_lsn == 0 {
+        if self.last_lsn == 0 && self.established {
             // A new database: its first commit makes the table that records
             // the position.
-            self.commit("CREATE TABLE IF NOT EXISTS _rep(id INTEGER PRIMARY KEY, lsn INTEGER NOT NULL, term INTEGER NOT NULL)", &[])
-                .unwrap_or_else(|e| fatal(format!("first commit: {e}")));
+            self.first_commit();
         }
         self.log(format!("primary (log ends at {} t{})", self.last_lsn, self.last_term));
     }
@@ -912,22 +1182,69 @@ impl Node {
             return Err("already the primary".into());
         }
         let term = if self.cfg.durable { self.take_over_archive()? } else { self.term + 1 };
+        let end = (self.last_lsn, self.last_term);
+        // Write-all: nothing is committed in the new term until every
+        // replica has answered, so a primary that stops (a replica holds
+        // more) leaves no commit of its own behind.
+        self.established = !self.cfg.writeall;
         self.become_primary(term);
+        self.promo_end = Some(end);
         Ok(self.term)
     }
 
-    /// The position the archive holds, as far as this node knows: what a
-    /// durable-mode answer may show. The primary's own archive; on a
-    /// replica, what the primary last said.
-    pub fn durable(&self) -> u64 {
-        if !self.cfg.durable {
+    /// Stop being the primary (write-all: a replica holds commits this
+    /// node lacks).
+    fn step_down(&mut self) {
+        self.established = true;
+        self.role = Role::Replica;
+        self.primary = None;
+        self.promo_end = None;
+        if let Some(a) = self.archive.as_mut() {
+            a.restart();
+        }
+        for p in &mut self.peers {
+            p.next_lsn = 0;
+        }
+    }
+
+    /// Reads hold back until a position is safe (durable mode, write-all).
+    pub fn gated(&self) -> bool {
+        self.cfg.durable || self.cfg.writeall
+    }
+
+    /// On the primary: the last position a read may show, as told to the
+    /// replicas: what the archive holds (durable), what every replica of
+    /// the set holds (write-all), the lesser of the two with both.
+    pub fn commit_pos(&self) -> u64 {
+        if self.role != Role::Primary || !self.gated() {
             return 0;
         }
+        let mut c = u64::MAX;
+        if self.cfg.durable {
+            c = c.min(self.archive.as_ref().map(|a| a.archived).unwrap_or(0));
+        }
+        if self.cfg.writeall {
+            c = c.min(self.all_acked);
+        }
+        c
+    }
+
+    /// The last position a read on this node may show now: on the
+    /// primary `commit_pos`, on a replica what the primary last said; with
+    /// write-all, 0 while this node holds no lease.
+    pub fn safe(&self) -> u64 {
+        if !self.gated() {
+            return u64::MAX;
+        }
+        let now = Instant::now();
         match self.role {
-            Role::Primary => self.archive.as_ref().map(|a| a.archived).unwrap_or(0),
+            Role::Primary if self.cfg.writeall && !self.primary_lease(now) => 0,
+            Role::Primary => self.commit_pos(),
+            Role::Replica if self.cfg.writeall && !self.rep_hold.valid(now) => 0,
             Role::Replica => self.commit,
         }
     }
+
 
     /// Durable mode, before this replica becomes the primary: shut the old
     /// primary out of the archive, then take from the archive every commit
@@ -998,7 +1315,16 @@ impl Node {
             return;
         }
         let t = Instant::now();
-        if t >= self.next_hb {
+        if self.cfg.writeall {
+            for i in self.set.tick(t, |_| true) {
+                eprintln!("sqlrep {}: node {} is out of the set: writes no longer wait for it", self.cfg.id, self.peers[i].id);
+            }
+            self.establish();
+            self.update_commit();
+        }
+        // A position every replica holds goes out at once, so reads waiting
+        // for it on the replicas are answered.
+        if t >= self.next_hb || std::mem::take(&mut self.commit_dirty) {
             for i in 0..self.peers.len() {
                 if self.peers[i].connected && self.peers[i].next_lsn != 0 {
                     self.heartbeat(i);
@@ -1147,6 +1473,29 @@ impl Node {
         }
     }
 
+    /// Write-all in `/status`: what reads may show here, whether this node
+    /// holds its lease, and on the primary every replica's place in the set.
+    fn writeall_status(&self) -> String {
+        if !self.cfg.writeall {
+            return "null".into();
+        }
+        let now = Instant::now();
+        let lease = match self.role {
+            Role::Primary => self.primary_lease(now),
+            Role::Replica => self.rep_hold.valid(now),
+        };
+        let set = if self.role == Role::Primary { self.set.json(|i| self.peers[i].id.to_string()) } else { "null".into() };
+        format!(
+            "{{\"commit\":{},\"safe\":{},\"lease\":{lease},\"settled\":{},\"set\":{set}}}",
+            match self.role {
+                Role::Primary => self.all_acked,
+                Role::Replica => self.commit,
+            },
+            self.safe(),
+            self.settled()
+        )
+    }
+
     pub fn status(&self) -> String {
         let peers: Vec<String> = self
             .peers
@@ -1164,7 +1513,7 @@ impl Node {
             })
             .collect();
         format!(
-            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"durable\":{},\"archive\":{},\"region\":{},\"peers\":[{}]}}\n",
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"durable\":{},\"writeall\":{},\"archive\":{},\"region\":{},\"peers\":[{}]}}\n",
             self.cfg.id,
             match self.role {
                 Role::Primary => "primary",
@@ -1177,7 +1526,15 @@ impl Node {
             if self.chain_known { hex(&self.chain) } else { String::new() },
             self.last_heard.map(|t| t.elapsed().as_millis() as i64).unwrap_or(-1),
             self.snapshots_installed,
-            if self.cfg.durable { self.durable() as i64 } else { -1 },
+            if self.cfg.durable {
+                match self.role {
+                    Role::Primary => self.archive.as_ref().map(|a| a.archived).unwrap_or(0) as i64,
+                    Role::Replica => self.commit as i64,
+                }
+            } else {
+                -1
+            },
+            self.writeall_status(),
             match (&self.archive, self.role) {
                 (Some(a), Role::Primary) => a.status(self.last_lsn),
                 _ => "null".into(),

@@ -30,7 +30,10 @@ message Batch {
 
 // The batches after (prev_lsn, prev_term), taken only by a replica whose
 // log ends exactly there with the chain hash prev_chain (empty: not
-// known). No batches: a heartbeat. commit is reserved for the durable mode.
+// known). No batches: a heartbeat. commit: the last position a read may
+// show (durable mode, write-all), else 0. lease (write-all): the seq of the
+// replica's latest Ack the primary has, granting a read lease timed from
+// that Ack; 0: none.
 message Append {
   uint64 term = 1;
   uint32 leader = 2;
@@ -40,6 +43,7 @@ message Append {
   bytes prev_chain = 6;
   uint64 commit = 7;
   repeated Batch batches = 8;
+  uint64 lease = 9;
 }
 
 // The whole database at (lsn, lsn_term), in pieces: every piece carries the
@@ -66,10 +70,12 @@ message Reply {
   }
 }
 
-// The replica's log ends at lsn, durably, with this chain hash.
+// The replica's log ends at lsn, durably, with this chain hash. settled
+// (write-all): every lease an older primary granted has run out.
 message Ack {
   uint64 lsn = 1;
   bytes chain = 2;
+  bool settled = 3;
 }
 
 // The replica's log ends at (last_lsn, last_term), not where the Append

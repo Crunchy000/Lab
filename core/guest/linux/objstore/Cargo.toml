@@ -14,6 +14,8 @@ opt-level = 2
 [dependencies]
 libc = "0.2"
 sha2 = { version = "0.10", default-features = false }
+# Write-all, read-one: the set of nodes a write waits for, and read leases (../writeall, shared with the other).
+writeall = { path = "../writeall" }
 md-5 = { version = "0.10", default-features = false }
 
 # TCP inside the app when the core starts it with tcp=own (on Linux the

@@ -1261,6 +1261,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "writeall",
 ]
 
 [[package]]
@@ -1727,6 +1728,10 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "writeall"
+version = "0.1.0"
 
 [[package]]
 name = "yasna"

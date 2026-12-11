@@ -231,7 +231,9 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
         if let Some(w) = wake {
             fds.push(libc::pollfd { fd: w, events: libc::POLLIN, revents: 0 });
         }
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        // Write-all: leases are asked for every 250 ms.
+        let ms = if s3.cluster.as_ref().is_some_and(|c| c.wa.is_some()) { 50 } else { 1000 };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
         if n < 0 {
             continue;
         }
@@ -240,6 +242,7 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
         }
         if let Some(c) = s3.cluster.as_mut() {
             c.serve_waiting(&mut s3.store);
+            c.writeall_tick(&mut s3.store);
             c.catch_up(&mut s3.store);
         }
         // ---------------------------------------------------- accept --

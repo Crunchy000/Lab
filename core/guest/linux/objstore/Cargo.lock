@@ -156,6 +156,7 @@ dependencies = [
  "libc",
  "md-5",
  "sha2",
+ "writeall",
 ]
 
 [[package]]
@@ -253,3 +254,7 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "writeall"
+version = "0.1.0"
