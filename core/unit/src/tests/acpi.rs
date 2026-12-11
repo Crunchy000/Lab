@@ -444,6 +444,92 @@ fn a_window_above_1_gib_is_used_from_3_gib() {
     assert_eq!(pci_reachable(0xd000_0000, 0x2_0000_0000), Some((0xd000_0000, 0x1_0000_0000)));
 }
 
+/// `tables` with the host bridge's `Name (_CRS, Buffer)` rewritten as AWS
+/// Graviton writes it, `Method (_CRS, 0, flags) { Return (Buffer) }`
+/// (`14 41 08 "_CRS" 00 a4 11 ...` in its DSDT), with `tail` put in the
+/// method after the `Return`. The DSDT grows; its length and checksum are
+/// made right again.
+fn crs_as_method(tables: &[u8], flags: u8, tail: &[u8]) -> Vec<u8> {
+    let (o, len) = find(tables, b"DSDT");
+    // The host bridge's: its template starts with the bus number range (a
+    // Word Address Space descriptor, 0x88, of the bus kind, 2).
+    let at = (o..o + len - 16)
+        .find(|&k| &tables[k..k + 6] == b"\x08_CRS\x11" && tables[k + 6..k + 16].windows(4).any(|w| w == [0x88, 0x0d, 0x00, 0x02]))
+        .expect("the host bridge's named _CRS");
+    // The buffer: its PkgLength, then what it counts.
+    let lead = tables[at + 6];
+    let follow = (lead >> 6) as usize;
+    let mut blen = if follow == 0 { (lead & 0x3f) as usize } else { (lead & 0xf) as usize };
+    for i in 0..follow {
+        blen |= (tables[at + 7 + i] as usize) << (4 + 8 * i);
+    }
+    let buffer = &tables[at + 6..at + 6 + blen];
+    // The method's body after its PkgLength: name, flags, Return, Buffer.
+    let mut body = b"_CRS".to_vec();
+    body.push(flags);
+    body.extend_from_slice(&[0xa4, 0x11]);
+    body.extend_from_slice(buffer);
+    body.extend_from_slice(tail);
+    // A two-byte PkgLength, as AWS's: it counts itself.
+    let n = body.len() + 2;
+    assert!(n < 0x1000);
+    let mut method = vec![0x14, 0x40 | (n & 0xf) as u8, (n >> 4) as u8];
+    method.extend_from_slice(&body);
+    let mut out = tables[..at].to_vec();
+    out.extend_from_slice(&method);
+    out.extend_from_slice(&tables[at + 6 + blen..]);
+    let grown = (len + out.len() - tables.len()) as u32;
+    out[o + 4..o + 8].copy_from_slice(&grown.to_le_bytes());
+    fix_checksums(&mut out);
+    out
+}
+
+/// AWS Graviton's DSDT gives the host bridge's resources from a method
+/// that only returns its template: the core reads that the same as QEMU's
+/// named buffer, and finds the same host (before, it found no PCI at all on
+/// a c7g.medium, so no network card and no NVMe disk). A method that takes
+/// arguments, or that does anything before its `Return`, is not read.
+#[test]
+fn a_crs_method_that_returns_its_template_is_read() {
+    let named = with_window(0x8000_0000, 0xffff_ffff);
+    let want = host(&named).expect("a host from the named _CRS");
+    let aws = crs_as_method(&named, 0, &[]);
+    assert_ne!(aws, named);
+    assert_eq!(host(&aws), Some(want), "Method (_CRS) {{ Return (ResourceTemplate) }}");
+    // Serialized, or with code after the Return (never run): still read.
+    assert_eq!(host(&crs_as_method(&named, 0x08, &[0xa3])), Some(want));
+    // A method of one argument: its result may depend on it.
+    assert_eq!(host(&crs_as_method(&named, 0x01, &[])), None);
+    // QEMU's own tables as a method: the same host as its device tree gives.
+    let qemu = crs_as_method(VIRT_GICV3_ACPI, 0, &[]);
+    assert_eq!(host(&qemu), host(VIRT_GICV3_ACPI));
+    assert!(host(&qemu).is_some());
+}
+
+/// The ACPI tables of an AWS c7g.medium, as its firmware gave them to the
+/// loader (rebuilt from the hex the loader prints on the serial console:
+/// `uefi/tables-from-log.py`), December 2026: FACP, DSDT, APIC, SPCR,
+/// GTDT, MCFG, SLIT, IORT, PPTT, OEM "AMAZON".
+const AWS_C7G_MEDIUM_ACPI: &[u8] = include_bytes!("../acpi/aws-c7g-medium.acpi");
+
+/// What the core reads from a real Graviton instance's tables: its console
+/// (a 16550 at 0x090a_0000), its GICv3 and ITS, and its PCI host (ECAM at
+/// 0x2000_0000, the window from 3 GiB), whose `_CRS` is a method.
+#[test]
+fn an_aws_c7g_medium_s_tables_give_its_console_gic_and_pci_host() {
+    let blob = acpi_blob(AWS_C7G_MEDIUM_ACPI);
+    assert!(!firmware_is_qemu(&blob));
+    let a = Acpi::from_blob(&blob).expect("the tables");
+    assert_eq!(&a.oem().expect("an OEM id"), b"AMAZON");
+    let u = a.console().expect("the SPCR's UART");
+    assert_eq!((u.kind, u.base, u.wide), (UartKind::Ns16550, 0x090a_0000, false));
+    assert!(gic(AWS_C7G_MEDIUM_ACPI).is_some());
+    let h = host(AWS_C7G_MEDIUM_ACPI).expect("the PCI host, from Method (_CRS)");
+    assert_eq!(h.ecam, 0x2000_0000);
+    assert_eq!((h.mem, h.mem_end), PCI_HIGH);
+    assert!(h.its.is_some());
+}
+
 /// The network card comes up on such a host, its BARs in the top
 /// gigabyte, its vectors through the ITS.
 #[test]

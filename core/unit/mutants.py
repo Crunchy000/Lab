@@ -74,6 +74,11 @@ TRUSTED = [
      "            0 => width == 32,\n            a => a == 3,", "            0 => width == 32,\n            a => a == 4,"),
     ("hw.rs", "trusted: a local APIC that can only be brought online later counted as a core",
      "                if flags & 1 != 0 {\n                    f(id);", "                if flags & 3 != 0 {\n                    f(id);"),
+    # ---- hw.rs: the host bridge's _CRS as AWS Graviton writes it (crs_at)
+    ("hw.rs", "trusted: a _CRS method that takes arguments read as if it returned its template",
+     "    (method && flags & 7 == 0 && ret == 0xa4 && buf == 0x11)", "    (method && ret == 0xa4 && buf == 0x11)"),
+    ("hw.rs", "trusted: a _CRS method not read (AWS Graviton's host bridge, so no PCI)",
+     "    (method && flags & 7 == 0 && ret == 0xa4 && buf == 0x11)", "    (false && method && flags & 7 == 0 && ret == 0xa4 && buf == 0x11)"),
     # ---- hw.rs: NVMe registers and queue memory (NvmeRegs, NvmeQ)
     ("hw.rs", "trusted: NVMe tail doorbell written before the entry is visible",
      "        // The entry must be visible before the doorbell (NVMe §4.1).\n        bus.wmb();\n", ""),
