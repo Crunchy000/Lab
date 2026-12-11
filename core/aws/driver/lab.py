@@ -566,7 +566,11 @@ def stage_objstore(c):
             st, got = c.s3_get(r, "stage", k)
             check(st == 200 and got == body, f"{k} put through node {n % c.n}, read at once through node {r}: {st}, {len(got)} bytes")
     ok("30 objects (100 B to 3 MiB), each put through one node, read back at once through every node")
-    # Load: puts of 4 KiB and of 1 MiB from 6 clients across the nodes.
+    # Load: puts of 4 KiB and of 1 MiB from 6 clients across the nodes, for
+    # LAB_LOAD_SECS or until LAB_LOAD_MIB have been put, whichever comes
+    # first: every node keeps every object (write-all), and a fast network
+    # fills a node's 1 GiB store in about 10 s of 1 MiB puts.
+    budget = int(float(os.environ.get("LAB_LOAD_MIB", "256")) * 2**20)
     for size in (4096, 1 << 20):
         lat, errs, lock, stop = [], [], threading.Lock(), threading.Event()
         body = os.urandom(size)
@@ -574,6 +578,9 @@ def stage_objstore(c):
         def w(n):
             k = 0
             while not stop.is_set():
+                with lock:
+                    if (len(lat) + len(errs)) * size >= budget:
+                        break
                 t0 = time.time()
                 try:
                     c.s3_put(n % c.n, "stage", f"load-{size}-{n}-{k}", body)
@@ -587,7 +594,9 @@ def stage_objstore(c):
         t0 = time.time()
         for t in ts:
             t.start()
-        time.sleep(float(os.environ.get("LAB_LOAD_SECS", "10")))
+        end = t0 + float(os.environ.get("LAB_LOAD_SECS", "10"))
+        while time.time() < end and any(t.is_alive() for t in ts):
+            time.sleep(0.05)
         stop.set()
         for t in ts:
             t.join(60)
@@ -752,6 +761,10 @@ def wait_rejoined(c, i, timeout=90):
             seen.append(sets)
         p = c.sql_status(c.primary)
         mine = c.sql_status(i)
+        # A node just started (or a primary mid-change) may not answer its
+        # status yet, or have no write-all state: not rejoined yet.
+        if not p or not mine or not p.get("writeall") or mine.get("lsn") is None:
+            return False
         return all(sets[j].get(i) == "in" for j in range(c.n) if j != i) and c.obj_lease(i) \
             and all(x["connected"] for x in p["peers"]) and mine["lsn"] >= p["writeall"]["commit"] - 50
     try:
