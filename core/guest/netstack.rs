@@ -332,6 +332,37 @@ pub enum Watch {
     Busy,
 }
 
+/// A core is about to sleep with nothing to do: ask the card for an
+/// interrupt when a frame arrives, then look once more, so a frame that
+/// came before the card saw the request is not left waiting. `On` if
+/// nothing came (the card will interrupt); `Came` if something did: it
+/// was taken in (what needs the stack waits in the stash, `stashed`) and the
+/// card is back to no interrupts; `Busy` if another core had the card for
+/// either step, so nothing is known: the card is back to no interrupts and
+/// the caller must not sleep on it. No lock. (The second look used to count
+/// a busy card as an empty one: a frame that had come just before the
+/// request then waited, with no interrupt, for the next frame or the next
+/// core to look.)
+pub fn watch_card() -> Watch {
+    if card::with(|d| {
+        d.ack_interrupts();
+        d.rx_interrupts(true);
+    })
+    .is_none()
+    {
+        return Watch::Busy;
+    }
+    let Some(came) = poll_card_if_free() else {
+        card::quiet();
+        return Watch::Busy;
+    };
+    if came || stashed() {
+        card::quiet();
+        return Watch::Came;
+    }
+    Watch::On
+}
+
 fn poll_card_now() -> Option<bool> {
     let st = STASH.get(arch::core_id())?;
     card::with(|d| {
@@ -571,33 +602,6 @@ impl NetStack {
     /// (The second look used to count a busy card as an empty one: a frame
     /// that had come just before the request then waited, with no
     /// interrupt, for the next frame or the next core to look.)
-    pub fn watch(&mut self) -> Watch {
-        if card::with(|d| {
-            d.ack_interrupts();
-            d.rx_interrupts(true);
-        })
-        .is_none()
-        {
-            return Watch::Busy;
-        }
-        let Some(came) = poll_card_if_free() else {
-            self.unwatch();
-            return Watch::Busy;
-        };
-        // What that look left in the stash (ARP, UDP), and anything since.
-        if came | self.poll() {
-            self.unwatch();
-            return Watch::Came;
-        }
-        Watch::On
-    }
-
-    /// The sleep is over: no more interrupts from the card, and its line is
-    /// low until it is asked again.
-    pub fn unwatch(&mut self) {
-        card::quiet();
-    }
-
     /// The GIC's number for the card's interrupt line.
     pub fn interrupt_id(&self) -> u32 {
         card::with(|d| d.interrupt_id()).unwrap_or(0)

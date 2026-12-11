@@ -2076,9 +2076,6 @@ struct Core {
     /// card, or a number this GIC does not have; idle cores then look at
     /// the card on a short timer, `NAP_US`).
     net_irq: Option<usize>,
-    /// The idle core that has asked the network card for an interrupt and
-    /// sleeps until it comes, if any: one at a time (`sleep`).
-    watcher: Option<usize>,
     /// The network card's home core: the home of the first app that runs
     /// its own TCP, whose frames it takes in, or core 0. Only it looks at the
     /// card when it has nothing to run (`idle`) and is woken by the card
@@ -2491,6 +2488,21 @@ static CHORES: AtomicU64 = AtomicU64::new(u64::MAX);
 /// `Core::net_home`, for a core that has no lock: set at boot, before the
 /// other cores run.
 static NET_HOME: AtomicUsize = AtomicUsize::new(0);
+/// The same for whether the machine has a network card, and the GIC number
+/// of its interrupt line (`NO_IRQ`: none; idle cores then look at the card
+/// on a short timer, `NAP_US`).
+static NET_PRESENT: AtomicBool = AtomicBool::new(false);
+static NET_IRQ: NetIrq = NetIrq(AtomicUsize::new(usize::MAX));
+struct NetIrq(AtomicUsize);
+impl NetIrq {
+    fn load(&self, o: Ordering) -> Option<usize> {
+        Some(self.0.load(o)).filter(|&i| i != usize::MAX)
+    }
+}
+/// The idle core that has asked the network card for an interrupt and sleeps
+/// until it comes (`NO_WATCHER`: none): one at a time (`sleep`).
+static WATCHER: AtomicUsize = AtomicUsize::new(NO_WATCHER);
+const NO_WATCHER: usize = usize::MAX;
 
 /// What each process's lifecycle is waiting for, for its own core to read
 /// with no lock when it has nothing to run (`sleep_free`): when its backoff
@@ -4049,7 +4061,6 @@ extern "C" fn guest_main() -> ! {
             None => fatal("no envelope table"),
         },
         net_irq,
-        watcher: None,
         net_home: 0,
     };
     NCORES.store(ncores, Ordering::Relaxed);
@@ -4187,6 +4198,8 @@ extern "C" fn guest_main() -> ! {
     let first_own = (0..core.procs.len()).find(|&k| core.procs.get(k).is_some_and(|p| p.own_tcp));
     core.net_home = first_own.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     NET_HOME.store(core.net_home, Ordering::Relaxed);
+    NET_PRESENT.store(core.net.is_some(), Ordering::Relaxed);
+    NET_IRQ.0.store(core.net_irq.unwrap_or(usize::MAX), Ordering::Relaxed);
     if ncores > 1 && core.net.is_some() {
         let with = if first_own.is_some() { ", with the first app that runs its own TCP" } else { "" };
         println!("ok    home: the network card on core {}{with}", core.net_home);
@@ -4331,86 +4344,101 @@ fn irq_drain() {
 
 /// Core `c` has nothing to run: if it is the network card's home core, let
 /// the network move (the calls waiting on it are not being retried); sleep
-/// if it did not (`sleep`).
+/// if it did not (`sleep`). No lock, unless a frame came that needs the
+/// stack (ARP, UDP, ICMP: `netstack::stashed`) or a restarting container's
+/// memory is to be wiped.
 fn idle(c: usize) {
-    // Not the card's home, and no memory of its own to wipe: it has nothing
-    // to look at under the lock, so it sleeps without taking it.
-    if c != NET_HOME.load(Ordering::Relaxed) && !life_due(arch::now_us()).1 {
-        sleep_free(c);
-        return;
-    }
-    let Some(mut g) = shared() else { return };
-    let home = c == g.net_home;
-    let busy = match g.net.as_mut() {
-        Some(n) if home => {
-            // Outside any call: a look before the lock is never fresh here.
-            netstack::stale();
-            rt::as_core(|| n.poll()) | n.take_moved()
+    let mut moved = false;
+    if c == NET_HOME.load(Ordering::Relaxed) && NET_PRESENT.load(Ordering::Relaxed) {
+        // Outside any call: a look before is never fresh here. TCP segments
+        // go straight to their servers; the card is another core's for the
+        // moment if it is sending (`None`): the next look takes these.
+        netstack::stale();
+        moved = netstack::poll_card_if_free().unwrap_or(false);
+        if netstack::stashed() {
+            let Some(mut g) = shared() else { return };
+            if let Some(n) = g.net.as_mut() {
+                rt::as_core(|| n.poll());
+                n.take_moved();
+            }
+            progressed(Some(g), c);
+            return;
         }
-        _ => false,
-    };
-    if busy {
-        progressed(g, c);
+    }
+    if moved {
+        progressed(None, c);
         return;
     }
-    if g.wipe_some() {
-        return;
+    if life_due(arch::now_us()).1 {
+        let Some(mut g) = shared() else { return };
+        if g.wipe_some() {
+            return;
+        }
     }
-    sleep(g, c);
+    sleep(c);
 }
 
-/// Core `c` moved something under `BKL` (`g`) outside a call: the network
-/// took in a frame. Count it, and wake the napping cores that now have a
-/// thread to run (a TCP server's home core, say), once both locks are let go.
-fn progressed(g: Shared, c: usize) {
+/// Core `c` moved something outside a call: the network took in a frame.
+/// Count it, and wake the napping cores that now have a thread to run (a
+/// TCP server's home core, say), once the lock (`g`, if it held it) is let go.
+fn progressed(g: Option<Shared>, c: usize) {
     PROGRESS.fetch_add(1, Ordering::SeqCst);
     let mask = wake_mask(c);
     drop(g);
     send_wake(mask);
 }
 
-/// Core `c` has nothing to run and the network did not move: sleep, locks
-/// released, until another core makes progress that gives it a thread to
-/// run (`Sched::wake_mask`) or a nap ends: until the next thing here is due
-/// (`next_due`), at most `IDLE_US`, with the scheduler tick off. The network
-/// card's home core (`Core::net_home`, the only one that looks at the card)
-/// first asks the card for an interrupt, so a frame wakes it at once; if
-/// the card has none, it naps `NAP_US` instead, to look at the card as
+/// Core `c` has nothing to run and the network did not move: sleep, with no
+/// lock, until another core makes progress that gives it a thread to run
+/// (`Sched::wake_mask`) or a nap ends: until the next thing here is due
+/// (`next_due`, `life_due`), at most `IDLE_US`, with the scheduler tick off.
+/// The network card's home core (`NET_HOME`, the only one that looks at the
+/// card) first asks the card for an interrupt, so a frame wakes it at once;
+/// if the card has none, it naps `NAP_US` instead, to look at the card as
 /// often as before.
-/// The decision and the mark that this core naps are made under `BKL`, so
-/// no progress (which moves under it) is missed: progress made before is
-/// seen by `next_due`, and progress made after sees the mark. If a frame
-/// came in just as the watcher was about to sleep, it was taken in and
-/// counted as progress, and the core does not sleep.
-fn sleep(mut g: Shared, c: usize) {
+/// What it reads is its own (its thread table) or published for it
+/// (`life_due`, `NET_HOME`). Progress and lifecycle work made by other cores
+/// after this look see the mark that this core naps (`wake_mask`), and are
+/// looked at once more after the mark, so none is missed. If a frame came
+/// in just as the watcher was about to sleep, it was taken in and counted
+/// as progress, and the core does not sleep.
+fn sleep(c: usize) {
     let Some(me) = NAPPING.get(c) else { return };
+    let bit = 1u64 << (c % arch::MAX_CORES);
     let now = arch::now_us();
-    let home = c == g.net_home;
-    let watch = home && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
-    let long = watch || !home || g.net.is_none();
-    // The progress count this sleep is decided on: looked at again once
-    // this core counts as napping (below).
+    let net = NET_PRESENT.load(Ordering::Relaxed);
+    let home = c == NET_HOME.load(Ordering::Relaxed);
+    let irq = NET_IRQ.load(Ordering::Relaxed).filter(|_| net);
+    let watch = home && WATCHER.load(Ordering::SeqCst) == NO_WATCHER && irq.is_some();
+    let long = watch || !home || !net;
+    // The progress count and chores this sleep is decided on: looked at
+    // again once this core counts as napping (below).
     let seen = PROGRESS.load(Ordering::SeqCst);
+    let chores = CHORES.load(Ordering::SeqCst) & bit;
     // A thread that became able to run since this core last chose (another
-    // core's progress, made before this section) is due now: no sleep.
+    // core's progress) is due now: no sleep.
     let threads = LOCAL.mine().map_or(now, |mut s| s.next_due(c, now));
-    let until = if long {
-        g.due_procs(now).min(threads).min(now.saturating_add(IDLE_US))
-    } else {
-        threads.min(now.saturating_add(NAP_US))
-    };
+    let until = if long { life_due(now).0.min(threads).min(now.saturating_add(IDLE_US)) } else { threads.min(now.saturating_add(NAP_US)) };
     if until <= now {
         return;
     }
     let mut watching = None;
-    if let (true, Some(irq), Some(n)) = (watch, g.net_irq, g.net.as_mut()) {
+    if let (true, Some(irq)) = (watch, irq) {
         // Ask the card for an interrupt, then look once more: a frame
         // that came before the card saw the request is found here.
-        match rt::as_core(|| n.watch()) {
+        match netstack::watch_card() {
             netstack::Watch::On => {}
             netstack::Watch::Came => {
-                n.take_moved();
-                progressed(g, c);
+                if netstack::stashed() {
+                    let Some(mut g) = shared() else { return };
+                    if let Some(n) = g.net.as_mut() {
+                        rt::as_core(|| n.poll());
+                        n.take_moved();
+                    }
+                    progressed(Some(g), c);
+                } else {
+                    progressed(None, c);
+                }
                 return;
             }
             // Another core has the card, so that look could not be made:
@@ -4419,30 +4447,25 @@ fn sleep(mut g: Shared, c: usize) {
             netstack::Watch::Busy => return,
         }
         gic_watch(irq, Some(c));
-        g.watcher = Some(c);
+        WATCHER.store(c, Ordering::SeqCst);
         watching = Some(irq);
     }
     let us = until.saturating_sub(now);
     me.store(true, Ordering::SeqCst);
     // Progress moves with no lock (a core that hands a frame to a process's
-    // ring), so this section does not keep it still: now that this core
-    // counts as napping, look once more. Progress made before this look is
-    // seen here; progress made after it sees the mark and wakes this core
-    // (`wake_mask`). Without it, a frame handed over between the look above
-    // and the mark waited for the sleep to end (up to `IDLE_US`).
-    if PROGRESS.load(Ordering::SeqCst) != seen {
+    // ring), so look once more now that this core counts as napping:
+    // progress made before this look is seen here; progress made after it
+    // sees the mark and wakes this core (`wake_mask`).
+    if PROGRESS.load(Ordering::SeqCst) != seen || CHORES.load(Ordering::SeqCst) & bit != chores {
         me.store(false, Ordering::SeqCst);
         if let Some(irq) = watching {
             gic_watch(irq, None);
-            if let Some(n) = g.net.as_mut() {
-                n.unwatch();
-            }
+            card::quiet();
             gic_clear(irq);
-            g.watcher = None;
+            WATCHER.store(NO_WATCHER, Ordering::SeqCst);
         }
         return;
     }
-    drop(g);
     if long {
         nap_long(us);
     } else {
@@ -4461,40 +4484,10 @@ fn sleep(mut g: Shared, c: usize) {
         }
         // No more interrupts from the card, its line low, then nothing
         // pending: the line never reaches a core that is running a thread.
-        let Some(mut g) = shared() else { return };
-        if let Some(n) = g.net.as_mut() {
-            n.unwatch();
-        }
+        card::quiet();
         gic_clear(irq);
-        g.watcher = None;
+        WATCHER.store(NO_WATCHER, Ordering::SeqCst);
     }
-}
-
-/// `sleep` for a core that is not the card's home and has no memory to
-/// wipe: the same decision and the same wake-ups, with no lock. What it
-/// reads is its own (its thread table) or published for it (`life_due`);
-/// progress and lifecycle work made by other cores after this look see the
-/// mark that it naps (`wake_mask`), and are looked at once more after the
-/// mark, so none is missed.
-fn sleep_free(c: usize) {
-    let Some(me) = NAPPING.get(c) else { return };
-    let bit = 1u64 << (c % arch::MAX_CORES);
-    let now = arch::now_us();
-    let seen = PROGRESS.load(Ordering::SeqCst);
-    let chores = CHORES.load(Ordering::SeqCst) & bit;
-    let threads = LOCAL.mine().map_or(now, |mut s| s.next_due(c, now));
-    let until = life_due(now).0.min(threads).min(now.saturating_add(IDLE_US));
-    if until <= now {
-        return;
-    }
-    me.store(true, Ordering::SeqCst);
-    if PROGRESS.load(Ordering::SeqCst) != seen || CHORES.load(Ordering::SeqCst) & bit != chores {
-        me.store(false, Ordering::SeqCst);
-        return;
-    }
-    nap_long(until.saturating_sub(now));
-    me.store(false, Ordering::SeqCst);
-    irq_drain();
 }
 
 /// The thread core `c` would run next would block at once, and nothing

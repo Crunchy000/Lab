@@ -271,10 +271,20 @@ not the card's home, used to take `BKL` just to choose how long to sleep
 it: its own thread table, the card's home (`NET_HOME`, set at boot), and
 when its processes' backoffs end and whether one is being reloaded
 (`LIFE_AT`, `LIFE_RELOAD`, which `note_chores` publishes at the end of every
-section under the lock). A core that has a memory wipe to do, and the card's
-home core, still take it (`idle`). Four cores serving a lambda pool under
-QEMU: the three cores that are not the card's home take the lock 3 to 4
+section under the lock). A core that has a memory wipe to do still takes it (`idle`). Four cores serving a lambda pool under
+QEMU: the three cores that are not the card's home took the lock 3 to 4
 times in 10 s, from about 12,000.
+
+**The card's home core idles with no lock too.** It looks at the card with
+the card's own busy flag (`netstack::poll_card_if_free`: TCP segments go
+straight to their servers' inboxes), asks it for an interrupt and rechecks
+(`netstack::watch_card`), and sleeps as the others do (`sleep`: `WATCHER`,
+`NET_IRQ`, `NET_PRESENT` are statics set at boot). It takes the lock only
+when a frame came that needs the stack (ARP, UDP, ICMP: `netstack::stashed`).
+Same run: 3 to 4 sections per core in 10 s, 17,000 on the card's home core
+before. What still takes `BKL` is the calls that reach the stack (UDP,
+the port table), getrandom, the volumes, and lifecycle work (`chores`, a
+container ending).
 
 Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`
 because a restart also drops the process's sockets in the network stack,
