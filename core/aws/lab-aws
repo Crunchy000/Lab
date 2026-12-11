@@ -23,6 +23,10 @@
 #   lab-aws down [RUN]                 delete everything of a run (the current one by default)
 #   lab-aws sweep                      delete everything any lab run left in the region
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
+#   lab-aws reaper install|status|test|remove
+#                                      the account's safety net (reaper/reaper.py): a Lambda, run every
+#                                      5 min, that terminates any instance over an hour old in every
+#                                      region; test shows it terminate an instance of its own
 #
 # up options:
 #   --arch mixed|x86|arm   mixed (default): n0 and n2 x86-64, n1 Graviton
@@ -30,14 +34,16 @@
 #   --arm-type T           default m7g.large (no KVM unless .metal: the core is emulated there)
 #   --client-type T        default c7i.large
 #   --big                  m7i.xlarge / m7g.xlarge (16 GiB: the core's `resources` test)
-#   --ttl MINUTES          every instance powers itself off and terminates after this (default 240)
+#   --ttl MINUTES          every instance powers itself off and terminates after this (default 60;
+#                          the reaper terminates any instance over LAB_REAPER_MINUTES, 60, anyway)
 #   --data-gib N           the data volume per node (default 8)
 #   --files                keep the stores in files on the root volume instead of raw partitions
 #   --native               no test nodes: only the network and a t3.small helper (writes the AMI)
 #   --from-source REF      build sqlrep and objstore on the nodes from this commit (default:
 #                          the nightly release's lab-apps bundle)
 #
-# Environment: AWS_REGION / AWS_PROFILE as for the AWS CLI; LAB_AWS_HOME
+# Environment: AWS_REGION / AWS_PROFILE as for the AWS CLI; LAB_REAPER_MINUTES (default 60,
+# set at reaper install); LAB_AWS_HOME
 # (default ~/.lab-aws) holds each run's state, key and results.
 # Nothing here needs a key typed in: the AWS CLI's own sign-in is used.
 set -euo pipefail
@@ -169,7 +175,7 @@ EOF
 
 cmd_up() {
   need aws "the AWS CLI"
-  local arch=mixed xt=m7i.large at=m7g.large ct=c7i.large ttl=240 gib=8 rawmode=1 src="" native=""
+  local arch=mixed xt=m7i.large at=m7g.large ct=c7i.large ttl=60 gib=8 rawmode=1 src="" native=""
   while (( $# )); do
     case "$1" in
       --arch) arch="$2"; shift 2 ;;
@@ -450,6 +456,8 @@ cmd_extend() {
   local h
   for h in n0 n1 n2 client; do on "$h" "sudo shutdown -h +$1 'lab-aws: time to live is over'" >/dev/null 2>&1 || say "$h: not reachable"; done
   say "every instance now terminates itself in $1 minutes"
+  local age=$(( ($(date -u +%s) - CREATED) / 60 ))
+  (( age + $1 < ${LAB_REAPER_MINUTES:-60} )) || say "WARNING: the reaper terminates every instance ${LAB_REAPER_MINUTES:-60} min after launch (they are $age min old), whatever this says"
 }
 
 # ------------------------------------------------------------------ down --
@@ -616,6 +624,151 @@ cmd_boot_native() {
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }
 }
 
+# ---------------------------------------------------------------- reaper --
+# The account's safety net, independent of this machine and of any session:
+# a Lambda (reaper/reaper.py) that an EventBridge rule runs every 5 minutes,
+# terminating every instance older than LAB_REAPER_MINUTES in every enabled
+# region. Lives in $REGION; IAM role, function, rule and log group are all
+# named lab-reaper. down and sweep leave it alone.
+REAPER=lab-reaper
+reaper_zip() { # the function's code, zipped, at $1
+  python3 - "$here/reaper/reaper.py" "$1" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as z:
+    z.write(sys.argv[1], "reaper.py")
+PY
+}
+reaper_install() {
+  local acct="$1" minutes="${LAB_REAPER_MINUTES:-60}" tmp role
+  # Instances in the account that no lab run started: the reaper would
+  # take them too. Say so, and go on only if told to.
+  local r others=""
+  for r in $(txt ec2 describe-regions --query 'Regions[].RegionName'); do
+    others+="$(txt aws --region "$r" ec2 describe-instances \
+                 --filters "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                 --query "Reservations[].Instances[?!(Tags[?Key=='lab']) && !(Tags[?Key=='lab-reaper'])].[InstanceId,InstanceType,State.Name,LaunchTime]" \
+               | nonone | sed "s/^/  $r /")"$'\n'
+  done
+  others="$(grep -v '^$' <<< "$others" || true)"
+  if [[ -n $others ]]; then
+    say "instances in this account that no lab run started (the reaper terminates them too once over $minutes min old):"
+    echo "$others" >&2
+    [[ ${LAB_REAPER_ALL:-} == 1 ]] || die "not installed: LAB_REAPER_ALL=1 lab-aws reaper install to cover them as well, or tag them lab-reaper=keep"
+  else
+    say "no instances in the account besides the lab's: the reaper may cover them all"
+  fi
+  tmp="$(mktemp -d)"
+  role="arn:aws:iam::$acct:role/$REAPER"
+  if ! aws iam get-role --role-name "$REAPER" > /dev/null 2>&1; then
+    aws iam create-role --role-name "$REAPER" --description "lab-aws: terminates EC2 instances over $minutes min old" \
+      --tags "Key=lab,Value=$TAG-reaper" \
+      --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}' > /dev/null
+    say "IAM role $REAPER created"
+  fi
+  aws iam put-role-policy --role-name "$REAPER" --policy-name "$REAPER" --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
+    {\"Effect\":\"Allow\",\"Action\":[\"ec2:DescribeRegions\",\"ec2:DescribeInstances\",\"ec2:TerminateInstances\",\"ec2:StopInstances\"],\"Resource\":\"*\"},
+    {\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogGroup\",\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"arn:aws:logs:*:$acct:log-group:/aws/lambda/$REAPER*\"}]}"
+  reaper_zip "$tmp/reaper.zip"
+  local lam=(aws --region "$REGION" lambda) fn_arn
+  if "${lam[@]}" get-function --function-name "$REAPER" > /dev/null 2>&1; then
+    "${lam[@]}" update-function-code --function-name "$REAPER" --zip-file "fileb://$tmp/reaper.zip" > /dev/null
+    "${lam[@]}" wait function-updated --function-name "$REAPER"
+    "${lam[@]}" update-function-configuration --function-name "$REAPER" --environment "Variables={MAX_MINUTES=$minutes}" > /dev/null
+    "${lam[@]}" wait function-updated --function-name "$REAPER"
+    say "function $REAPER updated"
+  else
+    # A new role takes a few seconds before Lambda may assume it.
+    local n
+    for n in 1 2 3 4 5 6 7 8 9 10; do
+      "${lam[@]}" create-function --function-name "$REAPER" --runtime python3.13 --handler reaper.handler --role "$role" \
+        --timeout 300 --memory-size 256 --zip-file "fileb://$tmp/reaper.zip" --environment "Variables={MAX_MINUTES=$minutes}" \
+        --description "lab-aws: terminates EC2 instances over $minutes min old, every region" --tags "lab=$TAG-reaper" > /dev/null 2> "$tmp/err" && break
+      grep -q 'cannot be assumed\|InvalidParameterValue' "$tmp/err" || { cat "$tmp/err" >&2; die "create-function failed"; }
+      (( n < 10 )) || { cat "$tmp/err" >&2; die "create-function failed: the role is not assumable yet"; }
+      sleep 6
+    done
+    "${lam[@]}" wait function-active-v2 --function-name "$REAPER"
+    say "function $REAPER created"
+  fi
+  fn_arn="$("${lam[@]}" get-function --function-name "$REAPER" --query Configuration.FunctionArn --output text)"
+  aws --region "$REGION" logs create-log-group --log-group-name "/aws/lambda/$REAPER" > /dev/null 2>&1 || true
+  aws --region "$REGION" logs put-retention-policy --log-group-name "/aws/lambda/$REAPER" --retention-in-days 30
+  local rule_arn
+  rule_arn="$(aws --region "$REGION" events put-rule --name "$REAPER" --schedule-expression "rate(5 minutes)" --state ENABLED \
+               --description "lab-aws: run $REAPER every 5 minutes" --query RuleArn --output text)"
+  "${lam[@]}" add-permission --function-name "$REAPER" --statement-id "$REAPER-schedule" --action lambda:InvokeFunction \
+    --principal events.amazonaws.com --source-arn "$rule_arn" > /dev/null 2>&1 || true
+  aws --region "$REGION" events put-targets --rule "$REAPER" --targets "Id=1,Arn=$fn_arn" > /dev/null
+  rm -rf "$tmp"
+  say "reaper live: $fn_arn, every 5 min, terminates any instance over $minutes min old in every enabled region"
+  say "an instance tagged lab-reaper=keep is left alone; lab-aws reaper test shows it at work"
+}
+reaper_logs() { # the reaper's log lines of the last $1 minutes
+  aws --region "$REGION" logs filter-log-events --log-group-name "/aws/lambda/$REAPER" \
+    --start-time "$(( ($(date -u +%s) - $1 * 60) * 1000 ))" --query 'events[].[timestamp,message]' --output text 2>/dev/null \
+    | grep '{' | while read -r ts msg; do printf '  %s %s\n' "$(date -u -d "@$((ts / 1000))" +%H:%MZ)" "$msg"; done || true
+}
+reaper_status() {
+  local lam=(aws --region "$REGION" lambda)
+  if ! "${lam[@]}" get-function --function-name "$REAPER" > /dev/null 2>&1; then say "no reaper in $REGION (lab-aws reaper install)"; return 1; fi
+  say "function: $("${lam[@]}" get-function-configuration --function-name "$REAPER" --query '[FunctionArn,State,Environment.Variables.MAX_MINUTES]' --output text)"
+  say "schedule: $(aws --region "$REGION" events describe-rule --name "$REAPER" --query '[ScheduleExpression,State]' --output text 2>/dev/null || echo none)"
+  say "its runs in the last 30 min:"
+  reaper_logs 30 >&2
+}
+reaper_test() { # start one tiny instance, and have the reaper terminate it
+  local acct="$1" ami id st t=t4g.nano sn=() n
+  reaper_status > /dev/null || die "no reaper to test: lab-aws reaper install"
+  ami="$(ami_for arm64)"
+  if [[ -L $home/current && -f $home/current/env ]] && ( load; [[ -z ${DOWN:-} ]] ); then
+    load
+    sn=(--subnet-id "$(cut -d' ' -f1 <<< "$SUBNETS")" --security-group-ids "$SG")
+  fi
+  id="$(txt ec2 run-instances --image-id "$ami" --instance-type "$t" "${sn[@]}" --instance-initiated-shutdown-behavior terminate \
+         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=lab-reaper-test},{Key=lab,Value=$TAG},{Key=lab-run,Value=${RUN:-reaper-test}},{Key=lab-reaper-test,Value=1}]" \
+         --query 'Instances[0].InstanceId')" || die "could not start a test instance (no current run and no default VPC? lab-aws up --native first)"
+  say "started reaper test: $t, arn:aws:ec2:$REGION:$acct:instance/$id"
+  ec2 wait instance-running --instance-ids "$id"
+  say "running; in 70 s it is over a minute old, and the reaper is asked to take instances over 1 min old that carry lab-reaper-test"
+  sleep 70
+  aws --region "$REGION" --cli-read-timeout 310 lambda invoke --function-name "$REAPER" --cli-binary-format raw-in-base64-out \
+    --payload '{"test_tag":"lab-reaper-test","max_minutes":1}' /dev/stdout --query StatusCode --output text >&2
+  for n in 1 2 3 4 5 6; do
+    st="$(txt ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name')"
+    [[ $st == shutting-down || $st == terminated ]] && break
+    sleep 5
+  done
+  if [[ $st == shutting-down || $st == terminated ]]; then
+    say "pass: the reaper terminated arn:aws:ec2:$REGION:$acct:instance/$id ($st)"
+    reaper_logs 5 >&2
+  else
+    say "FAIL: the test instance is still $st: terminating it here"
+    ec2 terminate-instances --instance-ids "$id" > /dev/null
+    reaper_logs 5 >&2
+    return 1
+  fi
+}
+reaper_remove() {
+  aws --region "$REGION" events remove-targets --rule "$REAPER" --ids 1 > /dev/null 2>&1 || true
+  aws --region "$REGION" events delete-rule --name "$REAPER" 2>/dev/null || true
+  aws --region "$REGION" lambda delete-function --function-name "$REAPER" 2>/dev/null || true
+  aws iam delete-role-policy --role-name "$REAPER" --policy-name "$REAPER" 2>/dev/null || true
+  aws iam delete-role --role-name "$REAPER" 2>/dev/null || true
+  say "reaper removed (its log group /aws/lambda/$REAPER stays, 30 days)"
+}
+cmd_reaper() {
+  REGION="$(region)"
+  local acct
+  acct="$(aws sts get-caller-identity --query Account --output text)" || die "not signed in"
+  case "${1:-status}" in
+    install) reaper_install "$acct" ;;
+    status) reaper_status ;;
+    test) reaper_test "$acct" ;;
+    remove) reaper_remove ;;
+    *) die "lab-aws reaper install|status|test|remove" ;;
+  esac
+}
+
 # ------------------------------------------------------------------ main --
 cmd="${1:-help}"; shift || true
 case "$cmd" in
@@ -633,6 +786,7 @@ case "$cmd" in
   boot-native) cmd_boot_native "$@" ;;
   down) cmd_down "$@" ;;
   sweep) cmd_sweep ;;
+  reaper) cmd_reaper "$@" ;;
   all)
     cmd_preflight
     trap 'say "taking the run down"; cmd_down || say "down failed: run lab-aws sweep"' EXIT

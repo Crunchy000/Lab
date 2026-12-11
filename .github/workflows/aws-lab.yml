@@ -122,11 +122,13 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning core/aws/lab-aws core/aws/node/install.sh core/aws/local/*.sh core/aws/build-apps.sh
       - name: Python checks
-        run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q pyflakes && /tmp/v/bin/pyflakes core/aws/driver core/aws/node
+        run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q pyflakes && /tmp/v/bin/pyflakes core/aws/driver core/aws/node core/aws/reaper core/aws/local/reaper-test.py
       - name: up, down and sweep against a mock AWS (moto)
         run: |
           python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server,ec2]' awscli
           PATH="/tmp/moto/bin:$PATH" core/aws/local/moto-test.sh
+      - name: the reaper against a mock AWS (moto)
+        run: /tmp/moto/bin/python3 core/aws/local/reaper-test.py
 
   publish:
     needs: [apps, rehearse, lab-aws]
