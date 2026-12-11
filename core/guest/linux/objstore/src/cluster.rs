@@ -660,11 +660,11 @@ fn serve_hb(wa: &mut Wa, body: &[u8]) -> Vec<u8> {
     let i = from.and_then(|f| wa.peer(f));
     let (mut granted, mut st, mut gen) = (0u8, 0u8, 0u64);
     if let (Some(i), Some(f)) = (i, from) {
-        if wa.set.state[i] == writeall::State::Out {
-            // Back: writes wait for it from now on; it is granted nothing
-            // until it has caught up from here.
+        // Back (out, or expired here while another node has already taken
+        // it back): writes wait for it from now on; it is granted nothing
+        // until it has caught up from here.
+        if wa.set.join(i, wa.gen + 1) {
             wa.gen += 1;
-            wa.set.join(i, wa.gen);
             println!("objstore: node {f} is back: writes wait for it again");
         }
         if wa.set.joined(i, caught) {
