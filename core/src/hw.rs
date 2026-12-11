@@ -474,6 +474,21 @@ impl VqMem {
         bus.w16(self.avail.wrapping_add(2), idx.wrapping_add(1));
     }
 
+    /// Does the device want to be told of newly available buffers? It says
+    /// not with VIRTQ_USED_F_NO_NOTIFY in `used.flags` (virtio 1.2 §2.7.10),
+    /// as QEMU and vhost do while they are already working through the
+    /// queue. Read after a full barrier, so the stores that made the buffers
+    /// available come first. A hint: no proof depends on it, and the model
+    /// of the queue is as it was.
+    #[verifier::external_body]
+    pub fn notify_wanted(&mut self, bus: &mut Bus) -> (r: bool)
+        ensures
+            *final(self) == *old(self),
+    {
+        bus.mb();
+        bus.r16(self.used) & 1 == 0
+    }
+
     /// Read `used.idx`. The device controls it: no spec on the value.
     #[verifier::external_body]
     pub fn used_idx(&mut self, bus: &mut Bus) -> (r: u16)

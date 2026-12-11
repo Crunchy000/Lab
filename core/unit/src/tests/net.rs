@@ -235,6 +235,8 @@ fn a_frame_arrives_whole_in_a_buffer_the_device_may_write() {
         let at = buf.get_addr();
         notified();
         let head = dev.rx_post(&mut bus, buf).ok().expect("a buffer of RX_MIN or more");
+        assert_eq!(notified(), vec![], "posting alone does not notify");
+        dev.kick_rx(&mut bus);
         assert_eq!(notified(), vec![RXQ as u32], "the receive queue is notified");
         let c = device::with(0, |d| d.holds(RXQ as usize)).into_iter().find(|c| c.head == head).expect("the device holds it");
         assert_eq!((c.readable, c.writable), (vec![], vec![(at, len)]), "one buffer, the device's to write");
@@ -307,6 +309,8 @@ fn a_frame_is_sent_as_a_zeroed_header_and_exactly_its_bytes() {
         buf.write_at(&mut bus, NET_HDR, &f);
         notified();
         let head = dev.tx_send(&mut bus, buf, n).ok().expect("a frame that fits");
+        assert_eq!(notified(), vec![], "queueing alone does not notify");
+        dev.kick_tx(&mut bus);
         assert_eq!(notified(), vec![TXQ as u32], "the transmit queue is notified");
         let c = device::with(0, |d| d.holds(TXQ as usize)).into_iter().find(|c| c.head == head).expect("the device holds it");
         assert_eq!((c.readable, c.writable), (vec![(at, NET_HDR + n)], vec![]), "the header and the frame, the device's to read");
@@ -583,4 +587,36 @@ fn what_arrives_is_what_was_delivered_and_what_leaves_is_what_was_sent() {
         assert_eq!(rx_spare.len() + rx_with_device, rx_count, "every receive buffer is back or posted");
         device::clean();
     });
+}
+
+/// A device that says it needs no notification (VIRTQ_USED_F_NO_NOTIFY in
+/// `used.flags`, as QEMU and vhost do while working through a queue) is not
+/// notified; once it clears the flag, it is. Each queue's own flag counts,
+/// and a kick tells the device of every buffer since the last one, once.
+#[test]
+fn a_device_that_needs_no_notification_is_not_notified() {
+    let (mut bus, mut dev, mut alloc) = nic(When::Asked, Finish::InOrder);
+    let used = |q: u16| device::with(0, |d| d.queue(q as usize)).3;
+    for (q, other) in [(RXQ, TXQ), (TXQ, RXQ)] {
+        let post = |dev: &mut NetDev, bus: &mut Bus, alloc: &mut DmaAlloc| {
+            let buf = alloc.alloc(4096, 8).unwrap();
+            if q == RXQ {
+                assert!(dev.rx_post(bus, buf).is_ok());
+            } else {
+                assert!(dev.tx_send(bus, buf, 60).is_ok());
+            }
+        };
+        let kick = |dev: &mut NetDev, bus: &mut Bus| if q == RXQ { dev.kick_rx(bus) } else { dev.kick_tx(bus) };
+        notified();
+        device::poke(used(q), &1u16.to_le_bytes());
+        post(&mut dev, &mut bus, &mut alloc);
+        post(&mut dev, &mut bus, &mut alloc);
+        kick(&mut dev, &mut bus);
+        assert_eq!(notified(), vec![], "queue {q}: the device asked for no notification");
+        device::poke(used(other), &1u16.to_le_bytes());
+        device::poke(used(q), &0u16.to_le_bytes());
+        kick(&mut dev, &mut bus);
+        assert_eq!(notified(), vec![q as u32], "queue {q}: its own flag is clear, whatever the other's");
+        device::poke(used(other), &0u16.to_le_bytes());
+    }
 }

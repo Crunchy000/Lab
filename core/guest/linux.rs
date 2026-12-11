@@ -495,16 +495,28 @@ impl Proc {
                 let out = self.fds.allowed_out();
                 let mut at = 0usize;
                 let mut sent = 0i64;
+                // The frames that may go, handed to the card a batch at a
+                // time so the device is told once a batch (`card::send_all`).
+                let mut batch: [&[u8]; 32] = [&[]; 32];
+                let mut n = 0usize;
                 while let Some(h) = b.get(at..at.saturating_add(2)).and_then(|h| <[u8; 2]>::try_from(h).ok()) {
                     let k = u16::from_le_bytes(h) as usize;
                     let from = at.saturating_add(2);
                     let Some(m) = b.get(from..from.saturating_add(k)) else { break };
                     if m.first() == Some(&1) && crate::netstack::own_may_send(owner, m, out) {
-                        crate::card::send(m.get(1..).unwrap_or(&[]));
+                        if let Some(slot) = batch.get_mut(n) {
+                            *slot = m.get(1..).unwrap_or(&[]);
+                            n += 1;
+                        }
                         sent = sent.saturating_add(1);
+                        if n == batch.len() {
+                            crate::card::send_all(&batch);
+                            n = 0;
+                        }
                     }
                     at = from.saturating_add(k);
                 }
+                crate::card::send_all(batch.get(..n).unwrap_or(&[]));
                 sent
             }
             0x1006 => self.fds.own_fd(),
