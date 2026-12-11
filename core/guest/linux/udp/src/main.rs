@@ -118,9 +118,9 @@ fn ring_checks(fd: i32) -> u32 {
 fn ring_server(s: UdpSocket, port: u16) {
     let fd = s.as_raw_fd();
     // The checks use their own socket, so the server's ring starts clean.
-    let t = unsafe { ring::sys(198, 2, 2, 0) } as i32; // socket(AF_INET, SOCK_DGRAM), unbound
+    let t = unsafe { ring::sys(ring::SOCKET, 2, 2, 0) } as i32; // socket(AF_INET, SOCK_DGRAM), unbound
     let ok = ring_checks(t);
-    unsafe { ring::sys(57, t as u64, 0, 0) };
+    unsafe { ring::sys(ring::CLOSE, t as u64, 0, 0) };
     println!("udp: ring checks: {ok} of 6 held");
     let mut r = ring::Ring::new(fd, ENTRIES).expect("ring setup");
     println!("udp: ring echo server ({ENTRIES} entries) listening on {}", s.local_addr().unwrap());

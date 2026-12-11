@@ -10,7 +10,7 @@
 //! One of three nodes (`cluster.rs`): add `node=N peers=HOST:PORT,HOST:PORT`
 //! (the other two nodes' cluster ports), `cport=` (this node's, default
 //! the S3 port + 1) and `cluster=SECRET` (default: the S3 secret).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use apptcp as _;
 
 mod auth;

@@ -18,5 +18,5 @@ md-5 = { version = "0.10", default-features = false }
 
 # TCP inside the app when the core starts it with tcp=own (on Linux the
 # calls pass through unchanged).
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 apptcp = { path = "../apptcp" }

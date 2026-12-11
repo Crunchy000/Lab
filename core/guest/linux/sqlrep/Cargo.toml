@@ -32,6 +32,6 @@ tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 # TCP inside the app when the core starts it with tcp=own (on Linux the
-# calls pass through unchanged). Its system calls are aarch64's.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+# calls pass through unchanged).
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 apptcp = { path = "../apptcp" }
