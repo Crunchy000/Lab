@@ -4005,16 +4005,18 @@ impl<'a> Acpi<'a> {
     }
 
     /// The 32-bit memory window of the PCI host bridge: the first memory
-    /// range of the first `_CRS` in the DSDT that is a static buffer (`Name
-    /// (_CRS, ResourceTemplate () {...})`) and names a bus number range.
-    /// A host bridge whose `_CRS` is a method is not found: reading it
-    /// would take an AML interpreter.
+    /// range of the first `_CRS` in the DSDT that names a bus number range
+    /// and is a static buffer, either named (`Name (_CRS, ResourceTemplate
+    /// () {...})`, as QEMU writes it) or returned by a method of no
+    /// arguments whose body is that one `Return` (`Method (_CRS) { Return
+    /// (ResourceTemplate () {...}) }`, as AWS Graviton's DSDT has it). Any
+    /// other method is not read: that would take an AML interpreter.
     fn pci_window(&self) -> Option<(u64, u64)> {
         let t = self.table(b"DSDT")?;
         let mut o = 36usize;
         while o < t.len() {
-            if t.get(o..o.checked_add(6)?)? == b"\x08_CRS\x11" {
-                if let Some(w) = crs_window(t, o.checked_add(6)?) {
+            if t.get(o..o.checked_add(4)?)? == b"_CRS" {
+                if let Some(w) = crs_at(t, o).and_then(|b| crs_window(t, b)) {
                     return Some(w);
                 }
             }
@@ -4316,6 +4318,23 @@ pub fn unit_runs(ram: &[(u64, u64)], reserved: &[(u64, u64)], phys0: u64, size: 
         }
     }
     out
+}
+
+/// Where the buffer's PkgLength starts, when the name `_CRS` at `o` is
+/// that of `Name (_CRS, Buffer)` (DefName 0x08, then BufferOp 0x11), or of
+/// a `Method (_CRS)` of no arguments whose body starts `Return (Buffer)`
+/// (MethodOp 0x14, its PkgLength of 1 to 4 bytes, the name, MethodFlags,
+/// ReturnOp 0xa4, BufferOp 0x11; ACPI 6.5 §20.2.5).
+fn crs_at(t: &[u8], o: usize) -> Option<usize> {
+    let after = o.checked_add(4)?;
+    if o >= 1 && *t.get(o - 1)? == 0x08 && *t.get(after)? == 0x11 {
+        return after.checked_add(1);
+    }
+    let method = (1..=4usize).any(|k| {
+        o > k && t.get(o - k - 1) == Some(&0x14) && t.get(o - k).is_some_and(|&lead| (lead >> 6) as usize == k - 1)
+    });
+    let (flags, ret, buf) = (*t.get(after)?, *t.get(after.checked_add(1)?)?, *t.get(after.checked_add(2)?)?);
+    (method && flags & 7 == 0 && ret == 0xa4 && buf == 0x11).then_some(after.checked_add(3)?)
 }
 
 /// The first memory range of a `_CRS` buffer at `o` (just past BufferOp)

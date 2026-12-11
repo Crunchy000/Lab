@@ -572,7 +572,29 @@ cmd_boot_native() {
   id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" \
          --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
   say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so terminates"
-  local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st
+  local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st serial=""
+  # The EC2 serial console (when the account allows it), streamed live to
+  # $log.serial: get-console-output is a snapshot that lags, and is gone
+  # once the instance has terminated (the first native boot looked silent
+  # after the loader for that reason alone). It attaches once the instance
+  # runs, so it misses the loader's first lines; the snapshot has those.
+  if [[ $(txt ec2 get-serial-console-access-status --query SerialConsoleAccessEnabled 2>/dev/null) == True ]]; then
+    ec2 wait instance-running --instance-ids "$id" 2>/dev/null || true
+    if aws --region "$REGION" ec2-instance-connect send-serial-console-ssh-public-key --instance-id "$id" --serial-port 0 \
+         --ssh-public-key "$(ssh-keygen -y -f "$S/key")" > /dev/null; then
+      # The sleep holds ssh's stdin open; its own output must not hold the
+      # caller's pipe open too, or boot-native never returns.
+      ssh -T -i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts.serial" -o ConnectTimeout=10 \
+          -o ServerAliveInterval=15 -o LogLevel=ERROR "$id.port0@serial-console.ec2-instance-connect.$REGION.aws" \
+          < <(exec sleep 1000 > /dev/null 2>&1) > "$log.serial" 2>&1 &
+      serial=$!
+      say "serial console: streaming to $log.serial"
+    else
+      say "serial console: could not send the key; the console snapshot only"
+    fi
+  else
+    say "serial console access is off for this account (EC2 > Settings > EC2 Serial Console): the console snapshot only, which can miss the end"
+  fi
   while (( SECONDS < end )); do
     txt ec2 get-console-output --instance-id "$id" --latest --query Output 2>/dev/null | nonone > "$log.tmp" || true
     [[ -s $log.tmp ]] && mv "$log.tmp" "$log"
@@ -581,6 +603,14 @@ cmd_boot_native() {
     sleep 10
   done
   [[ $st == terminated || $st == shutting-down ]] || { say "still $st after 15 min: terminating it"; ec2 terminate-instances --instance-ids "$id" > /dev/null; }
+  if [[ -n $serial ]]; then
+    sleep 5
+    kill "$serial" 2>/dev/null || true
+    wait "$serial" 2>/dev/null || true
+    say "serial console: $log.serial ($(wc -l < "$log.serial") lines)"
+    # The live stream has the end the snapshot may lack.
+    [[ -s $log.serial ]] && cat "$log.serial" >> "$log"
+  fi
   say "console: $log"
   grep -aE '^(ok|FAIL)|core:|core-uefi:|=== exit|ena|ENA|nvme' "$log" | tail -40 >&2 || true
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }

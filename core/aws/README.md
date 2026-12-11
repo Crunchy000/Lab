@@ -140,7 +140,12 @@ The image runs `hello` and powers off (deadline 300 s, at most 3 boots, any
 failure powers off; see [images/README.md](../images/README.md)). The
 console log comes back to `results/` with the ACPI tables, the memory map,
 and what the core found: the UART, the GIC, PCI, the NVMe disk, the ENA
-card. That first boot is the native step; the cluster runs on the core
+card. Turn on EC2 Serial Console access for the account (EC2, Settings,
+EC2 Serial Console; per region) first: `boot-native` then streams the live
+serial console into the log as well. Without it the log is only EC2's
+console snapshot, which lags and is deleted when the instance terminates,
+so the end of a short run (the core's own lines) can be missing. That
+first boot is the native step; the cluster runs on the core
 under KVM and on Linux until the gaps below close.
 
 ## Rehearse it without AWS
