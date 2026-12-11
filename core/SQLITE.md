@@ -397,9 +397,20 @@ library with no I/O, [`guest/linux/writeall`](guest/linux/writeall/src/lib.rs),
 which the object store uses too (OBJSTORE.md).
 
 There is still **one writer per database**: a commit is a step in one
-ordered log, so a write sent to a replica is answered 421 with `X-Leader`
-naming the primary (the client sends it there; replicas do not forward
-writes). Reads go to any node.
+ordered log, made by the primary. An app on any node writes to its own
+node all the same: a replica passes a write on to the primary over HTTP
+(`X-Forwarded-By`) and passes its answer back, `X-Lsn` and all, so the app
+never needs to know which node leads, also after a failover. The order is
+the primary's: two writes from two nodes are ordered as the primary takes
+them, and a write's answer comes only once it is on every node. The
+replicas are told each other's HTTP port with the peer
+(`peer=ID@HOST:PORT/HTTP_PORT`; without it, the same port as this node's,
+except on loopback); a write passed on once is never passed on again (a
+node that is not the primary answers it 421 with `X-Leader`), and
+`forward=off` answers every write on a replica 421. With the primary
+unreachable, a write sent to a replica is answered 503 (its outcome not
+known if it may have reached it). Forwarding is not only for write-all:
+it works in every mode. Reads go to any node.
 
 * **Writes.** The primary commits (fsynced) and sends the frames as
   before, and holds the answer until every replica of the set has said
@@ -427,8 +438,18 @@ writes). Reads go to any node.
   writes wait for it again; once it holds everything up to then it is in
   the set, with leases. Nothing removes a node by itself: a person decides
   when the data runs on fewer copies, as failover is already by hand. A
-  removal is not saved: a restarted or newly promoted primary waits for
-  every node again.
+  removal is saved: the primary keeps the nodes out of its set in a side
+  file (`set`, synced; in the superblock on a region), and sends the list
+  on every message, so each replica keeps it too. A restarted primary, or
+  a replica promoted, starts with them out (they rejoin by themselves); a
+  primary grants a rejoined node a lease only once its disk says it is
+  back in.
+* **Reads wait for a write in doubt.** A node that dies without its link
+  showing it (a machine lost, not a process: TCP or gRPC then notices only
+  at its timeout) may have missed a write the others already hold. That
+  write is not answered, and no node shows anything from it on (503,
+  "every node holds only up to N"), until the node is back or removed: a
+  read never shows a write that may yet be lost. Remove a dead node soon.
 * **Failover** (`POST /promote`, by hand). Every answered write is on
   every node of the set, so any replica of the set can be promoted. The
   new primary commits nothing, and refuses writes (503), until every
@@ -449,7 +470,9 @@ cut off, on both sides of a cut (each side then writes without the other).
 Remove only nodes that are down.
 
 Checked by `test/writeall.py` (three processes; the links to one replica go
-through a proxy that can cut them while it stays up), in CI:
+through a proxy that can cut them while it stays up), in CI, over TCP and
+over gRPC (`grpc`: the nodes on QUIC with pinned certificates, the proxy
+relaying datagrams):
 
 1. Each of 200 writes is on all three nodes when its answer arrives, and a
    read on a replica right after it, with no bookmark, sees it. Then 4
@@ -468,9 +491,21 @@ through a proxy that can cut them while it stays up), in CI:
    and its first write is answered 2.3 s later. Every answered write is on
    both nodes left; the old primary started again rejoins, all three
    identical page for page.
+5. Writes sent to all three nodes from 4 clients each (about 950/s in
+   all): the replicas pass theirs on, and every answered write is on all
+   three nodes. With the primary dead, a write sent to a replica is
+   answered 503 at once.
+6. A replica removed stays out when the primary restarts (its writes go
+   on with nothing removed again) and when the other replica is promoted
+   (only the dead primary is removed there). Both started again rejoin.
 
-Not yet: the test over `transport=grpc` (the code is the same; the cut
-needs a UDP proxy), and on the core (three VMs).
+On the core, `SQLREP_WRITEALL=1 guest/sqlrep.sh` (in CI with each database
+on its raw region, and over gRPC): three VMs in write-all; a write sent to
+each replica VM passed on; a replica VM killed, writes refused until it is
+removed by hand, then booted again and rejoined by itself; the primary VM
+killed, a replica promoted and the dead primary removed on it, then booted
+again as a replica and rejoined; all three identical page for page. Under
+emulation, one client: 12 writes/s against 23 without write-all.
 
 ## Next
 

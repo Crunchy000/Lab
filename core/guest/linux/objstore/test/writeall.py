@@ -16,6 +16,10 @@ it stays up. Through boto3; each check prints "ok ..." or stops with
   3. A live node cut off from the other two: once removed, its reads are
      refused (503), never the old object, while the others take a new one.
      Its links back: it rejoins and reads the new object.
+  4. A removal survives a restart: a node killed and removed, then both
+     other nodes restarted, together: it is still out on both (kept in
+     their superblocks), and puts are acknowledged without it. Started
+     again, it rejoins both.
 
 usage: test/writeall.py BINARY
 """
@@ -284,6 +288,27 @@ try:
     check(get(cs[2], "wall", "k") == b"new", "node 2 back does not read the new object")
     ok("a live node cut off and removed answered reads only 503 (never the old object) while the others took a new one; "
        "with its links back it rejoined and read the new one")
+
+    # ------------------------------------------------------------------ 4
+    stop(2)
+    admin(0, "remove?node=2")
+    wait("node 2 out on both", lambda: set_of(0).get("2") == "out" and set_of(1).get("2") == "out")
+    cs[0].put_object(Bucket="wall", Key="before-restart", Body=b"1")
+    stop(0)
+    stop(1)
+    start(0)
+    start(1)
+    check(set_of(0).get("2") == "out" and set_of(1).get("2") == "out", f"node 2 is back in after a restart: {set_of(0)} {set_of(1)}")
+    t0 = time.time()
+    wait("puts on the restarted nodes", lambda: err_of(lambda: cs[1].put_object(Bucket="wall", Key="after-restart", Body=b"2")) is None)
+    took = time.time() - t0
+    cs[0].put_object(Bucket="wall", Key="after-restart-0", Body=b"3")
+    check(get(cs[0], "wall", "after-restart") == b"2" and get(cs[1], "wall", "before-restart") == b"1", "a put lost across the restart")
+    start(2)
+    wait("node 2 to rejoin both", lambda: set_of(0).get("2") == "in" and set_of(1).get("2") == "in" and lease(2))
+    check(get(cs[2], "wall", "after-restart-0") == b"3", "node 2 back lacks a put made while it was out")
+    ok(f"a node killed and removed stayed out when the other two restarted (their puts acknowledged {took:.1f} s after "
+       "they were up, without it); started again it rejoined both")
     for p in procs:
         if p:
             p.kill()

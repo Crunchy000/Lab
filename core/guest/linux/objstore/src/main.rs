@@ -116,6 +116,10 @@ fn main() {
         s.chunks,
         t.elapsed().as_millis()
     );
+    let mut cluster = cluster;
+    if let Some(c) = cluster.as_mut() {
+        c.load_removed(&st);
+    }
     let mut s3 = s3::S3::new(st, keys, s3region);
     s3.cluster = cluster;
     http::serve(s3, port)

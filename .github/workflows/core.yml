@@ -281,10 +281,12 @@ jobs:
           python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
       - name: The same on three store nodes (a put on 2 of 3) - one store node down, two down, the primary killed with its store node
         run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore 3
-      - name: Write-all, read-one (writeall) - on every node when answered, a replica down and removed and rejoining, a cut-off replica refusing reads, failover
+      - name: Write-all, read-one (writeall) - on every node when answered, a replica down and removed and rejoining, a cut-off replica refusing reads, failover, writes sent to any node, removals kept through restarts
         run: |
           (cd guest/linux/writeall && cargo test -q --target x86_64-unknown-linux-gnu)
           python3 guest/linux/sqlrep/test/writeall.py "$(guest/linux/sqlrep/build.sh host)"
+      - name: The same write-all checks over gRPC on UDP
+        run: python3 guest/linux/sqlrep/test/writeall.py "$(guest/linux/sqlrep/build.sh host)" grpc
       - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
       - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives
@@ -307,6 +309,10 @@ jobs:
         run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
       - name: Over gRPC with each database on a raw region
         run: SQLREP_STORE=region SQLREP_TRANSPORT=grpc guest/sqlrep.sh
+      - name: Three VMs on the core in write-all, read-one, each database on its raw region - a replica VM removed while down and rejoining, the dead primary removed at promotion
+        run: SQLREP_WRITEALL=1 SQLREP_STORE=region guest/sqlrep.sh
+      - name: The same in write-all over gRPC on the core's UDP
+        run: SQLREP_WRITEALL=1 SQLREP_TRANSPORT=grpc guest/sqlrep.sh
 
   objstore:
     needs: changes
@@ -344,10 +350,12 @@ jobs:
         run: OBJSTORE_DISK=NVMe OBJSTORE_NO_BENCH=1 guest/objstore.sh
       - name: Three nodes on Linux - 2-of-3 writes and reads across nodes, nodes killed and caught up, a wiped node refilled, the fence, the S3 suite
         run: CLUSTER_BENCH=0 python3 guest/linux/objstore/test/cluster.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
-      - name: Three nodes in write-all, read-one (writeall) - every put on every node, a node down and removed and rejoining, a cut-off node refusing reads
+      - name: Three nodes in write-all, read-one (writeall) - every put on every node, a node down and removed and rejoining, a cut-off node refusing reads, a removal kept through restarts
         run: python3 guest/linux/objstore/test/writeall.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
       - name: Three VMs on the core - reads across VMs, a VM killed and caught up, the fence
         run: guest/objcluster.sh
+      - name: The same three VMs in write-all, read-one - a VM killed and removed, a removal kept through a reboot, rejoining
+        run: OBJSTORE_WRITEALL=1 guest/objcluster.sh
 
   grpcudp:
     needs: changes

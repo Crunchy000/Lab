@@ -353,3 +353,44 @@ fn a_torn_chunk_is_not_trusted_for_a_peers_version() {
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(&pp);
 }
+
+/// The superblock's note (a cluster's removed nodes) comes back after a
+/// reopen, also after more records and more reopens, and a note whose
+/// superblock write was torn leaves the one before; records written after
+/// a note are still newer than every one before it.
+#[test]
+fn the_superblock_note_survives_reopens_and_a_torn_write() {
+    let p = tmp("note");
+    let mut s = open(&p, 32 << 20);
+    assert_eq!(s.super_note(), [0; NOTE]);
+    s.put_bucket(BucketRec { name: "b".into(), stamp: 0, exists: true, versioning: 0, created_ms: 1 }).ok().unwrap();
+    put(&mut s, "b", "k1", b"one", false);
+    let mut n1 = [0u8; NOTE];
+    n1[..3].copy_from_slice(b"abc");
+    s.set_super_note(n1).ok().unwrap();
+    put(&mut s, "b", "k2", b"two", false);
+    drop(s);
+    let mut s = open(&p, 32 << 20);
+    assert_eq!(s.super_note(), n1);
+    assert_eq!(get(&s, "b", "k1").unwrap(), b"one");
+    assert_eq!(get(&s, "b", "k2").unwrap(), b"two", "a record written after the note is kept");
+    put(&mut s, "b", "k3", b"three", false);
+    drop(s);
+    let mut s = open(&p, 32 << 20);
+    assert_eq!(s.super_note(), n1, "kept through a second reopen");
+    // A second note, its superblock write torn: the first comes back.
+    let mut n2 = n1;
+    n2[0] = b'x';
+    s.set_super_note(n2).ok().unwrap();
+    let mut f = std::fs::read(&p).unwrap();
+    let newest = (0..2).max_by_key(|c| u64::from_le_bytes(f[c * 4096 + 16..c * 4096 + 24].try_into().unwrap())).unwrap();
+    f[newest * 4096 + 30] ^= 0xff;
+    drop(s);
+    std::fs::write(&p, &f).unwrap();
+    let s = open(&p, 32 << 20);
+    assert_eq!(s.super_note(), n1, "a torn note leaves the one before");
+    for k in ["k1", "k2", "k3"] {
+        assert!(get(&s, "b", k).is_some(), "{k} lost");
+    }
+    let _ = std::fs::remove_file(&p);
+}

@@ -114,6 +114,11 @@ pub struct Wa {
     /// last mark this node caught up to (everything the peer held).
     want: Vec<u64>,
     caught: Vec<u64>,
+    /// Each peer's address, hashed: how the superblock's note names it.
+    hashes: Vec<[u8; 4]>,
+    /// The note last kept in the superblock: the peers out of the set,
+    /// so that a restart does not bring them back in (and stop writes).
+    saved: [u8; store::NOTE],
 }
 
 /// A state on the wire.
@@ -135,6 +140,19 @@ impl Wa {
     /// Peer `j`'s state for node `id`, as it last said.
     fn view(&self, j: usize, id: u8) -> Option<u8> {
         self.views[j].iter().find(|(n, _)| *n == id).map(|(_, c)| *c)
+    }
+
+    /// The note for the superblock: each peer out of the set, as its
+    /// address hashed (4 bytes) and node id; at most 5.
+    fn note(&self) -> [u8; store::NOTE] {
+        let mut n = [0u8; store::NOTE];
+        let out = (0..self.set.state.len()).filter_map(|i| Some((i, self.ids[i]?))).filter(|&(i, _)| self.set.state[i] == writeall::State::Out);
+        for (k, (i, id)) in out.take(5).enumerate() {
+            n[1 + k * 5..5 + k * 5].copy_from_slice(&self.hashes[i]);
+            n[5 + k * 5] = id;
+            n[0] = k as u8 + 1;
+        }
+        n
     }
 
     /// Peer `i` is fully in the set here (a lease from it counts).
@@ -192,6 +210,8 @@ impl Cluster {
             gen: 0,
             want: vec![0; n],
             caught: vec![0; n],
+            hashes: peers.iter().map(|p| store::sha(p.addr.as_bytes())[..4].try_into().unwrap()).collect(),
+            saved: [0; store::NOTE],
         });
         Ok(Cluster { peers, ev, round: 0, wake, last_catch_up: None, wa })
     }
@@ -261,6 +281,15 @@ impl Cluster {
         for i in wa.set.tick(now, agree) {
             println!("objstore: node {} is out of the set: writes no longer wait for it", ids[i].map_or(-1, |x| x as i32));
         }
+        // Who is out, kept on the disk: a lease is granted only once the
+        // disk says the asker is back in (`serve_hb`).
+        let note = wa.note();
+        if note != wa.saved {
+            match store.set_super_note(note) {
+                Ok(()) => wa.saved = note,
+                Err(e) => println!("objstore: keeping the set on the disk: {e}"),
+            }
+        }
         if now >= wa.next_hb {
             wa.next_hb = now + HB;
             for i in 0..self.peers.len() {
@@ -310,6 +339,23 @@ impl Cluster {
             }
         }
         !any && (0..self.peers.len()).all(|i| !wa.set.required(i))
+    }
+
+    /// Write-all: the peers this node had removed before it last stopped
+    /// (the superblock's note) start out of the set; they rejoin by
+    /// themselves once caught up, as after a removal.
+    pub fn load_removed(&mut self, store: &Store) {
+        let Some(wa) = self.wa.as_mut() else { return };
+        let n = store.super_note();
+        for k in 0..(n[0] as usize).min(5) {
+            let (h, id) = (&n[1 + k * 5..5 + k * 5], n[5 + k * 5]);
+            if let Some(i) = wa.hashes.iter().position(|x| x == h) {
+                wa.ids[i] = Some(id);
+                wa.set.state[i] = writeall::State::Out;
+                println!("objstore: node {id} ({}) was removed before this node stopped: out of the set until it has caught up", self.peers[i].addr);
+            }
+        }
+        wa.saved = wa.note();
     }
 
     /// Write-all: why a write would not be acknowledged now.
@@ -627,7 +673,10 @@ fn serve_hb(wa: &mut Wa, body: &[u8]) -> Vec<u8> {
         // A lease only if every other node still in this node's set has it
         // fully in theirs too: then no write leaves it out.
         let others_agree = (0..wa.set.state.len()).filter(|&j| j != i && wa.set.required(j)).all(|j| wa.view(j, f) == Some(0));
-        if wa.set.grantable(i) && others_agree {
+        // And only once the disk no longer says it is out here: a restart
+        // must not take this node back to a set without it while it holds
+        // a lease from here.
+        if wa.set.grantable(i) && others_agree && wa.note() == wa.saved {
             wa.set.granted(i, now);
             granted = 1;
         }

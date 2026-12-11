@@ -239,6 +239,12 @@ pub struct Node {
     pub set: writeall::Set,
     /// Write-all, on a replica: its read lease from the primary.
     rep_hold: writeall::Holder,
+    /// Write-all: the nodes out of the set as this node's disk has them
+    /// (side file `set`), one bit per node id: kept by the primary as it
+    /// removes and takes back nodes, and by each replica from the
+    /// primary's appends, so a restarted or newly promoted primary starts
+    /// with them out instead of waiting for them again.
+    out_saved: u64,
     /// Write-all: when this node took up its term (None: at start), so it
     /// does not count towards writes until older leases have run out.
     term_since: Option<Instant>,
@@ -285,7 +291,12 @@ fn open_db(cfg: &Config) -> Result<Conn, String> {
     }
 }
 
-/// A side file (`meta`, `chain`): in `dir`, or in the region's superblock.
+/// Side file `set`: "out ID ID ...", the nodes out of a write-all set.
+fn parse_out(s: &str) -> u64 {
+    s.split_whitespace().skip(1).filter_map(|x| x.parse::<u8>().ok()).filter(|&x| x < 64).fold(0, |m, x| m | 1 << x)
+}
+
+/// A side file (`meta`, `chain`, `set`): in `dir`, or in the region's superblock.
 fn side_read(cfg: &Config, name: &str) -> Option<String> {
     if cfg.region {
         crate::region::side_read(name).and_then(|b| String::from_utf8(b).ok())
@@ -437,6 +448,7 @@ impl Node {
             commit: 0,
             set,
             rep_hold: writeall::Holder::default(),
+            out_saved: side_read(&cfg, "set").map_or(0, |s| parse_out(&s)),
             term_since: None,
             all_acked: 0,
             commit_dirty: false,
@@ -560,11 +572,37 @@ impl Node {
         }
         let now = Instant::now();
         let k = self.peers[i].last_ack_seq;
-        if k == 0 || !self.set.grantable(i) || !self.primary_lease(now) {
+        // Not before the disk has it back in: a restart must not take
+        // this node back to a set without it while it holds a lease.
+        if k == 0 || !self.set.grantable(i) || !self.primary_lease(now) || self.out_mask() != self.out_saved {
             return 0;
         }
         self.set.granted(i, now);
         k
+    }
+
+    /// Write-all: the nodes out of the set, one bit per node id: on the
+    /// primary its set's, on a replica as its disk has them.
+    fn out_mask(&self) -> u64 {
+        if !self.cfg.writeall {
+            return 0;
+        }
+        if self.role != Role::Primary {
+            return self.out_saved;
+        }
+        (0..self.peers.len()).filter(|&i| self.set.state[i] == writeall::State::Out).fold(0, |m, i| m | 1 << self.peers[i].id)
+    }
+
+    /// Keep `out` (`out_mask`) in side file `set`, synced, if it changed.
+    fn save_out(&mut self, out: u64) {
+        if out == self.out_saved {
+            return;
+        }
+        let ids: Vec<String> = (0..64).filter(|b| out >> b & 1 == 1).map(|b| b.to_string()).collect();
+        match side_write(&self.cfg, "set", format!("out {}\n", ids.join(" ")).as_bytes(), true) {
+            Ok(()) => self.out_saved = out,
+            Err(e) => eprintln!("sqlrep {}: keeping the set on the disk: {e}", self.cfg.id),
+        }
     }
 
     /// An append with `seq` is going to replica `i` now.
@@ -722,10 +760,10 @@ impl Node {
     /// transport sends it.
     fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), lease: u64, batches: &[&Batch]) -> Out {
         if self.grpc.is_some() {
-            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, batches))
+            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, self.out_mask(), batches))
         } else {
             let mut out = Vec::new();
-            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, batches, &mut out);
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.commit_pos(), lease, self.out_mask(), batches, &mut out);
             Out::Tcp(out)
         }
     }
@@ -755,6 +793,7 @@ impl Node {
             prev_chain: if self.chain_known { self.chain } else { ZERO },
             commit: self.commit_pos(),
             lease,
+            out: self.out_mask(),
             batches: Vec::new(),
         };
         self.note_sent(peer, seq);
@@ -766,13 +805,14 @@ impl Node {
     /// connection.
     pub fn on_msg(&mut self, m: Msg) -> Option<Msg> {
         match m {
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches } => {
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, out, batches } => {
                 let r = self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches);
                 // What a read may show, from the primary of this term, once
                 // this log is known to be a part of the primary's.
                 if matches!(r, Msg::Ack { .. }) {
                     self.commit = self.commit.max(commit);
                     if self.cfg.writeall {
+                        self.save_out(out);
                         let l = self.cfg.lease;
                         if lease != 0 {
                             self.rep_hold.granted(lease, l);
@@ -1145,9 +1185,18 @@ impl Node {
         self.commit = 0;
         self.all_acked = 0;
         self.rep_hold.clear();
-        // Every replica is in the set again: a new or restarted primary
-        // waits for all of them (one removed before is removed again by hand).
+        // Every replica is in the set again, but for those this node's disk
+        // has out (removed before, by this node or the primary before it):
+        // they rejoin by themselves once caught up.
         self.set = writeall::Set::new(self.peers.len(), self.cfg.lease);
+        if self.cfg.writeall {
+            for i in 0..self.peers.len() {
+                if self.out_saved >> self.peers[i].id & 1 == 1 {
+                    self.set.state[i] = writeall::State::Out;
+                    eprintln!("sqlrep {}: node {} was removed before: out of the set until it has caught up", self.cfg.id, self.peers[i].id);
+                }
+            }
+        }
         let durable = self.cfg.durable;
         if let Some(a) = self.archive.as_mut() {
             a.restart();
@@ -1319,6 +1368,7 @@ impl Node {
             for i in self.set.tick(t, |_| true) {
                 eprintln!("sqlrep {}: node {} is out of the set: writes no longer wait for it", self.cfg.id, self.peers[i].id);
             }
+            self.save_out(self.out_mask());
             self.establish();
             self.update_commit();
         }
