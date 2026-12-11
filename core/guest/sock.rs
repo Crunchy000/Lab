@@ -231,10 +231,30 @@ impl Fds {
         -EPROTONOSUPPORT
     }
 
-    /// bind, listen, accept, connect, getsockname, getpeername: on no socket
-    /// the core has.
-    pub fn not_socket(&mut self, fd: i64) -> i64 {
-        if self.has(fd) { -ENOTSOCK } else { -EBADF }
+    /// bind, listen, accept, connect, getsockname, getpeername (`call`, the
+    /// aarch64 number): the core's only sockets are socket pairs, which have
+    /// no name. Their getsockname and getpeername give an unnamed AF_UNIX
+    /// address, as Linux does (CPython's `socket(fileno=)` asks for it and
+    /// refuses a descriptor that answers ENOTSOCK); the other calls are not
+    /// supported on them.
+    pub fn not_socket(&mut self, fd: i64, call: u64, addr: u64, lenp: u64) -> i64 {
+        match self.get(fd).map(|f| &f.kind) {
+            None => -EBADF,
+            Some(Kind::Pair { .. }) if call == 204 || call == 205 => {
+                let pm = crate::cur_pm();
+                let Some(n) = abi::read_u32(pm, lenp) else { return -EFAULT };
+                // sa_family_t AF_UNIX, no path: two bytes; a shorter buffer
+                // gets what fits, and the length says how much there was.
+                let fam = 1u16.to_le_bytes();
+                let k = (n as u64).min(2);
+                if !(sys::write_user(pm, addr, k, fam.get(..k as usize).unwrap_or(&[])) && abi::write_u32(pm, lenp, 2)) {
+                    return -EFAULT;
+                }
+                0
+            }
+            Some(Kind::Pair { .. }) => -EOPNOTSUPP,
+            Some(_) => -ENOTSOCK,
+        }
     }
 
     pub fn shutdown(&mut self, fd: i64) -> i64 {

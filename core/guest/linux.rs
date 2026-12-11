@@ -362,7 +362,7 @@ impl Proc {
             // The core has no network sockets: TCP and UDP run in the app.
             198 => self.fds.socket(a[0]),
             // bind, listen, accept, connect, getsockname, getpeername, accept4
-            200 | 201 | 202 | 203 | 204 | 205 | 242 => self.fds.not_socket(a[0] as i64),
+            200 | 201 | 202 | 203 | 204 | 205 | 242 => self.fds.not_socket(a[0] as i64, n, a[1], a[2]),
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // Not running its own TCP: ENOSYS, but known, so not reported as
             // unsupported (apptcp, linked into a program, asks with 0x1006 at
