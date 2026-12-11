@@ -10,9 +10,8 @@
 #
 # With `x86_64` as the argument: the same server built for
 # x86_64-unknown-linux-musl, in ring 3 under the x86-64 core (through
-# qemu-x86_64.sh: under KVM where the host has it). One core there so far,
-# and the core looks at the network card between naps: it has no interrupt
-# from it yet.
+# qemu-x86_64.sh: under KVM where the host has it), the network card's
+# MSI-X vector sent to its home core's local APIC.
 set -euo pipefail
 cd "$(dirname "$0")"
 arch="${1:-aarch64}"
@@ -129,10 +128,8 @@ grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
 grep -aq "$fault at 0x4be80000" "$log" || { echo "FAIL  read of an unmapped page not caught"; exit 1; }
 grep -aq "$fetch at 0x4a" "$log" || { echo "FAIL  executing a writable page not caught (W^X)"; exit 1; }
 echo "ok    the core reported and restarted every fault"
-if [ "$arch" = aarch64 ]; then
-  grep -aq "^core: idle: the network card's interrupt (GIC [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
-  echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
-fi
+grep -aq "^core: idle: the network card's interrupt (\(GIC\|vector\) [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
+echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=1 # one process: the app
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)

@@ -1270,6 +1270,58 @@ mod platform {
     /// Whether `disown_firmware_bars` has run.
     static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+    // MSI-X on a PC: a message is a write to the local APICs' address
+    // range, 0xfee0_0000 with the destination's APIC id in bits 12 to 19,
+    // and its data is the vector that core then takes (Intel SDM vol. 3,
+    // 11.11). There is no frame to find, so there is nothing in `PciHost`:
+    // the isolation core says once, before it looks for devices, that it
+    // takes interrupts (`msi_to_local_apics`); the driver guests, which
+    // poll with interrupts off, never do, and their devices get no vector.
+
+    /// Whether the guest takes MSI-X messages on its local APICs.
+    static LAPIC_MSI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// The vectors devices are given: above the processor's exceptions and
+    /// the old PC interrupts, below the core's own (its timer and wake).
+    pub const MSI_VECTORS: (u32, u32) = (0x40, 0xe0);
+    /// Where each vector's entry is in its device's MSI-X table (0: the
+    /// vector is not a device's).
+    static MSI_ENTRY: [core::sync::atomic::AtomicUsize; 256] = [const { core::sync::atomic::AtomicUsize::new(0) }; 256];
+
+    pub fn msi_to_local_apics() {
+        LAPIC_MSI.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn lapic_msi() -> bool {
+        LAPIC_MSI.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `vector` is the MSI-X table entry at `entry`'s.
+    pub fn msi_entry(vector: u32, entry: u64) {
+        if let Some(e) = MSI_ENTRY.get(vector as usize) {
+            e.store(entry as usize, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Send `vector` to the local APIC with id `apic` from now on, or
+    /// (`None`) to no core: its table entry is masked, and a message the
+    /// device has for it meanwhile is kept by the device (its pending
+    /// bit) until the entry is unmasked. Nothing for a vector that is not
+    /// a device's.
+    pub fn msi_route(vector: u32, apic: Option<u32>) {
+        let Some(e) = MSI_ENTRY.get(vector as usize).map(|e| e.load(core::sync::atomic::Ordering::Relaxed)).filter(|&e| e != 0) else { return };
+        // SAFETY: `e` is an entry of a device's MSI-X table, in a BAR this
+        // guest placed and mapped (`PciDev::msix`).
+        unsafe {
+            super::mmio::w32(e.wrapping_add(12), 1);
+            if let Some(id) = apic {
+                super::mmio::w32(e, 0xfee0_0000 | (id & 0xff) << 12);
+                super::mmio::w32(e.wrapping_add(4), 0);
+                super::mmio::w32(e.wrapping_add(8), vector & 0xff);
+                super::mmio::w32(e.wrapping_add(12), 0);
+            }
+        }
+    }
+
     /// QEMU's firmware runs before a PVH guest and leaves every device on
     /// bus 0 decoding BARs at addresses of its choosing. Turn memory
     /// decoding and bus mastering off on each endpoint, once, before any
@@ -1317,6 +1369,9 @@ mod platform {
         Some(super::PciHost { ecam: ECAM, mem: PCI_MEM.0, mem_end: PCI_MEM.1, msi: None, its: None, its_ids: 0, buses: 256 })
     }
 }
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub use platform::{msi_route, msi_to_local_apics};
 
 /// Where the machine's PCI host and virtio-mmio slots are and which RAM
 /// this driver may use for DMA. The host qtest harness drives an aarch64
@@ -1993,6 +2048,35 @@ impl PciDev {
     /// host has no MSI-X, or its numbers are used up.
     pub fn msix(&self, bus: &mut Bus, host: &PciHost, want: u16) -> (u32, u16) {
         let Some((cap, n, table)) = self.msix_cap(bus) else { return (0, 0) };
+        // A PC: the vectors go straight to a local APIC. Each is the entry's
+        // data, numbered from `MSI_VECTORS.0` in order of device number
+        // as below; every entry starts masked and aimed at no core, until
+        // a core asks for it (`msi_route`).
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        if platform::lapic_msi() {
+            let mut first = platform::MSI_VECTORS.0;
+            for slot in 0..self.slot {
+                let Some(d) = host.function(bus, slot) else { continue };
+                if let Some((_, k, _)) = d.msix_cap(bus) {
+                    first = first.wrapping_add(k.min(PCI_VECTORS) as u32);
+                }
+            }
+            let nvec = n.min(want).min(PCI_VECTORS);
+            let fits = nvec > 0 && first.saturating_add(nvec as u32) <= platform::MSI_VECTORS.1;
+            let Some(t) = self.region(bus, (table & 7) as u8, table & !7, nvec as u64 * 16).filter(|_| fits) else { return (0, 0) };
+            for v in 0..nvec {
+                let e = t.wrapping_add(v as u64 * 16);
+                let vector = first.wrapping_add(v as u32);
+                bus.w32(e, 0xfee0_0000);
+                bus.w32(e.wrapping_add(4), 0);
+                bus.w32(e.wrapping_add(8), vector);
+                bus.w32(e.wrapping_add(12), 1); // masked
+                platform::msi_entry(vector, e);
+            }
+            let ctl = bus.r16(cap.wrapping_add(2));
+            bus.w16(cap.wrapping_add(2), (ctl | 0x8000) & !0x4000); // enable, no function mask
+            return (first, nvec);
+        }
         let Some(frame) = host.msi else {
             let Some(its) = host.its else { return (0, 0) };
             let nvec = n.min(want).min(PCI_VECTORS);

@@ -48,6 +48,11 @@ if command -v qemu-system-x86_64 >/dev/null; then
   guest/linux.sh x86_64
   guest/threads.sh x86_64
   guest/web.sh x86_64
+  guest/procs.sh x86_64
+  echo "== the same on four cores of the x86-64 core =="
+  QEMU_SMP=4 guest/threads.sh x86_64
+  QEMU_SMP=4 guest/web.sh x86_64
+  QEMU_SMP=4 guest/procs.sh x86_64
 else
   echo "== x86-64 guests skipped: no qemu-system-x86_64 (apt install qemu-system-x86) =="
 fi

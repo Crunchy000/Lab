@@ -5,11 +5,20 @@
 # host: they cannot see each other's memory, files or ports; attacks on one
 # (panic, reading memory it does not own, a hang) restart only that one while
 # the other keeps answering.
+#
+# With `x86_64` as the argument: the same on the x86-64 core, the two in
+# ring 3 (through qemu-x86_64.sh: under KVM where the host has it).
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
-(cd linux/web && cargo build --release -q)
-elf=linux/web/target/aarch64-unknown-linux-musl/release/web
+arch="${1:-aarch64}"
+case "$arch" in
+  aarch64) qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -semihosting-config enable=on,target=native); fault="data abort" ;;
+  x86_64)  qemu=(./qemu-x86_64.sh); fault="page fault" ;;
+  *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
+esac
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+(cd linux/web && cargo build --release -q --target "$arch-unknown-linux-musl")
+elf=linux/web/target/$arch-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=8080 tcp=own web 8080\0' > "$tmp/cmd0"
@@ -17,9 +26,9 @@ printf 'net=8081 tcp=own web 8081\0' > "$tmp/cmd1"
 pa="${HTTPD_PORT_A:-$(./port.sh)}"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
-  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
-  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+timeout 300 "${qemu[@]}" -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  -nodefaults -no-reboot -serial "file:$log" \
+  -kernel "${CORE_KERNEL:-target/$arch-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$elf,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
@@ -114,8 +123,8 @@ attack(A, "/quit")
 PY
 wait $qpid || true
 grep -aq "app\[0\] panicked" "$log" || { echo "FAIL  panic not reported"; exit 1; }
-grep -aq "app\[0\] data abort at 0x4c000000" "$log" || { echo "FAIL  cross-process read not caught"; exit 1; }
-grep -aq "app\[0\] data abort at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
+grep -aq "app\[0\] $fault at 0x4c000000" "$log" || { echo "FAIL  cross-process read not caught"; exit 1; }
+grep -aq "app\[0\] $fault at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
 grep -aq "app\[0\] hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
 if grep -aq "app\[1\].*restarting" "$log"; then echo "FAIL  the other process was restarted"; exit 1; fi
 echo "ok    the core reported and restarted every fault of process A, and never touched process B"

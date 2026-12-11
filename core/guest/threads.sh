@@ -11,7 +11,7 @@
 # container. Both are on the process's one core, taking turns on the tick.
 #
 # With `x86_64` as the argument: the same on the x86-64 core (through
-# qemu-x86_64.sh; one core, until the others are started there).
+# qemu-x86_64.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 arch="${1:-aarch64}"
