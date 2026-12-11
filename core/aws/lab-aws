@@ -596,11 +596,13 @@ cmd_boot_native() {
     done
     if aws --region "$REGION" ec2-instance-connect send-serial-console-ssh-public-key --instance-id "$id" --serial-port 0 \
          --ssh-public-key "$(ssh-keygen -y -f "$S/key")" > /dev/null; then
-      # The sleep holds ssh's stdin open; its own output must not hold the
-      # caller's pipe open too, or boot-native never returns.
+      # The sleep holds ssh's stdin open: its stdout is that pipe, so it
+      # must stay (with stdin at EOF, ssh ends the session and the far end
+      # closes it at once). Its stderr must not hold the caller's pipe
+      # open, or boot-native never returns.
       ssh -T -i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts.serial" -o ConnectTimeout=10 \
           -o ServerAliveInterval=15 -o LogLevel=ERROR "$id.port0@serial-console.ec2-instance-connect.$REGION.aws" \
-          < <(exec sleep 1000 > /dev/null 2>&1) > "$log.serial" 2>&1 &
+          < <(exec sleep 1000 2> /dev/null) > "$log.serial" 2>&1 &
       serial=$!
       say "serial console: streaming to $log.serial"
     else
