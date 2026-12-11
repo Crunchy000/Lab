@@ -282,6 +282,10 @@ pub fn put_sockaddr(pm: &PageMap, addr: u64, lenp: u64, ip: [u8; 4], port: u16) 
     write_user(pm, addr, n as u64, part.as_slice()) && write_u32(pm, lenp, 16)
 }
 
+/// The size of aarch64's `struct epoll_event` (x86-64 packs it:
+/// `abi_x86.rs`).
+pub const EPOLL_EVENT: u64 = 16;
+
 /// A `struct epoll_event` at `addr` (16 bytes on aarch64: events at 0,
 /// data at 8): (events, data).
 pub fn read_epoll_event(pm: &PageMap, addr: u64) -> (r: Option<(u32, u64)>)

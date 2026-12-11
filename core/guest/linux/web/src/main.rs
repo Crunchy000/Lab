@@ -29,6 +29,17 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio::sync::Notify;
 
+/// The level a program runs at on this architecture, and its `ret`
+/// instruction (for `/exec-data`).
+#[cfg(target_arch = "aarch64")]
+const LEVEL: &str = "EL0";
+#[cfg(target_arch = "aarch64")]
+const RET: u32 = 0xd65f_03c0;
+#[cfg(target_arch = "x86_64")]
+const LEVEL: &str = "ring 3";
+#[cfg(target_arch = "x86_64")]
+const RET: u32 = 0xc3;
+
 fn raw_syscall_efault() -> String {
     // Each of these asks the core to read or write memory the app may not touch.
     let mut out = String::new();
@@ -102,7 +113,7 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
                 Version::HTTP_2 => "HTTP/2",
                 _ => "HTTP/1.1",
             };
-            format!("Hello from tokio and hyper at EL0 under the verified core\nprotocol: {v}\nport: {}\nrequests: {hits}\n", st.port).into_bytes()
+            format!("Hello from tokio and hyper at {LEVEL} under the verified core\nprotocol: {v}\nport: {}\nrequests: {hits}\n", st.port).into_bytes()
         }
         "/poke" => format!("pokes: {}\n", POKES.fetch_add(1, Ordering::Relaxed) + 1).into_bytes(),
         "/peek" => format!("pokes: {}\n", POKES.load(Ordering::Relaxed)).into_bytes(),
@@ -145,7 +156,7 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<B
         "/exec-data" => unsafe {
             // A `ret` instruction in a read-write page, then a call into it.
             let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as *mut u32;
-            std::ptr::write_volatile(p, 0xd65f_03c0);
+            std::ptr::write_volatile(p, RET);
             let f: extern "C" fn() = std::mem::transmute(p);
             f();
             b"ran code from a writable page\n".to_vec()

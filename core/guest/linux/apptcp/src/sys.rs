@@ -18,9 +18,17 @@ pub const INFO: c_long = 0x1008;
 #[inline]
 pub fn sc(n: c_long, a: c_long, b: c_long, c: c_long, d: c_long, e: c_long, f: c_long) -> c_long {
     let r: c_long;
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("svc #0", in("x8") n, inlateout("x0") a => r, in("x1") b, in("x2") c, in("x3") d, in("x4") e,
             in("x5") f, options(nostack));
+    }
+    // x86-64: the number in rax, and `syscall` leaves its return address
+    // and flags in rcx and r11.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e,
+            in("r9") f, lateout("rcx") _, lateout("r11") _, options(nostack));
     }
     r
 }

@@ -934,7 +934,7 @@ impl Fds {
         let (events, data) = if op == 2 {
             (0, 0)
         } else {
-            let Some(e) = abi::read_epoll_event(crate::cur_pm(), ev) else { return -EFAULT };
+            let Some(e) = evabi::read_epoll_event(crate::cur_pm(), ev) else { return -EFAULT };
             e
         };
         if !target_ok {
@@ -1029,7 +1029,7 @@ impl Fds {
             return -EINVAL;
         }
         let max = max.min(256); // fewer than asked for is always allowed
-        if !crate::user_can(evp, max.saturating_mul(16), true) {
+        if !crate::user_can(evp, max.saturating_mul(evabi::EPOLL_EVENT), true) {
             return -EFAULT;
         }
         // Asleep already? Keep the deadline from the first call.
@@ -1050,19 +1050,19 @@ impl Fds {
             let start = if ints.is_empty() { 0 } else { self.epoll_next % ints.len() };
             let mut scanned = 0usize;
             for it in ints.iter().skip(start).chain(ints.iter().take(start)) {
-                if out.len() as u64 >= max.saturating_mul(16) {
+                if out.len() as u64 >= max.saturating_mul(evabi::EPOLL_EVENT) {
                     break;
                 }
                 scanned = scanned.saturating_add(1);
                 let m = self.report(net, *it);
                 if m != 0 {
-                    abi::push_epoll_event(&mut out, m, it.data);
+                    evabi::push_epoll_event(&mut out, m, it.data);
                 }
             }
             self.epoll_next = start.saturating_add(scanned);
             if !out.is_empty() {
                 self.waiting = None;
-                return if sys::write_user(crate::cur_pm(), evp, out.len() as u64, &out) { (out.len() / 16) as i64 } else { -EFAULT };
+                return if sys::write_user(crate::cur_pm(), evp, out.len() as u64, &out) { (out.len() / evabi::EPOLL_EVENT as usize) as i64 } else { -EFAULT };
             }
             if timeout_ms == 0 || (deadline != u64::MAX && arch::now_us() >= deadline) {
                 self.waiting = None;
@@ -1120,12 +1120,32 @@ fn count<I: Iterator>(it: I) -> u64 {
     it.fold(0u64, |n, _| n.saturating_add(1))
 }
 
-fn stat_bytes(dir: bool, size: u64, ino: u64) -> [u8; 128] {
+fn stat_bytes(dir: bool, size: u64, ino: u64) -> [u8; STAT] {
     stat_mode(if dir { 0o040755 } else { 0o100644 }, size, ino)
 }
 
+/// The size of the program's `struct stat`.
+#[cfg(not(target_arch = "x86_64"))]
+const STAT: usize = 128;
+#[cfg(target_arch = "x86_64")]
+const STAT: usize = crate::abi_x86::STAT;
+
+/// `struct epoll_event` as the program's architecture lays it out: 16
+/// bytes, except on x86-64, which packs it to 12.
+#[cfg(not(target_arch = "x86_64"))]
+use crate::abi as evabi;
+#[cfg(target_arch = "x86_64")]
+use crate::abi_x86 as evabi;
+
+/// A `struct stat` (x86-64's layout) of a file of type and permissions `mode`.
+#[cfg(target_arch = "x86_64")]
+fn stat_mode(mode: u32, size: u64, ino: u64) -> [u8; STAT] {
+    crate::abi_x86::stat(mode, size, ino)
+}
+
 /// A `struct stat` (aarch64) of a file of type and permissions `mode`.
-fn stat_mode(mode: u32, size: u64, ino: u64) -> [u8; 128] {
+#[cfg(not(target_arch = "x86_64"))]
+fn stat_mode(mode: u32, size: u64, ino: u64) -> [u8; STAT] {
     let mut b = [0u8; 128];
     put(&mut b, 8, &ino.to_le_bytes());
     put(&mut b, 16, &mode.to_le_bytes());
@@ -1302,7 +1322,7 @@ impl Fds {
             // on Linux; not a file, so C libraries and interpreters do not
             // try to seek or size it.
             let st = stat_mode(0o020620, 0, 1 + fd as u64);
-            return if sys::write_user(crate::cur_pm(), out, 128, &st) { 0 } else { -EFAULT };
+            return if sys::write_user(crate::cur_pm(), out, STAT as u64, &st) { 0 } else { -EFAULT };
         }
         let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind) {
             Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
@@ -1311,7 +1331,7 @@ impl Fds {
             Some(_) => (false, 0, String::from("/dev/socket")),
             None => return -EBADF,
         };
-        if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
+        if sys::write_user(crate::cur_pm(), out, STAT as u64, &stat_bytes(dir, size, ino(&p))) { 0 } else { -EFAULT }
     }
 
     /// newfstatat. `AT_EMPTY_PATH` with an empty path is `fstat(dirfd)`
@@ -1335,7 +1355,7 @@ impl Fds {
         }
         match self.vfs.stat(&p) {
             Some(s) => {
-                if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
+                if sys::write_user(crate::cur_pm(), out, STAT as u64, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
             }
             None => -ENOENT,
         }

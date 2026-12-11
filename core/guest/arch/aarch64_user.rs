@@ -158,6 +158,10 @@ pub fn describe(f: &Fault, pc: u64) -> String {
     }
 }
 
+/// What `clone` asks of a new thread's stack pointer: a multiple of 16, as
+/// the processor does of SP at EL0.
+pub const CLONE_STACK_ALIGN: u64 = 16;
+
 /// What level the core runs at, for the boot log. Nothing to set up here:
 /// `_start` (asm/boot.S) has loaded the system registers the tables' proof
 /// assumes, before the first store.

@@ -10,6 +10,8 @@ pub const MACHINE: &str = "QEMU -M virt";
 pub const RTC: &str = "PL031 real-time clock";
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "EL0";
+/// What `uname` calls this architecture.
+pub const UNAME: &str = "aarch64";
 pub const CPU_ON: &str = "PSCI CPU_ON";
 
 // ------------------------------------------------------------------ boot ----

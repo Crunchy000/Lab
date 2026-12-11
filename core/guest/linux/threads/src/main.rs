@@ -12,20 +12,43 @@ use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The numbers of the system calls made here by hand (not through std).
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const GETCPU: u64 = 168;
+    pub const GETTID: u64 = 178;
+    pub const MMAP: u64 = 222;
+    pub const MUNMAP: u64 = 215;
+}
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const GETCPU: u64 = 309;
+    pub const GETTID: u64 = 186;
+    pub const MMAP: u64 = 9;
+    pub const MUNMAP: u64 = 11;
+}
+
+/// A system call: its number and six arguments; what it returns.
+unsafe fn sc(n: u64, a: [u64; 6]) -> u64 {
+    let r: u64;
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("svc #0", inlateout("x0") a[0] => r, in("x1") a[1], in("x2") a[2], in("x3") a[3],
+                    in("x4") a[4], in("x5") a[5], in("x8") n, options(nostack));
+    #[cfg(target_arch = "x86_64")]
+    std::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a[0], in("rsi") a[1], in("rdx") a[2], in("r10") a[3],
+                    in("r8") a[4], in("r9") a[5], lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
+}
+
 /// getcpu(2): which core this thread is running on.
 fn cpu() -> u32 {
     let mut c: u32 = u32::MAX;
-    unsafe {
-        std::arch::asm!("svc #0", inlateout("x0") &mut c as *mut u32 as u64 => _, in("x1") 0u64,
-                        in("x2") 0u64, in("x8") 168u64, options(nostack));
-    }
+    unsafe { sc(nr::GETCPU, [&mut c as *mut u32 as u64, 0, 0, 0, 0, 0]) };
     c
 }
 
 fn gettid() -> u64 {
-    let r: u64;
-    unsafe { std::arch::asm!("svc #0", lateout("x0") r, in("x8") 178u64, options(nostack)) };
-    r
+    unsafe { sc(nr::GETTID, [0; 6]) }
 }
 
 fn check(name: &str, ok: bool, detail: String) {
@@ -236,12 +259,9 @@ fn shootdown() -> ! {
 }
 
 unsafe fn libc_mmap(len: u64) -> *mut u64 {
-    let r: u64;
-    std::arch::asm!("svc #0", inlateout("x0") 0u64 => r, in("x1") len, in("x2") 3u64, in("x3") 0x22u64,
-                    in("x4") u64::MAX, in("x5") 0u64, in("x8") 222u64, options(nostack));
-    r as *mut u64
+    sc(nr::MMAP, [0, len, 3, 0x22, u64::MAX, 0]) as *mut u64
 }
 
 unsafe fn libc_munmap(p: *mut u64, len: u64) {
-    std::arch::asm!("svc #0", inlateout("x0") p as u64 => _, in("x1") len, in("x8") 215u64, options(nostack));
+    sc(nr::MUNMAP, [p as u64, len, 0, 0, 0, 0]);
 }

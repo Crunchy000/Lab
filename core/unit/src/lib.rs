@@ -17,6 +17,9 @@ extern crate alloc;
 #[path = "../../src/abi.rs"]
 pub mod abi;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/abi_x86.rs"]
+pub mod abi_x86;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/blk.rs"]
 pub mod blk;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]

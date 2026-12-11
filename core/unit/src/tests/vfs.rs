@@ -367,6 +367,23 @@ fn spellings(t: &str, rest: &str) -> Vec<(String, String)> {
     ]
 }
 
+/// The open flags are Linux's (include/uapi/asm-generic/fcntl.h, in octal
+/// there). `O_DIRECTORY` is one of the four whose value depends on the
+/// architecture: 0o40000 on aarch64, which these tests build the file
+/// system for (0o200000 on x86-64, where 0o40000 is `O_DIRECT`).
+#[test]
+fn the_open_flags_have_linuxs_values() {
+    use crate::vfs::O_APPEND;
+    assert_eq!((O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND), (0o1, 0o2, 0o100, 0o200, 0o1000, 0o2000));
+    assert_eq!(O_DIRECTORY, 0o40000);
+    // A file opened with aarch64's O_DIRECT (0o200000) is not asked to be
+    // a directory.
+    let mut v = over(&[], 0);
+    assert!(v.open("/f", O_CREAT | O_WRONLY).is_ok());
+    assert_eq!(v.open("/f", 0o200000), Ok(false));
+    assert_eq!(v.open("/f", 0o40000), Err(ENOTDIR));
+}
+
 /// A tenant sees its own secrets (`/secrets/<its number>/`) and no other
 /// tenant's, however the archive spells their names, whether they are
 /// files or directories, and whatever the tenants' numbers (1 and 10, 1 and

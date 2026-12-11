@@ -63,6 +63,11 @@ const FX_INIT: [u8; 512] = {
     fx
 };
 
+/// What `clone` asks of a new thread's stack pointer: nothing. (The C
+/// library hands over one that is 8 below a multiple of 16, as after a
+/// `call`.)
+pub const CLONE_STACK_ALIGN: u64 = 1;
+
 /// A system call in the core's own ABI has this bit of rax set (`svc #1`
 /// on aarch64; `syscall` has no operand to tell the two apart).
 const NATIVE: u64 = 1 << 63;
@@ -90,12 +95,20 @@ impl Ctx {
         self.rip
     }
 
-    /// The system call the thread made: its number (rax, without the bit
-    /// that says whose ABI it is) and its arguments (rdi, rsi, rdx, r10,
-    /// r8, r9).
+    /// The system call the thread made: its number and its arguments
+    /// (rdi, rsi, rdx, r10, r8, r9). One of the core's own calls is its
+    /// number in rax without the bit that says so. A Linux call comes out
+    /// as the core knows it, with aarch64's number and arguments
+    /// (`abi_x86::translate`); rax itself is left as the program set it,
+    /// so a call that is made again (`redo_call`) is the same call.
     pub fn call(&self) -> (u64, [u64; 6]) {
         let r = &self.r;
-        (r[RAX] & !NATIVE, [r[RDI], r[RSI], r[RDX], r[R10], r[R8], r[R9]])
+        let a = [r[RDI], r[RSI], r[RDX], r[R10], r[R8], r[R9]];
+        if r[RAX] & NATIVE != 0 {
+            (r[RAX] & !NATIVE, a)
+        } else {
+            crate::abi_x86::translate(r[RAX], a)
+        }
     }
 
     /// What the call returns (rax).
@@ -110,6 +123,10 @@ impl Ctx {
     /// The thread pointer (the FS base).
     pub fn set_tls(&mut self, tp: u64) {
         self.fs_base = tp;
+    }
+
+    pub fn tls(&self) -> u64 {
+        self.fs_base
     }
 
     /// Make the thread's last system call again when it next runs:
@@ -174,23 +191,16 @@ pub unsafe fn enter(ctx: &mut Ctx) -> Trap {
         return Trap::Irq;
     }
     match run_user(ctx) {
-        // The Linux ABI is not on x86-64 yet (its system call numbers and
-        // structures differ from aarch64's): a program that makes such a
-        // call is stopped, not served aarch64's call of the same number.
-        256 if ctx.r[RAX] & NATIVE == 0 => Trap::Fault(Fault { vector: LINUX_CALL, error: 0, addr: 0 }),
+        256 if ctx.r[RAX] & NATIVE == 0 => Trap::Call(0),
         256 => Trap::Call(1),
         v if v >= 32 || v == 2 => Trap::Irq,
         v => Trap::Fault(Fault { vector: v, error: ctx.error, addr: ctx.cr2 }),
     }
 }
 
-/// Not an exception: a system call in the Linux ABI (see `enter`).
-const LINUX_CALL: u64 = 256;
-
 /// A fault, for the log and the status page.
 pub fn describe(f: &Fault, pc: u64) -> String {
     match f.vector {
-        LINUX_CALL => format!("a Linux system call at {pc:#x} (not on x86-64 yet)"),
         14 if f.error & 0x10 != 0 => format!("instruction fetch fault at {:#x}", f.addr),
         14 => format!("page fault at {:#x} (pc {pc:#x})", f.addr),
         13 => format!("general protection fault at {pc:#x}"),

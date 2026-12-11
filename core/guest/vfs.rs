@@ -56,6 +56,12 @@ pub const O_CREAT: u64 = 0x40;
 pub const O_EXCL: u64 = 0x80;
 pub const O_TRUNC: u64 = 0x200;
 pub const O_APPEND: u64 = 0x400;
+/// `O_DIRECTORY` is one of the few flags whose value depends on the
+/// architecture: 0o40000 on aarch64, 0o200000 on x86-64 (where 0o40000 is
+/// `O_DIRECT`, and the other way round).
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+pub const O_DIRECTORY: u64 = 0x4000;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub const O_DIRECTORY: u64 = 0x10000;
 
 /// Resolve `path` (absolute, or relative to `/`) without `.` or `..`.

@@ -471,14 +471,16 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The x86-64 port, as far as it has come: the verified disk and network
     # drivers as bare-metal guests on QEMU -M q35 (guest/arch/x86_64.rs),
-    # and the isolation core with the web app in ring 3, attacked from the
-    # host (guest/isolation.sh x86_64); under KVM where the runner has it
+    # the isolation core with the web app in ring 3, attacked from the
+    # host (guest/isolation.sh x86_64), and Linux programs built for
+    # x86_64-unknown-linux-musl under that core (a std program, threads,
+    # the tokio web server); under KVM where the runner has it
     # (GitHub's x86-64 runners usually do), and always under QEMU's
     # emulation too. The two differ where it matters: under KVM the local
     # APIC is an x2APIC with a TSC-deadline timer, under emulation an xAPIC
     # with a one-shot timer.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: core
@@ -501,11 +503,19 @@ jobs:
           guest/httpd.sh x86_64
       - name: The isolation core on x86-64, its app in ring 3, attacked from the host (KVM if the runner has it)
         run: guest/isolation.sh x86_64
+      - name: Linux programs on the x86-64 core, a std program, threads and the tokio web server (KVM if the runner has it)
+        run: |
+          guest/linux.sh x86_64
+          guest/threads.sh x86_64
+          guest/web.sh x86_64
       - name: The same under QEMU's emulation
         run: |
           X86_ACCEL=tcg guest/run.sh x86_64
           X86_ACCEL=tcg guest/httpd.sh x86_64
           X86_ACCEL=tcg guest/isolation.sh x86_64
+          X86_ACCEL=tcg guest/linux.sh x86_64
+          X86_ACCEL=tcg guest/threads.sh x86_64
+          X86_ACCEL=tcg guest/web.sh x86_64
 
   gic3:
     needs: changes
