@@ -8,6 +8,11 @@
 //!   sqlrep certs dir=DIR ids=0,1,2
 //!   sqlrep side region=PATH NAME [VALUE]
 //!
+//! durable (with archive=): a write is answered only once the archive
+//! holds its commit, reads show only what it holds, and a promoted replica
+//! first shuts the old primary out of the archive and takes from it what
+//! it lacks (core/SQLITE.md, "The durable mode").
+//!
 //! Between nodes: transport=tcp (the default: framed TCP, proto.rs), or
 //! transport=grpc tls=DIR (gRPC over UDP, grpc.rs: DIR holds every node's
 //! <id>.cert and this node's <id>.key, as `sqlrep certs` writes them;
@@ -63,6 +68,7 @@ fn main() {
         full_sync: true,
         verbose: false,
         tls: None,
+        durable: false,
     };
     let mut http = 8080;
     let mut store = None;
@@ -95,6 +101,7 @@ fn main() {
             "ring" => cfg.ring_bytes = (num() as usize) << 20,
             "ckpt" => cfg.ckpt_frames = num() as u32,
             "v" => cfg.verbose = true,
+            "durable" => cfg.durable = true,
             "transport" if v == "tcp" || v == "grpc" => transport = v.into(),
             "tls" => cfg.tls = Some(v.into()),
             "archive" => store = Some(objstore::Store::parse(v).unwrap_or_else(|e| fail(&e))),
@@ -122,6 +129,9 @@ fn main() {
     }
     if (transport == "grpc") != cfg.tls.is_some() {
         fail("transport=grpc needs tls=DIR (the nodes' certificates and this node's key: sqlrep certs), and tls= is for transport=grpc");
+    }
+    if cfg.durable && store.is_none() {
+        fail("durable needs archive=STORE: a write is answered once the archive holds it");
     }
     let id = cfg.id;
     if let Some(path) = region {

@@ -4,13 +4,14 @@ The goal, set on 2026-12-10: a SQLite database that an app on the core owns
 and uses in-process, as a Cloudflare Durable Object does, with copies on
 other machines. Version 1 replicates **asynchronously**: a commit is local
 and instant, and its pages stream to read-only replicas. A loss window of
-about a second, in the worst case, is accepted. A synchronous "durable" mode
-(nothing acknowledged is ever lost) comes later, and is designed for here.
+about a second, in the worst case, is accepted. The opt-in **durable mode**
+answers a write only once the archive (object storage) holds it, so nothing
+acknowledged is lost ("The durable mode", below).
 
 The code: `guest/linux/sqlrep` (an app, Rust, libSQL linked in, its own TCP
 on the core). The tests: `guest/linux/sqlrep/test/linux.py` (three
 processes), `guest/linux/sqlrep/test/archive.py` (the archive's restore
-drills) and `guest/sqlrep.sh` (three VMs), all in CI (`sqlite` job).
+drills), `guest/linux/sqlrep/test/durable.py` (the durable mode) and `guest/sqlrep.sh` (three VMs), all in CI (`sqlite` job).
 
 ## Why libSQL, and what it is used for
 
@@ -291,22 +292,79 @@ A crash between a commit and the chain file's update is repaired at start
 from the commit's frames, still the last in the WAL, so a restarted
 primary continues its chain instead of rebuilding its replicas.
 
+## The durable mode
+
+`durable` (with `archive=`) turns the loss window off, per database: **a
+write is answered only once the archive holds its commit.** The archive is
+then the one place that decides what is durable, and the replicas are read
+copies and failover targets. There is no second quorum between the nodes:
+when the archive is our own object store, an object it has acknowledged is
+on 2 of 3 of its nodes, and that is the quorum.
+
+* **Writes.** The commit is made locally as before; its answer is held on
+  the event loop (other requests go on) until `logship` reports the object
+  holding it stored. Uploads are eager: a group is sealed as soon as the
+  upload before it is acknowledged, so one put is in flight and what
+  arrived meanwhile shares the next (1.8 commits to an object with 4
+  clients).
+* **Reads** show only what the archive holds. On the primary an answer
+  waits for the archive to reach the position it shows; a replica waits
+  for the primary's word of that position, which every append and
+  heartbeat carries.
+* **A write that is not answered in 5 s** gets 503: it is committed on the
+  primary and may still reach the archive, so its outcome is not known.
+  With the store down, nothing is answered and nothing is lost.
+* **Failover** (`POST /promote`, by hand). The replica first asks the
+  store for the highest epoch it has seen and raises it (an epoch is the
+  term, then the node's id, so no two writers share one). Every put
+  carries its writer's epoch and the store refuses a lower one, so from
+  that moment nothing more of the old primary's is stored. Then it lists
+  the archive, and if the archive goes further than its own database it
+  rebuilds the archive's newest state (the restore path, with its checks)
+  and puts that in place of its own. Only then does it lead. **Any
+  replica can be promoted**, however far behind, and holds every answered
+  write.
+* **An old primary** that is still running finds its next put refused,
+  stops being the primary, and answers 503 to the writes it was holding.
+
+The fence is the header `x-objstore-fence: <prefix>=<epoch>` on a put,
+answered 409 `FencedOut` with `epoch=<the store's>`; it is our object
+store's (being built) and the test directory store's. A plain S3 server
+ignores it: there, an old primary cut off from the replicas but not from
+the store could still have writes answered, which the newer primary's
+history then leaves out.
+
+Checked (`test/durable.py`, three processes, a shared directory as the
+store): each of 200 writes is in the archive when its answer arrives; with
+the store refusing objects a write gets 503 and the archive does not move,
+and the commit is stored once the store is back; the primary killed after
+about 1300 answered writes and the replica that was about 970 commits
+behind promoted, with every answered write on it; and, with no link at all
+between two nodes, the second promoted from the archive alone and the first
+then refused by the store. On the core: `SQLREP_DURABLE=1` with
+`guest/sqlrep.sh`, through a VM restart and a failover.
+
+What it costs (December 2026):
+
+| | asynchronous | durable |
+|---|---:|---:|
+| Linux, S3 mock on the same machine, 1 client: writes/s, median answer | 966, 0.9 ms | 254, 3.7 ms |
+| Linux, the same, 4 clients | 1316, 2.3 ms | 678, 5.7 ms |
+| The core, emulated, `sync=normal`, 1 client: writes/s | 181 to 228 | 90 |
+| The core, emulated, `sync=full`, 1 client: writes/s | 14 to 17 | 10 |
+
+A write waits for one put: a new connection, the request, the store's
+answer. Against our own store that will be its 2 of 3 write.
+
 ## Next
 
-**The durable mode** (opt-in, per database). The parts were written and
-then set aside for version 1 (kept outside the repository):
-
-* the primary waits for 1 of the 2 replicas (2 of 3 counting itself)
-  before a write's reply goes out: an output gate in the event loop, so
-  other requests keep being served and a request's several commits pay one
-  wait, not one each;
-* reads that show a commit not yet on a quorum are held the same way;
-* automatic failover with Raft's election rules (a vote only for a log at
-  least as up to date as the voter's, one vote per term) and a lease, so an
-  old primary stops answering before a new one can be chosen; a new primary
-  counts a quorum only from its own first commit on (Raft's rule), which
-  makes every earlier commit it holds safe too;
-* a limit on a connected replica's lag that holds new writes.
+**The durable mode on our own object store.** The store's 2 of 3 write,
+its fence and its complete list are being built (`guest/linux/objstore`);
+until they are, the durable mode's guarantee is the guarantee of whatever
+store the archive points at. Then: continue the log after a takeover
+instead of starting with a snapshot, take only the missing commits instead
+of the whole database, keep the connection to the store open between
+puts, and automatic failover (today a person promotes).
 
 **A shared, D1-style database**: an owner process per database that other
 apps query over the network, with the same replication and bookmarks.
