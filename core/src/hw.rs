@@ -2979,7 +2979,7 @@ impl NvmeRegs {
                 return false;
             }
             seen = seen.wrapping_add(1);
-            seen > nth
+            nth < seen
         })?;
         dev.enable(bus, true);
         // The registers up to the admin queue's doorbells at least.
