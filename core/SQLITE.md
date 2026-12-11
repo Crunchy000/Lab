@@ -117,9 +117,66 @@ The core under QEMU's emulation (TCG, not KVM), three VMs, one client:
 
 The cost under `sync=full` is the core's volume: each fsync saves **all of
 `/data`** to the disk (two copies, a header last), 4 KiB request by 4 KiB
-request. That is the first thing to change for real use (an incremental
-volume: append the WAL's new bytes, rewrite only changed pages at a
-checkpoint). KVM numbers on the Pi 5 are still to be taken.
+request. That is the first thing to change for real use: the database on
+a raw region (below) replaces it. KVM numbers on the Pi 5 are still to be
+taken.
+
+## The database on a raw region (no filesystem)
+
+SQLite does not need a filesystem: it reaches storage through a VFS, which
+reads and writes byte ranges, syncs and locks. `region=PATH` puts the
+database there directly: `src/region.rs` is a SQLite VFS that keeps the
+database, its WAL and the node's two side files (`meta`, `chain`) in one
+fixed-size file, which on the core is `/dev/region`, the process's own
+region of the disk (the core keeps the disk and the regions' verified
+isolation; the app sees one file of its region's size). On Linux it is
+any file or block device. Cloudflare's Durable Objects do the same, a VFS
+over their own storage.
+
+```text
+  0      superblock copy 0   (layout, file sizes, side files, SHA-256)
+  4 KiB  superblock copy 1
+  64 KiB rollback journal    (only while a new database turns to WAL)
+         WAL                 (walcap=MiB, default an eighth, 4 to 256 MiB)
+         database            (the rest; grows with the region)
+```
+
+**A commit** writes the WAL's new 4 KiB blocks (gathered in a block cache,
+contiguous runs as one request), the superblock when it changed, then one
+flush. The superblock changes each commit only because the chain file lives
+there; the WAL's saved size runs ahead of its end in 1 MiB steps, so it
+alone rarely needs one. A checkpoint writes the database's blocks the
+same way. Nothing else is copied, and the database can be as big as the
+region, not as the RAM.
+
+**Crash safety** rests on SQLite's own rules plus three of the VFS's:
+a new superblock always goes to the copy that was not the last flushed (a
+crash leaves the other whole; the higher sequence number wins at open); the
+WAL's saved size may run past its real end, as in any WAL that a checkpoint
+restarted without truncating, where SQLite's salts and checksums mark the
+stale frames; a partial block is read before it is written, so no write
+changes bytes outside its range (`POWERSAFE_OVERWRITE`). A snapshot
+installed on a replica first makes an empty database durable, so a crash
+part way leaves that (and the primary sends the snapshot again), never a
+mix of two.
+
+**Tested** by `test/region.py`: 40 simulated power cuts
+(`SQLREP_CRASH_AT=N`: the process stops during its Nth write, and each
+512-byte sector written since the last flush is kept or put back as it
+was, at random: unflushed writes lost, torn and reordered), during writes of
+up to 12 KiB with a checkpoint every 20 frames. After each, the integrity
+check passes, every acknowledged write reads back, and the node takes
+writes again. Planted bugs it catches: the WAL's size never saved, the
+superblock written over the last flushed copy, the durable copy not
+tracked, a partial block written without reading it first. `test/linux.py
+... region` runs the whole replication test (catch-up, snapshot rebuild,
+a tampered chain file, failover, fencing) with every node on a region.
+
+Linux (this container, fsync to its disk), one node, one client, each
+commit fsynced: about 4,800 writes/s on a region (1.9 write requests and
+one flush per commit) against 1,400 to 1,600 with the database in a
+directory. Three nodes, 4 clients: about 5,400 writes/s on regions,
+1,400 in directories. On the core, measured once `/dev/region` is in.
 
 ## The transport between nodes: TCP, or gRPC over UDP
 

@@ -51,8 +51,11 @@ pub struct Config {
     /// Checkpoint when the WAL holds this many frames.
     pub ckpt_frames: u32,
     /// fsync the chain file (not needed where every fsync saves all of
-    /// `/data` at once, as on the core).
+    /// `/data` at once, as on the core, or with `region`).
     pub fsync_side: bool,
+    /// The database, its WAL and the side files are on a raw disk region
+    /// (`region.rs`, opened by `region::init`), not in `dir`.
+    pub region: bool,
     /// fsync every commit (synchronous=FULL); false: only at checkpoints.
     pub full_sync: bool,
     pub verbose: bool,
@@ -229,6 +232,34 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(o)
 }
 
+/// Open the node's database: `dir/db`, or the one on the region.
+fn open_db(cfg: &Config) -> Result<Conn, String> {
+    if cfg.region {
+        Conn::open_vfs("db", cfg.full_sync, crate::region::VFS_NAME)
+    } else {
+        Conn::open(&format!("{}/db", cfg.dir), cfg.full_sync)
+    }
+}
+
+/// A side file (`meta`, `chain`): in `dir`, or in the region's superblock.
+fn side_read(cfg: &Config, name: &str) -> Option<String> {
+    if cfg.region {
+        crate::region::side_read(name).and_then(|b| String::from_utf8(b).ok())
+    } else {
+        std::fs::read_to_string(format!("{}/{name}", cfg.dir)).ok()
+    }
+}
+
+/// Replace a side file. On the region it reaches the disk with the next
+/// sync even when `sync` is false (the next commit's).
+fn side_write(cfg: &Config, name: &str, data: &[u8], sync: bool) -> Result<(), String> {
+    if cfg.region {
+        crate::region::side_write(name, data, sync)
+    } else {
+        write_file(&format!("{}/{name}", cfg.dir), data, sync).map_err(|e| e.to_string())
+    }
+}
+
 fn write_file(path: &str, data: &[u8], sync: bool) -> io::Result<()> {
     let tmp = format!("{path}.tmp");
     let mut f = std::fs::File::create(&tmp)?;
@@ -285,17 +316,16 @@ pub fn so_error(s: &TcpStream) -> i32 {
 impl Node {
     pub fn open(cfg: Config) -> Result<Node, String> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| format!("{}: {e}", cfg.dir))?;
-        let mut db = Conn::open(&format!("{}/db", cfg.dir), cfg.full_sync)?;
+        let mut db = open_db(&cfg)?;
         let (last_lsn, last_term) = read_rep(&mut db);
-        let term = std::fs::read_to_string(format!("{}/meta", cfg.dir))
-            .ok()
+        let term = side_read(&cfg, "meta")
             .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok()))
             .unwrap_or(0u64)
             .max(last_term);
         let (chain, chain_known) = if last_lsn == 0 {
             (ZERO, true)
         } else {
-            match read_side(&cfg.dir, last_lsn).or_else(|| recover_chain(&cfg.dir, &mut db, last_lsn, last_term)) {
+            match read_side(&cfg, last_lsn).or_else(|| recover_chain(&cfg, &mut db, last_lsn, last_term)) {
                 Some(c) => (c, true),
                 None => {
                     eprintln!("sqlrep {}: chain hash at {last_lsn} lost in a crash; taking the primary's", cfg.id);
@@ -377,7 +407,7 @@ impl Node {
     }
 
     fn persist_term(&self) {
-        if let Err(e) = write_file(&format!("{}/meta", self.cfg.dir), format!("{}\n", self.term).as_bytes(), true) {
+        if let Err(e) = side_write(&self.cfg, "meta", format!("{}\n", self.term).as_bytes(), true) {
             fatal(format!("saving the term: {e}"));
         }
     }
@@ -387,7 +417,7 @@ impl Node {
         // between this write and the database's own leaves one that matches.
         let prev = if self.chain_known { format!("{} {}\n", self.last_lsn, hex(&self.chain)) } else { String::new() };
         let s = format!("{lsn} {}\n{prev}", hex(chain));
-        if let Err(e) = write_file(&format!("{}/chain", self.cfg.dir), s.as_bytes(), self.cfg.fsync_side) {
+        if let Err(e) = side_write(&self.cfg, "chain", s.as_bytes(), self.cfg.fsync_side) {
             fatal(format!("saving the chain hash: {e}"));
         }
     }
@@ -671,26 +701,36 @@ impl Node {
     /// Put a whole database (at `lsn`, `lsn_term`, with chain hash `chain`)
     /// in place of this node's.
     fn install(&mut self, lsn: u64, lsn_term: u64, chain: [u8; 32], data: &[u8]) {
-        let dir = self.cfg.dir.clone();
-        let path = format!("{dir}/db");
-        // Close, put the copy in place (the old WAL goes first: its frames
-        // must never be replayed onto the new file), reopen.
-        let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
-        drop(std::mem::replace(&mut self.db, placeholder));
-        let _ = std::fs::remove_file(format!("{path}-wal"));
-        if let Err(e) = write_file(&path, data, true) {
-            fatal(format!("writing the snapshot: {e}"));
+        if self.cfg.region {
+            // Close, replace (an empty database first, durably, so a crash
+            // part way leaves that, never a mix), reopen.
+            drop(std::mem::replace(&mut self.db, Conn::placeholder().unwrap_or_else(|e| fatal(e))));
+            if let Err(e) = crate::region::install(data) {
+                fatal(format!("writing the snapshot: {e}"));
+            }
+            self.db = open_db(&self.cfg).unwrap_or_else(|e| fatal(e));
+        } else {
+            let dir = self.cfg.dir.clone();
+            let path = format!("{dir}/db");
+            // Close, put the copy in place (the old WAL goes first: its frames
+            // must never be replayed onto the new file), reopen.
+            let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
+            drop(std::mem::replace(&mut self.db, placeholder));
+            let _ = std::fs::remove_file(format!("{path}-wal"));
+            if let Err(e) = write_file(&path, data, true) {
+                fatal(format!("writing the snapshot: {e}"));
+            }
+            let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
+            drop(std::mem::replace(&mut self.db, fresh));
+            let _ = std::fs::remove_file(format!("{dir}/swap"));
+            let _ = std::fs::remove_file(format!("{dir}/swap-wal"));
         }
-        let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
-        drop(std::mem::replace(&mut self.db, fresh));
-        let _ = std::fs::remove_file(format!("{dir}/swap"));
-        let _ = std::fs::remove_file(format!("{dir}/swap-wal"));
         let (l, t) = read_rep(&mut self.db);
         if (l, t) != (lsn, lsn_term) {
             fatal(format!("the snapshot says it is at {l} (term {t}), the primary said {lsn} (term {lsn_term})"));
         }
         let s = format!("{lsn} {}\n", hex(&chain));
-        if let Err(e) = write_file(&format!("{dir}/chain"), s.as_bytes(), self.cfg.fsync_side) {
+        if let Err(e) = side_write(&self.cfg, "chain", s.as_bytes(), self.cfg.fsync_side) {
             fatal(format!("saving the chain hash: {e}"));
         }
         self.chain_known = chain != ZERO;
@@ -1124,7 +1164,7 @@ impl Node {
             })
             .collect();
         format!(
-            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"durable\":{},\"archive\":{},\"peers\":[{}]}}\n",
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"durable\":{},\"archive\":{},\"region\":{},\"peers\":[{}]}}\n",
             self.cfg.id,
             match self.role {
                 Role::Primary => "primary",
@@ -1141,6 +1181,13 @@ impl Node {
             match (&self.archive, self.role) {
                 (Some(a), Role::Primary) => a.status(self.last_lsn),
                 _ => "null".into(),
+            },
+            match crate::region::stats() {
+                Some((st, what)) => format!(
+                    "{{\"layout\":\"{what}\",\"syncs\":{},\"writes\":{},\"bytes\":{},\"superblocks\":{}}}",
+                    st.syncs, st.requests, st.bytes, st.sb_writes
+                ),
+                None => "null".into(),
             },
             if self.role == Role::Primary { peers.join(",") } else { String::new() }
         )
@@ -1162,8 +1209,8 @@ fn read_rep(db: &mut Conn) -> (u64, u64) {
 /// A crash between a commit and the chain file's update leaves the file one
 /// commit behind. That commit's frames are still the last ones in the WAL
 /// (the WAL is checkpointed only after the file is written): hash them on.
-fn recover_chain(dir: &str, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 32]> {
-    let prev = read_side(dir, lsn.checked_sub(1)?)?;
+fn recover_chain(cfg: &Config, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 32]> {
+    let prev = read_side(cfg, lsn.checked_sub(1)?)?;
     let fc = db.frame_count().ok()?;
     if fc == 0 {
         return None;
@@ -1182,8 +1229,8 @@ fn recover_chain(dir: &str, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 3
     Some(hash_batch(&prev, &b))
 }
 
-fn read_side(dir: &str, lsn: u64) -> Option<[u8; 32]> {
-    let s = std::fs::read_to_string(format!("{dir}/chain")).ok()?;
+fn read_side(cfg: &Config, lsn: u64) -> Option<[u8; 32]> {
+    let s = side_read(cfg, "chain")?;
     for line in s.lines() {
         let mut it = line.split_whitespace();
         if it.next()?.parse::<u64>().ok()? == lsn {

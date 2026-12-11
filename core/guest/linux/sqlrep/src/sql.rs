@@ -49,8 +49,14 @@ impl Conn {
     /// (`checkpoint`), so the WAL's frames stay put until the replication
     /// layer has read them.
     pub fn open(path: &str, full_sync: bool) -> Result<Conn, String> {
+        Self::open_vfs(path, full_sync, "unix-none")
+    }
+
+    /// `open` through the named VFS (`region`: the database and its WAL on
+    /// a raw disk region, `region.rs`).
+    pub fn open_vfs(path: &str, full_sync: bool, vfs: &str) -> Result<Conn, String> {
         let p = CString::new(path).map_err(|_| "path has a NUL".to_string())?;
-        let vfs = CString::new("unix-none").unwrap();
+        let vfs = CString::new(vfs).unwrap();
         let mut db = ptr::null_mut();
         let rc = unsafe {
             f::sqlite3_open_v2(p.as_ptr(), &mut db, f::SQLITE_OPEN_READWRITE | f::SQLITE_OPEN_CREATE, vfs.as_ptr())
@@ -77,6 +83,19 @@ impl Conn {
             c.page_size = *n as usize;
         }
         Ok(c)
+    }
+
+    /// An empty in-memory database: what a node holds while its own is
+    /// being replaced.
+    pub fn placeholder() -> Result<Conn, String> {
+        let p = CString::new(":memory:").unwrap();
+        let mut db = ptr::null_mut();
+        let rc = unsafe { f::sqlite3_open_v2(p.as_ptr(), &mut db, f::SQLITE_OPEN_READWRITE | f::SQLITE_OPEN_CREATE, ptr::null()) };
+        if rc != f::SQLITE_OK {
+            unsafe { f::sqlite3_close(db) };
+            return Err(format!("open :memory:: {rc}"));
+        }
+        Ok(Conn { db, page_size: 4096 })
     }
 
     /// Run statements that return no rows.

@@ -310,13 +310,30 @@ pub static INBOX_DROPS: AtomicU64 = AtomicU64::new(0);
 /// under `BKL`. True if a frame went to a server (progress for whoever
 /// waits for one) or waits in the stash.
 pub fn poll_card() -> bool {
+    poll_card_if_free().unwrap_or(false)
+}
+
+/// `poll_card`, saying when the look could not be made: `None` if another
+/// core has the card (or there is none).
+pub fn poll_card_if_free() -> Option<bool> {
     // What it allocates (frames, messages) outlives the call: the core's
     // own arena, not the container's whose call this may be.
     crate::rt::as_core(poll_card_now)
 }
 
-fn poll_card_now() -> bool {
-    let Some(st) = STASH.get(arch::core_id()) else { return false };
+/// What `NetStack::watch` found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Watch {
+    /// Nothing waits and the card will interrupt.
+    On,
+    /// Frames came and were taken in; no interrupts.
+    Came,
+    /// Another core has the card: not known; no interrupts.
+    Busy,
+}
+
+fn poll_card_now() -> Option<bool> {
+    let st = STASH.get(arch::core_id())?;
     card::with(|d| {
         let mut moved = false;
         for _ in 0..64 {
@@ -338,7 +355,6 @@ fn poll_card_now() -> bool {
         }
         moved
     })
-    .unwrap_or(false)
 }
 
 /// Process `proc` runs its own TCP (`tcp=own`): it takes the frames for
@@ -547,25 +563,33 @@ impl NetStack {
 
     /// A core is about to sleep with nothing to do: ask the card for an
     /// interrupt when a frame arrives, then look once more, so a frame that
-    /// came before the card saw the request is not left waiting. True if
-    /// nothing came (the card will interrupt); false if something did: it
-    /// was taken in (`take_moved` says so) and the card is back to no
-    /// interrupts.
-    pub fn watch(&mut self) -> bool {
-        // Another core has the card: it is busy, so no sleep now.
+    /// came before the card saw the request is not left waiting. `On` if
+    /// nothing came (the card will interrupt); `Came` if something did: it
+    /// was taken in and the card is back to no interrupts; `Busy` if
+    /// another core had the card for either step, so nothing is known: the
+    /// card is back to no interrupts and the caller must not sleep on it.
+    /// (The second look used to count a busy card as an empty one: a frame
+    /// that had come just before the request then waited, with no
+    /// interrupt, for the next frame or the next core to look.)
+    pub fn watch(&mut self) -> Watch {
         if card::with(|d| {
             d.ack_interrupts();
             d.rx_interrupts(true);
         })
         .is_none()
         {
-            return false;
+            return Watch::Busy;
         }
-        if self.poll() {
+        let Some(came) = poll_card_if_free() else {
             self.unwatch();
-            return false;
+            return Watch::Busy;
+        };
+        // What that look left in the stash (ARP, UDP), and anything since.
+        if came | self.poll() {
+            self.unwatch();
+            return Watch::Came;
         }
-        true
+        Watch::On
     }
 
     /// The sleep is over: no more interrupts from the card, and its line is
