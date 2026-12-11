@@ -542,6 +542,25 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
         Ok(e) => e,
         Err(why) => return u.fail(why),
     };
+    // The stage image goes in now, with the caches on, as the core did, if
+    // the firmware gives up its place. Copied once the MMU is off instead
+    // (`start`), every store is to Device memory: a c7g.medium took 75 s
+    // over the 32 MiB. QEMU's edk2 keeps its own code there until boot
+    // services end, so it takes that slower way, which costs nothing under
+    // emulation.
+    let stage: &[u8] = if STAGE.is_empty() {
+        STAGE
+    } else if u.claim(STAGE_AT, STAGE_END - STAGE_AT) {
+        unsafe {
+            core::ptr::write_bytes(STAGE_AT as *mut u8, 0, (STAGE_END - STAGE_AT) as usize);
+            core::ptr::copy_nonoverlapping(STAGE.as_ptr(), STAGE_AT as *mut u8, STAGE.len());
+        }
+        u.print("core-uefi: stage image copied to 0x4600_0000 (caches on)");
+        &[]
+    } else {
+        u.print("core-uefi: 0x4600_0000 is the firmware's until boot services end: the stage image is copied after, with the MMU off");
+        STAGE
+    };
     // The memory map goes into the blob after the tables
     // (`hw::EFI_MAP_MAGIC`): the one fetched last, whose key
     // ExitBootServices takes, is the map as boot services leave it.
@@ -577,7 +596,7 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
             if let Some(c) = uart {
                 unsafe { uart_puts(c, "core-uefi: boot services left; jumping to the core") };
             }
-            unsafe { start(entry, STAGE) }
+            unsafe { start(entry, stage) }
         }
     }
     // Only GetMemoryMap and ExitBootServices may be called after a failed
