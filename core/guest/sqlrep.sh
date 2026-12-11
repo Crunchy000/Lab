@@ -269,6 +269,10 @@ if WA:
 else:
     put(best, "after-failover", "yes")
 other = 3 - best
+# The other replica passes writes on once it follows the new primary (over
+# gRPC that waits for the new primary's link to it); until then it would
+# pass them to the dead one and answer 503.
+wait(f"replica VM {other} to follow VM {best}", lambda: status(other)["primary"] == best)
 s, d, h = req(other, "PUT", "/kv/via-after", "yes")
 if s != 200:
     raise SystemExit(f"FAIL  a write sent to replica VM {other} after the failover: {s} {d!r}")
