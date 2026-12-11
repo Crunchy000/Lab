@@ -347,43 +347,50 @@ answered 409 `FencedOut` with `epoch=<the store's>`. Our object store
 (`guest/linux/objstore`) keeps it durably per bucket and prefix; the test
 directory store imitates it. A plain S3 server ignores it: there, an old
 primary cut off from the replicas but not from the store could still have
-writes answered, which the newer primary's history then leaves out. Our
-store is one node today; its 2 of 3 write is the quorum this mode waits
-for once it is there, with nothing to change here.
+writes answered, which the newer primary's history then leaves out.
 
-Checked (`test/durable.py`, three processes, run twice: the archive a
-bucket on our object store's server, and a shared directory): each of 200
-writes is in the archive when its answer arrives; with the store down
-(the server killed) a write gets 503 and the archive does not move, and
-the commit is stored once the server is started again on its disk; the
-primary killed after about 1300 answered writes and the replica that was
-about 1000 commits behind promoted, with every answered write on it; and,
-with no link at all between two nodes, the second promoted from the archive
-alone and the first then refused by the store. On the core:
-`SQLREP_DURABLE=1` with `guest/sqlrep.sh` (an S3 mock there), through a VM
-restart and a failover.
+Checked (`test/durable.py`, three database processes, run three ways: the
+archive a bucket on three nodes of our object store, on one node, and a
+shared directory):
+
+1. Each of 200 writes is in the archive when its answer arrives.
+2. With one of the three store nodes down, writes are answered as before.
+   With two down a write gets 503 and the archive does not move; with them
+   started again on their disks, the commit is stored.
+3. The primary **and the store node beside it** are killed (the machine is
+   gone) after about 1300 answered writes, and the replica that was about
+   900 commits behind is promoted: it raises the fence on the two store
+   nodes left, takes what it lacks from them, and holds every answered
+   write.
+4. With no link at all between two database nodes, the second is promoted
+   from the archive alone, and the store then refuses the first, on a
+   store node that was not even told of the new epoch directly.
+
+On the core: `SQLREP_DURABLE=1` with `guest/sqlrep.sh` (an S3 mock
+there), through a VM restart and a failover.
 
 What it costs (December 2026):
 
 | | asynchronous | durable |
 |---|---:|---:|
-| Linux, our object store on the same machine, 1 client: writes/s, median answer | 1077, 0.8 ms | 601, 1.6 ms |
-| Linux, the same, 4 clients | 1329, 2.2 ms | 1103, 3.4 ms |
+| Linux, our object store, three nodes (a put on 2 of 3), 1 client: writes/s, median answer | 1242, 0.6 ms | 658, 1.5 ms |
+| Linux, the same, 4 clients | 1451, 2.1 ms | 1192, 3.1 ms |
+| Linux, our object store, one node, 1 client | 1077, 0.8 ms | 601, 1.6 ms |
 | Linux, an S3 mock (moto), 1 client | 1199, 0.7 ms | 271, 3.6 ms |
 | The core, emulated, S3 mock, `sync=normal`, 1 client: writes/s | 181 to 228 | 90 to 114 |
 | The core, emulated, S3 mock, `sync=full`, 1 client: writes/s | 14 to 17 | 10 |
 
 A write waits for one put on a connection that stays open: the request,
-the store's sync, its answer. Against our own store that will be its 2 of
-3 write.
+the store's 2 of 3 sync, its answer. All of it is on one machine here:
+three machines add the network between them.
 
 ## Next
 
-**The durable mode, further.** The object store's 2 of 3 write and its
-complete list (it is one node today); continuing the log after a takeover
+**The durable mode, further.** Continuing the log after a takeover
 instead of starting with a snapshot; taking only the missing commits
 instead of the whole database; automatic failover (today a person
-promotes); the durable mode on the core against our store there.
+promotes); the durable mode on the core against our store there, and on
+three real machines.
 
 **A shared, D1-style database**: an owner process per database that other
 apps query over the network, with the same replication and bookmarks.

@@ -269,6 +269,8 @@ jobs:
         run: |
           (cd guest/linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
           python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
+      - name: The same on three store nodes (a put on 2 of 3) - one store node down, two down, the primary killed with its store node
+        run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore 3
       - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
       - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives

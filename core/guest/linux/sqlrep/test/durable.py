@@ -4,12 +4,18 @@ the archive holds its commit. Three sqlrep nodes on this machine, the
 archive a directory they share. Each check prints "ok ..." or stops with
 "FAIL ...".
 
-  python3 test/durable.py target/<host>/release/sqlrep [objstore]
+  python3 test/durable.py target/<host>/release/sqlrep [objstore [3]]
 
 With the path of our object store's server (guest/linux/objstore) the
 archive is a bucket on it, over S3, and the fence is the server's own; the
 store "down" is then the server killed, and "back" the server started
 again on the same disk file.
+
+With "3" the store is three such servers (a put is acknowledged once 2 of
+3 hold it) and each database node uses the store node beside it, as on
+three machines. Then in 2 a write is still answered with one store node
+down and not with two, and in 3 the primary's store node is killed with
+the primary: the machine is gone, and nothing answered is.
 
 1. Every answered write is already in the archive when its answer arrives;
    a read on a replica sees it; the write rate with one put per group.
@@ -28,7 +34,8 @@ import datetime, hashlib, hmac, http.client, json, os, shutil, signal, socket, s
 
 BIN = os.path.abspath(sys.argv[1])
 OBJSTORE = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
-STORE = "our object store (S3, its own fence)" if OBJSTORE else "a shared directory"
+NSTORE = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+STORE = "a shared directory" if not OBJSTORE else "our object store (S3, its own fence)" if NSTORE == 1 else f"our object store, {NSTORE} nodes (a put on 2 of 3)"
 KEY, SECRET = "lab", "lab-secret"
 ENV = dict(os.environ, AWS_ACCESS_KEY_ID=KEY, AWS_SECRET_ACCESS_KEY=SECRET)
 TMP = tempfile.mkdtemp(prefix="sqlrep-durable-")
@@ -72,39 +79,48 @@ class Cluster:
         self.http = [free_port() for _ in range(n)]
         self.store = f"{TMP}/{name}-store"
         self.linked = linked
-        self.archive = f"dir:{self.store}"
         if OBJSTORE:
-            self.s3port = free_port()
-            self.store_up()
-            st, body = s3_request(self.s3port, "PUT", "/lab")
+            self.s3ports = [free_port() for _ in range(NSTORE)]
+            self.cports = [free_port() for _ in range(NSTORE)]
+            for j in range(NSTORE):
+                self.store_up(j)
+            st, body = s3_request(self.s3ports[0], "PUT", "/lab")
             if st != 200:
                 fail(f"creating the bucket: {st} {body}")
-            self.archive = f"s3://lab/{name}?endpoint=127.0.0.1:{self.s3port}"
 
-    def store_up(self):
-        """Dir: the log directory back in place. S3: the server started (again) on its disk file."""
+    def archive(self, i):
+        """Database node i's archive: with several store nodes, the one beside it."""
+        if not OBJSTORE:
+            return f"dir:{self.store}"
+        return f"s3://lab/{self.name}?endpoint=127.0.0.1:{self.s3ports[i % NSTORE]}"
+
+    def store_up(self, j=0):
+        """Dir: the log directory back in place. S3: store node j started (again) on its disk file."""
         if not OBJSTORE:
             os.remove(f"{self.store}/log")
             os.rename(f"{self.store}/log.away", f"{self.store}/log")
             return
-        p = subprocess.Popen([OBJSTORE, f"file={self.store}.region", f"size={256 << 20}", "extent=8", f"port={self.s3port}", f"key={KEY}", f"secret={SECRET}"],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        procs[(self.name, "store")] = p
-        for _ in range(200):
-            line = p.stdout.readline()
-            if "listening" in line:
-                break
-        else:
-            fail(f"the object store did not start: {line}")
-        threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
+        args = [OBJSTORE, f"file={self.store}.region{j}", f"size={256 << 20}", "extent=8", f"port={self.s3ports[j]}", f"cport={self.cports[j]}", f"key={KEY}", f"secret={SECRET}"]
+        if NSTORE > 1:
+            args += [f"node={j}", "peers=" + ",".join(f"127.0.0.1:{self.cports[k]}" for k in range(NSTORE) if k != j)]
+        log = open(f"{TMP}/{self.name}-store{j}.log", "ab")
+        procs[(self.name, "store", j)] = subprocess.Popen(args, stdout=log, stderr=log)
+        end = time.time() + 20
+        while time.time() < end:
+            try:
+                socket.create_connection(("127.0.0.1", self.s3ports[j]), timeout=1).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        fail(f"store node {j} did not start")
 
-    def store_down(self):
-        """Dir: a file where the log directory was, so every put fails. S3: the server killed."""
+    def store_down(self, j=0):
+        """Dir: a file where the log directory was, so every put fails. S3: store node j killed."""
         if not OBJSTORE:
             os.rename(f"{self.store}/log", f"{self.store}/log.away")
             open(f"{self.store}/log", "w").close()
             return
-        p = procs[(self.name, "store")]
+        p = procs[(self.name, "store", j)]
         p.kill()
         p.wait()
 
@@ -115,7 +131,7 @@ class Cluster:
         # Without links, each node's peers are ports nobody listens on.
         peers = [f"peer={j}@127.0.0.1:{self.rep[j] if self.linked else free_port()}" for j in range(self.n) if j != i]
         args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/{self.name}-n{i}", f"rep={self.rep[i]}", f"http={self.http[i]}", "hb=50", "v",
-                "durable", f"archive={self.archive}", "snapevery=100000", *peers]
+                "durable", f"archive={self.archive(i)}", "snapevery=100000", *peers]
         log = open(self.log(i), "ab")
         procs[(self.name, i)] = subprocess.Popen(args, stdout=log, stderr=log, env=ENV)
         end = time.time() + 20
@@ -234,7 +250,16 @@ try:
           f"Then {len(acked) / dt:.0f} writes/s from 4 clients, {st['lsn'] / max(objs, 1):.1f} commits to an object")
 
     # ------------------------------------------------------------------ 2
-    c.store_down()
+    still = ""
+    if NSTORE == 3:
+        # One store node down (not the primary's): 2 of 3 are left, enough.
+        c.store_down(2)
+        for k in range(20):
+            c.put(0, f"one-down-{k}", "0")
+        still = "with one of the three store nodes down 20 writes were answered as before; "
+        c.store_down(1)
+    else:
+        c.store_down()
     before = c.status(0)["durable"]
     t0 = time.time()
     s, body, h = c.req(0, "PUT", "/kv/while-down", "1", timeout=20)
@@ -243,12 +268,17 @@ try:
     if c.status(0)["durable"] != before:
         fail("the archive's position moved with the store down")
     waited = time.time() - t0
-    c.store_up()
+    if NSTORE == 3:
+        c.store_up(1)
+        c.store_up(2)
+    else:
+        c.store_up()
     lsn = c.put(0, "after-down", "2")
     s, v, _ = c.req(0, "GET", "/kv/while-down")
     if (s, v) != (200, "1"):
         fail(f"the commit made with the store down: {s} {v!r}")
-    print(f"ok    2. with the store down a write was not answered (503 after {waited:.1f} s, the archive's position unmoved); "
+    down = "two of them down" if NSTORE == 3 else "the store down"
+    print(f"ok    2. {still}with {down} a write was not answered (503 after {waited:.1f} s, the archive's position unmoved); "
           f"with the store back its commit was stored after all and writes are answered again (position {lsn})")
 
     # ------------------------------------------------------------------ 3
@@ -260,6 +290,8 @@ try:
         w.start()
     time.sleep(1.5)
     c.kill(0)
+    if NSTORE == 3:
+        c.store_down(0)  # the primary's machine is gone: its database and its store node
     stop.set()
     for w in ws:
         w.join()
@@ -277,9 +309,12 @@ try:
     missing = [k for k, _ in acked if c.req(2, "GET", f"/kv/{k}")[0] != 200]
     if missing:
         fail(f"{len(missing)} of {len(acked)} answered writes are not on the new primary, such as {missing[:3]}")
+    if NSTORE == 3:
+        c.store_up(0)
     c.start(0, 2)
     st = c.same_pages([0, 1, 2], "after failover")
-    print(f"ok    3. primary killed after {len(acked)} answered writes; the replica that was {behind} commits behind was promoted, "
+    gone = " and its store node" if NSTORE == 3 else ""
+    print(f"ok    3. primary{gone} killed after {len(acked)} answered writes; the replica that was {behind} commits behind was promoted, "
           f"took them from the archive, and holds every answered write; all three identical at {st['lsn']}")
 
     # ------------------------------------------------------------------ 4
