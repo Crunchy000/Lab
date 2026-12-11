@@ -17,7 +17,7 @@ One node, or one of three (copies on three servers or in three zones,
 ## On the disk
 
 ```text
-  0      superblock copy 0   (extent size, boot epoch, check)
+  0      superblock copy 0   (extent size, boot epoch, note, check)
   4 KiB  superblock copy 1
   1 MiB  extent 0            (extent=MiB each, 64 by default)
          extent 1
@@ -115,7 +115,8 @@ lock, SSE, tagging, SigV2.
 * `cargo test`: log replay, versions and Forgets after a restart, chunk
   dedup, compaction keeping every live record, a fence's highest epoch kept
   through reopens and compaction, a chunk torn by a killed write not
-  trusted for a peer's version.
+  trusted for a peer's version, the superblock's note kept through
+  reopens and a torn write of it.
 * `test/s3test.py BINARY` (boto3, the AWS SDK for Python, as a real
   client): every call above, boto3's transfer manager for multipart, a
   presigned URL, refused signatures, the fence; then the server killed (SIGKILL) during
@@ -239,8 +240,12 @@ are immutable and named, so no order between nodes is needed.
   as joining: changes wait for it from then on, and it pulls everything
   that peer holds (the catching up above, all buckets) and says so; then
   it is in the set again and granted leases. Nothing removes a node by
-  itself, and a removal is not saved: a restarted node waits for every
-  node again.
+  itself. A removal is saved: each node keeps the peers out of its set
+  (each as its address hashed and its node id) in the superblock's note,
+  written to the older copy under the next epoch and synced, so a torn
+  write leaves the note before. A restarted node starts with them out
+  (they rejoin by themselves), and grants a rejoined node a lease only
+  once its superblock says it is back in.
 * **One limit:** a change is on a node's disk, and readable there, just
   before it is acknowledged, so while a put is in flight one node may show
   the new object and another the old. After the answer every node shows
@@ -254,9 +259,16 @@ at once, reads go on, removed through one node (the other told) puts are
 acknowledged again, started again it catches up and rejoins both; a live
 node cut off and removed answers reads only 503, never the old object,
 while the others take a new one, and with its links back it rejoins and
-reads the new one. On Linux, one machine, 4 KiB puts with boto3: 280 to
+reads the new one; a node killed and removed stays out when the other
+two restart together, whose puts are acknowledged without it. On Linux, one machine, 4 KiB puts with boto3: 280 to
 380/s (1 and 8 clients) against 310 to 330/s at 2 of 3: boto3 is the
 limit here, as above.
+
+On the core, `OBJSTORE_WRITEALL=1 guest/objcluster.sh` (in CI): three VMs
+in write-all; VM 2 killed, puts refused until it is removed by hand
+through VM 0 (which tells VM 1); VM 0 then killed and booted again still
+has VM 2 out (its superblock on `/dev/region`) and acknowledges puts
+without it; VM 2 booted again rejoins both and catches up.
 
 **What it does not do yet:**
 

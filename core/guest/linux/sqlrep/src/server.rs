@@ -1,9 +1,14 @@
 //! The owner's event loop: the replication sockets and the app's HTTP, on
 //! one thread, with `poll`. The demo app is a key-value store plus raw SQL:
 //!
-//! * `PUT /kv/KEY` (body: the value), `POST /exec` (body: SQL): writes, on
-//!   the primary only (else 421, with `X-Leader` naming the primary).
-//!   Answered once committed and fsynced here; on their way to the replicas.
+//! * `PUT /kv/KEY` (body: the value), `POST /exec` (body: SQL): writes.
+//!   Sent to a replica, a write is passed on to the primary over HTTP
+//!   (`X-Forwarded-By`) and its answer passed back, so an app on any node
+//!   writes without knowing which node leads; a forwarded write that
+//!   reaches a node that is not the primary either gets 421 with
+//!   `X-Leader` (never forwarded twice), as does any write with `forward=off`.
+//!   Answered once committed and fsynced on the primary (write-all, durable:
+//!   once every node, or the archive, holds it).
 //! * `GET /kv/KEY`, `POST /query` (body: SQL): reads, on any node.
 //!   Every answer carries `X-Lsn`, the position it reflects (a bookmark);
 //!   `?after=N` waits (up to 5 s) until this node holds position N, so a
@@ -21,6 +26,10 @@ use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
+fn is_write(q: &Req) -> bool {
+    matches!(q.method.as_str(), "PUT" | "POST") && (q.path.starts_with("/kv/") || q.path == "/exec")
+}
+
 const HOLD: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)";
@@ -28,10 +37,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT N
 struct Req {
     method: String,
     path: String,
+    /// The path and query as sent (for passing a write on).
+    target: String,
     query: Vec<(String, String)>,
     body: Vec<u8>,
     close: bool,
+    /// Passed on by another node (`X-Forwarded-By`): never passed on again.
+    forwarded: bool,
 }
+
+/// A write passed on to the primary, for a client of this node.
+struct Fwd {
+    s: Sock,
+    connected: bool,
+    deadline: Instant,
+}
+
+/// How long a write passed on to the primary may take.
+const FWD_WAIT: Duration = Duration::from_secs(10);
 
 impl Req {
     fn param(&self, k: &str) -> Option<&str> {
@@ -73,11 +96,16 @@ struct Http {
     wait: Option<(Req, Instant)>,
     /// Durable mode: the answer to the last request, waiting.
     held: Option<Held>,
+    /// A write passed on to the primary, its answer awaited.
+    fwd: Option<Fwd>,
     close_after: bool,
 }
 
 pub struct Server {
     pub node: Node,
+    /// Each other node's HTTP address, for writes passed on to the primary;
+    /// empty with `forward=off`.
+    pub peer_http: Vec<(u8, std::net::SocketAddr)>,
     http: TcpListener,
     conns: Vec<Option<Http>>,
     /// The term the demo app's table was last made in.
@@ -131,6 +159,7 @@ fn parse(s: &mut Sock) -> Result<Option<Req>, String> {
     let version = it.next().unwrap_or("HTTP/1.1");
     let mut len = 0usize;
     let mut close = version == "HTTP/1.0";
+    let mut forwarded = false;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
@@ -139,6 +168,8 @@ fn parse(s: &mut Sock) -> Result<Option<Req>, String> {
                 len = v.parse().map_err(|_| "bad Content-Length")?;
             } else if k == "connection" {
                 close = v.eq_ignore_ascii_case("close");
+            } else if k == "x-forwarded-by" {
+                forwarded = true;
             }
         }
     }
@@ -163,7 +194,7 @@ fn parse(s: &mut Sock) -> Result<Option<Req>, String> {
             (unpercent(k), unpercent(v))
         })
         .collect();
-    Ok(Some(Req { method, path: unpercent(path), query, body, close }))
+    Ok(Some(Req { method, path: unpercent(path), target: target.clone(), query, body, close, forwarded }))
 }
 
 fn rows_text(rows: &Rows) -> String {
@@ -180,7 +211,7 @@ impl Server {
     pub fn new(node: Node, http_port: u16) -> Result<Server, String> {
         let http = TcpListener::bind(("0.0.0.0", http_port)).map_err(|e| format!("listen on {http_port}: {e}"))?;
         http.set_nonblocking(true).map_err(|e| e.to_string())?;
-        Ok(Server { node, http, conns: Vec::new(), schema_term: None })
+        Ok(Server { node, http, conns: Vec::new(), schema_term: None, peer_http: Vec::new() })
     }
 
     /// The answer, or the request back if it must wait for its bookmark.
@@ -293,11 +324,85 @@ impl Server {
         c.s.flush();
     }
 
-    /// Answer what can be answered on connection `k`: a read waiting for
-    /// its bookmark, then the requests in its buffer, one at a time.
+    /// Pass write `q` on to the primary for connection `c`, if this node is
+    /// a replica that knows one; false: answer it here.
+    fn forward(&self, c: &mut Http, q: &Req) -> bool {
+        if self.node.role == Role::Primary || q.forwarded || !is_write(q) {
+            return false;
+        }
+        let Some(addr) = self.node.primary.and_then(|p| self.peer_http.iter().find(|(id, _)| *id == p)).map(|(_, a)| *a) else { return false };
+        let Ok(s) = crate::node::connect_nb(&addr) else { return false };
+        let mut f = Fwd { s: Sock::new(s, None), connected: false, deadline: Instant::now() + FWD_WAIT };
+        let head = format!(
+            "{} {} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nX-Forwarded-By: {}\r\nConnection: close\r\n\r\n",
+            q.method,
+            q.target,
+            q.body.len(),
+            self.node.cfg.id
+        );
+        f.s.wbuf.extend_from_slice(head.as_bytes());
+        f.s.wbuf.extend_from_slice(&q.body);
+        c.fwd = Some(f);
+        true
+    }
+
+    /// The primary's answer to a write passed on, once whole: its status,
+    /// `X-Lsn`, `X-Leader` and body, as this node's answer.
+    fn fwd_answer(f: &Fwd) -> Option<Resp> {
+        let buf = &f.s.rbuf;
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&buf[..end]).ok()?;
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+        let (mut len, mut lsn, mut leader) = (0usize, None, None);
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => len = v.trim().parse().ok()?,
+                    "x-lsn" => lsn = v.trim().parse().ok(),
+                    "x-leader" => leader = v.trim().parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if buf.len() < end + 4 + len {
+            return None;
+        }
+        let mut r = resp(status, String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned());
+        r.lsn = lsn;
+        r.leader = leader;
+        Some(r)
+    }
+
+    /// Answer what can be answered on connection `k`: a write passed on
+    /// to the primary, a read waiting for its bookmark, then the requests
+    /// in its buffer, one at a time.
     fn progress(&mut self, k: usize) {
         loop {
             let Some(mut c) = self.conns[k].take() else { return };
+            if let Some(f) = c.fwd.as_mut() {
+                let r = if let Some(r) = Self::fwd_answer(f) {
+                    Some(r)
+                } else if f.s.dead {
+                    Some(resp(503, "the primary could not be reached for this write; its outcome is not known\n"))
+                } else if Instant::now() > f.deadline {
+                    Some(resp(503, "the primary did not answer this write in time; its outcome is not known\n"))
+                } else {
+                    None
+                };
+                match r {
+                    Some(r) => {
+                        c.fwd = None;
+                        Self::send(&mut c, r, self.node.role);
+                        self.conns[k] = Some(c);
+                        continue;
+                    }
+                    None => {
+                        self.conns[k] = Some(c);
+                        return;
+                    }
+                }
+            }
             if let Some(h) = c.held.take() {
                 let n = &self.node;
                 if n.term != h.term || n.epoch != h.epoch || (h.r.status == 200 && h.primary && n.role != Role::Primary) {
@@ -350,6 +455,10 @@ impl Server {
                     }
                 }
             };
+            if self.forward(&mut c, &q) {
+                self.conns[k] = Some(c);
+                continue;
+            }
             match self.handle(q) {
                 Ok(r) if self.node.gated() && r.gated && r.lsn.unwrap_or(0) > self.node.safe() => {
                     let n = &self.node;
@@ -429,6 +538,15 @@ impl Server {
                     }
                     fds.push(pf(c.s.s.as_raw_fd(), ev));
                     tags.push((3, i));
+                    if let Some(f) = &c.fwd {
+                        let mut ev = libc::POLLIN;
+                        if !f.connected || f.s.pending() > 0 {
+                            ev |= libc::POLLOUT;
+                        }
+                        fds.push(pf(f.s.s.as_raw_fd(), ev));
+                        tags.push((6, i));
+                        soonest = soonest.min(f.deadline);
+                    }
                     if c.wait.is_some() || c.held.is_some() {
                         // Reads waiting for a bookmark are looked at again soon.
                         soonest = soonest.min(Instant::now() + Duration::from_millis(5));
@@ -457,7 +575,7 @@ impl Server {
                     }
                     1 => {
                         while let Ok((s, _)) = self.http.accept() {
-                            let c = Http { s: Sock::new(s, None), wait: None, held: None, close_after: false };
+                            let c = Http { s: Sock::new(s, None), wait: None, held: None, fwd: None, close_after: false };
                             match self.conns.iter().position(|x| x.is_none()) {
                                 Some(k) => self.conns[k] = Some(c),
                                 None => self.conns.push(Some(c)),
@@ -485,6 +603,25 @@ impl Server {
                         }
                     }
                     5 => self.node.on_grpc(),
+                    6 => {
+                        if let Some(f) = self.conns[i].as_mut().and_then(|c| c.fwd.as_mut()) {
+                            if !f.connected && ev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+                                if crate::node::so_error(&f.s.s) != 0 {
+                                    f.s.dead = true;
+                                } else {
+                                    f.connected = true;
+                                }
+                            }
+                            if f.connected {
+                                f.s.flush();
+                                if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                                    // The answer, then the end (Connection: close):
+                                    // what was read before the end is kept.
+                                    f.s.fill();
+                                }
+                            }
+                        }
+                    }
                     _ => {
                         if let Some(c) = self.conns[i].as_mut() {
                             if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -505,7 +642,7 @@ impl Server {
             for k in 0..self.conns.len() {
                 self.progress(k);
                 if let Some(c) = &self.conns[k] {
-                    let done = c.s.dead || (c.close_after && c.wait.is_none() && c.held.is_none() && c.s.pending() == 0);
+                    let done = c.s.dead || (c.close_after && c.wait.is_none() && c.held.is_none() && c.fwd.is_none() && c.s.pending() == 0);
                     if done {
                         self.conns[k] = None;
                     }

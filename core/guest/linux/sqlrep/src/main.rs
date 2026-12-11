@@ -18,7 +18,14 @@
 //! lease (lease=MS, 1000). A replica that is down stops writes until it is
 //! back or removed (POST /remove?node=ID on the primary); a removed one
 //! rejoins by itself once caught up (core/SQLITE.md, "Write-all, read-one").
+//! Who is out is kept on each node's disk (side file `set`), so a primary
+//! restarted or newly promoted starts without them. Node ids 0 to 63.
 //! It goes with durable too: answered once on every node and archived.
+//!
+//! A write sent to a replica is passed on to the primary over HTTP and its
+//! answer passed back: peer=ID@HOST:PORT/HTTP_PORT gives a node's HTTP
+//! port (default: the same as this node's http=); forward=off answers 421
+//! with X-Leader instead.
 //!
 //! Between nodes: transport=tcp (the default: framed TCP, proto.rs), or
 //! transport=grpc tls=DIR (gRPC over UDP, grpc.rs: DIR holds every node's
@@ -86,6 +93,8 @@ fn main() {
     let mut transport = "tcp".to_string();
     let mut region = None;
     let mut walcap = 0;
+    let mut forward = true;
+    let mut peer_http: Vec<(u8, Option<u16>, std::net::IpAddr)> = Vec::new();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "restore").unwrap_or(false) {
         restore(&args[1..]);
@@ -130,11 +139,19 @@ fn main() {
                 _ => usage(&a),
             },
             "peer" => {
+                // ID@HOST:PORT, or ID@HOST:PORT/HTTP_PORT (default: this
+                // node's own http=), for writes passed on to the primary.
                 let (id, addr) = v.split_once('@').unwrap_or_else(|| usage(&a));
                 let id: u8 = id.parse().unwrap_or_else(|_| usage(&a));
+                let (addr, hp) = match addr.split_once('/') {
+                    Some((a2, h)) => (a2, Some(h.parse::<u16>().unwrap_or_else(|_| usage(&a)))),
+                    None => (addr, None),
+                };
                 let addr: SocketAddr = addr.parse().unwrap_or_else(|_| usage(&a));
                 cfg.peers.push((id, addr));
+                peer_http.push((id, hp, addr.ip()));
             }
+            "forward" if v == "off" || v == "on" => forward = v == "on",
             _ => usage(&a),
         }
     }
@@ -145,6 +162,9 @@ fn main() {
         fail("durable needs archive=STORE: a write is answered once the archive holds it");
     }
     let id = cfg.id;
+    if cfg.writeall && (id >= 64 || cfg.peers.iter().any(|(p, _)| *p >= 64)) {
+        fail("writeall: node ids are 0 to 63");
+    }
     if let Some(path) = region {
         match region::init(&path, walcap) {
             Ok(what) => println!("sqlrep {id}: database on the region {path}, {what}"),
@@ -165,6 +185,15 @@ fn main() {
         eprintln!("sqlrep {id}: {e}");
         std::process::exit(1)
     });
+    if forward {
+        // Without /HTTP_PORT a peer on this same host (loopback) cannot
+        // share this node's port: no forwarding to it.
+        s.peer_http = peer_http
+            .into_iter()
+            .filter(|(_, hp, ip)| hp.is_some() || !ip.is_loopback())
+            .map(|(i, hp, ip)| (i, SocketAddr::new(ip, hp.unwrap_or(http))))
+            .collect();
+    }
     println!("sqlrep {id}: serving HTTP on {http}");
     s.run()
 }

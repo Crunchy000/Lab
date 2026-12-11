@@ -76,9 +76,9 @@ impl Link {
     /// pieces).
     pub fn send_msg(&self, m: &Msg) {
         match m {
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches } => {
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, out, batches } => {
                 let bs: Vec<&Batch> = batches.iter().collect();
-                self.send(append(*term, *leader, *seq, (*prev_lsn, *prev_term), prev_chain, *commit, *lease, &bs));
+                self.send(append(*term, *leader, *seq, (*prev_lsn, *prev_term), prev_chain, *commit, *lease, *out, &bs));
             }
             Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => {
                 let mut at = 0;
@@ -117,7 +117,7 @@ impl Drop for Link {
 
 /// An `Append` from borrowed batches (the primary's ring).
 #[allow(clippy::too_many_arguments)]
-pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, lease: u64, batches: &[&Batch]) -> pb::ToReplica {
+pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, lease: u64, out: u64, batches: &[&Batch]) -> pb::ToReplica {
     pb::ToReplica {
         m: Some(pb::to_replica::M::Append(pb::Append {
             term,
@@ -128,6 +128,7 @@ pub fn append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u
             prev_chain: prev_chain.to_vec(),
             commit,
             lease,
+            out,
             batches: batches.iter().map(|b| pb::Batch { lsn: b.lsn, term: b.term, frames: b.frames.clone() }).collect(),
         })),
     }
@@ -314,6 +315,7 @@ impl pb::replica_server::Replica for Svc {
                             prev_chain: chain_of(&a.prev_chain)?,
                             commit: a.commit,
                             lease: a.lease,
+                            out: a.out,
                             batches: a.batches.into_iter().map(|b| Batch { lsn: b.lsn, term: b.term, frames: b.frames }).collect(),
                         })
                     })(),

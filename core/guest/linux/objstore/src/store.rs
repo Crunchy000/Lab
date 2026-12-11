@@ -1,8 +1,9 @@
 //! The object store's disk: immutable records appended to fixed-size
 //! extents on one raw region (`/dev/region` on the core, a file on Linux).
 //!
-//! Layout. Two superblock copies (blocks 0 and 1) hold the extent size and
-//! the boot epoch; extents start at 1 MiB. An extent begins with an
+//! Layout. Two superblock copies (blocks 0 and 1) hold the extent size,
+//! the boot epoch and a 32-byte note (a cluster's removed nodes); extents
+//! start at 1 MiB. An extent begins with an
 //! `Extent` record that names its generation; every record after it is a
 //! 128-byte header (its own check, the payload's SHA-256, the extent's
 //! generation, a write sequence) and its payload, padded to 4 KiB.
@@ -60,6 +61,8 @@ pub const INLINE: usize = 1 << 20;
 const EXT0: u64 = 1 << 20;
 const MAGIC: &[u8; 4] = b"OBJ1";
 const SUPER: &[u8; 8] = b"OBJSUPR1";
+/// The bytes of the superblock's note (`Store::set_super_note`).
+pub const NOTE: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -430,6 +433,9 @@ pub struct Store {
     open: Option<usize>,
     epoch: u64,
     counter: u64,
+    /// Up to 32 bytes the cluster keeps in the superblock (the nodes it
+    /// has removed from a write-all set): `super_note`, `set_super_note`.
+    note: [u8; NOTE],
     next_gen: u32,
     /// Bucket name -> its latest record and where it is.
     pub buckets: BTreeMap<String, (BucketRec, Loc)>,
@@ -504,6 +510,7 @@ impl Store {
             open: None,
             epoch: 1,
             counter: 0,
+            note: [0; NOTE],
             next_gen: 1,
             buckets: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -524,21 +531,22 @@ impl Store {
             compacted: 0,
         };
         // The newer good superblock, or none (a new region).
-        let mut best: Option<(u64, u64)> = None;
+        let mut best: Option<(u64, u64, [u8; NOTE])> = None;
         for c in 0..2u64 {
             let mut b = [0u8; 64];
             s.disk.read(c * BLOCK, &mut b)?;
             if &b[..8] == SUPER && sha(&b[..56])[..8] == b[56..64] {
                 let es = u64::from_le_bytes(b[8..16].try_into().unwrap());
                 let ep = u64::from_le_bytes(b[16..24].try_into().unwrap());
-                if best.is_none_or(|(_, e)| ep > e) {
-                    best = Some((es, ep));
+                if best.is_none_or(|(_, e, _)| ep > e) {
+                    best = Some((es, ep, b[24..56].try_into().unwrap()));
                 }
             }
         }
-        if let Some((es, ep)) = best {
+        if let Some((es, ep, note)) = best {
             s.ext_size = es;
             s.epoch = ep + 1;
+            s.note = note;
         }
         if s.ext_size < 4 * CHUNK as u64 || s.ext_size % BLOCK != 0 {
             return Err(Err::Corrupt(format!("extent size {} must be a multiple of 4 KiB and at least 4 MiB", s.ext_size)));
@@ -548,19 +556,46 @@ impl Store {
             return Err(Err::Corrupt(format!("a region of {} bytes holds fewer than two extents of {}", s.disk.size, s.ext_size)));
         }
         // This start's epoch, in the copy that is not the newest.
-        let mut b = [0u8; BLOCK as usize];
-        b[..8].copy_from_slice(SUPER);
-        b[8..16].copy_from_slice(&s.ext_size.to_le_bytes());
-        b[16..24].copy_from_slice(&s.epoch.to_le_bytes());
-        let c = sha(&b[..56]);
-        b[56..64].copy_from_slice(&c[..8]);
-        s.disk.write((s.epoch % 2) * BLOCK, &b)?;
-        s.disk.sync()?;
+        s.write_super(s.epoch, s.note)?;
         for _ in 0..n {
             s.exts.push(Extent { state: State::Free, gen: 0, tail: 0 });
         }
         s.scan()?;
         Ok(s)
+    }
+
+    /// Superblock copy `epoch % 2` (the one not the newest): the extent
+    /// size, `epoch` and `note`, synced.
+    fn write_super(&mut self, epoch: u64, note: [u8; NOTE]) -> Result<(), Err> {
+        let mut b = [0u8; BLOCK as usize];
+        b[..8].copy_from_slice(SUPER);
+        b[8..16].copy_from_slice(&self.ext_size.to_le_bytes());
+        b[16..24].copy_from_slice(&epoch.to_le_bytes());
+        b[24..56].copy_from_slice(&note);
+        let c = sha(&b[..56]);
+        b[56..64].copy_from_slice(&c[..8]);
+        self.disk.write((epoch % 2) * BLOCK, &b)?;
+        self.disk.sync()?;
+        Ok(())
+    }
+
+    /// The note kept in the superblock (zeros if none was ever set).
+    pub fn super_note(&self) -> [u8; NOTE] {
+        self.note
+    }
+
+    /// Keep `note` in the superblock, synced. It goes in the copy that is
+    /// not the newest, under the next epoch (records written after carry
+    /// it, still newer than every one before): torn, the other copy holds
+    /// the note before.
+    pub fn set_super_note(&mut self, note: [u8; NOTE]) -> Result<(), Err> {
+        if note == self.note {
+            return Ok(());
+        }
+        self.write_super(self.epoch + 1, note)?;
+        self.epoch += 1;
+        self.note = note;
+        Ok(())
     }
 
     fn ext_at(&self, i: usize) -> u64 {

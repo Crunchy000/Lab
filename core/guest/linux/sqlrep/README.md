@@ -12,7 +12,8 @@ python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, a
 python3 test/linux.py "$(./build.sh host)" region   # each database on a raw region (a file here) instead of a directory
 python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
 SQLREP_STORE=region ../../sqlrep.sh   # three VMs, each database on its raw region (/dev/region)
-python3 test/writeall.py "$(./build.sh host)"   # write-all, read-one: on every node when answered, a node removed and rejoining
+python3 test/writeall.py "$(./build.sh host)" [grpc]   # write-all, read-one: on every node when answered, a node removed
+                                 # and rejoining, writes sent to any node, removals kept through restarts and failover
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
 python3 test/durable.py "$(./build.sh host)" [../objstore/target/<host>/release/objstore [3]]
                                  # the durable mode: answered only once archived, takeover, an old primary
