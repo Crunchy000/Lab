@@ -19,6 +19,9 @@
 # SQLREP_MOTO=<moto_server>: the primary also archives to an S3 server on
 # the host (moto), and at the end the newest restore from the bucket, on
 # the host, must be identical page for page to the primary in its VM.
+# SQLREP_TRANSPORT=grpc: the nodes talk gRPC over UDP (linux/grpcudp: QUIC
+# and TLS inside the app, over the core's ordinary UDP sockets) instead of
+# framed TCP, each with a certificate the others pin (sqlrep transport=grpc).
 # KVM: QEMU_AARCH64=$PWD/kvm/qemu runs the same VMs under KVM on an arm64
 # host (kvm/README.md), or in CI under emulation with the same command line.
 set -euo pipefail
@@ -50,11 +53,19 @@ PY
   arch=" archive=s3://lab/core1?endpoint=10.0.2.2:$s3port flush=300 snapevery=100 env=/etc/sqlrep.env"
   archout=",10.0.2.2:$s3port"
 fi
+export HOSTBIN="$(linux/sqlrep/build.sh host | tail -1)"
+link="" fwd=tcp via="the apps' own TCP"
+if [[ ${SQLREP_TRANSPORT:-tcp} == grpc ]]; then
+  # One image for the three VMs, so each holds all three keys here; a real
+  # node is given every certificate and its own key only.
+  "$HOSTBIN" certs "dir=$tmp/root/etc/tls" ids=0,1,2 > /dev/null
+  link=" transport=grpc tls=/etc/tls" fwd=udp via="gRPC over the core's UDP"
+fi
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 declare -a HTTP REP
 for i in 0 1 2; do
   HTTP[$i]=$(./port.sh)
-  REP[$i]=$(./port.sh)
+  REP[$i]=$(./port.sh $([[ $fwd == udp ]] && echo udp))
   # vol=8192 KiB: two copies of /data and a header in the volume's region.
   python3 -c "open('$tmp/disk$i.img','wb').write(bytes(64 << 20))"
 done
@@ -66,8 +77,9 @@ boot() { # node primary
     peers+=" peer=$j@10.0.2.2:${REP[$j]}"
     outs+="${outs:+,}10.0.2.2:${REP[$j]}"
   done
-  printf 'net=8080,7000 sqlrep id=%s primary=%s dir=/data/db rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s%s tcp=own out=%s%s vol=8192 mem=64 restarts=0\0' \
-    "$i" "$primary" "${SQLREP_SYNC:-full}" "$peers" "$arch" "$outs" "$archout" > "$tmp/cmd$i"
+  # slot=0+8: the program is 5 MiB with gRPC linked in, past the 4 MiB slot.
+  printf 'net=8080,7000 sqlrep id=%s primary=%s dir=/data/db rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s%s%s tcp=own out=%s%s vol=8192 mem=64 slot=0+8 restarts=0\0' \
+    "$i" "$primary" "${SQLREP_SYNC:-full}" "$link" "$peers" "$arch" "$outs" "$archout" > "$tmp/cmd$i"
   "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp 1 -display none \
     -nodefaults -no-reboot -serial "file:$tmp/vm$i.log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -76,15 +88,14 @@ boot() { # node primary
     -device "loader,file=$app,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd$i,addr=0x46ff0000,force-raw=on" \
-    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${HTTP[$i]}-:8080,hostfwd=tcp:127.0.0.1:${REP[$i]}-:7000" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${HTTP[$i]}-:8080,hostfwd=$fwd:127.0.0.1:${REP[$i]}-:7000" \
     -device virtio-net-pci,romfile=,netdev=n0 > /dev/null 2>&1 &
   pids[$i]=$!
 }
 
 for i in 0 1 2; do boot "$i" 0; done
 
-export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}" S3PORT="${s3port:-}"
-export HOSTBIN="$(linux/sqlrep/build.sh host | tail -1)"
+export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}" S3PORT="${s3port:-}" VIA="$via"
 if ! python3 - <<'PY'
 import http.client, json, os, subprocess, time
 HTTP = [int(os.environ[f"HTTP{i}"]) for i in range(3)]
@@ -171,7 +182,7 @@ for i in (1, 2):
         raise SystemExit(f"FAIL  replica {i}, bookmark {lsn}: {s} {v!r}")
 writes(0, "a", 100)
 st = same_pages([0, 1, 2], "after 101 writes")
-print(f"ok    1. 101 writes on the primary VM reached both replica VMs over the apps' own TCP; bookmark reads see them; "
+print(f"ok    1. 101 writes on the primary VM reached both replica VMs over {os.environ['VIA']}; bookmark reads see them; "
       f"identical page for page at position {st['lsn']}")
 
 # 2 ---------------------------------------------------------------------
@@ -248,4 +259,4 @@ while kill -0 $check 2>/dev/null; do
 done
 wait $check
 for i in 0 1 2; do grep -aq "sqlrep $i: serving HTTP" "$tmp/vm$i.log" || { echo "FAIL  VM $i: no sqlrep"; exit 1; }; done
-echo "ok    replicated SQLite on the core: three VMs, the apps' own TCP, volumes"
+echo "ok    replicated SQLite on the core: three VMs, $via, volumes"

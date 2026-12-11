@@ -46,11 +46,17 @@ pub struct Config {
     /// Checkpoint when the WAL holds this many frames.
     pub ckpt_frames: u32,
     /// fsync the chain file (not needed where every fsync saves all of
-    /// `/data` at once, as on the core).
+    /// `/data` at once, as on the core, or with `region`).
     pub fsync_side: bool,
+    /// The database, its WAL and the side files are on a raw disk region
+    /// (`region.rs`, opened by `region::init`), not in `dir`.
+    pub region: bool,
     /// fsync every commit (synchronous=FULL); false: only at checkpoints.
     pub full_sync: bool,
     pub verbose: bool,
+    /// `transport=grpc`: the directory of the nodes' certificates and this
+    /// node's key (`grpc.rs`). None: framed TCP (`proto.rs`).
+    pub tls: Option<String>,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -63,6 +69,8 @@ pub struct Peer {
     pub id: u8,
     addr: SocketAddr,
     sock: Option<usize>,
+    /// The same, with `transport=grpc`.
+    link: Option<crate::grpc::Link>,
     pub connected: bool,
     next_try: Instant,
     /// The next position to send it (0: not streaming to it yet).
@@ -141,6 +149,12 @@ impl Sock {
     }
 }
 
+/// A message ready to send, in the form of the node's transport.
+enum Out {
+    Tcp(Vec<u8>),
+    Grpc(crate::grpc::pb::ToReplica),
+}
+
 struct Entry {
     b: Batch,
     /// The chain hash after this batch.
@@ -172,7 +186,10 @@ pub struct Node {
     seq: u64,
     pub peers: Vec<Peer>,
     pub socks: Vec<Option<Sock>>,
-    pub listener: TcpListener,
+    /// Where primaries connect (TCP; None with `transport=grpc`).
+    pub listener: Option<TcpListener>,
+    /// `transport=grpc`: the links and the server are here instead.
+    pub grpc: Option<crate::grpc::Transport>,
     pub snapshots_installed: u64,
     /// Bumped whenever positions already handed out may stop meaning the
     /// same commits (this node's log is replaced by a snapshot).
@@ -200,6 +217,34 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
         *c = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(o)
+}
+
+/// Open the node's database: `dir/db`, or the one on the region.
+fn open_db(cfg: &Config) -> Result<Conn, String> {
+    if cfg.region {
+        Conn::open_vfs("db", cfg.full_sync, crate::region::VFS_NAME)
+    } else {
+        Conn::open(&format!("{}/db", cfg.dir), cfg.full_sync)
+    }
+}
+
+/// A side file (`meta`, `chain`): in `dir`, or in the region's superblock.
+fn side_read(cfg: &Config, name: &str) -> Option<String> {
+    if cfg.region {
+        crate::region::side_read(name).and_then(|b| String::from_utf8(b).ok())
+    } else {
+        std::fs::read_to_string(format!("{}/{name}", cfg.dir)).ok()
+    }
+}
+
+/// Replace a side file. On the region it reaches the disk with the next
+/// sync even when `sync` is false (the next commit's).
+fn side_write(cfg: &Config, name: &str, data: &[u8], sync: bool) -> Result<(), String> {
+    if cfg.region {
+        crate::region::side_write(name, data, sync)
+    } else {
+        write_file(&format!("{}/{name}", cfg.dir), data, sync).map_err(|e| e.to_string())
+    }
 }
 
 fn write_file(path: &str, data: &[u8], sync: bool) -> io::Result<()> {
@@ -258,17 +303,16 @@ pub fn so_error(s: &TcpStream) -> i32 {
 impl Node {
     pub fn open(cfg: Config) -> Result<Node, String> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| format!("{}: {e}", cfg.dir))?;
-        let mut db = Conn::open(&format!("{}/db", cfg.dir), cfg.full_sync)?;
+        let mut db = open_db(&cfg)?;
         let (last_lsn, last_term) = read_rep(&mut db);
-        let term = std::fs::read_to_string(format!("{}/meta", cfg.dir))
-            .ok()
+        let term = side_read(&cfg, "meta")
             .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok()))
             .unwrap_or(0u64)
             .max(last_term);
         let (chain, chain_known) = if last_lsn == 0 {
             (ZERO, true)
         } else {
-            match read_side(&cfg.dir, last_lsn).or_else(|| recover_chain(&cfg.dir, &mut db, last_lsn, last_term)) {
+            match read_side(&cfg, last_lsn).or_else(|| recover_chain(&cfg, &mut db, last_lsn, last_term)) {
                 Some(c) => (c, true),
                 None => {
                     eprintln!("sqlrep {}: chain hash at {last_lsn} lost in a crash; taking the primary's", cfg.id);
@@ -276,8 +320,17 @@ impl Node {
                 }
             }
         };
-        let listener = TcpListener::bind(("0.0.0.0", cfg.rep_port)).map_err(|e| format!("listen on {}: {e}", cfg.rep_port))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let (listener, grpc) = match &cfg.tls {
+            None => {
+                let l = TcpListener::bind(("0.0.0.0", cfg.rep_port)).map_err(|e| format!("listen on {}: {e}", cfg.rep_port))?;
+                l.set_nonblocking(true).map_err(|e| e.to_string())?;
+                (Some(l), None)
+            }
+            Some(tls) => {
+                let ids: Vec<u8> = cfg.peers.iter().map(|p| p.0).collect();
+                (None, Some(crate::grpc::Transport::start(cfg.id, &ids, tls, cfg.rep_port, cfg.hb)?))
+            }
+        };
         let t = Instant::now();
         let peers = cfg
             .peers
@@ -286,6 +339,7 @@ impl Node {
                 id,
                 addr,
                 sock: None,
+                link: None,
                 connected: false,
                 next_try: t,
                 next_lsn: 0,
@@ -315,6 +369,7 @@ impl Node {
             peers,
             socks: Vec::new(),
             listener,
+            grpc,
             snapshots_installed: 0,
             epoch: 0,
             archive: None,
@@ -338,7 +393,7 @@ impl Node {
     }
 
     fn persist_term(&self) {
-        if let Err(e) = write_file(&format!("{}/meta", self.cfg.dir), format!("{}\n", self.term).as_bytes(), true) {
+        if let Err(e) = side_write(&self.cfg, "meta", format!("{}\n", self.term).as_bytes(), true) {
             fatal(format!("saving the term: {e}"));
         }
     }
@@ -348,7 +403,7 @@ impl Node {
         // between this write and the database's own leaves one that matches.
         let prev = if self.chain_known { format!("{} {}\n", self.last_lsn, hex(&self.chain)) } else { String::new() };
         let s = format!("{lsn} {}\n{prev}", hex(chain));
-        if let Err(e) = write_file(&format!("{}/chain", self.cfg.dir), s.as_bytes(), self.cfg.fsync_side) {
+        if let Err(e) = side_write(&self.cfg, "chain", s.as_bytes(), self.cfg.fsync_side) {
             fatal(format!("saving the chain hash: {e}"));
         }
     }
@@ -420,8 +475,7 @@ impl Node {
         for i in 0..self.peers.len() {
             if self.peers[i].connected && self.peers[i].next_lsn == lsn {
                 let seq = self.next_seq();
-                let mut out = Vec::new();
-                proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &[&self.ring.back().unwrap().b], &mut out);
+                let out = self.append_out(seq, &prev, &[&self.ring.back().unwrap().b]);
                 self.send_raw(i, out);
                 self.peers[i].next_lsn = lsn + 1;
             }
@@ -452,18 +506,43 @@ impl Node {
 
     // --------------------------------------------------------- messages --
 
-    fn send_raw(&mut self, peer: usize, bytes: Vec<u8>) {
-        let Some(si) = self.peers[peer].sock else { return };
-        if let Some(s) = self.socks[si].as_mut() {
-            s.wbuf.extend_from_slice(&bytes);
-            s.flush();
+    fn send_raw(&mut self, peer: usize, out: Out) {
+        match out {
+            Out::Tcp(bytes) => {
+                let Some(si) = self.peers[peer].sock else { return };
+                if let Some(s) = self.socks[si].as_mut() {
+                    s.wbuf.extend_from_slice(&bytes);
+                    s.flush();
+                }
+            }
+            Out::Grpc(m) => {
+                if let Some(l) = &self.peers[peer].link {
+                    l.send(m);
+                }
+            }
         }
     }
 
     fn send(&mut self, peer: usize, m: &Msg) {
+        if let Some(l) = &self.peers[peer].link {
+            l.send_msg(m);
+            return;
+        }
         let mut out = Vec::new();
         proto::encode(m, &mut out);
-        self.send_raw(peer, out);
+        self.send_raw(peer, Out::Tcp(out));
+    }
+
+    /// An `Append` of borrowed batches (the ring's), as this node's
+    /// transport sends it.
+    fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), batches: &[&Batch]) -> Out {
+        if self.grpc.is_some() {
+            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches))
+        } else {
+            let mut out = Vec::new();
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches, &mut out);
+            Out::Tcp(out)
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -594,26 +673,36 @@ impl Node {
         self.primary = Some(leader);
         self.last_heard = Some(Instant::now());
         self.log(format!("installing a snapshot at {lsn} ({} KiB), replacing {} (term {})", data.len() / 1024, self.last_lsn, self.last_term));
-        let dir = self.cfg.dir.clone();
-        let path = format!("{dir}/db");
-        // Close, put the copy in place (the old WAL goes first: its frames
-        // must never be replayed onto the new file), reopen.
-        let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
-        drop(std::mem::replace(&mut self.db, placeholder));
-        let _ = std::fs::remove_file(format!("{path}-wal"));
-        if let Err(e) = write_file(&path, &data, true) {
-            fatal(format!("writing the snapshot: {e}"));
+        if self.cfg.region {
+            // Close, replace (an empty database first, durably, so a crash
+            // part way leaves that, never a mix), reopen.
+            drop(std::mem::replace(&mut self.db, Conn::placeholder().unwrap_or_else(|e| fatal(e))));
+            if let Err(e) = crate::region::install(&data) {
+                fatal(format!("writing the snapshot: {e}"));
+            }
+            self.db = open_db(&self.cfg).unwrap_or_else(|e| fatal(e));
+        } else {
+            let dir = self.cfg.dir.clone();
+            let path = format!("{dir}/db");
+            // Close, put the copy in place (the old WAL goes first: its frames
+            // must never be replayed onto the new file), reopen.
+            let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
+            drop(std::mem::replace(&mut self.db, placeholder));
+            let _ = std::fs::remove_file(format!("{path}-wal"));
+            if let Err(e) = write_file(&path, &data, true) {
+                fatal(format!("writing the snapshot: {e}"));
+            }
+            let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
+            drop(std::mem::replace(&mut self.db, fresh));
+            let _ = std::fs::remove_file(format!("{dir}/swap"));
+            let _ = std::fs::remove_file(format!("{dir}/swap-wal"));
         }
-        let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
-        drop(std::mem::replace(&mut self.db, fresh));
-        let _ = std::fs::remove_file(format!("{dir}/swap"));
-        let _ = std::fs::remove_file(format!("{dir}/swap-wal"));
         let (l, t) = read_rep(&mut self.db);
         if (l, t) != (lsn, lsn_term) {
             fatal(format!("the snapshot says it is at {l} (term {t}), the primary said {lsn} (term {lsn_term})"));
         }
         let s = format!("{lsn} {}\n", hex(&chain));
-        if let Err(e) = write_file(&format!("{dir}/chain"), s.as_bytes(), self.cfg.fsync_side) {
+        if let Err(e) = side_write(&self.cfg, "chain", s.as_bytes(), self.cfg.fsync_side) {
             fatal(format!("saving the chain hash: {e}"));
         }
         self.chain_known = chain != ZERO;
@@ -724,8 +813,7 @@ impl Node {
                 first = seq;
             }
             let bs: Vec<&Batch> = self.ring.range(j..end).map(|e| &e.b).collect();
-            let mut out = Vec::new();
-            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, &bs, &mut out);
+            let out = self.append_out(seq, &prev, &bs);
             let last = &self.ring[end - 1];
             prev = (last.b.lsn, last.b.term, last.chain);
             self.send_raw(i, out);
@@ -811,9 +899,12 @@ impl Node {
             self.next_hb = t + self.cfg.hb;
         }
         for i in 0..self.peers.len() {
-            if self.peers[i].sock.is_none() && t >= self.peers[i].next_try {
+            if self.peers[i].sock.is_none() && self.peers[i].link.is_none() && t >= self.peers[i].next_try {
                 self.peers[i].next_try = t + Duration::from_millis(200);
-                if let Ok(s) = connect_nb(&self.peers[i].addr) {
+                if let Some(g) = self.grpc.as_mut() {
+                    self.peers[i].link = Some(g.connect(i, self.peers[i].id, self.peers[i].addr));
+                    self.peers[i].connected = false;
+                } else if let Ok(s) = connect_nb(&self.peers[i].addr) {
                     let si = self.add_sock(Sock::new(s, Some(i)));
                     self.peers[i].sock = Some(si);
                     self.peers[i].connected = false;
@@ -838,7 +929,7 @@ impl Node {
         if self.role == Role::Primary {
             w = w.min(self.next_hb);
             for p in &self.peers {
-                if p.sock.is_none() {
+                if p.sock.is_none() && p.link.is_none() {
                     w = w.min(p.next_try);
                 }
             }
@@ -874,6 +965,50 @@ impl Node {
                 p.sock = None;
                 p.connected = false;
                 p.next_lsn = 0;
+            }
+        }
+    }
+
+    /// `transport=grpc`: take what the QUIC thread has left in the inbox
+    /// (the loop polls its fd).
+    pub fn on_grpc(&mut self) {
+        use crate::grpc::Ev;
+        let Some(g) = self.grpc.as_ref() else { return };
+        for ev in g.inbox.drain() {
+            match ev {
+                Ev::Up { peer, gen } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) != Some(gen) || self.peers[peer].connected {
+                        continue;
+                    }
+                    self.peers[peer].connected = true;
+                    self.log(format!("connected to {}", self.peers[peer].id));
+                    if self.role == Role::Primary {
+                        self.probe(peer);
+                    }
+                }
+                Ev::Down { peer, gen, why } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) != Some(gen) {
+                        continue;
+                    }
+                    if self.peers[peer].connected {
+                        self.log(format!("lost the connection to {}: {why}", self.peers[peer].id));
+                    }
+                    let p = &mut self.peers[peer];
+                    p.link = None;
+                    p.connected = false;
+                    p.next_lsn = 0;
+                    p.next_try = Instant::now() + Duration::from_millis(200);
+                }
+                Ev::Reply { peer, gen, msg } => {
+                    if self.peers[peer].link.as_ref().map(|l| l.gen) == Some(gen) {
+                        self.on_msg(msg);
+                    }
+                }
+                Ev::In { msg, reply } => {
+                    if let Some(r) = self.on_msg(msg) {
+                        reply.send(&r);
+                    }
+                }
             }
         }
     }
@@ -921,7 +1056,7 @@ impl Node {
             })
             .collect();
         format!(
-            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"archive\":{},\"peers\":[{}]}}\n",
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"archive\":{},\"region\":{},\"peers\":[{}]}}\n",
             self.cfg.id,
             match self.role {
                 Role::Primary => "primary",
@@ -937,6 +1072,13 @@ impl Node {
             match (&self.archive, self.role) {
                 (Some(a), Role::Primary) => a.status(self.last_lsn),
                 _ => "null".into(),
+            },
+            match crate::region::stats() {
+                Some((st, what)) => format!(
+                    "{{\"layout\":\"{what}\",\"syncs\":{},\"writes\":{},\"bytes\":{},\"superblocks\":{}}}",
+                    st.syncs, st.requests, st.bytes, st.sb_writes
+                ),
+                None => "null".into(),
             },
             if self.role == Role::Primary { peers.join(",") } else { String::new() }
         )
@@ -958,8 +1100,8 @@ fn read_rep(db: &mut Conn) -> (u64, u64) {
 /// A crash between a commit and the chain file's update leaves the file one
 /// commit behind. That commit's frames are still the last ones in the WAL
 /// (the WAL is checkpointed only after the file is written): hash them on.
-fn recover_chain(dir: &str, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 32]> {
-    let prev = read_side(dir, lsn.checked_sub(1)?)?;
+fn recover_chain(cfg: &Config, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 32]> {
+    let prev = read_side(cfg, lsn.checked_sub(1)?)?;
     let fc = db.frame_count().ok()?;
     if fc == 0 {
         return None;
@@ -978,8 +1120,8 @@ fn recover_chain(dir: &str, db: &mut Conn, lsn: u64, term: u64) -> Option<[u8; 3
     Some(hash_batch(&prev, &b))
 }
 
-fn read_side(dir: &str, lsn: u64) -> Option<[u8; 32]> {
-    let s = std::fs::read_to_string(format!("{dir}/chain")).ok()?;
+fn read_side(cfg: &Config, lsn: u64) -> Option<[u8; 32]> {
+    let s = side_read(cfg, "chain")?;
     for line in s.lines() {
         let mut it = line.split_whitespace();
         if it.next()?.parse::<u64>().ok()? == lsn {

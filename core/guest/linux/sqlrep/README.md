@@ -8,15 +8,31 @@ in [`core/SQLITE.md`](../../../SQLITE.md).
 ```
 ./build.sh                       # this machine and the core (aarch64 musl, libSQL through Zig)
 python3 test/linux.py "$(./build.sh host)"     # three processes
+python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, and a false primary refused
+python3 test/linux.py "$(./build.sh host)" region   # each database on a raw region (a file here) instead of a directory
+python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
 ./target/*/release/sqlrep restore archive=s3://bucket/app?endpoint=host:port dir=out [lsn=N | time=MS]
 ../../sqlrep.sh                  # three VMs running the core
+SQLREP_TRANSPORT=grpc ../../sqlrep.sh             # the same over gRPC on the core's UDP
 ```
+
+Between nodes: framed TCP (`transport=tcp`, the default), or gRPC over UDP
+with every node's certificate pinned by the others:
+
+```
+sqlrep certs dir=tls ids=0,1,2   # tls/<id>.cert and tls/<id>.key; a node needs every .cert and its own .key
+sqlrep id=0 primary=0 transport=grpc tls=tls peer=1@10.0.0.2:7000 peer=2@10.0.0.3:7000 ...
+```
+
+The two are compared in [`core/SQLITE.md`](../../../SQLITE.md#the-transport-between-nodes-tcp-or-grpc-over-udp).
 
 | File | Role |
 |---|---|
 | `src/sql.rs` | libSQL: open (WAL, exclusive), SQL, the frame calls, snapshots |
-| `src/proto.rs` | The messages between nodes |
+| `src/region.rs` | A SQLite VFS that puts the database, its WAL and the side files straight on a raw disk region (`region=`), no filesystem |
+| `src/proto.rs` | The messages between nodes, and their framing on TCP |
+| `proto/replica.proto`, `src/grpc.rs` | The same messages as a gRPC service over UDP (`../grpcudp`), certificates |
 | `src/node.rs` | Primary and replica: batches, chain hash, catch-up, snapshots, promotion |
 | `src/logship.rs` | A batched, hash-chained, write-once log in object storage, for any stream with one writer; `replay` |
 | `src/objstore.rs` | Object storage behind put-once, get, list: S3 (SigV4) or a directory |

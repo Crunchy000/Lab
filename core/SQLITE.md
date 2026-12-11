@@ -116,9 +116,123 @@ The core under QEMU's emulation (TCG, not KVM), three VMs, one client:
 
 The cost under `sync=full` is the core's volume: each fsync saves **all of
 `/data`** to the disk (two copies, a header last), 4 KiB request by 4 KiB
-request. That is the first thing to change for real use: the raw disk region
-(`region=<MiB>`, `/dev/region`, in the README) is the core side of it, and
-a SQLite VFS over it is next. KVM numbers on the Pi 5 are still to be taken.
+request. That is the first thing to change for real use: the database on
+a raw region (below) replaces it. KVM numbers on the Pi 5 are still to be
+taken.
+
+## The database on a raw region (no filesystem)
+
+SQLite does not need a filesystem: it reaches storage through a VFS, which
+reads and writes byte ranges, syncs and locks. `region=PATH` puts the
+database there directly: `src/region.rs` is a SQLite VFS that keeps the
+database, its WAL and the node's two side files (`meta`, `chain`) in one
+fixed-size file, which on the core is `/dev/region`, the process's own
+region of the disk (the core keeps the disk and the regions' verified
+isolation; the app sees one file of its region's size). On Linux it is
+any file or block device. Cloudflare's Durable Objects do the same, a VFS
+over their own storage.
+
+```text
+  0      superblock copy 0   (layout, file sizes, side files, SHA-256)
+  4 KiB  superblock copy 1
+  64 KiB rollback journal    (only while a new database turns to WAL)
+         WAL                 (walcap=MiB, default an eighth, 4 to 256 MiB)
+         database            (the rest; grows with the region)
+```
+
+**A commit** writes the WAL's new 4 KiB blocks (gathered in a block cache,
+contiguous runs as one request), the superblock when it changed, then one
+flush. The superblock changes each commit only because the chain file lives
+there; the WAL's saved size runs ahead of its end in 1 MiB steps, so it
+alone rarely needs one. A checkpoint writes the database's blocks the
+same way. Nothing else is copied, and the database can be as big as the
+region, not as the RAM.
+
+**Crash safety** rests on SQLite's own rules plus three of the VFS's:
+a new superblock always goes to the copy that was not the last flushed (a
+crash leaves the other whole; the higher sequence number wins at open); the
+WAL's saved size may run past its real end, as in any WAL that a checkpoint
+restarted without truncating, where SQLite's salts and checksums mark the
+stale frames; a partial block is read before it is written, so no write
+changes bytes outside its range (`POWERSAFE_OVERWRITE`). A snapshot
+installed on a replica first makes an empty database durable, so a crash
+part way leaves that (and the primary sends the snapshot again), never a
+mix of two.
+
+**Tested** by `test/region.py`: 40 simulated power cuts
+(`SQLREP_CRASH_AT=N`: the process stops during its Nth write, and each
+512-byte sector written since the last flush is kept or put back as it
+was, at random: unflushed writes lost, torn and reordered), during writes of
+up to 12 KiB with a checkpoint every 20 frames. After each, the integrity
+check passes, every acknowledged write reads back, and the node takes
+writes again. Planted bugs it catches: the WAL's size never saved, the
+superblock written over the last flushed copy, the durable copy not
+tracked, a partial block written without reading it first. `test/linux.py
+... region` runs the whole replication test (catch-up, snapshot rebuild,
+a tampered chain file, failover, fencing) with every node on a region.
+
+Linux (this container, fsync to its disk), one node, one client, each
+commit fsynced: about 4,800 writes/s on a region (1.9 write requests and
+one flush per commit) against 1,400 to 1,600 with the database in a
+directory. Three nodes, 4 clients: about 5,400 writes/s on regions,
+1,400 in directories. On the core, measured once `/dev/region` is in.
+
+## The transport between nodes: TCP, or gRPC over UDP
+
+The node messages travel one of two ways, chosen on the command line; the
+node logic, the tests and the on-disk state are the same for both.
+
+* `transport=tcp` (the default): the framed messages of `src/proto.rs` on
+  the app's own TCP. No encryption and no authentication: any host that
+  can reach the port can send frames.
+* `transport=grpc tls=DIR`: the same messages as a gRPC service
+  (`proto/replica.proto`) over UDP, on [`grpcudp`](guest/linux/grpcudp/README.md)
+  (tonic over HTTP/3 over QUIC, all in the app, on the core's ordinary UDP
+  sockets). A link is one `Replicate` call with a stream each way, which
+  QUIC keeps in order, so the primary still sends the next append without
+  waiting for the answer to the last; a snapshot goes as 256 KiB pieces on
+  the same stream. Every node has a certificate (`sqlrep certs`). A primary
+  pins the certificate of the replica it calls; a replica takes calls only
+  from the other nodes' certificates, and only messages that name as their
+  sender the node the certificate belongs to. Everything is encrypted (TLS
+  1.3). QUIC runs on a thread of its own; what it has for the node lands in
+  an inbox whose fd the node's `poll` loop watches.
+
+Measured side by side (December 2026):
+
+| | TCP | gRPC over UDP |
+|---|---:|---:|
+| Linux, 4 clients, each commit fsynced: writes/s (3 runs) | 868 to 954 | 832 to 919 |
+| Linux: replica lag under that load, median and worst | 5, 12 to 26 commits | 5 to 6, 10 to 13 commits |
+| Linux: a killed replica noticed after | at once (connection reset) | 1 s of silence (ten heartbeats, at least 1 s) |
+| The core, emulated, `sync=normal`: writes/s | 181 to 228 | 197 to 218 |
+| The core, emulated, `sync=normal`: replicas behind at the end of 100 writes | 0 to 1 | 93 |
+| The core, emulated, `sync=normal`: replicas level after the last write | 5 to 7 ms | 1.4 to 1.8 s |
+| The core, emulated, `sync=full`: writes/s | 14 to 17 | 16 to 19 |
+| The core, emulated, `sync=full`: replicas behind at the end of 100 writes | 2 | 91 to 92 |
+| The core, emulated, `sync=full`: replicas level after the last write | 0.1 to 0.5 s | 6.5 to 7.0 s |
+| The program for the core (stripped) | 2.9 MB | 5.0 MB (needs `slot=0+8`: past the 4 MiB default slot) |
+
+On Linux the two are the same within the spread between runs. On the
+emulated core the write rate is the same, but **over gRPC the replicas fall
+behind for as long as writes keep coming**, and catch up only when they
+stop. With TCP the primary sends a commit's frames inside the commit, on
+the one thread, so it cannot commit faster than it sends. With gRPC the
+sending is the QUIC thread's work, and the measurements say that thread
+gets too little of the processor while the node's loop is busy: with 30 ms
+between writes the replicas stay 1 commit behind (level 0.1 s after the
+last), with none they are 91 behind after 100. Two costs are the likely
+reason (not separated here): QUIC's encryption, which under QEMU's
+emulation moves about 1 MB/s (grpcudp's own measurement; a real ARM core
+has AES instructions), against 3 MB/s of frames at 200 writes/s to two
+replicas; and under `sync=full` the volume's fsync, about 50 ms of each
+commit. `-smp 2` changes
+nothing. So the loss window of the asynchronous mode, bounded over TCP by
+what is in flight, is over gRPC on the core today as long as the burst of
+writes. This is why TCP stays the default. What would change it: numbers
+from real hardware (KVM on the Pi 5), the incremental volume, and a limit
+in the primary on how far its sending may fall behind its commits (the lag
+limit of the durable mode, below, serves both).
 
 ## The archive: object storage and time travel
 
@@ -201,7 +315,7 @@ apps query over the network, with the same replication and bookmarks.
 endpoint for now; rustls is already linked by the web app), conditional
 writes (`If-None-Match: *`) to enforce write-once on the server too,
 retention (deleting objects older than the restore window, a snapshot
-boundary at a time), authenticate the replication connection (today any
-host that can reach its port can send frames; an HMAC key per database, or
-TLS with the tenant's key), stream snapshots instead of holding one in
+boundary at a time), authenticate the replication connection
+(`transport=grpc` does, with pinned certificates; over TCP any host that
+can reach the port can send frames), stream snapshots instead of holding one in
 memory, and bindings for CPython and QuickJS (a C ABI over the same node).

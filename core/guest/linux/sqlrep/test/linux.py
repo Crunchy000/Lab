@@ -2,7 +2,12 @@
 """Three sqlrep nodes on this machine (a primary and two replicas), driven
 over HTTP. Each check prints "ok ..." or stops with "FAIL ...".
 
-  python3 test/linux.py target/<host>/release/sqlrep
+  python3 test/linux.py target/<host>/release/sqlrep [grpc] [region]
+
+With "grpc" the nodes talk gRPC over UDP (transport=grpc, each with a
+certificate the others pin) instead of framed TCP; the checks are the same.
+With "region" each node keeps its database, WAL and side files on a raw
+region (region.rs; here a 64 MiB file) instead of in its directory.
 
 1. Writes on the primary reach both replicas; a read with a bookmark
    (?after=) on a replica sees the write; every page of all three databases
@@ -38,13 +43,25 @@ def free_port():
 
 
 REP = [free_port() for _ in range(N)]
+GRPC = "grpc" in sys.argv[2:]
+REGION = "region" in sys.argv[2:]
+VIA = "gRPC over UDP" if GRPC else "TCP"
+LINK = []
+if GRPC:
+    subprocess.run([BIN, "certs", f"dir={TMP}/tls", "ids=" + ",".join(str(i) for i in range(N))], check=True, stdout=subprocess.DEVNULL)
+    LINK = ["transport=grpc", f"tls={TMP}/tls"]
 HTTP = [free_port() for _ in range(N)]
 procs = [None] * N
+if REGION:
+    for i in range(N):
+        with open(f"{TMP}/n{i}.region", "wb") as f:
+            f.truncate(64 << 20)
 
 
 def start(i, primary, extra=()):
     peers = [f"peer={j}@127.0.0.1:{REP[j]}" for j in range(N) if j != i]
-    args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/n{i}", f"rep={REP[i]}", f"http={HTTP[i]}", "hb=50", "v", *peers, *extra]
+    store = [f"region={TMP}/n{i}.region"] if REGION else []
+    args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/n{i}", f"rep={REP[i]}", f"http={HTTP[i]}", "hb=50", "v", *LINK, *store, *peers, *extra]
     log = open(f"{TMP}/n{i}.log", "ab")
     procs[i] = subprocess.Popen(args, stdout=log, stderr=log)
     wait_up(i)
@@ -202,10 +219,15 @@ try:
 
     # ------------------------------------------------------------------ 4
     kill(1)
-    side = f"{TMP}/n1/chain"
-    lines = open(side).read().splitlines()
-    pos, h = lines[0].split()
-    open(side, "w").write(f"{pos} {'0' * 63}1\n")
+    if REGION:
+        side = subprocess.run([BIN, "side", f"region={TMP}/n1.region", "chain"], check=True, capture_output=True, text=True).stdout
+        pos, h = side.splitlines()[0].split()
+        subprocess.run([BIN, "side", f"region={TMP}/n1.region", "chain", f"{pos} {'0' * 63}1"], check=True)
+    else:
+        side = f"{TMP}/n1/chain"
+        lines = open(side).read().splitlines()
+        pos, h = lines[0].split()
+        open(side, "w").write(f"{pos} {'0' * 63}1\n")
     before = status(0)["peers"]
     start(1, 0)
     put(0, "after-tamper", "1")
@@ -284,8 +306,49 @@ try:
     dt = time.time() - t0
     settle([0, 1, 2])
     lags.sort()
-    print(f"ok    7. {len(acked) / dt:.0f} writes/s on the primary (4 clients, each commit fsynced); "
+    print(f"ok    7. over {VIA}{' on regions' if REGION else ''}: {len(acked) / dt:.0f} writes/s on the primary (4 clients, each commit fsynced); "
           f"replica lag sampled {len(lags)} times: median {lags[len(lags) // 2]}, max {lags[-1]} commits")
+
+    # ------------------------------------------------------------------ 8
+    if GRPC:
+        # A process that says it is the primary, in a term far ahead, which
+        # the replicas would follow (and take its empty database) if they
+        # let it in. First with a certificate of its own, which no node
+        # pins; then with replica r's certificate and key, sending as the
+        # primary.
+        reps = [i for i in range(N) if i != prim]
+        before = {i: (status(i)["lsn"], status(i)["term"], dbhash(i)) for i in reps}
+        for what, own, why in (("a certificate no node pins", None, "invalid peer certificate"),
+                               ("another node's certificate", reps[0], f"certificate, sending as node {prim}")):
+            d = f"{TMP}/fake-{own}"
+            shutil.copytree(f"{TMP}/tls", f"{d}/tls")
+            if own is None:
+                subprocess.run([BIN, "certs", f"dir={d}/new", f"ids={prim}"], check=True, stdout=subprocess.DEVNULL)
+                src = f"{d}/new/{prim}"
+            else:
+                src = f"{TMP}/tls/{own}"
+            for ext in ("cert", "key"):
+                shutil.copy(f"{src}.{ext}", f"{d}/tls/{prim}.{ext}")
+            os.makedirs(f"{d}/db")
+            open(f"{d}/db/meta", "w").write("1000000\n")
+            hp = free_port()
+            log = open(f"{d}/log", "ab")
+            fake = subprocess.Popen([BIN, f"id={prim}", f"primary={prim}", f"dir={d}/db", f"rep={free_port()}", f"http={hp}", "hb=50", "v", "transport=grpc",
+                                     f"tls={d}/tls", *[f"peer={j}@127.0.0.1:{REP[j]}" for j in reps]], stdout=log, stderr=log)
+            time.sleep(2.5)
+            fake.kill()
+            fake.wait()
+            said = open(f"{d}/log", errors="replace").read()
+            if why not in said:
+                fail(f"a false primary with {what} was not refused with {why!r}:\n{said[-2000:]}")
+            for i in reps:
+                now = (status(i)["lsn"], status(i)["term"], dbhash(i))
+                if now != before[i]:
+                    fail(f"replica {i} followed a false primary with {what}: {before[i][:2]} -> {now[:2]}\n" + open(f"{d}/log", errors="replace").read()[-2000:])
+        put(prim, "after-strangers", "1")
+        st = same_pages([0, 1, 2], "after false primaries")
+        print(f"ok    8. a false primary in a far later term was refused twice: with a certificate no node pins, and with a replica's "
+              f"certificate while sending as the primary; identical at {st['lsn']}")
     cleanup()
 except SystemExit:
     raise

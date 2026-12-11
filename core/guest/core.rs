@@ -801,7 +801,32 @@ fn nap(us: u64) {
     if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
         armed.store(true, Ordering::Relaxed);
     }
+    if LOCKSTATS.load(Ordering::Relaxed) {
+        let t0 = arch::now_us();
+        arch::wait_for_interrupt();
+        wake_stat(WS_NAPS, 1);
+        wake_stat(WS_ASLEEP_US, arch::now_us().saturating_sub(t0));
+        return;
+    }
     arch::wait_for_interrupt();
+}
+
+/// What ended each core's naps and how long they were (`LOCKSTATS`), per
+/// core, reset at each print: naps, microseconds asleep, ended by the nap
+/// timer, by a wake-up SGI, by the scheduler tick, by anything else (the
+/// card's interrupt).
+const WS_NAPS: usize = 0;
+const WS_ASLEEP_US: usize = 1;
+const WS_TIMER: usize = 2;
+const WS_SGI: usize = 3;
+const WS_TICK: usize = 4;
+const WS_OTHER: usize = 5;
+static WAKE_STATS: [[AtomicU64; 6]; arch::MAX_CORES] = [const { [const { AtomicU64::new(0) }; 6] }; arch::MAX_CORES];
+
+fn wake_stat(what: usize, n: u64) {
+    if let Some(e) = WAKE_STATS.get(arch::core_id()).and_then(|c| c.get(what)) {
+        e.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Stop this core's nap timer.
@@ -2212,6 +2237,14 @@ fn lockstats_print(ncores: usize) {
         netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
         rt::foreign()
     );
+    let mut line = String::from("lockstats: naps per core (naps, ms asleep; ended by nap timer, wake SGI, tick, other):");
+    for (c, e) in WAKE_STATS.iter().enumerate().take(ncores) {
+        let g = |i: usize| e.get(i).map_or(0, |x| x.swap(0, Ordering::Relaxed));
+        let (n, us) = (g(WS_NAPS), g(WS_ASLEEP_US));
+        let (t, sgi, tick, other) = (g(WS_TIMER), g(WS_SGI), g(WS_TICK), g(WS_OTHER));
+        line.push_str(&format!(" c{c} {n} {}; {t} {sgi} {tick} {other};", us / 1000));
+    }
+    println!("{line}");
     let mut line = String::from("lockstats: BKL per core (sections, waited ms, held ms):");
     for (c, e) in LOCK_CORE.iter().enumerate().take(ncores) {
         let n = e[0].swap(0, Ordering::Relaxed);
@@ -4134,6 +4167,17 @@ fn irq_drain() {
         if intc::spurious(id) {
             return; // nothing pending
         }
+        if LOCKSTATS.load(Ordering::Relaxed) {
+            wake_stat(
+                match id {
+                    TICK_IRQ => WS_TICK,
+                    NAP_IRQ => WS_TIMER,
+                    WAKE_SGI => WS_SGI,
+                    _ => WS_OTHER,
+                },
+                1,
+            );
+        }
         match id {
             TICK_IRQ => tick_arm(),
             NAP_IRQ => nap_stop(),
@@ -4196,6 +4240,9 @@ fn sleep(mut g: Shared, c: usize) {
     let home = c == g.net_home;
     let watch = home && g.watcher.is_none() && g.net_irq.is_some() && g.net.is_some();
     let long = watch || !home || g.net.is_none();
+    // The progress count this sleep is decided on: looked at again once
+    // this core counts as napping (below).
+    let seen = PROGRESS.load(Ordering::SeqCst);
     // A thread that became able to run since this core last chose (another
     // core's progress, made before this section) is due now: no sleep.
     let threads = LOCAL.mine().map_or(now, |mut s| s.next_due(c, now));
@@ -4211,10 +4258,17 @@ fn sleep(mut g: Shared, c: usize) {
     if let (true, Some(irq), Some(n)) = (watch, g.net_irq, g.net.as_mut()) {
         // Ask the card for an interrupt, then look once more: a frame
         // that came before the card saw the request is found here.
-        if !rt::as_core(|| n.watch()) {
-            n.take_moved();
-            progressed(g, c);
-            return;
+        match rt::as_core(|| n.watch()) {
+            netstack::Watch::On => {}
+            netstack::Watch::Came => {
+                n.take_moved();
+                progressed(g, c);
+                return;
+            }
+            // Another core has the card, so that look could not be made:
+            // no sleep on a frame that may already wait there. Nothing
+            // moved either: this core looks again at once (`idle`).
+            netstack::Watch::Busy => return,
         }
         gic_watch(irq, Some(c));
         g.watcher = Some(c);
@@ -4222,6 +4276,24 @@ fn sleep(mut g: Shared, c: usize) {
     }
     let us = until.saturating_sub(now);
     me.store(true, Ordering::SeqCst);
+    // Progress moves with no lock (a core that hands a frame to a process's
+    // ring), so this section does not keep it still: now that this core
+    // counts as napping, look once more. Progress made before this look is
+    // seen here; progress made after it sees the mark and wakes this core
+    // (`wake_mask`). Without it, a frame handed over between the look above
+    // and the mark waited for the sleep to end (up to `IDLE_US`).
+    if PROGRESS.load(Ordering::SeqCst) != seen {
+        me.store(false, Ordering::SeqCst);
+        if let Some(irq) = watching {
+            gic_watch(irq, None);
+            if let Some(n) = g.net.as_mut() {
+                n.unwatch();
+            }
+            gic_clear(irq);
+            g.watcher = None;
+        }
+        return;
+    }
     drop(g);
     if long {
         nap_long(us);
@@ -4566,6 +4638,12 @@ fn run(c: usize) -> ! {
         // The call works for container k: what it allocates comes from k's
         // share of the heap (`rt::op_begin`, `src/heap.rs`).
         let prev = rt::op_begin(k);
+        // The progress count before the call looks at anything: a call that
+        // would block parks on this one. Progress moves with no lock (a core
+        // that hands a frame to this process's ring), so one read after the
+        // call could already count the very frame the call did not see, and
+        // nothing would wake its thread before its recheck.
+        let before = PROGRESS.load(Ordering::SeqCst);
         // When a call that would block must be tried again anyway (an epoll
         // or entropy wait).
         let mut hint = u64::MAX;
@@ -4658,13 +4736,15 @@ fn run(c: usize) -> ! {
         if progressed {
             PROGRESS.fetch_add(1, Ordering::SeqCst);
         }
-        // A call that would block: the count it parks on (if the network
-        // moved during this very call, the one before, so it is tried once
-        // more, after the others), and its own deadline, if it has one: an
-        // epoll or entropy wait. Read before the lock (if taken) goes.
+        // A call that would block: the count it parks on, and its own
+        // deadline, if it has one (an epoll or entropy wait). The count is
+        // the one read before the call (`before`), so anything that moved
+        // since, here or on another core, has it tried again; if the network
+        // moved during this very call it is tried once more in any case,
+        // after the others.
         let parked_on = if matches!(next, TNext::Retry) {
             let p = PROGRESS.load(Ordering::SeqCst);
-            (if moved { p.wrapping_sub(1) } else { p }, hint)
+            (if moved { p.wrapping_sub(1) } else { before }, hint)
         } else {
             (u64::MAX, u64::MAX)
         };

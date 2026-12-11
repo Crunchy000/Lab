@@ -10,6 +10,7 @@ description = "SQLite (libSQL) for an app on the core, replicated to two other m
 [profile.release]
 panic = "abort"
 opt-level = 2
+strip = true
 
 [dependencies]
 libc = "0.2"
@@ -17,6 +18,18 @@ sha2 = { version = "0.10", default-features = false }
 # libSQL's amalgamation (SQLite plus the WAL frame calls: libsql_wal_get_frame,
 # libsql_wal_insert_frame), compiled by its build script with the target's C compiler.
 libsql-ffi = { version = "=0.10.0", default-features = false }
+# transport=grpc: the node messages as a gRPC service over UDP (../grpcudp:
+# tonic over HTTP/3 over QUIC, in the app), beside the TCP of src/proto.rs.
+grpcudp = { path = "../grpcudp" }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
 
 # TCP inside the app when the core starts it with tcp=own (on Linux the
 # calls pass through unchanged). Its system calls are aarch64's.

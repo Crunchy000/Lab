@@ -5,6 +5,13 @@
 //!          peer=1@10.0.0.2:7000 peer=2@10.0.0.3:7000 [v] [core]
 //!
 //!   sqlrep restore archive=STORE dir=OUT [lsn=N | time=UNIX_MS] [check=HOST:PORT]
+//!   sqlrep certs dir=DIR ids=0,1,2
+//!   sqlrep side region=PATH NAME [VALUE]
+//!
+//! Between nodes: transport=tcp (the default: framed TCP, proto.rs), or
+//! transport=grpc tls=DIR (gRPC over UDP, grpc.rs: DIR holds every node's
+//! <id>.cert and this node's <id>.key, as `sqlrep certs` writes them;
+//! rep= is then a UDP port).
 //!
 //! Optional: archive=STORE (dir:/path, or s3://bucket/prefix?endpoint=
 //! host:port&region=R with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: the
@@ -15,16 +22,25 @@
 //! 64), ckpt=FRAMES (checkpoint size, 1000), sync=full|normal (fsync every
 //! commit, the default, or only at checkpoints), v (log), core (on the
 //! core: every fsync saves all of /data, so the chain file needs none of
-//! its own).
+//! its own), region=PATH (the database, its WAL and the side files straight
+//! on a raw disk region instead of in dir: on the core `/dev/region`, the
+//! process's own region of the disk; on Linux a file or device of the size
+//! wanted; see region.rs), walcap=MiB (the WAL's share of a region laid out
+//! for the first time: an eighth of it, 4 to 256 MiB).
+//!
+//! `sqlrep side` reads, or replaces, a side file (`meta`, `chain`) of a
+//! region that no node has open.
 
 #[cfg(target_arch = "aarch64")]
 use apptcp as _;
 
 mod archive;
+mod grpc;
 mod logship;
 mod node;
 mod objstore;
 mod proto;
+mod region;
 mod server;
 mod sql;
 
@@ -43,16 +59,27 @@ fn main() {
         ring_bytes: 64 << 20,
         ckpt_frames: 1000,
         fsync_side: true,
+        region: false,
         full_sync: true,
         verbose: false,
+        tls: None,
     };
     let mut http = 8080;
     let mut store = None;
     let mut flush = Duration::from_millis(1000);
     let mut snap_every = 10000;
+    let mut transport = "tcp".to_string();
+    let mut region = None;
+    let mut walcap = 0;
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "restore").unwrap_or(false) {
         restore(&args[1..]);
+    }
+    if args.first().map(|a| a == "certs").unwrap_or(false) {
+        certs(&args[1..]);
+    }
+    if args.first().map(|a| a == "side").unwrap_or(false) {
+        side(&args[1..]);
     }
     for a in args {
         let (k, v) = a.split_once('=').unwrap_or((&a, ""));
@@ -68,10 +95,14 @@ fn main() {
             "ring" => cfg.ring_bytes = (num() as usize) << 20,
             "ckpt" => cfg.ckpt_frames = num() as u32,
             "v" => cfg.verbose = true,
+            "transport" if v == "tcp" || v == "grpc" => transport = v.into(),
+            "tls" => cfg.tls = Some(v.into()),
             "archive" => store = Some(objstore::Store::parse(v).unwrap_or_else(|e| fail(&e))),
             "flush" => flush = Duration::from_millis(num()),
             "snapevery" => snap_every = num(),
             "core" => cfg.fsync_side = false,
+            "region" => region = Some(v.to_string()),
+            "walcap" => walcap = num(),
             "sync" => match v {
                 "full" => cfg.full_sync = true,
                 "normal" => {
@@ -89,7 +120,20 @@ fn main() {
             _ => usage(&a),
         }
     }
+    if (transport == "grpc") != cfg.tls.is_some() {
+        fail("transport=grpc needs tls=DIR (the nodes' certificates and this node's key: sqlrep certs), and tls= is for transport=grpc");
+    }
     let id = cfg.id;
+    if let Some(path) = region {
+        match region::init(&path, walcap) {
+            Ok(what) => println!("sqlrep {id}: database on the region {path}, {what}"),
+            Err(e) => fail(&e),
+        }
+        cfg.region = true;
+        // Each commit's sync flushes the whole region, the superblock
+        // holding the chain file included.
+        cfg.fsync_side = false;
+    }
     let mut n = node::Node::open(cfg).unwrap_or_else(|e| {
         eprintln!("sqlrep {id}: {e}");
         std::process::exit(1)
@@ -102,6 +146,22 @@ fn main() {
     });
     println!("sqlrep {id}: serving HTTP on {http}");
     s.run()
+}
+
+/// `sqlrep side region=PATH NAME [VALUE]`: print a side file of a region
+/// no node has open, or replace it with VALUE (and a newline).
+fn side(args: &[String]) -> ! {
+    let (Some(path), Some(name)) = (args.first().and_then(|a| a.strip_prefix("region=")), args.get(1)) else {
+        usage("side: region=PATH NAME [VALUE]")
+    };
+    let value = args.get(2).map(|v| format!("{v}\n"));
+    match region::offline_side(path, name, value.as_deref()) {
+        Ok(Some(b)) => print!("{}", String::from_utf8_lossy(&b)),
+        Ok(None) if value.is_some() => {}
+        Ok(None) => fail(&format!("{path}: no side file {name}")),
+        Err(e) => fail(&e),
+    }
+    std::process::exit(0)
 }
 
 fn fail(e: &str) -> ! {
@@ -155,6 +215,27 @@ fn restore(args: &[String]) -> ! {
         }
         println!("check: identical to {c} at position {}, page for page", r.lsn);
     }
+    std::process::exit(0)
+}
+
+/// `sqlrep certs dir=DIR ids=0,1,2`: a certificate and key for each node,
+/// for `transport=grpc tls=DIR`.
+fn certs(args: &[String]) -> ! {
+    let (mut dir, mut ids) = (None, Vec::new());
+    for a in args {
+        let (k, v) = a.split_once('=').unwrap_or((a, ""));
+        match k {
+            "dir" => dir = Some(v.to_string()),
+            "ids" => ids = v.split(',').map(|x| x.parse::<u8>().unwrap_or_else(|_| usage(a))).collect(),
+            _ => usage(a),
+        }
+    }
+    let Some(dir) = dir else { usage("certs: dir= is needed") };
+    if ids.is_empty() {
+        usage("certs: ids= is needed");
+    }
+    grpc::make_certs(&dir, &ids).unwrap_or_else(|e| fail(&format!("certs: {e}")));
+    println!("wrote a certificate and key for each of {} nodes to {dir}: a node needs every .cert and its own .key", ids.len());
     std::process::exit(0)
 }
 
