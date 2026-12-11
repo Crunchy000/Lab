@@ -533,6 +533,13 @@ jobs:
           QEMU_SMP=4 guest/threads.sh x86_64
           QEMU_SMP=4 guest/web.sh x86_64
           QEMU_SMP=4 guest/procs.sh x86_64
+      - name: Other guest scripts run as the x86-64 core, guest/x86.sh (KVM if the runner has it)
+        run: |
+          guest/x86.sh tenants
+          guest/x86.sh containers
+          guest/x86.sh hostile
+          guest/x86.sh control
+          guest/x86.sh slots
       - name: The same under QEMU's emulation
         run: |
           X86_ACCEL=tcg guest/run.sh x86_64

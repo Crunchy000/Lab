@@ -25,7 +25,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cache="${PY_CACHE:-$here/cache}"
-out="$here/out"
+arch="${CORE_ARCH:-aarch64}"       # x86_64: the x86-64 core, into out-x86_64 (no Wasm build)
+out="$here/out"; [[ $arch == aarch64 ]] || out="$here/out-$arch"
 jobs="$(nproc)"
 
 PY_VER=3.14.11
@@ -53,9 +54,13 @@ if [[ ! -x $hostpy ]]; then
 fi
 
 # 2. zlib for aarch64 (zlib and zipimport of compressed archives).
-sysroot="$work/sysroot"
+sysroot="$work/sysroot"; zsrc="$work/zlib-$ZLIB_VER"
+if [[ $arch != aarch64 ]]; then   # its own zlib tree and sysroot
+  sysroot="$work/sysroot-$arch"; zsrc="$work/zlib-$arch"
+  [[ -d $zsrc ]] || cp -r "$work/zlib-$ZLIB_VER" "$zsrc"
+fi
 if [[ ! -f $sysroot/lib/libz.a ]]; then
-  (cd "$work/zlib-$ZLIB_VER" && CC="$tc/cc" AR="$tc/ar" RANLIB="$tc/ranlib" CFLAGS="-O2" \
+  (cd "$zsrc" && make -s distclean >/dev/null 2>&1; CC="$tc/cc" AR="$tc/ar" RANLIB="$tc/ranlib" CFLAGS="-O2" \
      ./configure --static --prefix="$sysroot" && make -s -j"$jobs" libz.a && make -s install) > "$work/zlib.log" 2>&1 \
      || { tail -40 "$work/zlib.log"; exit 1; }
 fi
@@ -63,9 +68,9 @@ fi
 # 3. CPython for aarch64-linux-musl, static, every module built in, with
 #    apptcp ahead of libc (LIBC, empty otherwise, comes last on the link
 #    line) and libunwind for the Rust standard library inside it.
-(cd "$here/../apptcp" && cargo build --release -q)
-apptcp="$here/../apptcp/target/aarch64-unknown-linux-musl/release/libapptcp.a"
-bld="$work/build-aarch64"
+(cd "$here/../apptcp" && cargo build --release -q --target "$arch-unknown-linux-musl")
+apptcp="$here/../apptcp/target/$arch-unknown-linux-musl/release/libapptcp.a"
+bld="$work/build-$arch"
 rm -rf "$bld" && mkdir -p "$bld"
 (cd "$bld" &&
   CONFIG_SITE="$here/config.site" MODULE_BUILDTYPE=static \
@@ -75,17 +80,18 @@ rm -rf "$bld" && mkdir -p "$bld"
   LDFLAGS="-static -L$sysroot/lib -Wl,--image-base=0x48000000" \
   ZLIB_CFLAGS="-I$sysroot/include" ZLIB_LIBS="-L$sysroot/lib -lz" \
   "../Python-$PY_VER/configure" -q \
-    --host=aarch64-linux-musl --build="$(uname -m)-linux-gnu" \
+    --host="$arch-linux-musl" --build="$(uname -m)-linux-gnu" \
     --with-build-python="$hostpy" \
     --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules \
     --without-static-libpython --with-pymalloc --disable-ipv6 &&
-  make -s -j"$jobs" python pybuilddir.txt LIBC="$apptcp -lunwind") > "$work/build-aarch64.log" 2>&1 || { tail -60 "$work/build-aarch64.log"; exit 1; }
+  make -s -j"$jobs" python pybuilddir.txt LIBC="$apptcp -lunwind") > "$work/build-$arch.log" 2>&1 || { tail -60 "$work/build-$arch.log"; exit 1; }
 "${LLVM_STRIP:-llvm-strip}" -o "$out/python" "$bld/python"
 
 # 4. The stdlib: compiled (no sources), in one zip, minus what cannot run on
 #    the core (no Tk, no subprocesses' helpers, no test suite, no ensurepip).
 rm -rf "$out/rootfs" && mkdir -p "$out/rootfs/usr/lib/python$mm/lib-dynload"
 "$hostpy" "$here/stdlib_zip.py" "$work/Python-$PY_VER/Lib" "$bld" "$out/rootfs/usr/lib/python${mm/./}.zip"
+[[ $arch == aarch64 ]] || { ls -la "$out/python" "$out/rootfs/usr/lib/python${mm/./}.zip"; exit 0; }
 
 # 5. The same CPython for WASI (wasm32-wasip1), as CPython's own WASI build
 #    (Tools/wasm/wasi: its config.site, wasi-sdk), with zlib, to run in a

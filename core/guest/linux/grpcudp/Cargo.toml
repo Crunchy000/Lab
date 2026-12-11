@@ -37,6 +37,6 @@ protoc-bin-vendored = "3"
 
 # The example on the core links the app's own TCP (`tcp=own`), as sqlrep
 # does, to show both in one process: gRPC on the core's UDP sockets, HTTP on
-# the in-app TCP, one tokio runtime. Its system calls are aarch64's.
-[target.'cfg(target_arch = "aarch64")'.dev-dependencies]
+# the in-app TCP, one tokio runtime.
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))'.dev-dependencies]
 apptcp = { path = "../apptcp" }

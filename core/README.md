@@ -261,6 +261,8 @@ guest/linux.sh x86_64      # Linux programs on the x86-64 core: a std program,
 guest/threads.sh x86_64    #   threads,
 guest/web.sh x86_64        #   the tokio + hyper server,
 guest/procs.sh x86_64      #   and two processes (QEMU_SMP=4 before any of the last three: four cores)
+guest/x86.sh tenants       # any other guest script (tenants, apptcp, objstore, sqlrep, h3, grpcudp, ...) run as the x86-64 core:
+                           # x86-64 builds of its programs (QuickJS, CPython and libSQL through Zig), QEMU -M q35
 guest/linux.sh             # a std program at EL0 through Linux-style syscalls
 guest/web.sh               # a tokio + hyper server (HTTP/1.1, h2c) at EL0, attacked from the host
 guest/procs.sh             # two such processes, isolated from each other, one attacked

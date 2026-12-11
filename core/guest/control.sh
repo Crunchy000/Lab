@@ -40,8 +40,10 @@ tool=../tools/bundle/target/release/bundle
 $tool keygen "$tmp/tenant.key"
 $tool keygen "$tmp/other.key"
 cargo build --release --features isolation --bin core -q
-(cd linux/control && TENANT_KEY="$tmp/tenant.key.pub" cargo build --release -q)
-bin=linux/control/target/aarch64-unknown-linux-musl/release
+# CORE_ARCH=x86_64 (x86.sh): the programs for the x86-64 core.
+triple="${CORE_ARCH:-aarch64}-unknown-linux-musl"
+(cd linux/control && TENANT_KEY="$tmp/tenant.key.pub" cargo build --release -q --target "$triple")
+bin=linux/control/target/$triple/release
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'net=7000 control 7000 role=control tenant=1 tcp=own\0' > "$tmp/cmd0"
 printf 'job a tenant=1\0' > "$tmp/cmd1"

@@ -12,7 +12,7 @@
 //!
 //! CERT for `call` is the server's certificate, pinned.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use apptcp as _;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
