@@ -135,6 +135,10 @@ while True:
 assert st == 200 and b"tokio and hyper" in page, (st, page[:200])
 st, big = get("/big")
 assert st == 200 and len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
+t = time.time()
+st, mib = get("/mib/16", 120)
+assert st == 200 and len(mib) == 16 << 20 and not any(mib), ("16 MiB download", st, len(mib))
+print(f"note  web: 16 MiB in {time.time() - t:.2f} s under QEMU", file=sys.stderr)
 try:
     get("/quit", 10)
 except (OSError, http.client.HTTPException):
@@ -144,7 +148,7 @@ rc=0
 wait $qpid || rc=$?
 tr -d '\r' < "$l" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$l.txt"
 l="$l.txt"
-need "$web" "web: the server answered the host (the page, a 256 KiB download intact), then /quit" "$l"
+need "$web" "web: the server answered the host (the page, 256 KiB and 16 MiB downloads intact), then /quit" "$l"
 need "$(has 'ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP' "$l")" "web: the core took its address from DHCP" "$l"
 need "$(has 'web: quit requested' "$l")" "web: /quit ended the server" "$l"
 [[ $rc == 0 ]]; need $? "web: exit 0 (got $rc)" "$l"
