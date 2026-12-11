@@ -958,8 +958,12 @@ impl Fds {
                 0
             }
             (2, Some(i)) => {
-                if i < interest.len() {
-                    interest.swap_remove(i);
+                // `swap_remove`, without its check of `i` (which the x86-64
+                // compiler does not see is redundant).
+                if let Some(last) = interest.pop() {
+                    if let Some(x) = interest.get_mut(i) {
+                        *x = last;
+                    }
                 }
                 0
             }

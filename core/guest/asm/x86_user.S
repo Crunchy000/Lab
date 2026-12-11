@@ -124,6 +124,13 @@ trap_common:
     jz      trap_core
 trap_user:
     swapgs
+    // The program's direction flag came with it (an interrupt clears IF,
+    // TF and NT, not DF), and the core's compiled code takes it to be
+    // clear: with it set, every `rep movs` and `rep stos` of the core
+    // would run backwards over the core's own memory. (`syscall` clears
+    // it by IA32_FMASK.) The program's own flags are already saved, in
+    // the frame the processor pushed.
+    cld
     push    rax
     mov     rax, gs:[8]
     mov     [rax + 8], rbx

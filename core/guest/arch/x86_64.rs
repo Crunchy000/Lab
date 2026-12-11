@@ -603,7 +603,7 @@ extern "C" {
 /// own tables do not reach below its image.
 unsafe fn ap_tramp_install() {
     let from = core::ptr::addr_of!(ap_tramp);
-    let len = core::ptr::addr_of!(ap_tramp_end) as usize - from as usize;
+    let len = (core::ptr::addr_of!(ap_tramp_end) as usize).saturating_sub(from as usize);
     core::ptr::copy_nonoverlapping(from, AP_TRAMP as *mut u8, len.min(4096));
 }
 
@@ -677,7 +677,7 @@ pub fn start_secondaries(n: usize, root: u64) -> usize {
         a.lapics(|id| {
             if id != me && found < MAX_CORES {
                 ids[found] = id;
-                found += 1;
+                found = found.saturating_add(1);
             }
         });
     }
@@ -791,11 +791,12 @@ impl Blob {
     const CAP: usize = 0x10_0000;
 
     fn put(&mut self, b: &[u8]) -> bool {
-        if b.len() > Self::CAP - self.at {
+        if b.len() > Self::CAP.saturating_sub(self.at) {
             return false;
         }
-        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), (Self::BASE + self.at) as *mut u8, b.len()) };
-        self.at += b.len();
+        // Within the megabyte: `at + len <= CAP`, just checked.
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), Self::BASE.wrapping_add(self.at) as *mut u8, b.len()) };
+        self.at = self.at.wrapping_add(b.len());
         true
     }
 
@@ -855,7 +856,7 @@ unsafe fn firmware_blob(start_info: u64) {
     let map = info.filter(|i| le32(i, 4).is_some_and(|v| v >= 1)).and_then(|i| Some((le64(i, 40)?, le32(i, 48)? as usize)));
     if let Some((at, n)) = map.filter(|&(_, n)| (1..=1024).contains(&n)) {
         if let Some(entries) = phys(at, n * 24) {
-            w.at = (w.at + 7) & !7;
+            w.at = w.at.saturating_add(7) & !7;
             map_at = w.at as u32;
             let mut ok = w.put(b"LABEMAP1") && w.put(&40u32.to_le_bytes()) && w.put(&(n as u32).to_le_bytes());
             for e in entries.chunks_exact(24) {
@@ -1079,6 +1080,10 @@ pub fn clock_params() -> Option<(u64, u64)> {
 
 /// For the vDSO's clock, which x86-64 does not have yet.
 pub fn set_checkin(_us: u64) {}
+
+/// For `/hang` (`server.rs`): nothing, without a core underneath (the
+/// app's `user/arch_x86_64.rs` sets the direction flag).
+pub fn before_hang() {}
 
 /// An instruction for the core alone: turn interrupts off. Here, in ring
 /// 0, it is allowed; in ring 3 it is a general protection fault (`/attack-privileged`, `server.rs`).

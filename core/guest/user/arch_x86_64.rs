@@ -84,6 +84,15 @@ pub fn timer_init() -> alloc::string::String {
     "time stamp counter, read in ring 3".into()
 }
 
+/// For `/hang`: set the direction flag, which ring 3 may. The core's own
+/// copies and fills (`rep movs`, `rep stos`) would run backwards, over
+/// its own memory, if an interrupt brought the flag in with it; the entry
+/// code clears it (`trap_user`, asm/x86_user.S). Compiled code expects it
+/// clear, so the app must not go on from here: it only spins.
+pub fn before_hang() {
+    unsafe { core::arch::asm!("std", options(nomem, nostack)) };
+}
+
 /// An instruction for the core alone: turn interrupts off. In ring 3 it
 /// is a general protection fault (`/attack-privileged`, `server.rs`).
 pub fn privileged() {
