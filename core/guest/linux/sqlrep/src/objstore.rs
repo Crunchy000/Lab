@@ -229,6 +229,9 @@ fn tags(x: &str, t: &str) -> Vec<String> {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The connection cannot take another request: the server said
+    /// `Connection: close`, or gave the body no length.
+    pub close: bool,
 }
 
 /// Percent-encode as SigV4 wants: everything but A-Z a-z 0-9 - _ . ~
@@ -422,6 +425,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, String> {
     let status: u16 = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).ok_or("bad status line")?;
     let mut len = None;
     let mut chunked = false;
+    let mut close = false;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
@@ -429,6 +433,8 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, String> {
                 len = v.trim().parse::<usize>().ok();
             } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
+            } else if k == "connection" && v.to_ascii_lowercase().contains("close") {
+                close = true;
             }
         }
     }
@@ -443,7 +449,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, String> {
             if n == 0 {
                 // Trailers, then a blank line.
                 let Some(e2) = buf[i..].windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
-                return Ok(Some((Response { status, body }, i + e2 + 2)));
+                return Ok(Some((Response { status, body, close }, i + e2 + 2)));
             }
             if buf.len() < i + n + 2 {
                 return Ok(None);
@@ -456,7 +462,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, String> {
     if buf.len() < at + n {
         return Ok(None);
     }
-    Ok(Some((Response { status, body: buf[at..at + n].to_vec() }, at + n)))
+    Ok(Some((Response { status, body: buf[at..at + n].to_vec(), close: close || len.is_none() }, at + n)))
 }
 
 #[cfg(test)]
