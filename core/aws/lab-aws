@@ -587,7 +587,13 @@ cmd_boot_native() {
   # after the loader for that reason alone). It attaches once the instance
   # runs, so it misses the loader's first lines; the snapshot has those.
   if [[ $(txt ec2 get-serial-console-access-status --query SerialConsoleAccessEnabled 2>/dev/null) == True ]]; then
-    ec2 wait instance-running --instance-ids "$id" 2>/dev/null || true
+    # Every second, not ec2 wait's 15 s: a core that fails early powers
+    # off within seconds of running, before a slow attach sees anything.
+    local _
+    for _ in $(seq 120); do
+      [[ $(txt ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' 2>/dev/null) == pending ]] || break
+      sleep 1
+    done
     if aws --region "$REGION" ec2-instance-connect send-serial-console-ssh-public-key --instance-id "$id" --serial-port 0 \
          --ssh-public-key "$(ssh-keygen -y -f "$S/key")" > /dev/null; then
       # The sleep holds ssh's stdin open; its own output must not hold the

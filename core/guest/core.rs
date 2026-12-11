@@ -3934,7 +3934,18 @@ extern "C" fn guest_main() -> ! {
             println!("core: no network device; native RECV/SEND/INFO will fail");
             None
         }
-        Err(_) => fatal("network card init failed"),
+        Err(e) => {
+            // Say what is on the bus, and what the card's registers say,
+            // before the run ends: a card that fails on real hardware
+            // leaves nothing else to go on.
+            describe_pci();
+            if matches!(e, phy::Err::EnaInit(_)) {
+                if let Some(r) = phy::ena_report(unsafe { hw::Bus::guest() }, &mut alloc) {
+                    println!("core: {r}");
+                }
+            }
+            fatal(&format!("network card init failed: {}", e.describe()))
+        }
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
     let regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
