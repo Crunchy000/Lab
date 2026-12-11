@@ -498,6 +498,56 @@ pub fn page_perm(addr: u64) -> u8 {
     }
 }
 
+/// The last calls that change a process's memory or threads (brk, mmap,
+/// munmap, mremap, mprotect, madvise, clone, exit), with their results: what
+/// the log of an app's page fault shows, because a fault on a page whose
+/// permission is not what the program set says which call did not take
+/// effect. One ring for the machine; no lock, written with relaxed stores,
+/// read only while reporting a fault (a torn entry there is only a wrong
+/// line in a log).
+const SYSLOG_LEN: usize = 128;
+static SYSLOG: [[AtomicU64; 6]; SYSLOG_LEN] = [const { [const { AtomicU64::new(0) }; 6] }; SYSLOG_LEN];
+static SYSLOG_N: AtomicUsize = AtomicUsize::new(0);
+
+fn syslog_note(k: usize, i: usize, nr: u64, a: [u64; 6], ret: u64) {
+    if !matches!(nr, 214 | 215 | 216 | 220 | 222 | 226 | 233 | 93) {
+        return;
+    }
+    let e = &SYSLOG[SYSLOG_N.fetch_add(1, Ordering::Relaxed) % SYSLOG_LEN];
+    e[1].store(a[0], Ordering::Relaxed);
+    e[2].store(a[1], Ordering::Relaxed);
+    e[3].store(a[2], Ordering::Relaxed);
+    e[4].store(a[3], Ordering::Relaxed);
+    e[5].store(ret, Ordering::Relaxed);
+    e[0].store(1 << 63 | (k as u64 & 0xff) << 48 | (i as u64 & 0xffff) << 32 | nr, Ordering::Release);
+}
+
+/// The last `max` such calls of process `k`, oldest first, one line each.
+fn syslog_recent(k: usize, max: usize) -> String {
+    let n = SYSLOG_N.load(Ordering::Relaxed);
+    let mut lines: Vec<String> = Vec::new();
+    for j in (n.saturating_sub(SYSLOG_LEN)..n).rev() {
+        let e = &SYSLOG[j % SYSLOG_LEN];
+        let h = e[0].load(Ordering::Acquire);
+        if h >> 63 == 0 || (h >> 48) & 0xff != k as u64 & 0xff {
+            continue;
+        }
+        let v: Vec<u64> = e.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        lines.push(format!("t{} #{} ({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}", (h >> 32) & 0xffff, h & 0xffff_ffff, v[1], v[2], v[3], v[4], v[5]));
+        if lines.len() == max {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for l in lines.iter().rev() {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(l);
+    }
+    out
+}
+
 /// Build process `k`'s tables with the verified `mmu::build` (its window
 /// points at its own level-3 tables) and an empty page map: nothing of the
 /// window is mapped until the loader says so.
@@ -4601,6 +4651,9 @@ fn run(c: usize) -> ! {
                 let walked = l3_addr(active()).filter(|_| a >= mmu::APP_START && off < cur_pm().n_pages()).map(|t| unsafe { core::ptr::read_volatile((t as *const u64).add(off as usize)) });
                 why = format!("{why} [page map: {}, descriptor {}]", page_perm(a), walked.map_or(String::from("none"), |d| format!("{d:#x}")));
             }
+            if user::fault_addr(f).is_some() {
+                why = format!("{why} [last memory and thread calls: {}]", syslog_recent(k, 24));
+            }
             if let Some(mut g) = shared() {
                 g.fail(i, c, End::Restart(why));
             }
@@ -4759,6 +4812,9 @@ fn run(c: usize) -> ! {
                     }
                 }
             };
+            if let TNext::Ret(r) = &n {
+                syslog_note(k, i, nr, a, *r);
+            }
             n
         } else {
             let Core { net, procs, .. } = &mut **big.take();
