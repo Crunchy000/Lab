@@ -118,6 +118,7 @@ pub const F_INDIRECT: u16 = 4;
 /// Block request types and statuses (§5.2.6).
 pub const T_IN: u32 = 0;
 pub const T_OUT: u32 = 1;
+pub const T_FLUSH: u32 = 4;
 pub const S_OK: u8 = 0;
 pub const S_IOERR: u8 = 1;
 pub const S_UNSUPP: u8 = 2;
@@ -221,6 +222,8 @@ pub struct Blk {
     pub requests: Vec<BlkReq>,
     /// Every write the device did to the disk, in order: (sector, bytes).
     pub written: Vec<(u64, Vec<u8>)>,
+    /// Cache flushes done (§5.2.6, VIRTIO_BLK_T_FLUSH).
+    pub flushes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,7 +352,7 @@ pub fn blk(capacity: u64) -> Dev {
     config.extend(254u32.to_le_bytes()); // seg_max
     config.extend([0; 4]); // geometry
     config.extend(512u32.to_le_bytes()); // blk_size
-    dev(BLK, BLK_OFFERS, 1, config, Kind::Blk(Blk { disk: Bytes::default(), capacity, status: None, requests: Vec::new(), written: Vec::new() }))
+    dev(BLK, BLK_OFFERS, 1, config, Kind::Blk(Blk { disk: Bytes::default(), capacity, status: None, requests: Vec::new(), written: Vec::new(), flushes: 0 }))
 }
 
 /// A virtio-net device with address `mac` and its link up (§5.1).
@@ -451,6 +454,8 @@ impl Dev {
     fn played(&self) -> u64 {
         if self.id == NET {
             VERSION_1 | NET_MAC
+        } else if self.id == BLK {
+            VERSION_1 | BLK_FLUSH
         } else {
             VERSION_1
         }
@@ -1494,6 +1499,7 @@ impl Machine {
         let mut f = Vec::new();
         // §5.2.6.2: a device that offers RO fails every write, and writes nothing.
         let read_only = self.slots[s].as_ref().unwrap().offered & BLK_RO != 0;
+        let flush_ok = self.slots[s].as_ref().unwrap().accepted & BLK_FLUSH != 0;
         let out: Vec<u8> = match &mut self.slots[s].as_mut().unwrap().kind {
             Kind::Blk(b) => {
                 if data.len() < 16 || room == 0 {
@@ -1508,6 +1514,9 @@ impl Machine {
                     if ty == T_IN && data.len() != 16 || ty == T_OUT && room != 1 {
                         f.push(format!("chain {}: a request of type {ty} with its data on the wrong side (§5.2.6)", c.head));
                     }
+                    if ty == T_FLUSH && (data.len() != 16 || room != 1 || sector != 0 || !flush_ok) {
+                        f.push(format!("chain {}: a flush is a 16-byte header for sector 0 and a status byte, with FLUSH accepted (§5.2.6)", c.head));
+                    }
                     if (ty == T_IN || ty == T_OUT) && !fits {
                         f.push(format!("chain {}: {len} bytes at sector {sector} of a disk of {} sectors (§5.2.6.1)", c.head, b.capacity));
                     }
@@ -1521,6 +1530,10 @@ impl Machine {
                             (Vec::new(), S_OK)
                         }
                         (None, T_IN | T_OUT) => (Vec::new(), S_IOERR),
+                        (None, T_FLUSH) => {
+                            b.flushes += 1;
+                            (Vec::new(), S_OK)
+                        }
                         (None, _) => {
                             f.push(format!("chain {}: a request of type {ty}, which these drivers never send", c.head));
                             (Vec::new(), S_UNSUPP)

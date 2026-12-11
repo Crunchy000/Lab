@@ -423,6 +423,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("persist") {
         persist();
     }
+    if std::env::args().nth(1).as_deref() == Some("region") {
+        region();
+    }
+    if std::env::args().nth(1).as_deref() == Some("volbench") {
+        volbench();
+    }
     let t0 = Instant::now();
     let mut m = HashMap::new();
     for i in 0..1000u32 {
@@ -776,5 +782,129 @@ fn persist() -> ! {
     if std::env::args().nth(2).as_deref() == Some("crash") && !std::path::Path::new("/tmp/again").exists() && n % 2 == 0 {
         panic!("persist: crash on purpose after saving {}", n + 1);
     }
+    std::process::exit(0)
+}
+
+/// The byte at `i` of run `run`'s pattern.
+fn pat(run: u64, i: u64) -> u8 {
+    (i.wrapping_mul(2654435761).wrapping_add(run.wrapping_mul(97)) >> 7) as u8
+}
+
+/// `region [crash]`: the raw disk region, `/dev/region` (`region=8`, 8 MiB).
+/// Each run checks what the run before wrote (its number is in the first
+/// block), then writes its own pattern at unaligned and large offsets,
+/// checks the edges of the region, syncs, and times sequential and
+/// random writes against the disk.
+fn region() -> ! {
+    use std::os::unix::fs::FileExt;
+    fn fail(why: String) -> ! {
+        println!("region: FAILED: {why}");
+        std::process::exit(1)
+    }
+    let f = std::fs::OpenOptions::new().read(true).write(true).open("/dev/region").unwrap_or_else(|e| fail(format!("open: {e}")));
+    let size = f.metadata().unwrap().len();
+    // Where each run's pattern goes: across block edges, and a large run.
+    let spans: [(u64, u64); 3] = [(3 * 4096 + 100, 10_000), (1 << 20, 3 << 20), (5 * 4096 - 7, 7)];
+    let mut sb = [0u8; 16];
+    f.read_exact_at(&mut sb, 0).unwrap_or_else(|e| fail(format!("read the first block: {e}")));
+    let prev = if &sb[..8] == b"REGION01" { u64::from_le_bytes(sb[8..16].try_into().unwrap()) } else { 0 };
+    if prev > 0 {
+        for &(off, len) in &spans {
+            let mut b = vec![0u8; len as usize];
+            f.read_exact_at(&mut b, off).unwrap_or_else(|e| fail(format!("read {len} at {off}: {e}")));
+            if let Some(i) = (0..len).find(|&i| b[i as usize] != pat(prev, off + i)) {
+                fail(format!("run {prev}'s byte at {} came back wrong", off + i));
+            }
+        }
+        // The bytes around the unaligned span were kept (read-modify-write).
+        let mut b = [0u8; 100];
+        f.read_exact_at(&mut b, 3 * 4096).unwrap();
+        if b.iter().any(|&x| x != 0xa5) {
+            fail(format!("the 100 bytes before an unaligned write were not kept: {:02x?}", &b[..8]));
+        }
+    }
+    println!("region: size={size} previous run={prev}");
+    let run = prev + 1;
+    for &(off, len) in &spans {
+        let b: Vec<u8> = (0..len).map(|i| pat(run, off + i)).collect();
+        f.write_all_at(&b, off).unwrap_or_else(|e| fail(format!("write {len} at {off}: {e}")));
+    }
+    // The edges: a write that passes the end is cut short, one at the end is
+    // refused, and a read there finds nothing.
+    let n = f.write_at(&[0xa5; 100], size - 10).unwrap_or_else(|e| fail(format!("write over the end: {e}")));
+    let at_end = f.write_at(&[1], size).err().and_then(|e| e.raw_os_error());
+    let mut b = [0u8; 10];
+    let r = f.read_at(&mut b, size).unwrap();
+    println!("region: past the end: write {n} of 100, write at the end errno {at_end:?}, read {r}");
+    f.sync_all().unwrap_or_else(|e| fail(format!("fsync: {e}")));
+    let mut sb = *b"REGION01\0\0\0\0\0\0\0\0";
+    sb[8..].copy_from_slice(&run.to_le_bytes());
+    f.write_all_at(&sb, 0).unwrap();
+    f.sync_all().unwrap();
+    println!("region: saved run {run}");
+    if std::env::args().nth(2).as_deref() == Some("crash") && run == 1 {
+        panic!("region: crash on purpose after run {run}");
+    }
+    if std::env::args().nth(2).as_deref() == Some("bench") {
+        region_bench(&f, size);
+    }
+    std::process::exit(0)
+}
+
+fn region_bench(f: &std::fs::File, size: u64) {
+    use std::os::unix::fs::FileExt;
+    let t = Instant::now();
+    // Sequential: 4 MiB from 4 MiB on, in 1 MiB writes, then one sync.
+    let buf = vec![0x5au8; 1 << 20];
+    for i in 0..4u64 {
+        f.write_all_at(&buf, (4 << 20) + i * (1 << 20)).unwrap();
+    }
+    f.sync_all().unwrap();
+    let w = t.elapsed();
+    let t = Instant::now();
+    let mut rb = vec![0u8; 1 << 20];
+    for i in 0..4u64 {
+        f.read_exact_at(&mut rb, (4 << 20) + i * (1 << 20)).unwrap();
+    }
+    let r = t.elapsed();
+    // 4 KiB writes at scattered blocks, each made stable (fdatasync), for 2 s.
+    let blocks = (size / 4096).max(1);
+    let b4 = [0x33u8; 4096];
+    let t = Instant::now();
+    let mut n = 0u64;
+    while t.elapsed().as_millis() < 2000 {
+        let blk = (n.wrapping_mul(2654435761) >> 3) % blocks;
+        f.write_all_at(&b4, blk * 4096).unwrap();
+        f.sync_data().unwrap();
+        n += 1;
+    }
+    let s = t.elapsed().as_secs_f64();
+    println!(
+        "region-bench: sequential write+sync {:.1} MiB/s, sequential read {:.1} MiB/s, 4 KiB write+fdatasync {:.0}/s",
+        4.0 / w.as_secs_f64(),
+        4.0 / r.as_secs_f64(),
+        n as f64 / s
+    );
+}
+
+/// `volbench`: what the `/data` volume costs per sync, for comparison: a
+/// 4 KiB append and an fsync, for 2 s, beside 256 KiB of other files.
+fn volbench() -> ! {
+    use std::io::Write;
+    std::fs::write("/data/other", vec![7u8; 256 << 10]).unwrap();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open("/data/log").unwrap();
+    let b4 = [0x33u8; 4096];
+    let t = Instant::now();
+    let mut n = 0u64;
+    while t.elapsed().as_millis() < 2000 {
+        f.write_all(&b4).unwrap();
+        f.sync_data().unwrap();
+        n += 1;
+        if n % 16 == 0 {
+            // keep /data from growing past the volume
+            f.set_len(0).unwrap();
+        }
+    }
+    println!("volbench: /data 4 KiB append+fsync {:.0}/s", n as f64 / t.elapsed().as_secs_f64());
     std::process::exit(0)
 }

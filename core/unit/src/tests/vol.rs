@@ -99,7 +99,7 @@ fn boot(m: Disk, disk: Bytes, kib: &[Option<u64>]) -> Result<String, &'static st
     d.blk().disk = disk;
     device::plug(SLOT, d);
     let mut alloc = DmaAlloc::guest_ram();
-    let r = vol::init(&mut alloc, kib);
+    let r = vol::init(&mut alloc, kib, &[]);
     device::clean();
     r
 }
@@ -240,13 +240,13 @@ fn volumes_that_cannot_work_are_refused_at_boot_and_nothing_is_written() {
 
     device::fresh();
     device::plug(SLOT, device::rng());
-    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one).is_err(), "no disk");
+    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one, &[]).is_err(), "no disk");
 
     device::fresh();
     let mut d = device::blk(cap);
     d.refuse_features = true;
     device::plug(SLOT, d);
-    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one).is_err(), "the disk turns its features down");
+    assert!(vol::init(&mut DmaAlloc::guest_ram(), &one, &[]).is_err(), "the disk turns its features down");
 
     for leave in [0u32, 100, 4096] {
         device::fresh();
@@ -254,7 +254,7 @@ fn volumes_that_cannot_work_are_refused_at_boot_and_nothing_is_written() {
         let mut alloc = DmaAlloc::guest_ram();
         let window = (device::DMA.end - device::DMA.start) as u32;
         let _all_but = alloc.alloc(window - leave, 1).unwrap();
-        assert!(vol::init(&mut alloc, &one).is_err(), "{leave} bytes of DMA memory left");
+        assert!(vol::init(&mut alloc, &one, &[]).is_err(), "{leave} bytes of DMA memory left");
         assert!(device::with(SLOT, |d| d.blk().written.is_empty()));
     }
 
@@ -560,4 +560,157 @@ fn every_start_loads_each_process_its_own_last_copy() {
         }
         device::clean();
     });
+}
+
+// ---------------------------------------------------------- raw regions --
+
+/// The machine starts with a disk of `sectors`, volumes of `kib` KiB and
+/// raw regions of `mib` MiB; what `vol::init` says.
+fn boot_regions(m: Disk, kib: &[Option<u64>], mib: &[Option<u64>]) -> Result<String, &'static str> {
+    device::fresh();
+    arch::reset();
+    let mut d = device::blk(m.sectors);
+    (d.when, d.finish) = (m.when, m.finish);
+    d.blk().disk = Bytes::default();
+    device::plug(SLOT, d);
+    let mut alloc = DmaAlloc::guest_ram();
+    let r = vol::init(&mut alloc, kib, mib);
+    device::clean();
+    r
+}
+
+fn rwrite(k: usize, off: u64, data: &[u8]) -> i64 {
+    let mut fill = |o: u64, dst: &mut [u8]| {
+        dst.copy_from_slice(&data[o as usize..o as usize + dst.len()]);
+        true
+    };
+    vol::region_io(k, off, data.len() as u64, vol::Io::Write(&mut fill))
+}
+
+fn rread(k: usize, off: u64, len: u64) -> (i64, Vec<u8>) {
+    let mut out = vec![0u8; len as usize];
+    let mut put = |o: u64, src: &[u8]| {
+        out[o as usize..o as usize + src.len()].copy_from_slice(src);
+        true
+    };
+    let n = vol::region_io(k, off, len, vol::Io::Read(&mut put));
+    (n, out)
+}
+
+/// Two processes with raw regions (and one with a volume between them):
+/// any mix of reads and writes, at any offsets and lengths (block-aligned
+/// or not, past the end or not), with the disk finishing requests in any
+/// order, reads back what a model of each region says; a write past the
+/// end is cut short there, one at the end is ENOSPC; a sync sends a flush;
+/// and no request ever touches a sector outside the region of the process
+/// that made it.
+#[test]
+fn raw_regions_read_back_what_was_written_and_never_reach_past_their_own() {
+    let _t = turn();
+    cases(40, |r: &mut Rng| {
+        let kib = [None, Some(8), None];
+        let mib = [Some(1), None, Some(2)];
+        let m = Disk::any(&kib, r);
+        let m = Disk { sectors: 64 + 8 * 4 + 64 + 3 * 2048 + 100, ..m };
+        let what = boot_regions(m, &kib, &mib).expect("the regions fit");
+        assert!(what.contains("2 raw region(s)"), "{what}");
+        assert_eq!(vol::region_size(0), Some(1 << 20));
+        assert_eq!(vol::region_size(1), None);
+        assert_eq!(vol::region_size(2), Some(2 << 20));
+        let mut model: BTreeMap<usize, Vec<u8>> = [(0, vec![0u8; 1 << 20]), (2, vec![0u8; 2 << 20])].into();
+        // Where each region is on the disk: the requests of process k must
+        // stay in [lo, hi).
+        let mut spans: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        for _ in 0..12 {
+            let k = r.pick(&[0usize, 2]);
+            let size = model[&k].len() as u64;
+            let off = match r.below(4) {
+                0 => r.below(size / 4096) * 4096,
+                1 => size - r.below(9000).min(size),
+                _ => r.below(size + 100),
+            };
+            let len = match r.below(3) {
+                0 => r.below(20) + 1,
+                1 => (r.below(64) + 1) * 4096,
+                _ => r.below(600_000) + 1,
+            };
+            let before = device::with(SLOT, |d| d.blk().requests.len());
+            if r.chance(1, 2) {
+                let data = r.bytes(len as usize);
+                let n = rwrite(k, off, &data);
+                if off >= size {
+                    assert_eq!(n, -ENOSPC, "write at {off} of {size}");
+                } else {
+                    let want = len.min(size - off);
+                    assert_eq!(n, want as i64, "write of {len} at {off} of {size}");
+                    model.get_mut(&k).unwrap()[off as usize..(off + want) as usize].copy_from_slice(&data[..want as usize]);
+                }
+            } else {
+                let (n, got) = rread(k, off, len);
+                let want = if off >= size { 0 } else { len.min(size - off) };
+                assert_eq!(n, want as i64, "read of {len} at {off} of {size}");
+                assert_eq!(&got[..want as usize], &model[&k][off as usize..(off + want) as usize], "read of {len} at {off}");
+            }
+            if r.chance(1, 4) {
+                let f = device::with(SLOT, |d| d.blk().flushes);
+                assert_eq!(vol::region_sync(k), 0);
+                assert_eq!(device::with(SLOT, |d| d.blk().flushes), f + 1, "a sync flushes");
+            }
+            let reqs = device::with(SLOT, |d| d.blk().requests[before..].to_vec());
+            let sp = spans.entry(k).or_insert((u64::MAX, 0));
+            for q in reqs.iter().filter(|q| q.ty != device::T_FLUSH) {
+                sp.0 = sp.0.min(q.sector);
+                sp.1 = sp.1.max(q.sector + q.len / 512);
+            }
+        }
+        // Each process's requests stay inside a span of its region's size,
+        // and the two spans do not meet.
+        for (k, (lo, hi)) in &spans {
+            if *hi > 0 {
+                assert!(hi - lo <= model[k].len() as u64 / 512, "process {k}'s requests span {lo}..{hi}");
+            }
+        }
+        if let (Some(a), Some(b)) = (spans.get(&0), spans.get(&2)) {
+            if a.1 > 0 && b.1 > 0 {
+                assert!(a.1 <= b.0 || b.1 <= a.0, "the regions' requests meet: {a:?} {b:?}");
+            }
+        }
+        // And what is on the disk is the model, wherever the regions are.
+        for (&k, want) in &model {
+            let (n, got) = rread(k, 0, want.len() as u64);
+            assert_eq!(n, want.len() as i64);
+            assert!(got == *want, "process {k}'s region as a whole");
+        }
+    });
+}
+
+/// A process with no region, or a write the app's memory cannot supply,
+/// moves nothing.
+#[test]
+fn a_region_access_without_a_region_or_with_bad_memory_is_refused() {
+    let _t = turn();
+    boot_regions(Disk::of(64 + 2048 + 100), &[None, None], &[Some(1), None]).expect("fits");
+    assert_eq!(rwrite(1, 0, &[1, 2, 3]), -EINVAL);
+    assert_eq!(vol::region_sync(1), -EINVAL);
+    let before = device::with(SLOT, |d| d.blk().written.len());
+    let mut fill = |_: u64, _: &mut [u8]| false;
+    assert_eq!(vol::region_io(0, 0, 8192, vol::Io::Write(&mut fill)), -14, "EFAULT");
+    assert_eq!(device::with(SLOT, |d| d.blk().written.len()), before, "nothing written");
+}
+
+/// A volume's save makes its payload stable before the header that vouches
+/// for it is written, and the header before it returns: a flush between
+/// them and one after.
+#[test]
+fn a_volume_save_flushes_before_and_after_its_header() {
+    let _t = turn();
+    boot_regions(Disk::of(capacity_for(&[Some(8)])), &[Some(8)], &[]).expect("fits");
+    assert_eq!(vol::load(0), Some(Vec::new()));
+    let start = device::with(SLOT, |d| d.blk().requests.len());
+    vol::save(0, &[9u8; 5000]).expect("saved");
+    let tys: Vec<u32> = device::with(SLOT, |d| d.blk().requests[start..].iter().map(|q| q.ty).collect());
+    let n = tys.len();
+    assert!(n >= 4, "{tys:?}");
+    assert_eq!(&tys[n - 3..], &[device::T_FLUSH, device::T_OUT, device::T_FLUSH], "payload, flush, header, flush: {tys:?}");
+    assert!(tys[..n - 3].iter().all(|&t| t == device::T_OUT), "{tys:?}");
 }

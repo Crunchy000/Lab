@@ -22,11 +22,11 @@
 //! and that each way a device can turn initialisation down ends it with
 //! FAILED set and DRIVER_OK not.
 //!
-//! What the device is trusted with. The driver accepts VERSION_1 and no
-//! other feature, whatever is offered. Without FLUSH negotiated, a completed
-//! write is stable only if the device offered FLUSH (§5.2.6.2, case 1; QEMU
-//! does): one that does not offer it may keep writes in a volatile cache,
-//! and the driver does not check. Without RO, which §5.2.6.1 says a driver
+//! What the device is trusted with. The driver accepts VERSION_1, and
+//! FLUSH when offered, and no other feature, whatever is offered. With
+//! FLUSH, a write is stable once a flush completed after it; a device that
+//! does not offer FLUSH must keep every completed write stable (§5.2.6.2,
+//! case 1): one with a volatile cache that does not say so is not caught. Without RO, which §5.2.6.1 says a driver
 //! SHOULD accept, a read-only disk is driven as a writable one, whose writes
 //! fail with IOERR. The used length is not looked at: the status byte alone
 //! says whether a request worked, read from the status buffer whatever the
@@ -87,6 +87,7 @@ fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Read => "read",
         Kind::Write => "write",
+        Kind::Flush => "flush",
     }
 }
 
@@ -123,10 +124,11 @@ fn device_finishes_all() {
 // ------------------------------------------------------- initialisation --
 
 /// A disk comes up live with one queue of `QSIZE`, its capacity read from
-/// configuration space, having accepted VERSION_1 and nothing else,
-/// whatever it offered (QEMU's set, the bare minimum, read-only, every bit).
+/// configuration space, having accepted VERSION_1, FLUSH if offered, and
+/// nothing else, whatever it offered (QEMU's set, the bare minimum,
+/// read-only, every bit).
 #[test]
-fn a_disk_comes_up_accepting_version_1_alone_whatever_it_offers() {
+fn a_disk_comes_up_accepting_version_1_and_flush_alone_whatever_it_offers() {
     let offers = [
         (device::BLK_OFFERS, 8),
         (device::VERSION_1, 1),
@@ -144,8 +146,9 @@ fn a_disk_comes_up_accepting_version_1_alone_whatever_it_offers() {
         let mut alloc = DmaAlloc::guest_ram();
         let dev = up(&mut bus, &mut alloc).expect("the disk comes up");
         assert_eq!(dev.capacity(), capacity);
+        assert_eq!(dev.can_flush(), offered & device::BLK_FLUSH != 0);
         device::with(0, |d| {
-            assert_eq!(d.accepted(), device::VERSION_1, "offered {offered:#x}");
+            assert_eq!(d.accepted(), device::VERSION_1 | (offered & device::BLK_FLUSH), "offered {offered:#x}");
             assert_eq!(d.status(), ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
             let (num, _, _, used) = d.queue(0);
             assert!(d.live(0) && num == QSIZE as u32 && used == dev.queue_mem().used_addr());
@@ -251,6 +254,7 @@ fn a_request_reaches_the_device_as_section_5_2_6_lays_it_out() {
                 assert_eq!((c.readable.clone(), c.writable.clone()), (vec![(h_at, 16), (d_at, d_len)], vec![(s_at, 1)]));
                 device::T_OUT
             }
+            Kind::Flush => unreachable!(),
         };
         let header = [&ty.to_le_bytes()[..], &0u32.to_le_bytes(), &sector.to_le_bytes()].concat();
         assert_eq!(device::peek(h_at, 16), header, "the header of a {} at {sector}", kind_name(kind));
@@ -267,6 +271,7 @@ fn a_request_reaches_the_device_as_section_5_2_6_lays_it_out() {
                 match kind {
                     Kind::Read => assert_eq!(ticket.req.data.read_all(&mut bus), on_disk[at..at + d_len as usize]),
                     Kind::Write => assert_eq!(device::with(0, |d| d.blk().disk.read(at as u64, d_len as usize)), data),
+                    Kind::Flush => unreachable!(),
                 }
             }
             c => panic!("{}", shown(&c)),
@@ -528,4 +533,49 @@ fn what_is_written_is_what_is_read_back_through_any_mix_of_requests() {
         assert!(device::with(0, |d| d.blk().disk.read(0, disk_now.len())) == disk_now, "the disk holds what was written");
         device::clean();
     });
+}
+
+/// A flush reaches the device as §5.2.6 lays it out: the 16-byte header
+/// (type FLUSH, sector 0), device-readable, and the status byte, with no
+/// data buffer; it comes back with its own buffers. Without FLUSH
+/// negotiated, or for a sector other than 0, it is refused and nothing is
+/// sent.
+#[test]
+fn a_flush_is_the_header_and_the_status_and_only_with_flush_negotiated() {
+    let (mut bus, mut dev, mut alloc) = disk(64, When::Asked, Finish::Held);
+    assert!(dev.can_flush(), "the model offers FLUSH");
+    let req = buffers(&mut alloc, 16, 1, 1);
+    let req = dev.submit(&mut bus, Kind::Flush, 3, req).err().expect("a flush names sector 0");
+    assert!(device::with(0, |d| d.notified.is_empty()));
+    let [(h_at, _), (d_at, d_len), (s_at, _)] = addrs(&req);
+    let head = dev.submit(&mut bus, Kind::Flush, 0, req).ok().expect("a flush");
+    let c = device::with(0, |d| d.holds(0)).into_iter().find(|c| c.head == head).expect("the device holds it");
+    assert_eq!((c.readable.clone(), c.writable.clone()), (vec![(h_at, 16)], vec![(s_at, 1)]));
+    let header = [&device::T_FLUSH.to_le_bytes()[..], &0u32.to_le_bytes(), &0u64.to_le_bytes()].concat();
+    assert_eq!(device::peek(h_at, 16), header);
+    device::serve(0, 0);
+    device::finish(0, 0, 0);
+    assert_eq!(device::with(0, |d| d.blk().flushes), 1);
+    match dev.poll(&mut bus) {
+        Completion::Done { head: h, ticket, status } => {
+            assert_eq!((h, kind_name(ticket.kind), status_name(&status)), (head, "flush", "Ok".to_string()));
+            assert_eq!(addrs(&ticket.req)[1], (d_at, d_len), "the data buffer comes back too");
+        }
+        c => panic!("{}", shown(&c)),
+    }
+    device::clean();
+
+    // A disk that does not offer FLUSH: a flush is refused.
+    device::fresh();
+    let mut d = device::blk(64);
+    d.offered = device::VERSION_1;
+    device::plug(0, d);
+    let mut bus = Bus::model();
+    let mut alloc = DmaAlloc::guest_ram();
+    let mut dev = up(&mut bus, &mut alloc).expect("the disk comes up");
+    assert!(!dev.can_flush());
+    let req = buffers(&mut alloc, 16, 1, 1);
+    assert!(dev.submit(&mut bus, Kind::Flush, 0, req).is_err(), "no flush without FLUSH");
+    assert!(device::with(0, |d| d.notified.is_empty()));
+    device::clean();
 }

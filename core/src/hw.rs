@@ -272,6 +272,37 @@ impl DmaBuf {
     {
         bus.read(self.addr, self.len as usize)
     }
+
+    /// Cut the buffer in two at `at`: the first `at` bytes and the rest,
+    /// side by side, sharing no byte (so a request can use part of a
+    /// buffer). `join` puts them back.
+    #[verifier::external_body]
+    pub fn split(self, at: u32) -> (r: (DmaBuf, DmaBuf))
+        requires
+            at <= self.len(),
+        ensures
+            r.0.addr() == self.addr(),
+            r.0.len() == at,
+            r.1.addr() == self.addr() + at,
+            r.1.len() == self.len() - at,
+    {
+        let at = at.min(self.len);
+        (DmaBuf { addr: self.addr, len: at }, DmaBuf { addr: self.addr.wrapping_add(at as u64), len: self.len - at })
+    }
+
+    /// The buffer `a` and `b` were cut from, if `b` starts where `a` ends;
+    /// otherwise both back.
+    #[verifier::external_body]
+    pub fn join(a: DmaBuf, b: DmaBuf) -> (r: Result<DmaBuf, (DmaBuf, DmaBuf)>)
+        ensures
+            r matches Ok(j) ==> j.addr() == a.addr() && j.len() == a.len() + b.len() && b.addr() == a.addr() + a.len(),
+            r matches Err((x, y)) ==> x.addr() == a.addr() && x.len() == a.len() && y.addr() == b.addr() && y.len() == b.len(),
+    {
+        match (a.len as u64).checked_add(b.len as u64) {
+            Some(n) if a.addr.checked_add(a.len as u64) == Some(b.addr) && n <= u32::MAX as u64 => Ok(DmaBuf { addr: a.addr, len: n as u32 }),
+            _ => Err((a, b)),
+        }
+    }
 }
 
 /// Bump allocator over a region of guest RAM reserved for DMA.

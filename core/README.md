@@ -740,13 +740,31 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   start (the device failed, or its heap share is now too small for it), or
   cannot be used whole (it no longer fits the process's disk limit, or is
   not a snapshot this core reads), runs without `/data` and its syncs are
-  `EIO`, so the copy is not written over (`guest/hostile.sh`). Assumed: the
-  disk is write-through (QEMU
-  `cache=writethrough`); the driver does not send cache flushes yet. A save
+  `EIO`, so the copy is not written over (`guest/hostile.sh`). The virtio-blk
+  driver negotiates FLUSH (verified: sent only when offered and accepted,
+  as the header and status alone) and a save flushes after the payload and
+  after the header, so the disk may be write-back (QEMU's default); on
+  NVMe every write has Force Unit Access. A save
   rewrites all of `/data` and holds the core's lock while the device works,
   so keep volumes small (they also live in the process's heap share).
+* **Raw disk region (`guest/region.sh`).** A process with `region=<MiB>`
+  gets that much of the disk, after the volumes, as one file,
+  `/dev/region`, of fixed size: `pread`/`pwrite`/`read`/`write`/`readv`/
+  `writev` at any byte offset go to the disk in place, with no filesystem
+  and no copy of the whole held in memory; `fsync`/`fdatasync` flush the
+  device's cache. For SQLite (through its own VFS) and the object store,
+  which lay out their own bytes. Only a number is the core's: an app's own
+  `region=/dev/region` stays in its argv. Requests are 4 KiB blocks, sent as up to
+  128 KiB each (8 KiB on NVMe) with four in flight; a partial first or last
+  block is read and written back whole; only 512-byte sectors are atomic.
+  A write past the end is cut short there, one at the end is `ENOSPC`.
+  Verified (`src/volume.rs`: `Layout`, `at`): every request's sectors lie in
+  the process's own region, whatever offsets the app passes. Under QEMU's
+  emulation (TCG): 4 KiB write+`fdatasync` about 3,400/s against 54/s for a
+  4 KiB append and `fsync` in a 320 KiB `/data`; sequential writes about
+  160 MiB/s, reads about 220 MiB/s.
 * **Not done.** Symlinks, `mmap` of files, permissions, directory rename, a
-  volume shared by a tenant's processes, cache flushes. Open files are
+  volume shared by a tenant's processes. Open files are
   tracked by path, so deleting or renaming a file under an open descriptor
   makes later reads fail rather than keeping the data.
 

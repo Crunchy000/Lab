@@ -62,7 +62,7 @@ fn ledger() -> Vec<Line> {
         limit!(files::MAX_BYTES, GIB, "bytes in any overlay, whatever the core asks for"),
         limit!(files::MAX_FILE, GIB, "the longest file in any overlay"),
         limit!(pages::PIECE, 4 * KIB, "a file is held in pieces of this size; a piece of zeros takes no memory"),
-        limit!(volume::MAX_VOLS, 16, "persistent volumes on one disk"),
+        limit!(volume::MAX_VOLS, 32, "persistent volumes and raw regions on one disk"),
         limit!(volume::MAX_SECTORS, 1 << 40, "sectors of the largest disk the volume layout accepts (512 TiB)"),
         // ---- network
         limit!(policy::MAX_PORTS, 160, "TCP ports held at once on one machine"),
