@@ -36,7 +36,7 @@
 //! `sqlrep side` reads, or replaces, a side file (`meta`, `chain`) of a
 //! region that no node has open.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use apptcp as _;
 
 mod archive;

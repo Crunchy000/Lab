@@ -79,6 +79,28 @@ const MAGIC: &[u8; 8] = b"LABUPD01";
 /// The largest update taken (the core's LOAD takes at most the target's
 /// image slot, and the largest slot is 16 MiB).
 const MAX_MSG: usize = HDR + (16 << 20) + MAX_SIG;
+/// One system call, in the Linux ABI of whichever processor this runs on
+/// (`svc #0` on aarch64; `syscall` on x86-64, where the core takes numbers
+/// from 424 up, its own calls included, as they are). `n` is the number
+/// aarch64 gives the call: `x86` is x86-64's, for the few Linux calls
+/// that have one.
+#[inline(always)]
+unsafe fn sc(n: u64, x86: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let r: i64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = x86;
+        core::arch::asm!("svc #0", in("x8") n, inlateout("x0") a0 as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = if n >= 424 { n } else { x86 };
+        core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a0, in("rsi") a1, in("rdx") a2, in("r10") a3,
+                         lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    r
+}
+
 /// The core's LOAD call (Linux ABI, `svc #0`).
 const SYS_LOAD: u64 = 0x1200;
 /// The core's LOGS call.
@@ -89,19 +111,7 @@ const LOG_REQ: usize = 40;
 /// LOGS: up to `buf.len() - 8` bytes of process `target`'s log from
 /// `cursor`, after an 8-byte start. The byte count, or a negative errno.
 fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "svc #0",
-            in("x8") SYS_LOGS,
-            inlateout("x0") target as u64 => r,
-            in("x1") buf.as_mut_ptr() as u64,
-            in("x2") buf.len() as u64,
-            in("x3") cursor,
-            options(nostack),
-        );
-    }
-    r
+    unsafe { sc(SYS_LOGS, 0, target as u64, buf.as_mut_ptr() as u64, buf.len() as u64, cursor) }
 }
 
 /// The core's STATS call.
@@ -126,18 +136,7 @@ const STAT_NAMES: [(&str, &str); 14] = [
 ];
 
 fn stats(target: u32, buf: &mut [u64; 14]) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "svc #0",
-            in("x8") SYS_STATS,
-            inlateout("x0") target as u64 => r,
-            in("x1") buf.as_mut_ptr() as u64,
-            in("x2") 14u64 * 8,
-            options(nostack),
-        );
-    }
-    r
+    unsafe { sc(SYS_STATS, 0, target as u64, buf.as_mut_ptr() as u64, 14u64 * 8, 0) }
 }
 
 /// The tenant's metrics: one line per metric and process the core lets
@@ -260,24 +259,11 @@ fn getrandom(b: &mut [u8]) -> Result<(), ()> {
 }
 
 unsafe fn libc_getrandom(p: *mut u8, n: usize) -> i64 {
-    let r: i64;
-    core::arch::asm!("svc #0", in("x8") 278u64, inlateout("x0") p as u64 => r, in("x1") n as u64, in("x2") 0u64, options(nostack));
-    r
+    sc(278, 318, p as u64, n as u64, 0, 0) // getrandom
 }
 
 fn load(target: u32, image: &[u8]) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "svc #0",
-            in("x8") SYS_LOAD,
-            inlateout("x0") target as u64 => r,
-            in("x1") image.as_ptr() as u64,
-            in("x2") image.len() as u64,
-            options(nostack),
-        );
-    }
-    r
+    unsafe { sc(SYS_LOAD, 0, target as u64, image.as_ptr() as u64, image.len() as u64, 0) }
 }
 
 fn u32_at(b: &[u8], i: usize) -> u32 {

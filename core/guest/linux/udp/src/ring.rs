@@ -11,9 +11,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const OP_SEND: u8 = 1;
 pub const OP_RECV: u8 = 2;
 
+/// Linux's numbers for the two plain calls the checks make themselves.
+#[cfg(target_arch = "aarch64")]
+pub const SOCKET: u64 = 198;
+#[cfg(target_arch = "aarch64")]
+pub const CLOSE: u64 = 57;
+#[cfg(target_arch = "x86_64")]
+pub const SOCKET: u64 = 41;
+#[cfg(target_arch = "x86_64")]
+pub const CLOSE: u64 = 3;
+
 pub unsafe fn sys(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let r: i64;
+    #[cfg(target_arch = "aarch64")]
     std::arch::asm!("svc #0", inlateout("x0") a0 as i64 => r, in("x1") a1, in("x2") a2, in("x8") n, options(nostack));
+    // x86-64: the call's number in rax (the core's own calls are numbers
+    // from 424 up, which the x86-64 core takes as they are), arguments in
+    // rdi, rsi, rdx; `syscall` overwrites rcx and r11.
+    #[cfg(target_arch = "x86_64")]
+    std::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a0, in("rsi") a1, in("rdx") a2,
+                    lateout("rcx") _, lateout("r11") _, options(nostack));
     r
 }
 
