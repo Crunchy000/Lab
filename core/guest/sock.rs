@@ -90,6 +90,10 @@ enum Kind {
     /// `PAIR_BUF`). Interpreters use one to wake their own event loop
     /// (asyncio's self-pipe).
     Pair { peer: Option<usize>, buf: VecDeque<u8>, seen: bool },
+    /// The process's raw disk region (`region=<MiB>`), opened as
+    /// `/dev/region`: a file of fixed size whose reads and writes go to the
+    /// disk (`vol.rs`), with no filesystem between.
+    Region { pos: u64, read: bool, write: bool },
     /// An app that runs its own TCP (`tcp=own`) waits on this: readable
     /// while a message (a frame for one of its ports) waits for it in the
     /// core (`netstack::own_pending`). Its library puts it in its epoll sets
@@ -221,7 +225,7 @@ impl Fds {
                 k => k,
             }
         }
-        let local = |k: Option<&Kind>| matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. } | Kind::Own));
+        let local = |k: Option<&Kind>| matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. } | Kind::Own | Kind::Region { .. }));
         match deref(&kind, kind(fd)) {
             // An epoll set needs the stack only if it watches a socket (an
             // app that runs its own TCP watches only its own descriptors).
@@ -418,7 +422,7 @@ impl Fds {
                         return 0; // the other end is closed: end of stream
                     }
                 }
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -474,7 +478,7 @@ impl Fds {
                         return n as i64;
                     }
                 }
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -1235,6 +1239,13 @@ impl Fds {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if p == REGION_PATH {
+            if crate::vol::region_size(self.owner as usize).is_none() {
+                return -ENOENT;
+            }
+            let acc = flags & 3;
+            return self.alloc(Kind::Region { pos: 0, read: acc != O_WRONLY_ONLY, write: acc != 0 }, false);
+        }
         let dir = match self.vfs.open(&p, flags) {
             Ok(d) => d,
             Err(e) => return e.wrapping_neg(),
@@ -1250,7 +1261,23 @@ impl Fds {
 
     pub fn lseek(&mut self, fd: i64, off: i64, whence: u64) -> i64 {
         let slot = self.slot_of(fd);
+        let owner = self.owner as usize;
         let Fds { vfs, table, .. } = self;
+        if let Some(Fd { kind: Kind::Region { pos, .. }, .. }) = slot.and_then(|i| table.get_mut(i)) {
+            let base = match whence {
+                0 => 0,
+                1 => *pos as i64,
+                2 => crate::vol::region_size(owner).unwrap_or(0) as i64,
+                _ => return -EINVAL,
+            };
+            return match base.checked_add(off) {
+                Some(n) if n >= 0 => {
+                    *pos = n as u64;
+                    n
+                }
+                _ => -EINVAL,
+            };
+        }
         let Some(Fd { kind: Kind::File { path, pos, .. }, .. }) = slot.and_then(|i| table.get_mut(i)) else {
             return if self.has(fd) { -29 } else { -EBADF };
         };
@@ -1280,6 +1307,7 @@ impl Fds {
         let (dir, size, p) = match self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind) {
             Some(Kind::File { path, .. }) => (false, self.vfs.stat(path).map_or(0, |s| s.size), path.clone()),
             Some(Kind::Dir { path, .. }) => (true, 0, path.clone()),
+            Some(Kind::Region { .. }) => (false, crate::vol::region_size(self.owner as usize).unwrap_or(0), String::from(REGION_PATH)),
             Some(_) => (false, 0, String::from("/dev/socket")),
             None => return -EBADF,
         };
@@ -1297,6 +1325,14 @@ impl Fds {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if p == REGION_PATH {
+            return match crate::vol::region_size(self.owner as usize) {
+                Some(n) => {
+                    if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(false, n, ino(&p))) { 0 } else { -EFAULT }
+                }
+                None => -ENOENT,
+            };
+        }
         match self.vfs.stat(&p) {
             Some(s) => {
                 if sys::write_user(crate::cur_pm(), out, 128, &stat_bytes(s.dir, s.size, ino(&p))) { 0 } else { -EFAULT }
@@ -1365,8 +1401,22 @@ impl Fds {
 
     /// fsync, fdatasync, sync, syncfs: save `/data` to the process's volume
     /// if it has one (`guest/vol.rs`), and return once the device has it.
+    /// On `/dev/region` (`fd`), only the region: every write completed
+    /// before is stable when it returns. `sync()` (no descriptor) does both.
     /// Everything else lives in memory and has nothing to sync.
-    pub fn sync(&mut self, _: crate::Held) -> i64 {
+    pub fn sync(&mut self, h: crate::Held, fd: Option<i64>) -> i64 {
+        let k = self.owner as usize;
+        let on_region = fd.is_some_and(|fd| self.is_region(fd));
+        if on_region || (fd.is_none() && crate::vol::region_size(k).is_some()) {
+            let r = crate::vol::region_sync(k);
+            if r < 0 || on_region {
+                return r;
+            }
+        }
+        self.sync_data(h)
+    }
+
+    fn sync_data(&mut self, _: crate::Held) -> i64 {
         let k = self.owner as usize;
         if crate::vol::down(k) {
             // Its volume could not be read, or used whole, at this start,
@@ -1432,3 +1482,86 @@ impl Fds {
 
 const ENOTDIR_: i64 = vfs::ENOTDIR;
 const O_WRONLY_ONLY: u64 = 1;
+
+/// Where a process's raw region appears.
+pub const REGION_PATH: &str = "/dev/region";
+/// The most bytes one call moves to or from a raw region (a short count
+/// past it): the copies go through the core's heap one request at a time,
+/// so this bounds only how long the call holds the lock.
+const REGION_IO_MAX: u64 = 4 << 20;
+
+impl Fds {
+    /// `fd` is the process's raw region (or a dup of it).
+    pub fn is_region(&self, fd: i64) -> bool {
+        self.region_slot(fd).is_some()
+    }
+
+    fn region_slot(&self, fd: i64) -> Option<usize> {
+        let mut i = self.slot_of(fd)?;
+        if let Some(Fd { kind: Kind::Alias { to }, .. }) = self.table.get(i) {
+            i = self.slot_of(*to)?;
+        }
+        matches!(self.table.get(i), Some(Fd { kind: Kind::Region { .. }, .. })).then_some(i)
+    }
+
+    /// read, write (`at` None: at the descriptor's position, which moves),
+    /// pread64, pwrite64 on `/dev/region`. The app's buffer is checked whole
+    /// before the disk is touched, and copied a request at a time through
+    /// the verified `sys` calls.
+    pub fn region_rw(&mut self, _: crate::Held, fd: i64, buf: u64, len: u64, at: Option<u64>, write: bool) -> i64 {
+        let Some(i) = self.region_slot(fd) else { return -EBADF };
+        let k = self.owner as usize;
+        let Some(Fd { kind: Kind::Region { pos, read: r, write: w }, .. }) = self.table.get(i) else { return -EBADF };
+        if (write && !*w) || (!write && !*r) {
+            return -EBADF;
+        }
+        let off = at.unwrap_or(*pos);
+        if len == 0 {
+            return 0;
+        }
+        let len = len.min(REGION_IO_MAX);
+        if !crate::user_can(buf, len, !write) {
+            return -EFAULT;
+        }
+        let pm = crate::cur_pm();
+        let n = if write {
+            let mut fill = |o: u64, dst: &mut [u8]| match sys::read_user(pm, buf.wrapping_add(o), dst.len() as u64) {
+                Some(v) if v.len() == dst.len() => {
+                    dst.copy_from_slice(&v);
+                    true
+                }
+                _ => false,
+            };
+            crate::vol::region_io(k, off, len, crate::vol::Io::Write(&mut fill))
+        } else {
+            let mut put = |o: u64, src: &[u8]| sys::write_user(pm, buf.wrapping_add(o), src.len() as u64, src);
+            crate::vol::region_io(k, off, len, crate::vol::Io::Read(&mut put))
+        };
+        if n > 0 && at.is_none() {
+            if let Some(Fd { kind: Kind::Region { pos, .. }, .. }) = self.table.get_mut(i) {
+                *pos = off.saturating_add(n as u64);
+            }
+        }
+        n
+    }
+
+    /// readv/writev on `/dev/region`.
+    pub fn region_vectored(&mut self, h: crate::Held, fd: i64, iov: u64, cnt: u64, write: bool) -> i64 {
+        let v = match abi::read_iovecs(crate::cur_pm(), iov, cnt, 64) {
+            Ok(v) => v,
+            Err(e) => return e.wrapping_neg(),
+        };
+        let mut total = 0i64;
+        for (base, len) in v {
+            let r = self.region_rw(h, fd, base, len, None, write);
+            if r < 0 {
+                return if total > 0 { total } else { r };
+            }
+            total = abi::add_total(total, r);
+            if (r as u64) < len {
+                break;
+            }
+        }
+        total
+    }
+}

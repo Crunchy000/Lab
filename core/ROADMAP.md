@@ -44,6 +44,8 @@ rough order. Tick an item when it lands.
   - [ ] x2APIC, the TSC-deadline timer, MSI-X, starting the other cores, IPIs; the guest tests under KVM in CI
   - [ ] The entry and MMU proofs on the x86 binary, their planted bugs, and the panic audit
   - [ ] Speculation mitigations between tenants; an AWS x86 instance (UEFI, ACPI, NVMe, ENA)
+- [x] Raw disk regions for apps (`region=<MiB>`, `/dev/region`): read and written in place, verified bounds, FLUSH in the verified virtio-blk driver, large requests with four in flight (`guest/region.sh`). Next: requests without the core's lock held while the device works (completions by interrupt), NVMe Flush in place of FUA on every write, zero-copy from the app's buffer
+- [ ] Object storage (S3-compatible) on raw regions: one node first, then 3 copies with a 2-of-3 quorum, erasure coding of sealed extents
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
 ## Security items to resolve

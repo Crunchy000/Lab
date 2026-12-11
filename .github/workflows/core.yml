@@ -346,6 +346,10 @@ jobs:
         run: QEMU_SMP=4 guest/web.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
+      - name: Raw disk regions (/dev/region) read and written in place, flushed at each sync; on virtio-blk and on NVMe
+        run: |
+          guest/region.sh
+          REGION_DISK=NVMe guest/region.sh
       - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks
         run: guest/rootport.sh
       - name: RAM above 4 GiB is process memory - 8 processes of 896 MiB on 8 GiB

@@ -116,9 +116,9 @@ The core under QEMU's emulation (TCG, not KVM), three VMs, one client:
 
 The cost under `sync=full` is the core's volume: each fsync saves **all of
 `/data`** to the disk (two copies, a header last), 4 KiB request by 4 KiB
-request. That is the first thing to change for real use (an incremental
-volume: append the WAL's new bytes, rewrite only changed pages at a
-checkpoint). KVM numbers on the Pi 5 are still to be taken.
+request. That is the first thing to change for real use: the raw disk region
+(`region=<MiB>`, `/dev/region`, in the README) is the core side of it, and
+a SQLite VFS over it is next. KVM numbers on the Pi 5 are still to be taken.
 
 ## The archive: object storage and time travel
 

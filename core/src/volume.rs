@@ -18,6 +18,13 @@
 //!   payload the glue then reads is inside the half (and so inside the
 //!   region). The payload itself is checked against the header's SHA-256
 //!   digest by the glue.
+//!
+//! Raw regions (`region=<MiB>`, `/dev/region` in the app) are laid out by
+//! the same `Layout`, after the volumes. Every request the glue sends for
+//! one goes through `at`, which gives its first sector on the disk only if
+//! the whole request lies in the process's region: so a raw region's
+//! reads and writes, whatever offsets and lengths the app passes, never
+//! touch a sector of another process's region or volume.
 
 #![allow(unused_imports)]
 
@@ -27,7 +34,8 @@ use vstd::prelude::*;
 verus! {
 
 pub const SECTOR: u64 = 512;
-pub const MAX_VOLS: usize = 16;
+/// Volumes and raw regions together.
+pub const MAX_VOLS: usize = 32;
 /// Disks up to 2^40 sectors (512 TiB): sector arithmetic never overflows.
 pub const MAX_SECTORS: u64 = 0x100_0000_0000;
 /// Header bytes used in the first sector of a half.
@@ -148,6 +156,33 @@ impl Layout {
             None
         }
     }
+}
+
+/// Sectors `rel .. rel + count` of the region `[start, start + n)`: the
+/// first one's number on the disk, or `None` if any of them lies outside
+/// the region.
+pub fn at(start: u64, n: u64, rel: u64, count: u64) -> (r: Option<u64>)
+    requires
+        start + n <= u64::MAX,
+    ensures
+        r matches Some(s) ==> s == start + rel && start <= s && s + count <= start + n,
+        r is None ==> rel + count > n,
+{
+    if rel > n || count > n - rel {
+        None
+    } else {
+        Some(start + rel)
+    }
+}
+
+/// Bytes in a raw region of `n` sectors.
+pub fn bytes(n: u64) -> (r: u64)
+    requires
+        n <= MAX_SECTORS,
+    ensures
+        r == n * SECTOR,
+{
+    n * SECTOR
 }
 
 /// Half `h` (0 or 1) of the region `[start, start + len)`: (first sector,

@@ -314,8 +314,11 @@ impl Proc {
             0x1002 | 0x1003 | 0x1004 | 0x1007 => self.own_tcp,
             _ => false,
         };
+        // A raw region (`/dev/region`) is on the disk, under the lock too.
+        let region = matches!(n, 63 | 64 | 65 | 66 | 67 | 68) && self.fds.is_region(a[0] as i64);
         let held = match n {
             278 | 81 | 82 | 83 | 267 => big.held(),
+            _ if region => big.held(),
             _ => None,
         };
         let mut none: Option<NetStack> = None;
@@ -336,6 +339,16 @@ impl Proc {
             216 => self.mm.mremap(&mut Cur, a[0], a[1], a[2], a[3]),
             226 => self.mm.mprotect(&mut Cur, a[0], a[1], a[2]),
             233 => self.mm.madvise(&mut Cur, a[0], a[1], a[2]),
+            // ---------------------------------------- the raw disk region --
+            63 | 64 | 65 | 66 | 67 | 68 if region => match (held, n) {
+                (None, _) => -EIO,
+                (Some(h), 63) => self.fds.region_rw(h, a[0] as i64, a[1], a[2], None, false),
+                (Some(h), 64) => self.fds.region_rw(h, a[0] as i64, a[1], a[2], None, true),
+                (Some(h), 65) => self.fds.region_vectored(h, a[0] as i64, a[1], a[2], false),
+                (Some(h), 66) => self.fds.region_vectored(h, a[0] as i64, a[1], a[2], true),
+                (Some(h), 67) => self.fds.region_rw(h, a[0] as i64, a[1], a[2], Some(a[3]), false),
+                (Some(h), _) => self.fds.region_rw(h, a[0] as i64, a[1], a[2], Some(a[3]), true),
+            },
             // ----------------------------------------------------- stdio ---
             64 if a[0] > 2 => self.fds.write(net, a[0] as i64, a[1], a[2], false),
             64 => self.write(a[0], a[1], a[2]),
@@ -382,7 +395,7 @@ impl Proc {
             46 => self.fds.ftruncate(a[0] as i64, a[1]),
             // fsync, fdatasync, sync, syncfs: /data to the process's volume, if any
             81 | 82 | 83 | 267 => match held {
-                Some(h) => self.fds.sync(h),
+                Some(h) => self.fds.sync(h, (n != 81).then_some(a[0] as i64)),
                 None => -EIO,
             },
             38 => self.fds.renameat(a[0] as i32 as i64, a[1], a[2] as i32 as i64, a[3], 0),
