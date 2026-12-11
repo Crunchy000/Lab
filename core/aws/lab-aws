@@ -8,6 +8,8 @@
 #
 #   lab-aws preflight                  what the account allows; creates nothing
 #   lab-aws up [options]               create a run and install it (prints what it costs per hour)
+#   lab-aws up --native                the smallest run: the network and one small helper, for
+#                                      lab-aws ami and boot-native (the core booted as an instance) alone
 #   lab-aws stage NAME... | all        on the current run: boot net disk objstore sqlite sqlite-grpc app
 #   lab-aws scenario NAME... | all     steady kill-replica cut-replica failover cut-primary freeze
 #                                      rolling-restart quick-rejoin remove-then-restart replace-node slow-link
@@ -31,6 +33,7 @@
 #   --ttl MINUTES          every instance powers itself off and terminates after this (default 240)
 #   --data-gib N           the data volume per node (default 8)
 #   --files                keep the stores in files on the root volume instead of raw partitions
+#   --native               no test nodes: only the network and a t3.small helper (writes the AMI)
 #   --from-source REF      build sqlrep and objstore on the nodes from this commit (default:
 #                          the nightly release's lab-apps bundle)
 #
@@ -166,7 +169,7 @@ EOF
 
 cmd_up() {
   need aws "the AWS CLI"
-  local arch=mixed xt=m7i.large at=m7g.large ct=c7i.large ttl=240 gib=8 rawmode=1 src=""
+  local arch=mixed xt=m7i.large at=m7g.large ct=c7i.large ttl=240 gib=8 rawmode=1 src="" native=""
   while (( $# )); do
     case "$1" in
       --arch) arch="$2"; shift 2 ;;
@@ -178,6 +181,7 @@ cmd_up() {
       --data-gib) gib="$2"; shift 2 ;;
       --files) rawmode=""; shift ;;
       --from-source) src="$2"; shift 2 ;;
+      --native) native=1; ct="${LAB_HELPER_TYPE:-t3.small}"; shift ;;
       *) die "up: unknown option $1" ;;
     esac
   done
@@ -192,6 +196,9 @@ cmd_up() {
     arm) types=("$at" "$at" "$at") ;;
     *) die "--arch mixed|x86|arm" ;;
   esac
+  local names=(n0 n1 n2 client)
+  # --native: no nodes; the zones need only offer the helper and the type boot-native uses.
+  [[ -n $native ]] && { types=("${LAB_NATIVE_TYPE:-c7g.medium}"); names=(client); }
   RUN="lab-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
   S="$(state_dir "$RUN")"
   mkdir -p "$S/results"
@@ -202,7 +209,10 @@ cmd_up() {
   save TTL "$ttl"
   save RAW "$rawmode"
   save SRC "$src"
+  save NATIVE "$native"
+  save NAMES "${names[*]}"
   save CREATED "$(date -u +%s)"
+  save ACCOUNT "$(aws sts get-caller-identity --query Account --output text)"
   say "run $RUN in $REGION; state in $S"
   # Cost, before anything is made.
   local total=0 p
@@ -210,7 +220,11 @@ cmd_up() {
     p="$(price "$t")"; [[ -n $p ]] || p=0.2
     total="$(python3 -c "print(round($total + $p, 4))")"
   done
-  say "instances: n0..n2 ${types[*]}, client $ct: about \$$total/h on demand, plus EBS (~\$$(python3 -c "print(round(4 * (16 + $gib) * 0.08 / 730, 3))")/h);"
+  if [[ -n $native ]]; then
+    say "the smallest run: a $ct helper now, and ${types[0]} for boot-native later"
+  else
+    say "instances: n0..n2 ${types[*]}, client $ct: about \$$total/h on demand, plus EBS (~\$$(python3 -c "print(round(4 * (16 + $gib) * 0.08 / 730, 3))")/h);"
+  fi
   say "every instance terminates itself after $ttl min whatever happens (lab-aws extend to move it)"
 
   # Three zones where every type needed is offered.
@@ -264,9 +278,11 @@ cmd_up() {
 
   # The instances: n0..n2 one per zone, the client beside n0.
   user_data "$ttl" > "$S/user-data"
-  local ids=() names=(n0 n1 n2 client) i
+  local ids=() i all=(n0 n1 n2 client)
   for i in 0 1 2 3; do
+    [[ -n $native && $i != 3 ]] && continue
     local t="${types[$i]:-$ct}" ami cpu=() sn="${subnets[$((i % 3))]}" bdm
+    [[ $i == 3 ]] && t="$ct"
     [[ $i == 3 ]] && sn="${subnets[0]}"
     case "$(txt ec2 describe-instance-types --instance-types "$t" --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures[0]')" in
       arm64) ami="$arm" ;; *) ami="$amd" ;;
@@ -284,15 +300,20 @@ cmd_up() {
            --security-group-ids "$SG" --user-data "file://$S/user-data" "${cpu[@]}" \
            --instance-initiated-shutdown-behavior terminate --block-device-mappings "$bdm" \
            --metadata-options HttpTokens=required,HttpEndpoint=enabled \
-           --tag-specifications "$(tags instance "$RUN-${names[$i]}")" "$(tags volume "$RUN-${names[$i]}")" \
+           --tag-specifications "$(tags instance "$RUN-${all[$i]}")" \
+             "$(tags volume "$RUN-${all[$i]}")" \
            --query 'Instances[0].InstanceId')"
     ids+=("$id")
-    say "${names[$i]}: $id $t in ${azs[$((i % 3))]}${cpu:+ (nested virtualization)}"
+    say "started ${all[$i]}: $t, arn:aws:ec2:$REGION:$ACCOUNT:instance/$id, ${azs[$((i % 3))]}${cpu:+ (nested virtualization)}"
   done
   save IDS "${ids[*]}"
   say "waiting for the instances to run"
   ec2 wait instance-running --instance-ids "${ids[@]}"
   describe
+  if [[ -n $native ]]; then
+    say "up: $RUN. Next: lab-aws ami, lab-aws boot-native, then lab-aws down"
+    return
+  fi
   [[ -n ${LAB_SKIP_INSTALL:-} ]] || cmd_install
   say "up: $RUN. Next: lab-aws test (or stage/scenario NAME), then lab-aws down"
 }
@@ -306,8 +327,9 @@ describe() { # the instances' addresses into the run's state
   for id in $IDS; do grep "^$id" <<< "$out" >> "$S/hosts"; done
 }
 host_of() { # host_of n0|n1|n2|client FIELD(2 private, 3 public, 4 az, 5 type, 6 arch, 7 data volume)
-  local k
-  case "$1" in n0) k=1 ;; n1) k=2 ;; n2) k=3 ;; client) k=4 ;; *) die "no host $1" ;; esac
+  local k=0 n
+  for n in ${NAMES:-n0 n1 n2 client}; do k=$((k + 1)); [[ $n == "$1" ]] && break; n=""; done
+  [[ -n ${n:-} ]] || die "no host $1 in this run (${NAMES:-n0 n1 n2 client})"
   sed -n "${k}p" "$S/hosts" | cut -f"$2"
 }
 SSHOPTS=()
@@ -440,9 +462,11 @@ down_run() { # down_run RUN: delete by tag, whatever state the run is in
   ids="$(txt ec2 describe-instances "${f[@]}" "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
           --query 'Reservations[].Instances[].InstanceId' | nonone)"
   if [[ -n $ids ]]; then
-    say "terminating $ids"
+    local x0
+    for x0 in $ids; do say "terminating arn:aws:ec2:$REGION:${ACCOUNT:-$(aws sts get-caller-identity --query Account --output text)}:instance/$x0"; done
     ec2 terminate-instances --instance-ids $ids > /dev/null
     ec2 wait instance-terminated --instance-ids $ids
+    say "terminated: $(tr '\t\n' '  ' <<< "$ids")"
   fi
   local x
   for x in $(txt ec2 describe-images --owners self "${f[@]}" --query 'Images[].ImageId' | nonone); do say "deregistering $x"; quiet ec2 deregister-image --image-id "$x"; done
@@ -505,6 +529,11 @@ cmd_sweep() {
 # ------------------------------------------------------- the native core --
 cmd_ami() {
   load
+  local end=$((SECONDS + 600))
+  until on client test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
+    (( SECONDS < end )) || die "client: not ready after 10 minutes"
+    sleep 5
+  done
   # The client writes the nightly Graviton disk image to a fresh volume in
   # its own zone; a snapshot of that volume becomes an arm64 UEFI AMI with
   # ENA. No S3 bucket, no vmimport role, no coldsnap on this machine.
@@ -542,7 +571,7 @@ cmd_boot_native() {
   local id
   id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" \
          --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
-  say "booting the core as $id ($t); it powers itself off after its run (deadline 300 s), and so terminates"
+  say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so terminates"
   local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st
   while (( SECONDS < end )); do
     txt ec2 get-console-output --instance-id "$id" --latest --query Output 2>/dev/null | nonone > "$log.tmp" || true
