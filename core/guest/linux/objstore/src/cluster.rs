@@ -537,7 +537,7 @@ impl Cluster {
             let mut d = Dec(&unit);
             while let (Some(_), Some(p)) = (d.u8(), d.bytes()) {
                 for c in store::version_chunks(p).unwrap_or_default() {
-                    if !store.chunks.contains_key(&c.hash) && !need.contains(&c.hash) {
+                    if !need.contains(&c.hash) && !store.chunk_ok(&c.hash) {
                         need.push(c.hash);
                     }
                 }

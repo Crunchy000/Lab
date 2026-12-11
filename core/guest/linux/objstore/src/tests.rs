@@ -303,3 +303,53 @@ fn a_fence_keeps_its_highest_epoch_through_reopens_and_compaction() {
     assert_eq!(s.fence("b", "db2/"), 3);
     let _ = std::fs::remove_file(&p);
 }
+
+/// A chunk record a killed process left torn (its write cut short) is in
+/// the index after a reopen, since the scan does not read chunk payloads.
+/// A peer's version naming it must not be taken on its strength: the
+/// version is refused until the chunk comes again, and then reads back.
+#[test]
+fn a_torn_chunk_is_not_trusted_for_a_peers_version() {
+    let data: Vec<u8> = (0..CHUNK as u32).map(|i| (i * 13 + i / 777) as u8).collect();
+    // The peer: its version record, as its journal sends it.
+    let pp = tmp("torn-chunk-peer");
+    let mut peer = open(&pp, 32 << 20);
+    peer.put_bucket(BucketRec { name: "b".into(), stamp: 0, exists: true, versioning: 0, created_ms: 1 }).ok().unwrap();
+    peer.journal = Some(Vec::new());
+    put(&mut peer, "b", "k", &data, false);
+    let j = peer.journal.take().unwrap();
+    let mut d = Dec(&j);
+    let mut rec = None;
+    while let (Some(tag), Some(p)) = (d.u8(), d.bytes()) {
+        if tag == J_VERSION {
+            rec = Some(p.to_vec());
+        }
+    }
+    let rec = rec.expect("the peer's journal holds its version");
+    // This node: the same chunk written, never synced, and torn.
+    let p = tmp("torn-chunk");
+    let mut s = open(&p, 32 << 20);
+    s.put_bucket(BucketRec { name: "b".into(), stamp: 0, exists: true, versioning: 0, created_ms: 1 }).ok().unwrap();
+    s.sync().ok().unwrap();
+    let c = s.put_chunk(&data).ok().unwrap();
+    let at = s.chunks.get(&c.hash).unwrap().loc.at;
+    drop(s);
+    let mut f = std::fs::read(&p).unwrap();
+    for b in &mut f[at as usize + 4096..at as usize + 8192] {
+        *b = 0; // the end of its write never landed
+    }
+    std::fs::write(&p, &f).unwrap();
+    let mut s = open(&p, 32 << 20);
+    assert!(s.chunks.contains_key(&c.hash), "the scan indexes the torn chunk");
+    assert!(s.apply_version(&rec).is_err(), "a version must not be taken on a torn chunk");
+    assert!(!s.chunk_ok(&c.hash));
+    // The chunk comes again (from the peer): now the version is taken.
+    let c2 = s.put_chunk(&data).ok().unwrap();
+    s.sync().ok().unwrap();
+    s.apply_version(&rec).ok().unwrap();
+    s.unpin(&[c2]);
+    s.sync().ok().unwrap();
+    assert_eq!(get(&s, "b", "k").unwrap(), data);
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&pp);
+}

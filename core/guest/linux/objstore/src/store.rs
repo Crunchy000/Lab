@@ -1023,7 +1023,7 @@ impl Store {
             return Ok(());
         }
         if let Body::Chunks(cs) = &v.body {
-            if cs.iter().any(|c| !self.chunks.contains_key(&c.hash)) {
+            if cs.iter().any(|c| !self.chunk_ok(&c.hash)) {
                 return Err(Err::Corrupt(format!("version {} of {} came without its chunks", v.vid, v.key)));
             }
         }
@@ -1136,6 +1136,28 @@ impl Store {
     /// The version `vid` of a key, if here.
     pub fn version(&self, bucket: &str, key: &str, vid: u64) -> Option<&Version> {
         self.objects.get(&(bucket.to_string(), key.to_string()))?.iter().find(|v| v.vid == vid)
+    }
+
+    /// A chunk here that a version may name. The scan at start does not
+    /// read chunk payloads, so a chunk record a crash tore part way (a
+    /// killed process's last write can be cut short) is in the index too.
+    /// A chunk named by a version on the disk, or written since the start
+    /// (pinned, staged), is whole; any other is read and checked once, and
+    /// dropped from the index if torn, so that it is fetched or written
+    /// again instead of trusted.
+    pub fn chunk_ok(&mut self, h: &Hash) -> bool {
+        let Some(l) = self.chunks.get(h) else { return false };
+        if self.refs.contains_key(h) || self.pinned.contains_key(h) || self.staged.contains_key(h) {
+            return true;
+        }
+        let len = l.len;
+        if self.read_chunk(&ChunkRef { hash: *h, len }).is_ok() {
+            self.stage(*h);
+            return true;
+        }
+        eprintln!("objstore: chunk {} is torn (a crash cut its write short): dropped, to be fetched again", hex(h));
+        self.chunks.remove(h);
+        false
     }
 
     /// One chunk's bytes, checked against its hash.
