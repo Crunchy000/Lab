@@ -253,9 +253,10 @@ fn each_way_a_card_can_turn_initialisation_down_is_an_error() {
         ("no reset timeout", |e| e.reset_timeout = 0, |r| matches!(r, InitErr::NotReady)),
         ("register reads answered for another register", |e| e.wrong_offset = true, |r| matches!(r, InitErr::NotReady)),
         ("an MTU below 1500", |e| e.max_mtu = 1000, |r| matches!(r, InitErr::MtuTooSmall)),
-        ("Get Feature failing", |e| e.fail_admin = Some(8), |r| matches!(r, InitErr::AdminFailed)),
-        ("Create CQ failing", |e| e.fail_admin = Some(3), |r| matches!(r, InitErr::AdminFailed)),
-        ("Create SQ failing", |e| e.fail_admin = Some(1), |r| matches!(r, InitErr::AdminFailed)),
+        ("Get Feature failing", |e| e.fail_admin = Some(8), |r| matches!(r, InitErr::AdminFailed { cmd: 1, status: 1 })),
+        // The transmit queue's CQ and SQ come first: commands 2 and 3.
+        ("Create CQ failing", |e| e.fail_admin = Some(3), |r| matches!(r, InitErr::AdminFailed { cmd: 2, status: 1 })),
+        ("Create SQ failing", |e| e.fail_admin = Some(1), |r| matches!(r, InitErr::AdminFailed { cmd: 3, status: 1 })),
         ("a doorbell among the control registers", |e| e.bad_doorbell = true, |r| matches!(r, InitErr::BadDoorbell)),
     ];
     for (what, change, want) in cases {
@@ -406,7 +407,13 @@ fn an_admin_completion_naming_another_command_or_posted_twice_is_an_error() {
     for lie in [EnaLie::Id(7), EnaLie::Id(0xfff), EnaLie::Twice] {
         match up_with(16, |e| e.admin_lie = lie) {
             Ok(_) => panic!("{lie:?}: the driver came up"),
-            Err(e) => assert!(matches!(e, InitErr::AdminFailed), "{lie:?}: the wrong error"),
+            Err(e) => {
+                assert!(matches!(e, InitErr::AdminFailed { .. }), "{lie:?}: the wrong error");
+                // Get Feature's own completion never comes: the console says so.
+                if let EnaLie::Id(_) = lie {
+                    assert!(matches!(e, InitErr::AdminFailed { cmd: 1, status: crate::ena::ADMIN_NO_COMPLETION }), "{lie:?}");
+                }
+            }
         }
         device::clean();
     }

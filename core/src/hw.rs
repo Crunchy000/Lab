@@ -3698,6 +3698,23 @@ impl EnaRegs {
         if self.resp != 0 { "ENA over PCI (polled, readless register reads)" } else { "ENA over PCI (polled)" }
     }
 
+    /// For the console when bringing the card up failed: its version,
+    /// controller version, capabilities and device status registers, and
+    /// its PCI ids and revision (`None`: a readless read went unanswered).
+    pub fn report(&mut self, bus: &mut Bus) -> alloc::string::String {
+        self.set_resp(bus);
+        let mut r = |off: u64| match self.r32(bus, off) {
+            Some(v) => alloc::format!("{v:#010x}"),
+            None => alloc::string::String::from("no answer"),
+        };
+        let (ver, ctl, caps, sts) = (r(0x00), r(0x04), r(ena_reg::CAPS), r(ena_reg::DEV_STS));
+        let rev = self.dev.cfg_r8(bus, 0x08);
+        alloc::format!(
+            "ENA {:04x}:{:04x} rev {rev:#04x} (registers at {:#x}, {} KiB{}): version {ver}, controller {ctl}, caps {caps}, status {sts}",
+            self.dev.vendor, self.dev.device, self.base, self.len >> 10, if self.resp != 0 { ", readless" } else { "" }
+        )
+    }
+
     /// Test-only: the base of the registers.
     pub fn base(&self) -> u64 {
         self.base

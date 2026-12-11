@@ -66,6 +66,55 @@ pub enum Err {
     OutOfDmaMemory,
 }
 
+impl Err {
+    /// What went wrong, for the console: the step and, for an ENA admin
+    /// command, the status its completion gave.
+    pub fn describe(&self) -> alloc::string::String {
+        use alloc::format;
+        match self {
+            Err::NoDevice => "no network device".into(),
+            Err::OutOfDmaMemory => "out of DMA memory for its buffers".into(),
+            Err::Init(e) => format!(
+                "virtio-net: {}",
+                match e {
+                    net::InitErr::NotANetDevice => "not a network device",
+                    net::InitErr::MissingFeatures => "a feature it needs is missing",
+                    net::InitErr::FeaturesRejected => "the features were refused",
+                    net::InitErr::QueueTooSmall => "a queue is too small",
+                    net::InitErr::OutOfDmaMemory => "out of DMA memory",
+                }
+            ),
+            Err::EnaInit(e) => match e {
+                ena::InitErr::NotReady => "ENA: the device did not reset, or did not take its admin queue (not ready, or a fatal error)".into(),
+                ena::InitErr::AdminFailed { cmd, status } => {
+                    let what = match cmd {
+                        1 => "Get Feature (device attributes)",
+                        2 => "Create CQ (transmit)",
+                        3 => "Create SQ (transmit)",
+                        4 => "Create CQ (receive)",
+                        5 => "Create SQ (receive)",
+                        _ => "an admin command",
+                    };
+                    if *status == ena::ADMIN_NO_COMPLETION {
+                        format!("ENA: admin command {what}: no completion (timed out, or the admin queue broke)")
+                    } else {
+                        format!("ENA: admin command {what} failed with status {status}")
+                    }
+                }
+                ena::InitErr::MtuTooSmall => "ENA: its largest MTU is below 1500".into(),
+                ena::InitErr::BadDoorbell => "ENA: it named a doorbell outside its registers".into(),
+                ena::InitErr::OutOfDmaMemory => "ENA: out of DMA memory (or a queue out of its reach)".into(),
+            },
+        }
+    }
+}
+
+/// The ENA's registers, read again, for the console after bringing it up
+/// failed (`EnaRegs::report`).
+pub fn ena_report(mut bus: Bus, alloc: &mut DmaAlloc) -> Option<alloc::string::String> {
+    EnaRegs::find(&mut bus, alloc).map(|mut r| r.report(&mut bus))
+}
+
 impl VirtioNet {
     pub fn new(mut bus: Bus, alloc: &mut DmaAlloc) -> Result<(VirtioNet, &'static str), Err> {
         let (dev, what) = match Transport::find_net(&mut bus) {

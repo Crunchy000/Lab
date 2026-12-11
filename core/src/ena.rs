@@ -280,11 +280,18 @@ pub open spec fn rx_ok(b: DmaBuf, e: EnaSqe) -> bool {
     &&& RX_MIN <= b.len() <= 0xffff
 }
 
+/// `InitErr::AdminFailed`'s status when no completion came.
+pub const ADMIN_NO_COMPLETION: u16 = 0x100;
+
 pub enum InitErr {
     /// The device did not reset, or did not take its admin queue.
     NotReady,
-    /// An admin command failed, timed out or the queue broke.
-    AdminFailed,
+    /// An admin command failed, timed out or the queue broke: which
+    /// (`cmd`: 1 Get Feature device attributes; 2 and 3 Create CQ and
+    /// Create SQ for transmit, 4 and 5 for receive) and the status its
+    /// completion gave (`ADMIN_NO_COMPLETION`: none came, or the queue
+    /// broke).
+    AdminFailed { cmd: u8, status: u16 },
     /// The device's largest MTU is below 1500 bytes.
     MtuTooSmall,
     /// The device named a doorbell outside its registers.
@@ -368,13 +375,16 @@ fn create_io(bus: &mut Bus, admin: &mut Queue<()>, regs: &EnaRegs, q: &mut EnaQ,
         return Err(InitErr::OutOfDmaMemory);
     }
     let words = if tx { TX_CQ_WORDS } else { RX_CQ_WORDS };
+    let at: u8 = if tx { 2 } else { 4 };
     let cq = match admin_run(bus, admin, EnaSqe::CreateCq { addr: cq_addr, depth, words }) {
         Some((0, w)) => (w[0] & 0xffff) as u16,
-        _ => return Err(InitErr::AdminFailed),
+        Some((s, _)) => return Err(InitErr::AdminFailed { cmd: at, status: s as u16 }),
+        None => return Err(InitErr::AdminFailed { cmd: at, status: ADMIN_NO_COMPLETION }),
     };
     let db = match admin_run(bus, admin, EnaSqe::CreateSq { addr: sq_addr, depth, cq, tx }) {
         Some((0, w)) => w[1],
-        _ => return Err(InitErr::AdminFailed),
+        Some((s, _)) => return Err(InitErr::AdminFailed { cmd: at + 1, status: s as u16 }),
+        None => return Err(InitErr::AdminFailed { cmd: at + 1, status: ADMIN_NO_COMPLETION }),
     };
     if q.set_doorbell(regs, db) {
         Ok(())
@@ -460,7 +470,8 @@ impl EnaDev {
         // and the largest MTU (dword 10).
         let w = match admin_run(bus, &mut admin, EnaSqe::GetFeature { id: FEATURE_DEVICE_ATTRIBUTES }) {
             Some((0, w)) => w,
-            _ => return Err(InitErr::AdminFailed),
+            Some((s, _)) => return Err(InitErr::AdminFailed { cmd: 1, status: s as u16 }),
+            None => return Err(InitErr::AdminFailed { cmd: 1, status: ADMIN_NO_COMPLETION }),
         };
         let (features, m0, m1, max_mtu) = (w[2], w[6], w[7], w[8]);
         if max_mtu < MTU {
