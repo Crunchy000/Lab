@@ -73,26 +73,59 @@ const UNMAPPED: usize = 0x4be8_0000;
 
 /// The page map from the inside: partial munmap, mprotect, W^X, and the core
 /// refusing to touch pages the app itself could not.
+///
+/// Other threads of this process map and unmap pages while this runs (the
+/// tokio workers, the allocator), and a page this function has unmapped is
+/// the first one they may be given: the hole in the middle of its three, or
+/// any page it unmaps. So it never acts on a page it has given back, except
+/// once, in the very next call, to see that it is gone (and it looks again,
+/// on a new mapping, if someone had taken it: `write` then succeeds). An
+/// mprotect or a munmap of such a page would change another thread's page
+/// (a thread then wrote into a read-only page and the core restarted the
+/// app; found in CI under KVM, where the threads interleave differently).
+/// What the core must refuse as unmapped is checked at `UNMAPPED`, which no
+/// thread can have.
 fn pagemap_checks() -> String {
     use libc::*;
     let mut out = String::new();
     let mut check = |name: &str, ok: bool| out += &format!("{name}: {}\n", if ok { "ok" } else { "BAD" });
     unsafe {
-        let p = mmap(std::ptr::null_mut(), 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
-        check("mmap 3 pages", p as isize != -1);
-        check("fresh pages read as zero", (0..3 * 4096).all(|i| *p.add(i) == 0));
-        for i in 0..3 { *p.add(i * 4096) = 7; }
-        check("munmap the middle page", munmap(p.add(4096) as *mut c_void, 4096) == 0);
-        check("the core refuses to read an unmapped page for us", write(1, p.add(4096) as *const c_void, 16) < 0 && *__errno_location() == EFAULT);
-        check("the pages around it survive", *p == 7 && *p.add(2 * 4096) == 7);
+        let mut p = std::ptr::null_mut::<u8>();
+        let (mut mapped, mut zero, mut gone, mut survive) = (false, false, false, false);
+        for _ in 0..8 {
+            p = mmap(std::ptr::null_mut(), 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+            mapped = p as isize != -1;
+            if !mapped {
+                break;
+            }
+            zero = (0..3 * 4096).all(|i| *p.add(i) == 0);
+            for i in 0..3 { *p.add(i * 4096) = 7; }
+            let unmapped = munmap(p.add(4096) as *mut c_void, 4096) == 0;
+            // The very next call: the page is still ours to find gone.
+            gone = unmapped && write(1, p.add(4096) as *const c_void, 16) < 0 && *__errno_location() == EFAULT;
+            survive = *p == 7 && *p.add(2 * 4096) == 7;
+            if gone {
+                break;
+            }
+            // Someone was given the hole: put back only our own pages and go again.
+            munmap(p as *mut c_void, 4096);
+            munmap(p.add(2 * 4096) as *mut c_void, 4096);
+        }
+        check("mmap 3 pages", mapped);
+        check("fresh pages read as zero", zero);
+        check("munmap the middle page", gone);
+        check("the core refuses to read an unmapped page for us", gone);
+        check("the pages around it survive", survive);
         check("mprotect read-only", mprotect(p as *mut c_void, 4096, PROT_READ) == 0);
         check("still readable", *p == 7);
         check("the core refuses to write a read-only page for us", getrandom(p as *mut c_void, 16, 0) < 0 && *__errno_location() == EFAULT);
         check("mprotect to write+exec refused (W^X)", mprotect(p as *mut c_void, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) < 0 && *__errno_location() == EACCES);
         let wx = mmap(std::ptr::null_mut(), 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         check("mmap write+exec refused (W^X)", wx as isize == -1 && *__errno_location() == EACCES);
-        check("mprotect an unmapped page refused", mprotect(p.add(4096) as *mut c_void, 4096, PROT_READ) < 0);
-        munmap(p as *mut c_void, 3 * 4096);
+        check("mprotect an unmapped page refused", mprotect(UNMAPPED as *mut c_void, 4096, PROT_READ) < 0);
+        // Our own pages, one at a time: the hole is not ours any more.
+        munmap(p as *mut c_void, 4096);
+        munmap(p.add(2 * 4096) as *mut c_void, 4096);
         let q = mmap(std::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
         check("a reused page reads as zero", q as isize != -1 && *q == 0);
         munmap(q as *mut c_void, 4096);
