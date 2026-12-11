@@ -263,6 +263,8 @@ jobs:
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same three nodes over gRPC on UDP, and a false primary refused (no pinned certificate; another node's)
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" grpc
+      - name: The durable mode - answered only once archived, the store down, a lagging replica promoted, an old primary refused
+        run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
       - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives
@@ -277,12 +279,48 @@ jobs:
         run: SQLREP_STORE=region SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
         run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
+      - name: Three VMs on the core in the durable mode - writes answered once the archive holds them, takeover at promotion
+        run: SQLREP_DURABLE=1 SQLREP_SYNC=normal SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: Three VMs on the core over gRPC on the core's UDP - VM restarts, promotion
         run: SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
         run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
       - name: Over gRPC with each database on a raw region
         run: SQLREP_STORE=region SQLREP_TRANSPORT=grpc guest/sqlrep.sh
+
+  objstore:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # S3-compatible object storage (guest/linux/objstore): immutable
+    # content-addressed chunks in append-only extents on a raw disk region,
+    # group commit, compaction. On Linux: the whole S3 suite through boto3
+    # (buckets, objects, ranges, listing, copy, versioning, multipart,
+    # presigned URLs, refused signatures), then SIGKILL during writes and a
+    # restart: every acknowledged put is there. On the core: the same suite
+    # against an app on its own TCP and /dev/region, the VM killed and
+    # booted again from its disk; on virtio-blk and on NVMe.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and boto3
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+          python3 -m venv /tmp/py && /tmp/py/bin/pip install -q boto3
+          echo /tmp/py/bin >> "$GITHUB_PATH"
+      - name: Unit tests (log replay, versions, dedup, compaction)
+        run: cd guest/linux/objstore && cargo test --release -q --target x86_64-unknown-linux-gnu
+      - name: On Linux - the S3 suite through boto3, then SIGKILL during writes; every acknowledged put survives
+        run: |
+          (cd guest/linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
+          python3 guest/linux/objstore/test/s3test.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
+      - name: On the core (aarch64) - the S3 suite on /dev/region and the app's own TCP; the VM killed and booted again
+        run: guest/objstore.sh
+      - name: The same on an NVMe disk
+        run: OBJSTORE_DISK=NVMe OBJSTORE_NO_BENCH=1 guest/objstore.sh
 
   grpcudp:
     needs: changes

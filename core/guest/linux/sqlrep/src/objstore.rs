@@ -62,11 +62,26 @@ impl Store {
         }))
     }
 
-    /// Blocking calls, for a restore (the primary uploads without blocking:
-    /// `archive.rs`).
-    pub fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
+    /// Blocking calls, for a restore and a takeover (the primary uploads
+    /// without blocking: `logship.rs`).
+    ///
+    /// Store `key`, once. With `fence`, as a writer in that epoch: refused
+    /// (an error that starts with [`FENCED`] and names the store's epoch,
+    /// `fenced_epoch`) once the store has seen a higher epoch for this
+    /// stream, so a writer that has been replaced can store nothing more.
+    /// A store raises its epoch to the highest it is shown.
+    ///
+    /// S3: the header `x-objstore-fence: <prefix>=<epoch>`, answered 409
+    /// with `FencedOut` and `epoch=<the store's>` in the body (our own
+    /// object store; other S3 servers ignore the header). A
+    /// directory: the epoch is in its `fence` file (for tests on one
+    /// machine: the check and the write are not one step).
+    pub fn put_fenced(&self, key: &str, body: &[u8], fence: Option<u64>) -> Result<(), String> {
         match self {
             Store::Dir(d) => {
+                if let Some(e) = fence {
+                    dir_fence(d, e)?;
+                }
                 let path = format!("{d}/{key}");
                 if let Some(p) = std::path::Path::new(&path).parent() {
                     std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -81,7 +96,53 @@ impl Store {
                 std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
             }
             Store::S3(s) => {
-                let r = s.call(&s.request("PUT", key, &[], body))?;
+                let r = s.call(&s.request_fenced("PUT", key, &[], body, fence))?;
+                if is_fenced(r.status, &r.body) {
+                    return Err(format!("{FENCED}: PUT {key}: {}", String::from_utf8_lossy(&r.body)));
+                }
+                if r.status / 100 != 2 {
+                    return Err(format!("PUT {key}: HTTP {} {}", r.status, String::from_utf8_lossy(&r.body)));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The highest epoch the store has seen for this stream (0: none). On
+    /// S3 the store says it when it refuses a put in epoch 0, which this
+    /// sends (a server without fences stores the empty `fence/probe`
+    /// instead, and the answer is 0).
+    pub fn fence_now(&self) -> Result<u64, String> {
+        match self {
+            Store::Dir(d) => Ok(std::fs::read_to_string(format!("{d}/fence")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)),
+            Store::S3(s) => {
+                let r = s.call(&s.request_fenced("PUT", "fence/probe", &[], b"", Some(0)))?;
+                if is_fenced(r.status, &r.body) {
+                    return fenced_epoch(&String::from_utf8_lossy(&r.body)).ok_or_else(|| "the store refused the probe without naming its epoch (epoch=N)".to_string());
+                }
+                if r.status / 100 != 2 {
+                    return Err(format!("PUT fence/probe: HTTP {} {}", r.status, String::from_utf8_lossy(&r.body)));
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    /// Raise the stream's epoch to `epoch` and return once the store holds
+    /// it: from then on a writer in a lower epoch is refused. A new writer
+    /// does this before it reads where the stream ends.
+    pub fn raise_fence(&self, epoch: u64) -> Result<(), String> {
+        match self {
+            Store::Dir(d) => {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                dir_fence(d, epoch)
+            }
+            Store::S3(s) => {
+                let key = format!("fence/{epoch:020}");
+                let r = s.call(&s.request_fenced("PUT", &key, &[], b"", Some(epoch)))?;
+                if is_fenced(r.status, &r.body) {
+                    return Err(format!("{FENCED}: PUT {key}: {}", String::from_utf8_lossy(&r.body)));
+                }
                 if r.status / 100 != 2 {
                     return Err(format!("PUT {key}: HTTP {} {}", r.status, String::from_utf8_lossy(&r.body)));
                 }
@@ -222,6 +283,44 @@ pub fn amz_date(unix: u64) -> String {
     format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// How a refused put's error starts when the writer has been fenced out.
+pub const FENCED: &str = "FencedOut";
+
+/// The answer of a store that refuses a writer in an old epoch.
+pub fn is_fenced(status: u16, body: &[u8]) -> bool {
+    status == 409 && body.windows(FENCED.len()).any(|w| w == FENCED.as_bytes())
+}
+
+/// The store's own epoch, from a refusal's error (`epoch=N`).
+pub fn fenced_epoch(err: &str) -> Option<u64> {
+    let at = err.find("epoch=")? + 6;
+    let digits: String = err[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// A writer's epoch: its term, then its node id, so that no two writers
+/// ever hold the same one.
+pub fn epoch(term: u64, id: u8) -> u64 {
+    (term << 8) | id as u64
+}
+
+/// A directory store's epoch: refuse `epoch` below it, raise it to `epoch`.
+fn dir_fence(d: &str, epoch: u64) -> Result<(), String> {
+    let path = format!("{d}/fence");
+    let have: u64 = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if epoch < have {
+        return Err(format!("{FENCED}: a later writer has taken this stream (epoch={have}, this writer's {epoch})"));
+    }
+    if epoch > have {
+        let tmp = format!("{path}.{}.part", std::process::id());
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(format!("{epoch}\n").as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The Authorization header for a request (SigV4). `headers` are signed
 /// (lower-case names) and must include host, x-amz-content-sha256 and
 /// x-amz-date.
@@ -250,20 +349,36 @@ pub fn sign(method: &str, path: &str, query: &[(String, String)], headers: &[(St
 impl S3 {
     /// A whole HTTP/1.1 request for object `key`.
     pub fn request(&self, method: &str, key: &str, query: &[(String, String)], body: &[u8]) -> Vec<u8> {
-        self.request_at(method, &format!("/{}/{}{}", self.bucket, self.prefix, key), query, body)
+        self.request_fenced(method, key, query, body, None)
+    }
+
+    /// The same, by a writer in epoch `fence` (`Store::put_fenced`).
+    pub fn request_fenced(&self, method: &str, key: &str, query: &[(String, String)], body: &[u8], fence: Option<u64>) -> Vec<u8> {
+        let f = fence.map(|e| format!("{}={e}", self.prefix));
+        self.request_with(method, &format!("/{}/{}{}", self.bucket, self.prefix, key), query, body, f.as_deref())
     }
 
     pub fn request_at(&self, method: &str, path: &str, query: &[(String, String)], body: &[u8]) -> Vec<u8> {
+        self.request_with(method, path, query, body, None)
+    }
+
+    fn request_with(&self, method: &str, path: &str, query: &[(String, String)], body: &[u8], fence: Option<&str>) -> Vec<u8> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let date = amz_date(now);
         let ph = hexs(&Sha256::digest(body));
-        let headers = vec![("host".to_string(), self.host.clone()), ("x-amz-content-sha256".to_string(), ph.clone()), ("x-amz-date".to_string(), date.clone())];
+        let mut headers = vec![("host".to_string(), self.host.clone()), ("x-amz-content-sha256".to_string(), ph.clone()), ("x-amz-date".to_string(), date.clone())];
+        // Signed like the rest, so that it cannot be taken off on the way.
+        let mut extra = String::new();
+        if let Some(f) = fence {
+            headers.push(("x-objstore-fence".to_string(), f.to_string()));
+            extra = format!("x-objstore-fence: {f}\r\n");
+        }
         let auth = sign(method, path, query, &headers, &ph, &date, &self.region, &self.key_id, &self.secret);
         let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k, false), enc(v, false))).collect();
         q.sort();
         let target = if q.is_empty() { enc(path, true) } else { format!("{}?{}", enc(path, true), q.join("&")) };
         let mut r = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\n{extra}Authorization: {auth}\r\nContent-Length: {}\r\n\r\n",
             self.host,
             body.len()
         )

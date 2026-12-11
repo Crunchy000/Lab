@@ -93,6 +93,14 @@ pub struct Shipper {
     last_snap: u64,
     /// The last position whose object is stored.
     pub archived: u64,
+    /// Upload each group as soon as the one before it is stored (a writer
+    /// whose replies wait for `archived`), not after `flush`.
+    pub eager: bool,
+    /// The writer's epoch, sent with every put (`Store::put_fenced`).
+    pub fence: Option<u64>,
+    /// The store refused this writer: one in a later epoch has taken the
+    /// stream. Nothing more is uploaded until `restart`.
+    pub fenced: bool,
     pub uploads: u64,
     pub failures: u64,
     pub gaps: u64,
@@ -125,6 +133,9 @@ impl Shipper {
             need_snapshot: true,
             last_snap: 0,
             archived: 0,
+            eager: false,
+            fence: None,
+            fenced: false,
             uploads: 0,
             failures: 0,
             gaps: 0,
@@ -133,6 +144,8 @@ impl Shipper {
 
     /// Start (again) from a snapshot: when the writer starts, or takes over.
     pub fn restart(&mut self) {
+        self.fenced = false;
+        self.archived = 0;
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_since = None;
@@ -141,7 +154,7 @@ impl Shipper {
 
     /// The next record; `prev` is the chain hash before it.
     pub fn add(&mut self, seq: u64, tag: u64, payload: &[u8], chain: [u8; 32], prev: [u8; 32]) {
-        if self.need_snapshot {
+        if self.need_snapshot || self.fenced {
             return; // the snapshot taken next covers it
         }
         if self.pending.is_empty() {
@@ -224,7 +237,8 @@ impl Shipper {
                 Err(e) => eprintln!("logship: snapshot: {e}"),
             }
         }
-        if self.pending_since.map(|s| s.elapsed() >= self.flush).unwrap_or(false) || self.pending_bytes >= SEG_MAX {
+        let idle = self.eager && self.up.is_none() && self.queue.is_empty();
+        if idle || self.pending_since.map(|s| s.elapsed() >= self.flush).unwrap_or(false) || self.pending_bytes >= SEG_MAX {
             self.seal_segment();
         }
         self.pump();
@@ -232,14 +246,18 @@ impl Shipper {
 
     /// Move the upload on: start the next one, or finish the current one.
     fn pump(&mut self) {
-        if self.up.is_some() || self.queue.is_empty() || Instant::now() < self.next_try {
+        if self.up.is_some() || self.queue.is_empty() || self.fenced || Instant::now() < self.next_try {
             return;
         }
         match &self.store {
             Store::Dir(_) => {
                 while let Some(it) = self.queue.front() {
-                    match self.store.put(&it.key, &it.body) {
+                    match self.store.put_fenced(&it.key, &it.body, self.fence) {
                         Ok(()) => self.done(),
+                        Err(e) if e.starts_with(crate::objstore::FENCED) => {
+                            self.fenced_out(e);
+                            return;
+                        }
                         Err(e) => {
                             self.fail(format!("{}: {e}", it.key));
                             return;
@@ -249,7 +267,7 @@ impl Shipper {
             }
             Store::S3(s) => {
                 let it = self.queue.front().unwrap();
-                let req = s.request("PUT", &it.key, &[], &it.body);
+                let req = s.request_fenced("PUT", &it.key, &[], &it.body, self.fence);
                 match crate::node::connect_nb(&s.addr) {
                     Ok(st) => {
                         let mut sock = Sock::new(st, None);
@@ -269,6 +287,17 @@ impl Shipper {
             self.uploads += 1;
         }
         self.up = None;
+    }
+
+    fn fenced_out(&mut self, e: String) {
+        eprintln!("logship: the store refused this writer ({e}): another has taken the stream");
+        self.fenced = true;
+        self.up = None;
+        self.queue.clear();
+        self.queue_bytes = 0;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.pending_since = None;
     }
 
     fn fail(&mut self, e: String) {
@@ -305,6 +334,8 @@ impl Shipper {
                 Ok(Some((r, _))) => {
                     if r.status / 100 == 2 {
                         self.done();
+                    } else if crate::objstore::is_fenced(r.status, &r.body) {
+                        self.fenced_out(format!("HTTP {}", r.status));
                     } else {
                         let msg = format!("HTTP {} {}", r.status, String::from_utf8_lossy(&r.body).chars().take(200).collect::<String>());
                         self.fail(msg);

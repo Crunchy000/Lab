@@ -26,6 +26,9 @@
 # SQLREP_TRANSPORT=grpc: the nodes talk gRPC over UDP (linux/grpcudp: QUIC
 # and TLS inside the app, over the core's ordinary UDP sockets) instead of
 # framed TCP, each with a certificate the others pin (sqlrep transport=grpc).
+# SQLREP_DURABLE=1 (with SQLREP_MOTO): the durable mode (sqlrep durable): a
+# write is answered only once the archive holds its commit, and the replica
+# promoted in step 3 first takes over the archive.
 # KVM: QEMU_AARCH64=$PWD/kvm/qemu runs the same VMs under KVM on an arm64
 # host (kvm/README.md), or in CI under emulation with the same command line.
 set -euo pipefail
@@ -54,7 +57,7 @@ c.request("PUT", "/lab")
 assert c.getresponse().status == 200
 PY
   printf 'AWS_ACCESS_KEY_ID=lab\nAWS_SECRET_ACCESS_KEY=lab-secret\n' > "$tmp/root/etc/sqlrep.env"
-  arch=" archive=s3://lab/core1?endpoint=10.0.2.2:$s3port flush=300 snapevery=100 env=/etc/sqlrep.env"
+  arch=" archive=s3://lab/core1?endpoint=10.0.2.2:$s3port flush=300 snapevery=100${SQLREP_DURABLE:+ durable} env=/etc/sqlrep.env"
   archout=",10.0.2.2:$s3port"
 fi
 store="dir=/data/db" disk="vol=8192" cache=writethrough how="volumes"
@@ -231,6 +234,8 @@ settle([0, 1, 2])
 sync = os.environ.get("SQLREP_SYNC", "full")
 where = "region" if os.environ["HOW"] == "raw regions" else "volume"
 how = f"each commit flushed to the {where}" if sync == "full" else f"flushed to the {where} at checkpoints"
+if os.environ.get("SQLREP_DURABLE"):
+    how += ", each answered once the archive held it"
 if os.environ["S3PORT"]:
     end = time.time() + 120
     while True:

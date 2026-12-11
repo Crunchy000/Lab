@@ -752,7 +752,7 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   `/dev/region`, of fixed size: `pread`/`pwrite`/`read`/`write`/`readv`/
   `writev` at any byte offset go to the disk in place, with no filesystem
   and no copy of the whole held in memory; `fsync`/`fdatasync` flush the
-  device's cache. For SQLite (through its own VFS) and the object store,
+  device's cache. For SQLite (through its own VFS, `SQLITE.md`) and the object store (`OBJSTORE.md`),
   which lay out their own bytes. Only a number is the core's: an app's own
   `region=/dev/region` stays in its argv. Requests are 4 KiB blocks, sent as up to
   128 KiB each (8 KiB on NVMe) with four in flight; a partial first or last

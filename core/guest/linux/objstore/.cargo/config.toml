@@ -1,0 +1,9 @@
+# `./build.sh` builds for this machine (the Linux test, `--target` the host)
+# and for the core;
+# `--target aarch64-unknown-linux-musl` builds the program the core runs.
+[target.aarch64-unknown-linux-musl]
+# Static, non-PIE, loaded at the bottom of the app region (src/mmu.rs).
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "relocation-model=static",
+             "-C", "target-feature=+crt-static", "-C", "link-self-contained=yes",
+             "-C", "link-arg=--image-base=0x48000000"]

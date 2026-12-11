@@ -13,6 +13,7 @@ python3 test/linux.py "$(./build.sh host)" region   # each database on a raw reg
 python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
 SQLREP_STORE=region ../../sqlrep.sh   # three VMs, each database on its raw region (/dev/region)
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
+python3 test/durable.py "$(./build.sh host)"   # the durable mode: answered only once archived, takeover, an old primary refused
 ./target/*/release/sqlrep restore archive=s3://bucket/app?endpoint=host:port dir=out [lsn=N | time=MS]
 ../../sqlrep.sh                  # three VMs running the core
 SQLREP_TRANSPORT=grpc ../../sqlrep.sh             # the same over gRPC on the core's UDP
