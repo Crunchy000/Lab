@@ -960,6 +960,23 @@ pub fn exit(code: u64) -> ! {
 
 static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// `2^64 * 1000 / TSC_PER_MS`, rounded up (0 while the rate is not known, and
+/// for a TSC of 1 MHz or slower, which has no such multiplier): the
+/// microseconds since boot are the high 64 bits of the TSC times it, here
+/// and in the vDSO (`vdso.rs`), so a program's own clock and the system call
+/// agree to the microsecond.
+static US_MULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Record the TSC's rate, ticks per millisecond.
+fn set_tsc_rate(per_ms: u64) {
+    use core::sync::atomic::Ordering;
+    TSC_PER_MS.store(per_ms, Ordering::Relaxed);
+    let m = (1u128 << 64) * 1000;
+    let per = per_ms.max(1) as u128;
+    let mult = (m + per - 1) / per;
+    US_MULT.store(if mult < 1u128 << 64 { mult as u64 } else { 0 }, Ordering::Relaxed);
+}
+
 /// The time stamp counter. `lfence` first, so that it is read after every
 /// earlier instruction has finished.
 pub fn ticks() -> u64 {
@@ -995,18 +1012,23 @@ pub fn timer_init() -> alloc::string::String {
     };
     if pit >= WANT {
         let per_ms = (tsc as u128 * PIT_HZ as u128 / (pit as u128 * 1000)) as u64;
-        TSC_PER_MS.store(per_ms.max(1), Ordering::Relaxed);
+        set_tsc_rate(per_ms.max(1));
         alloc::format!("TSC at {} MHz, measured against the PIT", per_ms / 1000)
     } else {
-        TSC_PER_MS.store(1_000_000, Ordering::Relaxed);
+        set_tsc_rate(1_000_000);
         "TSC, rate not measured (no PIT): taken as 1 GHz".into()
     }
 }
 
 /// Microseconds since boot, from the TSC.
 pub fn now_us() -> u64 {
-    let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
-    (ticks() as u128 * 1000 / per_ms as u128) as u64
+    match US_MULT.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+            (ticks() as u128 * 1000 / per_ms as u128) as u64
+        }
+        m => ((ticks() as u128 * m as u128) >> 64) as u64,
+    }
 }
 
 /// Nanoseconds for a count of the TSC (a measure, not a clock).
@@ -1079,13 +1101,30 @@ pub fn wall_us() -> u64 {
     BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
 }
 
-/// No vDSO on x86-64 yet: every clock read is a system call.
+/// What a process's own clock (the vDSO, `vdso.rs`) needs to tell the time
+/// exactly as `now_us` and `wall_us` do: the multiplier and the boot's
+/// microseconds since the epoch. None (every clock read is a system call)
+/// for a processor with no `rdtscp`, which the vDSO reads the TSC and the
+/// moment of `set_checkin` with, and for a TSC of 1 MHz or slower.
 pub fn clock_params() -> Option<(u64, u64)> {
-    None
+    // CPUID.80000001H:EDX bit 27 is RDTSCP.
+    let rdtscp = unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx } >> 27 & 1 != 0;
+    match US_MULT.load(core::sync::atomic::Ordering::Relaxed) {
+        m if m != 0 && rdtscp => Some((m, BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed))),
+        _ => None,
+    }
 }
 
-/// For the vDSO's clock, which x86-64 does not have yet.
-pub fn set_checkin(_us: u64) {}
+const MSR_TSC_AUX: u32 = 0xc000_0103;
+
+/// Tell the thread about to run when it is next due to make a system call
+/// (microseconds since boot, its low 32 bits): IA32_TSC_AUX, which `rdtscp`
+/// in ring 3 reads with the TSC and no program can write. The vDSO's clock
+/// makes the system call from then on (`vdso.rs`).
+#[inline(never)]
+pub fn set_checkin(us: u64) {
+    unsafe { wrmsr(MSR_TSC_AUX, us & 0xffff_ffff) };
+}
 
 /// For `/hang` (`server.rs`): nothing, without a core underneath (the
 /// app's `user/arch_x86_64.rs` sets the direction flag).

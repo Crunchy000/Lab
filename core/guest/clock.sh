@@ -5,20 +5,29 @@
 # boot. A second boot with `-rtc base=2001-02-03` must report that date.
 # The clocks are read through the vDSO (guest/vdso.rs), which must agree
 # with the system call and be cheaper than it.
+# With `x86_64` as the argument: the same on the x86-64 core (the PC's CMOS
+# clock; the vDSO reads the TSC).
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+arch="${1:-aarch64}"
+case "$arch" in
+  aarch64) qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -semihosting-config enable=on,target=native)
+           rtc="wall clock: PL031" ;;
+  x86_64)  qemu=(./qemu-x86_64.sh); rtc="wall clock: the PC's real-time clock" ;;
+  *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
+esac
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+(cd linux/hello && cargo build --release -q --target "$arch-unknown-linux-musl")
+hello=linux/hello/target/$arch-unknown-linux-musl/release/hello
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 printf 'hello clock\0' > "$tmp/cmd0"
 boot() { # boot LOG [QEMU ARGS...]
   local log="$1"; shift
-  timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
-    -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
-    -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  timeout 120 "${qemu[@]}" -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+    -nodefaults -no-reboot -serial "file:$log" \
+    -kernel "${CORE_KERNEL:-target/$arch-unknown-none/release/core}" \
     -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
@@ -29,9 +38,9 @@ before=$(date -u +%s)
 boot "$tmp/a.log"
 after=$(date -u +%s)
 boot "$tmp/b.log" -rtc base=2001-02-03T04:05:06
-python3 - "$tmp" "$before" "$after" <<'PY'
+python3 - "$tmp" "$before" "$after" "$rtc" <<'PY'
 import sys
-d, before, after = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+d, before, after, rtc = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 def probe(log):
     text = open(log, errors="replace").read()
     v = {}
@@ -46,7 +55,7 @@ def need(cond, what, text):
         sys.exit(f"FAIL  {what}")
     print(f"ok    {what}")
 a, va = probe(f"{d}/a.log")
-need("ok    wall clock: PL031" in a, "the core found the real-time clock", a)
+need(f"ok    {rtc}" in a, "the core found the real-time clock", a)
 wall = int(va.get("realtime", ["0"])[0])
 need(before - 5 <= wall <= after + 5, f"CLOCK_REALTIME is the host's time ({wall}, host {before}..{after})", a)
 g = va.get("gettimeofday", ["-1", "0"])

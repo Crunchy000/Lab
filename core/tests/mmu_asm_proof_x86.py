@@ -44,7 +44,7 @@ the control registers the model assumes, and keeps no stale translation.
    * `wrmsr`, which could write EFER, appears only in the functions
      listed, each of which writes MSRs of its own (the FS and GS bases,
      the `syscall` MSRs, the local APIC's registers in x2APIC mode, the
-     TSC deadline).
+     TSC deadline, IA32_TSC_AUX for the vDSO).
    A change that adds such an instruction anywhere, or moves one, fails
    this check until the table says where it is and why.
 
@@ -91,6 +91,7 @@ EXPECTED = {
         "core::user::init": 4,                  # STAR, LSTAR, FMASK, KERNEL_GS_BASE
         "core::arch::start_secondaries": 2,     # x2APIC: the interrupt command register
         "core::arch::timer_set": 3,             # the TSC deadline
+        "core::arch::set_checkin": 1,           # IA32_TSC_AUX: when the vDSO's clock makes a system call
         "core::intc::cpu_init": 12,             # x2APIC: enable, the timer, the spurious vector
         "core::intc::ack": 1,                   # x2APIC
         "core::intc::eoi": 1,                   # x2APIC: end of interrupt

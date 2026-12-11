@@ -257,6 +257,7 @@ guest/run.sh x86_64        # the same two on x86-64 (QEMU -M q35; under KVM on a
 guest/httpd.sh x86_64
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/isolation.sh x86_64  # the same on x86-64, the app in ring 3
+guest/clock.sh x86_64      # wall clock and the vDSO on x86-64
 guest/linux.sh x86_64      # Linux programs on the x86-64 core: a std program,
 guest/threads.sh x86_64    #   threads,
 guest/web.sh x86_64        #   the tokio + hyper server,
@@ -589,10 +590,12 @@ allocator.
   (realtime, monotonic, and their raw, coarse and boottime variants) from the
   generic timer at EL0, with the core's own arithmetic, so it and the system
   call agree to the microsecond. Under QEMU a read costs about 100 ns instead
-  of about 1.8 µs, and clock reads had been a third of the system calls a web
+  of about 1.8 µs (on x86-64, `__vdso_clock_gettime`: the TSC and
+  `IA32_TSC_AUX` through `rdtscp`, `guest/asm/vdso_x86.S`; 84 ns against 2.3 µs), and clock reads had been a third of the system calls a web
   request cost. The CPU-time clocks are still the system call. So is any read
   once the thread has run 100 ms at EL0 since its last system call: before
-  every turn the core puts that moment in `TPIDRRO_EL0`, which EL0 can read
+  every turn the core puts that moment in `TPIDRRO_EL0` (on x86-64, the low
+  32 bits in `IA32_TSC_AUX`, which `rdtscp` reads and no program can write), which EL0 can read
   and not write, so the watchdog (a system call every 3 s of CPU time) still
   sees a thread that reads the clock as alive. The page is the process's own:
   its code runs at EL0 with the process's permissions, and the two numbers in

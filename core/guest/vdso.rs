@@ -53,27 +53,23 @@ pub const CHECKIN_US: u64 = 100_000;
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(include_str!("asm/vdso.S"));
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(include_str!("asm/vdso_x86.S"));
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 extern "C" {
     static vdso_clock_gettime: u8;
     static vdso_clock_gettime_end: u8;
 }
 
 /// The code, as assembled into the core's read-only data.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn code() -> &'static [u8] {
     let start = core::ptr::addr_of!(vdso_clock_gettime);
     let end = core::ptr::addr_of!(vdso_clock_gettime_end) as usize;
     unsafe { core::slice::from_raw_parts(start, end.saturating_sub(start as usize)) }
 }
 
-/// The x86-64 core has no vDSO yet (`arch::clock_params` says so, and
-/// `image` gives none): a program there reads the clock with a system call.
-#[cfg(not(target_arch = "aarch64"))]
-fn code() -> &'static [u8] {
-    &[]
-}
 
 // The page's layout: offsets from its start, which is the image's virtual
 // address 0, so every address in it is an offset.
@@ -92,10 +88,23 @@ const VERDEF: usize = VERSYM + 2 * 2;
 /// A version definition (20 bytes) and its one name (8).
 const VERDEF_SIZE: usize = 20 + 8;
 const STRTAB: usize = VERDEF + 2 * VERDEF_SIZE;
+// What each architecture's libcs look for: Arm's is `__kernel_clock_gettime`
+// at version LINUX_2.6.39, x86-64's `__vdso_clock_gettime` at LINUX_2.6.
+#[cfg(not(target_arch = "x86_64"))]
 const STRINGS: &[u8] = b"\0__kernel_clock_gettime\0linux-vdso.so.1\0LINUX_2.6.39\0";
+#[cfg(not(target_arch = "x86_64"))]
+const SYMBOL: &[u8] = b"__kernel_clock_gettime";
+#[cfg(not(target_arch = "x86_64"))]
+const VER: &[u8] = b"LINUX_2.6.39";
+#[cfg(target_arch = "x86_64")]
+const STRINGS: &[u8] = b"\0__vdso_clock_gettime\0linux-vdso.so.1\0LINUX_2.6\0";
+#[cfg(target_arch = "x86_64")]
+const SYMBOL: &[u8] = b"__vdso_clock_gettime";
+#[cfg(target_arch = "x86_64")]
+const VER: &[u8] = b"LINUX_2.6";
 const NAME: u32 = 1;
-const SONAME: u32 = 24;
-const VERSION: u32 = 40;
+const SONAME: u32 = NAME + SYMBOL.len() as u32 + 1;
+const VERSION: u32 = SONAME + 16;
 /// US_MULT, then the boot's microseconds since the epoch: the code reads
 /// them at its own address less 16 (`asm/vdso.S`).
 const DATA: usize = (STRTAB + STRINGS.len() + 15) / 16 * 16;
@@ -116,7 +125,7 @@ const fn string_at(off: u32, word: &[u8]) -> bool {
     }
     true
 }
-const _: () = assert!(string_at(NAME, b"__kernel_clock_gettime") && string_at(SONAME, b"linux-vdso.so.1") && string_at(VERSION, b"LINUX_2.6.39"));
+const _: () = assert!(string_at(NAME, SYMBOL) && string_at(SONAME, b"linux-vdso.so.1") && string_at(VERSION, VER));
 
 /// The System V ABI's ELF hash, which the hash table and the version
 /// definitions use.
@@ -133,9 +142,13 @@ const fn elf_hash(s: &[u8]) -> u32 {
     h
 }
 const HASH_SONAME: u32 = elf_hash(b"linux-vdso.so.1");
-const HASH_VERSION: u32 = elf_hash(b"LINUX_2.6.39");
-// What Go's runtime looks for (runtime/vdso_linux_arm64.go).
-const _: () = assert!(elf_hash(b"__kernel_clock_gettime") == 0xb0c_d725 && HASH_VERSION == 0x75f_cb89);
+const HASH_VERSION: u32 = elf_hash(VER);
+// What Go's runtime looks for (runtime/vdso_linux_arm64.go, and for
+// amd64 `__vdso_clock_gettime` at LINUX_2.6, runtime/vdso_linux_amd64.go).
+#[cfg(not(target_arch = "x86_64"))]
+const _: () = assert!(elf_hash(SYMBOL) == 0xb0c_d725 && HASH_VERSION == 0x75f_cb89);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(elf_hash(SYMBOL) == 0xd35_ec75 && HASH_VERSION == 0x3ae_75f6);
 
 fn w16(p: &mut Vec<u8>, v: u16) {
     p.extend_from_slice(&v.to_le_bytes());
@@ -161,10 +174,10 @@ pub fn image() -> Option<Vec<u8>> {
     let (us_mult, epoch_us) = crate::arch::clock_params()?;
     let code = code();
     let mut p: Vec<u8> = Vec::with_capacity(PAGE);
-    // ELF header: a 64-bit little-endian System V shared object for aarch64.
+    // ELF header: a 64-bit little-endian System V shared object.
     p.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     w16(&mut p, 3); // ET_DYN
-    w16(&mut p, 183); // EM_AARCH64
+    w16(&mut p, if cfg!(target_arch = "x86_64") { 62 } else { 183 }); // EM_X86_64, EM_AARCH64
     w32(&mut p, 1); // EV_CURRENT
     w64(&mut p, 0); // no entry point
     w64(&mut p, PHDR as u64);
