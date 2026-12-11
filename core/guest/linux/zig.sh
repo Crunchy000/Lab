@@ -1,5 +1,6 @@
 # Sourced by the C program builds in guest/linux (python/, quickjs/):
-# Zig's C compiler as an aarch64-linux-musl cross toolchain, so any x86_64
+# Zig's C compiler as an aarch64-linux-musl (or, CORE_ARCH=x86_64,
+# x86_64-linux-musl) cross toolchain, so any x86_64
 # Linux host builds static programs for the core.
 #
 # Defines: fetch URL SHA256 (into $cache, checked); $tc/cc, $tc/c++, $tc/ar,
@@ -20,9 +21,11 @@ fetch "https://ziglang.org/download/$ZIG_VER/zig-x86_64-linux-$ZIG_VER.tar.xz" "
 zig="$cache/zig-$ZIG_VER/zig"
 [[ -x $zig ]] || { mkdir -p "$cache/zig-$ZIG_VER" && tar -C "$cache/zig-$ZIG_VER" --strip-components=1 -xf "$cache/zig-x86_64-linux-$ZIG_VER.tar.xz"; }
 export ZIG_GLOBAL_CACHE_DIR="$cache/zig-cache" ZIG_LOCAL_CACHE_DIR="$cache/zig-cache"
-tc="$cache/tc"
+# CORE_ARCH=x86_64 targets the x86-64 core (default aarch64).
+arch="${CORE_ARCH:-aarch64}"
+tc="$cache/tc"; [[ $arch == aarch64 ]] || tc="$cache/tc-$arch"
 mkdir -p "$tc"
-for t in cc:"cc -target aarch64-linux-musl" c++:"c++ -target aarch64-linux-musl" ar:ar ranlib:ranlib; do
+for t in cc:"cc -target $arch-linux-musl" c++:"c++ -target $arch-linux-musl" ar:ar ranlib:ranlib; do
   printf '#!/bin/sh\nexec "%s" %s "$@"\n' "$zig" "${t#*:}" > "$tc/${t%%:*}"
   chmod +x "$tc/${t%%:*}"
 done

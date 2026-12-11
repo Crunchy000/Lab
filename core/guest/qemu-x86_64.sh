@@ -6,6 +6,9 @@
 #
 #   X86_ACCEL=kvm|tcg     default kvm when /dev/kvm is usable on an x86-64 host
 #   QEMU_X86_64=PROGRAM   the QEMU to run (default qemu-system-x86_64)
+#   X86_RAW=1             exec QEMU itself, so that a script which kills this
+#                         one's pid kills QEMU, and its status stays QEMU's
+#                         (x86.sh, the other guest scripts run as x86-64)
 #
 # The guests are linked where the aarch64 ones are, from 0x4000_0000 (one
 # memory layout for both architectures), and a PC's RAM starts at 0: the
@@ -45,6 +48,7 @@ for a in "$@"; do
   fi
   args+=("$a")
 done
+[[ -n ${X86_RAW:-} ]] && exec "${QEMU_X86_64:-qemu-system-x86_64}" -M q35 "${cpu[@]}" -device isa-debug-exit,iobase=0xf4,iosize=4 "${args[@]}"
 "${QEMU_X86_64:-qemu-system-x86_64}" -M q35 "${cpu[@]}" -device isa-debug-exit,iobase=0xf4,iosize=4 "${args[@]}"
 rc=$?
 if (( rc >= 33 && rc % 2 == 1 )); then

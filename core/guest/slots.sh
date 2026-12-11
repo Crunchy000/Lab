@@ -10,13 +10,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+# CORE_ARCH=x86_64 (x86.sh): the programs for the x86-64 core.
+triple="${CORE_ARCH:-aarch64}-unknown-linux-musl"
+(cd linux/hello && cargo build --release -q --target "$triple")
+hello=linux/hello/target/$triple/release/hello
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 head -c $((9 << 20)) /dev/urandom > "$tmp/blob"
-(cd linux/hello && BIG_BLOB="$tmp/blob" cargo build --release -q --features big --target-dir "$tmp/big")
-big="$tmp/big/aarch64-unknown-linux-musl/release/hello"
+(cd linux/hello && BIG_BLOB="$tmp/blob" cargo build --release -q --features big --target "$triple" --target-dir "$tmp/big")
+big="$tmp/big/$triple/release/hello"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 python3 - "$hello" "$tmp" <<'PY'
 import sys

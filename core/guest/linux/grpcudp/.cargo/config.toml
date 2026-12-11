@@ -16,3 +16,12 @@ rustflags = ["-C", "linker-flavor=ld.lld", "-C", "relocation-model=static",
 # ring (rustls's crypto) has some C and assembly: build it with clang.
 CC_aarch64_unknown_linux_musl = "clang"
 CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-linux-musl"
+CC_x86_64_unknown_linux_musl = "clang"
+CFLAGS_x86_64_unknown_linux_musl = "--target=x86_64-linux-musl"
+
+[target.x86_64-unknown-linux-musl]
+# The same for the x86-64 core (`--target x86_64-unknown-linux-musl`).
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "relocation-model=static",
+             "-C", "target-feature=+crt-static", "-C", "link-self-contained=yes",
+             "-C", "link-arg=--image-base=0x48000000"]
