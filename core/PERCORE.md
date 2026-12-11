@@ -264,6 +264,18 @@ scheduler's own sections ("not a call": an idle core looking at the card,
 lifecycle chores); the calls that take it are a server binding its ports
 (`0x1002`) and the odd file call. The lock no longer limits throughput.
 
+**Idle cores take no lock (after #228).** A core with nothing to run, and
+not the card's home, used to take `BKL` just to choose how long to sleep
+(`sleep`): under a lambda pool that was about 12,000 sections per core in
+10 s, nearly all of the lock's traffic. It now reads what it needs without
+it: its own thread table, the card's home (`NET_HOME`, set at boot), and
+when its processes' backoffs end and whether one is being reloaded
+(`LIFE_AT`, `LIFE_RELOAD`, which `note_chores` publishes at the end of every
+section under the lock). A core that has a memory wipe to do, and the card's
+home core, still take it (`idle`). Four cores serving a lambda pool under
+QEMU: the three cores that are not the card's home take the lock 3 to 4
+times in 10 s, from about 12,000.
+
 Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`
 because a restart also drops the process's sockets in the network stack,
 still under the lock (and being reshaped by TCP moving into the apps).
