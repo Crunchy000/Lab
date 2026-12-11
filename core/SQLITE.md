@@ -175,7 +175,22 @@ Linux (this container, fsync to its disk), one node, one client, each
 commit fsynced: about 4,800 writes/s on a region (1.9 write requests and
 one flush per commit) against 1,400 to 1,600 with the database in a
 directory. Three nodes, 4 clients: about 5,400 writes/s on regions,
-1,400 in directories. On the core, measured once `/dev/region` is in.
+1,400 in directories.
+
+On the core (`SQLREP_STORE=region guest/sqlrep.sh`: the core's
+`region=64`, the app's `region=/dev/region`, a write-back disk flushed at
+each sync), three VMs under QEMU's emulation (TCG), one client, each commit
+flushed, on one machine:
+
+| | writes/s | replicas level after the last write |
+|---|---:|---:|
+| `/data` on a volume | 34 | 34 ms |
+| raw region | 314 | 4 ms |
+| raw region, gRPC over UDP | 245 | 1.1 s |
+
+About 9 times the volume's rate, with every commit durable. The VMs'
+restarts, the failover and (with `SQLREP_MOTO`) the archive restore pass
+as on volumes.
 
 ## The transport between nodes: TCP, or gRPC over UDP
 

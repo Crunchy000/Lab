@@ -273,12 +273,16 @@ jobs:
         run: SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
         run: SQLREP_SYNC=normal guest/sqlrep.sh
+      - name: The same three VMs with each database on the app's raw region (/dev/region, region.rs VFS), the archive restore checked
+        run: SQLREP_STORE=region SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
         run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
       - name: Three VMs on the core over gRPC on the core's UDP - VM restarts, promotion
         run: SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
         run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
+      - name: Over gRPC with each database on a raw region
+        run: SQLREP_STORE=region SQLREP_TRANSPORT=grpc guest/sqlrep.sh
 
   grpcudp:
     needs: changes
