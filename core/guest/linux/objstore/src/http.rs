@@ -216,6 +216,8 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
     loop {
         // ------------------------------------------------------ wait --
         let mut fds = vec![libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        // A peer's request wakes the loop (the last entry, after the conns).
+        let wake = s3.cluster.as_ref().map(|c| c.wake);
         for c in &conns {
             let mut ev = 0;
             if !matches!(c.st, St::Writing | St::Waiting) {
@@ -226,12 +228,19 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
             }
             fds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
         }
+        if let Some(w) = wake {
+            fds.push(libc::pollfd { fd: w, events: libc::POLLIN, revents: 0 });
+        }
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
         if n < 0 {
             continue;
         }
         if n == 0 {
             s3.idle();
+        }
+        if let Some(c) = s3.cluster.as_mut() {
+            c.serve_waiting(&mut s3.store);
+            c.catch_up(&mut s3.store);
         }
         // ---------------------------------------------------- accept --
         if fds[0].revents & libc::POLLIN != 0 {
@@ -282,10 +291,23 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
                 }
             }
             let mut answers = Vec::new();
+            // In a cluster: what each change wrote, for the peers.
+            let mut units: Vec<(usize, Vec<u8>)> = Vec::new();
             for (i, d) in pending.drain(..) {
                 let r = match d {
                     Done::Respond(r) => r,
-                    Done::Commit { f, .. } if ok => f(&mut s3),
+                    Done::Commit { f, .. } if ok => {
+                        if s3.cluster.is_some() {
+                            s3.store.journal = Some(Vec::new());
+                        }
+                        let r = f(&mut s3);
+                        if let Some(j) = s3.store.journal.take().filter(|j| !j.is_empty()) {
+                            if r.status < 300 {
+                                units.push((answers.len(), j));
+                            }
+                        }
+                        r
+                    }
                     Done::Commit { .. } => crate::s3::err(500, "InternalError", "the disk failed"),
                 };
                 answers.push((i, r));
@@ -294,6 +316,20 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
                 eprintln!("objstore: sync: {e}");
                 for (_, r) in answers.iter_mut() {
                     *r = crate::s3::err(500, "InternalError", "the disk failed");
+                }
+                units.clear();
+            }
+            // Answered once a second node holds it too.
+            if let (Some(c), false) = (s3.cluster.as_mut(), units.is_empty()) {
+                let js: Vec<Vec<u8>> = units.iter().map(|(_, j)| j.clone()).collect();
+                for ((a, _), o) in units.iter().zip(c.replicate(&mut s3.store, &js)) {
+                    match o {
+                        crate::cluster::Outcome::Stored => {}
+                        crate::cluster::Outcome::Fenced(e) => answers[*a].1 = crate::s3::fenced_out(e),
+                        crate::cluster::Outcome::Unknown => {
+                            answers[*a].1 = crate::s3::err(503, "ServiceUnavailable", "no other node stored it in time; it may still appear")
+                        }
+                    }
                 }
             }
             for (i, r) in answers {

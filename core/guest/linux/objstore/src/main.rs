@@ -6,10 +6,15 @@
 //!            [key=ID secret=SECRET | auth=off] [s3region=us-east-1]
 //!
 //! Keys also come from OBJSTORE_KEY and OBJSTORE_SECRET.
+//!
+//! One of three nodes (`cluster.rs`): add `node=N peers=HOST:PORT,HOST:PORT`
+//! (the other two nodes' cluster ports), `cport=` (this node's, default
+//! the S3 port + 1) and `cluster=SECRET` (default: the S3 secret).
 #[cfg(target_arch = "aarch64")]
 use apptcp as _;
 
 mod auth;
+mod cluster;
 mod http;
 mod s3;
 mod store;
@@ -31,6 +36,10 @@ fn main() {
     let mut secret = std::env::var("OBJSTORE_SECRET").ok();
     let mut auth = true;
     let mut s3region = "us-east-1".to_string();
+    let mut node: Option<u64> = None;
+    let mut cport: Option<u16> = None;
+    let mut peers: Vec<String> = Vec::new();
+    let mut csecret = std::env::var("OBJSTORE_CLUSTER_SECRET").ok();
     for a in std::env::args().skip(1) {
         let (k, v) = a.split_once('=').unwrap_or_else(|| usage(&a));
         let num = || v.parse::<u64>().unwrap_or_else(|_| usage(&a));
@@ -43,6 +52,10 @@ fn main() {
             "secret" => secret = Some(v.into()),
             "auth" => auth = v != "off",
             "s3region" => s3region = v.into(),
+            "node" => node = Some(num()),
+            "cport" => cport = Some(num() as u16),
+            "peers" => peers = v.split(',').filter(|p| !p.is_empty()).map(String::from).collect(),
+            "cluster" => csecret = Some(v.into()),
             _ => usage(&a),
         }
     }
@@ -59,10 +72,30 @@ fn main() {
         std::process::exit(1)
     });
     let t = std::time::Instant::now();
-    let st = store::Store::open(disk, extent << 20).unwrap_or_else(|e| {
+    let mut st = store::Store::open(disk, extent << 20).unwrap_or_else(|e| {
         eprintln!("objstore: {region}: {e}");
         std::process::exit(1)
     });
+    let cluster = match (node, peers.len()) {
+        (None, 0) => None,
+        (Some(n), 2) if n < 16 => {
+            let Some(sec) = csecret.or_else(|| keys.as_ref().map(|k| k.secret.clone())) else {
+                eprintln!("objstore: a cluster needs cluster=SECRET (or secret=)");
+                std::process::exit(2)
+            };
+            st.set_cluster(n);
+            println!("objstore: node {n} of 3, peers {}", peers.join(" "));
+            let cp = cport.unwrap_or(port + 1);
+            Some(cluster::Cluster::new(&peers, cp, sec).unwrap_or_else(|e| {
+                eprintln!("objstore: cluster port {cp}: {e}");
+                std::process::exit(1)
+            }))
+        }
+        _ => {
+            eprintln!("objstore: a cluster is node=N (0 to 15) and peers=HOST:PORT,HOST:PORT (the other two)");
+            std::process::exit(2)
+        }
+    };
     let s = st.stats();
     println!(
         "objstore: {region}: {} extents of {extent} MiB, {} free; {} versions, {} chunks; scanned in {} ms",
@@ -72,5 +105,7 @@ fn main() {
         s.chunks,
         t.elapsed().as_millis()
     );
-    http::serve(s3::S3::new(st, keys, s3region), port)
+    let mut s3 = s3::S3::new(st, keys, s3region);
+    s3.cluster = cluster;
+    http::serve(s3, port)
 }

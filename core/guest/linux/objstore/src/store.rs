@@ -38,12 +38,19 @@
 //! synced, after which it is free.
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
 pub const BLOCK: u64 = 4096;
+
+/// Journal item tags (what the peers are sent: `cluster.rs`).
+pub const J_CHUNK: u8 = 1;
+pub const J_VERSION: u8 = 2;
+pub const J_FORGET: u8 = 3;
+pub const J_BUCKET: u8 = 4;
+pub const J_FENCE: u8 = 5;
 pub const HDR: usize = 128;
 /// The most bytes of object data one chunk holds.
 pub const CHUNK: usize = 1 << 20;
@@ -171,7 +178,7 @@ impl Enc {
 pub struct Dec<'a>(pub &'a [u8]);
 
 impl<'a> Dec<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
         }
@@ -229,6 +236,14 @@ pub struct Version {
     pub body: Body,
     /// Every copy of its record on the disk (the first is read for inline bytes).
     pub recs: Vec<Loc>,
+}
+
+/// The chunks a version record's payload names (none if inline).
+pub fn version_chunks(p: &[u8]) -> Option<Vec<ChunkRef>> {
+    match dec_version(p, Loc { at: 0, size: 0 })?.body {
+        Body::Chunks(cs) => Some(cs),
+        Body::Inline { .. } => None,
+    }
 }
 
 /// Encode a version record. `inline`: the object's bytes, when small.
@@ -424,6 +439,19 @@ pub struct Store {
     pub chunks: HashMap<Hash, ChunkLoc>,
     /// Forgotten version id -> (the Forget record, copies of the version still on the disk).
     forgotten: HashMap<u64, (Loc, Vec<Loc>)>,
+    /// (bucket, key) -> forgotten version ids (from the Forget records
+    /// that name their key): what a peer compares against.
+    pub tombs: BTreeMap<(String, String), BTreeSet<u64>>,
+    /// In a cluster: this node's id (the low bits of every stamp it makes)
+    /// and tombstones kept for good, so that a version deleted here is not
+    /// copied back from a peer that has not heard of the delete yet.
+    node: u64,
+    keep_tombs: bool,
+    /// What was written since the last `take_journal`, for the peers.
+    pub journal: Option<Vec<u8>>,
+    /// Chunks a peer sent ahead of the version that will name them: live
+    /// until then, or for a day.
+    staged: HashMap<Hash, std::time::Instant>,
     pub uploads: BTreeMap<u64, Upload>,
     /// (bucket, prefix) -> the highest fence epoch and its record.
     pub fences: BTreeMap<(String, String), (u64, Loc)>,
@@ -481,6 +509,11 @@ impl Store {
             objects: BTreeMap::new(),
             chunks: HashMap::new(),
             forgotten: HashMap::new(),
+            tombs: BTreeMap::new(),
+            node: 0,
+            keep_tombs: false,
+            journal: None,
+            staged: HashMap::new(),
             uploads: BTreeMap::new(),
             fences: BTreeMap::new(),
             ended: HashMap::new(),
@@ -546,16 +579,32 @@ impl Store {
     /// A version id or stamp: milliseconds, then a counter, always
     /// increasing on this node.
     pub fn stamp(&mut self) -> u64 {
-        let s = (now_ms() << 16).max(self.last_stamp + 1);
+        self.stamp_after(0)
+    }
+
+    /// A stamp above `min` too (the newest version of a key, maybe made
+    /// on another node). In a cluster the low 4 bits are the node's id, so
+    /// no two nodes make the same one.
+    pub fn stamp_after(&mut self, min: u64) -> u64 {
+        let mut s = (now_ms() << 16).max(self.last_stamp + 1).max(min + 1);
+        if self.keep_tombs {
+            s = ((s + 15) & !15) | self.node;
+        }
         self.last_stamp = s;
         s
+    }
+
+    /// Run as node `node` of a cluster (0 to 15).
+    pub fn set_cluster(&mut self, node: u64) {
+        self.node = node & 15;
+        self.keep_tombs = true;
     }
 
     // ---------------------------------------------------------- scan --
 
     fn scan(&mut self) -> Result<(), Err> {
         let mut versions: Vec<Version> = Vec::new();
-        let mut forgets: Vec<(u64, Loc)> = Vec::new();
+        let mut forgets: Vec<(u64, Loc, Option<(String, String)>)> = Vec::new();
         let mut parts: Vec<(u64, u32, Part)> = Vec::new();
         let mut ends: Vec<(u64, Loc)> = Vec::new();
         let mut upload_recs: Vec<(u64, Loc)> = Vec::new();
@@ -591,7 +640,8 @@ impl Store {
                         Kind::Forget => {
                             let mut d = Dec(&p);
                             if let Some(vid) = d.u64() {
-                                forgets.push((vid, loc));
+                                let bk = d.str().and_then(|b| Some((b, d.str()?)));
+                                forgets.push((vid, loc, bk));
                             }
                         }
                         Kind::Fence => {
@@ -648,7 +698,10 @@ impl Store {
                 }
             }
         }
-        for (vid, loc) in forgets {
+        for (vid, loc, bk) in forgets {
+            if let Some(bk) = bk {
+                self.tombs.entry(bk).or_default().insert(vid);
+            }
             let copies = by_vid.remove(&vid).map(|v| v.recs).unwrap_or_default();
             let e = self.forgotten.entry(vid).or_insert((loc, Vec::new()));
             e.1.extend(copies);
@@ -686,7 +739,7 @@ impl Store {
             self.addref(&cs, 1);
         }
         // Stamps continue past everything on the disk.
-        let top = self.objects.values().flatten().map(|v| v.vid).chain(self.buckets.values().map(|(b, _)| b.stamp)).max().unwrap_or(0);
+        let top = self.objects.values().flatten().map(|v| v.vid).chain(self.buckets.values().map(|(b, _)| b.stamp)).chain(self.forgotten.keys().copied()).max().unwrap_or(0);
         self.last_stamp = self.last_stamp.max(top);
         Ok(())
     }
@@ -789,6 +842,7 @@ impl Store {
     pub fn put_version(&mut self, mut v: Version, inline: Option<&[u8]>) -> Result<Version, Err> {
         let p = enc_version(&v, inline);
         let loc = self.append(Kind::Version, &p, None)?;
+        self.note(J_VERSION, &p);
         if let Some(b) = inline {
             let off = (p.len() - b.len()) as u64;
             v.body = Body::Inline { off, len: b.len() as u64 };
@@ -806,9 +860,7 @@ impl Store {
         let k = (bucket.to_string(), key.to_string());
         let Some(vs) = self.objects.get(&k) else { return Ok(false) };
         let Some(i) = vs.iter().position(|v| v.vid == vid) else { return Ok(false) };
-        let mut e = Enc::default();
-        e.u64(vid);
-        let loc = self.append(Kind::Forget, &e.0, None)?;
+        let loc = self.write_forget(bucket, key, vid)?;
         let vs = self.objects.get_mut(&k).unwrap();
         let v = vs.remove(i);
         if vs.is_empty() {
@@ -819,8 +871,28 @@ impl Store {
         Ok(true)
     }
 
+    /// A Forget record (journaled for the peers), and its tombstone.
+    fn write_forget(&mut self, bucket: &str, key: &str, vid: u64) -> Result<Loc, Err> {
+        let mut e = Enc::default();
+        e.u64(vid).str(bucket).str(key);
+        let loc = self.append(Kind::Forget, &e.0, None)?;
+        self.note(J_FORGET, &e.0);
+        self.tombs.entry((bucket.to_string(), key.to_string())).or_default().insert(vid);
+        Ok(loc)
+    }
+
+    /// Add one item to the journal, if one is being kept.
+    fn note(&mut self, tag: u8, payload: &[u8]) {
+        if let Some(j) = self.journal.as_mut() {
+            let mut e = Enc(std::mem::take(j));
+            e.u8(tag).bytes(payload);
+            *j = e.0;
+        }
+    }
+
     pub fn put_bucket(&mut self, mut b: BucketRec) -> Result<(), Err> {
         b.stamp = self.stamp();
+        self.note(J_BUCKET, &enc_bucket(&b));
         let loc = self.append(Kind::Bucket, &enc_bucket(&b), None)?;
         self.buckets.insert(b.name.clone(), (b, loc));
         Ok(())
@@ -836,8 +908,12 @@ impl Store {
     pub fn put_fence(&mut self, bucket: &str, prefix: &str, epoch: u64) -> Result<(), Err> {
         let mut e = Enc::default();
         e.str(bucket).str(prefix).u64(epoch);
-        let loc = self.append(Kind::Fence, &e.0, None)?;
-        self.fences.insert((bucket.to_string(), prefix.to_string()), (epoch, loc));
+        if epoch > self.fence(bucket, prefix) {
+            let loc = self.append(Kind::Fence, &e.0, None)?;
+            self.fences.insert((bucket.to_string(), prefix.to_string()), (epoch, loc));
+        }
+        // The peers check it whether or not it raised anything here.
+        self.note(J_FENCE, &e.0);
         Ok(())
     }
 
@@ -906,6 +982,162 @@ impl Store {
         Ok(p[off as usize..(off + len) as usize].to_vec())
     }
 
+    /// A version record's whole payload (inline bytes included), checked.
+    pub fn read_version_payload(&self, v: &Version) -> Result<Vec<u8>, Err> {
+        let rec = v.recs.first().ok_or_else(|| Err::Corrupt("no record".into()))?;
+        let mut hb = [0u8; HDR];
+        self.disk.read(rec.at, &mut hb)?;
+        let h = dec_hdr(&hb).ok_or_else(|| Err::Corrupt("version record header".into()))?;
+        let mut p = vec![0u8; h.len as usize];
+        self.disk.read(rec.at + HDR as u64, &mut p)?;
+        if sha(&p) != h.sha {
+            return Err(Err::Corrupt(format!("version {} of {}: its record fails its checksum", v.vid, v.key)));
+        }
+        Ok(p)
+    }
+
+    // -------------------------------------------------------- cluster --
+    //
+    // What a peer sends is applied so that every node ends in the same
+    // state whatever order things arrive in: a version is stored unless it
+    // is known or forgotten here; of a key's null versions the newest
+    // stays; a forget leaves a tombstone even for a version not seen yet;
+    // a bucket's newest record wins; a fence only goes up.
+
+    /// Keep a chunk from a peer live until a version names it (a day at
+    /// most).
+    pub fn stage(&mut self, h: Hash) {
+        self.staged.insert(h, std::time::Instant::now());
+        if self.staged.len() % 1024 == 0 {
+            self.staged.retain(|_, t| t.elapsed().as_secs() < 86400);
+        }
+    }
+
+    /// A peer's version record. Its chunks must be here already.
+    pub fn apply_version(&mut self, p: &[u8]) -> Result<(), Err> {
+        let bad = || Err::Corrupt("a peer's version record".into());
+        let v = dec_version(p, Loc { at: 0, size: 0 }).ok_or_else(bad)?;
+        self.last_stamp = self.last_stamp.max(v.vid);
+        let k = (v.bucket.clone(), v.key.clone());
+        if self.forgotten.contains_key(&v.vid) || self.objects.get(&k).is_some_and(|vs| vs.iter().any(|o| o.vid == v.vid)) {
+            return Ok(());
+        }
+        if let Body::Chunks(cs) = &v.body {
+            if cs.iter().any(|c| !self.chunks.contains_key(&c.hash)) {
+                return Err(Err::Corrupt(format!("version {} of {} came without its chunks", v.vid, v.key)));
+            }
+        }
+        if v.null && self.objects.get(&k).is_some_and(|vs| vs.iter().any(|o| o.null && o.vid > v.vid)) {
+            let loc = self.write_forget(&v.bucket, &v.key, v.vid)?;
+            self.forgotten.insert(v.vid, (loc, Vec::new()));
+            return Ok(());
+        }
+        let loc = self.append(Kind::Version, p, None)?;
+        let v = dec_version(p, loc).ok_or_else(bad)?;
+        self.body_ref(&v.body, 1);
+        if let Body::Chunks(cs) = &v.body {
+            for c in cs {
+                self.staged.remove(&c.hash);
+            }
+        }
+        let olds: Vec<u64> = if v.null { self.objects.get(&k).map(|vs| vs.iter().filter(|o| o.null).map(|o| o.vid).collect()).unwrap_or_default() } else { Vec::new() };
+        let vs = self.objects.entry(k).or_default();
+        vs.push(v.clone());
+        vs.sort_by_key(|x| x.vid);
+        for o in olds {
+            self.forget(&v.bucket, &v.key, o)?;
+        }
+        Ok(())
+    }
+
+    /// A peer's Forget: the version goes, or a tombstone waits for it.
+    pub fn apply_forget(&mut self, p: &[u8]) -> Result<(), Err> {
+        let mut d = Dec(p);
+        let (Some(vid), Some(b), Some(k)) = (d.u64(), d.str(), d.str()) else { return Err(Err::Corrupt("a peer's forget".into())) };
+        self.last_stamp = self.last_stamp.max(vid);
+        if !self.forget(&b, &k, vid)? && !self.forgotten.contains_key(&vid) {
+            let loc = self.write_forget(&b, &k, vid)?;
+            self.forgotten.insert(vid, (loc, Vec::new()));
+        }
+        Ok(())
+    }
+
+    /// Forget a version whether or not it is here (a tombstone waits for
+    /// it); journaled like any forget.
+    pub fn forget_vid(&mut self, p: &[u8]) -> Result<(), Err> {
+        self.apply_forget(p)
+    }
+
+    /// A peer's bucket record, if newer than this node's.
+    pub fn apply_bucket(&mut self, p: &[u8]) -> Result<(), Err> {
+        let b = dec_bucket(p).ok_or_else(|| Err::Corrupt("a peer's bucket record".into()))?;
+        self.last_stamp = self.last_stamp.max(b.stamp);
+        if self.buckets.get(&b.name).is_none_or(|(o, _)| b.stamp > o.stamp) {
+            let loc = self.append(Kind::Bucket, p, None)?;
+            self.buckets.insert(b.name.clone(), (b, loc));
+        }
+        Ok(())
+    }
+
+    /// A peer's fence: `Some(this node's epoch)` if it is lower (the put
+    /// it came with is refused), else raised to it.
+    pub fn apply_fence(&mut self, p: &[u8]) -> Result<Option<u64>, Err> {
+        let mut d = Dec(p);
+        let (Some(b), Some(pre), Some(e)) = (d.str(), d.str(), d.u64()) else { return Err(Err::Corrupt("a peer's fence".into())) };
+        let cur = self.fence(&b, &pre);
+        if e < cur {
+            return Ok(Some(cur));
+        }
+        if e > cur {
+            let loc = self.append(Kind::Fence, p, None)?;
+            self.fences.insert((b, pre), (e, loc));
+        }
+        Ok(None)
+    }
+
+    /// Every version and tombstone under `prefix` of `bucket` (the key
+    /// itself only, with `exact`): (key, version id) pairs, in order.
+    pub fn meta(&self, bucket: &str, prefix: &str, exact: bool) -> (Vec<(String, u64)>, Vec<(String, u64)>) {
+        let from = (bucket.to_string(), prefix.to_string());
+        let under = |b: &String, k: &String| b == bucket && if exact { k == prefix } else { k.starts_with(prefix) };
+        let vs = self.objects.range(from.clone()..).take_while(|((b, k), _)| under(b, k)).flat_map(|((_, k), vs)| vs.iter().map(move |v| (k.clone(), v.vid))).collect();
+        let ts = self.tombs.range(from..).take_while(|((b, k), _)| under(b, k)).flat_map(|((_, k), t)| t.iter().map(move |v| (k.clone(), *v))).collect();
+        (vs, ts)
+    }
+
+    /// The fences of `bucket`, as records.
+    pub fn fence_recs(&self, bucket: &str) -> Vec<Vec<u8>> {
+        self.fences.iter().filter(|((b, _), _)| b == bucket).map(|((b, p), (e, _))| {
+            let mut x = Enc::default();
+            x.str(b).str(p).u64(*e);
+            x.0
+        }).collect()
+    }
+
+    /// Every bucket record.
+    pub fn bucket_recs(&self) -> Vec<Vec<u8>> {
+        self.buckets.values().map(|(b, _)| enc_bucket(b)).collect()
+    }
+
+    /// The newest version id of a key, live or forgotten (a new version's
+    /// id goes above it).
+    pub fn newest_vid(&self, bucket: &str, key: &str) -> u64 {
+        let k = (bucket.to_string(), key.to_string());
+        let a = self.objects.get(&k).and_then(|vs| vs.last()).map_or(0, |v| v.vid);
+        let b = self.tombs.get(&k).and_then(|t| t.last()).copied().unwrap_or(0);
+        a.max(b)
+    }
+
+    /// Is version `vid` of a key here, or known to be gone?
+    pub fn knows(&self, bucket: &str, key: &str, vid: u64) -> bool {
+        self.forgotten.contains_key(&vid) || self.objects.get(&(bucket.to_string(), key.to_string())).is_some_and(|vs| vs.iter().any(|v| v.vid == vid))
+    }
+
+    /// The version `vid` of a key, if here.
+    pub fn version(&self, bucket: &str, key: &str, vid: u64) -> Option<&Version> {
+        self.objects.get(&(bucket.to_string(), key.to_string()))?.iter().find(|v| v.vid == vid)
+    }
+
     /// One chunk's bytes, checked against its hash.
     pub fn read_chunk(&self, c: &ChunkRef) -> Result<Vec<u8>, Err> {
         let l = self.chunks.get(&c.hash).ok_or_else(|| Err::Corrupt(format!("chunk {} is missing", hex(&c.hash))))?;
@@ -959,7 +1191,7 @@ impl Store {
             add(l);
         }
         for (l, copies) in self.forgotten.values() {
-            if !copies.is_empty() {
+            if !copies.is_empty() || self.keep_tombs {
                 add(l);
             }
         }
@@ -975,7 +1207,7 @@ impl Store {
             }
         }
         for (h, c) in &self.chunks {
-            if self.refs.contains_key(h) || self.pinned.contains_key(h) {
+            if self.refs.contains_key(h) || self.pinned.contains_key(h) || self.staged.contains_key(h) {
                 add(&c.loc);
             }
         }
@@ -1092,7 +1324,8 @@ impl Store {
             fix(l);
             copies.retain(|c| !gone(c));
         }
-        self.forgotten.retain(|_, (_, c)| !c.is_empty());
+        let keep = self.keep_tombs;
+        self.forgotten.retain(|_, (_, c)| keep || !c.is_empty());
         for (l, copies) in self.ended.values_mut() {
             fix(l);
             copies.retain(|c| !gone(c));

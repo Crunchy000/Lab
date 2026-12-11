@@ -5,6 +5,7 @@
 //! without keys.
 
 use crate::auth::{self, AwsChunked, Keys};
+use crate::cluster::Cluster;
 use crate::http::{Begin, Body, Done, Piece, Req, Resp, Sink};
 use crate::store::{self, hex, Body as SBody, BucketRec, ChunkRef, Store, Version, CHUNK, INLINE};
 use crate::xml::{self, esc, iso, HEAD, NS};
@@ -15,6 +16,8 @@ use std::time::Instant;
 
 pub struct S3 {
     pub store: Store,
+    /// The other two nodes, if this is one of three.
+    pub cluster: Option<Cluster>,
     pub keys: Option<Keys>,
     pub region: String,
     pub requests: u64,
@@ -28,7 +31,7 @@ pub fn err(status: u16, code: &str, msg: &str) -> Resp {
 /// A put under a fenced prefix with an older writer's epoch. The body names
 /// the store's epoch (`epoch=N`), which a new writer reads with a probe
 /// at epoch 0 before it raises the fence.
-fn fenced_out(epoch: u64) -> Resp {
+pub fn fenced_out(epoch: u64) -> Resp {
     err(409, "FencedOut", &format!("a newer writer holds this prefix: epoch={epoch}"))
 }
 
@@ -81,7 +84,18 @@ fn valid_bucket(n: &str) -> bool {
 
 impl S3 {
     pub fn new(store: Store, keys: Option<Keys>, region: String) -> S3 {
-        S3 { store, keys, region, requests: 0, last_gc: Instant::now() }
+        S3 { store, cluster: None, keys, region, requests: 0, last_gc: Instant::now() }
+    }
+
+    /// In a cluster, before a read: copy from a peer what it has of this
+    /// key or prefix and this node lacks (with `bucket` empty, the
+    /// buckets). With no peer to ask, 503: this node alone may be stale.
+    fn quorum(&mut self, bucket: &str, prefix: &str, exact: bool) -> Result<(), Resp> {
+        let Some(c) = self.cluster.as_mut() else { return Ok(()) };
+        c.pull(&mut self.store, bucket, prefix, exact).map_err(|e| {
+            eprintln!("objstore: read from a peer: {e}");
+            err(503, "ServiceUnavailable", "no other node answered; try again")
+        })
     }
 
     /// Nothing to do for a second: compact a little.
@@ -140,6 +154,11 @@ impl S3 {
     // ------------------------------------------------------- dispatch --
 
     pub fn begin(&mut self, req: &Req) -> Begin {
+        // The admin calls carry the secret itself (x-objstore-secret), not
+        // a signature.
+        if let Some(what) = req.path.strip_prefix("/_objstore/") {
+            return Begin::Respond(self.admin(req, what));
+        }
         if let Some(k) = &self.keys {
             if let Err(code) = auth::check(k, &req.method, &req.raw_path, &req.query, &req.headers) {
                 return Begin::Respond(err(403, code, "the request's signature was not accepted"));
@@ -150,10 +169,32 @@ impl S3 {
             Some((b, k)) => (b.to_string(), k.to_string()),
             None => (p.to_string(), String::new()),
         };
-        if bucket == "_objstore" {
-            return Begin::Respond(self.admin(req, &key));
-        }
         let m = req.method.as_str();
+        if self.cluster.is_some() {
+            let r = if bucket.is_empty() || (key.is_empty() && m == "PUT") {
+                self.quorum("", "", true)
+            } else if key.is_empty() {
+                self.quorum(&bucket, req.q("prefix").unwrap_or(""), false)
+            } else if !req.has("uploadId") && matches!(m, "GET" | "HEAD" | "DELETE") {
+                self.quorum(&bucket, &key, true)
+            } else if self.store.bucket(&bucket).is_none() {
+                self.quorum("", "", true)
+            } else {
+                Ok(())
+            };
+            if let Err(r) = r {
+                return Begin::Respond(r);
+            }
+            if let Some(src) = req.header("x-amz-copy-source") {
+                let src = auth::pct_decode(src, false);
+                let src = src.split_once("?versionId=").map_or(src.as_str(), |(s, _)| s).trim_start_matches('/').to_string();
+                if let Some((sb, sk)) = src.split_once('/') {
+                    if let Err(r) = self.quorum(sb, sk, true) {
+                        return Begin::Respond(r);
+                    }
+                }
+            }
+        }
         if bucket.is_empty() {
             return Begin::Respond(match m {
                 "GET" => self.list_buckets(),
@@ -209,8 +250,8 @@ impl S3 {
             "stats" => {
                 let s = self.store.stats();
                 Resp::new(200).h("Content-Type", "application/json").with_body(format!(
-                    "{{\"extents\":{},\"free\":{},\"sealed\":{},\"live_bytes\":{},\"used_bytes\":{},\"compacted\":{},\"versions\":{},\"chunks\":{}}}",
-                    s.extents, s.free, s.sealed, s.live_bytes, s.used_bytes, s.compacted, s.versions, s.chunks
+                    "{{\"extents\":{},\"free\":{},\"sealed\":{},\"live_bytes\":{},\"used_bytes\":{},\"compacted\":{},\"versions\":{},\"chunks\":{},\"tombstones\":{}}}",
+                    s.extents, s.free, s.sealed, s.live_bytes, s.used_bytes, s.compacted, s.versions, s.chunks, self.store.tombs.values().map(|t| t.len()).sum::<usize>()
                 ))
             }
             "gc" => match self.store.gc(req.q("percent").and_then(|p| p.parse().ok()).unwrap_or(50), usize::MAX) {
@@ -642,7 +683,13 @@ impl S3 {
 
     /// Write version `v` of its key; a null version replaces the key's
     /// other null version. In the commit step.
-    fn commit_version(&mut self, v: Version, inline: Option<&[u8]>) -> Result<Version, Resp> {
+    fn commit_version(&mut self, mut v: Version, inline: Option<&[u8]>) -> Result<Version, Resp> {
+        // Newest wins on every node (a peer applies versions in any
+        // order), so a new version's id goes above every one of its key's.
+        let top = self.store.newest_vid(&v.bucket, &v.key);
+        if v.vid <= top {
+            v.vid = self.store.stamp_after(top);
+        }
         let olds: Vec<u64> = if v.null { self.versions(&v.bucket, &v.key).map(|vs| vs.iter().filter(|o| o.null).map(|o| o.vid).collect()).unwrap_or_default() } else { Vec::new() };
         let (b, k) = (v.bucket.clone(), v.key.clone());
         let nv = self.store.put_version(v, inline).map_err(store_err)?;
@@ -737,6 +784,13 @@ impl S3 {
         let Some(b) = self.store.bucket(bucket).cloned() else { return Err(err(404, "NoSuchBucket", "no such bucket")) };
         if let Some(id) = vid {
             let Some(v) = self.versions(bucket, key).and_then(|vs| vs.iter().find(|v| vid_str(v) == id)).cloned() else {
+                // Not here: in a cluster it may be on its way from a peer,
+                // so its tombstone is written (and sent) all the same.
+                if let (Some(_), Ok(n)) = (&self.cluster, u64::from_str_radix(id, 16)) {
+                    let mut f = store::Enc::default();
+                    f.u64(n).str(bucket).str(key);
+                    self.store.forget_vid(&f.0).map_err(store_err)?;
+                }
                 return Ok((Some(id.to_string()), false));
             };
             self.store.forget(bucket, key, v.vid).map_err(store_err)?;
@@ -781,6 +835,11 @@ impl S3 {
             xml::all(body, "Object").into_iter().map(|o| (xml::unesc(xml::one(o, "Key").unwrap_or("")), xml::one(o, "VersionId").map(String::from))).collect();
         if items.len() > 1000 {
             return Done::Respond(err(400, "MalformedXML", "at most 1000 keys"));
+        }
+        for (k, _) in &items {
+            if let Err(r) = self.quorum(bucket, k, true) {
+                return Done::Respond(r);
+            }
         }
         let b = bucket.to_string();
         Done::Commit {
@@ -1017,6 +1076,9 @@ impl PutSink {
         self.buf.extend_from_slice(data);
         while self.buf.len() > CHUNK || (self.part.is_some() && self.buf.len() >= CHUNK) {
             let c = s3.store.put_chunk(&self.buf[..CHUNK]).map_err(store_err)?;
+            if let Some(cl) = &s3.cluster {
+                cl.ship_chunk(&self.buf[..CHUNK]);
+            }
             self.chunks.push(c);
             self.buf.drain(..CHUNK);
         }
@@ -1068,7 +1130,12 @@ impl Sink for PutSink {
         let inline = self.chunks.is_empty() && self.part.is_none() && self.buf.len() <= INLINE;
         if !inline && (!self.buf.is_empty() || (self.chunks.is_empty() && self.part.is_none())) {
             match s3.store.put_chunk(&self.buf) {
-                Ok(c) => self.chunks.push(c),
+                Ok(c) => {
+                    if let Some(cl) = &s3.cluster {
+                        cl.ship_chunk(&self.buf);
+                    }
+                    self.chunks.push(c)
+                }
                 Err(e) => return fail(self, s3, store_err(e)),
             }
             self.buf.clear();
@@ -1099,11 +1166,11 @@ impl Sink for PutSink {
                                 s3.store.unpin(&s.chunks);
                                 return fenced_out(cur);
                             }
-                            if *e > cur {
-                                if let Err(x) = s3.store.put_fence(&s.bucket, pre, *e) {
-                                    s3.store.unpin(&s.chunks);
-                                    return store_err(x);
-                                }
+                            // Raised here if higher; sent to the peers
+                            // either way, which check it against theirs.
+                            if let Err(x) = s3.store.put_fence(&s.bucket, pre, *e) {
+                                s3.store.unpin(&s.chunks);
+                                return store_err(x);
                             }
                         }
                         let mut v = s3.new_version(&s.bucket, &s.key);
