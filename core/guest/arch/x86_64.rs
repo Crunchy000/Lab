@@ -361,6 +361,7 @@ pub fn nothing_pending() -> bool {
 /// (`TICK_IRQ`, `NAP_IRQ`), a device's or another core's vector, or `None`.
 /// The timer's own vector is finished here (`eoi`); any other is the
 /// caller's to finish.
+#[inline(always)]
 pub fn take_vector(eoi: impl Fn()) -> Option<usize> {
     loop {
         let p = percpu();
@@ -426,6 +427,7 @@ pub fn apic_probe() -> (bool, bool) {
     (X2APIC.load(Relaxed), TSC_DEADLINE.load(Relaxed))
 }
 
+#[inline(always)]
 pub fn apic_write(reg: u32, v: u32) {
     unsafe {
         if X2APIC.load(core::sync::atomic::Ordering::Relaxed) {
@@ -447,6 +449,7 @@ fn apic_read(reg: u32) -> u32 {
 }
 
 /// Switch this core's local APIC on, in the mode `apic_probe` found.
+#[inline(always)]
 pub fn apic_enable() {
     unsafe {
         let x2 = if X2APIC.load(core::sync::atomic::Ordering::Relaxed) { 1 << 10 } else { 0 };
@@ -473,6 +476,7 @@ pub fn timer_hz() -> u64 {
 /// This core's timer: its vector and mode. The first core to come here
 /// without the TSC-deadline mode measures the timer's rate against the
 /// TSC, for 10 ms.
+#[inline(always)]
 pub fn apic_timer_init() {
     use core::sync::atomic::Ordering::Relaxed;
     if TSC_DEADLINE.load(Relaxed) {
@@ -609,6 +613,7 @@ unsafe fn ap_tramp_install() {
 
 /// Send the interrupt command `cmd` (delivery mode and vector) to the
 /// local APIC with id `to`.
+#[inline(always)]
 fn apic_send(to: u32, cmd: u32) {
     unsafe {
         if X2APIC.load(core::sync::atomic::Ordering::Relaxed) {
@@ -641,6 +646,7 @@ pub fn apic_id_of(c: usize) -> u32 {
 }
 
 /// Send interrupt `vector` to each core in the mask `cores`.
+#[inline(always)]
 pub fn send_ipi(cores: u64, vector: u32) {
     for c in 0..MAX_CORES {
         if cores & (1 << c) != 0 && CORE_UP[c].load(core::sync::atomic::Ordering::Relaxed) {
