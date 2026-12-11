@@ -141,7 +141,7 @@ it, and the non-obvious ones are checked at run time rather than assumed:
 | Verified call | Precondition | How the glue meets it |
 |---|---|---|
 | `mmu::build` | tables page-aligned below 4 GiB | checked in `build_tables` (boot; `fatal` otherwise) |
-| `PageMap::set`, `get`, `proc_base` | `lo <= hi <= PAGES`, `p <= P_RX`, `i < PAGES`, `k < MAX_PROCS` | `set_pages` checks the range; `load_app` clamps; a `const` assertion ties the window and the stack to `PAGES`; `page_perm` and `pm_of` check |
+| `PageMap::set`, `get`, `proc_base` | `lo <= hi <= PAGES`, `p <= P_RX`, `i < PAGES`, `k < MAX_PROCS` | `PageMap::page_span` (verified) gives `set_pages` its range; `load_app` clamps; a `const` assertion ties the window and the stack to `PAGES`; `page_perm` and `pm_of` check |
 | `abi::read_iovecs`, `add_total` | `max <= 1024`; counts non-negative | constant 1024 or 64; added only after an `r < 0` return |
 | `abi::rd64` | enough bytes | buffers come from `sys::read_user`, whose result has exactly the length asked (8) |
 | `ip::build_ip`, `frag_count`, `frag_at`, `udp::build` | payload within `MAX_IP_PAYLOAD` / `MAX_UDP_PAYLOAD`; `idx < nfrag` | checked by `app_frame_kind` (a whole datagram is at most `netown::MAX_BIG`) and on reassembly; `idx` runs over `0..frag_count` |
@@ -746,8 +746,11 @@ which modules have tests so far and the rules the tests are written by.
   machine. The page-map glue (`set_pages`, `page_perm` in `guest/core.rs`)
   therefore treats the region as outside the window: the process cannot
   `mprotect` or unmap it (`ENOMEM`; one `mprotect` and one file write
-  stopped the machine before, `guest/hostile.sh`). This rests on that glue
-  and on `load_app` mapping the whole region, not on a proof.
+  stopped the machine before, `guest/hostile.sh`). That limit is now
+  proven (`PageMap::page_span`, `perm_at_addr`: every page `set_pages`
+  changes is a whole page of the window below the scratch region, and the
+  region reads as not mapped); that `load_app` maps the whole region
+  read-write is not.
 * The hardware's page-table walk matches the model in `mmu::walk`. A
   cross-check against Arm's Sail model (`tools/isla/`) was started but did not
   finish. The unit tests carry a second walker, written from the Arm ARM and
@@ -758,7 +761,9 @@ which modules have tests so far and the rules the tests are written by.
 * **Page-map glue.** The memory system calls are verified (`vmem.rs`,
   above); the `Space` implementation they call (`Cur` in `guest/linux.rs`,
   forwarding to `set_pages`, `page_perm` and the verified `sys` copies) and
-  which pages the loader asks for are unverified; whatever they ask, the
+  which pages the loader asks for are unverified (the range `set_pages`
+  changes and the permission `page_perm` reads are computed by verified
+  `PageMap::page_span` and `perm_at_addr`); whatever they ask, the
   verified map keeps W^X and keeps every page inside the process's region. Copying the
   map's descriptors into the installed level-3 tables (`install` in
   `guest/core.rs`), and calling the TLB routine after it, are trusted; the

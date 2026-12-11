@@ -393,10 +393,19 @@ files = ["src/lms.rs", "src/sha256.rs"]
 [[component]]
 id = "memglue"
 layer = "core"
-name = "Space for the memory syscalls (set_pages, page_perm, copies)"
+name = "Space for the memory syscalls: forwarding to set_pages, page_perm and the copies"
 status = "trusted"
-evidence = "guest/linux.rs: Cur; set_pages re-checks its range at run time"
+evidence = "guest/linux.rs: Cur"
 files = ["guest/linux.rs"]
+relies = ["spanproof"]
+
+[[component]]
+id = "spanproof"
+layer = "core"
+name = "Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page"
+status = "proven"
+evidence = "src/mmu.rs: PageMap::page_span, perm_at_addr"
+files = ["src/mmu.rs"]
 relies = ["ttbr"]
 
 [[component]]

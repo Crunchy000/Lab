@@ -680,6 +680,88 @@ impl PageMap {
         }
     }
 
+    /// The pages `[lo, hi)` that the byte range `[addr, addr + len)` is, if
+    /// it is whole pages inside the window and below `limit` (the start of
+    /// the process's scratch region, which it may not remap: `u64::MAX` for
+    /// none). `None` for anything else, so nothing is changed. What
+    /// `set_pages` (`guest/core.rs`) gives `set` and installs: every page it
+    /// changes is a page of the window below `limit`.
+    pub fn page_span(&self, addr: u64, len: u64, limit: u64) -> (r: Option<(u64, u64)>)
+        requires
+            self.wf(),
+        ensures
+            r matches Some((lo, hi)) ==> {
+                &&& lo <= hi <= self.pages()
+                &&& addr == APP_START + lo * 4096
+                &&& len == (hi - lo) * 4096
+                &&& addr + len <= limit
+                &&& addr + len <= self.end()
+            },
+    {
+        let end = if self.window_end() < limit { self.window_end() } else { limit };
+        if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= APP_START && addr <= end && len <= end - addr) {
+            return None;
+        }
+        let off = addr - APP_START;
+        let lo = off / 4096;
+        let hi = (off + len) / 4096;
+        assert(off == lo * 4096 && len == (hi - lo) * 4096 && hi <= self.pages()) by (nonlinear_arith)
+            requires
+                lo == off / 4096,
+                hi == (off + len) / 4096,
+                off % 4096 == 0,
+                len % 4096 == 0,
+                off + len <= end - APP_START,
+                end <= self.end(),
+                self.pages() == self.pbs@.len() * UNIT_PAGES,
+                self.end() == APP_START + self.pbs@.len() * APP_SIZE,
+                UNIT_PAGES == 16384u64,
+                APP_SIZE == 0x400_0000u64;
+        Some((lo, hi))
+    }
+
+    /// The permission of the page holding `addr`: `P_NONE` for an address
+    /// outside the window, or at or above `limit` (the scratch region reads
+    /// as not mapped, as `page_span` will not change it).
+    pub fn perm_at_addr(&self, addr: u64, limit: u64) -> (r: u8)
+        requires
+            self.wf(),
+        ensures
+            (addr >= limit || addr < APP_START || addr >= self.end()) ==> r == P_NONE,
+            !(addr >= limit || addr < APP_START || addr >= self.end()) ==> r == self.perm@[((addr - APP_START) / 4096) as int],
+    {
+        if addr >= limit || addr < APP_START {
+            return P_NONE;
+        }
+        let i = (addr - APP_START) / 4096;
+        if i < self.n_pages() {
+            proof {
+                assert(addr < self.end() <==> i < self.pages()) by (nonlinear_arith)
+                    requires
+                        i == (addr - APP_START) / 4096,
+                        APP_START <= addr,
+                        self.pages() == self.pbs@.len() * UNIT_PAGES,
+                        self.end() == APP_START + self.pbs@.len() * APP_SIZE,
+                        UNIT_PAGES == 16384u64,
+                        APP_SIZE == 0x400_0000u64;
+            }
+            self.get(i)
+        } else {
+            proof {
+                assert(addr >= self.end()) by (nonlinear_arith)
+                    requires
+                        i == (addr - APP_START) / 4096,
+                        APP_START <= addr,
+                        i >= self.pages(),
+                        self.pages() == self.pbs@.len() * UNIT_PAGES,
+                        self.end() == APP_START + self.pbs@.len() * APP_SIZE,
+                        UNIT_PAGES == 16384u64,
+                        APP_SIZE == 0x400_0000u64;
+            }
+            P_NONE
+        }
+    }
+
     /// Permission of page `i`.
     pub fn get(&self, i: u64) -> (r: u8)
         requires
