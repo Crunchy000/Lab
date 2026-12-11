@@ -302,9 +302,10 @@ jobs:
     # presigned URLs, refused signatures), then SIGKILL during writes and a
     # restart: every acknowledged put is there. On the core: the same suite
     # against an app on its own TCP and /dev/region, the VM killed and
-    # booted again from its disk; on virtio-blk and on NVMe.
+    # booted again from its disk; on virtio-blk and on NVMe. Then three
+    # nodes (2-of-3 writes and reads): on Linux and as three VMs.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: core
@@ -325,6 +326,10 @@ jobs:
         run: guest/objstore.sh
       - name: The same on an NVMe disk
         run: OBJSTORE_DISK=NVMe OBJSTORE_NO_BENCH=1 guest/objstore.sh
+      - name: Three nodes on Linux - 2-of-3 writes and reads across nodes, nodes killed and caught up, a wiped node refilled, the fence, the S3 suite
+        run: CLUSTER_BENCH=0 python3 guest/linux/objstore/test/cluster.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
+      - name: Three VMs on the core - reads across VMs, a VM killed and caught up, the fence
+        run: guest/objcluster.sh
 
   grpcudp:
     needs: changes

@@ -11,8 +11,8 @@ objstore [file=/dev/region] [size=BYTES] [extent=MiB] [port=9000]
          [key=ID secret=SECRET | auth=off] [s3region=us-east-1]
 ```
 
-This is one node. The plan for three (copies in three zones or on three
-servers, a 2-of-3 quorum, erasure coding of sealed extents) is at the end.
+One node, or one of three (copies on three servers or in three zones,
+2-of-3 writes and reads): the second half of this page.
 
 ## On the disk
 
@@ -137,25 +137,81 @@ after its sync.
 On Linux boto3 is the limit. On the core the app's TCP buffers and the
 emulated CPU are; KVM numbers on the Pi 5 are still to be taken.
 
-## Next: three copies
+## Three nodes (`src/cluster.rs`)
 
-The design the project settled on, simple to run with no rebalancing to
-tune:
+```text
+objstore ... node=0 peers=10.0.0.2:9001,10.0.0.3:9001 [cport=9001] [cluster=SECRET]
+```
 
-* **One quorum log, the store's own records.** The metadata stays in the
-  record kinds above, not in a separate database. A write goes to three
-  nodes (three servers in one rack, or one node in each of three zones) and
-  is acknowledged when two have synced it. Every record is immutable and
-  carries a unique id, and the newest wins, so there is no leader: a read
-  asks two nodes and merges, and anti-entropy brings the third up to date.
-* **Repair copies whole extents.** A node that was away, or a new disk,
-  gets the sealed extents it lacks, checked by their SHA-256; the scrub
-  finds damage the same way.
-* **An explicit placement table** (which nodes hold which prefix): add a
-  node, drain one, replace one. Nothing moves on its own.
-* **Erasure coding later, in the background**: sealed extents turn from
-  three copies into data and parity shards; new writes keep the simple
-  three copies.
-* **The fence across three nodes**: raising it returns once two of three
-  have recorded the epoch, and a list after it is the union of two nodes'
-  answers, so the new primary sees every acknowledged object.
+Three nodes, each holding everything: three servers in a rack, or one node
+in each of three zones. A change is acknowledged once **two of the three**
+have synced it, and a read consults two, so any one node can be lost (or
+be slow, or be rebooted) without losing an acknowledged write or serving a
+stale one. There is no leader, no election and no membership protocol.
+
+* **Writes.** Any node takes any request. It writes the change to its own
+  disk exactly as on one node, then sends the records it wrote (its
+  journal: the version, the forgets, a bucket record, a fence) to both
+  peers and answers once one of them has synced them too. An object's
+  chunks go to the peers as they are cut, ahead of the version that names
+  them. With neither peer answering in 10 s the client gets 503 (the
+  change is on one node and may still spread).
+* **Records are immutable and named**, and a node applies a peer's
+  records so that their order does not matter: a version is kept unless
+  known or forgotten; of a key's null versions the newest stays; a forget
+  leaves a tombstone even for a version not seen yet (tombstones are kept
+  for good in a cluster); a bucket's newest record wins; a fence only goes
+  up. A version id carries the node that made it in its low 4 bits, and a
+  new version's id is above every id its key has, so newest wins means the
+  same on every node. Two nodes holding the same records are in the same
+  state, however they got them.
+* **Reads.** Before a GET, HEAD or listing the node asks one peer what it
+  has for that key or prefix and copies what it lacks (read repair), then
+  answers from its own disk. Any two nodes share one that synced every
+  acknowledged change, so the answer holds them all. With no peer
+  reachable: 503, not a possibly stale answer.
+* **Catching up.** Every 20 s, and at start, each node compares every
+  bucket with each peer (a digest first, the listing only if they differ)
+  and pulls what it lacks. A node that was down catches up on its own; a
+  failed disk is replaced by starting the node empty, and it fills from
+  the other two. Nothing is pushed into a node: it pulls.
+* **The fence** is checked by every node that applies a put, against its
+  own: a put is refused if the node that took it, or both peers, refuse
+  it. A raised fence is on two nodes and any two nodes share one, so a put
+  from an older writer is either refused or was stored on two nodes before
+  the raise, where the new writer's listing (two nodes too) sees it.
+* **Peers** talk HTTP/1.1 on a port of their own (`cport=`, the S3 port +
+  1 by default) with the cluster secret (`cluster=`, default the S3
+  secret). A thread per peer connection hands the requests to the
+  server's thread, which owns the store; it answers them every turn and
+  while it waits on a peer itself, so two nodes waiting on each other
+  never stall.
+
+Tested by `test/cluster.py` (three processes): what is written through one
+node reads back through the others (objects, overwrites, deletes,
+versions, multipart, listings); one node down, writes and reads go on; two
+down, both get 503; a node back catches up; nodes killed during writes
+(every one of about 650 acknowledged puts reads back from every node); a
+node's disk wiped and refilled from the others; the fence across nodes;
+then the whole S3 suite through one node of three. On the core,
+`guest/objcluster.sh`: three VMs, each its own region and TCP, through
+cross-VM reads, a VM killed and booted again (it catches up), the fence.
+
+On Linux, one machine (boto3, each put synced on two nodes): 4 KiB puts
+about 280 to 400/s with 1 client and 330 to 410/s with 8, 64 KiB puts 270
+to 340/s with 8 (17 to 21 MiB/s), against 495/372/347 on one node.
+
+**What it does not do yet:**
+
+* Multipart uploads stay on the node that started them (`uploadId` is that
+  node's): send an upload's parts to one node, as a load balancer with
+  sticky sessions does. The completed object is replicated like any other.
+* Exactly three nodes, each with everything. More capacity than one disk
+  needs a placement table (which three nodes hold which buckets or
+  prefixes: add, drain, replace by hand), not built yet.
+* The catch-up compares a whole bucket's listing when its digest differs,
+  and a tombstone costs a 4 KiB record forever: fine for millions of
+  objects, not for billions.
+* **Erasure coding**: sealed extents turned from three copies into data and
+  parity shards in the background (4+2 across six nodes keeps 1.5x instead
+  of 3x). New writes keep the simple copies.

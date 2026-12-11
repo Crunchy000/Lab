@@ -47,7 +47,8 @@ rough order. Tick an item when it lands.
   - [ ] Speculation mitigations between tenants; an AWS x86 instance (UEFI, ACPI, NVMe, ENA)
 - [x] Raw disk regions for apps (`region=<MiB>`, `/dev/region`): read and written in place, verified bounds, FLUSH in the verified virtio-blk driver, large requests with four in flight (`guest/region.sh`). Next: requests without the core's lock held while the device works (completions by interrupt), NVMe Flush in place of FUA on every write, zero-copy from the app's buffer
 - [x] Object storage (S3-compatible), one node on a raw region: immutable records in append-only extents, chunk dedup, group commit, compaction, versioning, multipart, SigV4 (`guest/objstore.sh`, `OBJSTORE.md`)
-- [ ] Object storage across 3 nodes or zones: its own records on one 2-of-3 quorum log, whole-extent repair, a placement table (add, drain, replace), per-prefix fencing for the database archives; then erasure coding of sealed extents
+- [x] Object storage across 3 nodes or zones: 2-of-3 writes and reads, no leader, records applied in any order, read repair, background catch-up, a wiped node refills; the fence across nodes (`guest/objcluster.sh`)
+- [ ] Object storage past three nodes: a placement table (add, drain, replace), multipart across nodes, erasure coding of sealed extents
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
 
 ## Security items to resolve
