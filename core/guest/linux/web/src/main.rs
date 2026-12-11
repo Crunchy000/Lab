@@ -7,7 +7,8 @@
 //! Routes: / and /big (a 256 KiB body), /panic, /attack (reads core memory),
 //! /attack-syscalls (bad pointers, each must fail EFAULT), /scratch (a
 //! counter in the ephemeral overlay), /poke and /peek (a counter in this
-//! process's memory), /bind-other and /bind-self, /attack-other, /hang, /quit.
+//! process's memory), /bind-other and /bind-self, /attack-other, /hang,
+//! /mib/N (N MiB of zeros, at most 16, for throughput), /quit.
 //! The port is the first argument (default 8080).
 
 // The libc socket calls answered in this process when the core starts it
@@ -137,9 +138,19 @@ const RESIDUE: u64 = 0x2145_5544_4953_4552; // "RESIDUE!"
 /// Lives in this process's own memory: another process has its own copy.
 static POKES: AtomicU64 = AtomicU64::new(0);
 
+/// The largest /mib/N.
+const MIB_MAX: usize = 16;
+
 async fn route(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let hits = st.hits.fetch_add(1, Ordering::Relaxed) + 1;
     let path = req.uri().path();
+    // /mib/N: N MiB (at most 16) of zeros, for throughput: one buffer made
+    // at the first request, handed out by reference after that.
+    if let Some(n) = path.strip_prefix("/mib/").and_then(|n| n.parse::<usize>().ok()) {
+        static BLOB: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+        let blob = BLOB.get_or_init(|| Bytes::from(vec![0u8; MIB_MAX << 20]));
+        return Ok(Response::new(Full::new(blob.slice(..n.min(MIB_MAX) << 20))));
+    }
     let body: Vec<u8> = match path {
         "/" => {
             let v = match req.version() {

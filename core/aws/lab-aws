@@ -581,6 +581,42 @@ cmd_ami() {
   say "AMI $ami registered ($img; deleted by lab-aws down)"
 }
 
+serial_stamp() { # serial_stamp RAW TIMED: stdin to RAW as it comes, and to TIMED with the time each line came
+  python3 -c '
+import sys, time
+raw, timed = open(sys.argv[1], "wb", 0), open(sys.argv[2], "w", 1)
+inp = sys.stdin.buffer.raw
+while line := inp.readline():
+    raw.write(line)
+    timed.write(f"{time.time():.3f} " + line.decode(errors="replace").rstrip("\r\n") + "\n")
+' "$@"
+}
+
+boot_timeline() { # boot_timeline T0 TIMED WEBRES: when each step of a native boot came, from the launch
+  python3 - "$@" <<'PY'
+import re, sys
+t0 = float(sys.argv[1])
+lines = []
+for l in open(sys.argv[2], errors="replace"):
+    t, _, rest = l.partition(" ")
+    try:
+        lines.append((float(t), re.sub(r"\x1b\[[0-9;=]*[a-zA-Z]", "", rest.strip())))
+    except ValueError:
+        pass
+marks = [("serial console attached (first line seen)", None), ("loader: on AWS, its 15 s wait", "core-uefi: on AWS"),
+         ("loader: jumping to the core", "jumping to the core"), ("core: network card up", "ok    device up"),
+         ("core: address from DHCP", "ok    address:"), ("app: listening", "listening on"), ("app: quit", "quit requested"),
+         ("core: powering off", "powering off")]
+print(f"time  boot timeline, seconds from run-instances (the serial console attaches only once the instance runs):")
+for name, pat in marks:
+    hit = next((t for t, l in lines if pat is None or pat in l), None)
+    print(f"time  {'' if hit is None else f'{hit - t0:7.1f}':>7}  {name}" + ("" if hit is not None else "  (not seen)"))
+m = re.search(r"^time  ([0-9.]+) first HTTP answer", sys.argv[3], re.M)
+if m:
+    print(f"time  {float(m.group(1)) - t0:7.1f}  client: first HTTP answer (the client's clock)")
+PY
+}
+
 cmd_boot_native() {
   load
   [[ -n ${AMI:-} ]] || die "no AMI yet: lab-aws ami"
@@ -589,7 +625,8 @@ cmd_boot_native() {
   local id
   # A fixed address in the first subnet (DHCP gives it to the core), so
   # the helper knows where to find it.
-  local ip=10.42.1.50
+  local ip=10.42.1.50 t0
+  t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
          --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
   say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so terminates"
@@ -615,7 +652,7 @@ cmd_boot_native() {
       # open, or boot-native never returns.
       ssh -T -i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts.serial" -o ConnectTimeout=10 \
           -o ServerAliveInterval=15 -o LogLevel=ERROR "$id.port0@serial-console.ec2-instance-connect.$REGION.aws" \
-          < <(exec sleep 1000 2> /dev/null) > "$log.serial" 2>&1 &
+          < <(exec sleep 1000 2> /dev/null) > >(serial_stamp "$log.serial" "$log.serial.timed") 2>&1 &
       serial=$!
       say "serial console: streaming to $log.serial"
     else
@@ -630,7 +667,7 @@ cmd_boot_native() {
     # (checked byte for byte), timings, then /quit, which ends the run.
     say "web: the helper talks HTTP to the core at $ip:8080"
     webres="$(on client "python3 - $ip" <<'PY' 2>&1 || true
-import http.client, sys, time
+import http.client, sys, threading, time
 ip = sys.argv[1]
 def get(path, timeout=20):
     c = http.client.HTTPConnection(ip, 8080, timeout=timeout)
@@ -648,6 +685,7 @@ while True:
             sys.exit(1)
         time.sleep(1)
 print(f"ok    web: the core answered at {ip}:8080 after {time.time() - t0:.0f} s: HTTP {st}, {page.splitlines()[0].decode(errors='replace') if page else ''}")
+print(f"time  {time.time():.3f} first HTTP answer at the client")
 lat = []
 for _ in range(50):
     a = time.time(); st, _b = get("/"); lat.append(time.time() - a)
@@ -656,6 +694,24 @@ print(f"ok    web: 50 GETs of / one after another: p50 {1000 * lat[25]:.2f} ms, 
 a = time.time(); st, big = get("/big")
 good = st == 200 and len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big))
 print(("ok    web: 256 KiB download intact" if good else f"FAIL  web: download HTTP {st}, {len(big)} bytes, corrupted") + f" ({len(big) / max(time.time() - a, 1e-6) / 2**20:.1f} MiB/s)")
+# Throughput: 16 MiB three times on one connection each, then four at once.
+for k in range(3):
+    a = time.time(); st, m = get("/mib/16", 120); d = time.time() - a
+    ok = st == 200 and len(m) == 16 << 20
+    print(("ok   " if ok else "FAIL ") + f" web: 16 MiB download {k + 1}: {16 / d:.1f} MiB/s ({d:.2f} s)" + ("" if ok else f", HTTP {st}, {len(m)} bytes"))
+res = []
+def one():
+    try:
+        res.append(len(get("/mib/16", 120)[1]))
+    except (OSError, http.client.HTTPException):
+        res.append(-1)
+a = time.time()
+ts = [threading.Thread(target=one) for _ in range(4)]
+for th in ts: th.start()
+for th in ts: th.join()
+d = time.time() - a
+ok = res == [16 << 20] * 4
+print(("ok   " if ok else "FAIL ") + f" web: 4 x 16 MiB at once: {64 / d:.1f} MiB/s in all ({d:.2f} s)" + ("" if ok else f", got {res}"))
 try:
     get("/quit", 10)
 except (OSError, http.client.HTTPException):
@@ -682,6 +738,7 @@ PY
     [[ -s $log.serial ]] && cat "$log.serial" >> "$log"
   fi
   say "console: $log"
+  [[ -s $log.serial.timed ]] && boot_timeline "$t0" "$log.serial.timed" "$webres" | tee "$S/results/native-$t-$id.timeline" >&2
   grep -aE '^(ok|FAIL)|core:|core-uefi:|=== exit|ena|ENA|nvme' "$log" | tail -40 >&2 || true
   [[ -z $webres ]] || echo "$webres" > "$S/results/native-$t-$id.web"
   if grep -q '^FAIL' <<< "$webres"; then say "FAIL: web (see $S/results/native-$t-$id.web)"; return 1; fi

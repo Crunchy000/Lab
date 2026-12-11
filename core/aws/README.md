@@ -165,8 +165,13 @@ core/aws/lab-aws ami web             # the web server image instead: boot-native
 `boot-native` launches at 10.42.1.50 in the first subnet. With `ami web`
 the core takes that address from the VPC's DHCP server and serves HTTP on
 port 8080 over the ENA card; the client fetches `/` 51 times, downloads
-256 KiB from `/big` and checks every byte, then sends `/quit`, which ends
-the run. Its results go to `results/native-TYPE-ID.web`.
+256 KiB from `/big` and checks every byte, measures 16 MiB downloads
+(`/mib/16`) three times one after another and four at once, then sends
+`/quit`, which ends the run. Its results go to `results/native-TYPE-ID.web`.
+The serial console is kept with the time each line came
+(`.console.serial.timed`), and `.timeline` says when the loader, the
+card, the address and the app came, counted from the launch (first run,
+c7g.medium: the first HTTP answer 92 s after the launch).
 
 The image runs `hello` and powers off (deadline 300 s, at most 3 boots, any
 failure powers off; see [images/README.md](../images/README.md)). The
