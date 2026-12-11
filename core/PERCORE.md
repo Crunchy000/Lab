@@ -493,14 +493,15 @@ one swap visits every published block once and ends (no cycle). Trusted
 in `rt.rs`: making each freed block's permission, which rests on the
 allocator's own bookkeeping.
 
-The wipe's placement is proven too (`mmu::wipe_at`: the bytes written are
-exactly the physical range asked for, inside one unit of one process's own
-window); what stays trusted in `zero_phys` is the write and the tables
-that map unit `i` of a window to machine unit `first + i`.
+The memory syscalls' page ranges are proven too (`PageMap::page_span`,
+`perm_at_addr`: every page `set_pages` changes is a whole page of the window
+below the scratch region). So is the wipe's placement (`mmu::wipe_at`: the
+bytes written are exactly the physical range asked for, inside one unit of
+one process's own window); what stays trusted in `zero_phys` is the write
+and the tables that map unit `i` of a window to machine unit `first + i`.
 
 What is left outside proof today and is not TCP, a driver's glue or the
 system call glue: the table install (`ttbr`), the
-memory syscalls' space checks (`memglue`), the
 UDP checksum (`checksum`, tested only), secondary start and idle wake
 (`smp`). Each gets a proof in Verus or, for assembly, in
 `tests/asm_proof.py`'s style.

@@ -28,7 +28,7 @@ flowchart TB
     subgraph core_trusted["Trusted (assumed)"]
       direction LR
       ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
-      memglue["Space for the memory syscalls (set_pages, page_perm, copies)"]:::trusted
+      memglue["Space for the memory syscalls: forwarding to set_pages, page_perm and the copies"]:::trusted
       zerophys["zero_phys (the write itself, and switching to the process's tables)"]:::trusted
       sched["Scheduler"]:::trusted
       lock["Big-lock discipline (review and tests only)"]:::trusted
@@ -78,6 +78,7 @@ flowchart TB
       envelope["Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes"]:::proven
       elf["ELF check (boot and LOAD): in bounds, in the window, W^X, no panic"]:::proven
       lms["HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum"]:::proven
+      spanproof["Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page"]:::proven
     end
   end
   subgraph base["Hardware and reference models"]
@@ -119,7 +120,7 @@ flowchart TB
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
-| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls (set_pages, page_perm, copies) |
+| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls: forwarding to set_pages, page_perm and the copies |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | NVMe queues, init and I/O commands (AWS Nitro disks) | proven | src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ | QEMU virt hardware, coherent caches |
@@ -151,7 +152,8 @@ flowchart TB
 | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable; guest/control.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer |
 | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
-| Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
+| Space for the memory syscalls: forwarding to set_pages, page_perm and the copies | trusted | guest/linux.rs: Cur | Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page |
+| Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page | proven | src/mmu.rs: PageMap::page_span, perm_at_addr | Table install: copying descriptors, calling the proved routines |
 | zero_phys (the write itself, and switching to the process's tables) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |

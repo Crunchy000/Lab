@@ -468,15 +468,13 @@ fn install(k: usize, lo: u64, hi: u64) {
 pub fn set_pages(addr: u64, len: u64, perm: u8) {
     let k = active();
     let Some(pm) = pm_of(k) else { return };
-    let end = pm.window_end().min(scratch_base(k));
-    if !(addr % 4096 == 0 && len % 4096 == 0 && addr >= mmu::APP_START && addr <= end
-        && len <= end - addr && perm <= mmu::P_RX)
-    {
+    if perm > mmu::P_RX {
         return;
     }
-    // In the window: both fit, and hi <= its pages (`PageMap::set`'s precondition).
-    // (Checked above: APP_START <= addr and addr + len <= end, so neither wraps.)
-    let (lo, hi) = ((addr.wrapping_sub(mmu::APP_START)) / 4096, (addr.wrapping_sub(mmu::APP_START).wrapping_add(len)) / 4096);
+    // Whole pages of the window below the scratch region, or nothing
+    // (`PageMap::page_span`, verified): `set`'s precondition, and every page
+    // `install` copies.
+    let Some((lo, hi)) = pm.page_span(addr, len, scratch_base(k)) else { return };
     pm.set(lo, hi, perm);
     install(k, lo, hi);
 }
@@ -486,13 +484,7 @@ pub fn set_pages(addr: u64, len: u64, perm: u8) {
 /// reads as not mapped: `mprotect` then refuses it (`ENOMEM`) and `madvise`
 /// leaves it alone, as `set_pages` would have.
 pub fn page_perm(addr: u64) -> u8 {
-    if addr >= scratch_base(active()) {
-        return mmu::P_NONE;
-    }
-    match addr.checked_sub(mmu::APP_START) {
-        Some(off) if off / 4096 < cur_pm().n_pages() => cur_pm().get(off / 4096),
-        _ => mmu::P_NONE,
-    }
+    cur_pm().perm_at_addr(addr, scratch_base(active()))
 }
 
 /// The last calls that change a process's memory or threads (brk, mmap,
