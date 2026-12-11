@@ -142,9 +142,12 @@ impl Set {
 
     /// Node `i` is back and nearly level: writes wait for it from now on.
     /// `gen`: what it must reach before it is granted a lease. False if it
-    /// was not out.
+    /// was not out or expired. From `Expired` too: back before every other
+    /// node let it go, it may be joining or in on another already, and
+    /// would then never be `Out` here; writes here never left it out, so
+    /// joining from there is as safe.
     pub fn join(&mut self, i: usize, gen: u64) -> bool {
-        if self.state[i] == State::Out {
+        if matches!(self.state[i], State::Out | State::Expired) {
             self.state[i] = State::Joining(gen);
             return true;
         }
@@ -271,7 +274,25 @@ mod tests {
         assert!(!s.joined(0, 49));
         assert!(s.joined(0, 50));
         assert!(s.grantable(0));
-        assert!(!s.join(0, 60), "only an out node joins");
+        assert!(!s.join(0, 60), "only an out or expired node joins");
+    }
+
+    /// Back before the others let it go: expired here, never out here
+    /// (another node already took it back), it still joins.
+    #[test]
+    fn an_expired_node_that_is_back_joins() {
+        let t = Instant::now();
+        let mut s = Set::new(1, L);
+        s.granted(0, t);
+        s.remove(0, t);
+        assert!(!s.join(0, 5), "not while a lease it was granted may run");
+        let later = t + L + s.margin() + Duration::from_millis(1);
+        assert!(s.tick(later, |_| false).is_empty());
+        assert_eq!(s.state[0], State::Expired);
+        assert!(s.join(0, 5));
+        assert!(s.required(0) && !s.grantable(0));
+        assert!(s.joined(0, 5) && s.grantable(0));
+        assert!(s.tick(later, |_| true).is_empty(), "in again: not taken out");
     }
 
     #[test]

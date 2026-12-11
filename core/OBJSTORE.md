@@ -237,7 +237,8 @@ are immutable and named, so no order between nodes is needed.
   from a node it has removed, so a removed node that is still running
   cannot complete a write.
 * **Rejoining.** A removed node that asks for a lease again is taken back
-  as joining: changes wait for it from then on, and it pulls everything
+  as joining (also from expired, when another node has already taken it
+  back and this one would never see it out): changes wait for it from then on, and it pulls everything
   that peer holds (the catching up above, all buckets) and says so; then
   it is in the set again and granted leases. Nothing removes a node by
   itself. A removal is saved: each node keeps the peers out of its set
@@ -260,7 +261,10 @@ acknowledged again, started again it catches up and rejoins both; a live
 node cut off and removed answers reads only 503, never the old object,
 while the others take a new one, and with its links back it rejoins and
 reads the new one; a node killed and removed stays out when the other
-two restart together, whose puts are acknowledged without it. On Linux, one machine, 4 KiB puts with boto3: 280 to
+two restart together, whose puts are acknowledged without it; a node
+killed, removed and started again at once (one node takes it back before
+the other has let it go, so it is never out there: it joins from expired)
+rejoins both, three times over. On Linux, one machine, 4 KiB puts with boto3: 280 to
 380/s (1 and 8 clients) against 310 to 330/s at 2 of 3: boto3 is the
 limit here, as above.
 

@@ -20,6 +20,9 @@ it stays up. Through boto3; each check prints "ok ..." or stops with
      other nodes restarted, together: it is still out on both (kept in
      their superblocks), and puts are acknowledged without it. Started
      again, it rejoins both.
+  5. A quick rejoin: a node killed, removed and started again at once,
+     so one node takes it back while the other has not yet let it go: it
+     rejoins both, gets its lease and reads (repeated 3 times).
 
 usage: test/writeall.py BINARY
 """
@@ -309,6 +312,16 @@ try:
     check(get(cs[2], "wall", "after-restart-0") == b"3", "node 2 back lacks a put made while it was out")
     ok(f"a node killed and removed stayed out when the other two restarted (their puts acknowledged {took:.1f} s after "
        "they were up, without it); started again it rejoined both")
+
+    # ------------------------------------------------------------------ 5
+    for n in range(3):
+        stop(2)
+        admin(0, "remove?node=2")
+        start(2)
+        wait(f"node 2 to rejoin both at once (round {n + 1})", lambda: set_of(0).get("2") == "in" and set_of(1).get("2") == "in" and lease(2))
+        cs[0].put_object(Bucket="wall", Key=f"quick{n}", Body=b"q")
+        check(get(cs[2], "wall", f"quick{n}") == b"q", "node 2 back does not read a new put")
+    ok("a node killed, removed and started again at once (3 times) rejoined both nodes, got its lease and read the next put")
     for p in procs:
         if p:
             p.kill()
