@@ -554,9 +554,9 @@ impl Proc {
             },
             0x1008 => {
                 let mut b = [0u8; 16];
-                b[0..4].copy_from_slice(&crate::netstack::OUR_IP);
-                b[4] = 24;
-                b[6..10].copy_from_slice(&crate::netstack::GATEWAY_IP);
+                b[0..4].copy_from_slice(&crate::netstack::our_ip());
+                b[4] = crate::netstack::prefix();
+                b[6..10].copy_from_slice(&crate::netstack::gateway_ip());
                 b[10..16].copy_from_slice(&crate::card::mac());
                 if sys::write_user(crate::cur_pm(), a[0], 16, &b) { 0 } else { -EFAULT }
             }

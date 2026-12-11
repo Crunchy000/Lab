@@ -18,8 +18,11 @@
 #   lab-aws ssh [n0|n1|n2|client] [CMD...]
 #   lab-aws status                     the run's instances, and every lab resource left in the region
 #   lab-aws extend MINUTES             push every instance's self-termination back
-#   lab-aws ami                        an AMI of the core's Graviton disk image (nightly), built in the VPC
-#   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium) and read its console
+#   lab-aws ami [IMAGE]                an AMI of the core's Graviton disk image (nightly), built in the VPC:
+#                                      hello (default: boots, runs a program, powers off) or web (an HTTP
+#                                      server on the network card, its address from DHCP)
+#   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium, at 10.42.1.50) and
+#                                      read its console; with web, the helper talks HTTP to it, then /quit
 #   lab-aws down [RUN]                 delete everything of a run (the current one by default)
 #   lab-aws sweep                      delete everything any lab run left in the region
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
@@ -537,6 +540,12 @@ cmd_sweep() {
 # ------------------------------------------------------- the native core --
 cmd_ami() {
   load
+  local img="${1:-hello}" file
+  case "$img" in
+    hello) file="core-graviton.raw.zst" ;;
+    web) file="core-graviton-web.raw.zst" ;;
+    *) die "lab-aws ami [hello|web]" ;;
+  esac
   local end=$((SECONDS + 600))
   until on client test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
     (( SECONDS < end )) || die "client: not ready after 10 minutes"
@@ -551,10 +560,10 @@ cmd_ami() {
   ec2 wait volume-available --volume-ids "$vol"
   ec2 attach-volume --volume-id "$vol" --instance-id "$(host_of client 1)" --device /dev/sdg > /dev/null
   ec2 wait volume-in-use --volume-ids "$vol"
-  say "writing core-graviton.raw (nightly) to $vol on the client"
-  on client "set -e; cd /tmp; curl -fsSLO $RELEASE/core-graviton.raw.zst; curl -fsSLO $RELEASE/SHA256SUMS-graviton; sha256sum -c --ignore-missing SHA256SUMS-graviton; \
+  say "writing $file (nightly) to $vol on the client"
+  on client "set -e; cd /tmp; rm -f $file SHA256SUMS-graviton; curl -fsSLO $RELEASE/$file; curl -fsSLO $RELEASE/SHA256SUMS-graviton; sha256sum -c --ignore-missing SHA256SUMS-graviton; \
     dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); for k in \$(seq 30); do [ -b \"\$dev\" ] && break; sleep 1; dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); done; \
-    zstd -dc core-graviton.raw.zst | sudo dd of=\$dev bs=4M oflag=direct conv=sparse status=none; sync"
+    zstd -dc $file | sudo dd of=\$dev bs=4M oflag=direct conv=sparse status=none; sync"
   ec2 detach-volume --volume-id "$vol" > /dev/null
   ec2 wait volume-available --volume-ids "$vol"
   local snap
@@ -568,7 +577,8 @@ cmd_ami() {
           --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"SnapshotId\":\"$snap\",\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
           --tag-specifications "$(tags image "$RUN-core-graviton")" --query ImageId)"
   save AMI "$ami"
-  say "AMI $ami registered (deleted by lab-aws down)"
+  save IMAGE "$img"
+  say "AMI $ami registered ($img; deleted by lab-aws down)"
 }
 
 cmd_boot_native() {
@@ -577,7 +587,10 @@ cmd_boot_native() {
   local t="${1:-c7g.medium}" sn
   sn="$(cut -d' ' -f1 <<< "$SUBNETS")"
   local id
-  id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" \
+  # A fixed address in the first subnet (DHCP gives it to the core), so
+  # the helper knows where to find it.
+  local ip=10.42.1.50
+  id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
          --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
   say "started native: $t, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id; booting the core; it powers itself off after its run (deadline 300 s), and so terminates"
   local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st serial=""
@@ -611,6 +624,47 @@ cmd_boot_native() {
   else
     say "serial console access is off for this account (EC2 > Settings > EC2 Serial Console): the console snapshot only, which can miss the end"
   fi
+  local webres=""
+  if [[ ${IMAGE:-hello} == web ]]; then
+    # The server on the core, from the helper: the page, a 256 KiB download
+    # (checked byte for byte), timings, then /quit, which ends the run.
+    say "web: the helper talks HTTP to the core at $ip:8080"
+    webres="$(on client "python3 - $ip" <<'PY' 2>&1 || true
+import http.client, sys, time
+ip = sys.argv[1]
+def get(path, timeout=20):
+    c = http.client.HTTPConnection(ip, 8080, timeout=timeout)
+    c.request("GET", path)
+    r = c.getresponse()
+    return r.status, r.read()
+t0, end = time.time(), time.time() + 240
+while True:
+    try:
+        st, page = get("/", 5)
+        break
+    except (OSError, http.client.HTTPException) as e:
+        if time.time() > end:
+            print(f"FAIL  web: no answer from {ip}:8080 in 240 s ({e!r})")
+            sys.exit(1)
+        time.sleep(1)
+print(f"ok    web: the core answered at {ip}:8080 after {time.time() - t0:.0f} s: HTTP {st}, {page.splitlines()[0].decode(errors='replace') if page else ''}")
+lat = []
+for _ in range(50):
+    a = time.time(); st, _b = get("/"); lat.append(time.time() - a)
+lat.sort()
+print(f"ok    web: 50 GETs of / one after another: p50 {1000 * lat[25]:.2f} ms, max {1000 * lat[-1]:.2f} ms")
+a = time.time(); st, big = get("/big")
+good = st == 200 and len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big))
+print(("ok    web: 256 KiB download intact" if good else f"FAIL  web: download HTTP {st}, {len(big)} bytes, corrupted") + f" ({len(big) / max(time.time() - a, 1e-6) / 2**20:.1f} MiB/s)")
+try:
+    get("/quit", 10)
+except (OSError, http.client.HTTPException):
+    pass
+print("ok    web: /quit sent")
+PY
+)"
+    echo "$webres" >&2
+  fi
   while (( SECONDS < end )); do
     txt ec2 get-console-output --instance-id "$id" --latest --query Output 2>/dev/null | nonone > "$log.tmp" || true
     [[ -s $log.tmp ]] && mv "$log.tmp" "$log"
@@ -629,6 +683,8 @@ cmd_boot_native() {
   fi
   say "console: $log"
   grep -aE '^(ok|FAIL)|core:|core-uefi:|=== exit|ena|ENA|nvme' "$log" | tail -40 >&2 || true
+  [[ -z $webres ]] || echo "$webres" > "$S/results/native-$t-$id.web"
+  if grep -q '^FAIL' <<< "$webres"; then say "FAIL: web (see $S/results/native-$t-$id.web)"; return 1; fi
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }
 }
 
@@ -801,7 +857,7 @@ case "$cmd" in
   ssh) load; h="${1:-client}"; shift || true; sshopts; exec ssh "${SSHOPTS[@]}" "ubuntu@$(host_of "$h" 3)" "$@" ;;
   status) cmd_status ;;
   extend) cmd_extend "${1:?minutes}" ;;
-  ami) cmd_ami ;;
+  ami) cmd_ami "$@" ;;
   boot-native) cmd_boot_native "$@" ;;
   down) cmd_down "$@" ;;
   sweep) cmd_sweep ;;

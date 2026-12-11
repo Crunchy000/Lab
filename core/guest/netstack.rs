@@ -36,8 +36,38 @@ use crate::udp;
 
 /// Frames waiting for an app.
 const INBOX_FRAMES: usize = 256;
-/// QEMU user networking: this guest is 10.0.2.15, the gateway 10.0.2.2.
-pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+/// QEMU user networking: this guest is 10.0.2.15/24, the gateway 10.0.2.2.
+/// The address the core starts with; `set_address` (DHCP on AWS, or `ip=`
+/// and `gw=`) replaces it before the network is used.
+pub const QEMU_IP: [u8; 4] = [10, 0, 2, 15];
+
+static ADDR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::from_be_bytes(QEMU_IP));
+static GATEWAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::from_be_bytes(QEMU_GATEWAY));
+static PREFIX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(24);
+
+/// This machine's IPv4 address.
+pub fn our_ip() -> [u8; 4] {
+    ADDR.load(core::sync::atomic::Ordering::Relaxed).to_be_bytes()
+}
+
+/// The gateway the apps send off-subnet traffic to.
+pub fn gateway_ip() -> [u8; 4] {
+    GATEWAY.load(core::sync::atomic::Ordering::Relaxed).to_be_bytes()
+}
+
+/// The subnet's prefix length.
+pub fn prefix() -> u8 {
+    PREFIX.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set the address, prefix and gateway: once, at boot, before any frame
+/// is handled or any app runs.
+pub fn set_address(ip: [u8; 4], prefix: u8, gw: [u8; 4]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    ADDR.store(u32::from_be_bytes(ip), Relaxed);
+    PREFIX.store(prefix.min(32), Relaxed);
+    GATEWAY.store(u32::from_be_bytes(gw), Relaxed);
+}
 
 /// Most UDP ports the apps hold for their own UDP, on the machine and per
 /// process.
@@ -45,7 +75,7 @@ pub const MAX_UDP: usize = 64;
 pub const MAX_UDP_PER_PROC: usize = 4;
 /// QEMU user networking's gateway (and the host's side of the tap the
 /// benchmarks use).
-pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+pub const QEMU_GATEWAY: [u8; 4] = [10, 0, 2, 2];
 /// QEMU user networking's gateway's MAC (the self-tests' peer).
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 
@@ -375,7 +405,7 @@ fn poll_card_now() -> Option<bool> {
         for _ in 0..64 {
             let Some(f) = d.recv_frame() else { break };
             moved = true;
-            match ip::parse_tcp_route(&f, OUR_IP) {
+            match ip::parse_tcp_route(&f, our_ip()) {
                 Some(t) => {
                     let p = target_now(t.dst_port, t.src_ip, t.src_port);
                     if let Some(ib) = INBOXES.get(p as usize).filter(|_| is_own(p)) {
@@ -389,7 +419,7 @@ fn poll_card_now() -> Option<bool> {
                     // A whole datagram (verified parse: checksums, ours,
                     // unfragmented) for a port an app holds for its own
                     // UDP goes straight to it, as a TCP segment does.
-                    let own = udp::parse(&f, OUR_IP)
+                    let own = udp::parse(&f, our_ip())
                         .map(|d| udp_holder(d.dst_port))
                         .filter(|&p| p != FREE && is_own(p));
                     match own.and_then(|p| INBOXES.get(p as usize)) {
@@ -502,7 +532,7 @@ pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> OwnOut {
     if !is_own(proc) {
         return OwnOut::Refuse;
     }
-    let ok = match netown::app_frame_kind(m, OUR_IP, card::mac()) {
+    let ok = match netown::app_frame_kind(m, our_ip(), card::mac()) {
         netown::AppEgress::Refuse => false,
         netown::AppEgress::Arp => true,
         netown::AppEgress::Tcp { sport, dst, dport, opens } => {
@@ -542,7 +572,7 @@ pub fn send_fragments(m: &[u8], dst: [u8; 4]) -> bool {
         let (off, len, more) = ip::frag_at(body.len(), idx);
         let Some(piece) = off.checked_add(len).and_then(|e| body.get(off..e)) else { return false };
         let flags_off = (off / 8) as u16 | if more { 0x2000 } else { 0 };
-        pieces.push(ip::build_ip(dst_mac, me, OUR_IP, dst, 17, id, flags_off, piece));
+        pieces.push(ip::build_ip(dst_mac, me, our_ip(), dst, 17, id, flags_off, piece));
     }
     let refs: Vec<&[u8]> = pieces.iter().map(|p| p.as_slice()).collect();
     card::send_all(&refs) == n
@@ -611,10 +641,10 @@ impl NetStack {
         }
         for frame in stash_take() {
             busy = true;
-        if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
+        if let Some(a) = ip::parse_arp(&frame, our_ip()) {
                 // Who has our address? We do (verified parse and reply). Replies go to the apps.
                 if a.op == 1 {
-                    let r = ip::arp_reply(a, card::mac(), OUR_IP);
+                    let r = ip::arp_reply(a, card::mac(), our_ip());
                     card::send(&r);
                 } else {
                     // ARP replies go to every app that runs its own TCP (they
@@ -625,14 +655,14 @@ impl NetStack {
                         }
                     }
                 }
-            } else if let Some(d) = udp::parse(&frame, OUR_IP) {
+            } else if let Some(d) = udp::parse(&frame, our_ip()) {
                 self.udp_deliver(d, &frame);
-            } else if let Some(info) = ip::parse_ip(&frame, OUR_IP) {
+            } else if let Some(info) = ip::parse_ip(&frame, our_ip()) {
                 if info.proto == 17 && info.flags_off & 0x3fff != 0 {
                     self.reassemble(info, &frame);
-                } else if let Some(r) = (info.proto == 1).then(|| ip::echo_reply(&frame, OUR_IP, card::mac())).flatten() {
+                } else if let Some(r) = (info.proto == 1).then(|| ip::echo_reply(&frame, our_ip(), card::mac())).flatten() {
                     card::send(&r);
-                } else if let Some(t) = ip::parse_tcp_route(&frame, OUR_IP) {
+                } else if let Some(t) = ip::parse_tcp_route(&frame, our_ip()) {
                     // Only the app that holds the port, or a member of the
                     // group that does, ever sees this connection's frames
                     // (verified `netown::tcp_target`).
@@ -916,7 +946,7 @@ impl NetStack {
             let now = arch::now_us();
             if now.wrapping_sub(self.last_icmp_us) >= 1000 {
                 self.last_icmp_us = now;
-                if let Some(r) = ip::port_unreachable(frame, OUR_IP, card::mac()) {
+                if let Some(r) = ip::port_unreachable(frame, our_ip(), card::mac()) {
                     card::send(&r);
                 }
             }
@@ -958,8 +988,8 @@ impl NetStack {
                 if data.len() > ip::MAX_IP_PAYLOAD {
                     return;
                 }
-                let full = ip::build_ip(card::mac(), s.mac, s.src, OUR_IP, 17, s.id, 0, data);
-                if let Some(d) = udp::parse(&full, OUR_IP) {
+                let full = ip::build_ip(card::mac(), s.mac, s.src, our_ip(), 17, s.id, 0, data);
+                if let Some(d) = udp::parse(&full, our_ip()) {
                     self.udp_deliver(d, &full);
                 }
             }
@@ -1017,10 +1047,10 @@ impl NetStack {
             seg.push(5 << 4);
             seg.extend_from_slice(&[0; 7]);
             let mut m = vec![1u8];
-            m.extend_from_slice(&ip::build_ip(GATEWAY_MAC, me, OUR_IP, [10, 0, 2, 2], proto, 1, flags_off, &seg));
+            m.extend_from_slice(&ip::build_ip(GATEWAY_MAC, me, our_ip(), [10, 0, 2, 2], proto, 1, flags_off, &seg));
             m
         };
-        let ok = |m: &[u8], p: u8| match netown::app_frame_kind(m, OUR_IP, me) {
+        let ok = |m: &[u8], p: u8| match netown::app_frame_kind(m, our_ip(), me) {
             netown::AppEgress::Refuse => false,
             netown::AppEgress::Arp => true,
             netown::AppEgress::Tcp { sport, .. } => ports.owner_of(sport).is_some_and(|o| netown::may_use_port(&gs, o, p)),
@@ -1029,13 +1059,13 @@ impl NetStack {
         // A whole datagram of 4000 bytes from 7005, as one message; the same
         // with its IP total length one byte short.
         let mut big = vec![1u8];
-        big.extend_from_slice(&udp::build(GATEWAY_MAC, me, OUR_IP, [10, 0, 2, 2], 7005, 9, &[7u8; 4000]));
+        big.extend_from_slice(&udp::build(GATEWAY_MAC, me, our_ip(), [10, 0, 2, 2], 7005, 9, &[7u8; 4000]));
         let mut short = big.clone();
         if let Some(b) = short.get_mut(18) {
             *b = b.wrapping_sub(1);
         }
         let mut arp = vec![1u8];
-        arp.extend_from_slice(&ip::arp_reply(ip::ArpInfo { op: 1, sender_mac: GATEWAY_MAC, sender_ip: [10, 0, 2, 2] }, me, OUR_IP));
+        arp.extend_from_slice(&ip::arp_reply(ip::ArpInfo { op: 1, sender_mac: GATEWAY_MAC, sender_ip: [10, 0, 2, 2] }, me, our_ip()));
         ok(&msg(6, 7001, 0), 0)
             && ok(&arp, 0)
             && !ok(&msg(6, 7002, 0), 0)
@@ -1058,8 +1088,8 @@ impl NetStack {
     /// covered by a checksum must make it be refused.
     pub fn udp_selftest() -> bool {
         let payload = b"verified udp self-test, odd length!";
-        let f = udp::build(GATEWAY_MAC, [2; 6], [10, 0, 2, 2], OUR_IP, 1234, 4433, payload);
-        let Some(d) = udp::parse(&f, OUR_IP) else { return false };
+        let f = udp::build(GATEWAY_MAC, [2; 6], [10, 0, 2, 2], our_ip(), 1234, 4433, payload);
+        let Some(d) = udp::parse(&f, our_ip()) else { return false };
         if d.src_port != 1234 || d.dst_port != 4433 || d.src_ip != [10, 0, 2, 2] || sub(&f, d.off..d.off.saturating_add(d.len)) != payload {
             return false;
         }
@@ -1068,11 +1098,11 @@ impl NetStack {
             if let Some(b) = g.get_mut(i) {
                 *b ^= 0x10;
             }
-            if udp::parse(&g, OUR_IP).is_some() {
+            if udp::parse(&g, our_ip()).is_some() {
                 return false;
             }
         }
-        if !(udp::parse(&f, [10, 0, 2, 16]).is_none() && udp::parse(sub(&f, 0..40), OUR_IP).is_none()) {
+        if !(udp::parse(&f, [10, 0, 2, 16]).is_none() && udp::parse(sub(&f, 0..40), our_ip()).is_none()) {
             return false;
         }
         Self::ip_selftest()
@@ -1088,8 +1118,8 @@ impl NetStack {
         let c = (!fold(&msg)).to_be_bytes();
         let mut msg = vec![8u8, 0, c[0], c[1], 0x12, 0x34, 0, 1];
         msg.extend_from_slice(body);
-        let req = ip::build_ip(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 1, 7, 0, &msg);
-        let Some(rep) = ip::echo_reply(&req, OUR_IP, me) else { return false };
+        let req = ip::build_ip(me, GATEWAY_MAC, [10, 0, 2, 2], our_ip(), 1, 7, 0, &msg);
+        let Some(rep) = ip::echo_reply(&req, our_ip(), me) else { return false };
         let at = |b: &[u8], i: usize| b.get(i).copied();
         let tail = |b: &[u8], i: usize| b.get(i..).unwrap_or(&[]).to_vec();
         if at(&rep, 34) != Some(0) || fold(&tail(&rep, 34)) != 0xffff || tail(&rep, 42) != tail(&msg, 8)
@@ -1101,18 +1131,18 @@ impl NetStack {
         if let Some(b) = bad.get_mut(40) {
             *b ^= 1;
         }
-        if ip::echo_reply(&bad, OUR_IP, me).is_some() {
+        if ip::echo_reply(&bad, our_ip(), me).is_some() {
             return false;
         }
         // A UDP datagram for a closed port is answered with port unreachable quoting its header and 8 bytes.
-        let u = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 5, 6, b"closed port");
-        let Some(pu) = ip::port_unreachable(&u, OUR_IP, me) else { return false };
+        let u = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], our_ip(), 5, 6, b"closed port");
+        let Some(pu) = ip::port_unreachable(&u, our_ip(), me) else { return false };
         if at(&pu, 34) != Some(3) || at(&pu, 35) != Some(3) || fold(&tail(&pu, 34)) != 0xffff || tail(&pu, 42) != sub(&u, 14..42) {
             return false;
         }
         // Fragments arrive out of order, with a duplicate and a conflicting overlap: first wins.
         let data: Vec<u8> = (0..4000u32).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
-        let big = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], OUR_IP, 1, 2, &data);
+        let big = udp::build(me, GATEWAY_MAC, [10, 0, 2, 2], our_ip(), 1, 2, &data);
         let body = big.get(34..).unwrap_or(&[]);
         let n = ip::frag_count(body.len());
         let mut r = ip::Reasm::new();
