@@ -63,11 +63,33 @@ What to send back: `~/.lab-aws/<run>/results/` (the `.log` files and each
 | Per hour, us-east-1 on demand | about $0.37, plus EBS (4 × 24 GiB gp3, about $0.01) | about $0.66 |
 | A full `lab-aws all` | under an hour: about $0.40 | about $0.70 |
 
-* **Every instance terminates itself** after `--ttl` minutes (240 by
+* **Every instance terminates itself** after `--ttl` minutes (60 by
   default): its first-boot script schedules a power-off, and every
   instance is launched with `--instance-initiated-shutdown-behavior
   terminate`, so powering off ends it and its volumes
-  (`DeleteOnTermination`). `lab-aws extend 120` moves the deadline.
+  (`DeleteOnTermination`). `lab-aws extend 30` moves the deadline, but not
+  past the reaper's.
+* **The reaper** is the safety net that needs nothing of the instance, of
+  this machine or of the session driving it. It is a Lambda
+  (`reaper/reaper.py`) that an EventBridge rule runs every 5 minutes. It
+  terminates any instance launched more than 60 minutes ago
+  (`LAB_REAPER_MINUTES` at install), in every region the account has
+  enabled. An instance tagged `lab-reaper=keep` is left alone. Set it up
+  once per account:
+
+  ```sh
+  core/aws/lab-aws reaper install   # IAM role, function, schedule, log group: all named lab-reaper
+  core/aws/lab-aws reaper test      # a t4g.nano of its own, terminated by the reaper (in the run's
+                                    # VPC: lab-aws up --native first if the account has no default VPC)
+  core/aws/lab-aws reaper status    # the function, its schedule, and what it did in the last 30 min
+  core/aws/lab-aws reaper remove
+  ```
+
+  `install` first lists instances in the account that no lab run started,
+  and stops there if it finds any (`LAB_REAPER_ALL=1` to cover them too).
+  `down` and `sweep` leave the reaper in place. It needs `iam:CreateRole`,
+  `iam:PutRolePolicy` and `iam:PassRole`, plus `lambda:*`, `events:*` and
+  `logs:*` on resources named lab-reaper.
 * **Everything a run makes is tagged** `lab=lab-core-aws` and
   `lab-run=<run>`, and lives in the run's own VPC. `lab-aws down` deletes by
   tag, whatever state the run was left in; `lab-aws sweep` does it for
@@ -85,7 +107,9 @@ route tables, security groups, key pairs, instances, volumes, snapshots and
 images (`ec2:*` on the account is simplest for a lab account). Also
 `ssm:GetParameters` (the Ubuntu AMI's id) and `sts:GetCallerIdentity`.
 Optional, for preflight only: `servicequotas:GetServiceQuota`,
-`budgets:ViewBudget`. No IAM roles are created; the instances have none.
+`budgets:ViewBudget`. The instances have no IAM role; the reaper's
+Lambda has one, `lab-reaper`, that may only describe, stop and terminate
+instances and write its own logs.
 
 ## The stages: one layer at a time
 
@@ -170,6 +194,8 @@ core/aws/local/moto-test.sh                          # lab-aws up, down and swee
 | `driver/lab.py` | the stages and the scenarios |
 | `local/rehearse.sh` | three network namespaces in place of three instances |
 | `local/moto-test.sh` | lab-aws against moto |
+| `reaper/reaper.py` | the reaper: a Lambda that terminates instances over an hour old, in every region |
+| `local/reaper-test.py` | the reaper against moto |
 | `build-apps.sh` | the `lab-apps-linux-<arch>.tar.gz` bundles the nodes install |
 
 ## Gaps
