@@ -9,6 +9,8 @@ in [`core/SQLITE.md`](../../../SQLITE.md).
 ./build.sh                       # this machine and the core (aarch64 musl, libSQL through Zig)
 python3 test/linux.py "$(./build.sh host)"     # three processes
 python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, and a false primary refused
+python3 test/linux.py "$(./build.sh host)" region   # each database on a raw region (a file here) instead of a directory
+python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
 ./target/*/release/sqlrep restore archive=s3://bucket/app?endpoint=host:port dir=out [lsn=N | time=MS]
 ../../sqlrep.sh                  # three VMs running the core
@@ -28,6 +30,7 @@ The two are compared in [`core/SQLITE.md`](../../../SQLITE.md#the-transport-betw
 | File | Role |
 |---|---|
 | `src/sql.rs` | libSQL: open (WAL, exclusive), SQL, the frame calls, snapshots |
+| `src/region.rs` | A SQLite VFS that puts the database, its WAL and the side files straight on a raw disk region (`region=`), no filesystem |
 | `src/proto.rs` | The messages between nodes, and their framing on TCP |
 | `proto/replica.proto`, `src/grpc.rs` | The same messages as a gRPC service over UDP (`../grpcudp`), certificates |
 | `src/node.rs` | Primary and replica: batches, chain hash, catch-up, snapshots, promotion |

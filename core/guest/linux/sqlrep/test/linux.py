@@ -2,10 +2,12 @@
 """Three sqlrep nodes on this machine (a primary and two replicas), driven
 over HTTP. Each check prints "ok ..." or stops with "FAIL ...".
 
-  python3 test/linux.py target/<host>/release/sqlrep [grpc]
+  python3 test/linux.py target/<host>/release/sqlrep [grpc] [region]
 
 With "grpc" the nodes talk gRPC over UDP (transport=grpc, each with a
 certificate the others pin) instead of framed TCP; the checks are the same.
+With "region" each node keeps its database, WAL and side files on a raw
+region (region.rs; here a 64 MiB file) instead of in its directory.
 
 1. Writes on the primary reach both replicas; a read with a bookmark
    (?after=) on a replica sees the write; every page of all three databases
@@ -41,7 +43,8 @@ def free_port():
 
 
 REP = [free_port() for _ in range(N)]
-GRPC = len(sys.argv) > 2 and sys.argv[2] == "grpc"
+GRPC = "grpc" in sys.argv[2:]
+REGION = "region" in sys.argv[2:]
 VIA = "gRPC over UDP" if GRPC else "TCP"
 LINK = []
 if GRPC:
@@ -49,11 +52,16 @@ if GRPC:
     LINK = ["transport=grpc", f"tls={TMP}/tls"]
 HTTP = [free_port() for _ in range(N)]
 procs = [None] * N
+if REGION:
+    for i in range(N):
+        with open(f"{TMP}/n{i}.region", "wb") as f:
+            f.truncate(64 << 20)
 
 
 def start(i, primary, extra=()):
     peers = [f"peer={j}@127.0.0.1:{REP[j]}" for j in range(N) if j != i]
-    args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/n{i}", f"rep={REP[i]}", f"http={HTTP[i]}", "hb=50", "v", *LINK, *peers, *extra]
+    store = [f"region={TMP}/n{i}.region"] if REGION else []
+    args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/n{i}", f"rep={REP[i]}", f"http={HTTP[i]}", "hb=50", "v", *LINK, *store, *peers, *extra]
     log = open(f"{TMP}/n{i}.log", "ab")
     procs[i] = subprocess.Popen(args, stdout=log, stderr=log)
     wait_up(i)
@@ -211,10 +219,15 @@ try:
 
     # ------------------------------------------------------------------ 4
     kill(1)
-    side = f"{TMP}/n1/chain"
-    lines = open(side).read().splitlines()
-    pos, h = lines[0].split()
-    open(side, "w").write(f"{pos} {'0' * 63}1\n")
+    if REGION:
+        side = subprocess.run([BIN, "side", f"region={TMP}/n1.region", "chain"], check=True, capture_output=True, text=True).stdout
+        pos, h = side.splitlines()[0].split()
+        subprocess.run([BIN, "side", f"region={TMP}/n1.region", "chain", f"{pos} {'0' * 63}1"], check=True)
+    else:
+        side = f"{TMP}/n1/chain"
+        lines = open(side).read().splitlines()
+        pos, h = lines[0].split()
+        open(side, "w").write(f"{pos} {'0' * 63}1\n")
     before = status(0)["peers"]
     start(1, 0)
     put(0, "after-tamper", "1")
@@ -293,7 +306,7 @@ try:
     dt = time.time() - t0
     settle([0, 1, 2])
     lags.sort()
-    print(f"ok    7. over {VIA}: {len(acked) / dt:.0f} writes/s on the primary (4 clients, each commit fsynced); "
+    print(f"ok    7. over {VIA}{' on regions' if REGION else ''}: {len(acked) / dt:.0f} writes/s on the primary (4 clients, each commit fsynced); "
           f"replica lag sampled {len(lags)} times: median {lags[len(lags) // 2]}, max {lags[-1]} commits")
 
     # ------------------------------------------------------------------ 8
