@@ -501,7 +501,13 @@ one process's own window); what stays trusted in `zero_phys` is the write
 and the tables that map unit `i` of a window to machine unit `first + i`.
 
 What is left outside proof today and is not TCP, a driver's glue or the
-system call glue: the table install (`ttbr`), the
-UDP checksum (`checksum`, tested only), secondary start and idle wake
-(`smp`). Each gets a proof in Verus or, for assembly, in
-`tests/asm_proof.py`'s style.
+system call glue: the table install (`ttbr`: copying the descriptors and
+calling the TLB routine), secondary start and idle wake (`smp`), and the
+checksum *builder* (`udp::build`, tested by the boot self-test). The
+checksum that matters, the check on every frame that arrives, is proven
+against RFC 1071's definition (`sum16`, `sum_ok`, `sum_words`); since UDP
+moved into the apps (#239) the builder is used only by self-tests. Each
+of the others gets a proof in Verus or, for assembly, in
+`tests/asm_proof.py`'s style, if it turns out to be worth it: both are
+small and run once at boot or on a wake, with the failure modes already
+covered by the tests (`threads.sh` on four and twenty cores).
