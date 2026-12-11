@@ -10,6 +10,7 @@ in [`core/SQLITE.md`](../../../SQLITE.md).
 python3 test/linux.py "$(./build.sh host)"     # three processes
 python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, and a false primary refused
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
+python3 test/durable.py "$(./build.sh host)"   # the durable mode: answered only once archived, takeover, an old primary refused
 ./target/*/release/sqlrep restore archive=s3://bucket/app?endpoint=host:port dir=out [lsn=N | time=MS]
 ../../sqlrep.sh                  # three VMs running the core
 SQLREP_TRANSPORT=grpc ../../sqlrep.sh             # the same over gRPC on the core's UDP

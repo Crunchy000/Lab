@@ -42,16 +42,35 @@ struct Resp {
     body: String,
     lsn: Option<u64>,
     leader: Option<u8>,
+    /// Durable mode: shows the database at `lsn` (a write's result, a
+    /// read), so it goes out only once the archive holds that position.
+    gated: bool,
 }
 
 fn resp(status: u16, body: impl Into<String>) -> Resp {
-    Resp { status, body: body.into(), lsn: None, leader: None }
+    Resp { status, body: body.into(), lsn: None, leader: None, gated: false }
+}
+
+/// An answer held back until the archive holds the position it shows.
+struct Held {
+    r: Resp,
+    lsn: u64,
+    /// The node's term and epoch when it was made: after a change of
+    /// either, the position may no longer mean the same commit.
+    term: u64,
+    epoch: u64,
+    /// Made by the primary: void if it stops being the primary (the store
+    /// refused it) before the archive held the position.
+    primary: bool,
+    deadline: Instant,
 }
 
 struct Http {
     s: Sock,
     /// A read waiting for its bookmark, and until when.
     wait: Option<(Req, Instant)>,
+    /// Durable mode: the answer to the last request, waiting.
+    held: Option<Held>,
     close_after: bool,
 }
 
@@ -198,6 +217,7 @@ impl Server {
                     Ok((lsn, rows)) => {
                         let mut r = resp(200, format!("{lsn}\n{}", rows_text(&rows)));
                         r.lsn = Some(lsn);
+                        r.gated = true;
                         Ok(r)
                     }
                     Err(e) => Ok(resp(400, format!("{e}\n"))),
@@ -223,6 +243,7 @@ impl Server {
                 };
                 let mut r = resp(status, body);
                 r.lsn = Some(n.last_lsn);
+                r.gated = true;
                 Ok(r)
             }
             _ => Ok(resp(404, "not found\n")),
@@ -260,6 +281,25 @@ impl Server {
     fn progress(&mut self, k: usize) {
         loop {
             let Some(mut c) = self.conns[k].take() else { return };
+            if let Some(h) = c.held.take() {
+                let n = &self.node;
+                if n.term != h.term || n.epoch != h.epoch || (h.r.status == 200 && h.primary && n.role != Role::Primary) {
+                    let mut r = resp(503, "this node's term or history changed before the archive held this position: the outcome is not known here\n");
+                    r.leader = n.primary;
+                    Self::send(&mut c, r, n.role);
+                } else if n.durable() >= h.lsn {
+                    Self::send(&mut c, h.r, n.role);
+                } else if Instant::now() > h.deadline {
+                    let r = resp(503, format!("committed here at {}, but the archive holds only up to {}: the outcome is not known yet\n", h.lsn, n.durable()));
+                    Self::send(&mut c, r, n.role);
+                } else {
+                    c.held = Some(h);
+                    self.conns[k] = Some(c);
+                    return;
+                }
+                self.conns[k] = Some(c);
+                continue;
+            }
             let (q, deadline) = match c.wait.take() {
                 Some(w) => w,
                 None => {
@@ -286,6 +326,10 @@ impl Server {
                 }
             };
             match self.handle(q) {
+                Ok(r) if self.node.cfg.durable && r.gated && r.lsn.unwrap_or(0) > self.node.durable() => {
+                    let n = &self.node;
+                    c.held = Some(Held { lsn: r.lsn.unwrap_or(0), r, term: n.term, epoch: n.epoch, primary: n.role == Role::Primary, deadline: Instant::now() + HOLD });
+                }
                 Ok(r) => Self::send(&mut c, r, self.node.role),
                 Err(_) if Instant::now() > deadline => {
                     let mut r = resp(503, "this node had not reached the bookmark (?after=) in time\n");
@@ -334,6 +378,7 @@ impl Server {
                         tags.push((4, 0));
                     }
                 }
+                n.check_fenced();
             }
             for (i, s) in self.node.socks.iter().enumerate() {
                 if let Some(s) = s {
@@ -359,7 +404,7 @@ impl Server {
                     }
                     fds.push(pf(c.s.s.as_raw_fd(), ev));
                     tags.push((3, i));
-                    if c.wait.is_some() {
+                    if c.wait.is_some() || c.held.is_some() {
                         // Reads waiting for a bookmark are looked at again soon.
                         soonest = soonest.min(Instant::now() + Duration::from_millis(5));
                     }
@@ -387,7 +432,7 @@ impl Server {
                     }
                     1 => {
                         while let Ok((s, _)) = self.http.accept() {
-                            let c = Http { s: Sock::new(s, None), wait: None, close_after: false };
+                            let c = Http { s: Sock::new(s, None), wait: None, held: None, close_after: false };
                             match self.conns.iter().position(|x| x.is_none()) {
                                 Some(k) => self.conns[k] = Some(c),
                                 None => self.conns.push(Some(c)),
@@ -435,7 +480,7 @@ impl Server {
             for k in 0..self.conns.len() {
                 self.progress(k);
                 if let Some(c) = &self.conns[k] {
-                    let done = c.s.dead || (c.close_after && c.wait.is_none() && c.s.pending() == 0);
+                    let done = c.s.dead || (c.close_after && c.wait.is_none() && c.held.is_none() && c.s.pending() == 0);
                     if done {
                         self.conns[k] = None;
                     }

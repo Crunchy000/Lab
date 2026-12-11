@@ -14,6 +14,11 @@
 //! primary that hears of a newer term becomes a replica (its commits that
 //! never reached the new primary are dropped, by a snapshot).
 //!
+//! With `durable`, a write's answer waits until the archive (object
+//! storage, `logship.rs`) holds its commit, and a promoted replica first
+//! shuts the old primary out of the archive and takes from it what it
+//! lacks (`take_over_archive`): nothing answered is lost.
+//!
 //! Everything runs on one thread, the owner's event loop (`server.rs`
 //! drives it): no locks.
 
@@ -54,6 +59,11 @@ pub struct Config {
     /// `transport=grpc`: the directory of the nodes' certificates and this
     /// node's key (`grpc.rs`). None: framed TCP (`proto.rs`).
     pub tls: Option<String>,
+    /// The durable mode: a write is answered only once the archive holds
+    /// its commit, reads show only what the archive holds, the store
+    /// refuses a primary that has been replaced, and a promoted replica
+    /// first takes from the archive what it lacks. Needs `archive`.
+    pub durable: bool,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -193,6 +203,9 @@ pub struct Node {
     pub epoch: u64,
     /// The archive (object storage, `logship`), written by the primary.
     pub archive: Option<crate::logship::Shipper>,
+    /// A replica, durable mode: the last position the primary said the
+    /// archive holds (0 after a change of term, until the new primary says).
+    pub commit: u64,
 }
 
 /// The chain hash after a batch: the same as the archive's (`logship`), so
@@ -343,6 +356,7 @@ impl Node {
             snapshots_installed: 0,
             epoch: 0,
             archive: None,
+            commit: 0,
             cfg,
         };
         n.log(format!("start: log ends at {last_lsn} (term {last_term})"));
@@ -507,10 +521,10 @@ impl Node {
     /// transport sends it.
     fn append_out(&self, seq: u64, prev: &(u64, u64, [u8; 32]), batches: &[&Batch]) -> Out {
         if self.grpc.is_some() {
-            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches))
+            Out::Grpc(crate::grpc::append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.durable(), batches))
         } else {
             let mut out = Vec::new();
-            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, 0, batches, &mut out);
+            proto::encode_append(self.term, self.cfg.id, seq, (prev.0, prev.1), &prev.2, self.durable(), batches, &mut out);
             Out::Tcp(out)
         }
     }
@@ -537,7 +551,7 @@ impl Node {
             prev_lsn: self.last_lsn,
             prev_term: self.last_term,
             prev_chain: if self.chain_known { self.chain } else { ZERO },
-            commit: 0,
+            commit: self.durable(),
             batches: Vec::new(),
         };
         self.send(peer, &m);
@@ -548,8 +562,14 @@ impl Node {
     /// connection.
     pub fn on_msg(&mut self, m: Msg) -> Option<Msg> {
         match m {
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, batches, .. } => {
-                Some(self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches))
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, batches } => {
+                let r = self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches);
+                // What the archive holds, from the primary of this term, once
+                // this log is known to be a part of the primary's.
+                if matches!(r, Msg::Ack { .. }) {
+                    self.commit = self.commit.max(commit);
+                }
+                Some(r)
             }
             Msg::Snapshot { term, leader, seq, lsn, lsn_term, chain, data } => Some(self.on_snapshot(term, leader, seq, lsn, lsn_term, chain, data)),
             Msg::Ack { term, from, seq, lsn, chain } => {
@@ -568,6 +588,7 @@ impl Node {
         if term > self.term {
             self.term = term;
             self.persist_term();
+            self.commit = 0;
         }
         if self.role == Role::Primary {
             eprintln!("sqlrep {}: another node is the primary in term {term}: now a replica", self.cfg.id);
@@ -643,6 +664,13 @@ impl Node {
         self.primary = Some(leader);
         self.last_heard = Some(Instant::now());
         self.log(format!("installing a snapshot at {lsn} ({} KiB), replacing {} (term {})", data.len() / 1024, self.last_lsn, self.last_term));
+        self.install(lsn, lsn_term, chain, &data);
+        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn, chain }
+    }
+
+    /// Put a whole database (at `lsn`, `lsn_term`, with chain hash `chain`)
+    /// in place of this node's.
+    fn install(&mut self, lsn: u64, lsn_term: u64, chain: [u8; 32], data: &[u8]) {
         let dir = self.cfg.dir.clone();
         let path = format!("{dir}/db");
         // Close, put the copy in place (the old WAL goes first: its frames
@@ -650,7 +678,7 @@ impl Node {
         let placeholder = Conn::open(&format!("{dir}/swap"), false).unwrap_or_else(|e| fatal(e));
         drop(std::mem::replace(&mut self.db, placeholder));
         let _ = std::fs::remove_file(format!("{path}-wal"));
-        if let Err(e) = write_file(&path, &data, true) {
+        if let Err(e) = write_file(&path, data, true) {
             fatal(format!("writing the snapshot: {e}"));
         }
         let fresh = Conn::open(&path, self.cfg.full_sync).unwrap_or_else(|e| fatal(e));
@@ -672,7 +700,6 @@ impl Node {
         self.reset_ring();
         self.snapshots_installed += 1;
         self.epoch += 1;
-        Msg::Ack { term: self.term, from: self.cfg.id, seq, lsn, chain }
     }
 
     fn peer_of(&self, id: u8) -> Option<usize> {
@@ -812,8 +839,14 @@ impl Node {
         self.persist_term();
         self.role = Role::Primary;
         self.primary = Some(self.cfg.id);
+        self.commit = 0;
+        let durable = self.cfg.durable;
         if let Some(a) = self.archive.as_mut() {
             a.restart();
+            if durable {
+                a.eager = true;
+                a.fence = Some(crate::objstore::epoch(term, self.cfg.id));
+            }
         }
         // Frames already in the WAL were shipped by whoever wrote them.
         self.shipped = self.db.frame_count().unwrap_or_else(|e| fatal(e));
@@ -838,8 +871,83 @@ impl Node {
         if self.role == Role::Primary {
             return Err("already the primary".into());
         }
-        self.become_primary(self.term + 1);
+        let term = if self.cfg.durable { self.take_over_archive()? } else { self.term + 1 };
+        self.become_primary(term);
         Ok(self.term)
+    }
+
+    /// The position the archive holds, as far as this node knows: what a
+    /// durable-mode answer may show. The primary's own archive; on a
+    /// replica, what the primary last said.
+    pub fn durable(&self) -> u64 {
+        if !self.cfg.durable {
+            return 0;
+        }
+        match self.role {
+            Role::Primary => self.archive.as_ref().map(|a| a.archived).unwrap_or(0),
+            Role::Replica => self.commit,
+        }
+    }
+
+    /// Durable mode, before this replica becomes the primary: shut the old
+    /// primary out of the archive, then take from the archive every commit
+    /// this node lacks. Every write the old primary answered is in the
+    /// archive, so none is lost, whichever replica is promoted. Returns
+    /// the term to lead in: above this node's and above the store's.
+    ///
+    /// The fence comes first: once the store holds the new epoch, nothing
+    /// the old primary sends is stored, so what the list then shows is the
+    /// end.
+    fn take_over_archive(&mut self) -> Result<u64, String> {
+        use crate::objstore::epoch;
+        let store = self.archive.as_ref().map(|a| a.store.clone()).ok_or("the durable mode needs archive=")?;
+        // A term above this node's and above every term the store has seen
+        // (this node may not have heard of the last one).
+        let seen = store.fence_now().map_err(|e| format!("asking the archive for its epoch: {e}"))?;
+        let term = self.term.max(seen >> 8) + 1;
+        store.raise_fence(epoch(term, self.cfg.id)).map_err(|e| format!("taking over the archive: {e}"))?;
+        // The furthest position any object reaches.
+        let mut end = 0u64;
+        for p in ["log/", "snap/"] {
+            for k in store.list(p).map_err(|e| format!("listing the archive: {e}"))? {
+                let name = k.rsplit('/').next().unwrap_or("");
+                let mut n = name.split('-').filter_map(|x| x.parse::<u64>().ok());
+                let at = if p == "log/" { n.nth(1) } else { n.next() };
+                end = end.max(at.unwrap_or(0));
+            }
+        }
+        if end <= self.last_lsn {
+            self.log(format!("the archive ends at {end}, this node at {}: nothing to take", self.last_lsn));
+            return Ok(term);
+        }
+        // Rebuild the archive's newest state beside the database (every
+        // object, the chain hash and SQLite's own check verified, as for a
+        // restore) and put it in place of ours.
+        let tmp = format!("{}/takeover", self.cfg.dir);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let id = self.cfg.id;
+        let r = crate::archive::restore(&store, &crate::logship::Target::Latest, &tmp, &mut |m| eprintln!("sqlrep {id}: archive: {m}"))
+            .map_err(|e| format!("the archive holds commits up to {end} that this node lacks, and they could not be restored: {e}"))?;
+        if (r.term, r.lsn) > (self.last_term, self.last_lsn) {
+            let data = std::fs::read(format!("{tmp}/db")).map_err(|e| e.to_string())?;
+            eprintln!("sqlrep {id}: taking {} commits from the archive (this node ends at {}, the archive at {})", r.lsn.saturating_sub(self.last_lsn), self.last_lsn, r.lsn);
+            self.install(r.lsn, r.term, r.chain, &data);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(term)
+    }
+
+    /// The archive's store refused this primary: another node has taken
+    /// over (`take_over_archive`). Stop being the primary.
+    pub fn check_fenced(&mut self) {
+        if self.role == Role::Primary && self.archive.as_ref().map(|a| a.fenced).unwrap_or(false) {
+            eprintln!("sqlrep {}: the archive refused this primary (term {}): another node has taken over; now a replica", self.cfg.id, self.term);
+            self.role = Role::Replica;
+            self.primary = None;
+            for p in &mut self.peers {
+                p.next_lsn = 0;
+            }
+        }
     }
 
     // ------------------------------------------------------------- time --
@@ -1016,7 +1124,7 @@ impl Node {
             })
             .collect();
         format!(
-            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"archive\":{},\"peers\":[{}]}}\n",
+            "{{\"id\":{},\"role\":\"{}\",\"term\":{},\"primary\":{},\"lsn\":{},\"lsn_term\":{},\"chain\":\"{}\",\"heard_ms\":{},\"snapshots_installed\":{},\"durable\":{},\"archive\":{},\"peers\":[{}]}}\n",
             self.cfg.id,
             match self.role {
                 Role::Primary => "primary",
@@ -1029,6 +1137,7 @@ impl Node {
             if self.chain_known { hex(&self.chain) } else { String::new() },
             self.last_heard.map(|t| t.elapsed().as_millis() as i64).unwrap_or(-1),
             self.snapshots_installed,
+            if self.cfg.durable { self.durable() as i64 } else { -1 },
             match (&self.archive, self.role) {
                 (Some(a), Role::Primary) => a.status(self.last_lsn),
                 _ => "null".into(),
