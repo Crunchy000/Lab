@@ -574,11 +574,14 @@ cmd_ami() {
   say "snapshot $snap"
   ec2 wait snapshot-completed --snapshot-ids "$snap"
   quiet ec2 delete-volume --volume-id "$vol"
-  local ami
-  ami="$(txt ec2 register-image --name "$RUN-core-graviton" --architecture arm64 --boot-mode uefi --ena-support \
+  # A name of its own: AMI names are unique in a region, and a run may
+  # register several (web, then disk, or the same image again).
+  local ami name
+  name="$RUN-core-graviton-$img-$(date -u +%H%M%S)"
+  ami="$(txt ec2 register-image --name "$name" --architecture arm64 --boot-mode uefi --ena-support \
           --root-device-name /dev/xvda --virtualization-type hvm \
           --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"SnapshotId\":\"$snap\",\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
-          --tag-specifications "$(tags image "$RUN-core-graviton")" --query ImageId)"
+          --tag-specifications "$(tags image "$name")" --query ImageId)"
   save AMI "$ami"
   save IMAGE "$img"
   say "AMI $ami registered ($img; deleted by lab-aws down)"
