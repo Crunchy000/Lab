@@ -1,13 +1,16 @@
 name: images nightly
 
-# The deployable image, built from main every night and published as the
+# The deployable images, built from main every night and published as the
 # rolling `nightly` pre-release (https://github.com/Crunchy000/Lab/releases/tag/nightly),
 # with checksums. How to deploy them: core/images/README.md.
 #
 #   core-kvm-arm64.tar.gz   the core for KVM/QEMU on any arm64 host: direct
 #                           kernel boot, and UEFI (edk2); run.sh runs and
 #                           checks it
-#   SHA256SUMS              its checksum
+#   core-kvm-x86_64.tar.gz  the core for KVM/QEMU on any x86-64 host: direct
+#                           kernel boot; the same run.sh. Run here under
+#                           KVM where the runner has it, then emulated
+#   SHA256SUMS              their checksums
 #
 # Other nightly images (the Graviton AMI) can be added as jobs of their own:
 # `publish` replaces only the assets named above, so another job may upload
@@ -51,8 +54,16 @@ jobs:
       - name: Install QEMU and edk2
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64
-      - name: Build the bundle
+          sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64 qemu-system-x86
+      - name: Let the runner's user open /dev/kvm, if there is one
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sleep 1
+          fi
+      - name: Build the bundles
         run: images/build.sh "$RUNNER_TEMP/images"
       - name: The KVM bundle, unpacked, runs every test (QEMU's emulation, direct kernel boot)
         run: |
@@ -63,6 +74,12 @@ jobs:
           cd "$RUNNER_TEMP/try/core-kvm-arm64"
           ./run.sh --uefi all
           GIC=3 RESULTS=results-gic3 ./run.sh --uefi threads
+      - name: The x86-64 bundle, unpacked, runs every test (under KVM if the runner has it, then QEMU's emulation)
+        run: |
+          tar -xzf "$RUNNER_TEMP/images/core-kvm-x86_64.tar.gz" -C "$RUNNER_TEMP/try"
+          cd "$RUNNER_TEMP/try/core-kvm-x86_64" && sha256sum -c --quiet SHA256SUMS
+          ./run.sh all
+          KVM_ACCEL=tcg RESULTS=results-tcg ./run.sh all
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -71,6 +88,7 @@ jobs:
             echo '```'
             cat "$RUNNER_TEMP/images/SHA256SUMS" 2>/dev/null
             cat "$RUNNER_TEMP"/try/core-kvm-arm64/results*/summary 2>/dev/null
+            cat "$RUNNER_TEMP"/try/core-kvm-x86_64/results*/summary 2>/dev/null
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -82,7 +100,9 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: images-run-logs-${{ github.sha }}
-          path: ${{ runner.temp }}/try/core-kvm-arm64/results*/
+          path: |
+            ${{ runner.temp }}/try/core-kvm-arm64/results*/
+            ${{ runner.temp }}/try/core-kvm-x86_64/results*/
           retention-days: 14
           if-no-files-found: ignore
 
@@ -115,6 +135,7 @@ jobs:
             echo '| File | What |'
             echo '|---|---|'
             echo '| `core-kvm-arm64.tar.gz` | the core under KVM or QEMU on an arm64 host (`./run.sh`); direct kernel boot, and UEFI (`./run.sh --uefi`) |'
+            echo '| `core-kvm-x86_64.tar.gz` | the core under KVM or QEMU on an x86-64 host (`./run.sh`); direct kernel boot |'
             echo '| `SHA256SUMS` | `sha256sum -c SHA256SUMS` |'
             echo
             echo '```'
@@ -127,7 +148,7 @@ jobs:
           else
             gh release create nightly --prerelease --target "$GITHUB_SHA" --title "Nightly images ($short)" --notes-file "$RUNNER_TEMP/notes.md"
           fi
-          gh release upload nightly core-kvm-arm64.tar.gz SHA256SUMS --clobber
+          gh release upload nightly core-kvm-arm64.tar.gz core-kvm-x86_64.tar.gz SHA256SUMS --clobber
           # The bare Raspberry Pi 5 bundle is no longer built: take the last one down.
           gh release delete-asset nightly core-pi5.tar.gz --yes 2>/dev/null || true
           echo "Published https://github.com/$GH_REPO/releases/tag/nightly ($short)" >> "$GITHUB_STEP_SUMMARY"

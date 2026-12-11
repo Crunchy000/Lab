@@ -8,11 +8,16 @@
 #   images/stage.sh [TEST] [OUT]  TEST: threads (default), hello, shootdown,
 #                                 resources
 #
+#   ARCH=aarch64|x86_64           what the programs are built for (default
+#                                 aarch64)
+#
 # Runs on any machine with the repository's Rust toolchain.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 core="$(dirname "$here")"
 test="${1:-threads}"
+arch="${ARCH:-aarch64}"
+musl="$arch-unknown-linux-musl"
 out="${2:-$here/out/stage/$test}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"   # absolute: the build runs in guest/
@@ -22,15 +27,15 @@ tar=()
 more=()
 case "$test" in
   threads|shootdown)
-    (cd linux/threads && cargo build --release -q)
-    prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
+    (cd linux/threads && cargo build --release -q --target "$musl")
+    prog=linux/threads/target/$musl/release/threads
     # shootdown's reader faults by design: restarts=0 ends the run there
     # (exit 3) instead of restarting it for ever.
     cmd="threads"; [[ $test == shootdown ]] && cmd="threads shootdown restarts=0"
     ;;
   hello)
-    (cd linux/hello && cargo build --release -q)
-    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+    (cd linux/hello && cargo build --release -q --target "$musl")
+    prog=linux/hello/target/$musl/release/hello
     cmd="hello"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
@@ -44,8 +49,8 @@ case "$test" in
     # RES_VOL=KIB gives the first a volume of KIB KiB, which it writes,
     # syncs and reads back, timed: for a machine with a disk
     # (images/build.sh, the VM's NVMe).
-    (cd linux/hello && cargo build --release -q)
-    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+    (cd linux/hello && cargo build --release -q --target "$musl")
+    prog=linux/hello/target/$musl/release/hello
     cmd="hello resprobe P0 800 4 mem=896${RES_VOL:+ vol=$RES_VOL}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
