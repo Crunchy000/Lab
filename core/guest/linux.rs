@@ -496,7 +496,7 @@ impl Proc {
                 let mut at = 0usize;
                 let mut sent = 0i64;
                 // The frames that may go, handed to the card a batch at a
-                // time so the device is told once a batch (`card::send_all`).
+                // time, under one hold of it (`card::send_all`).
                 let mut batch: [&[u8]; 32] = [&[]; 32];
                 let mut n = 0usize;
                 while let Some(h) = b.get(at..at.saturating_add(2)).and_then(|h| <[u8; 2]>::try_from(h).ok()) {

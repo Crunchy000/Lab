@@ -183,9 +183,10 @@ pub fn send(frame: &[u8]) -> bool {
     }
 }
 
-/// Send `frames`, in order, as `send` does each, but with the device told
-/// once for all of them when the card is free. The count that went out or
-/// waits in this core's ring.
+/// Send `frames`, in order, as `send` does each, but under one hold of the
+/// card when it is free (one look at the other cores' rings, one telling
+/// of the receive buffers). The count that went out or waits in this
+/// core's ring.
 pub fn send_all(frames: &[&[u8]]) -> usize {
     if !present() || frames.is_empty() {
         return 0;
