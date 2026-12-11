@@ -3044,6 +3044,11 @@ pub enum EnaSqe {
     GetFeature { id: u8 },
     /// Set Feature: the MTU (ENA_ADMIN_MTU), without the Ethernet header.
     SetMtu { mtu: u32 },
+    /// Set Feature: host attributes (ENA_ADMIN_HOST_ATTR_CONFIG), the
+    /// host information page at `addr` and no debug area. A card's
+    /// firmware may refuse Create CQ (ENA_ADMIN_UNKNOWN_ERROR) until it
+    /// has one: AWS Graviton's did.
+    SetHostInfo { addr: u64 },
     /// Create a completion queue of `depth` entries of `words` 32-bit words
     /// at `addr`, physically contiguous, with no MSI-X vector.
     CreateCq { addr: u64, depth: u16, words: u8 },
@@ -3065,6 +3070,7 @@ pub open spec fn ena_sqe_ok(k: EnaKind, e: EnaSqe) -> bool {
         EnaSqe::Buf { addr, len } => k != EnaKind::Admin && len > 0 && addr + len <= ENA_ADDR_LIMIT,
         EnaSqe::CreateCq { addr, .. } => k == EnaKind::Admin && addr < ENA_ADDR_LIMIT,
         EnaSqe::CreateSq { addr, .. } => k == EnaKind::Admin && addr < ENA_ADDR_LIMIT,
+        EnaSqe::SetHostInfo { addr } => k == EnaKind::Admin && addr < ENA_ADDR_LIMIT,
         _ => k == EnaKind::Admin,
     }
 }
@@ -3112,6 +3118,8 @@ pub struct EnaRegs {
     aenq_head: u16,
     aenq_phase: bool,
     timeout: u64,
+    /// The host information page (`ena_admin_host_info`), filled in.
+    host: u64,
 }
 
 impl EnaRegs {
@@ -3160,6 +3168,12 @@ impl EnaRegs {
     #[verifier::external_body]
     pub fn pci_slot(&self) -> (r: u8) {
         self.dev.slot
+    }
+
+    /// The host information page's address, for `EnaSqe::SetHostInfo`.
+    #[verifier::external_body]
+    pub fn get_host_info(&self) -> (r: u64) {
+        self.host
     }
 }
 
@@ -3334,6 +3348,13 @@ impl EnaQ {
                         b[2] = ena_admin::SET_FEATURE;
                         b[17] = ena_admin::FEATURE_MTU;
                         b[20..24].copy_from_slice(&mtu.to_le_bytes());
+                    }
+                    EnaSqe::SetHostInfo { addr } => {
+                        b[2] = ena_admin::SET_FEATURE;
+                        b[17] = ena_admin::FEATURE_HOST_ATTR;
+                        // os_info_ba; debug_ba and its size stay 0.
+                        b[20..24].copy_from_slice(&(addr as u32).to_le_bytes());
+                        b[24..26].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
                     }
                     EnaSqe::CreateCq { addr, depth, words } => {
                         b[2] = ena_admin::CREATE_CQ;
@@ -3533,6 +3554,31 @@ mod ena_admin {
     pub const GET_FEATURE: u8 = 8;
     pub const SET_FEATURE: u8 = 9;
     pub const FEATURE_MTU: u8 = 14;
+    pub const FEATURE_HOST_ATTR: u8 = 28;
+}
+
+/// The host information page (ENA `ena_admin_host_info`, 4 KiB) the card
+/// is given before its queues: AWS Graviton's firmware refuses Create CQ
+/// (ENA_ADMIN_UNKNOWN_ERROR, 6) without one, as iPXE found on x86 too.
+///
+/// * The operating system type is Linux's (1). There is no type for this
+///   core, and iPXE found firmware that refused Create CQ for a type it
+///   did not expect; the strings say what it is.
+/// * The driver version is 2: the firmware reads behaviour into this
+///   field, and 2 is what iPXE settled on for it.
+/// * The ENA specification version is 2.0.
+/// * The bus, device and function, one CPU, and no optional features.
+pub fn ena_host_info(bus: u8, slot: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 4096];
+    let put = |p: &mut Vec<u8>, at: usize, v: &[u8]| p[at..at + v.len()].copy_from_slice(v);
+    put(&mut p, 0, &1u32.to_le_bytes()); // os_type: Linux
+    put(&mut p, 4, b"lab verified isolation core"); // os_dist_str[128]
+    put(&mut p, 136, b"core"); // kernel_ver_str[32]
+    put(&mut p, 172, &2u32.to_le_bytes()); // driver_version
+    put(&mut p, 184, &0x0200u16.to_le_bytes()); // ena_spec_version 2.0
+    put(&mut p, 186, &((bus as u16) << 8 | (slot as u16) << 3).to_le_bytes()); // bdf
+    put(&mut p, 188, &1u16.to_le_bytes()); // num_cpus
+    p
 }
 
 /// Amazon's PCI vendor id, and the ENA's device ids (physical and virtual
@@ -3574,7 +3620,9 @@ impl EnaRegs {
         };
         let aenq = alloc.alloc(ENA_AENQ as u32 * 64, 4096)?;
         bus.write(aenq.addr, &vec![0u8; ENA_AENQ as usize * 64]);
-        Some(EnaRegs { dev, base, len, resp, seq: 0, aenq: aenq.addr, aenq_head: ENA_AENQ, aenq_phase: true, timeout: 1 << 24 })
+        let host = alloc.alloc(4096, 4096)?;
+        bus.write(host.addr, &ena_host_info(dev.bus, dev.slot));
+        Some(EnaRegs { dev, base, len, resp, seq: 0, aenq: aenq.addr, aenq_head: ENA_AENQ, aenq_phase: true, timeout: 1 << 24, host: host.addr })
     }
 
     fn reg(&self, off: u64) -> u64 {

@@ -97,8 +97,14 @@ pub struct Ena {
     pub reset_timeout: u32,
     pub stuck_reset: bool,
     pub fatal: bool,
-    /// Admin commands with this opcode fail with status 1.
+    /// Admin commands with this opcode fail with status 1 (Set Feature,
+    /// 9: only the MTU's).
     pub fail_admin: Option<u8>,
+    /// Create CQ fails with ENA_ADMIN_UNKNOWN_ERROR (6) until the host
+    /// information page is set, as AWS Graviton's firmware does.
+    pub needs_host_info: bool,
+    /// The host information page the driver gave (Set Feature 28).
+    pub host_info: Option<u64>,
     /// Create SQ names a doorbell in the middle of the control registers.
     pub bad_doorbell: bool,
     /// Readless reads are answered with another register's offset.
@@ -157,6 +163,8 @@ pub fn ena() -> Ena {
         stuck_reset: false,
         fatal: false,
         fail_admin: None,
+        needs_host_info: true,
+        host_info: None,
         bad_doorbell: false,
         wrong_offset: false,
         hold: false,
@@ -527,7 +535,7 @@ impl Machine {
         let op = b[2];
         let mut faults = Vec::new();
         let e = &mut self.ena.as_mut().unwrap().1;
-        if e.fail_admin == Some(op) {
+        if e.fail_admin == Some(op) && (op != 9 || b[17] == 14) {
             return (1, Vec::new());
         }
         let w32 = |k: usize| u32::from_le_bytes(b[k..k + 4].try_into().unwrap());
@@ -550,6 +558,28 @@ impl Machine {
                     (3, Vec::new())
                 }
             }
+            9 if b[17] == 28 => {
+                // Host attributes: the host information page (os_info_ba),
+                // no debug area; the page as Linux and iPXE fill it.
+                let (at, debug, debug_len) = (addr(20), addr(28), w32(36));
+                if at % 4096 != 0 || !in_dma(at, 4096) || debug != 0 || debug_len != 0 {
+                    faults.push(format!("Set Feature host attributes with its page at {at:#x}, debug area {debug:#x} ({debug_len}): not a page in the DMA window, or a debug area"));
+                    (5, Vec::new())
+                } else {
+                    let page = self.ram_read(at, 4096);
+                    let u32_at = |k: usize| u32::from_le_bytes(page[k..k + 4].try_into().unwrap());
+                    let u16_at = |k: usize| u16::from_le_bytes([page[k], page[k + 1]]);
+                    if u32_at(0) == 0 || u32_at(172) != 2 || u16_at(184) != 0x0200 || u16_at(188) == 0 {
+                        faults.push(format!(
+                            "host information page with os type {}, driver version {}, spec {:#x}, {} CPUs",
+                            u32_at(0), u32_at(172), u16_at(184), u16_at(188)
+                        ));
+                    }
+                    let e = &mut self.ena.as_mut().unwrap().1;
+                    e.host_info = Some(at);
+                    (0, Vec::new())
+                }
+            }
             9 => {
                 let mtu = w32(20);
                 if b[17] != 14 {
@@ -565,6 +595,10 @@ impl Machine {
                     e.mtu = mtu;
                     (0, Vec::new())
                 }
+            }
+            3 if e.needs_host_info && e.host_info.is_none() => {
+                faults.push("Create CQ before the host information page: this firmware refuses it".to_string());
+                (6, Vec::new())
             }
             3 => {
                 let (words, depth, at) = (b[5] & 0x1f, w16(6), addr(12));

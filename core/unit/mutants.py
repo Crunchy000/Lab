@@ -74,6 +74,9 @@ TRUSTED = [
      "            0 => width == 32,\n            a => a == 3,", "            0 => width == 32,\n            a => a == 4,"),
     ("hw.rs", "trusted: a local APIC that can only be brought online later counted as a core",
      "                if flags & 1 != 0 {\n                    f(id);", "                if flags & 3 != 0 {\n                    f(id);"),
+    # ---- hw.rs: the ENA's host information page (ena_host_info)
+    ("hw.rs", "trusted: the host information page without its driver version (firmware reads behaviour into it)",
+     "    put(&mut p, 172, &2u32.to_le_bytes()); // driver_version\n", ""),
     # ---- hw.rs: the host bridge's _CRS as AWS Graviton writes it (crs_at)
     ("hw.rs", "trusted: a _CRS method that takes arguments read as if it returned its template",
      "    (method && flags & 7 == 0 && ret == 0xa4 && buf == 0x11)", "    (method && ret == 0xa4 && buf == 0x11)"),
