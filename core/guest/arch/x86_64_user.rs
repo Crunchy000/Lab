@@ -395,6 +395,16 @@ pub fn init() {
 
 // ----------------------------------------------------- page tables, the TLB --
 
+// The three routines that touch CR3 and the TLB (`asm/x86_mmu.S`), proved
+// on the linked binary by tests/mmu_asm_proof_x86.py.
+extern "C" {
+    fn cr3_switch(root: u64);
+    fn tlb_inval_page(va: u64);
+    fn tlb_inval_all();
+}
+
+core::arch::global_asm!(include_str!("../asm/x86_mmu.S"));
+
 /// Walk these tables from now on (`root`: the PML4). Loading CR3 drops
 /// every translation this core holds (no global pages, no PCIDs:
 /// `mmu_x86::CR4_CLR`).
@@ -402,7 +412,7 @@ pub fn init() {
 /// # Safety
 /// `root` is a PML4 `mmu_x86::build` made, with its tables in place.
 pub unsafe fn switch_tables(root: u64) {
-    core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+    cr3_switch(root);
 }
 
 /// Nothing to do on x86-64: a table walk sees every earlier store.
@@ -423,7 +433,7 @@ pub fn tables_written() {}
 /// # Safety
 /// The page's new entry is already in the table.
 pub unsafe fn inval_page(va: u64) {
-    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+    tlb_inval_page(va);
 }
 
 /// Drop every translation this core holds.
@@ -431,9 +441,7 @@ pub unsafe fn inval_page(va: u64) {
 /// # Safety
 /// As `inval_page`.
 pub unsafe fn inval_all() {
-    let cr3: u64;
-    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    tlb_inval_all();
 }
 
 /// Nothing to do on x86-64: an instruction fetch sees every earlier store.

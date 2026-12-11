@@ -161,6 +161,10 @@ jobs:
           python3 tools/panic_audit.py guest/target/x86_64-unknown-none/release/core
       - name: It catches each of twelve panics planted in the x86-64 build
         run: python3 tests/panic_mutants.py x86_64
+      - name: Prove the x86-64 core's ring 3 entry and exit code, and that removing any instruction of it is noticed
+        run: python3 tests/asm_proof_x86.py --mutants guest/target/x86_64-unknown-none/release/core
+      - name: Prove its table switch and TLB routines, and count every instruction that writes a control register or an MSR
+        run: python3 tests/mmu_asm_proof_x86.py --mutants guest/target/x86_64-unknown-none/release/core
 
   bundle:
     needs: changes
