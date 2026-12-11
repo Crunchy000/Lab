@@ -107,6 +107,8 @@ pub mod virtq;
 pub mod vmem;
 #[path = "../src/abi.rs"]
 pub mod abi;
+#[path = "../src/abi_x86.rs"]
+pub mod abi_x86;
 
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
@@ -3524,6 +3526,20 @@ fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<T
             }
         }
         98 => futex(i, c, k, a),
+        // arch_prctl: a thread's own pointer (the FS base), as the C
+        // library sets it at start. Linux refuses an address that is not
+        // a program's (EPERM); any other code is EINVAL.
+        #[cfg(target_arch = "x86_64")]
+        abi_x86::ARCH_PRCTL => match a[0] {
+            abi_x86::ARCH_SET_FS if a[1] >> 47 != 0 => TNext::Ret(-1i64 as u64),
+            abi_x86::ARCH_SET_FS => {
+                ctx(i).set_tls(a[1]);
+                TNext::Ret(0)
+            }
+            abi_x86::ARCH_GET_FS if abi::write_u64(cur_pm(), a[1], ctx(i).tls()) => TNext::Ret(0),
+            abi_x86::ARCH_GET_FS => err(linux::EFAULT),
+            _ => err(linux::EINVAL),
+        },
         101 => nanosleep(i, c, a[0], false),
         115 => nanosleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
         _ => return None,
@@ -3571,7 +3587,7 @@ fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
     if f & need != need {
         return err(linux::ENOSYS);
     }
-    if a[1] == 0 || a[1] % 16 != 0 {
+    if a[1] == 0 || a[1] % user::CLONE_STACK_ALIGN != 0 {
         return err(linux::EINVAL);
     }
     if (f & CLONE_PARENT_SETTID != 0 && !user_can(a[2], 4, true))

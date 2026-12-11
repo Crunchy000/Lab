@@ -531,6 +531,18 @@ MUTANTS = [
      "    if msg > APP_END {\n        return false;\n    }\n", ""),
     ("abi.rs", "64-bit field decoded from the wrong bytes",
      "rd32(b, i) as u64 + rd32(b, i + 4) as u64 * 0x1_0000_0000", "rd32(b, i) as u64 + rd32(b, i + 3) as u64 * 0x1_0000_0000"),
+    # ---- Linux on x86-64 (abi_x86.rs)
+    ("abi_x86.rs", "x86-64: the core's own calls and the newer calls not left alone (the number wraps)",
+     "    if n >= COMMON_FROM {\n        return (n, a);\n    }\n", ""),
+    ("abi_x86.rs", "x86-64: a call only x86-64 has served as whatever aarch64 call a constant names",
+     "            None => (X86_ONLY + n, a),", "            None => (X86_ONLY, a),"),
+    ("abi_x86.rs", "x86-64: epoll_event's data read from offset 8, past the 12 bytes read",
+     "Some(b) => Some((rd32(b.as_slice(), 0), rd64(b.as_slice(), 4))),", "Some(b) => Some((rd32(b.as_slice(), 0), rd64(b.as_slice(), 8))),"),
+    ("abi_x86.rs", "x86-64: epoll_event padded to 16 bytes as on aarch64",
+     "    out.push(e[3]);\n    let mut i: usize = 0;\n    while i < 8\n        invariant\n            i <= 8,\n            out@.len() == old(out)@.len() + 4 + i,",
+     "    out.push(e[3]);\n    out.push(0);\n    out.push(0);\n    out.push(0);\n    out.push(0);\n    let mut i: usize = 0;\n    while i < 8\n        invariant\n            i <= 8,\n            out@.len() == old(out)@.len() + 8 + i,"),
+    ("abi_x86.rs", "x86-64: a stat field written past the end of the structure",
+     "    put64(&mut b, 64, size / 512 + if size % 512 != 0 { 1u64 } else { 0u64 });", "    put64(&mut b, 140, size / 512 + if size % 512 != 0 { 1u64 } else { 0u64 });"),
     # ---- network ownership (netown.rs)
     ("netown.rs", "raw device calls (svc #1 RECV/SEND/INFO) allowed with several processes",
      "{\n    nprocs == 1\n}", "{\n    nprocs >= 1\n}"),

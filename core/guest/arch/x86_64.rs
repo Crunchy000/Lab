@@ -119,6 +119,8 @@ pub const MACHINE: &str = "QEMU -M q35";
 pub const RTC: &str = "the PC's real-time clock (CMOS)";
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "ring 3";
+/// What `uname` calls this architecture.
+pub const UNAME: &str = "x86_64";
 pub const CPU_ON: &str = "the others are not started on x86-64 yet";
 
 /// Who is running, for the panic message.

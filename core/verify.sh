@@ -44,6 +44,10 @@ if command -v qemu-system-x86_64 >/dev/null; then
   guest/httpd.sh x86_64
   echo "== the isolation core on x86-64, its app in ring 3, attacked from the host =="
   guest/isolation.sh x86_64
+  echo "== Linux programs on the x86-64 core: a std program, threads, the tokio web server =="
+  guest/linux.sh x86_64
+  guest/threads.sh x86_64
+  guest/web.sh x86_64
 else
   echo "== x86-64 guests skipped: no qemu-system-x86_64 (apt install qemu-system-x86) =="
 fi

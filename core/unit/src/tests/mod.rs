@@ -1,6 +1,7 @@
 //! One file per module of the core, each stating what the module promises.
 
 mod abi;
+mod abi_x86;
 mod acpi;
 mod blk;
 mod chunks;

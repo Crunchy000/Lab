@@ -299,6 +299,29 @@ TRUSTED = [
 # documentation makes (README.md, "What nobody stated") and no `ensures`
 # states, so the proofs pass with it. Same form as TRUSTED.
 UNSTATED = [
+    # ---- abi_x86.rs: Linux's numbers, argument orders and layouts on x86-64
+    ("abi_x86.rs", "unstated: x86-64's futex served as aarch64's set_robust_list",
+     "        202 => 98, // futex", "        202 => 99, // futex"),
+    ("abi_x86.rs", "unstated: x86-64's read served as aarch64's write",
+     "        0 => 63, // read", "        0 => 64, // read"),
+    ("abi_x86.rs", "unstated: x86-64's clone with its last two arguments in x86-64's order",
+     "        56 => (220, [a[0], a[1], a[2], a[4], a[3], a[5]]),", "        56 => (220, [a[0], a[1], a[2], a[3], a[4], a[5]]),"),
+    ("abi_x86.rs", "unstated: x86-64's open is relative to descriptor 0, not the current directory",
+     "        2 => (56, [AT_FDCWD, a[0], a[1], a[2], 0, 0]),", "        2 => (56, [0, a[0], a[1], a[2], 0, 0]),"),
+    ("abi_x86.rs", "unstated: x86-64's lstat follows a symbolic link",
+     "        6 => (79, [AT_FDCWD, a[0], a[1], AT_SYMLINK_NOFOLLOW, 0, 0]),", "        6 => (79, [AT_FDCWD, a[0], a[1], 0, 0, 0]),"),
+    ("abi_x86.rs", "unstated: x86-64's rmdir removes a file",
+     "        84 => (35, [AT_FDCWD, a[0], AT_REMOVEDIR, 0, 0, 0]),", "        84 => (35, [AT_FDCWD, a[0], 0, 0, 0, 0]),"),
+    ("abi_x86.rs", "unstated: x86-64's epoll_wait passes on two registers it does not use as a signal mask",
+     "        232 => (22, [a[0], a[1], a[2], a[3], 0, 0]),", "        232 => (22, [a[0], a[1], a[2], a[3], a[4], a[5]]),"),
+    ("abi_x86.rs", "unstated: a call only x86-64 has served as the aarch64 call of the same number",
+     "            None => (X86_ONLY + n, a),", "            None => (n, a),"),
+    ("abi_x86.rs", "unstated: x86-64's stat has the mode where aarch64 has it",
+     "    put64(&mut b, 24, mode as u64); // st_mode, then st_uid 0", "    put64(&mut b, 16, mode as u64); // st_mode, then st_uid 0"),
+    ("abi_x86.rs", "unstated: x86-64's stat counts whole blocks only",
+     "    put64(&mut b, 64, size / 512 + if size % 512 != 0 { 1u64 } else { 0u64 });", "    put64(&mut b, 64, size / 512);"),
+    ("abi_x86.rs", "unstated: x86-64's stat says no link",
+     "    put64(&mut b, 16, 1);\n", ""),
     ("virtq.rs", "unstated: the length the device wrote is not passed on",
      "Poll::Done { head: h, token: slot.token, len }", "Poll::Done { head: h, token: slot.token, len: 0 }"),
     ("blk.rs", "unstated: IOERR is reported as UNSUPP",
@@ -330,6 +353,8 @@ UNSTATED = [
 # unverified code, which nothing but these tests and the guest tests in QEMU
 # checks. Same form as TRUSTED, with the file named from `core/`.
 GLUE = [
+    ("guest/vfs.rs", "glue: O_DIRECTORY has x86-64's value on aarch64 (where that bit is O_DIRECT)",
+     "pub const O_DIRECTORY: u64 = 0x4000;", "pub const O_DIRECTORY: u64 = 0x10000;"),
     # ---- guest/phy.rs: the frame interface on an ENA
     ("guest/phy.rs", "glue: an ENA's frames are read and written after a virtio-net header",
      "            Card::Virtio(_) => NET_HDR,\n            Card::Ena(_) => 0,", "            Card::Virtio(_) => NET_HDR,\n            Card::Ena(_) => NET_HDR,"),

@@ -7,11 +7,24 @@
 # connection opened only to a destination it may reach). From the host:
 # serve pages, refuse bad pointers, survive and restart after a panic, an
 # out-of-bounds read and a hang, and serve a 256 KiB download intact.
+#
+# With `x86_64` as the argument: the same server built for
+# x86_64-unknown-linux-musl, in ring 3 under the x86-64 core (through
+# qemu-x86_64.sh: under KVM where the host has it). One core there so far,
+# and the core looks at the network card between naps: it has no interrupt
+# from it yet.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
-(cd linux/web && cargo build --release -q)
-elf=linux/web/target/aarch64-unknown-linux-musl/release/web
+arch="${1:-aarch64}"
+case "$arch" in
+  aarch64) qemu=("${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -semihosting-config enable=on,target=native)
+           level="EL0"; fault="data abort"; fetch="instruction abort" ;;
+  x86_64)  qemu=(./qemu-x86_64.sh); level="ring 3"; fault="page fault"; fetch="instruction fetch fault" ;;
+  *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
+esac
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+(cd linux/web && cargo build --release -q --target "$arch-unknown-linux-musl")
+elf=linux/web/target/$arch-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"
 # The app asks for core 2 (modulo the cores there are): the network card's
 # interrupt follows it there.
@@ -19,9 +32,9 @@ printf 'tcp=own core=2\0' > "$tmp/cmd0"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"
-timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
-  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
-  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+timeout 240 "${qemu[@]}" -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+  -nodefaults -no-reboot -serial "file:$log" \
+  -kernel "${CORE_KERNEL:-target/$arch-unknown-none/release/core}" \
   -device "loader,file=$elf,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
@@ -31,9 +44,9 @@ timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
 qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cat "$log" 2>/dev/null; rm -rf "$tmp"' EXIT
 
-python3 - "$port" <<'PY'
+python3 - "$port" "$level" <<'PY'
 import http.client, sys, time
-port = int(sys.argv[1])
+port, level = int(sys.argv[1]), sys.argv[2]
 
 def get(path, timeout=20, raw=False):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -53,9 +66,9 @@ def up(deadline=90):
             time.sleep(0.5)
 
 page = up(120)
-assert "tokio and hyper at EL0" in page, page
+assert f"tokio and hyper at {level}" in page, page
 assert "protocol: HTTP/1.1" in page, page
-print("ok    tokio+hyper server is up at EL0 (HTTP/1.1):\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
+print(f"ok    tokio+hyper server is up at {level} (HTTP/1.1):\n" + "".join("        " + l + "\n" for l in page.splitlines()), end="")
 
 out = get("/attack-syscalls")
 assert "ALLOWED" not in out and out.count("refused") == 4, out
@@ -92,7 +105,7 @@ for path in ["/panic", "/attack", "/read-unmapped", "/write-ro", "/exec-data", "
     except (OSError, http.client.HTTPException):
         pass
     page = up(60)
-    assert "tokio and hyper at EL0" in page, page
+    assert f"tokio and hyper at {level}" in page, page
     print(f"ok    {path}: contained, app restarted, server is back")
 
 big = get("/big", raw=True)
@@ -111,13 +124,15 @@ except (OSError, http.client.HTTPException):
 PY
 wait $qpid || true
 grep -aq "core: app panicked" "$log" || { echo "FAIL  panic not reported"; exit 1; }
-grep -aq "data abort at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
+grep -aq "$fault at 0x40080000" "$log" || { echo "FAIL  core read not caught"; exit 1; }
 grep -aq "hung: no syscall" "$log" || { echo "FAIL  hang not caught"; exit 1; }
-grep -aq "data abort at 0x4be80000" "$log" || { echo "FAIL  read of an unmapped page not caught"; exit 1; }
-grep -aq "instruction abort at 0x4a" "$log" || { echo "FAIL  executing a writable page not caught (W^X)"; exit 1; }
+grep -aq "$fault at 0x4be80000" "$log" || { echo "FAIL  read of an unmapped page not caught"; exit 1; }
+grep -aq "$fetch at 0x4a" "$log" || { echo "FAIL  executing a writable page not caught (W^X)"; exit 1; }
 echo "ok    the core reported and restarted every fault"
-grep -aq "^core: idle: the network card's interrupt (GIC [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
-echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
+if [ "$arch" = aarch64 ]; then
+  grep -aq "^core: idle: the network card's interrupt (GIC [0-9]*) woke a sleeping core [1-9][0-9]* times" "$log" || { echo "FAIL  the network card's interrupt never woke a sleeping core"; exit 1; }
+  echo "ok    $(grep -a "^core: idle: " "$log" | sed 's/^core: idle: //')"
+fi
 if [ -n "${QEMU_SMP:-}" ] && [ "$QEMU_SMP" -gt 1 ]; then
   want=1 # one process: the app
   got=$(grep -ac "^ok    smp: core [1-9][0-9]* runs " "$log" || true)

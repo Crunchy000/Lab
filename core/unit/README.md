@@ -212,7 +212,8 @@ work still to do.
 | `heap.rs` | each container's reserve of core heap | `heap` | yes |
 | `envelope.rs` | who may load a program into whom, who may read whose logs | `envelope` | yes |
 | `mmu.rs` | page tables: own region, W^X, the core's memory out of reach | `mmu` (all three levels, walked), `page_map` | yes |
-| `mmu_x86.rs` | the same policy for x86-64's four-level tables (the port; no core installs them yet) | none yet | yes |
+| `mmu_x86.rs` | the same policy for x86-64's four-level tables | `mmu_x86` | yes |
+| `abi_x86.rs` | x86-64's Linux system calls as the aarch64 calls the core knows; x86-64's `stat` and `epoll_event` | `abi_x86` (the two structures also against the kernel running the tests) | yes |
 | `vmem.rs` | `mmap`, `brk`, `mprotect`, `mremap`, `munmap`, `madvise` | `vmem` | yes |
 | `elf.rs` | which program images load | `elf` | yes |
 | `fdt.rs` | the RAM range, the firmware's reservations and the initrd, from the device tree | `fdt` | yes |

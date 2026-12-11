@@ -425,7 +425,12 @@ impl Proc {
             _ => {
                 if self.seen_unknown.len() < UNKNOWN_LOGGED && !self.seen_unknown.contains(&n) {
                     self.seen_unknown.push(n);
-                    crate::println!("linux: unsupported syscall {n} -> ENOSYS");
+                    // (Numbers are aarch64's on every architecture; a call
+                    // only x86-64 has is named by its x86-64 number.)
+                    match n.checked_sub(crate::abi_x86::X86_ONLY) {
+                        Some(x) if cfg!(target_arch = "x86_64") => crate::println!("linux: unsupported syscall {x} (x86-64 only) -> ENOSYS"),
+                        _ => crate::println!("linux: unsupported syscall {n} -> ENOSYS"),
+                    }
                     if self.seen_unknown.len() == UNKNOWN_LOGGED {
                         crate::println!("linux: no more unsupported syscalls of this process are reported until it restarts");
                     }
@@ -594,11 +599,11 @@ impl Proc {
     }
 
     /// uname(buf): what this machine is, as six 65-byte fields: the core
-    /// answers to Linux system calls on aarch64, so programs that check
-    /// (CPython's `platform`, `os.uname`) see that.
+    /// answers to Linux system calls on this architecture, so programs that
+    /// check (CPython's `platform`, `os.uname`) see that.
     fn uname(&mut self, buf: u64) -> i64 {
         let mut u = [0u8; 6 * 65];
-        for (i, f) in [&b"Linux"[..], b"core", b"6.1.0-lab-core", b"#1 lab isolation core", b"aarch64", b"(none)"].iter().enumerate() {
+        for (i, f) in [&b"Linux"[..], b"core", b"6.1.0-lab-core", b"#1 lab isolation core", arch::UNAME.as_bytes(), b"(none)"].iter().enumerate() {
             u[i * 65..i * 65 + f.len()].copy_from_slice(f);
         }
         if sys::write_user(crate::cur_pm(), buf, u.len() as u64, &u) { 0 } else { -EFAULT }
