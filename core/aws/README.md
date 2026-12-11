@@ -71,17 +71,18 @@ What to send back: `~/.lab-aws/<run>/results/` (the `.log` files and each
   past the reaper's.
 * **The reaper** is the safety net that needs nothing of the instance, of
   this machine or of the session driving it. It is a Lambda
-  (`reaper/reaper.py`) that an EventBridge rule runs every 5 minutes. It
-  terminates any instance launched more than 60 minutes ago
+  (`reaper/reaper.py`) that an EventBridge rule runs every hour
+  (`LAB_REAPER_EVERY` at install, an EventBridge rate such as `15
+  minutes`). It terminates any instance launched more than 60 minutes ago
   (`LAB_REAPER_MINUTES` at install), in every region the account has
-  enabled. An instance tagged `lab-reaper=keep` is left alone. Set it up
+  enabled, so none lives much past two hours. An instance tagged `lab-reaper=keep` is left alone. Set it up
   once per account:
 
   ```sh
   core/aws/lab-aws reaper install   # IAM role, function, schedule, log group: all named lab-reaper
   core/aws/lab-aws reaper test      # a t4g.nano of its own, terminated by the reaper (in the run's
                                     # VPC: lab-aws up --native first if the account has no default VPC)
-  core/aws/lab-aws reaper status    # the function, its schedule, and what it did in the last 30 min
+  core/aws/lab-aws reaper status    # the function, its schedule, and what it did in the last 2 hours
   core/aws/lab-aws reaper remove
   ```
 

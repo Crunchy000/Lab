@@ -1,5 +1,5 @@
 """lab-reaper: terminate every EC2 instance older than MAX_MINUTES, in every
-region the account has enabled. An AWS Lambda run every 5 minutes by an
+region the account has enabled. An AWS Lambda run every hour by an
 EventBridge rule (lab-aws reaper install), so nothing the lab starts outlives
 the session that started it, whatever happens to that session or the machine
 it ran on. The instances' own timer (shutdown -h, lab-aws up --ttl) is the
