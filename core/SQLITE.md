@@ -363,8 +363,8 @@ shared directory):
    nodes left, takes what it lacks from them, and holds every answered
    write.
 4. With no link at all between two database nodes, the second is promoted
-   from the archive alone, and the store then refuses the first, on a
-   store node that was not even told of the new epoch directly.
+   from the archive alone, and the store then refuses the first, through
+   a store node other than the one the new primary used.
 
 On the core: `SQLREP_DURABLE=1` with `guest/sqlrep.sh` (an S3 mock
 there), through a VM restart and a failover.
