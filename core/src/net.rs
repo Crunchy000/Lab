@@ -173,7 +173,9 @@ impl NetDev {
     }
 
     /// Give the device an empty buffer to receive into. `Err(buf)` if it is
-    /// too small or the queue is full.
+    /// too small or the queue is full. The device is not told: `kick_rx`
+    /// once after a batch (each notification is a write to the device, a VM
+    /// exit under KVM).
     pub fn rx_post(&mut self, bus: &mut Bus, buf: DmaBuf) -> (r: Result<u16, DmaBuf>)
         requires
             old(self).wf(),
@@ -199,13 +201,7 @@ impl NetDev {
         }
         let mut bufs: Vec<Buf> = Vec::new();
         bufs.push(Buf { addr: buf.get_addr(), len, write: true });
-        match self.rx.submit(bus, &bufs, buf) {
-            Ok(h) => {
-                self.transport.notify(bus, RXQ);
-                Ok(h)
-            },
-            Err(b) => Err(b),
-        }
+        self.rx.submit(bus, &bufs, buf)
     }
 
     /// Take one received frame, if any.
@@ -247,7 +243,8 @@ impl NetDev {
     }
 
     /// Send the frame of `n` bytes that the caller wrote at offset NET_HDR of
-    /// `buf`. `Err(buf)` if it does not fit or the queue is full.
+    /// `buf`. `Err(buf)` if it does not fit or the queue is full. The device
+    /// is not told: `kick_tx` once after a batch.
     pub fn tx_send(&mut self, bus: &mut Bus, buf: DmaBuf, n: u32) -> (r: Result<u16, DmaBuf>)
         requires
             old(self).wf(),
@@ -284,7 +281,6 @@ impl NetDev {
         let ghost b = buf;
         match self.tx.submit(bus, &bufs, buf) {
             Ok(h) => {
-                self.transport.notify(bus, TXQ);
                 assert(tx_ok(b, n as nat, self.tx_view(h as nat)));
                 Ok(h)
             },
@@ -332,6 +328,41 @@ impl NetDev {
             forall|h: nat| #[trigger] final(self).tx_view(h) == old(self).tx_view(h),
     {
         self.rx.set_interrupts(bus, on);
+    }
+
+    /// Tell the device of the receive buffers posted since the last time,
+    /// unless it said it needs no telling (`VirtQueue::notify_wanted`). What
+    /// is pending, and what the device sees of it, is as it was.
+    pub fn kick_rx(&mut self, bus: &mut Bus)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rx_pending() == old(self).rx_pending(),
+            final(self).tx_pending() == old(self).tx_pending(),
+            forall|h: nat| #[trigger] final(self).rx_view(h) == old(self).rx_view(h),
+            forall|h: nat| #[trigger] final(self).tx_view(h) == old(self).tx_view(h),
+    {
+        if self.rx.notify_wanted(bus) {
+            self.transport.notify(bus, RXQ);
+        }
+    }
+
+    /// Tell the device of the frames queued to send since the last time,
+    /// unless it said it needs no telling. As `kick_rx`.
+    pub fn kick_tx(&mut self, bus: &mut Bus)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rx_pending() == old(self).rx_pending(),
+            final(self).tx_pending() == old(self).tx_pending(),
+            forall|h: nat| #[trigger] final(self).rx_view(h) == old(self).rx_view(h),
+            forall|h: nat| #[trigger] final(self).tx_view(h) == old(self).tx_view(h),
+    {
+        if self.tx.notify_wanted(bus) {
+            self.transport.notify(bus, TXQ);
+        }
     }
 
     /// Tell the device its interrupt has been seen: the line stays low until

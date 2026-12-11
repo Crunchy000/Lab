@@ -143,8 +143,11 @@ pub fn send(frame: &[u8]) -> bool {
         // SAFETY: `busy` is ours.
         let sent = match unsafe { (*CARD.dev.get()).as_mut() } {
             Some(d) => {
+                d.batch();
                 drain(d);
-                d.send_frame(frame)
+                let sent = d.send_frame(frame);
+                d.flush();
+                sent
             }
             None => false,
         };
@@ -180,6 +183,43 @@ pub fn send(frame: &[u8]) -> bool {
     }
 }
 
+/// Send `frames`, in order, as `send` does each, but with the device told
+/// once for all of them when the card is free. The count that went out or
+/// waits in this core's ring.
+pub fn send_all(frames: &[&[u8]]) -> usize {
+    if !present() || frames.is_empty() {
+        return 0;
+    }
+    if !CARD.busy.swap(true, Ordering::Acquire) {
+        // SAFETY: `busy` is ours.
+        let n = match unsafe { (*CARD.dev.get()).as_mut() } {
+            Some(d) => {
+                d.batch();
+                drain(d);
+                let mut n = 0usize;
+                for f in frames {
+                    if d.send_frame(f) {
+                        n = n.saturating_add(1);
+                    }
+                }
+                d.flush();
+                n
+            }
+            None => 0,
+        };
+        CARD.busy.store(false, Ordering::Release);
+        kick();
+        return n;
+    }
+    let mut n = 0usize;
+    for f in frames {
+        if send(f) {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
 /// Send every core's waiting frames, if the card is free (else its holder
 /// will). See the module comment for why no frame is left behind.
 pub fn kick() {
@@ -190,7 +230,9 @@ pub fn kick() {
         }
         // SAFETY: `busy` is ours.
         if let Some(d) = unsafe { (*CARD.dev.get()).as_mut() } {
+            d.batch();
             drain(d);
+            d.flush();
         }
         CARD.busy.store(false, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -239,8 +281,11 @@ pub fn with<R>(f: impl FnOnce(&mut VirtioNet) -> R) -> Option<R> {
     // SAFETY: `busy` is ours.
     let r = match unsafe { (*CARD.dev.get()).as_mut() } {
         Some(d) => {
+            d.batch();
             drain(d);
-            Some(f(d))
+            let r = f(d);
+            d.flush();
+            Some(r)
         }
         None => None,
     };
