@@ -55,6 +55,11 @@ crash left past the tail can never look newer than one written after it.
 A 300 MiB region with a few thousand objects scans in about 40 ms on the
 core under emulation.
 
+A chunk's payload is not read at start (it is checked when read), so a
+chunk whose write a killed process cut short is in the index too; a chunk
+that no version on the disk names is read and checked before a peer's
+version may name it, and dropped if torn, so it is fetched again.
+
 **Garbage** is found by the same rule the index uses: a record is live
 while the index needs it (a chunk named by a live version or an open
 upload, the latest record of each bucket, a Forget while the version it
@@ -109,7 +114,8 @@ lock, SSE, tagging, SigV2.
 
 * `cargo test`: log replay, versions and Forgets after a restart, chunk
   dedup, compaction keeping every live record, a fence's highest epoch kept
-  through reopens and compaction.
+  through reopens and compaction, a chunk torn by a killed write not
+  trusted for a peer's version.
 * `test/s3test.py BINARY` (boto3, the AWS SDK for Python, as a real
   client): every call above, boto3's transfer manager for multipart, a
   presigned URL, refused signatures, the fence; then the server killed (SIGKILL) during
