@@ -1,0 +1,585 @@
+#!/usr/bin/env bash
+# lab-aws: the lab's tests on AWS, from a laptop with the AWS CLI signed in.
+# Creates everything a run needs (its own VPC, three subnets in three
+# availability zones, a security group, a key pair, three test nodes and a
+# client instance), runs the staged tests and the scenarios from the client,
+# brings the results back, and deletes it all again. README.md is the
+# runbook.
+#
+#   lab-aws preflight                  what the account allows; creates nothing
+#   lab-aws up [options]               create a run and install it (prints what it costs per hour)
+#   lab-aws stage NAME... | all        on the current run: boot net disk objstore sqlite sqlite-grpc app
+#   lab-aws scenario NAME... | all     steady kill-replica cut-replica failover cut-primary freeze
+#                                      rolling-restart quick-rejoin remove-then-restart replace-node slow-link
+#   lab-aws test                       every stage, then every scenario
+#   lab-aws results                    fetch the results again
+#   lab-aws ssh [n0|n1|n2|client] [CMD...]
+#   lab-aws status                     the run's instances, and every lab resource left in the region
+#   lab-aws extend MINUTES             push every instance's self-termination back
+#   lab-aws ami                        an AMI of the core's Graviton disk image (nightly), built in the VPC
+#   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium) and read its console
+#   lab-aws down [RUN]                 delete everything of a run (the current one by default)
+#   lab-aws sweep                      delete everything any lab run left in the region
+#   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
+#
+# up options:
+#   --arch mixed|x86|arm   mixed (default): n0 and n2 x86-64, n1 Graviton
+#   --x86-type T           default m7i.large (nested virtualization: the core runs under KVM)
+#   --arm-type T           default m7g.large (no KVM unless .metal: the core is emulated there)
+#   --client-type T        default c7i.large
+#   --big                  m7i.xlarge / m7g.xlarge (16 GiB: the core's `resources` test)
+#   --ttl MINUTES          every instance powers itself off and terminates after this (default 240)
+#   --data-gib N           the data volume per node (default 8)
+#   --files                keep the stores in files on the root volume instead of raw partitions
+#   --from-source REF      build sqlrep and objstore on the nodes from this commit (default:
+#                          the nightly release's lab-apps bundle)
+#
+# Environment: AWS_REGION / AWS_PROFILE as for the AWS CLI; LAB_AWS_HOME
+# (default ~/.lab-aws) holds each run's state, key and results.
+# Nothing here needs a key typed in: the AWS CLI's own sign-in is used.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+core="$(dirname "$here")"
+home="${LAB_AWS_HOME:-$HOME/.lab-aws}"
+export AWS_PAGER="" PAGER=cat MANPAGER=cat
+mkdir -p "$home"
+TAG=lab-core-aws
+REPO=Crunchy000/Lab
+RELEASE="https://github.com/$REPO/releases/download/nightly"
+
+say() { printf 'lab-aws: %s\n' "$*" >&2; }
+die() { say "$*"; exit 1; }
+need() { command -v "$1" >/dev/null || die "need $1 ($2)"; }
+region() {
+  local r="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+  [[ -n $r ]] || r="$(aws configure get region 2>/dev/null || true)"
+  [[ -n $r ]] || die "no region: set AWS_REGION, or aws configure set region us-east-1"
+  echo "$r"
+}
+ec2() { aws --region "$REGION" ec2 "$@"; }
+txt() { "$@" --output text; }
+# AWS prints "None" for an empty answer in text output.
+nonone() { sed 's/^None$//'; }
+
+# Rough on-demand prices, USD per hour, us-east-1, December 2026: for the
+# estimate only. Other regions differ; the bill is the truth.
+price() {
+  case "$1" in
+    m7i.large) echo 0.1008 ;; m7i.xlarge) echo 0.2016 ;; c7i.large) echo 0.0893 ;; c7i.xlarge) echo 0.1785 ;;
+    m8i.large) echo 0.1058 ;; c8i.large) echo 0.0938 ;;
+    m7g.large) echo 0.0816 ;; m7g.xlarge) echo 0.1632 ;; c7g.large) echo 0.0725 ;; c7g.medium) echo 0.0363 ;;
+    c7g.xlarge) echo 0.145 ;; m8g.large) echo 0.0898 ;; c8g.large) echo 0.0798 ;; c8g.medium) echo 0.0399 ;;
+    c7g.metal) echo 2.32 ;; c6g.metal) echo 2.176 ;; m7g.metal) echo 2.6112 ;;
+    *) echo "" ;;
+  esac
+}
+
+# ------------------------------------------------------------- run state --
+state_dir() { echo "$home/$1"; }
+current() {
+  [[ -L $home/current ]] || die "no current run (lab-aws up)"
+  basename "$(readlink "$home/current")"
+}
+load() { # load RUN: its saved variables
+  RUN="${1:-$(current)}"
+  S="$(state_dir "$RUN")"
+  [[ -f $S/env ]] || die "no run $RUN in $home"
+  # shellcheck disable=SC1091
+  source "$S/env"
+  REGION="${REGION:-$(region)}"
+}
+save() { # save KEY VALUE: into the run's env (and this shell)
+  printf '%s=%q\n' "$1" "$2" >> "$S/env"
+  printf -v "$1" '%s' "$2"
+}
+tags() { # tags KIND NAME: a tag specification for a create call
+  echo "ResourceType=$1,Tags=[{Key=Name,Value=$2},{Key=lab,Value=$TAG},{Key=lab-run,Value=$RUN}]"
+}
+tag() { ec2 create-tags --resources "$@" --tags "Key=lab,Value=$TAG" "Key=lab-run,Value=$RUN" > /dev/null; }
+
+# ------------------------------------------------------------- preflight --
+cmd_preflight() {
+  need aws "the AWS CLI, v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+  REGION="$(region)"
+  local who
+  who="$(aws sts get-caller-identity --query '[Account,Arn]' --output text 2>&1)" || die "not signed in: $who"
+  say "account and identity: $who"
+  say "region: $REGION ($(aws --version 2>&1 | cut -d' ' -f1))"
+  local azs
+  azs="$(txt ec2 describe-availability-zones --filters Name=state,Values=available Name=zone-type,Values=availability-zone \
+          --query 'AvailabilityZones[].ZoneName' | tr '\t' ' ')"
+  say "availability zones: $azs"
+  for t in m7i.large m7g.large c7i.large c7g.medium m7i.xlarge m7g.xlarge c7g.metal; do
+    local where
+    where="$(txt ec2 describe-instance-type-offerings --location-type availability-zone --filters "Name=instance-type,Values=$t" \
+              --query 'InstanceTypeOfferings[].Location' | tr '\t' ' ' | nonone)"
+    say "  $t: $(wc -w <<< "$where") zones (${where:-none})  ~\$$(price "$t")/h"
+  done
+  local nested
+  nested="$(txt ec2 describe-instance-types --instance-types m7i.large --query 'InstanceTypes[0].ProcessorInfo.SupportedFeatures' 2>/dev/null | nonone || true)"
+  if grep -q nested-virtualization <<< "$nested"; then say "m7i.large: nested virtualization offered (the x86 core runs under KVM)"
+  else say "m7i.large: no nested virtualization reported here (the x86 core falls back to emulation)"; fi
+  if aws ec2 run-instances help 2>/dev/null | grep -q NestedVirtualization; then say "this AWS CLI knows --cpu-options NestedVirtualization"
+  else say "WARNING: this AWS CLI does not know NestedVirtualization: update it (v2) or the x86 nodes boot without KVM"; fi
+  local q
+  q="$(aws --region "$REGION" service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A \
+        --query 'Quota.Value' --output text 2>/dev/null || echo unknown)"
+  say "vCPU quota for on-demand standard instances (A, C, D, H, I, M, R, T, Z): $q (a default run uses 8; --big 14; a .metal 64 more)"
+  local acct budgets
+  acct="$(aws sts get-caller-identity --query Account --output text)"
+  budgets="$(aws budgets describe-budgets --account-id "$acct" --query 'Budgets[].[BudgetName,BudgetLimit.Amount,BudgetLimit.Unit]' --output text 2>/dev/null || echo "(not allowed to read budgets)")"
+  say "budgets: ${budgets:-none}"
+  local left
+  left="$(txt ec2 describe-instances --filters "Name=tag:lab,Values=$TAG" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+           --query 'Reservations[].Instances[].[InstanceId,Tags[?Key==`lab-run`]|[0].Value,InstanceType,State.Name]' | nonone)"
+  if [[ -n $left ]]; then say "lab instances still in this region:"; echo "$left" >&2; else say "no lab instances left in this region"; fi
+  for t in ssh curl python3; do command -v "$t" >/dev/null || say "WARNING: no $t on this machine"; done
+  say "preflight done: nothing was created"
+}
+
+# -------------------------------------------------------------------- up --
+ami_for() { # ami_for amd64|arm64
+  local v="LAB_AMI_${1^^}"
+  if [[ -n ${!v:-} ]]; then echo "${!v}"; return; fi
+  txt aws --region "$REGION" ssm get-parameters --names "/aws/service/canonical/ubuntu/server/24.04/stable/current/$1/hvm/ebs-gp3/ami-id" \
+    --query 'Parameters[0].Value' | nonone
+}
+
+user_data() { # user_data TTL: the first-boot script of every instance
+  cat <<EOF
+#!/bin/bash
+# lab-aws: power off, and so terminate (the instance's shutdown behaviour),
+# after $1 minutes whatever happens. lab-aws extend moves this.
+shutdown -h +$1 "lab-aws: time to live is over"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q python3 python3-boto3 iperf3 fio iptables iproute2 curl zstd gdisk util-linux \
+  qemu-system-x86 qemu-system-arm qemu-efi-aarch64 qemu-utils
+# netem and prio for the slow-link scenario (in modules-extra on some kernels)
+apt-get install -y -q "linux-modules-extra-\$(uname -r)" || true
+modprobe sch_netem || true; modprobe sch_prio || true
+[ -e /dev/kvm ] && chmod 666 /dev/kvm
+mkdir -p /opt/lab /etc/lab /var/lib/lab
+touch /var/lib/lab/cloud-init-done
+EOF
+}
+
+cmd_up() {
+  need aws "the AWS CLI"
+  local arch=mixed xt=m7i.large at=m7g.large ct=c7i.large ttl=240 gib=8 rawmode=1 src=""
+  while (( $# )); do
+    case "$1" in
+      --arch) arch="$2"; shift 2 ;;
+      --x86-type) xt="$2"; shift 2 ;;
+      --arm-type) at="$2"; shift 2 ;;
+      --client-type) ct="$2"; shift 2 ;;
+      --big) xt=m7i.xlarge; at=m7g.xlarge; shift ;;
+      --ttl) ttl="$2"; shift 2 ;;
+      --data-gib) gib="$2"; shift 2 ;;
+      --files) rawmode=""; shift ;;
+      --from-source) src="$2"; shift 2 ;;
+      *) die "up: unknown option $1" ;;
+    esac
+  done
+  REGION="$(region)"
+  if [[ -L $home/current ]] && [[ -f $home/current/env ]] && ! grep -q '^DOWN=' "$home/current/env"; then
+    die "run $(current) is still up: lab-aws down first (or LAB_AWS_HOME=... for a second one)"
+  fi
+  local types=()
+  case "$arch" in
+    mixed) types=("$xt" "$at" "$xt") ;;
+    x86) types=("$xt" "$xt" "$xt") ;;
+    arm) types=("$at" "$at" "$at") ;;
+    *) die "--arch mixed|x86|arm" ;;
+  esac
+  RUN="lab-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
+  S="$(state_dir "$RUN")"
+  mkdir -p "$S/results"
+  chmod 700 "$S"
+  ln -sfn "$S" "$home/current"
+  : > "$S/env"
+  save REGION "$REGION"
+  save TTL "$ttl"
+  save RAW "$rawmode"
+  save SRC "$src"
+  save CREATED "$(date -u +%s)"
+  say "run $RUN in $REGION; state in $S"
+  # Cost, before anything is made.
+  local total=0 p
+  for t in "${types[@]}" "$ct"; do
+    p="$(price "$t")"; [[ -n $p ]] || p=0.2
+    total="$(python3 -c "print(round($total + $p, 4))")"
+  done
+  say "instances: n0..n2 ${types[*]}, client $ct: about \$$total/h on demand, plus EBS (~\$$(python3 -c "print(round(4 * (16 + $gib) * 0.08 / 730, 3))")/h);"
+  say "every instance terminates itself after $ttl min whatever happens (lab-aws extend to move it)"
+
+  # Three zones where every type needed is offered.
+  local azs=() z ok
+  for z in $(txt ec2 describe-availability-zones --filters Name=state,Values=available Name=zone-type,Values=availability-zone \
+               --query 'AvailabilityZones[].ZoneName'); do
+    ok=1
+    for t in "${types[@]}" "$ct"; do
+      [[ -n $(txt ec2 describe-instance-type-offerings --location-type availability-zone \
+               --filters "Name=instance-type,Values=$t" "Name=location,Values=$z" --query 'InstanceTypeOfferings[0].InstanceType' | nonone) ]] || ok=""
+    done
+    [[ -n $ok ]] && azs+=("$z")
+    (( ${#azs[@]} == 3 )) && break
+  done
+  (( ${#azs[@]} == 3 )) || die "fewer than 3 zones in $REGION offer ${types[*]} $ct: try --arch x86 or other types"
+  save AZS "${azs[*]}"
+  say "zones: ${azs[*]}"
+
+  local amd arm
+  amd="$(ami_for amd64)"; arm="$(ami_for arm64)"
+  [[ -n $amd && -n $arm ]] || die "no Ubuntu 24.04 AMI from SSM (set LAB_AMI_AMD64 and LAB_AMI_ARM64)"
+
+  # The network: a VPC of its own, so down can delete it whole.
+  save VPC "$(txt ec2 create-vpc --cidr-block 10.42.0.0/16 --tag-specifications "$(tags vpc "$RUN")" --query Vpc.VpcId)"
+  ec2 modify-vpc-attribute --vpc-id "$VPC" --enable-dns-hostnames '{"Value":true}'
+  save IGW "$(txt ec2 create-internet-gateway --tag-specifications "$(tags internet-gateway "$RUN")" --query InternetGateway.InternetGatewayId)"
+  ec2 attach-internet-gateway --internet-gateway-id "$IGW" --vpc-id "$VPC"
+  save RTB "$(txt ec2 create-route-table --vpc-id "$VPC" --tag-specifications "$(tags route-table "$RUN")" --query RouteTable.RouteTableId)"
+  ec2 create-route --route-table-id "$RTB" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW" > /dev/null
+  local subnets=() k
+  for k in 0 1 2; do
+    local sn
+    sn="$(txt ec2 create-subnet --vpc-id "$VPC" --cidr-block "10.42.$((k + 1)).0/24" --availability-zone "${azs[$k]}" \
+           --tag-specifications "$(tags subnet "$RUN-${azs[$k]}")" --query Subnet.SubnetId)"
+    ec2 modify-subnet-attribute --subnet-id "$sn" --map-public-ip-on-launch
+    ec2 associate-route-table --route-table-id "$RTB" --subnet-id "$sn" > /dev/null
+    subnets+=("$sn")
+  done
+  save SUBNETS "${subnets[*]}"
+  save SG "$(txt ec2 create-security-group --group-name "$RUN" --description "lab-aws $RUN" --vpc-id "$VPC" \
+              --tag-specifications "$(tags security-group "$RUN")" --query GroupId)"
+  local me
+  me="${LAB_MY_IP:-$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')}" || die "cannot find this machine's public address (checkip.amazonaws.com)"
+  ec2 authorize-security-group-ingress --group-id "$SG" --protocol tcp --port 22 --cidr "$me/32" > /dev/null
+  ec2 authorize-security-group-ingress --group-id "$SG" --ip-permissions "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$SG}]" > /dev/null
+  say "network: $VPC, subnets ${subnets[*]}, $SG (SSH from $me only; everything between the run's instances)"
+  aws --region "$REGION" ec2 create-key-pair --key-name "$RUN" --key-type ed25519 --tag-specifications "$(tags key-pair "$RUN")" \
+    --query KeyMaterial --output text > "$S/key"
+  chmod 600 "$S/key"
+  save KEY "$RUN"
+
+  # The instances: n0..n2 one per zone, the client beside n0.
+  user_data "$ttl" > "$S/user-data"
+  local ids=() names=(n0 n1 n2 client) i
+  for i in 0 1 2 3; do
+    local t="${types[$i]:-$ct}" ami cpu=() sn="${subnets[$((i % 3))]}" bdm
+    [[ $i == 3 ]] && sn="${subnets[0]}"
+    case "$(txt ec2 describe-instance-types --instance-types "$t" --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures[0]')" in
+      arm64) ami="$arm" ;; *) ami="$amd" ;;
+    esac
+    # x86 types that offer it get nested virtualization: the core under KVM.
+    if [[ $ami == "$amd" && $i != 3 ]] && aws ec2 run-instances help 2>/dev/null | grep -q NestedVirtualization \
+       && txt ec2 describe-instance-types --instance-types "$t" --query 'InstanceTypes[0].ProcessorInfo.SupportedFeatures' 2>/dev/null | grep -q nested-virtualization; then
+      cpu=(--cpu-options NestedVirtualization=enabled)
+    fi
+    bdm='[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":16,"VolumeType":"gp3","DeleteOnTermination":true}}'
+    [[ $i != 3 ]] && bdm+=",{\"DeviceName\":\"/dev/sdf\",\"Ebs\":{\"VolumeSize\":$gib,\"VolumeType\":\"gp3\",\"Throughput\":250,\"DeleteOnTermination\":true}}"
+    bdm+=']'
+    local id
+    id="$(txt ec2 run-instances --image-id "$ami" --instance-type "$t" --key-name "$RUN" --subnet-id "$sn" \
+           --security-group-ids "$SG" --user-data "file://$S/user-data" "${cpu[@]}" \
+           --instance-initiated-shutdown-behavior terminate --block-device-mappings "$bdm" \
+           --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+           --tag-specifications "$(tags instance "$RUN-${names[$i]}")" "$(tags volume "$RUN-${names[$i]}")" \
+           --query 'Instances[0].InstanceId')"
+    ids+=("$id")
+    say "${names[$i]}: $id $t in ${azs[$((i % 3))]}${cpu:+ (nested virtualization)}"
+  done
+  save IDS "${ids[*]}"
+  say "waiting for the instances to run"
+  ec2 wait instance-running --instance-ids "${ids[@]}"
+  describe
+  [[ -n ${LAB_SKIP_INSTALL:-} ]] || cmd_install
+  say "up: $RUN. Next: lab-aws test (or stage/scenario NAME), then lab-aws down"
+}
+
+describe() { # the instances' addresses into the run's state
+  local out
+  out="$(txt ec2 describe-instances --instance-ids $IDS \
+          --query 'Reservations[].Instances[].[InstanceId,PrivateIpAddress,PublicIpAddress,Placement.AvailabilityZone,InstanceType,Architecture,BlockDeviceMappings[?DeviceName==`/dev/sdf`]|[0].Ebs.VolumeId]')"
+  : > "$S/hosts"
+  local id
+  for id in $IDS; do grep "^$id" <<< "$out" >> "$S/hosts"; done
+}
+host_of() { # host_of n0|n1|n2|client FIELD(2 private, 3 public, 4 az, 5 type, 6 arch, 7 data volume)
+  local k
+  case "$1" in n0) k=1 ;; n1) k=2 ;; n2) k=3 ;; client) k=4 ;; *) die "no host $1" ;; esac
+  sed -n "${k}p" "$S/hosts" | cut -f"$2"
+}
+SSHOPTS=()
+sshopts() { SSHOPTS=(-i "$S/key" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$S/known_hosts" -o ConnectTimeout=10 -o ServerAliveInterval=15 -o LogLevel=ERROR); }
+on() { # on HOST CMD...: run on an instance (as ubuntu, sudo inside where needed)
+  local h="$1"; shift
+  sshopts
+  ssh "${SSHOPTS[@]}" "ubuntu@$(host_of "$h" 3)" "$@"
+}
+push() { # push HOST: the harness, unpacked into /opt/lab/aws
+  sshopts
+  tar -C "$core" -czf - aws/node aws/driver guest/linux/objstore/test/s3test.py \
+    | ssh "${SSHOPTS[@]}" "ubuntu@$(host_of "$1" 3)" 'sudo mkdir -p /opt/lab && sudo tar -C /opt/lab -xzf - && sudo rm -rf /opt/lab/aws.old'
+}
+
+cmd_install() {
+  [[ -n ${RUN:-} ]] || load
+  local h
+  say "waiting for SSH and first-boot packages on every instance"
+  for h in n0 n1 n2 client; do
+    local end=$((SECONDS + 600))
+    until on "$h" test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
+      (( SECONDS < end )) || die "$h: not ready after 10 minutes (lab-aws ssh $h; cat /var/log/cloud-init-output.log)"
+      sleep 5
+    done
+  done
+  [[ -f $S/token ]] || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$S/token"
+  chmod 600 "$S/token"
+  local pids=()
+  for h in n0 n1 n2 client; do
+    (
+      push "$h"
+      if [[ $h != client ]]; then
+        on "$h" "sudo bash /opt/lab/aws/node/install.sh '$(host_of "$h" 2)' '$(host_of "$h" 7)' '${RAW:-}' '${SRC:-}'" < "$S/token" > "$S/install-$h.log" 2>&1 \
+          || { echo "FAIL"; tail -20 "$S/install-$h.log"; exit 1; }
+      fi
+    ) &
+    pids+=($!)
+  done
+  local f=0 p
+  for p in "${pids[@]}"; do wait "$p" || f=1; done
+  (( f == 0 )) || die "install failed on a node: $S/install-n*.log"
+  cluster_json > "$S/cluster.json"
+  sshopts
+  scp "${SSHOPTS[@]}" -q "$S/cluster.json" "ubuntu@$(host_of client 3):/tmp/cluster.json"
+  on client 'sudo mv /tmp/cluster.json /opt/lab/cluster.json'
+  say "installed: agents up on n0..n2, the driver on the client"
+}
+
+cluster_json() {
+  local raw=null
+  [[ -n ${RAW:-} ]] && raw='{"objstore": "/dev/lab-data-p1", "sqlrep": "/dev/lab-data-p2"}'
+  local fio='"/var/lib/lab/data/fio.dat"'
+  [[ -n ${RAW:-} ]] && fio='"/dev/lab-data-p3"'
+  python3 - "$S/hosts" "$(cat "$S/token")" "$raw" "$fio" "$RUN" <<'PY'
+import json, sys
+hosts = [l.rstrip("\n").split("\t") for l in open(sys.argv[1]) if l.strip()]
+nodes = []
+for i, h in enumerate(hosts[:3]):
+    nodes.append({"id": i, "ip": h[1], "az": h[3], "type": h[4], "arch": {"x86_64": "x86_64", "arm64": "aarch64"}.get(h[5], h[5])})
+print(json.dumps({
+    "name": sys.argv[5], "token": sys.argv[2], "agent_port": 7999, "nodes": nodes,
+    "bin": {"sqlrep": "/opt/lab/bin/sqlrep", "objstore": "/opt/lab/bin/objstore"},
+    "app": "/opt/lab/aws/node/labapp.py", "data": "/var/lib/lab/data", "raw": json.loads(sys.argv[3]), "fio": json.loads(sys.argv[4]),
+    "bundle": {"x86_64": "/opt/lab/core-kvm-x86_64", "aarch64": "/opt/lab/core-kvm-arm64"},
+    "s3test": "/opt/lab/guest/linux/objstore/test/s3test.py", "lease_ms": 1000, "hb_ms": 100}, indent=1))
+PY
+}
+
+drive() { # drive ARGS...: the driver on the client, then its results back here
+  load
+  local stamp; stamp="$(date -u +%Y%m%dT%H%M%S)"
+  say "running on the client: lab.py $*  (log: $S/results/$stamp.log)"
+  set +e
+  on client "cd /opt/lab && sudo LAB_RESULTS=/var/lib/lab/results/$stamp $(env | grep -E '^LAB_[A-Z_]+=' | grep -v LAB_AWS_HOME | tr '\n' ' ') python3 aws/driver/lab.py cluster.json $*" \
+    2>&1 | tee "$S/results/$stamp.log"
+  local rc=${PIPESTATUS[0]}
+  set -e
+  fetch "$stamp" || true
+  return "$rc"
+}
+fetch() {
+  sshopts
+  mkdir -p "$S/results/${1:-}"
+  on client "sudo tar -C /var/lib/lab/results -czf - ${1:-.}" | tar -C "$S/results" -xzf - && say "results: $S/results/${1:-}"
+}
+
+cmd_status() {
+  REGION="$(region)"
+  if [[ -L $home/current ]] && [[ -f $home/current/env ]]; then
+    load
+    if [[ -n ${DOWN:-} ]]; then say "last run: $RUN (deleted)"
+    else
+      say "current run: $RUN ($(( ($(date -u +%s) - CREATED) / 60 )) min old, terminates itself $TTL min after start)"
+      [[ -f $S/hosts ]] && sed 's/^/  /' "$S/hosts" >&2
+    fi
+  fi
+  say "every lab resource in $REGION:"
+  txt ec2 describe-instances --filters "Name=tag:lab,Values=$TAG" "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
+    --query 'Reservations[].Instances[].[Tags[?Key==`lab-run`]|[0].Value,InstanceId,InstanceType,State.Name,LaunchTime]' | nonone >&2
+  for k in vpcs volumes images snapshots; do
+    local q
+    case "$k" in
+      vpcs) q=(describe-vpcs --query 'Vpcs[].[VpcId]') ;;
+      volumes) q=(describe-volumes --query 'Volumes[].[VolumeId,State,Size]') ;;
+      images) q=(describe-images --owners self --query 'Images[].[ImageId,Name]') ;;
+      snapshots) q=(describe-snapshots --owner-ids self --query 'Snapshots[].[SnapshotId,VolumeSize]') ;;
+    esac
+    local r
+    r="$(txt ec2 "${q[0]}" --filters "Name=tag:lab,Values=$TAG" "${q[@]:1}" | nonone)"
+    [[ -n $r ]] && { say "  $k:"; echo "$r" >&2; }
+  done
+  return 0
+}
+
+cmd_extend() {
+  load
+  local h
+  for h in n0 n1 n2 client; do on "$h" "sudo shutdown -h +$1 'lab-aws: time to live is over'" >/dev/null 2>&1 || say "$h: not reachable"; done
+  say "every instance now terminates itself in $1 minutes"
+}
+
+# ------------------------------------------------------------------ down --
+quiet() { "$@" > /dev/null 2>&1 || true; }
+down_run() { # down_run RUN: delete by tag, whatever state the run is in
+  local run="$1"
+  local f=(--filters "Name=tag:lab-run,Values=$run")
+  say "deleting run $run"
+  local ids
+  ids="$(txt ec2 describe-instances "${f[@]}" "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
+          --query 'Reservations[].Instances[].InstanceId' | nonone)"
+  if [[ -n $ids ]]; then
+    say "terminating $ids"
+    ec2 terminate-instances --instance-ids $ids > /dev/null
+    ec2 wait instance-terminated --instance-ids $ids
+  fi
+  local x
+  for x in $(txt ec2 describe-images --owners self "${f[@]}" --query 'Images[].ImageId' | nonone); do say "deregistering $x"; quiet ec2 deregister-image --image-id "$x"; done
+  for x in $(txt ec2 describe-snapshots --owner-ids self "${f[@]}" --query 'Snapshots[].SnapshotId' | nonone); do say "deleting $x"; quiet ec2 delete-snapshot --snapshot-id "$x"; done
+  for x in $(txt ec2 describe-volumes "${f[@]}" --query 'Volumes[].VolumeId' | nonone); do
+    say "deleting volume $x"; quiet ec2 detach-volume --volume-id "$x" --force
+    quiet ec2 wait volume-available --volume-ids "$x"; quiet ec2 delete-volume --volume-id "$x"
+  done
+  quiet ec2 delete-key-pair --key-name "$run"
+  for x in $(txt ec2 describe-vpcs "${f[@]}" --query 'Vpcs[].VpcId' | nonone); do
+    local y
+    for y in $(txt ec2 describe-security-groups --filters "Name=vpc-id,Values=$x" --query 'SecurityGroups[?GroupName!=`default`].GroupId' | nonone); do
+      say "deleting $y"; quiet ec2 delete-security-group --group-id "$y"
+    done
+    for y in $(txt ec2 describe-subnets --filters "Name=vpc-id,Values=$x" --query 'Subnets[].SubnetId' | nonone); do
+      say "deleting $y"; quiet ec2 delete-subnet --subnet-id "$y"
+    done
+    for y in $(txt ec2 describe-route-tables --filters "Name=vpc-id,Values=$x" --query 'RouteTables[?!(Associations[?Main])].RouteTableId' | nonone); do
+      local a
+      for a in $(txt ec2 describe-route-tables --route-table-ids "$y" --query 'RouteTables[].Associations[].RouteTableAssociationId' | nonone); do
+        quiet ec2 disassociate-route-table --association-id "$a"
+      done
+      say "deleting $y"; quiet ec2 delete-route-table --route-table-id "$y"
+    done
+    for y in $(txt ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$x" --query 'InternetGateways[].InternetGatewayId' | nonone); do
+      say "deleting $y"; quiet ec2 detach-internet-gateway --internet-gateway-id "$y" --vpc-id "$x"; quiet ec2 delete-internet-gateway --internet-gateway-id "$y"
+    done
+    say "deleting $x"
+    ec2 delete-vpc --vpc-id "$x" || say "WARNING: $x was not deleted: something in it is left (lab-aws status)"
+  done
+  # An internet gateway that never got attached.
+  for x in $(txt ec2 describe-internet-gateways "${f[@]}" --query 'InternetGateways[].InternetGatewayId' | nonone); do quiet ec2 delete-internet-gateway --internet-gateway-id "$x"; done
+  local d; d="$(state_dir "$run")"
+  [[ -f $d/env ]] && echo "DOWN=$(date -u +%s)" >> "$d/env"
+  say "run $run deleted"
+}
+cmd_down() {
+  REGION="$(region)"
+  local run="${1:-}"
+  [[ -n $run ]] || run="$(current)"
+  [[ -f $(state_dir "$run")/env ]] && { load "$run"; }
+  down_run "$run"
+}
+cmd_sweep() {
+  REGION="$(region)"
+  local runs
+  runs="$(
+    { txt ec2 describe-instances --filters "Name=tag:lab,Values=$TAG" --query 'Reservations[].Instances[].Tags[?Key==`lab-run`].Value[]'
+      txt ec2 describe-vpcs --filters "Name=tag:lab,Values=$TAG" --query 'Vpcs[].Tags[?Key==`lab-run`].Value[]'
+      txt ec2 describe-volumes --filters "Name=tag:lab,Values=$TAG" --query 'Volumes[].Tags[?Key==`lab-run`].Value[]'
+      txt ec2 describe-images --owners self --filters "Name=tag:lab,Values=$TAG" --query 'Images[].Tags[?Key==`lab-run`].Value[]'
+      txt ec2 describe-snapshots --owner-ids self --filters "Name=tag:lab,Values=$TAG" --query 'Snapshots[].Tags[?Key==`lab-run`].Value[]'
+      txt ec2 describe-key-pairs --filters "Name=tag:lab,Values=$TAG" --query 'KeyPairs[].Tags[?Key==`lab-run`].Value[]'
+    } | tr '\t' '\n' | nonone | sort -u | grep . || true)"
+  [[ -n $runs ]] || { say "nothing of the lab's in $REGION"; return; }
+  local r
+  for r in $runs; do down_run "$r"; done
+}
+
+# ------------------------------------------------------- the native core --
+cmd_ami() {
+  load
+  # The client writes the nightly Graviton disk image to a fresh volume in
+  # its own zone; a snapshot of that volume becomes an arm64 UEFI AMI with
+  # ENA. No S3 bucket, no vmimport role, no coldsnap on this machine.
+  local az; az="$(host_of client 4)"
+  local vol
+  vol="$(txt ec2 create-volume --availability-zone "$az" --size 1 --volume-type gp3 --tag-specifications "$(tags volume "$RUN-graviton-image")" --query VolumeId)"
+  ec2 wait volume-available --volume-ids "$vol"
+  ec2 attach-volume --volume-id "$vol" --instance-id "$(host_of client 1)" --device /dev/sdg > /dev/null
+  ec2 wait volume-in-use --volume-ids "$vol"
+  say "writing core-graviton.raw (nightly) to $vol on the client"
+  on client "set -e; cd /tmp; curl -fsSLO $RELEASE/core-graviton.raw.zst; curl -fsSLO $RELEASE/SHA256SUMS-graviton; sha256sum -c --ignore-missing SHA256SUMS-graviton; \
+    dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); for k in \$(seq 30); do [ -b \"\$dev\" ] && break; sleep 1; dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); done; \
+    zstd -dc core-graviton.raw.zst | sudo dd of=\$dev bs=4M oflag=direct conv=sparse status=none; sync"
+  ec2 detach-volume --volume-id "$vol" > /dev/null
+  ec2 wait volume-available --volume-ids "$vol"
+  local snap
+  snap="$(txt ec2 create-snapshot --volume-id "$vol" --description "lab core graviton $RUN" --tag-specifications "$(tags snapshot "$RUN-graviton")" --query SnapshotId)"
+  say "snapshot $snap"
+  ec2 wait snapshot-completed --snapshot-ids "$snap"
+  quiet ec2 delete-volume --volume-id "$vol"
+  local ami
+  ami="$(txt ec2 register-image --name "$RUN-core-graviton" --architecture arm64 --boot-mode uefi --ena-support \
+          --root-device-name /dev/xvda --virtualization-type hvm \
+          --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"SnapshotId\":\"$snap\",\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+          --tag-specifications "$(tags image "$RUN-core-graviton")" --query ImageId)"
+  save AMI "$ami"
+  say "AMI $ami registered (deleted by lab-aws down)"
+}
+
+cmd_boot_native() {
+  load
+  [[ -n ${AMI:-} ]] || die "no AMI yet: lab-aws ami"
+  local t="${1:-c7g.medium}" sn
+  sn="$(cut -d' ' -f1 <<< "$SUBNETS")"
+  local id
+  id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" \
+         --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-native-$t")" --query 'Instances[0].InstanceId')"
+  say "booting the core as $id ($t); it powers itself off after its run (deadline 300 s), and so terminates"
+  local log="$S/results/native-$t-$id.console" end=$((SECONDS + 900)) st
+  while (( SECONDS < end )); do
+    txt ec2 get-console-output --instance-id "$id" --latest --query Output 2>/dev/null | nonone > "$log.tmp" || true
+    [[ -s $log.tmp ]] && mv "$log.tmp" "$log"
+    st="$(txt ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name')"
+    if grep -aq '=== exit' "$log" 2>/dev/null || [[ $st == terminated || $st == shutting-down ]]; then break; fi
+    sleep 10
+  done
+  [[ $st == terminated || $st == shutting-down ]] || { say "still $st after 15 min: terminating it"; ec2 terminate-instances --instance-ids "$id" > /dev/null; }
+  say "console: $log"
+  grep -aE '^(ok|FAIL)|core:|core-uefi:|=== exit|ena|ENA|nvme' "$log" | tail -40 >&2 || true
+  grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }
+}
+
+# ------------------------------------------------------------------ main --
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  preflight) cmd_preflight ;;
+  up) cmd_up "$@" ;;
+  install) load; cmd_install ;;
+  stage) drive stage "$@" ;;
+  scenario) drive scenario "$@" ;;
+  test) drive all ;;
+  results) load; fetch ;;
+  ssh) load; h="${1:-client}"; shift || true; sshopts; exec ssh "${SSHOPTS[@]}" "ubuntu@$(host_of "$h" 3)" "$@" ;;
+  status) cmd_status ;;
+  extend) cmd_extend "${1:?minutes}" ;;
+  ami) cmd_ami ;;
+  boot-native) cmd_boot_native "$@" ;;
+  down) cmd_down "$@" ;;
+  sweep) cmd_sweep ;;
+  all)
+    cmd_preflight
+    trap 'say "taking the run down"; cmd_down || say "down failed: run lab-aws sweep"' EXIT
+    cmd_up "$@"
+    drive all || say "some tests failed: results in $S/results"
+    ;;
+  help|-h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+  *) die "unknown command $cmd (lab-aws help)" ;;
+esac

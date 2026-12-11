@@ -143,6 +143,16 @@ qemu-system-aarch64 -accel kvm -cpu host -M virt,highmem-ecam=off,gic-version=ho
 * the log of every test marked `FAIL`
 * on a KVM host, `sudo dmesg | grep -iE 'kvm|gic'`
 
+## Testing on AWS, staged
+
+`core/aws/` creates a run of three nodes in three zones and a client (x86-64
+and Graviton), runs the core's bundle on each (`boot`), then the network,
+the disk, the object store, replicated SQLite and an application on top,
+then the whole cluster through failures, and deletes it all again:
+[`core/aws/README.md`](../aws/README.md). It installs the bundles above,
+and `lab-apps-linux-*.tar.gz` (sqlrep and objstore for Linux) from the same
+release.
+
 ## AWS Graviton (an AMI)
 
 `.github/workflows/graviton-image.yml` builds `core-graviton.raw.zst`, a 1 GiB
