@@ -628,16 +628,13 @@ fn mmu_on(nproc: usize) {
 /// so the write goes through the app window with that process's tables,
 /// whose window maps exactly its region.
 pub fn zero_phys(pa: u64, len: u64) -> bool {
-    let Some(off) = pa.checked_sub(mmu::APP_PHYS0) else { return false };
-    let u = off / mmu::APP_SIZE;
-    let inner = off % mmu::APP_SIZE;
-    if len > mmu::APP_SIZE - inner {
-        return false;
-    }
-    // The process that has unit `u`, and which of its units it is.
-    let Some((k, i)) = (0..MAX_PROCS).find_map(|k| {
+    // The process whose units hold `[pa, pa + len)`, and where that is in
+    // its window: `mmu::wipe_at` (verified) says the bytes `[at, at + len)`
+    // of the window are exactly them, inside its own unit.
+    let Some((k, at)) = (0..MAX_PROCS).find_map(|k| {
         let (first, n) = units(k);
-        (n > 0 && first <= u && u - first < n).then(|| (k, u - first))
+        let ok = (1..=mmu::MAX_UNITS).contains(&n) && first.saturating_add(n) <= mmu::TOTAL_UNITS;
+        ok.then(|| mmu::wipe_at(pa, len, first, n)).flatten().map(|(at, _, _)| (k, at))
     }) else {
         return false;
     };
@@ -645,8 +642,6 @@ pub fn zero_phys(pa: u64, len: u64) -> bool {
     if !activate(k) {
         return false;
     }
-    // Its window maps unit `i` at APP_START + i * APP_SIZE (i < 14: no wrap).
-    let at = mmu::APP_START.wrapping_add(i.wrapping_mul(mmu::APP_SIZE)).wrapping_add(inner);
     unsafe { core::ptr::write_bytes(at as *mut u8, 0, len as usize) };
     if prev != usize::MAX {
         activate(prev);

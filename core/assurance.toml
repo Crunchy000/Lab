@@ -236,6 +236,15 @@ name = "Memory chunks: ownership, zero on transfer"
 status = "proven"
 evidence = "src/chunks.rs: grant, claim, wf"
 files = ["src/chunks.rs"]
+relies = ["wipeat"]
+
+[[component]]
+id = "wipeat"
+layer = "core"
+name = "Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"
+status = "proven"
+evidence = "src/mmu.rs: wipe_at"
+files = ["src/mmu.rs"]
 relies = ["zerophys"]
 
 # ---- Core: proven on the binary --------------------------------------------
@@ -402,7 +411,7 @@ relies = ["ttbr"]
 [[component]]
 id = "zerophys"
 layer = "core"
-name = "zero_phys (the memset behind a wipe)"
+name = "zero_phys (the write itself, and switching to the process's tables)"
 status = "trusted"
 evidence = "guest/core.rs"
 files = ["guest/core.rs"]
