@@ -2853,7 +2853,7 @@ impl Core {
                     );
                     self.cpu_report(k);
                     if let Some(irq) = self.net_irq {
-                        println!("core: idle: the network card's interrupt (GIC {irq}) woke a sleeping core {} times", NET_WAKES.load(Ordering::Relaxed));
+                        println!("core: idle: the network card's interrupt ({} {irq}) woke a sleeping core {} times", intc::NAME, NET_WAKES.load(Ordering::Relaxed));
                     }
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
@@ -3813,6 +3813,7 @@ extern "C" fn guest_main() -> ! {
     mmu_on(nproc);
     println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own memory units ({} MiB each), page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE >> 20);
     user::init();
+    intc::msi_init();
     let bus = unsafe { hw::Bus::guest() };
     let mut alloc = hw::DmaAlloc::guest_ram();
     let dev = match phy::VirtioNet::new(bus, &mut alloc) {
@@ -3925,7 +3926,7 @@ extern "C" fn guest_main() -> ! {
     if let (Some(irq), Some((_, edge))) = (net_irq, net_int) {
         gic_spi_init(irq, edge);
         let how = if edge { "MSI-X vector" } else { "interrupt" };
-        println!("ok    idle: the network card's home core is woken by its {how} (GIC {irq}) when it sleeps, not a 0.5 ms timer");
+        println!("ok    idle: the network card's home core is woken by its {how} ({} {irq}) when it sleeps, not a 0.5 ms timer", intc::NAME);
     }
     let mut core = Core {
         net,

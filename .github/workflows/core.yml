@@ -474,13 +474,15 @@ jobs:
     # the isolation core with the web app in ring 3, attacked from the
     # host (guest/isolation.sh x86_64), and Linux programs built for
     # x86_64-unknown-linux-musl under that core (a std program, threads,
-    # the tokio web server); under KVM where the runner has it
+    # the tokio web server, two processes), on one core and on four (the
+    # others started with INIT and start-up messages, the network card's
+    # MSI-X vector sent to its home core); under KVM where the runner has it
     # (GitHub's x86-64 runners usually do), and always under QEMU's
     # emulation too. The two differ where it matters: under KVM the local
     # APIC is an x2APIC with a TSC-deadline timer, under emulation an xAPIC
     # with a one-shot timer.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: core
@@ -508,6 +510,12 @@ jobs:
           guest/linux.sh x86_64
           guest/threads.sh x86_64
           guest/web.sh x86_64
+          guest/procs.sh x86_64
+      - name: Four cores on x86-64, threads, the web server on the core it asked for, two processes (KVM if the runner has it)
+        run: |
+          QEMU_SMP=4 guest/threads.sh x86_64
+          QEMU_SMP=4 guest/web.sh x86_64
+          QEMU_SMP=4 guest/procs.sh x86_64
       - name: The same under QEMU's emulation
         run: |
           X86_ACCEL=tcg guest/run.sh x86_64
@@ -516,6 +524,10 @@ jobs:
           X86_ACCEL=tcg guest/linux.sh x86_64
           X86_ACCEL=tcg guest/threads.sh x86_64
           X86_ACCEL=tcg guest/web.sh x86_64
+          X86_ACCEL=tcg guest/procs.sh x86_64
+          X86_ACCEL=tcg QEMU_SMP=4 guest/threads.sh x86_64
+          X86_ACCEL=tcg QEMU_SMP=4 guest/web.sh x86_64
+          X86_ACCEL=tcg QEMU_SMP=4 guest/procs.sh x86_64
 
   gic3:
     needs: changes

@@ -410,6 +410,16 @@ pub fn tables_written() {}
 
 /// Drop this core's translation of the page at `va`.
 ///
+/// This core's only: x86-64 has no instruction that reaches the other
+/// cores' TLBs, as aarch64's broadcast `tlbi` does. None is needed. A
+/// process is pinned to one core (`threads.rs`), and after boot its
+/// tables are written, and installed, on that core alone (`install`,
+/// `activate` and their callers in core.rs all act on the calling core's
+/// own processes). The one exception is the boot core, which may still
+/// have the last process it built installed when the others start: it
+/// touches none of that process's addresses, and its next `switch_tables`
+/// drops them all.
+///
 /// # Safety
 /// The page's new entry is already in the table.
 pub unsafe fn inval_page(va: u64) {

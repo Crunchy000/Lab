@@ -106,6 +106,13 @@ const GICR_WAKER: usize = 0x14;
 /// A redistributor's second frame, for SGIs and PPIs.
 const SGI_BASE: usize = 0x1_0000;
 
+/// The interrupt controller's name for an interrupt number, for the log.
+pub const NAME: &str = "GIC";
+
+/// Before the core looks for devices. Nothing here: where a device's MSI-X
+/// messages go is in the machine's description (`hw::PciHost`).
+pub fn msi_init() {}
+
 /// Once, on the boot core, before any `cpu_init`: find the controller and
 /// switch its distributor on (GICv3: affinity routing, group 1, every SPI
 /// in group 1; and its ITS, if it has one).

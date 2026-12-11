@@ -1,6 +1,6 @@
 //! x86-64 glue for QEMU `-M q35`, as a guest under KVM or QEMU's emulation:
 //! boot (PVH), what the loader said about the machine, console, exit, clock,
-//! and each core's own record and timer.
+//! each core's own record and timer, and starting the other cores.
 //!
 //! QEMU loads the ELF and jumps to the PVH entry (`_start32`) in 32-bit
 //! protected mode with paging off (the PVH boot protocol; the firmware has
@@ -95,15 +95,93 @@ _start64:
 5:  hlt
     jmp     5b
 
+    /* Another core, started by `start_secondaries`. It comes from
+       `ap_tramp` (below) in 32-bit protected mode with paging off, and
+       takes the boot core's control registers and the core's page tables
+       as they are: nothing here is of its own choosing. */
+    .code32
+    .global ap_start32
+ap_start32:
+    mov     $0x10, %ax
+    mov     %ax, %ds
+    mov     %ax, %es
+    mov     %ax, %ss
+    mov     ap_cr4, %eax
+    mov     %eax, %cr4
+    mov     ap_cr3, %eax
+    mov     %eax, %cr3
+    mov     $0xc0000080, %ecx
+    mov     ap_efer, %eax
+    xor     %edx, %edx
+    wrmsr
+    mov     ap_cr0, %eax
+    mov     %eax, %cr0
+    ljmp    $0x08, $ap_start64
+
+    .code64
+ap_start64:
+    mov     $0x10, %ax
+    mov     %ax, %ds
+    mov     %ax, %es
+    mov     %ax, %ss
+    xor     %eax, %eax
+    mov     %ax, %fs
+    mov     %ax, %gs
+    mov     ap_stack, %rsp
+    xor     %ebp, %ebp
+    mov     ap_core, %edi
+    call    ap_entry
+6:  hlt
+    jmp     6b
+
     .section .rodata.boot, "a"
     .balign 8
 gdt:
     .quad 0
     .quad 0x00af9a000000ffff    /* 0x08: 64-bit code */
     .quad 0x00cf92000000ffff    /* 0x10: data */
+    .quad 0x00cf9a000000ffff    /* 0x18: 32-bit code (a starting core's way out of real mode) */
 gdt_ptr:
     .word gdt_ptr - gdt - 1
     .long gdt
+
+    /* Where a started core begins, in real mode: these bytes are copied
+       to `AP_TRAMP` (below 1 MiB) at boot, and the start-up message names
+       that page. Nothing in them depends on where they are: the GDT
+       pointer is read through CS, and the jump is to the image. */
+    .code16
+    .global ap_tramp
+    .global ap_tramp_end
+ap_tramp:
+    cli
+    cld
+    lgdtl   %cs:(ap_tramp_gdt - ap_tramp)
+    mov     %cr0, %eax
+    or      $1, %eax
+    mov     %eax, %cr0
+    ljmpl   $0x18, $ap_start32
+    .balign 4
+ap_tramp_gdt:
+    .word gdt_ptr - gdt - 1
+    .long gdt
+ap_tramp_end:
+    .code64
+
+    .section .data.boot, "aw"
+    .balign 8
+    .global ap_cr0
+    .global ap_cr3
+    .global ap_cr4
+    .global ap_efer
+    .global ap_core
+    .global ap_stack
+ap_cr0:   .long 0
+ap_cr3:   .long 0
+ap_cr4:   .long 0
+ap_efer:  .long 0
+ap_core:  .long 0
+          .long 0
+ap_stack: .quad 0
 
     .section .pagetables, "aw", @nobits
     .balign 4096
@@ -121,7 +199,7 @@ pub const RTC: &str = "the PC's real-time clock (CMOS)";
 pub const USER: &str = "ring 3";
 /// What `uname` calls this architecture.
 pub const UNAME: &str = "x86_64";
-pub const CPU_ON: &str = "the others are not started on x86-64 yet";
+pub const CPU_ON: &str = "INIT and start-up messages from the local APIC";
 
 /// Who is running, for the panic message.
 pub const WHO: &str = "guest";
@@ -312,8 +390,11 @@ pub fn take_vector(eoi: impl Fn()) -> Option<usize> {
 // ------------------------------------------------------------ the local APIC --
 
 const MSR_APIC_BASE: u32 = 0x1b;
+const MSR_EFER: u32 = 0xc000_0080;
 /// Local APIC registers, by their offset in the xAPIC's page (the x2APIC
 /// MSR is 0x800 + offset / 16).
+const APIC_ID: u32 = 0x20;
+const APIC_ICR: u32 = 0x300;
 pub const APIC_TPR: u32 = 0x80;
 pub const APIC_EOI: u32 = 0xb0;
 pub const APIC_SVR: u32 = 0xf0;
@@ -486,12 +567,197 @@ pub fn ptimer_stop() {
 
 // ---------------------------------------------------------------------- SMP --
 
-/// The other cores are not started yet on x86-64: one core runs.
-pub fn start_secondaries(_n: usize, _root: u64) -> usize {
-    1
+const SEC_STACK: usize = 16 * 1024;
+/// Stacks for the other cores (core 0 uses `__stack_top`), 16 KiB each,
+/// aligned to 16 bytes as compiled code takes its stack to be.
+#[repr(C, align(16))]
+struct SecStacks([[u8; SEC_STACK]; MAX_CORES]);
+static mut SEC_STACKS: SecStacks = SecStacks([[0; SEC_STACK]; MAX_CORES]);
+
+/// Set by each started core when it reaches Rust, to tell core 0.
+pub static CORE_UP: [core::sync::atomic::AtomicBool; MAX_CORES] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CORES];
+/// Where the started cores go once core 0 says so (`release_secondaries`).
+static SECONDARY_ENTRY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Each core's local APIC id, by core number (`start_secondaries`): where
+/// an interrupt for that core is sent.
+static APIC_IDS: [core::sync::atomic::AtomicU32; MAX_CORES] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CORES];
+
+/// The page below 1 MiB a started core begins in (real mode can begin
+/// nowhere higher), and the start-up message's vector that names it.
+const AP_TRAMP: usize = 0x8000;
+const AP_VECTOR: u32 = (AP_TRAMP >> 12) as u32;
+
+extern "C" {
+    static ap_tramp: u8;
+    static ap_tramp_end: u8;
+    static mut ap_cr0: u32;
+    static mut ap_cr3: u32;
+    static mut ap_cr4: u32;
+    static mut ap_efer: u32;
+    static mut ap_core: u32;
+    static mut ap_stack: u64;
 }
 
-pub fn release_secondaries(_f: extern "C" fn(usize) -> !) {}
+/// Put the first instructions of a started core where it will begin. At
+/// boot, while the first 4 GiB are still mapped as they are: the core's
+/// own tables do not reach below its image.
+unsafe fn ap_tramp_install() {
+    let from = core::ptr::addr_of!(ap_tramp);
+    let len = core::ptr::addr_of!(ap_tramp_end) as usize - from as usize;
+    core::ptr::copy_nonoverlapping(from, AP_TRAMP as *mut u8, len.min(4096));
+}
+
+/// Send the interrupt command `cmd` (delivery mode and vector) to the
+/// local APIC with id `to`.
+fn apic_send(to: u32, cmd: u32) {
+    unsafe {
+        if X2APIC.load(core::sync::atomic::Ordering::Relaxed) {
+            wrmsr(0x800 + APIC_ICR / 16, (to as u64) << 32 | cmd as u64);
+        } else {
+            crate::hw::mmio::w32(XAPIC + APIC_ICR as usize + 0x10, to << 24);
+            crate::hw::mmio::w32(XAPIC + APIC_ICR as usize, cmd);
+            // Until the APIC has sent it (delivery status, bit 12); bounded.
+            let mut polls = 0u32;
+            while crate::hw::mmio::r32(XAPIC + APIC_ICR as usize) & (1 << 12) != 0 && polls < 1_000_000 {
+                core::hint::spin_loop();
+                polls += 1;
+            }
+        }
+    }
+}
+
+/// This core's local APIC id.
+fn apic_id() -> u32 {
+    if X2APIC.load(core::sync::atomic::Ordering::Relaxed) {
+        apic_read(APIC_ID)
+    } else {
+        apic_read(APIC_ID) >> 24
+    }
+}
+
+/// Core `c`'s local APIC id.
+pub fn apic_id_of(c: usize) -> u32 {
+    APIC_IDS.get(c).map_or(0, |i| i.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Send interrupt `vector` to each core in the mask `cores`.
+pub fn send_ipi(cores: u64, vector: u32) {
+    for c in 0..MAX_CORES {
+        if cores & (1 << c) != 0 && CORE_UP[c].load(core::sync::atomic::Ordering::Relaxed) {
+            apic_send(APIC_IDS[c].load(core::sync::atomic::Ordering::Relaxed), vector & 0xff);
+        }
+    }
+}
+
+fn spin_us(us: u64) {
+    let t0 = now_us();
+    while now_us().saturating_sub(t0) < us {
+        core::hint::spin_loop();
+    }
+}
+
+/// Start cores `1..n` and wait (bounded) until each says it is running,
+/// with the page tables at `root` installed and the boot core's control
+/// registers. Returns how many are up, counting core 0; they are always
+/// `0..up`.
+///
+/// The cores are the enabled local APICs of the firmware's table (the
+/// MADT), this one first. Each is started the way the MultiProcessor
+/// specification says: an INIT, 10 ms, then a start-up message naming the
+/// page it begins in (`AP_TRAMP`), and a second one if the first was lost.
+pub fn start_secondaries(n: usize, root: u64) -> usize {
+    use core::sync::atomic::Ordering::SeqCst;
+    let n = n.min(MAX_CORES);
+    let me = apic_id();
+    APIC_IDS[0].store(me, SeqCst);
+    CORE_UP[0].store(true, SeqCst);
+    let mut ids = [0u32; MAX_CORES];
+    let mut found = 1usize;
+    if let Some(a) = crate::hw::Acpi::from_blob(crate::hw::boot_blob()) {
+        a.lapics(|id| {
+            if id != me && found < MAX_CORES {
+                ids[found] = id;
+                found += 1;
+            }
+        });
+    }
+    // The tables and the stack of a starting core are loaded from 32-bit
+    // code: they must be below 4 GiB (they are: the core's memory is).
+    let Ok(root32) = u32::try_from(root) else { return 1 };
+    let (cr0, cr4): (u64, u64);
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    // EFER without "long mode active", which the processor sets itself.
+    let efer = unsafe { rdmsr(MSR_EFER) } & !(1 << 10);
+    let mut up = 1;
+    for c in 1..n.min(found) {
+        if up != c {
+            break;
+        }
+        unsafe {
+            ap_cr0 = cr0 as u32;
+            ap_cr3 = root32;
+            ap_cr4 = cr4 as u32;
+            ap_efer = efer as u32;
+            ap_core = c as u32;
+            ap_stack = core::ptr::addr_of!(SEC_STACKS.0[c]) as u64 + SEC_STACK as u64;
+        }
+        APIC_IDS[c].store(ids[c], SeqCst);
+        apic_send(ids[c], 0x4500); // INIT
+        spin_us(10_000);
+        for _ in 0..2 {
+            if CORE_UP[c].load(SeqCst) {
+                break;
+            }
+            apic_send(ids[c], 0x4600 | AP_VECTOR); // start-up
+            let t0 = now_us();
+            while !CORE_UP[c].load(SeqCst) && now_us().saturating_sub(t0) < 100_000 {
+                core::hint::spin_loop();
+            }
+        }
+        if CORE_UP[c].load(SeqCst) {
+            up += 1;
+        }
+    }
+    up
+}
+
+/// The first Rust on a started core, from `ap_start64`: its record, then
+/// it says it is up and waits for core 0 to send it on. A core whose
+/// control registers are not the boot core's (the ones the tables' proof
+/// assumes, checked there) never says it is up.
+#[no_mangle]
+unsafe extern "C" fn ap_entry(n: u32) -> ! {
+    use core::sync::atomic::Ordering::SeqCst;
+    let n = n as usize % MAX_CORES;
+    percpu_init(n);
+    let (cr0, cr4): (u64, u64);
+    core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+    core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    let efer = rdmsr(MSR_EFER) & !(1 << 10);
+    if cr0 as u32 != ap_cr0 || cr4 as u32 != ap_cr4 || efer as u32 != ap_efer || cr0 >> 32 != 0 || cr4 >> 32 != 0 {
+        loop {
+            core::arch::asm!("hlt", options(nomem, nostack));
+        }
+    }
+    core::arch::asm!("fninit", options(nomem, nostack));
+    CORE_UP[n].store(true, SeqCst);
+    loop {
+        let f = SECONDARY_ENTRY.load(SeqCst);
+        if f != 0 {
+            let f: extern "C" fn(usize) -> ! = core::mem::transmute(f);
+            f(n);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Send every started core to `f(core number)`.
+pub fn release_secondaries(f: extern "C" fn(usize) -> !) {
+    SECONDARY_ENTRY.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+}
 
 // ----------------------------------------------- what the loader described --
 
@@ -627,6 +893,7 @@ unsafe extern "C" fn x86_entry(start_info: u64) -> ! {
     }
     percpu_init(0);
     firmware_blob(start_info);
+    ap_tramp_install();
     guest_main()
 }
 
