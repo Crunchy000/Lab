@@ -155,7 +155,7 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
             _ => region_of.push(None),
         }
     }
-    let nregions = sizes.len() - nvols;
+    let nregions = sizes.len().saturating_sub(nvols);
     let max = match &dev {
         Disk::Virtio(_) => VIRTIO_MAX,
         Disk::Nvme(_) => nvme::MAX_IO,
@@ -686,29 +686,37 @@ impl Vol {
             // Fill every free slot.
             while err.is_none() && next < b1 {
                 let Some(i) = self.slots.iter().position(|s| s.req.is_some()) else { break };
-                let cnt = (b1 - next).min(max);
-                let Some(sector) = volume::at(start, n, next * BLOCK_SECTORS, cnt * BLOCK_SECTORS) else {
+                let cnt = b1.saturating_sub(next).min(max);
+                let Some(sector) = volume::at(start, n, next.saturating_mul(BLOCK_SECTORS), cnt.saturating_mul(BLOCK_SECTORS)) else {
                     err = Some(EINVAL);
                     break;
                 };
-                let base = next * BLOCK;
+                // Bytes `base .. base + span` of the region; at most 128 KiB.
+                let base = next.saturating_mul(BLOCK);
+                let span = cnt.saturating_mul(BLOCK);
                 let submitted = match &mut io {
                     Io::Write(fill) => {
-                        let mut piece = vec![0u8; (cnt * BLOCK) as usize];
+                        let mut piece = vec![0u8; span as usize];
                         if next == b0 {
                             if let Some(h) = &head {
-                                piece[..BLOCK as usize].copy_from_slice(h);
+                                copy(&mut piece, h);
                             }
                         }
-                        if next + cnt == b1 {
+                        if next.saturating_add(cnt) == b1 {
                             if let Some(t) = &tail {
-                                let at = ((cnt - 1) * BLOCK) as usize;
-                                piece[at..].copy_from_slice(t);
+                                let at = span.saturating_sub(BLOCK) as usize;
+                                if let Some(d) = piece.get_mut(at..) {
+                                    copy(d, t);
+                                }
                             }
                         }
                         let lo = off.max(base);
-                        let hi = end.min(base + cnt * BLOCK);
-                        if !fill(lo - off, &mut piece[(lo - base) as usize..(hi - base) as usize]) {
+                        let hi = end.min(base.saturating_add(span));
+                        let Some(dst) = piece.get_mut(lo.saturating_sub(base) as usize..hi.saturating_sub(base) as usize) else {
+                            err = Some(EINVAL);
+                            break;
+                        };
+                        if !fill(lo.saturating_sub(off), dst) {
                             err = Some(EFAULT);
                             break;
                         }
@@ -722,24 +730,25 @@ impl Vol {
                     }
                     break;
                 }
-                inflight += 1;
-                next += cnt;
+                inflight = inflight.saturating_add(1);
+                next = next.saturating_add(cnt);
             }
             if inflight == 0 {
                 break;
             }
             let Some((i, ok, bytes)) = self.rwait() else { return Err(EIO) };
-            inflight -= 1;
+            inflight = inflight.saturating_sub(1);
             let job = self.slots.get_mut(i).and_then(|s| s.job.take());
             if !ok {
                 err.get_or_insert(EIO);
                 continue;
             }
             if let (Io::Read(put), Some(b), Some((rel, cnt))) = (&mut io, bytes, job) {
-                let base = rel * BLOCK;
+                let base = rel.saturating_mul(BLOCK);
                 let lo = off.max(base);
-                let hi = end.min(base + cnt * BLOCK);
-                if err.is_none() && lo < hi && !put(lo - off, &b[(lo - base) as usize..(hi - base) as usize]) {
+                let hi = end.min(base.saturating_add(cnt.saturating_mul(BLOCK)));
+                let src = b.get(lo.saturating_sub(base) as usize..hi.saturating_sub(base) as usize);
+                if err.is_none() && lo < hi && !src.is_some_and(|src| put(lo.saturating_sub(off), src)) {
                     err = Some(EFAULT);
                 }
             }
@@ -748,6 +757,13 @@ impl Vol {
             Some(e) => Err(e),
             None => Ok(len),
         }
+    }
+}
+
+/// Copy as much of `src` as fits at the start of `dst`.
+fn copy(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = *s;
     }
 }
 
