@@ -34,7 +34,6 @@ pub mod heap;
 pub mod slots;
 pub mod tasks;
 pub mod threads;
-pub mod uring;
 pub mod chunks;
 pub mod egress;
 pub mod rng;

@@ -25,6 +25,18 @@ use vstd::prelude::*;
 
 verus! {
 
+pub open spec fn le16(s: Seq<u8>, i: int) -> int {
+    s[i] + s[i + 1] * 0x100
+}
+
+pub open spec fn le32(s: Seq<u8>, i: int) -> int {
+    s[i] + s[i + 1] * 0x100 + s[i + 2] * 0x1_0000 + s[i + 3] * 0x100_0000
+}
+
+pub open spec fn le64(s: Seq<u8>, i: int) -> int {
+    le32(s, i) + le32(s, i + 4) * 0x1_0000_0000
+}
+
 pub const EFAULT: i64 = 14;
 pub const EINVAL: i64 = 22;
 pub const EAFNOSUPPORT: i64 = 97;
@@ -34,7 +46,7 @@ pub fn rd32(b: &[u8], i: usize) -> (r: u32)
     requires
         i + 4 <= b@.len(),
     ensures
-        r as int == crate::uring::le32(b@, i as int),
+        r as int == le32(b@, i as int),
 {
     b[i] as u32 + b[i + 1] as u32 * 0x100 + b[i + 2] as u32 * 0x1_0000 + b[i + 3] as u32 * 0x100_0000
 }
@@ -44,7 +56,7 @@ pub fn rd64(b: &[u8], i: usize) -> (r: u64)
     requires
         i + 8 <= b@.len(),
     ensures
-        r as int == crate::uring::le64(b@, i as int),
+        r as int == le64(b@, i as int),
 {
     let n = b.len();
     assert(i + 8 <= n);
@@ -54,23 +66,23 @@ pub fn rd64(b: &[u8], i: usize) -> (r: u64)
 /// `v` as 4 little-endian bytes.
 pub fn le32_bytes(v: u32) -> (r: [u8; 4])
     ensures
-        crate::uring::le32(r@, 0) == v as int,
+        le32(r@, 0) == v as int,
 {
     let r = [(v % 0x100) as u8, (v / 0x100 % 0x100) as u8, (v / 0x1_0000 % 0x100) as u8, (v / 0x100_0000) as u8];
-    assert(crate::uring::le32(r@, 0) == v as int);
+    assert(le32(r@, 0) == v as int);
     r
 }
 
 /// `v` as 8 little-endian bytes.
 pub fn le64_bytes(v: u64) -> (r: [u8; 8])
     ensures
-        crate::uring::le64(r@, 0) == v as int,
+        le64(r@, 0) == v as int,
 {
     let lo = le32_bytes((v % 0x1_0000_0000) as u32);
     let hi = le32_bytes((v / 0x1_0000_0000) as u32);
     let r = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
-    assert(crate::uring::le32(r@, 0) == crate::uring::le32(lo@, 0));
-    assert(crate::uring::le32(r@, 4) == crate::uring::le32(hi@, 0));
+    assert(le32(r@, 0) == le32(lo@, 0));
+    assert(le32(r@, 4) == le32(hi@, 0));
     r
 }
 
@@ -221,7 +233,7 @@ pub fn write_msghdr_result(pm: &PageMap, msg: u64, namelen: u32, flags: u32) -> 
 /// A `sockaddr_in` for `ip`, `port`: family AF_INET, port big-endian.
 pub fn sockaddr(ip: [u8; 4], port: u16) -> (r: [u8; 16])
     ensures
-        crate::uring::le16(r@, 0) == 2,
+        le16(r@, 0) == 2,
         r@[2] == port / 0x100,
         r@[3] == port % 0x100,
         r@.subrange(4, 8) == ip@,

@@ -64,8 +64,6 @@ pub mod sys;
 pub mod threads;
 #[path = "../../src/udp.rs"]
 pub mod udp;
-#[path = "../../src/uring.rs"]
-pub mod uring;
 #[path = "../../src/virtq.rs"]
 pub mod virtq;
 #[path = "../../src/vmem.rs"]

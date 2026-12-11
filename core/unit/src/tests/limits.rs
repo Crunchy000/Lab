@@ -74,8 +74,7 @@ fn ledger() -> Vec<Line> {
         limit!(udp::MAX_UDP_PAYLOAD, 8184, "the longest UDP payload sent or received (as IP fragments)"),
         limit!(ip::MAX_IP_PAYLOAD, 8192, "the longest IP payload reassembled from fragments"),
         limit!(ip::FRAG_PAYLOAD, 1480, "payload bytes in each fragment the core sends"),
-        limit!(uring::MAX_ENTRIES, 256, "entries in a UDP ring"),
-        limit!(uring::MAX_LEN, 8184, "the longest datagram one ring entry carries"),
+        limit!(netown::MAX_BIG, 8227, "the longest message with a whole UDP datagram an app hands the core to fragment"),
         // ---- the edge proxy's routing decision
         limit!(edge::MAX_PEEK, 16 * KIB + 5, "bytes of a connection looked at before it is routed (one TLS record)"),
         limit!(edge::MAX_NAME, 253, "the longest server name"),
@@ -185,7 +184,7 @@ fn every_layer_of_the_network_fits_the_next() {
     assert_eq!(ip::FRAG_PAYLOAD % 8, 0, "fragment offsets count in 8-byte blocks");
     assert_eq!(ip::BLOCKS * 8, ip::MAX_IP_PAYLOAD, "a block for every 8 bytes that can be reassembled");
     assert_eq!(udp::UDP_HDR + udp::MAX_UDP_PAYLOAD, ip::MAX_IP_PAYLOAD, "the longest datagram is the longest reassembled payload");
-    assert_eq!(uring::MAX_LEN as usize, udp::MAX_UDP_PAYLOAD, "a ring entry carries any datagram the core does");
+    assert_eq!(netown::MAX_BIG, 1 + udp::ETH_HDR + udp::IP_MIN + ip::MAX_IP_PAYLOAD, "an app's whole datagram is at most what the core fragments and reassembles");
     assert_eq!(egress::MAX_FRAME, frame, "an app's frame is one the device takes");
     assert_eq!(net::RX_MIN, net::NET_HDR + net::FRAME_MAX, "a receive buffer holds the device's header and a full frame");
     assert_eq!(policy::EPHEMERAL, netown::EPHEMERAL, "TCP and UDP agree where the ephemeral ports start");

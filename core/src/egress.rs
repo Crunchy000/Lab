@@ -44,7 +44,7 @@ pub open spec fn egress_ok(m: Seq<u8>, our_ip: [u8; 4], our_mac: [u8; 6]) -> boo
         && ip_at(m, 29int, our_ip))
 }
 
-fn mac_eq(m: &[u8], at: usize, mac: [u8; 6]) -> (r: bool)
+pub fn mac_eq(m: &[u8], at: usize, mac: [u8; 6]) -> (r: bool)
     requires
         at + 6 <= m@.len(),
     ensures
@@ -54,7 +54,7 @@ fn mac_eq(m: &[u8], at: usize, mac: [u8; 6]) -> (r: bool)
         == mac[4] && m[at + 5] == mac[5]
 }
 
-fn ip_eq(m: &[u8], at: usize, ip: [u8; 4]) -> (r: bool)
+pub fn ip_eq(m: &[u8], at: usize, ip: [u8; 4]) -> (r: bool)
     requires
         at + 4 <= m@.len(),
     ensures

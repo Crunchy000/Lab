@@ -36,7 +36,7 @@ vm_port="$(./port.sh udp)"     # the host's end of the VM server's port
 http_port="$(./port.sh)"       # and of its HTTP port
 host_port="$(./port.sh udp)"   # the host's own server
 printf 'net=7000,8080 tcp=own mem=128 echo serve 7000 /etc/tls/cert.der /etc/tls/key.der 8080\0' > "$tmp/cmd0"
-printf 'image=0 mem=128 restarts=0 echo call 10.0.2.2:%s /etc/tls/host.der\0' "$host_port" > "$tmp/cmd1"
+printf 'image=0 tcp=own mem=128 restarts=0 echo call 10.0.2.2:%s /etc/tls/host.der\0' "$host_port" > "$tmp/cmd1"
 
 "$host_echo" serve "$host_port" "$tmp/host.cert.der" "$tmp/host.key.der" 2> "$tmp/host-server.log" &
 hpid=$!

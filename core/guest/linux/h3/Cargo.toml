@@ -11,10 +11,11 @@ panic = "abort"
 opt-level = 2
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt", "time", "macros", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "macros", "sync", "net"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
 bytes = "1"
+apptcp = { path = "../apptcp" }

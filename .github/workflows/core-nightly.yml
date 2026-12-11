@@ -156,11 +156,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: POOL=8 guest/pool.sh
 
-      - name: UDP over the core's rings (verified ring arithmetic)
-        if: ${{ !cancelled() }}
-        run: guest/uring.sh
-
-      - name: HTTP/3 (quinn + h3, rustls on ring) at EL0 over the UDP rings
+      - name: HTTP/3 (quinn + h3, rustls on ring) at EL0 over the app's own UDP
         if: ${{ !cancelled() }}
         run: guest/h3.sh
 

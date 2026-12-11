@@ -286,10 +286,12 @@ and cannot pretend to be another container or another host.
 * **Sockets.** Every socket records the container that opened it, out of
   reach of the unverified code. A lookup, change or close on behalf of a
   container finds only that container's own sockets.
-* **UDP delivery and sending.** A UDP socket is bound only to a port its
-  owner holds, and no two sockets share a port. So a datagram is queued only
-  for the container that holds its destination port, and a container sends
-  only from a port it holds.
+* **UDP delivery and sending.** UDP runs inside each app too. A UDP port
+  has one holder, so a datagram is handed only to the container that holds
+  its destination port, and a container's UDP leaves only from a port it
+  holds, with this machine's addresses. A datagram larger than a frame is
+  handed over whole, checked the same way, and the core fragments it, so an
+  app never sends fragments of its own.
 * **Each app's TCP is confined to it.** TCP runs inside each app, outside
   the core. A TCP frame is handed only to the container holding the
   destination port, or, for a port shared by the copies of one lambda task,
@@ -318,11 +320,11 @@ configuration, which is trusted.
 ## 7. No packet or shared ring can push the core out of bounds
 
 **The guarantee.** Whatever bytes arrive from the network, and whatever a
-container writes into a ring it shares with the core, the core never reads
+container hands it to send, the core never reads
 or writes outside the buffer in front of it and never acts on a field it
 did not check.
 
-**What is proven** (`src/udp.rs`, `src/ip.rs`, `src/uring.rs`)
+**What is proven** (`src/udp.rs`, `src/ip.rs`)
 
 * **UDP and IPv4 parsing.** The parser never reads outside the frame. The
   payload it returns lies inside both the frame and the packet's own claimed
@@ -340,11 +342,9 @@ did not check.
 * **Routing decisions use checked bytes.** ARP replies and the choice of
   which container gets a TCP frame are made from bytes proven to be inside a
   whole, valid packet.
-* **Shared UDP rings.** For fast UDP (used by HTTP/3) a container shares a
-  ring with the core and may scribble on it at any time. Every field the
-  core touches lies inside the area the container registered, whatever
-  indices it writes. The core keeps its own copies of the indices it owns.
-  A completion is never written over one the container has not read.
+* **Fragmenting an app's datagram.** Each fragment the core cuts from an
+  app's whole datagram lies inside it, and together they carry exactly its
+  payload once.
 
 **Why it matters.** Parsers of attacker-controlled bytes are the most common
 source of remote memory-safety bugs. Here "malformed input is refused, in
@@ -620,7 +620,7 @@ that.
   granted outside the allow-list, a `..` left in a path, a fragment allowed
   to overwrite another, a signature checked over the header only, an update
   let into another tenant. Verus must reject every one, and does (nightly).
-  The same is done for the panic audit (10 planted panics, on every pull
+  The same is done for the panic audit (9 planted panics, on every pull
   request), the assembly proofs (each instruction deleted in turn) and the
   TLB check (each barrier dropped in turn).
 * **Fuzzing with the invariants switched on.** A coverage-guided fuzzer

@@ -1171,24 +1171,39 @@ pub open spec fn tcp_from(m: Seq<u8>, sport: u16) -> bool {
     &&& sport as int == m[15 + (m[15] & 0x0fu8) as int * 4] as int * 256 + m[16 + (m[15] & 0x0fu8) as int * 4] as int
 }
 
+/// The frame in message `m` (bytes `m[1..]`) is an unfragmented IPv4 UDP
+/// datagram with source port `sport`.
+pub open spec fn udp_from(m: Seq<u8>, sport: u16) -> bool {
+    &&& m.len() >= 35
+    &&& m[13] == 0x08u8 && m[14] == 0x00u8
+    &&& (m[15] >> 4u8) == 4u8
+    &&& (m[15] & 0x0fu8) >= 5u8
+    &&& (m[21] & 0x3fu8) == 0u8 && m[22] == 0u8
+    &&& m[24] == 17u8
+    &&& 15 + (m[15] & 0x0fu8) as int * 4 + 8 <= m.len()
+    &&& sport as int == m[15 + (m[15] & 0x0fu8) as int * 4] as int * 256 + m[16 + (m[15] & 0x0fu8) as int * 4] as int
+}
+
 /// The frame in message `m` is ARP.
 pub open spec fn is_arp(m: Seq<u8>) -> bool {
     m.len() >= 15 && m[13] == 0x08u8 && m[14] == 0x06u8
 }
 
 /// What a frame an app put out is, before anyone looks at the port table:
-/// refused, our ARP, or an unfragmented IPv4 TCP segment from a source
-/// port (`app_frame_kind` reads the rest).
+/// refused, our ARP, or an unfragmented IPv4 TCP segment or UDP datagram
+/// from a source port (`app_frame_kind` reads the rest).
 pub enum Egress {
     Refuse,
     Arp,
     Tcp(u16),
+    Udp(u16),
 }
 
 pub fn frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
     ensures
         r is Arp ==> crate::egress::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
         r matches Egress::Tcp(sport) ==> crate::egress::egress_ok(m@, our_ip, our_mac) && tcp_from(m@, sport),
+        r matches Egress::Udp(sport) ==> crate::egress::egress_ok(m@, our_ip, our_mac) && udp_from(m@, sport),
 {
     if !frame_ok(m, our_ip, our_mac) {
         return Egress::Refuse;
@@ -1197,16 +1212,70 @@ pub fn frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: Egress)
         return Egress::Arp;
     }
     if m.len() < 35 || !(m[13] == 0x08 && m[14] == 0x00) || (m[15] >> 4u8) != 4 || (m[15] & 0x0f) < 5
-        || (m[21] & 0x3f) != 0 || m[22] != 0 || m[24] != 6 {
+        || (m[21] & 0x3f) != 0 || m[22] != 0 {
         return Egress::Refuse;
     }
     let off: usize = 15 + (m[15] & 0x0f) as usize * 4;
-    if off + 20 > m.len() {
-        return Egress::Refuse;
+    if m[24] == 6 {
+        if off + 20 > m.len() {
+            return Egress::Refuse;
+        }
+        let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
+        assert(tcp_from(m@, sport));
+        Egress::Tcp(sport)
+    } else if m[24] == 17 {
+        if off + 8 > m.len() {
+            return Egress::Refuse;
+        }
+        let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
+        assert(udp_from(m@, sport));
+        Egress::Udp(sport)
+    } else {
+        Egress::Refuse
     }
-    let sport: u16 = (m[off] as u16) * 256 + m[off + 1] as u16;
-    assert(tcp_from(m@, sport));
-    Egress::Tcp(sport)
+}
+
+/// The largest message (kind byte, Ethernet and IPv4 headers, IP payload)
+/// with a whole UDP datagram an app may hand the core to send as IP
+/// fragments: an IP payload of at most `ip::MAX_IP_PAYLOAD` bytes.
+pub const MAX_BIG: usize = 1 + 14 + 20 + 8192;
+
+/// Message `m` carries one whole, unfragmented IPv4 UDP datagram of ours,
+/// too large for one frame, from source port `sport` to `dst`: kind 1, our
+/// MAC, our address, a 20-byte IP header whose total length is the rest of
+/// the message. The core sends its IP payload (`m[35..]`) as fragments it
+/// builds itself, from our MAC and address.
+pub open spec fn big_udp(m: Seq<u8>, our_ip: [u8; 4], our_mac: [u8; 6], sport: u16, dst: [u8; 4]) -> bool {
+    &&& 1515 < m.len() <= MAX_BIG
+    &&& m[0] == 1u8
+    &&& crate::egress::mac_at(m, 7int, our_mac)
+    &&& m[13] == 0x08u8 && m[14] == 0x00u8
+    &&& m[15] == 0x45u8
+    &&& (m[21] & 0x3fu8) == 0u8 && m[22] == 0u8
+    &&& m[24] == 17u8
+    &&& crate::egress::ip_at(m, 27int, our_ip)
+    &&& crate::egress::ip_at(m, 31int, dst)
+    &&& m[17] as int * 256 + m[18] as int == m.len() - 15
+    &&& sport as int == m[35] as int * 256 + m[36] as int
+}
+
+/// A message longer than one frame: a whole UDP datagram of ours for the
+/// core to fragment (`big_udp`), or refused.
+fn big_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgress)
+    requires
+        m@.len() > 1515,
+    ensures
+        r is Refuse || r is UdpBig,
+        r matches AppEgress::UdpBig { sport, dst } ==> big_udp(m@, our_ip, our_mac, sport, dst),
+{
+    if m.len() > MAX_BIG || m[0] != 1 || !crate::egress::mac_eq(m, 7, our_mac) || m[13] != 0x08 || m[14] != 0x00
+        || m[15] != 0x45 || (m[21] & 0x3f) != 0 || m[22] != 0 || m[24] != 17 || !crate::egress::ip_eq(m, 27, our_ip)
+        || (m[17] as usize) * 256 + m[18] as usize != m.len() - 15 {
+        return AppEgress::Refuse;
+    }
+    let sport: u16 = (m[35] as u16) * 256 + m[36] as u16;
+    let dst: [u8; 4] = [m[31], m[32], m[33], m[34]];
+    AppEgress::UdpBig { sport, dst }
 }
 
 /// The frame in message `m` (bytes `m[1..]`, an IPv4 TCP segment as
@@ -1223,16 +1292,21 @@ pub open spec fn opens(m: Seq<u8>) -> bool {
     (m[28 + (m[15] & 0x0fu8) as int * 4] & 0x12u8) == 0x02u8
 }
 
-/// What a frame from an app that runs its own TCP (`tcp=own`) is: refused,
-/// our own ARP, or an IPv4 TCP segment from `sport` to `dst`:`dport` that
-/// opens a connection or not. The glue allows a segment only from a port
-/// the app holds, and one that opens a connection only to a destination its
-/// `out=` list names (`policy::dest_allowed`): an app cannot reach a host
-/// the operator did not let it connect to.
+/// What a frame from an app that runs its own TCP and UDP (`tcp=own`) is:
+/// refused, our own ARP, an IPv4 TCP segment from `sport` to `dst`:`dport`
+/// that opens a connection or not, an unfragmented UDP datagram from
+/// `sport`, or a whole UDP datagram from `sport` too large for one frame,
+/// which the core sends as fragments. The glue allows a segment or datagram
+/// only from a port the app holds (TCP: alone, through a block, or its
+/// group; UDP: its own claim), and a segment that opens a connection only
+/// to a destination its `out=` list names (`policy::dest_allowed`): an app
+/// cannot reach a host the operator did not let it connect to.
 pub enum AppEgress {
     Refuse,
     Arp,
     Tcp { sport: u16, dst: [u8; 4], dport: u16, opens: bool },
+    Udp { sport: u16 },
+    UdpBig { sport: u16, dst: [u8; 4] },
 }
 
 pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgress)
@@ -1240,10 +1314,16 @@ pub fn app_frame_kind(m: &[u8], our_ip: [u8; 4], our_mac: [u8; 6]) -> (r: AppEgr
         r is Arp ==> crate::egress::egress_ok(m@, our_ip, our_mac) && is_arp(m@),
         r matches AppEgress::Tcp { sport, dst, dport, opens: o } ==> crate::egress::egress_ok(m@, our_ip, our_mac)
             && tcp_from(m@, sport) && tcp_to(m@, dst, dport) && o == opens(m@),
+        r matches AppEgress::Udp { sport } ==> crate::egress::egress_ok(m@, our_ip, our_mac) && udp_from(m@, sport),
+        r matches AppEgress::UdpBig { sport, dst } ==> big_udp(m@, our_ip, our_mac, sport, dst),
 {
+    if m.len() > 1515 {
+        return big_kind(m, our_ip, our_mac);
+    }
     match frame_kind(m, our_ip, our_mac) {
         Egress::Refuse => AppEgress::Refuse,
         Egress::Arp => AppEgress::Arp,
+        Egress::Udp(sport) => AppEgress::Udp { sport },
         Egress::Tcp(sport) => {
             let ihl: usize = (m[15] & 0x0f) as usize * 4;
             let off: usize = 15 + ihl;

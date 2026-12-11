@@ -6,7 +6,9 @@
 //! datagram is delivered only to a socket of the process holding its port;
 //! a TCP frame goes only to the holder of its port, or to a member of the
 //! port group holding it, and a group has the processes of one tenant only;
-//! an app sends only its own ARP or TCP from a port it or its group holds;
+//! an app sends only its own ARP, TCP from a port it or its group holds,
+//! or UDP from a UDP port it holds (a whole datagram larger than a frame
+//! only as exactly one IPv4 packet of ours, for the core to fragment);
 //! the raw device calls work only on a machine with one process.
 //!
 //! Added here: the same against plain models and real frames, including the
@@ -661,15 +663,118 @@ fn two_containers() -> (PortTable, Groups) {
     (ports, g)
 }
 
+/// Process 0 holds UDP port 5353 for its own UDP.
+fn udp_ports() -> UdpTable<()> {
+    let mut u = UdpTable::new(4);
+    let h = u.open(0, ()).unwrap();
+    assert!(matches!(u.bind(h, 0, 5353, false, &[]), Grant::Granted));
+    u
+}
+
 /// The core's check on a frame an app sends (`netstack::own_may_send`, for
-/// a segment that opens nothing): its own ARP, or TCP from a port it or its
-/// group holds.
+/// a segment that opens nothing): its own ARP, TCP from a port it or its
+/// group holds, or UDP from a UDP port it holds (`udp_ports`).
 fn may_send(m: &[u8], ports: &PortTable, g: &Groups, who: u8) -> bool {
     match app_frame_kind(m, OUR_IP, OUR_MAC) {
         AppEgress::Arp => true,
         AppEgress::Tcp { sport, .. } => ports.owner_of(sport).is_some_and(|o| may_use_port(g, o, who)),
+        AppEgress::Udp { sport } | AppEgress::UdpBig { sport, .. } => udp_ports().owner_of(sport) == Some(who),
         AppEgress::Refuse => false,
     }
+}
+
+/// A whole UDP datagram of `n` payload bytes from `sport`, as an app hands
+/// it to the core: one IPv4 packet with a 20-byte header (larger than a
+/// frame when `n` > 1472).
+fn datagram(sport: u16, n: usize) -> Vec<u8> {
+    let mut m = vec![1u8];
+    m.extend_from_slice(&[0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+    m.extend_from_slice(&OUR_MAC);
+    m.extend_from_slice(&[0x08, 0x00]);
+    let total = (20 + 8 + n) as u16;
+    let mut ip = vec![0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&total.to_be_bytes());
+    ip[6] = 0x40; // don't fragment
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&OUR_IP);
+    ip[16..20].copy_from_slice(&[10, 0, 2, 2]);
+    m.extend_from_slice(&ip);
+    m.extend_from_slice(&sport.to_be_bytes());
+    m.extend_from_slice(&53u16.to_be_bytes());
+    m.extend_from_slice(&((8 + n) as u16).to_be_bytes());
+    m.extend_from_slice(&[0, 0]);
+    m.extend((0..n).map(|i| i as u8));
+    m
+}
+
+#[test]
+fn an_app_sends_udp_only_from_a_udp_port_it_holds() {
+    let (ports, g) = two_containers();
+    for n in [0usize, 1, 512, 1472] {
+        assert!(may_send(&datagram(5353, n), &ports, &g, 0), "{n} bytes");
+        assert!(!may_send(&datagram(5353, n), &ports, &g, 1), "{n} bytes from another process's UDP port");
+    }
+    assert!(!may_send(&datagram(80, 100), &ports, &g, 0), "from its TCP port");
+    assert!(!may_send(&datagram(5354, 100), &ports, &g, 0), "from a port nobody holds");
+    // Read past IP options, as TCP is.
+    let m = Segment { proto: 17, ..Segment::tcp(5353) }.message();
+    assert!(may_send(&m, &ports, &g, 0));
+    let mut forged = Segment { ihl: 6, proto: 17, ..Segment::tcp(5354) }.message();
+    forged[35..37].copy_from_slice(&5353u16.to_be_bytes());
+    assert!(!may_send(&forged, &ports, &g, 0), "its port where a header without options would have it");
+    // A fragment: the port is in the first piece only.
+    for frag in [0x2000u16, 0x0001, 0x2001] {
+        assert!(!may_send(&Segment { frag, proto: 17, ..Segment::tcp(5353) }.message(), &ports, &g, 0), "flags and offset {frag:#06x}");
+    }
+    // Cut before the end of the UDP header.
+    let m = datagram(5353, 0);
+    for len in 0..m.len() {
+        assert!(!may_send(&m[..len], &ports, &g, 0), "cut to {len} bytes");
+    }
+}
+
+/// A datagram larger than a frame goes to the core whole, and only as one
+/// IPv4 packet of ours exactly as long as its header says: the core sends
+/// it as fragments it builds itself.
+#[test]
+fn a_whole_datagram_larger_than_a_frame_is_one_packet_of_ours() {
+    let (ports, g) = two_containers();
+    for n in [1473usize, 3000, 8184] {
+        let m = datagram(5353, n);
+        match app_frame_kind(&m, OUR_IP, OUR_MAC) {
+            AppEgress::UdpBig { sport, dst } => assert_eq!((sport, dst), (5353, [10, 0, 2, 2]), "{n} bytes"),
+            _ => panic!("{n} bytes: not read as a whole datagram"),
+        }
+        assert!(may_send(&m, &ports, &g, 0), "{n} bytes");
+        assert!(!may_send(&m, &ports, &g, 1), "{n} bytes from another process's port");
+    }
+    assert_eq!(datagram(5353, 8184).len(), MAX_BIG);
+    let refused = |m: &[u8], why: &str| assert!(matches!(app_frame_kind(m, OUR_IP, OUR_MAC), AppEgress::Refuse), "{why}");
+    let mut big = datagram(5353, 8185);
+    big[17..19].copy_from_slice(&(8185u16 + 28).to_be_bytes());
+    refused(&big, "an IP payload larger than the core fragments");
+    let base = datagram(5353, 3000);
+    let with = |at: usize, v: u8| {
+        let mut m = base.clone();
+        m[at] = v;
+        m
+    };
+    refused(&with(0, 2), "not a frame message");
+    refused(&with(12, base[12] ^ 1), "another source MAC");
+    refused(&with(13, 0x86), "not IPv4");
+    refused(&with(15, 0x46), "IP options");
+    refused(&with(15, 0x65), "IPv6 in an IPv4 frame");
+    refused(&with(21, 0x20), "already a fragment");
+    refused(&with(22, 0x01), "a fragment offset");
+    refused(&with(24, 6), "TCP");
+    refused(&with(30, 16), "another source address");
+    refused(&with(18, base[18].wrapping_add(1)), "a total length past its end");
+    refused(&with(18, base[18].wrapping_sub(1)), "a total length short of its end");
+    let mut tail = base.clone();
+    tail.push(0);
+    refused(&tail, "a byte after the packet");
 }
 
 #[test]
@@ -718,8 +823,8 @@ fn an_app_sends_only_whole_tcp_segments() {
     for frag in [0x2000u16, 0x0001, 0x00ff, 0x1fff, 0x2001, 0x6000] {
         assert!(!may_send(&Segment { frag, ..Segment::tcp(80) }.message(), &ports, &g, 0), "flags and offset {frag:#06x}");
     }
-    // Anything that is not TCP has no port to check.
-    for proto in [1u8, 17, 47, 50, 0, 255] {
+    // Anything that is not TCP or UDP has no port to check.
+    for proto in [1u8, 47, 50, 0, 255] {
         assert!(!may_send(&Segment { proto, ..Segment::tcp(80) }.message(), &ports, &g, 0), "protocol {proto}");
     }
     assert!(!may_send(&Segment { ethertype: 0x86dd, ..Segment::tcp(80) }.message(), &ports, &g, 0), "IPv6");
@@ -785,5 +890,7 @@ fn an_apps_frame_is_read_for_its_ports_destination_and_whether_it_opens() {
     let frag = Segment { frag: 0x2000, ..Segment::tcp(32800) }.message();
     assert!(matches!(app_frame_kind(&frag, OUR_IP, OUR_MAC), AppEgress::Refuse), "a fragment");
     let udp = Segment { proto: 17, ..Segment::tcp(32800) }.message();
-    assert!(matches!(app_frame_kind(&udp, OUR_IP, OUR_MAC), AppEgress::Refuse), "not TCP");
+    assert!(matches!(app_frame_kind(&udp, OUR_IP, OUR_MAC), AppEgress::Udp { sport: 32800 }), "UDP, for its port");
+    let gre = Segment { proto: 47, ..Segment::tcp(32800) }.message();
+    assert!(matches!(app_frame_kind(&gre, OUR_IP, OUR_MAC), AppEgress::Refuse), "neither TCP nor UDP");
 }

@@ -102,8 +102,6 @@ pub mod threads;
 #[path = "../../src/udp.rs"]
 pub mod udp;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
-#[path = "../../src/uring.rs"]
-pub mod uring;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/virtq.rs"]
 pub mod virtq;

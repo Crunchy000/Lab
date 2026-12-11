@@ -176,10 +176,8 @@ way; emulated AES and the emulated network bound these, not the design.
 
 ## Limits
 
-* One datagram per system call. The core's UDP rings (`../udp/src/ring.rs`,
-  used by `../h3`) take a batch per call and doubled the echo rate there;
-  a ring socket for quinn is the next step for throughput on the core.
-* IPv4 on the core (the core's UDP is IPv4 only).
+* One datagram per call into `apptcp` (in the app, no system call each).
+* IPv4 on the core (`apptcp`'s UDP is IPv4 only).
 * A server-side deadline covers the handler up to its response; a streaming
   response is not cut off at the deadline by the server (the client's
   deadline still ends the call on its side).

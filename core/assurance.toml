@@ -190,7 +190,7 @@ id = "netown"
 layer = "core"
 name = "Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device"
 status = "proven"
-evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), Groups, tcp_target, may_use_port, app_frame_kind, device_call_allowed"
+evidence = "src/netown.rs: Owned, UdpTable (bind, target, port_of), Groups, tcp_target, may_use_port, app_frame_kind (TCP, UDP, whole datagrams to fragment), device_call_allowed"
 files = ["src/netown.rs", "guest/netstack.rs"]
 relies = ["glue"]
 
@@ -210,15 +210,6 @@ name = "Task table: a task reaches only its own state; ended ids name nothing"
 status = "proven"
 evidence = "src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead"
 files = ["src/tasks.rs"]
-
-[[component]]
-id = "uring"
-layer = "core"
-name = "UDP rings: bounds, untrusted indices, entries"
-status = "proven"
-evidence = "src/uring.rs: next_sqe, post, parse_sqe"
-files = ["src/uring.rs"]
-relies = ["glue"]
 
 [[component]]
 id = "threads"
@@ -290,7 +281,7 @@ name = "No panic after boot: every panic site proven unreachable, library-intern
 status = "binary"
 evidence = "tools/panic_audit.py and tests/panic_mutants.py (PR CI); preconditions in ASSURANCE.md"
 files = ["tools/panic_audit.py", "tests/panic_mutants.py", "guest/Cargo.toml"]
-relies = ["vmem", "abi", "virtio", "udp", "ip", "uring", "netown", "files", "glue", "threadglue", "arenas"]
+relies = ["vmem", "abi", "virtio", "udp", "ip", "netown", "files", "glue", "threadglue", "arenas"]
 
 [[component]]
 id = "shootdown"

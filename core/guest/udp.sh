@@ -14,8 +14,8 @@ cargo build --release --features isolation -q
 elf=linux/udp/target/aarch64-unknown-linux-musl/release/udp
 tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=9000,9001 udp 9000\0' > "$tmp/cmd0"
-printf 'net=9000,9001 udp 9001\0' > "$tmp/cmd1"
+printf 'net=9000,9001 tcp=own udp 9000\0' > "$tmp/cmd0"
+printf 'net=9000,9001 tcp=own udp 9001\0' > "$tmp/cmd1"
 port="${UDP_PORT:-$(./port.sh udp)}"
 portb="${UDP_PORT_B:-$(./port.sh udp)}"
 log="$tmp/serial.log"

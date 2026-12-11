@@ -1,6 +1,6 @@
-//! The TCP stack inside the app: smoltcp on the frames the core hands this
-//! process for its ports, and the socket table behind the libc calls
-//! (`api.rs`).
+//! The TCP and UDP stack inside the app: smoltcp on the frames the core
+//! hands this process for its ports, and the socket table behind the libc
+//! calls (`api.rs`).
 //!
 //! One `Stack` per process, behind one lock. A call that has to wait (a
 //! blocking read, an epoll wait with nothing ready) lets the lock go and
@@ -16,6 +16,7 @@ use std::time::Instant as StdInstant;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp::{self, State};
+use smoltcp::socket::udp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
@@ -48,6 +49,18 @@ pub fn tx_buf() -> usize {
     env_usize("APPTCP_TX", 32 * 1024).clamp(2048, 4 << 20)
 }
 pub const MAX_BACKLOG: usize = 1024;
+
+/// The largest UDP payload: what the core reassembles and fragments (8 KiB
+/// of IP payload, less the UDP header).
+pub const MAX_DGRAM: usize = 8184;
+
+/// A UDP socket's buffers: datagrams and bytes each way.
+pub fn udp_rx() -> usize {
+    env_usize("APPTCP_UDP_RX", 256 * 1024).clamp(16 * 1024, 16 << 20)
+}
+pub fn udp_tx() -> usize {
+    env_usize("APPTCP_UDP_TX", 128 * 1024).clamp(16 * 1024, 16 << 20)
+}
 
 fn env_usize(name: &str, dflt: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(dflt)
@@ -127,6 +140,15 @@ pub enum Sock {
     /// or holding a connection not accepted yet.
     Listener { port: u16, backlog: usize, pool: Vec<SocketHandle> },
     Stream(Stream),
+    /// A UDP socket: its smoltcp socket once it has a port (held in the
+    /// core), and the peer `connect` set, if any.
+    Dgram(Dgram),
+}
+
+pub struct Dgram {
+    pub h: Option<SocketHandle>,
+    pub port: u16,
+    pub peer: Option<([u8; 4], u16)>,
 }
 
 pub struct Stream {
@@ -327,6 +349,67 @@ impl Stack {
 
     pub fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut::<tcp::Socket>(h)
+    }
+
+    pub fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut::<udp::Socket>(h)
+    }
+
+    /// Give UDP socket `id` a port: `port`, or an ephemeral one (0), held
+    /// in the core (`net=` applies to a port by number). The port.
+    pub fn dgram_bind(&mut self, id: u32, port: u16) -> Result<u16, i32> {
+        match self.objs.get(&id).map(|o| &o.sock) {
+            Some(Sock::Dgram(d)) if d.h.is_none() => {}
+            Some(Sock::Dgram(_)) => return Err(libc::EINVAL),
+            _ => return Err(libc::EBADF),
+        }
+        let r = sys::claim_udp(port);
+        if r < 0 {
+            return Err(-r as i32);
+        }
+        let port = r as u16;
+        let (rx, tx) = (udp_rx(), udp_tx());
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; (rx / 512).max(16)], vec![0; rx]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; (tx / 512).max(16)], vec![0; tx]),
+        );
+        if s.bind(port).is_err() {
+            sys::release_udp(port);
+            return Err(libc::EINVAL);
+        }
+        let h = self.sockets.add(s);
+        if let Some(Obj { sock: Sock::Dgram(d), .. }) = self.objs.get_mut(&id) {
+            d.h = Some(h);
+            d.port = port;
+        }
+        Ok(port)
+    }
+
+    /// UDP socket `id`'s smoltcp socket, giving it an ephemeral port first
+    /// if it has none (a send, or a `connect`, on an unbound socket).
+    pub fn dgram_sock(&mut self, id: u32) -> Result<SocketHandle, i32> {
+        match self.objs.get(&id).map(|o| &o.sock) {
+            Some(Sock::Dgram(Dgram { h: Some(h), .. })) => return Ok(*h),
+            Some(Sock::Dgram(_)) => {}
+            _ => return Err(libc::EBADF),
+        }
+        self.dgram_bind(id, 0)?;
+        match self.objs.get(&id).map(|o| &o.sock) {
+            Some(Sock::Dgram(Dgram { h: Some(h), .. })) => Ok(*h),
+            _ => Err(libc::EBADF),
+        }
+    }
+
+    /// The bytes waiting in UDP socket `id` (at least 1 while a datagram
+    /// waits, an empty one included).
+    pub fn dgram_queued(&self, d: &Dgram) -> usize {
+        match d.h {
+            Some(h) => {
+                let u = self.sockets.get::<udp::Socket>(h);
+                u.recv_queue().max(u.can_recv() as usize)
+            }
+            None => 0,
+        }
     }
 
     pub fn add_obj(&mut self, fd: i32, sock: Sock, nonblock: bool) {
@@ -533,6 +616,15 @@ impl Stack {
                 self.listen.remove(&port);
                 sys::release(port);
             }
+            Sock::Dgram(d) => {
+                if let Some(h) = d.h {
+                    // What it queued to send goes first.
+                    self.drive(false);
+                    self.sockets.remove(h);
+                    sys::release_udp(d.port);
+                }
+                return;
+            }
             Sock::Stream(s) => {
                 if s.failed.is_some() || matches!(self.tcp(s.h).state(), State::Closed | State::TimeWait) {
                     self.tcp(s.h).abort();
@@ -633,6 +725,22 @@ impl Stack {
             Sock::Unbound { .. } => {
                 m |= EPOLLOUT | EPOLLHUP;
             }
+            Sock::Dgram(d) => {
+                let rq = self.dgram_queued(d);
+                let can_out = d.h.is_none_or(|h| self.sockets.get::<udp::Socket>(h).can_send());
+                if rq > 0 && (!et || rq > it.seen_rq) {
+                    m |= EPOLLIN;
+                }
+                if can_out && (!et || it.out_armed) {
+                    m |= EPOLLOUT;
+                }
+                if et {
+                    it.seen_rq = rq;
+                    if m & EPOLLOUT != 0 {
+                        it.out_armed = false;
+                    }
+                }
+            }
         }
         let m = m & (it.events | EPOLLHUP | EPOLLERR);
         if m != 0 && it.events & EPOLLONESHOT != 0 {
@@ -648,6 +756,7 @@ impl Stack {
         let Some(id) = self.obj_id(fd) else { return };
         let (rq, acc) = match self.objs.get(&id).map(|o| &o.sock) {
             Some(Sock::Stream(s)) => (self.sockets.get::<tcp::Socket>(s.h).recv_queue(), 0),
+            Some(Sock::Dgram(d)) => (self.dgram_queued(d), 0),
             Some(Sock::Listener { .. }) => (0, self.ready_count(id)),
             _ => (0, 0),
         };

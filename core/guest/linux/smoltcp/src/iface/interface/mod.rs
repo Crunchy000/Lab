@@ -1390,11 +1390,24 @@ impl InterfaceInner {
                         Ok(())
                     }
 
+                    // Lab patch: the device fragments it. The isolation core
+                    // takes a whole UDP datagram larger than a frame from
+                    // the app and sends it as IP fragments itself (verified
+                    // `netown::app_frame_kind`, `ip::frag_at`), so it goes
+                    // out unfragmented here. Only UDP is ever this large:
+                    // TCP sizes its segments to the MTU.
                     #[cfg(not(feature = "proto-ipv4-fragmentation"))]
                     {
-                        net_debug!(
-                            "Enable the `proto-ipv4-fragmentation` feature for fragmentation support."
-                        );
+                        tx_token.set_meta(meta);
+                        tx_token.consume(total_len, |mut tx_buffer| {
+                            #[cfg(feature = "medium-ethernet")]
+                            if matches!(self.caps.medium, Medium::Ethernet) {
+                                emit_ethernet(&ip_repr, tx_buffer);
+                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                            }
+
+                            emit_ip(&ip_repr, tx_buffer);
+                        });
                         Ok(())
                     }
                 } else {

@@ -34,6 +34,14 @@ Every change is marked `Lab patch` in the source.
   `iter_mut`, and a segment processed for it. A socket waiting for a
   neighbor is never skipped.
 
+- **UDP datagrams larger than a frame** (`iface/interface/mod.rs`). Built
+  without `proto-ipv4-fragmentation`, smoltcp drops an IPv4 packet larger
+  than the MTU. Here it is emitted whole instead, as one oversized frame:
+  the core checks it (`netown::app_frame_kind`: one whole UDP datagram of
+  ours, from a port the app holds, at most 8184 bytes of payload) and cuts
+  it into fragments itself. So the app keeps no fragmentation state and
+  never sends a fragment of its own.
+
 One case behaves differently. If two sockets would both accept a segment,
 for example a SYN that matches both a TIME_WAIT socket and a listener, the
 remembered one takes it instead of the first in slot order.

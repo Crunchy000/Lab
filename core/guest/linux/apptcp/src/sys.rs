@@ -74,6 +74,16 @@ pub fn release(port: u16) {
     sc(RELEASE, port as c_long, 0, 0, 0, 0, 0);
 }
 
+/// Hold UDP port `port` (0: an ephemeral one the core picks): the port, or
+/// the negated errno.
+pub fn claim_udp(port: u16) -> c_long {
+    sc(CLAIM, port as c_long, libc::IPPROTO_UDP as c_long, 0, 0, 0, 0)
+}
+
+pub fn release_udp(port: u16) {
+    sc(RELEASE, port as c_long, libc::IPPROTO_UDP as c_long, 0, 0, 0, 0);
+}
+
 pub fn block() -> c_long {
     sc(BLOCK, 0, 0, 0, 0, 0, 0)
 }

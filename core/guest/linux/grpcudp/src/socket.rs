@@ -1,6 +1,6 @@
 //! quinn's UDP socket: one datagram per `sendto`/`recvfrom`, no control
-//! messages, no segmentation offload. That is all the core's UDP offers,
-//! and it works the same on Linux, so a program behaves alike on both.
+//! messages, no segmentation offload. That is all the app's own UDP
+//! (`apptcp`) offers, and it works the same on Linux, so a program behaves alike on both.
 //!
 //! [`Lossy`] wraps a socket and drops some of what it sends: the tests use
 //! it to show that calls still complete over a network that loses packets.

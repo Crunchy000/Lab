@@ -53,8 +53,7 @@ only read the other side's half:
 | `src/mmu.rs` | ~400 | **Verified** aarch64 page tables: the app can reach only its own memory, for every one of the 2^32 addresses |
 | `src/slots.rs` | ~190 | **Verified** capped slot table behind the descriptor table: never over its cap, never overwrites a live entry |
 | `src/threads.rs` | ~900 | **Verified** thread table, each task pinned to one core (two threads of a task never on cores at once): one thread per core, each under its own task's page tables (a core switches tables only when empty); futex wakes stay inside a task; a killed task's threads never run again and its memory is reused only once none is left |
-| `src/uring.rs` | ~420 | **Verified** UDP ring arithmetic: every ring access inside the registered area, the app's indices never trusted, no unread completion overwritten, entries decoded exactly |
-| `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, a container sends UDP only from ports it holds, a TCP frame reaches only its port's holder or a member of the one-tenant group that holds it, an app sends TCP only from its own ports or its group's, the raw device only on a single-process machine |
+| `src/netown.rs` | ~1200 | **Verified** network ownership: a socket answers only to its process, a datagram reaches only the socket of its port's holder, an app sends UDP only from UDP ports it holds and larger datagrams only as one whole packet of its own for the core to fragment, a TCP frame reaches only its port's holder or a member of the one-tenant group that holds it, an app sends TCP only from its own ports or its group's, the raw device only on a single-process machine |
 | `src/files.rs` | ~700 | **Verified** overlay storage: the disk limits (bytes, file size, entries) always hold, reads and writes stay inside the file |
 | `src/bundle.rs` | ~260 | **Verified** signed task bundles: admitted exactly when signed by the pinned release key over every signed byte and inside the core's limits; never reads outside the bytes |
 | `src/lms.rs`, `src/sha256.rs` | ~450, ~240 | **Verified total** post-quantum signature check, HSS/LMS (RFC 8554) over SHA-256: no out-of-bounds read, overflow, panic or unbounded loop for any key or signature; correctness tested against the RFC's vectors |
@@ -234,14 +233,8 @@ Verus to reject each one with a verification error:
 | threads | kill leaves a waiting thread to run later, or forgets one still on a core |
 | threads | `quiet` ignores dying threads (memory wiped while one still runs) |
 | threads | exit frees, or park and wait accept, a thread on another core |
-| rings | a submission or completion count above the ring size trusted |
-| rings | submission index not reduced to a slot; completions written into the submission ring |
-| rings | a completion posted with no room, or `cq_tail` not advanced (an unread completion overwritten) |
-| rings | ring size not a power of two, or an area wrapping past the top of memory, accepted |
-| rings | an unknown operation, or a length above the largest UDP payload, accepted |
-| rings | the core skips a submission |
 | network | raw device calls allowed with several processes; a handle, bind, close or send working on another process's socket; a datagram delivered by port alone, or to the owner's socket on another port; a dead process keeping its UDP ports; UDP bind ignoring the allow-list |
-| network | a TCP frame routed by port number, not holder; a group's port routed to another group, or a block's to a group number; a port group taking in another tenant's process; a process using another's port or any group's; an app sending UDP or fragments, or its source port read without the IP header length |
+| network | a TCP frame routed by port number, not holder; a group's port routed to another group, or a block's to a group number; a port group taking in another tenant's process; a process using another's port or any group's; an app sending fragments, UDP from a port it does not hold, or a large datagram that is not exactly one packet of its own; a source port read without the IP header length |
 | disk | a file growing past the per-file limit, a write or truncate past the total, a write not charged, a deleted file's bytes not given back, an entry past the limit, a read one byte too long, a write at the wrong offset, a base file over the size limit copied in |
 | tenants | LOAD allowed into another tenant's process, from a process that is not a control task, into a control task, or into a process whose image slot another process shares; slot sharing checked only below the target; the gate's spec without the tenant |
 | ELF | a segment's file range, start or end not checked; a write+execute segment accepted; the entry point outside the window; no cap on segments; a program header read past the image |
@@ -637,7 +630,7 @@ triggered, approximated per descriptor), `eventfd2`, `dup`/`F_DUPFD`,
   the server comes back.
 * **Not verified.** This layer (and smoltcp) is unverified; the proofs cover
   the page tables and the pointer checks it relies on. Only TCP over IPv4 so
-  far; UDP and IPv6 come next. One process: a blocking call runs the stack in
+  far; IPv6 comes next. One process: a blocking call runs the stack in
   the core until it can return.
 
 ## Trust boundary and assumptions
@@ -1043,72 +1036,69 @@ backends on the host, `guest/edgetest`): two backends with different ECH keys
 under one public name, a plain backend, a dead pool member, a stopped and
 restarted backend, a member not on `out=`, 24 connections at once.
 
-## UDP in the core (`src/udp.rs`, `guest/udp.sh`)
+## UDP in the app (`guest/linux/apptcp`, `src/udp.rs`, `guest/udp.sh`)
 
-The core's network role is shrinking to what it can afford to verify. UDP/IP is
-the first piece: `parse` takes a frame straight off the device and either
+The core contains no UDP sockets either. An app started with `tcp=own` gets
+UDP from the same `apptcp` library as its TCP: smoltcp's UDP sockets in its
+own process, behind the ordinary libc calls (`socket(SOCK_DGRAM)`, `bind`,
+`connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `read`, `write`,
+`poll`, `epoll`, `FIONREAD`, `MSG_TRUNC`). `guest/linux/udp` is a plain
+`std::net::UdpSocket` echo server. A program that does not link `apptcp`
+gets `EAFNOSUPPORT` from `socket`.
+
+What the core keeps is small and verified. Each UDP port an app binds is
+claimed through the verified `UdpTable` (`src/netown.rs`, own-call `0x1002`
+with protocol 17; its `net=` allow-list applies, an ephemeral port from
+49152 up is always granted, at most 4 ports a process and `tenant_udp=` a
+tenant). `udp::parse` takes a frame straight off the device and either
 refuses it or returns a datagram whose payload is provably inside the frame
 (and inside the packet's own claimed length), with a valid IPv4 header
-checksum, addressed to us. `build` makes frames with proven lengths, ports and
-payload. A datagram is delivered only to the process that owns its destination
-port (the same verified `PortTable` as TCP, with its own UDP port space), into
-a queue with a byte cap and a length cap, so a flood cannot exhaust the core.
+checksum, addressed to us; the datagram goes, whole, into the inbox of the
+process holding its destination port and of no one else. A datagram for a
+port nobody holds is answered with ICMP port unreachable (rate-limited).
 
-Processes use ordinary sockets (`socket(SOCK_DGRAM)`, `bind`, `sendto`,
-`recvfrom`, `sendmsg`, `recvmsg`, `connect`, `epoll`): `guest/linux/udp` is a
-plain `std::net::UdpSocket` echo server. Anything above UDP (QUIC for HTTP/3,
-or TCP) can live inside the process, where a bug harms only that process.
-`src/ip.rs` adds ICMP (echo reply, port unreachable) and IP fragment
-reassembly and fragmentation, all proven memory-safe and bounded, so datagrams
-up to 8184 bytes work. Limits today: IPv4 only, and the core learns
-peers' link addresses by listening (QEMU's gateway is the fallback).
+On the way out the verified egress check (`netown::app_frame_kind`) lets a
+UDP frame leave only from a port the app holds, with our addresses and an
+unfragmented, exactly-sized IPv4 header. Datagrams larger than a frame (up
+to 8184 bytes of payload, the largest the core reassembles) are handed to
+the core as one whole packet, checked the same way, and the core fragments
+them (`src/ip.rs`); fragments arriving from outside are reassembled in the
+core and delivered whole. So an app never sends a fragment of its own, and
+reassembly state never lives where one app could fill it for another.
+`src/ip.rs` also answers ICMP echo. IPv4 only.
 
 **Names.** The container image has `/etc/hosts` and an `/etc/resolv.conf`
 naming QEMU's DNS forwarder (10.0.2.3), so a std program resolves names with
-musl's own resolver over ordinary UDP sockets; nothing in the core knows DNS.
-A port allow-list (`net=...`) limits the ports a process binds by number; an
-ephemeral source port (49152 and up) is always granted, so allow-listed
-containers can still be clients (`guest/udp.sh` resolves `localhost` and,
-when the host itself can, `example.com`).
+musl's own resolver over the app's UDP; nothing in the core knows DNS
+(`guest/udp.sh` resolves `localhost` and, when the host itself can,
+`example.com`).
 
-**Rings (`src/uring.rs`, `guest/uring.sh`).** Instead of one syscall per
-datagram, a process can register a submission ring and a completion ring in
-its own memory for a UDP socket (`ring_setup`, syscall `0x1100`) and hand the
-core a whole batch with one `ring_enter` (`0x1101`): sends go out at once,
-receive buffers wait in the core (at most the ring size) and are filled as
-datagrams arrive, and every result comes back as a completion. The core keeps
-its own copies of the indices it owns and reads the app's once per call;
-verified code computes every address it touches (always inside the ring) and
-decodes every entry. The ring echo server in `guest/linux/udp` (`udp 9000
-ring`) answers about twice as many echoes per second as the same server on
-`sendto`/`recvfrom` under QEMU (16849 against 9010 in one run). The app's side
-is ~120 lines (`guest/linux/udp/src/ring.rs`).
+Until December 2026 the core had UDP sockets of its own, with a ring
+interface (`src/uring.rs`) for batches of datagrams. Both went when UDP
+moved into the app: an app's sends now leave in batches through the same
+own-call as its TCP frames (`0x1005`), and its datagrams arrive through the
+same inbox.
 
 **HTTP/3 (`guest/linux/h3`, `guest/h3.sh`).** quinn (QUIC) and h3, with
-rustls on the `ring` provider, run inside the container; the core knows
-nothing about QUIC or TLS. quinn's socket is an adapter over the core's UDP
-rings (`RingSocket`): a thread of the app's own sits in `ring_enter`, puts
-arriving datagrams in an inbox for quinn and recycles send buffers, while
-quinn's sends go straight onto the submission ring. From the host, an aioquic
-client does the TLS 1.3 handshake with ALPN `h3` against a certificate made
-per run, fetches `/` and a 256 KiB body byte for byte (about 2 MB/s under
-QEMU), runs 8 requests on parallel streams of one connection and 4
-connections at once, and is refused when it offers only `h2`. With
-`QEMU_SMP=4`, the ring thread and the server run on two cores of the
-pool. `ring` has some C and assembly, built with clang
-(`.cargo/config.toml`).
+rustls on the `ring` provider, run inside the container on a tokio
+`UdpSocket` over the app's own UDP; the core knows nothing about QUIC or
+TLS. From the host, an aioquic client does the TLS 1.3 handshake with ALPN
+`h3` against a certificate made per run, fetches `/` and a 256 KiB body byte
+for byte, runs 8 requests on parallel streams of one connection and 4
+connections at once, and is refused when it offers only `h2`. `ring` has
+some C and assembly, built with clang (`.cargo/config.toml`).
 
 **gRPC over UDP (`guest/linux/grpcudp`, `guest/grpcudp.sh`).** A library an
 app links in: tonic (services from `.proto` files) over HTTP/3 (h3) over
-QUIC (quinn), on the core's ordinary UDP sockets, so a gRPC call gets QUIC's
-ordered streams, loss recovery, flow and congestion control and TLS 1.3
-without any of it in the core. Servers and channels pin each other's
-certificates; a program on a `poll` loop uses it through a background
-runtime and an eventfd inbox. In `guest/grpcudp.sh` the host and an app in
-the VM call each other's echo servers (every kind of call, a 4 MiB message,
-an error status, a deadline), and the VM's server answers HTTP on its own
-TCP (`tcp=own`) from the same runtime. A lambda pool cannot share a UDP
-port yet: port groups are TCP only.
+QUIC (quinn), on the app's own UDP, so a gRPC call gets QUIC's ordered
+streams, loss recovery, flow and congestion control and TLS 1.3 without any
+of it in the core. Servers and channels pin each other's certificates; a
+program on a `poll` loop uses it through a background runtime and an
+eventfd inbox. In `guest/grpcudp.sh` the host and an app in the VM call
+each other's echo servers (every kind of call, a 4 MiB message, an error
+status, a deadline), and the VM's server answers HTTP on its own TCP from
+the same runtime. A lambda pool cannot share a UDP port yet: port groups
+are TCP only.
 
 ## Environment variables and tenant secrets (`guest/secrets.sh`)
 

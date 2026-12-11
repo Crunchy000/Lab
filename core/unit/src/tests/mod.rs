@@ -34,7 +34,6 @@ mod sys;
 mod tasks;
 mod threads;
 mod udp;
-mod uring;
 mod vfs;
 mod virtq;
 mod vmem;
