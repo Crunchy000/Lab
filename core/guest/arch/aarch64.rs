@@ -510,6 +510,9 @@ pub fn timer_init() -> alloc::string::String {
     alloc::format!("generic timer at {} MHz", frq / 1_000_000)
 }
 
+/// For `/hang` (`server.rs`): nothing.
+pub fn before_hang() {}
+
 /// An instruction for the core alone: read a system register of EL1. Here, at
 /// EL1, it is allowed; at EL0 it is an undefined instruction (`/attack-privileged`, `server.rs`).
 pub fn privileged() {

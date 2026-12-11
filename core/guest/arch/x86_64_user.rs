@@ -348,7 +348,7 @@ pub fn init() {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         let stubs = core::ptr::addr_of!(trap_stubs) as u64;
         for (n, e) in idt.iter_mut().enumerate() {
-            let at = stubs + 16 * n as u64;
+            let at = stubs.wrapping_add(16 * n as u64);
             // NMI (2), double fault (8) and machine check (18) on the
             // spare stack (IST 1).
             let ist = if matches!(n, 2 | 8 | 18) { 1u64 } else { 0 };

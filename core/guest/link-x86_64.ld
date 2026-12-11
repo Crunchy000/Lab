@@ -15,7 +15,12 @@ SECTIONS
     .note : { KEEP(*(.note.Xen)) } :text :note
     .text : ALIGN(16) { KEEP(*(.text.boot)) *(.text .text.*) } :text
     .rodata : ALIGN(16) { *(.rodata .rodata.*) } :text
-    .data : ALIGN(16) { *(.data .data.*) *(.got .got.*) } :text
+    /* The table of addresses the runtime library's position-independent code
+       calls through, in a section of its own: the panic audit counts a call
+       through it as a direct call, having checked that no instruction of
+       the core names the table for anything else. */
+    .got : ALIGN(16) { *(.got .got.*) } :text
+    .data : ALIGN(16) { *(.data .data.*) } :text
     .bss (NOLOAD) : ALIGN(4096) {
         *(.pagetables)
         __bss_start = .;

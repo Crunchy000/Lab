@@ -2,6 +2,8 @@
 """Find every way the linked isolation core can reach its panic handler.
 
 usage: panic_audit.py [--list] [--all] guest/target/aarch64-unknown-none/release/core
+       (or guest/target/x86_64-unknown-none/release/core: the same audit of
+       the x86-64 core, with that processor's branches)
 
 Works on machine code, not source: the optimiser has already deleted every
 bounds check, unwrap, assert and overflow check it could prove cannot fail,
@@ -11,10 +13,11 @@ arithmetic overflow is a panic site too, not a silent wrap.
 
 How. Every panic ends in the `#[panic_handler]` (`rust_begin_unwind`). The
 script disassembles the whole binary (Capstone), builds the direct call graph
-(`bl`, `b`, `b.cond`, `cbz`, `tbz`, ...) and walks it backwards from the
-handler. A panicking function whose address is taken (loaded by `adr`/`adrp`,
-or stored in data, as in a vtable) could be called through a pointer from
-anywhere, so each one is reported. Panic *primitives* are the runtime's
+(`bl`, `b`, `b.cond`, `cbz`, `tbz`, ...; on x86-64 `call`, `jmp`, `jcc`) and
+walks it backwards from the handler. A panicking function whose address is
+taken (loaded by `adr`/`adrp`, on x86-64 by a RIP-relative `lea` or as an
+immediate, or stored in data, as in a vtable) could be called through a
+pointer from anywhere, so each one is reported. Panic *primitives* are the runtime's
 entry points (`core::panicking::*`, `unwrap_failed`, `slice_index_fail`,
 `handle_alloc_error`, ...). A *panic site* is a branch from any other function
 to a primitive. Each site is put in one class:
@@ -90,7 +93,23 @@ LIBRARY = re.compile(
 # map.rs or set.rs, whose `Index` impls panic on a missing key.
 BTREE_INTERNAL = re.compile(r"/alloc/src/collections/btree/(navigate|node|mem|fix|remove|append|split|search|borrow)\.rs:")
 
-BRANCH = re.compile(r"^(bl?|b\.\w+|cbn?z|tbn?z)$")
+# What the audit needs to know of each instruction set: which mnemonics
+# branch to an address in the instruction (`branch`), which of those are
+# calls (`call`) and which always leave (`jump`), and which other
+# instructions end a block (`ends`).
+class Arm64:
+    branch = re.compile(r"^(bl?|b\.\w+|cbn?z|tbn?z)$")
+    call, jump = "bl", "b"
+    ends = ("b", "br", "ret", "bl", "blr")
+
+
+class X86:
+    branch = re.compile(r"^(call|jmp|j[a-z]+|loop(n?e)?)$")
+    call, jump = "call", "jmp"
+    ends = ("jmp", "ret", "call", "ud2")
+
+
+ARCH = Arm64      # set by `disassemble` from the ELF header
 
 LIB_NAMES = ("core", "alloc", "compiler_builtins")
 
@@ -180,13 +199,89 @@ def disassemble(path):
         return funcs[i] if i >= 0 and a < funcs[i].addr + funcs[i].size else None
 
     import capstone
-    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-    md.skipdata = True
+    global ARCH
+    machine, = struct.unpack_from("<H", data, 0x12)
+    assert machine in (183, 62), f"ELF machine {machine}: not aarch64 or x86-64"
+    ARCH = X86 if machine == 62 else Arm64
     calls = collections.defaultdict(list)     # caller -> [(site, callee)]
     code = collections.defaultdict(list)      # fn -> [(addr, mnemonic, branch target or None)]
     taken = collections.defaultdict(list)     # fn -> [where its address is loaded]
+    if ARCH is X86:
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.detail = True
+        from capstone import x86 as cx
+        M64 = 0xffff_ffff_ffff_ffff
+
+        def constant(a):
+            """The 8 bytes at `a` if they lie in the linker's own table of
+            addresses (`.got`, which link-x86_64.ld keeps apart) or in a
+            section that is never written, or None."""
+            for s in secs:
+                if s["typ"] == 1 and (s["name"] == ".got" or not s["flags"] & 1) \
+                        and s["addr"] <= a and a + 8 <= s["addr"] + s["size"]:
+                    return struct.unpack_from("<Q", data, s["off"] + a - s["addr"])[0]
+            return None
+        # The runtime libraries come compiled position-independent, and call
+        # what is outside their own object file through a table of addresses
+        # the linker fills in: `call *slot(%rip)`. Such a call is a direct
+        # call to what the slot holds, as long as no instruction names the
+        # slot for anything else: to read the address out of it (then the
+        # function's address is taken, and reported), or to write it
+        # (`slots`: slot -> the function it holds; `refs`: every other
+        # address an instruction names).
+        slots, refs = {}, set()
+        for s in secs:
+            if s["typ"] != 1 or not s["addr"] or not s["flags"] & 4:   # PROGBITS + exec
+                continue
+            # Function by function: x86 instructions have no fixed size, so
+            # the bytes between functions (padding, the entry code's data)
+            # must not put the decoder out of step.
+            for f in funcs:
+                if not (s["addr"] <= f.addr and f.addr + f.size <= s["addr"] + s["size"]):
+                    continue
+                lo = s["off"] + f.addr - s["addr"]
+                end = f.addr
+                for ins in md.disasm(data[lo:lo + f.size], f.addr):
+                    end = ins.address + ins.size
+                    m = ins.mnemonic
+                    tgt = None
+                    ops = ins.operands
+                    branch = bool(ARCH.branch.match(m)) and len(ops) == 1
+                    if branch and ops[0].type == cx.X86_OP_IMM:
+                        tgt = ops[0].imm & M64
+                        if tgt in byaddr and tgt != f.addr:
+                            calls[f.addr].append((ins.address, tgt))
+                        code[f.addr].append((ins.address, m, tgt))
+                        continue
+                    for o in ops:
+                        if o.type == cx.X86_OP_IMM:
+                            t = o.imm & M64
+                        elif o.type == cx.X86_OP_MEM and o.mem.base == cx.X86_REG_RIP:
+                            t = (ins.address + ins.size + o.mem.disp) & M64
+                            if branch and m in (ARCH.call, ARCH.jump):
+                                v = constant(t)
+                                if v in byaddr:
+                                    slots[t] = v
+                                    if v != f.addr:
+                                        calls[f.addr].append((ins.address, v))
+                                    continue
+                            if m != "lea":      # the memory there, not its address
+                                refs.add(t)
+                                continue
+                        elif o.type == cx.X86_OP_MEM and o.mem.base == 0:
+                            t = o.mem.disp & M64    # an absolute address, perhaps indexed
+                        else:
+                            continue
+                        refs.add(t)
+                        if t in byaddr:
+                            taken[t].append(ins.address)
+                    code[f.addr].append((ins.address, m, tgt))
+                assert end == f.addr + f.size, f"{f.name}: undecodable at {end:#x}"
+        slots = {a for a in slots if not any(a + k in refs for k in range(-7, 8))}
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    md.skipdata = True
     for s in secs:
-        if s["typ"] != 1 or not s["addr"] or not s["flags"] & 4:   # PROGBITS + exec
+        if ARCH is X86 or s["typ"] != 1 or not s["addr"] or not s["flags"] & 4:   # PROGBITS + exec
             continue
         adrp, cur = {}, None
         for ins in md.disasm(data[s["off"]:s["off"] + s["size"]], s["addr"]):
@@ -197,7 +292,7 @@ def disassemble(path):
                 cur, adrp = f.addr, {}
             m, ops = ins.mnemonic, ins.op_str
             tgt = None
-            if BRANCH.match(m):
+            if ARCH.branch.match(m):
                 t = re.search(r"#(0x[0-9a-f]+)$", ops)
                 tgt = int(t[1], 16) if t else None
                 if t and int(t[1], 16) in byaddr and int(t[1], 16) != f.addr:
@@ -223,7 +318,7 @@ def disassemble(path):
         blob = data[s["off"]:s["off"] + s["size"]]
         for i in range(0, len(blob) - 7, 8):
             v, = struct.unpack_from("<Q", blob, i)
-            if v in byaddr:
+            if v in byaddr and not (ARCH is X86 and s["addr"] + i in slots):
                 taken[v].append(s["addr"] + i)
     return byaddr, calls, taken, code
 
@@ -283,11 +378,11 @@ def sites_of(path):
             origins[site] = [site]
             continue
         k = n
-        while k > 0 and ins[k - 1][1] not in ("b", "br", "ret", "bl", "blr") and not BRANCH.match(ins[k - 1][1]):
+        while k > 0 and ins[k - 1][1] not in ARCH.ends and not ARCH.branch.match(ins[k - 1][1]):
             k -= 1
         start = ins[k][0]
-        src = [a for a, m, t in ins if t is not None and start <= t <= site and m != "bl"]
-        if k > 0 and BRANCH.match(ins[k - 1][1]) and ins[k - 1][1] not in ("b", "bl"):
+        src = [a for a, m, t in ins if t is not None and start <= t <= site and m != ARCH.call]
+        if k > 0 and ARCH.branch.match(ins[k - 1][1]) and ins[k - 1][1] not in (ARCH.jump, ARCH.call):
             src.append(ins[k - 1][0])       # falls through into the block
         origins[site] = src or [site]
     # After boot. The core's deliberate stop for what QEMU staged wrongly

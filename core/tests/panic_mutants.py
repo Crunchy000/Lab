@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Does the panic audit see a panic? Plant one at a time and require it to fail.
 
-usage: python3 tests/panic_mutants.py
+usage: python3 tests/panic_mutants.py [aarch64|x86_64]
 
 Each mutant puts back a kind of panic site this project removed from the core
 (an unwrap, an index, an overflowing add, a stop reachable after boot, ...),
 builds the core, and runs tools/panic_audit.py on it, which must fail. The
-source is restored after each one, whatever happens.
+source is restored after each one, whatever happens. The core is built for
+aarch64 unless x86_64 is named; each has the planted panics of its own
+processor's code as well as the shared ones.
 """
 
 import os
@@ -16,11 +18,27 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUEST = os.path.join(ROOT, "guest")
 TARGET = os.path.join(GUEST, "target-mutants")
-BIN = os.path.join(TARGET, "aarch64-unknown-none", "release", "core")
+ARCH = sys.argv[1] if len(sys.argv) > 1 else "aarch64"
+if ARCH not in ("aarch64", "x86_64"):
+    sys.exit(__doc__)
+BIN = os.path.join(TARGET, f"{ARCH}-unknown-none", "release", "core")
 
-MUTANTS = [
-    ("guest/arch/aarch64_user.rs", "the return address stepped back without wrapping",
-     "*e = e.wrapping_sub(4);", "*e -= 4;"),
+ONLY_ARCH = {
+    "aarch64": [
+        ("guest/arch/aarch64_user.rs", "the return address stepped back without wrapping",
+         "*e = e.wrapping_sub(4);", "*e -= 4;"),
+    ],
+    "x86_64": [
+        ("guest/arch/x86_64_user.rs", "the address of a trap's entry computed with an overflowing add",
+         "let at = stubs.wrapping_add(16 * n as u64);", "let at = stubs + 16 * n as u64;"),
+        ("guest/arch/x86_64.rs", "the firmware's tables copied past a sum that can overflow",
+         "if b.len() > Self::CAP.saturating_sub(self.at) {", "if b.len() > Self::CAP - self.at {"),
+        ("guest/arch/x86_64.rs", "the count of the other cores' APIC ids can overflow",
+         "found = found.saturating_add(1);", "found += 1;"),
+    ],
+}
+
+MUTANTS = ONLY_ARCH[ARCH] + [
     ("guest/core.rs", "an unchecked index into the per-thread bookkeeping",
      "        let checkin = s.tinfo.get_mut(i).map_or(0, |t| {",
      "        let checkin = Some(&mut s.tinfo[i]).map_or(0, |t| {"),
@@ -52,7 +70,8 @@ MUTANTS = [
 
 def build():
     env = dict(os.environ, CARGO_TARGET_DIR=TARGET)
-    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation", "--bin", "core", "-q"],
+    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation", "--bin", "core", "-q",
+                        "--target", f"{ARCH}-unknown-none"],
                        cwd=GUEST, env=env, capture_output=True, text=True)
     return r.returncode == 0, r.stderr
 

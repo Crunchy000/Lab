@@ -67,6 +67,11 @@ pub fn timer_init() -> alloc::string::String {
     "generic timer, read at EL0".into()
 }
 
+/// For `/hang`: nothing to do here. No flag an EL0 program can set
+/// changes how the core's own code runs (the processor gives EL1 its own
+/// PSTATE at an exception).
+pub fn before_hang() {}
+
 /// An instruction for the core alone: read a system register of EL1. At
 /// EL0 it is an undefined instruction (`/attack-privileged`, `server.rs`).
 pub fn privileged() {

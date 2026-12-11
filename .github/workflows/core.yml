@@ -138,7 +138,7 @@ jobs:
     # 2026 and nothing said so: it names lines of the source, so the pull
     # request that changes one of them is where it has to fail.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: core
@@ -155,6 +155,12 @@ jobs:
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
       - name: The panic audit catches each of ten planted panics
         run: python3 tests/panic_mutants.py
+      - name: The same audit on the x86-64 core
+        run: |
+          (cd guest && cargo build --release --features isolation --bin core -q --target x86_64-unknown-none)
+          python3 tools/panic_audit.py guest/target/x86_64-unknown-none/release/core
+      - name: It catches each of twelve panics planted in the x86-64 build
+        run: python3 tests/panic_mutants.py x86_64
 
   bundle:
     needs: changes

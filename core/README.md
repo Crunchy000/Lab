@@ -75,7 +75,7 @@ only read the other side's half:
 | `src/heap.rs` | ~260 | **Verified** heap reserve: one segment per container, never overlapping; an emptied segment has room for a whole call |
 | `src/pages.rs` | ~530 | **Trusted** piece storage for overlay files (4 KiB pieces, zeros take no memory), fuzzed against a model and unit-tested (`unit/`). Reads and writes copy a piece at a time: which bytes go to which piece is **verified**, the copy inside one piece is trusted |
 | `tests/mutants.py` | | Plants 304 bugs and requires Verus to reject each one |
-| `tools/panic_audit.py` | ~520 | Finds every branch to the panic handler in the linked core and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
+| `tools/panic_audit.py` | ~600 | Finds every branch to the panic handler in the linked core (aarch64 or x86-64) and requires each to be proven unreachable (Verus), library-internal or an allocation failure; `tests/panic_mutants.py` plants panics it must catch |
 
 ## What is proven
 
@@ -370,7 +370,7 @@ what Ubuntu's QEMU needs. `QEMU_ACCEL=tcg` forces the second.
 CI is split while the foundations are still moving.
 `.github/workflows/core.yml` runs on every pull request: the proofs, the
 host test, the checks on the linked binary with the panic audit's ten
-planted panics, and that every planted bug still has its place in the
+planted panics (twelve on the x86-64 core), and that every planted bug still has its place in the
 source (`tests/mutants.py --places`; a few minutes in all).
 `.github/workflows/core-nightly.yml` runs
 nightly and on demand: the mutation check (every planted bug must still be

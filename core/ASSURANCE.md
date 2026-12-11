@@ -151,6 +151,24 @@ it, and the non-obvious ones are checked at run time rather than assumed:
 The glue never writes a verified type's fields directly (it only calls
 `PageMap::pte_at` to install each descriptor), so each value stays `wf`.
 
+**On x86-64.** The same script audits the x86-64 core, on every pull
+request, with that processor's branches (`call`, `jmp`, the conditional
+jumps): 0 open sites there too (407 verified, 82 library and 195 heap when
+this was written). One thing differs. The runtime libraries come compiled
+position-independent, and on x86-64 such code calls what lies outside its
+own object file through a table of addresses the linker fills in
+(`call *slot(%rip)`), where on aarch64 it branches directly. The audit
+counts such a call as a direct call to the function the slot holds, which
+is sound as long as nothing else uses the slot: the linker script keeps
+the table in a section of its own (`.got`, `guest/link-x86_64.ld`), and
+the audit checks that no instruction of the core names any address in a
+slot it relied on, to read the address out or to write it. A function
+whose address is read out of the table is reported as address-taken, like
+one in a vtable. The set of direct calls the audit finds was compared once
+with `objdump`'s reading of the same binary: 3925 calls, the same in both.
+`tests/panic_mutants.py x86_64` plants 12 panics in the x86-64 build (the
+nine shared ones and three in that processor's own code); all are caught.
+
 **Does the check say anything?** `tests/panic_mutants.py` puts back 10 kinds
 of panic site that were removed (an unchecked index, a heap pointer that
 can wrap, a sum that can overflow, an errno negated without

@@ -411,6 +411,9 @@ pub fn serve(mut dev: phy::Phy) -> ! {
         .route(
             "/hang",
             get(|| async {
+                // Never another call, and in the state least convenient to
+                // the core that ring 3 can reach when the timer interrupts.
+                arch::before_hang();
                 loop {
                     core::hint::spin_loop();
                 }
