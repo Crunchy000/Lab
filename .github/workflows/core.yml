@@ -239,7 +239,9 @@ jobs:
     # same VMs with the KVM command line (kvm/qemu, under emulation here).
     # All of it again with the nodes on gRPC over UDP (transport=grpc:
     # guest/linux/grpcudp, each node's certificate pinned by the others),
-    # where a false primary must also be refused.
+    # where a false primary must also be refused. And on Linux with each
+    # database on a raw region (region.rs: no filesystem), through
+    # simulated power cuts.
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     defaults:
@@ -261,6 +263,10 @@ jobs:
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same three nodes over gRPC on UDP, and a false primary refused (no pinned certificate; another node's)
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" grpc
+      - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
+        run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
+      - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives
+        run: python3 guest/linux/sqlrep/test/region.py "$(guest/linux/sqlrep/build.sh host)"
       - name: Restore drills - archive to S3, time travel, uploads killed half way, a killed primary, damaged and missing objects
         run: python3 guest/linux/sqlrep/test/archive.py "$(guest/linux/sqlrep/build.sh host)" /tmp/moto/bin/moto_server
       - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion, archive to S3
