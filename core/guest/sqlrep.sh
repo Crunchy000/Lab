@@ -24,7 +24,7 @@
 # the host (moto), and at the end the newest restore from the bucket, on
 # the host, must be identical page for page to the primary in its VM.
 # SQLREP_TRANSPORT=grpc: the nodes talk gRPC over UDP (linux/grpcudp: QUIC
-# and TLS inside the app, over the core's ordinary UDP sockets) instead of
+# and TLS inside the app, over the app's own UDP: apptcp) instead of
 # framed TCP, each with a certificate the others pin (sqlrep transport=grpc).
 # SQLREP_DURABLE=1 (with SQLREP_MOTO): the durable mode (sqlrep durable): a
 # write is answered only once the archive holds its commit, and the replica
@@ -70,7 +70,7 @@ if [[ ${SQLREP_TRANSPORT:-tcp} == grpc ]]; then
   # One image for the three VMs, so each holds all three keys here; a real
   # node is given every certificate and its own key only.
   "$HOSTBIN" certs "dir=$tmp/root/etc/tls" ids=0,1,2 > /dev/null
-  link=" transport=grpc tls=/etc/tls" fwd=udp via="gRPC over the core's UDP"
+  link=" transport=grpc tls=/etc/tls" fwd=udp via="gRPC over the apps' own UDP"
 fi
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 declare -a HTTP REP

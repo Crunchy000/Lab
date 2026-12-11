@@ -4,7 +4,8 @@
 //! HTTP/3 ([h3]) over QUIC ([quinn]) over plain UDP sockets. QUIC gives each
 //! call its own ordered, reliable stream, with loss recovery, congestion and
 //! flow control, and TLS 1.3. Nothing here needs the core: on the core the
-//! UDP socket is the core's (`socket(SOCK_DGRAM)`), on Linux it is Linux's.
+//! UDP socket is the app's own (`apptcp`, with `tcp=own`), on Linux it is
+//! Linux's.
 //!
 //! ```ignore
 //! // Server: any tonic-generated service.

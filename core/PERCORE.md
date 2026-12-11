@@ -188,9 +188,11 @@ card under the lock. Order within this stage:
   that finds its inbox empty. Each TCP segment goes straight to its
   server's inbox, routed by lock-free copies of the port table and of the
   verified routing (`PORT_OWNER`, `ROUTE`), in the order the card gave
-  them (the core still holds the card). The inbox has many producers now
+  them (the core still holds the card); since UDP moved into the apps
+  (December 2026) each UDP datagram goes the same way, by the copy
+  `UDP_OWNER` of the UDP port table. The inbox has many producers now
   (Vyukov's bounded queue: a compare-and-swap to claim a slot, a sequence
-  number to publish it), since any core may fill it. ARP, UDP, ICMP and
+  number to publish it), since any core may fill it. ARP, ICMP and
   fragments wait in the core's stash for the stack under the lock, which
   takes them at once. Measured (QEMU TCG, two web servers on two cores,
   `LOCKSTATS=1`, per 10 s, the same number of requests): the lock held
@@ -280,10 +282,10 @@ the card's own busy flag (`netstack::poll_card_if_free`: TCP segments go
 straight to their servers' inboxes), asks it for an interrupt and rechecks
 (`netstack::watch_card`), and sleeps as the others do (`sleep`: `WATCHER`,
 `NET_IRQ`, `NET_PRESENT` are statics set at boot). It takes the lock only
-when a frame came that needs the stack (ARP, UDP, ICMP: `netstack::stashed`).
+when a frame came that needs the stack (ARP, ICMP, fragments: `netstack::stashed`).
 Same run: 3 to 4 sections per core in 10 s, 17,000 on the card's home core
-before. What still takes `BKL` is the calls that reach the stack (UDP,
-the port table), getrandom, the volumes, and lifecycle work (`chores`, a
+before. What still takes `BKL` is the calls that reach the stack (claiming
+and releasing ports, TCP or UDP), getrandom, the volumes, and lifecycle work (`chores`, a
 container ending).
 
 Still to do in 3c: the lifecycle state off `BKL`. It sits in `Core.procs`

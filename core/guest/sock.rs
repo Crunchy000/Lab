@@ -1,20 +1,16 @@
-//! The Linux process's file-descriptor table beyond stdio: TCP sockets,
-//! epoll and eventfd, on the core's smoltcp stack (`netstack.rs`).
+//! The Linux process's file-descriptor table beyond stdio: files, epoll,
+//! eventfd, socket pairs, the raw disk region, and the descriptor an app
+//! that runs its own TCP and UDP waits on (`Kind::Own`). The core has no
+//! network sockets: TCP and UDP run in the app (`tcp=own`, `linux/apptcp`).
 //!
 //! Enough for tokio's current-thread runtime (mio: epoll with EPOLLET,
-//! eventfd wakers, non-blocking accept4/recv/send). Every pointer the app
-//! passes goes through the verified `sys::read_user`/`write_user`, and every
-//! range is checked *before* socket data is consumed, so a bad pointer never
-//! loses bytes.
+//! eventfd wakers). Every pointer the app passes goes through the verified
+//! `sys::read_user`/`write_user`, and every range is checked *before* data
+//! is consumed, so a bad pointer never loses bytes.
 //!
 //! Edge-triggered epoll is approximated per descriptor: a readiness bit is
-//! reported again only after something new happened (more bytes arrived, the
-//! send buffer was filled and has room again, the peer closed). That is
-//! enough for mio and costs no busy loop on idle sockets.
-//!
-//! Blocking (`epoll_wait` with a timeout, blocking accept/recv) runs the
-//! stack in the core until the condition holds; there is one process, so
-//! nothing else could run meanwhile.
+//! reported again only after something new happened. That is enough for mio
+//! and costs no busy loop on idle descriptors.
 
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -22,13 +18,13 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::linux::{EAGAIN, EBADF, EFAULT, EINVAL};
-use crate::netstack::{NetStack, OUR_IP};
+use crate::netstack::NetStack;
 use crate::vfs::{self, Vfs};
-use crate::policy::{self, Budget, Grant};
+use crate::policy;
 use crate::slots::Slots;
 use crate::slots_ext::SlotsExt;
 use alloc::string::String;
-use crate::{arch, sys, uring};
+use crate::{arch, sys};
 
 const EEXIST: i64 = 17;
 const EACCES: i64 = 13;
@@ -42,6 +38,7 @@ const ENETDOWN: i64 = 100;
 const EBUSY: i64 = 16;
 const ECONNRESET: i64 = 104;
 const ENOTCONN: i64 = 107;
+const ENOTSOCK: i64 = 88;
 const ENOENT: i64 = 2;
 const ENOMEM: i64 = 12;
 const EDESTADDRREQ: i64 = 89;
@@ -51,8 +48,6 @@ const EINPROGRESS: i64 = 115;
 const EALREADY: i64 = 114;
 const EISCONN: i64 = 106;
 const ECONNREFUSED: i64 = 111;
-/// Per-process cap on UDP sockets (the machine-wide cap is `netstack::MAX_UDP`).
-const MAX_UDP_PER_PROC: usize = 4;
 
 const EPOLLIN: u32 = 0x1;
 const EPOLLOUT: u32 = 0x4;
@@ -82,8 +77,6 @@ enum Kind {
     /// A regular file in the container's filesystem (`vfs.rs`), by path.
     File { path: String, pos: u64, read: bool, write: bool, append: bool },
     Dir { path: String, pos: usize },
-    /// A UDP socket: `h` indexes the core's table; the queue lives in the core.
-    Udp { h: usize, peer: Option<([u8; 4], u16)>, seen: usize, out_armed: bool },
     /// One end of a `socketpair` (AF_UNIX, SOCK_STREAM), all inside this
     /// process: `peer` is the other end's slot (`None` once it is closed),
     /// `buf` the bytes written to this end and not yet read here (at most
@@ -94,8 +87,8 @@ enum Kind {
     /// `/dev/region`: a file of fixed size whose reads and writes go to the
     /// disk (`vol.rs`), with no filesystem between.
     Region { pos: u64, read: bool, write: bool },
-    /// An app that runs its own TCP (`tcp=own`) waits on this: readable
-    /// while a message (a frame for one of its ports) waits for it in the
+    /// An app that runs its own TCP and UDP (`tcp=own`) waits on this:
+    /// readable while a message (a frame for one of its ports) waits for it in the
     /// core (`netstack::own_pending`). Its library puts it in its epoll sets
     /// beside the app's own descriptors.
     Own,
@@ -114,7 +107,7 @@ pub struct Fds {
     table: Slots<Fd>,
     /// The container's files: base image plus this run's overlay.
     pub vfs: Vfs,
-    /// If set, the only TCP ports this process may bind.
+    /// If set, the only ports (TCP or UDP) this process may hold by number.
     allowed_ports: Option<Vec<u16>>,
     /// The only destinations it may open TCP connections to (`out=`; as `policy::dest`).
     allowed_out: Vec<u64>,
@@ -126,42 +119,9 @@ pub struct Fds {
     /// that with more ready descriptors than fit in one call, the ones late
     /// in the list are not passed over every time.
     epoll_next: usize,
-    /// Registered UDP rings, by the core's UDP socket handle.
-    rings: Vec<RingState>,
-}
-
-/// A UDP socket's rings: the verified indices, and the receive buffers the
-/// app has posted and no datagram has filled yet (at most `entries`).
-struct RingState {
-    h: usize,
-    r: uring::Ring,
-    pending: alloc::collections::VecDeque<(u64, u64, u32)>,
 }
 
 // The app's structures are decoded and encoded by the verified `abi.rs`.
-
-fn read_u32(addr: u64) -> Option<u32> {
-    abi::read_u32(crate::cur_pm(), addr)
-}
-
-fn write_u32(addr: u64, v: u32) -> bool {
-    abi::write_u32(crate::cur_pm(), addr, v)
-}
-
-/// Write a `sockaddr_in` and its length at the app's `addr`/`lenp`, as
-/// accept(2) and getsockname(2) do. Null `addr` means "not wanted".
-fn put_sockaddr(addr: u64, lenp: u64, ip: [u8; 4], port: u16) -> bool {
-    abi::put_sockaddr(crate::cur_pm(), addr, lenp, ip, port)
-}
-
-fn poll_stack(n: &mut NetStack) {
-    crate::rt::as_core(|| n.poll());
-}
-
-/// A `sockaddr_in` at the app's `addr`: (address, port), or -errno.
-fn parse_sockaddr(addr: u64, len: u64) -> Result<([u8; 4], u16), i64> {
-    abi::read_sockaddr_in(crate::cur_pm(), addr, len).map_err(|e| e.wrapping_neg())
-}
 
 fn poll(net: &mut Option<NetStack>) {
     if let Some(n) = net {
@@ -190,7 +150,7 @@ impl Fds {
 
     /// No descriptors and an empty filesystem (a stopped process).
     pub fn stopped(owner: u8) -> Fds {
-        Fds { owner, table: Slots::new(MAX_FDS), vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), waiting: None, epoll_next: 0, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), vfs: Vfs::empty(), allowed_ports: None, allowed_out: Vec::new(), waiting: None, epoll_next: 0 }
     }
 
     pub fn new(_: crate::Held, allowed_ports: Option<Vec<u16>>, allowed_out: Vec<u64>, owner: u8, tenant: u8, disk_cap: u64) -> Fds {
@@ -206,32 +166,12 @@ impl Fds {
                 crate::println!("core: process {owner}: its volume's saved /data does not fit in its disk limit or is malformed; it runs without /data, and nothing will be saved over the volume, until its next start");
             }
         }
-        Fds { owner, table: Slots::new(MAX_FDS), vfs, allowed_ports, allowed_out, waiting: None, epoll_next: 0, rings: Vec::new() }
+        Fds { owner, table: Slots::new(MAX_FDS), vfs, allowed_ports, allowed_out, waiting: None, epoll_next: 0 }
     }
 
     /// The table slot descriptor `fd` names, if it names one (verified bounds).
     fn slot_of(&self, fd: i64) -> Option<usize> {
         policy::fd_index(fd.checked_sub(3)?, self.table.len())
-    }
-
-    /// Does a call on descriptor `fd` need the network stack (a socket, an
-    /// epoll set, or a dup of one)? A file, a directory, an eventfd or a
-    /// descriptor that is not open needs none, and its call takes no lock.
-    pub fn on_net(&self, fd: i64) -> bool {
-        let kind = |fd: i64| self.slot_of(fd).and_then(|i| self.table.get(i)).map(|f| &f.kind);
-        fn deref<'a>(kind: &impl Fn(i64) -> Option<&'a Kind>, k: Option<&'a Kind>) -> Option<&'a Kind> {
-            match k {
-                Some(Kind::Alias { to }) => kind(*to),
-                k => k,
-            }
-        }
-        let local = |k: Option<&Kind>| matches!(k, None | Some(Kind::File { .. } | Kind::Dir { .. } | Kind::EventFd { .. } | Kind::Pair { .. } | Kind::Own | Kind::Region { .. }));
-        match deref(&kind, kind(fd)) {
-            // An epoll set needs the stack only if it watches a socket (an
-            // app that runs its own TCP watches only its own descriptors).
-            Some(Kind::Epoll { interest }) => interest.iter().any(|it| !local(deref(&kind, kind(it.fd as i64)))),
-            k => !local(k),
-        }
     }
 
     fn alloc(&mut self, kind: Kind, nonblock: bool) -> i64 {
@@ -281,75 +221,20 @@ impl Fds {
 
     // ------------------------------------------------------------ sockets --
 
-    pub fn socket(&mut self, net: &mut Option<NetStack>, domain: u64, ty: u64) -> i64 {
+    /// socket(2): the core has no network sockets. TCP and UDP run in the
+    /// app (`tcp=own`, `linux/apptcp`); a program not built with it is told
+    /// the protocol is not supported.
+    pub fn socket(&mut self, domain: u64) -> i64 {
         if domain != 2 {
             return -EAFNOSUPPORT;
         }
-        let Some(n) = net.as_mut() else { return -ENETDOWN };
-        if ty & 0xf == 2 {
-            let mine = count(self.table.live().filter(|f| matches!(f.kind, Kind::Udp { .. })));
-            if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: mine }).take(1) {
-                return -EMFILE;
-            }
-            if !n.tenant_udp_room(self.owner) {
-                return -EMFILE; // its tenant's UDP sockets are used up (tenant_udp=)
-            }
-            let Some(h) = n.udp_open(self.owner) else { return -ENOMEM };
-            let fd = self.alloc(Kind::Udp { h, peer: None, seen: 0, out_armed: true }, ty & O_NONBLOCK != 0);
-            if fd < 0 {
-                n.udp_close(h, self.owner);
-            }
-            return fd;
-        }
-        // TCP runs in the app itself (`tcp=own`, `linux/apptcp`): the core
-        // has no TCP sockets.
         -EPROTONOSUPPORT
     }
 
-    pub fn bind(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, len: u64) -> i64 {
-        let (ip, port) = match parse_sockaddr(addr, len) {
-            Ok(a) => a,
-            Err(e) => return e,
-        };
-        if ip != [0; 4] && ip != OUR_IP {
-            return -EADDRNOTAVAIL;
-        }
-        let Some(n) = net.as_mut() else { return -ENETDOWN };
-        if let Some(Kind::Udp { h, .. }) = self.get(fd).map(|f| &f.kind) {
-            let h = *h;
-            return match n.udp_bind(h, port, self.owner, self.allowed_ports.as_deref()) {
-                Grant::Granted => 0,
-                Grant::NotAllowed => -EACCES,
-                Grant::InUse => -EADDRINUSE,
-                Grant::Full => -ENOMEM,
-            };
-        }
-        if self.has(fd) { -EINVAL } else { -EBADF }
-    }
-
-    /// listen and accept: on no socket the core has (TCP is the app's own).
-    pub fn listen(&mut self, fd: i64) -> i64 {
-        if self.has(fd) { -EOPNOTSUPP } else { -EBADF }
-    }
-
-    pub fn getsockname(&mut self, net: &mut Option<NetStack>, fd: i64, addr: u64, lenp: u64, peer: bool) -> i64 {
-        let owner = self.owner;
-        let (ip, port) = match self.get(fd).map(|f| &f.kind) {
-            None => return -EBADF,
-            Some(Kind::Udp { h, peer: p, .. }) => {
-                if peer {
-                    match *p {
-                        Some((ip, port)) => (ip, port),
-                        None => return -ENOTCONN,
-                    }
-                } else {
-                    let Some(n) = net.as_mut() else { return -ENETDOWN };
-                    (OUR_IP, n.udp_port(*h, owner))
-                }
-            }
-            Some(_) => return -ENOTCONN,
-        };
-        if put_sockaddr(addr, lenp, ip, port) { 0 } else { -EFAULT }
+    /// bind, listen, accept, connect, getsockname, getpeername: on no socket
+    /// the core has.
+    pub fn not_socket(&mut self, fd: i64) -> i64 {
+        if self.has(fd) { -ENOTSOCK } else { -EBADF }
     }
 
     pub fn shutdown(&mut self, fd: i64) -> i64 {
@@ -389,9 +274,6 @@ impl Fds {
         if let Some(r) = self.file_io(fd, buf, len, false, None) {
             return r;
         }
-        if let Some(r) = self.udp_recv_into(net, fd, buf, len, nb, 0, 0) {
-            return r;
-        }
         loop {
             poll(net);
             let Some(f) = self.get(fd) else { return -EBADF };
@@ -422,7 +304,7 @@ impl Fds {
                         return 0; // the other end is closed: end of stream
                     }
                 }
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -443,9 +325,6 @@ impl Fds {
         }
         let len = len.min(IO_MAX);
         if let Some(r) = self.file_io(fd, buf, len, true, None) {
-            return r;
-        }
-        if let Some(r) = self.udp_send_from(net, fd, buf, len, None) {
             return r;
         }
         loop {
@@ -478,7 +357,7 @@ impl Fds {
                         return n as i64;
                     }
                 }
-                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Udp { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
+                Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
             }
             if nonblock {
                 return -EAGAIN;
@@ -511,301 +390,17 @@ impl Fds {
     /// sendmsg/recvmsg: only the iovec part of `msghdr` is used.
     pub fn msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, flags: u64, write: bool) -> i64 {
         let Some(h) = abi::read_msghdr(crate::cur_pm(), msg) else { return -EFAULT };
-        if matches!(self.get(fd).map(|f| &f.kind), Some(Kind::Udp { .. })) {
-            return self.udp_msg(net, fd, msg, &h, flags, write);
-        }
         self.vectored(net, fd, h.iov, h.iovlen, flags & 0x40 != 0, write)
     }
 
-    // ---------------------------------------------------------- UDP rings --
-
-    /// ring_setup(fd, area, entries): register submission and completion
-    /// rings for UDP socket `fd` at `area` in the app's memory (read-write,
-    /// `64 + entries * 64` bytes; `entries` a power of two up to 256).
-    pub fn ring_setup(&mut self, fd: i64, area: u64, entries: u64) -> i64 {
-        let Some(h) = self.udp_handle(fd) else { return -EBADF };
-        if self.rings.iter().any(|r| r.h == h) {
-            return -EBUSY;
-        }
-        if entries > uring::MAX_ENTRIES as u64 {
-            return -EINVAL;
-        }
-        let Some(r) = uring::Ring::new(area, entries as u32) else { return -EINVAL };
-        if !sys::clear_user(crate::cur_pm(), area, r.size_bytes()) || !write_u32(r.field(uring::ENTRIES), entries as u32) {
-            return -EFAULT;
-        }
-        self.rings.push(RingState { h, r, pending: alloc::collections::VecDeque::new() });
-        0
+    /// sendto/recvfrom: a write or read (a socket pair's end); the address
+    /// is not used.
+    pub fn sendto(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64) -> i64 {
+        self.write(net, fd, buf, len, flags & 0x40 != 0)
     }
 
-    /// ring_enter(fd, wait): take the app's new submissions (sends go out at
-    /// once, receive buffers wait for datagrams), fill what completions there
-    /// is room for, and publish both indices. Returns the completions posted.
-    /// With `wait`, a call that would post none and finds none unread waits.
-    pub fn ring_enter(&mut self, net: &mut Option<NetStack>, fd: i64, wait: u64) -> i64 {
-        let Some(h) = self.udp_handle(fd) else { return -EBADF };
-        let Some(ri) = self.rings.iter().position(|r| r.h == h) else { return -EINVAL };
-        let owner = self.owner;
-        let allowed = self.allowed_ports.clone();
-        let Some(n) = net.as_mut() else { return -ENETDOWN };
-        poll_stack(n);
-        let Some(rs) = self.rings.get_mut(ri) else { return -EINVAL };
-        let entries = rs.r.entries as usize;
-        // The app's two indices, read once.
-        let (Some(sq_tail), Some(cq_head)) = (read_u32(rs.r.field(uring::SQ_TAIL)), read_u32(rs.r.field(uring::CQ_HEAD))) else {
-            return -EFAULT;
-        };
-        if rs.r.sq_ready(sq_tail).is_none() {
-            return -EINVAL; // more submissions claimed than the ring holds
-        }
-        let mut posted = 0i64;
-        let post = |rs: &mut RingState, ud: u64, res: i64, flags: u32, ip: [u8; 4], port: u16| -> bool {
-            match rs.r.post(cq_head) {
-                Some(a) => sys::write_user(crate::cur_pm(), a, uring::CQE, &uring::build_cqe(ud, res as i32, flags, ip, port)),
-                None => false,
-            }
-        };
-        // Submissions: each may need a completion at once, so take one only
-        // while there is room for it; receive buffers are capped at `entries`.
-        while rs.r.cq_room(cq_head) > 0 && rs.pending.len() < entries {
-            let Some(a) = rs.r.next_sqe(sq_tail) else { break };
-            let Some(b) = sys::read_user(crate::cur_pm(), a, uring::SQE) else { return -EFAULT };
-            let ud = abi::rd64(&b, 16);
-            let Some(e) = uring::parse_sqe(&b) else {
-                post(rs, ud, -EINVAL, 0, [0; 4], 0);
-                posted = posted.saturating_add(1);
-                continue;
-            };
-            if e.op == uring::OP_RECV {
-                if crate::user_can(e.buf, e.len as u64, true) {
-                    rs.pending.push_back((e.user_data, e.buf, e.len));
-                } else {
-                    post(rs, ud, -EFAULT, 0, [0; 4], 0);
-                    posted = posted.saturating_add(1);
-                }
-                continue;
-            }
-            let res = match sys::read_user(crate::cur_pm(), e.buf, e.len as u64) {
-                None => -EFAULT,
-                Some(_) if e.port == 0 => -EDESTADDRREQ,
-                Some(data) => {
-                    if n.udp_port(h, owner) == 0 {
-                        let _ = n.udp_bind(h, 0, owner, allowed.as_deref());
-                    }
-                    match n.udp_send(h, owner, e.ip, e.port, &data) {
-                        Ok(k) => k as i64,
-                        Err(e) => e.wrapping_neg(),
-                    }
-                }
-            };
-            post(rs, e.user_data, res, 0, e.ip, e.port);
-            posted = posted.saturating_add(1);
-        }
-        // Datagrams into posted receive buffers, oldest first.
-        while !rs.pending.is_empty() && rs.r.cq_room(cq_head) > 0 {
-            let Some((ud, buf, len)) = rs.pending.front().copied() else { break };
-            let Some((ip, port, data)) = n.udp_recv(h, owner) else { break };
-            rs.pending.pop_front();
-            let k = data.len().min(len as usize);
-            let (res, flags) = match data.get(..k) {
-                Some(part) if sys::write_user(crate::cur_pm(), buf, k as u64, part) => (k as i64, if k < data.len() { 1 } else { 0 }),
-                _ => (-EFAULT, 0),
-            };
-            post(rs, ud, res, flags, ip, port);
-            posted = posted.saturating_add(1);
-        }
-        if !write_u32(rs.r.field(uring::SQ_HEAD), rs.r.sq_head) || !write_u32(rs.r.field(uring::CQ_TAIL), rs.r.cq_tail) {
-            return -EFAULT;
-        }
-        if posted == 0 && wait != 0 && rs.r.cq_tail == cq_head {
-            return crate::linux::YIELD; // nothing to report yet: try again after the others ran
-        }
-        posted
-    }
-
-    // ---------------------------------------------------------------- UDP --
-
-    fn udp_handle(&mut self, fd: i64) -> Option<usize> {
-        match self.get(fd).map(|f| &f.kind) {
-            Some(Kind::Udp { h, .. }) => Some(*h),
-            _ => None,
-        }
-    }
-
-    /// Send `data` on UDP socket `fd` to `to` (or its connected peer).
-    /// `None` if `fd` is not a UDP socket.
-    fn udp_transmit(&mut self, net: &mut Option<NetStack>, fd: i64, to: Option<([u8; 4], u16)>, data: &[u8]) -> Option<i64> {
-        let h = self.udp_handle(fd)?;
-        let peer = match self.get(fd).map(|f| &f.kind) {
-            Some(Kind::Udp { peer, .. }) => *peer,
-            _ => None,
-        };
-        let Some((ip, port)) = to.or(peer) else { return Some(-EDESTADDRREQ) };
-        let owner = self.owner;
-        let allowed = self.allowed_ports.clone();
-        let Some(n) = net.as_mut() else { return Some(-ENETDOWN) };
-        poll_stack(n);
-        if n.udp_port(h, owner) == 0 {
-            match n.udp_bind(h, 0, owner, allowed.as_deref()) {
-                Grant::Granted => {}
-                Grant::NotAllowed => return Some(-EACCES),
-                _ => return Some(-EADDRINUSE),
-            }
-        }
-        let r = match n.udp_send(h, owner, ip, port, data) {
-            Ok(k) => k as i64,
-            Err(e) => e.wrapping_neg(),
-        };
-        if r == -EAGAIN {
-            if let Some(Fd { kind: Kind::Udp { out_armed, .. }, .. }) = self.get(fd) {
-                *out_armed = true;
-            }
-        }
-        Some(r)
-    }
-
-    fn udp_send_from(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, to: Option<([u8; 4], u16)>) -> Option<i64> {
-        self.udp_handle(fd)?;
-        if len > crate::udp::MAX_UDP_PAYLOAD as u64 {
-            return Some(-EMSGSIZE);
-        }
-        let Some(data) = sys::read_user(crate::cur_pm(), buf, len) else { return Some(-EFAULT) };
-        self.udp_transmit(net, fd, to, &data)
-    }
-
-    /// Receive one datagram into `buf`; the source address goes to `addr`/`lenp`.
-    fn udp_recv_into(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool, addr: u64, lenp: u64) -> Option<i64> {
-        let owner = self.owner;
-        let h = self.udp_handle(fd)?;
-        let nonblock = nb || self.get(fd).is_some_and(|f| f.nonblock);
-        loop {
-            let Some(n) = net.as_mut() else { return Some(-ENETDOWN) };
-            poll_stack(n);
-            if let Some((ip, port, data)) = n.udp_recv(h, owner) {
-                let k = data.len().min(len as usize);
-                let part = data.get(..k).unwrap_or(&data);
-                if !sys::write_user(crate::cur_pm(), buf, k as u64, part) || !put_sockaddr(addr, lenp, ip, port) {
-                    return Some(-EFAULT);
-                }
-                let q = n.udp_queued(h, owner);
-                if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = q;
-                }
-                return Some(k as i64);
-            }
-            if nonblock {
-                return Some(-EAGAIN);
-            }
-            // Nothing yet: let another process run, then try this call again.
-            return Some(crate::linux::YIELD);
-        }
-    }
-
-    pub fn sendto(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64, addr: u64, alen: u64) -> i64 {
-        if self.udp_handle(fd).is_none() {
-            return self.write(net, fd, buf, len, flags & 0x40 != 0);
-        }
-        let to = if addr != 0 {
-            match parse_sockaddr(addr, alen) {
-                Ok(t) => Some(t),
-                Err(e) => return e,
-            }
-        } else {
-            None
-        };
-        self.udp_send_from(net, fd, buf, len, to).unwrap_or(-EBADF)
-    }
-
-    pub fn recvfrom(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64, addr: u64, lenp: u64) -> i64 {
-        if self.udp_handle(fd).is_none() {
-            return self.read(net, fd, buf, len, flags & 0x40 != 0);
-        }
-        if len > 0 && !crate::user_can(buf, len, true) {
-            return -EFAULT;
-        }
-        self.udp_recv_into(net, fd, buf, len.min(IO_MAX), flags & 0x40 != 0, addr, lenp).unwrap_or(-EBADF)
-    }
-
-    /// connect: a UDP socket's peer. (TCP is the app's own.)
-    pub fn connect(&mut self, fd: i64, addr: u64, alen: u64) -> i64 {
-        let to = match parse_sockaddr(addr, alen) {
-            Ok(t) => t,
-            Err(e) => return e,
-        };
-        let Some(f) = self.get(fd) else { return -EBADF };
-        match &mut f.kind {
-            Kind::Udp { peer, .. } => {
-                *peer = Some(to);
-                0
-            }
-            _ => -EOPNOTSUPP,
-        }
-    }
-
-    /// sendmsg/recvmsg on a UDP socket: a datagram per call, scattered or gathered over the iovecs.
-    fn udp_msg(&mut self, net: &mut Option<NetStack>, fd: i64, msg: u64, h: &abi::MsgHdr, flags: u64, write: bool) -> i64 {
-        let owner = self.owner;
-        let (name, namelen) = (h.name, h.namelen as u64);
-        let segs = match abi::read_iovecs(crate::cur_pm(), h.iov, h.iovlen, 64) {
-            Ok(v) => v,
-            Err(e) => return e.wrapping_neg(),
-        };
-        if write {
-            let to = if name != 0 {
-                match parse_sockaddr(name, namelen) {
-                    Ok(t) => Some(t),
-                    Err(e) => return e,
-                }
-            } else {
-                None
-            };
-            let mut data = Vec::new();
-            for (base, l) in segs {
-                // `l` is the app's: compare without adding, so a huge `l` cannot wrap past the check.
-                if l > (crate::udp::MAX_UDP_PAYLOAD as u64).saturating_sub(data.len() as u64) {
-                    return -EMSGSIZE;
-                }
-                let Some(b) = sys::read_user(crate::cur_pm(), base, l) else { return -EFAULT };
-                data.extend_from_slice(&b);
-            }
-            return self.udp_transmit(net, fd, to, &data).unwrap_or(-EBADF);
-        }
-        let Some(hd) = self.udp_handle(fd) else { return -EBADF };
-        let nonblock = flags & 0x40 != 0 || self.get(fd).is_some_and(|f| f.nonblock);
-        for &(base, l) in &segs {
-            if l > 0 && !crate::user_can(base, l, true) {
-                return -EFAULT;
-            }
-        }
-        loop {
-            let Some(n) = net.as_mut() else { return -ENETDOWN };
-            poll_stack(n);
-            if let Some((ip, port, data)) = n.udp_recv(hd, owner) {
-                // Scatter: each iovec takes the next bytes, as many as fit.
-                let mut rest: &[u8] = &data;
-                for &(base, l) in &segs {
-                    let (part, more) = rest.split_at(rest.len().min(l as usize));
-                    if !part.is_empty() && !sys::write_user(crate::cur_pm(), base, part.len() as u64, part) {
-                        return -EFAULT;
-                    }
-                    rest = more;
-                }
-                let off = data.len().saturating_sub(rest.len());
-                let q = n.udp_queued(hd, owner);
-                if let Some(Fd { kind: Kind::Udp { seen, .. }, .. }) = self.get(fd) {
-                    *seen = q;
-                }
-                let named = name != 0 && namelen >= 16;
-                let mut ok = !named || sys::write_user(crate::cur_pm(), name, 16, &abi::sockaddr(ip, port));
-                let trunc: u32 = if off < data.len() { 0x20 } else { 0 };
-                ok &= abi::write_msghdr_result(crate::cur_pm(), msg, if named { 16 } else { 0 }, trunc);
-                return if ok { off as i64 } else { -EFAULT };
-            }
-            if nonblock {
-                return -EAGAIN;
-            }
-            return crate::linux::YIELD;
-        }
+    pub fn recvfrom(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, flags: u64) -> i64 {
+        self.read(net, fd, buf, len, flags & 0x40 != 0)
     }
 
     // --------------------------------------------------------- fcntl etc. --
@@ -860,20 +455,11 @@ impl Fds {
         }
         let Some(i) = self.slot_of(fd) else { return -EBADF };
         let Some(f) = self.table.remove(i) else { return -EBADF };
-        if let Kind::Udp { h, .. } = f.kind {
-            self.rings.retain(|r| r.h != h);
-        }
         if let Kind::Pair { peer: Some(p), .. } = f.kind {
             if let Some(Fd { kind: Kind::Pair { peer, seen, .. }, .. }) = self.table.get_mut(p) {
                 *peer = None; // its reads now end, its writes fail
                 *seen = false;
             }
-        }
-        // A socket exists only on a machine with a network stack.
-        let Some(n) = net.as_mut() else { return 0 };
-        match f.kind {
-            Kind::Udp { h, .. } => n.udp_close(h, self.owner),
-            _ => {}
         }
         poll(net);
         0
@@ -979,38 +565,25 @@ impl Fds {
     }
 
     /// Readiness bits to report for one registration.
-    fn report(&mut self, net: &mut Option<NetStack>, it: Interest) -> u32 {
+    fn report(&mut self, it: Interest) -> u32 {
         let owner = self.owner;
         let et = it.events & EPOLLET != 0;
         let Some(f) = self.get(it.fd as i64) else { return 0 };
         let mut m = 0u32;
-        // A socket exists only on a machine with a network stack.
-        let n = net.as_mut();
-        match (&mut f.kind, n) {
-            (Kind::Udp { h, seen, out_armed, .. }, Some(n)) => {
-                let q = n.udp_queued(*h, owner);
-                if q > 0 && (!et || q > *seen) {
-                    m |= EPOLLIN;
-                }
-                *seen = q;
-                if !et || *out_armed {
-                    m |= EPOLLOUT;
-                    *out_armed = false;
-                }
-            }
-            (Kind::Own, _) => {
+        match &mut f.kind {
+            Kind::Own => {
                 if crate::netstack::own_pending(owner) {
                     m |= EPOLLIN;
                 }
             }
-            (Kind::EventFd { count, seen }, _) => {
+            Kind::EventFd { count, seen } => {
                 if *count > 0 && (!et || !*seen) {
                     m |= EPOLLIN;
                     *seen = true;
                 }
                 m |= EPOLLOUT;
             }
-            (Kind::Pair { peer, buf, seen }, _) => {
+            Kind::Pair { peer, buf, seen } => {
                 let closed = peer.is_none();
                 if (!buf.is_empty() || closed) && (!et || !*seen) {
                     m |= EPOLLIN;
@@ -1058,7 +631,7 @@ impl Fds {
                     break;
                 }
                 scanned = scanned.saturating_add(1);
-                let m = self.report(net, *it);
+                let m = self.report(*it);
                 if m != 0 {
                     evabi::push_epoll_event(&mut out, m, it.data);
                 }

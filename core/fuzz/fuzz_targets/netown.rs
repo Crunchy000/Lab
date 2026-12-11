@@ -8,7 +8,7 @@
 //! layouts.
 #![no_main]
 
-use core_fuzz::netown::{self, AppEgress, Groups, Owned, Tag, Tenants, UdpTable, EPHEMERAL, GROUP_BASE, MAX_GROUPS};
+use core_fuzz::netown::{self, AppEgress, Groups, Owned, Tag, Tenants, UdpTable, EPHEMERAL, GROUP_BASE, MAX_BIG, MAX_GROUPS};
 use core_fuzz::policy::{self, Grant, PortBlocks, PortTable, BLOCKS, BLOCK_BASE, BLOCK_PORTS, MAX_PORTS};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
@@ -156,8 +156,8 @@ fn be16(b: &[u8], at: usize) -> u16 {
 /// fragment (MF clear, offset 0) and carries a whole TCP header (RFC 9293:
 /// source port at 0, 20 bytes at least) whose source port is held by `who`
 /// or by a group `who` is a member of.
-fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, gm: &Gm, who: u8) -> bool {
-    if m.first() != Some(&1) || m.len() > 1515 {
+fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, uports: &BTreeMap<u16, u8>, gm: &Gm, who: u8) -> bool {
+    if m.first() != Some(&1) {
         return false;
     }
     let f = &m[1..];
@@ -165,6 +165,18 @@ fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, gm: &Gm, who: u8) -> bool {
         return false;
     }
     let p = &f[14..];
+    if m.len() > 1515 {
+        // A whole UDP datagram for the core to fragment: one IPv4 packet of
+        // ours, no options, exactly as long as its header says.
+        return m.len() <= MAX_BIG
+            && be16(f, 12) == 0x0800
+            && p[0] == 0x45
+            && be16(p, 6) & 0x3fff == 0
+            && p[9] == 17
+            && p[12..16] == OUR_IP
+            && be16(p, 2) as usize == p.len()
+            && uports.get(&be16(p, 20)) == Some(&who);
+    }
     match be16(f, 12) {
         0x0806 => p.len() >= 28 && p[8..14] == OUR_MAC && p[14..18] == OUR_IP,
         0x0800 => {
@@ -175,12 +187,16 @@ fn may_send(m: &[u8], ports: &BTreeMap<u16, u8>, gm: &Gm, who: u8) -> bool {
             let frag = be16(p, 6);
             let more = frag & 0x2000 != 0;
             let off = frag & 0x1fff;
-            if ver != 4 || ihl < 20 || more || off != 0 || p[9] != 6 || p.len() < ihl + 20 {
+            if ver != 4 || ihl < 20 || more || off != 0 {
                 return false;
             }
-            match ports.get(&be16(p, ihl)) {
-                Some(&o) => gm.may_use(o, who),
-                None => false,
+            match p[9] {
+                6 if p.len() >= ihl + 20 => match ports.get(&be16(p, ihl)) {
+                    Some(&o) => gm.may_use(o, who),
+                    None => false,
+                },
+                17 if p.len() >= ihl + 8 => uports.get(&be16(p, ihl)) == Some(&who),
+                _ => false,
             }
         }
         _ => false,
@@ -225,7 +241,11 @@ fn message(i: &mut Input, held: &[u16]) -> Vec<u8> {
                 1 => [0x40, 0],
                 _ => [0, 0],
             };
-            let proto = if i.u8() % 4 == 0 { i.u8() } else { 6 };
+            let proto = match i.u8() % 4 {
+                0 => i.u8(),
+                1 => 17,
+                _ => 6,
+            };
             m.extend_from_slice(&[vi, 0, 0, 40, 0, 0, flags[0], flags[1], 64, proto, 0, 0]);
             m.extend_from_slice(&ip);
             m.extend_from_slice(&[10, 0, 2, 2]);
@@ -239,6 +259,25 @@ fn message(i: &mut Input, held: &[u16]) -> Vec<u8> {
             m.extend_from_slice(&sport.to_be_bytes());
             m.extend_from_slice(&[0x1f, 0x90]);
             m.extend_from_slice(&[0; 16]);
+        }
+        _ if i.u8() % 2 == 0 => {
+            // A whole UDP datagram, often larger than a frame.
+            let n = 1400 + i.below(6900);
+            m.extend_from_slice(&[8, 0, 0x45, 0]);
+            m.extend_from_slice(&((n + 28) as u16).to_be_bytes());
+            m.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+            m.extend_from_slice(&ip);
+            m.extend_from_slice(&[10, 0, 2, 2]);
+            let sport = if !held.is_empty() && i.u8() % 4 != 0 { held[i.below(held.len())] } else { i.u16() };
+            m.extend_from_slice(&sport.to_be_bytes());
+            m.extend_from_slice(&[0, 53]);
+            m.extend_from_slice(&((n + 8) as u16).to_be_bytes());
+            m.extend_from_slice(&[0, 0]);
+            m.resize(m.len() + n, 0x5a);
+            if i.u8() % 4 == 0 {
+                let at = i.below(m.len());
+                m[at] ^= 1 << i.below(8);
+            }
         }
         _ => {
             let t = i.u16();
@@ -557,12 +596,13 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(r, want, "tcp_target({dst}, {hash})");
             }
             _ => {
-                let held: Vec<u16> = tpm.keys().copied().collect();
+                let held: Vec<u16> = tpm.keys().chain(upm.keys()).copied().collect();
                 let m = message(&mut i, &held);
-                let want = may_send(&m, &tpm, &gm, who);
+                let want = may_send(&m, &tpm, &upm, &gm, who);
                 let got = match netown::app_frame_kind(&m, OUR_IP, OUR_MAC) {
                     AppEgress::Arp => true,
                     AppEgress::Tcp { sport, .. } => tports.owner_of(sport).is_some_and(|o| netown::may_use_port(&groups, o, who)),
+                    AppEgress::Udp { sport } | AppEgress::UdpBig { sport, .. } => udp.owner_of(sport) == Some(who),
                     AppEgress::Refuse => false,
                 };
                 assert_eq!(got, want, "app {who} sending {m:02x?}");

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # HTTP/3 at EL0: quinn + h3 with rustls (ring provider) inside the isolated
-# process, its QUIC datagrams moved through the core's UDP rings by a thread
-# of its own. The core knows nothing about QUIC or TLS. A throwaway
+# process, which runs its own UDP (tcp=own, apptcp linked in). The core
+# knows nothing about QUIC or TLS. A throwaway
 # certificate is generated per run and staged in the base image. From the
 # host, an HTTP/3 client (aioquic) checks: the handshake (TLS 1.3, ALPN h3),
 # a GET, a 256 KiB body byte for byte, 8 requests on parallel streams of one
@@ -23,7 +23,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 openssl x509 -in "$tmp/cert.pem" -outform DER -out "$tmp/root/etc/tls/cert.der"
 openssl pkcs8 -topk8 -nocrypt -in "$tmp/key.pem" -outform DER -out "$tmp/root/etc/tls/key.der"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf 'net=4433 h3srv 4433\0' > "$tmp/cmd0"
+printf 'net=4433 tcp=own h3srv 4433\0' > "$tmp/cmd0"
 port="${H3_PORT:-$(./port.sh udp)}"
 log="$tmp/serial.log"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
@@ -137,4 +137,4 @@ wait $qpid || true
 grep -a '^h3:\|panicked\|restarting' "$log" || true
 grep -aq "h3: quit requested" "$log" || { echo "FAIL  the HTTP/3 server did not quit cleanly"; cat "$log"; exit 1; }
 ! grep -aq "restarting" "$log" || { echo "FAIL  the HTTP/3 server was restarted"; exit 1; }
-echo "ok    HTTP/3 served at EL0 over the core's UDP rings"
+echo "ok    HTTP/3 served at EL0 over its own UDP"

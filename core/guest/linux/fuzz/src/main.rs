@@ -308,16 +308,13 @@ const CALLS: &[(u32, &[K])] = &[
     (168, &[Out, Out, Ptr]),
     (101, &[Ptr, Out]),
     (115, &[Int(&[0, 1, 4, 99]), Int(&[0, 1]), Ptr, Out]),
-    // The core's UDP rings (setup on a socket, then enter).
-    (0x1100, &[Fd, Mem, Int(&[0, 1, 2, 4, 64, 4096, u64::MAX])]),
-    (0x1101, &[Fd, Int(&[0, 1, 2, 64, u64::MAX])]),
     (134, &[Int(&[2, 11, 13]), Ptr, Out]),
     (135, &[Int(&[0, 1, 2]), Ptr, Out]),
     (261, &[Int(&[0]), Int(&[3, 7]), Ptr, Out]),
-    // The calls of an app that runs its own TCP (refused for anyone else:
+    // The calls of an app that runs its own TCP and UDP (refused for anyone else:
     // the fuzzer does not run with tcp=own) and the native ABI.
-    (0x1002, &[Int(&[0, 80, 8080, 9000, 65535])]),
-    (0x1003, &[Int(&[0, 80, 9000])]),
+    (0x1002, &[Int(&[0, 80, 8080, 9000, 65535]), Int(&[0, 6, 17])]),
+    (0x1003, &[Int(&[0, 80, 9000]), Int(&[0, 6, 17])]),
     (0x1004, &[Out, Len]),
     (0x1005, &[In, Len]),
     (0x1006, &[]),

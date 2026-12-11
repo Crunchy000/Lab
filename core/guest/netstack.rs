@@ -1,24 +1,28 @@
 //! The core's network: the verified UDP/IP layer, and the frames of the
-//! apps that run their own TCP.
+//! apps that run their own TCP and UDP.
 //!
-//! The core owns the device and handles what it can afford to verify (UDP,
-//! ICMP echo, IP fragments, ARP: `../src/udp.rs`, `../src/ip.rs`). It
-//! contains no TCP code: every app that speaks TCP runs it itself
-//! (`tcp=own`, smoltcp linked into the app, `linux/apptcp`). The core hands
-//! each app the frames for the ports it holds (verified
-//! `netown::tcp_target`: its own ports, its block of outgoing ports, or its
-//! port group's) and puts an app's frames on the wire only if they are our
-//! ARP or TCP from a port it may use (verified `netown::app_frame_kind`,
-//! `netown::may_use_port`), opening connections only to where its `out=`
-//! list allows. Policy stays in the core: which process may listen on which
-//! port is decided by the verified `PortTable`. A bug in an app's TCP can
-//! harm its own connections, not the core, another app, or anyone's memory.
+//! The core owns the device and handles what it can afford to verify (ICMP
+//! echo and port unreachable, IP fragments, ARP, the UDP/IP header:
+//! `../src/udp.rs`, `../src/ip.rs`). It contains no TCP code and no UDP
+//! sockets: every app that speaks TCP or UDP runs it itself (`tcp=own`,
+//! smoltcp linked into the app, `linux/apptcp`). The core hands each app
+//! the frames for the ports it holds (verified `netown::tcp_target`: its
+//! own ports, its block of outgoing ports, or its port group's; verified
+//! `UdpTable::target` for UDP, with fragments reassembled first) and puts
+//! an app's frames on the wire only if they are our ARP, TCP from a port it
+//! may use, or UDP from a UDP port it holds (verified
+//! `netown::app_frame_kind`, `netown::may_use_port`); a whole datagram
+//! larger than a frame it fragments itself. Connections open only to where
+//! its `out=` list allows. Policy stays in the core: which process may use
+//! which port is decided by the verified `PortTable` and `UdpTable`. A bug
+//! in an app's TCP or UDP can harm its own traffic, not the core, another
+//! app, or anyone's memory.
 //!
 //! Messages to an app are a kind byte and a frame: 2 Frame{bytes}.
 
 use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -35,25 +39,15 @@ const INBOX_FRAMES: usize = 256;
 /// QEMU user networking: this guest is 10.0.2.15, the gateway 10.0.2.2.
 pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
 
-/// Most UDP sockets on the machine, and what one may have queued.
-pub const MAX_UDP: usize = 16;
-const UDP_QUEUE_BYTES: u64 = 64 * 1024;
-const UDP_QUEUE_LEN: usize = 64;
+/// Most UDP ports the apps hold for their own UDP, on the machine and per
+/// process.
+pub const MAX_UDP: usize = 64;
+pub const MAX_UDP_PER_PROC: usize = 4;
 /// QEMU user networking's gateway (and the host's side of the tap the
 /// benchmarks use).
 pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
-/// QEMU user networking's gateway, used when we have not heard from a peer.
+/// QEMU user networking's gateway's MAC (the self-tests' peer).
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
-const EMSGSIZE: i64 = 90;
-const EAGAIN: i64 = 11;
-
-/// A UDP socket's queue. Its owner and bound port are in the verified
-/// `UdpTable`, out of the glue's reach.
-pub struct UdpSock {
-    pub q: VecDeque<([u8; 4], u16, Vec<u8>)>,
-    bytes: Budget,
-    pub dropped: u64,
-}
 
 /// A datagram being reassembled from IP fragments.
 struct FragSlot {
@@ -205,6 +199,16 @@ const MAX_PROCS: usize = crate::mmu::MAX_PROCS as usize;
 static PORT_OWNER: [AtomicU8; 65536] = [const { AtomicU8::new(FREE) }; 65536];
 const FREE: u8 = 0xff;
 
+/// A copy of the UDP port table any core reads with no lock: the process
+/// holding each UDP port (`FREE`: none). Written under `BKL` right after
+/// each change to the verified `UdpTable` (`sync_udp`, `sync_udp_owner`);
+/// trusted to be the table as of the last change, as `PORT_OWNER` is.
+static UDP_OWNER: [AtomicU8; 65536] = [const { AtomicU8::new(FREE) }; 65536];
+
+/// The IP identification of the next datagram the core sends as fragments
+/// (for any process, with no lock).
+static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
+
 /// The port groups (the copies of a lambda task sharing its port), fixed at
 /// boot (`set_groups`), read by any core with no lock.
 static GROUPS: crate::percore::BootOnce<Groups> = crate::percore::BootOnce::new();
@@ -249,7 +253,8 @@ fn target_now(dst: u16, ip: [u8; 4], sport: u16) -> u8 {
     }
 }
 /// What each core took from the card with no lock and could not hand on
-/// itself (ARP, UDP, ICMP, fragments: they need the stack), for its next
+/// itself (ARP, ICMP, fragments, a datagram for no app's own UDP: they need
+/// the stack), for its next
 /// `poll` under `BKL`; and whether it just looked at the card, so that poll
 /// need not look again.
 struct Stash {
@@ -380,12 +385,32 @@ fn poll_card_now() -> Option<bool> {
                         }
                     }
                 }
-                // Safety: this core's own (above).
-                None => unsafe { (*st.0.frames.get()).push(f) },
+                None => {
+                    // A whole datagram (verified parse: checksums, ours,
+                    // unfragmented) for a port an app holds for its own
+                    // UDP goes straight to it, as a TCP segment does.
+                    let own = udp::parse(&f, OUR_IP)
+                        .map(|d| udp_holder(d.dst_port))
+                        .filter(|&p| p != FREE && is_own(p));
+                    match own.and_then(|p| INBOXES.get(p as usize)) {
+                        Some(ib) => {
+                            if ib.frames() >= INBOX_FRAMES || ib.push(frame_msg(&f)).is_err() {
+                                INBOX_DROPS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        // Safety: this core's own (above).
+                        None => unsafe { (*st.0.frames.get()).push(f) },
+                    }
+                }
             }
         }
         moved
     })
+}
+
+/// Who holds UDP port `port`, from the copy (`FREE`: nobody).
+fn udp_holder(port: u16) -> u8 {
+    UDP_OWNER.get(port as usize).map_or(FREE, |o| o.load(Ordering::Acquire))
 }
 
 /// Process `proc` runs its own TCP (`tcp=own`): it takes the frames for
@@ -452,17 +477,32 @@ pub unsafe fn own_take(proc: u8, room: usize, mut put: impl FnMut(&[u8]) -> bool
     n
 }
 
+/// What may become of a frame message an app that runs its own TCP and
+/// UDP hands the core (`own_may_send`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnOut {
+    /// Dropped.
+    Refuse,
+    /// Its frame (`m[1..]`) goes on the wire as it is.
+    Frame,
+    /// A whole UDP datagram too large for a frame: the core sends its IP
+    /// payload as fragments (`send_fragments`).
+    Fragments { dst: [u8; 4] },
+}
+
 /// May the app `proc` that runs its own TCP put frame message `m` on the
-/// wire? The verified parse (`netown::app_frame_kind`): our ARP, or a TCP
+/// wire? The verified parse (`netown::app_frame_kind`): our ARP; a TCP
 /// segment from a port `proc` may use (verified `netown::may_use_port`: it
 /// holds it, alone or through a block, or its group does; the copy of the
-/// port table, `PORT_OWNER`); a segment that opens a connection only to a
-/// destination on its `out=` list (`out`, verified `policy::dest_allowed`).
-pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> bool {
+/// port table, `PORT_OWNER`), one that opens a connection only to a
+/// destination on its `out=` list (`out`, verified `policy::dest_allowed`);
+/// or a UDP datagram from a UDP port it holds (the copy of the UDP table,
+/// `UDP_OWNER`), which the core fragments if it is larger than a frame.
+pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> OwnOut {
     if !is_own(proc) {
-        return false;
+        return OwnOut::Refuse;
     }
-    match netown::app_frame_kind(m, OUR_IP, card::mac()) {
+    let ok = match netown::app_frame_kind(m, OUR_IP, card::mac()) {
         netown::AppEgress::Refuse => false,
         netown::AppEgress::Arp => true,
         netown::AppEgress::Tcp { sport, dst, dport, opens } => {
@@ -470,7 +510,42 @@ pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> bool {
             GROUPS.get().is_some_and(|gs| netown::may_use_port(gs, o, proc))
                 && (!opens || crate::policy::dest_allowed(out, u32::from_be_bytes(dst), dport))
         }
+        netown::AppEgress::Udp { sport } => udp_holder(sport) == proc,
+        netown::AppEgress::UdpBig { sport, dst } => {
+            return if udp_holder(sport) == proc { OwnOut::Fragments { dst } } else { OwnOut::Refuse };
+        }
+    };
+    if ok { OwnOut::Frame } else { OwnOut::Refuse }
+}
+
+/// Send the whole UDP datagram in message `m` (`OwnOut::Fragments`: kind
+/// byte, Ethernet and 20-byte IP headers, then its IP payload) as IP
+/// fragments the core builds: our MAC and address, the app's destination
+/// MAC, a fresh identification, each piece inside the payload (verified
+/// `ip::frag_at`, `ip::build_ip`). All or none: none if the card has no
+/// room for every piece. True if they went.
+pub fn send_fragments(m: &[u8], dst: [u8; 4]) -> bool {
+    let (Some(body), Some(mac)) = (m.get(1 + udp::ETH_HDR + udp::IP_MIN..), m.get(1..7)) else { return false };
+    let Ok(dst_mac) = <[u8; 6]>::try_from(mac) else { return false };
+    // `frag_count`'s precondition, checked rather than taken from the parse.
+    if body.is_empty() || body.len() > ip::MAX_IP_PAYLOAD {
+        return false;
     }
+    let n = ip::frag_count(body.len());
+    if card::room() < n {
+        return false;
+    }
+    let id = NEXT_IP_ID.fetch_add(1, Ordering::Relaxed);
+    let me = card::mac();
+    let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for idx in 0..n {
+        let (off, len, more) = ip::frag_at(body.len(), idx);
+        let Some(piece) = off.checked_add(len).and_then(|e| body.get(off..e)) else { return false };
+        let flags_off = (off / 8) as u16 | if more { 0x2000 } else { 0 };
+        pieces.push(ip::build_ip(dst_mac, me, OUR_IP, dst, 17, id, flags_off, piece));
+    }
+    let refs: Vec<&[u8]> = pieces.iter().map(|p| p.as_slice()).collect();
+    card::send_all(&refs) == n
 }
 
 pub struct NetStack {
@@ -479,13 +554,11 @@ pub struct NetStack {
     /// Blocks of local ports for the outgoing connections of apps that run
     /// their own TCP; never a port `ports` has (`policy::claim_listen`).
     blocks: crate::policy::PortBlocks,
-    /// UDP: its own port table (a UDP port is separate from a TCP port) and
-    /// the sockets, kept together by the verified `UdpTable`; and the
-    /// link-layer addresses we have heard.
-    udp: UdpTable<UdpSock>,
-    neighbors: Vec<([u8; 4], [u8; 6])>,
+    /// UDP: its own port table (a UDP port is separate from a TCP port),
+    /// each port an app holds for its own UDP a slot of the verified
+    /// `UdpTable` bound to it.
+    udp: UdpTable<()>,
     frags: Vec<FragSlot>,
-    next_ip_id: u16,
     last_icmp_us: u64,
     /// Which tenant each process belongs to (verified: fixed once set; a
     /// port group has the processes of one tenant only).
@@ -513,9 +586,7 @@ impl NetStack {
             ports: PortTable::new(),
             blocks: crate::policy::PortBlocks::new(),
             udp: UdpTable::new(MAX_UDP),
-            neighbors: Vec::new(),
             frags: Vec::new(),
-            next_ip_id: 1,
             last_icmp_us: 0,
             tenants: Tenants::new(Vec::new()),
             next_eph: crate::policy::EPHEMERAL,
@@ -524,11 +595,12 @@ impl NetStack {
         }
     }
 
-    /// Take what the device has: ARP, UDP, fragments and echo requests are
-    /// handled here by the verified code; a TCP frame goes to the app that
-    /// holds its destination port, or the member of the port group that
-    /// does (verified header parse, port table and `netown::tcp_target`);
-    /// the rest is dropped. True if a frame arrived.
+    /// Take what the device has: ARP, fragments, echo requests and
+    /// datagrams for ports nobody holds are handled here by the verified
+    /// code; a TCP frame goes to the app that holds its destination port,
+    /// or the member of the port group that does (verified header parse,
+    /// port table and `netown::tcp_target`), and a UDP datagram to the app
+    /// that holds its port; the rest is dropped. True if a frame arrived.
     pub fn poll(&mut self) -> bool {
         let mut busy = false;
         // Look at the card (TCP goes straight to the apps), unless this call
@@ -541,7 +613,6 @@ impl NetStack {
             busy = true;
         if let Some(a) = ip::parse_arp(&frame, OUR_IP) {
                 // Who has our address? We do (verified parse and reply). Replies go to the apps.
-                self.learn(a.sender_ip, a.sender_mac);
                 if a.op == 1 {
                     let r = ip::arp_reply(a, card::mac(), OUR_IP);
                     card::send(&r);
@@ -726,6 +797,7 @@ impl NetStack {
             u.store(false, Ordering::Release);
         }
         self.udp.release_owner(owner);
+        self.sync_udp_owner(owner);
     }
 
     /// Set the tenants once, at boot: process `k` belongs to `of[k]`.
@@ -756,7 +828,7 @@ impl NetStack {
 
     /// May process `owner` open one more UDP socket without taking its tenant
     /// over `tenant_udp=`?
-    pub fn tenant_udp_room(&self, owner: u8) -> bool {
+    fn tenant_udp_room(&self, owner: u8) -> bool {
         match self.caps_of(owner) {
             Some((t, TenantCaps { udp: Some(cap), .. })) => crate::policy::Budget { cap, used: self.tenant_udp(t) }.take(1),
             _ => true,
@@ -765,47 +837,81 @@ impl NetStack {
 
     // ------------------------------------------------------------- UDP ----
 
-    pub fn udp_open(&mut self, owner: u8) -> Option<usize> {
-        if !self.tenant_udp_room(owner) {
-            return None; // its tenant's UDP sockets are used up (tenant_udp=)
+    /// UDP port `port`'s entry in the copy other cores read (`UDP_OWNER`),
+    /// as the verified table has it now.
+    fn sync_udp(&self, port: u16) {
+        if let Some(x) = UDP_OWNER.get(port as usize) {
+            x.store(self.udp.owner_of(port).unwrap_or(FREE), Ordering::Release);
         }
-        let sock = UdpSock { q: VecDeque::new(), bytes: Budget::new(UDP_QUEUE_BYTES), dropped: 0 };
-        self.udp.open(owner, sock)
     }
 
-    /// Bind socket `h` of process `owner` to `port` (0: any free port).
-    pub fn udp_bind(&mut self, h: usize, port: u16, owner: u8, allowed: Option<&[u16]>) -> Grant {
-        // An allow-list limits the ports a process may bind by number; an
-        // ephemeral source port (49152 and up, picked by the verified table)
-        // is always allowed, so an allow-listed client can still send (DNS, ...).
-        self.udp.bind(h, owner, port, allowed.is_some(), allowed.unwrap_or(&[]))
+    /// Every entry of `owner`'s in the copy, after it released UDP ports.
+    fn sync_udp_owner(&self, owner: u8) {
+        for p in 0..UDP_OWNER.len() {
+            let Some(x) = UDP_OWNER.get(p) else { continue };
+            if x.load(Ordering::Relaxed) == owner {
+                x.store(self.udp.owner_of(p as u16).unwrap_or(FREE), Ordering::Release);
+            }
+        }
     }
 
-    /// The port `owner`'s socket `h` is bound to (0: none, or not its socket);
-    /// verified to be a port `owner` holds.
-    pub fn udp_port(&self, h: usize, owner: u8) -> u16 {
-        self.udp.port_of(h, owner)
+    /// UDP ports process `owner` holds (its sockets, or its own UDP's ports).
+    fn udp_held(&self, owner: u8) -> u64 {
+        let mut n = 0u64;
+        for h in 0..self.udp.len() {
+            if self.udp.tag(h).is_some_and(|t| t.owner == owner) {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
-    pub fn udp_close(&mut self, h: usize, owner: u8) {
-        self.udp.close(h, owner);
+    /// Process `owner`, which runs its own UDP, holds UDP port `port` (0: a
+    /// free ephemeral port the verified table picks) for a socket of its
+    /// own: the port, or why not. A slot of the verified `UdpTable` stands
+    /// for the port, so the same rules hold as for the core's sockets: a
+    /// port by number only if its `net=` list (`allowed`) names it, one
+    /// holder per port, at most `MAX_UDP_PER_PROC` a process and its
+    /// tenant's `tenant_udp=`.
+    pub fn claim_udp(&mut self, owner: u8, port: u16, allowed: Option<&[u16]>) -> Result<u16, Grant> {
+        if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: self.udp_held(owner) }).take(1) {
+            return Err(Grant::Full);
+        }
+        if !self.tenant_udp_room(owner) {
+            return Err(Grant::Full); // its tenant's UDP ports are used up (tenant_udp=)
+        }
+        let Some(h) = self.udp.open(owner, ()) else { return Err(Grant::Full) };
+        // An allow-list limits the ports a process may hold by number; an
+        // ephemeral port (49152 and up, picked by the verified table) is
+        // always allowed, so an allow-listed client can still send (DNS, ...).
+        match self.udp.bind(h, owner, port, allowed.is_some(), allowed.unwrap_or(&[])) {
+            Grant::Granted => {
+                let p = self.udp.port_of(h, owner);
+                self.sync_udp(p);
+                Ok(p)
+            }
+            g => {
+                self.udp.close(h, owner);
+                Err(g)
+            }
+        }
     }
 
-    fn learn(&mut self, ip: [u8; 4], mac: [u8; 6]) {
-        if let Some(e) = self.neighbors.iter_mut().find(|e| e.0 == ip) {
-            e.1 = mac;
-        } else if self.neighbors.len() < 16 {
-            self.neighbors.push((ip, mac));
+    /// Process `owner` gives back UDP port `port` it held for its own UDP.
+    pub fn release_udp(&mut self, owner: u8, port: u16) {
+        if let Some(h) = self.udp.target(port) {
+            self.udp.close(h, owner);
+            self.sync_udp(port);
         }
     }
 
     /// A datagram the verified parser accepted: hand it only to the process
-    /// that owns the destination port.
+    /// that holds the destination port (a whole one reassembled from
+    /// fragments too, larger than a frame), or say nobody listens.
     fn udp_deliver(&mut self, d: udp::Datagram, frame: &[u8]) {
-        self.learn(d.src_ip, d.src_mac);
-        // Verified: only a socket bound to the port, of the process that holds it.
-        let sock = self.udp.target(d.dst_port).and_then(|h| self.udp.deliver_mut(h));
-        let Some(s) = sock else {
+        // Verified: only the process that holds the port (`UdpTable::target`).
+        let to = self.udp.target(d.dst_port).and_then(|h| self.udp.tag(h)).map(|t| t.owner).filter(|&o| is_own(o));
+        let Some(o) = to else {
             // Nobody listens there: say so (ICMP port unreachable), at most once a millisecond.
             let now = arch::now_us();
             if now.wrapping_sub(self.last_icmp_us) >= 1000 {
@@ -816,13 +922,7 @@ impl NetStack {
             }
             return;
         };
-        // `udp::parse` proves the payload lies inside the frame.
-        let Some(payload) = d.off.checked_add(d.len).and_then(|e| frame.get(d.off..e)) else { return };
-        if s.q.len() >= UDP_QUEUE_LEN || !s.bytes.take(d.len as u64) {
-            s.dropped = s.dropped.saturating_add(1);
-            return;
-        }
-        s.q.push_back((d.src_ip, d.src_port, payload.to_vec()));
+        to_app(o, frame);
     }
 
     /// One more fragment of a UDP datagram: keep it in a bounded slot, and when the
@@ -866,81 +966,35 @@ impl NetStack {
         }
     }
 
-    pub fn udp_recv(&mut self, h: usize, owner: u8) -> Option<([u8; 4], u16, Vec<u8>)> {
-        let s = self.udp.get_mut(h, owner)?;
-        let (ip, port, data) = s.q.pop_front()?;
-        s.bytes.give(data.len() as u64);
-        Some((ip, port, data))
-    }
-
-    pub fn udp_queued(&self, h: usize, owner: u8) -> usize {
-        self.udp.get(h, owner).map_or(0, |s| s.q.len())
-    }
-
-    /// Send `payload` from socket `h` (which must be bound).
-    pub fn udp_send(&mut self, h: usize, owner: u8, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> Result<usize, i64> {
-        let port = self.udp_port(h, owner);
-        if port == 0 {
-            return Err(9); // EBADF: not this process's bound socket
-        }
-        if payload.len() > udp::MAX_UDP_PAYLOAD || dst_port == 0 {
-            return Err(EMSGSIZE);
-        }
-        let dst_mac = self.neighbors.iter().find(|e| e.0 == dst_ip).map_or(GATEWAY_MAC, |e| e.1);
-        let mac = card::mac();
-        let frame = udp::build(dst_mac, mac, OUR_IP, dst_ip, port, dst_port, payload);
-        if payload.len() <= udp::MAX_PAYLOAD {
-            return if card::send(&frame) { Ok(payload.len()) } else { Err(EAGAIN) };
-        }
-        // Too big for one frame: send the IP payload as fragments (all or none).
-        let Some(body) = frame.get(udp::ETH_HDR + udp::IP_MIN..) else { return Err(EMSGSIZE) };
-        // `frag_count`'s precondition (0 < len <= MAX_IP_PAYLOAD), checked
-        // rather than taken from `udp::build`'s length.
-        if body.is_empty() || body.len() > ip::MAX_IP_PAYLOAD {
-            return Err(EMSGSIZE);
-        }
-        let n = ip::frag_count(body.len());
-        if card::room() < n {
-            return Err(EAGAIN);
-        }
-        let id = self.next_ip_id;
-        self.next_ip_id = self.next_ip_id.wrapping_add(1);
-        for idx in 0..n {
-            // `frag_at` proves each piece lies inside the payload.
-            let (off, len, more) = ip::frag_at(body.len(), idx);
-            let Some(piece) = off.checked_add(len).and_then(|e| body.get(off..e)) else { break };
-            let flags_off = (off / 8) as u16 | if more { 0x2000 } else { 0 };
-            let fr = ip::build_ip(dst_mac, mac, OUR_IP, dst_ip, 17, id, flags_off, piece);
-            card::send(&fr);
-        }
-        Ok(payload.len())
-    }
-
-    /// Boot self-test of handle ownership: a socket handle works only for the
-    /// process that opened it.
+    /// Boot self-test of UDP port ownership: a port one process holds for
+    /// its own UDP is not granted to another, another cannot give it back,
+    /// and once its holder does, it is free.
     pub fn handle_selftest(&mut self) -> bool {
-        let Some(h) = self.udp_open(0) else { return false };
-        let granted = self.udp_bind(h, 40000, 0, None) == Grant::Granted;
-        let mine = self.udp_port(h, 0) == 40000;
-        let theirs = self.udp_port(h, 1) == 0
-            && self.udp_queued(h, 1) == 0
-            && self.udp_recv(h, 1).is_none()
-            && self.udp_send(h, 1, [10, 0, 2, 2], 9, b"x").is_err();
-        self.udp_close(h, 1); // another process cannot close it
-        let still = self.udp_port(h, 0) == 40000;
-        self.udp_close(h, 0);
-        let gone = self.udp_port(h, 0) == 0;
+        // The self-test's processes run no UDP of their own: the copy other
+        // cores read must not route to them meanwhile.
+        let granted = self.claim_udp(0, 40000, None) == Ok(40000);
+        let mine = self.udp_owner(40000) == Some(0);
+        let theirs = self.claim_udp(1, 40000, None) == Err(Grant::InUse);
+        self.release_udp(1, 40000); // another process cannot give it back
+        let still = self.udp_owner(40000) == Some(0);
+        let eph = self.claim_udp(1, 0, Some(&[])).is_ok_and(|p| p >= netown::EPHEMERAL);
+        self.release_udp(0, 40000);
+        let gone = self.udp_owner(40000).is_none();
         self.release_owner(0);
-        granted && mine && theirs && still && gone
+        self.release_owner(1);
+        granted && mine && theirs && still && eph && gone
     }
 
     /// Boot self-test of the egress rule for apps that run their own TCP
     /// (verified `netown::app_frame_kind`, `netown::may_use_port`) on a
     /// scratch table: process 0 holds port 7001, process 1 port 7002, and
-    /// group 2 (processes 2 and 3, one tenant) port 7003. Process 0 may send
-    /// TCP from 7001 and ARP, and nothing else: not from 1's port or the
-    /// group's, as a fragment, or any UDP; process 3 may send from the
-    /// group's port, process 4 (another tenant) may not.
+    /// group 2 (processes 2 and 3, one tenant) port 7003; process 0 holds UDP
+    /// port 7005. Process 0 may send TCP from 7001, UDP from 7005 (a whole
+    /// datagram larger than a frame too) and ARP, and nothing else: not TCP
+    /// from 1's port or the group's, UDP from its TCP port, a fragment, or a
+    /// frame longer than its IP header says; process 1 may not send UDP from
+    /// 7005; process 3 may send from the group's port, process 4 (another
+    /// tenant) may not.
     pub fn egress_selftest(&self) -> bool {
         let me = card::mac();
         let mut ports = PortTable::new();
@@ -948,6 +1002,11 @@ impl NetStack {
         let g2 = netown::GROUP_BASE + 2;
         if ports.claim(7001, 0, false, &[]) != Grant::Granted || ports.claim(7002, 1, false, &[]) != Grant::Granted
             || ports.claim(7003, g2, false, &[]) != Grant::Granted {
+            return false;
+        }
+        let mut uports: UdpTable<()> = UdpTable::new(2);
+        let Some(uh) = uports.open(0, ()) else { return false };
+        if uports.bind(uh, 0, 7005, false, &[]) != Grant::Granted {
             return false;
         }
         let msg = |proto: u8, sport: u16, flags_off: u16| {
@@ -965,7 +1024,16 @@ impl NetStack {
             netown::AppEgress::Refuse => false,
             netown::AppEgress::Arp => true,
             netown::AppEgress::Tcp { sport, .. } => ports.owner_of(sport).is_some_and(|o| netown::may_use_port(&gs, o, p)),
+            netown::AppEgress::Udp { sport } | netown::AppEgress::UdpBig { sport, .. } => uports.owner_of(sport) == Some(p),
         };
+        // A whole datagram of 4000 bytes from 7005, as one message; the same
+        // with its IP total length one byte short.
+        let mut big = vec![1u8];
+        big.extend_from_slice(&udp::build(GATEWAY_MAC, me, OUR_IP, [10, 0, 2, 2], 7005, 9, &[7u8; 4000]));
+        let mut short = big.clone();
+        if let Some(b) = short.get_mut(18) {
+            *b = b.wrapping_sub(1);
+        }
         let mut arp = vec![1u8];
         arp.extend_from_slice(&ip::arp_reply(ip::ArpInfo { op: 1, sender_mac: GATEWAY_MAC, sender_ip: [10, 0, 2, 2] }, me, OUR_IP));
         ok(&msg(6, 7001, 0), 0)
@@ -975,6 +1043,12 @@ impl NetStack {
             && !ok(&msg(6, 7004, 0), 0)
             && !ok(&msg(6, 7001, 0x2000), 0)
             && !ok(&msg(17, 7001, 0), 0)
+            && ok(&msg(17, 7005, 0), 0)
+            && !ok(&msg(17, 7005, 0), 1)
+            && !ok(&msg(17, 7005, 0x2000), 0)
+            && ok(&big, 0)
+            && !ok(&big, 1)
+            && !ok(&short, 0)
             && ok(&msg(6, 7003, 0), 3)
             && !ok(&msg(6, 7003, 0), 4)
     }

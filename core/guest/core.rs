@@ -8,8 +8,7 @@
 //!               sys.rs (every app pointer and length checked),
 //!               net.rs + virtq.rs (the device and its rings)
 //!               threads.rs (which thread runs where, with which task's
-//!               page tables; futex wakes),
-//!               uring.rs (UDP ring indices and entries)
+//!               page tables; futex wakes)
 //!   unverified: this file (boot, exception vectors, syscall dispatch,
 //!               restart, watchdog, the lock), phy.rs (frame copies)
 //!
@@ -62,8 +61,6 @@ pub mod threads;
 #[path = "../src/life.rs"]
 #[allow(dead_code)]
 pub mod life;
-#[path = "../src/uring.rs"]
-pub mod uring;
 #[path = "../src/hw.rs"]
 pub mod hw;
 #[path = "../src/mmu.rs"]
@@ -3974,13 +3971,13 @@ extern "C" fn guest_main() -> ! {
     });
     if let Some(n) = net.as_mut() {
         if !n.handle_selftest() {
-            fatal("socket handle ownership self-test failed");
+            fatal("UDP port ownership self-test failed");
         }
-        println!("ok    handles: a socket handle works only for the process that opened it; a stale or foreign handle is a dead socket");
+        println!("ok    udp ports: a UDP port an app holds for its own UDP is granted to no other process, and only its holder gives it back");
         if !n.egress_selftest() {
             fatal("app egress self-test failed");
         }
-        println!("ok    app egress: an app that runs its own TCP may send only ARP and TCP from its own ports or its group's (verified)");
+        println!("ok    app egress: an app that runs its own TCP and UDP may send only ARP, TCP from its own ports or its group's, and UDP from its own UDP ports, which the core fragments when larger than a frame (verified)");
     }
     if net.is_some() {
         if !netstack::NetStack::udp_selftest() {

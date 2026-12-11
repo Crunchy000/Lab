@@ -302,15 +302,14 @@ impl Proc {
     /// only by the calls that reach the network, the logs, the entropy
     /// device or a volume; the rest touch nothing but this process.
     pub fn syscall(&mut self, big: &mut crate::Big, n: u64, a: [u64; 6]) -> Out {
-        // The calls that reach the network stack (a descriptor call only
-        // for a socket), and those that reach the logs (stdout, stderr), the
-        // entropy device (getrandom) or the volume (the syncs).
+        // The calls that reach the network stack: an app's own TCP and
+        // UDP claiming ports, or taking frames that first need the stack
+        // (the core has no sockets); and those that reach the entropy
+        // device (getrandom) or the volume (the syncs).
         let on_net = match n {
-            63 | 64 | 65 | 66 | 57 => self.fds.on_net(a[0] as i64),
-            198 | 200 | 204 | 205 | 0x1101 | 206 | 207 | 211 | 212 => true,
-            // An epoll set that watches only this process's own descriptors
-            // needs no stack, unless frames wait for it in this core's stash.
-            22 => self.fds.on_net(a[0] as i64) || crate::netstack::stashed(),
+            // An epoll wait needs no stack, unless frames wait in this
+            // core's stash (an ARP reply for the apps, a fragment).
+            22 => crate::netstack::stashed(),
             0x1002 | 0x1003 | 0x1004 | 0x1007 => self.own_tcp,
             _ => false,
         };
@@ -360,22 +359,17 @@ impl Proc {
             25 => if a[0] < 3 { 0 } else { self.fds.fcntl(a[0] as i64, a[1], a[2]) },
             29 => if a[1] == 0x5421 { self.fds.fionbio(a[0] as i64, a[2]) } else { -ENOTTY },
             // ------------------------------------------- sockets, epoll ----
-            198 => self.fds.socket(net, a[0], a[1]),
-            200 => self.fds.bind(net, a[0] as i64, a[1], a[2]),
-            201 | 202 | 242 => self.fds.listen(a[0] as i64), // listen, accept, accept4
-            204 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], false),
-            205 => self.fds.getsockname(net, a[0] as i64, a[1], a[2], true),
+            // The core has no network sockets: TCP and UDP run in the app.
+            198 => self.fds.socket(a[0]),
+            // bind, listen, accept, connect, getsockname, getpeername, accept4
+            200 | 201 | 202 | 203 | 204 | 205 | 242 => self.fds.not_socket(a[0] as i64),
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // Not running its own TCP: ENOSYS, but known, so not reported as
             // unsupported (apptcp, linked into a program, asks with 0x1006 at
             // its first socket call whether to run TCP or pass the calls on).
             0x1002..=0x1008 => -ENOSYS,
-            // UDP rings (this core's own ABI, see `sock.rs`).
-            0x1100 => self.fds.ring_setup(a[0] as i64, a[1], a[2]),
-            0x1101 => self.fds.ring_enter(net, a[0] as i64, a[1]),
-            203 => self.fds.connect(a[0] as i64, a[1], a[2]),
-            206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
-            207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3], a[4], a[5]),
+            206 => self.fds.sendto(net, a[0] as i64, a[1], a[2], a[3]),
+            207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
             209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
             210 => self.fds.shutdown(a[0] as i64),
@@ -448,14 +442,20 @@ impl Proc {
     /// table, as a bind would; the frames go in and out through the verified
     /// routing and frame check (`netstack::own_may_send`).
     ///
-    /// * `0x1002 (port)`: hold `port` to listen on (its `net=` list applies).
-    /// * `0x1003 (port)`: give it back.
+    /// * `0x1002 (port)`: hold TCP port `port` to listen on (its `net=` list
+    ///   applies). `0x1002 (port, 17)`: hold UDP port `port` for a socket of
+    ///   its own UDP (0: a free ephemeral port), with the same rules as the
+    ///   core's UDP sockets had (`NetStack::claim_udp`): the port held.
+    /// * `0x1003 (port)`: give TCP port `port` back; `0x1003 (port, 17)`:
+    ///   UDP port `port`.
     /// * `0x1004 (buf, len)`: take the messages waiting (frames, and a hello
     ///   with our MAC after each start), each as a two-byte length and its
     ///   bytes; the bytes written, 0 if none. Never waits: wait on `0x1006`.
     /// * `0x1005 (buf, len)`: send frames, each as a two-byte length and a
     ///   message (kind 1, the frame); those the check refuses are dropped.
-    ///   The count sent.
+    ///   A message may also hold one whole UDP datagram larger than a frame
+    ///   (at most `netown::MAX_BIG` bytes), which the core sends as IP
+    ///   fragments. The count sent.
     /// * `0x1006`: a descriptor, readable while messages wait.
     /// * `0x1007`: a block of `policy::BLOCK_PORTS` local ports for
     ///   outgoing connections: its first port.
@@ -464,6 +464,22 @@ impl Proc {
     fn own_call(&mut self, net: &mut Option<NetStack>, n: u64, a: [u64; 6]) -> i64 {
         let owner = self.fds.owner();
         match n {
+            0x1002 if a[1] == 17 => {
+                let Some(st) = net.as_mut() else { return -ENOSYS };
+                let Ok(port) = u16::try_from(a[0]) else { return -EINVAL };
+                match st.claim_udp(owner, port, self.fds.allowed_ports()) {
+                    Ok(p) => p as i64,
+                    Err(crate::policy::Grant::InUse) => -98,     // EADDRINUSE
+                    Err(crate::policy::Grant::NotAllowed) => -13, // EACCES
+                    Err(_) => -24,                                // EMFILE: its UDP ports are used up
+                }
+            }
+            0x1003 if a[1] == 17 => {
+                let Some(st) = net.as_mut() else { return -ENOSYS };
+                let Ok(port) = u16::try_from(a[0]) else { return -EINVAL };
+                st.release_udp(owner, port);
+                0
+            }
             0x1002 => {
                 let Some(st) = net.as_mut() else { return -ENOSYS };
                 let Ok(port) = u16::try_from(a[0]) else { return -EINVAL };
@@ -491,6 +507,7 @@ impl Proc {
             }
             0x1005 => {
                 let len = a[1].min(256 * 1024);
+                use crate::netstack::OwnOut;
                 let Some(b) = sys::read_user(crate::cur_pm(), a[0], len) else { return -EFAULT };
                 let out = self.fds.allowed_out();
                 let mut at = 0usize;
@@ -503,15 +520,26 @@ impl Proc {
                     let k = u16::from_le_bytes(h) as usize;
                     let from = at.saturating_add(2);
                     let Some(m) = b.get(from..from.saturating_add(k)) else { break };
-                    if m.first() == Some(&1) && crate::netstack::own_may_send(owner, m, out) {
-                        if let Some(slot) = batch.get_mut(n) {
-                            *slot = m.get(1..).unwrap_or(&[]);
-                            n += 1;
+                    match if m.first() == Some(&1) { crate::netstack::own_may_send(owner, m, out) } else { OwnOut::Refuse } {
+                        OwnOut::Refuse => {}
+                        OwnOut::Frame => {
+                            if let Some(slot) = batch.get_mut(n) {
+                                *slot = m.get(1..).unwrap_or(&[]);
+                                n += 1;
+                            }
+                            sent = sent.saturating_add(1);
+                            if n == batch.len() {
+                                crate::card::send_all(&batch);
+                                n = 0;
+                            }
                         }
-                        sent = sent.saturating_add(1);
-                        if n == batch.len() {
-                            crate::card::send_all(&batch);
+                        OwnOut::Fragments { dst } => {
+                            // In order: what came before it goes first.
+                            crate::card::send_all(batch.get(..n).unwrap_or(&[]));
                             n = 0;
+                            if crate::netstack::send_fragments(m, dst) {
+                                sent = sent.saturating_add(1);
+                            }
                         }
                     }
                     at = from.saturating_add(k);

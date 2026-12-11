@@ -1,4 +1,4 @@
-//! The libc socket calls, answered in the app for its TCP sockets.
+//! The libc socket calls, answered in the app for its TCP and UDP sockets.
 //!
 //! Each function here replaces musl's of the same name (a static link takes
 //! the first definition it finds, and the app's crates come before libc).
@@ -7,7 +7,7 @@
 //! did not start with `tcp=own` (the core refuses `0x1006`) has none of our
 //! descriptors, and every call goes straight to the core.
 //!
-//! Our TCP sockets are real descriptors in the core (eventfds kept only for
+//! Our sockets are real descriptors in the core (eventfds kept only for
 //! their number), so they never collide with the app's other descriptors;
 //! which numbers are ours is a bitmap read with no lock.
 
@@ -79,7 +79,7 @@ pub fn mark(fd: i32, on: bool) {
     set_bit(&MARKS, fd, on);
 }
 
-/// Is `fd` one of our TCP sockets?
+/// Is `fd` one of our sockets?
 #[inline]
 fn ours(fd: c_int) -> bool {
     MODE.load(Ordering::Relaxed) == 1 && bit(&MARKS, fd)
@@ -89,7 +89,7 @@ fn lock() -> MutexGuard<'static, Option<Stack>> {
     STACK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Does this process run its own TCP? Decided on its first TCP socket.
+/// Does this process run its own TCP and UDP? Decided on its first socket.
 fn on() -> bool {
     match MODE.load(Ordering::Acquire) {
         1 => return true,
@@ -231,6 +231,16 @@ pub unsafe extern "C" fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int
         }
         return fd;
     }
+    if domain == libc::AF_INET && ty & 0xf == libc::SOCK_DGRAM && (proto == 0 || proto == libc::IPPROTO_UDP) && on() {
+        let fd = match placeholder(ty & libc::SOCK_CLOEXEC != 0) {
+            Ok(fd) => fd,
+            Err(e) => return sys::err(e),
+        };
+        if let Some(st) = lock().as_mut() {
+            st.add_obj(fd, Sock::Dgram(Dgram { h: None, port: 0, peer: None }), ty & libc::SOCK_NONBLOCK != 0);
+        }
+        return fd;
+    }
     sys::ret(sc(libc::SYS_socket, domain as c_long, ty as c_long, proto as c_long, 0, 0, 0)) as c_int
 }
 
@@ -256,6 +266,7 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) 
                     }
                     Ok(0)
                 }
+                Sock::Dgram(_) => st.dgram_bind(id, port).map(|_| 0),
                 _ => Err(libc::EINVAL),
             }
         })
@@ -288,6 +299,7 @@ pub unsafe extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
                 Ok(0)
             }
             Sock::Stream(_) => Err(libc::EINVAL),
+            Sock::Dgram(_) => Err(libc::EOPNOTSUPP),
         }
     }))
 }
@@ -373,6 +385,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_
     if !ours(fd) {
         return sys::ret(sc(libc::SYS_connect, fd as c_long, addr as c_long, len as c_long, 0, 0, 0)) as c_int;
     }
+    if is_dgram(fd) {
+        return out(dgram_connect(fd, addr, len));
+    }
     let (ip, port) = match read_sin(addr, len) {
         Ok(v) => v,
         Err(e) => return sys::err(e),
@@ -385,6 +400,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_
             Sock::Stream(s) if s.connecting => return Err(libc::EALREADY),
             Sock::Stream(_) => return Err(libc::EISCONN),
             Sock::Listener { .. } => return Err(libc::EINVAL),
+            Sock::Dgram(_) => return Err(libc::EINVAL),
         };
         if ip[0] == 127 || ip == [0; 4] || ip == st.our_ip.octets() || port == 0 {
             return Err(libc::ECONNREFUSED); // no loopback on the core
@@ -562,6 +578,9 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t
     if buf.is_null() {
         return sys::err(libc::EFAULT);
     }
+    if is_dgram(fd) {
+        return res(dgram_recv(fd, &mut [std::slice::from_raw_parts_mut(buf as *mut u8, n)], 0).map(|r| r.0));
+    }
     res(recv_any(fd, &mut [std::slice::from_raw_parts_mut(buf as *mut u8, n)], 0))
 }
 
@@ -569,6 +588,9 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t
 pub unsafe extern "C" fn readv(fd: c_int, v: *const iovec, n: c_int) -> ssize_t {
     if !ours(fd) {
         return sys::ret(sc(libc::SYS_readv, fd as c_long, v as c_long, n as c_long, 0, 0, 0)) as ssize_t;
+    }
+    if is_dgram(fd) {
+        return res(dgram_recv(fd, &mut iov_mut(v, n), 0).map(|r| r.0));
     }
     res(recv_any(fd, &mut iov_mut(v, n), 0))
 }
@@ -585,6 +607,13 @@ pub unsafe extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, n: size_t, flags:
     }
     if buf.is_null() && n > 0 {
         return sys::err(libc::EFAULT);
+    }
+    if is_dgram(fd) {
+        let r = dgram_recv(fd, &mut [std::slice::from_raw_parts_mut(buf as *mut u8, n)], flags);
+        return res(r.map(|(k, from, full)| {
+            write_sin(addr, alen, from.0, from.1);
+            if flags & libc::MSG_TRUNC != 0 { full } else { k }
+        }));
     }
     let r = recv_any(fd, &mut [std::slice::from_raw_parts_mut(buf as *mut u8, n)], flags);
     if r.is_ok() && !addr.is_null() {
@@ -613,6 +642,17 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, m: *mut msghdr, flags: c_int) -> ssi
     }
     if m.is_null() {
         return sys::err(libc::EFAULT);
+    }
+    if is_dgram(fd) {
+        let r = dgram_recv(fd, &mut iov_mut((*m).msg_iov, (*m).msg_iovlen as c_int), flags);
+        return res(r.map(|(k, from, full)| {
+            if !(*m).msg_name.is_null() {
+                write_sin((*m).msg_name as *mut sockaddr, &mut (*m).msg_namelen, from.0, from.1);
+            }
+            (*m).msg_controllen = 0;
+            (*m).msg_flags = if full > k { libc::MSG_TRUNC } else { 0 };
+            if flags & libc::MSG_TRUNC != 0 { full } else { k }
+        }));
     }
     let r = recv_any(fd, &mut iov_mut((*m).msg_iov, (*m).msg_iovlen as c_int), flags);
     if r.is_ok() {
@@ -704,6 +744,9 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssiz
     if buf.is_null() && n > 0 {
         return sys::err(libc::EFAULT);
     }
+    if is_dgram(fd) {
+        return res(dgram_send(fd, &[std::slice::from_raw_parts(buf as *const u8, n)], None, 0));
+    }
     res(send_any(fd, &[std::slice::from_raw_parts(buf as *const u8, n)], 0))
 }
 
@@ -711,6 +754,9 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssiz
 pub unsafe extern "C" fn writev(fd: c_int, v: *const iovec, n: c_int) -> ssize_t {
     if !ours(fd) {
         return sys::ret(sc(libc::SYS_writev, fd as c_long, v as c_long, n as c_long, 0, 0, 0)) as ssize_t;
+    }
+    if is_dgram(fd) {
+        return res(dgram_send(fd, &iov(v, n), None, 0));
     }
     res(send_any(fd, &iov(v, n), 0))
 }
@@ -728,6 +774,17 @@ pub unsafe extern "C" fn sendto(fd: c_int, buf: *const c_void, n: size_t, flags:
     if buf.is_null() && n > 0 {
         return sys::err(libc::EFAULT);
     }
+    if is_dgram(fd) {
+        let to = if addr.is_null() {
+            None
+        } else {
+            match read_sin(addr, alen) {
+                Ok(a) => Some(a),
+                Err(e) => return sys::err(e),
+            }
+        };
+        return res(dgram_send(fd, &[std::slice::from_raw_parts(buf as *const u8, n)], to, flags));
+    }
     res(send_any(fd, &[std::slice::from_raw_parts(buf as *const u8, n)], flags))
 }
 
@@ -739,7 +796,172 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, m: *const msghdr, flags: c_int) -> s
     if m.is_null() {
         return sys::err(libc::EFAULT);
     }
+    if is_dgram(fd) {
+        let to = if (*m).msg_name.is_null() {
+            None
+        } else {
+            match read_sin((*m).msg_name as *const sockaddr, (*m).msg_namelen) {
+                Ok(a) => Some(a),
+                Err(e) => return sys::err(e),
+            }
+        };
+        return res(dgram_send(fd, &iov((*m).msg_iov, (*m).msg_iovlen as c_int), to, flags));
+    }
     res(send_any(fd, &iov((*m).msg_iov, (*m).msg_iovlen as c_int), flags))
+}
+
+// ------------------------------------------------------------------ UDP --
+
+/// Is `fd` (one of ours) a UDP socket?
+fn is_dgram(fd: c_int) -> bool {
+    let g = lock();
+    let Some(st) = g.as_ref() else { return false };
+    st.obj_id(fd).and_then(|id| st.objs.get(&id)).is_some_and(|o| matches!(o.sock, Sock::Dgram(_)))
+}
+
+/// `connect` on a UDP socket: its peer (`AF_UNSPEC`: none), and a port for
+/// it if it has none.
+unsafe fn dgram_connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> Result<c_int, i32> {
+    let unspec = !addr.is_null() && len as usize >= 2 && (*addr).sa_family as c_int == libc::AF_UNSPEC;
+    let peer = if unspec { None } else { Some(read_sin(addr, len)?) };
+    with(fd, |st, id| {
+        if let Some((ip, port)) = peer {
+            if port == 0 || ip == [0; 4] {
+                return Err(libc::EINVAL);
+            }
+            st.dgram_sock(id)?;
+        }
+        if let Some(Obj { sock: Sock::Dgram(d), .. }) = st.objs.get_mut(&id) {
+            d.peer = peer;
+        }
+        Ok(0)
+    })
+}
+
+/// Queue one datagram (the bytes of `bufs`) on UDP socket `id` for `to`, or
+/// its peer: `EAGAIN` while its send buffer is full.
+fn dgram_send_now(st: &mut Stack, id: u32, data: &[u8], to: Option<([u8; 4], u16)>) -> Result<usize, i32> {
+    let peer = match st.objs.get(&id).map(|o| &o.sock) {
+        Some(Sock::Dgram(d)) => d.peer,
+        _ => return Err(libc::EBADF),
+    };
+    let (ip, port) = to.or(peer).ok_or(libc::EDESTADDRREQ)?;
+    if port == 0 {
+        return Err(libc::EINVAL);
+    }
+    if ip == [0; 4] || ip[0] == 127 || ip == st.our_ip.octets() {
+        return Err(libc::ENETUNREACH); // no loopback on the core
+    }
+    let h = st.dgram_sock(id)?;
+    let remote = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3])), port);
+    match st.udp(h).send_slice(data, remote) {
+        Ok(()) => {
+            st.drive(false);
+            Ok(data.len())
+        }
+        Err(smoltcp::socket::udp::SendError::BufferFull) => Err(EAGAIN),
+        Err(_) => Err(libc::EINVAL),
+    }
+}
+
+fn dgram_send(fd: c_int, bufs: &[&[u8]], to: Option<([u8; 4], u16)>, flags: c_int) -> Result<usize, i32> {
+    let data: Vec<u8> = if bufs.len() == 1 { bufs[0].to_vec() } else { bufs.concat() };
+    if data.len() > MAX_DGRAM {
+        return Err(libc::EMSGSIZE);
+    }
+    let (nb, id) = {
+        let mut g = lock();
+        let st = g.as_mut().ok_or(libc::EBADF)?;
+        let id = st.obj_id(fd).ok_or(libc::EBADF)?;
+        match dgram_send_now(st, id, &data, to) {
+            Err(EAGAIN) => {}
+            r => return r,
+        }
+        st.drive(true);
+        match dgram_send_now(st, id, &data, to) {
+            Err(EAGAIN) => {}
+            r => return r,
+        }
+        st.arm_out(fd);
+        (flags & libc::MSG_DONTWAIT != 0 || st.objs.get(&id).is_some_and(|o| o.nonblock), id)
+    };
+    if nb {
+        return Err(EAGAIN);
+    }
+    wait(None, |st| match dgram_send_now(st, id, &data, to) {
+        Err(EAGAIN) => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(e) => Err(e),
+    })
+    .map(|r| r.unwrap_or(0))
+}
+
+/// Take (or look at, with `peek`) the next datagram of UDP socket `id` into
+/// `bufs`: the bytes copied (a longer datagram is cut, as in Linux), its
+/// source, and its whole length. `EAGAIN` with none there yet.
+fn dgram_recv_now(st: &mut Stack, id: u32, bufs: &mut [&mut [u8]], peek: bool) -> Result<(usize, ([u8; 4], u16), usize), i32> {
+    let h = match st.objs.get(&id).map(|o| &o.sock) {
+        Some(Sock::Dgram(Dgram { h: Some(h), .. })) => *h,
+        // No port yet: nothing can come.
+        Some(Sock::Dgram(_)) => return Err(EAGAIN),
+        _ => return Err(libc::EBADF),
+    };
+    let u = st.udp(h);
+    let copy = |data: &[u8], bufs: &mut [&mut [u8]]| {
+        let mut n = 0;
+        for b in bufs.iter_mut() {
+            if n >= data.len() {
+                break;
+            }
+            let k = b.len().min(data.len() - n);
+            b[..k].copy_from_slice(&data[n..n + k]);
+            n += k;
+        }
+        n
+    };
+    if peek {
+        let (data, meta) = u.peek().map_err(|_| EAGAIN)?;
+        let from = ip4(meta.endpoint);
+        return Ok((copy(data, bufs), from, data.len()));
+    }
+    let (data, meta) = u.recv().map_err(|_| EAGAIN)?;
+    Ok((copy(data, bufs), ip4(meta.endpoint), data.len()))
+}
+
+fn dgram_recv(fd: c_int, bufs: &mut [&mut [u8]], flags: c_int) -> Result<(usize, ([u8; 4], u16), usize), i32> {
+    let peek = flags & libc::MSG_PEEK != 0;
+    let r = (|| {
+        let (nb, id) = {
+            let mut g = lock();
+            let st = g.as_mut().ok_or(libc::EBADF)?;
+            let id = st.obj_id(fd).ok_or(libc::EBADF)?;
+            match dgram_recv_now(st, id, bufs, peek) {
+                Err(EAGAIN) => {}
+                r => return r,
+            }
+            st.drive(true);
+            match dgram_recv_now(st, id, bufs, peek) {
+                Err(EAGAIN) => {}
+                r => return r,
+            }
+            (flags & libc::MSG_DONTWAIT != 0 || st.objs.get(&id).is_some_and(|o| o.nonblock), id)
+        };
+        if nb {
+            return Err(EAGAIN);
+        }
+        wait(None, |st| match dgram_recv_now(st, id, bufs, peek) {
+            Err(EAGAIN) => Ok(None),
+            Ok(r) => Ok(Some(r)),
+            Err(e) => Err(e),
+        })
+        .map(|r| r.unwrap_or((0, ([0; 4], 0), 0)))
+    })();
+    if !peek {
+        if let Some(st) = lock().as_mut() {
+            st.consumed(fd);
+        }
+    }
+    r
 }
 
 // --------------------------------------------------------------- close --
@@ -787,6 +1009,9 @@ pub unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
         return sys::ret(sc(libc::SYS_shutdown, fd as c_long, how as c_long, 0, 0, 0, 0)) as c_int;
     }
     out(with(fd, |st, id| {
+        if let Some(Obj { sock: Sock::Dgram(d), .. }) = st.objs.get(&id) {
+            return if d.peer.is_some() { Ok(0) } else { Err(libc::ENOTCONN) };
+        }
         let Some(Obj { sock: Sock::Stream(s), .. }) = st.objs.get_mut(&id) else { return Err(libc::ENOTCONN) };
         let h = s.h;
         if how == libc::SHUT_RD || how == libc::SHUT_RDWR {
@@ -816,6 +1041,7 @@ pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut sockaddr, len: *mut s
             Some(Sock::Stream(s)) => (ip, s.lport),
             Some(Sock::Listener { port, .. }) => ([0; 4], *port),
             Some(Sock::Unbound { port }) => ([0; 4], *port),
+            Some(Sock::Dgram(d)) => ([0; 4], d.port),
             None => return Err(libc::EBADF),
         })
     }) {
@@ -837,6 +1063,7 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut sockaddr, len: *mut s
             let h = s.h;
             st.tcp(h).remote_endpoint().map(ip4).ok_or(libc::ENOTCONN)
         }
+        Some(Sock::Dgram(d)) => d.peer.ok_or(libc::ENOTCONN),
         _ => Err(libc::ENOTCONN),
     }) {
         Ok((ip, port)) => {
@@ -865,16 +1092,17 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, val: *
         settle(st, id);
         let (rx, tx) = (st.rx, st.tx);
         let o = st.objs.get_mut(&id).ok_or(libc::EBADF)?;
+        let dgram = matches!(o.sock, Sock::Dgram(_));
         Ok(match (level, name) {
             (libc::SOL_SOCKET, libc::SO_ERROR) => match &mut o.sock {
                 Sock::Stream(s) => s.failed.take().unwrap_or(0),
                 _ => 0,
             },
-            (libc::SOL_SOCKET, libc::SO_TYPE) => libc::SOCK_STREAM,
+            (libc::SOL_SOCKET, libc::SO_TYPE) => if dgram { libc::SOCK_DGRAM } else { libc::SOCK_STREAM },
             (libc::SOL_SOCKET, libc::SO_DOMAIN) => libc::AF_INET,
-            (libc::SOL_SOCKET, libc::SO_PROTOCOL) => libc::IPPROTO_TCP,
-            (libc::SOL_SOCKET, libc::SO_RCVBUF) => rx as c_int,
-            (libc::SOL_SOCKET, libc::SO_SNDBUF) => tx as c_int,
+            (libc::SOL_SOCKET, libc::SO_PROTOCOL) => if dgram { libc::IPPROTO_UDP } else { libc::IPPROTO_TCP },
+            (libc::SOL_SOCKET, libc::SO_RCVBUF) => if dgram { udp_rx() as c_int } else { rx as c_int },
+            (libc::SOL_SOCKET, libc::SO_SNDBUF) => if dgram { udp_tx() as c_int } else { tx as c_int },
             (libc::SOL_SOCKET, libc::SO_KEEPALIVE) => o.keepalive as c_int,
             (libc::SOL_SOCKET, libc::SO_REUSEADDR) => o.reuse as c_int,
             (libc::SOL_SOCKET, libc::SO_ACCEPTCONN) => matches!(o.sock, Sock::Listener { .. }) as c_int,
@@ -969,6 +1197,11 @@ pub unsafe extern "C" fn ioctl(fd: c_int, req: c_int, arg: *mut c_void) -> c_int
                     Some(Sock::Stream(s)) => {
                         let h = s.h;
                         Ok(st.tcp(h).recv_queue() as c_int)
+                    }
+                    // The size of the next datagram, as Linux says for UDP.
+                    Some(Sock::Dgram(Dgram { h: Some(h), .. })) => {
+                        let h = *h;
+                        Ok(st.udp(h).peek().map_or(0, |(b, _)| b.len()) as c_int)
                     }
                     _ => Ok(0),
                 });

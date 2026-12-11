@@ -7,7 +7,7 @@ rough order. Tick an item when it lands.
 
 * The Linux ABI stays in the core as long as the core is fully verified.
 * One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). Each task is pinned to one core (verified, `threads.rs`); a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
-* High-throughput I/O goes over shared rings on the verified UDP path; TCP runs in each app (smoltcp linked in behind the libc socket calls, `tcp=own`).
+* TCP and UDP run in each app (smoltcp linked in behind the libc socket calls, `tcp=own`); the core routes frames by port and checks what leaves with verified code.
 * Threads are kept for compatibility with real software (`clone`, futex), but a process's threads share its one core: no multicore threading. A program scales out by running more copies of it, each pinned to a core of its own.
 * Per-core ownership, no lock shared between cores where it can be avoided: each core owns the state of the processes pinned to it (sockets, files, process records), and what the cores still share (the network card, ports, memory chunks, tenants) moves to per-core queues, lock-free tables or messages. Networking becomes zero-copy. The plan, in stages: `PERCORE.md`.
 * SMP must be verified, not just working. Shared state in the core is kept tiny (core table, chunk table, cross-core messages), each with a proof.
@@ -23,9 +23,9 @@ rough order. Tick an item when it lands.
 - [ ] Wait queues and timers instead of retry-polling
 - [ ] EEVDF-style fair share across the pool
 - [x] Threads: `clone`, futex (wait, wake, requeue, timeouts), per-thread context, sleeps; verified thread table (`threads.rs`: one thread per core, each thread under its own task's page tables, futex isolation, kill and quiet before memory is reused); threads of one task run on several cores at once; cross-core unmap tested (`QEMU_SMP=4 guest/threads.sh`). TLB shootdown checked in Arm's VMSA memory model (`tests/tlb_litmus.py`: a thread on another core stops, cannot read the frame's new data, cannot write into it after the wipe). Still to do: frames reused across containers
-- [x] Ring I/O interface for UDP (submission/completion rings in the container's memory, one syscall per batch; verified ring arithmetic in `uring.rs`; `guest/uring.sh`). Still to do: completions without a syscall (the core filling rings as datagrams arrive), epoll readiness for a ring
+- [x] UDP in the apps (December 2026): smoltcp's UDP sockets in `apptcp`, datagrams routed by the verified UDP port table, app UDP checked on the way out, datagrams larger than a frame fragmented and reassembled by the core (`guest/udp.sh`). The core's own UDP sockets and its UDP rings (`uring.rs`) are gone. An app's sends go to the core in batches, one call each. Still to do: GSO-style batches inside the app
 - [x] DNS for containers: `/etc/hosts`, `/etc/resolv.conf` (QEMU's forwarder), ephemeral UDP source ports for allow-listed containers (`guest/udp.sh`). DHCP still to do
-- [x] HTTP/3 (QUIC, h3) over the ring interface: quinn + h3 with rustls on the `ring` provider inside the container, its datagrams through the core's UDP rings from a thread of its own (`guest/h3.sh`). Still to do: GSO-style batches (several datagrams per send entry), IPv6
+- [x] HTTP/3 (QUIC, h3): quinn + h3 with rustls on the `ring` provider inside the container, on a tokio `UdpSocket` over the app's own UDP (`guest/h3.sh`). Still to do: IPv6
 - [ ] Multiqueue NIC (virtio-pci MSI-X), per-core interrupt routing, flow steering from the port table
 - [ ] Boot on AWS Graviton (Nitro), where devices are PCI with no virtio:
   - [x] NVMe disk: verified queue pair and commands (`nvme.rs`), volumes on it (`guest/nvme.sh`)

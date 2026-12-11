@@ -195,13 +195,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "uring"
-path = "fuzz_targets/uring.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "vmem"
 path = "fuzz_targets/vmem.rs"
 test = false

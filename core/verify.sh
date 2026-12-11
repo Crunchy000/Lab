@@ -84,13 +84,10 @@ guest/hostile.sh
 echo '== getrandom: bytes from the entropy device or a wait, never weaker ones =='
 guest/entropy.sh
 
-echo '== UDP through the verified UDP/IP layer, two processes =='
+echo '== UDP in the apps, routed and checked by the verified UDP/IP layer, two processes =='
 guest/udp.sh
 
-echo "== UDP over the core's rings (verified ring arithmetic) =="
-guest/uring.sh
-
-echo '== HTTP/3 (quinn + h3) at EL0 over the UDP rings =='
+echo "== HTTP/3 (quinn + h3) at EL0 over the app's own UDP =="
 guest/h3.sh
 
 echo '== signed task bundles: only what the release key signed boots, and nothing unsigned =='

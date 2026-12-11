@@ -3,7 +3,7 @@ name = "apptcp"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "TCP inside the app: smoltcp behind the libc socket calls, for an app that runs its own TCP on the isolation core (tcp=own)"
+description = "TCP and UDP inside the app: smoltcp behind the libc socket calls, for an app that runs its own TCP and UDP on the isolation core (tcp=own)"
 
 [workspace]
 
@@ -18,4 +18,4 @@ opt-level = 2
 
 [dependencies]
 libc = "0.2"
-smoltcp = { path = "../smoltcp", default-features = false, features = ["std", "alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+smoltcp = { path = "../smoltcp", default-features = false, features = ["std", "alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
