@@ -643,13 +643,22 @@ reaper_install() {
   local acct="$1" minutes="${LAB_REAPER_MINUTES:-60}" tmp role
   # Instances in the account that no lab run started: the reaper would
   # take them too. Say so, and go on only if told to.
-  local r others=""
+  local r others="" denied="" out err
+  err="$(mktemp)"
   for r in $(txt ec2 describe-regions --query 'Regions[].RegionName'); do
-    others+="$(txt aws --region "$r" ec2 describe-instances \
+    # A region the account may not use (an organization's SCP denies it)
+    # cannot hold instances either: note it and go on.
+    if ! out="$(txt aws --region "$r" ec2 describe-instances \
                  --filters "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-                 --query "Reservations[].Instances[?!(Tags[?Key=='lab']) && !(Tags[?Key=='lab-reaper'])].[InstanceId,InstanceType,State.Name,LaunchTime]" \
-               | nonone | sed "s/^/  $r /")"$'\n'
+                 --query "Reservations[].Instances[?!(Tags[?Key=='lab']) && !(Tags[?Key=='lab-reaper'])].[InstanceId,InstanceType,State.Name,LaunchTime]" 2> "$err")"; then
+      grep -q 'UnauthorizedOperation\|AuthFailure\|OptInRequired' "$err" || { cat "$err" >&2; rm -f "$err"; die "describe-instances in $r failed"; }
+      denied+=" $r"; continue
+    fi
+    # Only lines with an instance on them: an empty answer is no instance.
+    others+="$(nonone <<< "$out" | sed -n "/./s/^/  $r /p")"$'\n'
   done
+  rm -f "$err"
+  [[ -z $denied ]] || say "regions this account may not use (not checked; the reaper skips them too):$denied"
   others="$(grep -v '^$' <<< "$others" || true)"
   if [[ -n $others ]]; then
     say "instances in this account that no lab run started (the reaper terminates them too once over $minutes min old):"

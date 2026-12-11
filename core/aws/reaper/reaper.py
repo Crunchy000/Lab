@@ -44,13 +44,19 @@ def handler(event, context):
     max_minutes = int(event.get("max_minutes", MAX_MINUTES)) if tag else MAX_MINUTES
     now = datetime.datetime.now(datetime.timezone.utc)
     regions = [r["RegionName"] for r in boto3.client("ec2").describe_regions()["Regions"]]
-    done, failed = [], []
+    done, failed, denied = [], [], []
     for region in regions:
         ec2 = boto3.client("ec2", region_name=region)
         try:
             old = list(old_instances(ec2, max_minutes, tag, now))
-        except Exception as e:  # a region the credentials cannot read
-            failed.append({"region": region, "error": str(e)[:200]})
+        except Exception as e:
+            code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+            if code in ("UnauthorizedOperation", "AuthFailure", "OptInRequired"):
+                # A region the account may not use (an organization's SCP
+                # denies it): it cannot hold instances either.
+                denied.append(region)
+            else:
+                failed.append({"region": region, "error": str(e)[:200]})
             continue
         for iid, itype, state, age, name in old:
             arn = f"arn:aws:ec2:{region}:{context.invoked_function_arn.split(':')[4] if context else '?'}:instance/{iid}"
@@ -70,6 +76,6 @@ def handler(event, context):
             print(json.dumps(rec))
             done.append(rec)
     summary = {"lab-reaper": "run", "max_minutes": max_minutes, "test_tag": tag, "regions": len(regions),
-               "acted_on": len(done), "failed": failed}
+               "denied": len(denied), "acted_on": len(done), "failed": failed}
     print(json.dumps(summary))
     return {"acted_on": done, "failed": failed, "max_minutes": max_minutes, "regions": len(regions)}
