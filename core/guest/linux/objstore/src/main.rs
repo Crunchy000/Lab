@@ -9,7 +9,10 @@
 //!
 //! One of three nodes (`cluster.rs`): add `node=N peers=HOST:PORT,HOST:PORT`
 //! (the other two nodes' cluster ports), `cport=` (this node's, default
-//! the S3 port + 1) and `cluster=SECRET` (default: the S3 secret).
+//! the S3 port + 1) and `cluster=SECRET` (default: the S3 secret). A
+//! change is acknowledged on 2 of 3; with `writeall`, on every node of the
+//! set, and each node answers reads alone while it holds a lease
+//! (`lease=MS`, 1000; see cluster.rs).
 #[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use apptcp as _;
 
@@ -40,7 +43,13 @@ fn main() {
     let mut cport: Option<u16> = None;
     let mut peers: Vec<String> = Vec::new();
     let mut csecret = std::env::var("OBJSTORE_CLUSTER_SECRET").ok();
+    let mut writeall = false;
+    let mut lease: u64 = 1000;
     for a in std::env::args().skip(1) {
+        if a == "writeall" {
+            writeall = true;
+            continue;
+        }
         let (k, v) = a.split_once('=').unwrap_or_else(|| usage(&a));
         let num = || v.parse::<u64>().unwrap_or_else(|_| usage(&a));
         match k {
@@ -56,6 +65,7 @@ fn main() {
             "cport" => cport = Some(num() as u16),
             "peers" => peers = v.split(',').filter(|p| !p.is_empty()).map(String::from).collect(),
             "cluster" => csecret = Some(v.into()),
+            "lease" => lease = num(),
             _ => usage(&a),
         }
     }
@@ -84,9 +94,10 @@ fn main() {
                 std::process::exit(2)
             };
             st.set_cluster(n);
-            println!("objstore: node {n} of 3, peers {}", peers.join(" "));
+            println!("objstore: node {n} of 3, peers {}, {}", peers.join(" "), if writeall { "write-all, read-one" } else { "2 of 3" });
             let cp = cport.unwrap_or(port + 1);
-            Some(cluster::Cluster::new(&peers, cp, sec).unwrap_or_else(|e| {
+            let wa = writeall.then(|| std::time::Duration::from_millis(lease));
+            Some(cluster::Cluster::new(&peers, cp, sec, n as u8, wa).unwrap_or_else(|e| {
                 eprintln!("objstore: cluster port {cp}: {e}");
                 std::process::exit(1)
             }))

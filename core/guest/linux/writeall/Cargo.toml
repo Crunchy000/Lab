@@ -1,0 +1,10 @@
+[package]
+name = "writeall"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Write-all, read-one: which nodes a write must reach, and when a node may answer a read on its own (leases). Shared by sqlrep and objstore"
+
+[workspace]
+
+[dependencies]

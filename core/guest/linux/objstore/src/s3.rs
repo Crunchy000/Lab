@@ -170,7 +170,20 @@ impl S3 {
             None => (p.to_string(), String::new()),
         };
         let m = req.method.as_str();
-        if self.cluster.is_some() {
+        if let Some(c) = self.cluster.as_ref().filter(|c| c.wa.is_some()) {
+            // Write-all: every acknowledged change is on this node, so it
+            // answers alone, with no peer asked, but only while it holds
+            // its lease; and a change is refused at once while a node it
+            // must reach is down.
+            if !c.read_lease() {
+                return Begin::Respond(err(503, "ServiceUnavailable", "this node holds no lease from the others: it may have been left out of a write; try another node"));
+            }
+            if matches!(m, "PUT" | "POST" | "DELETE") {
+                if let Some(why) = c.write_blocked() {
+                    return Begin::Respond(err(503, "ServiceUnavailable", &why));
+                }
+            }
+        } else if self.cluster.is_some() {
             let r = if bucket.is_empty() || (key.is_empty() && m == "PUT") {
                 self.quorum("", "", true)
             } else if key.is_empty() {
@@ -250,9 +263,26 @@ impl S3 {
             "stats" => {
                 let s = self.store.stats();
                 Resp::new(200).h("Content-Type", "application/json").with_body(format!(
-                    "{{\"extents\":{},\"free\":{},\"sealed\":{},\"live_bytes\":{},\"used_bytes\":{},\"compacted\":{},\"versions\":{},\"chunks\":{},\"tombstones\":{}}}",
-                    s.extents, s.free, s.sealed, s.live_bytes, s.used_bytes, s.compacted, s.versions, s.chunks, self.store.tombs.values().map(|t| t.len()).sum::<usize>()
+                    "{{\"extents\":{},\"free\":{},\"sealed\":{},\"live_bytes\":{},\"used_bytes\":{},\"compacted\":{},\"versions\":{},\"chunks\":{},\"tombstones\":{},\"writeall\":{}}}",
+                    s.extents,
+                    s.free,
+                    s.sealed,
+                    s.live_bytes,
+                    s.used_bytes,
+                    s.compacted,
+                    s.versions,
+                    s.chunks,
+                    self.store.tombs.values().map(|t| t.len()).sum::<usize>(),
+                    self.cluster.as_ref().map_or_else(|| "null".to_string(), |c| c.status_json())
                 ))
+            }
+            "remove" => {
+                let Some(id) = req.q("node").and_then(|n| n.parse::<u8>().ok()) else { return err(400, "InvalidArgument", "remove?node=ID") };
+                let Some(c) = self.cluster.as_mut() else { return err(400, "InvalidArgument", "not a cluster") };
+                match c.remove(&mut self.store, id) {
+                    Ok(m) => Resp::new(200).with_body(m),
+                    Err(e) => err(400, "InvalidArgument", &e),
+                }
             }
             "gc" => match self.store.gc(req.q("percent").and_then(|p| p.parse().ok()).unwrap_or(50), usize::MAX) {
                 Ok(n) => Resp::new(200).with_body(format!("{{\"compacted\":{n}}}")),
@@ -1076,8 +1106,8 @@ impl PutSink {
         self.buf.extend_from_slice(data);
         while self.buf.len() > CHUNK || (self.part.is_some() && self.buf.len() >= CHUNK) {
             let c = s3.store.put_chunk(&self.buf[..CHUNK]).map_err(store_err)?;
-            if let Some(cl) = &s3.cluster {
-                cl.ship_chunk(&self.buf[..CHUNK]);
+            if let Some(cl) = s3.cluster.as_mut() {
+                cl.ship_chunk(&mut s3.store, &self.buf[..CHUNK]);
             }
             self.chunks.push(c);
             self.buf.drain(..CHUNK);
@@ -1131,8 +1161,8 @@ impl Sink for PutSink {
         if !inline && (!self.buf.is_empty() || (self.chunks.is_empty() && self.part.is_none())) {
             match s3.store.put_chunk(&self.buf) {
                 Ok(c) => {
-                    if let Some(cl) = &s3.cluster {
-                        cl.ship_chunk(&self.buf);
+                    if let Some(cl) = s3.cluster.as_mut() {
+                        cl.ship_chunk(&mut s3.store, &self.buf);
                     }
                     self.chunks.push(c)
                 }

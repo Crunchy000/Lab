@@ -3,7 +3,7 @@ name = "sqlrep"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "SQLite (libSQL) for an app on the core, replicated to two other machines: each commit's WAL frames held until one of them has them (2 of 3)"
+description = "SQLite (libSQL) for an app on the core, its commits streamed to replicas on other machines (asynchronously, or acknowledged once every replica holds them: writeall)"
 
 [workspace]
 
@@ -15,6 +15,8 @@ strip = true
 [dependencies]
 libc = "0.2"
 sha2 = { version = "0.10", default-features = false }
+# Write-all, read-one: the set of nodes a write waits for, and read leases (../writeall, shared with the other).
+writeall = { path = "../writeall" }
 # libSQL's amalgamation (SQLite plus the WAL frame calls: libsql_wal_get_frame,
 # libsql_wal_insert_frame), compiled by its build script with the target's C compiler.
 libsql-ffi = { version = "=0.10.0", default-features = false }

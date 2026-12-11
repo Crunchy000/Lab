@@ -13,6 +13,13 @@
 //! first shuts the old primary out of the archive and takes from it what
 //! it lacks (core/SQLITE.md, "The durable mode").
 //!
+//! writeall: a write is answered only once every replica of the set holds
+//! its commit durably, and any one node answers reads, while it holds a
+//! lease (lease=MS, 1000). A replica that is down stops writes until it is
+//! back or removed (POST /remove?node=ID on the primary); a removed one
+//! rejoins by itself once caught up (core/SQLITE.md, "Write-all, read-one").
+//! It goes with durable too: answered once on every node and archived.
+//!
 //! Between nodes: transport=tcp (the default: framed TCP, proto.rs), or
 //! transport=grpc tls=DIR (gRPC over UDP, grpc.rs: DIR holds every node's
 //! <id>.cert and this node's <id>.key, as `sqlrep certs` writes them;
@@ -69,6 +76,8 @@ fn main() {
         verbose: false,
         tls: None,
         durable: false,
+        writeall: false,
+        lease: Duration::from_millis(1000),
     };
     let mut http = 8080;
     let mut store = None;
@@ -102,6 +111,8 @@ fn main() {
             "ckpt" => cfg.ckpt_frames = num() as u32,
             "v" => cfg.verbose = true,
             "durable" => cfg.durable = true,
+            "writeall" => cfg.writeall = true,
+            "lease" => cfg.lease = Duration::from_millis(num()),
             "transport" if v == "tcp" || v == "grpc" => transport = v.into(),
             "tls" => cfg.tls = Some(v.into()),
             "archive" => store = Some(objstore::Store::parse(v).unwrap_or_else(|e| fail(&e))),

@@ -201,6 +201,57 @@ On Linux, one machine (boto3, each put synced on two nodes): 4 KiB puts
 about 280 to 400/s with 1 client and 330 to 410/s with 8, 64 KiB puts 270
 to 340/s with 8 (17 to 21 MiB/s), against 495/372/347 on one node.
 
+### Write-all, read-one (`writeall`)
+
+```text
+objstore ... node=0 peers=... writeall [lease=MS]
+```
+
+Chosen on 2026-12-11, for consistency and persistence first: **a change
+is acknowledged only once every node of the set has synced it, and each
+node answers reads from its own disk, asking no peer.** No quorum. The
+rules are shared with replicated SQLite
+([`guest/linux/writeall`](guest/linux/writeall/src/lib.rs); SQLITE.md,
+"Write-all, read-one"). Any node still takes any write, as above: records
+are immutable and named, so no order between nodes is needed.
+
+* **Leases.** A node answers anything only while it holds a lease from a
+  peer fully in its set. Each node asks each peer every 250 ms; the peer
+  grants it only if every other node still in its own set has the asker
+  fully in theirs too, so no write can be acknowledged without the asker
+  while it holds one. A lease lasts `lease=` (1 s) from the asking. With
+  one node down the other two lease each other and keep answering reads;
+  a node cut off from both stops (503) within a second.
+* **A node down** stops changes (503 at once, naming it) until it is back
+  or a person removes it: `POST /_objstore/remove?node=N` (admin) on any
+  node, which tells the others. A removed node is out of the set once the
+  last lease each node granted it has run out and every node still in
+  agrees; until then changes wait for it. A node refuses to store changes
+  from a node it has removed, so a removed node that is still running
+  cannot complete a write.
+* **Rejoining.** A removed node that asks for a lease again is taken back
+  as joining: changes wait for it from then on, and it pulls everything
+  that peer holds (the catching up above, all buckets) and says so; then
+  it is in the set again and granted leases. Nothing removes a node by
+  itself, and a removal is not saved: a restarted node waits for every
+  node again.
+* **One limit:** a change is on a node's disk, and readable there, just
+  before it is acknowledged, so while a put is in flight one node may show
+  the new object and another the old. After the answer every node shows
+  the new one.
+
+Tested by `test/writeall.py` (three processes, every link between two
+nodes through a proxy that can cut it): puts through each node read back
+at once from the other two, and with 6 writers on all three nodes every
+acknowledged put reads back from every node; a node killed: puts refused
+at once, reads go on, removed through one node (the other told) puts are
+acknowledged again, started again it catches up and rejoins both; a live
+node cut off and removed answers reads only 503, never the old object,
+while the others take a new one, and with its links back it rejoins and
+reads the new one. On Linux, one machine, 4 KiB puts with boto3: 280 to
+380/s (1 and 8 clients) against 310 to 330/s at 2 of 3: boto3 is the
+limit here, as above.
+
 **What it does not do yet:**
 
 * Multipart uploads stay on the node that started them (`uploadId` is that

@@ -21,12 +21,17 @@ pub enum Msg {
     /// the replica takes only if its log ends exactly there. No batches: a
     /// heartbeat, and a check of where the replica's log ends.
     /// `prev_chain` is the primary's chain hash at `prev_lsn` (all zeros:
-    /// not known). `commit` is reserved for the durable mode (the last
-    /// position on a quorum); 0 here.
-    Append { term: u64, leader: u8, seq: u64, prev_lsn: u64, prev_term: u64, prev_chain: [u8; 32], commit: u64, batches: Vec<Batch> },
+    /// not known). `commit`: the last position a read may show (durable
+    /// mode: what the archive holds; write-all: what every node of the
+    /// set holds), 0 otherwise. `lease` (write-all): the `seq` of this
+    /// replica's latest `Ack` the primary has, as a grant of a read lease
+    /// timed from that `Ack`; 0: none (the replica is not in the set).
+    Append { term: u64, leader: u8, seq: u64, prev_lsn: u64, prev_term: u64, prev_chain: [u8; 32], commit: u64, lease: u64, batches: Vec<Batch> },
     /// The replica's log ends at `lsn`, durably, and matches the primary's;
-    /// `chain` is its running hash of every batch up to `lsn`.
-    Ack { term: u64, from: u8, seq: u64, lsn: u64, chain: [u8; 32] },
+    /// `chain` is its running hash of every batch up to `lsn`. `settled`
+    /// (write-all): it has followed this term long enough that every lease
+    /// an older primary granted has run out, so the primary may count it.
+    Ack { term: u64, from: u8, seq: u64, lsn: u64, chain: [u8; 32], settled: bool },
     /// The replica's log does not end at the `prev` asked; it ends at
     /// (`last_lsn`, `last_term`). Also the answer to a stale term: an old
     /// primary that hears a newer term stops being the primary.
@@ -62,7 +67,7 @@ pub fn encode(m: &Msg, out: &mut Vec<u8>) {
     out.extend_from_slice(&[0; 4]);
     let mut w = W(out);
     match m {
-        Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, batches } => {
+        Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches } => {
             w.u8(1);
             w.u64(*term);
             w.u8(*leader);
@@ -71,6 +76,7 @@ pub fn encode(m: &Msg, out: &mut Vec<u8>) {
             w.u64(*prev_term);
             w.raw(prev_chain);
             w.u64(*commit);
+            w.u64(*lease);
             w.u64(batches.len() as u64);
             for b in batches {
                 w.u64(b.lsn);
@@ -78,13 +84,14 @@ pub fn encode(m: &Msg, out: &mut Vec<u8>) {
                 w.bytes(&b.frames);
             }
         }
-        Msg::Ack { term, from, seq, lsn, chain } => {
+        Msg::Ack { term, from, seq, lsn, chain, settled } => {
             w.u8(2);
             w.u64(*term);
             w.u8(*from);
             w.u64(*seq);
             w.u64(*lsn);
             w.raw(chain);
+            w.u8(*settled as u8);
         }
         Msg::Nack { term, from, seq, last_lsn, last_term, diverged } => {
             w.u8(3);
@@ -113,7 +120,7 @@ pub fn encode(m: &Msg, out: &mut Vec<u8>) {
 /// Append an `Append` built from borrowed batches (the primary's ring),
 /// without copying them into a `Msg` first.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, batches: &[&Batch], out: &mut Vec<u8>) {
+pub fn encode_append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_chain: &[u8; 32], commit: u64, lease: u64, batches: &[&Batch], out: &mut Vec<u8>) {
     let at = out.len();
     out.extend_from_slice(&[0; 4]);
     let mut w = W(out);
@@ -125,6 +132,7 @@ pub fn encode_append(term: u64, leader: u8, seq: u64, prev: (u64, u64), prev_cha
     w.u64(prev.1);
     w.raw(prev_chain);
     w.u64(commit);
+    w.u64(lease);
     w.u64(batches.len() as u64);
     for b in batches {
         w.u64(b.lsn);
@@ -182,15 +190,15 @@ pub fn decode(buf: &mut Vec<u8>, at: &mut usize) -> Result<Option<Msg>, String> 
     let mut r = R { b: &avail[4..4 + n], at: 0 };
     let m = match r.u8()? {
         1 => {
-            let (term, leader, seq, prev_lsn, prev_term, prev_chain, commit) = (r.u64()?, r.u8()?, r.u64()?, r.u64()?, r.u64()?, r.raw()?, r.u64()?);
+            let (term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease) = (r.u64()?, r.u8()?, r.u64()?, r.u64()?, r.u64()?, r.raw()?, r.u64()?, r.u64()?);
             let k = r.u64()?;
             let mut batches = Vec::new();
             for _ in 0..k {
                 batches.push(Batch { lsn: r.u64()?, term: r.u64()?, frames: r.bytes()? });
             }
-            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, batches }
+            Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, batches }
         }
-        2 => Msg::Ack { term: r.u64()?, from: r.u8()?, seq: r.u64()?, lsn: r.u64()?, chain: r.raw()? },
+        2 => Msg::Ack { term: r.u64()?, from: r.u8()?, seq: r.u64()?, lsn: r.u64()?, chain: r.raw()?, settled: r.u8()? != 0 },
         3 => Msg::Nack { term: r.u64()?, from: r.u8()?, seq: r.u64()?, last_lsn: r.u64()?, last_term: r.u64()?, diverged: r.u8()? != 0 },
         6 => Msg::Snapshot { term: r.u64()?, leader: r.u8()?, seq: r.u64()?, lsn: r.u64()?, lsn_term: r.u64()?, chain: r.raw()?, data: r.bytes()? },
         k => return Err(format!("unknown message kind {k}")),
