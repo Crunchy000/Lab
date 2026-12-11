@@ -1050,6 +1050,17 @@ fn cmd_word(k: usize, name: &str) -> Option<String> {
     cmd_text(k)?.split_whitespace().find_map(|w| w.strip_prefix(name)).map(String::from)
 }
 
+/// `region=<MiB>`: the size of the process's raw disk region, for the core.
+/// Only a number is the core's: any other `region=` word (an app's own
+/// `region=/dev/region`, say) stays in the app's argv.
+fn region_mib(w: &str) -> Option<u64> {
+    let v = w.strip_prefix("region=")?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
+}
+
 /// Every value of `name...` on process `k`'s command line, in order.
 fn cmd_words(k: usize, name: &str) -> Vec<String> {
     cmd_text(k).map_or(Vec::new(), |t| t.split_whitespace().filter_map(|w| w.strip_prefix(name)).map(String::from).collect())
@@ -1549,7 +1560,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || w.starts_with("region=") || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("yield_us=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("yield_us=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3800,7 +3811,7 @@ extern "C" fn guest_main() -> ! {
         Err(_) => fatal("network card init failed"),
     };
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
-    let regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "region=").and_then(|v| v.parse().ok())).collect();
+    let regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
     match vol::init(&mut alloc, &vols, &regions) {
         Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync, /dev/region read and written in place"),
         Err(why) if vols.iter().chain(regions.iter()).any(|v| v.is_some()) => fatal(why),
