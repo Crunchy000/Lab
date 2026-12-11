@@ -25,7 +25,7 @@
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
 #   lab-aws reaper install|status|test|remove
 #                                      the account's safety net (reaper/reaper.py): a Lambda, run every
-#                                      5 min, that terminates any instance over an hour old in every
+#                                      hour, that terminates any instance over an hour old in every
 #                                      region; test shows it terminate an instance of its own
 #
 # up options:
@@ -42,8 +42,8 @@
 #   --from-source REF      build sqlrep and objstore on the nodes from this commit (default:
 #                          the nightly release's lab-apps bundle)
 #
-# Environment: AWS_REGION / AWS_PROFILE as for the AWS CLI; LAB_REAPER_MINUTES (default 60,
-# set at reaper install); LAB_AWS_HOME
+# Environment: AWS_REGION / AWS_PROFILE as for the AWS CLI; LAB_REAPER_MINUTES (default 60)
+# and LAB_REAPER_EVERY (default "1 hour"), set at reaper install; LAB_AWS_HOME
 # (default ~/.lab-aws) holds each run's state, key and results.
 # Nothing here needs a key typed in: the AWS CLI's own sign-in is used.
 set -euo pipefail
@@ -626,7 +626,8 @@ cmd_boot_native() {
 
 # ---------------------------------------------------------------- reaper --
 # The account's safety net, independent of this machine and of any session:
-# a Lambda (reaper/reaper.py) that an EventBridge rule runs every 5 minutes,
+# a Lambda (reaper/reaper.py) that an EventBridge rule runs every
+# LAB_REAPER_EVERY (default "1 hour", an EventBridge rate: "15 minutes"),
 # terminating every instance older than LAB_REAPER_MINUTES in every enabled
 # region. Lives in $REGION; IAM role, function, rule and log group are all
 # named lab-reaper. down and sweep leave it alone.
@@ -694,13 +695,14 @@ reaper_install() {
   aws --region "$REGION" logs create-log-group --log-group-name "/aws/lambda/$REAPER" > /dev/null 2>&1 || true
   aws --region "$REGION" logs put-retention-policy --log-group-name "/aws/lambda/$REAPER" --retention-in-days 30
   local rule_arn
-  rule_arn="$(aws --region "$REGION" events put-rule --name "$REAPER" --schedule-expression "rate(5 minutes)" --state ENABLED \
-               --description "lab-aws: run $REAPER every 5 minutes" --query RuleArn --output text)"
+  local every="${LAB_REAPER_EVERY:-1 hour}"
+  rule_arn="$(aws --region "$REGION" events put-rule --name "$REAPER" --schedule-expression "rate($every)" --state ENABLED \
+               --description "lab-aws: run $REAPER every $every" --query RuleArn --output text)"
   "${lam[@]}" add-permission --function-name "$REAPER" --statement-id "$REAPER-schedule" --action lambda:InvokeFunction \
     --principal events.amazonaws.com --source-arn "$rule_arn" > /dev/null 2>&1 || true
   aws --region "$REGION" events put-targets --rule "$REAPER" --targets "Id=1,Arn=$fn_arn" > /dev/null
   rm -rf "$tmp"
-  say "reaper live: $fn_arn, every 5 min, terminates any instance over $minutes min old in every enabled region"
+  say "reaper live: $fn_arn, every $every, terminates any instance over $minutes min old in every enabled region (so none lives much past $minutes min plus $every)"
   say "an instance tagged lab-reaper=keep is left alone; lab-aws reaper test shows it at work"
 }
 reaper_logs() { # the reaper's log lines of the last $1 minutes
@@ -713,8 +715,8 @@ reaper_status() {
   if ! "${lam[@]}" get-function --function-name "$REAPER" > /dev/null 2>&1; then say "no reaper in $REGION (lab-aws reaper install)"; return 1; fi
   say "function: $("${lam[@]}" get-function-configuration --function-name "$REAPER" --query '[FunctionArn,State,Environment.Variables.MAX_MINUTES]' --output text)"
   say "schedule: $(aws --region "$REGION" events describe-rule --name "$REAPER" --query '[ScheduleExpression,State]' --output text 2>/dev/null || echo none)"
-  say "its runs in the last 30 min:"
-  reaper_logs 30 >&2
+  say "its runs in the last 2 hours:"
+  reaper_logs 120 >&2
 }
 reaper_test() { # start one tiny instance, and have the reaper terminate it
   local acct="$1" ami id st t=t4g.nano sn=() n
