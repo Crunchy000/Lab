@@ -535,6 +535,8 @@ jobs:
           QEMU_SMP=4 guest/procs.sh x86_64
       - name: Other guest scripts run as the x86-64 core, guest/x86.sh (KVM if the runner has it)
         run: |
+          guest/clock.sh x86_64
+          guest/x86.sh cpu
           guest/x86.sh tenants
           guest/x86.sh containers
           guest/x86.sh hostile
