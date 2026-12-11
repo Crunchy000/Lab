@@ -29,7 +29,7 @@ flowchart TB
       direction LR
       ttbr["Table install: copying descriptors, calling the proved routines"]:::trusted
       memglue["Space for the memory syscalls (set_pages, page_perm, copies)"]:::trusted
-      zerophys["zero_phys (the memset behind a wipe)"]:::trusted
+      zerophys["zero_phys (the write itself, and switching to the process's tables)"]:::trusted
       sched["Scheduler"]:::trusted
       lock["Big-lock discipline (review and tests only)"]:::trusted
     end
@@ -73,6 +73,7 @@ flowchart TB
       uring["UDP rings: bounds, untrusted indices, entries"]:::proven
       threads["Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
+      wipeat["Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
       envelope["Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes"]:::proven
@@ -133,7 +134,8 @@ flowchart TB
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | UDP rings: bounds, untrusted indices, entries | proven | src/uring.rs: next_sqe, post, parse_sqe | Syscall dispatch, sockets, epoll, VFS, policy glue |
 | Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill | proven | src/threads.rs: pin, for_core, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_tables_apart, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
-| Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | zero_phys (the memset behind a wipe) |
+| Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | Wipe placement: the bytes written are exactly the physical range, inside one unit of one process |
+| Wipe placement: the bytes written are exactly the physical range, inside one unit of one process | proven | src/mmu.rs: wipe_at | zero_phys (the write itself, and switching to the process's tables) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI): run_user E1-E3, X1-X3; tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |
 | Heap reserve: one segment per container, never overlapping, room for a whole call | proven | src/heap.rs: Reserve::alloc, free, wf, seg_addr, seg_of |  |
@@ -152,7 +154,7 @@ flowchart TB
 | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
 | Space for the memory syscalls (set_pages, page_perm, copies) | trusted | guest/linux.rs: Cur; set_pages re-checks its range at run time | Table install: copying descriptors, calling the proved routines |
-| zero_phys (the memset behind a wipe) | trusted | guest/core.rs |  |
+| zero_phys (the write itself, and switching to the process's tables) | trusted | guest/core.rs |  |
 | Scheduler | trusted | guest/core.rs |  |
 | Big-lock discipline (review and tests only) | trusted | not litmus-checked against Arm's memory model |  |
 | Hardware page-table walk matches mmu::walk | trusted | Sail cross-check started, unfinished |  |

@@ -1394,4 +1394,61 @@ pub proof fn lemma_no_cross_process(
     }
 }
 
+
+/// Where the wipe of physical `[pa, pa + len)` goes, through the window of a
+/// process whose units are the machine's units `first .. first + n` (the
+/// layout the core gives every process: next to each other, in order).
+/// `Some((at, i, inner))`: the bytes `[at, at + len)` of its window are
+/// exactly them. `at` is `inner` bytes into window unit `i`, which is
+/// machine unit `first + i`, whose physical base is `unit_pb(first + i)`;
+/// the whole range stays in that one unit, so inside the process's window
+/// (`in_win`) and inside its own memory, and no other process's, and
+/// none of the core's. `None` (nothing may be written) for any `pa` that
+/// is not inside one of the process's units, or a `len` that crosses the
+/// end of its unit. (That the window's unit `i` is backed by machine unit
+/// `first + i` is how the core makes each process's tables at boot;
+/// `unit_apart` and `units_ok` above are about the tables that result.)
+pub fn wipe_at(pa: u64, len: u64, first: u64, n: u64) -> (r: Option<(u64, u64, u64)>)
+    requires
+        1 <= n <= MAX_UNITS,
+        first + n <= TOTAL_UNITS,
+    ensures
+        r matches Some((at, i, inner)) ==> {
+            &&& i < n
+            &&& inner + len <= APP_SIZE
+            &&& pa as int == unit_pb((first + i) as nat) + inner
+            &&& at as int == APP_START + i * APP_SIZE + inner
+            &&& in_win(at, n as nat)
+            &&& at as int + len <= win_end(n as nat)
+            &&& unit_of(at) == i as int
+        },
+{
+    if pa < APP_PHYS0 {
+        return None;
+    }
+    let off = pa - APP_PHYS0;
+    let u = off / APP_SIZE;
+    let inner = off % APP_SIZE;
+    if len > APP_SIZE - inner {
+        return None;
+    }
+    if u < first || u - first >= n {
+        return None;
+    }
+    let i = u - first;
+    assert(off == APP_SIZE * u + inner) by (nonlinear_arith)
+        requires u == off / APP_SIZE, inner == off % APP_SIZE, APP_SIZE == 0x400_0000u64;
+    assert(i * APP_SIZE <= 13 * APP_SIZE) by (nonlinear_arith)
+        requires i < n, n <= 14u64, APP_SIZE == 0x400_0000u64;
+    let at = APP_START + i * APP_SIZE + inner;
+    assert(unit_of(at) == i as int) by (bit_vector)
+        requires
+            at == APP_START + i * APP_SIZE + inner,
+            APP_START == 0x4800_0000u64,
+            APP_SIZE == 0x400_0000u64,
+            i < 14u64,
+            inner < 0x400_0000u64;
+    Some((at, i, inner))
+}
+
 } // verus!

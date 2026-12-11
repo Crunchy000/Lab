@@ -770,9 +770,13 @@ which modules have tests so far and the rules the tests are written by.
   and the scope of that check: it runs with the MMU off, so how the hardware
   translates an address is not part of it (that is the page-table walk item
   above), only what each instruction does to registers and memory.
-* **Memory wipes.** `zero_phys` (the `memset` behind `Ram::zero`, reaching a
-  process's region through the app window with that process's tables) is
-  trusted. Processes have the memory units given at boot (`mem=`, a signed
+* **Memory wipes.** Where a wipe lands is proven (`mmu::wipe_at`: the
+  bytes of the process's window it writes are exactly the physical range
+  asked for, inside one of that process's own units, and nothing is written
+  for a range that is not). `zero_phys` (the `write_bytes` behind
+  `Ram::zero`, reaching a process's region through the app window with that
+  process's tables) is trusted: that the window's unit `i` is backed by
+  machine unit `first + i`, and the write itself. Processes have the memory units given at boot (`mem=`, a signed
   manifest's `mem_units`); the chunk table hands each process its units
   (wiping them) at boot and again on every restart. The RAM size the plan
   is checked against comes from the device tree (unverified parse).
