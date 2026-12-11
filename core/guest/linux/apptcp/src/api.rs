@@ -1374,7 +1374,31 @@ pub unsafe extern "C" fn epoll_wait(ep: c_int, ev: *mut libc::epoll_event, max: 
 pub unsafe extern "C" fn epoll_pwait(ep: c_int, ev: *mut libc::epoll_event, max: c_int, timeout: c_int, sig: *const libc::sigset_t) -> c_int {
     let key = canon(ep);
     if !(MODE.load(Ordering::Relaxed) == 1 && bit(&EPMARKS, key)) {
-        return sys::ret(sys::epoll_pwait(ep, ev, max, timeout, sig)) as c_int;
+        // A set with none of our sockets: the core's epoll alone. But another
+        // thread may add one of ours while this one waits, and with it our
+        // own entries (`MAGIC_*`): never hand those to the app (tokio takes
+        // an event's data for a pointer). If they were all there was, wait
+        // again, now through our own path below.
+        let deadline = deadline_ms(timeout);
+        let k = sys::epoll_pwait(ep, ev, max, timeout, sig);
+        if k <= 0 {
+            return sys::ret(k) as c_int;
+        }
+        let (n, _) = strip(ev, k as usize);
+        if n > 0 {
+            return n as c_int;
+        }
+        let left = match deadline {
+            None => -1,
+            Some(d) => {
+                let now = StdInstant::now();
+                if now >= d {
+                    return 0;
+                }
+                (d - now).as_micros().div_ceil(1000) as c_int
+            }
+        };
+        return epoll_pwait(ep, ev, max, left, sig);
     }
     if max <= 0 || ev.is_null() {
         return sys::err(libc::EINVAL);
