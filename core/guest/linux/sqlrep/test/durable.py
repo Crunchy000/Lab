@@ -4,7 +4,12 @@ the archive holds its commit. Three sqlrep nodes on this machine, the
 archive a directory they share. Each check prints "ok ..." or stops with
 "FAIL ...".
 
-  python3 test/durable.py target/<host>/release/sqlrep
+  python3 test/durable.py target/<host>/release/sqlrep [objstore]
+
+With the path of our object store's server (guest/linux/objstore) the
+archive is a bucket on it, over S3, and the fence is the server's own; the
+store "down" is then the server killed, and "back" the server started
+again on the same disk file.
 
 1. Every answered write is already in the archive when its answer arrives;
    a read on a replica sees it; the write rate with one put per group.
@@ -19,11 +24,37 @@ archive a directory they share. Each check prints "ok ..." or stops with
    archive, and the store then refuses the first, which steps down without
    answering its next write.
 """
-import http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import datetime, hashlib, hmac, http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 BIN = os.path.abspath(sys.argv[1])
+OBJSTORE = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
+STORE = "our object store (S3, its own fence)" if OBJSTORE else "a shared directory"
+KEY, SECRET = "lab", "lab-secret"
+ENV = dict(os.environ, AWS_ACCESS_KEY_ID=KEY, AWS_SECRET_ACCESS_KEY=SECRET)
 TMP = tempfile.mkdtemp(prefix="sqlrep-durable-")
 procs = {}
+
+
+def s3_request(port, method, path):
+    """One signed (SigV4) request with no body."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    ph = hashlib.sha256(b"").hexdigest()
+    host = f"127.0.0.1:{port}"
+    creq = f"{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{ph}\nx-amz-date:{date}\n\nhost;x-amz-content-sha256;x-amz-date\n{ph}"
+    scope = f"{day}/us-east-1/s3/aws4_request"
+    sts = f"AWS4-HMAC-SHA256\n{date}\n{scope}\n{hashlib.sha256(creq.encode()).hexdigest()}"
+    k = ("AWS4" + SECRET).encode()
+    for part in (day, "us-east-1", "s3", "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(method, path, headers={"x-amz-content-sha256": ph, "x-amz-date": date,
+                                     "Authorization": f"AWS4-HMAC-SHA256 Credential={KEY}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"})
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, body
 
 
 def free_port():
@@ -41,6 +72,41 @@ class Cluster:
         self.http = [free_port() for _ in range(n)]
         self.store = f"{TMP}/{name}-store"
         self.linked = linked
+        self.archive = f"dir:{self.store}"
+        if OBJSTORE:
+            self.s3port = free_port()
+            self.store_up()
+            st, body = s3_request(self.s3port, "PUT", "/lab")
+            if st != 200:
+                fail(f"creating the bucket: {st} {body}")
+            self.archive = f"s3://lab/{name}?endpoint=127.0.0.1:{self.s3port}"
+
+    def store_up(self):
+        """Dir: the log directory back in place. S3: the server started (again) on its disk file."""
+        if not OBJSTORE:
+            os.remove(f"{self.store}/log")
+            os.rename(f"{self.store}/log.away", f"{self.store}/log")
+            return
+        p = subprocess.Popen([OBJSTORE, f"file={self.store}.region", f"size={256 << 20}", "extent=8", f"port={self.s3port}", f"key={KEY}", f"secret={SECRET}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        procs[(self.name, "store")] = p
+        for _ in range(200):
+            line = p.stdout.readline()
+            if "listening" in line:
+                break
+        else:
+            fail(f"the object store did not start: {line}")
+        threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
+
+    def store_down(self):
+        """Dir: a file where the log directory was, so every put fails. S3: the server killed."""
+        if not OBJSTORE:
+            os.rename(f"{self.store}/log", f"{self.store}/log.away")
+            open(f"{self.store}/log", "w").close()
+            return
+        p = procs[(self.name, "store")]
+        p.kill()
+        p.wait()
 
     def log(self, i):
         return f"{TMP}/{self.name}-n{i}.log"
@@ -49,9 +115,9 @@ class Cluster:
         # Without links, each node's peers are ports nobody listens on.
         peers = [f"peer={j}@127.0.0.1:{self.rep[j] if self.linked else free_port()}" for j in range(self.n) if j != i]
         args = [BIN, f"id={i}", f"primary={primary}", f"dir={TMP}/{self.name}-n{i}", f"rep={self.rep[i]}", f"http={self.http[i]}", "hb=50", "v",
-                "durable", f"archive=dir:{self.store}", "snapevery=100000", *peers]
+                "durable", f"archive={self.archive}", "snapevery=100000", *peers]
         log = open(self.log(i), "ab")
-        procs[(self.name, i)] = subprocess.Popen(args, stdout=log, stderr=log)
+        procs[(self.name, i)] = subprocess.Popen(args, stdout=log, stderr=log, env=ENV)
         end = time.time() + 20
         while time.time() < end:
             try:
@@ -159,16 +225,16 @@ try:
         w.join()
     dt = time.time() - t0
     st = c.status(0)
-    objs = len(os.listdir(f"{c.store}/log"))
+    objs = st["archive"]["uploads"]
     if st["durable"] < max(l for _, l in acked):
         fail(f"answered up to {max(l for _, l in acked)}, the archive holds {st['durable']}")
     c.same_pages([0, 1, 2], "after the writes")
+    print(f"      the archive: {STORE}")
     print(f"ok    1. each of 200 writes was in the archive when its answer came; a replica's bookmark read saw the last. "
           f"Then {len(acked) / dt:.0f} writes/s from 4 clients, {st['lsn'] / max(objs, 1):.1f} commits to an object")
 
     # ------------------------------------------------------------------ 2
-    os.rename(f"{c.store}/log", f"{c.store}/log.away")
-    open(f"{c.store}/log", "w").close()  # a file where the directory was: every put fails
+    c.store_down()
     before = c.status(0)["durable"]
     t0 = time.time()
     s, body, h = c.req(0, "PUT", "/kv/while-down", "1", timeout=20)
@@ -177,13 +243,12 @@ try:
     if c.status(0)["durable"] != before:
         fail("the archive's position moved with the store down")
     waited = time.time() - t0
-    os.remove(f"{c.store}/log")
-    os.rename(f"{c.store}/log.away", f"{c.store}/log")
+    c.store_up()
     lsn = c.put(0, "after-down", "2")
     s, v, _ = c.req(0, "GET", "/kv/while-down")
     if (s, v) != (200, "1"):
         fail(f"the commit made with the store down: {s} {v!r}")
-    print(f"ok    2. with the store refusing objects a write was not answered (503 after {waited:.1f} s, the archive's position unmoved); "
+    print(f"ok    2. with the store down a write was not answered (503 after {waited:.1f} s, the archive's position unmoved); "
           f"with the store back its commit was stored after all and writes are answered again (position {lsn})")
 
     # ------------------------------------------------------------------ 3

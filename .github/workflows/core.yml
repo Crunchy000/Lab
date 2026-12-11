@@ -265,6 +265,10 @@ jobs:
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" grpc
       - name: The durable mode - answered only once archived, the store down, a lagging replica promoted, an old primary refused
         run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)"
+      - name: The same with the archive on our object store (guest/linux/objstore) - its own fence, the server killed and started again
+        run: |
+          (cd guest/linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
+          python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
       - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
       - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives

@@ -20,7 +20,9 @@
 //! crash) never share a name.
 //!
 //! The writer groups records for up to `flush` (1 s) or 4 MiB and uploads
-//! them on its own event loop: nothing waits for object storage. Each time
+//! them on its own event loop, one put at a time on a connection it keeps
+//! open: nothing waits for object storage (unless the writer chooses to:
+//! `eager`, `archived`). Each time
 //! it starts (or restarts), and every `snap_every` records, it uploads a
 //! snapshot first, so a history always begins with one, whatever was lost
 //! before. `replay` rebuilds a stream at any position or time it covers.
@@ -73,6 +75,9 @@ struct Item {
 struct Upload {
     sock: Sock,
     connected: bool,
+    /// On a connection kept from the upload before: if the server has
+    /// closed it meanwhile, the request is sent again on a new one.
+    reused: bool,
 }
 
 /// The writing end of a stream.
@@ -88,6 +93,8 @@ pub struct Shipper {
     queue: VecDeque<Item>,
     queue_bytes: usize,
     up: Option<Upload>,
+    /// The connection of the last upload, kept open for the next.
+    idle: Option<Sock>,
     next_try: Instant,
     pub need_snapshot: bool,
     last_snap: u64,
@@ -129,6 +136,7 @@ impl Shipper {
             queue: VecDeque::new(),
             queue_bytes: 0,
             up: None,
+            idle: None,
             next_try: Instant::now(),
             need_snapshot: true,
             last_snap: 0,
@@ -268,11 +276,17 @@ impl Shipper {
             Store::S3(s) => {
                 let it = self.queue.front().unwrap();
                 let req = s.request_fenced("PUT", &it.key, &[], &it.body, self.fence);
+                if let Some(mut sock) = self.idle.take() {
+                    sock.wbuf = req;
+                    sock.flush();
+                    self.up = Some(Upload { sock, connected: true, reused: true });
+                    return;
+                }
                 match crate::node::connect_nb(&s.addr) {
                     Ok(st) => {
                         let mut sock = Sock::new(st, None);
                         sock.wbuf = req;
-                        self.up = Some(Upload { sock, connected: false });
+                        self.up = Some(Upload { sock, connected: false, reused: false });
                     }
                     Err(e) => self.fail(format!("connect: {e}")),
                 }
@@ -289,10 +303,24 @@ impl Shipper {
         self.up = None;
     }
 
+    /// The upload in flight was answered: keep its connection for the next
+    /// one if the answer left it clean (`used`: the answer's length).
+    fn done_keep(&mut self, used: usize, close: bool) {
+        if let Some(mut u) = self.up.take() {
+            if !close && !u.sock.dead && u.sock.rbuf.len() == used && u.sock.pending() == 0 {
+                u.sock.rbuf.clear();
+                u.sock.rat = 0;
+                self.idle = Some(u.sock);
+            }
+        }
+        self.done();
+    }
+
     fn fenced_out(&mut self, e: String) {
         eprintln!("logship: the store refused this writer ({e}): another has taken the stream");
         self.fenced = true;
         self.up = None;
+        self.idle = None;
         self.queue.clear();
         self.queue_bytes = 0;
         self.pending.clear();
@@ -306,6 +334,7 @@ impl Shipper {
             eprintln!("logship: upload failed ({e}); trying again");
         }
         self.up = None;
+        self.idle = None;
         self.next_try = Instant::now() + Duration::from_millis(500);
     }
 
@@ -330,10 +359,17 @@ impl Shipper {
         }
         if ev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let open = u.sock.fill();
+            if u.reused && u.sock.rbuf.is_empty() && (!open || u.sock.dead) {
+                // The server closed the kept connection before this request:
+                // send it again on a new one (the queue's head is unchanged).
+                self.up = None;
+                self.pump();
+                return;
+            }
             match parse_response(&u.sock.rbuf) {
-                Ok(Some((r, _))) => {
+                Ok(Some((r, used))) => {
                     if r.status / 100 == 2 {
-                        self.done();
+                        self.done_keep(used, r.close);
                     } else if crate::objstore::is_fenced(r.status, &r.body) {
                         self.fenced_out(format!("HTTP {}", r.status));
                     } else {
@@ -353,8 +389,13 @@ impl Shipper {
                 }
             }
         }
-        if self.up.as_ref().map(|u| u.sock.dead).unwrap_or(false) {
-            self.fail("connection lost".into());
+        if let Some(u) = self.up.as_ref() {
+            if u.sock.dead && u.reused && u.sock.rbuf.is_empty() {
+                self.up = None;
+                self.pump();
+            } else if u.sock.dead {
+                self.fail("connection lost".into());
+            }
         }
     }
 

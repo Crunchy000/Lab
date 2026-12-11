@@ -328,43 +328,47 @@ on 2 of 3 of its nodes, and that is the quorum.
   stops being the primary, and answers 503 to the writes it was holding.
 
 The fence is the header `x-objstore-fence: <prefix>=<epoch>` on a put,
-answered 409 `FencedOut` with `epoch=<the store's>`; it is our object
-store's (being built) and the test directory store's. A plain S3 server
-ignores it: there, an old primary cut off from the replicas but not from
-the store could still have writes answered, which the newer primary's
-history then leaves out.
+answered 409 `FencedOut` with `epoch=<the store's>`. Our object store
+(`guest/linux/objstore`) keeps it durably per bucket and prefix; the test
+directory store imitates it. A plain S3 server ignores it: there, an old
+primary cut off from the replicas but not from the store could still have
+writes answered, which the newer primary's history then leaves out. Our
+store is one node today; its 2 of 3 write is the quorum this mode waits
+for once it is there, with nothing to change here.
 
-Checked (`test/durable.py`, three processes, a shared directory as the
-store): each of 200 writes is in the archive when its answer arrives; with
-the store refusing objects a write gets 503 and the archive does not move,
-and the commit is stored once the store is back; the primary killed after
-about 1300 answered writes and the replica that was about 970 commits
-behind promoted, with every answered write on it; and, with no link at all
-between two nodes, the second promoted from the archive alone and the first
-then refused by the store. On the core: `SQLREP_DURABLE=1` with
-`guest/sqlrep.sh`, through a VM restart and a failover.
+Checked (`test/durable.py`, three processes, run twice: the archive a
+bucket on our object store's server, and a shared directory): each of 200
+writes is in the archive when its answer arrives; with the store down
+(the server killed) a write gets 503 and the archive does not move, and
+the commit is stored once the server is started again on its disk; the
+primary killed after about 1300 answered writes and the replica that was
+about 1000 commits behind promoted, with every answered write on it; and,
+with no link at all between two nodes, the second promoted from the archive
+alone and the first then refused by the store. On the core:
+`SQLREP_DURABLE=1` with `guest/sqlrep.sh` (an S3 mock there), through a VM
+restart and a failover.
 
 What it costs (December 2026):
 
 | | asynchronous | durable |
 |---|---:|---:|
-| Linux, S3 mock on the same machine, 1 client: writes/s, median answer | 966, 0.9 ms | 254, 3.7 ms |
-| Linux, the same, 4 clients | 1316, 2.3 ms | 678, 5.7 ms |
-| The core, emulated, `sync=normal`, 1 client: writes/s | 181 to 228 | 90 |
-| The core, emulated, `sync=full`, 1 client: writes/s | 14 to 17 | 10 |
+| Linux, our object store on the same machine, 1 client: writes/s, median answer | 1077, 0.8 ms | 601, 1.6 ms |
+| Linux, the same, 4 clients | 1329, 2.2 ms | 1103, 3.4 ms |
+| Linux, an S3 mock (moto), 1 client | 1199, 0.7 ms | 271, 3.6 ms |
+| The core, emulated, S3 mock, `sync=normal`, 1 client: writes/s | 181 to 228 | 90 to 114 |
+| The core, emulated, S3 mock, `sync=full`, 1 client: writes/s | 14 to 17 | 10 |
 
-A write waits for one put: a new connection, the request, the store's
-answer. Against our own store that will be its 2 of 3 write.
+A write waits for one put on a connection that stays open: the request,
+the store's sync, its answer. Against our own store that will be its 2 of
+3 write.
 
 ## Next
 
-**The durable mode on our own object store.** The store's 2 of 3 write,
-its fence and its complete list are being built (`guest/linux/objstore`);
-until they are, the durable mode's guarantee is the guarantee of whatever
-store the archive points at. Then: continue the log after a takeover
-instead of starting with a snapshot, take only the missing commits instead
-of the whole database, keep the connection to the store open between
-puts, and automatic failover (today a person promotes).
+**The durable mode, further.** The object store's 2 of 3 write and its
+complete list (it is one node today); continuing the log after a takeover
+instead of starting with a snapshot; taking only the missing commits
+instead of the whole database; automatic failover (today a person
+promotes); the durable mode on the core against our store there.
 
 **A shared, D1-style database**: an owner process per database that other
 apps query over the network, with the same replication and bookmarks.
