@@ -16,6 +16,10 @@
 #   4. write rate and replica lag, under QEMU (printed, not checked).
 #
 # SQLREP_SYNC=normal fsyncs only at checkpoints (sqlrep sync=normal).
+# SQLREP_STORE=region: each database, its WAL and side files straight on
+# the app's raw region of the disk (core region=64, the app's
+# region=/dev/region: sqlrep's region.rs VFS) instead of in /data on a
+# volume; the disk is write-back (QEMU cache=writeback), flushed at each sync.
 # SQLREP_MOTO=<moto_server>: the primary also archives to an S3 server on
 # the host (moto), and at the end the newest restore from the bucket, on
 # the host, must be identical page for page to the primary in its VM.
@@ -56,6 +60,10 @@ PY
   arch=" archive=s3://lab/core1?endpoint=10.0.2.2:$s3port flush=300 snapevery=100${SQLREP_DURABLE:+ durable} env=/etc/sqlrep.env"
   archout=",10.0.2.2:$s3port"
 fi
+store="dir=/data/db" disk="vol=8192" cache=writethrough how="volumes"
+if [[ ${SQLREP_STORE:-volume} == region ]]; then
+  store="dir=/tmp/db region=/dev/region" disk="region=64" cache=writeback how="raw regions"
+fi
 export HOSTBIN="$(linux/sqlrep/build.sh host | tail -1)"
 link="" fwd=tcp via="the apps' own TCP"
 if [[ ${SQLREP_TRANSPORT:-tcp} == grpc ]]; then
@@ -69,8 +77,9 @@ declare -a HTTP REP
 for i in 0 1 2; do
   HTTP[$i]=$(./port.sh)
   REP[$i]=$(./port.sh $([[ $fwd == udp ]] && echo udp))
-  # vol=8192 KiB: two copies of /data and a header in the volume's region.
-  python3 -c "open('$tmp/disk$i.img','wb').write(bytes(64 << 20))"
+  # vol=8192 KiB: two copies of /data and a header in the volume's region;
+  # or region=64 MiB after it.
+  python3 -c "open('$tmp/disk$i.img','wb').truncate(128 << 20)"
 done
 
 boot() { # node primary
@@ -81,13 +90,13 @@ boot() { # node primary
     outs+="${outs:+,}10.0.2.2:${REP[$j]}"
   done
   # slot=0+8: the program is 5 MiB with gRPC linked in, past the 4 MiB slot.
-  printf 'net=8080,7000 sqlrep id=%s primary=%s dir=/data/db rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s%s%s tcp=own out=%s%s vol=8192 mem=64 slot=0+8 restarts=0\0' \
-    "$i" "$primary" "${SQLREP_SYNC:-full}" "$link" "$peers" "$arch" "$outs" "$archout" > "$tmp/cmd$i"
+  printf 'net=8080,7000 sqlrep id=%s primary=%s %s rep=7000 http=8080 ckpt=200 hb=200 sync=%s core v%s%s%s tcp=own out=%s%s %s mem=64 slot=0+8 restarts=0\0' \
+    "$i" "$primary" "$store" "${SQLREP_SYNC:-full}" "$link" "$peers" "$arch" "$outs" "$archout" "$disk" > "$tmp/cmd$i"
   "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp 1 -display none \
     -nodefaults -no-reboot -serial "file:$tmp/vm$i.log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
-    -drive "file=$tmp/disk$i.img,if=none,format=raw,id=d0,cache=writethrough" -device virtio-blk-pci,drive=d0 \
+    -drive "file=$tmp/disk$i.img,if=none,format=raw,id=d0,cache=$cache" -device virtio-blk-pci,drive=d0 \
     -device "loader,file=$app,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd$i,addr=0x46ff0000,force-raw=on" \
@@ -98,7 +107,7 @@ boot() { # node primary
 
 for i in 0 1 2; do boot "$i" 0; done
 
-export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}" S3PORT="${s3port:-}" VIA="$via"
+export HTTP0=${HTTP[0]} HTTP1=${HTTP[1]} HTTP2=${HTTP[2]} TMP="$tmp" SQLREP_SYNC="${SQLREP_SYNC:-full}" S3PORT="${s3port:-}" VIA="$via" HOW="$how"
 if ! python3 - <<'PY'
 import http.client, json, os, subprocess, time
 HTTP = [int(os.environ[f"HTTP{i}"]) for i in range(3)]
@@ -197,7 +206,7 @@ while os.path.exists(os.environ["TMP"] + "/reboot"):
 s2 = up(2)
 print(f"      replica VM 2 booted again from its disk at position {s2['lsn']}", flush=True)
 st = same_pages([0, 1, 2], "after a replica VM restart")
-print(f"ok    2. a replica VM killed and booted again kept its database on its volume and caught up; identical at {st['lsn']}")
+print(f"ok    2. a replica VM killed and booted again kept its database on its {os.environ['HOW'][:-1]} and caught up; identical at {st['lsn']}")
 
 # 3 ---------------------------------------------------------------------
 kill_vm(0)
@@ -223,7 +232,8 @@ dt = time.time() - t0
 t1 = time.time()
 settle([0, 1, 2])
 sync = os.environ.get("SQLREP_SYNC", "full")
-how = "each commit saved to the volume" if sync == "full" else "saved to the volume at checkpoints"
+where = "region" if os.environ["HOW"] == "raw regions" else "volume"
+how = f"each commit flushed to the {where}" if sync == "full" else f"flushed to the {where} at checkpoints"
 if os.environ.get("SQLREP_DURABLE"):
     how += ", each answered once the archive held it"
 if os.environ["S3PORT"]:
@@ -264,4 +274,4 @@ while kill -0 $check 2>/dev/null; do
 done
 wait $check
 for i in 0 1 2; do grep -aq "sqlrep $i: serving HTTP" "$tmp/vm$i.log" || { echo "FAIL  VM $i: no sqlrep"; exit 1; }; done
-echo "ok    replicated SQLite on the core: three VMs, $via, volumes"
+echo "ok    replicated SQLite on the core: three VMs, $via, $how"

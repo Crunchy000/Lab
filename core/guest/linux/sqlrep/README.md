@@ -11,6 +11,7 @@ python3 test/linux.py "$(./build.sh host)"     # three processes
 python3 test/linux.py "$(./build.sh host)" grpc   # the same over gRPC on UDP, and a false primary refused
 python3 test/linux.py "$(./build.sh host)" region   # each database on a raw region (a file here) instead of a directory
 python3 test/region.py "$(./build.sh host)"   # simulated power cuts on a region
+SQLREP_STORE=region ../../sqlrep.sh   # three VMs, each database on its raw region (/dev/region)
 python3 test/archive.py "$(./build.sh host)" moto_server   # restore drills against an S3 server
 python3 test/durable.py "$(./build.sh host)"   # the durable mode: answered only once archived, takeover, an old primary refused
 ./target/*/release/sqlrep restore archive=s3://bucket/app?endpoint=host:port dir=out [lsn=N | time=MS]
