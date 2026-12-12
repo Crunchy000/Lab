@@ -1147,10 +1147,20 @@ def sc_remove_then_restart(c, wl):
         wait("writes after the primary's restart, node 2 still down and removed", lambda: wl.acked_since(t) >= 5, 20)
         ok("a removal survives the primary's restart: writes went on without node 2")
     except Fail as e:
-        gap(f"after the primary restarted, writes wait for the removed node 2 again ({e}); a removal is not saved yet "
-            f"(the replication thread is making removals survive a restart)")
-        c.remove(2)
-        wait("writes after removing node 2 again", lambda: wl.acked_since(time.time() - 1) >= 3, 30)
+        st, b, _ = c.sql(c.primary, "POST", "/remove?node=2")
+        if st == 400 and b"already out" in b:
+            # The removal was kept (the restarted primary has node 2 out):
+            # writes are only slow to come back (a node booted again, its
+            # app restarted). They must, without removing anything again.
+            wait("writes after the primary's restart, node 2 still out", lambda: wl.acked_since(t) >= 5, 60)
+            ok(f"a removal survives the primary's restart (node 2 still out there); writes went on {time.time() - t:.0f} s after it")
+        else:
+            check(st == 200, f"sqlrep remove 2 on node {c.primary}: {st} {b!r}")
+            gap(f"after the primary restarted, writes wait for the removed node 2 again ({e}); a removal is not saved yet "
+                f"(the replication thread is making removals survive a restart)")
+            c.obj_admin(next(j for j in range(c.n) if j != 2), "remove?node=2")
+            c.removed.add(2)
+            wait("writes after removing node 2 again", lambda: wl.acked_since(time.time() - 1) >= 3, 30)
     c.start_node(2)
     wait_rejoined(c, 2)
     wl.targets = list(range(c.n))
