@@ -4,6 +4,10 @@
 //!   sqlrep id=0 primary=0 dir=/data/db rep=7000 http=8080 \
 //!          peer=1@10.0.0.2:7000 peer=2@10.0.0.3:7000 [v] [core]
 //!
+//! or, one command line for every node, `nodes=10.0.0.1,10.0.0.2,10.0.0.3`
+//! in place of id= and peer=: a node's id is its own address's place in
+//! the list, and the others are its peers, on its own rep= and http= ports.
+//!
 //!   sqlrep restore archive=STORE dir=OUT [lsn=N | time=UNIX_MS] [check=HOST:PORT]
 //!   sqlrep certs dir=DIR ids=0,1,2
 //!   sqlrep side region=PATH NAME [VALUE]
@@ -95,6 +99,8 @@ fn main() {
     let mut walcap = 0;
     let mut forward = true;
     let mut peer_http: Vec<(u8, Option<u16>, std::net::IpAddr)> = Vec::new();
+    let mut nodes: Option<Vec<std::net::IpAddr>> = None;
+    let mut id_given = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "restore").unwrap_or(false) {
         restore(&args[1..]);
@@ -109,7 +115,11 @@ fn main() {
         let (k, v) = a.split_once('=').unwrap_or((&a, ""));
         let num = || v.parse::<u64>().unwrap_or_else(|_| usage(&a));
         match k {
-            "id" => cfg.id = num() as u8,
+            "id" => {
+                cfg.id = num() as u8;
+                id_given = true;
+            }
+            "nodes" => nodes = Some(writeall::nodes::parse(v).unwrap_or_else(|e| fail(&e))),
             "primary" => cfg.primary = num() as u8,
             "dir" => cfg.dir = v.into(),
             "rep" => cfg.rep_port = num() as u16,
@@ -155,6 +165,21 @@ fn main() {
             _ => usage(&a),
         }
     }
+    if let Some(nodes) = nodes {
+        // One command line for every node: this node's id is its own
+        // address's place in the list, and the others are its peers, on the
+        // same ports as its own.
+        if id_given || !cfg.peers.is_empty() {
+            fail("nodes= gives the id and the peers: not with id= or peer=");
+        }
+        let id = writeall::nodes::own_id(&nodes, is_own).unwrap_or_else(|e| fail(&e));
+        cfg.id = id as u8;
+        for (j, ip) in nodes.iter().enumerate().filter(|(j, _)| *j != id) {
+            cfg.peers.push((j as u8, SocketAddr::new(*ip, cfg.rep_port)));
+            peer_http.push((j as u8, Some(http), *ip));
+        }
+        println!("sqlrep {id}: node {id} of {} (nodes=), at {}", nodes.len(), nodes[id]);
+    }
     if (transport == "grpc") != cfg.tls.is_some() {
         fail("transport=grpc needs tls=DIR (the nodes' certificates and this node's key: sqlrep certs), and tls= is for transport=grpc");
     }
@@ -196,6 +221,16 @@ fn main() {
     }
     println!("sqlrep {id}: serving HTTP on {http}");
     s.run()
+}
+
+/// Whether `ip` is this machine's address: on the core, the one it gave
+/// this process (`tcp=own`); elsewhere, one a socket can be bound to.
+fn is_own(ip: std::net::IpAddr) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if let Some(a) = apptcp::own_ipv4() {
+        return ip == std::net::IpAddr::from(a);
+    }
+    std::net::TcpListener::bind((ip, 0)).is_ok()
 }
 
 /// `sqlrep side region=PATH NAME [VALUE]`: print a side file of a region

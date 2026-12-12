@@ -13,6 +13,8 @@
 #   * threads, on 4 cores
 #   * web: the tokio + hyper server on a virtio-net card, its address from
 #     DHCP (ip=dhcp, as on an instance), serving the host until GET /quit
+#   * node: the cluster node image (objstore and sqlrep) as node 0 of 3,
+#     at a fixed address, its regions on a data disk
 #   * resources: hello on 6 GiB with its NVMe disk behind a PCIe root port,
 #     as on a metal instance: the core reports all 4 cores, the RAM above
 #     4 GiB as process memory, and the disk found behind the port
@@ -175,4 +177,56 @@ need "$web" "web: the server answered the host (the page, 256 KiB and 16 MiB dow
 need "$(has 'ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP' "$l")" "web: the core took its address from DHCP" "$l"
 need "$(has 'web: quit requested' "$l")" "web: /quit ended the server" "$l"
 [[ $rc == 0 ]]; need $? "web: exit 0 (got $rc)" "$l"
+# node: the cluster node image (objstore and sqlrep) as one node of three,
+# at 10.42.1.51 (fixed here: QEMU's user network as 10.42.1.0/24), its
+# regions on a second NVMe disk. The other two nodes are not there: each
+# program must still take id 0 from the address and answer (guest/nodes.sh
+# runs all three). The deadline ends the run.
+d=$(NODE_IP=10.42.1.51/24 fresh node 150)
+truncate -s 2G "$d/data.raw"
+l="$d/boot.log"
+s3port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+sqlport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+timeout 300 qemu-system-aarch64 -M virt,gic-version=3,highmem-ecam=off -cpu neoverse-n1 -m 1G -smp 2 -display none \
+  -nodefaults -no-reboot -serial "file:$l" -semihosting-config enable=on,target=native \
+  -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$d/vars.fd" \
+  -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device "nvme,drive=d0,serial=lab0" \
+  -drive "if=none,file=$d/data.raw,format=raw,id=d1" -device "nvme,drive=d1,serial=lab1" \
+  -netdev "user,id=n0,net=10.42.1.0/24,host=10.42.1.1,dhcpstart=10.42.1.100,hostfwd=tcp:127.0.0.1:$s3port-10.42.1.51:9000,hostfwd=tcp:127.0.0.1:$sqlport-10.42.1.51:8080" \
+  -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+node=0
+python3 - "$s3port" "$sqlport" <<'PY' || node=$?
+import http.client, json, sys, time
+s3, sql = int(sys.argv[1]), int(sys.argv[2])
+def get(port, path, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", path, headers=headers or {})
+    r = c.getresponse()
+    return r.status, r.read()
+end = time.time() + 120
+while True:
+    try:
+        st, o = get(s3, "/_objstore/stats", {"x-objstore-secret": "objsecret0123456789"})
+        st2, q = get(sql, "/status")
+        if st == 200 and st2 == 200:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    if time.time() > end:
+        sys.exit("no answer from objstore and sqlrep in 120 s")
+    time.sleep(1)
+o, q = json.loads(o), json.loads(q)
+assert o["writeall"]["node"] == 0 and q["id"] == 0 and q["role"] == "primary", (o, q)
+PY
+rc=0
+wait $qpid || rc=$?
+tr -d '\r' < "$l" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$l.txt"
+l="$l.txt"
+need "$node" "node: objstore and sqlrep answered the host, both as node 0" "$l"
+need "$(has 'sqlrep 0: node 0 of 3 (nodes=), at 10.42.1.51' "$l")" "node: sqlrep took id 0 from the address 10.42.1.51" "$l"
+need "$(has 'objstore: node 0 of 3, peers 10.42.1.52:9100 10.42.1.53:9100' "$l")" "node: objstore took node 0 and its two peers from the address" "$l"
+need "$(has 'ok    volumes: NVMe disk at 00:0[0-9a-f].0, after 1 with a partition table, [0-9]* sectors, 0 volume(s), 2 raw region(s)' "$l")" "node: both regions on the data disk, not the boot disk" "$l"
+need "$(has 'ok    deadline: the run ends after 150 s' "$l")" "node: the deadline is set" "$l"
+cmp -s "$d/disk.raw" "$out/node/core-graviton.raw" && echo "ok    node: the boot disk is as built" || { echo "FAIL  node: the boot disk changed"; exit 1; }
 echo "ok    the Graviton disk image boots through edk2 from NVMe, and no run can go on for ever"

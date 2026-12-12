@@ -313,6 +313,8 @@ jobs:
         run: SQLREP_WRITEALL=1 SQLREP_STORE=region guest/sqlrep.sh
       - name: The same in write-all over gRPC on the core's UDP
         run: SQLREP_WRITEALL=1 SQLREP_TRANSPORT=grpc guest/sqlrep.sh
+      - name: The lab's storage node on the core, as on AWS - objstore and sqlrep on each of three VMs at fixed addresses, each its id from its own address (nodes=), checked by the AWS driver's nodecheck
+        run: guest/nodes.sh
 
   objstore:
     needs: changes
