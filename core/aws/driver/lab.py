@@ -623,10 +623,13 @@ def verify_orders(c, acked, nodes, what):
             time.sleep(0.5)
         return (oid, i, "503", d)
 
-    with concurrent.futures.ThreadPoolExecutor(16) as ex:
+    t0 = time.time()
+    with concurrent.futures.ThreadPoolExecutor(32) as ex:
         for r in ex.map(one, [(o, i) for o in ids for i in nodes]):
             if r:
                 bad.append(r)
+    n = len(ids) * len(nodes)
+    print(f"      read back {n} orders in {time.time() - t0:.0f} s ({n / max(time.time() - t0, 0.001):.0f}/s)", flush=True)
     check(not bad, f"{what}: {len(bad)} of {len(ids) * len(nodes)} reads of acknowledged orders failed, such as {bad[:3]}")
     return len(ids)
 

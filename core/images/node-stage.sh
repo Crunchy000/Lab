@@ -13,15 +13,17 @@
 # The first node starts as sqlrep's primary. Keys and secrets are the AWS
 # driver's (aws/driver/lab.py), the lab's own.
 #
-# DEADLINE (default 1200 s) ends the run; restarts=0: a program that dies
-# ends it too (the instance powers off), so nothing is hidden.
+# DEADLINE (default 2700 s, counted from each boot: a scenario that restarts
+# a node late, then reads back every order, ran past 20 min) ends the run;
+# restarts=0: a program that dies ends it too (the instance powers off), so
+# nothing is hidden.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 core="$(dirname "$here")"
 out="${1:?usage: node-stage.sh OUT.img [IP/N]}"
 ip="${2:-}"
 nodes="${NODES:-10.42.1.51,10.42.2.51,10.42.3.51}"
-deadline="${DEADLINE:-1200}"
+deadline="${DEADLINE:-2700}"
 # Machine-wide words for the core (on objstore's line): lockstats=on prints,
 # every 10 s, how long the card went unread and the big lock's use (what a
 # stalled node was doing); netpoll=on polls a card that has an interrupt
