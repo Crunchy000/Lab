@@ -238,46 +238,177 @@ pub fn console_init() -> Option<alloc::string::String> {
     Some(alloc::format!("{what} at {:#x}, {baud}, from the ACPI SPCR", u.base))
 }
 
-pub fn putc(b: u8) {
+/// Wait (bounded) for room in the UART, then write `b`: how every byte
+/// went out before the console was buffered (`con_buffer`).
+fn putc_wait(b: u8) {
+    let mut n = 0u32;
+    while !uart_room() && n < UART_POLLS {
+        n = n.wrapping_add(1);
+    }
+    uart_put(b);
+}
+
+/// The UART has room for a byte: PL011 FR.TXFF clear (flags at 0x18, bit
+/// 5), 16550 LSR.THRE set (line status 5, bit 5; registers 1 or 4 bytes
+/// apart).
+fn uart_room() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
-    CON_USED.store(true, Relaxed);
     let base = CON_BASE.load(Relaxed);
     unsafe {
         match CON_KIND.load(Relaxed) {
-            0 => {
-                // PL011: data register at 0; flags at 0x18, bit 5 = TX FIFO full.
-                let mut n = 0u32;
-                while crate::hw::mmio::r32(base.wrapping_add(0x18)) & (1 << 5) != 0 && n < UART_POLLS {
-                    n = n.wrapping_add(1);
-                }
-                crate::hw::mmio::w32(base, b as u32);
-            }
-            k => {
-                // 16550: transmit holding register 0, line status 5 (bit
-                // 5: room for a byte), registers 1 or 4 bytes apart.
-                let lsr = base.wrapping_add(if k == 2 { 5 * 4 } else { 5 });
-                let mut n = 0u32;
-                loop {
-                    let st = if k == 2 { crate::hw::mmio::r32(lsr) } else { crate::hw::mmio::r8(lsr) as u32 };
-                    if st & (1 << 5) != 0 || n >= UART_POLLS {
-                        break;
-                    }
-                    n = n.wrapping_add(1);
-                }
-                if k == 2 {
-                    crate::hw::mmio::w32(base, b as u32);
-                } else {
-                    crate::hw::mmio::w8(base, b);
-                }
-            }
+            0 => crate::hw::mmio::r32(base.wrapping_add(0x18)) & (1 << 5) == 0,
+            2 => crate::hw::mmio::r32(base.wrapping_add(5 * 4)) & (1 << 5) != 0,
+            _ => crate::hw::mmio::r8(base.wrapping_add(5)) & (1 << 5) != 0,
         }
     }
+}
+
+fn uart_put(b: u8) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let base = CON_BASE.load(Relaxed);
+    unsafe {
+        match CON_KIND.load(Relaxed) {
+            0 | 2 => crate::hw::mmio::w32(base, b as u32),
+            _ => crate::hw::mmio::w8(base, b),
+        }
+    }
+}
+
+// ------------------------------------------------- the console's buffer --
+// An instance's UART is a 16550 at 115200 baud: about 87 us a byte, and a
+// core that waited for each one held everything else back meanwhile. On a
+// one-vCPU node the core printing lockstats' five lines (about 600 bytes)
+// left the network card unread for 200 ms, longer than its ring holds
+// under load. Once the core is up (`con_buffer`), a byte the UART has no
+// room for waits in this ring, and the ring is emptied, as far as the
+// UART takes bytes without waiting, at each byte written and whenever the
+// core looks for work (`con_drain`). Only a full ring waits for the UART,
+// as every byte did before; `flush` and `exit` send it all.
+
+const CON_RING: usize = 1 << 16;
+struct ConRing(core::cell::UnsafeCell<[u8; CON_RING]>);
+// Safety: only touched under `CON_LOCK` (or by the one core on its way
+// out, `con_lock` giving up).
+unsafe impl Sync for ConRing {}
+static RING: ConRing = ConRing(core::cell::UnsafeCell::new([0; CON_RING]));
+/// Bytes ever put in the ring, and ever sent from it (wrapping counts; the
+/// slot of count `n` is `n % CON_RING`).
+static CON_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CON_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CON_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CON_BUFFERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Buffer the console from now on (the core, once it is up).
+pub fn con_buffer(on: bool) {
+    CON_BUFFERED.store(on, core::sync::atomic::Ordering::Release);
+}
+
+fn con_try_lock() -> bool {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    CON_LOCK.compare_exchange(false, true, Acquire, Relaxed).is_ok()
+}
+
+/// Take the ring's lock, waiting a bounded time: a core that stopped while
+/// it held it (a fault on the way out) must not silence the others, so
+/// after the bound this goes on without it (false: not taken).
+fn con_lock() -> bool {
+    let mut n = 0u32;
+    while !con_try_lock() {
+        if n >= UART_POLLS {
+            return false;
+        }
+        n = n.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    true
+}
+
+fn con_unlock(taken: bool) {
+    if taken {
+        CON_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Send what the ring holds while the UART takes it without waiting (with
+/// the lock); whether bytes remain.
+fn drain_locked() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let head = CON_HEAD.load(Relaxed);
+    let mut tail = CON_TAIL.load(Relaxed);
+    while tail != head && uart_room() {
+        // Safety: under the lock; the index is reduced into the ring.
+        let b = unsafe { (*RING.0.get())[tail % CON_RING] };
+        uart_put(b);
+        tail = tail.wrapping_add(1);
+    }
+    CON_TAIL.store(tail, Relaxed);
+    tail != head
+}
+
+/// Send what the ring holds, as far as the UART takes it without waiting;
+/// whether bytes remain (then the caller should look again soon). Never
+/// waits: if another core has the ring, it is that core's to send.
+pub fn con_drain() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if CON_HEAD.load(Relaxed) == CON_TAIL.load(Relaxed) {
+        return false;
+    }
+    if !con_try_lock() {
+        return true;
+    }
+    let left = drain_locked();
+    con_unlock(true);
+    left
+}
+
+/// Send everything the ring holds, waiting for the UART.
+fn con_send_all() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let taken = con_lock();
+    let head = CON_HEAD.load(Relaxed);
+    let mut tail = CON_TAIL.load(Relaxed);
+    while tail != head {
+        // Safety: as in `drain_locked`.
+        putc_wait(unsafe { (*RING.0.get())[tail % CON_RING] });
+        tail = tail.wrapping_add(1);
+    }
+    CON_TAIL.store(tail, Relaxed);
+    con_unlock(taken);
+}
+
+pub fn putc(b: u8) {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    CON_USED.store(true, Relaxed);
+    if !CON_BUFFERED.load(Acquire) {
+        putc_wait(b);
+        return;
+    }
+    let taken = con_lock();
+    let head = CON_HEAD.load(Relaxed);
+    let mut tail = CON_TAIL.load(Relaxed);
+    if head == tail && uart_room() {
+        uart_put(b); // nothing waits: straight out, as before
+    } else {
+        if head.wrapping_sub(tail) >= CON_RING {
+            // Full: the oldest byte goes out first, waiting for the UART.
+            // Safety: as in `drain_locked`.
+            putc_wait(unsafe { (*RING.0.get())[tail % CON_RING] });
+            tail = tail.wrapping_add(1);
+            CON_TAIL.store(tail, Relaxed);
+        }
+        // Safety: under the lock (or on the way out); reduced into the ring.
+        unsafe { (*RING.0.get())[head % CON_RING] = b };
+        CON_HEAD.store(head.wrapping_add(1), Relaxed);
+        drain_locked();
+    }
+    con_unlock(taken);
 }
 
 /// Wait (bounded) until the console's UART has sent every byte: PL011
 /// FR.BUSY clear, 16550 LSR.TEMT set.
 pub fn flush() {
     use core::sync::atomic::Ordering::Relaxed;
+    con_send_all();
     let base = CON_BASE.load(Relaxed);
     let mut n = 0u32;
     unsafe {
@@ -369,6 +500,7 @@ pub fn exit(code: u64) -> ! {
         flush();
         psci(0x8400_0008, 0, 0, 0); // SYSTEM_OFF
     } else {
+        con_send_all();
         let block: [u64; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
         unsafe {
             core::arch::asm!("hlt #0xf000", in("x0") 0x18u64, in("x1") &block as *const _ as u64);
