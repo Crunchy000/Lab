@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# JavaScript handlers in a sandbox (linux/jsrt, ../CAPABI.md): quickjs-ng
+# without Rust's std, over wasi-libc built native, `abi=cap` (WASI preview 1
+# calls only), one thread with its own event loop.
+#
+# 1. Script mode (no listener): linux/jsrt/test/script.js runs, with its
+#    timers, intervals, microtasks and top-level await, the Web APIs
+#    (TextEncoder/Decoder, URL, Headers, Request, Response, crypto), and the
+#    task exits when nothing is left.
+# 2. Serve mode, behind the shared gateway (linux/relay): the Workers-style
+#    handler linux/jsrt/test/app.js (`export default { fetch }`) answers the
+#    requests the gateway sends tenant "js": text, JSON, a 256 KiB POST
+#    echoed, UTF-8, ten overlapping requests that each await a timer, the
+#    Web APIs, headers (two Set-Cookie), a custom status, a redirect; a
+#    handler that throws, rejects, returns no Response, spins (interrupted)
+#    or never answers (504) is answered 500 or 504 and the next request is
+#    served; then a rate with keep-alive.
+set -euo pipefail
+cd "$(dirname "$0")"
+cargo build --release --features isolation -q
+linux/jsrt/build.sh linux/jsrt/test/script.js
+tmp="$(mktemp -d)"
+qpid=
+trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
+cp linux/jsrt/target/aarch64-unknown-none/release/jsrt "$tmp/script"
+linux/jsrt/build.sh linux/jsrt/test/app.js
+cp linux/jsrt/target/aarch64-unknown-none/release/jsrt "$tmp/app"
+(cd linux/relay && cargo build --release -q)
+relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+mkdir -p "$tmp/root/app"
+cp -r linux/rootfs/. "$tmp/root/"
+printf 'GREETING=hello from env\nJSRT_RUN_MS=1000\nJSRT_REQUEST_MS=3000\n' > "$tmp/root/app/jsrt.env"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
+log="$tmp/serial.log"
+
+fail() {
+  echo "FAIL  $1"
+  echo "--- serial log, last 80 lines"
+  tail -n 80 "$log"
+  exit 1
+}
+need() { grep -aqF -- "$1" "$log" || fail "$2"; }
+
+# 1. Script mode.
+printf '%s\0' "abi=cap restarts=0 jsrt" > "$tmp/cmd0"
+timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -device "loader,file=$tmp/script,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" || true
+grep -a '^js: ' "$log" || true
+need "js: engine undefined 499999500000 18446744073709551616 a-c" "the engine did not run the module"
+need 'js: format n=42 {"a":[1,"b"]} Map(1) { 1 => 2 }' "console's formatting is off"
+need "js: order sync,micro,then,t0,t20 ticks 3" "timers, intervals or microtasks ran out of order"
+need "js: text 12 € and 😀 TypeError" "TextEncoder or TextDecoder failed"
+need "js: url https://host.example:8443/q?a=1&b=two+words&c=3+4#h two words xy" "URL or URLSearchParams failed"
+need "js: response 201 true z text/plain;charset=UTF-8 true" "Response failed"
+need "js: request POST http://a.example/x hi" "Request failed"
+need "js: random 4 36" "crypto failed"
+need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
+need "js: done in" "the module did not finish"
+need "app exited normally after 0 restarts" "the runtime did not exit when nothing was left"
+grep -aq "abi=cap: a system call outside" "$log" && fail "the runtime made a call outside the capability ABI"
+echo "ok    jsrt: a module ran to completion under abi=cap: timers, microtasks, top-level await, the Web APIs ($(grep -ao 'js: done in [0-9]* ms' "$log" | cut -d' ' -f4) ms)"
+
+# 2. Serve mode, behind the gateway.
+port="$(./port.sh)"
+printf '%s\0' "abi=cap listen=js restarts=3 env=/app/jsrt.env jsrt" > "$tmp/cmd0"
+printf '%s\0' "relay 8080 js link=js tcp=own restarts=0" > "$tmp/cmd1"
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -device "loader,file=$tmp/app,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+
+python3 - "$port" <<'PY' || fail "the HTTP checks failed"
+import http.client, json, sys, threading, time
+port = int(sys.argv[1])
+H = "js.example"
+
+def conn(timeout=20):
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+def req(c, method="GET", path="/", body=None, headers=None):
+    h = {"Host": H}
+    h.update(headers or {})
+    c.request(method, path, body=body, headers=h)
+    r = c.getresponse()
+    return r.status, r.read(), r
+
+end = time.time() + 180
+while True:
+    try:
+        c = conn(5)
+        s, b, r = req(c)
+        if s == 200:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    if time.time() > end:
+        raise SystemExit("FAIL  no answer at boot")
+    time.sleep(0.5)
+assert b == b"hello from jsrt\n", b
+print("ok    jsrt: GET / through the gateway, answered by the JavaScript handler")
+
+c = conn()
+s, b, r = req(c, "GET", "/json?q=a%20b", headers={"User-Agent": "jsrt-test"})
+j = json.loads(b)
+assert s == 200 and r.getheader("Content-Type") == "application/json", (s, r.getheaders())
+assert j["method"] == "GET" and j["path"] == "/json" and j["q"] == "a b" and j["ua"] == "jsrt-test", j
+body = bytes((i * 7 + 3) % 251 for i in range(256 * 1024))
+s, b, r = req(c, "POST", "/echo", body, {"Content-Type": "application/x-test"})
+assert s == 200 and b == body and r.getheader("X-Length") == str(len(body)) and r.getheader("Content-Type") == "application/x-test", (s, len(b), r.getheaders())
+s, b, _ = req(c, "POST", "/text", "héllo €".encode())
+assert s == 200 and b.decode() == "7:€ olléh", b
+print("ok    jsrt: JSON with the query and headers, a 256 KiB POST echoed intact, a UTF-8 body, on one kept-alive connection")
+
+res, errs = [], []
+def sleeper():
+    try:
+        k = conn()
+        s, b, _ = req(k, "GET", "/sleep?ms=400")
+        assert s == 200, (s, b)
+        res.append(json.loads(b)["slept"])
+    except Exception as e:
+        errs.append(repr(e))
+t0 = time.time()
+ts = [threading.Thread(target=sleeper) for _ in range(10)]
+for t in ts: t.start()
+for t in ts: t.join()
+took = time.time() - t0
+assert not errs and len(res) == 10 and all(x >= 395 for x in res), (res, errs)
+assert took < 3.0, took
+print(f"ok    jsrt: ten requests each awaiting a 400 ms timer overlapped: all answered in {took:.2f} s")
+
+s, b, _ = req(c, "GET", "/apis")
+a = json.loads(b)
+want = {"enc": 10, "dec": "héllo €", "rnd": True, "uuid": True, "order": "micro,timer", "headers": "set-cookie=a=1;set-cookie=b=2;x-a=1, 2",
+        "url": "https://example.com/b/c?x=1%202#f", "origin": "https://example.com", "b64": "aGkh", "unb64": "hi!",
+        "env": "hello from env", "big": "1180591620717411303424", "clone": 1}
+assert s == 200 and a == want, (a, want)
+print("ok    jsrt: TextEncoder/Decoder, crypto, microtask order, Headers, URL, atob/btoa, BigInt, structuredClone and the env= file")
+
+s, b, r = req(c, "GET", "/headers")
+assert s == 204 and b == b"" and r.getheader("X-One") == "1", (s, b, r.getheaders())
+assert [v for k, v in r.getheaders() if k.lower() == "set-cookie"] == ["s=1", "t=2"], r.getheaders()
+s, b, r = req(c, "GET", "/status")
+assert s == 418 and r.reason == "I'm a teapot" and b == b"teapot\n", (s, r.reason, b)
+s, b, r = req(c, "GET", "/redirect")
+assert s == 307 and r.getheader("Location") == "https://example.com/elsewhere", (s, r.getheaders())
+s, b, _ = req(c, "GET", "/nowhere")
+assert s == 404, s
+s, b, _ = req(c, "HEAD", "/")
+assert s == 200 and b == b"", (s, b)
+print("ok    jsrt: 204 with two Set-Cookie lines, 418 with its reason, a 307 redirect, 404, HEAD")
+
+for path, code in [("/throw", 500), ("/reject", 500), ("/notresponse", 500), ("/spin", 500), ("/hang", 504)]:
+    k = conn(30)
+    t = time.time()
+    s, b, _ = req(k, "GET", path)
+    assert s == code, (path, s, b)
+    s2, b2, _ = req(conn(), "GET", "/")
+    assert s2 == 200, (path, s2, b2)
+    print(f"ok    jsrt: {path} was answered {code} in {time.time() - t:.1f} s, and the next request was served")
+s, b, _ = req(c, "GET", "/wait")
+assert s == 200, s
+
+n = 200
+t = time.time()
+for _ in range(n):
+    s, b, _ = req(c, "GET", "/")
+    assert s == 200 and b == b"hello from jsrt\n", (s, b)
+rate = n / (time.time() - t)
+s, b, _ = req(c, "GET", "/info")
+info = json.loads(b)
+assert info["served"] >= n + 20, info
+print(f"ok    jsrt: {n} requests on one kept-alive connection through the gateway, {rate:.0f} req/s under QEMU; /info {b.decode()}")
+PY
+need "jsrt: serving fetch() on the connections of fd 3" "the runtime did not say it was serving"
+need "jsrt: the handler failed: Error: thrown on purpose" "a thrown error was not logged"
+need "fetch() must return a Response" "a handler that returned no Response was not logged"
+need "interrupted" "the spinning handler was not interrupted"
+grep -aq "abi=cap: a system call outside" "$log" && fail "the runtime made a call outside the capability ABI"
+grep -aq "jsrt: panic" "$log" && fail "the runtime panicked"
+echo "ok    jsrt: JavaScript handlers under abi=cap behind the gateway"

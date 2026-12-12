@@ -1,0 +1,36 @@
+// Script mode (no listener): guest/jsrt.sh checks each "js:" line.
+const t0 = performance.now();
+const log = [];
+setTimeout(() => log.push("t20"), 20);
+setTimeout(() => log.push("t0"), 0);
+const cancelled = setTimeout(() => log.push("cancelled"), 5);
+clearTimeout(cancelled);
+queueMicrotask(() => log.push("micro"));
+Promise.resolve().then(() => log.push("then"));
+let ticks = 0;
+const iv = setInterval(() => { if (++ticks === 3) clearInterval(iv); }, 5);
+log.push("sync");
+
+let sum = 0;
+for (let i = 0; i < 1000000; i++) sum += i;
+console.log("js: engine", typeof globalThis.Atomics, sum, (2n ** 64n).toString(), "axc".replace(/x/, "-"));
+console.log("js: format %s=%d %j", "n", 42, { a: [1, "b"] }, new Map([[1, 2]]));
+
+await new Promise((r) => setTimeout(r, 40));
+console.log("js: order", log.join(","), "ticks", ticks);
+
+const enc = new TextEncoder().encode("€ and \u{1F600}");
+let fatal = "no";
+try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff])); } catch (e) { fatal = e.name; }
+console.log("js: text", enc.length, new TextDecoder().decode(enc), fatal);
+const u = new URL("/p/../q?a=1&b=two%20words#h", "https://Host.Example:8443/x/y");
+u.searchParams.append("c", "3 4");
+console.log("js: url", u.href, u.searchParams.get("b"), [...new URLSearchParams({ x: "1", y: "2" }).keys()].join(""));
+const r = new Response(JSON.stringify({ ok: true }), { status: 201, headers: { "X-Y": "z" } });
+console.log("js: response", r.status, r.ok, r.headers.get("x-y"), r.headers.get("content-type"), (await r.json()).ok);
+const req = new Request("http://a.example/x", { method: "post", body: "hi" });
+console.log("js: request", req.method, req.url, await req.text());
+console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, crypto.randomUUID().length);
+console.error("js: to stderr");
+Promise.reject(new Error("nobody catches this"));
+console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);

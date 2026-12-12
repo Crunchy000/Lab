@@ -1,0 +1,109 @@
+# jsrt: JavaScript for untrusted handlers
+
+jsrt runs a tenant's JavaScript in a capability-only sandbox (`abi=cap`,
+[../../../CAPABI.md](../../../CAPABI.md)). Its pieces:
+
+* **The engine is quickjs-ng**, the maintained fork of QuickJS, reached
+  through [rquickjs](https://crates.io/crates/rquickjs) built without
+  Rust's std.
+* **The C library is wasi-libc built native** (`../wasilibc`), so every
+  system call the task can make is a WASI preview 1 call (`svc #2`).
+* **There is one thread and one poll loop** for timers, microtasks and
+  connections. With no other threads, a template of it can be frozen and
+  cloned per request.
+
+`guest/jsrt.sh` builds it and runs both modes under the core.
+
+## Modes
+
+* **Serve.** This mode is used when fd 3 is a listener (`listen=NAME` on
+  the command line). The module's default export is a Workers-style
+  handler:
+
+  ```js
+  export default {
+    async fetch(request, env, ctx) {
+      const url = new URL(request.url);
+      return Response.json({ path: url.pathname });
+    },
+  };
+  ```
+
+  Each connection the gateway opens carries one HTTP/1.1 request. The
+  runtime turns it into a `Request`, and writes the handler's `Response`
+  (or the promise of one) back with its own framing before closing the
+  connection. Requests run concurrently, so one awaiting a timer doesn't
+  hold up the others. The runtime answers some cases itself:
+  * A handler that throws or rejects, or returns something other than a
+    `Response`, gets 500.
+  * JavaScript that runs past its limit is interrupted and gets 500.
+  * A request with no response by its deadline gets 504.
+  * A request the runtime refuses gets 400, 413, 431 or 501.
+* **Script.** This mode is used when there is no listener. The module runs,
+  then its timers and promises (top-level await included), and the task
+  exits once nothing is left. The exit code is 1 if the module threw.
+
+`env` holds the task's environment (its `env=` files). `ctx.waitUntil`
+and `ctx.passThroughOnException` exist.
+
+## What a handler has
+
+The engine provides the language itself: ES2023 and later, BigInt,
+`Atomics` left out, `DOMException` and `performance`. [src/prelude.js](src/prelude.js)
+adds the following on top:
+
+* `console`, with `%s`/`%d`/`%j` formatting. It writes to stdout, or to
+  stderr for `warn`, `error` and `trace`.
+* `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` and
+  `queueMicrotask`.
+* `crypto.getRandomValues` (from the entropy device) and
+  `crypto.randomUUID`.
+* `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
+  `atob` and `btoa`.
+* `URL` and `URLSearchParams`. `URL` is a small parser for absolute and
+  relative URLs that stands in until a full one is vendored (see below).
+* `Headers` (with `getSetCookie`), `Request` and `Response` (with `json`,
+  `redirect` and `error`). Bodies are bytes: `text`, `json`, `arrayBuffer`
+  and `bytes`. There's no `ReadableStream` yet.
+* `structuredClone`, by JSON for now.
+
+## Limits
+
+* At most 120 connections at once.
+* A request head of up to 16 KiB and a body of up to 1 MiB.
+* `JSRT_RUN_MS`: how long any one entry into JavaScript may run (a
+  request, a timer or the module). Default 10000.
+* `JSRT_REQUEST_MS`: how long a request may take from accept to response.
+  Default 30000.
+* `JSRT_HEAP_MB`: the size of the JavaScript heap. Default 24.
+
+The last three are read from the environment.
+
+## Building
+
+`./build.sh [APP.js]` builds `target/aarch64-unknown-none/release/jsrt`
+with `APP.js` embedded (by default `test/app.js`, the handler the test
+serves). It needs clang, lld, llvm-ar, libclang (for the bindings) and the
+`aarch64-unknown-none` Rust target. The module is embedded until the
+capability ABI has preopened directories.
+
+## Next
+
+* **LLRT's native modules.** The plan is to vendor
+  [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
+  few `std` uses changed to `core` and `alloc`. LLRT is also built on
+  rquickjs and quickjs-ng. In order:
+  1. `buffer` and the encodings (base64, hex).
+  2. `url` (the `url` crate), in place of the parser here.
+  3. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
+     time.
+  4. `zlib`.
+  5. `events`, `path`, `string_decoder` and `util`.
+
+  The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
+  `child_process`) aren't taken. This loop and the gateway do that work.
+* **Pure JS for the rest.** `node:stream` uses `readable-stream`, as
+  LLRT's own does. `fs`, `net` and `child_process` are stubs that throw,
+  since a handler is given none of them.
+* **Outgoing `fetch`**, through the gateway to hosts on the tenant's
+  allow-list (CAPABI.md step 6).

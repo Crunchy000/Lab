@@ -428,16 +428,19 @@ jobs:
     # system calls are WASI preview 1 calls (svc #2), a C program on it under
     # abi=cap (wasilibc.sh), and the Rust HTTP dispatcher on it, fed by a
     # TCP relay through a listener (dispatch.sh): keep-alive, pipelining,
-    # large bodies, the errors, a crash and its restart.
+    # large bodies, the errors, a crash and its restart. Then JavaScript on
+    # the same libc (jsrt.sh): quickjs-ng without std, its own event loop,
+    # a module run to completion, and Workers-style handlers behind the
+    # gateway.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc)
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm
+      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc; libclang for jsrt's bindings)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm libclang-dev
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/wasilibc/cache/*.tar.xz
@@ -446,6 +449,8 @@ jobs:
         run: guest/wasilibc.sh
       - name: HTTP from the host, through the relay, answered by the dispatcher in a capability-only sandbox
         run: guest/dispatch.sh
+      - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
+        run: guest/jsrt.sh
 
   net:
     needs: changes

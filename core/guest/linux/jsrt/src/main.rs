@@ -1,0 +1,504 @@
+//! jsrt (Cargo.toml): quickjs-ng without std, one thread, one poll loop.
+//!
+//! Two modes, by what the task was granted:
+//!
+//! * **Serve** (fd 3 is a listener, `listen=NAME`): the module's default
+//!   export is a Workers-style handler, `{ fetch(request, env, ctx) }`.
+//!   Each connection the gateway opens carries one HTTP/1.1 request; it
+//!   becomes a `Request`, the handler's `Response` (or a promise of one) is
+//!   written back with its own framing, and the connection is closed.
+//!   Requests run concurrently: while one awaits a timer, others are
+//!   answered.
+//! * **Script** (no listener): the module runs, then its timers and
+//!   promises, and the task exits when nothing is left (1 if the module
+//!   threw).
+//!
+//! The Web APIs (console, timers, Headers, Request, Response, URL,
+//! TextEncoder, crypto.getRandomValues, ...) are in prelude.js, over the
+//! few natives below. Limits: 120 connections at once, a request head of
+//! 16 KiB and a body of 1 MiB (http.rs), 10 s of running JavaScript for
+//! any one entry into it (the interrupt handler), and 30 s for a handler's
+//! response (504 after).
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod http;
+mod libc;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::RefCell;
+use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicU64, Ordering};
+use rquickjs::function::Opt;
+use rquickjs::{qjs, Array, Context, Ctx, Exception, Function, Module, Object, Runtime, TypedArray, Value};
+
+/// The heap: wasi-libc's malloc (dlmalloc over the core's mem_map).
+struct Malloc;
+
+unsafe impl GlobalAlloc for Malloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if l.align() <= 16 {
+            libc::malloc(l.size()) as *mut u8
+        } else {
+            libc::aligned_alloc(l.align(), l.size().next_multiple_of(l.align())) as *mut u8
+        }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
+        libc::free(p as *mut c_void)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if l.align() <= 16 {
+            return libc::realloc(p as *mut c_void, n) as *mut u8;
+        }
+        let q = self.alloc(Layout::from_size_align_unchecked(n, l.align()));
+        if !q.is_null() {
+            core::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+            self.dealloc(p, l);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static HEAP: Malloc = Malloc;
+
+/// A panic is a crash: say why, then trap (the core restarts the task if
+/// its `restarts=` allows).
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    libc::write_all(2, alloc::format!("jsrt: panic: {}\n", info.message()).as_bytes());
+    unsafe { libc::abort() }
+}
+
+const PRELUDE: &str = include_str!("prelude.js");
+const APP: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
+
+const LISTENER: c_int = 3;
+const MAX_CONNS: usize = 120;
+/// Running JavaScript, per entry (a request, a timer, the module), in ms
+/// (JSRT_RUN_MS in the environment).
+static RUN_MS: AtomicU64 = AtomicU64::new(10_000);
+/// A request from its first byte to its response, in ms (JSRT_REQUEST_MS).
+static REQUEST_MS: AtomicU64 = AtomicU64::new(30_000);
+/// The JavaScript heap, in MiB (JSRT_HEAP_MB).
+const HEAP_MB: u64 = 24;
+const STACK: usize = 512 * 1024;
+
+/// One thread: these are only touched from it.
+struct Global<T>(T);
+unsafe impl<T> Sync for Global<T> {}
+
+/// While JavaScript runs, the time it must stop by (0: no limit); the
+/// interrupt handler reads it.
+static RUN_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Responses the handler gave (`respond`), for the loop to send.
+static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+
+#[derive(PartialEq)]
+enum St {
+    /// Reading the request.
+    Reading,
+    /// The handler has it.
+    Waiting,
+    /// Sending the response, then closing.
+    Writing,
+}
+
+struct Conn {
+    id: u32,
+    fd: c_int,
+    st: St,
+    inb: Vec<u8>,
+    out: Vec<u8>,
+    sent: usize,
+    deadline: u64,
+}
+
+fn log(s: &str) {
+    libc::write_all(2, s.as_bytes());
+}
+
+/// An exception's message and stack, for the console.
+fn describe(v: &Value) -> String {
+    if let Some(e) = v.as_object().and_then(|o| Exception::from_object(o.clone())) {
+        let msg = e.message().unwrap_or_default();
+        let stack = e.stack().unwrap_or_default();
+        let name: String = e.get("name").unwrap_or_else(|_| String::from("Error"));
+        return alloc::format!("{name}: {msg}\n{stack}");
+    }
+    match v.as_string() {
+        Some(s) => s.to_string().unwrap_or_default(),
+        None => alloc::format!("{v:?}"),
+    }
+}
+
+/// Run `f` under the time limit, reporting what it throws.
+fn enter<'js, R>(ctx: &Ctx<'js>, what: &str, f: impl FnOnce() -> rquickjs::Result<R>) -> Option<R> {
+    RUN_UNTIL.store(libc::now_ms() + RUN_MS.load(Ordering::Relaxed), Ordering::Relaxed);
+    let r = f();
+    RUN_UNTIL.store(0, Ordering::Relaxed);
+    match r {
+        Ok(v) => Some(v),
+        Err(rquickjs::Error::Exception) => {
+            log(&alloc::format!("jsrt: {what}: {}\n", describe(&ctx.catch())));
+            None
+        }
+        Err(e) => {
+            log(&alloc::format!("jsrt: {what}: {e}\n"));
+            None
+        }
+    }
+}
+
+/// Run the microtasks (promise reactions) until there are none.
+fn drain(ctx: &Ctx) {
+    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    loop {
+        RUN_UNTIL.store(libc::now_ms() + RUN_MS.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut c = core::ptr::null_mut();
+        let r = unsafe { qjs::JS_ExecutePendingJob(rt, &mut c) };
+        RUN_UNTIL.store(0, Ordering::Relaxed);
+        if r == 0 {
+            break;
+        }
+        if r < 0 {
+            log(&alloc::format!("jsrt: a promise job threw: {}\n", describe(&ctx.catch())));
+        }
+    }
+}
+
+/// The natives prelude.js builds on.
+fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+    let n = Object::new(ctx.clone())?;
+    n.set(
+        "print",
+        Function::new(ctx.clone(), |fd: i32, s: rquickjs::Coerced<String>| {
+            libc::write_all(if fd == 2 { 2 } else { 1 }, s.0.as_bytes());
+        })?,
+    )?;
+    n.set("now", Function::new(ctx.clone(), || libc::now_ns() as f64 / 1e6)?)?;
+    n.set(
+        "random",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, a: TypedArray<'js, u8>| -> rquickjs::Result<()> {
+            let Some(raw) = a.as_raw() else { return Err(Exception::throw_type(&ctx, "detached buffer")) };
+            // The array's bytes, written in place (one thread: no other
+            // reference to them is live while this runs).
+            let b = unsafe { &mut *raw.as_ptr() };
+            if libc::random(b) { Ok(()) } else { Err(Exception::throw_internal(&ctx, "no entropy")) }
+        })?,
+    )?;
+    n.set(
+        "utf8Encode",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, s: String| TypedArray::<u8>::new(ctx, s.into_bytes()))?,
+    )?;
+    n.set(
+        "utf8Decode",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, a: TypedArray<'js, u8>, fatal: Opt<bool>, keep_bom: Opt<bool>| -> rquickjs::Result<String> {
+                let Some(b) = (unsafe { a.as_bytes() }) else { return Err(Exception::throw_type(&ctx, "detached buffer")) };
+                let b = if !keep_bom.0.unwrap_or(false) && b.starts_with(b"\xef\xbb\xbf") { &b[3..] } else { b };
+                if fatal.0.unwrap_or(false) {
+                    match core::str::from_utf8(b) {
+                        Ok(s) => Ok(String::from(s)),
+                        Err(_) => Err(Exception::throw_type(&ctx, "The encoded data was not valid UTF-8")),
+                    }
+                } else {
+                    Ok(String::from_utf8_lossy(b).into_owned())
+                }
+            },
+        )?,
+    )?;
+    n.set(
+        "respond",
+        Function::new(
+            ctx.clone(),
+            |id: u32, status: u16, text: String, hs: Array<'js>, body: Option<TypedArray<'js, u8>>| -> rquickjs::Result<()> {
+                let mut headers = Vec::new();
+                for p in hs.iter::<Array>() {
+                    let p = p?;
+                    headers.push((p.get::<String>(0)?, p.get::<String>(1)?));
+                }
+                let b = body.as_ref().and_then(|b| unsafe { b.as_bytes() }).unwrap_or(&[]);
+                RESPONSES.0.borrow_mut().push((id, http::response(status, &text, &headers, b)));
+                Ok(())
+            },
+        )?,
+    )?;
+    let env = Object::new(ctx.clone())?;
+    for (k, v) in libc::env() {
+        env.set(k, v)?;
+    }
+    n.set("env", env)?;
+    Ok(n)
+}
+
+/// A number from the environment, else `default`.
+fn env_num(env: &[(String, String)], name: &str, default: u64) -> u64 {
+    env.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.parse().ok()).unwrap_or(default)
+}
+
+#[no_mangle]
+pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
+    let rt = Runtime::new().expect("a runtime");
+    let env = libc::env();
+    RUN_MS.store(env_num(&env, "JSRT_RUN_MS", RUN_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    REQUEST_MS.store(env_num(&env, "JSRT_REQUEST_MS", REQUEST_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    rt.set_memory_limit((env_num(&env, "JSRT_HEAP_MB", HEAP_MB).min(1 << 20) as usize) << 20);
+    rt.set_max_stack_size(STACK);
+    rt.set_interrupt_handler(Some(Box::new(|| {
+        let u = RUN_UNTIL.load(Ordering::Relaxed);
+        u != 0 && libc::now_ms() > u
+    })));
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
+        if !handled {
+            log(&alloc::format!("jsrt: unhandled rejection: {}\n", describe(&reason)));
+        }
+    })));
+    let cx = Context::full(&rt).expect("a context");
+    let serve = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
+    cx.with(|ctx| {
+        // The prelude: a function of the natives, giving the loop's hooks.
+        let hooks = enter(&ctx, "the prelude", || {
+            let f: Function = ctx.eval(PRELUDE)?;
+            f.call::<_, Object>((natives(&ctx)?,))
+        })
+        .unwrap_or_else(|| unsafe { libc::exit(70) });
+
+        // The module.
+        let ok = enter(&ctx, "the module", || {
+            Module::declare(ctx.clone(), "app.js", APP)?.eval()
+        });
+        drain(&ctx);
+        let Some((m, p)) = ok else { unsafe { libc::exit(1) } };
+        if serve {
+            if let Some(Err(_)) = p.result::<Value>() {
+                log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
+                unsafe { libc::exit(1) }
+            }
+            let has = enter(&ctx, "the handler", || {
+                let app: Value = m.namespace()?.get("default")?;
+                hooks.get::<_, Function>("init")?.call::<_, bool>((app,))
+            });
+            if has != Some(true) {
+                log("jsrt: the module's default export has no fetch(request, env, ctx)\n");
+                unsafe { libc::exit(1) }
+            }
+            serve_loop(&ctx, &hooks)
+        } else {
+            if let Some(Err(_)) = p.result::<Value>() {
+                log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
+                unsafe { libc::exit(1) }
+            }
+            script_loop(&ctx, &hooks)
+        }
+    })
+}
+
+/// The next timer's delay in ms (None: no timers).
+fn next_timer(ctx: &Ctx, hooks: &Object) -> Option<u64> {
+    let d = enter(ctx, "timers", || hooks.get::<_, Function>("next")?.call::<_, f64>(()))?;
+    if d < 0.0 {
+        return None;
+    }
+    let c = d as u64;
+    Some(if (c as f64) < d { c + 1 } else { c })
+}
+
+/// Fire the timers that are due, a bounded number, each followed by its
+/// microtasks.
+fn run_timers(ctx: &Ctx, hooks: &Object) {
+    for _ in 0..1000 {
+        let fired = enter(ctx, "a timer", || hooks.get::<_, Function>("tick")?.call::<_, bool>(()));
+        drain(ctx);
+        if fired != Some(true) {
+            break;
+        }
+    }
+}
+
+fn script_loop(ctx: &Ctx, hooks: &Object) -> ! {
+    loop {
+        drain(ctx);
+        let Some(d) = next_timer(ctx, hooks) else { unsafe { libc::exit(0) } };
+        if d > 0 {
+            unsafe { libc::poll(core::ptr::null_mut(), 0, d.min(i32::MAX as u64) as c_int) };
+        }
+        run_timers(ctx, hooks);
+    }
+}
+
+/// When the loop must next look at a connection: its deadline, or for one
+/// being written (a slow reader), that much again before it is dropped.
+fn due(c: &Conn) -> u64 {
+    if c.st == St::Writing { c.deadline + REQUEST_MS.load(Ordering::Relaxed) } else { c.deadline }
+}
+
+fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>) -> ! {
+    if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        panic!("fd 3 would not take O_NONBLOCK: errno {}", libc::errno());
+    }
+    log("jsrt: serving fetch() on the connections of fd 3 (quickjs-ng, WASI preview 1 only)\n");
+    let mut conns: Vec<Conn> = Vec::new();
+    let mut fds: Vec<libc::pollfd> = Vec::new();
+    let mut who: Vec<usize> = Vec::new();
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let mut next_id: u32 = 1;
+    loop {
+        fds.clear();
+        who.clear();
+        let room = conns.len() < MAX_CONNS;
+        if room {
+            fds.push(libc::pollfd { fd: LISTENER, events: libc::POLLIN, revents: 0 });
+            who.push(usize::MAX);
+        }
+        for (i, c) in conns.iter().enumerate() {
+            let ev = match c.st {
+                St::Reading => libc::POLLIN,
+                St::Writing => libc::POLLOUT,
+                St::Waiting => continue,
+            };
+            fds.push(libc::pollfd { fd: c.fd, events: ev, revents: 0 });
+            who.push(i);
+        }
+        let now = libc::now_ms();
+        let mut wait = next_timer(ctx, hooks);
+        for c in &conns {
+            let d = due(c).saturating_sub(now);
+            wait = Some(wait.map_or(d, |w| w.min(d)));
+        }
+        let t = wait.map_or(-1, |w| w.min(i32::MAX as u64) as c_int);
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len(), t) };
+        if n < 0 && libc::errno() != libc::EINTR {
+            panic!("poll failed: errno {}", libc::errno());
+        }
+        let now = libc::now_ms();
+        let mut ready: Vec<(u32, http::Request)> = Vec::new();
+        for (p, &i) in fds.iter().zip(who.iter()) {
+            if p.revents == 0 {
+                continue;
+            }
+            if i == usize::MAX {
+                while conns.len() < MAX_CONNS {
+                    let mut sa = libc::sockaddr { sa_family: 0, sa_data: [0; 14] };
+                    let mut len = core::mem::size_of::<libc::sockaddr>() as u32;
+                    let fd = unsafe { libc::accept4(LISTENER, &mut sa, &mut len, libc::SOCK_NONBLOCK) };
+                    if fd < 0 {
+                        break;
+                    }
+                    conns.push(Conn { id: next_id, fd, st: St::Reading, inb: Vec::new(), out: Vec::new(), sent: 0, deadline: now + REQUEST_MS.load(Ordering::Relaxed) });
+                    next_id = next_id.wrapping_add(1).max(1);
+                }
+                continue;
+            }
+            let c = &mut conns[i];
+            if p.revents & libc::POLLNVAL != 0 {
+                c.st = St::Writing;
+                c.out.clear();
+                c.sent = 0;
+                continue;
+            }
+            if c.st == St::Reading {
+                let mut eof = false;
+                loop {
+                    let k = unsafe { libc::read(c.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+                    if k > 0 {
+                        c.inb.extend_from_slice(&buf[..k as usize]);
+                        if c.inb.len() > http::MAX_HEAD + http::MAX_BODY {
+                            break;
+                        }
+                    } else {
+                        eof = k == 0 || libc::errno() != libc::EAGAIN;
+                        break;
+                    }
+                }
+                match http::parse(&c.inb) {
+                    http::Parse::More if !eof => {}
+                    http::Parse::More => {
+                        // Half a request, and the peer is gone.
+                        c.st = St::Writing;
+                    }
+                    http::Parse::Refuse(s) => {
+                        c.out = http::plain(s, "refused\n");
+                        c.st = St::Writing;
+                    }
+                    http::Parse::Done(r) => {
+                        c.inb = Vec::new();
+                        c.st = St::Waiting;
+                        ready.push((c.id, r));
+                    }
+                }
+            }
+        }
+
+        // The new requests, to the handler.
+        for (id, r) in ready {
+            let ok = enter(ctx, "the handler", || {
+                let hs = Array::new(ctx.clone())?;
+                for (i, (k, v)) in r.headers.into_iter().enumerate() {
+                    let p = Array::new(ctx.clone())?;
+                    p.set(0, k)?;
+                    p.set(1, v)?;
+                    hs.set(i, p)?;
+                }
+                let body = TypedArray::<u8>::new(ctx.clone(), r.body)?;
+                hooks.get::<_, Function>("serve")?.call::<_, ()>((id, r.method, r.target, hs, body))
+            });
+            drain(ctx);
+            if ok.is_none() {
+                RESPONSES.0.borrow_mut().push((id, http::plain(500, "internal error\n")));
+            }
+        }
+        run_timers(ctx, hooks);
+
+        // The responses, and the requests that took too long.
+        let rs = core::mem::take(&mut *RESPONSES.0.borrow_mut());
+        for (id, bytes) in rs {
+            if let Some(c) = conns.iter_mut().find(|c| c.id == id && c.st == St::Waiting) {
+                c.out = bytes;
+                c.sent = 0;
+                c.st = St::Writing;
+            }
+        }
+        let now = libc::now_ms();
+        for c in conns.iter_mut() {
+            if c.deadline <= now && c.st != St::Writing {
+                if c.st == St::Waiting {
+                    c.out = http::plain(504, "the handler did not answer in time\n");
+                }
+                c.sent = 0;
+                c.st = St::Writing;
+            }
+        }
+        for c in conns.iter_mut().filter(|c| c.st == St::Writing) {
+            while c.sent < c.out.len() {
+                let rest = &c.out[c.sent..];
+                let k = unsafe { libc::write(c.fd, rest.as_ptr() as *const c_void, rest.len()) };
+                if k > 0 {
+                    c.sent += k as usize;
+                } else {
+                    if libc::errno() != libc::EAGAIN {
+                        // The peer is gone: nothing more to send.
+                        c.sent = c.out.len();
+                    }
+                    break;
+                }
+            }
+        }
+        conns.retain(|c| {
+            let done = c.st == St::Writing && (c.sent >= c.out.len() || due(c) <= now);
+            if done {
+                unsafe {
+                    libc::shutdown(c.fd, libc::SHUT_WR);
+                    libc::close(c.fd);
+                }
+            }
+            !done
+        });
+    }
+}
