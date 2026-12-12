@@ -27,10 +27,15 @@
 #                                      read its console; with web, the helper talks HTTP to it, then /quit;
 #                                      with disk, a data volume is attached and the instance booted twice
 #   lab-aws boot-cluster [TYPE]        with the node AMI: three instances (default c7g.medium) at
-#                                      10.42.1.51, .52 and .53, each with a data volume, each the core
+#                                      10.42.1.51, 10.42.2.51, 10.42.3.51 (one per zone), each with a data volume, each the core
 #                                      running objstore and sqlrep as the node its address names; the
 #                                      helper checks the cluster (driver/nodecheck.py), then all three
 #                                      are terminated
+#   lab-aws native stage|scenario NAME... | all
+#                                      with the node AMI: the driver's stages and scenarios against
+#                                      three native nodes (10.42.1.51, 10.42.2.51, 10.42.3.51, one per
+#                                      zone; LAB_NATIVE_TYPE, default c7g.medium), started, power-cut,
+#                                      cut off and replaced from this machine (driver/ec2ctl.py)
 #   lab-aws down [RUN]                 delete everything of a run (the current one by default)
 #   lab-aws sweep                      delete everything any lab run left in the region
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
@@ -503,6 +508,10 @@ down_run() { # down_run RUN: delete by tag, whatever state the run is in
     for y in $(txt ec2 describe-subnets --filters "Name=vpc-id,Values=$x" --query 'Subnets[].SubnetId' | nonone); do
       say "deleting $y"; quiet ec2 delete-subnet --subnet-id "$y"
     done
+    # The native cluster's network ACLs (driver/ec2ctl.py, for cuts): free once the subnets are gone.
+    for y in $(txt ec2 describe-network-acls --filters "Name=vpc-id,Values=$x" "Name=default,Values=false" --query 'NetworkAcls[].NetworkAclId' | nonone); do
+      say "deleting $y"; quiet ec2 delete-network-acl --network-acl-id "$y"
+    done
     for y in $(txt ec2 describe-route-tables --filters "Name=vpc-id,Values=$x" --query 'RouteTables[?!(Associations[?Main])].RouteTableId' | nonone); do
       local a
       for a in $(txt ec2 describe-route-tables --route-table-ids "$y" --query 'RouteTables[].Associations[].RouteTableAssociationId' | nonone); do
@@ -803,19 +812,23 @@ PY
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }
 }
 
+# The native nodes' addresses, one per subnet (zone): images/node-stage.sh
+# names the same three, and each node takes its id from its own.
+NATIVE_IPS=(10.42.1.51 10.42.2.51 10.42.3.51)
 cmd_boot_cluster() {
   load
   [[ -n ${AMI:-} && ${IMAGE:-} == node ]] || die "no node AMI yet: lab-aws ami node"
   local t="${1:-c7g.medium}" sn i ip id t0 st="" serial="" res rc=0
   local ids=() sers=() logs=()
-  sn="$(cut -d' ' -f1 <<< "$SUBNETS")"
+  local subnets
+  read -ra subnets <<< "$SUBNETS"
   # One image for the three: each node's programs take its id from its
   # address (images/node-stage.sh). A 2 GiB data volume each (regions of
   # 1024 and 256 MiB); the boot disk, partitioned, is never written. Each
   # powers itself off at its deadline (20 min) whatever happens, and ends.
   t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   for i in 0 1 2; do
-    ip="10.42.1.5$((i + 1))"
+    ip="${NATIVE_IPS[$i]}" sn="${subnets[$i]}"
     id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
            --block-device-mappings 'DeviceName=/dev/sdf,Ebs={VolumeSize=2,VolumeType=gp3,DeleteOnTermination=true}' \
            --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-node$i-$t")" --query 'Instances[0].InstanceId')"
@@ -830,7 +843,7 @@ cmd_boot_cluster() {
   # The helper checks the cluster from outside, as a client would.
   push client
   say "nodecheck: the helper waits for all three, then checks objstore and sqlrep across them"
-  res="$(on client "python3 /opt/lab/aws/driver/nodecheck.py 10.42.1.51:9000:8080 10.42.1.52:9000:8080 10.42.1.53:9000:8080 wait=300" 2>&1)" || rc=$?
+  res="$(on client "python3 /opt/lab/aws/driver/nodecheck.py ${NATIVE_IPS[0]}:9000:8080 ${NATIVE_IPS[1]}:9000:8080 ${NATIVE_IPS[2]}:9000:8080 wait=300" 2>&1)" || rc=$?
   echo "$res" >&2
   echo "$res" > "$S/results/native-cluster-$t.check"
   # Done: end all three now rather than at their deadline.
@@ -844,6 +857,62 @@ cmd_boot_cluster() {
   done
   [[ $rc == 0 ]] && grep -q '^ok    nodecheck: pass' <<< "$res" && say "pass: three native nodes on $t formed the cluster (see $S/results/native-cluster-$t.check)" \
     || { say "FAIL: the cluster check (see $S/results/native-cluster-$t.check and the consoles)"; return 1; }
+}
+
+# The native cluster under the driver's stages and scenarios: lab.py on the
+# client with NativeCluster, its hands ec2ctl.py here (this machine's AWS
+# sign-in; the client holds none), reached through a reverse forward on the
+# SSH session to the client.
+cmd_native() { # cmd_native stage|scenario|all NAMES...
+  load
+  [[ -n ${AMI:-} && ${IMAGE:-} == node ]] || die "no node AMI yet: lab-aws ami node"
+  local t="${LAB_NATIVE_TYPE:-c7g.medium}" port=7990 stamp ctl rc=0
+  stamp="$(date -u +%Y%m%dT%H%M%S)"
+  mkdir -p "$S/results"
+  python3 - "$S/native.json" "$REGION" "$RUN" "$AMI" "$SG" "$t" "$ACCOUNT" "$TAG" $SUBNETS <<'PY'
+import json, sys
+out, region, run, ami, sg, t, acct, tag, *subnets = sys.argv[1:]
+spec = lambda kind: f"ResourceType={kind},Tags=[{{Key=Name,Value={{name}}}},{{Key=lab,Value={tag}}},{{Key=lab-run,Value={run}}}]"
+json.dump({"region": region, "run": run, "ami": ami, "sg": sg, "type": t, "account": acct, "tag": tag, "subnets": subnets[:3],
+           "ips": ["10.42.1.51", "10.42.2.51", "10.42.3.51"], "data_gib": 2, "tags": [spec("instance"), spec("volume")]}, open(out, "w"))
+PY
+  python3 "$here/driver/ec2ctl.py" "$port" "$S/native.json" > "$S/results/$stamp.ec2ctl.log" 2>&1 &
+  ctl=$!
+  # shellcheck disable=SC2064
+  trap "kill $ctl 2>/dev/null || true" RETURN
+  sleep 1
+  kill -0 "$ctl" 2>/dev/null || { cat "$S/results/$stamp.ec2ctl.log" >&2; die "ec2ctl did not start"; }
+  push client
+  python3 - "$RUN" "$port" "$t" $AZS > "$S/cluster-native.json" <<'PY'
+import json, sys
+run, port, t, *azs = sys.argv[1:]
+ips = ["10.42.1.51", "10.42.2.51", "10.42.3.51"]
+print(json.dumps({"name": f"{run}-native", "native": {"ctl": f"http://127.0.0.1:{port}"},
+                  "nodes": [{"id": i, "ip": ips[i], "az": azs[i], "type": t} for i in range(3)],
+                  "app": "/opt/lab/aws/node/labapp.py", "s3test": "/opt/lab/guest/linux/objstore/test/s3test.py",
+                  "lease_ms": 1000, "hb_ms": 100}))
+PY
+  on client "sudo tee /opt/lab/cluster-native.json > /dev/null" < "$S/cluster-native.json"
+  say "running on the client: lab.py (native nodes, $t) $*  (log: $S/results/$stamp.log; instances: $S/results/$stamp.ec2ctl.log)"
+  sshopts
+  set +e
+  ssh "${SSHOPTS[@]}" -o ExitOnForwardFailure=yes -R "$port:127.0.0.1:$port" "ubuntu@$(host_of client 3)" \
+    "cd /opt/lab && sudo LAB_RESULTS=/var/lib/lab/results/$stamp $(env | grep -E '^LAB_[A-Z_]+=' | grep -v LAB_AWS_HOME | tr '\n' ' ') python3 aws/driver/lab.py cluster-native.json $*" \
+    2>&1 | tee "$S/results/$stamp.log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  fetch "$stamp" || true
+  # Whatever the driver did: no node instance outlives the run.
+  local left
+  left="$(txt ec2 describe-instances --filters "Name=tag:lab-run,Values=$RUN" "Name=tag:Name,Values=$RUN-native-node*" \
+           "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' | nonone)"
+  if [[ -n $left ]]; then
+    say "terminating node instances the driver left: $left"
+    # shellcheck disable=SC2086
+    ec2 terminate-instances --instance-ids $left > /dev/null
+  fi
+  grep '^ec2ctl: \(started\|terminated\)' "$S/results/$stamp.ec2ctl.log" >&2 || true
+  return "$rc"
 }
 
 # ---------------------------------------------------------------- reaper --
@@ -1018,6 +1087,7 @@ case "$cmd" in
   ami) cmd_ami "$@" ;;
   boot-native) cmd_boot_native "$@" ;;
   boot-cluster) cmd_boot_cluster "$@" ;;
+  native) cmd_native "$@" ;;
   down) cmd_down "$@" ;;
   sweep) cmd_sweep ;;
   reaper) cmd_reaper "$@" ;;

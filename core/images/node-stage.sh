@@ -7,8 +7,8 @@
 #   images/node-stage.sh OUT.img [IP/N]
 #
 # One stage for every node: each finds its id by its own address in
-# NODES (default 10.42.1.51,10.42.1.52,10.42.1.53, the addresses lab-aws
-# gives its native nodes), so on AWS the same image boots as any of them,
+# NODES (default 10.42.1.51,10.42.2.51,10.42.3.51, the addresses lab-aws
+# gives its native nodes, one per subnet and zone), so on AWS the same image boots as any of them,
 # its address from DHCP. IP/N fixes the address instead (ip=, for QEMU).
 # The first node starts as sqlrep's primary. Keys and secrets are the AWS
 # driver's (aws/driver/lab.py), the lab's own.
@@ -20,7 +20,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 core="$(dirname "$here")"
 out="${1:?usage: node-stage.sh OUT.img [IP/N]}"
 ip="${2:-}"
-nodes="${NODES:-10.42.1.51,10.42.1.52,10.42.1.53}"
+nodes="${NODES:-10.42.1.51,10.42.2.51,10.42.3.51}"
 deadline="${DEADLINE:-1200}"
 g="$core/guest/linux"
 (cd "$g/objstore" && cargo build --release -q --target aarch64-unknown-linux-musl)

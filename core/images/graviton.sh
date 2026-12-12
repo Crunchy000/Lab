@@ -26,7 +26,7 @@
 # node: one storage node of the lab's cluster (images/node-stage.sh):
 # objstore and sqlrep, write-all, read-one, each in its own raw region of
 # the data volume, each taking its id from the instance's own address
-# among 10.42.1.51, .52 and .53. One image for all three nodes; lab-aws
+# among 10.42.1.51, 10.42.2.51 and 10.42.3.51 (one per subnet). One image for all three nodes; lab-aws
 # boot-cluster launches them at those addresses and checks them from the
 # helper (aws/driver/nodecheck.py). DEADLINE defaults to 1200 s here;
 # NODE_IP=A.B.C.D/N fixes the address (for QEMU) instead of DHCP.
