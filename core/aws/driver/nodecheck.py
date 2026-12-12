@@ -3,7 +3,7 @@
 sqlrep on each, images/node-stage.sh), from outside: guest/nodes.sh on
 three QEMU VMs, lab-aws boot-cluster on three native instances.
 
-  nodecheck.py HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT [wait=SECS] [load=SECS]
+  nodecheck.py HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT [wait=SECS] [load=SECS] [pcap=FILE]
 
 Node N is the Nth argument (its id, which it took from its own address).
 Waits up to `wait` seconds (300) for every node to answer, then:
@@ -21,11 +21,14 @@ Waits up to `wait` seconds (300) for every node to answer, then:
      second: no call fails, no node goes 5 s without answering, and after
      it every lease is held and the databases are identical. The live
      native nodes stalled under the driver's load this way (one vCPU, a
-     polled card); this is the cheap way to see it.
+     polled card); this is the cheap way to see it. A put that fails says
+     in which phase (connect, sending the body, waiting for the answer) and
+     from which local port; with pcap=FILE the load's TCP is captured
+     (tcpdump, through sudo) and each failed put's packets are printed.
 
 Lines start `ok`, `FAIL` or `time`; the exit status is 1 on a FAIL.
 """
-import http.client, json, os, sys, threading, time
+import http.client, json, os, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../node"))
 import labapp  # noqa: E402
@@ -34,11 +37,14 @@ S3KEY, S3SECRET = "objkey", "objsecret0123456789"
 NODES = []
 WAIT = 300
 LOAD = 30
+PCAP = None
 for a in sys.argv[1:]:
     if a.startswith("wait="):
         WAIT = int(a[5:])
     elif a.startswith("load="):
         LOAD = int(a[5:])
+    elif a.startswith("pcap="):
+        PCAP = a[5:]
     else:
         h, s, q = a.rsplit(":", 2)
         NODES.append((h, int(s), int(q)))
@@ -169,18 +175,41 @@ def load(secs):
     stop = time.time() + secs
     puts, sqls, errs, lock = [], [], [], threading.Lock()
     quiet = {i: 0.0 for i in range(3)}   # longest a node went without answering its status
+    t_load = time.time()
+
+    lost = []   # (local port, node) of each put that failed
+
+    def put(i, key, blob):
+        """One signed PUT, by hand, so a failure can say where it stuck:
+        (status, body, phase, local port)."""
+        _, method, path, body, hdrs = labapp.s3_signed("PUT", key, blob, base=f"http://{NODES[i][0]}:{NODES[i][1]}", bucket="lab",
+                                                       key_id=S3KEY, secret=S3SECRET)
+        c, phase, lport, t0 = http.client.HTTPConnection(NODES[i][0], NODES[i][1], timeout=20), "connect", 0, time.time()
+        try:
+            c.connect()
+            lport = c.sock.getsockname()[1]
+            phase = "sending the body"
+            c.request(method, path, body=body, headers=hdrs)
+            phase = "waiting for the answer"
+            r = c.getresponse()
+            return r.status, r.read(), phase, lport
+        except (OSError, http.client.HTTPException) as e:
+            return 0, f"{e!r} after {time.time() - t0:.1f} s, {phase}".encode(), phase, lport
+        finally:
+            c.close()
 
     def putter(w):
         blob, k = os.urandom(1 << 20), 0
         while time.time() < stop:
             i = (w + k) % 3
             a = time.time()
-            try:
-                st, b = s3(i, "PUT", f"load{w}-{k % 4}", blob)
-            except (OSError, http.client.HTTPException) as e:
-                st, b = 0, repr(e).encode()
+            st, b, phase, lport = put(i, f"load{w}-{k % 4}", blob)
             with lock:
-                (puts if st == 200 else errs).append(time.time() - a if st == 200 else f"put {w}/{k} on node {i}: {st} {b[:120]!r}")
+                if st == 200:
+                    puts.append(time.time() - a)
+                else:
+                    errs.append(f"put {w}/{k} on node {i} from port {lport}, started {a - t_load:.1f} s into the load: {st} {b[:160]!r}")
+                    lost.append((lport, i))
             k += 1
 
     def writer(i):
@@ -209,12 +238,30 @@ def load(secs):
     ts = [threading.Thread(target=putter, args=(w,)) for w in range(6)]
     ts += [threading.Thread(target=writer, args=(i,)) for i in (0, 2)]
     ts += [threading.Thread(target=prober, args=(i,)) for i in range(3)]
-    a = time.time()
+    cap = None
+    if PCAP:
+        cap = subprocess.Popen(["sudo", "-n", "tcpdump", "-i", "any", "-s", "128", "-U", "-w", PCAP, "tcp and not port 22"],
+                               stderr=subprocess.DEVNULL)
+        time.sleep(1)
+    a = t_load = time.time()
     for t in ts:
         t.start()
     for t in ts:
         t.join()
     took = time.time() - a
+    if cap:
+        time.sleep(1)
+        subprocess.run(["sudo", "-n", "kill", "-INT", str(cap.pid)], check=False)
+        cap.wait(timeout=10)
+        for lport, i in lost[:6]:
+            if not lport:
+                continue
+            r = subprocess.run(["sudo", "-n", "tcpdump", "-nn", "-tt", "-r", PCAP, f"tcp port {lport} and host {NODES[i][0]}"],
+                               capture_output=True, text=True)
+            lines = r.stdout.splitlines()
+            print(f"      packets of the failed put from port {lport} to node {i} ({len(lines)}; first 12, last 25):", flush=True)
+            for ln in lines[:12] + (["      ..."] if len(lines) > 37 else []) + lines[max(12, len(lines) - 25):]:
+                print(f"        {ln}", flush=True)
     print(f"time  load: {len(puts)} puts of 1 MiB in {took:.0f} s ({len(puts) / took:.1f} MiB/s into the cluster, x3 stored): "
           f"p50 {pct(puts, 0.5):.0f} ms, p99 {pct(puts, 0.99):.0f} ms, max {pct(puts, 1):.0f} ms", flush=True)
     print(f"time  load: {len(sqls)} SQL writes alongside: p50 {pct(sqls, 0.5):.1f} ms, p99 {pct(sqls, 0.99):.0f} ms, max {pct(sqls, 1):.0f} ms", flush=True)

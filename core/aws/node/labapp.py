@@ -59,6 +59,11 @@ def hreq(base, method, path, body=b"", headers=None, timeout=20):
 
 def s3(method, key, body=b"", base=None, bucket=None, key_id=None, secret=None):
     """One S3 call to this node's objstore (or `base`), signed with AWS Signature V4."""
+    return hreq(*s3_signed(method, key, body, base, bucket, key_id, secret))
+
+
+def s3_signed(method, key, body=b"", base=None, bucket=None, key_id=None, secret=None):
+    """The S3 call `s3` makes, signed: (base, method, path, body, headers)."""
     base, bucket = base or CFG["s3"], bucket or BUCKET
     key_id, secret = key_id or CFG["key"], secret or CFG["secret"]
     u = urlparse(base)
@@ -78,7 +83,7 @@ def s3(method, key, body=b"", base=None, bucket=None, key_id=None, secret=None):
     sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
     hdrs["authorization"] = f"AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}"
     del hdrs["host"]
-    return hreq(base, method, path, body, hdrs)
+    return base, method, path, body, hdrs
 
 
 def sql_write(stmt):

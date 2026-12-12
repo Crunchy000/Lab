@@ -843,7 +843,7 @@ cmd_boot_cluster() {
   # The helper checks the cluster from outside, as a client would.
   push client
   say "nodecheck: the helper waits for all three, then checks objstore and sqlrep across them"
-  res="$(on client "python3 /opt/lab/aws/driver/nodecheck.py ${NATIVE_IPS[0]}:9000:8080 ${NATIVE_IPS[1]}:9000:8080 ${NATIVE_IPS[2]}:9000:8080 wait=300" 2>&1)" || rc=$?
+  res="$(on client "python3 /opt/lab/aws/driver/nodecheck.py ${NATIVE_IPS[0]}:9000:8080 ${NATIVE_IPS[1]}:9000:8080 ${NATIVE_IPS[2]}:9000:8080 wait=300 pcap=/tmp/nodecheck-load.pcap" 2>&1)" || rc=$?
   echo "$res" >&2
   echo "$res" > "$S/results/native-cluster-$t.check"
   # Done: end all three now rather than at their deadline.
