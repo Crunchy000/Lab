@@ -48,11 +48,28 @@ relies = ["netdmsg", "netown", "ip"]
 [[component]]
 id = "dispatch"
 layer = "el0"
-name = "HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay"
+name = "HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap)"
 status = "contained"
 evidence = "guest/dispatch.sh, guest/wasilibc.sh"
-files = ["guest/linux/dispatch", "guest/linux/relay", "guest/linux/wasilibc", "guest/dispatch.sh", "guest/wasilibc.sh"]
+files = ["guest/linux/dispatch", "guest/linux/wasilibc", "guest/dispatch.sh", "guest/wasilibc.sh"]
 relies = ["capglue", "links"]
+
+[[component]]
+id = "gateway"
+layer = "el0"
+name = "Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway"
+status = "tested"
+evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs"
+files = ["guest/linux/relay", "guest/dispatch.sh", "fuzz/fuzz_targets/h1.rs"]
+relies = ["h1gate", "apptcp", "links"]
+
+[[component]]
+id = "h1gate"
+layer = "el0"
+name = "Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines"
+status = "proven"
+evidence = "src/h1.rs: parse_head, good, response_head, resp_field; src/gateway.rs: status, head_end, client_dest, may_hold"
+files = ["src/h1.rs", "src/gateway.rs"]
 
 [[component]]
 id = "control"

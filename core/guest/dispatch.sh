@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# HTTP into a sandbox (../CAPABI.md): the TCP relay (linux/relay, a Linux
-# task with its own TCP) hands each connection from the host to the HTTP
-# dispatcher (linux/dispatch: Rust over wasi-libc, `abi=cap`, WASI preview 1
-# calls only) through the dispatcher's listener (`listen=api`, `link=api`).
-# The relay reads none of the bytes; HTTP is parsed in the sandbox.
+# HTTP into sandboxes through the shared gateway (../CAPABI.md): the
+# gateway (linux/relay, a Linux task with its own TCP) reads each request's
+# head with the verified ../src/h1.rs (strict HTTP/1.1: where the request
+# ends, which tenant its Host names), sends exactly that request to the
+# tenant's handler (linux/dispatch, abi=cap, WASI preview 1 calls only: one
+# for acme, one for beta), and writes the handler's response with its own
+# framing (chunked; the handler's framing headers dropped). A balancer's
+# connection is kept alive across requests for different tenants.
 #
-# From the host: GET /, 200 requests on 4 kept-alive connections, a 256 KiB
-# POST echoed, a 64 KiB reply, three pipelined requests on one write, 404,
-# 405, a malformed request (400), a body over 1 MiB (413), a chunked one
-# (501), /info; then /crash (the dispatcher panics, the core restarts it,
-# requests are answered again), and /quit.
+# From the host: each tenant by its Host on one kept-alive connection; a
+# 256 KiB POST and a 64 KiB reply; pipelined requests split exactly at
+# Content-Length, to two tenants; a handler that forges a second response
+# and framing of its own (it arrives as body, and the next request on the
+# connection is answered by its own tenant); a handler's HTTP/1.0 status
+# line (502); an unknown tenant (404); what the gateway refuses; /crash in
+# one tenant (the core restarts it, the other answers throughout); then a
+# rate with keep-alive and with a connection per request.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -24,17 +30,20 @@ trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 log="$tmp/serial.log"
 port="$(./port.sh)"
-printf '%s\0' "abi=cap listen=api restarts=3 dispatch" > "$tmp/cmd0"
-printf '%s\0' "relay api 8080 link=api tcp=own restarts=0" > "$tmp/cmd1"
+printf '%s\0' "abi=cap listen=acme restarts=3 dispatch acme" > "$tmp/cmd0"
+printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
+printf '%s\0' "relay 8080 acme beta link=acme link=beta tcp=own restarts=0" > "$tmp/cmd2"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$disp,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$relay,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$disp,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+  -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
@@ -46,32 +55,18 @@ fail() {
 }
 
 python3 - "$port" <<'PY' || fail "the HTTP checks failed"
-import http.client, json, socket, sys, threading, time
+import http.client, socket, sys, time
 port = int(sys.argv[1])
 
 def conn(timeout=20):
     return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
 
-def req(c, method, path, body=None, headers={}):
-    c.request(method, path, body=body, headers=headers)
+def req(c, host, method="GET", path="/", body=None):
+    c.request(method, path, body=body, headers={"Host": host})
     r = c.getresponse()
     return r.status, r.read(), r
 
-def wait_up(what):
-    end = time.time() + 180
-    while True:
-        try:
-            c = conn(5)
-            s, b, _ = req(c, "GET", "/")
-            if s == 200:
-                return c, b
-        except (OSError, http.client.HTTPException):
-            pass
-        if time.time() > end:
-            raise SystemExit(f"FAIL  no answer {what}")
-        time.sleep(0.5)
-
-def raw(data, timeout=20):
+def raw(data, timeout=10):
     s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     s.sendall(data)
     out = b""
@@ -86,77 +81,122 @@ def raw(data, timeout=20):
     s.close()
     return out
 
-c, first = wait_up("at boot")
-assert b"Rust on wasi-libc, WASI preview 1 calls only" in first, first
-print(f"ok    dispatch: GET / through the relay: {first.decode().strip()}")
-
-errs, n = [], [0]
-def worker():
+end = time.time() + 180
+while True:
     try:
-        k = conn()
-        for _ in range(50):
-            s, b, _ = req(k, "GET", "/health")
-            assert s == 200 and b == b"ok\n", (s, b)
-            n[0] += 1
-        k.close()
-    except Exception as e:
-        errs.append(repr(e))
-t0 = time.time()
-ts = [threading.Thread(target=worker) for _ in range(4)]
-for t in ts: t.start()
-for t in ts: t.join()
-assert not errs and n[0] == 200, (n[0], errs)
-print(f"ok    dispatch: 200 requests on 4 kept-alive connections ({200 / (time.time() - t0):.0f} req/s under QEMU)")
+        c = conn(5)
+        s, b, r = req(c, "acme.example")
+        if s == 200:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    if time.time() > end:
+        raise SystemExit("FAIL  no answer at boot")
+    time.sleep(0.5)
+
+c = conn()
+for i in range(6):
+    t = ("acme", "beta")[i % 2]
+    s, b, r = req(c, f"{t}.example:8080")
+    assert s == 200 and f"hello from tenant {t}".encode() in b, (t, s, b)
+    assert r.getheader("Transfer-Encoding") == "chunked" and r.getheader("Content-Length") is None, r.getheaders()
+    assert not r.will_close, r.getheaders()
+print("ok    gateway: one kept-alive connection, requests for acme and beta in turn, each answered by its own tenant, framed by the gateway")
 
 body = bytes((i * 7 + 3) % 251 for i in range(256 * 1024))
-s, b, _ = req(c, "POST", "/echo", body=body, headers={"Content-Type": "application/octet-stream"})
+s, b, _ = req(c, "beta.example", "POST", "/echo", body)
 assert s == 200 and b == body, (s, len(b))
-print("ok    dispatch: a 256 KiB POST came back intact")
+s, b, _ = req(c, "acme.example", "GET", "/big")
+assert s == 200 and len(b) == 65536, (s, len(b))
+print("ok    gateway: a 256 KiB POST came back intact, a 64 KiB reply arrived intact, on the same connection")
 
-s, b, _ = req(c, "GET", "/big")
-assert s == 200 and b == b"".join(bytes([97 + i % 26]) * 16 for i in range(4096)), (s, len(b))
-print("ok    dispatch: a 64 KiB reply arrived intact")
+out = raw(b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\nHost: beta\r\nConnection: close\r\n\r\n")
+parts = out.split(b"HTTP/1.1 200 OK\r\n")
+assert len(parts) == 3, out
+assert b"\r\n\r\n5\r\nhello\r\n0\r\n\r\n" in parts[1], parts[1]
+assert b"hello from tenant beta" in parts[2], parts[2]
+print("ok    gateway: pipelined requests split exactly at Content-Length: acme got its 5 bytes, beta the next request")
 
-out = raw(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-assert out.count(b"HTTP/1.1 200 OK") == 3 and b"\r\n\r\nhello" in out, out
-print("ok    dispatch: three pipelined requests in one write, three answers in order")
+c = conn()
+s, b, r = req(c, "acme.example", path="/inject")
+assert s == 200 and b"forged" in b and b.startswith(b"HTTP/1.1 200 OK"), b
+assert r.getheader("X-Kept") == "yes" and r.getheader("Content-Length") is None and r.getheader("Transfer-Encoding") == "chunked", r.getheaders()
+s, b, _ = req(c, "beta.example")
+assert s == 200 and b"hello from tenant beta" in b, b
+print("ok    gateway: a handler's own framing headers dropped, its forged second response delivered as body; the next request on the connection answered by its own tenant")
 
-for method, path, code in [("GET", "/nowhere", 404), ("DELETE", "/echo", 405)]:
-    s, _, _ = req(c, method, path)
-    assert s == code, (method, path, s)
-out = raw(b"\x01\x02 not http\r\n\r\n")
-assert out.startswith(b"HTTP/1.1 400 "), out
-out = raw(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
-assert out.startswith(b"HTTP/1.1 413 "), out
-out = raw(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
-assert out.startswith(b"HTTP/1.1 501 "), out
-print("ok    dispatch: 404, 405, a malformed request 400, a body over 1 MiB 413, a chunked one 501")
+s, b, _ = req(conn(), "acme.example", path="/badstatus")
+assert s == 502, (s, b)
+s, b, _ = req(conn(), "gamma.example")
+assert s == 404, (s, b)
+print("ok    gateway: a handler's HTTP/1.0 status line is refused (502); an unknown tenant is 404")
 
-s, b, _ = req(c, "GET", "/info")
-info = json.loads(b)
-assert s == 200 and info["served"] >= 205 and len(info["random"]) == 16, info
-print(f"ok    dispatch: /info {b.decode().strip()}")
+def code(data):
+    out = raw(data)
+    return int(out.split(b" ", 2)[1]) if out.startswith(b"HTTP/1.1 ") else out
+cases = [
+    (b"GET / HTTP/1.1\r\n\r\n", 400, "no Host"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nHost: beta\r\n\r\n", 400, "two Hosts"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 400, "two Content-Lengths"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", 501, "Content-Length with Transfer-Encoding"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 501, "a chunked body"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: +5\r\n\r\nhello", 400, "a signed length"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: 5, 5\r\n\r\nhello", 400, "a length list"),
+    (b"POST /echo HTTP/1.1\r\nHost: acme\r\nContent-Length: 999999999999\r\n\r\n", 413, "a body over 64 MiB"),
+    (b"GET / HTTP/1.0\r\nHost: acme\r\n\r\n", 400, "HTTP/1.0"),
+    (b"GET / HTTP/1.1\r\nHost: acme\nX: y\r\n\r\n", 400, "a bare LF"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nX: y\r\n z\r\n\r\n", 400, "a folded line"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nX_Y: z\r\n\r\n", 400, "an underscore in a name"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nX: \xff\r\n\r\n", 400, "obs-text"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nExpect: 100-continue\r\n\r\n", 417, "Expect"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nUpgrade: websocket\r\n\r\n", 400, "Upgrade"),
+    (b"GET http://acme/ HTTP/1.1\r\nHost: acme\r\n\r\n", 400, "an absolute target"),
+    (b"GET / HTTP/1.1\r\nHost: acme\r\nX: " + b"a" * 17000 + b"\r\n\r\n", 431, "a head over 16 KiB"),
+]
+for data, want, what in cases:
+    got = code(data)
+    assert got == want, (what, want, got)
+print(f"ok    gateway: {len(cases)} kinds of request refused before any handler sees them (no or two Hosts, two lengths, CL with TE, chunked, signed or listed lengths, over 64 MiB, HTTP/1.0, bare LF, folding, bad names, obs-text, Expect, Upgrade, absolute targets, a head over 16 KiB)")
 
 try:
-    s, b, _ = req(conn(10), "GET", "/crash")
-    raise SystemExit(f"FAIL  /crash answered {s}")
+    s, _, _ = req(conn(10), "acme.example", path="/crash")
+    assert s == 502, s
 except (OSError, http.client.HTTPException):
     pass
-c, _ = wait_up("after /crash")
-print("ok    dispatch: /crash ended its connection unanswered, and the restarted dispatcher answers again")
+c = conn()
+for _ in range(20):
+    s, b, _ = req(c, "beta.example", path="/health")
+    assert s == 200, s
+end = time.time() + 60
+while True:
+    try:
+        s, b, _ = req(conn(5), "acme.example")
+        if s == 200:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    assert time.time() < end, "acme did not come back"
+    time.sleep(0.3)
+print("ok    gateway: /crash restarted acme alone; beta answered throughout on a kept-alive connection, and acme answers again")
 
-s, b, _ = req(c, "GET", "/quit")
-assert s == 200, s
+for mode in ("keep-alive", "a connection each"):
+    n, t0, c = 0, time.time(), conn()
+    while n < 300:
+        if mode != "keep-alive":
+            c = conn()
+        s, b, _ = req(c, ("acme.example", "beta.example")[n % 2], path="/health")
+        assert s == 200
+        n += 1
+    print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second with {mode} (QEMU, one core, one handler per tenant: no clones yet)")
 PY
-for _ in $(seq 60); do grep -aq "dispatch: served" "$log" && break; sleep 0.5; done
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 need() { grep -aq -- "$1" "$log" || fail "$2"; }
-need "ok    abi: process 0 may use only the capability ABI" "the dispatcher was not started with abi=cap"
-need "ok    link: process 1 may open connections to listener api of process 0" "the relay was not allowed the listener"
-need "dispatch: panic: asked to crash by /crash" "the dispatcher did not report its panic"
-need "restarting it (restart #1)" "the core did not restart the dispatcher"
-need "dispatch: served" "the dispatcher did not quit cleanly"
-grep -aq "abi=cap: a system call outside" "$log" && fail "the dispatcher made a call outside the capability ABI"
-grep -a "dispatch: served\|relay: [0-9]* connections" "$log" | tail -2
-echo "ok    dispatch: HTTP parsed and answered in a capability-only sandbox, behind a relay that reads none of it"
+for t in "0 acme" "1 beta"; do
+  set -- $t
+  need "ok    link: process 2 may open connections to listener $2 of process $1" "the gateway was not allowed $2"
+done
+need "dispatch: panic: asked to crash by /crash" "the tenant did not report its panic"
+need "restarting it (restart #1)" "the core did not restart the tenant"
+grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
+echo "ok    gateway: requests read by the verified strict parser, sent to their tenant's sandbox only, every response framed by the gateway"

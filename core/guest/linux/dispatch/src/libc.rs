@@ -1,6 +1,6 @@
 //! The parts of wasi-libc the dispatcher calls (its C API; the WASI calls
 //! underneath are the only system calls it makes).
-#![allow(non_camel_case_types)]
+#![allow(non_camel_case_types, dead_code)]
 
 use core::ffi::{c_int, c_void};
 

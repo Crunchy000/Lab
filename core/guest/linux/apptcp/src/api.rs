@@ -711,17 +711,30 @@ fn send_any(fd: c_int, bufs: &[&[u8]], flags: c_int) -> Result<usize, i32> {
     if bufs.iter().all(|b| b.is_empty()) {
         return Ok(0);
     }
+    // A short write tells an edge-triggered app (tokio, as on Linux) that
+    // the buffer is full: it waits for a writability report before writing
+    // again, so arm one, as for `EAGAIN` (found by a gateway response over
+    // the 32 KiB send buffer that stopped after one short write).
+    let total: usize = bufs.iter().map(|b| b.len()).sum();
     let (nb, id, timeo) = {
         let mut g = lock();
         let st = g.as_mut().ok_or(libc::EBADF)?;
         let id = st.obj_id(fd).ok_or(libc::EBADF)?;
         match send_now(st, id, bufs) {
             Err(EAGAIN) => {}
+            Ok(n) if n < total => {
+                st.arm_out(fd);
+                return Ok(n);
+            }
             r => return r,
         }
         st.drive(true);
         match send_now(st, id, bufs) {
             Err(EAGAIN) => {}
+            Ok(n) if n < total => {
+                st.arm_out(fd);
+                return Ok(n);
+            }
             r => return r,
         }
         st.arm_out(fd);

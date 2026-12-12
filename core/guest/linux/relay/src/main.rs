@@ -1,13 +1,30 @@
-//! `relay NAME PORT` (Cargo.toml): TCP on PORT to the listener NAME.
+//! `relay PORT TENANT...` (Cargo.toml): the shared HTTP gateway. Each
+//! request on a balancer's connection is read with the verified strict
+//! parser (`h1::parse_head`), sent whole and alone to the tenant its Host
+//! names, and answered with the handler's status line and non-framing
+//! header lines, framed by the gateway in chunks (`CAPABI.md`, "The shared
+//! gateway"). Anything unusual is answered with a status and the
+//! connection closed.
+
+extern crate alloc;
+
+#[path = "../../../../src/gateway.rs"]
+#[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+mod gateway;
+#[path = "../../../../src/h1.rs"]
+#[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+mod h1;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
+use std::time::Duration;
+
 use apptcp as _;
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 
 /// The core's call that opens a connection to a capability task's listener
 /// (the command line's `link=NAME` allows it): a non-blocking descriptor.
@@ -66,37 +83,263 @@ impl AsyncWrite for Link {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let (Some(name), Some(port)) = (args.get(1), args.get(2).and_then(|p| p.parse::<u16>().ok())) else {
-        eprintln!("usage: relay NAME PORT");
-        std::process::exit(2);
+fn reply(code: u16, why: &str) -> Vec<u8> {
+    let reason = match code {
+        400 => "Bad Request",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Error",
     };
-    let l = TcpListener::bind(("0.0.0.0", port)).await?;
-    println!("relay: TCP port {port} to listener {name}");
-    let mut n: u64 = 0;
+    let body = format!("{why}\n");
+    format!("HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// One connection from the balancer: request after request, each to the
+/// handler of the tenant its Host names, each response framed here.
+/// Returns why it ended early, for the log.
+async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut rbuf = vec![0u8; 16 * 1024];
+    // What the client sent that no handler has had yet.
+    let mut inb: Vec<u8> = Vec::new();
     loop {
-        let (mut tcp, _) = l.accept().await?;
-        // SAFETY: an OwnedFd keeps its descriptor open and the same until the
-        // AsyncFd that owns it is dropped.
-        let link = match link_connect(name).and_then(|fd| unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)) {
-            Ok(fd) => Link(fd),
-            Err(e) => {
-                // Its backlog is full, or it is restarting: say so, and
-                // drop the connection.
-                eprintln!("relay: no connection to {name}: {e}");
-                let _ = tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunavailable\n").await;
-                continue;
+        // The head: where this request ends, and its tenant.
+        let h = loop {
+            match h1::parse_head(&inb) {
+                h1::Parse::Ok(h) => break h,
+                h1::Parse::Bad(code) => {
+                    let _ = tcp.write_all(&reply(code, "refused by the gateway (strict HTTP/1.1)")).await;
+                    return Err(format!("refused a request: {code}"));
+                }
+                h1::Parse::More => {
+                    let k = match tokio::time::timeout(Duration::from_secs(IDLE_S), tcp.read(&mut buf)).await {
+                        Ok(k) => k.map_err(|e| e.to_string())?,
+                        Err(_) => return Ok(()),
+                    };
+                    if k == 0 {
+                        return Ok(());
+                    }
+                    if !gateway::may_hold(inb.len(), k) {
+                        let _ = tcp.write_all(&reply(431, "request head over 16 KiB")).await;
+                        return Err("head over 16 KiB".into());
+                    }
+                    inb.extend_from_slice(&buf[..k]);
+                }
             }
         };
-        n += 1;
-        if n == 1 || n % 100 == 0 {
-            println!("relay: {n} connections relayed");
+        let name: String = inb[h.tenant..h.tenant + h.tenant_len].iter().map(|b| b.to_ascii_lowercase() as char).collect();
+        if !tenants.iter().any(|t| *t == name) {
+            let _ = tcp.write_all(&reply(404, "no such tenant")).await;
+            return Ok(());
         }
-        tokio::spawn(async move {
-            let mut link = link;
-            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut link).await;
-        });
+        let mut hd = match connect(&name) {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
+                return Err(format!("{name}: {e}"));
+            }
+        };
+
+        // The request: exactly its head and body, nothing after.
+        let total = h.end + h.body as usize;
+        let now = total.min(inb.len());
+        let mut left = total - now;
+        hd.write_all(&inb[..now]).await.map_err(|e| e.to_string())?;
+        inb.drain(..now);
+        let mut phase = gateway::Phase::Request;
+        let mut resp: Vec<u8> = Vec::new();
+        while left > 0 {
+            tokio::select! {
+                k = tcp.read(&mut buf) => {
+                    let k = k.map_err(|e| e.to_string())?;
+                    if k == 0 {
+                        return Err("the client ended inside a body".into());
+                    }
+                    let mine = k.min(left);
+                    left -= mine;
+                    if matches!(gateway::client_dest(&phase), gateway::Dest::Handler) {
+                        hd.write_all(&buf[..mine]).await.map_err(|e| e.to_string())?;
+                    }
+                    if !gateway::may_hold(inb.len(), k - mine) {
+                        return Err("more than a head after a body".into());
+                    }
+                    inb.extend_from_slice(&buf[mine..k]);
+                }
+                k = hd.read(&mut rbuf), if phase == gateway::Phase::Request => {
+                    let k = k.map_err(|e| e.to_string())?;
+                    if k == 0 {
+                        let _ = tcp.write_all(&reply(502, "the handler ended without answering")).await;
+                        return Err(format!("{name}: no answer"));
+                    }
+                    resp.extend_from_slice(&rbuf[..k]);
+                    phase = gateway::Phase::Response;
+                }
+            }
+        }
+        let _ = hd.shutdown().await;
+
+        // The response head: the handler's status line and clean,
+        // non-framing header lines; the framing is the gateway's.
+        let (end, first, code) = loop {
+            match h1::response_head(&resp) {
+                h1::Resp::Ok(e, f, c) => break (e, f, c),
+                h1::Resp::Bad => {
+                    let _ = tcp.write_all(&reply(502, "the handler's response head is not one the gateway passes on")).await;
+                    return Err(format!("{name}: bad response head"));
+                }
+                h1::Resp::More => {
+                    let k = hd.read(&mut rbuf).await.map_err(|e| e.to_string())?;
+                    if k == 0 {
+                        let _ = tcp.write_all(&reply(502, "the handler ended inside its response head")).await;
+                        return Err(format!("{name}: short response head"));
+                    }
+                    resp.extend_from_slice(&rbuf[..k]);
+                }
+            }
+        };
+        let bodiless = h.head_method || code == 204 || code == 304;
+        let mut out: Vec<u8> = Vec::with_capacity(end + 64);
+        out.extend_from_slice(&resp[..first]);
+        let mut p = first;
+        while p < end - 2 {
+            let (keep, next) = h1::resp_field(&resp, end, p);
+            match keep {
+                h1::Keep::Keep => out.extend_from_slice(&resp[p..next]),
+                h1::Keep::Drop => {}
+                h1::Keep::Bad => {
+                    let _ = tcp.write_all(&reply(502, "a response header the gateway does not pass on")).await;
+                    return Err(format!("{name}: bad response header"));
+                }
+            }
+            p = next;
+        }
+        if !bodiless {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        if h.close {
+            out.extend_from_slice(gateway::CLOSE);
+        }
+        out.extend_from_slice(b"\r\n");
+        tcp.write_all(&out).await.map_err(|e| e.to_string())?;
+
+        // The body, in the gateway's chunks, until the handler is done.
+        let chunk = |data: &[u8], out: &mut Vec<u8>| {
+            if !bodiless && !data.is_empty() {
+                out.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\r\n");
+            }
+        };
+        let mut out: Vec<u8> = Vec::new();
+        chunk(&resp[end..], &mut out);
+        tcp.write_all(&out).await.map_err(|e| e.to_string())?;
+        let mut client_gone = false;
+        loop {
+            tokio::select! {
+                k = hd.read(&mut rbuf) => {
+                    let k = k.map_err(|e| e.to_string())?;
+                    if k == 0 {
+                        break;
+                    }
+                    out.clear();
+                    chunk(&rbuf[..k], &mut out);
+                    send(tcp, &out, &mut inb, &mut client_gone).await?;
+                }
+                // What the client sends now is its next request
+                // (client_dest: not this handler's), held for the next head.
+                k = tcp.read(&mut buf), if !client_gone && inb.len() < gateway::MAX_HOLD => {
+                    match k {
+                        Ok(k) if k > 0 && gateway::may_hold(inb.len(), k) => inb.extend_from_slice(&buf[..k]),
+                        Ok(0) => client_gone = true,
+                        _ => return Err("the client sent too much, or failed, during a response".into()),
+                    }
+                }
+            }
+        }
+        if !bodiless {
+            tcp.write_all(b"0\r\n\r\n").await.map_err(|e| e.to_string())?;
+        }
+        drop(hd);
+        if h.close {
+            let _ = tcp.shutdown().await;
+            return Ok(());
+        }
+    }
+}
+
+/// Write `data` to the client while also reading from it, as the client may
+/// send its next request meanwhile (held in `inb` for the next head), or
+/// close.
+async fn send(tcp: &mut TcpStream, data: &[u8], inb: &mut Vec<u8>, client_gone: &mut bool) -> Result<(), String> {
+    let mut off = 0;
+    let mut buf = [0u8; 4096];
+    let (mut rd, mut wr) = tcp.split();
+    while off < data.len() {
+        tokio::select! {
+            n = wr.write(&data[off..]) => {
+                let n = n.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("the client stopped taking the response".into());
+                }
+                off += n;
+            }
+            k = rd.read(&mut buf), if !*client_gone && inb.len() < gateway::MAX_HOLD => {
+                match k {
+                    Ok(k) if k > 0 && gateway::may_hold(inb.len(), k) => inb.extend_from_slice(&buf[..k]),
+                    Ok(0) => *client_gone = true,
+                    _ => return Err("the client sent too much, or failed, during a response".into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How long a balancer's connection may wait between requests (above an
+/// ALB's default idle timeout of 60 s, so the balancer closes first).
+const IDLE_S: u64 = 75;
+
+fn connect(name: &str) -> io::Result<Link> {
+    let fd = link_connect(name)?;
+    // SAFETY: an OwnedFd keeps its descriptor open and the same until the
+    // AsyncFd that owns it is dropped.
+    Ok(Link(unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> io::Result<()> {
+    // relay PORT TENANT...: HTTP/1.1 on PORT; each request to the listener
+    // of the tenant its Host names (one of TENANT...).
+    let args: Vec<String> = std::env::args().collect();
+    let Some(port) = args.get(1).and_then(|p| p.parse::<u16>().ok()) else {
+        eprintln!("usage: relay PORT TENANT...");
+        std::process::exit(2);
+    };
+    let tenants: std::sync::Arc<Vec<String>> = std::sync::Arc::new(args.get(2..).unwrap_or(&[]).to_vec());
+    let l = TcpListener::bind(("0.0.0.0", port)).await?;
+    println!("relay: HTTP/1.1 on port {port}, each request to the tenant its Host names, of {:?}", tenants);
+    {
+        {
+            let mut n: u64 = 0;
+            loop {
+                let (mut tcp, _) = l.accept().await?;
+                n += 1;
+                if n == 1 || n % 100 == 0 {
+                    println!("relay: {n} connections");
+                }
+                let tenants = tenants.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve(&mut tcp, &tenants).await {
+                        eprintln!("relay: {e}");
+                    }
+                });
+            }
+        }
     }
 }

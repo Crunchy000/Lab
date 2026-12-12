@@ -20,48 +20,12 @@ extern crate alloc;
 
 mod http;
 mod libc;
+mod rt;
 
 use alloc::vec::Vec;
-use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void};
 
-/// The heap: wasi-libc's malloc (dlmalloc over the core's mem_map).
-struct Malloc;
-
-unsafe impl GlobalAlloc for Malloc {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if l.align() <= 16 {
-            libc::malloc(l.size()) as *mut u8
-        } else {
-            libc::aligned_alloc(l.align(), l.size().next_multiple_of(l.align())) as *mut u8
-        }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
-        libc::free(p as *mut c_void)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if l.align() <= 16 {
-            return libc::realloc(p as *mut c_void, n) as *mut u8;
-        }
-        let q = self.alloc(Layout::from_size_align_unchecked(n, l.align()));
-        if !q.is_null() {
-            core::ptr::copy_nonoverlapping(p, q, l.size().min(n));
-            self.dealloc(p, l);
-        }
-        q
-    }
-}
-
-#[global_allocator]
-static HEAP: Malloc = Malloc;
-
-/// A panic is a crash: say why, then trap (the core restarts the task if
-/// its `restarts=` allows).
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    libc::print(alloc::format!("dispatch: panic: {}\n", info.message()).as_bytes());
-    unsafe { libc::abort() }
-}
+pub const NAME: &str = "dispatch";
 
 /// The listener the core grants (`listen=NAME`): the first descriptor
 /// after stdio.
@@ -83,8 +47,10 @@ struct Conn {
 }
 
 #[no_mangle]
-pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
-    let mut st = http::State { served: 0, conns: 0, started: libc::now_ms(), quit: false };
+pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+    // `dispatch TENANT`: the name it says it answers for.
+    let tenant = if argc > 1 { unsafe { core::ffi::CStr::from_ptr(*argv.add(1)) }.to_str().unwrap_or("?") } else { "" };
+    let mut st = http::State { served: 0, conns: 0, started: libc::now_ms(), quit: false, tenant: alloc::string::String::from(tenant) };
     let mut conns: Vec<Conn> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut buf = alloc::vec![0u8; 16 * 1024];

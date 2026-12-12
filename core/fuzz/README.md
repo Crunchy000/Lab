@@ -13,9 +13,9 @@ reference written independently here (RFC parsers, plain models, the Arm
 ARM's own encodings), not against the Verus specs, so a spec weaker than its
 claim shows up as a disagreement.
 
-`src/lib.rs` compiles every module the deployed core links (`guest/core.rs`)
-and `edge.rs` (the edge proxy's routing), with the unit tests' model of the
-machine under them (`../unit/src/machine.rs`): the process memory that
+`src/lib.rs` compiles every module the deployed core links (`guest/core.rs`),
+`edge.rs` (the edge proxy's routing) and `h1.rs` (the shared gateway's
+heads), with the unit tests' model of the machine under them (`../unit/src/machine.rs`): the process memory that
 `sys.rs` reads and writes, which records every access so a
 target can check where the core reached, and the physical memory
 `chunks.rs` wipes. The drivers run against the unit tests' devices
@@ -50,6 +50,7 @@ the unit tests do.
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
 | `edge` | `edge.rs` | the edge proxy's routing against a ClientHello parser written from RFC 8446, RFC 6066 and RFC 9849 and the rules as `edge.rs` states them: `client_hello`, `Rules::add`, `lookup`, `select`, `decide`, on hellos built from the input (then broken or cut short) and on any bytes; every strict prefix of a whole record waits for more |
+| `h1` | `h1.rs`, `gateway.rs` | the shared gateway's heads against a reference written line by line from RFC 9112 and the rules as `h1.rs` states them: `parse_head` (the same answer and refusal code, end, tenant, body length, HEAD and `Connection: close`), `response_head` and `resp_field` (status, kept and dropped lines), on heads built from the input (then broken in one byte, cut short, or grown to `MAX_HEAD`) and on any bytes; every strict prefix of a whole head waits for more, and bytes after it change nothing |
 | `vmem` | `vmem.rs`, `sys.rs` | brk, mmap, munmap, mprotect, madvise and mremap through the same glue the core uses (the verified page map and user-copy checks, the scratch region), against a model of Linux's semantics for anonymous private memory: the answer, every page's permission, which slots are held, the break and every byte the program can see; a failed call changes nothing |
 | `abi` | `abi.rs`, `sys.rs` | every system-call structure decoder and encoder in a process whose pages have any permissions: the exact little-endian fields, only when the process could read (write) every byte itself, the documented errno for the first thing wrong; `load_segment`, `clear_user`; every byte the core touched was one the process may touch so |
 | `netown` | `netown.rs` | socket slots, the UDP table (binds by number and ephemeral, closes, a dead process, delivery), port groups (membership, pick), TCP routing, tenants, the device call, against plain models; what an app may put on the wire against a frame reader written from the Ethernet, ARP, IPv4 and TCP layouts |

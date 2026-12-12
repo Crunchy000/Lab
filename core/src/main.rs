@@ -51,6 +51,8 @@ pub mod vmem;
 pub mod abi;
 pub mod abi_x86;
 pub mod capgate;
+pub mod gateway;
+pub mod h1;
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
 /// binary never hands out memory chunks, so it refuses every wipe.
