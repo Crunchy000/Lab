@@ -803,16 +803,98 @@ fn gic_cpu_init() {
     tick_arm();
 }
 
-fn irq_ack() {
+/// Acknowledge the interrupt that ended a thread's turn; which it was
+/// (`None`: spurious).
+fn irq_ack() -> Option<usize> {
     let iar = intc::ack();
-    match intc::intid(iar) {
+    let id = intc::intid(iar);
+    match id {
         TICK_IRQ => tick_arm(),
         NAP_IRQ => nap_stop(),
-        n if intc::spurious(n) => return,
+        n if intc::spurious(n) => return None,
         _ => {}
     }
     intc::eoi(iar);
+    Some(id)
 }
+
+/// How often the network card's home core looks at a card that cannot
+/// interrupt (an ENA, polled) while one of its threads runs. Otherwise the
+/// card is looked at only at a call that looks (an own-TCP app taking its
+/// frames, an epoll wait) or when the core is idle: a thread that computes
+/// for its whole slice left it unread for up to the 10 ms tick, more than
+/// its receive ring holds under load (256 frames: about 300 Mbit/s for
+/// 10 ms), and each frame the card then dropped cost its sender a
+/// retransmission timeout, a second or more in smoltcp. The native
+/// three-node cluster on one vCPU (c7g.medium) stalled that way under
+/// parallel puts. At 1 ms the ring holds 3 Gbit/s.
+const POLL_US: u64 = 1_000;
+
+/// This core looks at the card on the poll timer (`POLL_US`) while its
+/// threads run: it is the card's home and the card has no interrupt.
+fn polls_card(c: usize) -> bool {
+    NET_PRESENT.load(Ordering::Relaxed) && c == NET_HOME.load(Ordering::Relaxed) && NET_IRQ.load(Ordering::Relaxed).is_none()
+}
+
+/// Set the poll timer (the nap timer, which a running thread does not
+/// otherwise use) `POLL_US` ahead, for the thread about to be entered.
+fn poll_arm() {
+    arch::ptimer_start((arch::timer_hz() / 1_000_000).saturating_mul(POLL_US));
+    if let Some(armed) = NAP_ARMED.get(arch::core_id()) {
+        armed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The poll timer ended a thread's turn on the card's home core: look at
+/// the card with no lock (TCP segments go straight to their servers), and
+/// deal with what needs the stack (ARP, UDP, ICMP) under it, as an idle
+/// core does. Whether it moved anything.
+fn poll_tick() -> bool {
+    netstack::stale();
+    let moved = netstack::poll_card_if_free().unwrap_or(false);
+    if netstack::stashed() {
+        if let Some(mut g) = shared() {
+            if let Some(n) = g.net.as_mut() {
+                rt::as_core(|| n.poll());
+                n.take_moved();
+            }
+        }
+    }
+    if LOCKSTATS.load(Ordering::Relaxed) {
+        POLL_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+    moved
+}
+
+/// A core waiting for the disk (`vol.rs`: polled, interrupts masked, a
+/// request at a time or four in flight) looks at a card that cannot
+/// interrupt meanwhile, every `POLL_US` (`looked`: when it last did). On an
+/// instance each NVMe request (8 KiB, written through to EBS) takes most of
+/// a millisecond, so a 1 MiB write held the core for tens of them, the
+/// card unread. Only the look with no lock: what needs the stack (ARP, UDP,
+/// ICMP) waits in this core's stash for the next look under the lock (the
+/// wait may be under it).
+pub fn disk_waiting(looked: &mut u64) {
+    let c = arch::core_id();
+    let now = arch::now_us();
+    if now.saturating_sub(*looked) < POLL_US || !polls_card(c) {
+        return;
+    }
+    *looked = now;
+    if netstack::poll_card_if_free().unwrap_or(false) {
+        PROGRESS.fetch_add(1, Ordering::SeqCst);
+        send_wake(wake_mask(c));
+    }
+    if LOCKSTATS.load(Ordering::Relaxed) {
+        DISK_LOOKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Looks at the card while waiting for the disk since the last print.
+static DISK_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// Poll-timer looks at the card since the last print (`LOCKSTATS`).
+static POLL_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Cores asleep in `sleep`, to be woken when another core makes progress.
 static NAPPING: [percore::Padded<core::sync::atomic::AtomicBool>; arch::MAX_CORES] =
@@ -1631,7 +1713,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2343,6 +2425,15 @@ fn lockstats_print(ncores: usize) {
         OWN_TAKEN.swap(0, Ordering::Relaxed),
         netstack::INBOX_DROPS.swap(0, Ordering::Relaxed),
         rt::foreign()
+    );
+    let (gap, over) = netstack::look_gaps();
+    println!(
+        "lockstats: card looks: longest gap {} us, gaps over 2 ms {}; poll-timer looks {}, while waiting for the disk {}; frames in {}",
+        gap,
+        over,
+        POLL_TICKS.swap(0, Ordering::Relaxed),
+        DISK_LOOKS.swap(0, Ordering::Relaxed),
+        card::with(|d| d.stats.rx_frames).unwrap_or(0)
     );
     let mut line = String::from("lockstats: naps per core (naps, ms asleep; ended by nap timer, wake SGI, tick, other):");
     for (c, e) in WAKE_STATS.iter().enumerate().take(ncores) {
@@ -4236,7 +4327,17 @@ extern "C" fn guest_main() -> ! {
     core.net_home = first_own.and_then(|k| home.get(k)).map_or(0, |&h| h as usize);
     NET_HOME.store(core.net_home, Ordering::Relaxed);
     NET_PRESENT.store(core.net.is_some(), Ordering::Relaxed);
+    // `netpoll=on` on any process's command line: the card's interrupt is
+    // not used, as with a card that has none (an ENA), so the polled paths
+    // (`POLL_US`) can be tried under QEMU.
+    if core.net_irq.is_some() && (0..core.procs.len()).any(|k| cmd_text(k).is_some_and(|t| t.split_whitespace().any(|w| w == "netpoll=on"))) {
+        core.net_irq = None;
+        println!("ok    net: netpoll=on: the card's interrupt is not used");
+    }
     NET_IRQ.0.store(core.net_irq.unwrap_or(usize::MAX), Ordering::Relaxed);
+    if polls_card(core.net_home) {
+        println!("ok    net: the card has no interrupt: core {} looks at it every {} us while a thread runs, and every {} us when idle", core.net_home, POLL_US, NAP_US);
+    }
     if ncores > 1 && core.net.is_some() {
         let with = if first_own.is_some() { ", with the first app that runs its own TCP" } else { "" };
         println!("ok    home: the network card on core {}{with}", core.net_home);
@@ -4706,9 +4807,23 @@ fn run(c: usize) -> ! {
             turn_start(now);
             turn_at = now;
         }
+        let polling = polls_card(c);
+        if polling {
+            poll_arm();
+        }
         let trap = unsafe { user::enter(ctx(i)) };
+        // Only the poll timer ended the turn: the thread goes on (below),
+        // once the card has been looked at.
+        let mut poll_only = false;
         if matches!(trap, user::Trap::Irq) {
-            irq_ack();
+            let id = irq_ack();
+            if polling && id == Some(NAP_IRQ) {
+                poll_only = true;
+                if poll_tick() {
+                    PROGRESS.fetch_add(1, Ordering::SeqCst);
+                    wake |= wake_mask(c);
+                }
+            }
         }
         let now = arch::now_us();
         // The trap, in this core's scheduler.
@@ -4731,6 +4846,15 @@ fn run(c: usize) -> ! {
             None => (0, 0),
         };
         s.cpu_charge(k, ran, now);
+        if poll_only && cpu_us <= WATCHDOG_US {
+            // Not its tick: its turn goes on (it gives way to another
+            // thread here that can run once its turn is long, `YIELD_US`).
+            held = Some(s);
+            resume = Some((i, k));
+            going = Some(i);
+            cur = i;
+            continue;
+        }
         if matches!(trap, user::Trap::Irq) {
             cur = after; // preemption: round robin
             if cpu_us > WATCHDOG_US {

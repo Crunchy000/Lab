@@ -28,9 +28,11 @@ const TX_BUFS: usize = NET_QSIZE as usize;
 /// microseconds (vhost-net on another core, or QEMU's I/O thread), so a
 /// short wait almost always gets one.
 const TX_WAIT_US: u64 = 2_000;
-/// Entries in each of an ENA's rings, and the receive buffers kept posted.
+/// Entries in each of an ENA's rings, and the receive buffers kept posted:
+/// the whole ring (an ENA is polled, `core.rs` `POLL_US`; what arrives
+/// while the ring is full is dropped).
 const ENA_RING: u16 = 256;
-const ENA_RX_BUFS: usize = 128;
+const ENA_RX_BUFS: usize = ENA_RING as usize;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats {

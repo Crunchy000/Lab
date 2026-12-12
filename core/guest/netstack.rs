@@ -398,8 +398,29 @@ pub fn watch_card() -> Watch {
     Watch::On
 }
 
+/// When the card was last looked at (`now_us`), the longest gap between
+/// two looks, and how many gaps were over 2 ms, since `look_gaps` last
+/// asked (`lockstats`): a card with no interrupt drops what arrives while
+/// nobody looks and its ring is full.
+static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
+static MAX_GAP: AtomicU64 = AtomicU64::new(0);
+static LONG_GAPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn look_gaps() -> (u64, u64) {
+    (MAX_GAP.swap(0, Ordering::Relaxed), LONG_GAPS.swap(0, Ordering::Relaxed))
+}
+
 fn poll_card_now() -> Option<bool> {
     let st = STASH.get(arch::core_id())?;
+    let now = arch::now_us();
+    let last = LAST_LOOK.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        let gap = now.saturating_sub(last);
+        MAX_GAP.fetch_max(gap, Ordering::Relaxed);
+        if gap > 2_000 {
+            LONG_GAPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     card::with(|d| {
         let mut moved = false;
         for _ in 0..64 {
