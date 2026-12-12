@@ -253,7 +253,7 @@ jobs:
     # database on a raw region (region.rs: no filesystem), through
     # simulated power cuts.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     defaults:
       run:
         working-directory: core
@@ -315,6 +315,8 @@ jobs:
         run: SQLREP_WRITEALL=1 SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: The lab's storage node on the core, as on AWS - objstore and sqlrep on each of three VMs at fixed addresses, each its id from its own address (nodes=), checked by the AWS driver's nodecheck
         run: guest/nodes.sh
+      - name: The AWS driver's stages and scenarios against three native nodes rehearsed on QEMU - kills as power cuts, restarts from the same disk, cuts, a node replaced with an empty one
+        run: aws/local/native-rehearse.sh all
 
   objstore:
     needs: changes

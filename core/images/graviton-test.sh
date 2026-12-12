@@ -178,11 +178,11 @@ need "$(has 'ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP' "$l")" "w
 need "$(has 'web: quit requested' "$l")" "web: /quit ended the server" "$l"
 [[ $rc == 0 ]]; need $? "web: exit 0 (got $rc)" "$l"
 # node: the cluster node image (objstore and sqlrep) as one node of three,
-# at 10.42.1.51 (fixed here: QEMU's user network as 10.42.1.0/24), its
+# at 10.42.1.51 (fixed here: QEMU's user network as 10.42.0.0/16), its
 # regions on a second NVMe disk. The other two nodes are not there: each
 # program must still take id 0 from the address and answer (guest/nodes.sh
 # runs all three). The deadline ends the run.
-d=$(NODE_IP=10.42.1.51/24 fresh node 150)
+d=$(NODE_IP=10.42.1.51/16 fresh node 150)
 truncate -s 2G "$d/data.raw"
 l="$d/boot.log"
 s3port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -192,7 +192,7 @@ timeout 300 qemu-system-aarch64 -M virt,gic-version=3,highmem-ecam=off -cpu neov
   -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$d/vars.fd" \
   -drive "if=none,file=$d/disk.raw,format=raw,id=d0" -device "nvme,drive=d0,serial=lab0" \
   -drive "if=none,file=$d/data.raw,format=raw,id=d1" -device "nvme,drive=d1,serial=lab1" \
-  -netdev "user,id=n0,net=10.42.1.0/24,host=10.42.1.1,dhcpstart=10.42.1.100,hostfwd=tcp:127.0.0.1:$s3port-10.42.1.51:9000,hostfwd=tcp:127.0.0.1:$sqlport-10.42.1.51:8080" \
+  -netdev "user,id=n0,net=10.42.0.0/16,host=10.42.0.1,dhcpstart=10.42.0.100,hostfwd=tcp:127.0.0.1:$s3port-10.42.1.51:9000,hostfwd=tcp:127.0.0.1:$sqlport-10.42.1.51:8080" \
   -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 node=0
@@ -225,7 +225,7 @@ tr -d '\r' < "$l" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$l.txt"
 l="$l.txt"
 need "$node" "node: objstore and sqlrep answered the host, both as node 0" "$l"
 need "$(has 'sqlrep 0: node 0 of 3 (nodes=), at 10.42.1.51' "$l")" "node: sqlrep took id 0 from the address 10.42.1.51" "$l"
-need "$(has 'objstore: node 0 of 3, peers 10.42.1.52:9100 10.42.1.53:9100' "$l")" "node: objstore took node 0 and its two peers from the address" "$l"
+need "$(has 'objstore: node 0 of 3, peers 10.42.2.51:9100 10.42.3.51:9100' "$l")" "node: objstore took node 0 and its two peers from the address" "$l"
 need "$(has 'ok    volumes: NVMe disk at 00:0[0-9a-f].0, after 1 with a partition table, [0-9]* sectors, 0 volume(s), 2 raw region(s)' "$l")" "node: both regions on the data disk, not the boot disk" "$l"
 need "$(has 'ok    deadline: the run ends after 150 s' "$l")" "node: the deadline is set" "$l"
 cmp -s "$d/disk.raw" "$out/node/core-graviton.raw" && echo "ok    node: the boot disk is as built" || { echo "FAIL  node: the boot disk changed"; exit 1; }

@@ -349,6 +349,167 @@ class Cluster:
         self.agent(i, "POST", "/net/heal")
 
 
+class NativeCluster(Cluster):
+    """The same cluster with every node the core itself on its own instance
+    (images/node-stage.sh: objstore and sqlrep start when it boots, each
+    taking its id from its address). There is no agent: the node's
+    instance is its hands, through ec2ctl.py on the machine lab-aws runs
+    on (reached at cfg["native"]["ctl"]). A kill is a power cut (an
+    instance stopped at once, its data volume kept), a start boots it
+    again, a wipe is a new instance with an empty volume, and a cut is a
+    network ACL on its subnet. The order apps run here, on the client, one
+    per node, each using its node's sqlrep and objstore."""
+
+    native = True
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.ctl_url = cfg["native"]["ctl"]
+        self.apps = {}
+        self.boot_s = cfg["native"].get("boot_timeout", 240)
+        self.powered = set()   # nodes whose instance this run has running (as far as the driver knows)
+
+    def ctl(self, method, path, timeout=900):
+        u = self.ctl_url.split("//", 1)[1]
+        host, port = u.split(":")
+        st, b, _ = hreq(host, int(port), method, path, timeout=timeout)
+        d = json.loads(b or b"{}")
+        if st != 200:
+            raise Fail(f"ec2ctl {path}: {d.get('error', st)}")
+        return d
+
+    def agent(self, i, method, path, obj=None, timeout=60):
+        raise Fail(f"node {i} is native: no agent ({path})")
+
+    def run(self, i, argv, timeout=600, env=None):
+        raise Fail(f"node {i} is native: no commands to run ({argv[0]})")
+
+    def log(self, i, name, tail=3000):
+        if name != "sqlrep":   # one console per node: shown once
+            return ""
+        try:
+            return self.ctl("GET", f"/console?node={i}", 60)["console"][-tail * 4:]
+        except Exception as e:  # noqa: BLE001
+            return f"(no console: {e!r})"
+
+    def answering(self, i):
+        return self.obj_stats(i) is not None and self.sql_status(i) is not None
+
+    def power_on(self, i):
+        """Node i's instance running (launched, or started again from its disk), and both programs answering."""
+        st = self.ctl("GET", f"/state?node={i}")["state"]
+        if st in ("none", "terminated", "shutting-down"):
+            self.ctl("POST", f"/launch?node={i}")
+        elif st in ("stopped", "stopping"):
+            if st == "stopping":
+                wait(f"node {i} to stop", lambda: self.ctl("GET", f"/state?node={i}")["state"] == "stopped", 300, 2)
+            self.ctl("POST", f"/start?node={i}")
+        self.powered.add(i)
+        wait(f"node {i} (the core) to boot and objstore and sqlrep to answer", lambda: self.answering(i), self.boot_s, 1)
+
+    def stop_all(self):
+        for i in list(self.apps):
+            self.stop_app(i)
+        for i in range(self.n):
+            try:
+                self.ctl("POST", f"/heal?node={i}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def wipe(self, i):
+        self.ctl("POST", f"/terminate?node={i}")
+        self.powered.discard(i)
+
+    def fresh(self):
+        """Every node a new instance with an empty data volume, booted, and every link healed."""
+        self.stop_all()
+        self.ctl("POST", "/end")
+        self.powered = set()
+        for i in range(self.n):
+            self.ctl("POST", f"/launch?node={i}")
+        for i in range(self.n):
+            wait(f"node {i} (the core) to boot and objstore and sqlrep to answer", lambda: self.answering(i), self.boot_s, 1)
+            self.powered.add(i)
+        self.primary = 0
+        self.removed = set()
+
+    # Both programs start with the node: starting either is the node's boot.
+    def start_objstore(self, i):
+        if i not in self.powered or not self.answering(i):
+            self.power_on(i)
+
+    def start_sqlrep(self, i, primary=None, extra=()):
+        if extra or self.transport != "tcp":
+            raise Fail("native nodes run sqlrep over TCP only, as the node image starts it")
+        # The image names node 0 the primary; a node 0 started after a
+        # failover hears the newer term from the primary and steps down.
+        self.start_objstore(i)
+
+    def signal(self, i, name, sig):
+        if name == "app":
+            if sig == "KILL":
+                self.stop_app(i)
+                return {}
+            raise Fail(f"native: no {sig} for the app")
+        if sig != "KILL":
+            raise Fail(f"native nodes cannot be sent {sig}: no processes to stop and continue from outside")
+        if i in self.powered:  # objstore and sqlrep go together: a power cut
+            self.ctl("POST", f"/stop?node={i}")
+            self.powered.discard(i)
+        return {}
+
+    def kill_node(self, i, sig="KILL"):
+        self.signal(i, "app", sig)
+        self.signal(i, "objstore", sig)
+
+    def cut(self, i):
+        self.ctl("POST", f"/cut?node={i}")
+
+    def heal(self, i):
+        self.ctl("POST", f"/heal?node={i}")
+
+    # The order apps, here.
+    def app_port(self, i):
+        return self.p["app"] + i
+
+    def start_app(self, i):
+        import subprocess
+        self.stop_app(i)
+        nodes = ",".join(f"{j}@{self.ip(j)}:{self.p['http']}" for j in range(self.n))
+        argv = [sys.executable, self.cfg["app"], f"port={self.app_port(i)}", f"id={i}", f"sqlrep=http://{self.ip(i)}:{self.p['http']}",
+                f"s3=http://{self.ip(i)}:{self.p['s3']}", f"nodes={nodes}", f"key={S3KEY}", f"secret={S3SECRET}"]
+        self.apps[i] = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait(f"the app for node {i}", lambda: hreq("127.0.0.1", self.app_port(i), "GET", "/stats", timeout=3)[0] == 200, 30)
+
+    def stop_app(self, i):
+        p = self.apps.pop(i, None)
+        if p:
+            p.kill()
+            p.wait()
+
+    def app(self, i, method, path, timeout=30):
+        st, b, _ = hreq("127.0.0.1", self.app_port(i), method, path, timeout=timeout)
+        try:
+            return st, json.loads(b)
+        except ValueError:
+            return st, {"raw": b.decode(errors="replace")}
+
+    def start_node(self, i, primary=None):
+        self.start_objstore(i)
+        self.start_app(i)
+
+    def s3_put(self, i, bucket, key, body=b""):
+        # A node just booted (or under emulation, local/native-rehearse.sh)
+        # can lose its lease for a moment: its 503 says to try again.
+        end = time.time() + 15
+        while True:
+            st, b, _ = labapp.s3("PUT", key, body, base=f"http://{self.ip(i)}:{self.p['s3']}", bucket=bucket, key_id=S3KEY, secret=S3SECRET)
+            if st != 503 or time.time() > end:
+                break
+            time.sleep(0.5)
+        check(st == 200, f"PUT /{bucket}/{key or ''} on node {i}: {st} {b[:200]!r}")
+
+
 # -------------------------------------------------------------- workload --
 
 class Workload:
@@ -1050,9 +1211,22 @@ SCENARIOS = {"steady": sc_steady, "kill-replica": sc_kill_replica, "cut-replica"
 
 # ------------------------------------------------------------------ main --
 
+# What native nodes cannot do: no agent to run commands (boot, net, disk
+# stages), no gRPC in the node image, no SIGSTOP or tc from outside.
+NATIVE_SKIP = {"boot": "the native nodes are the core already (lab-aws boot-cluster times their boots)",
+               "net": "no agent on a native node to run ping or iperf3",
+               "disk": "no agent on a native node to run fio (lab-aws boot-native with ami disk times the volume)",
+               "sqlite-grpc": "the node image runs sqlrep over TCP",
+               "freeze": "a native node's processes cannot be stopped and continued from outside",
+               "slow-link": "no tc on a native node to delay its traffic"}
+
+
 def run_one(c, kind, name, fn):
     OUT.where = f"{kind} {name}"
     t0 = time.time()
+    if getattr(c, "native", False) and name in NATIVE_SKIP:
+        skip(NATIVE_SKIP[name])
+        return True
     try:
         fn(c)
         OUT.emit("ok", f"passed in {time.time() - t0:.0f} s")
@@ -1076,7 +1250,7 @@ def main():
         sys.exit(2)
     cfg = json.load(open(sys.argv[1]))
     OUT = Out(os.environ.get("LAB_RESULTS", cfg.get("results", "results")))
-    c = Cluster(cfg)
+    c = NativeCluster(cfg) if cfg.get("native") else Cluster(cfg)
     what = sys.argv[2]
     names = sys.argv[3:]
     if what == "list":
@@ -1086,6 +1260,9 @@ def main():
             print(f"scenario {k:<20} {' '.join(f.__doc__.split())}")
         return
     for i in range(c.n):
+        if getattr(c, "native", False):
+            print(f"node {i}: {c.ip(i)} {c.nodes[i].get('az', '')} {c.nodes[i].get('type', '')}: the core, natively (objstore and sqlrep)")
+            continue
         info = c.agent(i, "GET", "/ping")
         print(f"node {i}: {c.ip(i)} {c.nodes[i].get('az', '')} {c.nodes[i].get('type', '')} {info['arch']}, {info['cpus']} CPUs, kvm={info['kvm']}")
     todo = []
@@ -1105,6 +1282,8 @@ def main():
     finally:
         OUT.where = ""
         c.stop_all()
+        if getattr(c, "native", False) and not os.environ.get("LAB_NATIVE_KEEP"):
+            c.ctl("POST", "/end")
     print("\n=== summary")
     for kind, n, p in passed:
         gaps = [l for l in OUT.lines if l.startswith(f"GAP   {kind} {n}:")]

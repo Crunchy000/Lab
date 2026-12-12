@@ -2,16 +2,16 @@
 # The lab's storage cluster on the core, as the AWS native nodes run it:
 # three VMs, each the core with objstore and sqlrep (images/node-stage.sh,
 # the stage the Graviton `node` image holds), each knowing the others only
-# by the fixed addresses 10.42.1.51, .52 and .53 and finding its own id by
+# by the fixed addresses 10.42.1.51, 10.42.2.51 and 10.42.3.51 and finding its own id by
 # its own address (nodes=). Only the address differs between the VMs.
 #
-# Each VM has QEMU's user network as 10.42.1.0/24, its own address fixed
+# Each VM has QEMU's user network as 10.42.0.0/16, its own address fixed
 # (ip=); the other two nodes' ports (7000, 8080, 9100) are QEMU guest
 # forwards at their addresses, which reach the other VMs' host forwards.
 # So each node sees the same addresses it would on AWS.
 #
 #   1. each node took its id from its address: objstore node N and sqlrep
-#      N at 10.42.1.5(N+1) (their consoles);
+#      N at 10.42.(N+1).51 (their consoles);
 #   2. then aws/driver/nodecheck.py, as lab-aws boot-cluster runs it on
 #      AWS: every objstore holds a lease, sqlrep's primary takes writes,
 #      objects and SQL writes reach all three nodes, databases identical
@@ -28,17 +28,17 @@ trap cleanup EXIT
 declare -A P
 for i in 0 1 2; do
   for p in 9000 9100 8080 7000; do P[$i,$p]=$(./port.sh); done
-  ../images/node-stage.sh "$tmp/stage$i.img" "10.42.1.5$((i + 1))/24" > /dev/null
+  ../images/node-stage.sh "$tmp/stage$i.img" "10.42.$((i + 1)).51/16" > /dev/null
   # Regions of 1024 and 256 MiB: a sparse 2 GiB disk each.
   python3 -c "open('$tmp/disk$i.img','wb').truncate(2 << 30)"
 done
 for i in 0 1 2; do
-  me="10.42.1.5$((i + 1))"
-  net="user,id=n0,net=10.42.1.0/24,host=10.42.1.1,dhcpstart=10.42.1.100"
+  me="10.42.$((i + 1)).51"
+  net="user,id=n0,net=10.42.0.0/16,host=10.42.0.1,dhcpstart=10.42.0.100"
   for p in 9000 9100 8080 7000; do net+=",hostfwd=tcp:127.0.0.1:${P[$i,$p]}-$me:$p"; done
   for j in 0 1 2; do
     [[ $j == "$i" ]] && continue
-    for p in 9100 8080 7000; do net+=",guestfwd=tcp:10.42.1.5$((j + 1)):$p-cmd:nc 127.0.0.1 ${P[$j,$p]}"; done
+    for p in 9100 8080 7000; do net+=",guestfwd=tcp:10.42.$((j + 1)).51:$p-cmd:nc 127.0.0.1 ${P[$j,$p]}"; done
   done
   "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1G -smp 1 -display none \
     -nodefaults -no-reboot -serial "file:$tmp/vm$i.log" -semihosting-config enable=on,target=native \
@@ -53,20 +53,20 @@ done
 # the same checks lab-aws boot-cluster runs on AWS (aws/driver/nodecheck.py).
 end=$((SECONDS + 600))
 for i in 0 1 2; do
-  until grep -aq "sqlrep $i: node $i of 3 (nodes=), at 10.42.1.5$((i + 1))" "$tmp/vm$i.log" && grep -aq "objstore: node $i of 3" "$tmp/vm$i.log"; do
+  until grep -aq "sqlrep $i: node $i of 3 (nodes=), at 10.42.$((i + 1)).51" "$tmp/vm$i.log" && grep -aq "objstore: node $i of 3" "$tmp/vm$i.log"; do
     if (( SECONDS > end )) || grep -aq "FAIL\|fatal\|powering off" "$tmp/vm$i.log"; then
-      for j in 0 1 2; do echo "--- VM $j (10.42.1.5$((j + 1)))"; tail -40 "$tmp/vm$j.log"; cat "$tmp/qemu$j.err"; done
-      echo "FAIL  VM $i: objstore and sqlrep did not both take id $i from the address 10.42.1.5$((i + 1))"
+      for j in 0 1 2; do echo "--- VM $j (10.42.$((j + 1)).51)"; tail -40 "$tmp/vm$j.log"; cat "$tmp/qemu$j.err"; done
+      echo "FAIL  VM $i: objstore and sqlrep did not both take id $i from the address 10.42.$((i + 1)).51"
       exit 1
     fi
     sleep 0.5
   done
 done
-echo "ok    nodes: each VM took its id from its own address (objstore node N and sqlrep N at 10.42.1.5(N+1))"
+echo "ok    nodes: each VM took its id from its own address (objstore node N and sqlrep N at 10.42.(N+1).51)"
 at=()
 for i in 0 1 2; do at+=("127.0.0.1:${P[$i,9000]}:${P[$i,8080]}"); done
 if ! python3 ../aws/driver/nodecheck.py "${at[@]}" wait=120; then
-  for j in 0 1 2; do echo "--- VM $j (10.42.1.5$((j + 1)))"; tail -40 "$tmp/vm$j.log"; done
+  for j in 0 1 2; do echo "--- VM $j (10.42.$((j + 1)).51)"; tail -40 "$tmp/vm$j.log"; done
   exit 1
 fi
 echo "nodes.sh: pass"
