@@ -13,6 +13,7 @@ mod entropy;
 mod envelope;
 mod fdt;
 mod files;
+mod frames;
 mod gic;
 mod heap;
 mod hw;

@@ -29,6 +29,9 @@ pub mod bundle;
 #[path = "../../src/chunks.rs"]
 pub mod chunks;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/frames.rs"]
+pub mod frames;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]

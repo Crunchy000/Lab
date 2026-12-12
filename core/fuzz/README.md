@@ -45,6 +45,7 @@ the unit tests do.
 | `bundle` | `bundle.rs` | `admit` against `admissible` read plainly, with real signatures over headers at and past every limit: the same answer for the same reason, the same manifest |
 | `sha256` | `sha256.rs` | any message in any pieces has `sha2`'s digest |
 | `chunks` | `chunks.rs` | who owns each 2 MiB chunk against a plain map, over all 2^21 chunks: claim, claim_any, release_owner, may_map; a chunk is wiped exactly when it changes hands and is not known clean, and a refused wipe changes nothing |
+| `frames` | `frames.rs` | who owns each 4 KiB frame of a page pool against a plain map: alloc, alloc_zeroed, free, reclaim, owner_of by several owners and by nobody; a frame is wiped exactly when it is handed out zeroed, a refused wipe hands nothing out, and the boot check `apart_from` against a plain overlap test |
 | `heap` | `heap.rs` | each container's reserve of core heap against a bump-and-count model per segment; `seg_addr`, `seg_of` |
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |
