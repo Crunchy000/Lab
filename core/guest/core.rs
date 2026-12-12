@@ -2430,12 +2430,15 @@ fn lockstats_print(ncores: usize) {
     );
     let (gap, over) = netstack::look_gaps();
     println!(
-        "lockstats: card looks: longest gap {} us, gaps over 2 ms {}; poll-timer looks {}, while waiting for the disk {}; frames in {}",
+        "lockstats: card looks: longest gap {} us, gaps over 2 ms {}; poll-timer looks {}, while waiting for the disk {}; frames in {}, out {}, not sent (no transmit buffer) {}, device faults {}",
         gap,
         over,
         POLL_TICKS.swap(0, Ordering::Relaxed),
         DISK_LOOKS.swap(0, Ordering::Relaxed),
-        card::with(|d| d.stats.rx_frames).unwrap_or(0)
+        card::with(|d| d.stats.rx_frames).unwrap_or(0),
+        card::with(|d| d.stats.tx_frames).unwrap_or(0),
+        card::with(|d| d.stats.tx_dropped).unwrap_or(0),
+        card::with(|d| d.stats.device_faults).unwrap_or(0)
     );
     let mut line = String::from("lockstats: naps per core (naps, ms asleep; ended by nap timer, wake SGI, tick, other):");
     for (c, e) in WAKE_STATS.iter().enumerate().take(ncores) {
@@ -4683,6 +4686,7 @@ fn run(c: usize) -> ! {
     // the next thread.
     let mut held: Option<percore::LocalGuard<'static, Sched>> = None;
     let mut stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
+    let mut drain_at = 0u64;
     loop {
         let same_turn = going.take();
         if LOCKSTATS.load(Ordering::Relaxed) {
@@ -4710,6 +4714,13 @@ fn run(c: usize) -> ! {
         // One reading of the clock per turn: for the choice, and (nothing
         // slow happens in between) as the start of the chosen thread's slice.
         let mut now = arch::now_us();
+        // The console's ring, a few bytes at most every millisecond, so a
+        // core that never idles still lets its lines out
+        // (`arch::con_drain`; nothing to do costs two loads).
+        if now >= drain_at {
+            drain_at = now.saturating_add(POLL_US);
+            arch::con_drain();
+        }
         let Some(mut s) = held.take().or_else(|| LOCAL.mine()) else { halt() };
         let mut chosen = None;
         if let Some((i, k)) = resume.take() {
