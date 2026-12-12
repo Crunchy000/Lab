@@ -22,9 +22,15 @@
 #                                      hello (default: boots, runs a program, powers off), web (an HTTP
 #                                      server on the network card, its address from DHCP) or disk (a raw
 #                                      region on a data volume, checked across a stop and start, and timed)
+#                                      or node (objstore and sqlrep: lab-aws boot-cluster)
 #   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium, at 10.42.1.50) and
 #                                      read its console; with web, the helper talks HTTP to it, then /quit;
 #                                      with disk, a data volume is attached and the instance booted twice
+#   lab-aws boot-cluster [TYPE]        with the node AMI: three instances (default c7g.medium) at
+#                                      10.42.1.51, .52 and .53, each with a data volume, each the core
+#                                      running objstore and sqlrep as the node its address names; the
+#                                      helper checks the cluster (driver/nodecheck.py), then all three
+#                                      are terminated
 #   lab-aws down [RUN]                 delete everything of a run (the current one by default)
 #   lab-aws sweep                      delete everything any lab run left in the region
 #   lab-aws all [options]              preflight, up, test, down (down even when a step fails)
@@ -547,7 +553,8 @@ cmd_ami() {
     hello) file="core-graviton.raw.zst" ;;
     web) file="core-graviton-web.raw.zst" ;;
     disk) file="core-graviton-disk.raw.zst" ;;
-    *) die "lab-aws ami [hello|web|disk]" ;;
+    node) file="core-graviton-node.raw.zst" ;;
+    *) die "lab-aws ami [hello|web|disk|node]" ;;
   esac
   local end=$((SECONDS + 600))
   until on client test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
@@ -796,6 +803,49 @@ PY
   grep -aq 'core: app exited normally' "$log" && say "pass: the core booted on $t and ran its program" || { say "FAIL: no clean end in the console (see $log)"; return 1; }
 }
 
+cmd_boot_cluster() {
+  load
+  [[ -n ${AMI:-} && ${IMAGE:-} == node ]] || die "no node AMI yet: lab-aws ami node"
+  local t="${1:-c7g.medium}" sn i ip id t0 st="" serial="" res rc=0
+  local ids=() sers=() logs=()
+  sn="$(cut -d' ' -f1 <<< "$SUBNETS")"
+  # One image for the three: each node's programs take its id from its
+  # address (images/node-stage.sh). A 2 GiB data volume each (regions of
+  # 1024 and 256 MiB); the boot disk, partitioned, is never written. Each
+  # powers itself off at its deadline (20 min) whatever happens, and ends.
+  t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+  for i in 0 1 2; do
+    ip="10.42.1.5$((i + 1))"
+    id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
+           --block-device-mappings 'DeviceName=/dev/sdf,Ebs={VolumeSize=2,VolumeType=gp3,DeleteOnTermination=true}' \
+           --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-node$i-$t")" --query 'Instances[0].InstanceId')"
+    ids+=("$id")
+    say "started node $i: $t at $ip, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id (2 GiB gp3 data volume; ends itself after 20 min)"
+  done
+  for i in 0 1 2; do
+    logs+=("$S/results/native-cluster-node$i-${ids[$i]}.console")
+    native_serial "${ids[$i]}" "${logs[$i]}"
+    sers+=("$serial")
+  done
+  # The helper checks the cluster from outside, as a client would.
+  push client
+  say "nodecheck: the helper waits for all three, then checks objstore and sqlrep across them"
+  res="$(on client "python3 /opt/lab/aws/driver/nodecheck.py 10.42.1.51:9000:8080 10.42.1.52:9000:8080 10.42.1.53:9000:8080 wait=300" 2>&1)" || rc=$?
+  echo "$res" >&2
+  echo "$res" > "$S/results/native-cluster-$t.check"
+  # Done: end all three now rather than at their deadline.
+  ec2 terminate-instances --instance-ids "${ids[@]}" > /dev/null
+  say "terminated ${ids[*]} (their data volumes go with them)"
+  for i in 0 1 2; do
+    serial="${sers[$i]}"
+    native_end "${ids[$i]}" "${logs[$i]}"
+    [[ -s ${logs[$i]}.serial.timed ]] && boot_timeline "$t0" "${logs[$i]}.serial.timed" "" | tee "$S/results/native-cluster-node$i-${ids[$i]}.timeline" >&2
+    grep -aE '^(ok|FAIL)|core:|objstore:|sqlrep|=== exit' "${logs[$i]}" | grep -v '^ok    process\|^ok    memory\|^ok    smp' | tail -25 >&2 || true
+  done
+  [[ $rc == 0 ]] && grep -q '^ok    nodecheck: pass' <<< "$res" && say "pass: three native nodes on $t formed the cluster (see $S/results/native-cluster-$t.check)" \
+    || { say "FAIL: the cluster check (see $S/results/native-cluster-$t.check and the consoles)"; return 1; }
+}
+
 # ---------------------------------------------------------------- reaper --
 # The account's safety net, independent of this machine and of any session:
 # a Lambda (reaper/reaper.py) that an EventBridge rule runs every
@@ -967,6 +1017,7 @@ case "$cmd" in
   extend) cmd_extend "${1:?minutes}" ;;
   ami) cmd_ami "$@" ;;
   boot-native) cmd_boot_native "$@" ;;
+  boot-cluster) cmd_boot_cluster "$@" ;;
   down) cmd_down "$@" ;;
   sweep) cmd_sweep ;;
   reaper) cmd_reaper "$@" ;;

@@ -161,6 +161,8 @@ core/aws/lab-aws ami                 # the nightly Graviton disk image, written 
 core/aws/lab-aws boot-native         # c7g.medium; or boot-native c8g.medium, c7g.metal
 core/aws/lab-aws ami web             # the web server image instead: boot-native then talks HTTP to it
 core/aws/lab-aws ami disk            # a raw region on a data volume, across a stop and start
+core/aws/lab-aws ami node            # one storage node of the cluster (objstore and sqlrep), then:
+core/aws/lab-aws boot-cluster        # three of them at 10.42.1.51, .52 and .53, checked from the client
 ```
 
 `boot-native` launches at 10.42.1.50 in the first subnet. With `ami web`
@@ -178,8 +180,24 @@ volume (sequential write and read, 4 KiB writes each made stable) into
 `results/native-TYPE-ID.disk`; then the instance and its volume go.
 The serial console is kept with the time each line came
 (`.console.serial.timed`), and `.timeline` says when the loader, the
-card, the address and the app came, counted from the launch (first run,
-c7g.medium: the first HTTP answer 92 s after the launch).
+card, the address and the app came, counted from the launch (c7g.medium:
+the first HTTP answer 21 s after the launch).
+
+With `ami node`, `boot-cluster` launches three instances from the one
+image, at 10.42.1.51, .52 and .53, each with a 2 GiB gp3 data volume. On
+each the core runs objstore (S3 on 9000, its cluster on 9100) and sqlrep
+(HTTP on 8080, replication on 7000), write-all, read-one, each store in its
+own raw region of the data volume (images/node-stage.sh). Each program
+takes its id from the instance's own address, its place in
+`nodes=10.42.1.51,10.42.1.52,10.42.1.53`, so nothing differs between the
+three instances but the address EC2 gives each; the first is sqlrep's
+primary. The client then runs `driver/nodecheck.py`: every objstore holds
+a lease, the primary takes writes, objects and SQL writes reach all three
+nodes, the databases are identical page for page, and timings for SQL
+writes and 64 KiB puts; then all three are terminated (they would end at
+their 20 minute deadline anyway). Results: `results/native-cluster-TYPE.check`,
+and each node's console and timeline. guest/nodes.sh runs the same check on
+three QEMU VMs.
 
 The image runs `hello` and powers off (deadline 300 s, at most 3 boots, any
 failure powers off; see [images/README.md](../images/README.md)). The
@@ -208,11 +226,12 @@ core/aws/local/moto-test.sh                          # lab-aws up, down and swee
 
 | File | What it is |
 |---|---|
-| `lab-aws` | the controller, on the laptop: preflight, up, install, stage, scenario, test, down, sweep, ami, boot-native |
+| `lab-aws` | the controller, on the laptop: preflight, up, install, stage, scenario, test, down, sweep, ami, boot-native, boot-cluster |
 | `node/install.sh` | a node's install: data volume, apps, the core bundle, the agent as a service |
 | `node/labnode.py` | the node agent: start, signal and log services, cut and heal, delay, run a command, wipe |
 | `node/labapp.py` | the order app: SQLite and objects through its own node, SigV4 in the standard library |
 | `driver/lab.py` | the stages and the scenarios |
+| `driver/nodecheck.py` | the native cluster's check (lab-aws boot-cluster; guest/nodes.sh) |
 | `local/rehearse.sh` | three network namespaces in place of three instances |
 | `local/moto-test.sh` | lab-aws against moto |
 | `reaper/reaper.py` | the reaper: a Lambda that terminates instances over an hour old, in every region |
@@ -238,13 +257,14 @@ Found and closed while building this:
 
 Still open, none blocking the first run:
 
-1. **The cluster does not run on the core natively yet.** The core takes
-   its address from DHCP (`ip=dhcp`) or the command line (`ip=A.B.C.D/N
-   gw=G`), and `ami web` serves HTTP natively, but sqlrep and objstore
-   still run on Linux on the instances, each node told its peers' private
-   addresses by the driver.
-2. **ENA has not run on an instance.** The driver is tested against a
-   model of the card; `boot-native` is its first contact. The low-latency
+1. **The native cluster has its first check only.** `ami node` and
+   `boot-cluster` run objstore and sqlrep on the core on three instances,
+   and `nodecheck.py` checks them together; the stages and scenarios of
+   `driver/lab.py` (kills, cuts, failover, the app) still drive the nodes
+   through the agent on Linux, and are next to run against native nodes.
+2. **ENA on Graviton3 only.** The card runs on c7g.medium (16 MiB
+   downloads at about 52 MiB/s, four at once about 130 MiB/s); Graviton4
+   (c8g) does not boot yet: its console UART sits in a PCI window. The low-latency
    queue (LLQ), which AWS recommends on Nitro v4 and later, is still to do.
 3. **No native x86-64 boot**: there is no UEFI loader for x86-64, so on x86
    the core runs under KVM only (nested virtualization on m7i, c7i, m8i,

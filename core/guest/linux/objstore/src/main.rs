@@ -12,7 +12,9 @@
 //! the S3 port + 1) and `cluster=SECRET` (default: the S3 secret). A
 //! change is acknowledged on 2 of 3; with `writeall`, on every node of the
 //! set, and each node answers reads alone while it holds a lease
-//! (`lease=MS`, 1000; see cluster.rs).
+//! (`lease=MS`, 1000; see cluster.rs). Or, one command line for every
+//! node, `nodes=A,B,C` in place of node= and peers=: a node's number is its
+//! own address's place in the list, the others' cluster ports its own.
 #[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use apptcp as _;
 
@@ -30,6 +32,16 @@ fn usage(a: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Whether `ip` is this machine's address: on the core, the one it gave
+/// this process (`tcp=own`); elsewhere, one a socket can be bound to.
+fn is_own(ip: std::net::IpAddr) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if let Some(a) = apptcp::own_ipv4() {
+        return ip == std::net::IpAddr::from(a);
+    }
+    std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
 fn main() {
     let mut region = "/dev/region".to_string();
     let mut size: Option<u64> = None;
@@ -45,6 +57,7 @@ fn main() {
     let mut csecret = std::env::var("OBJSTORE_CLUSTER_SECRET").ok();
     let mut writeall = false;
     let mut lease: u64 = 1000;
+    let mut nodes: Option<Vec<std::net::IpAddr>> = None;
     for a in std::env::args().skip(1) {
         if a == "writeall" {
             writeall = true;
@@ -66,8 +79,30 @@ fn main() {
             "peers" => peers = v.split(',').filter(|p| !p.is_empty()).map(String::from).collect(),
             "cluster" => csecret = Some(v.into()),
             "lease" => lease = num(),
+            "nodes" => {
+                nodes = Some(writeall::nodes::parse(v).unwrap_or_else(|e| {
+                    eprintln!("objstore: {e}");
+                    std::process::exit(2)
+                }))
+            }
             _ => usage(&a),
         }
+    }
+    if let Some(nodes) = nodes {
+        // One command line for every node: this node's number is its own
+        // address's place in the list, and the others are its peers, on
+        // the same cluster port as its own.
+        if node.is_some() || !peers.is_empty() {
+            eprintln!("objstore: nodes= gives node= and peers=: not with them");
+            std::process::exit(2)
+        }
+        let n = writeall::nodes::own_id(&nodes, is_own).unwrap_or_else(|e| {
+            eprintln!("objstore: {e}");
+            std::process::exit(2)
+        });
+        let cp = cport.unwrap_or(port + 1);
+        peers = nodes.iter().enumerate().filter(|(j, _)| *j != n).map(|(_, ip)| std::net::SocketAddr::new(*ip, cp).to_string()).collect();
+        node = Some(n as u64);
     }
     let keys = match (auth, key, secret) {
         (false, _, _) => None,

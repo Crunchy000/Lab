@@ -16,8 +16,12 @@ name: graviton image
 #   core-graviton-disk.raw.zst  the same disk with a raw region on the
 #                           instance's data volume, checked across a stop
 #                           and start of the instance, and timed
+#   core-graviton-node.raw.zst  one storage node of the lab's cluster:
+#                           objstore and sqlrep, each taking its id from the
+#                           instance's address (core/images/node-stage.sh;
+#                           lab-aws boot-cluster runs three)
 #   BOOTAA64.EFI            the loader on its own (the test program's)
-#   SHA256SUMS-graviton     the checksums of all four
+#   SHA256SUMS-graviton     the checksums of all of them
 #
 # Every run builds the image and boots it the way an instance does (edk2
 # from an NVMe disk, core/images/graviton-test.sh), and keeps it as a
@@ -45,6 +49,7 @@ on:
       - ".github/workflows/graviton-image.yml"
       - "core/uefi/**"
       - "core/images/graviton*.sh"
+      - "core/images/node-stage.sh"
       - "core/src/hw.rs"
       - "core/src/mmu.rs"
       - "core/guest/**"
@@ -53,6 +58,7 @@ on:
       - ".github/workflows/graviton-image.yml"
       - "core/uefi/**"
       - "core/images/graviton*.sh"
+      - "core/images/node-stage.sh"
       - "core/src/hw.rs"
       - "core/src/mmu.rs"
       - "core/guest/core.rs"
@@ -68,17 +74,22 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
+      # The node image's sqlrep: libSQL's C through Zig (guest/linux/zig.sh).
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/sqlrep/cache
+          key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
       - name: Install QEMU, edk2, and the disk tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-system-arm qemu-efi-aarch64 gdisk dosfstools mtools zstd
-      - name: Boot the image as an instance would (hello, a crash, a hang, the boot limit, four cores, the web server, a data disk)
+      - name: Boot the image as an instance would (hello, a crash, a hang, the boot limit, four cores, the web server, a data disk, a cluster node)
         run: images/graviton-test.sh "$RUNNER_TEMP/test"
       - name: Build the image
         run: |
@@ -90,7 +101,9 @@ jobs:
           zstd -q -19 -T0 "$RUNNER_TEMP/graviton-web/core-graviton.raw" -o core-graviton-web.raw.zst
           "$GITHUB_WORKSPACE/core/images/graviton.sh" disk "$RUNNER_TEMP/graviton-disk"
           zstd -q -19 -T0 "$RUNNER_TEMP/graviton-disk/core-graviton.raw" -o core-graviton-disk.raw.zst
-          sha256sum core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
+          "$GITHUB_WORKSPACE/core/images/graviton.sh" node "$RUNNER_TEMP/graviton-node"
+          zstd -q -19 -T0 "$RUNNER_TEMP/graviton-node/core-graviton.raw" -o core-graviton-node.raw.zst
+          sha256sum core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst core-graviton-node.raw.zst BOOTAA64.EFI > SHA256SUMS-graviton
           {
             echo "### Graviton disk image"
             echo
@@ -114,6 +127,7 @@ jobs:
             ${{ runner.temp }}/graviton/core-graviton.raw.zst
             ${{ runner.temp }}/graviton/core-graviton-web.raw.zst
             ${{ runner.temp }}/graviton/core-graviton-disk.raw.zst
+            ${{ runner.temp }}/graviton/core-graviton-node.raw.zst
             ${{ runner.temp }}/graviton/BOOTAA64.EFI
             ${{ runner.temp }}/graviton/SHA256SUMS-graviton
             ${{ runner.temp }}/graviton/test
@@ -136,7 +150,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view nightly > /dev/null 2>&1; then
-            gh release upload nightly core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
+            gh release upload nightly core-graviton.raw.zst core-graviton-web.raw.zst core-graviton-disk.raw.zst core-graviton-node.raw.zst BOOTAA64.EFI SHA256SUMS-graviton --clobber
             echo "Uploaded to https://github.com/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No nightly release yet (images-nightly.yml makes it): the image is in this run's artifacts" >> "$GITHUB_STEP_SUMMARY"

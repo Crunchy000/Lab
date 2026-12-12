@@ -23,6 +23,8 @@
 //! with themselves (`Instant`); their rates may differ by up to an eighth
 //! (`margin`).
 
+pub mod nodes;
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

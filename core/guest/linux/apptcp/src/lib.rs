@@ -13,3 +13,10 @@
 mod api;
 mod stack;
 mod sys;
+
+/// This process's own IPv4 address, as the core holds it (from DHCP, an
+/// `ip=` word, or QEMU's default); `None` where the core does not run the
+/// process's TCP (plain Linux: the call is not there).
+pub fn own_ipv4() -> Option<[u8; 4]> {
+    sys::info().map(|i| i.0)
+}

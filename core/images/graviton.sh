@@ -11,8 +11,8 @@
 #   OUT/test                  which test, and the deadline it runs under
 #
 #   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, web,
-#                                       disk, or crash and hang, which must
-#                                       end early
+#                                       disk, node, or crash and hang, which
+#                                       must end early
 #
 # web: the tokio + hyper server (linux/web) on port 8080, running its own
 # TCP over the network card (ENA on an instance), its address from DHCP;
@@ -22,6 +22,14 @@
 # disk: the boot disk, partitioned, is never written), checked from boot to
 # boot of one instance and timed (hello disk). lab-aws boot-native attaches
 # the volume, lets the instance stop, starts it again, and reads both runs.
+#
+# node: one storage node of the lab's cluster (images/node-stage.sh):
+# objstore and sqlrep, write-all, read-one, each in its own raw region of
+# the data volume, each taking its id from the instance's own address
+# among 10.42.1.51, .52 and .53. One image for all three nodes; lab-aws
+# boot-cluster launches them at those addresses and checks them from the
+# helper (aws/driver/nodecheck.py). DEADLINE defaults to 1200 s here;
+# NODE_IP=A.B.C.D/N fixes the address (for QEMU) instead of DHCP.
 #
 # What a first boot on an instance must show, on its serial console (EC2:
 # the serial console, or get-console-output afterwards), is all built in:
@@ -44,7 +52,7 @@ test="${1:-hello}"
 out="${2:-$here/out/graviton}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-deadline="${DEADLINE:-300}"
+deadline="${DEADLINE:-$([[ $test == node ]] && echo 1200 || echo 300)}"
 for t in sgdisk mkfs.vfat mcopy mmd; do
   command -v "$t" >/dev/null || { echo "graviton.sh: need $t (apt install gdisk dosfstools mtools)"; exit 1; }
 done
@@ -89,10 +97,15 @@ case "$test" in
     prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
     cmd="threads"
     ;;
-  *) echo "graviton.sh: unknown test $test (hello, threads, web, disk, crash, hang)"; exit 1 ;;
+  node) ;;
+  *) echo "graviton.sh: unknown test $test (hello, threads, web, disk, node, crash, hang)"; exit 1 ;;
 esac
-cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
-python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+if [[ $test == node ]]; then
+  DEADLINE="$deadline" "$here/node-stage.sh" "$out/stage.img" ${NODE_IP:-} > /dev/null
+else
+  cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
+  python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+fi
 (( $(stat -c %s "$out/stage.img") <= 0x2000000 )) || { echo "graviton.sh: stage.img is over the 32 MiB at 0x4600_0000"; exit 1; }
 
 (cd "$core/uefi" && CORE_ELF="$elf" STAGE_IMG="$out/stage.img" BOOT_LIMIT="${BOOT_LIMIT:-3}" \
