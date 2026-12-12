@@ -173,8 +173,17 @@ proof fn lemma_sub_range(perm: Seq<u8>, addr: u64, len: u64, n: u64)
 mod raw {
     use alloc::vec::Vec;
 
+    /// The checked address once more, without a branch (`nospec::window`):
+    /// a copy the processor starts before the check above it resolves
+    /// stays inside the app window (Spectre variant 1).
+    #[cfg(target_os = "none")]
+    fn masked(addr: u64, len: usize) -> u64 {
+        crate::nospec::window(addr, len as u64, crate::mmu::APP_START, crate::mmu::APP_END)
+    }
+
     #[cfg(target_os = "none")]
     pub fn read(addr: u64, len: usize) -> Vec<u8> {
+        let addr = masked(addr, len);
         let mut v = alloc::vec![0u8; len];
         // SAFETY: the caller proved [addr, addr+len) is app memory, which the
         // core's page tables map read/write for EL1 too.
@@ -184,11 +193,13 @@ mod raw {
 
     #[cfg(target_os = "none")]
     pub fn write(addr: u64, src: &[u8]) {
+        let addr = masked(addr, src.len());
         unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len()) };
     }
 
     #[cfg(target_os = "none")]
     pub fn zero(addr: u64, len: usize) {
+        let addr = masked(addr, len);
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
 

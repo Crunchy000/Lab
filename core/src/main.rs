@@ -32,6 +32,7 @@ pub mod volume;
 pub mod pages;
 pub mod heap;
 pub mod slots;
+pub mod nospec;
 pub mod tasks;
 pub mod threads;
 pub mod chunks;

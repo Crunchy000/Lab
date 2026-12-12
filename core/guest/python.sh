@@ -17,7 +17,8 @@ cp linux/python/test/smoke.py "$tmp/root/app/"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$tmp/root/etc/python.env"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 # The interpreter is 8 MiB: give it the whole staged-image area.
-printf '%s\0' "python /app/smoke.py env=/etc/python.env mem=128 slot=0+16" > "$tmp/cmd0"
+# PYTHON_EXTRA: more of the core's words for its command line (clock_us=100 in CI).
+printf '%s\0' "python /app/smoke.py env=/etc/python.env mem=128 slot=0+16${PYTHON_EXTRA:+ $PYTHON_EXTRA}" > "$tmp/cmd0"
 timeout 180 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \

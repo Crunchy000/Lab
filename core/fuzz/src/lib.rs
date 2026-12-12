@@ -58,6 +58,8 @@ pub mod rng;
 pub mod sha256;
 #[path = "../../src/slots.rs"]
 pub mod slots;
+#[path = "../../src/nospec.rs"]
+pub mod nospec;
 #[path = "../../src/sys.rs"]
 pub mod sys;
 #[path = "../../src/threads.rs"]

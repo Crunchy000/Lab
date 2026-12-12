@@ -60,6 +60,7 @@ only read the other side's half:
 | `src/envelope.rs` | ~240 | **Verified** tenant envelopes: the LOAD gate lets only a tenant's control task load, only into that tenant's own workloads, only into an image slot no other process uses; the LOGS gate lets only that control task read logs, only its own tenant's; fixed at boot |
 | `src/elf.rs` | ~230 | **Verified** ELF check, at boot and for LOAD: never reads outside the image, every segment inside the bytes and the app window, no write+execute segment, entry in the window |
 | `src/sys.rs` | ~150 | **Verified** syscall boundary: every app pointer and length is checked before the core touches memory |
+| `src/nospec.rs` | ~220 | Speculation hardening: `index` (a select and `CSDB` after a bounds check; **verified** spec, trusted instruction), the address clamp for user copies, and which branch-history clearing each Arm core needs (unit-tested against Linux's lists). See ASSURANCE.md, "Side channels" |
 | `src/vmem.rs` | ~680 | **Verified** memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic or wraparound for any arguments, memory handed out only from the brk heap and the mmap area |
 | `src/abi.rs` | ~380 | **Verified** decoding of the structures syscalls pass in app memory (timespec, iovec, msghdr, sockaddr_in, epoll_event, pollfd): no panic or wraparound |
 | `src/abi_x86.rs` | ~480 | **Verified** (no panic or wraparound) translation of x86-64's Linux system calls into the aarch64 calls the core knows: the numbers, the older calls (`open`, `stat`, `poll`, ...), `clone`'s argument order; x86-64's `struct stat` and packed `epoll_event`. That the numbers and layouts are Linux's is checked by unit tests, some against the kernel running them |
@@ -806,6 +807,17 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   thread only on its process's core while that core holds its tables
   (`threads.rs`, invariants `pinned` and `own_space`). With `lemma_no_cross_process`,
   a process never reaches the memory of another one on the same core.
+* **Between tenants on a core (speculation).** Each process runs under an
+  ASID of its own, so with FEAT_CSV2 what it trains in the branch
+  predictors cannot steer the next process; every entry from EL0 clears
+  the branch history first (the sequence Arm lists for the core, chosen at
+  boot and named in the `ok    speculation:` line); speculative store
+  bypass is off at EL0 and in the core (SSBS). `clock_us=<N>` on a
+  process's command line rounds every clock it can read to N µs,
+  `mrs cntvct_el0` included (the read traps to the core): the fine clock
+  cache-timing attacks need is gone, and its threads share one core, so a
+  counting thread cannot stand in for it. What stays shared is the cache:
+  see `tenant_cores=own` below and ASSURANCE.md, "Side channels".
 * **Scheduling.** Round robin on a 100 Hz timer tick, plus a switch whenever a
   process would block (`epoll_wait` with nothing ready sleeps and is retried).
   Each process has its core, fixed at boot: the core its command line
@@ -1149,6 +1161,11 @@ smallest wins, so no process can raise its tenant's cap.
   takes one of the machine's 1024 slots). Past it, `accept`, `connect` and
   `listen` fail with `EMFILE`/`ENOMEM`.
 * `tenant_udp=N`: UDP sockets across the tenant; past it, `EMFILE`.
+* `tenant_cores=own`: none of the tenant's processes is at home on a core
+  with another tenant's, or the boot stops (place them with `core=`). A
+  core runs its processes one after another, and its caches keep what one
+  tenant touched for the next to time. Without it the boot log says which
+  cores are shared (`note  core N runs processes of tenants ...`).
 * `tenant_heap=<KiB>`: split evenly among the tenant's processes, each
   getting the smaller of that part and its own share.
 * `tenant_disk=<KiB>`: split evenly the same way; each process's overlay

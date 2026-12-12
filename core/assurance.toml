@@ -108,6 +108,15 @@ evidence = "src/sys.rs: user_range, read_user, load_segment"
 files = ["src/sys.rs"]
 
 [[component]]
+id = "nospec"
+layer = "core"
+name = "Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock"
+status = "tested"
+evidence = "tests/asm_proof.py B1 (each vector table's entry from EL0, on the binary); src/nospec.rs index (Verus spec, trusted select); unit/src/tests/nospec.rs; guest/speculation.sh"
+files = ["src/nospec.rs", "guest/speculation.sh", "guest/asm/el0.S"]
+relies = ["spec"]
+
+[[component]]
 id = "vmem"
 layer = "core"
 name = "Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"
@@ -477,5 +486,5 @@ status = "trusted"
 [[component]]
 id = "spec"
 layer = "base"
-name = "Speculative side channels (out of scope)"
+name = "Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open"
 status = "trusted"

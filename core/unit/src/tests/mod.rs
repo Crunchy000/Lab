@@ -23,6 +23,7 @@ mod mmu;
 mod mmu_x86;
 mod net;
 mod netown;
+mod nospec;
 mod nvme;
 mod pages;
 mod pci;

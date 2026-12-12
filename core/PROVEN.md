@@ -659,6 +659,11 @@ tested, in rough order of how much rests on them:
 * **Cryptography.** The strength of HSS/LMS and SHA-256 is assumed, and that
   the code computes them is tested.
 * **Side channels** such as speculative execution are outside the proofs.
+  The core is hardened against them between tenants (branch history
+  cleared on every entry from EL0, an ASID per process, speculative store
+  bypass off, masked indices, a coarse clock on request), and that the
+  entry code clears the history is checked on the binary; that the
+  processor then behaves is Arm's word (ASSURANCE.md, "Side channels").
 * **The tools.** Verus, Z3, the Rust compiler and the standard library.
 
 ASSURANCE.md lists each of these in full, next to the tests that cover
