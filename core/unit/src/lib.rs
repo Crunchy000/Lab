@@ -161,6 +161,11 @@ pub mod vfs;
 #[path = "../../guest/vol.rs"]
 pub mod vol;
 
+/// What the core does while `vol.rs` waits for the disk (`core.rs`: look
+/// at a card that cannot interrupt): nothing here, where no card waits.
+#[cfg(test)]
+pub fn disk_waiting(_looked: &mut u64) {}
+
 /// The glue's console, `crate::println!` as in the guest: each line goes to
 /// `arch::said`. It is defined after every module, so none of them picks
 /// it up in place of the standard `println!`.
