@@ -321,7 +321,7 @@ async fn main() -> io::Result<()> {
         eprintln!("usage: relay PORT TENANT...");
         std::process::exit(2);
     };
-    let tenants: std::sync::Arc<Vec<String>> = std::sync::Arc::new(args.get(2..).unwrap_or(&[]).to_vec());
+    let tenants: std::sync::Arc<Vec<String>> = std::sync::Arc::new(args.get(2..).unwrap_or(&[]).iter().filter(|a| !a.contains('=')).cloned().collect());
     let l = TcpListener::bind(("0.0.0.0", port)).await?;
     println!("relay: HTTP/1.1 on port {port}, each request to the tenant its Host names, of {:?}", tenants);
     {

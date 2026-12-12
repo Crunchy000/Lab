@@ -57,14 +57,15 @@ pub struct Listener {
     pub name: String,
     /// The capability task that accepts.
     pub owner: u8,
-    /// The task that may connect (`None`: no `link=` names it).
-    pub relay: Option<u8>,
+    /// The tasks that may connect (`link=NAME`): one gateway, or the copies
+    /// of one gateway (a port group, one per core).
+    pub relays: Vec<u8>,
     pending: VecDeque<usize>,
 }
 
 impl Listener {
     pub fn new(name: String, owner: u8) -> Listener {
-        Listener { name, owner, relay: None, pending: VecDeque::new() }
+        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new() }
     }
 }
 
@@ -98,7 +99,7 @@ pub enum Connect {
 /// number. The accepting task takes it with `accept`.
 pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
-    let Some(li) = t.listeners.iter().position(|l| l.name.as_bytes() == name && l.relay == Some(caller)) else { return Connect::NotAllowed };
+    let Some(li) = t.listeners.iter().position(|l| l.name.as_bytes() == name && l.relays.contains(&caller)) else { return Connect::NotAllowed };
     let Some(owner) = t.listeners.get(li).map(|l| l.owner) else { return Connect::NotAllowed };
     if t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING) {
         return Connect::Full;
