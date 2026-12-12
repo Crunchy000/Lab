@@ -18,8 +18,9 @@ i, the node AMI, a data volume, power-off stops it):
   POST /launch?node=I          a new instance for node I (any old one terminated first); its id
   POST /terminate?node=I       terminate node I's instance, and wait until its address is free
   POST /stop?node=I            the power cut: its subnet goes dark at once (a network ACL drops
-                               everything, both ways), then it is stopped (--force, its disk
-                               kept). A forced stop can leave it running for a minute or more
+                               its traffic with the rest of the VPC, both ways), then it is
+                               stopped (--force, its disk kept). A forced stop can leave it
+                               running for a minute or more
   POST /start?node=I           start it again, with the same volumes (its subnet lit again)
   GET  /state?node=I           its state (pending, running, stopped, ...)
   GET  /console?node=I         its console output (EC2's snapshot)
@@ -190,15 +191,18 @@ def nacl(i):
 
 
 def dark(i, on):
-    """Node i's subnet drops everything, both ways (its rule 5, ahead of the
-    others): a node being stopped is gone from the moment it is asked to
-    be, as after a power cut, rather than once EC2 has stopped it. Traffic
-    within the subnet (the client's, for node 0) is not seen by the ACL."""
+    """Node i's subnet drops everything from and to the rest of the VPC, both
+    ways (its rule 5, ahead of the others): a node being stopped is gone
+    from the moment it is asked to be, as after a power cut, rather than
+    once EC2 has stopped it. Only the VPC: the client shares node 0's
+    subnet and is reached from outside it (SSH), which must go on. Traffic
+    within the subnet (the client's with node 0) is not seen by the ACL."""
     acl = nacl(i)
+    vpc = ".".join(ST["ips"][0].split(".")[:2]) + ".0.0/16"
     for eg in ("--ingress", "--egress"):
         if on:
             aws("create-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", "--protocol", "-1",
-                "--rule-action", "deny", "--cidr-block", "0.0.0.0/0", ok_fail=True)
+                "--rule-action", "deny", "--cidr-block", vpc, ok_fail=True)
         else:
             aws("delete-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", ok_fail=True)
     if on:
