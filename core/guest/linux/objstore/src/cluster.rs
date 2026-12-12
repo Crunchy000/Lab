@@ -287,6 +287,9 @@ impl Cluster {
         };
         for i in wa.set.tick(now, agree) {
             println!("objstore: node {} is out of the set: writes no longer wait for it", ids[i].map_or(-1, |x| x as i32));
+            // A peer may have refused this node a lease while it waited
+            // for the one leaving: ask again now, not at the next turn.
+            wa.next_hb = now;
         }
         // Who is out, kept on the disk: a lease is granted only once the
         // disk says the asker is back in (`serve_hb`).
@@ -297,22 +300,7 @@ impl Cluster {
                 Err(e) => println!("objstore: keeping the set on the disk: {e}"),
             }
         }
-        if now >= wa.next_hb {
-            wa.next_hb = now + HB;
-            for i in 0..self.peers.len() {
-                if wa.hb_out[i].is_some_and(|(_, t)| now.duration_since(t) < WAIT) {
-                    continue;
-                }
-                self.round += 1;
-                let mut b = Enc::default();
-                b.u8(wa.me).u64(wa.caught[i]);
-                if self.peers[i].hb.try_send(Job { path: "/_cluster/hb", body: b.0, round: self.round }).is_ok() {
-                    let l = wa.set.lease;
-                    wa.hold[i].sent(self.round, now, l);
-                    wa.hb_out[i] = Some((self.round, now));
-                }
-            }
-        }
+        self.send_hbs();
         // Joining a peer's set again: everything it holds, then say so.
         for i in 0..self.peers.len() {
             let Some(wa) = self.wa.as_ref() else { return };
@@ -327,6 +315,32 @@ impl Cluster {
                     }
                     Err(e) => eprintln!("objstore: rejoining {}: {e}", self.peers[i].addr),
                 }
+            }
+        }
+    }
+
+    /// Write-all: ask each peer for a lease, every `HB`. Called each turn
+    /// of the server's loop and while it waits on a peer: a wait as long as
+    /// a lease (a busy peer, a large put) must not let this node's leases
+    /// run out, which turns every request here away with 503 at once.
+    fn send_hbs(&mut self) {
+        let Some(wa) = self.wa.as_mut() else { return };
+        let now = Instant::now();
+        if now < wa.next_hb {
+            return;
+        }
+        wa.next_hb = now + HB;
+        for i in 0..self.peers.len() {
+            if wa.hb_out[i].is_some_and(|(_, t)| now.duration_since(t) < WAIT) {
+                continue;
+            }
+            self.round += 1;
+            let mut b = Enc::default();
+            b.u8(wa.me).u64(wa.caught[i]);
+            if self.peers[i].hb.try_send(Job { path: "/_cluster/hb", body: b.0, round: self.round }).is_ok() {
+                let l = wa.set.lease;
+                wa.hold[i].sent(self.round, now, l);
+                wa.hb_out[i] = Some((self.round, now));
             }
         }
     }
@@ -428,7 +442,14 @@ impl Cluster {
     fn wait(&mut self, store: &mut Store, round: u64, deadline: Instant) -> Option<(usize, Result<Vec<u8>, String>)> {
         loop {
             let left = deadline.checked_duration_since(Instant::now())?;
-            match self.ev.recv_timeout(left).ok()? {
+            // Leases go on being asked for meanwhile (`send_hbs`).
+            self.send_hbs();
+            let e = match self.ev.recv_timeout(left.min(HB / 5)) {
+                Ok(e) => e,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return None,
+            };
+            match e {
                 Ev::Reply { round: r, peer, r: res } if r == round => return Some((peer, res)),
                 Ev::Reply { round: r, peer, r: res } => self.on_reply(r, peer, res),
                 Ev::Peer { what, body, from, tx } => {

@@ -273,7 +273,10 @@ try:
     for l in [(0, 2), (1, 2), (2, 0), (2, 1)]:
         LINK[l].cut()
     admin(0, "remove?node=2")
-    wait("node 2 out", lambda: set_of(0).get("2") == "out" and set_of(1).get("2") == "out")
+    # Node 2 may have been cut off before it told the others how it sees
+    # them (just restarted, above): they then grant no lease until it is
+    # out, and node 0 holds one again at its next lease request.
+    wait("node 2 out, node 0 with a lease", lambda: set_of(0).get("2") == "out" and set_of(1).get("2") == "out" and lease(0))
     cs[0].put_object(Bucket="wall", Key="k", Body=b"new")
     e = None
     end = time.time() + 5

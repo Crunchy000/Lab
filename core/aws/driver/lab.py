@@ -900,6 +900,10 @@ def with_stack(fn):
     def run(c):
         c.fresh()
         c.start_storage()
+        # Every node in both layers' sets first: a node just booted may
+        # still be catching up, and writes do not wait for it until it is in.
+        for i in range(c.n):
+            wait_rejoined(c, i, 120)
         wl = Workload(c, workers=int(os.environ.get("LAB_WORKERS", "6"))).start()
         time.sleep(3)
         try:
@@ -916,7 +920,18 @@ def refused_fast(wl, since, nodes, what):
     def seen():
         errs = [e for e in wl.errors_since(since) if e[1] in nodes]
         return len(errs) >= 3
-    wait(what, seen, 20)
+    try:
+        wait(what, seen, 20)
+    except Fail as e:
+        # What the orders did meanwhile: answered (a write that should
+        # have waited), refused, or still waiting.
+        with wl.lock:
+            acked = [a for a in wl.acked if a[2] >= since and a[1] in nodes]
+            errs = [x for x in wl.errors if x[2] >= since and x[1] in nodes]
+        per = {n: sum(1 for a in acked if a[1] == n) for n in nodes}
+        slow = sorted(round(a[3], 2) for a in acked)[-5:]
+        raise Fail(f"{e}; since then {len(acked)} orders answered (per node {per}, slowest {slow} s), "
+                   f"{len(errs)} refused: {[(round(x[2] - since, 1),) + x[1:2] + x[3:] for x in errs[:3]]}") from None
 
 
 def reads_while_down(c, wl, live, dead):
