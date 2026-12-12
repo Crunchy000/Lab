@@ -848,7 +848,8 @@ cmd_boot_cluster() {
   # One image for the three: each node's programs take its id from its
   # address (images/node-stage.sh). A 2 GiB data volume each (regions of
   # 1024 and 256 MiB); the boot disk, partitioned, is never written. Each
-  # powers itself off at its deadline (20 min) whatever happens, and ends.
+  # powers itself off at its deadline (45 min from each boot) whatever happens,
+  # and ends (the hourly reaper is the backstop).
   wait_native_ips
   t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   for i in 0 1 2; do
@@ -857,7 +858,7 @@ cmd_boot_cluster() {
            --block-device-mappings 'DeviceName=/dev/sdf,Ebs={VolumeSize=2,VolumeType=gp3,DeleteOnTermination=true}' \
            --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-node$i-$t")" --query 'Instances[0].InstanceId')"
     ids+=("$id")
-    say "started node $i: $t at $ip, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id (2 GiB gp3 data volume; ends itself after 20 min)"
+    say "started node $i: $t at $ip, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id (2 GiB gp3 data volume; ends itself 45 min after each boot)"
   done
   for i in 0 1 2; do
     logs+=("$S/results/native-cluster-node$i-${ids[$i]}.console")
