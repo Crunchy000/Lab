@@ -60,6 +60,8 @@ const WAIT: Duration = Duration::from_secs(10);
 const BACKOFF: Duration = Duration::from_secs(2);
 /// How often each bucket is compared with each peer.
 const CATCH_UP: Duration = Duration::from_secs(20);
+/// A peer's connection to this node, quiet this long, is closed.
+const PEER_IDLE: Duration = Duration::from_secs(30);
 /// Write-all: how often each peer is asked for a lease.
 const HB: Duration = Duration::from_millis(250);
 /// Write-all: a peer that has not answered a lease request in this long is
@@ -956,6 +958,10 @@ fn worker(i: usize, me: u8, addr: String, secret: String, rx: Receiver<Job>, ev:
 /// handed to the server's thread (which owns the store).
 fn serve_peer(s: TcpStream, ev: Sender<Ev>, secret: String, wake: i32) {
     s.set_nodelay(true).ok();
+    // A peer gone without a word (a power cut) leaves this connection open
+    // and this thread waiting on it: one quiet this long is let go. A peer
+    // asks for a lease every 250 ms; an idle one connects again.
+    s.set_read_timeout(Some(PEER_IDLE)).ok();
     let Ok(w) = s.try_clone() else { return };
     let mut w = w;
     let mut r = BufReader::new(s);
