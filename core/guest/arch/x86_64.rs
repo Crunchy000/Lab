@@ -947,6 +947,12 @@ pub fn putc(b: u8) {
     }
 }
 
+/// The console is not buffered here (`aarch64.rs`): nothing waits.
+pub fn con_buffer(_on: bool) {}
+pub fn con_drain() -> bool {
+    false
+}
+
 /// Wait until the UART has sent everything (line status, bit 6).
 pub fn flush() {
     unsafe {

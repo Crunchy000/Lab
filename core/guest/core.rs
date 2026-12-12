@@ -860,6 +860,7 @@ fn poll_tick() -> bool {
             }
         }
     }
+    arch::con_drain();
     if LOCKSTATS.load(Ordering::Relaxed) {
         POLL_TICKS.fetch_add(1, Ordering::Relaxed);
     }
@@ -881,6 +882,7 @@ pub fn disk_waiting(looked: &mut u64) {
         return;
     }
     *looked = now;
+    arch::con_drain();
     if netstack::poll_card_if_free().unwrap_or(false) {
         PROGRESS.fetch_add(1, Ordering::SeqCst);
         send_wake(wake_mask(c));
@@ -2724,6 +2726,8 @@ fn cap_of(t: u8) -> (u64, u64) {
 
 /// Never: the scheduler's state is set before any core runs `run`.
 fn halt() -> ! {
+    // What this core said last is not left in the console's ring.
+    arch::flush();
     loop {
         arch::wait_for_interrupt();
     }
@@ -4335,6 +4339,11 @@ extern "C" fn guest_main() -> ! {
         println!("ok    net: netpoll=on: the card's interrupt is not used");
     }
     NET_IRQ.0.store(core.net_irq.unwrap_or(usize::MAX), Ordering::Relaxed);
+    // From here on a line the UART cannot take at once waits in a ring
+    // instead of holding the core (`arch::con_buffer`): emptied as cores
+    // look for work (`sleep`, `poll_tick`, `disk_waiting`).
+    arch::con_buffer(true);
+    println!("ok    console: buffered; a core no longer waits for the UART while it has room in a 64 KiB ring");
     if polls_card(core.net_home) {
         println!("ok    net: the card has no interrupt: core {} looks at it every {} us while a thread runs, and every {} us when idle", core.net_home, POLL_US, NAP_US);
     }
@@ -4547,8 +4556,11 @@ fn sleep(c: usize) {
     let net = NET_PRESENT.load(Ordering::Relaxed);
     let home = c == NET_HOME.load(Ordering::Relaxed);
     let irq = NET_IRQ.load(Ordering::Relaxed).filter(|_| net);
-    let watch = home && WATCHER.load(Ordering::SeqCst) == NO_WATCHER && irq.is_some();
-    let long = watch || !home || !net;
+    // Console bytes the UART had no room for: sent now, as far as it
+    // takes them; if some still wait, a short nap, to send more soon.
+    let console = arch::con_drain();
+    let watch = home && WATCHER.load(Ordering::SeqCst) == NO_WATCHER && irq.is_some() && !console;
+    let long = (watch || !home || !net) && !console;
     // The progress count and chores this sleep is decided on: looked at
     // again once this core counts as napping (below).
     let seen = PROGRESS.load(Ordering::SeqCst);
