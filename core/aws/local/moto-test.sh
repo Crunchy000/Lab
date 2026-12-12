@@ -39,7 +39,7 @@ for id in $(aws ec2 describe-instances "${f[@]}" --query 'Reservations[].Instanc
     || fail "$id: no self-termination in its user data"
 done
 [[ $(count describe-vpcs "${f[@]}" --query 'Vpcs[].VpcId') == 1 ]] || fail "no VPC of the run's own"
-[[ $(count describe-subnets "${f[@]}" --query 'Subnets[].SubnetId') == 3 ]] || fail "not 3 subnets"
+[[ $(count describe-subnets "${f[@]}" --query 'Subnets[].SubnetId') == 4 ]] || fail "not 4 subnets (one per node, one for the client)"
 sg="$(aws ec2 describe-security-groups "${f[@]}" --query 'SecurityGroups[0].IpPermissions' --output json)"
 grep -q '203.0.113.9/32' <<< "$sg" || fail "SSH is not limited to this machine's address: $sg"
 [[ -s $tmp/home/current/key && $(stat -c %a "$tmp/home/current/key") == 600 ]] || fail "no private key, or readable by others"

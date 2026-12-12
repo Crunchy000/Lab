@@ -17,8 +17,8 @@ i, the node AMI, a data volume, power-off stops it):
 
   POST /launch?node=I          a new instance for node I (any old one terminated first); its id
   POST /terminate?node=I       terminate node I's instance, and wait until its address is free
-  POST /stop?node=I            the power cut: a network ACL drops its traffic with the other
-                               two nodes at once, both ways, then it is stopped (--force, its
+  POST /stop?node=I            the power cut: a network ACL drops its traffic with the rest of
+                               the VPC at once, both ways, then it is stopped (--force, its
                                disk kept). A forced stop can leave it running for minutes
   POST /start?node=I           start it again, with the same volumes (reachable again)
   GET  /state?node=I           its state (pending, running, stopped, ...)
@@ -26,7 +26,7 @@ i, the node AMI, a data volume, power-off stops it):
   GET  /serial?node=I&lines=N  the last N lines of its live serial console (streamed to
                                STATE's serial_dir from each time it runs, when STATE names a key)
   POST /cut?node=I             a network ACL on node I's subnet drops its traffic with the other
-                               two nodes, both ways (the client, in subnet 0, still reaches it)
+                               two nodes, both ways (the client, in a subnet of its own, still reaches it)
   POST /heal?node=I            undo the cut
   POST /end                    terminate every node instance this server started
 
@@ -190,26 +190,25 @@ def nacl(i):
 
 
 def dark(i, on):
-    """Node i is cut off from the other two nodes at once, both ways (its
-    subnet's rules 5 and 6, ahead of the others): a node being stopped is
-    gone for the cluster from the moment it is asked to be, as after a power
-    cut, rather than once EC2 has stopped it. Only the nodes' addresses: the
-    client shares node 0's subnet and must go on reaching nodes 1 and 2
-    (and SSH from outside must reach it). The client itself may reach the
-    node until EC2 has stopped it."""
+    """Node i's subnet drops its traffic with the rest of the VPC at once,
+    both ways (its rule 5, ahead of the others): a node being stopped is
+    gone from the moment it is asked to be, as after a power cut, rather
+    than once EC2 has stopped it. The client has a subnet of its own
+    (lab-aws up), so it loses only this node, and SSH from outside is not
+    touched."""
     acl = nacl(i)
-    for k, j in enumerate(j for j in range(3) if j != i):
-        for eg in ("--ingress", "--egress"):
-            if on:
-                aws("create-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", str(5 + k), "--protocol", "-1",
-                    "--rule-action", "deny", "--cidr-block", f"{ST['ips'][j]}/32", ok_fail=True)
-            else:
-                aws("delete-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", str(5 + k), ok_fail=True)
+    vpc = ".".join(ST["ips"][0].split(".")[:2]) + ".0.0/16"
+    for eg in ("--ingress", "--egress"):
+        if on:
+            aws("create-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", "--protocol", "-1",
+                "--rule-action", "deny", "--cidr-block", vpc, ok_fail=True)
+        else:
+            aws("delete-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", ok_fail=True)
     if on:
         DARK.add(i)
     else:
         DARK.discard(i)
-    say(f"node {i}: {'cut off from the other nodes (power cut)' if on else 'reachable again'}")
+    say(f"node {i}: {'cut off (power cut)' if on else 'reachable again'}")
 
 
 def cut(i, on):
