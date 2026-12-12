@@ -68,3 +68,14 @@ edit("libc-top-half/musl/arch/wasm32/atomic_arch.h",
 edit("dlmalloc/src/malloc.c",
      lambda s: s.replace("#if __wasilibc_unmodified_upstream // Try to initialize the allocator.",
                          "#if 1 // native: no initial heap (patch.py)", 1))
+
+# The arch headers are wasm32's (ILP32), but `long`, pointers and size_t
+# are 64 bits here (alltypes.h's `_Addr long`): give the limits and the
+# POSIX environment names their LP64 values, as musl's 64-bit arches do.
+# (Found by quickjs-ng, which reads `INTPTR_MAX < INT64_MAX` as a 32-bit
+# target and picks NaN-boxing.)
+edit("libc-top-half/musl/arch/wasm32/bits/stdint.h",
+     lambda s: re.sub(r"(#define (?:INTPTR|PTRDIFF)_(?:MIN|MAX)\s+)INT32_", r"\1INT64_",
+                      re.sub(r"(#define (?:UINTPTR|SIZE)_MAX\s+)UINT32_MAX", r"\1UINT64_MAX", s)))
+edit("libc-top-half/musl/arch/wasm32/bits/posix.h",
+     lambda s: s.replace("_POSIX_V6_ILP32_OFFBIG (1)", "_POSIX_V6_LP64_OFF64 (1)").replace("_POSIX_V7_ILP32_OFFBIG (1)", "_POSIX_V7_LP64_OFF64 (1)"))
