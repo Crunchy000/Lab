@@ -279,11 +279,11 @@ fn uart_put(b: u8) {
 // core that waited for each one held everything else back meanwhile. On a
 // one-vCPU node the core printing lockstats' five lines (about 600 bytes)
 // left the network card unread for 200 ms, longer than its ring holds
-// under load. Once the core is up (`con_buffer`), a byte the UART has no
-// room for waits in this ring, and the ring is emptied, as far as the
-// UART takes bytes without waiting, at each byte written and whenever the
-// core looks for work (`con_drain`). Only a full ring waits for the UART,
-// as every byte did before; `flush` and `exit` send it all.
+// under load. Once the core is up (`con_buffer`), every byte goes into
+// this ring, which is emptied, a few bytes at a time and as far as the
+// UART takes them without waiting, whenever a core looks for work or at
+// the card (`con_drain`). Only a full ring waits for the UART, as every
+// byte did before; `flush` and `exit` send it all.
 
 const CON_RING: usize = 1 << 16;
 struct ConRing(core::cell::UnsafeCell<[u8; CON_RING]>);
@@ -329,13 +329,20 @@ fn con_unlock(taken: bool) {
     }
 }
 
-/// Send what the ring holds while the UART takes it without waiting (with
-/// the lock); whether bytes remain.
+/// The most bytes one `con_drain` sends: each costs two UART register
+/// accesses (traps, on an instance), and the caller is a core on its way
+/// to look at the network card. Drained every millisecond or so, this is
+/// still faster than 115200 baud.
+const DRAIN_MAX: usize = 32;
+
+/// Send what the ring holds while the UART takes it without waiting, at
+/// most `DRAIN_MAX` bytes (with the lock); whether bytes remain.
 fn drain_locked() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     let head = CON_HEAD.load(Relaxed);
     let mut tail = CON_TAIL.load(Relaxed);
-    while tail != head && uart_room() {
+    let stop = tail.wrapping_add(DRAIN_MAX);
+    while tail != head && tail != stop && uart_room() {
         // Safety: under the lock; the index is reduced into the ring.
         let b = unsafe { (*RING.0.get())[tail % CON_RING] };
         uart_put(b);
@@ -383,24 +390,22 @@ pub fn putc(b: u8) {
         putc_wait(b);
         return;
     }
+    // Into the ring only, not touching the UART: on an instance each of its
+    // register accesses is a trap to the hypervisor, tens of microseconds,
+    // and looking at its status after every byte made lockstats' 600 bytes
+    // hold the core for 31 ms. The ring is sent from `con_drain`.
     let taken = con_lock();
     let head = CON_HEAD.load(Relaxed);
-    let mut tail = CON_TAIL.load(Relaxed);
-    if head == tail && uart_room() {
-        uart_put(b); // nothing waits: straight out, as before
-    } else {
-        if head.wrapping_sub(tail) >= CON_RING {
-            // Full: the oldest byte goes out first, waiting for the UART.
-            // Safety: as in `drain_locked`.
-            putc_wait(unsafe { (*RING.0.get())[tail % CON_RING] });
-            tail = tail.wrapping_add(1);
-            CON_TAIL.store(tail, Relaxed);
-        }
-        // Safety: under the lock (or on the way out); reduced into the ring.
-        unsafe { (*RING.0.get())[head % CON_RING] = b };
-        CON_HEAD.store(head.wrapping_add(1), Relaxed);
-        drain_locked();
+    let tail = CON_TAIL.load(Relaxed);
+    if head.wrapping_sub(tail) >= CON_RING {
+        // Full: the oldest byte goes out first, waiting for the UART.
+        // Safety: as in `drain_locked`.
+        putc_wait(unsafe { (*RING.0.get())[tail % CON_RING] });
+        CON_TAIL.store(tail.wrapping_add(1), Relaxed);
     }
+    // Safety: under the lock (or on the way out); reduced into the ring.
+    unsafe { (*RING.0.get())[head % CON_RING] = b };
+    CON_HEAD.store(head.wrapping_add(1), Relaxed);
     con_unlock(taken);
 }
 
