@@ -17,8 +17,10 @@ i, the node AMI, a data volume, power-off stops it):
 
   POST /launch?node=I          a new instance for node I (any old one terminated first); its id
   POST /terminate?node=I       terminate node I's instance, and wait until its address is free
-  POST /stop?node=I            stop it at once (--force: the power cut, its disk kept)
-  POST /start?node=I           start it again, with the same volumes
+  POST /stop?node=I            the power cut: its subnet goes dark at once (a network ACL drops
+                               everything, both ways), then it is stopped (--force, its disk
+                               kept). A forced stop can leave it running for a minute or more
+  POST /start?node=I           start it again, with the same volumes (its subnet lit again)
   GET  /state?node=I           its state (pending, running, stopped, ...)
   GET  /console?node=I         its console output (EC2's snapshot)
   GET  /serial?node=I&lines=N  the last N lines of its live serial console (streamed to
@@ -38,6 +40,7 @@ REGION, RUN = ST["region"], ST["run"]
 LOCK = threading.Lock()
 NODES = {}          # node -> instance id
 NACL = {}           # node -> its subnet's own network ACL
+DARK = set()        # nodes whose subnet drops everything (a power cut under way)
 ACCOUNT = ST.get("account", "?")
 SERIAL = {}         # node -> (its serial console stream, the file it goes to)
 
@@ -142,6 +145,8 @@ def terminate(i):
 
 def launch(i):
     terminate(i)
+    if i in DARK:
+        dark(i, False)
     tags = [t.replace("{name}", f"{RUN}-native-node{i}") for t in ST["tags"]]
     # An instance just terminated can keep its interface, and so the fixed
     # address, a little longer: try again for up to 5 min.
@@ -184,6 +189,25 @@ def nacl(i):
     return acl
 
 
+def dark(i, on):
+    """Node i's subnet drops everything, both ways (its rule 5, ahead of the
+    others): a node being stopped is gone from the moment it is asked to
+    be, as after a power cut, rather than once EC2 has stopped it. Traffic
+    within the subnet (the client's, for node 0) is not seen by the ACL."""
+    acl = nacl(i)
+    for eg in ("--ingress", "--egress"):
+        if on:
+            aws("create-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", "--protocol", "-1",
+                "--rule-action", "deny", "--cidr-block", "0.0.0.0/0", ok_fail=True)
+        else:
+            aws("delete-network-acl-entry", "--network-acl-id", acl, eg, "--rule-number", "5", ok_fail=True)
+    if on:
+        DARK.add(i)
+    else:
+        DARK.discard(i)
+    say(f"node {i}: its subnet {'dark' if on else 'lit again'}")
+
+
 def cut(i, on):
     acl = nacl(i)
     for k, j in enumerate(j for j in range(3) if j != i):
@@ -214,11 +238,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     terminate(i)
                     out = {}
                 elif u.path == "/stop":
+                    dark(i, True)
                     aws("stop-instances", "--force", "--instance-ids", NODES[i])
                     serial_end(i)
                     say(f"node {i}: stopped at once (power cut), {arn(i)}")
                     out = {}
                 elif u.path == "/start":
+                    if i in DARK:
+                        dark(i, False)
                     aws("start-instances", "--instance-ids", NODES[i])
                     say(f"node {i}: started again, {arn(i)}")
                     serial(i)
