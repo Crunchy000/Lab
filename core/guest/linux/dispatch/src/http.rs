@@ -12,6 +12,8 @@ pub struct State {
     pub started: u64,
     /// `/quit` was asked: take no more connections, exit once all are done.
     pub quit: bool,
+    /// The tenant it answers for (its first argument), if any.
+    pub tenant: String,
 }
 
 pub enum Next {
@@ -39,7 +41,9 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
         return fail(431, "Request Header Fields Too Large", "request head over 16 KiB\n");
     }
     let mut len = 0usize;
-    let mut close = req.version == Some(0);
+    // A tenant's handler behind the gateway gets one request per
+    // connection: it closes after answering.
+    let mut close = req.version == Some(0) || !st.tenant.is_empty();
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("content-length") {
             match core::str::from_utf8(h.value).ok().and_then(|v| v.trim().parse::<usize>().ok()) {
@@ -52,7 +56,7 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
             let v = h.value;
             if v.eq_ignore_ascii_case(b"close") {
                 close = true;
-            } else if v.eq_ignore_ascii_case(b"keep-alive") {
+            } else if v.eq_ignore_ascii_case(b"keep-alive") && st.tenant.is_empty() {
                 close = false;
             }
         }
@@ -65,18 +69,30 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
     let path = req.path.unwrap_or("");
     st.served += 1;
     let (code, reason, kind, out): (u16, &str, &str, Vec<u8>) = match (method, path) {
-        ("GET", "/") => (200, "OK", "text/plain", b"hello from the dispatcher: Rust on wasi-libc, WASI preview 1 calls only (abi=cap)\n".to_vec()),
+        ("GET", "/") if st.tenant.is_empty() => (200, "OK", "text/plain", b"hello from the dispatcher: Rust on wasi-libc, WASI preview 1 calls only (abi=cap)\n".to_vec()),
+        ("GET", "/") => (200, "OK", "text/plain", format!("hello from tenant {}: Rust on wasi-libc, WASI preview 1 calls only (abi=cap)\n", st.tenant).into_bytes()),
         ("GET", "/health") => (200, "OK", "text/plain", b"ok\n".to_vec()),
         ("POST", "/echo") => (200, "OK", "application/octet-stream", body.to_vec()),
         ("GET", "/info") => (200, "OK", "application/json", info(st).into_bytes()),
         ("GET", "/big") => (200, "OK", "text/plain", (0..4096u32).flat_map(|i| [b'a' + (i % 26) as u8; 16]).collect()),
         ("GET", "/crash") => panic!("asked to crash by /crash"),
+        // A hostile handler, for the gateway's tests: framing of its own
+        // and a forged second response in its body (the gateway drops the
+        // first and chunks the second as body), or a status line the
+        // gateway does not pass on.
+        ("GET", "/inject") => {
+            let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\nConnection: keep-alive\r\nX-Kept: yes\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged";
+            return Next::Answer { used: head + len, reply: raw.to_vec(), close: true };
+        }
+        ("GET", "/badstatus") => {
+            return Next::Answer { used: head + len, reply: b"HTTP/1.0 200 OK\r\n\r\nold".to_vec(), close: true };
+        }
         ("GET", "/quit") => {
             st.quit = true;
             close = true;
             (200, "OK", "text/plain", b"quitting\n".to_vec())
         }
-        (_, "/" | "/health" | "/echo" | "/info" | "/big" | "/crash" | "/quit") => (405, "Method Not Allowed", "text/plain", b"method not allowed\n".to_vec()),
+        (_, "/" | "/health" | "/echo" | "/info" | "/big" | "/crash" | "/quit" | "/inject" | "/badstatus") => (405, "Method Not Allowed", "text/plain", b"method not allowed\n".to_vec()),
         _ => (404, "Not Found", "text/plain", format!("no route for {path}\n").into_bytes()),
     };
     Next::Answer { used: head + len, reply: reply(code, reason, kind, &out, close), close }

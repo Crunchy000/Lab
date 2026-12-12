@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The TCP relay in front of a sandboxed task: accepts TCP (its own, tcp=own,
-# ../apptcp) and, for each connection, opens one to a capability task's
-# listener (`link=NAME`, the core's call 0x1010), then moves bytes both
-# ways until either side ends. It reads nothing it moves: HTTP is parsed in
-# the sandbox (../dispatch). See ../../../CAPABI.md.
+# The shared HTTP gateway in front of sandboxed tasks: accepts TCP (its own,
+# tcp=own, ../apptcp) from the load balancer; reads each request's head with
+# the verified strict parser (../../../src/h1.rs, compiled here unchanged),
+# sends exactly that request to the tenant its Host names (`link=NAME`, the
+# core's call 0x1010), and frames the handler's response itself
+# (../../../src/gateway.rs). See ../../../CAPABI.md.
 
 [workspace]
 
@@ -19,4 +20,6 @@ opt-level = 2
 [dependencies]
 apptcp = { path = "../apptcp" }
 libc = "0.2"
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros", "time"] }
+# Must match ../../Cargo.toml and ../../../tools/get-verus.sh.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

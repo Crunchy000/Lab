@@ -1,8 +1,9 @@
 //! The core's modules, compiled for the host exactly as the guest compiles
 //! them (plain rustc, ghost code erased), for the fuzz targets in
 //! `fuzz_targets/`, plus a byte reader for structured inputs. Every module
-//! the deployed core links (`guest/core.rs`) is here, and `edge.rs` (the
-//! edge proxy's routing, at EL0).
+//! the deployed core links (`guest/core.rs`) is here, `edge.rs` (the edge
+//! proxy's routing, at EL0), and `h1.rs` and `gateway.rs` (the shared HTTP
+//! gateway's heads, at EL0).
 
 #![allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 
@@ -24,6 +25,10 @@ pub mod clones;
 pub mod edge;
 #[path = "../../src/elf.rs"]
 pub mod elf;
+#[path = "../../src/gateway.rs"]
+pub mod gateway;
+#[path = "../../src/h1.rs"]
+pub mod h1;
 /// The reference HSS/LMS verifier and a signer (lms and bundle targets).
 pub mod rfc8554;
 #[path = "../../src/fdt.rs"]

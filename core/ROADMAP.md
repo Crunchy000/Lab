@@ -59,9 +59,10 @@ rough order. Tick an item when it lands.
   - [x] The `abi=cap` gate (verified, `src/capgate.rs`) and WASI preview 1's base calls with memory, threads and futexes (`guest/cap.rs`; `guest/cap.sh`, `guest/x86.sh cap`)
   - [ ] Preopened directories and files
   - [x] wasi-libc ported native: every WASI import a `svc #2` call (`guest/linux/wasilibc`, `guest/wasilibc.sh`)
-  - [x] Listeners and links (`listen=`, `link=`, `guest/links.rs`); a TCP relay and an HTTP dispatcher in Rust on wasi-libc (`guest/dispatch.sh`)
+  - [x] Listeners and links (`listen=`, `link=`, `guest/links.rs`); an HTTP dispatcher in Rust on wasi-libc (`guest/dispatch.sh`)
   - [ ] CPython and QuickJS on native wasi-libc, with posix threads
-  - [ ] Per-request isolation: a verified framer in the relay, a fresh link and clone per request, responses framed by the framer
+  - [x] A strict shared gateway: verified RFC 9112 request heads (`src/h1.rs`), each request to its tenant's handler, every response framed by the gateway (`src/gateway.rs`, `fuzz/fuzz_targets/h1.rs`, `guest/dispatch.sh`)
+  - [ ] A fresh clone of the tenant's handler for each request (with the snapshot work)
   - [ ] Python and JavaScript handlers, wasi:http-style
   - [ ] Websockets through the gateway
   - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels

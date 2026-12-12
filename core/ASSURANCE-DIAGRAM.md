@@ -14,13 +14,18 @@ flowchart TB
       direction LR
       apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
       apptcp["Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port"]:::contained
-      dispatch["HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay"]:::contained
+      dispatch["HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap)"]:::contained
       control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
       tls["TLS (rustls)"]:::contained
       edge["Edge proxy: forwarding, pools, health checks"]:::contained
     end
+    subgraph el0_tested["Tested under QEMU"]
+      direction LR
+      gateway["Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway"]:::tested
+    end
     subgraph el0_proven["Proven (Verus)"]
       direction LR
+      h1gate["Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines"]:::proven
       edgeroute["Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision"]:::proven
     end
   end
@@ -120,7 +125,9 @@ flowchart TB
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port | contained | guest/web.sh, apptcp.sh, containers.sh, lambda.sh, pool.sh | App frame gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; ICMP, IP fragments, ARP, TCP routing |
-| HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay | contained | guest/dispatch.sh, guest/wasilibc.sh | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
+| HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap) | contained | guest/dispatch.sh, guest/wasilibc.sh | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
+| Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway | tested | guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs | Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines; Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
+| Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines | proven | src/h1.rs: parse_head, good, response_head, resp_field; src/gateway.rs: status, head_end, client_dest, may_hold |  |
 | Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |

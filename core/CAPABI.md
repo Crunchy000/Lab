@@ -77,11 +77,57 @@ A capability task has no sockets. It is given connections:
   works only in its own task. A task that ends or restarts gives back every
   end it holds. A link is freed once neither end holds it.
 
-`guest/linux/relay` is that Linux task for TCP: it accepts on its own TCP
-(`tcp=own`) and, for each connection, opens a link and moves bytes both ways
-without reading them. `guest/linux/dispatch` is the capability task behind
-it: an HTTP/1.1 server in Rust, no std, over wasi-libc (below). `guest/dispatch.sh`
-drives the two from the host.
+`guest/linux/relay` is that Linux task for TCP: the shared HTTP gateway
+(below). `guest/linux/dispatch` is the capability task behind it: an
+HTTP/1.1 server in Rust, no std, over wasi-libc (below), one per tenant.
+`guest/dispatch.sh` drives them from the host.
+
+## The shared gateway
+
+A load balancer's connection is long-lived and carries many tenants'
+requests one after another, so one gateway sees them all. It is kept small
+and strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
+
+* **TLS stays at the balancer** (an ALB, or Hetzner's), which sends plain
+  HTTP/1.1. The gateway takes only the plain RFC 9112 a balancer sends, and
+  on anything else answers with a status and closes the connection: a head
+  over 16 KiB (431), a bare CR or LF, a folded line, a control byte or
+  obs-text, a request line other than `METHOD /target HTTP/1.1`, a header
+  name other than letters, digits and `-`, no Host or two, two
+  Content-Lengths or one that is not 1 to 12 digits (400), more than 64 MiB
+  (413), any Transfer-Encoding (501), Expect (417) or Upgrade (400).
+* **Where each request ends and whose it is.** `h1::parse_head` is proved
+  to find the end of the head at its first blank line and the body's length
+  from the one Content-Length, and the tenant from the one Host (its first
+  label). The gateway sends exactly those bytes, and nothing after them, to
+  that tenant's handler over a link; anything the balancer sends after them
+  is held for the next head.
+* **The gateway frames every response.** It reads the handler's status line
+  (`gateway::status`: `HTTP/1.1`, 200 to 599) and passes on only its clean
+  header lines that say nothing of framing (`h1::resp_field` drops
+  Content-Length, Transfer-Encoding, Connection, Keep-Alive, Upgrade and
+  Trailer). It adds its own `Transfer-Encoding: chunked` and sends the body
+  in its own chunks until the handler closes the link. So whatever bytes a
+  handler writes, including a forged second response, reach its own client
+  as its own body, never as the answer to the next request.
+* **Once a response has begun, nothing from the client reaches that
+  handler** (`gateway::client_dest`), and the bytes held for a head never
+  exceed 16 KiB (`gateway::may_hold`).
+* **Keep-alive with the balancer.** The connection stays open after each
+  response unless the request said `Connection: close`; it is closed after
+  75 s idle, above an ALB's 60 s, so the balancer closes first.
+
+The proofs say, for every byte string: no panic, no read outside the input,
+no overflow, and the properties above. `fuzz/fuzz_targets/h1.rs` checks the
+same functions against a reference written line by line from RFC 9112, and
+`guest/dispatch.sh` sends the refusals, pipelined requests split at
+Content-Length, and a handler's forged response through the running
+gateway.
+
+Each request's handler is, for now, one long-lived task per tenant (a crash
+restarts it, and the other tenants go on). Once copy-on-write clones land,
+each request gets a fresh clone of the tenant's frozen template, so a
+request can affect no other request even of its own tenant.
 
 ## wasi-libc, native
 
@@ -142,31 +188,13 @@ Each step is one pull request, merged once CI is green:
      makes into these. That keeps today's native builds whole, but puts a
      Linux-shaped emulator inside every task. It is untrusted code either
      way: the core's surface is the same.
-4. **HTTP dispatch, isolated per request.** Done so far: listeners and links,
-   the relay, and the dispatcher on wasi-libc (one task per listener). Next,
-   because a load balancer's connection is long-lived and carries many
-   tenants' requests:
-   * the relay becomes a **framer**. It finds only where each request
-     begins and ends, and reads its tenant from Host. It is strict: it
-     refuses Content-Length together with Transfer-Encoding, a duplicate or
-     malformed Content-Length, bare LF, folded headers and an oversized head,
-     so a request cannot be smuggled into the next. It keeps nothing between
-     requests. It is written for Verus, proved free of panics, and fuzzed;
-   * each request goes over a **fresh link into a fresh clone** of the
-     tenant's handler task (copy-on-write from a frozen template, the
-     snapshot work). All other parsing, of the head, the body and the
-     handler in Python or JavaScript, happens there. A bug then affects only
-     the request that triggered it;
-   * **the response is framed by the framer.** The handler's response ends
-     when it closes its link. The framer writes its own Content-Length or
-     chunking, and never passes the handler's bytes through as framing, so
-     a hostile handler cannot add a second response for the next tenant's
-     request.
+4. **HTTP dispatch.** Done: listeners and links, the dispatcher on
+   wasi-libc, and the strict shared gateway with its proofs (above). Next:
+   a fresh clone of the tenant's handler for each request (with the
+   snapshot work), and CPython and QuickJS as handlers.
 
-   What follows was the plan before that, and still holds for the handler
-   side. wasi:http-style dispatch: the core
-   never parses HTTP. A trusted gateway task (hyper and rustls on its own
-   TCP, as `edge` runs today) terminates TLS and HTTP. It hands each request
+   For the handler side, wasi:http-style dispatch is still the aim: the
+   core never parses HTTP. The gateway hands each request
    to the handler task as descriptors over a channel: the request (method,
    path, headers), its body as a stream, and a response for the handler to
    fill in. A channel is a pair of descriptors between two tasks that

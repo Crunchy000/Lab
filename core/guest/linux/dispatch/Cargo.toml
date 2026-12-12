@@ -11,6 +11,11 @@ publish = false
 
 [workspace]
 
+[[bin]]
+name = "dispatch"
+path = "src/main.rs"
+test = false
+
 [profile.release]
 panic = "abort"
 opt-level = 2
