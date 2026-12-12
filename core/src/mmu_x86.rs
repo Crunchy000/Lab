@@ -182,7 +182,7 @@ pub open spec fn meet(r: Rights, e: u64) -> Rights { Rights { w: r.w && writable
 /// only pages that are *not* user pages.
 pub open spec fn access(r: Rights, e: u64, pa: u64) -> Access {
     let r = meet(r, e);
-    Access { pa, el0_read: r.u, el0_write: r.u && r.w, el0_exec: r.u && r.x, el1_exec: r.x && !r.u, device: uncached(e) }
+    Access { pa, el0_read: r.u, el0_write: r.u && r.w, el0_exec: r.u && r.x, el1_exec: r.x && !r.u, el1_write: r.w, device: uncached(e) }
 }
 
 /// The last level: `t` is the address a page-directory entry points at. It

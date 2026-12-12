@@ -206,6 +206,17 @@ impl Pool {
         Some(Pool { first, units, owner, free, ram: Ram { z: Ghost(Seq::new(n as nat, |f: int| false)), first: Ghost(first as nat) } })
     }
 
+    /// The pool's first machine unit.
+    pub fn first_unit(&self) -> (r: u64)
+        requires
+            self.wf(),
+        ensures
+            r == self.first_spec(),
+            r < TOTAL_UNITS,
+    {
+        self.first
+    }
+
     /// Frames in the pool.
     pub fn frames(&self) -> (r: u64)
         requires

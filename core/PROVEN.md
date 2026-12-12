@@ -189,6 +189,18 @@ all zeros. The step that shows a clone's page is filled (copied from the
 template, or zeroed) before it can be read comes with the page tables that
 map pool frames.
 
+**Clones of a frozen template** (`src/clones.rs`, the clone half of
+`src/mmu.rs`; built, not yet used by the core). A clone's window is its
+template's. Proven for all 2^32 addresses: each page lands either on the
+template's page, which neither the clone nor the core can write through
+the clone's tables, or on the clone's own frame for that page. A write to a
+template page faults; `cow` then takes a free frame from the pool, has it
+filled with the template's page, and only then maps it. The frames a
+clone's map uses are exactly the frames it owns in the pool, each used by
+one page, and when its run ends `discard` gives every one back and resets
+the map to the template's. With the pool's one owner per frame, no clone
+can reach another clone's pages, and no clone can change the template.
+
 **Rests on.** The wipe itself is trusted to zero the chunk it is told to:
 it works out where the owner sees that chunk and calls one `memset`. Tests
 plant a marker and check it is gone after a restart, on one core and on
