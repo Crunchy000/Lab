@@ -100,6 +100,9 @@ enum St {
     /// A commit is pending (index into `pending`).
     Waiting,
     Writing,
+    /// Answered before its body was read (a refusal): the rest of the body
+    /// is read and dropped, then the connection closed (`Conn::drain`).
+    Drain,
 }
 
 enum Dest {
@@ -117,7 +120,18 @@ struct Conn {
     close: bool,
     dead: bool,
     last: Instant,
+    /// Bytes of a refused request's body still to be read and dropped once
+    /// the answer is out. A client sends the whole body before it reads
+    /// the answer (Python's http.client, most SDKs without 100-continue):
+    /// a connection closed with that body unread kept its receive window at
+    /// 0, and the client waited, still sending, until its own timeout,
+    /// never seeing the 503 (AWS, nodecheck's load: 20 s hangs).
+    drain: u64,
 }
+
+/// The most of a refused body that is read and dropped; past it the
+/// connection is closed with the body unread.
+const DRAIN_MAX: u64 = 64 << 20;
 
 const MAX_CONNS: usize = 256;
 const MAX_HEAD: usize = 64 << 10;
@@ -176,6 +190,20 @@ fn parse_head(b: &[u8]) -> Result<Req, ()> {
 }
 
 impl Conn {
+    /// The request is answered before its body is all read: close after
+    /// the answer, reading and dropping the rest of a body of known length
+    /// first (`drain`).
+    fn refuse_body(&mut self, framing: &Framing) {
+        self.close = true;
+        if let Framing::Len(n) = framing {
+            let here = (*n).min(self.inb.len() as u64);
+            if *n <= DRAIN_MAX {
+                self.inb.drain(..here as usize);
+                self.drain = *n - here;
+            }
+        }
+    }
+
     fn respond(&mut self, r: Resp, s3: &S3) {
         let mut h = format!("HTTP/1.1 {} {}\r\n", r.status, reason(r.status));
         let len = match &r.body {
@@ -253,7 +281,7 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
                 }
                 s.set_nonblocking(true).ok();
                 s.set_nodelay(true).ok();
-                conns.push(Conn { s, inb: Vec::new(), out: Vec::new(), sent: 0, pieces: VecDeque::new(), st: St::Head, close: false, dead: false, last: Instant::now() });
+                conns.push(Conn { s, inb: Vec::new(), out: Vec::new(), sent: 0, pieces: VecDeque::new(), st: St::Head, close: false, dead: false, last: Instant::now(), drain: 0 });
             }
         }
         // ------------------------------------------------------ read --
@@ -380,7 +408,10 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
                 c.out.clear();
                 c.sent = 0;
                 if c.pieces.is_empty() && matches!(c.st, St::Writing) {
-                    if c.close {
+                    if c.close && c.drain > 0 {
+                        c.st = St::Drain;
+                        process(c, usize::MAX, &mut s3, &mut pending);
+                    } else if c.close {
                         c.dead = true;
                     } else {
                         c.st = St::Head;
@@ -400,7 +431,7 @@ pub fn serve(mut s3: S3, port: u16) -> ! {
         let mut removed = false;
         while i < conns.len() {
             let c = &conns[i];
-            let stale = matches!(c.st, St::Head) && c.last.elapsed() > idle;
+            let stale = matches!(c.st, St::Head) && c.last.elapsed() > idle || matches!(c.st, St::Drain) && c.last.elapsed() > Duration::from_secs(30);
             if (c.dead || stale) && !matches!(c.st, St::Waiting) {
                 let c = conns.swap_remove(i);
                 if let St::Body { into: Dest::Stream(sink), .. } = c.st {
@@ -452,9 +483,10 @@ fn process(c: &mut Conn, i: usize, s3: &mut S3, pending: &mut Vec<(usize, Done)>
                 let has_body = !matches!(framing, Framing::Len(0));
                 match s3.begin(&req) {
                     Begin::Respond(r) => {
-                        // A body it does not want is not read: close after.
+                        // A body it does not want is read and dropped
+                        // after the answer, then the connection closed.
                         if has_body {
-                            c.close = true;
+                            c.refuse_body(&framing);
                         }
                         c.respond(r, s3);
                         return;
@@ -524,7 +556,7 @@ fn process(c: &mut Conn, i: usize, s3: &mut S3, pending: &mut Vec<(usize, Done)>
                         let max = *max;
                         buf.extend_from_slice(&data);
                         if buf.len() > max {
-                            c.close = true;
+                            c.refuse_body(&framing);
                             c.respond(crate::s3::err(400, "MaxMessageLengthExceeded", "request body too large"), s3);
                             return;
                         }
@@ -535,7 +567,7 @@ fn process(c: &mut Conn, i: usize, s3: &mut S3, pending: &mut Vec<(usize, Done)>
                                 if let Dest::Stream(s) = into {
                                     s.abort(s3);
                                 }
-                                c.close = true;
+                                c.refuse_body(&framing);
                                 c.respond(r, s3);
                                 return;
                             }
@@ -552,6 +584,16 @@ fn process(c: &mut Conn, i: usize, s3: &mut S3, pending: &mut Vec<(usize, Done)>
                 };
                 c.st = St::Waiting;
                 pending.push((i, d));
+                return;
+            }
+            St::Drain => {
+                let k = (c.drain.min(c.inb.len() as u64)) as usize;
+                c.inb.drain(..k);
+                c.drain -= k as u64;
+                if c.drain == 0 {
+                    c.dead = true;
+                }
+                c.st = St::Drain;
                 return;
             }
             other => {
