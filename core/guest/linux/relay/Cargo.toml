@@ -1,0 +1,22 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The TCP relay in front of a sandboxed task: accepts TCP (its own, tcp=own,
+# ../apptcp) and, for each connection, opens one to a capability task's
+# listener (`link=NAME`, the core's call 0x1010), then moves bytes both
+# ways until either side ends. It reads nothing it moves: HTTP is parsed in
+# the sandbox (../dispatch). See ../../../CAPABI.md.
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[dependencies]
+apptcp = { path = "../apptcp" }
+libc = "0.2"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros"] }

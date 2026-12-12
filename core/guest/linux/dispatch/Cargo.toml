@@ -1,0 +1,22 @@
+[package]
+name = "dispatch"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The HTTP dispatcher: a sandboxed task (`abi=cap`, ../../../CAPABI.md)
+# that serves HTTP/1.1 on the connections a TCP relay hands it through its
+# listener (`listen=NAME`). Rust without std, over wasi-libc built native
+# (../wasilibc): every system call it can make is a WASI preview 1 call.
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+httparse = { version = "1", default-features = false }

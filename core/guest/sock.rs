@@ -87,6 +87,11 @@ enum Kind {
     /// `/dev/region`: a file of fixed size whose reads and writes go to the
     /// disk (`vol.rs`), with no filesystem between.
     Region { pos: u64, read: bool, write: bool },
+    /// The connecting end of a link to a capability task's listener
+    /// (`links.rs`; the call `0x1010`, by a task with `link=NAME`): bytes
+    /// both ways, like a connected stream socket. `seen` is the link's change
+    /// count last reported by an edge-triggered epoll (`u64::MAX`: none yet).
+    Link { id: usize, seen: u64 },
     /// An app that runs its own TCP and UDP (`tcp=own`) waits on this:
     /// readable while a message (a frame for one of its ports) waits for it in the
     /// core (`netstack::own_pending`). Its library puts it in its epoll sets
@@ -257,8 +262,25 @@ impl Fds {
         }
     }
 
-    pub fn shutdown(&mut self, fd: i64) -> i64 {
-        if self.has(fd) { -ENOTCONN } else { -EBADF }
+    pub fn shutdown(&mut self, fd: i64, how: u64) -> i64 {
+        if !self.has(fd) {
+            return -EBADF;
+        }
+        // A link: SHUT_WR (or RDWR) ends this side's writing; the other
+        // end reads what is left, then the end.
+        let link = self.slot_of(fd).and_then(|i| self.table.get(i)).and_then(|f| match f.kind {
+            Kind::Link { id, .. } => Some(id),
+            _ => None,
+        });
+        match link {
+            Some(id) if how == 1 || how == 2 => {
+                crate::links::shut(self.owner, id, crate::links::CONNECTOR, false);
+                0
+            }
+            Some(_) if how == 0 => 0,
+            Some(_) => -EINVAL,
+            None => -ENOTCONN,
+        }
     }
 
     /// getsockopt(SO_ERROR) is "no error"; the rest is accepted and ignored.
@@ -280,6 +302,7 @@ impl Fds {
     /// read/recv on one buffer. `nb` forces non-blocking (MSG_DONTWAIT, or a
     /// later vector element).
     pub fn read(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
+        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -324,6 +347,16 @@ impl Fds {
                         return 0; // the other end is closed: end of stream
                     }
                 }
+                Kind::Link { id, .. } => match crate::links::read(owner, *id, crate::links::CONNECTOR, len as usize) {
+                    crate::links::Read::Data(v) => {
+                        // Checked writable above, before anything was consumed.
+                        let _ = sys::write_user(crate::cur_pm(), buf, v.len() as u64, &v);
+                        return v.len() as i64;
+                    }
+                    crate::links::Read::End => return 0,
+                    crate::links::Read::Bad => return -EBADF,
+                    crate::links::Read::Wait => {}
+                },
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
             }
             if nonblock {
@@ -334,6 +367,7 @@ impl Fds {
     }
 
     pub fn write(&mut self, net: &mut Option<NetStack>, fd: i64, buf: u64, len: u64, nb: bool) -> i64 {
+        let owner = self.owner;
         if !self.has(fd) {
             return -EBADF;
         }
@@ -375,6 +409,18 @@ impl Fds {
                         q.extend(v);
                         *seen = false;
                         return n as i64;
+                    }
+                }
+                Kind::Link { id, .. } => {
+                    let id = *id;
+                    match crate::links::room(owner, id, crate::links::CONNECTOR) {
+                        None => return -EPIPE,
+                        Some(0) => {}
+                        Some(room) => {
+                            let n = (len as usize).min(room);
+                            let Some(v) = sys::read_user(crate::cur_pm(), buf, n as u64) else { return -EFAULT };
+                            return crate::links::write(owner, id, crate::links::CONNECTOR, &v).map_or(-EPIPE, |k| k as i64);
+                        }
                     }
                 }
                 Kind::Epoll { .. } | Kind::Alias { .. } | Kind::File { .. } | Kind::Dir { .. } | Kind::Own | Kind::Region { .. } => return -EINVAL,
@@ -475,6 +521,9 @@ impl Fds {
         }
         let Some(i) = self.slot_of(fd) else { return -EBADF };
         let Some(f) = self.table.remove(i) else { return -EBADF };
+        if let Kind::Link { id, .. } = f.kind {
+            crate::links::shut(self.owner, id, crate::links::CONNECTOR, true);
+        }
         if let Kind::Pair { peer: Some(p), .. } = f.kind {
             if let Some(Fd { kind: Kind::Pair { peer, seen, .. }, .. }) = self.table.get_mut(p) {
                 *peer = None; // its reads now end, its writes fail
@@ -531,6 +580,29 @@ impl Fds {
         self.alloc(Kind::Own, true)
     }
 
+    /// `0x1010 (name, len)`: open a link to the capability task listening
+    /// on `name` (`links.rs`), if this task's `link=` names it: a
+    /// non-blocking descriptor that reads and writes like a connected
+    /// stream socket. EACCES if it may not, EAGAIN while the listener's
+    /// queue is full.
+    pub fn link_connect(&mut self, name: u64, len: u64) -> i64 {
+        if len == 0 || len > 64 {
+            return -EINVAL;
+        }
+        let Some(n) = sys::read_user(crate::cur_pm(), name, len) else { return -EFAULT };
+        match crate::links::connect(self.owner, &n) {
+            crate::links::Connect::Made(id) => {
+                let fd = self.alloc(Kind::Link { id, seen: u64::MAX }, true);
+                if fd < 0 {
+                    crate::links::shut(self.owner, id, crate::links::CONNECTOR, true);
+                }
+                fd
+            }
+            crate::links::Connect::NotAllowed => -EACCES,
+            crate::links::Connect::Full => -EAGAIN,
+        }
+    }
+
     pub fn epoll_create(&mut self) -> i64 {
         self.alloc(Kind::Epoll { interest: Vec::new() }, false)
     }
@@ -550,6 +622,7 @@ impl Fds {
         match self.get(fd).map(|f| &mut f.kind) {
             Some(Kind::EventFd { seen, .. }) => *seen = false,
             Some(Kind::Pair { seen, .. }) => *seen = false,
+            Some(Kind::Link { seen, .. }) => *seen = u64::MAX,
             _ => {}
         }
         let Some(Fd { kind: Kind::Epoll { interest }, .. }) = self.get(epfd) else { return -EINVAL };
@@ -614,6 +687,26 @@ impl Fds {
                 }
                 if !closed {
                     m |= EPOLLOUT;
+                }
+            }
+            Kind::Link { id, seen } => {
+                // Edge-triggered: only after the link changed since the
+                // last report (the other end wrote, read or closed).
+                if let Some((r, w, hup, gen)) = crate::links::ready(owner, *id, crate::links::CONNECTOR) {
+                    if !et || gen != *seen {
+                        if r {
+                            m |= EPOLLIN;
+                        }
+                        if hup {
+                            m |= EPOLLRDHUP | EPOLLHUP;
+                        }
+                        if w {
+                            m |= EPOLLOUT;
+                        }
+                        *seen = gen;
+                    }
+                } else {
+                    m |= EPOLLHUP;
                 }
             }
             _ => {}

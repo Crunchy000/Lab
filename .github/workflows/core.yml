@@ -421,6 +421,32 @@ jobs:
       - name: The capability ABI (abi=cap) - every WASI preview 1 call and its errors at EL0; any other system call stops the task unread
         run: guest/cap.sh
 
+  dispatch:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # HTTP into a sandbox: wasi-libc built as a native C library whose only
+    # system calls are WASI preview 1 calls (svc #2), a C program on it under
+    # abi=cap (wasilibc.sh), and the Rust HTTP dispatcher on it, fed by a
+    # TCP relay through a listener (dispatch.sh): keep-alive, pipelining,
+    # large bodies, the errors, a crash and its restart.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/wasilibc/cache/*.tar.xz
+          key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
+      - name: A C program on wasi-libc built native runs under abi=cap
+        run: guest/wasilibc.sh
+      - name: HTTP from the host, through the relay, answered by the dispatcher in a capability-only sandbox
+        run: guest/dispatch.sh
+
   net:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}

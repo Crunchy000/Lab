@@ -54,6 +54,48 @@ pub const FD_PRESTAT_GET: u64 = 14;
 /// `fd_prestat_dir_name(fd, path: *u8, len)`.
 pub const FD_PRESTAT_DIR_NAME: u64 = 15;
 
+/// `sock_accept(fd, flags, *newfd: u32)`: the next connection waiting on a
+/// preopened listener (`listen=NAME`). `flags`: `FDFLAGS_NONBLOCK` for the
+/// new descriptor. Waits, unless the listener is non-blocking (`AGAIN`).
+pub const SOCK_ACCEPT: u64 = 16;
+/// `sock_recv(fd, ri_data: *iovec, ri_data_len, ri_flags, *ro_datalen: size, *ro_flags: u16)`.
+pub const SOCK_RECV: u64 = 17;
+/// `sock_send(fd, si_data: *ciovec, si_data_len, si_flags, *so_datalen: size)`.
+pub const SOCK_SEND: u64 = 18;
+/// `sock_shutdown(fd, how)`: `SDFLAGS_WR` ends what this side sends.
+pub const SOCK_SHUTDOWN: u64 = 19;
+/// `fd_fdstat_set_flags(fd, flags)`: only `FDFLAGS_NONBLOCK`, on sockets.
+pub const FD_FDSTAT_SET_FLAGS: u64 = 20;
+
+// The rest of preview 1, numbered so that a C library can name every call
+// now; the core answers each `NOSYS` until it has it. A call with more than
+// six arguments (`path_open`, `path_link`, `path_filestat_set_times`) takes
+// a pointer to them, eight bytes each, as its one argument.
+pub const FD_ADVISE: u64 = 21;
+pub const FD_ALLOCATE: u64 = 22;
+pub const FD_DATASYNC: u64 = 23;
+pub const FD_FDSTAT_SET_RIGHTS: u64 = 24;
+pub const FD_FILESTAT_GET: u64 = 25;
+pub const FD_FILESTAT_SET_SIZE: u64 = 26;
+pub const FD_FILESTAT_SET_TIMES: u64 = 27;
+pub const FD_PREAD: u64 = 28;
+pub const FD_PWRITE: u64 = 29;
+pub const FD_READDIR: u64 = 30;
+pub const FD_RENUMBER: u64 = 31;
+pub const FD_SEEK: u64 = 32;
+pub const FD_SYNC: u64 = 33;
+pub const FD_TELL: u64 = 34;
+pub const PATH_CREATE_DIRECTORY: u64 = 35;
+pub const PATH_FILESTAT_GET: u64 = 36;
+pub const PATH_FILESTAT_SET_TIMES: u64 = 37;
+pub const PATH_LINK: u64 = 38;
+pub const PATH_OPEN: u64 = 39;
+pub const PATH_READLINK: u64 = 40;
+pub const PATH_REMOVE_DIRECTORY: u64 = 41;
+pub const PATH_RENAME: u64 = 42;
+pub const PATH_SYMLINK: u64 = 43;
+pub const PATH_UNLINK_FILE: u64 = 44;
+
 // ------------------------------- calls: the machine's, not WebAssembly's --
 
 /// The first number of the calls Wasm has as instructions instead.
@@ -81,6 +123,11 @@ pub const THREAD_EXIT: u64 = 68;
 pub const FUTEX_WAIT: u64 = 69;
 /// `futex_wake(addr, n, *woken: u32)`. (Wasm's `memory.atomic.notify`.)
 pub const FUTEX_WAKE: u64 = 70;
+/// `thread_set_tls(tp)`: this thread's thread pointer becomes `tp` (the
+/// main thread's, which a libc sets up from the program's TLS segment; a
+/// spawned thread gets its own from `thread_spawn`). On x86-64 user code
+/// cannot set the FS base itself. (Wasm's `__tls_base` global.)
+pub const THREAD_SET_TLS: u64 = 71;
 
 // ---------------------------------------------------------------- errno --
 // WASI's numbers (wasi_snapshot_preview1 `errno`).
@@ -105,6 +152,9 @@ pub const ENOTSUP: u64 = 58;
 pub const EPERM: u64 = 63;
 pub const ETIMEDOUT: u64 = 73;
 pub const ENOTCAPABLE: u64 = 76;
+pub const EMFILE: u64 = 33;
+pub const ENOTSOCK: u64 = 57;
+pub const EPIPE: u64 = 64;
 
 // ------------------------------------------------------------------ fds --
 
@@ -121,11 +171,20 @@ pub const FILETYPE_UNKNOWN: u8 = 0;
 pub const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 pub const FILETYPE_DIRECTORY: u8 = 3;
 pub const FILETYPE_REGULAR_FILE: u8 = 4;
+pub const FILETYPE_SOCKET_STREAM: u8 = 6;
+
+/// `fdflags`.
+pub const FDFLAGS_NONBLOCK: u16 = 1 << 2;
+/// `sdflags`.
+pub const SDFLAGS_RD: u64 = 1;
+pub const SDFLAGS_WR: u64 = 2;
 
 /// `rights` bits.
 pub const RIGHT_FD_READ: u64 = 1 << 1;
 pub const RIGHT_FD_WRITE: u64 = 1 << 6;
 pub const RIGHT_POLL_FD_READWRITE: u64 = 1 << 27;
+pub const RIGHT_SOCK_SHUTDOWN: u64 = 1 << 28;
+pub const RIGHT_SOCK_ACCEPT: u64 = 1 << 29;
 
 /// `fdstat`: filetype u8 @0, flags u16 @2, rights_base u64 @8,
 /// rights_inheriting u64 @16.
@@ -147,8 +206,9 @@ pub const EVENTTYPE_FD_WRITE: u8 = 2;
 pub const SUBSCRIPTION_CLOCK_ABSTIME: u16 = 1;
 /// `eventrwflags`: the other end is closed.
 pub const EVENT_FD_READWRITE_HANGUP: u16 = 1;
-/// The most subscriptions one poll looks at.
-pub const MAX_POLL: u64 = 64;
+/// The most subscriptions one poll looks at (a read and a write for each
+/// of 128 descriptors; 12 KiB the core reads).
+pub const MAX_POLL: u64 = 256;
 
 /// No deadline (`futex_wait`).
 pub const NEVER: u64 = u64::MAX;
