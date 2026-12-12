@@ -143,10 +143,21 @@ def terminate(i):
 def launch(i):
     terminate(i)
     tags = [t.replace("{name}", f"{RUN}-native-node{i}") for t in ST["tags"]]
-    d = aws("run-instances", "--image-id", ST["ami"], "--instance-type", ST["type"], "--subnet-id", ST["subnets"][i],
-            "--security-group-ids", ST["sg"], "--private-ip-address", ST["ips"][i],
-            "--block-device-mappings", f"DeviceName=/dev/sdf,Ebs={{VolumeSize={ST.get('data_gib', 2)},VolumeType=gp3,DeleteOnTermination=true}}",
-            "--instance-initiated-shutdown-behavior", "stop", "--tag-specifications", *tags)
+    # An instance just terminated can keep its interface, and so the fixed
+    # address, a little longer: try again for up to 5 min.
+    end = time.time() + 300
+    while True:
+        try:
+            d = aws("run-instances", "--image-id", ST["ami"], "--instance-type", ST["type"], "--subnet-id", ST["subnets"][i],
+                    "--security-group-ids", ST["sg"], "--private-ip-address", ST["ips"][i],
+                    "--block-device-mappings", f"DeviceName=/dev/sdf,Ebs={{VolumeSize={ST.get('data_gib', 2)},VolumeType=gp3,DeleteOnTermination=true}}",
+                    "--instance-initiated-shutdown-behavior", "stop", "--tag-specifications", *tags)
+            break
+        except RuntimeError as e:
+            if "InvalidIPAddress.InUse" not in str(e) or time.time() > end:
+                raise
+            say(f"node {i}: {ST['ips'][i]} is still held by an earlier instance; trying again in 10 s")
+            time.sleep(10)
     NODES[i] = d["Instances"][0]["InstanceId"]
     say(f"started node {i}: {ST['type']} at {ST['ips'][i]}, {arn(i)}")
     serial(i)
