@@ -177,6 +177,10 @@ impl Sock {
         if self.wat == self.wbuf.len() {
             self.wbuf.clear();
             self.wat = 0;
+            // A large message sent (a snapshot): give its memory back.
+            if self.wbuf.capacity() > 1 << 20 {
+                self.wbuf = Vec::new();
+            }
         } else if self.wat > 1 << 20 {
             self.wbuf.drain(..self.wat);
             self.wat = 0;
@@ -737,16 +741,24 @@ impl Node {
             Out::Tcp(bytes) => {
                 let Some(si) = self.peers[peer].sock else { return };
                 if let Some(s) = self.socks[si].as_mut() {
-                    s.wbuf.extend_from_slice(&bytes);
-                    s.flush();
                     // A replica that takes nothing (a machine gone without
                     // a word: its connection never fails) must not have
                     // every batch kept for it here until memory runs out:
-                    // past this, the connection is dropped, and the replica
-                    // catches up from the ring or a snapshot once back.
-                    if s.pending() > MAX_UNSENT && !s.dead {
+                    // once this much is still unsent when more comes, the
+                    // connection is dropped, and the replica catches up
+                    // from the ring or a snapshot once back. (Counted
+                    // before this message: a snapshot larger than the
+                    // limit still goes.)
+                    let behind = s.pending();
+                    if s.wbuf.is_empty() {
+                        s.wbuf = bytes; // no copy (a snapshot is large)
+                    } else {
+                        s.wbuf.extend_from_slice(&bytes);
+                    }
+                    s.flush();
+                    if behind > MAX_UNSENT && !s.dead {
                         s.dead = true;
-                        eprintln!("sqlrep {}: {} has taken none of the last {} MiB sent: dropping the connection", self.cfg.id, self.peers[peer].id, s.pending() >> 20);
+                        eprintln!("sqlrep {}: {} has taken none of the last {} MiB sent: dropping the connection", self.cfg.id, self.peers[peer].id, behind >> 20);
                     }
                 }
             }

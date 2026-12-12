@@ -35,12 +35,14 @@ outs() { local p o=""; for n in ${nodes//,/ }; do for p in "$@"; do o+="${o:+,}$
 # region=: MiB of the data volume (the second NVMe disk on an instance;
 # the boot disk, partitioned, is never written).
 obj_cmd="net=9000,9100 objstore port=9000 cport=9100 nodes=$nodes extent=16 key=objkey secret=objsecret0123456789 cluster=lab-cluster-secret writeall lease=1000 tcp=own out=$(outs 9100) region=1024 mem=256 restarts=0 deadline=$deadline${ip:+ ip=$ip}${flags:+ $flags}"
-# mem=128 ring=16: sqlrep keeps recent batches for replicas that fall
+# mem=256 ring=16: sqlrep keeps recent batches for replicas that fall
 # behind (its ring, 64 MiB unless told), on top of SQLite and its peers'
-# buffers; with mem=64 and the default ring, the primary ran out of memory
-# under the cluster check's load on AWS.
+# buffers, and a replica rejoining takes the whole database as a snapshot
+# (a copy or two of it at once while it is sent). On AWS, mem=64 ran out
+# under the cluster check's load, and mem=128 sending a 12 MiB snapshot
+# after 99k commits (rolling-restart).
 # slot=4+8: sqlrep is 5 MiB, past one 4 MiB slot: it takes 8 MiB from 4 MiB on.
-sql_cmd="net=8080,7000 sqlrep nodes=$nodes primary=0 dir=/tmp/db region=/dev/region rep=7000 http=8080 hb=100 writeall lease=1000 core tcp=own out=$(outs 7000 8080) region=256 mem=128 ring=16 slot=4+8 restarts=0"
+sql_cmd="net=8080,7000 sqlrep nodes=$nodes primary=0 dir=/tmp/db region=/dev/region rep=7000 http=8080 hb=100 writeall lease=1000 core tcp=own out=$(outs 7000 8080) region=256 mem=256 ring=16 slot=4+8 restarts=0"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C "$g/rootfs" -cf "$tmp/base.tar" .
