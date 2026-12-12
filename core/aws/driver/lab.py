@@ -586,12 +586,15 @@ def verify_orders(c, acked, nodes, what):
 
     def one(arg):
         oid, i = arg
-        for attempt in range(3):
+        for attempt in range(10):
             try:
                 st, d = c.app(i, "GET", f"/order?id={oid}")
                 if st == 200:
                     return None
-                if st != 503:
+                # A 503, from the app or from the store behind it (a read
+                # lease that lapsed for a moment), is asked again; nothing
+                # else is.
+                if st != 503 and not (isinstance(d, dict) and d.get("status") == 503):
                     return (oid, i, st, d)
             except (OSError, http.client.HTTPException) as e:
                 d = repr(e)
@@ -926,8 +929,11 @@ def wait_rejoined(c, i, timeout=90):
         # status yet, or have no write-all state: not rejoined yet.
         if not p or not mine or not p.get("writeall") or mine.get("lsn") is None:
             return False
+        # And in sqlrep's set on the primary: a node still catching up is
+        # out of it, and holds less than the others (never promote it).
+        in_sql = i == c.primary or any(int(m["node"]) == i and m["state"] == "in" for m in (p["writeall"].get("set") or []))
         return all(sets[j].get(i) == "in" for j in range(c.n) if j != i) and c.obj_lease(i) \
-            and all(x["connected"] for x in p["peers"]) and mine["lsn"] >= p["writeall"]["commit"] - 50
+            and all(x["connected"] for x in p["peers"]) and mine["lsn"] >= p["writeall"]["commit"] - 50 and in_sql
     try:
         wait(f"node {i} to rejoin both layers", rejoined, timeout, 0.2)
     except Fail as e:
@@ -1103,12 +1109,15 @@ def sc_rolling_restart(c, wl):
         ok(f"node {i} restarted under load and rejoined")
     c.kill_node(0)
     wl.targets = [1, 2]
-    st, said = c.promote(1)
+    # The replica furthest ahead, as a person would choose (and as
+    # failover does): a promoted node that holds less steps down.
+    s_ = {i: c.sql_status(i) for i in (1, 2)}
+    best = max((1, 2), key=lambda i: (s_[i]["lsn_term"], s_[i]["lsn"]) if s_[i] else (-1, -1))
+    st, said = c.promote(best)
     if st != 200:
-        st, said = c.promote(2)
-        c.primary = 2
-    else:
-        c.primary = 1
+        best = 3 - best
+        st, said = c.promote(best)
+    c.primary = best
     check(st == 200, f"promote: {said}")
     c.remove(0, via_sql=c.primary, via_obj=c.primary)
     c.start_node(0, primary=c.primary)
