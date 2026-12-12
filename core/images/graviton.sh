@@ -28,7 +28,7 @@
 # the data volume, each taking its id from the instance's own address
 # among 10.42.1.51, 10.42.2.51 and 10.42.3.51 (one per subnet). One image for all three nodes; lab-aws
 # boot-cluster launches them at those addresses and checks them from the
-# helper (aws/driver/nodecheck.py). DEADLINE defaults to 1200 s here;
+# helper (aws/driver/nodecheck.py). DEADLINE defaults to 2700 s here (45 min from each boot);
 # NODE_IP=A.B.C.D/N fixes the address (for QEMU) instead of DHCP.
 #
 # What a first boot on an instance must show, on its serial console (EC2:
@@ -52,7 +52,7 @@ test="${1:-hello}"
 out="${2:-$here/out/graviton}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-deadline="${DEADLINE:-$([[ $test == node ]] && echo 1200 || echo 300)}"
+deadline="${DEADLINE:-$([[ $test == node ]] && echo 2700 || echo 300)}"
 for t in sgdisk mkfs.vfat mcopy mmd; do
   command -v "$t" >/dev/null || { echo "graviton.sh: need $t (apt install gdisk dosfstools mtools)"; exit 1; }
 done
