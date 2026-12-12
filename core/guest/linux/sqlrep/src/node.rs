@@ -119,8 +119,12 @@ pub struct Peer {
     safe_lsn: u64,
 }
 
-/// The most a replica's connection may hold unsent before it is dropped.
+/// A replica's connection holding more than this unsent, with nothing
+/// taken by the replica for `STALLED`, is dropped; one holding more than
+/// `MAX_HELD` is dropped whatever it takes.
 const MAX_UNSENT: usize = 8 << 20;
+const STALLED: Duration = Duration::from_secs(5);
+const MAX_HELD: usize = 64 << 20;
 
 pub struct Sock {
     pub s: TcpStream,
@@ -131,13 +135,16 @@ pub struct Sock {
     pub dead: bool,
     /// Index into `peers` for an outgoing connection; None for incoming.
     pub peer: Option<usize>,
+    /// When the other end last took something (or there was nothing to
+    /// take).
+    pub took: Instant,
 }
 
 impl Sock {
     pub fn new(s: TcpStream, peer: Option<usize>) -> Sock {
         let _ = s.set_nonblocking(true);
         let _ = s.set_nodelay(true);
-        Sock { s, rbuf: Vec::new(), rat: 0, wbuf: Vec::new(), wat: 0, dead: false, peer }
+        Sock { s, rbuf: Vec::new(), rat: 0, wbuf: Vec::new(), wat: 0, dead: false, peer, took: Instant::now() }
     }
     /// Read what is there; false once the other end has closed.
     pub fn fill(&mut self) -> bool {
@@ -165,7 +172,10 @@ impl Sock {
                     self.dead = true;
                     return;
                 }
-                Ok(n) => self.wat += n,
+                Ok(n) => {
+                    self.wat += n;
+                    self.took = Instant::now();
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -744,21 +754,30 @@ impl Node {
                     // A replica that takes nothing (a machine gone without
                     // a word: its connection never fails) must not have
                     // every batch kept for it here until memory runs out:
-                    // once this much is still unsent when more comes, the
-                    // connection is dropped, and the replica catches up
-                    // from the ring or a snapshot once back. (Counted
-                    // before this message: a snapshot larger than the
-                    // limit still goes.)
-                    let behind = s.pending();
+                    // once much is unsent and it has taken nothing for a
+                    // while, the connection is dropped, and the replica
+                    // catches up from the ring or a snapshot once back. (A
+                    // snapshot larger than the limit is unsent at first
+                    // while the replica is taking it.)
+                    if s.pending() == 0 {
+                        s.took = Instant::now();
+                    }
                     if s.wbuf.is_empty() {
                         s.wbuf = bytes; // no copy (a snapshot is large)
                     } else {
                         s.wbuf.extend_from_slice(&bytes);
                     }
                     s.flush();
-                    if behind > MAX_UNSENT && !s.dead {
+                    let (behind, idle) = (s.pending(), s.took.elapsed());
+                    if !s.dead && (behind > MAX_HELD || (behind > MAX_UNSENT && idle >= STALLED)) {
                         s.dead = true;
-                        eprintln!("sqlrep {}: {} has taken none of the last {} MiB sent: dropping the connection", self.cfg.id, self.peers[peer].id, behind >> 20);
+                        eprintln!(
+                            "sqlrep {}: {} has {} MiB unsent and took nothing for {} ms: dropping the connection",
+                            self.cfg.id,
+                            self.peers[peer].id,
+                            behind >> 20,
+                            idle.as_millis()
+                        );
                     }
                 }
             }

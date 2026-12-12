@@ -51,6 +51,7 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long a write or a read waits for a peer before giving up on it.
@@ -60,6 +61,11 @@ const WAIT: Duration = Duration::from_secs(10);
 const BACKOFF: Duration = Duration::from_secs(2);
 /// How often each bucket is compared with each peer.
 const CATCH_UP: Duration = Duration::from_secs(20);
+/// Catching up: versions fetched a request; chunk bytes a request; how
+/// long each turn of the server's loop spends copying.
+const FETCH: usize = 64;
+const CHUNKS_ASK: usize = 1 << 20;
+const STEP: Duration = Duration::from_millis(50);
 /// A peer's connection to this node, quiet this long, is closed.
 const PEER_IDLE: Duration = Duration::from_secs(30);
 /// Write-all: how often each peer is asked for a lease.
@@ -102,6 +108,10 @@ pub struct Cluster {
     /// Written by the peer-serving threads to wake the server's poll.
     pub wake: i32,
     last_catch_up: Option<Instant>,
+    /// The copy from a peer under way, a step each turn; the peers the
+    /// periodic catch-up has still to copy from.
+    pull: Option<Pull>,
+    periodic: Vec<usize>,
     /// Write-all, read-one; None: 2 of 3.
     pub wa: Option<Wa>,
 }
@@ -227,7 +237,7 @@ impl Cluster {
             hashes: peers.iter().map(|p| store::sha(p.addr.as_bytes())[..4].try_into().unwrap()).collect(),
             saved: [0; store::NOTE],
         });
-        Ok(Cluster { peers, ev, round: 0, wake, last_catch_up: None, wa })
+        Ok(Cluster { peers, ev, round: 0, wake, last_catch_up: None, pull: None, periodic: Vec::new(), wa })
     }
 
     /// A peer's request, answered by the server's thread.
@@ -308,20 +318,18 @@ impl Cluster {
             }
         }
         self.send_hbs();
-        // Joining a peer's set again: everything it holds, then say so.
-        for i in 0..self.peers.len() {
+        // Joining a peer's set again: everything it holds, then say so
+        // (a step at a time, `catch_up`).
+        if self.pull.as_ref().is_some_and(|p| p.rejoin.is_none() && p.listed == 0) {
+            // A periodic copy not yet under way gives way to a rejoin.
+            if let Some(p) = self.pull.take() {
+                self.periodic.push(p.peer);
+            }
+        }
+        if self.pull.is_none() {
             let Some(wa) = self.wa.as_ref() else { return };
-            let (want, caught) = (wa.want[i], wa.caught[i]);
-            if want > caught {
-                match self.catch_up_from(store, i) {
-                    Ok(()) => {
-                        println!("objstore: caught up from {} to rejoin its set", self.peers[i].addr);
-                        if let Some(wa) = self.wa.as_mut() {
-                            wa.caught[i] = want;
-                        }
-                    }
-                    Err(e) => eprintln!("objstore: rejoining {}: {e}", self.peers[i].addr),
-                }
+            if let Some(i) = (0..self.peers.len()).find(|&i| wa.want[i] > wa.caught[i]) {
+                self.pull = Some(Pull::new(i, Some(wa.want[i])));
             }
         }
     }
@@ -583,108 +591,218 @@ impl Cluster {
     }
 
     fn pull_from(&mut self, store: &mut Store, i: usize, bucket: &str, m: &[u8]) -> Result<(), String> {
-        let bad = || "a peer's listing".to_string();
-        let mut d = Dec(m);
-        let e = |x: store::Err| x.to_string();
-        for _ in 0..d.u32().ok_or_else(bad)? {
-            store.apply_bucket(d.bytes().ok_or_else(bad)?).map_err(e)?;
+        let want = list_from(store, bucket, m)?;
+        for part in want.chunks(FETCH) {
+            self.fetch_part(store, i, bucket, part)?;
         }
-        for _ in 0..d.u32().ok_or_else(bad)? {
-            store.apply_fence(d.bytes().ok_or_else(bad)?).map_err(e)?;
+        store.sync().map_err(|x| x.to_string())
+    }
+
+    /// The versions themselves, a part at a time (each answer is one
+    /// apply's worth: chunks, then versions).
+    fn fetch_part(&mut self, store: &mut Store, i: usize, bucket: &str, part: &[(String, u64)]) -> Result<(), String> {
+        let mut q = Enc::default();
+        q.str(bucket).u32(part.len() as u32);
+        for (k, vid) in part {
+            q.str(k).u64(*vid);
         }
-        let mut want = Vec::new();
-        for _ in 0..d.u32().ok_or_else(bad)? {
-            let (k, vid) = (d.str().ok_or_else(bad)?, d.u64().ok_or_else(bad)?);
-            if !store.knows(bucket, &k, vid) {
-                want.push((k, vid));
+        let unit = self.ask(store, i, "/_cluster/fetch", &q.0)?;
+        // The chunks they name that are not here, up to `CHUNKS_ASK` bytes
+        // a request; then the versions.
+        let mut need: Vec<ChunkRef> = Vec::new();
+        let mut d = Dec(&unit);
+        while let (Some(_), Some(p)) = (d.u8(), d.bytes()) {
+            for c in store::version_chunks(p).unwrap_or_default() {
+                if !need.iter().any(|n| n.hash == c.hash) && !store.chunk_ok(&c.hash) {
+                    need.push(c);
+                }
             }
         }
-        for _ in 0..d.u32().ok_or_else(bad)? {
-            let (k, vid) = (d.str().ok_or_else(bad)?, d.u64().ok_or_else(bad)?);
-            let mut f = Enc::default();
-            f.u64(vid).str(bucket).str(&k);
-            store.apply_forget(&f.0).map_err(e)?;
-        }
-        // The versions themselves, a few at a time (each answer is one
-        // apply's worth: chunks, then versions).
-        for part in want.chunks(64) {
+        let mut at = 0;
+        while at < need.len() {
+            let (mut n, mut bytes) = (0, 0usize);
+            while at + n < need.len() && n < 64 && (n == 0 || bytes + need[at + n].len as usize <= CHUNKS_ASK) {
+                bytes += need[at + n].len as usize;
+                n += 1;
+            }
             let mut q = Enc::default();
-            q.str(bucket).u32(part.len() as u32);
-            for (k, vid) in part {
-                q.str(k).u64(*vid);
+            q.u32(n as u32);
+            need[at..at + n].iter().for_each(|c| q.0.extend_from_slice(&c.hash));
+            at += n;
+            let b = self.ask(store, i, "/_cluster/chunks", &q.0)?;
+            let mut d = Dec(&b);
+            let mut unit = Enc::default();
+            while let Some(c) = d.bytes() {
+                unit.u8(J_CHUNK).bytes(c);
             }
-            let unit = self.ask(store, i, "/_cluster/fetch", &q.0)?;
-            // The chunks they name that are not here, 8 at a time; then
-            // the versions.
-            let mut need = Vec::new();
-            let mut d = Dec(&unit);
-            while let (Some(_), Some(p)) = (d.u8(), d.bytes()) {
-                for c in store::version_chunks(p).unwrap_or_default() {
-                    if !need.contains(&c.hash) && !store.chunk_ok(&c.hash) {
-                        need.push(c.hash);
-                    }
-                }
-            }
-            for hs in need.chunks(8) {
-                let mut q = Enc::default();
-                q.u32(hs.len() as u32);
-                hs.iter().for_each(|h| q.0.extend_from_slice(h));
-                let b = self.ask(store, i, "/_cluster/chunks", &q.0)?;
-                let mut d = Dec(&b);
-                let mut unit = Enc::default();
-                while let Some(c) = d.bytes() {
-                    unit.u8(J_CHUNK).bytes(c);
-                }
-                apply(store, &[unit.0]);
-            }
-            for (s, _) in apply(store, &[unit]) {
-                if s != 0 {
-                    return Err("a peer's versions could not be stored".into());
-                }
+            apply(store, &[unit.0]);
+        }
+        for (s, _) in apply(store, &[unit]) {
+            if s != 0 {
+                return Err("a peer's versions could not be stored".into());
             }
         }
-        store.sync().map_err(e)
+        Ok(())
     }
 
     // --------------------------------------------------- catching up --
 
     /// Every so often: compare each bucket with each peer, and copy what
-    /// this node lacks.
+    /// this node lacks. Each turn of the server's loop: a step of the copy
+    /// under way, if any (a copy of thousands of versions would otherwise
+    /// keep the loop from answering anyone for minutes).
     pub fn catch_up(&mut self, store: &mut Store) {
-        if self.last_catch_up.is_some_and(|t| t.elapsed() < CATCH_UP) {
-            return;
+        if self.periodic.is_empty() && !self.last_catch_up.is_some_and(|t| t.elapsed() < CATCH_UP) {
+            self.last_catch_up = Some(Instant::now());
+            self.periodic = (0..self.peers.len()).rev().collect();
         }
-        self.last_catch_up = Some(Instant::now());
-        for i in 0..self.peers.len() {
-            if let Err(e) = self.catch_up_from(store, i) {
-                eprintln!("objstore: catch up from {}: {e}", self.peers[i].addr);
+        if self.pull.is_none() {
+            if let Some(i) = self.periodic.pop() {
+                self.pull = Some(Pull::new(i, None));
             }
+        }
+        self.step_pull(store);
+    }
+
+    /// A copy is under way: the server's loop should not sleep.
+    pub fn busy(&self) -> bool {
+        self.pull.is_some()
+    }
+
+    fn step_pull(&mut self, store: &mut Store) {
+        let Some(mut p) = self.pull.take() else { return };
+        let t0 = Instant::now();
+        let r = loop {
+            match self.pull_step(store, &mut p) {
+                Ok(false) if t0.elapsed() < STEP => {}
+                r => break r,
+            }
+        };
+        let addr = self.peers[p.peer].addr.clone();
+        let ms = p.started.elapsed().as_millis();
+        match (r, p.rejoin) {
+            (Ok(false), _) => {
+                if p.said.elapsed() >= Duration::from_secs(5) {
+                    p.said = Instant::now();
+                    println!("objstore: catching up from {addr}: {} of {} versions copied so far ({ms} ms)", p.copied, p.listed);
+                }
+                self.pull = Some(p);
+            }
+            (Ok(true), Some(mark)) => {
+                println!("objstore: caught up from {addr} to rejoin its set: {} versions copied in {ms} ms", p.copied);
+                if let Some(wa) = self.wa.as_mut() {
+                    wa.caught[p.peer] = wa.caught[p.peer].max(mark);
+                }
+            }
+            (Ok(true), None) => {
+                if p.copied > 0 {
+                    println!("objstore: caught up from {addr}: {} versions copied in {ms} ms", p.copied);
+                }
+            }
+            (Err(e), Some(_)) => eprintln!("objstore: rejoining {addr}: {e}"),
+            (Err(e), None) => eprintln!("objstore: catch up from {addr}: {e}"),
         }
     }
 
-    /// Copy from peer `i` everything it has that this node lacks: its
-    /// bucket records, then each bucket whose digest differs. An error:
-    /// some of it may not have been copied.
-    pub fn catch_up_from(&mut self, store: &mut Store, i: usize) -> Result<(), String> {
-        let mut q = Enc::default();
-        q.str("").str("").u8(1);
-        let m = self.ask(store, i, "/_cluster/meta", &q.0)?;
-        self.pull_from(store, i, "", &m)?;
-        let names: Vec<String> = store.buckets.keys().cloned().collect();
-        for b in names {
+    /// One step of copying from a peer everything it has that this node
+    /// lacks: its bucket records, then each bucket whose digest differs, a
+    /// part of the versions at a time. True once done; an error: some of
+    /// it may not have been copied.
+    fn pull_step(&mut self, store: &mut Store, p: &mut Pull) -> Result<bool, String> {
+        let i = p.peer;
+        let e = |x: store::Err| x.to_string();
+        if let Some((b, part)) = p.todo.pop_front() {
+            self.fetch_part(store, i, &b, &part).map_err(|x| format!("{b}: {x}"))?;
+            store.sync().map_err(e)?;
+            p.copied += part.len();
+            return Ok(false);
+        }
+        if !p.root {
+            let mut q = Enc::default();
+            q.str("").str("").u8(1);
+            let m = self.ask(store, i, "/_cluster/meta", &q.0)?;
+            let want = list_from(store, "", &m)?;
+            p.queue("", want);
+            p.root = true;
+            p.buckets = store.buckets.keys().cloned().collect();
+            return Ok(false);
+        }
+        if let Some(b) = p.buckets.pop() {
             let mut q = Enc::default();
             q.str(&b);
             if self.ask(store, i, "/_cluster/digest", &q.0)? == digest(store, &b) {
-                continue;
+                return Ok(false);
             }
             let mut q = Enc::default();
             q.str(&b).str("").u8(0);
             let m = self.ask(store, i, "/_cluster/meta", &q.0)?;
-            self.pull_from(store, i, &b, &m).map_err(|e| format!("{b}: {e}"))?;
-            println!("objstore: caught up on {b} from {}", self.peers[i].addr);
+            let want = list_from(store, &b, &m).map_err(|x| format!("{b}: {x}"))?;
+            p.queue(&b, want);
+            return Ok(false);
         }
-        Ok(())
+        store.sync().map_err(e)?;
+        Ok(true)
     }
+}
+
+/// A copy from one peer of what this node lacks, a step each turn of the
+/// server's loop.
+pub struct Pull {
+    peer: usize,
+    /// Rejoining the peer's set: the mark to tell it once done. None: the
+    /// periodic catch-up.
+    rejoin: Option<u64>,
+    /// The bucket records copied, and the buckets listed.
+    root: bool,
+    buckets: Vec<String>,
+    /// Versions to fetch, a part each.
+    todo: VecDeque<(String, Vec<(String, u64)>)>,
+    listed: usize,
+    copied: usize,
+    started: Instant,
+    said: Instant,
+}
+
+impl Pull {
+    fn new(peer: usize, rejoin: Option<u64>) -> Pull {
+        let now = Instant::now();
+        Pull { peer, rejoin, root: false, buckets: Vec::new(), todo: VecDeque::new(), listed: 0, copied: 0, started: now, said: now }
+    }
+    fn queue(&mut self, bucket: &str, want: Vec<(String, u64)>) {
+        self.listed += want.len();
+        for part in want.chunks(FETCH) {
+            self.todo.push_back((bucket.to_string(), part.to_vec()));
+        }
+    }
+}
+
+/// A peer's listing of `bucket` (its bucket records, fences, versions and
+/// tombstones): the records, fences and removals applied here; the
+/// versions this node lacks returned.
+fn list_from(store: &mut Store, bucket: &str, m: &[u8]) -> Result<Vec<(String, u64)>, String> {
+    let bad = || "a peer's listing".to_string();
+    let mut d = Dec(m);
+    let e = |x: store::Err| x.to_string();
+    for _ in 0..d.u32().ok_or_else(bad)? {
+        store.apply_bucket(d.bytes().ok_or_else(bad)?).map_err(e)?;
+    }
+    for _ in 0..d.u32().ok_or_else(bad)? {
+        store.apply_fence(d.bytes().ok_or_else(bad)?).map_err(e)?;
+    }
+    let mut want = Vec::new();
+    for _ in 0..d.u32().ok_or_else(bad)? {
+        let (k, vid) = (d.str().ok_or_else(bad)?, d.u64().ok_or_else(bad)?);
+        if !store.knows(bucket, &k, vid) {
+            want.push((k, vid));
+        }
+    }
+    for _ in 0..d.u32().ok_or_else(bad)? {
+        let (k, vid) = (d.str().ok_or_else(bad)?, d.u64().ok_or_else(bad)?);
+        let mut f = Enc::default();
+        f.u64(vid).str(bucket).str(&k);
+        store.apply_forget(&f.0).map_err(e)?;
+    }
+    Ok(want)
 }
 
 /// A peer asks for a lease (`[its id][the mark it has caught up to here]`).
