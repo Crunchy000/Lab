@@ -39,6 +39,7 @@
 //! synced, after which it is free.
 
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io;
@@ -362,7 +363,15 @@ pub struct Part {
 pub struct Disk {
     f: File,
     size: u64,
+    /// Writes not yet sent, one run of bytes from the offset: appends are
+    /// gathered into one write each (on the core every write is one disk
+    /// request, so a write per record made copying thousands of versions
+    /// crawl). Sent before a read that overlaps them, a write elsewhere,
+    /// once `PEND_MAX` is held, and by `sync`.
+    pend: RefCell<(u64, Vec<u8>)>,
 }
+
+const PEND_MAX: usize = 4 << 20;
 
 impl Disk {
     /// `/dev/region` (its size is the file's), a block device on Linux (its
@@ -381,7 +390,7 @@ impl Disk {
                 }
                 len = s;
             }
-            return Ok(Disk { f, size: len });
+            return Ok(Disk { f, size: len, pend: RefCell::new((0, Vec::new())) });
         }
         if let Some(s) = size {
             if len < s {
@@ -389,19 +398,64 @@ impl Disk {
                 len = s;
             }
         }
-        Ok(Disk { f, size: len })
+        Ok(Disk { f, size: len, pend: RefCell::new((0, Vec::new())) })
     }
 
     fn read(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let (at, len) = {
+            let p = self.pend.borrow();
+            (p.0, p.1.len() as u64)
+        };
+        if len > 0 && off < at + len && at < off + buf.len() as u64 {
+            self.send()?;
+        }
         self.f.read_exact_at(buf, off)
     }
 
     fn write(&self, off: u64, buf: &[u8]) -> io::Result<()> {
-        self.f.write_all_at(buf, off)
+        let follows = {
+            let p = self.pend.borrow();
+            p.1.is_empty() || p.0 + p.1.len() as u64 == off
+        };
+        if !follows {
+            self.send()?;
+        }
+        let full = {
+            let mut p = self.pend.borrow_mut();
+            if p.1.is_empty() {
+                p.0 = off;
+            }
+            p.1.extend_from_slice(buf);
+            p.1.len() >= PEND_MAX
+        };
+        if full {
+            self.send()?;
+        }
+        Ok(())
+    }
+
+    /// Send the writes held.
+    fn send(&self) -> io::Result<()> {
+        let mut p = self.pend.borrow_mut();
+        if !p.1.is_empty() {
+            self.f.write_all_at(&p.1, p.0)?;
+            p.1.clear();
+            if p.1.capacity() > PEND_MAX {
+                p.1 = Vec::new();
+            }
+        }
+        Ok(())
     }
 
     fn sync(&self) -> io::Result<()> {
+        self.send()?;
         self.f.sync_data()
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = self.send();
     }
 }
 

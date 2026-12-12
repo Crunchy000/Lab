@@ -952,9 +952,16 @@ def reads_while_down(c, wl, live, dead):
         raise Fail(f"SQLite reads on nodes {live} with node {dead} down: {bad}")
 
 
-def wait_rejoined(c, i, timeout=90):
-    """Node i back in both layers: in every other node's objstore set with a lease of its own, and connected to the sqlrep primary and level with it."""
+def wait_rejoined(c, i, timeout=None):
+    """Node i back in both layers: in every other node's objstore set with a lease of its own, and connected to the sqlrep primary and level with it.
+
+    By default up to LAB_REJOIN_SECS (240 s): a node started again copies
+    every object written while it was away, and on AWS a forced stop and
+    start keeps it away for minutes (50,000 objects behind, once)."""
+    if timeout is None:
+        timeout = float(os.environ.get("LAB_REJOIN_SECS", "240"))
     seen = []
+    t0 = time.time()
 
     def rejoined():
         sets = {j: c.obj_set(j) for j in range(c.n)}
@@ -975,6 +982,7 @@ def wait_rejoined(c, i, timeout=90):
         wait(f"node {i} to rejoin both layers", rejoined, timeout, 0.2)
     except Fail as e:
         raise Fail(f"{e}; objstore sets, as they changed (node: its view): {seen[-5:]}; sqlrep primary: {c.sql_status(c.primary)}")
+    print(f"      node {i} rejoined both layers {time.time() - t0:.1f} s after it answered", flush=True)
     c.removed.discard(i)
 
 

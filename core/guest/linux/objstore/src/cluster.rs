@@ -64,6 +64,8 @@ const CATCH_UP: Duration = Duration::from_secs(20);
 /// Catching up: versions fetched a request; chunk bytes a request; how
 /// long each turn of the server's loop spends copying.
 const FETCH: usize = 64;
+const FETCH_MAX: usize = 1024;
+const FETCH_BYTES: usize = 2 << 20;
 const CHUNKS_ASK: usize = 1 << 20;
 const STEP: Duration = Duration::from_millis(50);
 /// A peer's connection to this node, quiet this long, is closed.
@@ -600,7 +602,8 @@ impl Cluster {
 
     /// The versions themselves, a part at a time (each answer is one
     /// apply's worth: chunks, then versions).
-    fn fetch_part(&mut self, store: &mut Store, i: usize, bucket: &str, part: &[(String, u64)]) -> Result<(), String> {
+    /// The answer's size: the versions' own bytes.
+    fn fetch_part(&mut self, store: &mut Store, i: usize, bucket: &str, part: &[(String, u64)]) -> Result<usize, String> {
         let mut q = Enc::default();
         q.str(bucket).u32(part.len() as u32);
         for (k, vid) in part {
@@ -637,12 +640,13 @@ impl Cluster {
             }
             apply(store, &[unit.0]);
         }
+        let size = unit.len();
         for (s, _) in apply(store, &[unit]) {
             if s != 0 {
                 return Err("a peer's versions could not be stored".into());
             }
         }
-        Ok(())
+        Ok(size)
     }
 
     // --------------------------------------------------- catching up --
@@ -711,10 +715,23 @@ impl Cluster {
     fn pull_step(&mut self, store: &mut Store, p: &mut Pull) -> Result<bool, String> {
         let i = p.peer;
         let e = |x: store::Err| x.to_string();
-        if let Some((b, part)) = p.todo.pop_front() {
-            self.fetch_part(store, i, &b, &part).map_err(|x| format!("{b}: {x}"))?;
-            store.sync().map_err(e)?;
+        if let Some((b, mut left)) = p.todo.pop_front() {
+            let part: Vec<(String, u64)> = left.drain(..p.part.min(left.len())).collect();
+            if !left.is_empty() {
+                p.todo.push_front((b.clone(), left));
+            }
+            let size = self.fetch_part(store, i, &b, &part).map_err(|x| format!("{b}: {x}"))?;
             p.copied += part.len();
+            // As many versions a request as keep its answer near a few MiB.
+            if size < FETCH_BYTES / 2 && part.len() == p.part {
+                p.part = (p.part * 2).min(FETCH_MAX);
+            } else if size > FETCH_BYTES * 2 {
+                p.part = (p.part / 2).max(1);
+            }
+            if p.synced.elapsed() >= Duration::from_secs(1) {
+                store.sync().map_err(e)?;
+                p.synced = Instant::now();
+            }
             return Ok(false);
         }
         if !p.root {
@@ -755,8 +772,10 @@ pub struct Pull {
     /// The bucket records copied, and the buckets listed.
     root: bool,
     buckets: Vec<String>,
-    /// Versions to fetch, a part each.
+    /// Versions to fetch, by bucket; `part` of them a request.
     todo: VecDeque<(String, Vec<(String, u64)>)>,
+    part: usize,
+    synced: Instant,
     listed: usize,
     copied: usize,
     started: Instant,
@@ -766,12 +785,12 @@ pub struct Pull {
 impl Pull {
     fn new(peer: usize, rejoin: Option<u64>) -> Pull {
         let now = Instant::now();
-        Pull { peer, rejoin, root: false, buckets: Vec::new(), todo: VecDeque::new(), listed: 0, copied: 0, started: now, said: now }
+        Pull { peer, rejoin, root: false, buckets: Vec::new(), todo: VecDeque::new(), part: FETCH, synced: now, listed: 0, copied: 0, started: now, said: now }
     }
     fn queue(&mut self, bucket: &str, want: Vec<(String, u64)>) {
         self.listed += want.len();
-        for part in want.chunks(FETCH) {
-            self.todo.push_back((bucket.to_string(), part.to_vec()));
+        if !want.is_empty() {
+            self.todo.push_back((bucket.to_string(), want));
         }
     }
 }
