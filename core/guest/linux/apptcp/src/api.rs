@@ -515,7 +515,7 @@ fn recv_wait(fd: c_int, bufs: &mut [&mut [u8]], flags: c_int) -> Result<usize, i
     if bufs.iter().all(|b| b.is_empty()) {
         return Ok(0);
     }
-    let (nb, id) = {
+    let (nb, id, timeo) = {
         let mut g = lock();
         let st = g.as_mut().ok_or(libc::EBADF)?;
         let id = st.obj_id(fd).ok_or(libc::EBADF)?;
@@ -528,17 +528,19 @@ fn recv_wait(fd: c_int, bufs: &mut [&mut [u8]], flags: c_int) -> Result<usize, i
             Err(EAGAIN) => {}
             r => return r,
         }
-        (dontwait || st.objs.get(&id).is_some_and(|o| o.nonblock), id)
+        let o = st.objs.get(&id);
+        (dontwait || o.is_some_and(|o| o.nonblock), id, o.and_then(|o| o.rcvtimeo))
     };
     if nb {
         return Err(EAGAIN);
     }
-    wait(None, |st| match recv_now(st, id, bufs, peek) {
+    // SO_RCVTIMEO: EAGAIN once it has passed with nothing to read.
+    wait(timeo.map(|t| StdInstant::now() + t), |st| match recv_now(st, id, bufs, peek) {
         Err(EAGAIN) => Ok(None),
         Ok(n) => Ok(Some(n)),
         Err(e) => Err(e),
-    })
-    .map(|r| r.unwrap_or(0))
+    })?
+    .ok_or(EAGAIN)
 }
 
 unsafe fn iov_mut<'a>(iov: *const iovec, n: c_int) -> Vec<&'a mut [u8]> {
@@ -709,7 +711,7 @@ fn send_any(fd: c_int, bufs: &[&[u8]], flags: c_int) -> Result<usize, i32> {
     if bufs.iter().all(|b| b.is_empty()) {
         return Ok(0);
     }
-    let (nb, id) = {
+    let (nb, id, timeo) = {
         let mut g = lock();
         let st = g.as_mut().ok_or(libc::EBADF)?;
         let id = st.obj_id(fd).ok_or(libc::EBADF)?;
@@ -723,17 +725,19 @@ fn send_any(fd: c_int, bufs: &[&[u8]], flags: c_int) -> Result<usize, i32> {
             r => return r,
         }
         st.arm_out(fd);
-        (flags & libc::MSG_DONTWAIT != 0 || st.objs.get(&id).is_some_and(|o| o.nonblock), id)
+        let o = st.objs.get(&id);
+        (flags & libc::MSG_DONTWAIT != 0 || o.is_some_and(|o| o.nonblock), id, o.and_then(|o| o.sndtimeo))
     };
     if nb {
         return Err(EAGAIN);
     }
-    wait(None, |st| match send_now(st, id, bufs) {
+    // SO_SNDTIMEO: EAGAIN once it has passed with no room to send.
+    wait(timeo.map(|t| StdInstant::now() + t), |st| match send_now(st, id, bufs) {
         Err(EAGAIN) => Ok(None),
         Ok(n) => Ok(Some(n)),
         Err(e) => Err(e),
-    })
-    .map(|r| r.unwrap_or(0))
+    })?
+    .ok_or(EAGAIN)
 }
 
 #[no_mangle]
@@ -1142,6 +1146,22 @@ pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *
                 }
             }
             (libc::SOL_SOCKET, libc::SO_REUSEADDR) => o.reuse = v != 0,
+            (libc::SOL_SOCKET, libc::SO_RCVTIMEO | libc::SO_SNDTIMEO) => {
+                if val.is_null() || (len as usize) < std::mem::size_of::<libc::timeval>() {
+                    return Err(libc::EINVAL);
+                }
+                let tv = *(val as *const libc::timeval);
+                if tv.tv_sec < 0 || !(0..1_000_000).contains(&tv.tv_usec) {
+                    return Err(libc::EDOM);
+                }
+                let d = std::time::Duration::from_secs(tv.tv_sec as u64) + std::time::Duration::from_micros(tv.tv_usec as u64);
+                let d = (!d.is_zero()).then_some(d);
+                if name == libc::SO_RCVTIMEO {
+                    o.rcvtimeo = d;
+                } else {
+                    o.sndtimeo = d;
+                }
+            }
             _ => {}
         }
         Ok(0)

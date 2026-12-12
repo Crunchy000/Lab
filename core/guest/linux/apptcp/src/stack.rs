@@ -171,6 +171,10 @@ pub struct Obj {
     pub nodelay: bool,
     pub keepalive: bool,
     pub reuse: bool,
+    /// `SO_RCVTIMEO`, `SO_SNDTIMEO`: how long a blocking read or write waits
+    /// before it fails with EAGAIN (None: for ever).
+    pub rcvtimeo: Option<std::time::Duration>,
+    pub sndtimeo: Option<std::time::Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +211,8 @@ struct Eph {
     blocks: Vec<u16>,
     used: HashSet<u16>,
     next: usize,
+    /// Where in each new block the search starts (random, per process).
+    start: usize,
 }
 
 pub struct Stack {
@@ -298,6 +304,14 @@ fn syn_of(f: &[u8]) -> Option<([u8; 4], u16, u16)> {
     Some((src, u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]])))
 }
 
+/// 8 random bytes if the core has them at once (`getrandom`, not waiting
+/// for its entropy device), else 0.
+fn boot_random() -> u64 {
+    let mut b = [0u8; 8];
+    let n = unsafe { libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, 8, libc::GRND_NONBLOCK) };
+    if n == 8 { u64::from_le_bytes(b) } else { 0 }
+}
+
 fn ep_of(e: IpEndpoint) -> ([u8; 4], u16) {
     match e.addr {
         IpAddress::Ipv4(a) => (a.octets(), e.port),
@@ -310,7 +324,8 @@ impl Stack {
         let mut dev = Dev { rxbuf: vec![0; RXBUF], rxq: Default::default(), tx: Vec::with_capacity(64 * 1024), sent: 0 };
         let t0 = StdInstant::now();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-        cfg.random_seed = t0.elapsed().as_nanos() as u64 ^ 0x9e37_79b9_7f4a_7c15 ^ (std::process::id() as u64) << 32;
+        let seed = boot_random();
+        cfg.random_seed = seed ^ t0.elapsed().as_nanos() as u64 ^ 0x9e37_79b9_7f4a_7c15 ^ (std::process::id() as u64) << 32;
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_micros(0));
         let our_ip = Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]);
         iface.update_ip_addrs(|a| {
@@ -326,7 +341,11 @@ impl Stack {
             next_obj: 1,
             listen: HashMap::new(),
             closing: Vec::new(),
-            eph: Eph::default(),
+            // Outgoing ports start at a random place in the first block: a
+            // node booted again must not reuse its last life's ports in the
+            // same order, which a peer may still hold connections on (a
+            // machine gone without a word leaves them open there).
+            eph: Eph { start: (seed >> 32) as usize % 1024, ..Eph::default() },
             own_fd,
             eps: HashMap::new(),
             waiters: Vec::new(),
@@ -415,7 +434,7 @@ impl Stack {
     pub fn add_obj(&mut self, fd: i32, sock: Sock, nonblock: bool) {
         let id = self.next_obj;
         self.next_obj = self.next_obj.wrapping_add(1).max(1);
-        self.objs.insert(id, Obj { sock, nonblock, refs: 1, nodelay: true, keepalive: false, reuse: false });
+        self.objs.insert(id, Obj { sock, nonblock, refs: 1, nodelay: true, keepalive: false, reuse: false, rcvtimeo: None, sndtimeo: None });
         self.fds.insert(fd, id);
         crate::api::mark(fd, true);
     }
@@ -590,7 +609,7 @@ impl Stack {
                 if b <= 0 {
                     return None;
                 }
-                self.eph.next = self.eph.blocks.len() * 1024;
+                self.eph.next = self.eph.blocks.len() * 1024 + self.eph.start;
                 self.eph.blocks.push(b as u16);
             }
         }
