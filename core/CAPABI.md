@@ -1,0 +1,146 @@
+# The capability ABI
+
+A third system-call layer for tasks that run code the operator does not
+trust: a customer's Python or JavaScript posted to a function service, say.
+It is WASI's interface and capability model, for native code. There is no
+WebAssembly and no interpreter in between, so the code runs at native speed.
+
+* **Small.** Sixteen WASI preview 1 calls and seven machine calls today. There
+  is no fork or exec, no signals, no sockets, no ioctl, no file mappings,
+  and no path a task can name outside a directory it was given.
+* **Capabilities, not ambient authority.** A task reaches only the
+  descriptors in its own table, the verified `slots.rs`, and its command line
+  grants them. At its start it holds stdin, stdout and stderr, and nothing
+  else.
+* **Opt in per task.** `abi=cap` on a task's command line limits it to this
+  ABI. Any other system call (Linux's `svc #0`, the native `svc #1`) stops
+  it before a single argument is read. The decision is the verified
+  `src/capgate.rs`. Every other task is answered as before, so the Linux
+  layer stays for trusted tasks.
+
+`guest/cap.sh` runs every call and every refusal at EL0 on aarch64, and
+`guest/x86.sh cap` does the same on x86-64.
+
+## Calls
+
+A call is `svc #2` on aarch64: the number in x8, arguments in x0..x5, result
+in x0. On x86-64 it is `syscall` with bit 62 of rax set (bit 63 is the
+native calls), with arguments in rdi, rsi, rdx, r10, r8 and r9, and the
+result in rax. Every call returns a WASI `errno` (0 is success) and gives its
+values through pointers, as WASI does. The structures are WASI's, laid out
+for a 64-bit machine, with pointers and `size` 8 bytes. The numbers are in
+one file, `guest/linux/capabi/src/nr.rs`, which the core and the task-side
+library both include.
+
+| # | call | notes |
+|--:|---|---|
+| 0 | `proc_exit(code)` | every thread |
+| 1, 2 | `args_sizes_get`, `args_get` | its command line, minus the core's words |
+| 3, 4 | `environ_sizes_get`, `environ_get` | its `env=` files |
+| 5, 6 | `clock_res_get`, `clock_time_get` | realtime, monotonic, CPU; rounded to `clock_us=` |
+| 7 | `random_get(buf, len)` | the entropy device; waits for it, never weaker bytes |
+| 8 | `sched_yield()` | |
+| 9 | `poll_oneoff(in, out, n, *nevents)` | clocks (relative or absolute) and descriptors |
+| 10, 11 | `fd_write`, `fd_read` | iovecs |
+| 12 | `fd_close(fd)` | |
+| 13 | `fd_fdstat_get(fd, *fdstat)` | type and rights |
+| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (none yet: PR 2) |
+| 64 | `mem_map(len, prot, *addr)` | the verified `vmem.rs`; never writable and executable |
+| 65, 66 | `mem_unmap`, `mem_protect` | |
+| 67 | `thread_spawn(entry, sp, tls, arg, done, *tid)` | wasi-threads' `thread-spawn` with what a machine needs; the verified `threads.rs` |
+| 68 | `thread_exit()` | `done` is cleared and woken: a join |
+| 69, 70 | `futex_wait(addr, expected, deadline)`, `futex_wake(addr, n, *woken)` | Wasm's `memory.atomic.wait32` and `notify` |
+
+Calls 64 and up are the ones WebAssembly has as instructions (memory.grow,
+atomics) or keeps for itself (a thread's stack). A native task needs them as
+calls.
+
+## How it is built, and what comes next
+
+Each step is one pull request, merged once CI is green:
+
+1. **The gate and the base calls** (this one). The verified gate, the calls
+   above, `captest` (no std, no libc) checking each, and the refusals.
+2. **Preopened directories and files.** `dir=HOST_PATH::GUEST_PATH[:ro]` on
+   the command line grants a directory of the task's overlay or volume as a
+   descriptor. Then come `path_open`, `fd_seek`, `fd_pread`, `fd_pwrite`,
+   `fd_readdir`, `path_filestat_get`, `path_create_directory`,
+   `path_unlink_file`, `path_remove_directory`, `path_rename` and
+   `fd_filestat_get`. Every path is relative to a descriptor the task holds
+   and is resolved lexically with the verified `policy::normalize`, so never
+   above it. Rights are checked per descriptor (a read-only preopen gives
+   read-only files). A call with more than six arguments (`path_open` has
+   nine) passes them as a block in memory.
+3. **A libc for Python and JavaScript.** CPython and QuickJS already build
+   against wasi-libc for the Wasm runs (`guest/linux/python`,
+   `guest/linux/quickjs`). There are two ways to give them this ABI
+   natively:
+   * **wasi-libc, ported to aarch64 and x86-64.** Each WASI import becomes a
+     stub that makes the system call. The parts written for WebAssembly
+     (startup, `sbrk` over memory.grow, thread-local storage, setjmp,
+     atomics wait and notify) take musl's native code or the calls above.
+     pthreads go over `thread_spawn` and the futex calls. The same CPython
+     and QuickJS configuration then runs natively and in the browser. CPython's WASI
+     build leaves out threads (only experimental upstream, which our pthreads
+     can bring back), subprocess, signals and sockets.
+   * **musl with a small shim** in the task that turns the Linux calls musl
+     makes into these. That keeps today's native builds whole, but puts a
+     Linux-shaped emulator inside every task. It is untrusted code either
+     way: the core's surface is the same.
+4. **Channels and the HTTP gateway.** wasi:http-style dispatch: the core
+   never parses HTTP. A trusted gateway task (hyper and rustls on its own
+   TCP, as `edge` runs today) terminates TLS and HTTP. It hands each request
+   to the handler task as descriptors over a channel: the request (method,
+   path, headers), its body as a stream, and a response for the handler to
+   fill in. A channel is a pair of descriptors between two tasks that
+   carries bytes and moves descriptors (never copies them). That is the one
+   new kind of object the core gains. The handler sees `handle(request) ->
+   response` in Python or JavaScript. The types follow wasi:http 0.3
+   (request and response resources, body streams), so code written against
+   the component model's bindings (wit-bindgen) can be linked to stubs
+   generated from the same WIT.
+5. **Websockets.** wasi:http has none, so: when the handler accepts an
+   upgrade, the gateway answers 101, does the framing, ping and pong and the
+   size limits, and gives the handler a two-way descriptor of messages
+   (text, binary, close). Long-lived connections need concurrency, so the
+   Python SDK runs on asyncio over `poll_oneoff`.
+6. **Outgoing HTTP, fuzzing, proofs.** The gateway connects to hosts on the
+   task's allow-list and hands it a stream, so a task never needs a socket.
+   The fuzz build learns `svc #2`. The descriptor table and the channel are
+   proved: a descriptor works only in the task that holds it, and a channel
+   moves it.
+
+## WASI preview 1 and the component model
+
+WASI 0.2 and 0.3 define their interfaces in WIT. Calls cross through the
+component model's Canonical ABI, which flattens typed values (strings,
+lists, records, resources) into a few integers and pointers into the
+caller's memory. Imports are named, not numbered. wasi:http and wasi:sockets
+exist only there, and 0.3 adds `stream<T>`, `future<T>` and async functions.
+Preview 1 is frozen but supported, and it is what wasi-libc's lower half and
+CPython's WASI build use today. So:
+
+* the base of this ABI is preview 1, so that existing C libraries work;
+* the newer interfaces (HTTP, websockets, outgoing connections) take 0.3's
+  types on the same descriptors and streams;
+* the Canonical ABI maps onto system calls mechanically. Each WIT function
+  gets a number, its flattened arguments go in registers or a block, and
+  resources are descriptors. A returned string or list, which the Canonical
+  ABI allocates by calling into the guest (`cabi_realloc`), is fetched in
+  two steps by a stub in the task: its size, then the bytes into memory the
+  stub allocated.
+
+No WASI target emits native code, so none is lost: what carries over is
+source (wasi-libc, the interpreters' WASI configurations, wit-bindgen's
+bindings), linked to this ABI's stubs.
+
+## The proofs and the roadmap
+
+Nothing proven before changes. The gate is proved (`src/capgate.rs`, with
+three planted bugs in `tests/mutants.py`). The calls reuse the verified
+memory handlers, thread table, user copies and slot table. The new glue
+(`guest/cap.rs`) is checked panic-free on both binaries by
+`tools/panic_audit.py`. The ROADMAP's "the Linux ABI stays" now reads: it
+stays for trusted tasks, and untrusted tasks get the capability ABI only. A
+core built without `linux.rs` and `sock.rs`, for nodes that run only
+capability tasks, is a later goal.

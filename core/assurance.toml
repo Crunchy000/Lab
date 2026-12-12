@@ -100,6 +100,23 @@ files = ["src/mmu.rs"]
 relies = ["ttbr"]
 
 [[component]]
+id = "capgate"
+layer = "core"
+name = "Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors)"
+status = "proven"
+evidence = "src/capgate.rs: gate; tests/mutants.py; guest/cap.sh"
+files = ["src/capgate.rs", "CAPABI.md"]
+
+[[component]]
+id = "capglue"
+layer = "core"
+name = "Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads"
+status = "tested"
+evidence = "guest/cap.sh, guest/x86.sh cap; panic audit"
+files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi"]
+relies = ["capgate", "usercopy", "vmem", "threads"]
+
+[[component]]
 id = "usercopy"
 layer = "core"
 name = "User pointer checks, ELF loading"

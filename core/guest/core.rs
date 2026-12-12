@@ -108,6 +108,8 @@ pub mod vmem;
 pub mod abi;
 #[path = "../src/abi_x86.rs"]
 pub mod abi_x86;
+#[path = "../src/capgate.rs"]
+pub mod capgate;
 
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
@@ -1722,7 +1724,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1761,7 +1763,10 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
         arch::clean_dcache(s.vaddr, s.memsz);
     }
     // And the vDSO, unless the program put something on its page itself.
-    let vdso = im.want.get(vdso::PAGE_INDEX as usize) == Some(&mmu::P_NONE)
+    // (A capability task gets none: it reads its clocks through the
+    // capability ABI, and nothing of Linux is in its memory.)
+    let vdso = !cap_only(k)
+        && im.want.get(vdso::PAGE_INDEX as usize) == Some(&mmu::P_NONE)
         && vdso::image().is_some_and(|page| sys::load_segment(crate::cur_pm(), vdso::ADDR, 4096, &page));
     if vdso {
         arch::clean_dcache(vdso::ADDR, 4096);
@@ -2830,10 +2835,17 @@ impl Sched {
             return true;
         }
         let sleeping = self.tinfo.get(i).is_some_and(|t| t.sleeping);
+        let cap = cap_only(th.owner as usize);
         if !self.threads.timeout(i) {
             return false;
         }
-        ctx(i).set_ret(if sleeping { 0 } else { -linux::ETIMEDOUT as u64 });
+        ctx(i).set_ret(if sleeping {
+            0
+        } else if cap {
+            linux::cap::timed_out()
+        } else {
+            -linux::ETIMEDOUT as u64
+        });
         true
     }
 
@@ -4003,6 +4015,41 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     home
 }
 
+/// `abi=cap` on a process's command line: it may use only the capability
+/// ABI (`svc #2`, `guest/cap.rs`, `CAPABI.md`): WASI preview 1's calls on
+/// the descriptors it holds. Any other system call stops it before the call
+/// is read (the verified gate, `src/capgate.rs`). Set once at boot.
+static CAP_ONLY: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+/// Is process `k` limited to the capability ABI (`abi=cap`)?
+pub fn cap_only(k: usize) -> bool {
+    CAP_ONLY.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
+}
+
+/// A word a capability task may not have: each asks for something only the
+/// Linux calls give (its own TCP, a lambda port, ports to bind or reach, a
+/// raw disk region).
+fn not_for_cap(w: &str) -> bool {
+    w == "tcp=own" || w.starts_with("lambda=") || w.starts_with("net=") || w.starts_with("out=") || region_mib(w).is_some()
+}
+
+fn abi_setup(nproc: usize) {
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(w) = cmd_word(k, "abi=") else { continue };
+        if w != "cap" {
+            fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)"));
+        }
+        let text = cmd_text(k).unwrap_or_default();
+        if let Some(bad) = text.split_whitespace().find(|t| not_for_cap(t)) {
+            fatal(&format!("process {k}: abi=cap with {bad}: a capability task has no Linux calls to use it"));
+        }
+        if let Some(a) = CAP_ONLY.get(k) {
+            a.store(true, Ordering::Relaxed);
+        }
+        println!("ok    abi: process {k} may use only the capability ABI (abi=cap): any other system call stops it");
+    }
+}
+
 /// `clock_us=<N>` on a process's command line: it reads the time only to
 /// N microseconds (1 to 1_000_000). Cache-timing attacks on another tenant
 /// (and on the core) need a clock that tells a cache hit from a miss, tens
@@ -4134,6 +4181,7 @@ extern "C" fn guest_main() -> ! {
     check_slots(nproc);
     check_tenants(nproc);
     clock_setup(nproc);
+    abi_setup(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
@@ -5055,9 +5103,23 @@ fn run(c: usize) -> ! {
             t.cpu_us = 0;
         }
         drop(s);
-        // Which ABI the call is in: Linux (what musl emits), or the core's
-        // own five calls.
-        let linux_abi = matches!(trap, user::Trap::Call(0));
+        // Which layer answers the call (verified, `capgate.rs`): Linux (what
+        // musl emits), the core's own five calls, or the capability ABI. A
+        // task limited to the capability ABI (`abi=cap`) is stopped by any
+        // other call, before a single argument is read.
+        let svc = match trap {
+            user::Trap::Call(n) => n,
+            _ => 0,
+        };
+        let layer = capgate::gate(cap_only(k), svc);
+        if matches!(layer, capgate::Layer::Stop) {
+            if let Some(mut g) = shared() {
+                g.fail(i, c, End::Restart(format!("abi=cap: a system call outside the capability ABI (ABI {svc}, number {}), refused unread", ctx(i).call().0)));
+            }
+            cur = after;
+            continue;
+        }
+        let linux_abi = matches!(layer, capgate::Layer::Linux);
         // The call's number and arguments (not a copy of every register).
         // A new call: no look at the card is fresh for it yet (one that
         // ended without its `Big` being dropped leaves none behind).
@@ -5206,6 +5268,10 @@ fn run(c: usize) -> ! {
             if let TNext::Ret(r) = &n {
                 syslog_note(k, i, nr, a, *r);
             }
+            n
+        } else if matches!(layer, capgate::Layer::Cap) {
+            let (n, h) = linux::cap::call(&mut big, i, c, k, nr, a);
+            hint = h;
             n
         } else {
             let Core { net, procs, .. } = &mut **big.take();

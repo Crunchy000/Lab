@@ -71,6 +71,9 @@ pub const CLONE_STACK_ALIGN: u64 = 1;
 /// A system call in the core's own ABI has this bit of rax set (`svc #1`
 /// on aarch64; `syscall` has no operand to tell the two apart).
 const NATIVE: u64 = 1 << 63;
+/// A call in the capability ABI has this bit of rax set instead (`svc #2`
+/// on aarch64; `cap.rs`).
+const CAP: u64 = 1 << 62;
 
 impl Ctx {
     /// Never called on x86-64: no counter read traps (`counter_read`).
@@ -109,6 +112,8 @@ impl Ctx {
         let a = [r[RDI], r[RSI], r[RDX], r[R10], r[R8], r[R9]];
         if r[RAX] & NATIVE != 0 {
             (r[RAX] & !NATIVE, a)
+        } else if r[RAX] & CAP != 0 {
+            (r[RAX] & !CAP, a)
         } else {
             crate::abi_x86::translate(r[RAX], a)
         }
@@ -121,6 +126,11 @@ impl Ctx {
 
     pub fn set_sp(&mut self, sp: u64) {
         self.r[RSP] = sp;
+    }
+
+    /// A new thread's first argument (rdi).
+    pub fn set_arg0(&mut self, v: u64) {
+        self.r[RDI] = v;
     }
 
     /// The thread pointer (the FS base).
@@ -167,7 +177,8 @@ core::arch::global_asm!(include_str!("../asm/x86_user.S"));
 pub enum Trap {
     /// An interrupt: the tick, a device, another core.
     Irq,
-    /// A system call: 0 in the Linux ABI, 1 in the core's own.
+    /// A system call: 0 in the Linux ABI, 1 in the core's own, 2 in the
+    /// capability ABI.
     Call(u16),
     /// Anything else: the thread's fault.
     Fault(Fault),
@@ -194,8 +205,9 @@ pub unsafe fn enter(ctx: &mut Ctx) -> Trap {
         return Trap::Irq;
     }
     match run_user(ctx) {
-        256 if ctx.r[RAX] & NATIVE == 0 => Trap::Call(0),
-        256 => Trap::Call(1),
+        256 if ctx.r[RAX] & NATIVE != 0 => Trap::Call(1),
+        256 if ctx.r[RAX] & CAP != 0 => Trap::Call(2),
+        256 => Trap::Call(0),
         v if v >= 32 || v == 2 => Trap::Irq,
         v => Trap::Fault(Fault { vector: v, error: ctx.error, addr: ctx.cr2 }),
     }
