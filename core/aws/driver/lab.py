@@ -205,7 +205,21 @@ class Cluster:
 
     def obj_set(self, i):
         s = self.obj_stats(i)
-        return {int(m["node"]): m["state"] for m in s["writeall"]["set"]} if s else {}
+        return {n: m["state"] for m in (s["writeall"].get("set") or []) if (n := self.member(m["node"])) is not None} if s else {}
+
+    def member(self, name):
+        """A set member's node number: objstore names a peer it has heard from
+        by its id, and one it has not by its address (ADDR:PORT); None if it
+        is neither."""
+        try:
+            return int(name)
+        except (TypeError, ValueError):
+            pass
+        host = str(name).rsplit(":", 1)[0]
+        for j in range(self.n):
+            if host in (self.ip(j), self.nodes[j].get("node_ip")):
+                return j
+        return None
 
     def obj_lease(self, i):
         s = self.obj_stats(i)
@@ -387,6 +401,14 @@ class NativeCluster(Cluster):
     def log(self, i, name, tail=3000):
         if name != "sqlrep":   # one console per node: shown once
             return ""
+        # The live serial console where ec2ctl streams one (stamped, and
+        # up to the moment asked); else EC2's snapshot, which lags.
+        try:
+            live = self.ctl("GET", f"/serial?node={i}&lines=120", 60).get("serial", "")
+            if live.strip():
+                return live
+        except Exception:  # noqa: BLE001
+            pass
         try:
             return self.ctl("GET", f"/console?node={i}", 60)["console"][-tail * 4:]
         except Exception as e:  # noqa: BLE001
@@ -1015,6 +1037,22 @@ def sc_cut_replica(c, wl):
     final_checks(c, wl, range(c.n), "cut off a replica")
 
 
+def furthest(c, nodes, within=30):
+    """Of the replicas `nodes`, the one furthest ahead (term, then LSN), as a
+    person would choose: one that does not answer (busy, or down) counts as
+    holding nothing, after waiting `within` s for all of them to answer."""
+    end = time.time() + within
+    while True:
+        s = {i: c.sql_status(i) for i in nodes}
+        if all(s.values()) or time.time() > end:
+            break
+        time.sleep(0.5)
+    quiet = [i for i in nodes if not s[i]]
+    if quiet:
+        note(f"node(s) {quiet} did not answer their status within {within} s: counted as holding nothing")
+    return max(nodes, key=lambda i: (s[i]["lsn_term"], s[i]["lsn"]) if s[i] else (-1, -1))
+
+
 @with_stack
 def sc_failover(c, wl):
     """The primary node killed during writes: the replica furthest ahead promoted by hand, the dead primary removed
@@ -1023,8 +1061,7 @@ def sc_failover(c, wl):
     c.kill_node(0)
     wl.targets = [1, 2]
     refused_fast(wl, t, [1, 2], "writes to be refused with the primary down")
-    s = {i: c.sql_status(i) for i in (1, 2)}
-    best = max((1, 2), key=lambda i: (s[i]["lsn_term"], s[i]["lsn"]))
+    best = furthest(c, (1, 2))
     st, said = c.promote(best)
     if st != 200 and "promote node" in said:
         other = 3 - best
@@ -1055,8 +1092,7 @@ def sc_cut_primary(c, wl):
     refused_fast(wl, t, [0, 1, 2], "writes to be refused with the primary cut off")
     wl.targets = [1, 2]
     time.sleep(c.lease / 1000 * 1.2)
-    s = {i: c.sql_status(i) for i in (1, 2)}
-    best = max((1, 2), key=lambda i: (s[i]["lsn_term"], s[i]["lsn"]))
+    best = furthest(c, (1, 2))
     st, said = c.promote(best)
     if st != 200 and "promote node" in said:
         best = 3 - best
@@ -1111,8 +1147,7 @@ def sc_rolling_restart(c, wl):
     wl.targets = [1, 2]
     # The replica furthest ahead, as a person would choose (and as
     # failover does): a promoted node that holds less steps down.
-    s_ = {i: c.sql_status(i) for i in (1, 2)}
-    best = max((1, 2), key=lambda i: (s_[i]["lsn_term"], s_[i]["lsn"]) if s_[i] else (-1, -1))
+    best = furthest(c, (1, 2))
     st, said = c.promote(best)
     if st != 200:
         best = 3 - best

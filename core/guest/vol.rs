@@ -312,6 +312,7 @@ impl Vol {
             }
         }
         let start = arch::now_us();
+        let mut looked = start;
         loop {
             let done = match &mut self.dev {
                 Disk::Virtio(dev) => match dev.poll(&mut self.bus) {
@@ -333,6 +334,7 @@ impl Vol {
                     if arch::now_us().saturating_sub(start) > TIMEOUT_US {
                         return None; // the buffers stay with the device; the volume is gone
                     }
+                    crate::disk_waiting(&mut looked);
                     core::hint::spin_loop();
                 }
                 Some((mut req, ok)) => {
@@ -631,6 +633,7 @@ impl Vol {
     /// not answer in time (then no more raw I/O is done).
     fn rwait(&mut self) -> Option<(usize, bool, Option<Vec<u8>>)> {
         let start = arch::now_us();
+        let mut looked = start;
         loop {
             let done: Option<(DmaBuf, DmaBuf, DmaBuf, bool, bool)> = match &mut self.dev {
                 Disk::Virtio(dev) => match dev.poll(&mut self.bus) {
@@ -664,6 +667,7 @@ impl Vol {
                     self.rbroken = true;
                     return None;
                 }
+                crate::disk_waiting(&mut looked);
                 core::hint::spin_loop();
                 continue;
             };

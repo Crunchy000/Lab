@@ -17,13 +17,20 @@
 #      objects and SQL writes reach all three nodes, databases identical
 #      page for page, and timings (printed).
 #
-# Needs nc (netcat) for the guest forwards.
+# Needs nc (netcat) for the guest forwards. NODE_FLAGS (images/node-stage.sh)
+# passes words to the core: NODE_FLAGS="lockstats=on netpoll=on" polls the
+# card as an ENA is polled on AWS.
 set -euo pipefail
 cd "$(dirname "$0")"
 command -v nc > /dev/null || { echo "nodes.sh: needs nc (netcat)"; exit 1; }
 cargo build --release --features isolation -q
 tmp="$(mktemp -d)"
-cleanup() { pkill -KILL -f "file:$tmp/vm" 2>/dev/null || true; rm -rf "$tmp"; }
+# NODES_LOGS=DIR keeps the three consoles there.
+cleanup() {
+  pkill -KILL -f "file:$tmp/vm" 2>/dev/null || true
+  [[ -n ${NODES_LOGS:-} ]] && mkdir -p "$NODES_LOGS" && cp "$tmp"/vm*.log "$NODES_LOGS"/ 2>/dev/null
+  rm -rf "$tmp"
+}
 trap cleanup EXIT
 declare -A P
 for i in 0 1 2; do

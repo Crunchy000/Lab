@@ -9,7 +9,8 @@ client holds no AWS credentials of its own.
 
 STATE.json (lab-aws native writes it): {"region", "run", "ami", "sg",
 "subnets": [3 ids], "ips": [3 addresses], "type", "tags": [TAG-SPECs,
-{name} in each], "data_gib", "account", "tag"}.
+{name} in each], "data_gib", "account", "tag"}, and optionally "key" (an
+SSH private key, for the EC2 serial console) and "serial_dir".
 
 Only these, and only on the run's three nodes (node i: subnet i, address
 i, the node AMI, a data volume, power-off stops it):
@@ -20,6 +21,8 @@ i, the node AMI, a data volume, power-off stops it):
   POST /start?node=I           start it again, with the same volumes
   GET  /state?node=I           its state (pending, running, stopped, ...)
   GET  /console?node=I         its console output (EC2's snapshot)
+  GET  /serial?node=I&lines=N  the last N lines of its live serial console (streamed to
+                               STATE's serial_dir from each time it runs, when STATE names a key)
   POST /cut?node=I             a network ACL on node I's subnet drops its traffic with the other
                                two nodes, both ways (the client, in subnet 0, still reaches it)
   POST /heal?node=I            undo the cut
@@ -27,7 +30,7 @@ i, the node AMI, a data volume, power-off stops it):
 
 Everything it does is printed, an instance's ARN when it starts and ends.
 """
-import http.server, json, subprocess, sys, threading
+import http.server, json, os, subprocess, sys, threading, time
 from urllib.parse import urlparse, parse_qs
 
 PORT, ST = int(sys.argv[1]), json.load(open(sys.argv[2]))
@@ -36,6 +39,7 @@ LOCK = threading.Lock()
 NODES = {}          # node -> instance id
 NACL = {}           # node -> its subnet's own network ACL
 ACCOUNT = ST.get("account", "?")
+SERIAL = {}         # node -> (its serial console stream, the file it goes to)
 
 
 def say(m):
@@ -60,9 +64,74 @@ def state(i):
     return d["Reservations"][0]["Instances"][0]["State"]["Name"]
 
 
+def serial(i):
+    """Stream node i's serial console, from when its instance runs, to
+    serial_dir/node{i}-{id}.serial, each line stamped with the time here
+    (EC2's snapshot lags, and misses what a stalled node says last)."""
+    if not ST.get("key") or not ST.get("serial_dir"):
+        return
+    serial_end(i)
+    iid = NODES[i]
+    path = os.path.join(ST["serial_dir"], f"node{i}-{iid}.serial")
+    SERIAL[i] = (None, path)
+
+    def go():
+        for _ in range(180):
+            if aws("describe-instances", "--instance-ids", iid, ok_fail=True).get("Reservations", [{}])[0] \
+                    .get("Instances", [{}])[0].get("State", {}).get("Name") == "running":
+                break
+            time.sleep(1)
+        pub = subprocess.run(["ssh-keygen", "-y", "-f", ST["key"]], capture_output=True, text=True).stdout.strip()
+        r = subprocess.run(["aws", "--region", REGION, "ec2-instance-connect", "send-serial-console-ssh-public-key",
+                            "--instance-id", iid, "--serial-port", "0", "--ssh-public-key", pub], capture_output=True, text=True)
+        if r.returncode != 0:
+            say(f"node {i}: no serial console ({r.stderr.strip()[-200:]})")
+            return
+        p = subprocess.Popen(["ssh", "-T", "-i", ST["key"], "-o", "StrictHostKeyChecking=accept-new",
+                              "-o", f"UserKnownHostsFile={ST['key']}.serial_known_hosts", "-o", "ConnectTimeout=10",
+                              "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
+                              f"{iid}.port0@serial-console.ec2-instance-connect.{REGION}.aws"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if SERIAL.get(i, (None, None))[1] != path:   # ended meanwhile
+            p.kill()
+            return
+        SERIAL[i] = (p, path)
+        say(f"node {i}: serial console streaming to {path}")
+        with open(path, "ab") as f:
+            for line in p.stdout:
+                t = time.time()
+                f.write(time.strftime("%H:%M:%S", time.gmtime(t)).encode() + f".{int(t * 1000) % 1000:03d} ".encode() + line)
+                f.flush()
+
+    threading.Thread(target=go, daemon=True).start()
+
+
+def serial_end(i):
+    p = SERIAL.get(i, (None, None))[0]
+    if p is not None and p.poll() is None:
+        p.kill()
+    SERIAL.pop(i, None)
+
+
+def serial_tail(i, n):
+    path = SERIAL.get(i, (None, None))[1]
+    if path is None:
+        # The last stream this node had, if any.
+        d = ST.get("serial_dir") or ""
+        old = sorted((os.path.join(d, f) for f in os.listdir(d) if f.startswith(f"node{i}-")), key=os.path.getmtime) if os.path.isdir(d) else []
+        path = old[-1] if old else None
+    if path is None or not os.path.exists(path):
+        return ""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 200 * n))
+        return b"\n".join(f.read().splitlines()[-n:]).decode(errors="replace")
+
+
 def terminate(i):
     if i not in NODES:
         return
+    serial_end(i)
     aws("terminate-instances", "--instance-ids", NODES[i], ok_fail=True)
     say(f"terminating node {i}: {ST['type']}, {arn(i)}")
     # Its address is free once it is gone: wait for that before a new launch.
@@ -80,6 +149,7 @@ def launch(i):
             "--instance-initiated-shutdown-behavior", "stop", "--tag-specifications", *tags)
     NODES[i] = d["Instances"][0]["InstanceId"]
     say(f"started node {i}: {ST['type']} at {ST['ips'][i]}, {arn(i)}")
+    serial(i)
     return NODES[i]
 
 
@@ -134,22 +204,28 @@ class H(http.server.BaseHTTPRequestHandler):
                     out = {}
                 elif u.path == "/stop":
                     aws("stop-instances", "--force", "--instance-ids", NODES[i])
+                    serial_end(i)
                     say(f"node {i}: stopped at once (power cut), {arn(i)}")
                     out = {}
                 elif u.path == "/start":
                     aws("start-instances", "--instance-ids", NODES[i])
                     say(f"node {i}: started again, {arn(i)}")
+                    serial(i)
                     out = {}
                 elif u.path == "/state":
                     out = {"state": state(i), "id": NODES.get(i)}
                 elif u.path == "/console":
                     d = aws("get-console-output", "--latest", "--instance-id", NODES[i], ok_fail=True)
                     out = {"console": d.get("Output", "")}
+                elif u.path == "/serial":
+                    out = {"serial": serial_tail(i, int(q.get("lines", ["200"])[0]))}
                 elif u.path in ("/cut", "/heal"):
                     cut(i, u.path == "/cut")
                     out = {}
                 elif u.path == "/end":
                     ids = list(NODES.values())
+                    for j in list(SERIAL):
+                        serial_end(j)
                     if ids:
                         aws("terminate-instances", "--instance-ids", *ids, ok_fail=True)
                         for j in list(NODES):

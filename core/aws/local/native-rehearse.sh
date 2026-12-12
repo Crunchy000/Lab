@@ -27,7 +27,7 @@ sleep 1
 python3 - "$port" > "$tmp/cluster.json" <<'PY'
 import json, sys
 print(json.dumps({"name": "native-rehearse", "native": {"ctl": f"http://127.0.0.1:{sys.argv[1]}", "boot_timeout": 120},
-                  "nodes": [{"id": i, "ip": f"127.0.0.{11 + i}", "az": "local", "type": "qemu"} for i in range(3)],
+                  "nodes": [{"id": i, "ip": f"127.0.0.{11 + i}", "node_ip": f"10.42.{i + 1}.51", "az": "local", "type": "qemu"} for i in range(3)],
                   "app": "", "lease_ms": 1000, "hb_ms": 100}))
 PY
 sed -i "s|\"app\": \"\"|\"app\": \"$core/aws/node/labapp.py\"|" "$tmp/cluster.json"

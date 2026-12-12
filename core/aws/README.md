@@ -194,8 +194,14 @@ three instances but the address EC2 gives each; the first is sqlrep's
 primary. The client then runs `driver/nodecheck.py`: every objstore holds
 a lease, the primary takes writes, objects and SQL writes reach all three
 nodes, the databases are identical page for page, and timings for SQL
-writes and 64 KiB puts; then all three are terminated (they would end at
-their 20 minute deadline anyway). Results: `results/native-cluster-TYPE.check`,
+writes and 64 KiB puts, then 30 s of load (6 clients putting 1 MiB
+objects, 2 writing SQL) in which no call may fail and no node may go 5 s
+without answering; then all three are terminated (they would end at
+their 20 minute deadline anyway). The node image prints, every 10 s
+(`lockstats=on`), the longest the network card went unread and how the
+big lock was used: an ENA has no interrupt here, so its home core reads
+it every millisecond on a timer while a program runs or the disk is
+waited on, and every half millisecond when idle. Results: `results/native-cluster-TYPE.check`,
 and each node's console and timeline. guest/nodes.sh runs the same check on
 three QEMU VMs.
 
@@ -211,7 +217,10 @@ a network ACL on the node's subnet dropping its traffic with the other two
 (nodes are one per subnet and zone for that, as in the baseline); a lost
 node is a new instance with an empty volume. The order apps run on the
 client, one per node. `boot`, `net`, `disk`, `sqlite-grpc`, `freeze` and
-`slow-link` need the agent, gRPC or tc on the node and are skipped.
+`slow-link` need the agent, gRPC or tc on the node and are skipped. Each
+node's serial console is streamed live (when the account allows the EC2
+serial console) to `results/STAMP.serial/`, and a failed stage or
+scenario shows each node's last lines.
 `local/native-rehearse.sh` runs the same against three QEMU VMs on one
 machine (`local/qemuctl.py` in place of ec2ctl.py).
 

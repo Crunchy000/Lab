@@ -3,7 +3,7 @@
 sqlrep on each, images/node-stage.sh), from outside: guest/nodes.sh on
 three QEMU VMs, lab-aws boot-cluster on three native instances.
 
-  nodecheck.py HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT [wait=SECS]
+  nodecheck.py HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT HOST:S3PORT:SQLPORT [wait=SECS] [load=SECS]
 
 Node N is the Nth argument (its id, which it took from its own address).
 Waits up to `wait` seconds (300) for every node to answer, then:
@@ -14,11 +14,18 @@ Waits up to `wait` seconds (300) for every node to answer, then:
      one put on node 2 from node 0;
   3. a write on sqlrep's primary, and one sent to a replica (passed on to
      the primary), are on all three, the databases identical page for page;
-  4. timings: 50 SQL writes one after another, 20 puts of 64 KiB (printed).
+  4. timings: 50 SQL writes one after another, 20 puts of 64 KiB (printed);
+  5. load, for `load` seconds (30; 0 skips it): 6 clients putting 1 MiB
+     objects round the nodes and 2 writing SQL (one to the primary, one
+     through a replica), while every node's status is asked twice a
+     second: no call fails, no node goes 5 s without answering, and after
+     it every lease is held and the databases are identical. The live
+     native nodes stalled under the driver's load this way (one vCPU, a
+     polled card); this is the cheap way to see it.
 
 Lines start `ok`, `FAIL` or `time`; the exit status is 1 on a FAIL.
 """
-import http.client, json, os, sys, time
+import http.client, json, os, sys, threading, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../node"))
 import labapp  # noqa: E402
@@ -26,9 +33,12 @@ import labapp  # noqa: E402
 S3KEY, S3SECRET = "objkey", "objsecret0123456789"
 NODES = []
 WAIT = 300
+LOAD = 30
 for a in sys.argv[1:]:
     if a.startswith("wait="):
         WAIT = int(a[5:])
+    elif a.startswith("load="):
+        LOAD = int(a[5:])
     else:
         h, s, q = a.rsplit(":", 2)
         NODES.append((h, int(s), int(q)))
@@ -147,4 +157,82 @@ for k in range(20):
         fail(f"objstore: put {k} on node {k % 3}: {st} {b[:200]!r}")
 lat.sort()
 print(f"time  objstore: 20 puts of 64 KiB, each on all three: p50 {1000 * lat[10]:.1f} ms, max {1000 * lat[-1]:.1f} ms", flush=True)
+
+
+def pct(v, q):
+    v = sorted(v)
+    return 1000 * v[min(len(v) - 1, int(q * len(v)))] if v else float("nan")
+
+
+def load(secs):
+    """6 putters of 1 MiB, 2 SQL writers, and a status prober per node, for secs."""
+    stop = time.time() + secs
+    puts, sqls, errs, lock = [], [], [], threading.Lock()
+    quiet = {i: 0.0 for i in range(3)}   # longest a node went without answering its status
+
+    def putter(w):
+        blob, k = os.urandom(1 << 20), 0
+        while time.time() < stop:
+            i = (w + k) % 3
+            a = time.time()
+            try:
+                st, b = s3(i, "PUT", f"load{w}-{k % 4}", blob)
+            except (OSError, http.client.HTTPException) as e:
+                st, b = 0, repr(e).encode()
+            with lock:
+                (puts if st == 200 else errs).append(time.time() - a if st == 200 else f"put {w}/{k} on node {i}: {st} {b[:120]!r}")
+            k += 1
+
+    def writer(i):
+        k = 0
+        while time.time() < stop:
+            a = time.time()
+            try:
+                st, b = sql(i, "POST", "/exec", f"INSERT OR REPLACE INTO t VALUES ('l{i}-{k % 100}', '{k}')".encode())
+            except (OSError, http.client.HTTPException) as e:
+                st, b = 0, repr(e).encode()
+            with lock:
+                (sqls if st == 200 else errs).append(time.time() - a if st == 200 else f"sql {k} via node {i}: {st} {b[:120]!r}")
+            k += 1
+
+    def prober(i):
+        last = time.time()
+        while time.time() < stop:
+            try:
+                if stats(i) is not None and sql(i, "GET", "/status")[0] == 200:
+                    last = time.time()
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            quiet[i] = max(quiet[i], time.time() - last)
+            time.sleep(0.5)
+
+    ts = [threading.Thread(target=putter, args=(w,)) for w in range(6)]
+    ts += [threading.Thread(target=writer, args=(i,)) for i in (0, 2)]
+    ts += [threading.Thread(target=prober, args=(i,)) for i in range(3)]
+    a = time.time()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    took = time.time() - a
+    print(f"time  load: {len(puts)} puts of 1 MiB in {took:.0f} s ({len(puts) / took:.1f} MiB/s into the cluster, x3 stored): "
+          f"p50 {pct(puts, 0.5):.0f} ms, p99 {pct(puts, 0.99):.0f} ms, max {pct(puts, 1):.0f} ms", flush=True)
+    print(f"time  load: {len(sqls)} SQL writes alongside: p50 {pct(sqls, 0.5):.1f} ms, p99 {pct(sqls, 0.99):.0f} ms, max {pct(sqls, 1):.0f} ms", flush=True)
+    print("time  load: longest each node went without answering its status: " + ", ".join(f"node {i} {quiet[i]:.1f} s" for i in range(3)), flush=True)
+    for e in errs[:10]:
+        print(f"      {e}", flush=True)
+    if errs:
+        fail(f"load: {len(errs)} calls failed (first above)")
+    if max(quiet.values()) > 5:
+        fail("load: a node went more than 5 s without answering")
+    wait("every objstore's lease after the load", lambda: all((stats(i) or {}).get("writeall", {}).get("lease") for i in range(3)), 60)
+    wait("sqlrep's three nodes to reach one position after the load", level, 60)
+    h = {i: sql(i, "GET", "/dbhash")[1].strip() for i in range(3)}
+    if len(set(h.values())) != 1:
+        fail(f"load: databases differ page for page after it: {h}")
+    print(f"ok    load: {secs} s of parallel 1 MiB puts and SQL writes: none failed, no node stalled, leases held, databases identical", flush=True)
+
+
+if LOAD > 0:
+    load(LOAD)
 print("ok    nodecheck: pass", flush=True)

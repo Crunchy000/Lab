@@ -869,12 +869,21 @@ cmd_native() { # cmd_native stage|scenario|all NAMES...
   local t="${LAB_NATIVE_TYPE:-c7g.medium}" port=7990 stamp ctl rc=0
   stamp="$(date -u +%Y%m%dT%H%M%S)"
   mkdir -p "$S/results"
-  python3 - "$S/native.json" "$REGION" "$RUN" "$AMI" "$SG" "$t" "$ACCOUNT" "$TAG" $SUBNETS <<'PY'
+  # Each node's serial console, live (when the account allows it), to
+  # results/STAMP.serial/: what a stalled node said last.
+  local key="" sdir="$S/results/$stamp.serial"
+  if [[ $(txt ec2 get-serial-console-access-status --query SerialConsoleAccessEnabled 2>/dev/null) == True ]]; then
+    key="$S/key"; mkdir -p "$sdir"
+  else
+    say "serial console access is off for this account (EC2 > Settings > EC2 Serial Console): EC2's console snapshots only"
+  fi
+  python3 - "$S/native.json" "$REGION" "$RUN" "$AMI" "$SG" "$t" "$ACCOUNT" "$TAG" "$key" "$sdir" $SUBNETS <<'PY'
 import json, sys
-out, region, run, ami, sg, t, acct, tag, *subnets = sys.argv[1:]
+out, region, run, ami, sg, t, acct, tag, key, sdir, *subnets = sys.argv[1:]
 spec = lambda kind: f"ResourceType={kind},Tags=[{{Key=Name,Value={{name}}}},{{Key=lab,Value={tag}}},{{Key=lab-run,Value={run}}}]"
 json.dump({"region": region, "run": run, "ami": ami, "sg": sg, "type": t, "account": acct, "tag": tag, "subnets": subnets[:3],
-           "ips": ["10.42.1.51", "10.42.2.51", "10.42.3.51"], "data_gib": 2, "tags": [spec("instance"), spec("volume")]}, open(out, "w"))
+           "ips": ["10.42.1.51", "10.42.2.51", "10.42.3.51"], "data_gib": 2, "tags": [spec("instance"), spec("volume")],
+           "key": key, "serial_dir": sdir}, open(out, "w"))
 PY
   python3 "$here/driver/ec2ctl.py" "$port" "$S/native.json" > "$S/results/$stamp.ec2ctl.log" 2>&1 &
   ctl=$!
@@ -912,6 +921,7 @@ PY
     ec2 terminate-instances --instance-ids $left > /dev/null
   fi
   grep '^ec2ctl: \(started\|terminated\)' "$S/results/$stamp.ec2ctl.log" >&2 || true
+  [[ -n $key ]] && say "the nodes' serial consoles: $sdir"
   return "$rc"
 }
 

@@ -22,6 +22,11 @@ out="${1:?usage: node-stage.sh OUT.img [IP/N]}"
 ip="${2:-}"
 nodes="${NODES:-10.42.1.51,10.42.2.51,10.42.3.51}"
 deadline="${DEADLINE:-1200}"
+# Machine-wide words for the core (on objstore's line): lockstats=on prints,
+# every 10 s, how long the card went unread and the big lock's use (what a
+# stalled node was doing); netpoll=on polls a card that has an interrupt
+# (virtio, under QEMU) as an ENA is polled.
+flags="${NODE_FLAGS-lockstats=on}"
 g="$core/guest/linux"
 (cd "$g/objstore" && cargo build --release -q --target aarch64-unknown-linux-musl)
 sqlrep="$("$g/sqlrep/build.sh" core | tail -1)"
@@ -29,7 +34,7 @@ obj="$g/objstore/target/aarch64-unknown-linux-musl/release/objstore"
 outs() { local p o=""; for n in ${nodes//,/ }; do for p in "$@"; do o+="${o:+,}$n:$p"; done; done; echo "$o"; }
 # region=: MiB of the data volume (the second NVMe disk on an instance;
 # the boot disk, partitioned, is never written).
-obj_cmd="net=9000,9100 objstore port=9000 cport=9100 nodes=$nodes extent=16 key=objkey secret=objsecret0123456789 cluster=lab-cluster-secret writeall lease=1000 tcp=own out=$(outs 9100) region=1024 mem=256 restarts=0 deadline=$deadline${ip:+ ip=$ip}"
+obj_cmd="net=9000,9100 objstore port=9000 cport=9100 nodes=$nodes extent=16 key=objkey secret=objsecret0123456789 cluster=lab-cluster-secret writeall lease=1000 tcp=own out=$(outs 9100) region=1024 mem=256 restarts=0 deadline=$deadline${ip:+ ip=$ip}${flags:+ $flags}"
 # slot=4+8: sqlrep is 5 MiB, past one 4 MiB slot: it takes 8 MiB from 4 MiB on.
 sql_cmd="net=8080,7000 sqlrep nodes=$nodes primary=0 dir=/tmp/db region=/dev/region rep=7000 http=8080 hb=100 writeall lease=1000 core tcp=own out=$(outs 7000 8080) region=256 mem=64 slot=4+8 restarts=0"
 tmp="$(mktemp -d)"
