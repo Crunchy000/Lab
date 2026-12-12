@@ -27,7 +27,7 @@ i, the node AMI, a data volume, power-off stops it):
 
 Everything it does is printed, an instance's ARN when it starts and ends.
 """
-import http.server, json, subprocess, sys, threading, time
+import http.server, json, subprocess, sys, threading
 from urllib.parse import urlparse, parse_qs
 
 PORT, ST = int(sys.argv[1]), json.load(open(sys.argv[2]))

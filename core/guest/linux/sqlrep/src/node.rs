@@ -807,12 +807,19 @@ impl Node {
         match m {
             Msg::Append { term, leader, seq, prev_lsn, prev_term, prev_chain, commit, lease, out, batches } => {
                 let r = self.on_append(term, leader, seq, (prev_lsn, prev_term, prev_chain), batches);
+                // Who is out of the set, from the primary of this term, kept
+                // whether or not this log matches the primary's yet: a node
+                // still catching up (restarted, or rejoining) must not keep an
+                // older view, or once promoted it would take a node holding
+                // answered writes it lacks for one that is out, and overwrite it.
+                if self.cfg.writeall && term == self.term && self.role == Role::Replica {
+                    self.save_out(out);
+                }
                 // What a read may show, from the primary of this term, once
                 // this log is known to be a part of the primary's.
                 if matches!(r, Msg::Ack { .. }) {
                     self.commit = self.commit.max(commit);
                     if self.cfg.writeall {
-                        self.save_out(out);
                         let l = self.cfg.lease;
                         if lease != 0 {
                             self.rep_hold.granted(lease, l);
