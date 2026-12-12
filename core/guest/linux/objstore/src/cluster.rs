@@ -62,6 +62,11 @@ const BACKOFF: Duration = Duration::from_secs(2);
 const CATCH_UP: Duration = Duration::from_secs(20);
 /// Write-all: how often each peer is asked for a lease.
 const HB: Duration = Duration::from_millis(250);
+/// Write-all: a peer that has not answered a lease request in this long is
+/// taken as down for new writes: they are refused at once (503) until it
+/// answers again or is removed, rather than each waiting `WAIT` for it. A
+/// peer answers a lease request at once, also while it waits on others.
+const HB_WAIT: Duration = Duration::from_secs(2);
 
 /// What the server's thread waits on: a peer's answer to one of its
 /// requests, or a peer's request to it.
@@ -382,8 +387,10 @@ impl Cluster {
     /// Write-all: why a write would not be acknowledged now.
     pub fn write_blocked(&self) -> Option<String> {
         let wa = self.wa.as_ref()?;
+        let now = Instant::now();
         for (i, p) in self.peers.iter().enumerate() {
-            if wa.member(i) && p.down.load(Ordering::Relaxed) {
+            let silent = wa.hb_out[i].is_some_and(|(_, t)| now.duration_since(t) >= HB_WAIT);
+            if wa.member(i) && (p.down.load(Ordering::Relaxed) || silent) {
                 let id = wa.ids[i].map_or_else(|| "?".to_string(), |x| x.to_string());
                 return Some(format!(
                     "node {id} ({}) is not reachable: writes wait for every node, so they stop until it is back or removed (/_objstore/remove?node={id})",
