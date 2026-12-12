@@ -624,17 +624,21 @@ impl Proc {
             2 | 3 => self.cpu_us,
             _ => arch::now_us(),
         };
+        let us = crate::coarse(us, crate::clock_res(self.fds.owner() as usize));
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
         if sys::write_user(crate::cur_pm(), tp, 16, &b) { 0 } else { -EFAULT }
     }
 
-    /// clock_getres: every clock is kept in microseconds (`clock_gettime`).
-    /// A null `res` only asks whether the clock exists.
+    /// clock_getres: every clock is kept in microseconds (`clock_gettime`),
+    /// or the process's `clock_us=`. A null `res` only asks whether the
+    /// clock exists.
     fn clock_getres(&mut self, res: u64) -> i64 {
         let mut b = [0u8; 16];
-        b[8..].copy_from_slice(&1000u64.to_le_bytes());
+        let us = crate::clock_res(self.fds.owner() as usize).max(1);
+        b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        b[8..].copy_from_slice(&((us % 1_000_000) * 1000).to_le_bytes());
         if res == 0 || sys::write_user(crate::cur_pm(), res, 16, &b) { 0 } else { -EFAULT }
     }
 
@@ -655,7 +659,7 @@ impl Proc {
         if tv == 0 {
             return 0;
         }
-        let us = arch::wall_us();
+        let us = crate::coarse(arch::wall_us(), crate::clock_res(self.fds.owner() as usize));
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         b[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());

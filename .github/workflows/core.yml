@@ -228,6 +228,8 @@ jobs:
           key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*', 'core/guest/linux/quickjs/net.c', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
       - name: CPython runs a script at EL0 under the core (aarch64)
         run: guest/python.sh
+      - name: The same with a coarse clock (clock_us=100) - its counter reads trap, every clock rounded
+        run: PYTHON_EXTRA=clock_us=100 guest/python.sh
       - name: QuickJS runs a module at EL0 under the core (aarch64)
         run: guest/quickjs.sh
       - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
@@ -438,6 +440,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: The web app at EL0 over virtio-net-pci, attacked from the host
         run: guest/isolation.sh
+      - name: Speculation hardening on QEMU's A57, A76, N1 and V1 models - branch-history clearing per core, SSBS, tenants on shared cores, a coarse clock
+        run: guest/speculation.sh
       - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver

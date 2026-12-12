@@ -935,7 +935,7 @@ impl Fds {
     /// (musl's `fstat` is that call); any other path is resolved from `/`.
     pub fn statat(&mut self, dirfd: i64, path: u64, out: u64, flags: u64) -> i64 {
         const AT_EMPTY_PATH: u64 = 0x1000;
-        if flags & AT_EMPTY_PATH != 0 && sys::read_user(crate::cur_pm(), path, 1).is_some_and(|b| b[0] == 0) {
+        if flags & AT_EMPTY_PATH != 0 && sys::read_user(crate::cur_pm(), path, 1).is_some_and(|b| b.first() == Some(&0)) {
             return self.fstat(dirfd, out);
         }
         let p = match self.at_path(dirfd, path) {

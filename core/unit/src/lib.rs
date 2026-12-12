@@ -90,6 +90,9 @@ pub mod sha256;
 #[path = "../../src/slots.rs"]
 pub mod slots;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/nospec.rs"]
+pub mod nospec;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/sys.rs"]
 pub mod sys;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]

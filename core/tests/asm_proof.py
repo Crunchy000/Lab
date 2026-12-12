@@ -32,6 +32,21 @@ exception), continuing the same symbolic run:
 Every other vector (an exception taken from EL1, FIQ, SError, AArch32)
 reaches `core_fault`, which stops the machine.
 
+The core has seven vector tables, one per way of clearing the branch
+history an app leaves behind (Spectre-BHB), and each core takes the one its
+design needs (`user::init`, `nospec::bhb`): `vectors` (nothing to clear),
+`vectors_clrbhb`, and `vectors_bhb<k>` for k = 8, 24, 32, 38, 132. X1-X3
+and the other vectors are proved for every table, and for the two entries
+from EL0 of each:
+  B1. Before the entry reaches `trap_sync` or `trap_irq` (before any other
+      branch the core takes), `vectors_bhb<k>` executes at least k taken
+      branches to the next instruction, then `dsb nsh` and `isb` after the
+      last of them (Arm's loop); `vectors_clrbhb` executes `clrbhb` then
+      `isb`. (Their instructions are the vector entries themselves, and
+      are covered by --mutants. Their semantics here are not yet checked
+      against Sail by tests/isla_check.py, which covers run_user ..
+      core_trap.)
+
 All of this is proved for a stack pointer that is a multiple of 16 at
 run_user's first instruction, as AArch64 code is compiled to keep it:
   S0. The stack pointer every core starts with is a multiple of 16: core 0
@@ -165,6 +180,8 @@ class State:
         self.sys = {}
         self.mem = None
         self.spchecks = []            # sp values used as a base: must be 16-aligned
+        self.z = None                 # PSTATE.Z after the last subs (a z3 Bool)
+        self.events = []              # what B1 looks at: ("b4",), ("dsb", op), ("isb",), ("clrbhb",)
 
 
 BASES = {}      # name -> z3 term of a base pointer (ctx, sp at entry)
@@ -305,6 +322,22 @@ def step(s, mn, ops, sysreg):
         s.sys[sysreg] = reg_get(s, ops[0])
     elif mn == "mrs":
         reg_set(s, ops[0], s.sys[sysreg])
+    elif mn == "subs":
+        a = reg_get(s, ops[1])
+        r = a - BV(imm(ops[2]))
+        reg_set(s, ops[0], r)
+        s.z = r == 0
+    elif mn == "b.ne":
+        if s.z is None:
+            raise Unsupported("b.ne with no flags set")
+        z = z3.simplify(s.z)
+        if not z3.is_bool(z) or not (z3.is_true(z) or z3.is_false(z)):
+            raise Unsupported("b.ne on a condition that is not a constant")
+        return None if z3.is_true(z) else ("b", imm(ops[0]))
+    elif mn == "dsb":
+        s.events.append(("dsb", ops[0] if ops else ""))
+    elif mn == "hint" and ops == ["#0x16"]:
+        s.events.append(("clrbhb",))
     elif mn == "b":
         return ("b", imm(ops[0]))
     elif mn == "bl":
@@ -313,14 +346,16 @@ def step(s, mn, ops, sysreg):
         return ("ret", reg_get(s, ops[0] if ops else "x30"))
     elif mn == "eret":
         return ("eret",)
-    elif mn in ("nop", "isb"):
+    elif mn == "isb":
+        s.events.append(("isb",))
+    elif mn == "nop":
         pass
     else:
         raise Unsupported(f"instruction {mn} {', '.join(ops)}")
     return None
 
 
-def run(s, pc, fetch, stop, limit=400):
+def run(s, pc, fetch, stop, limit=1000):
     """Execute from pc until a transfer `stop` accepts. Returns (kind, pc/value)."""
     for _ in range(limit):
         mn, ops, sysreg = fetch(pc)
@@ -328,6 +363,7 @@ def run(s, pc, fetch, stop, limit=400):
         if t is None:
             pc += 4
         elif t[0] == "b":
+            s.events.append(("b4",) if t[1] == pc + 4 else ("b", t[1]))
             pc = t[1]
         elif stop(t):
             return t
@@ -357,8 +393,42 @@ def inside(a, n, lo, hi):
     return z3.And(z3.ULE(lo, a), z3.ULE(a + n, hi), z3.ULE(a, a + n))
 
 
-def prove(syms, fetch, quiet=False):
-    """All obligations: E1-E3 from `run_user`, then X1-X3. Returns the list of failed ones (empty: proved)."""
+# The vector tables (guest/asm/el0.S) and what each must do on entry from
+# EL0 before anything else: None, "clrbhb", or the loop's k.
+TABLES = {"vectors": None, "vectors_clrbhb": "clrbhb", "vectors_bhb8": 8, "vectors_bhb24": 24,
+          "vectors_bhb32": 32, "vectors_bhb38": 38, "vectors_bhb132": 132}
+
+
+def bhb_ok(events, need, trap, lo):
+    """B1 on the events of one entry (the 0x80 bytes from `lo`), up to its
+    branch to `trap`. The loop's own backward branch stays in the entry."""
+    ev = []
+    for e in events:
+        if e == ("b", trap):
+            break
+        if e[0] == "b" and not lo <= e[1] < lo + 0x80:
+            return f"a branch to {e[1]:#x} before the history is cleared"
+        ev.append(e)
+    else:
+        return "never reaches the trap handler"
+    if need is None:
+        return None
+    if need == "clrbhb":
+        i = [j for j, e in enumerate(ev) if e == ("clrbhb",)]
+        return None if i and ("isb",) in ev[i[-1]:] else "no clrbhb then isb"
+    taken = [j for j, e in enumerate(ev) if e == ("b4",)]
+    if len(taken) < need:
+        return f"{len(taken)} taken branches, not {need}"
+    rest = ev[taken[-1]:]
+    if ("dsb", "nsh") not in rest or ("isb",) not in rest[rest.index(("dsb", "nsh")):]:
+        return "no dsb nsh then isb after the loop"
+    return None
+
+
+def prove(syms, fetch, quiet=False, tables=None):
+    """All obligations: E1-E3 from `run_user`, then X1-X3 and B1 for each
+    vector table in `tables` (default: all). Returns the list of failed ones
+    (empty: proved)."""
     s = State()
     X = [z3.BitVec(f"x{i}", 64) for i in range(31)]
     Q = [z3.BitVec(f"q{i}", 128) for i in range(32)]
@@ -394,10 +464,20 @@ def prove(syms, fetch, quiet=False):
         P.ok("sp aligned", b & 15 == 0)
     entry = s
 
+    for name in (tables or TABLES):
+        if name not in syms:
+            P.failed.append(f"the binary has no vector table {name}")
+            continue
+        exits(P, syms, fetch, name, entry, X, Q, S, FC0, ctx)
+    return P.failed, entry
+
+
+def exits(P, syms, fetch, name, entry, X, Q, S, FC0, ctx):
+    """X1-X3 and B1 through vector table `name`, and its other vectors."""
     # ---- exit, through each vector -------------------------------------
-    vec = syms["vectors"]
+    vec = syms[name]
     if vec & 0x7FF:
-        P.failed.append("vectors is not 2 KiB aligned")
+        P.failed.append(f"{name} is not 2 KiB aligned")
     for kind, voff in (("sync", 0x400), ("irq", 0x480)):
         s = State()
         s.mem, s.sp, s.spchecks = entry.mem.copy(), entry.sp, []     # sp and frame as run_user left them
@@ -408,29 +488,33 @@ def prove(syms, fetch, quiet=False):
                ("sp_el0", "elr_el1", "spsr_el1", "fpcr", "fpsr", "tpidr_el0", "esr_el1")}
         s.sys = dict(app)
         t = run(s, vec + voff, fetch, lambda t: t[0] == "ret")
+        why = bhb_ok(s.events, TABLES[name], syms["trap_sync" if kind == "sync" else "trap_irq"], vec + voff)
+        if why:
+            P.failed.append(f"B1 {name} {kind}: {why}")
+        lab = f"{name} {kind}"
         m = s.mem
         cc = lambda off, n=8: ld(m, ctx + off, n)
         for i in range(31):
-            P.ok(f"X1 {kind} saves x{i}", cc(8 * i) == A[i])
+            P.ok(f"X1 {lab} saves x{i}", cc(8 * i) == A[i])
         for k, r in (("sp", "sp_el0"), ("elr", "elr_el1"), ("spsr", "spsr_el1"),
                      ("fpcr", "fpcr"), ("fpsr", "fpsr"), ("tpidr", "tpidr_el0")):
-            P.ok(f"X1 {kind} saves {r}", cc(OFF[k]) == app[r])
+            P.ok(f"X1 {lab} saves {r}", cc(OFF[k]) == app[r])
         for i in range(32):
-            P.ok(f"X1 {kind} saves q{i}", cc(OFF["q"] + 16 * i, 16) == AQ[i])
-        P.ok(f"X2 {kind} returns to the caller", t[1] == X[30])
-        P.ok(f"X2 {kind} restores sp", s.sp == S)
+            P.ok(f"X1 {lab} saves q{i}", cc(OFF["q"] + 16 * i, 16) == AQ[i])
+        P.ok(f"X2 {lab} returns to the caller", t[1] == X[30])
+        P.ok(f"X2 {lab} restores sp", s.sp == S)
         for i in range(19, 30):
-            P.ok(f"X2 {kind} restores x{i}", s.x[i] == X[i])
+            P.ok(f"X2 {lab} restores x{i}", s.x[i] == X[i])
         for i in range(8, 16):
-            P.ok(f"X2 {kind} restores d{i}", z3.Extract(63, 0, s.q[i]) == z3.Extract(63, 0, Q[i]))
-        P.ok(f"X2 {kind} restores fpcr", s.sys["fpcr"] == FC0)
+            P.ok(f"X2 {lab} restores d{i}", z3.Extract(63, 0, s.q[i]) == z3.Extract(63, 0, Q[i]))
+        P.ok(f"X2 {lab} restores fpcr", s.sys["fpcr"] == FC0)
         want = app["esr_el1"] if kind == "sync" else BV(2**64 - 1)
-        P.ok(f"X2 {kind} x0", s.x[0] == want)
+        P.ok(f"X2 {lab} x0", s.x[0] == want)
         for (b, o), (n, _) in s.mem.w.items():
             okk = (b == "ctx" and 0 <= o and o + n <= CTX_SIZE) or (b == "sp" and -FRAME - 16 <= o and o + n <= 0)
-            P.ok(f"X3 {kind} store to {b}{o:+} inside ctx or the frame", z3.BoolVal(okk))
+            P.ok(f"X3 {lab} store to {b}{o:+} inside ctx or the frame", z3.BoolVal(okk))
         for b in s.spchecks:
-            P.ok(f"{kind} sp aligned", b & 15 == 0)
+            P.ok(f"{lab} sp aligned", b & 15 == 0)
 
     # ---- every other vector stops the machine ---------------------------
     for voff in range(0, 0x800, 0x80):
@@ -442,10 +526,9 @@ def prove(syms, fetch, quiet=False):
         try:
             t = run(s, vec + voff, fetch, lambda t: t[0] == "bl", limit=16)
             if t[1] != syms["core_fault"]:
-                P.failed.append(f"vector {voff:#x} does not reach core_fault")
+                P.failed.append(f"{name} vector {voff:#x} does not reach core_fault")
         except Unsupported as e:
-            P.failed.append(f"vector {voff:#x}: {e}")
-    return P.failed, entry
+            P.failed.append(f"{name} vector {voff:#x}: {e}")
 
 
 # S0: (stub, the Rust function it calls, the one instruction that may name sp,
@@ -516,6 +599,22 @@ def checked_range(syms, read):
     return [a for a in range(lo, hi, 4)]
 
 
+def entry_range(syms, read):
+    """The instructions of each table's two entries from EL0, up to and
+    including the branch to trap_sync or trap_irq: (address, table)."""
+    out = []
+    for name in TABLES:
+        for voff, trap in ((0x400, "trap_sync"), (0x480, "trap_irq")):
+            a = syms[name] + voff
+            while True:
+                out.append((a, name))
+                mn, ops, _ = decode(struct.unpack("<I", read(a, 4))[0], a)
+                if mn == "b" and imm(ops[0]) == syms[trap]:
+                    break
+                a += 4
+    return out
+
+
 def main():
     args = sys.argv[1:]
     mutants = "--mutants" in args
@@ -541,8 +640,9 @@ def main():
             print("  ", f)
         sys.exit(1)
     n = checked_range(syms, read)
-    print(f"asm proof: run_user, trap save, back_to_core and 16 vectors proved "
-          f"({len(n)} instructions, E1-E3, X1-X3)")
+    ent = entry_range(syms, read)
+    print(f"asm proof: run_user, trap save, back_to_core and the 16 vectors of each of {len(TABLES)} "
+          f"vector tables proved ({len(n)} + {len(ent)} instructions, E1-E3, X1-X3, B1)")
     print(f"asm proof: every core starts on a stack pointer that is a multiple of 16 "
           f"(S0: __stack_top = {syms['__stack_top']:#x}, SEC_STACKS = {syms['SEC_STACKS']:#x})")
     if not mutants:
@@ -559,6 +659,18 @@ def main():
         if not f:
             survived.append(f"{a:#x}: {decode(word, a)[0]}")
     print(f"asm mutants: {len(n) - len(survived)} of {len(n)} single-instruction nops rejected")
+    # The entries from EL0 of each table: each nop checked against that table.
+    before = len(survived)
+    for a, name in ent:
+        word = struct.unpack("<I", read(a, 4))[0]
+        try:
+            f, _ = prove(syms, fetcher(a), tables=[name])
+        except (Unsupported, KeyError):
+            f = ["control flow left the checked code"]
+        if not f:
+            survived.append(f"{a:#x} ({name}): {decode(word, a)[0]}")
+    print(f"asm mutants: {len(ent) - (len(survived) - before)} of {len(ent)} nops in the vector "
+          f"tables' entries from EL0 rejected")
     # S0: each of the two addresses moved 8 bytes, and each instruction it
     # rests on replaced by a nop, must be noticed.
     for name in ("__stack_top", "SEC_STACKS"):

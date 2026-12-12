@@ -7,7 +7,7 @@
 
 // mmu_enable(x0 = TTBR0, x1 = MAIR_EL1, x2 = TCR_EL1)
 // Called with the MMU off. Programs the translation registers, drops any
-// stale translations, then sets SCTLR_EL1.M, C and I and clears WXN and A
+// stale translations, then sets SCTLR_EL1.M, C and I and clears WXN, A and DSSBS
 // (mmu::SCTLR_SET and mmu::SCTLR_CLR), leaving every other bit alone.
     .global mmu_enable
 mmu_enable:
@@ -24,6 +24,7 @@ mmu_enable:
     orr     x3, x3, #(1 << 12)   // I
     bic     x3, x3, #(1 << 19)   // WXN off (permissions come from the descriptors)
     bic     x3, x3, #(1 << 1)    // A off
+    bic     x3, x3, #(1 << 44)   // DSSBS off: exceptions into the core clear PSTATE.SSBS
     msr     sctlr_el1, x3
     isb
     ret

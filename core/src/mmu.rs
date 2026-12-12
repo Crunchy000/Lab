@@ -175,9 +175,11 @@ pub const MAIR_EL1: u64 = 0xff00;
 pub const TCR_EL1: u64 = 0x2_0080_3520;
 /// SCTLR_EL1 bits the core turns on (M: MMU, C: data cache, I: instruction
 /// cache) and off (WXN: so permissions come from the descriptors alone, A:
-/// alignment checking); every other bit keeps its value.
+/// alignment checking, DSSBS: so every exception into the core starts with
+/// PSTATE.SSBS 0, speculative store bypass off; RES0 on a core without
+/// FEAT_SSBS); every other bit keeps its value.
 pub const SCTLR_SET: u64 = 0x1005;
-pub const SCTLR_CLR: u64 = 0x8_0002;
+pub const SCTLR_CLR: u64 = 0x1000_0008_0002;
 
 /// The register values say what `walk` assumes (Arm ARM D19, TCR_EL1 and MAIR_EL1 fields).
 pub proof fn lemma_sysregs()
@@ -195,7 +197,7 @@ pub proof fn lemma_sysregs()
         (TCR_EL1 >> 37) & 3 == 0,
         (TCR_EL1 >> 39) & 3 == 0,
         SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12),
-        SCTLR_CLR == (1u64 << 1) | (1u64 << 19),
+        SCTLR_CLR == (1u64 << 1) | (1u64 << 19) | (1u64 << 44),
         SCTLR_SET & SCTLR_CLR == 0,
 {
     assert(MAIR_EL1 & 0xff == 0x00) by(compute_only);
@@ -211,7 +213,7 @@ pub proof fn lemma_sysregs()
     assert((TCR_EL1 >> 37) & 3 == 0) by(compute_only);
     assert((TCR_EL1 >> 39) & 3 == 0) by(compute_only);
     assert(SCTLR_SET == (1u64 << 0) | (1u64 << 2) | (1u64 << 12)) by(compute_only);
-    assert(SCTLR_CLR == (1u64 << 1) | (1u64 << 19)) by(compute_only);
+    assert(SCTLR_CLR == (1u64 << 1) | (1u64 << 19) | (1u64 << 44)) by(compute_only);
     assert(SCTLR_SET & SCTLR_CLR == 0) by(compute_only);
 }
 

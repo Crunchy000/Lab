@@ -35,6 +35,7 @@ flowchart TB
     end
     subgraph core_tested["Tested under QEMU"]
       direction LR
+      nospec["Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock"]:::tested
       arenas["Heap shares per container, charging each call, restart on spill"]:::tested
       glue["Syscall dispatch, sockets, epoll, VFS, policy glue"]:::tested
       smp["Secondary start (PSCI), spinlock, idle wake"]:::tested
@@ -89,7 +90,7 @@ flowchart TB
       qemu["QEMU virt hardware, coherent caches"]:::trusted
       enacard["The ENA card behaves as the Linux driver's headers describe (no QEMU model)"]:::trusted
       entropy["Host entropy pool"]:::trusted
-      spec["Speculative side channels (out of scope)"]:::trusted
+      spec["Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open"]:::trusted
   end
   el0 ~~~ core ~~~ base
   classDef proven fill:#b7e4c7,stroke:#2d6a4f,color:#000
@@ -120,6 +121,7 @@ flowchart TB
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
+| Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock | tested | tests/asm_proof.py B1 (each vector table's entry from EL0, on the binary); src/nospec.rs index (Verus spec, trusted select); unit/src/tests/nospec.rs; guest/speculation.sh | Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls: forwarding to set_pages, page_perm and the copies |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
@@ -163,4 +165,4 @@ flowchart TB
 | QEMU virt hardware, coherent caches | trusted |  |  |
 | The ENA card behaves as the Linux driver's headers describe (no QEMU model) | trusted |  |  |
 | Host entropy pool | trusted |  |  |
-| Speculative side channels (out of scope) | trusted |  |  |
+| Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open | trusted |  |  |

@@ -92,6 +92,8 @@ pub mod policy;
 pub mod rng;
 #[path = "../src/slots.rs"]
 pub mod slots;
+#[path = "../src/nospec.rs"]
+pub mod nospec;
 #[path = "../src/sys.rs"]
 pub mod sys;
 #[path = "../src/ip.rs"]
@@ -608,7 +610,7 @@ fn mmu_on(nproc: usize) {
     let Some(l1) = root_addr(0) else { fatal("no level-1 table for process 0") };
     // The table stores, visible to the walker before it may use them.
     user::tables_written();
-    unsafe { user::switch_tables(l1) };
+    unsafe { user::switch_tables(l1, 0) };
     ACTIVE[0].store(0, Ordering::Relaxed);
 }
 
@@ -737,7 +739,7 @@ fn activate(k: usize) -> bool {
         return true;
     }
     let Some(l1) = root_addr(k) else { return false };
-    unsafe { user::switch_tables(l1) };
+    unsafe { user::switch_tables(l1, k) };
     me.store(k, Ordering::Relaxed);
     true
 }
@@ -1720,7 +1722,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -4001,6 +4003,109 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     home
 }
 
+/// `clock_us=<N>` on a process's command line: it reads the time only to
+/// N microseconds (1 to 1_000_000). Cache-timing attacks on another tenant
+/// (and on the core) need a clock that tells a cache hit from a miss, tens
+/// of nanoseconds apart; the counter EL0 can otherwise read ticks every 1
+/// to 40 ns. With `clock_us=` the process's reads of the counter
+/// (CNTVCT_EL0, CNTPCT_EL0 and the frequency) trap to the core, which
+/// answers with the counter rounded down to N microseconds; `clock_gettime`,
+/// `gettimeofday` and the vDSO (which then always makes the system call)
+/// are rounded the same way, and `clock_getres` says N. Time never goes
+/// backwards and stays the machine's time. Its threads share one core
+/// (`threads.rs`: never on two cores at once), so a thread counting in a
+/// loop is no finer clock: it runs only when the others do not. A tenant
+/// can still average many coarse readings, so this makes an attack slower
+/// and noisier rather than impossible; tenants that must not leak through
+/// the caches at all need cores of their own (`cores_apart`). On x86-64
+/// only the system calls and the vDSO are rounded: the TSC stays readable.
+static CLOCK_US: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+
+/// Process `k`'s clock resolution in microseconds, 0 for none (`clock_us=`).
+pub fn clock_res(k: usize) -> u64 {
+    CLOCK_US.get(k).map_or(0, |a| a.load(Ordering::Relaxed))
+}
+
+/// `us` rounded down to a multiple of `res` (no change for 0 or 1).
+pub fn coarse(us: u64, res: u64) -> u64 {
+    if res > 1 { us - us % res } else { us }
+}
+
+fn clock_setup(nproc: usize) {
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(w) = cmd_word(k, "clock_us=") else { continue };
+        let n = match w.parse::<u64>() {
+            Ok(n) if (1..=1_000_000).contains(&n) => n,
+            _ => fatal(&format!("process {k}: clock_us={w} is not a number of microseconds from 1 to 1000000")),
+        };
+        if let Some(a) = CLOCK_US.get(k) {
+            a.store(n, Ordering::Relaxed);
+        }
+        println!("ok    clock: process {k} reads the time to {n} µs (clock_us=): its counter reads trap to the core, and every clock it has is rounded down to {n} µs");
+    }
+}
+
+/// Which tenants share a core. A core runs its processes one after another,
+/// so two tenants on one core share what the processor keeps between them:
+/// its caches, its TLB (flushed at every switch) and its predictors (each
+/// process has a predictor context of its own, `user::switch_tables`, and
+/// the branch history is cleared on every entry into the core,
+/// `user::init`). Of those, the caches cannot be emptied at a switch at
+/// any reasonable cost, and timing them is how one tenant can learn what
+/// another touches. So the boot log says where tenants share a core, and a
+/// tenant that must not share one says `tenant_cores=own` on any of its
+/// command lines: the boot stops if one of its processes is at home on a
+/// core with another tenant's (place them with `core=`). Cores share the
+/// last-level cache and the memory bus all the same: only a machine of its
+/// own keeps a tenant from those.
+fn cores_apart(home: &[u8]) {
+    let live = |j: usize| has_image(j) && j < home.len();
+    // The tenants that say tenant_cores=own; the tenants on a core: a bit per tenant.
+    let mut own = [false; 256];
+    for j in (0..MAX_PROCS).filter(|&j| live(j)) {
+        if let Some(v) = cmd_word(j, "tenant_cores=") {
+            if v != "own" {
+                fatal(&format!("process {j}: tenant_cores={v}: the one value is `own` (no other tenant on its processes' cores)"));
+            }
+            own[tenant_of(j) as usize] = true;
+        }
+    }
+    // "1, 2": the tenants marked in `set`, in order.
+    let list = |set: &[bool; 256]| {
+        let mut out = String::new();
+        for t in 0..256usize {
+            if set.get(t) == Some(&true) {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{t}"));
+            }
+        }
+        out
+    };
+    let count = |set: &[bool; 256]| set.iter().fold(0usize, |n, &b| n.saturating_add(b as usize));
+    for c in 0..arch::MAX_CORES {
+        let mut on = [false; 256];
+        for j in (0..MAX_PROCS).filter(|&j| live(j) && home.get(j).is_some_and(|&h| h as usize == c)) {
+            on[tenant_of(j) as usize] = true;
+        }
+        if count(&on) < 2 {
+            continue;
+        }
+        if let Some(t) = (0..256).find(|&t| on[t] && own[t]) {
+            fatal(&format!("tenant {t} says tenant_cores=own, and core {c} is home to processes of tenants {}: give them cores of their own with core=", list(&on)));
+        }
+        println!(
+            "note  core {c} runs processes of tenants {} one after another: they share its caches (tenant_cores=own on a tenant, and core=, keep it apart)",
+            list(&on)
+        );
+    }
+    let n = count(&own);
+    if n > 0 {
+        println!("ok    cores: tenant{} {} share{} no core with another tenant (tenant_cores=own)", if n > 1 { "s" } else { "" }, list(&own), if n > 1 { "" } else { "s" });
+    }
+}
+
 // ----------------------------------------------------------------- main ---
 
 #[no_mangle]
@@ -4028,6 +4133,7 @@ extern "C" fn guest_main() -> ! {
     let nproc = (0..MAX_PROCS).take_while(|&k| has_image(k)).count();
     check_slots(nproc);
     check_tenants(nproc);
+    clock_setup(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
@@ -4059,7 +4165,7 @@ extern "C" fn guest_main() -> ! {
     pages::set_backing(&SCRATCH_BACKING);
     mmu_on(nproc);
     println!("ok    MMU on: verified page tables, one address space per process ({nproc}); each may touch only its own memory units ({} MiB each), page by page as its page map says (4 KiB pages, W^X)", mmu::APP_SIZE >> 20);
-    user::init();
+    println!("ok    speculation: {}", user::init());
     intc::msi_init();
     let bus = unsafe { hw::Bus::guest() };
     let mut alloc = hw::DmaAlloc::guest_ram();
@@ -4330,6 +4436,7 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let home = homes(&core, ncores);
+    cores_apart(&home);
     // Each container's heap arena belongs to its home core from now on: only
     // that core allocates from it with no lock (`rt::set_home`).
     for (k, &h) in home.iter().enumerate() {
@@ -4423,7 +4530,7 @@ extern "C" fn guest_main() -> ! {
 /// A secondary core, released by core 0: its MMU is already on (with process
 /// 0's tables, whose core half is the same in every process's tables).
 extern "C" fn secondary(c: usize) -> ! {
-    user::init();
+    let _ = user::init();
     gic_cpu_init();
     run(c)
 }
@@ -4830,7 +4937,11 @@ fn run(c: usize) -> ! {
             cur = after;
             continue;
         }
-        arch::set_checkin(checkin);
+        // A process with a coarse clock (`clock_us=`): its counter reads
+        // trap, and its vDSO always makes the system call.
+        let res = clock_res(k);
+        user::counter_access(res == 0);
+        arch::set_checkin(if res == 0 { checkin } else { 0 });
         if same_turn != Some(i) {
             turn_start(now);
             turn_at = now;
@@ -4902,6 +5013,21 @@ fn run(c: usize) -> ! {
             continue;
         }
         if let user::Trap::Fault(f) = &trap {
+            // A read of the counter by a process with a coarse clock: the
+            // core answers it, rounded (`clock_us=`), and the thread goes
+            // on. Like a system call, it shows the watchdog the thread is
+            // not hung.
+            if let (Some((rt, which)), true) = (user::counter_read(f), res > 0) {
+                ctx(i).answer_read(rt, user::counter_value(which, res));
+                if let Some(t) = s.tinfo.get_mut(i) {
+                    t.cpu_us = 0;
+                }
+                held = Some(s);
+                resume = Some((i, k));
+                going = Some(i);
+                cur = i;
+                continue;
+            }
             drop(s);
             let mut why = user::describe(f, ctx(i).pc());
             // The log of a fault says what the core knew of it: the

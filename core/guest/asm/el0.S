@@ -148,10 +148,36 @@ core_trap:
     mrs     x2, far_el1
     bl      core_fault
 
-    // VBAR_EL1: 16 entries of 0x80 bytes.
+    // VBAR_EL1: 16 entries of 0x80 bytes. Every table is the same but for
+    // the two that come from EL0 (a system call or fault, an IRQ), which
+    // first clear the branch history the app left behind (Spectre-BHB,
+    // CVE-2022-23960), so that the app cannot steer the core's own
+    // indirect branches. Which table a core uses depends on its design
+    // (`user::init`, from `nospec::bhb`): none where the processor says it
+    // needs nothing (`vectors`), CLRBHB where it has that instruction, or
+    // Arm's loop of k taken branches, with k from Arm's list for the core
+    // (8, 24, 32, 38, 132). x0 is the loop's counter: it goes on the stack
+    // below run_user's frame, where SAVE_APP puts it again.
+    .macro BHB k
+    .if \k == 1
+    hint    #22         // clrbhb
+    isb
+    .elseif \k > 1
+    str     x0, [sp, #-16]!
+    mov     x0, #\k
+1:  b       2f
+2:  subs    x0, x0, #1
+    b.ne    1b
+    dsb     nsh
+    isb
+    ldr     x0, [sp], #16
+    .endif
+    .endm
+
+    .macro VECTORS name, k
     .balign 2048
-    .global vectors
-vectors:
+    .global \name
+\name:
     .balign 0x80
     b       core_trap   // current EL, SP_EL0: sync
     .balign 0x80
@@ -169,8 +195,10 @@ vectors:
     .balign 0x80
     b       core_trap
     .balign 0x80
+    BHB     \k
     b       trap_sync   // lower EL, AArch64: sync (syscall or app fault)
     .balign 0x80
+    BHB     \k
     b       trap_irq    //   irq (watchdog tick)
     .balign 0x80
     b       core_trap
@@ -184,3 +212,12 @@ vectors:
     b       core_trap
     .balign 0x80
     b       core_trap
+    .endm
+
+    VECTORS vectors, 0
+    VECTORS vectors_clrbhb, 1
+    VECTORS vectors_bhb8, 8
+    VECTORS vectors_bhb24, 24
+    VECTORS vectors_bhb32, 32
+    VECTORS vectors_bhb38, 38
+    VECTORS vectors_bhb132, 132

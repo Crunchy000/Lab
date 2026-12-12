@@ -13,6 +13,11 @@
 //! empties exactly one slot; `clear` empties the table. Trusted: `get_mut`,
 //! which hands out `&mut T` for a live slot and so cannot change which slots
 //! are live.
+//!
+//! A slot number comes from a process (a file descriptor), so every lookup
+//! recomputes it after its bounds check with `nospec::index`: on a path the
+//! processor only predicted, an out-of-range descriptor reads slot 0, not
+//! memory past the table (Spectre variant 1).
 
 #![allow(unused_imports)]
 
@@ -65,6 +70,7 @@ impl<T> Slots<T> {
             r == (i < self.seq().len() && self.seq()[i as int] is Some),
     {
         if i < self.v.len() {
+            let i = crate::nospec::index(i, self.v.len());
             match &self.v[i] {
                 Some(_) => true,
                 None => false,
@@ -80,6 +86,7 @@ impl<T> Slots<T> {
             r is Some ==> self.seq()[i as int] == Some(*r.unwrap()),
     {
         if i < self.v.len() {
+            let i = crate::nospec::index(i, self.v.len());
             match &self.v[i] {
                 Some(x) => Some(x),
                 None => None,
@@ -102,9 +109,14 @@ impl<T> Slots<T> {
             forall|j: int| 0 <= j < old(self).seq().len() ==> (final(self).seq()[j] is Some) == (old(self).seq()[j] is Some),
             r is Some <==> (i < old(self).seq().len() && old(self).seq()[i as int] is Some),
     {
-        match self.v.get_mut(i) {
-            Some(Some(x)) => Some(x),
-            _ => None,
+        let n = self.v.len();
+        if i < n {
+            match self.v.get_mut(crate::nospec::index(i, n)) {
+                Some(Some(x)) => Some(x),
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -178,6 +190,7 @@ impl<T> Slots<T> {
             r is Some <==> (i < old(self).seq().len() && old(self).seq()[i as int] is Some),
     {
         if i < self.v.len() {
+            let i = crate::nospec::index(i, self.v.len());
             let mut out: Option<T> = None;
             self.v.set_and_swap(i, &mut out);
             out

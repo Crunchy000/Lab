@@ -23,7 +23,9 @@
 // a thread that makes no system call for 3 s of CPU time; a program that
 // reads the clock in a long computation still makes one now and then, as
 // it did when every clock read was a system call, and is not taken for
-// hung.
+// hung. A thread of a process with a coarse clock (`clock_us=`) has 0
+// there: every read is the system call, which rounds it, and the counter,
+// whose reads would trap, is not read here at all.
     .section .rodata.vdso, "a"
     .balign 16
     .global vdso_clock_gettime
@@ -34,13 +36,14 @@ vdso_clock_gettime:
     mov     w2, #0xf3               // the clocks answered here: 0, 1, 4, 5, 6, 7
     lsr     w2, w2, w0
     tbz     w2, #0, 9f
+    mrs     x7, tpidrro_el0         // when this thread is due to make a system call
+    cbz     x7, 9f                  // 0: a coarse clock (clock_us=), always the system call
     adr     x4, vdso_clock_gettime - 16
     ldp     x5, x6, [x4]            // US_MULT, and the boot's microseconds since the epoch
     isb                             // read the counter here, not earlier
     mrs     x3, cntvct_el0
     umulh   x3, x3, x5              // microseconds since boot (arch::now_us)
-    mrs     x5, tpidrro_el0         // when this thread is due to make a system call
-    cmp     x3, x5
+    cmp     x3, x7
     b.hs    9f
     mov     w2, #0x21               // the wall clocks: 0 and 5
     lsr     w2, w2, w0

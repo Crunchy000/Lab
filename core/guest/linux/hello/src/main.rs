@@ -97,6 +97,56 @@ fn spin_probe() -> ! {
     std::process::exit(0)
 }
 
+/// `timer`: what the clocks say (`guest/speculation.sh`): the counter and its
+/// frequency read straight from the processor, `clock_getres`, then
+/// CLOCK_MONOTONIC (through the vDSO), gettimeofday and the counter again
+/// over a busy second, as `timer-probe` lines, then whether any of them
+/// went backwards. With `clock_us=` on its command line every value is a
+/// multiple of that resolution.
+fn timer_probe() -> ! {
+    fn counter() -> (u64, u64) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (c, f): (u64, u64);
+            unsafe { std::arch::asm!("isb", "mrs {}, cntvct_el0", "mrs {}, cntfrq_el0", out(reg) c, out(reg) f) };
+            (c, f)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        (0, 1)
+    }
+    let mono = || {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    };
+    let tod = || {
+        let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+        unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) };
+        tv.tv_sec as u64 * 1_000_000 + tv.tv_usec as u64
+    };
+    let mut res = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC, &mut res) };
+    let (c0, frq) = counter();
+    println!("timer-probe res_ns {} frq {frq}", res.tv_sec as u64 * 1_000_000_000 + res.tv_nsec as u64);
+    let (mut last_c, mut last_m, mut last_t, mut back) = (c0, mono(), tod(), 0u32);
+    let t0 = Instant::now();
+    let mut n = 0u64;
+    while t0.elapsed().as_millis() < 1000 {
+        let (c, _) = counter();
+        let (m, t) = (mono(), tod());
+        if c < last_c || m < last_m || t < last_t {
+            back += 1;
+        }
+        if n % 2000 == 0 {
+            println!("timer-probe cnt {c} mono_ns {m} tod_us {t}");
+        }
+        (last_c, last_m, last_t) = (c, m, t);
+        n += 1;
+    }
+    println!("timer-probe done: {n} reads, {back} backwards");
+    std::process::exit(0)
+}
+
 /// A marker `guest/slots.sh` rewrites in each staged copy of this program,
 /// so every copy can say which one it is.
 #[used]
@@ -416,6 +466,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("slot") {
         slot_probe();
+    }
+    if std::env::args().nth(1).as_deref() == Some("timer") {
+        timer_probe();
     }
     if std::env::args().nth(1).as_deref() == Some("spin") {
         spin_probe();

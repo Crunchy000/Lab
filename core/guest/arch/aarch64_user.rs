@@ -8,6 +8,7 @@
 //! (`tests/asm_proof.py`, `tests/mmu_asm_proof.py`).
 
 use crate::arch;
+use crate::nospec;
 use alloc::format;
 use alloc::string::String;
 
@@ -86,6 +87,16 @@ impl Ctx {
         *e = e.wrapping_sub(4);
     }
 
+    /// The thread read a system register the core answers for it
+    /// (`counter_read`): `v` into its register `rt` (31 is the zero
+    /// register: nothing), and it goes on after that instruction.
+    pub fn answer_read(&mut self, rt: usize, v: u64) {
+        if let Some(r) = self.x.get_mut(rt) {
+            *r = v;
+        }
+        self.elr = self.elr.wrapping_add(4);
+    }
+
     /// Whether the saved processor state is one a thread may resume with:
     /// only NZCV may be set (the fuzz build checks it; `run_user` takes
     /// nothing else from it, `tests/asm_proof.py`).
@@ -106,6 +117,12 @@ extern "C" {
     /// synchronous exception (syscall or fault), or `IRQ`.
     fn run_user(ctx: *mut Ctx) -> u64;
     static vectors: u8;
+    static vectors_clrbhb: u8;
+    static vectors_bhb8: u8;
+    static vectors_bhb24: u8;
+    static vectors_bhb32: u8;
+    static vectors_bhb38: u8;
+    static vectors_bhb132: u8;
     /// guest/asm/mmu.S, proved on the linked binary by tests/mmu_asm_proof.py
     /// (`mmu_enable` is called from asm/boot.S and asm/secondary.S only).
     fn ttbr_switch(ttbr: u64);
@@ -145,6 +162,56 @@ pub unsafe fn enter(ctx: &mut Ctx) -> Trap {
     }
 }
 
+/// A counter register a process read, when its reads trap
+/// (`counter_access(false)`).
+#[derive(Clone, Copy)]
+pub enum Counter {
+    /// CNTVCT_EL0, CNTPCT_EL0, or their self-synchronized forms.
+    Count,
+    /// CNTFRQ_EL0 (which traps with them).
+    Freq,
+}
+
+/// Whether this core lets EL0 read the generic timer's counters itself
+/// (CNTKCTL_EL1.EL0VCTEN and EL0PCTEN), or traps the reads to the core
+/// (`clock_us=`). Takes effect at the `eret` into the thread.
+pub fn counter_access(on: bool) {
+    let v: u64 = if on { 0b11 } else { 0 };
+    unsafe { core::arch::asm!("msr cntkctl_el1, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// `f` is a trapped read (MRS) of a counter: the register it reads into
+/// (ESR's Rt) and which counter. From the syndrome alone (exception class
+/// 0x18, ISS: Op0, Op2, Op1, CRn, Rt, CRm, direction).
+pub fn counter_read(f: &Fault) -> Option<(usize, Counter)> {
+    let esr = f.0;
+    if esr >> 26 & 0x3f != 0x18 || esr & 1 == 0 {
+        return None;
+    }
+    let (op0, op2, op1, crn, rt, crm) = (esr >> 20 & 3, esr >> 17 & 7, esr >> 14 & 7, esr >> 10 & 15, (esr >> 5 & 31) as usize, esr >> 1 & 15);
+    match (op0, op1, crn, crm, op2) {
+        (3, 3, 14, 0, 0) => Some((rt, Counter::Freq)),
+        (3, 3, 14, 0, 1 | 2 | 5 | 6) => Some((rt, Counter::Count)),
+        _ => None,
+    }
+}
+
+/// What the core answers a trapped counter read with: the frequency as it
+/// is, the virtual count rounded down to `res_us` microseconds.
+pub fn counter_value(which: Counter, res_us: u64) -> u64 {
+    let (cnt, frq): (u64, u64);
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", "mrs {}, cntfrq_el0", out(reg) cnt, out(reg) frq, options(nomem, nostack));
+    }
+    match which {
+        Counter::Freq => frq,
+        Counter::Count => {
+            let ticks = ((frq as u128).saturating_mul(res_us as u128) / 1_000_000).clamp(1, u64::MAX as u128) as u64;
+            cnt - cnt % ticks
+        }
+    }
+}
+
 /// What fault `f` was, for the log; `pc` is where the thread was.
 pub fn fault_addr(_: &Fault) -> Option<u64> {
     None
@@ -180,21 +247,105 @@ pub fn cpu_setup() -> Result<String, String> {
 
 /// This core takes its traps through the core's vector table, and EL0 may
 /// read the counters (the vDSO clock). Once on each core, before it enters
-/// any thread.
-pub fn init() {
+/// any thread. Also the speculation hardening that is per core (what it
+/// needs depends on the core's design, read from its ID registers): which
+/// vector table clears the branch history on entry from EL0, and
+/// speculative store bypass off in the core. Returns what it chose, for
+/// the boot log.
+pub fn init() -> String {
+    let id = Ids::read();
+    let plan = nospec::bhb(id.midr, id.pfr0, id.mmfr1, id.isar2);
+    let table = unsafe {
+        match (plan, nospec::loop_len(plan)) {
+            (nospec::Bhb::Clear, _) => &vectors_clrbhb,
+            (_, Some(8)) => &vectors_bhb8,
+            (_, Some(24)) => &vectors_bhb24,
+            (_, Some(32)) => &vectors_bhb32,
+            (_, Some(38)) => &vectors_bhb38,
+            (_, Some(_)) => &vectors_bhb132,
+            (_, None) => &vectors,
+        }
+    } as *const u8 as u64;
+    // Speculative store bypass (Spectre v4): with PSTATE.SSBS 0 a load may
+    // not run ahead of an older store to the same address and use stale
+    // data. EL0 always runs with it 0 (`run_user` gives SPSR only NZCV);
+    // the core gets 0 on every exception from EL0 (SCTLR_EL1.DSSBS clear,
+    // `mmu_enable`) and here for the code before the first one. On the
+    // cores Arm lists in erratum 3194386 (A76, N1, V1, V2, ...) a write
+    // to SSBS is not self-synchronizing: the ISB is the workaround.
+    let ssbs = nospec::field(id.pfr1, 4) >= 1;
     unsafe {
-        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) &vectors as *const u8 as u64);
+        core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) table);
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
+        if ssbs {
+            core::arch::asm!(".inst 0xd503403f", "isb"); // msr ssbs, #0
+        }
+    }
+    let bhb = match plan {
+        nospec::Bhb::None => String::from("branch history: nothing to clear (the core says it is safe)"),
+        nospec::Bhb::Clear => String::from("branch history cleared by CLRBHB on every entry from EL0"),
+        nospec::Bhb::Loop(k) => format!("branch history cleared by a loop of {} branches on every entry from EL0 (Arm's {k} for this core)", nospec::loop_len(plan).unwrap_or(132)),
+        nospec::Bhb::Unknown => String::from("branch history cleared by a loop of 132 branches on every entry from EL0 (a core not on Arm's list: the longest loop)"),
+    };
+    format!(
+        "{} (MIDR {:#x}); {bhb}; speculative store bypass {}; CSV2 {}, CSV3 {}; a branch-predictor context (ASID) per process",
+        nospec::name(id.midr),
+        id.midr,
+        if ssbs { "off at EL1 and EL0 (SSBS)" } else { "control not on this core (no SSBS)" },
+        nospec::field(id.pfr0, 56),
+        nospec::field(id.pfr0, 60),
+    )
+}
+
+/// The ID registers the speculation hardening goes by.
+struct Ids {
+    midr: u64,
+    pfr0: u64,
+    pfr1: u64,
+    mmfr1: u64,
+    isar2: u64,
+}
+
+impl Ids {
+    fn read() -> Ids {
+        let (midr, pfr0, pfr1, mmfr1, isar2): (u64, u64, u64, u64, u64);
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, midr_el1",
+                "mrs {}, id_aa64pfr0_el1",
+                "mrs {}, id_aa64pfr1_el1",
+                "mrs {}, id_aa64mmfr1_el1",
+                "mrs {}, s3_0_c0_c6_2", // ID_AA64ISAR2_EL1
+                out(reg) midr, out(reg) pfr0, out(reg) pfr1, out(reg) mmfr1, out(reg) isar2,
+                options(nomem, nostack),
+            )
+        };
+        Ids { midr, pfr0, pfr1, mmfr1, isar2 }
     }
 }
 
-/// Make this core walk the tables whose root (level 1) is at `root`, and
-/// drop what its TLB holds.
+/// Make this core walk the tables whose root (level 1) is at `root`, those
+/// of process `k`, and drop what its TLB holds.
+///
+/// The process's number goes in TTBR0_EL1's ASID field (`asid`). The TLB
+/// does not need it (every switch flushes this core's TLB, and a page
+/// invalidation covers every ASID); the branch predictors do. With
+/// FEAT_CSV2 (A76, N1, V1, V2) branch targets trained in one
+/// hardware-described context cannot steer another, and at EL0 the ASID is
+/// part of the context. With one ASID for all, every process on a core was
+/// one context, and one could train the predictor that the next one runs
+/// with.
 ///
 /// Safety: `root` is a table set `mmu::build` made, whose core half is the
 /// one every table set has.
-pub unsafe fn switch_tables(root: u64) {
-    ttbr_switch(root)
+pub unsafe fn switch_tables(root: u64, k: usize) {
+    ttbr_switch(root | asid(k) << 48)
+}
+
+/// Process `k`'s ASID: 1 to 255, one per process (`MAX_PROCS` is 16); 0
+/// stays the boot map's. TCR_EL1.AS is 0: 8-bit ASIDs in TTBR0_EL1[55:48].
+pub fn asid(k: usize) -> u64 {
+    (k as u64 % 255) + 1
 }
 
 /// Table entries were just stored: make the stores visible to the walker

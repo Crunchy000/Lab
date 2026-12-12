@@ -73,6 +73,9 @@ pub const CLONE_STACK_ALIGN: u64 = 1;
 const NATIVE: u64 = 1 << 63;
 
 impl Ctx {
+    /// Never called on x86-64: no counter read traps (`counter_read`).
+    pub fn answer_read(&mut self, _rt: usize, _v: u64) {}
+
     /// A thread that has never run.
     pub const ZERO: Ctx = Ctx { r: [0; 16], rip: 0, rflags: 0, fs_base: 0, vector: 0, error: 0, cr2: 0, fx: FX_INIT };
 
@@ -344,7 +347,7 @@ const TSS_SEL: u16 = 0x28;
 
 /// This core's tables and entry points: its GDT and TSS, the IDT, and
 /// where `syscall` goes. Called once on each core, after `cpu_setup`.
-pub fn init() {
+pub fn init() -> String {
     let c = arch::core_id();
     unsafe {
         let t = &mut *core::ptr::addr_of_mut!(CPU_TABLES[c % arch::MAX_CORES]);
@@ -407,6 +410,8 @@ pub fn init() {
         // A program's GS base is 0: what `swapgs` gives it.
         arch::wrmsr(MSR_KERNEL_GS_BASE, 0);
     }
+    // What the boot log says of speculation hardening (`core.rs`).
+    String::from("x86-64: no mitigations between processes yet beyond those for system call indices (ROADMAP)")
 }
 
 // ----------------------------------------------------- page tables, the TLB --
@@ -421,13 +426,32 @@ extern "C" {
 
 core::arch::global_asm!(include_str!("../asm/x86_mmu.S"));
 
+/// A counter a process read with its reads trapped (`clock_us=`): on
+/// x86-64 the TSC is not trapped, so there is none.
+#[derive(Clone, Copy)]
+pub enum Counter {
+    Count,
+}
+
+/// Nothing on x86-64: the TSC stays readable (`clock_us=` rounds the system
+/// calls and the vDSO only).
+pub fn counter_access(_on: bool) {}
+
+pub fn counter_read(_f: &Fault) -> Option<(usize, Counter)> {
+    None
+}
+
+pub fn counter_value(_which: Counter, _res_us: u64) -> u64 {
+    0
+}
+
 /// Walk these tables from now on (`root`: the PML4). Loading CR3 drops
 /// every translation this core holds (no global pages, no PCIDs:
 /// `mmu_x86::CR4_CLR`).
 ///
 /// # Safety
 /// `root` is a PML4 `mmu_x86::build` made, with its tables in place.
-pub unsafe fn switch_tables(root: u64) {
+pub unsafe fn switch_tables(root: u64, _k: usize) {
     cr3_switch(root);
 }
 

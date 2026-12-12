@@ -4,4 +4,13 @@ target = "aarch64-unknown-none"
 # x86-64 (`--target x86_64-unknown-none`): linked at fixed addresses from
 # 1 MiB (link-x86_64.ld), so no position-independent code.
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "-C", "code-model=small"]
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "jump-tables=no"]
+
+# No jump tables or lookup tables from `match`: a jump table is a bounds
+# check, then a load at the index and an indirect branch to what it loaded.
+# The system call number is an index a process chooses, and on a path the
+# processor only predicted, past the check, that load reads the core's
+# memory and the branch fetches from an address it gives (Spectre variant
+# 1). Without tables a `match` is compares and direct branches.
+[target.aarch64-unknown-none]
+rustflags = ["-C", "jump-tables=no"]

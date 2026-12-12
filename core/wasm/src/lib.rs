@@ -56,6 +56,9 @@ pub mod policy;
 #[path = "../../src/slots.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod slots;
+#[path = "../../src/nospec.rs"]
+#[allow(clippy::all, clippy::pedantic, clippy::restriction)]
+pub mod nospec;
 #[path = "../../src/tasks.rs"]
 #[allow(clippy::all, clippy::pedantic, clippy::restriction)]
 pub mod tasks;
