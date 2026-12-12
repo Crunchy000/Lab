@@ -36,6 +36,7 @@ pub mod nospec;
 pub mod tasks;
 pub mod threads;
 pub mod chunks;
+pub mod frames;
 pub mod egress;
 pub mod rng;
 pub mod scenario;

@@ -16,6 +16,8 @@ pub mod blk;
 pub mod bundle;
 #[path = "../../src/chunks.rs"]
 pub mod chunks;
+#[path = "../../src/frames.rs"]
+pub mod frames;
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[path = "../../src/elf.rs"]

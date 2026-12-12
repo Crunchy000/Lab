@@ -239,6 +239,14 @@ files = ["src/chunks.rs"]
 relies = ["wipeat"]
 
 [[component]]
+id = "frames"
+layer = "core"
+name = "Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core)"
+status = "proven"
+evidence = "src/frames.rs: Pool::alloc, alloc_zeroed, free, reclaim, wf, lemma_frames_apart, lemma_in_pool, apart_from"
+files = ["src/frames.rs"]
+
+[[component]]
 id = "wipeat"
 layer = "core"
 name = "Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"

@@ -73,6 +73,7 @@ flowchart TB
       tasks["Task table: a task reaches only its own state; ended ids name nothing"]:::proven
       threads["Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
+      frames["Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core)"]:::proven
       wipeat["Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
@@ -136,6 +137,7 @@ flowchart TB
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill | proven | src/threads.rs: pin, for_core, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_tables_apart, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | Wipe placement: the bytes written are exactly the physical range, inside one unit of one process |
+| Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core) | proven | src/frames.rs: Pool::alloc, alloc_zeroed, free, reclaim, wf, lemma_frames_apart, lemma_in_pool, apart_from |  |
 | Wipe placement: the bytes written are exactly the physical range, inside one unit of one process | proven | src/mmu.rs: wipe_at | zero_phys (the write itself, and switching to the process's tables) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI): run_user E1-E3, X1-X3; tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |

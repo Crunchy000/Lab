@@ -178,6 +178,17 @@ time, and a container never sees what a previous owner left in it.
 **Why it matters.** Without it, secrets (keys, request bodies) could leak
 from one tenant to the next through reused memory.
 
+**Page pool for clones** (`src/frames.rs`; built, not yet used by the core).
+Clones of a frozen template will own only the pages they write, taken one
+4 KiB frame at a time from a per-core pool made of units no process was
+given at boot. Proven: each frame is free or has exactly one owner; a
+process can take only a free frame and give back only its own; ending a
+process frees exactly its frames; frames never overlap and never touch a
+process's units; a frame asked for zeroed is handed over only once it is
+all zeros. The step that shows a clone's page is filled (copied from the
+template, or zeroed) before it can be read comes with the page tables that
+map pool frames.
+
 **Rests on.** The wipe itself is trusted to zero the chunk it is told to:
 it works out where the owner sees that chunk and calls one `memset`. Tests
 plant a marker and check it is gone after a restart, on one core and on
