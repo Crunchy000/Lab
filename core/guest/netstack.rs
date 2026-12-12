@@ -406,6 +406,11 @@ static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
 static MAX_GAP: AtomicU64 = AtomicU64::new(0);
 static LONG_GAPS: AtomicU64 = AtomicU64::new(0);
 
+/// When the card was last looked at (`now_us`; 0: never).
+pub fn last_look() -> u64 {
+    LAST_LOOK.load(Ordering::Relaxed)
+}
+
 pub fn look_gaps() -> (u64, u64) {
     (MAX_GAP.swap(0, Ordering::Relaxed), LONG_GAPS.swap(0, Ordering::Relaxed))
 }

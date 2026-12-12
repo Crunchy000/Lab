@@ -869,7 +869,7 @@ fn poll_tick() -> bool {
 
 /// A core waiting for the disk (`vol.rs`: polled, interrupts masked, a
 /// request at a time or four in flight) looks at a card that cannot
-/// interrupt meanwhile, every `POLL_US` (`looked`: when it last did). On an
+/// interrupt meanwhile, once `POLL_US` has gone by since the last look. On an
 /// instance each NVMe request (8 KiB, written through to EBS) takes most of
 /// a millisecond, so a 1 MiB write held the core for tens of them, the
 /// card unread. Only the look with no lock: what needs the stack (ARP, UDP,
@@ -878,7 +878,12 @@ fn poll_tick() -> bool {
 pub fn disk_waiting(looked: &mut u64) {
     let c = arch::core_id();
     let now = arch::now_us();
-    if now.saturating_sub(*looked) < POLL_US || !polls_card(c) {
+    // Since the card was last looked at by anyone, not since this wait
+    // began: one request waits well under a millisecond, so counting from
+    // its start never looked, while a 1 MiB write (128 requests of 8 KiB,
+    // four in flight) held the core 30 ms (AWS, lockstats' longest gap).
+    // `looked` only spaces out the tries when another core has the card.
+    if now.saturating_sub(netstack::last_look()) < POLL_US || now.saturating_sub(*looked) < POLL_US / 8 || !polls_card(c) {
         return;
     }
     *looked = now;

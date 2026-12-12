@@ -312,7 +312,7 @@ impl Vol {
             }
         }
         let start = arch::now_us();
-        let mut looked = start;
+        let mut looked = 0u64;
         loop {
             let done = match &mut self.dev {
                 Disk::Virtio(dev) => match dev.poll(&mut self.bus) {
@@ -633,7 +633,7 @@ impl Vol {
     /// not answer in time (then no more raw I/O is done).
     fn rwait(&mut self) -> Option<(usize, bool, Option<Vec<u8>>)> {
         let start = arch::now_us();
-        let mut looked = start;
+        let mut looked = 0u64;
         loop {
             let done: Option<(DmaBuf, DmaBuf, DmaBuf, bool, bool)> = match &mut self.dev {
                 Disk::Virtio(dev) => match dev.poll(&mut self.bus) {
