@@ -826,6 +826,17 @@ cmd_boot_cluster() {
   # address (images/node-stage.sh). A 2 GiB data volume each (regions of
   # 1024 and 256 MiB); the boot disk, partitioned, is never written. Each
   # powers itself off at its deadline (20 min) whatever happens, and ends.
+  # The addresses are fixed: wait (5 min at most) until no earlier node
+  # still holds one (an instance shutting down keeps its interface).
+  local end=$((SECONDS + 300)) held
+  while :; do
+    held="$(txt ec2 describe-network-interfaces --filters "Name=addresses.private-ip-address,Values=$(IFS=,; echo "${NATIVE_IPS[*]}")" \
+             --query 'NetworkInterfaces[].PrivateIpAddress' | nonone)"
+    [[ -z $held ]] && break
+    (( SECONDS < end )) || die "addresses still in use after 5 min: $held"
+    say "waiting for an earlier node to let go of $held"
+    sleep 10
+  done
   t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   for i in 0 1 2; do
     ip="${NATIVE_IPS[$i]}" sn="${subnets[$i]}"
