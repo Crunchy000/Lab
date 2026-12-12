@@ -418,6 +418,8 @@ jobs:
         run: guest/entropy.sh
       - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
         run: guest/backoff.sh
+      - name: The capability ABI (abi=cap) - every WASI preview 1 call and its errors at EL0; any other system call stops the task unread
+        run: guest/cap.sh
 
   net:
     needs: changes
@@ -564,6 +566,7 @@ jobs:
           guest/x86.sh hostile
           guest/x86.sh control
           guest/x86.sh slots
+          guest/x86.sh cap
       - name: The same under QEMU's emulation
         run: |
           X86_ACCEL=tcg guest/run.sh x86_64

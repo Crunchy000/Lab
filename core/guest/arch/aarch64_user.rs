@@ -75,6 +75,11 @@ impl Ctx {
         self.sp = sp;
     }
 
+    /// A new thread's first argument (x0).
+    pub fn set_arg0(&mut self, v: u64) {
+        self.x[0] = v;
+    }
+
     /// The thread pointer (thread-local storage).
     pub fn set_tls(&mut self, tp: u64) {
         self.tpidr = tp;
@@ -137,7 +142,8 @@ pub enum Trap {
     /// An interrupt for this core (still pending: `intc::ack` takes it).
     Irq,
     /// A system call. The immediate of its `svc` picks the ABI: 0 is Linux
-    /// (what musl emits), 1 is the core's own five calls.
+    /// (what musl emits), 1 is the core's own five calls, 2 the capability
+    /// ABI (`cap.rs`); `capgate.rs` decides which a task may use.
     Call(u16),
     /// Anything else: a fault of the thread's own (`describe`).
     Fault(Fault),

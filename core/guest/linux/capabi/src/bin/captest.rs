@@ -1,0 +1,237 @@
+//! `captest`: a task that uses only the capability ABI, run by guest/cap.sh
+//! under `abi=cap`. No std and no libc, so nothing in it makes any other
+//! system call unless told to.
+//!
+//! * `captest all [res=NS]`: every call, its errors included; one
+//!   `ok    cap: ...` line each, `cap: all checks passed` at the end, then
+//!   exit 0. With `res=NS`, the task's clocks must have that resolution
+//!   (`clock_us=` on its command line).
+//! * `captest linux`: makes a Linux system call (`svc #0`, getpid). The
+//!   core must stop it there.
+//! * `captest native`: makes one of the core's native calls (`svc #1`).
+
+#![no_std]
+#![no_main]
+
+use capabi::nr;
+use capabi::*;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov x0, sp", "bl cap_main", "1: b 1b");
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov rdi, rsp", "and rsp, -16", "call cap_main", "ud2");
+
+/// A line at a time to stdout, through `fd_write`.
+struct Line {
+    b: [u8; 256],
+    n: usize,
+}
+
+impl Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() {
+            if let Some(d) = self.b.get_mut(self.n) {
+                *d = c;
+                self.n += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn say(args: core::fmt::Arguments) {
+    let mut l = Line { b: [0; 256], n: 0 };
+    let _ = l.write_fmt(args);
+    let _ = l.write_str("\n");
+    let _ = fd_write(nr::STDOUT, &l.b[..l.n]);
+}
+
+macro_rules! say { ($($t:tt)*) => { say(format_args!($($t)*)) } }
+
+static mut FAILED: u32 = 0;
+
+fn check(what: &str, good: bool, detail: core::fmt::Arguments) {
+    if good {
+        say!("ok    cap: {what}");
+    } else {
+        say!("FAIL  cap: {what}: {detail}");
+        unsafe { FAILED += 1 };
+    }
+}
+
+macro_rules! check { ($what:expr, $good:expr, $($t:tt)*) => { check($what, $good, format_args!($($t)*)) } }
+
+#[panic_handler]
+fn panic(p: &core::panic::PanicInfo) -> ! {
+    say!("FAIL  cap: panic: {p}");
+    proc_exit(101)
+}
+
+const MS: u64 = 1_000_000;
+
+#[no_mangle]
+extern "C" fn cap_main(_sp: *const u64) -> ! {
+    // The arguments, through args_sizes_get and args_get.
+    let mut ptrs = [0u64; 8];
+    let mut buf = [0u8; 256];
+    let (argc, bytes) = args_sizes().unwrap_or((0, 0));
+    let got = args_get(&mut ptrs, &mut buf);
+    let arg = |i: usize| -> &str {
+        let Some(&p) = ptrs.get(i) else { return "" };
+        if i >= argc || p < buf.as_ptr() as u64 {
+            return "";
+        }
+        let from = (p - buf.as_ptr() as u64) as usize;
+        let rest = buf.get(from..bytes.min(buf.len())).unwrap_or(&[]);
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        core::str::from_utf8(&rest[..end]).unwrap_or("")
+    };
+    match arg(1) {
+        "linux" => {
+            say!("cap: making a Linux system call (svc #0, getpid)");
+            #[cfg(target_arch = "aarch64")]
+            unsafe { core::arch::asm!("svc #0", in("x8") 172u64, lateout("x0") _) };
+            #[cfg(target_arch = "x86_64")]
+            unsafe { core::arch::asm!("syscall", inlateout("rax") 39u64 => _, lateout("rcx") _, lateout("r11") _) };
+            say!("FAIL  cap: the Linux call returned");
+            proc_exit(1)
+        }
+        "native" => {
+            say!("cap: making a native call (svc #1, WRITE)");
+            let b = b"FAIL  cap: the native call wrote this\n";
+            #[cfg(target_arch = "aarch64")]
+            unsafe { core::arch::asm!("svc #1", inlateout("x0") b.as_ptr() as u64 => _, in("x1") b.len() as u64, in("x8") 1u64) };
+            #[cfg(target_arch = "x86_64")]
+            unsafe { core::arch::asm!("syscall", inlateout("rax") 1u64 | 1 << 63 => _, in("rdi") b.as_ptr() as u64, in("rsi") b.len() as u64, lateout("rcx") _, lateout("r11") _) };
+            say!("FAIL  cap: the native call returned");
+            proc_exit(1)
+        }
+        _ => {}
+    }
+
+    check!("args_sizes_get and args_get give the task's arguments", got.is_ok() && arg(0) == "captest" && argc >= 2, "{got:?} argc {argc} argv0 {:?}", arg(0));
+    let env = environ_sizes();
+    check!("environ_sizes_get answers", env.is_ok(), "{env:?}");
+
+    // ------------------------------------------------------------ fds --
+    let r = fd_write(nr::STDOUT, b"cap: hello from a capability task\n");
+    check!("fd_write to stdout", r == Ok(34), "{r:?}");
+    let parts: [&[u8]; 2] = [b"cap: two iovecs, ", b"one call\n"];
+    let iov = [parts[0].as_ptr() as u64, parts[0].len() as u64, parts[1].as_ptr() as u64, parts[1].len() as u64];
+    let mut n = 0u64;
+    let e = unsafe { call(nr::FD_WRITE, &[1, iov.as_ptr() as u64, 2, &mut n as *mut u64 as u64]) };
+    check!("fd_write gathers two iovecs", e == 0 && n == 26, "errno {e} n {n}");
+    check!("fd_write to a descriptor it does not hold is BADF", fd_write(7, b"x") == Err(nr::EBADF), "");
+    check!("fd_write to stdin is BADF", fd_write(nr::STDIN, b"x") == Err(nr::EBADF), "");
+    let bad = [0x1000u64, 8];
+    let e = unsafe { call(nr::FD_WRITE, &[1, bad.as_ptr() as u64, 1, &mut n as *mut u64 as u64]) };
+    check!("fd_write from memory that is not the task's is FAULT", e == nr::EFAULT, "errno {e}");
+    let e = unsafe { call(nr::FD_WRITE, &[1, iov.as_ptr() as u64, 1, 0x10]) };
+    check!("fd_write with its count pointer outside the task is FAULT", e == nr::EFAULT, "errno {e}");
+    let mut b = [0u8; 16];
+    let r = fd_read(nr::STDIN, &mut b);
+    check!("fd_read from stdin is at its end", r == Ok(0), "{r:?}");
+    let r = fd_read(nr::STDOUT, &mut b);
+    check!("fd_read from stdout is BADF", r == Err(nr::EBADF), "{r:?}");
+    let r = fd_fdstat_get(nr::STDOUT);
+    check!("fd_fdstat_get: stdout is a character device that may be written", matches!(r, Ok((nr::FILETYPE_CHARACTER_DEVICE, rights)) if rights & nr::RIGHT_FD_WRITE != 0 && rights & nr::RIGHT_FD_READ == 0), "{r:?}");
+    let mut pre = [0u64; 2];
+    let e = unsafe { call(nr::FD_PRESTAT_GET, &[3, pre.as_mut_ptr() as u64]) };
+    check!("fd_prestat_get: no preopened directory was granted", e == nr::EBADF, "errno {e}");
+    let e = unsafe { call(50, &[]) };
+    check!("a call number that is not one is NOSYS", e == nr::ENOSYS, "errno {e}");
+
+    // --------------------------------------------------------- clocks --
+    let t0 = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);
+    let t1 = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);
+    check!("the monotonic clock never goes back", t0 > 0 && t1 >= t0, "{t0} {t1}");
+    let wall = clock_time_get(nr::CLOCK_REALTIME).unwrap_or(0);
+    check!("the wall clock is after 2024", wall > 1_704_067_200 * 1_000_000_000, "{wall}");
+    check!("an unknown clock is INVAL", clock_time_get(9) == Err(nr::EINVAL), "");
+    let res = clock_res_get(nr::CLOCK_MONOTONIC).unwrap_or(0);
+    say!("cap: clock resolution {res} ns");
+    if let Some(want) = (2..argc).find_map(|i| arg(i).strip_prefix("res=")).and_then(|v| v.parse::<u64>().ok()) {
+        let ts = [clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(1), clock_time_get(nr::CLOCK_REALTIME).unwrap_or(1)];
+        check!("clock_res_get is the task's resolution, and every clock is rounded to it", res == want && ts.iter().all(|t| t % want == 0), "res {res} want {want} times {ts:?}");
+    }
+
+    // --------------------------------------------------------- random --
+    let (mut r1, mut r2) = ([0u8; 64], [0u8; 64]);
+    let ok1 = random_get(&mut r1).is_ok() && random_get(&mut r2).is_ok();
+    check!("random_get gives fresh bytes each call", ok1 && r1 != r2 && r1.iter().any(|&b| b != 0), "");
+    let mut big = [0u8; 1000];
+    let ok2 = random_get(&mut big).is_ok();
+    check!("random_get fills a buffer larger than the device's piece", ok2 && big[900..].iter().any(|&b| b != 0), "");
+
+    // --------------------------------------------------------- memory --
+    let m = mem_map(64 * 1024, nr::PROT_READ | nr::PROT_WRITE);
+    let good = match m {
+        Ok(p) => unsafe {
+            let s = core::slice::from_raw_parts_mut(p, 64 * 1024);
+            let zero = s.iter().all(|&b| b == 0);
+            s.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+            let kept = s.iter().enumerate().all(|(i, &b)| b == i as u8);
+            zero && kept && mem_protect(p, 64 * 1024, nr::PROT_READ).is_ok() && mem_unmap(p, 64 * 1024).is_ok()
+        },
+        Err(_) => false,
+    };
+    check!("mem_map gives zeroed memory; mem_protect and mem_unmap", good, "{:?}", m.map(|p| p as u64));
+    let wx = mem_map(4096, nr::PROT_WRITE | nr::PROT_EXEC);
+    check!("mem_map refuses memory both writable and executable", wx.map(|p| p as u64) == Err(nr::EINVAL), "{:?}", wx.map(|p| p as u64));
+
+    // ----------------------------------------------------------- poll --
+    let mut ev = [Event::default(); 4];
+    let before = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);
+    let r = poll_oneoff(&[Subscription::clock(7, 30 * MS, false)], &mut ev);
+    let after = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);
+    check!("poll_oneoff on a 30 ms clock sleeps 30 ms and reports it", r == Ok(1) && ev[0].userdata == 7 && ev[0].kind == nr::EVENTTYPE_CLOCK && after - before >= 30 * MS, "{r:?} slept {} ns", after - before);
+    let r = poll_oneoff(&[Subscription::fd(1, nr::STDOUT, true), Subscription::fd(2, nr::STDIN, false), Subscription::clock(3, 1000 * MS, false)], &mut ev);
+    check!("poll_oneoff: stdout writable and stdin at its end, at once", r == Ok(2) && ev[0].userdata == 1 && ev[1].userdata == 2 && ev[1].flags == nr::EVENT_FD_READWRITE_HANGUP, "{r:?}");
+    let r = poll_oneoff(&[Subscription::fd(9, 9, false)], &mut ev);
+    check!("poll_oneoff on a descriptor it does not hold reports BADF", r == Ok(1) && ev[0].error as u64 == nr::EBADF, "{r:?} {}", ev[0].error);
+    let r = poll_oneoff(&[], &mut ev);
+    check!("poll_oneoff with nothing to wait for is INVAL", r == Err(nr::EINVAL), "{r:?}");
+
+    // -------------------------------------------------------- threads --
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(1);
+    #[repr(align(16))]
+    #[allow(dead_code)]
+    struct Stack([u8; 16 * 1024]);
+    static mut STACK: Stack = Stack([0; 16 * 1024]);
+    extern "C" fn worker(arg: u64) -> ! {
+        COUNT.fetch_add(arg as u32, Ordering::SeqCst);
+        thread_exit()
+    }
+    let sp = (&raw mut STACK) as u64 + 16 * 1024;
+    let t = unsafe { thread_spawn(worker, sp, 0, 42, DONE.as_ptr()) };
+    let mut waits = 0;
+    while DONE.load(Ordering::SeqCst) != 0 && waits < 100 {
+        let _ = futex_wait(DONE.as_ptr(), 1, clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0) + 100 * MS);
+        waits += 1;
+    }
+    check!("thread_spawn runs entry(arg) on its own stack; its exit clears and wakes `done`", t.is_ok() && COUNT.load(Ordering::SeqCst) == 42 && DONE.load(Ordering::SeqCst) == 0, "{t:?} count {} done {}", COUNT.load(Ordering::SeqCst), DONE.load(Ordering::SeqCst));
+    let r = unsafe { thread_spawn(worker, sp + 8, 0, 1, core::ptr::null_mut()) };
+    check!("thread_spawn refuses a stack that is not 16-byte aligned", r == Err(nr::EINVAL), "{r:?}");
+    let word = AtomicU32::new(5);
+    check!("futex_wait on a word that changed is AGAIN", futex_wait(word.as_ptr(), 4, nr::NEVER) == Err(nr::EAGAIN), "");
+    let r = futex_wait(word.as_ptr(), 5, clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0) + 20 * MS);
+    check!("futex_wait times out at its deadline with TIMEDOUT", r == Err(nr::ETIMEDOUT), "{r:?}");
+    check!("futex_wake with no waiter wakes none", futex_wake(word.as_ptr(), 1) == Ok(0), "");
+    sched_yield();
+
+    // ---------------------------------------------------------- close --
+    check!("fd_close(stdin), then it is gone", fd_close(nr::STDIN).is_ok() && fd_read(nr::STDIN, &mut b) == Err(nr::EBADF), "");
+    check!("fd_close of a descriptor it does not hold is BADF", fd_close(nr::STDIN) == Err(nr::EBADF), "");
+
+    let failed = unsafe { FAILED };
+    if failed == 0 {
+        say!("cap: all checks passed");
+        proc_exit(0)
+    }
+    say!("FAIL  cap: {failed} checks failed");
+    proc_exit(1)
+}

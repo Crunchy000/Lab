@@ -1,0 +1,27 @@
+[package]
+name = "capabi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The task side of the capability ABI (`svc #2`, ../../cap.rs,
+# ../../../CAPABI.md): the call numbers (src/nr.rs, shared with the core),
+# the raw calls, and `captest`, the program guest/cap.sh runs under
+# `abi=cap`. No std, no libc: nothing in it can make any other system call.
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "captest"
+path = "src/bin/captest.rs"
+test = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2

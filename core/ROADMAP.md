@@ -5,7 +5,7 @@ rough order. Tick an item when it lands.
 
 ## Design decisions so far
 
-* The Linux ABI stays in the core as long as the core is fully verified.
+* The Linux ABI stays in the core for trusted tasks. Untrusted tasks (a customer's Python or JavaScript, say) get the capability ABI only (`abi=cap`, `CAPABI.md`): WASI preview 1's calls as native system calls, on descriptors their command line grants, with no Linux call reachable (verified gate, `src/capgate.rs`). A core without the Linux layer, for nodes that run only capability tasks, is a later goal.
 * One task model on arm and in the browser: many tasks per CPU, each with its own memory (on arm, its own page tables). Each task is pinned to one core (verified, `threads.rs`); a container owns whole 2 MiB memory chunks exclusively (no memory overcommit, no lending for now).
 * TCP and UDP run in each app (smoltcp linked in behind the libc socket calls, `tcp=own`); the core routes frames by port and checks what leaves with verified code.
 * Threads are kept for compatibility with real software (`clone`, futex), but a process's threads share its one core: no multicore threading. A program scales out by running more copies of it, each pinned to a core of its own.
@@ -54,6 +54,14 @@ rough order. Tick an item when it lands.
 - [x] Object storage across 3 nodes or zones: 2-of-3 writes and reads, no leader, records applied in any order, read repair, background catch-up, a wiped node refills; the fence across nodes (`guest/objcluster.sh`)
 - [ ] Object storage past three nodes: a placement table (add, drain, replace), multipart across nodes, erasure coding of sealed extents
 - [ ] Shared pool cores with per-container budgets (later; no overcommit until then)
+
+- [ ] The capability ABI for untrusted tasks (`CAPABI.md`), one pull request a step:
+  - [x] The `abi=cap` gate (verified, `src/capgate.rs`) and WASI preview 1's base calls with memory, threads and futexes (`guest/cap.rs`; `guest/cap.sh`, `guest/x86.sh cap`)
+  - [ ] Preopened directories and files
+  - [ ] A libc for CPython and QuickJS on it (wasi-libc ported native, or musl with a shim)
+  - [ ] Channels, and the HTTP gateway: Python and JavaScript handlers, wasi:http-style
+  - [ ] Websockets through the gateway
+  - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels
 
 ## Security items to resolve
 

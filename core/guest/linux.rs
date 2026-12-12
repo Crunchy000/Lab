@@ -29,6 +29,11 @@ use crate::netstack::NetStack;
 use crate::sock::Fds;
 use crate::{abi, arch, sys};
 
+/// The capability ABI (`svc #2`): its calls use this module's per-task
+/// record (`Proc`) and the memory handlers it shares with the Linux calls.
+#[path = "cap.rs"]
+pub mod cap;
+
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
@@ -107,6 +112,8 @@ pub struct Proc {
     /// CPU time this run has used at EL0, all threads (µs); kept by the
     /// scheduler, read by CLOCK_PROCESS_CPUTIME_ID.
     pub cpu_us: u64,
+    /// Its descriptors in the capability ABI (`abi=cap`; `cap.rs`).
+    cap: cap::Caps,
 }
 
 /// The most bytes a process's environment may take on its stack, strings
@@ -120,7 +127,7 @@ impl Proc {
     /// unset).
     pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, own_tcp: bool, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         crate::netstack::mark_own(owner, own_tcp);
-        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0 }
+        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0, cap: cap::Caps::new() }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -166,7 +173,7 @@ impl Proc {
     /// old files, sockets or arguments.
     pub fn stopped(owner: u8) -> Proc {
         crate::netstack::mark_own(owner, false);
-        Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0 }
+        Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0, cap: cap::Caps::none() }
     }
 
     /// The value of an argument written `name=value` (the container manager's

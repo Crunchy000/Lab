@@ -790,6 +790,14 @@ MUTANTS = [
      "            if segs.len() >= MAX_SEGS {\n                return Err(Bad::TooMany);\n            }\n", ""),
     ("elf.rs", "program header read past the image",
      "if p64 > n as u64 || n as u64 - p64 < PHENT_MIN as u64 {", "if p64 > n as u64 {"),
+    # ---- the capability gate (capgate.rs): which layer answers a call
+    ("capgate.rs", "a capability task's Linux calls reach the Linux layer",
+     "        if svc == CAP_SVC {\n            Layer::Cap\n        } else {\n            Layer::Stop\n        }",
+     "        if svc == CAP_SVC {\n            Layer::Cap\n        } else if svc == 0 {\n            Layer::Linux\n        } else {\n            Layer::Stop\n        }"),
+    ("capgate.rs", "every ABI number at or below the capability ABI's is answered as it",
+     "        if svc == CAP_SVC {", "        if svc <= CAP_SVC {"),
+    ("capgate.rs", "the setting ignored: every task may use the capability ABI and nothing else",
+     "    if cap_only {", "    if true {"),
 ]
 
 def compute_only_failures(stderr):
