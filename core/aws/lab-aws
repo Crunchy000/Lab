@@ -815,6 +815,19 @@ PY
 # The native nodes' addresses, one per subnet (zone): images/node-stage.sh
 # names the same three, and each node takes its id from its own.
 NATIVE_IPS=(10.42.1.51 10.42.2.51 10.42.3.51)
+# The node addresses are fixed: wait (5 min at most) until no earlier node
+# still holds one (an instance shutting down keeps its interface).
+wait_native_ips() {
+  local end=$((SECONDS + 300)) held
+  while :; do
+    held="$(txt ec2 describe-network-interfaces --filters "Name=addresses.private-ip-address,Values=$(IFS=,; echo "${NATIVE_IPS[*]}")" \
+             --query 'NetworkInterfaces[].PrivateIpAddress' | nonone)"
+    [[ -z $held ]] && return 0
+    (( SECONDS < end )) || die "addresses still in use after 5 min: $held"
+    say "waiting for an earlier node to let go of $held"
+    sleep 10
+  done
+}
 cmd_boot_cluster() {
   load
   [[ -n ${AMI:-} && ${IMAGE:-} == node ]] || die "no node AMI yet: lab-aws ami node"
@@ -826,17 +839,7 @@ cmd_boot_cluster() {
   # address (images/node-stage.sh). A 2 GiB data volume each (regions of
   # 1024 and 256 MiB); the boot disk, partitioned, is never written. Each
   # powers itself off at its deadline (20 min) whatever happens, and ends.
-  # The addresses are fixed: wait (5 min at most) until no earlier node
-  # still holds one (an instance shutting down keeps its interface).
-  local end=$((SECONDS + 300)) held
-  while :; do
-    held="$(txt ec2 describe-network-interfaces --filters "Name=addresses.private-ip-address,Values=$(IFS=,; echo "${NATIVE_IPS[*]}")" \
-             --query 'NetworkInterfaces[].PrivateIpAddress' | nonone)"
-    [[ -z $held ]] && break
-    (( SECONDS < end )) || die "addresses still in use after 5 min: $held"
-    say "waiting for an earlier node to let go of $held"
-    sleep 10
-  done
+  wait_native_ips
   t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
   for i in 0 1 2; do
     ip="${NATIVE_IPS[$i]}" sn="${subnets[$i]}"
@@ -878,6 +881,8 @@ cmd_native() { # cmd_native stage|scenario|all NAMES...
   load
   [[ -n ${AMI:-} && ${IMAGE:-} == node ]] || die "no node AMI yet: lab-aws ami node"
   local t="${LAB_NATIVE_TYPE:-c7g.medium}" port=7990 stamp ctl rc=0
+  # The driver starts nodes at the fixed addresses: none may be held still.
+  wait_native_ips
   stamp="$(date -u +%Y%m%dT%H%M%S)"
   mkdir -p "$S/results"
   # Each node's serial console, live (when the account allows it), to
