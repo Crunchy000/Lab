@@ -80,6 +80,10 @@ struct Job {
 pub struct Peer {
     pub addr: String,
     tx: SyncSender<Job>,
+    /// Write-all: lease requests, on a connection of their own, so that
+    /// one never waits behind chunks being copied to the peer (a lease
+    /// lapsing that way turned every request away at once under load).
+    hb: SyncSender<Job>,
     /// Its last request failed (set by its worker): asked last.
     down: Arc<AtomicBool>,
 }
@@ -195,7 +199,10 @@ impl Cluster {
                 let down = Arc::new(AtomicBool::new(false));
                 let (addr, sec, t, d) = (a.clone(), secret.clone(), ev_tx.clone(), down.clone());
                 std::thread::spawn(move || worker(i, me, addr, sec, rx, t, d));
-                Peer { addr: a.clone(), tx, down }
+                let (hb, rx) = sync_channel::<Job>(4);
+                let (addr, sec, t, d) = (a.clone(), secret.clone(), ev_tx.clone(), down.clone());
+                std::thread::spawn(move || worker(i, me, addr, sec, rx, t, d));
+                Peer { addr: a.clone(), tx, hb, down }
             })
             .collect();
         let n = peers.len();
@@ -299,7 +306,7 @@ impl Cluster {
                 self.round += 1;
                 let mut b = Enc::default();
                 b.u8(wa.me).u64(wa.caught[i]);
-                if self.peers[i].tx.try_send(Job { path: "/_cluster/hb", body: b.0, round: self.round }).is_ok() {
+                if self.peers[i].hb.try_send(Job { path: "/_cluster/hb", body: b.0, round: self.round }).is_ok() {
                     let l = wa.set.lease;
                     wa.hold[i].sent(self.round, now, l);
                     wa.hb_out[i] = Some((self.round, now));
