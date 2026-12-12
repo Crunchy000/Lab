@@ -14,6 +14,7 @@ flowchart TB
       direction LR
       apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
       apptcp["Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port"]:::contained
+      dispatch["HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay"]:::contained
       control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
       tls["TLS (rustls)"]:::contained
       edge["Edge proxy: forwarding, pools, health checks"]:::contained
@@ -36,6 +37,7 @@ flowchart TB
     subgraph core_tested["Tested under QEMU"]
       direction LR
       capglue["Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads"]:::tested
+      links["Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder"]:::tested
       nospec["Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock"]:::tested
       arenas["Heap shares per container, charging each call, restart on spill"]:::tested
       glue["Syscall dispatch, sockets, epoll, VFS, policy glue"]:::tested
@@ -116,6 +118,7 @@ flowchart TB
 |---|---|---|---|
 | Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port | contained | guest/web.sh, apptcp.sh, containers.sh, lambda.sh, pool.sh | App frame gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; ICMP, IP fragments, ARP, TCP routing |
+| HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay | contained | guest/dispatch.sh, guest/wasilibc.sh | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
 | Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
@@ -124,6 +127,7 @@ flowchart TB
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors) | proven | src/capgate.rs: gate; tests/mutants.py; guest/cap.sh |  |
 | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads | tested | guest/cap.sh, guest/x86.sh cap; panic audit | Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors); User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill |
+| Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder | tested | guest/dispatch.sh, guest/cap.sh; panic audit | User pointer checks, ELF loading |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock | tested | tests/asm_proof.py B1 (each vector table's entry from EL0, on the binary); src/nospec.rs index (Verus spec, trusted select); unit/src/tests/nospec.rs; guest/speculation.sh | Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open |
 | Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls: forwarding to set_pages, page_perm and the copies |

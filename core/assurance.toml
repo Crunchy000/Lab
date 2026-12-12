@@ -46,6 +46,15 @@ files = ["guest/linux/apptcp", "guest/web.sh", "guest/apptcp.sh", "guest/lambda.
 relies = ["netdmsg", "netown", "ip"]
 
 [[component]]
+id = "dispatch"
+layer = "el0"
+name = "HTTP dispatcher (Rust on wasi-libc built native, abi=cap) behind a TCP relay"
+status = "contained"
+evidence = "guest/dispatch.sh, guest/wasilibc.sh"
+files = ["guest/linux/dispatch", "guest/linux/relay", "guest/linux/wasilibc", "guest/dispatch.sh", "guest/wasilibc.sh"]
+relies = ["capglue", "links"]
+
+[[component]]
 id = "control"
 layer = "el0"
 name = "Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"
@@ -115,6 +124,15 @@ status = "tested"
 evidence = "guest/cap.sh, guest/x86.sh cap; panic audit"
 files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi"]
 relies = ["capgate", "usercopy", "vmem", "threads"]
+
+[[component]]
+id = "links"
+layer = "core"
+name = "Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder"
+status = "tested"
+evidence = "guest/dispatch.sh, guest/cap.sh; panic audit"
+files = ["guest/links.rs"]
+relies = ["usercopy"]
 
 [[component]]
 id = "usercopy"

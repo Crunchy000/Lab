@@ -135,6 +135,7 @@ mod percore;
 mod card;
 mod slots_ext;
 mod sock;
+mod links;
 mod vfs;
 mod vol;
 mod linux;
@@ -1724,7 +1725,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1815,6 +1816,9 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
             Ok(n) => println!("core: process {k}: {n} environment variables from {path}"),
             Err(why) => println!("core: process {k}: environment file {path} not loaded: {why}"),
         }
+    }
+    if cap_only(k) {
+        proc.grant_listeners(links::listeners_of(k as u8));
     }
     let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
     Some((Ctx::start(im.entry, sp), proc))
@@ -4050,6 +4054,45 @@ fn abi_setup(nproc: usize) {
     }
 }
 
+/// `listen=NAME` on a capability task's command line: a listener it takes
+/// connections from (`sock_accept` on a preopened descriptor, in the order
+/// of the words); `link=NAME` on one other task's: the task that may open
+/// connections to it (the HTTP relay). Each name is listened on once and
+/// linked to once; both must be there. `links.rs`.
+fn links_setup(nproc: usize) {
+    let mut ls: Vec<links::Listener> = Vec::new();
+    for k in 0..nproc.min(MAX_PROCS) {
+        for name in cmd_words(k, "listen=") {
+            if !cap_only(k) {
+                fatal(&format!("process {k}: listen={name} is for a capability task (abi=cap)"));
+            }
+            if name.is_empty() || name.len() > 64 || ls.iter().any(|l| l.name == name) {
+                fatal(&format!("process {k}: listen={name}: a listener's name is 1 to 64 bytes, and each is listened on once"));
+            }
+            ls.push(links::Listener::new(name, k as u8));
+        }
+    }
+    for k in 0..nproc.min(MAX_PROCS) {
+        for name in cmd_words(k, "link=") {
+            if cap_only(k) {
+                fatal(&format!("process {k}: link={name}: a capability task accepts connections, it does not open them"));
+            }
+            match ls.iter_mut().find(|l| l.name == name) {
+                Some(l) if l.relay.is_none() => {
+                    l.relay = Some(k as u8);
+                    println!("ok    link: process {k} may open connections to listener {name} of process {}", l.owner);
+                }
+                Some(_) => fatal(&format!("process {k}: link={name}: another task already links to it")),
+                None => fatal(&format!("process {k}: link={name}: no task listens on {name} (listen=)")),
+            }
+        }
+    }
+    if let Some(l) = ls.iter().find(|l| l.relay.is_none()) {
+        fatal(&format!("process {}: listen={}: no task links to it (link=)", l.owner, l.name));
+    }
+    links::setup(ls);
+}
+
 /// `clock_us=<N>` on a process's command line: it reads the time only to
 /// N microseconds (1 to 1_000_000). Cache-timing attacks on another tenant
 /// (and on the core) need a clock that tells a cache hit from a miss, tens
@@ -4182,6 +4225,7 @@ extern "C" fn guest_main() -> ! {
     check_tenants(nproc);
     clock_setup(nproc);
     abi_setup(nproc);
+    links_setup(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {

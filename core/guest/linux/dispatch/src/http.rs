@@ -1,0 +1,107 @@
+//! HTTP/1.1 requests in, replies out: the parse (httparse) and the routes.
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub const MAX_HEAD: usize = 16 * 1024;
+pub const MAX_BODY: usize = 1024 * 1024;
+
+pub struct State {
+    pub served: u64,
+    pub conns: u64,
+    pub started: u64,
+    /// `/quit` was asked: take no more connections, exit once all are done.
+    pub quit: bool,
+}
+
+pub enum Next {
+    /// Not a whole request yet.
+    More,
+    /// A request of `used` bytes, its reply, and whether the connection
+    /// ends after it.
+    Answer { used: usize, reply: Vec<u8>, close: bool },
+}
+
+/// The first request in `b`, if it is all there.
+pub fn next(b: &[u8], st: &mut State) -> Next {
+    if b.is_empty() {
+        return Next::More;
+    }
+    let mut hs = [httparse::EMPTY_HEADER; 48];
+    let mut req = httparse::Request::new(&mut hs);
+    let head = match req.parse(b) {
+        Ok(httparse::Status::Complete(n)) => n,
+        Ok(httparse::Status::Partial) if b.len() <= MAX_HEAD => return Next::More,
+        Ok(httparse::Status::Partial) => return fail(431, "Request Header Fields Too Large", "request head over 16 KiB\n"),
+        Err(e) => return fail(400, "Bad Request", &format!("bad request: {e}\n")),
+    };
+    if head > MAX_HEAD {
+        return fail(431, "Request Header Fields Too Large", "request head over 16 KiB\n");
+    }
+    let mut len = 0usize;
+    let mut close = req.version == Some(0);
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            match core::str::from_utf8(h.value).ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+                Some(n) => len = n,
+                None => return fail(400, "Bad Request", "bad Content-Length\n"),
+            }
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return fail(501, "Not Implemented", "chunked request bodies are not supported\n");
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            let v = h.value;
+            if v.eq_ignore_ascii_case(b"close") {
+                close = true;
+            } else if v.eq_ignore_ascii_case(b"keep-alive") {
+                close = false;
+            }
+        }
+    }
+    if len > MAX_BODY {
+        return fail(413, "Content Too Large", "request body over 1 MiB\n");
+    }
+    let Some(body) = b.get(head..head + len) else { return Next::More };
+    let method = req.method.unwrap_or("");
+    let path = req.path.unwrap_or("");
+    st.served += 1;
+    let (code, reason, kind, out): (u16, &str, &str, Vec<u8>) = match (method, path) {
+        ("GET", "/") => (200, "OK", "text/plain", b"hello from the dispatcher: Rust on wasi-libc, WASI preview 1 calls only (abi=cap)\n".to_vec()),
+        ("GET", "/health") => (200, "OK", "text/plain", b"ok\n".to_vec()),
+        ("POST", "/echo") => (200, "OK", "application/octet-stream", body.to_vec()),
+        ("GET", "/info") => (200, "OK", "application/json", info(st).into_bytes()),
+        ("GET", "/big") => (200, "OK", "text/plain", (0..4096u32).flat_map(|i| [b'a' + (i % 26) as u8; 16]).collect()),
+        ("GET", "/crash") => panic!("asked to crash by /crash"),
+        ("GET", "/quit") => {
+            st.quit = true;
+            close = true;
+            (200, "OK", "text/plain", b"quitting\n".to_vec())
+        }
+        (_, "/" | "/health" | "/echo" | "/info" | "/big" | "/crash" | "/quit") => (405, "Method Not Allowed", "text/plain", b"method not allowed\n".to_vec()),
+        _ => (404, "Not Found", "text/plain", format!("no route for {path}\n").into_bytes()),
+    };
+    Next::Answer { used: head + len, reply: reply(code, reason, kind, &out, close), close }
+}
+
+fn info(st: &State) -> String {
+    let mut r = [0u8; 8];
+    unsafe { crate::libc::getentropy(r.as_mut_ptr() as *mut core::ffi::c_void, r.len()) };
+    let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let up = crate::libc::now_ms().saturating_sub(st.started);
+    format!("{{\"served\":{},\"connections\":{},\"uptime_ms\":{},\"random\":\"{}\"}}\n", st.served, st.conns, up, hex)
+}
+
+fn reply(code: u16, reason: &str, kind: &str, body: &[u8], close: bool) -> Vec<u8> {
+    let mut r = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    if close {
+        r.extend_from_slice(b"Connection: close\r\n");
+    }
+    r.extend_from_slice(b"\r\n");
+    r.extend_from_slice(body);
+    r
+}
+
+/// A request that cannot be served: the error, and the connection ends
+/// (what follows it cannot be found).
+fn fail(code: u16, reason: &str, msg: &str) -> Next {
+    Next::Answer { used: 0, reply: reply(code, reason, "text/plain", msg.as_bytes(), true), close: true }
+}

@@ -32,11 +32,19 @@ pub enum Fd {
     /// Standard output and error: the task's log.
     Stdout,
     Stderr,
+    /// A listener it takes connections from (`listen=NAME`; `links.rs`):
+    /// the listener's number.
+    Listener { li: usize, nonblock: bool },
+    /// The accepting end of a connection (a link).
+    Link { id: usize, nonblock: bool },
 }
 
 /// A task's descriptors: the only things it can name.
 pub struct Caps {
     fds: Slots<Fd>,
+    /// The threads waiting in `poll_oneoff`, and when each began: a
+    /// relative clock counts from there, however often the call is tried.
+    polls: Vec<(usize, u64)>,
 }
 
 impl Caps {
@@ -46,16 +54,40 @@ impl Caps {
         let _ = fds.insert(Fd::Stdin);
         let _ = fds.insert(Fd::Stdout);
         let _ = fds.insert(Fd::Stderr);
-        Caps { fds }
+        Caps { fds, polls: Vec::new() }
     }
 
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
-        Caps { fds: Slots::new(0) }
+        Caps { fds: Slots::new(0), polls: Vec::new() }
     }
 
     fn get(&self, fd: u64) -> Option<&Fd> {
         self.fds.get(usize::try_from(fd).ok()?)
+    }
+
+    /// When thread `i`'s poll began (now, if this is its first try).
+    fn poll_began(&mut self, i: usize, now: u64) -> u64 {
+        match self.polls.iter().find(|(t, _)| *t == i) {
+            Some(&(_, at)) => at,
+            None => {
+                self.polls.push((i, now));
+                now
+            }
+        }
+    }
+
+    fn poll_done(&mut self, i: usize) {
+        self.polls.retain(|(t, _)| *t != i);
+    }
+}
+
+impl Proc {
+    /// Its listeners (`listen=`), as descriptors 3, 4, ... in order.
+    pub fn grant_listeners(&mut self, ls: Vec<usize>) {
+        for li in ls {
+            let _ = self.cap.fds.insert(Fd::Listener { li, nonblock: false });
+        }
     }
 }
 
@@ -119,9 +151,13 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         nr::THREAD_EXIT => TNext::ExitThread(0),
         nr::SCHED_YIELD => TNext::Yield(nr::SUCCESS),
         nr::THREAD_SPAWN => spawn(i, k8, a),
+        nr::THREAD_SET_TLS => {
+            crate::ctx(i).set_tls(a[0]);
+            ret(nr::SUCCESS)
+        }
         nr::FUTEX_WAIT => futex_wait(i, c, a[0], a[1], a[2]),
         nr::FUTEX_WAKE => futex_wake(k8, a[0], a[1], a[2]),
-        nr::POLL_ONEOFF => poll(i, c, k, a),
+        nr::POLL_ONEOFF => return poll(i, c, k, a),
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
@@ -235,62 +271,88 @@ fn event(out: &mut Vec<u8>, userdata: u64, error: u64, kind: u8, flags: u16) {
     out.extend_from_slice(&e);
 }
 
-/// `poll_oneoff(in, out, n, *nevents)`. Every descriptor a task can hold
-/// today is ready at once or never (stdin at its end; stdout and stderr;
-/// the wrong direction of either), so the only wait is for a clock: the
-/// earliest clock's event is written first and the thread sleeps until its
-/// deadline. (Descriptors that become ready later, with the channels of
-/// `CAPABI.md`, wait the way an epoll wait does: tried again when anything
-/// moves.)
-fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> TNext {
+/// `poll_oneoff(in, out, n, *nevents)`. If nothing is ready it waits: for
+/// clocks alone, asleep until the earliest; with a descriptor that may
+/// become ready (a listener, a link), tried again whenever anything moves
+/// on the machine, or at the earliest clock.
+fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> (TNext, u64) {
     let (sin, sout, n, pnev) = (a[0], a[1], a[2], a[3]);
     if n == 0 || n > nr::MAX_POLL {
-        return ret(nr::EINVAL);
+        return (ret(nr::EINVAL), u64::MAX);
     }
     let pm = crate::cur_pm();
-    let Some(subs) = sys::read_user(pm, sin, n.saturating_mul(nr::SUBSCRIPTION_SIZE)) else { return ret(nr::EFAULT) };
+    let Some(subs) = sys::read_user(pm, sin, n.saturating_mul(nr::SUBSCRIPTION_SIZE)) else { return (ret(nr::EFAULT), u64::MAX) };
     if !crate::user_can(sout, n.saturating_mul(nr::EVENT_SIZE), true) || !crate::user_can(pnev, 8, true) {
-        return ret(nr::EFAULT);
+        return (ret(nr::EFAULT), u64::MAX);
     }
+    let Ok(k8) = u8::try_from(k) else { return (ret(nr::ENOSYS), u64::MAX) };
     let now = arch::now_us();
     let mut out: Vec<u8> = Vec::new();
     // The earliest clock not yet due: (its deadline, its userdata).
     let mut first: Option<(u64, u64)> = None;
-    {
-        let Some(p) = crate::proc_mut(k) else { return ret(nr::ENOSYS) };
-        for s in subs.chunks_exact(nr::SUBSCRIPTION_SIZE as usize) {
-            let userdata = le_u64(s, 0);
-            let tag = s.get(8).copied().unwrap_or(u8::MAX);
-            match tag {
-                nr::EVENTTYPE_CLOCK => {
-                    let (id, timeout, flags) = (u64::from(le_u32(s, 16)), le_u64(s, 24), le_u16(s, 40));
-                    let abs = flags & nr::SUBSCRIPTION_CLOCK_ABSTIME != 0;
-                    let due = match id {
-                        nr::CLOCK_MONOTONIC if abs => timeout.div_ceil(1000),
-                        nr::CLOCK_REALTIME if abs => now.saturating_add(timeout.div_ceil(1000).saturating_sub(arch::wall_us())),
-                        nr::CLOCK_MONOTONIC | nr::CLOCK_REALTIME => now.saturating_add(timeout.div_ceil(1000)),
-                        _ => {
-                            event(&mut out, userdata, nr::EINVAL, tag, 0);
-                            continue;
-                        }
-                    };
-                    if due <= now {
-                        event(&mut out, userdata, nr::SUCCESS, tag, 0);
-                    } else if first.is_none_or(|(d, _)| due < d) {
-                        first = Some((due, userdata));
+    // A descriptor that is not ready now may be later.
+    let mut later = false;
+    let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
+    let began = p.cap.poll_began(i, now);
+    for s in subs.chunks_exact(nr::SUBSCRIPTION_SIZE as usize) {
+        let userdata = le_u64(s, 0);
+        let tag = s.get(8).copied().unwrap_or(u8::MAX);
+        match tag {
+            nr::EVENTTYPE_CLOCK => {
+                let (id, timeout, flags) = (u64::from(le_u32(s, 16)), le_u64(s, 24), le_u16(s, 40));
+                let abs = flags & nr::SUBSCRIPTION_CLOCK_ABSTIME != 0;
+                let due = match id {
+                    nr::CLOCK_MONOTONIC if abs => timeout.div_ceil(1000),
+                    nr::CLOCK_REALTIME if abs => now.saturating_add(timeout.div_ceil(1000).saturating_sub(arch::wall_us())),
+                    nr::CLOCK_MONOTONIC | nr::CLOCK_REALTIME => began.saturating_add(timeout.div_ceil(1000)),
+                    _ => {
+                        event(&mut out, userdata, nr::EINVAL, tag, 0);
+                        continue;
                     }
+                };
+                if due <= now {
+                    event(&mut out, userdata, nr::SUCCESS, tag, 0);
+                } else if first.is_none_or(|(d, _)| due < d) {
+                    first = Some((due, userdata));
                 }
-                nr::EVENTTYPE_FD_READ | nr::EVENTTYPE_FD_WRITE => match (p.cap.get(u64::from(le_u32(s, 16))), tag) {
-                    (None, _) => event(&mut out, userdata, nr::EBADF, tag, 0),
-                    (Some(Fd::Stdin), nr::EVENTTYPE_FD_READ) => event(&mut out, userdata, nr::SUCCESS, tag, nr::EVENT_FD_READWRITE_HANGUP),
-                    (Some(Fd::Stdout | Fd::Stderr), nr::EVENTTYPE_FD_WRITE) => event(&mut out, userdata, nr::SUCCESS, tag, 0),
-                    _ => {} // never ready
-                },
-                _ => event(&mut out, userdata, nr::EINVAL, tag, 0),
             }
+            nr::EVENTTYPE_FD_READ | nr::EVENTTYPE_FD_WRITE => {
+                let read = tag == nr::EVENTTYPE_FD_READ;
+                match p.cap.get(u64::from(le_u32(s, 16))) {
+                    None => event(&mut out, userdata, nr::EBADF, tag, 0),
+                    Some(Fd::Stdin) if read => event(&mut out, userdata, nr::SUCCESS, tag, nr::EVENT_FD_READWRITE_HANGUP),
+                    Some(Fd::Stdout | Fd::Stderr) if !read => event(&mut out, userdata, nr::SUCCESS, tag, 0),
+                    Some(Fd::Listener { li, .. }) if read => {
+                        if crate::links::pending(k8, *li) {
+                            event(&mut out, userdata, nr::SUCCESS, tag, 0);
+                        } else {
+                            later = true;
+                        }
+                    }
+                    Some(Fd::Link { id, .. }) => match crate::links::ready(k8, *id, crate::links::ACCEPTOR) {
+                        None => event(&mut out, userdata, nr::EBADF, tag, 0),
+                        Some((r, w, hup, _)) => {
+                            let flags = if hup { nr::EVENT_FD_READWRITE_HANGUP } else { 0 };
+                            if (read && r) || (!read && w) {
+                                event(&mut out, userdata, nr::SUCCESS, tag, flags);
+                            } else {
+                                later = true;
+                            }
+                        }
+                    },
+                    _ => {} // never ready
+                }
+            }
+            _ => event(&mut out, userdata, nr::EINVAL, tag, 0),
         }
     }
     let wait = out.is_empty();
+    if wait && later {
+        // Tried again when anything moves, or at the earliest clock.
+        return (TNext::Retry, first.map_or(u64::MAX, |(d, _)| d));
+    }
+    p.cap.poll_done(i);
+    drop(p);
     if wait {
         if let Some((_, userdata)) = first {
             event(&mut out, userdata, nr::SUCCESS, nr::EVENTTYPE_CLOCK, 0);
@@ -298,13 +360,13 @@ fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> TNext {
     }
     let count = out.len() as u64 / nr::EVENT_SIZE;
     if !sys::write_user(pm, sout, out.len() as u64, &out) || !abi::write_u64(pm, pnev, count) {
-        return ret(nr::EFAULT);
+        return (ret(nr::EFAULT), u64::MAX);
     }
     if wait {
         // Until the clock's deadline, or for ever if nothing can be ready.
-        return crate::block(i, c, crate::SLEEP, first.map_or(u64::MAX, |(d, _)| d), true);
+        return (crate::block(i, c, crate::SLEEP, first.map_or(u64::MAX, |(d, _)| d), true), u64::MAX);
     }
-    ret(nr::SUCCESS)
+    (ret(nr::SUCCESS), u64::MAX)
 }
 
 // ------------------------------------------------- the task's own state --
@@ -351,6 +413,97 @@ impl Proc {
                 }
                 nr::SUCCESS
             }
+            nr::FD_WRITE | nr::SOCK_SEND if matches!(self.cap.get(a[0]), Some(Fd::Link { .. })) => {
+                let Some(&Fd::Link { id, nonblock }) = self.cap.get(a[0]) else { return Some(nr::EBADF) };
+                let (pn, flags) = if n == nr::SOCK_SEND { (a[4], a[3]) } else { (a[3], 0) };
+                if flags != 0 {
+                    return Some(nr::ENOTSUP);
+                }
+                if !crate::user_can(pn, 8, true) {
+                    return Some(nr::EFAULT);
+                }
+                match link_send(self.fds.owner(), id, nonblock, a[1], a[2]) {
+                    Err(WAIT) => return None,
+                    Err(e) => e,
+                    Ok(k) => put_u64(pn, k),
+                }
+            }
+            nr::FD_READ | nr::SOCK_RECV if matches!(self.cap.get(a[0]), Some(Fd::Link { .. })) => {
+                let Some(&Fd::Link { id, nonblock }) = self.cap.get(a[0]) else { return Some(nr::EBADF) };
+                let (pn, flags) = if n == nr::SOCK_RECV { (a[4], a[3]) } else { (a[3], 0) };
+                if flags != 0 {
+                    return Some(nr::ENOTSUP);
+                }
+                if !crate::user_can(pn, 8, true) || (n == nr::SOCK_RECV && !crate::user_can(a[5], 2, true)) {
+                    return Some(nr::EFAULT);
+                }
+                match link_recv(self.fds.owner(), id, nonblock, a[1], a[2]) {
+                    Err(WAIT) => return None,
+                    Err(e) => e,
+                    Ok(k) if n == nr::SOCK_RECV && !sys::write_user(pm, a[5], 2, &[0, 0]) => nr::EFAULT,
+                    Ok(k) => put_u64(pn, k),
+                }
+            }
+            nr::SOCK_SEND | nr::SOCK_RECV => match self.cap.get(a[0]) {
+                None => nr::EBADF,
+                Some(_) => nr::ENOTSOCK,
+            },
+            nr::SOCK_ACCEPT => {
+                let Some(&Fd::Listener { li, nonblock }) = self.cap.get(a[0]) else {
+                    return Some(if self.cap.get(a[0]).is_some() { nr::ENOTSOCK } else { nr::EBADF });
+                };
+                if a[1] & !u64::from(nr::FDFLAGS_NONBLOCK) != 0 {
+                    return Some(nr::EINVAL);
+                }
+                if !crate::user_can(a[2], 4, true) {
+                    return Some(nr::EFAULT);
+                }
+                let owner = self.fds.owner();
+                let Some(id) = crate::links::accept(owner, li) else {
+                    return if nonblock { Some(nr::EAGAIN) } else { None };
+                };
+                match self.cap.fds.insert(Fd::Link { id, nonblock: a[1] != 0 }) {
+                    Ok(fd) if abi::write_u32(pm, a[2], fd as u32) => nr::SUCCESS,
+                    Ok(fd) => {
+                        // Checked writable above; never here.
+                        let _ = self.cap.fds.remove(fd);
+                        crate::links::shut(owner, id, crate::links::ACCEPTOR, true);
+                        nr::EFAULT
+                    }
+                    Err(_) => {
+                        crate::links::shut(owner, id, crate::links::ACCEPTOR, true);
+                        nr::EMFILE
+                    }
+                }
+            }
+            nr::SOCK_SHUTDOWN => match self.cap.get(a[0]) {
+                Some(&Fd::Link { id, .. }) => {
+                    if a[1] & !(nr::SDFLAGS_RD | nr::SDFLAGS_WR) != 0 || a[1] == 0 {
+                        nr::EINVAL
+                    } else if a[1] & nr::SDFLAGS_WR != 0 && !crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, false) {
+                        nr::EBADF
+                    } else {
+                        nr::SUCCESS
+                    }
+                }
+                Some(_) => nr::ENOTSOCK,
+                None => nr::EBADF,
+            },
+            nr::FD_FDSTAT_SET_FLAGS => {
+                let nb = a[1] == u64::from(nr::FDFLAGS_NONBLOCK);
+                if a[1] != 0 && !nb {
+                    return Some(nr::ENOTSUP);
+                }
+                match usize::try_from(a[0]).ok().and_then(|i| self.cap.fds.get_mut(i)) {
+                    Some(Fd::Listener { nonblock, .. } | Fd::Link { nonblock, .. }) => {
+                        *nonblock = nb;
+                        nr::SUCCESS
+                    }
+                    Some(_) if !nb => nr::SUCCESS,
+                    Some(_) => nr::ENOTSUP,
+                    None => nr::EBADF,
+                }
+            }
             nr::FD_WRITE => {
                 let fd = match self.cap.get(a[0]) {
                     Some(Fd::Stdout) => 1,
@@ -383,18 +536,31 @@ impl Proc {
                 _ => nr::EBADF,
             },
             nr::FD_CLOSE => match usize::try_from(a[0]).ok().and_then(|i| self.cap.fds.remove(i)) {
+                Some(Fd::Link { id, .. }) => {
+                    crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, true);
+                    nr::SUCCESS
+                }
                 Some(_) => nr::SUCCESS,
                 None => nr::EBADF,
             },
             nr::FD_FDSTAT_GET => {
-                let rights = match self.cap.get(a[0]) {
-                    Some(Fd::Stdin) => nr::RIGHT_FD_READ | nr::RIGHT_POLL_FD_READWRITE,
-                    Some(Fd::Stdout | Fd::Stderr) => nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE,
+                let (kind, flags, rights) = match self.cap.get(a[0]) {
+                    Some(Fd::Stdin) => (nr::FILETYPE_CHARACTER_DEVICE, 0, nr::RIGHT_FD_READ | nr::RIGHT_POLL_FD_READWRITE),
+                    Some(Fd::Stdout | Fd::Stderr) => (nr::FILETYPE_CHARACTER_DEVICE, 0, nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE),
+                    Some(Fd::Listener { nonblock, .. }) => (nr::FILETYPE_SOCKET_STREAM, if *nonblock { nr::FDFLAGS_NONBLOCK } else { 0 }, nr::RIGHT_SOCK_ACCEPT | nr::RIGHT_POLL_FD_READWRITE),
+                    Some(Fd::Link { nonblock, .. }) => (
+                        nr::FILETYPE_SOCKET_STREAM,
+                        if *nonblock { nr::FDFLAGS_NONBLOCK } else { 0 },
+                        nr::RIGHT_FD_READ | nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE | nr::RIGHT_SOCK_SHUTDOWN,
+                    ),
                     None => return Some(nr::EBADF),
                 };
                 let mut b = [0u8; nr::FDSTAT_SIZE as usize];
                 if let Some(t) = b.get_mut(0) {
-                    *t = nr::FILETYPE_CHARACTER_DEVICE;
+                    *t = kind;
+                }
+                for (d, s) in b.iter_mut().skip(2).zip(flags.to_le_bytes()) {
+                    *d = s;
                 }
                 for (d, s) in b.iter_mut().skip(8).zip(rights.to_le_bytes()) {
                     *d = s;
@@ -447,4 +613,67 @@ fn strings(v: &[alloc::string::String], ptrs: u64, buf: u64) -> u64 {
         at = at.saturating_add(b.len() as u64);
     }
     nr::SUCCESS
+}
+
+/// A call on a link has to wait (`link_recv`, `link_send`).
+const WAIT: u64 = u64::MAX;
+
+/// The most bytes one read or write on a link moves.
+const LINK_IO: u64 = 1 << 20;
+
+/// Read from link `id` (the accepting end) into the iovecs at `iov`: the
+/// bytes read (0: the other end is done), or `Err(WAIT)`.
+fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
+    let pm = crate::cur_pm();
+    let v = abi::read_iovecs(pm, iov, cnt, 64).map_err(|e| from_linux(e.wrapping_neg()))?;
+    // Every buffer must be the task's before a byte is taken.
+    if v.iter().any(|&(b, l)| !crate::user_can(b, l, true)) {
+        return Err(nr::EFAULT);
+    }
+    let want = v.iter().fold(0u64, |t, &(_, l)| t.saturating_add(l)).min(LINK_IO);
+    if want == 0 {
+        return Ok(0);
+    }
+    match crate::links::read(owner, id, crate::links::ACCEPTOR, want as usize) {
+        crate::links::Read::Data(d) => {
+            let mut at = 0usize;
+            for (b, l) in v {
+                let Some(piece) = d.get(at..at.saturating_add(l as usize).min(d.len())) else { break };
+                if piece.is_empty() {
+                    break;
+                }
+                // Checked writable above.
+                let _ = sys::write_user(pm, b, piece.len() as u64, piece);
+                at = at.saturating_add(piece.len());
+            }
+            Ok(d.len() as u64)
+        }
+        crate::links::Read::End => Ok(0),
+        crate::links::Read::Wait if nonblock => Err(nr::EAGAIN),
+        crate::links::Read::Wait => Err(WAIT),
+        crate::links::Read::Bad => Err(nr::EBADF),
+    }
+}
+
+/// Write the iovecs at `iov` to link `id` (the accepting end), as much as
+/// it has room for: the bytes written, or `Err(WAIT)` while it has none.
+fn link_send(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
+    let pm = crate::cur_pm();
+    let v = abi::read_iovecs(pm, iov, cnt, 64).map_err(|e| from_linux(e.wrapping_neg()))?;
+    let room = match crate::links::room(owner, id, crate::links::ACCEPTOR) {
+        None => return Err(nr::EPIPE),
+        Some(0) if nonblock => return Err(nr::EAGAIN),
+        Some(0) => return Err(WAIT),
+        Some(r) => r as u64,
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    for (b, l) in v {
+        let take = l.min(room.saturating_sub(bytes.len() as u64));
+        if take == 0 {
+            break;
+        }
+        let Some(d) = sys::read_user(pm, b, take) else { return Err(nr::EFAULT) };
+        bytes.extend_from_slice(&d);
+    }
+    crate::links::write(owner, id, crate::links::ACCEPTOR, &bytes).map(|n| n as u64).ok_or(nr::EPIPE)
 }

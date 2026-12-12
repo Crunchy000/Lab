@@ -178,6 +178,11 @@ pub fn thread_exit() -> ! {
     loop {}
 }
 
+/// Set this thread's thread pointer (`thread_set_tls`).
+pub fn thread_set_tls(tp: u64) -> Result<(), Errno> {
+    ok(unsafe { call(nr::THREAD_SET_TLS, &[tp]) })
+}
+
 /// Wait while `*addr == expected`, until a wake or the monotonic `deadline`.
 pub fn futex_wait(addr: *const u32, expected: u32, deadline: u64) -> Result<(), Errno> {
     ok(unsafe { call(nr::FUTEX_WAIT, &[addr as u64, expected as u64, deadline]) })

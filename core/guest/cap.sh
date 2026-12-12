@@ -94,3 +94,17 @@ done
 boot "abi=wasm captest all"
 has "abi=wasm: the one value is \`cap\`" || fail "abi=wasm was not refused"
 echo "ok    abi=cap with tcp=own, net=, lambda= or region=, and abi=wasm, stop the boot with the reason"
+
+# 5. Listeners and links (listen=, link=) that cannot be.
+for c in "restarts=0 listen=api hello|abi=cap captest all|listen=api is for a capability task" \
+         "abi=cap listen=api captest all|restarts=0 hello|listen=api: no task links to it" \
+         "abi=cap captest all|restarts=0 link=api hello|link=api: no task listens on api" \
+         "abi=cap listen=api link=api captest all|restarts=0 link=api hello|a capability task accepts connections, it does not open them"; do
+  IFS='|' read -r a b want <<< "$c"
+  boot "$a" "$b"
+  has "$want" || fail "not refused: $a / $b"
+done
+boot "abi=cap listen=api captest all" "restarts=0 link=api hello"
+has "ok    link: process 1 may open connections to listener api of process 0" || fail "listen=api with link=api was not allowed"
+has "cap: all checks passed" || fail "captest did not finish with a listener"
+echo "ok    listen= only on a capability task, link= only from another, each listener with one link: the boot stops otherwise"

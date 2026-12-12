@@ -44,16 +44,70 @@ library both include.
 | 10, 11 | `fd_write`, `fd_read` | iovecs |
 | 12 | `fd_close(fd)` | |
 | 13 | `fd_fdstat_get(fd, *fdstat)` | type and rights |
-| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (none yet: PR 2) |
+| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (none yet) |
+| 16 | `sock_accept(fd, flags, *fd)` | a connection on a listener the task was granted (`listen=`) |
+| 17, 18, 19 | `sock_recv`, `sock_send`, `sock_shutdown` | on a link (below) |
+| 20 | `fd_fdstat_set_flags(fd, flags)` | `NONBLOCK` |
 | 64 | `mem_map(len, prot, *addr)` | the verified `vmem.rs`; never writable and executable |
 | 65, 66 | `mem_unmap`, `mem_protect` | |
 | 67 | `thread_spawn(entry, sp, tls, arg, done, *tid)` | wasi-threads' `thread-spawn` with what a machine needs; the verified `threads.rs` |
 | 68 | `thread_exit()` | `done` is cleared and woken: a join |
 | 69, 70 | `futex_wait(addr, expected, deadline)`, `futex_wake(addr, n, *woken)` | Wasm's `memory.atomic.wait32` and `notify` |
+| 71 | `thread_set_tls(tp)` | the main thread's thread pointer, set by the libc from the TLS segment |
 
 Calls 64 and up are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
 calls.
+
+## Listeners and links
+
+A capability task has no sockets. It is given connections:
+
+* `listen=NAME` on a capability task's command line makes a listener named
+  NAME. The task holds it as descriptor 3 (the first after stdio) and takes
+  connections from it with `sock_accept`.
+* `link=NAME` on one other task's command line (a Linux task) lets that task
+  open connections to the listener: call `0x1010(name, len)` gives a
+  non-blocking descriptor that works with read, write, shutdown, close and
+  epoll. One task may link to a listener, and every listener has one. The
+  boot stops otherwise, with the reason.
+* A link is a pair of byte queues (64 KiB each way) in the core
+  (`guest/links.rs`), behind one leaf lock. Each end records the process
+  that holds it, and every operation checks that holder, so a descriptor
+  works only in its own task. A task that ends or restarts gives back every
+  end it holds. A link is freed once neither end holds it.
+
+`guest/linux/relay` is that Linux task for TCP: it accepts on its own TCP
+(`tcp=own`) and, for each connection, opens a link and moves bytes both ways
+without reading them. `guest/linux/dispatch` is the capability task behind
+it: an HTTP/1.1 server in Rust, no std, over wasi-libc (below). `guest/dispatch.sh`
+drives the two from the host.
+
+## wasi-libc, native
+
+`guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
+cloudlibc and wasi-libc's own below, dlmalloc) with clang for aarch64. It
+changes what assumes WebAssembly (`patch.py`):
+
+* `gen.py` turns each WASI import in `__wasilibc_real.c` into the system
+  call with the number in `nr.rs`. Pointers keep all 64 bits, and a call
+  with more than six arguments passes them as a block. That is the only
+  place a system call is made.
+* `native/crt1.c` replaces the Wasm linker's start. It sets up the main
+  thread's TLS from the program's TLS segment (`thread_set_tls`), runs the
+  constructors, then runs `main` through `__main_void`.
+* `native/sbrk.c` maps memory with `mem_map`. dlmalloc takes it as
+  non-contiguous, and there is no initial heap.
+* `<wasi/api.h>` loses its wasm32-only error and layout asserts. musl's
+  atomics get a pointer-sized compare-and-swap, `fmin`/`fmax` drop the Wasm
+  instructions, and `uname` names the machine.
+* Programs link `crt1.o`, `libc.a` and compiler-rt's builtins (taken from
+  Rust's `aarch64-unknown-none` sysroot), and are compiled with `-D__wasi__`.
+
+The source is the tarball Ubuntu 24.04 packages (upstream commit 4362b18),
+pinned by hash. `guest/wasilibc.sh` runs a C program on it under `abi=cap`.
+It is single-threaded for now; posix threads over `thread_spawn` and the
+futexes come with CPython.
 
 ## How it is built, and what comes next
 
@@ -71,7 +125,8 @@ Each step is one pull request, merged once CI is green:
    above it. Rights are checked per descriptor (a read-only preopen gives
    read-only files). A call with more than six arguments (`path_open` has
    nine) passes them as a block in memory.
-3. **A libc for Python and JavaScript.** CPython and QuickJS already build
+3. **A libc for Python and JavaScript** (wasi-libc chosen and built; see
+   above). CPython and QuickJS already build
    against wasi-libc for the Wasm runs (`guest/linux/python`,
    `guest/linux/quickjs`). There are two ways to give them this ABI
    natively:
@@ -87,7 +142,29 @@ Each step is one pull request, merged once CI is green:
      makes into these. That keeps today's native builds whole, but puts a
      Linux-shaped emulator inside every task. It is untrusted code either
      way: the core's surface is the same.
-4. **Channels and the HTTP gateway.** wasi:http-style dispatch: the core
+4. **HTTP dispatch, isolated per request.** Done so far: listeners and links,
+   the relay, and the dispatcher on wasi-libc (one task per listener). Next,
+   because a load balancer's connection is long-lived and carries many
+   tenants' requests:
+   * the relay becomes a **framer**. It finds only where each request
+     begins and ends, and reads its tenant from Host. It is strict: it
+     refuses Content-Length together with Transfer-Encoding, a duplicate or
+     malformed Content-Length, bare LF, folded headers and an oversized head,
+     so a request cannot be smuggled into the next. It keeps nothing between
+     requests. It is written for Verus, proved free of panics, and fuzzed;
+   * each request goes over a **fresh link into a fresh clone** of the
+     tenant's handler task (copy-on-write from a frozen template, the
+     snapshot work). All other parsing, of the head, the body and the
+     handler in Python or JavaScript, happens there. A bug then affects only
+     the request that triggered it;
+   * **the response is framed by the framer.** The handler's response ends
+     when it closes its link. The framer writes its own Content-Length or
+     chunking, and never passes the handler's bytes through as framing, so
+     a hostile handler cannot add a second response for the next tenant's
+     request.
+
+   What follows was the plan before that, and still holds for the handler
+   side. wasi:http-style dispatch: the core
    never parses HTTP. A trusted gateway task (hyper and rustls on its own
    TCP, as `edge` runs today) terminates TLS and HTTP. It hands each request
    to the handler task as descriptors over a channel: the request (method,
