@@ -114,6 +114,10 @@ ARCH = Arm64      # set by `disassemble` from the ELF header
 LIB_NAMES = ("core", "alloc", "compiler_builtins")
 
 
+# aarch64 instructions whose first operand is not a register they write.
+NO_DEST = ("st", "cmp", "cmn", "tst", "ccmp", "ccmn", "prfm", "fcmp", "msr", "dc ", "ic ", "tlbi", "at ", "hint",
+           "nop", "isb", "dsb", "dmb", "sev", "wf", "hvc", "smc", "svc", "brk", "hlt", "udf", "ret", "eret")
+
 def elf_sections(data):
     shoff, = struct.unpack_from("<Q", data, 0x28)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
@@ -311,6 +315,15 @@ def disassemble(path):
                 t = int(imm.lstrip("#"), 16)
                 if t in byaddr:
                     taken[t].append(ins.address)
+            # A register an instruction writes no longer holds the page an
+            # earlier `adrp` put there: an `add` to it later is not that
+            # page's address (counted as taken, it named a function whose
+            # address nothing takes once the layout put it there).
+            if m != "adrp" and ops and not ARCH.branch.match(m) and not m.startswith(NO_DEST):
+                regs = [x.strip() for x in ops.split(",")]
+                for r in regs[:2 if m.startswith("ldp") or m.startswith("ldnp") or m.startswith("ldax") else 1]:
+                    r = "x" + r[1:] if r[:1] == "w" else r
+                    adrp.pop(r, None)
             code[f.addr].append((ins.address, m, tgt))
     for s in secs:                       # function pointers stored in data
         if s["typ"] != 1 or not s["addr"] or s["flags"] & 4:
