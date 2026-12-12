@@ -286,26 +286,36 @@ cmd_up() {
     subnets+=("$sn")
   done
   save SUBNETS "${subnets[*]}"
+  # The client's own subnet, in node 0's zone: a network ACL on a node's
+  # subnet (a cut, a power cut) filters everything that crosses it, so a
+  # client sharing node 0's would lose nodes 1 and 2 whenever node 0 is
+  # cut off.
+  local csn
+  csn="$(txt ec2 create-subnet --vpc-id "$VPC" --cidr-block 10.42.4.0/24 --availability-zone "${azs[0]}" \
+          --tag-specifications "$(tags subnet "$RUN-client")" --query Subnet.SubnetId)"
+  ec2 modify-subnet-attribute --subnet-id "$csn" --map-public-ip-on-launch
+  ec2 associate-route-table --route-table-id "$RTB" --subnet-id "$csn" > /dev/null
+  save CLIENT_SUBNET "$csn"
   save SG "$(txt ec2 create-security-group --group-name "$RUN" --description "lab-aws $RUN" --vpc-id "$VPC" \
               --tag-specifications "$(tags security-group "$RUN")" --query GroupId)"
   local me
   me="${LAB_MY_IP:-$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')}" || die "cannot find this machine's public address (checkip.amazonaws.com)"
   ec2 authorize-security-group-ingress --group-id "$SG" --protocol tcp --port 22 --cidr "$me/32" > /dev/null
   ec2 authorize-security-group-ingress --group-id "$SG" --ip-permissions "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$SG}]" > /dev/null
-  say "network: $VPC, subnets ${subnets[*]}, $SG (SSH from $me only; everything between the run's instances)"
+  say "network: $VPC, subnets ${subnets[*]} (client $csn), $SG (SSH from $me only; everything between the run's instances)"
   aws --region "$REGION" ec2 create-key-pair --key-name "$RUN" --key-type ed25519 --tag-specifications "$(tags key-pair "$RUN")" \
     --query KeyMaterial --output text > "$S/key"
   chmod 600 "$S/key"
   save KEY "$RUN"
 
-  # The instances: n0..n2 one per zone, the client beside n0.
+  # The instances: n0..n2 one per zone, the client in node 0's zone, in a subnet of its own.
   user_data "$ttl" > "$S/user-data"
   local ids=() i all=(n0 n1 n2 client)
   for i in 0 1 2 3; do
     [[ -n $native && $i != 3 ]] && continue
     local t="${types[$i]:-$ct}" ami cpu=() sn="${subnets[$((i % 3))]}" bdm
     [[ $i == 3 ]] && t="$ct"
-    [[ $i == 3 ]] && sn="${subnets[0]}"
+    [[ $i == 3 ]] && sn="$csn"
     case "$(txt ec2 describe-instance-types --instance-types "$t" --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures[0]')" in
       arm64) ami="$arm" ;; *) ami="$amd" ;;
     esac
