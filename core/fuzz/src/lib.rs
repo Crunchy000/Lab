@@ -18,6 +18,8 @@ pub mod bundle;
 pub mod chunks;
 #[path = "../../src/frames.rs"]
 pub mod frames;
+#[path = "../../src/clones.rs"]
+pub mod clones;
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[path = "../../src/elf.rs"]
@@ -83,6 +85,7 @@ pub mod volume;
 #[path = "../../unit/src/machine.rs"]
 pub mod machine;
 pub use machine::zero_phys;
+pub use machine::cow_fill;
 
 /// The machine under the drivers (`hw.rs`, `virtq.rs`, `blk.rs`, `net.rs`,
 /// `rng.rs`, `nvme.rs`, `ena.rs`): the unit tests' model, with devices

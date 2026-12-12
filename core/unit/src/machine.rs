@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 struct Machine {
     wipes: Vec<(u64, u64)>,
     refuse_wipes: bool,
+    /// Copy-on-write fills (`clones::Fill::copy`): (page, machine frame).
+    fills: Vec<(u64, u32)>,
+    refuse_fills: bool,
     /// The memory of the process the core is serving.
     bytes: Bytes,
     touched: Vec<Touch>,
@@ -50,6 +53,29 @@ pub fn take_wipes() -> Vec<(u64, u64)> {
 /// Refuse every wipe from now on (`true`), or allow them again (`false`).
 pub fn refuse_wipes(on: bool) {
     MACHINE.with(|m| m.borrow_mut().refuse_wipes = on);
+}
+
+/// Fill machine frame `g` with what page `i` of the clone's window holds
+/// (`clones::Fill::copy`). Recorded; false while fills are refused.
+pub fn cow_fill(i: u64, g: u32) -> bool {
+    MACHINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.refuse_fills {
+            return false;
+        }
+        m.fills.push((i, g));
+        true
+    })
+}
+
+/// Every fill since the last call, in order: (page, machine frame).
+pub fn take_fills() -> Vec<(u64, u32)> {
+    MACHINE.with(|m| std::mem::take(&mut m.borrow_mut().fills))
+}
+
+/// Refuse every fill from now on (`true`), or allow them again (`false`).
+pub fn refuse_fills(on: bool) {
+    MACHINE.with(|m| m.borrow_mut().refuse_fills = on);
 }
 
 // ------------------------------------------------------------ app memory --

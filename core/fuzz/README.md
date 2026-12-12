@@ -46,6 +46,7 @@ the unit tests do.
 | `sha256` | `sha256.rs` | any message in any pieces has `sha2`'s digest |
 | `chunks` | `chunks.rs` | who owns each 2 MiB chunk against a plain map, over all 2^21 chunks: claim, claim_any, release_owner, may_map; a chunk is wiped exactly when it changes hands and is not known clean, and a refused wipe changes nothing |
 | `frames` | `frames.rs` | who owns each 4 KiB frame of a page pool against a plain map: alloc, alloc_zeroed, free, reclaim, owner_of by several owners and by nobody; a frame is wiped exactly when it is handed out zeroed, a refused wipe hands nothing out, and the boot check `apart_from` against a plain overlap test |
+| `clones` | `clones.rs`, `mmu.rs` | up to four clones of a fuzzed template on one small pool: writes (`cow`), mprotects and ends of runs (`discard`), with refused fills and an empty pool; every descriptor maps an own page to its frame and every other page to the template's, read-only; each new page filled once; no frame used twice; a discarded clone owns nothing |
 | `heap` | `heap.rs` | each container's reserve of core heap against a bump-and-count model per segment; `seg_addr`, `seg_of` |
 | `envelope` | `envelope.rs` | who may load into whom and read whose logs, against the rule as ASSURANCE.md states it, on tables of any shape |
 | `volume` | `volume.rs` | volume layout packed in order without overlap or refused; `half`, `room`; `decode` accepts exactly a header with the magic, a matching check (SHA-256 from `sha2`) and a payload that fits; `encode` round-trips |

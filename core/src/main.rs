@@ -37,6 +37,7 @@ pub mod tasks;
 pub mod threads;
 pub mod chunks;
 pub mod frames;
+pub mod clones;
 pub mod egress;
 pub mod rng;
 pub mod scenario;
@@ -55,6 +56,12 @@ pub mod capgate;
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
 /// binary never hands out memory chunks, so it refuses every wipe.
 pub fn zero_phys(_pa: u64, _len: u64) -> bool {
+    false
+}
+
+/// A clone's copy-on-write fill (`clones::Fill::copy`): the host test
+/// binary runs no clone.
+pub fn cow_fill(_i: u64, _g: u32) -> bool {
     false
 }
 

@@ -32,6 +32,9 @@ pub mod chunks;
 #[path = "../../src/frames.rs"]
 pub mod frames;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/clones.rs"]
+pub mod clones;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
@@ -127,6 +130,12 @@ pub mod machine;
 /// test machine, which records each wipe and can refuse one.
 pub fn zero_phys(pa: u64, len: u64) -> bool {
     machine::zero_phys(pa, len)
+}
+
+/// `clones::Fill::copy` fills a clone's new frame through this: the test
+/// machine records each fill and can refuse one.
+pub fn cow_fill(i: u64, g: u32) -> bool {
+    machine::cow_fill(i, g)
 }
 
 /// The machine under the drivers, which `hw.rs`'s `Bus` reaches in these

@@ -5,6 +5,7 @@ mod abi_x86;
 mod acpi;
 mod blk;
 mod chunks;
+mod clones;
 mod edge;
 mod egress;
 mod elf;
