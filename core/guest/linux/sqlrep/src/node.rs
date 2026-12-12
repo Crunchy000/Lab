@@ -119,6 +119,9 @@ pub struct Peer {
     safe_lsn: u64,
 }
 
+/// The most a replica's connection may hold unsent before it is dropped.
+const MAX_UNSENT: usize = 8 << 20;
+
 pub struct Sock {
     pub s: TcpStream,
     pub rbuf: Vec<u8>,
@@ -736,6 +739,15 @@ impl Node {
                 if let Some(s) = self.socks[si].as_mut() {
                     s.wbuf.extend_from_slice(&bytes);
                     s.flush();
+                    // A replica that takes nothing (a machine gone without
+                    // a word: its connection never fails) must not have
+                    // every batch kept for it here until memory runs out:
+                    // past this, the connection is dropped, and the replica
+                    // catches up from the ring or a snapshot once back.
+                    if s.pending() > MAX_UNSENT && !s.dead {
+                        s.dead = true;
+                        eprintln!("sqlrep {}: {} has taken none of the last {} MiB sent: dropping the connection", self.cfg.id, self.peers[peer].id, s.pending() >> 20);
+                    }
                 }
             }
             Out::Grpc(m) => {
