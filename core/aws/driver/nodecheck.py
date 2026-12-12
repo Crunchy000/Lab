@@ -23,7 +23,8 @@ Waits up to `wait` seconds (300) for every node to answer, then:
      native nodes stalled under the driver's load this way (one vCPU, a
      polled card); this is the cheap way to see it. A put that fails says
      in which phase (connect, sending the body, waiting for the answer) and
-     from which local port; with pcap=FILE the load's TCP is captured
+     from which local port (a 503 is tried again on the next node, for up
+     to 30 s, and counted); with pcap=FILE the load's TCP is captured
      (tcpdump, through sudo) and each failed put's packets are printed.
 
 Lines start `ok`, `FAIL` or `time`; the exit status is 1 on a FAIL.
@@ -198,12 +199,24 @@ def load(secs):
         finally:
             c.close()
 
+    refused = []   # (node, answer) of each 503, tried again on the next node
+
     def putter(w):
         blob, k = os.urandom(1 << 20), 0
         while time.time() < stop:
             i = (w + k) % 3
             a = time.time()
-            st, b, phase, lport = put(i, f"load{w}-{k % 4}", blob)
+            # A 503 says this node cannot take writes now (its lease
+            # lapsed, the set is changing): another node is tried, as
+            # objstore asks, for up to 30 s.
+            while True:
+                st, b, phase, lport = put(i, f"load{w}-{k % 4}", blob)
+                if st != 503 or time.time() - a > 30:
+                    break
+                with lock:
+                    refused.append((i, b[:300]))
+                i = (i + 1) % 3
+                time.sleep(0.2)
             with lock:
                 if st == 200:
                     puts.append(time.time() - a)
@@ -266,6 +279,10 @@ def load(secs):
           f"p50 {pct(puts, 0.5):.0f} ms, p99 {pct(puts, 0.99):.0f} ms, max {pct(puts, 1):.0f} ms", flush=True)
     print(f"time  load: {len(sqls)} SQL writes alongside: p50 {pct(sqls, 0.5):.1f} ms, p99 {pct(sqls, 0.99):.0f} ms, max {pct(sqls, 1):.0f} ms", flush=True)
     print("time  load: longest each node went without answering its status: " + ", ".join(f"node {i} {quiet[i]:.1f} s" for i in range(3)), flush=True)
+    if refused:
+        by = {i: sum(1 for r in refused if r[0] == i) for i in range(3)}
+        print(f"time  load: {len(refused)} puts answered 503 and tried on the next node (node 0 {by[0]}, node 1 {by[1]}, node 2 {by[2]}); "
+              f"the first said: {refused[0][1]!r}", flush=True)
     for e in errs[:10]:
         print(f"      {e}", flush=True)
     if errs:
