@@ -156,7 +156,7 @@ id = "vmem"
 layer = "core"
 name = "Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound"
 status = "proven"
-evidence = "src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk"
+evidence = "src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk, copy"
 files = ["src/vmem.rs"]
 relies = ["pagemap", "usercopy", "memglue"]
 
@@ -276,7 +276,7 @@ relies = ["wipeat"]
 [[component]]
 id = "frames"
 layer = "core"
-name = "Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core)"
+name = "Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request"
 status = "proven"
 evidence = "src/frames.rs: Pool::alloc, alloc_zeroed, free, reclaim, wf, lemma_frames_apart, lemma_in_pool, apart_from"
 files = ["src/frames.rs"]
@@ -284,11 +284,11 @@ files = ["src/frames.rs"]
 [[component]]
 id = "clones"
 layer = "core"
-name = "Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run (not yet used by the core)"
+name = "Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run"
 status = "proven"
 evidence = "src/mmu.rs: cpte, isolated_c, lemma_page_c, lemma_isolated_c, lemma_reach_c; src/clones.rs: holds, spawn, cow, discard"
 files = ["src/clones.rs", "src/mmu.rs"]
-relies = ["frames"]
+relies = ["frames", "vmem"]
 
 [[component]]
 id = "wipeat"

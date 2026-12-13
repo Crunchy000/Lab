@@ -330,6 +330,34 @@ impl Mm {
         m
     }
 
+    /// The same state, for a clone of a frozen template: its memory is the
+    /// template's, so its brk heap and its mmap area's handed-out pages are
+    /// too.
+    pub fn copy(&self) -> (m: Mm)
+        requires
+            self.wf(),
+        ensures
+            m.wf(),
+            m.brk_view() == self.brk_view(),
+            m.limit_view() == self.limit_view(),
+            m.slots_view() == self.slots_view(),
+            forall|i: int| 0 <= i < self.slots_view() ==> #[trigger] m.reserved_at(i) == self.reserved_at(i),
+    {
+        let mut reserved: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                i <= self.reserved@.len(),
+                reserved@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] reserved@[k] == self.reserved@[k],
+            decreases self.reserved@.len() - i,
+        {
+            reserved.push(self.reserved[i]);
+            i = i + 1;
+        }
+        Mm { brk_start: self.brk_start, brk: self.brk, limit: self.limit, reserved }
+    }
+
     /// Mark `n` pages from slot `i` reserved (`v`) or free (`!v`).
     fn mark(&mut self, i: usize, n: usize, v: bool)
         requires

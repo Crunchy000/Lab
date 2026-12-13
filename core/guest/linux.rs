@@ -171,6 +171,29 @@ impl Proc {
 
     /// What a process holds between its end and its restart: nothing of its
     /// old files, sockets or arguments.
+    /// A clone's record (`clone_of=`): the frozen template's memory state
+    /// (its brk heap and mmap area, verified copy `vmem::Mm::copy`), its
+    /// arguments and environment, and everything else fresh: its own
+    /// generator seed, descriptors (the console only) and capabilities,
+    /// as a new process would have. Its memory is the template's, copied on
+    /// write (`clones.rs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_clone(&self, held: crate::Held, seed: u64, own_tcp: bool, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
+        crate::netstack::mark_own(owner, own_tcp);
+        Proc {
+            own_tcp,
+            mm: self.mm.copy(),
+            rng: seed | 1,
+            rand_retry: 0,
+            seen_unknown: Vec::new(),
+            fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            cpu_us: 0,
+            cap: cap::Caps::new(),
+        }
+    }
+
     pub fn stopped(owner: u8) -> Proc {
         crate::netstack::mark_own(owner, false);
         Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0, cap: cap::Caps::none() }

@@ -218,6 +218,21 @@ pub fn counter_value(which: Counter, res_us: u64) -> u64 {
     }
 }
 
+/// `f` is a write by the thread to a page it may write but whose
+/// descriptor is read-only: a data abort from EL0 (class 0x24), a write
+/// (WnR), a level-3 permission fault (DFSC 0x0f). The address it wrote,
+/// for a clone's copy-on-write (`clones::cow`). Anything else is the
+/// thread's own fault.
+pub fn cow_write(f: &Fault) -> Option<u64> {
+    let esr = f.0;
+    if esr >> 26 & 0x3f != 0x24 || esr & (1 << 6) == 0 || esr & 0x3f != 0x0f {
+        return None;
+    }
+    let far: u64;
+    unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
+    Some(far)
+}
+
 /// What fault `f` was, for the log; `pc` is where the thread was.
 pub fn fault_addr(_: &Fault) -> Option<u64> {
     None

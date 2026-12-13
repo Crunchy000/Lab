@@ -245,6 +245,53 @@ fn room(limit: u64, n: u64, held: impl Fn(u64) -> bool) -> bool {
     n == 0
 }
 
+// ---------------------------------------------------------------- copy --
+
+/// A clone's memory state (`Mm::copy`) is its template's where it froze:
+/// the same break, and the same pages handed out, so its next `mmap` and
+/// `brk` give exactly what the template's next would have, and never a
+/// page the template's program already uses.
+#[test]
+fn a_clones_memory_state_is_its_templates_where_it_froze() {
+    let (mut m, mut s) = process();
+    let a = mmap(&mut m, &mut s, 5 * PAGE, RW);
+    let b = mmap(&mut m, &mut s, PAGE, RW);
+    assert_eq!(m.munmap(&mut s, a + PAGE, PAGE), 0);
+    let top = m.brk(&mut s, 0) as u64 + 3 * PAGE;
+    assert_eq!(m.brk(&mut s, top), top as i64);
+    let (mut c, mut cs) = (m.copy(), s.clone());
+    assert_eq!(c.brk(&mut cs, 0), top as i64, "the break moved");
+    // Both hand out the same pages next: the hole the template left, then
+    // past its last mapping, and neither the template's live pages.
+    for len in [PAGE, 2 * PAGE] {
+        let (x, y) = (mmap(&mut m, &mut s, len, RW), mmap(&mut c, &mut cs, len, RW));
+        assert_eq!(x, y, "a clone's mmap of {len:#x} bytes differs from its template's");
+        let live = [(a, a + PAGE), (a + 2 * PAGE, a + 5 * PAGE), (b, b + PAGE)];
+        assert!(live.iter().all(|&(lo, hi)| y + len <= lo || y >= hi), "the clone was handed a page the template's program uses");
+    }
+}
+
+/// A larger window's clone can have every page its template could still
+/// have had, up to the last page of the window.
+#[test]
+fn a_larger_clone_can_have_every_page_its_template_could() {
+    let end = APP_START + 2 * APP_SIZE;
+    let mut m = Mm::new(IMAGE_END, end);
+    let mut s = loaded(2);
+    mmap(&mut m, &mut s, 3 * PAGE, RW);
+    let (mut c, mut cs) = (m.copy(), s.clone());
+    let mut count = |m: &mut Mm, s: &mut Mem| {
+        let mut n = 0u64;
+        // Bounded: a window has no more pages than this.
+        while n <= 2 * APP_SIZE / PAGE && m.mmap(s, PAGE, RW, ANON, NO_FD) > 0 {
+            n += 1;
+        }
+        n
+    };
+    assert_eq!(count(&mut c, &mut cs), count(&mut m, &mut s), "a clone has fewer pages to map than its template");
+    assert_eq!(cs.at(end - PAGE), P_RW, "the window's last page was never handed out");
+}
+
 // ------------------------------------------------------------------- brk --
 
 /// The heap starts at the first page after the program, never below

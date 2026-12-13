@@ -194,12 +194,21 @@ mod raw {
     #[cfg(target_os = "none")]
     pub fn write(addr: u64, src: &[u8]) {
         let addr = masked(addr, src.len());
+        // A clone's pages are its template's, read-only, until written:
+        // each becomes its own first (`cow_prep`). If one cannot, nothing
+        // is written, and the clone's run ends after the call.
+        if !crate::cow_prep(addr, src.len()) {
+            return;
+        }
         unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len()) };
     }
 
     #[cfg(target_os = "none")]
     pub fn zero(addr: u64, len: usize) {
         let addr = masked(addr, len);
+        if !crate::cow_prep(addr, len) {
+            return;
+        }
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
 

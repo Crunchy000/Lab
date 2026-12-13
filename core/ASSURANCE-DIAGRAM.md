@@ -77,8 +77,8 @@ flowchart TB
       tasks["Task table: a task reaches only its own state; ended ids name nothing"]:::proven
       threads["Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill"]:::proven
       chunks["Memory chunks: ownership, zero on transfer"]:::proven
-      frames["Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core)"]:::proven
-      clones["Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run (not yet used by the core)"]:::proven
+      frames["Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request"]:::proven
+      clones["Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run"]:::proven
       wipeat["Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
@@ -132,7 +132,7 @@ flowchart TB
 | Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder | tested | guest/dispatch.sh, guest/cap.sh; panic audit | User pointer checks, ELF loading |
 | User pointer checks, ELF loading | proven | src/sys.rs: user_range, read_user, load_segment |  |
 | Speculation hardening between tenants: branch history cleared on entry from EL0, an ASID per process, SSBS, index masking, no jump tables, coarse clock | tested | tests/asm_proof.py B1 (each vector table's entry from EL0, on the binary); src/nospec.rs index (Verus spec, trusted select); unit/src/tests/nospec.rs; guest/speculation.sh | Speculation behaves as Arm documents it (CSV2 per ASID, SSBS, the branch-history loop); the shared last-level cache stays open |
-| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls: forwarding to set_pages, page_perm and the copies |
+| Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound | proven | src/vmem.rs: Mm::mmap, munmap, mremap, mprotect, madvise, brk, copy | Per-process page map, 4 KiB pages, W^X (#28); User pointer checks, ELF loading; Space for the memory syscalls: forwarding to set_pages, page_perm and the copies |
 | Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound | proven | src/abi.rs: read_iovecs, read_timespec_us, read_msghdr, read_sockaddr_in, ppoll_std | User pointer checks, ELF loading |
 | Virtqueues, virtio init, blk/net/rng drivers | proven | src/virtq.rs, hw.rs, blk.rs, net.rs, rng.rs | QEMU virt hardware, coherent caches; Host entropy pool |
 | NVMe queues, init and I/O commands (AWS Nitro disks) | proven | src/nvme.rs: Queue (submit, poll), NvmeDev (init, submit, poll), io_ok; hw.rs: NvmeRegs, NvmeQ | QEMU virt hardware, coherent caches |
@@ -146,8 +146,8 @@ flowchart TB
 | Task table: a task reaches only its own state; ended ids name nothing | proven | src/tasks.rs: Tasks::start, get, get_mut, end, lemma_ended_id_dead |  |
 | Threads pinned per process: one core per task, one thread per core, own page tables, futex isolation, kill | proven | src/threads.rs: pin, for_core, install, dispatch, invariants pinned, own_space and on_ok, lemma_one_thread_per_task, lemma_tables_apart, lemma_runs_in_own_space, wake, kill, quiet | Thread glue (clone, futex, scheduler loop); Big-lock discipline (review and tests only) |
 | Memory chunks: ownership, zero on transfer | proven | src/chunks.rs: grant, claim, wf | Wipe placement: the bytes written are exactly the physical range, inside one unit of one process |
-| Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core) | proven | src/frames.rs: Pool::alloc, alloc_zeroed, free, reclaim, wf, lemma_frames_apart, lemma_in_pool, apart_from |  |
-| Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run (not yet used by the core) | proven | src/mmu.rs: cpte, isolated_c, lemma_page_c, lemma_isolated_c, lemma_reach_c; src/clones.rs: holds, spawn, cow, discard | Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request (not yet used by the core) |
+| Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request | proven | src/frames.rs: Pool::alloc, alloc_zeroed, free, reclaim, wf, lemma_frames_apart, lemma_in_pool, apart_from |  |
+| Clones of a frozen template: template pages read-only to clone and core, own pages from the pool, filled before mapped, all returned at the end of a run | proven | src/mmu.rs: cpte, isolated_c, lemma_page_c, lemma_isolated_c, lemma_reach_c; src/clones.rs: holds, spawn, cow, discard | Page pool for clones: one owner per 4 KiB frame, frames apart, zeroed on request; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound |
 | Wipe placement: the bytes written are exactly the physical range, inside one unit of one process | proven | src/mmu.rs: wipe_at | zero_phys (the write itself, and switching to the process's tables) |
 | EL0 entry/exit assembly (174 instructions) | binary | tests/asm_proof.py (PR CI): run_user E1-E3, X1-X3; tests/isla_check.py (nightly) | Arm Sail model and Isla |
 | MMU enable, TTBR0 switch, TLB invalidation (32 instructions) | binary | tests/mmu_asm_proof.py (PR CI); src/mmu.rs: lemma_sysregs |  |

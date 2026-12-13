@@ -449,6 +449,11 @@ pub enum Counter {
 /// calls and the vDSO only).
 pub fn counter_access(_on: bool) {}
 
+/// No clones on x86: a write fault is the thread's own.
+pub fn cow_write(_f: &Fault) -> Option<u64> {
+    None
+}
+
 pub fn counter_read(_f: &Fault) -> Option<(usize, Counter)> {
     None
 }
