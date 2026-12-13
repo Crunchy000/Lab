@@ -270,6 +270,12 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     (a, b, c, d)
 }
 
+/// SHA-256 with the CPU's own instructions: not used on x86-64 (the
+/// verified `sha256.rs` is).
+pub fn sha256(_: &[u8]) -> Option<[u8; 32]> {
+    None
+}
+
 /// The CPU's own random number generator, if it has one (CPUID.1:ECX bit
 /// 30, RDRAND).
 pub fn cpu_rng() -> Option<&'static str> {

@@ -28,6 +28,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The region's number in `vol` (`vol::init`'s `mib`): one past every id a
 /// process, clone slot or layer has, so it is no process's region.
@@ -239,9 +240,50 @@ pub fn groups(len: u64) -> u64 {
     len.div_ceil(GROUP)
 }
 
+/// SHA-256 of `b`: the CPU's instructions once `sha_setup` has checked
+/// them, else the verified `sha256.rs`.
 pub fn digest(b: &[u8]) -> [u8; 32] {
+    if HW.load(Ordering::Relaxed) {
+        if let Some(d) = crate::arch::sha256(b) {
+            return d;
+        }
+    }
+    soft(b)
+}
+
+fn soft(b: &[u8]) -> [u8; 32] {
     let mut h = crate::sha256::Sha256::new();
     // A group is far under SHA-256's limit.
     let _ = h.update(b);
     h.finish()
+}
+
+/// The CPU's SHA-256 instructions agreed with the verified code at boot.
+static HW: AtomicBool = AtomicBool::new(false);
+
+/// At boot, with a layer store: use the CPU's SHA-256 instructions if it
+/// has them and they give the verified implementation's digest for every
+/// length from 0 to 200 bytes (each way the padding can fall) and for a
+/// whole group. What the boot log says.
+pub fn sha_setup() -> &'static str {
+    let mut b = vec![0u8; GROUP as usize];
+    let mut x = 0x9e37_79b9u32;
+    for v in b.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *v = x as u8;
+    }
+    let lens = (0..=200usize).chain(core::iter::once(b.len()));
+    let mut ok = false;
+    for n in lens {
+        let Some(part) = b.get(..n) else { return "the verified SHA-256 (no test data)" };
+        match crate::arch::sha256(part) {
+            None => return "the verified SHA-256 (the CPU has no SHA-256 instructions)",
+            Some(d) if d == soft(part) => ok = true,
+            Some(_) => return "the verified SHA-256 (the CPU's SHA-256 instructions disagreed with it, so are not used)",
+        }
+    }
+    HW.store(ok, Ordering::Relaxed);
+    "the CPU's SHA-256 instructions, which gave the verified SHA-256's digest for every length from 0 to 200 bytes and a 256 KiB group"
 }
