@@ -7,5 +7,6 @@ GREETING = os.environ.get("GREETING", "")
 
 
 async def handle(request):
-    await asyncio.sleep(0.01)
+    if request.path != "/nosleep":
+        await asyncio.sleep(0.01)
     return {"tenant": "alpha", "async": True, "greeting": GREETING, "path": request.path}

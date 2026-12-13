@@ -1136,7 +1136,7 @@ fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result
             }
             Ok(d.len() as u64)
         }
-        crate::links::Read::End => Ok(0),
+        crate::links::Read::End | crate::links::Read::Refused => Ok(0),
         crate::links::Read::Wait if nonblock => Err(nr::EAGAIN),
         crate::links::Read::Wait => Err(WAIT),
         crate::links::Read::Bad => Err(nr::EBADF),
