@@ -4729,7 +4729,7 @@ fn links_setup(nproc: usize) {
         let Some(t) = cmd_word(k, "clone_of=").and_then(|name| (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str()))) else { continue };
         for l in ls.iter().filter(|l| l.owner as usize == t) {
             let mut c = links::Listener::new(l.name.clone(), k as u8);
-            c.relay = l.relay;
+            c.relays = l.relays.clone();
             copies.push(c);
         }
     }
