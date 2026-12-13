@@ -61,6 +61,7 @@ extern "C" {
     pub fn __wasi_args_get(argv: *mut *mut u8, buf: *mut u8) -> u16;
     pub fn __wasi_environ_sizes_get(n: *mut size_t, bytes: *mut size_t) -> u16;
     pub fn __wasi_environ_get(env: *mut *mut u8, buf: *mut u8) -> u16;
+    pub fn __wasi_clock_time_get(id: u32, precision: u64, out: *mut u64) -> u16;
     pub fn abort() -> !;
     pub fn exit(code: c_int) -> !;
     /// wasi-libc's clocks are pointers to these (`CLOCK_MONOTONIC` is
@@ -112,6 +113,13 @@ pub fn now_ms() -> u64 {
     let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { clock_gettime(&_CLOCK_MONOTONIC as *const u8 as *const c_void, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1000).saturating_add(ts.tv_nsec as u64 / 1_000_000)
+}
+
+/// This run's CPU time (WASI's process CPU clock), in milliseconds.
+pub fn cpu_ms() -> u64 {
+    let mut ns = 0u64;
+    unsafe { __wasi_clock_time_get(2, 1, &mut ns) };
+    ns / 1_000_000
 }
 
 /// Write all of `b` to stdout (the console).

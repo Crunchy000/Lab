@@ -632,12 +632,12 @@ which modules have tests so far and the rules the tests are written by.
   `clone_take`), so no runner can start from a map that is gone; a runner
   makes a new map whenever its layer, or the generation of its layer id,
   differs from the last run's; and a runner or builder acts with its
-  layer's tenant number (`DYN_TENANT`) for that run only. Two limits:
-  CPU caps (`tenant_cpu=`) are charged to the runtime's tenant, not to the
-  registry tenant a runner serves; and a runner slot keeps one ASID across
-  the tenants it serves, so its TLB entries are dropped whenever its map
-  changes (`install`) but the branch predictors' context is per runner,
-  not per tenant (`ROADMAP.md`).
+  layer's tenant number (`DYN_TENANT`) for that run only, and its CPU is
+  charged, and capped, as that tenant's for that run (`guest/cpu.rs`). One
+  limit: a runner slot keeps one ASID across the tenants it serves, so its
+  TLB entries are dropped whenever its map changes (`install`) but the
+  branch predictors' context is per runner, not per tenant
+  (`ROADMAP.md`).
 
 * **The device registers** (`src/hw.rs`, outside `verus!`): how each
   operation of `Transport` reaches the device over virtio-pci, and the
@@ -762,8 +762,9 @@ which modules have tests so far and the rules the tests are written by.
   process; the boot stops if another process names that number, or if a
   `tenant=` is not a number from 0 to 255.) The control
   task's rollback counter is in memory only. Its channel is a small signed
-  message over TCP, not gRPC. A tenant's CPU cap (`tenant_cpu=`) is a
-  ceiling kept by unverified scheduler code; there are no shares. A tenant's signing key is stateful
+  message over TCP, not gRPC. A tenant's and a task's CPU caps
+  (`tenant_cpu=`, `task_cpu=`, `run_cpu_ms=`) and the CPU accounting are
+  kept by unverified scheduler code (`guest/cpu.rs`); there are no shares. A tenant's signing key is stateful
   HSS/LMS, like the release key: the tenant must keep one key file.
 * Scratch regions (`scratch=`). The overlay's file bytes then live in 4 KiB
   blocks of the process's own memory rather than the core's heap.
@@ -865,7 +866,7 @@ which modules have tests so far and the rules the tests are written by.
   `TPIDR_EL1` at boot, and one guard at a time on that core. Trusted: that
   core number being unique, and the `unsafe` lines in `percore::PerCore` and
   `percore::BootOnce` (what boot writes once and every core then only reads:
-  each process's core, tenant and name, the CPU caps). Each process's
+  each process's core, tenant and name). Each process's
   record (`linux::Proc`: its descriptors, files, memory map and arguments)
   is its own core's, with no lock (`PROCS`, a `percore::PerProc`, which
   hands it out only on the core boot pinned the process to, one guard at
@@ -926,8 +927,9 @@ which modules have tests so far and the rules the tests are written by.
   are atomics: the progress count, which moves under `BKL` in the same
   section as the change it counts (so a thread that would block never parks
   on a count that already includes what it waits for), each process's CPU
-  time, the tenants' CPU counts (added to by each core, reset by the first
-  core to see a new window), the cores with lifecycle work (`CHORES`) and
+  time, and each process's and tenant's CPU counts and caps (`guest/cpu.rs`:
+  added to by each core; a cap's window and its count are one word,
+  changed by compare-and-swap, so a new window loses no charge), the cores with lifecycle work (`CHORES`) and
   the cores with a thread parked until progress (`WANTS`): a core sets its
   own bit before it says it naps, and a waker reads both after it sees the
   nap, so no wake-up is lost. The
@@ -975,7 +977,7 @@ which modules have tests so far and the rules the tests are written by.
   (found in the proof review; `guest/backoff.sh` on one core fails on a
   core without the change). What remains: a restart's wipe and load run to
   the end with the lock held, and time in the core is charged to nobody (the
-  CPU caps count time at EL0). On one core the others wait that long behind
+  CPU caps count time at EL0 and in a task's own calls). On one core the others wait that long behind
   every restart of a `backoff=off` container. (Lambda copies were once
   wiped after every connection: under QEMU, 24 connections a second to one
   held a neighbouring service to 34 requests a second, from over 800. They

@@ -369,9 +369,7 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
-            if let Some(t) = crate::PROC_CPU.get(k) {
-                p.cpu_us = t.load(core::sync::atomic::Ordering::Relaxed);
-            }
+            p.cpu_us = crate::cpu::run_us(k);
             match p.cap_call(held, k, n, a) {
                 Some(e) => ret(e),
                 None => return (TNext::Retry, p.wait_deadline()),

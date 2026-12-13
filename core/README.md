@@ -1278,27 +1278,76 @@ gives it any part of the area as its slot, staged at `0x4700_0000 + OFF MiB`:
   regions, which is in the verified page-table layout (`src/mmu.rs`). More
   than sixteen processes likewise (the verified tables are sized for 16).
 
-## CPU accounting and caps (`guest/cpu.sh`)
+## CPU accounting and caps (`guest/cpu.sh`, `guest/cpu-registry.sh`)
 
-The scheduler counts the time each thread spends at EL0, per process.
+The scheduler counts the CPU each task uses, and charges it to the tenant
+the task acts for at that moment (`guest/cpu.rs`). A registry runner or
+builder acts for the registry tenant whose layer it runs, so a runtime
+shared by many tenants charges each request to the tenant it serves, not
+to the runtime's own tenant.
 
-* **Accounting.** `CLOCK_PROCESS_CPUTIME_ID` (and the thread clock) return
-  the CPU time this run of the process has used, so a program can measure
-  itself. When a process exits the core prints its total over all runs.
-* **Caps.** `tenant_cpu=<percent>` on any of a tenant's command lines (the
-  smallest wins) caps its processes' CPU time, all together, in percent of
-  one core: 50 is half a core, 200 two cores. Time is counted in windows of
-  100 ms; a tenant that has used its part of a window is not scheduled
-  again until the next one, and the core says so the first time. No cap:
-  round robin with everyone else, as before.
+* **What counts.** Each turn a thread has at EL0, and each system call the
+  core answers for it, from the trap to the answer, less any wait for the
+  big lock (another core held it). Counted per task for this run and since
+  boot (EL0 and core apart), and per tenant since boot (EL0 and core apart)
+  with the runs of its clones and layers that ended (requests, for a
+  registry tenant). Every count is a lock-free atomic.
+* **Accounting.** `CLOCK_PROCESS_CPUTIME_ID` (and the thread clock, and
+  WASI's CPU clocks) return the CPU this run of the task has used, so a
+  program can measure itself. When a process exits the core prints its
+  total over all runs. The **usage report** prints one line per tenant,
+  cumulative since boot, every `cpu_report_s=` seconds (60 by default, for
+  each tenant whose count moved; 0: only at power-off) and at power-off:
+
+  ```text
+  cpu: usage tenant 41 (capped) cpu_us 502113 user_us 498870 core_us 3243 runs 4 (cap 10% ran out in 47 windows)
+  ```
+
+  The lines are totals, so a missed line loses nothing: bill from the
+  difference between two of them. A tenant's control task gets the same
+  numbers for its own processes as metrics (`STAT`, below).
+* **Caps.** All are percent of one core, counted in windows of 100 ms:
+  * `tenant_cpu=<percent>` caps all of a tenant's tasks together: on any of
+    its command lines (the smallest wins), or on a registry tenant's line in
+    the tenants file, where it caps all its requests together.
+  * `task_cpu=<percent>` caps one task on its own: on a command line (a
+    clone slot without one takes its template's), or on a registry tenant's
+    line, where it caps each request's run.
+  * A task whose own cap, or whose tenant's, is used up for the window is
+    not scheduled until the next one, and the core says so the first time.
+    Its turn ends when the cap runs out, not at the next tick (no less than
+    200 µs), so a cap holds to within a fraction of a millisecond a window
+    even below one tick (`cpu.sh`: 5% of a core gives 0.51 s in 10 s).
+  * A registry tenant with a `tenant_cpu=` cap is given no new run while it
+    has used the window's share, nor more runs at once than its cap is
+    worth in cores (one for 1 to 100%): its requests wait in the backlog
+    and go on in the next window or when its run ends, and the shared
+    runners stay free for the other tenants.
+  * `run_cpu_ms=<ms>` is a limit, not a rate: a run that has used that much
+    CPU ends (a request's run is discarded and the gateway answers 502; a
+    process restarts, with its backoff). On a command line or a registry
+    tenant's line.
+  * No cap: round robin with everyone else, as before.
 * `cpu.sh` runs four spinning processes on one core for 10 s: a tenant
-  capped at 20% gets 2.0 s, two processes sharing another 20% cap get 1.0 s
-  each, and the uncapped one gets the rest (5.8 s); the core's own count
-  agrees with each process's clock to within a few ms.
+  capped at 20% gets 2.0 s, two processes sharing another 20% cap with one
+  of them at `task_cpu=5` get 1.5 s and 0.5 s, and the uncapped one gets the
+  rest (6.0 s); the core's own count and its usage report agree with each
+  process's clock to within a few ms. `cpu-registry.sh` runs four registry
+  tenants on one runtime and two runners: 200 ms of CPU takes 0.2 s
+  uncapped and 1.8 s at `tenant_cpu=10`; two of a `tenant_cpu=10` tenant's
+  requests at once take 3 s between them while another tenant's request is
+  answered in about 0.1 s on the other runner; two of a `task_cpu=10`
+  tenant's at once take 1.4 s each; a request over `run_cpu_ms=100` gets a
+  502; the usage report charges each tenant its own requests.
 * **Not done.** A cap is a ceiling, not a reservation: there are no shares
-  or priorities, and an uncapped tenant can still take what is free. Time in
-  the core on a process's behalf (its system calls) is not counted. A slice
-  can overrun a window by one tick (10 ms). This is scheduler code in
+  or priorities, and an uncapped tenant can still take what is free. The
+  core's own work for nobody in particular (a restart's wipe and load, the
+  network poll an idle core makes, the registry sweep) is charged to
+  nobody, and a call that polls the network on its way in is charged for
+  frames that may be another task's. A run of a capped registry tenant that
+  is already under way keeps its runner while it waits for its next window.
+  The usage report is on the console only: there is no machine-wide
+  endpoint for the operator. This is scheduler code in `guest/cpu.rs` and
   `guest/core.rs`, not verified.
 
 ## Wall-clock time (`guest/clock.sh`)
@@ -1422,7 +1471,7 @@ control task the state and counters of one of its tenant's processes, behind
 the same verified gate as LOGS: state (running, waiting to restart after a
 crash loop, waiting for heap, exited, stopped), restarts, quick
 crashes in a row, rollbacks, uptime of this run, CPU time (this run and since
-boot), memory, core heap in use and its share, log bytes, and the tenant's CPU cap and how often it ran out.
+boot, and how much of it was in the core), memory, core heap in use and its share, log bytes, the tenant's CPU since boot, its CPU cap and how often it ran out, and the process's own cap (`task_cpu=`) and how often it ran out.
 
 A connection to the control task that starts `STAT` is answered, after the
 same nonce and tenant-signed request as for logs (`bundle statreq KEY NONCE

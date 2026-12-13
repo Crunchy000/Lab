@@ -141,6 +141,7 @@ mod slots_ext;
 mod sock;
 mod links;
 mod registry;
+mod cpu;
 mod store;
 use registry::MAX_IDS;
 mod vfs;
@@ -237,28 +238,8 @@ fn deadline_check(now: u64) {
 /// longer ends the trial (`src/life.rs`).
 const TRIAL_CRASHES: u32 = life::TRIAL_CRASHES;
 
-/// CPU caps. `tenant_cpu=<percent>` on a tenant's command lines (the
-/// smallest wins) caps the CPU time its processes' threads use at EL0, all
-/// together, in percent of one core (so 50 is half a core, 200 two cores).
-/// The time is counted per window of `CPU_WINDOW_US`; a tenant that has used
-/// its part of a window is not scheduled again until the next one.
-const CPU_WINDOW_US: u64 = 100_000;
-
-/// A tenant's CPU budget and what it has used.
-/// Shared by the cores the tenant's processes are pinned to, so lock-free:
-/// each core adds what its threads used, and the first core to see a new
-/// window starts the count again.
-struct CpuCap {
-    tenant: u8,
-    /// µs of CPU per window.
-    budget_us: u64,
-    /// The window `used_us` counts (`now / CPU_WINDOW_US`).
-    win: AtomicU64,
-    /// Used in window `win`.
-    used_us: AtomicU64,
-    /// Windows in which it ran out.
-    throttled: AtomicU64,
-}
+/// CPU caps and accounting, per tenant and per task: `cpu.rs`.
+const CPU_WINDOW_US: u64 = cpu::WINDOW_US;
 /// The core's own share of the heap after boot (on top of what boot used):
 /// its tables, messages and the work it does for no container in particular.
 const CORE_HEAP: usize = 4 << 20;
@@ -815,6 +796,26 @@ fn tick_arm() {
 
 /// The tick's period.
 const TICK_US: u64 = 1_000_000 / TICK_HZ;
+
+/// The shortest turn a CPU cap cuts (`cap_arm`): so a cap can overrun a
+/// window by this much, not by a whole tick.
+const CAP_MIN_US: u64 = 200;
+
+/// A thread whose process, or tenant, may run only `left_us` more in this
+/// window: its turn ends then, sooner than the tick (which the next turn
+/// that starts sets again, `turn_start`).
+fn cap_arm(left_us: u64, now: u64) {
+    let c = arch::core_id();
+    let us = left_us.max(CAP_MIN_US);
+    let due = TICK_DUE.get(c).map_or(0, |d| d.load(Ordering::Relaxed));
+    if due != 0 && now.saturating_add(us) >= due {
+        return;
+    }
+    arch::vtimer_start((arch::timer_hz().saturating_mul(us) / 1_000_000).max(1));
+    if let Some(d) = TICK_DUE.get(c) {
+        d.store(now.saturating_add(us), Ordering::Relaxed);
+    }
+}
 
 /// When each core's tick falls due (`now_us`; 0 while it is off), as
 /// `tick_arm` last set it. Read by `turn_start` instead of the timer.
@@ -1792,7 +1793,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1917,7 +1918,7 @@ mod nr {
 
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
 /// New fields go at the end; a caller with a shorter buffer gets a prefix.
-pub const STATS_FIELDS: usize = 14;
+pub const STATS_FIELDS: usize = 18;
 
 // ---------------------------------------------------------- scratch disk --
 
@@ -2349,6 +2350,9 @@ impl Core {
 /// (`net`, `held`) and holds it to the end of the call.
 pub struct Big {
     g: Option<Shared>,
+    /// How long taking the lock waited (µs): not charged to the call's
+    /// process as CPU (`cpu.rs`), since another core held it.
+    waited_us: u64,
 }
 
 impl Drop for Big {
@@ -2360,14 +2364,16 @@ impl Drop for Big {
 
 impl Big {
     fn new() -> Big {
-        Big { g: None }
+        Big { g: None, waited_us: 0 }
     }
 
     /// The lock, taken now if not yet (as everywhere in `run`, a core
     /// that cannot take it stops: `BKL` is set at boot, so it always can).
     fn take(&mut self) -> &mut Shared {
         if self.g.is_none() {
+            let t0 = arch::now_us();
             let Some(g) = shared() else { halt() };
+            self.waited_us = self.waited_us.saturating_add(arch::now_us().saturating_sub(t0));
             self.g = Some(g);
         }
         match self.g.as_mut() {
@@ -2600,12 +2606,11 @@ static LOCAL: percore::PerCore<Sched> = percore::PerCore::new();
 
 /// What every core reads and none changes after boot: each process's
 /// tenant, its name in the log and its core (`homes`: every thread of the
-/// process runs there and nowhere else), and the tenants' CPU caps (their counts are atomics).
+/// process runs there and nowhere else). (The CPU caps are `cpu.rs`'s.)
 struct Fixed {
     tenant: Vec<u8>,
     tags: Vec<String>,
     home: Vec<u8>,
-    caps: Vec<CpuCap>,
 }
 
 static FIXED: percore::BootOnce<Fixed> = percore::BootOnce::new();
@@ -2681,17 +2686,9 @@ static PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// How many cores run (0 to this, minus one). Set once at boot.
 static NCORES: AtomicUsize = AtomicUsize::new(1);
 
-/// Each process's CPU time at EL0 (µs): in its current run (what
-/// CLOCK_PROCESS_CPUTIME_ID reads), and since boot. Counted by its core's
-/// scheduler, read under `BKL`.
-static PROC_CPU: [percore::Padded<AtomicU64>; MAX_PROCS] = [const { percore::Padded(AtomicU64::new(0)) }; MAX_PROCS];
-static PROC_CPU_TOTAL: [percore::Padded<AtomicU64>; MAX_PROCS] = [const { percore::Padded(AtomicU64::new(0)) }; MAX_PROCS];
-
 /// Process `k` starts a new run (or has none): its CPU clock is 0 again.
 fn new_run(k: usize) {
-    if let Some(a) = PROC_CPU.get(k) {
-        a.store(0, Ordering::Relaxed);
-    }
+    cpu::new_run(k);
 }
 
 /// The cores with a container that waits for lifecycle work
@@ -2776,58 +2773,61 @@ fn wake_mask(c: usize) -> u64 {
     asleep & (WANTS.load(Ordering::SeqCst) | CHORES.load(Ordering::SeqCst))
 }
 
-/// The tenants' CPU caps (none before boot sets them).
-fn caps() -> &'static [CpuCap] {
-    FIXED.get().map_or(&[], |f| f.caps.as_slice())
+/// The tenant process `k`'s CPU is charged to now: for a registry runner
+/// or builder, the registry tenant whose layer it runs (`DYN_TENANT`), else
+/// its own (`Fixed::tenant`, read once at boot: no command line parsed in
+/// the scheduler).
+fn bill_tenant(k: usize) -> u8 {
+    match DYN_TENANT.get(k).map(|a| a.load(Ordering::Acquire)) {
+        Some(t) if t <= u8::MAX as u16 => t as u8,
+        _ => FIXED.get().and_then(|f| f.tenant.get(k)).copied().unwrap_or(k as u8),
+    }
 }
 
-/// Start a new CPU window if `now` is in one: every tenant's count starts
-/// again. Whichever core sees the new window first resets the count.
-fn cpu_window(now: u64) {
-    let w = now / CPU_WINDOW_US;
-    for cap in caps() {
-        let old = cap.win.load(Ordering::Relaxed);
-        if old != w && cap.win.compare_exchange(old, w, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            cap.used_us.store(0, Ordering::Relaxed);
+/// Has process `k`, or the tenant it acts for, used this window's CPU?
+fn cpu_spent(k: usize, now: u64) -> bool {
+    cpu::spent(k, bill_tenant(k), now)
+}
+
+/// Process `k` used `user_us` at EL0 and `core_us` in the core (ending at
+/// `now`), for tenant `t`: count it for the process and the tenant, and
+/// against their caps (`cpu.rs`).
+fn cpu_charge(k: usize, t: u8, user_us: u64, core_us: u64, now: u64) {
+    let crossed = cpu::charge(k, t, user_us, core_us, now);
+    if crossed.tenant && cpu::tenant_cap(t).0 == 1 {
+        println!(
+            "core: tenant {t} used its tenant_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
+            CPU_WINDOW_US / 1000,
+            cpu::tenant_cap(t).1 / 1000
+        );
+    }
+    if crossed.task && cpu::task_cap(k).0 == 1 {
+        println!(
+            "core: process {k} (tenant {t}) used its task_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
+            CPU_WINDOW_US / 1000,
+            cpu::task_cap(k).1 / 1000
+        );
+    }
+}
+
+/// The names the usage report gives tenant `t`: its registry tenants'.
+fn tenant_names(t: u8) -> String {
+    let mut out = String::new();
+    if let Some(r) = registry::get() {
+        for e in r.entries.iter().filter(|e| e.tenant == t) {
+            out.push_str(if out.is_empty() { " (" } else { ", " });
+            out.push_str(&e.name);
         }
     }
+    if !out.is_empty() {
+        out.push(')');
+    }
+    out
 }
 
-/// Has process `k`'s tenant used all its CPU for this window?
-fn cpu_spent(k: usize) -> bool {
-    let Some(&t) = FIXED.get().and_then(|f| f.tenant.get(k)) else { return false };
-    caps().iter().any(|cap| cap.tenant == t && cap.used_us.load(Ordering::Relaxed) >= cap.budget_us)
-}
-
-/// Process `k` ran for `us` at EL0 (ending at `now`): count it for the
-/// process and against its tenant's cap.
-fn cpu_charge(k: usize, us: u64, now: u64) {
-    cpu_window(now);
-    let Some(&t) = FIXED.get().and_then(|f| f.tenant.get(k)) else { return };
-    if let Some(a) = PROC_CPU.get(k) {
-        a.fetch_add(us, Ordering::Relaxed);
-    }
-    if let Some(a) = PROC_CPU_TOTAL.get(k) {
-        a.fetch_add(us, Ordering::Relaxed);
-    }
-    for cap in caps().iter().filter(|cap| cap.tenant == t) {
-        let was = cap.used_us.fetch_add(us, Ordering::Relaxed);
-        if was < cap.budget_us && was.saturating_add(us) >= cap.budget_us {
-            if cap.throttled.fetch_add(1, Ordering::Relaxed) == 0 {
-                println!(
-                    "core: tenant {t} used its tenant_cpu= part of a {} ms window ({} ms) for the first time; its threads wait for the next window",
-                    CPU_WINDOW_US / 1000,
-                    cap.budget_us / 1000
-                );
-            }
-        }
-    }
-}
-
-/// Tenant `t`'s cap: windows it ran out in, and its budget (0, 0: no cap).
-fn cap_of(t: u8) -> (u64, u64) {
-    caps().iter().find(|c| c.tenant == t).map_or((0, 0), |c| (c.throttled.load(Ordering::Relaxed), c.budget_us))
-}
+/// `cpu_report_s=`: how often core 0 prints the usage report, µs (0: only
+/// at power-off).
+static CPU_REPORT_US: AtomicU64 = AtomicU64::new(60_000_000);
 
 /// Never: the scheduler's state is set before any core runs `run`.
 fn halt() -> ! {
@@ -2896,7 +2896,6 @@ impl Sched {
     /// and a process scales out by running more copies of it, not more
     /// cores under one.
     fn pick(&mut self, c: usize, from: usize, now: u64) -> Option<usize> {
-        self.cpu_window(now);
         let n = self.slots();
         if n == 0 {
             return None;
@@ -2906,8 +2905,8 @@ impl Sched {
             let i = (from % n + j) % n;
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
-            if self.home(k) != c || self.cpu_spent(k) {
-                continue; // another core's, or its tenant has used this window's CPU
+            if self.home(k) != c || cpu_spent(k, now) {
+                continue; // another core's, or it or its tenant has used this window's CPU
             }
             if self.able_since(i, progress, now).is_some() && self.take(i) {
                 return Some(i);
@@ -2949,7 +2948,7 @@ impl Sched {
             }
             let Some(th) = self.threads.get(j) else { continue };
             let k = th.owner as usize;
-            if self.home(k) != c || self.cpu_spent(k) {
+            if self.home(k) != c || cpu_spent(k, now) {
                 continue;
             }
             if self.able_since(j, progress, now).is_some() {
@@ -2962,11 +2961,10 @@ impl Sched {
     /// Thread `i` of container `k`, whose call just returned on core `c`
     /// and which is still running there, goes on: `pick`, looking from `i`
     /// once `i` was parked, would choose it first (it is ready and last ran
-    /// here), unless its tenant has used this window's CPU. So it is not
-    /// parked, chosen and placed again.
+    /// here), unless it or its tenant has used this window's CPU. So it is
+    /// not parked, chosen and placed again.
     fn goes_on(&mut self, i: usize, c: usize, k: usize, now: u64) -> bool {
-        self.cpu_window(now);
-        self.runs_on(i, c) && !self.cpu_spent(k)
+        self.runs_on(i, c) && !cpu_spent(k, now)
     }
 
     /// When the next thing core `c` could run is due, if nothing happens
@@ -2989,14 +2987,16 @@ impl Sched {
         if !parked {
             WANTS.fetch_and(!(1u64 << (c % arch::MAX_CORES)), Ordering::SeqCst);
         }
+        let mut capped = false;
         for i in 0..self.slots() {
             let Some(th) = self.threads.get(i) else { continue };
             let k = th.owner as usize;
-            if self.cpu_spent(k) {
-                continue; // the next window covers it
-            }
             if self.home(k) != c {
                 continue;
+            }
+            if cpu_spent(k, now) {
+                capped = true;
+                continue; // the next window covers it
             }
             let Some(t) = self.tinfo.get(i) else { continue };
             match th.st {
@@ -3006,22 +3006,10 @@ impl Sched {
                 _ => {}
             }
         }
-        if caps().iter().any(|cap| cap.used_us.load(Ordering::Relaxed) >= cap.budget_us) {
-            due = due.min((now / CPU_WINDOW_US).saturating_add(1).saturating_mul(CPU_WINDOW_US));
+        if capped {
+            due = due.min(cpu::next_window(now));
         }
         due
-    }
-
-    fn cpu_window(&mut self, now: u64) {
-        cpu_window(now);
-    }
-
-    fn cpu_spent(&self, k: usize) -> bool {
-        cpu_spent(k)
-    }
-
-    fn cpu_charge(&mut self, k: usize, us: u64, now: u64) {
-        cpu_charge(k, us, now);
     }
 }
 
@@ -3124,9 +3112,18 @@ impl Core {
     /// Say how much CPU process `k` used, and how often its tenant ran out.
     fn cpu_report(&self, k: usize) {
         let Some(p) = self.procs.get(k) else { return };
-        let n = cap_of(p.tenant).0;
-        let total = PROC_CPU_TOTAL.get(k).map_or(0, |a| a.load(Ordering::Relaxed));
-        println!("core: process {k} (tenant {}) used {} ms of CPU; its tenant ran out of CPU in {n} windows", p.tenant, total / 1000);
+        let n = cpu::tenant_cap(p.tenant).0;
+        let (user, core) = cpu::task_total(k);
+        let own = match cpu::task_cap(k) {
+            (_, 0) => String::new(),
+            (m, _) => format!("; it ran out of its own (task_cpu=) in {m} windows"),
+        };
+        println!(
+            "core: process {k} (tenant {}) used {} ms of CPU ({} ms of it in the core); its tenant ran out of CPU in {n} windows{own}",
+            p.tenant,
+            user.saturating_add(core) / 1000,
+            core / 1000
+        );
     }
 
     /// Container `k`, this core's, ends: none of its threads runs again.
@@ -3202,6 +3199,7 @@ impl Core {
                         println!("core: idle: the network card's interrupt ({} {irq}) woke a sleeping core {} times", intc::NAME, NET_WAKES.load(Ordering::Relaxed));
                     }
                     clone_report();
+                    cpu::report(true, &tenant_names);
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
                 }
@@ -3803,6 +3801,26 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
     let n = FIXED.get().map_or(0, |f| f.home.len()).min(MAX_PROCS);
     let park = |k: usize| SLOT_STATE.get(k).is_some_and(|s| s.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_ok());
     let k = if t >= MAX_PROCS {
+        // A registry tenant that has used its CPU cap for this window gets
+        // no new run: its connection waits in the backlog (`links::drain`
+        // in the next window, `registry_sweep`, or when a run ends), and
+        // runners stay free for the other tenants.
+        let tn = tenant_of(t);
+        if cpu::tenant_capped(tn) {
+            if cpu::tenant_spent(tn, arch::now_us()) {
+                return None;
+            }
+            // Nor one past the runs its cap is worth (`cpu::max_runs`): the
+            // runs of all its layers under way, counted under the link
+            // table's lock as this one is.
+            let running = (MAX_PROCS..MAX_IDS)
+                .filter(|&s| DYN_TENANT.get(s).is_some_and(|a| a.load(Ordering::Acquire) == tn as u16))
+                .filter_map(|s| registry::REFS.get(s).map(|r| r.load(Ordering::Acquire) as u64))
+                .fold(0u64, u64::saturating_add);
+            if running >= cpu::max_runs(tn) {
+                return None;
+            }
+        }
         // A registry tenant's layer: any parked runner of its runtime, one
         // whose map is already of this layer first (no new map to make),
         // on core `prefer` first. Bound to the layer for this run.
@@ -3820,6 +3838,10 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
         if let Some(a) = DYN_TENANT.get(k) {
             a.store(tenant_of(t) as u16, Ordering::Release);
         }
+        // Its CPU cap and limit for this run are the tenant's own, where
+        // its line gives them (the slot is parked: none of its threads runs).
+        let e = registry::entry_of(t);
+        cpu::bind(k, e.and_then(|e| e.task_cpu).map(cpu::budget_of), e.and_then(|e| e.run_cpu_ms).map(|ms| ms.saturating_mul(1000)));
         if let Some(r) = registry::REFS.get(t) {
             r.fetch_add(1, Ordering::AcqRel);
         }
@@ -4707,6 +4729,11 @@ impl Core {
     fn registry_sweep(&mut self) {
         let Some(r) = registry::get() else { return };
         let now = arch::now_us();
+        // A tenant held back by its CPU cap (`clone_take`) may have a new
+        // window: its waiting connections go on to runs now.
+        if r.entries.iter().any(|e| cpu::tenant_capped(e.tenant)) {
+            links::drain();
+        }
         let last_of = |s: usize| registry::LAST_US.get(s).map_or(now, |a| a.load(Ordering::Relaxed));
         let unused = |s: usize| registry::state(s) == registry::READY && registry::REFS.get(s).is_some_and(|a| a.load(Ordering::Acquire) == 0);
         // Every id taken when a tenant needed one: the layer unused for
@@ -4758,6 +4785,8 @@ impl Core {
         }
         clone_stat(CS_RUNS, 1);
         clone_stat(CS_RUN_US, now.saturating_sub(p.life.run_start()));
+        // One more run for the tenant it ran for (a request, for a runner).
+        cpu::run_ended(bill_tenant(k));
         // Every 1024th run, so a run that never powers off (a server) still
         // says what its clones cost.
         if CLONE_STATS.get(CS_RUNS).is_some_and(|a| a.load(Ordering::Relaxed) % 1024 == 0) {
@@ -5003,6 +5032,7 @@ impl Core {
         }
         clone_report();
         self.cpu_report(k);
+        cpu::report(true, &tenant_names);
         println!("core: every process is done; powering off");
         arch::exit(0)
     }
@@ -5145,7 +5175,12 @@ impl Core {
     /// bytes, log bytes written, 0 (lambda connections served, when they
     /// ran per connection), windows in
     /// which its tenant ran out of CPU, the tenant's CPU cap in µs per
-    /// 100 ms window (0: none).
+    /// 100 ms window (0: none), CPU µs since boot spent in the core on its
+    /// behalf (part of the CPU µs since boot), its tenant's CPU µs since
+    /// boot (all its processes, and the runs of its registry layers), windows
+    /// in which the process ran out of its own cap (`task_cpu=`), and that
+    /// cap in µs per window (0: none). The CPU counts include the time in
+    /// the core (`cpu.rs`).
     fn stats(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         let (t, buf, len) = (a[0], a[1], a[2]);
@@ -5165,8 +5200,10 @@ impl Core {
         };
         let up = if state == 0 && p.life.run_start() != 0 { now.saturating_sub(p.life.run_start()) } else { 0 };
         let (heap_used, heap_share) = rt::arena_use().get(tgt).copied().unwrap_or((0, 0));
-        let (throttled, budget) =
-            cap_of(p.tenant);
+        let (throttled, budget) = cpu::tenant_cap(p.tenant);
+        let (user, core) = cpu::task_total(tgt);
+        let (tu, tc) = cpu::tenant_total(p.tenant);
+        let (task_throttled, task_budget) = cpu::task_cap(tgt);
         let log_total = log_total(tgt);
         let words: [u64; STATS_FIELDS] = [
             state,
@@ -5174,8 +5211,8 @@ impl Core {
             p.life.streak() as u64,
             p.life.rollbacks(),
             up,
-            PROC_CPU.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
-            PROC_CPU_TOTAL.get(tgt).map_or(0, |a| a.load(Ordering::Relaxed)),
+            cpu::run_us(tgt),
+            user.saturating_add(core),
             units(tgt).1.saturating_mul(mmu::APP_SIZE),
             heap_used as u64,
             heap_share as u64,
@@ -5183,6 +5220,10 @@ impl Core {
             0,
             throttled,
             budget,
+            core,
+            tu.saturating_add(tc),
+            task_throttled,
+            task_budget,
         ];
         let mut out = Vec::with_capacity(STATS_FIELDS.saturating_mul(8));
         for w in words {
@@ -6230,23 +6271,70 @@ extern "C" fn guest_main() -> ! {
         Some(e) => e,
         None => fatal("envelope table"),
     };
-    // Per-tenant CPU caps.
-    let mut cpu_caps: Vec<CpuCap> = Vec::new();
+    // CPU caps (`cpu.rs`): per tenant, all its processes and the runs of
+    // its registry layers together, and per task.
+    let mut capped: Vec<u8> = Vec::new();
     for &t in &tenants {
-        if cpu_caps.iter().any(|cap| cap.tenant == t) {
+        if capped.contains(&t) {
             continue;
         }
         let Some(pct) = tenant_word(t, "tenant_cpu=") else { continue };
         if pct == 0 {
             fatal(&format!("tenant {t}: tenant_cpu=0 would never run it"));
         }
-        let budget_us = pct.saturating_mul(CPU_WINDOW_US / 100);
-        cpu_caps.push(CpuCap { tenant: t, budget_us, win: AtomicU64::new(0), used_us: AtomicU64::new(0), throttled: AtomicU64::new(0) });
+        let budget_us = cpu::budget_of(pct);
+        cpu::set_tenant_cap(t, budget_us);
+        capped.push(t);
         println!(
             "ok    cpu: tenant {t} may use {pct}% of one core ({} ms of every {} ms), all its processes together",
             budget_us / 1000,
             CPU_WINDOW_US / 1000
         );
+    }
+    if let Some(r) = registry::get() {
+        for e in &r.entries {
+            if capped.contains(&e.tenant) {
+                continue;
+            }
+            let Some(pct) = r.entries.iter().filter(|x| x.tenant == e.tenant).filter_map(|x| x.tenant_cpu).min() else { continue };
+            let budget_us = cpu::budget_of(pct);
+            cpu::set_tenant_cap(e.tenant, budget_us);
+            capped.push(e.tenant);
+            println!(
+                "ok    cpu: registry tenant {}{} may use {pct}% of one core ({} ms of every {} ms), all its requests together",
+                e.tenant,
+                tenant_names(e.tenant),
+                budget_us / 1000,
+                CPU_WINDOW_US / 1000
+            );
+        }
+    }
+    for k in 0..core.procs.len().min(MAX_PROCS) {
+        // Its own command line's, else its template's (a clone slot).
+        let word = |name: &str| cmd_word(k, name).or_else(|| template_of(k).filter(|&t| t < MAX_PROCS).and_then(|t| cmd_word(t, name)));
+        let num = |name: &str| match word(name).map(|v| v.parse::<u64>()) {
+            None => 0,
+            Some(Ok(n)) if n > 0 => n,
+            Some(_) => fatal(&format!("process {k}: {name} is not a number above 0")),
+        };
+        let (pct, ms) = (num("task_cpu="), num("run_cpu_ms="));
+        cpu::set_task_own(k, cpu::budget_of(pct), ms.saturating_mul(1000));
+        if pct != 0 {
+            println!("ok    cpu: process {k} may use {pct}% of one core ({} ms of every {} ms) on its own (task_cpu=)", cpu::budget_of(pct) / 1000, CPU_WINDOW_US / 1000);
+        }
+        if ms != 0 {
+            println!("ok    cpu: a run of process {k} ends once it has used {ms} ms of CPU (run_cpu_ms=)");
+        }
+    }
+    if let Some((k, v)) = (0..core.procs.len()).find_map(|k| cmd_word(k, "cpu_report_s=").map(|v| (k, v))) {
+        match v.parse::<u64>() {
+            Ok(n) if n <= 86_400 => CPU_REPORT_US.store(n.saturating_mul(1_000_000), Ordering::Relaxed),
+            _ => fatal(&format!("process {k}: cpu_report_s={v}: give a number of seconds from 0 to 86400")),
+        }
+    }
+    match CPU_REPORT_US.load(Ordering::Relaxed) / 1_000_000 {
+        0 => println!("ok    cpu: the usage report (CPU per tenant since boot) only at power-off"),
+        n => println!("ok    cpu: the usage report (CPU per tenant since boot) every {n} s, for each tenant whose count moved"),
     }
     // Per-tenant caps on UDP sockets, summed over the tenant's processes.
     // (TCP sockets are in the apps' own memory, under their heap shares.)
@@ -6335,7 +6423,7 @@ extern "C" fn guest_main() -> ! {
         }
     }
     let tags = (0..core.procs.len()).map(|k| core.tag(k)).collect();
-    FIXED.set(Fixed { tenant: tenants.clone(), tags, home, caps: cpu_caps });
+    FIXED.set(Fixed { tenant: tenants.clone(), tags, home });
     for (k, c) in firsts {
         // SAFETY: as above; the guard-free reference ends with this call.
         let Some(Some(s)) = (unsafe { LOCAL.boot(proc_home(k)) }) else { fatal("no scheduler for a process's core") };
@@ -6648,6 +6736,10 @@ fn run(c: usize) -> ! {
     let mut held: Option<percore::LocalGuard<'static, Sched>> = None;
     let mut stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
     let mut drain_at = 0u64;
+    let mut cpu_report_at = match CPU_REPORT_US.load(Ordering::Relaxed) {
+        0 => 0,
+        us => arch::now_us().saturating_add(us),
+    };
     loop {
         let same_turn = going.take();
         if LOCKSTATS.load(Ordering::Relaxed) {
@@ -6658,6 +6750,12 @@ fn run(c: usize) -> ! {
                 stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
                 lockstats_print(NCORES.load(Ordering::Relaxed));
             }
+        }
+        // The CPU usage report (`cpu_report_s=`): on core 0.
+        if c == 0 && cpu_report_at != 0 && arch::now_us() >= cpu_report_at {
+            cpu_report_at = arch::now_us().saturating_add(CPU_REPORT_US.load(Ordering::Relaxed));
+            drop(held.take());
+            cpu::report(false, &tenant_names);
         }
         // The registry's idle sweep: on core 0, under `BKL`.
         if c == 0 && registry::sweep_due(arch::now_us()) {
@@ -6802,6 +6900,9 @@ fn run(c: usize) -> ! {
             turn_start(now);
             turn_at = now;
         }
+        if let Some(left) = cpu::left(k, bill_tenant(k), now) {
+            cap_arm(left, now);
+        }
         let polling = polls_card(c);
         if polling {
             poll_arm();
@@ -6840,7 +6941,20 @@ fn run(c: usize) -> ! {
             }
             None => (0, 0),
         };
-        s.cpu_charge(k, ran, now);
+        // Charged to the tenant it acts for now (a runner's: the registry
+        // tenant whose request it runs), and so is the call it makes, if
+        // that is why it trapped (below).
+        let payer = bill_tenant(k);
+        cpu_charge(k, payer, ran, 0, now);
+        if let Some((used, limit)) = cpu::over_limit(k) {
+            drop(s);
+            if let Some(mut g) = shared() {
+                g.fail(i, c, End::Restart(format!("used {} ms of CPU in this run, over its run_cpu_ms= of {} ms", used / 1000, limit / 1000)));
+            }
+            cur = after;
+            continue;
+        }
+        let call_start = now;
         if poll_only && cpu_us <= WATCHDOG_US {
             // Not its tick: its turn goes on (it gives way to another
             // thread here that can run once its turn is long, `YIELD_US`).
@@ -6968,6 +7082,8 @@ fn run(c: usize) -> ! {
                 }
             }
             if r != -1 {
+                let t = arch::now_us();
+                cpu_charge(k, payer, 0, t.saturating_sub(call_start), t);
                 if LOCKSTATS.load(Ordering::Relaxed) {
                     OWN_TAKEN.fetch_add(1, Ordering::Relaxed);
                 }
@@ -7045,9 +7161,7 @@ fn run(c: usize) -> ! {
                 None => match proc_mut(k) {
                     Some(mut pr) => {
                         // Its CPU time, for clock_gettime.
-                        if let Some(t) = PROC_CPU.get(k) {
-                            pr.cpu_us = t.load(Ordering::Relaxed);
-                        }
+                        pr.cpu_us = cpu::run_us(k);
                         match pr.syscall(&mut big, nr, a) {
                             linux::Out::Ret(r) => TNext::Ret(r as u64),
                             linux::Out::Exit(code) => TNext::ExitGroup(code),
@@ -7103,6 +7217,11 @@ fn run(c: usize) -> ! {
                 None => TNext::Ret(EFAULT),
             }
         };
+        // The call's time in the core, less any wait for the lock, is the
+        // process's CPU too: charged before anything below can end its run
+        // (and its slot be given to another tenant).
+        let t = arch::now_us();
+        cpu_charge(k, payer, 0, t.saturating_sub(call_start).saturating_sub(big.waited_us), t);
         if rt::op_end(prev) {
             // Its share ran out and the call finished on its reserve segment:
             // it ends now and restarts once that segment is free again.

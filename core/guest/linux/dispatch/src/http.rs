@@ -76,6 +76,12 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
         ("GET", "/info") => (200, "OK", "application/json", info(st).into_bytes()),
         ("GET", "/big") => (200, "OK", "text/plain", (0..4096u32).flat_map(|i| [b'a' + (i % 26) as u8; 16]).collect()),
         ("GET", "/crash") => panic!("asked to crash by /crash"),
+        // CPU work: computes until this run has used N ms more of CPU, and
+        // says how long that took (`guest/cpu-registry.sh`).
+        ("GET", p) if p.strip_prefix("/spin/").is_some_and(|n| n.parse::<u64>().is_ok()) => {
+            let n = p.strip_prefix("/spin/").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0).min(60_000);
+            (200, "OK", "application/json", spin(n).into_bytes())
+        }
         // A hostile handler, for the gateway's tests: framing of its own
         // and a forged second response in its body (the gateway drops the
         // first and chunks the second as body), or a status line the
@@ -96,6 +102,18 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
         _ => (404, "Not Found", "text/plain", format!("no route for {path}\n").into_bytes()),
     };
     Next::Answer { used: head + len, reply: reply(code, reason, kind, &out, close), close }
+}
+
+fn spin(ms: u64) -> String {
+    let (cpu0, wall0) = (crate::libc::cpu_ms(), crate::libc::now_ms());
+    let mut x = 1u64;
+    while crate::libc::cpu_ms().saturating_sub(cpu0) < ms {
+        for i in 0..20_000u64 {
+            x = core::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+        }
+    }
+    let (cpu, wall) = (crate::libc::cpu_ms().saturating_sub(cpu0), crate::libc::now_ms().saturating_sub(wall0));
+    format!("{{\"cpu_ms\":{cpu},\"wall_ms\":{wall},\"x\":{}}}\n", x & 0xff)
 }
 
 fn info(st: &State) -> String {
