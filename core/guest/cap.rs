@@ -736,7 +736,11 @@ impl Proc {
                     }
                     if sys::write_user(pm, a[1], nr::PRESTAT_SIZE, &b) { nr::SUCCESS } else { nr::EFAULT }
                 }
-                _ => nr::EBADF,
+                // Open but no preopened directory (a listener, a link, an
+                // opened file): NOTSUP, so wasi-libc's scan for preopens
+                // (patch.py) goes on past it; EBADF ends the scan.
+                Some(_) => nr::ENOTSUP,
+                None => nr::EBADF,
             },
             nr::FD_PRESTAT_DIR_NAME => match self.cap.get(a[0]) {
                 Some(Fd::Dir { name: Some(n), .. }) if a[2] < n.len() as u64 => nr::EINVAL,

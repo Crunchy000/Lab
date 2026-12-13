@@ -44,7 +44,7 @@ library both include.
 | 10, 11 | `fd_write`, `fd_read` | iovecs; a file opened beneath a granted directory reads at most 1 MiB a call |
 | 12 | `fd_close(fd)` | |
 | 13 | `fd_fdstat_get(fd, *fdstat)` | type and rights |
-| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (`dir=HOST::GUEST:ro`), named GUEST |
+| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (`dir=HOST::GUEST:ro`), named GUEST, numbered after the task's listeners; NOTSUP for any other open descriptor and EBADF past the last, so wasi-libc's scan skips a listener (its `__wasilibc_rescan_preopens` reads them again after a layer's start) |
 | 16 | `sock_accept(fd, flags, *fd)` | a connection on a listener the task was granted (`listen=`) |
 | 17, 18, 19 | `sock_recv`, `sock_send`, `sock_shutdown` | on a link (below) |
 | 20 | `fd_fdstat_set_flags(fd, flags)` | `NONBLOCK` |
