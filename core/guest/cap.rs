@@ -20,50 +20,35 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{Cur, Proc, YIELD};
-use crate::slots::Slots;
 use crate::{abi, arch, sys, TNext};
 
 #[path = "linux/capabi/src/nr.rs"]
 pub mod nr;
 
-/// What a descriptor is.
-pub enum Fd {
-    /// Standard input: always at its end.
-    Stdin,
-    /// Standard output and error: the task's log.
-    Stdout,
-    Stderr,
-    /// A listener it takes connections from (`listen=NAME`; `links.rs`):
-    /// the listener's number.
-    Listener { li: usize, nonblock: bool },
-    /// The accepting end of a connection (a link).
-    Link { id: usize, nonblock: bool },
-    /// A directory, read-only: one the operator granted
-    /// (`dir=HOST::GUEST:ro`, `name` its GUEST for `fd_prestat_dir_name`),
-    /// or one opened beneath it. `path` is where it is in the task's view
-    /// of the filesystem (`vfs.rs`).
-    Dir { path: String, name: Option<String> },
-    /// A file opened beneath a granted directory, read-only, and where its
-    /// next `fd_read` starts.
-    File { path: String, pos: u64 },
-}
+/// What a descriptor is (the verified table's, `src/captab.rs`).
+pub use crate::captab::Fd;
 
 /// A task's descriptors: the only things it can name.
 pub struct Caps {
-    fds: Slots<Fd>,
+    /// Verified (`src/captab.rs`): every directory and file in it is at or
+    /// beneath one the task was granted.
+    t: crate::captab::Caps,
     /// The threads waiting in `poll_oneoff`, and when each began: a
     /// relative clock counts from there, however often the call is tried.
     polls: Vec<(usize, u64)>,
 }
 
+/// A path the table holds, as the filesystem view takes it. Every one came
+/// from a `str` (`grant_dirs`) or from whole components of one (`beneath`),
+/// so is UTF-8; one that is not names nothing.
+fn text(p: &[u8]) -> Option<&str> {
+    core::str::from_utf8(p).ok()
+}
+
 impl Caps {
     /// A task's table at its start: its three standard streams.
     pub fn new() -> Caps {
-        let mut fds = Slots::new(nr::MAX_FDS);
-        let _ = fds.insert(Fd::Stdin);
-        let _ = fds.insert(Fd::Stdout);
-        let _ = fds.insert(Fd::Stderr);
-        Caps { fds, polls: Vec::new() }
+        Caps { t: crate::captab::Caps::new(), polls: Vec::new() }
     }
 
     /// A clone's table (`linux::Proc::for_clone`): the template's where it
@@ -71,37 +56,10 @@ impl Caps {
     /// clone's own copy of it (`listener`: `links::copy_of`). Anything
     /// else is dropped: a link end is the template's connection (a template
     /// freezes holding none), and a listener with no copy is not the
-    /// clone's to accept on.
+    /// clone's to accept on (verified `captab::Caps::for_clone`).
     pub fn for_clone(&self, listener: impl Fn(usize) -> Option<usize>) -> Caps {
-        // The same room as any task's table (`new`): `len` is only the
-        // template's slots in use, and a table that full would refuse the
-        // clone's own connection (EMFILE at its accept).
-        let n = self.fds.len();
-        let mut fds = Slots::new(nr::MAX_FDS);
-        let mut holes: Vec<usize> = Vec::new();
-        for i in 0..n {
-            let fd = match self.fds.get(i) {
-                Some(Fd::Stdin) => Some(Fd::Stdin),
-                Some(Fd::Stdout) => Some(Fd::Stdout),
-                Some(Fd::Stderr) => Some(Fd::Stderr),
-                Some(&Fd::Listener { li, nonblock }) => listener(li).map(|li| Fd::Listener { li, nonblock }),
-                // Read-only views of files: the template's, as it held them.
-                Some(Fd::Dir { path, name }) => Some(Fd::Dir { path: path.clone(), name: name.clone() }),
-                Some(Fd::File { path, pos }) => Some(Fd::File { path: path.clone(), pos: *pos }),
-                Some(Fd::Link { .. }) | None => None,
-            };
-            // The same numbers: a slot left empty is held by a placeholder
-            // until the table is filled, then freed.
-            let hole = fd.is_none();
-            let held = fds.insert(fd.unwrap_or(Fd::Stdin)).is_ok();
-            if hole && held {
-                holes.push(i);
-            }
-        }
-        for i in holes {
-            let _ = fds.remove(i);
-        }
-        Caps { fds, polls: Vec::new() }
+        let copies: Vec<(usize, usize)> = self.t.listener_ids().into_iter().filter_map(|li| listener(li).map(|c| (li, c))).collect();
+        Caps { t: self.t.for_clone(&copies), polls: Vec::new() }
     }
 
     /// The table as a saved layer keeps it (the layer store, `core.rs`):
@@ -113,16 +71,16 @@ impl Caps {
         if !self.polls.is_empty() {
             return None;
         }
-        let n = self.fds.len();
+        let n = self.t.len();
         let mut v = Vec::new();
         v.extend_from_slice(&u16::try_from(n).ok()?.to_le_bytes());
-        let str = |v: &mut Vec<u8>, s: &str| -> Option<()> {
+        let str = |v: &mut Vec<u8>, s: &[u8]| -> Option<()> {
             v.extend_from_slice(&u16::try_from(s.len()).ok()?.to_le_bytes());
-            v.extend_from_slice(s.as_bytes());
+            v.extend_from_slice(s);
             Some(())
         };
         for i in 0..n {
-            match self.fds.get(i) {
+            match self.t.get(i as u64) {
                 None => v.push(0),
                 Some(Fd::Stdin) => v.push(1),
                 Some(Fd::Stdout) => v.push(2),
@@ -153,62 +111,13 @@ impl Caps {
         Some(v)
     }
 
-    /// A table from `saved` bytes, its listeners `listeners` (the
-    /// layer's own now). None if the bytes are not one.
-    pub fn from_saved(b: &[u8], listeners: &[usize]) -> Option<Caps> {
-        let mut r = Reader { b, at: 0 };
-        let n = r.u16()? as usize;
-        if n > nr::MAX_FDS {
-            return None;
-        }
-        let mut fds = Slots::new(nr::MAX_FDS);
-        let mut holes: Vec<usize> = Vec::new();
-        for i in 0..n {
-            let fd = match r.u8()? {
-                0 => None,
-                1 => Some(Fd::Stdin),
-                2 => Some(Fd::Stdout),
-                3 => Some(Fd::Stderr),
-                4 => {
-                    let li = *listeners.get(r.u8()? as usize)?;
-                    Some(Fd::Listener { li, nonblock: r.u8()? != 0 })
-                }
-                5 => {
-                    let path = r.text()?;
-                    let name = if r.u8()? != 0 { Some(r.text()?) } else { None };
-                    Some(Fd::Dir { path, name })
-                }
-                6 => {
-                    let path = r.text()?;
-                    let pos = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
-                    Some(Fd::File { path, pos })
-                }
-                _ => return None,
-            };
-            let hole = fd.is_none();
-            if fds.insert(fd.unwrap_or(Fd::Stdin)).is_err() {
-                return None;
-            }
-            if hole {
-                holes.push(i);
-            }
-        }
-        if r.at != b.len() {
-            return None;
-        }
-        for i in holes {
-            let _ = fds.remove(i);
-        }
-        Some(Caps { fds, polls: Vec::new() })
-    }
-
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
-        Caps { fds: Slots::new(0), polls: Vec::new() }
+        Caps { t: crate::captab::Caps::none(), polls: Vec::new() }
     }
 
     fn get(&self, fd: u64) -> Option<&Fd> {
-        self.fds.get(usize::try_from(fd).ok()?)
+        self.t.get(fd)
     }
 
     /// When thread `i`'s poll began (now, if this is its first try).
@@ -233,27 +142,34 @@ impl Proc {
         self.cap.saved(listeners)
     }
 
-    /// Its descriptors from a saved layer's (`Caps::from_saved`); false,
-    /// and nothing changed, if the bytes are not a table.
+    /// Its descriptors from a saved layer's (verified
+    /// `captab::Caps::restore`, against the directories it holds now);
+    /// false, and nothing changed, if the bytes are not a table it may
+    /// hold.
     pub fn restore_fds(&mut self, b: &[u8], listeners: &[usize]) -> bool {
-        match Caps::from_saved(b, listeners) {
-            Some(c) => {
-                self.cap = c;
+        match self.cap.t.restore(b, listeners) {
+            Some(t) => {
+                self.cap = Caps { t, polls: Vec::new() };
                 true
             }
             None => false,
         }
     }
 
-    /// Would `restore_fds` take these bytes?
-    pub fn fds_fit(b: &[u8], listeners: &[usize]) -> bool {
-        Caps::from_saved(b, listeners).is_some()
+    /// Would a clone of this template, granted `dirs` (`grant_dirs`),
+    /// take these bytes in `restore_fds`?
+    pub fn fds_fit(&self, b: &[u8], listeners: &[usize], dirs: &[(String, String)]) -> bool {
+        let mut t = self.cap.t.for_clone(&[]);
+        for (path, name) in dirs {
+            let _ = t.grant_dir(path.as_bytes().to_vec(), name.as_bytes().to_vec());
+        }
+        t.restore(b, listeners).is_some()
     }
 
     /// Its listeners (`listen=`), as descriptors 3, 4, ... in order.
     pub fn grant_listeners(&mut self, ls: Vec<usize>) {
         for li in ls {
-            let _ = self.cap.fds.insert(Fd::Listener { li, nonblock: false });
+            let _ = self.cap.t.grant_listener(li);
         }
     }
 
@@ -262,36 +178,8 @@ impl Proc {
     /// already normalized and checked to be a directory in its view.
     pub fn grant_dirs(&mut self, dirs: Vec<(String, String)>) {
         for (path, name) in dirs {
-            let _ = self.cap.fds.insert(Fd::Dir { path, name: Some(name) });
+            let _ = self.cap.t.grant_dir(path.into_bytes(), name.into_bytes());
         }
-    }
-}
-
-/// Reads `Caps::saved` bytes in order; None past their end.
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(n)?;
-        let r = self.b.get(self.at..end)?;
-        self.at = end;
-        Some(r)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
-    }
-
-    fn text(&mut self) -> Option<String> {
-        let n = self.u16()? as usize;
-        core::str::from_utf8(self.take(n)?).ok().map(String::from)
     }
 }
 
@@ -674,15 +562,15 @@ impl Proc {
                     // waiting for it would be forever.
                     return if nonblock || crate::links::spent(owner, li) { Some(nr::EAGAIN) } else { None };
                 };
-                match self.cap.fds.insert(Fd::Link { id, nonblock: a[1] != 0 }) {
-                    Ok(fd) if abi::write_u32(pm, a[2], fd as u32) => nr::SUCCESS,
-                    Ok(fd) => {
+                match self.cap.t.accepted(id, a[1] != 0) {
+                    Some(fd) if abi::write_u32(pm, a[2], fd as u32) => nr::SUCCESS,
+                    Some(fd) => {
                         // Checked writable above; never here.
-                        let _ = self.cap.fds.remove(fd);
+                        let _ = self.cap.t.close(fd as u64);
                         crate::links::shut(owner, id, crate::links::ACCEPTOR, true);
                         nr::EFAULT
                     }
-                    Err(_) => {
+                    None => {
                         crate::links::shut(owner, id, crate::links::ACCEPTOR, true);
                         nr::EMFILE
                     }
@@ -706,13 +594,10 @@ impl Proc {
                 if a[1] != 0 && !nb {
                     return Some(nr::ENOTSUP);
                 }
-                match usize::try_from(a[0]).ok().and_then(|i| self.cap.fds.get_mut(i)) {
-                    Some(Fd::Listener { nonblock, .. } | Fd::Link { nonblock, .. }) => {
-                        *nonblock = nb;
-                        nr::SUCCESS
-                    }
-                    Some(_) if !nb => nr::SUCCESS,
-                    Some(_) => nr::ENOTSUP,
+                match self.cap.t.set_nonblock(a[0], nb) {
+                    Some(true) => nr::SUCCESS,
+                    Some(false) if !nb => nr::SUCCESS,
+                    Some(false) => nr::ENOTSUP,
                     None => nr::EBADF,
                 }
             }
@@ -746,12 +631,10 @@ impl Proc {
                 Some(Fd::Stdin) if abi::read_iovecs(pm, a[1], a[2], 1024).is_err() => nr::EFAULT,
                 Some(Fd::Stdin) => put_u64(a[3], 0),
                 Some(Fd::File { path, pos }) => {
-                    let (path, pos) = (path.clone(), *pos);
+                    let (path, pos) = (String::from(text(path).unwrap_or_default()), *pos);
                     match self.file_read(&path, pos, a[1], a[2], a[3]) {
                         Ok(n) => {
-                            if let Some(Fd::File { pos, .. }) = usize::try_from(a[0]).ok().and_then(|i| self.cap.fds.get_mut(i)) {
-                                *pos = pos.saturating_add(n);
-                            }
+                            self.cap.t.set_pos(a[0], pos.saturating_add(n));
                             nr::SUCCESS
                         }
                         Err(e) => e,
@@ -762,7 +645,7 @@ impl Proc {
             },
             nr::FD_PREAD => match self.cap.get(a[0]) {
                 Some(Fd::File { path, .. }) => {
-                    let path = path.clone();
+                    let path = String::from(text(path).unwrap_or_default());
                     self.file_read(&path, a[3], a[1], a[2], a[4]).err().unwrap_or(nr::SUCCESS)
                 }
                 Some(Fd::Dir { .. }) => nr::EISDIR,
@@ -770,23 +653,21 @@ impl Proc {
                 None => nr::EBADF,
             },
             nr::FD_SEEK => {
-                let i = usize::try_from(a[0]).ok();
-                let size = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, .. }) => self.fds.vfs.stat(path).map_or(0, |st| st.size),
+                let (size, pos) = match self.cap.get(a[0]) {
+                    Some(Fd::File { path, pos }) => (text(path).and_then(|p| self.fds.vfs.stat(p)).map_or(0, |st| st.size), *pos),
                     Some(Fd::Dir { .. }) => return Some(nr::EISDIR),
                     Some(_) => return Some(nr::ESPIPE),
                     None => return Some(nr::EBADF),
                 };
-                let Some(Fd::File { pos, .. }) = i.and_then(|i| self.cap.fds.get_mut(i)) else { return Some(nr::EBADF) };
                 let from = match a[2] {
                     nr::WHENCE_SET => 0,
-                    nr::WHENCE_CUR => *pos,
+                    nr::WHENCE_CUR => pos,
                     nr::WHENCE_END => size,
                     _ => return Some(nr::EINVAL),
                 };
                 let to = i128::from(from).saturating_add(i128::from(a[1] as i64));
                 let Ok(to) = u64::try_from(to) else { return Some(nr::EINVAL) };
-                *pos = to;
+                self.cap.t.set_pos(a[0], to);
                 put_u64(a[3], to)
             }
             nr::FD_TELL => match self.cap.get(a[0]) {
@@ -802,7 +683,7 @@ impl Proc {
             },
             nr::FD_FILESTAT_GET => {
                 let st = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, .. }) | Some(Fd::Dir { path, .. }) => match self.fds.vfs.stat(path) {
+                    Some(Fd::File { path, .. }) | Some(Fd::Dir { path, .. }) => match text(path).and_then(|p| self.fds.vfs.stat(p)) {
                         Some(st) => (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path)),
                         None => return Some(nr::ENOENT),
                     },
@@ -818,7 +699,7 @@ impl Proc {
                     Err(e) => return Some(e),
                 };
                 match self.fds.vfs.stat(&path) {
-                    Some(st) => write_filestat(pm, a[4], (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(&path))),
+                    Some(st) => write_filestat(pm, a[4], (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path.as_bytes()))),
                     None => nr::ENOENT,
                 }
             }
@@ -827,10 +708,10 @@ impl Proc {
                 let Some(Fd::Dir { path, .. }) = self.cap.get(a[0]) else {
                     return Some(if self.cap.get(a[0]).is_some() { nr::ENOTDIR } else { nr::EBADF });
                 };
-                let path = path.clone();
+                let path = String::from(text(path).unwrap_or_default());
                 self.readdir(&path, a[1], a[2], a[3], a[4])
             }
-            nr::FD_CLOSE => match usize::try_from(a[0]).ok().and_then(|i| self.cap.fds.remove(i)) {
+            nr::FD_CLOSE => match self.cap.t.close(a[0]) {
                 Some(Fd::Link { id, .. }) => {
                     crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, true);
                     nr::SUCCESS
@@ -891,7 +772,7 @@ impl Proc {
             nr::FD_PRESTAT_DIR_NAME => match self.cap.get(a[0]) {
                 Some(Fd::Dir { name: Some(n), .. }) if a[2] < n.len() as u64 => nr::EINVAL,
                 Some(Fd::Dir { name: Some(n), .. }) => {
-                    if sys::write_user(pm, a[1], n.len() as u64, n.as_bytes()) { nr::SUCCESS } else { nr::EFAULT }
+                    if sys::write_user(pm, a[1], n.len() as u64, n) { nr::SUCCESS } else { nr::EFAULT }
                 }
                 _ => nr::EBADF,
             },
@@ -919,8 +800,8 @@ const FILE_IO: u64 = 1 << 20;
 
 /// A path's inode number for `filestat`: a hash of its path (FNV-1a), the
 /// same for the same file, never 0.
-fn ino(path: &str) -> u64 {
-    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)).max(1)
+fn ino(path: &[u8]) -> u64 {
+    path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)).max(1)
 }
 
 /// Write a `filestat` (`kind`, size, inode) at `at`: one link, no device,
@@ -944,25 +825,29 @@ impl Proc {
     /// verified `policy::normalize`, as if the directory were the root), so
     /// never above it, whatever its `..`.
     fn beneath(&self, fd: u64, ptr: u64, len: u64) -> Result<String, u64> {
-        let base = match self.cap.get(fd) {
-            Some(Fd::Dir { path, .. }) => path.clone(),
+        match self.cap.get(fd) {
+            Some(Fd::Dir { .. }) => {}
             Some(_) => return Err(nr::ENOTDIR),
             None => return Err(nr::EBADF),
-        };
+        }
         if len > nr::PATH_MAX {
             return Err(nr::ENAMETOOLONG);
         }
         let raw = sys::read_user(crate::cur_pm(), ptr, len).ok_or(nr::EFAULT)?;
-        if raw.contains(&0) {
+        if raw.contains(&0) || core::str::from_utf8(&raw).is_err() {
             return Err(nr::EINVAL);
         }
-        let rel = String::from_utf8(raw).map_err(|_| nr::EINVAL)?;
-        let rel = crate::vfs::normalize(&alloc::format!("/{rel}"));
-        Ok(match (base.as_str(), rel.as_str()) {
-            (_, "/") => base,
-            ("/", _) => rel,
-            _ => alloc::format!("{base}{rel}"),
-        })
+        let path = match self.cap.t.beneath(fd, &raw) {
+            Ok(p) => p,
+            Err(true) => return Err(nr::ENOTDIR),
+            Err(false) => return Err(nr::EBADF),
+        };
+        // Checked as `open` will (verified `captab::Caps::admits`), so
+        // nothing is looked up that the task could not open.
+        if !self.cap.t.admits(&path) {
+            return Err(nr::ENOTCAPABLE);
+        }
+        String::from_utf8(path).map_err(|_| nr::EINVAL)
     }
 
     /// `path_open`, its nine arguments as a block at `blk` (`nr.rs`): fd,
@@ -991,14 +876,14 @@ impl Proc {
         if !crate::user_can(out, 4, true) {
             return nr::EFAULT;
         }
-        let f = if st.dir { Fd::Dir { path, name: None } } else { Fd::File { path, pos: 0 } };
-        match self.cap.fds.insert(f) {
+        match self.cap.t.open(path.into_bytes(), st.dir) {
             Ok(n) if abi::write_u32(pm, out, n as u32) => nr::SUCCESS,
             Ok(n) => {
-                let _ = self.cap.fds.remove(n);
+                let _ = self.cap.t.close(n as u64);
                 nr::EFAULT
             }
-            Err(_) => nr::EMFILE,
+            Err(true) => nr::ENOTCAPABLE,
+            Err(false) => nr::EMFILE,
         }
     }
 
@@ -1051,7 +936,7 @@ impl Proc {
             let child = if path == "/" { alloc::format!("/{name}") } else { alloc::format!("{path}/{name}") };
             let mut d = [0u8; nr::DIRENT_SIZE as usize];
             let next = (i as u64).saturating_add(1);
-            for (o, v) in [(0usize, next), (8, ino(&child))] {
+            for (o, v) in [(0usize, next), (8, ino(child.as_bytes()))] {
                 for (dst, s) in d.iter_mut().skip(o).zip(v.to_le_bytes()) {
                     *dst = s;
                 }

@@ -134,7 +134,7 @@ impl<T> Slots<T> {
                     &&& i < final(self).seq().len()
                     &&& (i < old(self).seq().len() ==> old(self).seq()[i as int] is None)
                     &&& (i >= old(self).seq().len() ==> i == old(self).seq().len() && old(self).seq().len() < old(self).cap_of())
-                    &&& final(self).seq()[i as int] is Some
+                    &&& final(self).seq()[i as int] == Some(x)
                     &&& forall|j: int| 0 <= j < i ==> old(self).seq()[j] is Some
                     &&& forall|j: int| 0 <= j < old(self).seq().len() && j != i ==> final(self).seq()[j] == old(self).seq()[j]
                     &&& final(self).seq().len() == if i < old(self).seq().len() { old(self).seq().len() } else { old(self).seq().len() + 1 }
@@ -188,6 +188,7 @@ impl<T> Slots<T> {
             i < old(self).seq().len() ==> final(self).seq()[i as int] is None,
             forall|j: int| 0 <= j < old(self).seq().len() && j != i ==> final(self).seq()[j] == old(self).seq()[j],
             r is Some <==> (i < old(self).seq().len() && old(self).seq()[i as int] is Some),
+            r is Some ==> old(self).seq()[i as int] == r,
     {
         if i < self.v.len() {
             let i = crate::nospec::index(i, self.v.len());
@@ -196,6 +197,45 @@ impl<T> Slots<T> {
             out
         } else {
             None
+        }
+    }
+
+    /// Put `x` in live slot `i`, giving back what was there; a slot not
+    /// live is left as it was (and `x` dropped).
+    pub fn replace(&mut self, i: usize, x: T) -> (r: Option<T>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).cap_of() == old(self).cap_of(),
+            r is Some <==> (i < old(self).seq().len() && old(self).seq()[i as int] is Some),
+            r is Some ==> final(self).seq() == old(self).seq().update(i as int, Some(x)) && old(self).seq()[i as int] == r,
+            r is None ==> final(self).seq() == old(self).seq(),
+    {
+        if i < self.v.len() {
+            let i = crate::nospec::index(i, self.v.len());
+            if self.v[i].is_none() {
+                return None;
+            }
+            let mut cur: Option<T> = Some(x);
+            self.v.set_and_swap(i, &mut cur);
+            cur
+        } else {
+            None
+        }
+    }
+
+    /// A table of exactly `v` (vacant slots `None`), with cap `cap`; `v`
+    /// back if it is longer than `cap`.
+    pub fn from_vec(v: Vec<Option<T>>, cap: usize) -> (r: Result<Slots<T>, Vec<Option<T>>>)
+        ensures
+            r is Ok ==> r->Ok_0.wf() && r->Ok_0.seq() == v@ && r->Ok_0.cap_of() == cap,
+            r is Err <==> v@.len() > cap,
+    {
+        if v.len() <= cap {
+            Ok(Slots { v, cap })
+        } else {
+            Err(v)
         }
     }
 
