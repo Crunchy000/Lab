@@ -75,7 +75,20 @@ const NATIVE: u64 = 1 << 63;
 /// on aarch64; `cap.rs`).
 const CAP: u64 = 1 << 62;
 
+/// No saved layers on x86-64 yet (the layer store in `core.rs`).
+pub const SAVED_LEN: usize = 0;
+pub const FREEZE_INSN: u32 = 0;
+
 impl Ctx {
+    /// Not on x86-64 yet: a layer is not saved.
+    pub fn saved(&self) -> alloc::vec::Vec<u8> {
+        alloc::vec::Vec::new()
+    }
+
+    pub fn from_saved(_b: &[u8], _like: &Ctx) -> Option<Ctx> {
+        None
+    }
+
     /// Never called on x86-64: no counter read traps (`counter_read`).
     pub fn answer_read(&mut self, _rt: usize, _v: u64) {}
 

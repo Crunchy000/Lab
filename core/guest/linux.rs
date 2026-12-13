@@ -205,6 +205,24 @@ impl Proc {
         self.grant_listeners(listeners);
     }
 
+    /// Its brk and the mmap area's reserved slots, as a saved layer keeps
+    /// them (`vmem::Mm::saved_state`).
+    pub fn saved_mm(&self) -> (u64, Vec<bool>) {
+        self.mm.saved_state()
+    }
+
+    /// Its brk and reserved slots from a saved layer's (verified
+    /// `vmem::Mm::restore_state`); false, and nothing changed, if they do
+    /// not fit its memory map.
+    pub fn restore_mm(&mut self, brk: u64, reserved: Vec<bool>) -> bool {
+        self.mm.restore_state(brk, reserved)
+    }
+
+    /// Would `restore_mm` take these?
+    pub fn mm_fits(&self, brk: u64, reserved: &[bool]) -> bool {
+        self.mm.copy().restore_state(brk, reserved.to_vec())
+    }
+
     pub fn stopped(owner: u8) -> Proc {
         crate::netstack::mark_own(owner, false);
         Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0, cap: cap::Caps::none() }

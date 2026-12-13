@@ -104,6 +104,104 @@ impl Caps {
         Caps { fds, polls: Vec::new() }
     }
 
+    /// The table as a saved layer keeps it (the layer store, `core.rs`):
+    /// slot by slot, each listener as its place in `listeners` (the
+    /// layer's own, whose numbers change between loads). None if it holds
+    /// what cannot be saved: a connection, a poll under way, a listener
+    /// not among `listeners`.
+    pub fn saved(&self, listeners: &[usize]) -> Option<Vec<u8>> {
+        if !self.polls.is_empty() {
+            return None;
+        }
+        let n = self.fds.len();
+        let mut v = Vec::new();
+        v.extend_from_slice(&u16::try_from(n).ok()?.to_le_bytes());
+        let str = |v: &mut Vec<u8>, s: &str| -> Option<()> {
+            v.extend_from_slice(&u16::try_from(s.len()).ok()?.to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+            Some(())
+        };
+        for i in 0..n {
+            match self.fds.get(i) {
+                None => v.push(0),
+                Some(Fd::Stdin) => v.push(1),
+                Some(Fd::Stdout) => v.push(2),
+                Some(Fd::Stderr) => v.push(3),
+                Some(&Fd::Listener { li, nonblock }) => {
+                    let ord = listeners.iter().position(|&l| l == li)?;
+                    v.extend_from_slice(&[4, u8::try_from(ord).ok()?, nonblock as u8]);
+                }
+                Some(Fd::Dir { path, name }) => {
+                    v.push(5);
+                    str(&mut v, path)?;
+                    match name {
+                        Some(nm) => {
+                            v.push(1);
+                            str(&mut v, nm)?;
+                        }
+                        None => v.push(0),
+                    }
+                }
+                Some(Fd::File { path, pos }) => {
+                    v.push(6);
+                    str(&mut v, path)?;
+                    v.extend_from_slice(&pos.to_le_bytes());
+                }
+                Some(Fd::Link { .. }) => return None,
+            }
+        }
+        Some(v)
+    }
+
+    /// A table from `saved` bytes, its listeners `listeners` (the
+    /// layer's own now). None if the bytes are not one.
+    pub fn from_saved(b: &[u8], listeners: &[usize]) -> Option<Caps> {
+        let mut r = Reader { b, at: 0 };
+        let n = r.u16()? as usize;
+        if n > nr::MAX_FDS {
+            return None;
+        }
+        let mut fds = Slots::new(nr::MAX_FDS);
+        let mut holes: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let fd = match r.u8()? {
+                0 => None,
+                1 => Some(Fd::Stdin),
+                2 => Some(Fd::Stdout),
+                3 => Some(Fd::Stderr),
+                4 => {
+                    let li = *listeners.get(r.u8()? as usize)?;
+                    Some(Fd::Listener { li, nonblock: r.u8()? != 0 })
+                }
+                5 => {
+                    let path = r.text()?;
+                    let name = if r.u8()? != 0 { Some(r.text()?) } else { None };
+                    Some(Fd::Dir { path, name })
+                }
+                6 => {
+                    let path = r.text()?;
+                    let pos = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+                    Some(Fd::File { path, pos })
+                }
+                _ => return None,
+            };
+            let hole = fd.is_none();
+            if fds.insert(fd.unwrap_or(Fd::Stdin)).is_err() {
+                return None;
+            }
+            if hole {
+                holes.push(i);
+            }
+        }
+        if r.at != b.len() {
+            return None;
+        }
+        for i in holes {
+            let _ = fds.remove(i);
+        }
+        Some(Caps { fds, polls: Vec::new() })
+    }
+
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
         Caps { fds: Slots::new(0), polls: Vec::new() }
@@ -130,6 +228,28 @@ impl Caps {
 }
 
 impl Proc {
+    /// Its descriptors as a saved layer keeps them (`Caps::saved`).
+    pub fn saved_fds(&self, listeners: &[usize]) -> Option<Vec<u8>> {
+        self.cap.saved(listeners)
+    }
+
+    /// Its descriptors from a saved layer's (`Caps::from_saved`); false,
+    /// and nothing changed, if the bytes are not a table.
+    pub fn restore_fds(&mut self, b: &[u8], listeners: &[usize]) -> bool {
+        match Caps::from_saved(b, listeners) {
+            Some(c) => {
+                self.cap = c;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Would `restore_fds` take these bytes?
+    pub fn fds_fit(b: &[u8], listeners: &[usize]) -> bool {
+        Caps::from_saved(b, listeners).is_some()
+    }
+
     /// Its listeners (`listen=`), as descriptors 3, 4, ... in order.
     pub fn grant_listeners(&mut self, ls: Vec<usize>) {
         for li in ls {
@@ -144,6 +264,34 @@ impl Proc {
         for (path, name) in dirs {
             let _ = self.cap.fds.insert(Fd::Dir { path, name: Some(name) });
         }
+    }
+}
+
+/// Reads `Caps::saved` bytes in order; None past their end.
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let r = self.b.get(self.at..end)?;
+        self.at = end;
+        Some(r)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let n = self.u16()? as usize;
+        core::str::from_utf8(self.take(n)?).ok().map(String::from)
     }
 }
 

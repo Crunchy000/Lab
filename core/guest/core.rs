@@ -141,6 +141,7 @@ mod slots_ext;
 mod sock;
 mod links;
 mod registry;
+mod store;
 use registry::MAX_IDS;
 mod vfs;
 mod vol;
@@ -1791,7 +1792,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2279,6 +2280,8 @@ struct Core {
     /// (`Core::frozen_now`): what each clone's record is made from, on any
     /// core (`linux::Proc::for_clone`).
     frozen_proc: Vec<Option<linux::Proc>>,
+    /// The registry's layer store (`store=`), if it has one.
+    store: Option<store::Store>,
 }
 
 /// The lock over the shared state (the device, the network stack, the
@@ -3641,6 +3644,42 @@ fn owner_id(k: usize) -> u16 {
 #[repr(C, align(4096))]
 struct Bounce([u8; 4096]);
 static mut BOUNCE: [Bounce; arch::MAX_CORES] = [const { Bounce([0; 4096]) }; arch::MAX_CORES];
+/// Builder `k`'s layer this run was read from the store (`Core::layer_load`).
+static FROM_STORE: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+/// Set while a core fills a frame from the store (`Core::layer_load`):
+/// its `cow_fill` takes the bounce page as it is.
+static RESTORING: [AtomicBool; arch::MAX_CORES] = [const { AtomicBool::new(false) }; arch::MAX_CORES];
+
+/// Fill page `i` of the active clone `k` (a builder) with `bytes` (4 KiB),
+/// as a frame of its own (verified `clones::cow`, within its quota). False
+/// if it has no frame left, or the page is its own already.
+fn restore_page(k: usize, i: u64, bytes: &[u8]) -> bool {
+    let c = arch::core_id() % arch::MAX_CORES;
+    let Some(pm) = pm_of(k) else { return false };
+    if bytes.len() != 4096 || pm.own.is_empty() || i >= pm.n_pages() || pm.own_at(i) != mmu::NO_FRAME {
+        return false;
+    }
+    let held = HELD.get(k).map_or(0, |a| a.load(Ordering::Relaxed));
+    if held >= quota(k) {
+        return false;
+    }
+    let Some(mut pool) = pool_of(k) else { return false };
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), core::ptr::addr_of_mut!(BOUNCE[c]) as *mut u8, 4096);
+    }
+    let Some(flag) = RESTORING.get(c) else { return false };
+    flag.store(true, Ordering::Relaxed);
+    let mut fill = clones::Fill::new(pm.n_pages());
+    let ok = clones::cow(pm, &mut pool, owner_id(k), i, &mut fill);
+    flag.store(false, Ordering::Relaxed);
+    drop(pool);
+    if ok {
+        if let Some(a) = HELD.get(k) {
+            a.store(held.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+    ok
+}
 
 /// Clone counters, for the log at power-off and `clone.sh`: runs ended,
 /// spawn and discard time (µs, all runs), pages copied, runs' own time (µs).
@@ -4022,6 +4061,15 @@ fn registry_setup(nproc: usize) {
         Some(Ok(n)) if n > 0 => n,
         Some(_) => fatal(&format!("process {base}: idle_ms= is not a number of milliseconds")),
     };
+    // `store=<MiB>`: a disk region the layers are saved to (`store.rs`).
+    for k in (0..nproc).filter(|&k| k != base && cmd_word(k, "store=").is_some()) {
+        fatal(&format!("process {k}: store= is only for the runtime that holds the registry (tenants=)"));
+    }
+    match cmd_word(base, "store=").map(|v| v.parse::<u64>()) {
+        None => {}
+        Some(Ok(n)) if n > 0 && n <= 1 << 20 => STORE_MIB.store(n, Ordering::Relaxed),
+        Some(_) => fatal(&format!("process {base}: store= is not a number of MiB (1 to 1048576)")),
+    }
     let role_n = |r: u8| (0..nproc).filter(|&k| role(k) == r && ROLE_BASE.get(k).is_some_and(|b| b.load(Ordering::Relaxed) as usize == base)).fold(0usize, |n, _| n.saturating_add(1));
     let (builders, runners) = (role_n(ROLE_BUILDER), role_n(ROLE_RUNNER));
     if builders == 0 || runners == 0 {
@@ -4034,6 +4082,33 @@ fn registry_setup(nproc: usize) {
     );
     let failed_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
     registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at });
+}
+
+/// `store=` of the registry's runtime, in MiB (0: no layer store).
+static STORE_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// The layer store, once the disk is up (boot): `None` if none was asked for.
+fn store_setup() -> Option<store::Store> {
+    let mib = STORE_MIB.load(Ordering::Relaxed);
+    if mib == 0 {
+        return None;
+    }
+    let r = registry::get()?;
+    let bytes = vol::region_size(store::STORE_K)?;
+    match store::Store::new(bytes, r.entries.len()) {
+        Some(st) => {
+            println!(
+                "ok    registry: layer store of {mib} MiB on the disk, {} KiB a tenant; a layer is saved after its first build and loaded from there after it is dropped, each {} KiB of it checked against a SHA-256 digest kept in memory (the disk is not trusted)",
+                st.slot / 1024,
+                store::GROUP / 1024
+            );
+            Some(st)
+        }
+        None => {
+            println!("core: registry: store={mib} gives each of {} tenants less than {} KiB; no layer store", r.entries.len(), store::GROUP / 1024);
+            None
+        }
+    }
 }
 
 /// A connection came for registry tenant `name` (`links::connect`, under
@@ -4126,9 +4201,14 @@ pub fn cow_fill(i: u64, g: u32) -> bool {
     let va = mmu::APP_START.wrapping_add(i.wrapping_mul(4096));
     // g < MAX_GFRAMES: below PA_LIMIT.
     let d = mmu::APP_PHYS0.wrapping_add((g as u64).wrapping_mul(4096)) | mmu::PG_RW;
+    // A layer loaded from the store (`Core::layer_load`): the bounce page
+    // holds the page's bytes already, checked against their digest.
+    let restoring = RESTORING.get(c).is_some_and(|a| a.load(Ordering::Relaxed));
     unsafe {
         let b = core::ptr::addr_of_mut!(BOUNCE[c]) as *mut u8;
-        core::ptr::copy_nonoverlapping(va as *const u8, b, 4096);
+        if !restoring {
+            core::ptr::copy_nonoverlapping(va as *const u8, b, 4096);
+        }
         core::ptr::write_volatile((l3 as *mut u64).add(i as usize), d);
         user::inval_page(va);
         core::ptr::copy_nonoverlapping(b as *const u8, va as *mut u8, 4096);
@@ -4310,6 +4390,7 @@ impl Core {
     /// `owner_id`), runners may run it, and the builder waits for the next.
     fn built(&mut self, k: usize, s: usize, rec: Option<linux::Proc>) {
         let tag = self.tag(k);
+        rt::as_core(|| self.layer_save(k, s, rec.as_ref()));
         let snap = self.frozen.get_mut(k).and_then(|f| f.take());
         if let Some(f) = self.frozen.get_mut(s) {
             *f = snap;
@@ -4336,7 +4417,8 @@ impl Core {
         registry::set_state(s, registry::READY);
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
         let ms = self.procs.get(k).map_or(0, |p| arch::now_us().saturating_sub(p.life.run_start()) / 1000);
-        println!("ok    registry: {name} (tenant {}) loaded: its layer built by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
+        let how = if FROM_STORE.get(k).is_some_and(|a| a.load(Ordering::Relaxed)) { "read from the store" } else { "built" };
+        println!("ok    registry: {name} (tenant {}) loaded: its layer {how} by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
         self.builder_free(k);
     }
 
@@ -4345,6 +4427,9 @@ impl Core {
     fn builder_free(&mut self, k: usize) {
         if let Some(a) = HELD.get(k) {
             a.store(0, Ordering::Relaxed);
+        }
+        if let Some(a) = FROM_STORE.get(k) {
+            a.store(false, Ordering::Relaxed);
         }
         if let Some(a) = BUILDING.get(k) {
             a.store(NO_TEMPLATE, Ordering::Release);
@@ -4363,6 +4448,202 @@ impl Core {
             st.store(SLOT_PARKED, Ordering::Release);
         }
         build_next();
+    }
+
+    /// Save layer `s`, which builder `k` just froze (its record `rec`), to
+    /// the layer store (`store.rs`), if there is one and the layer is not
+    /// in it already: its header, then each page of its own, read through
+    /// the builder's window. The digest of each group stays here.
+    fn layer_save(&mut self, k: usize, s: usize, rec: Option<&linux::Proc>) {
+        let Some(e) = registry::index_of(s) else { return };
+        let Some(st) = self.store.as_ref() else { return };
+        if user::SAVED_LEN == 0 || st.saved.get(e).is_none_or(|x| x.is_some()) {
+            return;
+        }
+        let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+        let (Some(snap), Some(rec), Some(pm)) = (self.frozen.get(k).and_then(|f| f.as_ref()), rec, pm_of(k)) else { return };
+        let t0 = arch::now_us();
+        let Some(fds) = rec.saved_fds(&links::listeners_of(s as u8)) else {
+            println!("core: registry: {name}'s layer not saved: it holds a descriptor a saved layer cannot (a link, or a poll under way)");
+            return;
+        };
+        let (brk, reserved) = rec.saved_mm();
+        let n = pm.n_pages();
+        let own: Vec<bool> = (0..n).map(|i| pm.own_at(i) != mmu::NO_FRAME).collect();
+        let idx: Vec<u64> = (0..n).filter(|&i| pm.own_at(i) != mmu::NO_FRAME).collect();
+        let Some(hdr) = store::header(&snap.saved(), brk, &reserved, &fds, &pm.perm, &own) else { return };
+        let hdr_len = hdr.len() as u64;
+        let pages = idx.len() as u64;
+        let len = hdr_len.saturating_add(pages.saturating_mul(4096));
+        if len > st.slot {
+            println!("core: registry: {name}'s layer not saved: {} KiB, more than a tenant's {} KiB of the store", len / 1024, st.slot / 1024);
+            return;
+        }
+        if !activate(k) {
+            return;
+        }
+        let at = st.at(e);
+        let mut sums = Vec::new();
+        for g in 0..store::groups(len) {
+            let glen = store::group_len(len, g);
+            let mut buf: Vec<u8> = Vec::with_capacity(glen as usize);
+            let first = g.saturating_mul(store::GROUP) / 4096;
+            for b in first..first.saturating_add(glen / 4096) {
+                let lo = b.saturating_mul(4096);
+                let page = if lo < hdr_len {
+                    hdr.get(lo as usize..lo.saturating_add(4096) as usize).map(|p| p.to_vec())
+                } else {
+                    idx.get(b.saturating_sub(hdr_len / 4096) as usize).and_then(|&i| sys::read_user(pm, mmu::APP_START.saturating_add(i.saturating_mul(4096)), 4096))
+                };
+                let Some(page) = page else {
+                    println!("core: registry: {name}'s layer not saved: a page of its own is not readable (unmapped since it was written)");
+                    return;
+                };
+                buf.extend_from_slice(&page);
+            }
+            sums.push(store::digest(&buf));
+            let mut fill = |o: u64, dst: &mut [u8]| match buf.get(o as usize..(o as usize).saturating_add(dst.len())) {
+                Some(src) => {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = *s;
+                    }
+                    true
+                }
+                None => false,
+            };
+            let r = vol::region_io(store::STORE_K, at.saturating_add(g.saturating_mul(store::GROUP)), glen, vol::Io::Write(&mut fill));
+            if r != glen as i64 {
+                println!("core: registry: {name}'s layer not saved: the disk write failed ({r})");
+                return;
+            }
+        }
+        if let Some(x) = self.store.as_mut().and_then(|st| st.saved.get_mut(e)) {
+            *x = Some(store::Saved { hdr_len, len, sums, pages });
+        }
+        println!("ok    registry: {name}'s layer saved to the store: {pages} pages of its own and a {} KiB header in {} us", hdr_len / 1024, arch::now_us().saturating_sub(t0));
+    }
+
+    /// Builder `k` starts on layer `s`, which the store holds: fill its
+    /// fresh window (a clone of the runtime `t`, every page the runtime's)
+    /// from the store, each group checked against its digest before any of
+    /// it is used. The layer's header and the registers its thread resumes
+    /// with (`like`'s mode, at its freeze call: `Ctx::from_saved`). `None`,
+    /// with the window as it was, if the store does not hold it whole; the
+    /// layer is then built as if it had never been saved.
+    fn layer_load(&mut self, k: usize, s: usize, t: usize, like: &Ctx) -> Option<(store::Header, Ctx)> {
+        let e = registry::index_of(s)?;
+        let st = self.store.as_ref()?;
+        let saved = st.saved.get(e)?.as_ref()?;
+        let at = st.at(e);
+        let (hdr_len, len, pages) = (saved.hdr_len, saved.len, saved.pages);
+        let n = {
+            let pm = pm_of(k)?;
+            if pm.own.is_empty() || (0..pm.n_pages()).any(|i| pm.own_at(i) != mmu::NO_FRAME) {
+                return None;
+            }
+            pm.n_pages()
+        };
+        let tp = self.frozen_proc.get(t)?.as_ref()?;
+        let listeners = links::listeners_of(s as u8);
+        let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+        let t0 = arch::now_us();
+        let mut head: Vec<u8> = Vec::new();
+        let mut loaded: Option<(store::Header, Ctx)> = None;
+        let mut next = 0usize;
+        let mut why = "";
+        'groups: for g in 0..store::groups(len) {
+            let glen = store::group_len(len, g);
+            let mut buf = alloc::vec![0u8; glen as usize];
+            let mut put = |o: u64, src: &[u8]| match buf.get_mut(o as usize..(o as usize).saturating_add(src.len())) {
+                Some(d) => {
+                    for (d, s) in d.iter_mut().zip(src) {
+                        *d = *s;
+                    }
+                    true
+                }
+                None => false,
+            };
+            if vol::region_io(store::STORE_K, at.saturating_add(g.saturating_mul(store::GROUP)), glen, vol::Io::Read(&mut put)) != glen as i64 {
+                why = "the disk could not be read";
+                break;
+            }
+            if saved.sums.get(g as usize) != Some(&store::digest(&buf)) {
+                why = "what the disk gave back is not what was saved (a digest did not match)";
+                break;
+            }
+            let first = g.saturating_mul(store::GROUP) / 4096;
+            let end = first.saturating_add(glen / 4096);
+            for (b, blk) in (first..end).zip(buf.chunks(4096)) {
+                if b.saturating_mul(4096) < hdr_len {
+                    head.extend_from_slice(blk);
+                    if head.len() as u64 == hdr_len {
+                        let h = store::parse(&head, n, mmu::P_RX).filter(|h| h.own.len() as u64 == pages);
+                        let fits = h.as_ref().and_then(|h| {
+                            let c = Ctx::from_saved(&h.ctx, like)?;
+                            (tp.mm_fits(h.brk, &h.reserved) && linux::Proc::fds_fit(&h.fds, &listeners)).then_some(c)
+                        });
+                        match (h, fits) {
+                            (Some(h), Some(c)) => loaded = Some((h, c)),
+                            _ => {
+                                why = "its header does not fit this runtime";
+                                break 'groups;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(&i) = loaded.as_ref().and_then(|(h, _)| h.own.get(next)) else {
+                    why = "more pages than its header says";
+                    break 'groups;
+                };
+                if !restore_page(k, i, blk) {
+                    why = "its pool, or its layer= quota, has no frame left";
+                    break 'groups;
+                }
+                next = next.saturating_add(1);
+            }
+        }
+        if why.is_empty() && loaded.as_ref().is_none_or(|(h, _)| next != h.own.len()) {
+            why = "fewer pages than its header says";
+        }
+        // Every page's permission as the layer left it, then its thread's
+        // first instruction must be the freeze call it froze at.
+        if why.is_empty() {
+            if let (Some(pm), Some((h, _))) = (pm_of(k), loaded.as_ref()) {
+                let mut lo = 0u64;
+                for &(p, run) in &h.perm {
+                    let hi = lo.saturating_add(run).min(n);
+                    pm.set(lo, hi, p);
+                    lo = hi;
+                }
+            }
+            install(k, 0, n);
+            let pc = loaded.as_ref().map_or(0, |(_, c)| c.pc());
+            let insn = pm_of(k).and_then(|pm| sys::read_user(pm, pc, 4)).and_then(|w| w.try_into().ok()).map(u32::from_le_bytes);
+            if insn != Some(user::FREEZE_INSN) {
+                why = "its thread would not resume at its freeze call";
+            }
+        }
+        if why.is_empty() {
+            println!(
+                "ok    registry: {name} loaded from the store: {next} pages of its own in {} us, each group checked against its digest; its thread resumes at its freeze call",
+                arch::now_us().saturating_sub(t0)
+            );
+            return loaded;
+        }
+        println!("core: registry: {name} not loaded from the store ({why}); built again instead");
+        if let Some(x) = self.store.as_mut().and_then(|st| st.saved.get_mut(e)) {
+            *x = None;
+        }
+        // Its frames back to the pool, its map the runtime's again.
+        if let (Some(pm), Some(bpm), Some(mut pool)) = (pm_of(k), pm_of(base_of(k)), pool_of(k)) {
+            clones::discard(pm, &mut pool, owner_id(k), bpm);
+        }
+        if let Some(a) = HELD.get(k) {
+            a.store(0, Ordering::Relaxed);
+        }
+        install(k, 0, n);
+        None
     }
 
     /// Layer id `s` is dropped (idle, or its build failed; its listener
@@ -4597,8 +4878,20 @@ impl Core {
                 None => why = "no page map or pool",
             }
         }
+        // A builder whose layer the store holds: its window filled from
+        // there, its thread resuming where the layer froze.
+        let mut loaded: Option<(store::Header, Ctx)> = None;
+        if why.is_empty() && role(k) == ROLE_BUILDER {
+            if let Some(s) = building(k) {
+                loaded = rt::as_core(|| self.layer_load(k, s, t, &snap));
+            }
+        }
+        if let Some(a) = FROM_STORE.get(k) {
+            a.store(loaded.is_some(), Ordering::Relaxed);
+        }
         let prev = rt::op_begin(k);
         let (args, ports, outs) = cmdline(k);
+        let mut restore_failed = false;
         let proc = if why.is_empty() {
             self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| {
                 let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8));
@@ -4614,6 +4907,13 @@ impl Core {
                     for path in &e.env {
                         if let Err(why) = p.load_env(path) {
                             println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
+                        }
+                    }
+                    // Loaded from the store: its memory map and descriptors
+                    // as it froze (both checked to fit by `layer_load`).
+                    if let Some((h, _)) = loaded.as_ref() {
+                        if !(p.restore_mm(h.brk, h.reserved.clone()) && p.restore_fds(&h.fds, &links::listeners_of(s as u8))) {
+                            restore_failed = true;
                         }
                     }
                 } else if is_template(k) {
@@ -4636,6 +4936,13 @@ impl Core {
         if rt::op_end(prev) {
             why = "its start needed more heap than its share";
         }
+        if restore_failed {
+            why = "its saved layer's memory map or descriptors did not fit";
+        }
+        let snap = match loaded {
+            Some((_, c)) => c,
+            None => snap,
+        };
         let started = match proc {
             Some(proc) if why.is_empty() => {
                 if let Some(p) = self.procs.get_mut(k) {
@@ -5660,7 +5967,15 @@ extern "C" fn guest_main() -> ! {
         net_address(d);
     }
     let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
-    let regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
+    let mut regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
+    // The layer store's region: at a number no process has.
+    let store_mib = STORE_MIB.load(Ordering::Relaxed);
+    if store_mib > 0 {
+        regions.resize(store::STORE_K.saturating_add(1), None);
+        if let Some(r) = regions.get_mut(store::STORE_K) {
+            *r = Some(store_mib);
+        }
+    }
     match vol::init(&mut alloc, &vols, &regions) {
         Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync, /dev/region read and written in place"),
         Err(why) if vols.iter().chain(regions.iter()).any(|v| v.is_some()) => fatal(why),
@@ -5774,6 +6089,7 @@ extern "C" fn guest_main() -> ! {
         net_home: 0,
         frozen: Vec::new(),
         frozen_proc: Vec::new(),
+        store: store_setup(),
     };
     NCORES.store(ncores, Ordering::Relaxed);
     let mut firsts: Vec<(usize, Ctx)> = Vec::new();
