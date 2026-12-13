@@ -56,16 +56,17 @@ jobs:
           if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm and tlb"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
           # The sqlite job in full only when the replicated SQLite stack or
           # its tests change (its apps, the scripts that drive them, the
-          # node image's stage, the AWS driver, this file); otherwise only
-          # its smoke test, three VMs on the core.
-          if [ -z "$files" ] || echo "$files" | grep -qE '^core/guest/linux/(sqlrep|objstore|writeall|grpcudp|apptcp|rootfs)/|^core/guest/linux/zig\.sh$|^core/guest/(sqlrep|nodes)\.sh$|^core/guest/kvm/|^core/aws/|^core/images/node-stage\.sh$|^\.github/workflows/core\.yml$'; then
+          # node image's stage, the AWS driver, or lines of this file that
+          # name them); otherwise only its smoke test, three VMs on the core.
+          wf="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | select(.filename == ".github/workflows/core.yml") | .patch // "+(no patch)"' | grep -E '^[-+]' | grep -iE 'sqlrep|sqlite|rehearse|no patch' || true)"
+          if [ -z "$files" ] || [ -n "$wf" ] || echo "$files" | grep -qE '^core/guest/linux/(sqlrep|objstore|writeall|grpcudp|apptcp|rootfs)/|^core/guest/linux/zig\.sh$|^core/guest/(sqlrep|nodes)\.sh$|^core/guest/kvm/|^core/aws/|^core/images/node-stage\.sh$'; then
             echo "sqlite=full" >> "$GITHUB_OUTPUT"
           else
             echo "sqlite=smoke" >> "$GITHUB_OUTPUT"; echo "the replicated SQLite stack is unchanged: its smoke test only"
           fi
           # The AWS driver's rehearsal on QEMU (about 5 minutes) only for
           # the driver, the node image and the apps on it.
-          if [ -z "$files" ] || echo "$files" | grep -qE '^core/aws/|^core/images/node-stage\.sh$|^core/guest/nodes\.sh$|^core/guest/linux/(sqlrep|objstore|writeall|apptcp)/|^\.github/workflows/core\.yml$'; then
+          if [ -z "$files" ] || [ -n "$wf" ] || echo "$files" | grep -qE '^core/aws/|^core/images/node-stage\.sh$|^core/guest/nodes\.sh$|^core/guest/linux/(sqlrep|objstore|writeall|apptcp)/'; then
             echo "rehearse=true" >> "$GITHUB_OUTPUT"
           else
             echo "rehearse=false" >> "$GITHUB_OUTPUT"
