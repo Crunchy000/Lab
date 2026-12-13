@@ -141,8 +141,9 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
             return Ok(());
         }
         // A tenant whose handler is a template answers each request in a
-        // fresh clone; while every clone slot is busy the core says EAGAIN.
-        // Wait for one, a little (BUSY_MS), before answering 503.
+        // fresh clone; while every clone slot is busy the core queues the
+        // link for the next one free, and says EAGAIN only with its queue
+        // full. Then wait, a little (BUSY_MS), before answering 503.
         let mut tries = 0u64;
         let got = loop {
             match connect(&name) {
@@ -170,7 +171,9 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
         let total = h.end + h.body as usize;
         let now = total.min(inb.len());
         let mut left = total - now;
-        hd.write_all(&inb[..now]).await.map_err(|e| e.to_string())?;
+        if let Err(e) = hd.write_all(&inb[..now]).await {
+            return Err(refused_or(tcp, &mut hd, &name, e).await);
+        }
         inb.drain(..now);
         let mut phase = gateway::Phase::Request;
         let mut resp: Vec<u8> = Vec::new();
@@ -184,7 +187,9 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
                     let mine = k.min(left);
                     left -= mine;
                     if matches!(gateway::client_dest(&phase), gateway::Dest::Handler) {
-                        hd.write_all(&buf[..mine]).await.map_err(|e| e.to_string())?;
+                        if let Err(e) = hd.write_all(&buf[..mine]).await {
+                            return Err(refused_or(tcp, &mut hd, &name, e).await);
+                        }
                     }
                     if !gateway::may_hold(inb.len(), k - mine) {
                         return Err("more than a head after a body".into());
@@ -192,7 +197,10 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
                     inb.extend_from_slice(&buf[mine..k]);
                 }
                 k = hd.read(&mut rbuf), if phase == gateway::Phase::Request => {
-                    let k = k.map_err(|e| e.to_string())?;
+                    let k = match k {
+                        Ok(k) => k,
+                        Err(e) => return Err(refused_or(tcp, &mut hd, &name, e).await),
+                    };
                     if k == 0 {
                         let _ = tcp.write_all(&reply(502, "the handler ended without answering")).await;
                         return Err(format!("{name}: no answer"));
@@ -214,7 +222,11 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
                     return Err(format!("{name}: bad response head"));
                 }
                 h1::Resp::More => {
-                    let k = hd.read(&mut rbuf).await.map_err(|e| e.to_string())?;
+                    let k = match hd.read(&mut rbuf).await {
+                        Ok(k) => k,
+                        Err(e) if resp.is_empty() => return Err(refused_or(tcp, &mut hd, &name, e).await),
+                        Err(e) => return Err(e.to_string()),
+                    };
                     if k == 0 {
                         let _ = tcp.write_all(&reply(502, "the handler ended inside its response head")).await;
                         return Err(format!("{name}: short response head"));
@@ -291,6 +303,25 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// The handler's link failed before any response. Refused (the core
+/// queued the request for a run of its tenant, and then the tenant could
+/// take none: a layer that failed to build) is the tenant not taking
+/// requests, 503; any other failure is passed on as it was. A failed write
+/// is told apart by a read, which on a refused link says so.
+async fn refused_or(tcp: &mut TcpStream, hd: &mut Link, name: &str, e: io::Error) -> String {
+    let refused = e.kind() == io::ErrorKind::ConnectionRefused || {
+        let mut b = [0u8; 1];
+        // Non-blocking (the link's descriptor is): at once, whatever it says.
+        let n = unsafe { libc::read(hd.0.get_ref().as_raw_fd(), b.as_mut_ptr() as *mut _, 1) };
+        n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::ConnectionRefused
+    };
+    if refused {
+        let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
+        return format!("{name}: refused");
+    }
+    e.to_string()
 }
 
 /// Write `data` to the client while also reading from it, as the client may
