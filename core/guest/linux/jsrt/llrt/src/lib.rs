@@ -1,0 +1,9 @@
+//! LLRT's native modules, vendored without Rust's std (see ../VENDORED.md).
+#![no_std]
+#![allow(clippy::all)]
+
+extern crate alloc;
+
+pub mod buffer;
+pub mod encoding;
+pub mod utils;

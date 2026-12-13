@@ -5,8 +5,9 @@
 #
 # 1. Script mode (no listener): linux/jsrt/test/script.js runs, with its
 #    timers, intervals, microtasks and top-level await, the Web APIs
-#    (TextEncoder/Decoder, URL, Headers, Request, Response, crypto), and the
-#    task exits when nothing is left.
+#    (TextEncoder/Decoder, URL, Headers, Request, Response, crypto), LLRT's
+#    native Buffer (global and `node:buffer`), and the task exits when
+#    nothing is left.
 # 2. Serve mode, behind the shared gateway (linux/relay): the Workers-style
 #    handler linux/jsrt/test/app.js (`export default { fetch }`) answers the
 #    requests the gateway sends tenant "js": text, JSON, a 256 KiB POST
@@ -59,6 +60,7 @@ need "js: url https://host.example:8443/q?a=1&b=two+words&c=3+4#h two words xy" 
 need "js: response 201 true z text/plain;charset=UTF-8 true" "Response failed"
 need "js: request POST http://a.example/x hi" "Request failed"
 need "js: random 4 36" "crypto failed"
+need 'js: buffer true true 14 aMOpbGxvIHfDtnJsZCE= 68c3a96c6c hello deadbeef -2 2 true 3 -1 7 false true {"type":"Buffer","data":[1,2]} true' "LLRT's Buffer (node:buffer) failed"
 need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
 need "js: done in" "the module did not finish"
 need "app exited normally after 0 restarts" "the runtime did not exit when nothing was left"
@@ -148,6 +150,10 @@ want = {"enc": 10, "dec": "héllo €", "rnd": True, "uuid": True, "order": "mic
         "env": "hello from env", "big": "1180591620717411303424", "clone": 1}
 assert s == 200 and a == want, (a, want)
 print("ok    jsrt: TextEncoder/Decoder, crypto, microtask order, Headers, URL, atob/btoa, BigInt, structuredClone and the env= file")
+s, b, _ = req(c, "POST", "/b64", body[:3000])
+import base64
+assert s == 200 and b == base64.b64encode(body[:3000]), (s, b[:40])
+print("ok    jsrt: a body to base64 with LLRT's native Buffer, imported as node:buffer")
 
 s, b, r = req(c, "GET", "/headers")
 assert s == 204 and b == b"" and r.getheader("X-One") == "1", (s, b, r.getheaders())

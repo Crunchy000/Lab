@@ -31,6 +31,18 @@ console.log("js: response", r.status, r.ok, r.headers.get("x-y"), r.headers.get(
 const req = new Request("http://a.example/x", { method: "post", body: "hi" });
 console.log("js: request", req.method, req.url, await req.text());
 console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, crypto.randomUUID().length);
+{
+  const { Buffer: B } = await import("node:buffer");
+  const b = Buffer.from("héllo wörld");
+  const c = Buffer.concat([b, Buffer.from([0x21])]);
+  const n = Buffer.alloc(8);
+  n.writeUInt32BE(0xdeadbeef, 0);
+  n.writeInt16LE(-2, 4);
+  console.log("js: buffer", B === Buffer, Buffer.isBuffer(c), c.length, c.toString("base64"), c.toString("hex").slice(0, 10),
+    Buffer.from("aGVsbG8=", "base64").toString(), n.readUInt32BE(0).toString(16), n.readInt16LE(4), c.subarray(1, 3).toString("latin1").length,
+    c instanceof Uint8Array, Buffer.byteLength("€"), Buffer.compare(Buffer.from("a"), Buffer.from("b")),
+    c.indexOf("wö"), c.includes("zz"), c.equals(Buffer.concat([b, Buffer.from("!")])), JSON.stringify(Buffer.from([1, 2])), Buffer.isBuffer(c.slice(0, 2)));
+}
 console.error("js: to stderr");
 Promise.reject(new Error("nobody catches this"));
 console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);
