@@ -50,6 +50,22 @@ jsrt runs a tenant's JavaScript in a capability-only sandbox (`abi=cap`,
   and start-up is paid once. Outside a template the runtime serves on as
   above. `guest/jsrt.sh` gets about 240 requests a second this way under
   QEMU, against about 450 for one long-lived handler.
+* **A shared base, with a layer per tenant.** One jsrt, run as a shared
+  template (`template=NAME shared=1`, no listener), sets up for no tenant
+  and freezes. That covers the engine, the native modules, the prelude
+  and the Node modules in JS. Each tenant's layer (`clone_of=NAME
+  template=TENANT listen=TENANT`, its own `tenant=` and `env=`) resumes
+  from there with its own arguments, environment and listener. It reseeds
+  `Math.random`, loads the tenant's module, checks the handler and
+  freezes again, and the tenant's clone slots serve from the layer.
+  Outside a template the base's freeze answers INVAL, and the runtime
+  runs its module as a script.
+
+The tenant's module comes from `JSRT_MODULE_B64` in the task's
+environment (base64, from its `env=` file), or else the module built in.
+That variable is left out of the handler's `env`. It's a stopgap until
+tasks can read files (preopened directories, CAPABI.md step 2). The
+environment holds at most 256 KiB, which is about 180 KiB of source.
 * **Script.** This mode is used when there is no listener. The module runs,
   then its timers and promises (top-level await included), and the task
   exits once nothing is left. The exit code is 1 if the module threw.
@@ -137,7 +153,7 @@ The last three are read from the environment.
 
 `./build.sh [APP.js]` builds `target/aarch64-unknown-none/release/jsrt`
 with `APP.js` embedded (by default `test/app.js`, the handler the test
-serves). It needs clang, lld, llvm-ar, libclang (for the bindings) and the
+serves). A tenant's `JSRT_MODULE_B64` takes its place at run time. It needs clang, lld, llvm-ar, libclang (for the bindings) and the
 `aarch64-unknown-none` Rust target. The module is embedded until the
 capability ABI has preopened directories.
 
@@ -160,6 +176,20 @@ program under the Linux ABI (linux/quickjs).
   its own engine differences.
 * Building quickjs-ng with `-ffreestanding` made it 1.4x. That flag is
   now gone (build.sh).
+* On a shared base (`guest/jsrt.sh`, boot 4), the base freezes in about
+  150 ms with 1,697 pages mapped (403 writable). A tenant's layer then
+  adds only its own pages:
+
+  | tenant | source | layer frozen after | its own pages |
+  |---|---|---|---|
+  | test/tenant2.js | 12 lines | 18 ms | 114 (456 KiB) |
+  | test/app.js | 110 lines, every API | 28 ms | 131 (524 KiB) |
+  | Hono + zod/mini, bundled and minified | 35 KB | 70–80 ms | 292 (1.1 MiB) |
+
+  About 110 pages is the floor for any layer (the resumed task's own
+  heap, stack and libc state). Running a GC before the layer freezes
+  doesn't change the count. The Hono tenant was measured locally; it isn't
+  in the test.
 * Start-up, from boot to exit for an empty module: about 75 ms more than
   QuickJS's under TCG. That time goes on the native modules, the prelude
   and compiling the Node modules in JS. A template pays it once: the

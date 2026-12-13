@@ -450,7 +450,12 @@
 
   // ---- the handler
   let app = null;
-  const env = Object.freeze(Object.assign(Object.create(null), N.env));
+  let env = Object.freeze(Object.assign(Object.create(null), N.env));
+  // A layer of a shared base (main.rs) has its own environment.
+  function setEnv(e) {
+    env = Object.freeze(Object.assign(Object.create(null), e));
+    if (typeof G.process === "object") G.process.env = Object.assign({}, e);
+  }
   function init(a) {
     app = a;
     return !!a && typeof a.fetch === "function";
@@ -509,5 +514,5 @@
     writable: true, configurable: true, enumerable: false,
   });
 
-  return { init, serve, next, tick, reseed };
+  return { init, serve, next, tick, reseed, setEnv };
 })
