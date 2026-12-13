@@ -257,6 +257,48 @@ are LLRT's native modules, vendored without std; `path`, `util`, `os` and
 stubs that throw. `guest/jsrt.sh`
 checks both modes; see its README.
 
+## Python: CPython on this libc
+
+`guest/linux/python/cap/build.sh` builds CPython 3.14 with its own WASI
+port (`--host=aarch64-unknown-wasip1`, CPython's WASI `config.site`, every
+module built in), compiled by clang for aarch64 against this libc instead of
+for Wasm. Two small edits to CPython's source let configure accept that host
+and let the time module read a clock id as a 64-bit `long`. The result is a
+7 MiB static ELF whose only system calls are WASI preview 1 calls, plus
+`task_freeze` from a built-in `_lab` module. Its stdlib (a zip of `.pyc`
+files) comes from a read-only `dir=/usr::/usr:ro`. There are no threads
+(CPython's WASI build stubs them) and no subprocesses.
+
+`lib/serve.py` serves an app's `handle(request)`. `lib/wasi_http.py`
+shapes it after wasi:http 0.3's `handler.handle(request) -> response`:
+`Fields`, `Request` (method, path with query, headers, body) and
+`Response`. The friendly layer on top lets a handler be sync or async and
+return a `str`, `bytes`, a `dict` or `list` (as JSON), `None` (204),
+`(body, status[, headers])`, or a `Response`. The app's top-level code
+runs once, before the freeze:
+
+* **As a template** (`template=NAME listen=NAME`), every request gets a
+  fresh clone of the interpreter with the app loaded. Each clone reseeds
+  `random`, so no two share a sequence.
+* **As a shared runtime** (`shared=1`, no listener, no app), it freezes
+  warm. A registry tenant's layer resumes with the tenant's own command
+  line, environment and `dir=` (read again with
+  `__wasilibc_rescan_preopens`), loads `/app/app.py` and freezes as the
+  tenant's template. A small app's layer holds about 450 of its own pages.
+
+The runtime's HTTP/1.1 parser is strict, behind the gateway's verified one.
+It allows Content-Length only, a 16 KiB head and a 1 MiB body. A
+handler's exception is a 500 with the traceback in the log, and a response
+header with CR or LF is a 500. `guest/pyhttp.sh` checks all of this, both
+as a template and on the registry.
+
+Natively, three wasi-libc bugs that Wasm hides came to light, each now
+fixed in `wasilibc/patch.py` or its flags:
+
+* `sqrt` compiled to a branch to itself;
+* the UTC time-zone stub wrote through a NULL pointer;
+* `accept` cleared the peer address through a NULL pointer.
+
 ## How it is built, and what comes next
 
 Each step is one pull request, merged once CI is green:

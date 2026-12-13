@@ -518,6 +518,35 @@ jobs:
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
         run: QEMU_SMP=2 guest/jsrt-registry.sh
 
+  pycap:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    # Python handlers under the capability ABI: CPython 3.14's own WASI port
+    # compiled natively against wasi-libc (guest/linux/python/cap), its only
+    # system calls WASI preview 1 calls and task_freeze, serving an app's
+    # handle(request) behind the gateway: a template's fresh clone per
+    # request, and registry tenants on a shared CPython (guest/pyhttp.sh).
+    # The interpreter is cached on its inputs (about 6 minutes without).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc and CPython)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/wasilibc/cache/*.tar.xz
+          key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/python/out-cap
+          key: cpython-cap-aarch64-${{ hashFiles('core/guest/linux/python/cap/**', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/wasilibc/**', 'core/guest/linux/capabi/src/nr.rs') }}
+      - name: Python handlers behind the gateway under abi=cap - a template's fresh clones, and registry tenants on a shared CPython (two cores)
+        run: guest/pyhttp.sh
+
   net:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
