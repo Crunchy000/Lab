@@ -140,6 +140,8 @@ mod card;
 mod slots_ext;
 mod sock;
 mod links;
+mod registry;
+use registry::MAX_IDS;
 mod vfs;
 mod vol;
 mod linux;
@@ -149,7 +151,7 @@ mod fuzz;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Where QEMU stages the app's ELF image (`-device loader,force-raw=on`).
 const APP_IMAGE: usize = 0x4700_0000;
@@ -259,6 +261,8 @@ struct CpuCap {
 /// The core's own share of the heap after boot (on top of what boot used):
 /// its tables, messages and the work it does for no container in particular.
 const CORE_HEAP: usize = 4 << 20;
+/// And this much more for each layer a registry may hold (`registry.rs`).
+const LAYER_HEAP: usize = 256 << 10;
 /// Scheduler tick: also the preemption slice (10 ms).
 const TICK_HZ: u64 = 100;
 /// A thread whose turn has lasted this long gives way at its next call to
@@ -309,7 +313,7 @@ fn units(k: usize) -> (u64, u64) {
 /// Each process's page map (verified: it keeps the level-3 descriptors in
 /// step with the page permissions). Touched only by the core that process
 /// runs on, or by core 0 before the other cores are released.
-static mut PMS: [Option<mmu::PageMap>; MAX_PROCS] = [const { None }; MAX_PROCS];
+static mut PMS: [Option<mmu::PageMap>; MAX_IDS] = [const { None }; MAX_IDS];
 /// The address space each core has installed (`usize::MAX`: none yet).
 static ACTIVE: [percore::Padded<AtomicUsize>; arch::MAX_CORES] = [const { percore::Padded(AtomicUsize::new(usize::MAX)) }; arch::MAX_CORES];
 
@@ -382,10 +386,25 @@ fn l3_addr(k: usize) -> Option<u64> {
 
 /// Process `k`'s page map, once `build_tables(k)` has made it.
 fn pm_of(k: usize) -> Option<&'static mut mmu::PageMap> {
-    if k >= MAX_PROCS {
+    if k >= MAX_IDS {
         return None;
     }
-    unsafe { (*core::ptr::addr_of_mut!(PMS[k % MAX_PROCS])).as_mut() }
+    unsafe { (*core::ptr::addr_of_mut!(PMS[k % MAX_IDS])).as_mut() }
+}
+
+/// Take id `k`'s page map out (a builder's, moving to its layer's id; a
+/// dropped layer's).
+fn pm_take(k: usize) -> Option<mmu::PageMap> {
+    if k >= MAX_IDS {
+        return None;
+    }
+    unsafe { (*core::ptr::addr_of_mut!(PMS[k % MAX_IDS])).take() }
+}
+
+fn pm_put(k: usize, pm: Option<mmu::PageMap>) {
+    if k < MAX_IDS {
+        unsafe { *core::ptr::addr_of_mut!(PMS[k % MAX_IDS]) = pm };
+    }
 }
 
 /// The process whose address space this core has installed (`usize::MAX`:
@@ -1237,8 +1256,15 @@ fn disk_cap(k: usize) -> u64 {
 /// Process `k`'s tenant: `tenant=T` on its command line, else its own number
 /// (which no other process names: `check_tenants`).
 fn tenant_of(k: usize) -> u8 {
-    cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8)
+    match DYN_TENANT.get(k).map(|a| a.load(Ordering::Acquire)) {
+        Some(t) if t <= u8::MAX as u16 => t as u8,
+        _ => cmd_word(k, "tenant=").and_then(|v| v.parse().ok()).unwrap_or(k as u8),
+    }
 }
+
+/// The tenant a registry layer, or a builder or runner slot for its
+/// current run, acts for (`u16::MAX`: the command line's).
+static DYN_TENANT: [AtomicU16; MAX_IDS] = [const { AtomicU16::new(u16::MAX) }; MAX_IDS];
 
 /// How many of the processes staged on the machine belong to tenant `t`.
 fn tenant_size(t: u8) -> u64 {
@@ -1761,7 +1787,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3522,11 +3548,11 @@ impl Core {
 
 const NO_TEMPLATE: u8 = u8::MAX;
 /// A clone slot's template (`clone_of=`), or `NO_TEMPLATE`. Set at boot.
-static CLONE_OF: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
+static CLONE_OF: [AtomicU8; MAX_IDS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_IDS];
 /// A template's pool, in units (`pool=`; 0: not a template). Set at boot.
-static POOL_UNITS: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+static POOL_UNITS: [AtomicU64; MAX_IDS] = [const { AtomicU64::new(0) }; MAX_IDS];
 /// A template has frozen: its clones may run.
-static FROZEN: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+static FROZEN: [AtomicBool; MAX_IDS] = [const { AtomicBool::new(false) }; MAX_IDS];
 /// The runs a clone slot has left (`runs=N`; `u64::MAX`: no limit).
 static RUNS_LEFT: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(u64::MAX) }; MAX_PROCS];
 /// Where an on-demand clone slot is (`clone_take`): parked, asked for a
@@ -3560,11 +3586,50 @@ fn pool_of(k: usize) -> Option<rt::Guard<'static, frames::Pool>> {
 /// The most frames clone slot `k` may hold at once: its template's
 /// `pool=` if that template is a layer, else no more than the pool has.
 fn quota(k: usize) -> u64 {
-    match template_of(k) {
-        // pool= is in MiB: 256 frames each.
-        Some(t) if is_clone_slot(t) => cmd_word(t, "pool=").and_then(|v| v.parse::<u64>().ok()).map_or(u64::MAX, |m| m.saturating_mul(256)),
+    // A builder: its layer's `layer=`.
+    if let Some(s) = building(k) {
+        return registry::entry_of(s).map_or(u64::MAX, |e| e.layer_mib.saturating_mul(256));
+    }
+    match template_of(k).and_then(|t| QUOTA.get(t)).map(|a| a.load(Ordering::Relaxed)) {
+        Some(q) if q > 0 => q,
         _ => u64::MAX,
     }
+}
+
+/// Each layer's `pool=`, in frames (0: none): the most each of its clones
+/// may hold. `pool=` is in MiB, 256 frames each.
+static QUOTA: [AtomicU64; MAX_IDS] = [const { AtomicU64::new(0) }; MAX_IDS];
+
+/// A slot's part in a registry (`registry.rs`): none, a builder of
+/// tenants' layers (`builder=RUNTIME`), or a runner of their requests
+/// (`runner=RUNTIME`).
+const ROLE_NONE: u8 = 0;
+const ROLE_BUILDER: u8 = 1;
+const ROLE_RUNNER: u8 = 2;
+static ROLE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(ROLE_NONE) }; MAX_PROCS];
+/// The layer id a builder is building (`NO_TEMPLATE`: none).
+static BUILDING: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
+/// The runtime a builder or runner serves (its `builder=`/`runner=`).
+static ROLE_BASE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
+/// The layer, and the layer's generation (`registry::GEN`), a runner's
+/// page map was made from: another, and the next run makes a new map.
+static PM_FROM: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
+static PM_GEN: [core::sync::atomic::AtomicU32; MAX_PROCS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PROCS];
+
+fn role(k: usize) -> u8 {
+    ROLE.get(k).map_or(ROLE_NONE, |a| a.load(Ordering::Relaxed))
+}
+
+/// The layer id builder `k` is building.
+fn building(k: usize) -> Option<usize> {
+    let s = BUILDING.get(k)?.load(Ordering::Acquire);
+    (s != NO_TEMPLATE).then_some(s as usize)
+}
+
+/// Whose frames slot `k`'s run holds in its pool: a builder's are its
+/// layer's id (they stay with the layer once it freezes), any other's its own.
+fn owner_id(k: usize) -> u16 {
+    building(k).unwrap_or(k) as u16
 }
 /// One page per core for `cow_fill`'s copy (the core has no map of RAM:
 /// it reaches a frame only through a window).
@@ -3615,7 +3680,7 @@ pub fn reuse_of(t: usize) -> u32 {
 }
 
 /// `reuse=` of each template (0: not given).
-static REUSE: [core::sync::atomic::AtomicU32; MAX_PROCS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PROCS];
+static REUSE: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
 
 /// The process whose units clone slot `k`'s window is (its template's,
 /// or for a layer's clone the base the layers start from); `k` itself for
@@ -3655,11 +3720,11 @@ fn is_frozen(k: usize) -> bool {
 /// (a clone slot that is a template too) runs once, as soon as its
 /// template has frozen, to set itself up.
 fn on_demand(k: usize) -> bool {
-    template_of(k).is_some_and(cap_only) && !is_template(k)
+    role(k) == ROLE_RUNNER || (template_of(k).is_some_and(cap_only) && !is_template(k) && role(k) == ROLE_NONE)
 }
 
 /// `shared=1` on template `k`: other tenants' layers may start from it.
-static SHARED: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+static SHARED: [AtomicBool; MAX_IDS] = [const { AtomicBool::new(false) }; MAX_IDS];
 
 fn is_shared(k: usize) -> bool {
     SHARED.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
@@ -3671,7 +3736,9 @@ fn is_shared(k: usize) -> bool {
 /// lifecycle work nor wakes for it.
 fn clone_idle(k: usize) -> bool {
     let Some(t) = template_of(k) else { return false };
-    !is_frozen(t) || (on_demand(k) && SLOT_STATE.get(k).is_none_or(|s| s.load(Ordering::Acquire) != SLOT_WANTED))
+    let wanted = SLOT_STATE.get(k).is_some_and(|s| s.load(Ordering::Acquire) == SLOT_WANTED);
+    // A builder runs only when given a layer to build (`build_next`).
+    !is_frozen(t) || ((on_demand(k) || role(k) == ROLE_BUILDER) && !wanted)
 }
 
 /// A connection came for template `t`'s listener: start a run of one of
@@ -3690,14 +3757,35 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
         return None;
     }
     let n = FIXED.get().map_or(0, |f| f.home.len()).min(MAX_PROCS);
-    let claim = |k: usize| {
-        template_of(k) == Some(t)
-            && on_demand(k)
-            && SLOT_STATE.get(k).is_some_and(|s| s.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+    let park = |k: usize| SLOT_STATE.get(k).is_some_and(|s| s.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    let k = if t >= MAX_PROCS {
+        // A registry tenant's layer: any parked runner of its runtime, one
+        // whose map is already of this layer first (no new map to make),
+        // on core `prefer` first. Bound to the layer for this run.
+        let base = base_of(t);
+        let runner = |k: usize| role(k) == ROLE_RUNNER && ROLE_BASE.get(k).is_some_and(|b| b.load(Ordering::Relaxed) as usize == base);
+        let warm = |k: usize| PM_FROM.get(k).is_some_and(|a| a.load(Ordering::Relaxed) as usize == t) && PM_GEN.get(k).zip(registry::GEN.get(t)).is_some_and(|(a, b)| a.load(Ordering::Relaxed) == b.load(Ordering::Acquire));
+        let k = (0..n)
+            .find(|&k| runner(k) && warm(k) && proc_home(k) == prefer && park(k))
+            .or_else(|| (0..n).find(|&k| runner(k) && warm(k) && park(k)))
+            .or_else(|| (0..n).find(|&k| runner(k) && proc_home(k) == prefer && park(k)))
+            .or_else(|| (0..n).find(|&k| runner(k) && park(k)))?;
+        if let Some(a) = CLONE_OF.get(k) {
+            a.store(t as u8, Ordering::Release); // t < MAX_IDS <= 255
+        }
+        if let Some(a) = DYN_TENANT.get(k) {
+            a.store(tenant_of(t) as u16, Ordering::Release);
+        }
+        if let Some(r) = registry::REFS.get(t) {
+            r.fetch_add(1, Ordering::AcqRel);
+        }
+        k
+    } else {
+        let claim = |k: usize| template_of(k) == Some(t) && on_demand(k) && park(k);
+        // A slot on core `prefer` first (the caller's: the gateway on core N
+        // gets a clone on core N), then any.
+        (0..n).find(|&k| proc_home(k) == prefer && claim(k)).or_else(|| (0..n).find(|&k| claim(k)))?
     };
-    // A slot on core `prefer` first (the caller's: the gateway on core N
-    // gets a clone on core N), then any.
-    let k = (0..n).find(|&k| proc_home(k) == prefer && claim(k)).or_else(|| (0..n).find(|&k| claim(k)))?;
     if let Some(a) = TAKEN_AT.get(k) {
         a.store(arch::now_us(), Ordering::Relaxed);
     }
@@ -3773,6 +3861,12 @@ fn clone_setup(nproc: usize) {
         if let Some(a) = POOL_UNITS.get(k) {
             a.store(n, Ordering::Relaxed);
         }
+        // On a layer, pool= is also the most each of its clones may hold.
+        if cmd_word(k, "clone_of=").is_some() {
+            if let Some(a) = QUOTA.get(k) {
+                a.store(mib.saturating_mul(256), Ordering::Relaxed);
+            }
+        }
     }
     for k in 0..nproc.min(MAX_PROCS) {
         let Some(name) = cmd_word(k, "clone_of=") else {
@@ -3824,7 +3918,47 @@ fn clone_setup(nproc: usize) {
             a.store(t as u8, Ordering::Relaxed); // t < MAX_PROCS <= 256
         }
     }
-    for k in (0..nproc.min(MAX_PROCS)).filter(|&k| is_template(k)) {
+    // A registry's builders and runners (`registry.rs`): clone slots of a
+    // shared runtime with a tenants file, bound to a tenant's layer per run.
+    for k in 0..nproc.min(MAX_PROCS) {
+        let (r, name) = match (cmd_word(k, "builder="), cmd_word(k, "runner=")) {
+            (None, None) => continue,
+            (Some(n), None) => (ROLE_BUILDER, n),
+            (None, Some(n)) => (ROLE_RUNNER, n),
+            _ => fatal(&format!("process {k}: builder= or runner=, not both")),
+        };
+        let Some(t) = (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) else {
+            fatal(&format!("process {k}: {}={name}: no process is template={name}", if r == ROLE_BUILDER { "builder" } else { "runner" }))
+        };
+        if cmd_word(t, "tenants=").is_none() || !is_shared(t) || is_clone_slot(t) {
+            fatal(&format!("process {k}: template {name} is not a shared runtime with a tenants file (shared=1 tenants=PATH)"));
+        }
+        if cmd_word(k, "clone_of=").is_some() || cmd_word(k, "template=").is_some() || !cmd_words(k, "listen=").is_empty() || cmd_word(k, "mem=").is_some() || cmd_word(k, "runs=").is_some() {
+            fatal(&format!("process {k}: a builder or runner takes its layer, listener and memory from the registry (no clone_of=, template=, listen=, mem= or runs=)"));
+        }
+        if !cap_only(k) || !cap_only(t) {
+            fatal(&format!("process {k}: a builder or runner, and its runtime, are capability tasks (abi=cap)"));
+        }
+        if tenant_of(k) != tenant_of(t) {
+            fatal(&format!("process {k}: a builder or runner is its runtime's tenant until it is given a layer (tenant={})", tenant_of(t)));
+        }
+        if let Some(a) = ROLE.get(k) {
+            a.store(r, Ordering::Relaxed);
+        }
+        if let Some(a) = ROLE_BASE.get(k) {
+            a.store(t as u8, Ordering::Relaxed);
+        }
+        if let Some(a) = CLONE_OF.get(k) {
+            a.store(t as u8, Ordering::Relaxed);
+        }
+        // A builder freezes (`task_freeze`) as each layer does.
+        if r == ROLE_BUILDER {
+            if let Some(a) = POOL_UNITS.get(k) {
+                a.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+    for k in (0..nproc.min(MAX_PROCS)).filter(|&k| is_template(k) && role(k) == ROLE_NONE) {
         let clones = (0..nproc).filter(|&j| template_of(j) == Some(k)).fold(0usize, |n, _| n.saturating_add(1));
         let pool = POOL_UNITS.get(k).map_or(0, |a| a.load(Ordering::Relaxed)).saturating_mul(unit);
         let pages = if is_clone_slot(k) {
@@ -3834,6 +3968,111 @@ fn clone_setup(nproc: usize) {
             format!("their own pages, and their layers', from a {pool} MiB pool they share")
         };
         println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
+    }
+}
+
+/// Read the tenants file of the shared runtime that has one (`tenants=PATH`,
+/// `registry.rs`), at boot. One registry a machine.
+fn registry_setup(nproc: usize) {
+    let mut base = None;
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(path) = cmd_word(k, "tenants=") else { continue };
+        if !is_shared(k) || is_clone_slot(k) || !cap_only(k) {
+            fatal(&format!("process {k}: tenants={path}: only on a shared capability runtime (abi=cap template= shared=1)"));
+        }
+        if base.is_some() {
+            fatal(&format!("process {k}: tenants={path}: one registry a machine"));
+        }
+        base = Some((k, path));
+    }
+    let Some((base, path)) = base else { return };
+    let fs = vfs::Vfs::new(0, tenant_of(base));
+    let path = vfs::normalize(&path);
+    let text = match fs.stat(&path) {
+        Some(st) if !st.dir && st.size <= 1 << 20 => fs.read(&path, 0, st.size as usize).and_then(|b| String::from_utf8(b).ok()),
+        _ => None,
+    };
+    let Some(text) = text else { fatal(&format!("process {base}: tenants={path}: not a readable text file of at most 1 MiB")) };
+    let entries = match registry::parse(&text) {
+        Ok(e) => e,
+        Err(why) => fatal(&format!("process {base}: tenants={path}: {why}")),
+    };
+    // A registry tenant has no process of its own: its number, and its
+    // name, are no staged process's.
+    for e in &entries {
+        if let Some(k) = (0..nproc).find(|&k| tenant_of(k) == e.tenant) {
+            fatal(&format!("process {base}: tenants={path}: {} is tenant {}, as process {k} is (a registry tenant has no process of its own)", e.name, e.tenant));
+        }
+        if let Some(k) = (0..nproc).find(|&k| cmd_words(k, "listen=").contains(&e.name)) {
+            fatal(&format!("process {base}: tenants={path}: process {k} listens on {}", e.name));
+        }
+    }
+    let idle_ms = match cmd_word(base, "idle_ms=").map(|v| v.parse::<u64>()) {
+        None => 30_000,
+        Some(Ok(n)) if n > 0 => n,
+        Some(_) => fatal(&format!("process {base}: idle_ms= is not a number of milliseconds")),
+    };
+    let role_n = |r: u8| (0..nproc).filter(|&k| role(k) == r && ROLE_BASE.get(k).is_some_and(|b| b.load(Ordering::Relaxed) as usize == base)).fold(0usize, |n, _| n.saturating_add(1));
+    let (builders, runners) = (role_n(ROLE_BUILDER), role_n(ROLE_RUNNER));
+    if builders == 0 || runners == 0 {
+        fatal(&format!("process {base}: tenants={path}: a registry needs a builder (builder=NAME) and a runner (runner=NAME)"));
+    }
+    println!(
+        "ok    registry: {} tenants in {path}, none loaded: each layer built on its first request (by {builders} builder slot(s)), its requests run by {runners} runner slot(s) shared by all, dropped after {idle_ms} ms idle; at most {} loaded at once",
+        entries.len(),
+        MAX_IDS - MAX_PROCS
+    );
+    let failed_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
+    registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at });
+}
+
+/// A connection came for registry tenant `name` (`links::connect`, under
+/// the link table's lock), which has no layer: give it an id, set the id up
+/// as a layer of the runtime, and ask a builder for it. The id, which the
+/// caller makes the listener's owner; `None` if no tenant is called `name`
+/// or no id is free.
+pub fn registry_load(name: &str) -> Option<usize> {
+    let r = registry::get()?;
+    let s = registry::claim(name)?;
+    let e = registry::entry_of(s)?;
+    let base = r.base;
+    CLONE_OF.get(s)?.store(base as u8, Ordering::Release);
+    POOL_UNITS.get(s)?.store(1, Ordering::Release);
+    CAP_ONLY.get(s)?.store(true, Ordering::Release);
+    REUSE.get(s)?.store(e.reuse, Ordering::Release);
+    QUOTA.get(s)?.store(e.pool_mib.saturating_mul(256), Ordering::Release);
+    DYN_TENANT.get(s)?.store(e.tenant as u16, Ordering::Release);
+    FROZEN.get(s)?.store(false, Ordering::Release);
+    build_next();
+    Some(s)
+}
+
+/// Start a parked builder on the next layer waiting for one, if both exist.
+/// Lock-free (called under the link table's lock, and by a builder's core).
+fn build_next() {
+    let Some(r) = registry::get() else { return };
+    let n = FIXED.get().map_or(0, |f| f.home.len()).min(MAX_PROCS);
+    for k in (0..n).filter(|&k| role(k) == ROLE_BUILDER && ROLE_BASE.get(k).is_some_and(|b| b.load(Ordering::Relaxed) as usize == r.base)) {
+        let Some(st) = SLOT_STATE.get(k) else { continue };
+        if st.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            continue;
+        }
+        let s = (MAX_PROCS..MAX_IDS).find(|&s| registry::STATE.get(s).is_some_and(|a| a.compare_exchange(registry::QUEUED, registry::BUILDING, Ordering::AcqRel, Ordering::Relaxed).is_ok()));
+        let Some(s) = s else {
+            st.store(SLOT_PARKED, Ordering::Release);
+            return;
+        };
+        if let Some(a) = BUILDING.get(k) {
+            a.store(s as u8, Ordering::Release);
+        }
+        if let Some(a) = DYN_TENANT.get(k) {
+            a.store(tenant_of(s) as u16, Ordering::Release);
+        }
+        let bit = 1u64 << (proc_home(k) % arch::MAX_CORES);
+        CHORES.fetch_or(bit, Ordering::SeqCst);
+        if proc_home(k) != arch::core_id() {
+            send_wake(bit);
+        }
     }
 }
 
@@ -3907,7 +4146,7 @@ fn clone_cow(k: usize, i: u64, fault: bool) -> bool {
     }
     let Some(mut pool) = pool_of(k) else { return false };
     let mut fill = clones::Fill::new(pm.n_pages());
-    if !clones::cow(pm, &mut pool, k as u16, i, &mut fill) {
+    if !clones::cow(pm, &mut pool, owner_id(k), i, &mut fill) {
         return false;
     }
     let used = pool.frames().saturating_sub(pool.free_frames());
@@ -3972,7 +4211,7 @@ fn clone_discard(k: usize) {
     }
     {
         let Some(mut pool) = pool_of(k) else { return };
-        clones::discard(pm, &mut pool, k as u16, tpl);
+        clones::discard(pm, &mut pool, owner_id(k), tpl);
     }
     if let Some(a) = HELD.get(k) {
         a.store(0, Ordering::Relaxed);
@@ -4033,6 +4272,9 @@ impl Core {
         // Its record leaves its core (`PROCS` is per core): the clones, on
         // any core, are made from it under the lock.
         let rec = proc_mut(k).map(|mut g| core::mem::replace(&mut *g, linux::Proc::stopped(k as u8)));
+        if let Some(s) = building(k) {
+            return self.built(k, s, rec);
+        }
         if let Some(f) = self.frozen_proc.get_mut(k) {
             *f = rec;
         }
@@ -4050,6 +4292,139 @@ impl Core {
             if template_of(j) == Some(k) && is_mine(j) {
                 self.reload(j);
             }
+        }
+    }
+
+    /// Builder `k` froze layer `s` (its record `rec`): the layer's registers,
+    /// record and page map move to `s` (its frames are `s`'s already,
+    /// `owner_id`), runners may run it, and the builder waits for the next.
+    fn built(&mut self, k: usize, s: usize, rec: Option<linux::Proc>) {
+        let tag = self.tag(k);
+        let snap = self.frozen.get_mut(k).and_then(|f| f.take());
+        if let Some(f) = self.frozen.get_mut(s) {
+            *f = snap;
+        }
+        // The record and page map were made in the builder's arena, which
+        // its next builds use: the layer's copies live in the core's own
+        // (`rt::as_core`), as long as the layer does. The record is the
+        // part a clone's is made from (`for_clone`): its memory map, its
+        // arguments and environment, its descriptors, listeners kept.
+        let held = self.held();
+        let rec = rec.map(|r| rt::as_core(|| r.for_clone(held, 0, false, None, None, k as u8, tenant_of(s), 0, Some)));
+        if let Some(f) = self.frozen_proc.get_mut(s) {
+            *f = rec;
+        }
+        let pm = pm_take(k).map(|pm| rt::as_core(|| mmu::PageMap { pbs: pm.pbs.clone(), perm: pm.perm.clone(), own: pm.own.clone(), low: pm.low.clone() }));
+        let own = pm.as_ref().map_or(0, |pm| (0..pm.n_pages()).filter(|&i| pm.own_at(i) != mmu::NO_FRAME).fold(0u64, |n, _| n.saturating_add(1)));
+        pm_put(s, pm);
+        if let Some(a) = FROZEN.get(s) {
+            a.store(true, Ordering::Release);
+        }
+        if let Some(a) = registry::LAST_US.get(s) {
+            a.store(arch::now_us(), Ordering::Relaxed);
+        }
+        registry::set_state(s, registry::READY);
+        let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+        let ms = self.procs.get(k).map_or(0, |p| arch::now_us().saturating_sub(p.life.run_start()) / 1000);
+        println!("ok    registry: {name} (tenant {}) loaded: its layer built by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
+        self.builder_free(k);
+    }
+
+    /// Builder `k` is done with its layer (built, or failed): back to
+    /// parked, then on to the next waiting, if any.
+    fn builder_free(&mut self, k: usize) {
+        if let Some(a) = HELD.get(k) {
+            a.store(0, Ordering::Relaxed);
+        }
+        if let Some(a) = BUILDING.get(k) {
+            a.store(NO_TEMPLATE, Ordering::Release);
+        }
+        if let Some(a) = DYN_TENANT.get(k) {
+            a.store(u16::MAX, Ordering::Release);
+        }
+        let tag = self.tag(k);
+        let Some(p) = self.procs.get_mut(k) else { return };
+        // Verified: only with no thread of it left.
+        if !LOCAL.mine().is_some_and(|s| p.life.load(&s.threads, k as u8)) {
+            println!("FAIL  core: {tag} (a builder) ended with threads left; not started again");
+            return;
+        }
+        if let Some(st) = SLOT_STATE.get(k) {
+            st.store(SLOT_PARKED, Ordering::Release);
+        }
+        build_next();
+    }
+
+    /// Layer id `s` is dropped (idle, or its build failed; its listener
+    /// already retired, so no run of it starts): its frames back to the
+    /// runtime's pool (verified `clones::discard`, as its owner), its state
+    /// gone, the id free. The frames it gave back.
+    fn layer_drop(&mut self, s: usize) -> u64 {
+        let mut freed = 0u64;
+        if let Some(mut pm) = pm_take(s) {
+            let base = base_of(s);
+            freed = (0..pm.n_pages()).filter(|&i| pm.own_at(i) != mmu::NO_FRAME).fold(0u64, |n, _| n.saturating_add(1));
+            if let (Some(bpm), Some(mut pool)) = (pm_of(base), POOLS.get(base).and_then(|p| p.lock())) {
+                clones::discard(&mut pm, &mut pool, s as u16, bpm);
+            }
+        }
+        if let Some(f) = self.frozen.get_mut(s) {
+            *f = None;
+        }
+        if let Some(f) = self.frozen_proc.get_mut(s) {
+            *f = None;
+        }
+        for (a, v) in [(&POOL_UNITS, 0u64), (&QUOTA, 0)] {
+            if let Some(a) = a.get(s) {
+                a.store(v, Ordering::Release);
+            }
+        }
+        if let Some(a) = FROZEN.get(s) {
+            a.store(false, Ordering::Release);
+        }
+        if let Some(a) = CAP_ONLY.get(s) {
+            a.store(false, Ordering::Release);
+        }
+        if let Some(a) = DYN_TENANT.get(s) {
+            a.store(u16::MAX, Ordering::Release);
+        }
+        if let Some(a) = CLONE_OF.get(s) {
+            a.store(NO_TEMPLATE, Ordering::Release);
+        }
+        registry::release(s);
+        freed
+    }
+
+    /// Drop each registry layer no run has used for its runtime's
+    /// `idle_ms=` (core 0, every 100 ms: `registry::sweep_due`).
+    fn registry_sweep(&mut self) {
+        let Some(r) = registry::get() else { return };
+        let now = arch::now_us();
+        let last_of = |s: usize| registry::LAST_US.get(s).map_or(now, |a| a.load(Ordering::Relaxed));
+        let unused = |s: usize| registry::state(s) == registry::READY && registry::REFS.get(s).is_some_and(|a| a.load(Ordering::Acquire) == 0);
+        // Every id taken when a tenant needed one: the layer unused for
+        // longest goes now, idle long enough or not.
+        // (Unless one is free by now: a claim that failed just before the
+        // last drop asked too.)
+        let full = !(MAX_PROCS..MAX_IDS).any(|s| registry::state(s) == registry::FREE);
+        let lru = if registry::PRESSURE.swap(false, Ordering::Relaxed) && full { (MAX_PROCS..MAX_IDS).filter(|&s| unused(s)).min_by_key(|&s| last_of(s)) } else { None };
+        for s in MAX_PROCS..MAX_IDS {
+            if !unused(s) {
+                continue;
+            }
+            let last = last_of(s);
+            if now.saturating_sub(last) < r.idle_us && lru != Some(s) {
+                continue;
+            }
+            // No run starts once its listener is gone (`retire` checks under
+            // the lock that runs are counted under).
+            if !links::retire(s as u8, false) {
+                continue;
+            }
+            let name = registry::entry_of(s).map_or(String::new(), |e| e.name.clone());
+            let pages = self.layer_drop(s);
+            let why = if now.saturating_sub(last) < r.idle_us { String::from("dropped to make room for another (every id taken)") } else { format!("idle for {} ms", now.saturating_sub(last) / 1000) };
+            println!("ok    registry: {name} {why}: its layer dropped, {pages} pages back to the runtime's pool; its next request loads it again");
         }
     }
 
@@ -4089,6 +4464,30 @@ impl Core {
         clone_discard(k);
         if let Some(o) = POOL_OUT.get(k) {
             o.store(false, Ordering::Relaxed);
+        }
+        // A builder whose layer ended before it froze: the tenant is not
+        // loaded (its listener goes; the next request tries again), and
+        // the builder goes on to the next.
+        if let Some(s) = building(k) {
+            let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+            println!("core: registry tenant {name}: its layer ended before it froze; not loaded, and refused for {} s", registry::RETRY_US / 1_000_000);
+            registry::failed(s);
+            links::retire(s as u8, true);
+            self.layer_drop(s);
+            clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
+            return self.builder_free(k);
+        }
+        // A runner's run of a registry layer is over: the layer may be
+        // dropped once idle (`registry_sweep`).
+        if role(k) == ROLE_RUNNER {
+            if let Some(t) = template_of(k) {
+                if let Some(a) = registry::LAST_US.get(t) {
+                    a.store(arch::now_us(), Ordering::Relaxed);
+                }
+                if let Some(r) = registry::REFS.get(t) {
+                    let _ = r.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                }
+            }
         }
         clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
         // Parked until the next connection asks for it (`clone_take`).
@@ -4137,6 +4536,11 @@ impl Core {
         if !is_frozen(t) || clone_idle(k) || !rt::reserve_clear(k) {
             return;
         }
+        // A builder given no layer yet (`build_next` sets it after the
+        // slot is claimed): the next pass.
+        if role(k) == ROLE_BUILDER && building(k).is_none() {
+            return;
+        }
         let Some(snap) = self.frozen.get(t).and_then(|f| f.as_ref()).map(|c| c.copy()) else { return };
         let t0 = arch::now_us();
         if on_demand(k) {
@@ -4145,20 +4549,34 @@ impl Core {
         }
         rt::arena_reset_if_idle(k);
         let mut why = "";
+        // A runner whose map is another layer's (or an older tenant's at
+        // this id): it holds no frame between runs (`clone_discard`), so the
+        // map goes, and a new one is made from this run's layer.
+        if role(k) == ROLE_RUNNER {
+            let gen = registry::GEN.get(t).map_or(0, |a| a.load(Ordering::Acquire));
+            let same = PM_FROM.get(k).is_some_and(|a| a.load(Ordering::Relaxed) as usize == t) && PM_GEN.get(k).is_some_and(|a| a.load(Ordering::Relaxed) == gen);
+            if !same {
+                drop(pm_take(k));
+                if let (Some(a), Some(b)) = (PM_FROM.get(k), PM_GEN.get(k)) {
+                    a.store(t as u8, Ordering::Relaxed);
+                    b.store(gen, Ordering::Relaxed);
+                }
+            }
+        }
         if !activate(k) {
             why = "no address space";
         } else if pm_of(k).is_none() {
             // Its first run: a map of its own, every page the template's.
             let pm = match (pm_of(t), pool_of(k)) {
                 // A layer's clone: below its own pages, the layer's.
-                (Some(tpl), Some(pool)) if tpl.is_clone_map() => Some(clones::spawn_layer(tpl, &pool, k as u16)),
-                (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, k as u16)),
+                (Some(tpl), Some(pool)) if tpl.is_clone_map() => Some(clones::spawn_layer(tpl, &pool, owner_id(k))),
+                (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, owner_id(k))),
                 _ => None,
             };
             match pm {
                 Some(pm) => {
                     let n = pm.n_pages();
-                    unsafe { *core::ptr::addr_of_mut!(PMS[k % MAX_PROCS]) = Some(pm) };
+                    pm_put(k, Some(pm));
                     install(k, 0, n);
                 }
                 None => why = "no page map or pool",
@@ -4172,7 +4590,17 @@ impl Core {
                 // A layer sets itself up for its tenant: from its own
                 // command line (`args_get` again after its template's
                 // freeze returns), taking its own listeners.
-                if is_template(k) {
+                if let Some(e) = building(k).and_then(|s| registry::entry_of(s).map(|e| (s, e))) {
+                    // A builder: the registry's line for the tenant, the
+                    // listener its connections made for it.
+                    let (s, e) = e;
+                    p.become_layer(e.args.clone(), links::listeners_of(s as u8));
+                    for path in &e.env {
+                        if let Err(why) = p.load_env(path) {
+                            println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
+                        }
+                    }
+                } else if is_template(k) {
                     p.become_layer(args, links::listeners_of(k as u8));
                     // And its own environment files on top of its
                     // template's (`environ_get` again), read in its own
@@ -4849,7 +5277,7 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
 /// ABI (`svc #2`, `guest/cap.rs`, `CAPABI.md`): WASI preview 1's calls on
 /// the descriptors it holds. Any other system call stops it before the call
 /// is read (the verified gate, `src/capgate.rs`). Set once at boot.
-static CAP_ONLY: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+static CAP_ONLY: [AtomicBool; MAX_IDS] = [const { AtomicBool::new(false) }; MAX_IDS];
 
 /// Is process `k` limited to the capability ABI (`abi=cap`)?
 pub fn cap_only(k: usize) -> bool {
@@ -4902,10 +5330,28 @@ fn links_setup(nproc: usize) {
     }
     // The copies of one gateway: one tenant, one shared port.
     let group = |k: usize| (tenant_of(k), cmd_word(k, "lambda=").and_then(|p| p.parse::<u16>().ok()));
+    // `link=@RUNTIME`: the gateway may connect to every tenant of that
+    // runtime's registry (`registry.rs`), each by its name.
+    let mut registry_relays: Vec<u8> = Vec::new();
     for k in 0..nproc.min(MAX_PROCS) {
         for name in cmd_words(k, "link=") {
             if cap_only(k) {
                 fatal(&format!("process {k}: link={name}: a capability task accepts connections, it does not open them"));
+            }
+            if let Some(rt) = name.strip_prefix('@') {
+                let ok = (0..nproc).any(|j| cmd_word(j, "template=").as_deref() == Some(rt) && cmd_word(j, "tenants=").is_some());
+                if !ok {
+                    fatal(&format!("process {k}: link={name}: no runtime template={rt} with a tenants file (tenants=)"));
+                }
+                if let Some(&j) = registry_relays.first() {
+                    let (gj, gk) = (group(j as usize), group(k));
+                    if gj.1.is_none() || gj != gk {
+                        fatal(&format!("process {k}: link={name}: process {j} links to it too, and they are not copies of one task sharing a port (lambda=PORT, the same tenant)"));
+                    }
+                }
+                registry_relays.push(k as u8);
+                println!("ok    link: process {k} may open connections to the tenants of registry {rt}, each loaded on its first");
+                continue;
             }
             match ls.iter_mut().find(|l| l.name == name) {
                 Some(l) => {
@@ -4941,8 +5387,18 @@ fn links_setup(nproc: usize) {
             copies.push(c);
         }
     }
+    // Each registry runner has one copy, named for the layer it runs.
+    for k in 0..nproc.min(MAX_PROCS) {
+        if cmd_word(k, "runner=").is_some() {
+            let mut c = links::Listener::new(String::new(), k as u8);
+            c.relays = registry_relays.clone();
+            c.left = Some(0);
+            c.runner = true;
+            copies.push(c);
+        }
+    }
     ls.extend(copies);
-    links::setup(ls);
+    links::setup(ls, registry_relays);
 }
 
 /// `clock_us=<N>` on a process's command line: it reads the time only to
@@ -5079,6 +5535,7 @@ extern "C" fn guest_main() -> ! {
     abi_setup(nproc);
     links_setup(nproc);
     clone_setup(nproc);
+    registry_setup(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
@@ -5199,7 +5656,10 @@ extern "C" fn guest_main() -> ! {
     drop(ranges);
     // Split the heap: the core keeps what it has used and CORE_HEAP more,
     // then the reserve, then one share per container (`rt::partition`).
-    if !rt::partition(CORE_HEAP, nproc, arch::core_id) {
+    // A registry's layers keep their page maps and records in the core's
+    // share (`Core::built`): about 170 KiB each for a 64 MiB window.
+    let layers = if registry::get().is_some() { (MAX_IDS - MAX_PROCS).saturating_mul(LAYER_HEAP) } else { 0 };
+    if !rt::partition(CORE_HEAP.saturating_add(layers), nproc, arch::core_id) {
         fatal("the heap is too small to give each container its share");
     }
     for k in 0..nproc {
@@ -5444,6 +5904,12 @@ extern "C" fn guest_main() -> ! {
     if ncores > 1 && core.net.is_some() {
         let with = if first_own.is_some() { ", with the first app that runs its own TCP" } else { "" };
         println!("ok    home: the network card on core {}{with}", core.net_home);
+    }
+    // The registry's layers have frozen state too (`registry.rs`), at ids
+    // past the processes'.
+    while core.frozen.len() < MAX_IDS {
+        core.frozen.push(None);
+        core.frozen_proc.push(None);
     }
     // Each core's own scheduler: its verified thread table pins exactly the
     // processes whose home it is, before any of their threads exists, so
@@ -5796,6 +6262,13 @@ fn run(c: usize) -> ! {
             if c == 0 && arch::now_us() >= stats_at {
                 stats_at = arch::now_us().saturating_add(LOCKSTATS_US);
                 lockstats_print(NCORES.load(Ordering::Relaxed));
+            }
+        }
+        // The registry's idle sweep: on core 0, under `BKL`.
+        if c == 0 && registry::sweep_due(arch::now_us()) {
+            drop(held.take());
+            if let Some(mut g) = shared() {
+                g.registry_sweep();
             }
         }
         if CHORES.load(Ordering::Acquire) & (1u64 << (c % arch::MAX_CORES)) != 0 {

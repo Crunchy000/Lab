@@ -134,7 +134,9 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
             }
         };
         let name: String = inb[h.tenant..h.tenant + h.tenant_len].iter().map(|b| b.to_ascii_lowercase() as char).collect();
-        if !tenants.iter().any(|t| *t == name) {
+        // `*` among the tenants: any name, as the core decides (a registry's
+        // tenants, `link=@RUNTIME`): one it does not know is refused there.
+        if !tenants.iter().any(|t| *t == name || t == "*") {
             let _ = tcp.write_all(&reply(404, "no such tenant")).await;
             return Ok(());
         }
@@ -153,6 +155,11 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
         };
         let mut hd = match got {
             Ok(x) => x,
+            // A name the core lets this gateway reach no tenant by (`*`).
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _ = tcp.write_all(&reply(404, "no such tenant")).await;
+                return Err(format!("{name}: {e}"));
+            }
             Err(e) => {
                 let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
                 return Err(format!("{name}: {e}"));

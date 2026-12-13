@@ -1,0 +1,228 @@
+//! The tenant registry: tenants loaded on their first request, and dropped
+//! once idle (`ROADMAP.md`, layered templates).
+//!
+//! A shared runtime (`template=NAME shared=1 tenants=PATH`) names a file of
+//! tenants, one a line:
+//!
+//! ```text
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... ARG...
+//! ```
+//!
+//! None of them has a process of its own. The first connection the gateway
+//! opens to NAME (`links::connect`, from a gateway with `link=@RUNTIME`)
+//! gives it a layer id (`MAX_PROCS..MAX_IDS`) and a listener, and asks a
+//! builder slot (`builder=RUNTIME`) to build its layer: a clone of the
+//! runtime, with ARG... as its arguments and the tenant's own `env=` files,
+//! that loads the tenant's code and freezes. The layer's page map,
+//! registers and record then move from the builder to the id (`Core::
+//! frozen_now`), and the builder is free for the next. Each request for
+//! NAME then runs in a runner slot (`runner=RUNTIME`): any parked one,
+//! bound for that run to the layer (`crate::clone_take`). A layer no run
+//! has used for `idle_ms=` (on the runtime's command line, 30 s by default)
+//! is dropped (`Core::registry_sweep`): its listener goes, its frames go back
+//! to the runtime's pool, and its id is free; the next request builds it
+//! again.
+//!
+//! So tenants on a machine are bounded by memory (a layer is the pages it
+//! wrote, a few MiB for a small app), not by process slots: those are the
+//! builders and runners, shared by every tenant, as many as requests run at
+//! once.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use crate::percore::BootOnce;
+
+/// Template ids: `0..MAX_PROCS` are process slots, the rest the layers of
+/// registry tenants (`MAX_IDS - MAX_PROCS` of them loaded at once).
+pub const MAX_IDS: usize = 64;
+
+/// One tenant of the registry file.
+pub struct Entry {
+    pub name: String,
+    pub tenant: u8,
+    /// `reuse=`: connections a run of its layer takes (1: a fresh clone each).
+    pub reuse: u32,
+    /// `pool=`: the most each of its runs may hold of the runtime's pool, MiB.
+    pub pool_mib: u64,
+    /// `layer=`: the most its layer may hold, MiB.
+    pub layer_mib: u64,
+    pub env: Vec<String>,
+    /// Its layer's arguments.
+    pub args: Vec<String>,
+}
+
+pub struct Registry {
+    /// The shared runtime (a process slot).
+    pub base: usize,
+    pub entries: Vec<Entry>,
+    pub idle_us: u64,
+    /// Per entry: when its last build failed (0: never). Its requests are
+    /// refused for `RETRY_US` after, not built again each time.
+    pub failed_at: Vec<AtomicU64>,
+}
+
+/// How long a tenant whose layer failed to build is refused.
+pub const RETRY_US: u64 = 10_000_000;
+
+static REG: BootOnce<Registry> = BootOnce::new();
+
+pub fn get() -> Option<&'static Registry> {
+    REG.get()
+}
+
+pub fn set(r: Registry) {
+    REG.set(r);
+}
+
+/// Parse a registry file. Names are 1 to 64 bytes of `a-z`, `0-9` and `-`
+/// (a Host's first label), each once.
+pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
+    let mut out: Vec<Entry> = Vec::new();
+    // A counter of our own, not enumerate (whose add is checked).
+    let mut at = 0usize;
+    for line in text.lines() {
+        at = at.saturating_add(1);
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(alloc::format!("line {at}: {name} is not a tenant name (1 to 64 of a-z, 0-9, -)"));
+        }
+        if out.iter().any(|e| e.name == name) {
+            return Err(alloc::format!("line {at}: {name} twice"));
+        }
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), args: Vec::new() };
+        let mut tenant = None;
+        for w in words {
+            let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
+            if let Some(v) = w.strip_prefix("tenant=") {
+                tenant = Some(v.parse::<u8>().map_err(|_| alloc::format!("line {at}: tenant={v} is not 0 to 255"))?);
+            } else if let Some(v) = w.strip_prefix("reuse=") {
+                e.reuse = u32::try_from(num(v)?).unwrap_or(u32::MAX);
+            } else if let Some(v) = w.strip_prefix("pool=") {
+                e.pool_mib = num(v)?.min(1 << 20);
+            } else if let Some(v) = w.strip_prefix("layer=") {
+                e.layer_mib = num(v)?.min(1 << 20);
+            } else if let Some(v) = w.strip_prefix("env=") {
+                e.env.push(String::from(v));
+            } else if w.contains('=') && e.args.is_empty() {
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer= and env=, then its arguments"));
+            } else {
+                e.args.push(String::from(w));
+            }
+        }
+        e.tenant = tenant.ok_or_else(|| alloc::format!("line {at}: {name} has no tenant="))?;
+        if e.args.is_empty() {
+            return Err(alloc::format!("line {at}: {name} has no arguments (its layer's command line)"));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+// Each layer id's state.
+pub const FREE: u8 = 0;
+/// Waiting for a builder.
+pub const QUEUED: u8 = 1;
+/// A builder runs it.
+pub const BUILDING: u8 = 2;
+/// Frozen: runners may run it.
+pub const READY: u8 = 3;
+
+const NONE: u32 = u32::MAX;
+
+pub static STATE: [AtomicU8; MAX_IDS] = [const { AtomicU8::new(FREE) }; MAX_IDS];
+/// The registry entry an id holds.
+static ENTRY: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(NONE) }; MAX_IDS];
+/// Runs of the id's layer under way (taken, not yet discarded).
+pub static REFS: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(0) }; MAX_IDS];
+/// When a run of it last ended, or it was built.
+pub static LAST_US: [AtomicU64; MAX_IDS] = [const { AtomicU64::new(0) }; MAX_IDS];
+/// Bumped each time the id is given to a tenant: a runner whose page map
+/// was made from an older one makes a new one (`Core::respawn`).
+pub static GEN: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(0) }; MAX_IDS];
+
+/// The entry id `s` holds.
+pub fn entry_of(s: usize) -> Option<&'static Entry> {
+    let i = ENTRY.get(s)?.load(Ordering::Acquire);
+    get()?.entries.get(i as usize)
+}
+
+/// Is `name` a tenant of the registry?
+pub fn known(name: &str) -> bool {
+    get().is_some_and(|r| r.entries.iter().any(|e| e.name == name))
+}
+
+/// Give a free id to entry `name` (QUEUED). Called under the link table's
+/// lock (`links::connect`), the only place ids are given out, so two
+/// connects cannot give one entry two ids. `None` if no tenant has that
+/// name, its last build failed less than `RETRY_US` ago, or every id is
+/// taken (the next sweep then drops the layer idle longest, `PRESSURE`).
+pub fn claim(name: &str) -> Option<usize> {
+    let r = get()?;
+    let i = r.entries.iter().position(|e| e.name == name)?;
+    let failed = r.failed_at.get(i).map_or(0, |a| a.load(Ordering::Relaxed));
+    if failed != 0 && crate::arch::now_us().saturating_sub(failed) < RETRY_US {
+        return None;
+    }
+    let s = (crate::MAX_PROCS..MAX_IDS).find(|&s| STATE.get(s).is_some_and(|a| a.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Relaxed).is_ok()));
+    let Some(s) = s else {
+        PRESSURE.store(true, Ordering::Relaxed);
+        return None;
+    };
+    ENTRY.get(s)?.store(u32::try_from(i).ok()?, Ordering::Release);
+    GEN.get(s)?.fetch_add(1, Ordering::AcqRel);
+    REFS.get(s)?.store(0, Ordering::Relaxed);
+    LAST_US.get(s)?.store(crate::arch::now_us(), Ordering::Relaxed);
+    Some(s)
+}
+
+/// Every id was taken when one was wanted: the next sweep drops the layer
+/// no run has used for longest, idle or not.
+pub static PRESSURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The build of id `s`'s layer failed.
+pub fn failed(s: usize) {
+    let (Some(r), Some(i)) = (get(), ENTRY.get(s).map(|a| a.load(Ordering::Acquire) as usize)) else { return };
+    if let Some(a) = r.failed_at.get(i) {
+        a.store(crate::arch::now_us().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Id `s` is free again (its layer dropped, or its build failed).
+pub fn release(s: usize) {
+    if let Some(a) = ENTRY.get(s) {
+        a.store(NONE, Ordering::Release);
+    }
+    if let Some(a) = STATE.get(s) {
+        a.store(FREE, Ordering::Release);
+    }
+}
+
+pub fn state(s: usize) -> u8 {
+    STATE.get(s).map_or(FREE, |a| a.load(Ordering::Acquire))
+}
+
+pub fn set_state(s: usize, st: u8) {
+    if let Some(a) = STATE.get(s) {
+        a.store(st, Ordering::Release);
+    }
+}
+
+/// When the idle sweep last ran.
+static SWEPT: AtomicU64 = AtomicU64::new(0);
+const SWEEP_US: u64 = 100_000;
+
+/// Time for the idle sweep (on core 0, every 100 ms).
+pub fn sweep_due(now: u64) -> bool {
+    if get().is_none() {
+        return false;
+    }
+    let last = SWEPT.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= SWEEP_US && SWEPT.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}

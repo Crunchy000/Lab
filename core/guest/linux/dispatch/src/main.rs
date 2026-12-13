@@ -63,6 +63,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
             panic!("no listener on fd 3 (listen=NAME): errno {}", libc::errno());
         }
         tenant = libc::arg1_now().unwrap_or_default();
+        // For guest/registry.sh: a tenant whose setup fails.
+        if tenant == "boom" {
+            panic!("tenant boom fails its setup, as asked");
+        }
         let greeting = libc::env_now("LAYER_GREETING").unwrap_or_default();
         libc::print(alloc::format!("dispatch: a layer of the shared runtime, for {tenant} (LAYER_GREETING={greeting})\n").as_bytes());
         if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {

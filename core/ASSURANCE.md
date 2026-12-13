@@ -388,6 +388,7 @@ The browser build has the same two guarantees, checked the same way.
 | **Clones of a frozen CPython.** A template imports and builds a table, then freezes itself (`kill(getpid(), SIGSTOP)`); two clone slots run 10 runs each from it, one on the template's core and one on another (`QEMU_SMP=2 CLONE_CORE2=1`). Every run sees the template's state as it froze (a counter it bumps is 1 every time, a file an earlier run wrote is not there), fresh memory reads as zeros, the table is intact, and each run's `os.urandom` token is its own; the machine powers off once every run is made. Under QEMU on one core a run took about 1 ms to start, 13 ms to run and 1 ms to discard, with about 430 pages copied on write | `guest/clone.sh` |
 | **A clone per request is about 100 times a fresh process.** The same CPython request (start, imports, a 2000-entry table, then the request) made the way the core restarts a process today (wipe, reload, interpreter start; `restarts=N backoff=off`) and as a run of a clone of a template that did the setup once: under QEMU on one core, 1.3 requests a second against 167 (128x; a clone run about 0.6 ms to spawn, 5 ms to run, 1 ms to discard). The ratio, not the numbers, is the point under QEMU's emulation | `guest/clone-bench.sh` |
 | **Layered templates: a tenant on a shared CPython.** A shared runtime (tenant 0, `template=py shared=1`) imports the modules handlers commonly use and freezes; tenant 1's layer resumes from it, imports a 100-line app (routing, signed tokens, dataclasses, 700 objects of tables) and freezes again with about 1,400 pages (5.5 MiB) of its own; two of tenant 1's clone slots then answer a request per run from the layer's state, none seeing an earlier run's write, on one core and on two. Another tenant's layer on a template that is not shared, a shared template that names `/secrets` or listens, and a clone with a listener of its own stop the boot. Over HTTP (`guest/dispatch.sh`): a capability runtime (`shared=1`, no listener) freezes, tenant 7's layer starts from it with its own arguments and its own listener and freezes again, and the gateway's requests for it are answered by fresh clones of the layer, as tenant 7 | `guest/layers.sh`, `guest/dispatch.sh` |
+| **The tenant registry.** Six process slots (two gateway copies, a shared `dispatch` runtime with a tenants file, a builder, two runners) serve 54 tenants: a tenant's first request is answered once its layer is built (with its own arguments and `env=` file); reuse=1 gives each request a fresh run of the layer, reuse=3 three to a run; tenants in turn on one connection, and six at once on two runners, are each answered by their own layer; an unknown name is 404; a tenant whose layer fails to build is 503 and is not built again for each request; with all 48 layer ids taken, a new tenant's layer replaces the one unused longest; after `idle_ms` every layer is dropped, its frames back to the pool, and the next request builds it again | `guest/registry.sh` |
 | Two processes have separate memory (the same variable at the same address holds different values), separate overlay filesystems, and separate ports | `guest/procs.sh` |
 | A restart gives the process a pristine filesystem and no leftover sockets | `guest/web.sh` |
 | The filesystem refuses over-size files and floods, and a path cannot climb above the root | `guest/linux.sh` |
@@ -615,6 +616,26 @@ request, verifies), and bugs in that glue. Some test must fail for each.
 which modules have tests so far and the rules the tests are written by.
 
 ## Trusted (not proven)
+
+* **The tenant registry** (`guest/registry.rs`, and its parts of
+  `guest/core.rs` and `guest/links.rs`): which layer id a tenant holds,
+  which runner a run is bound to, and when a layer is dropped. The pages
+  themselves stay under the proofs: a builder's frames are owned in the
+  pool by its layer's id from the start (`owner_id`), a runner's map is
+  made by `spawn_layer` from the layer it is bound to and given back by
+  `discard`, and a dropped layer's frames go back by `discard` as their
+  owner. What is trusted is the bookkeeping around them: a layer is
+  dropped only when its listener is retired under the link table's lock
+  with no run of it counted (`registry::REFS`, counted under that lock by
+  `clone_take`), so no runner can start from a map that is gone; a runner
+  makes a new map whenever its layer, or the generation of its layer id,
+  differs from the last run's; and a runner or builder acts with its
+  layer's tenant number (`DYN_TENANT`) for that run only. Two limits:
+  CPU caps (`tenant_cpu=`) are charged to the runtime's tenant, not to the
+  registry tenant a runner serves; and a runner slot keeps one ASID across
+  the tenants it serves, so its TLB entries are dropped whenever its map
+  changes (`install`) but the branch predictors' context is per runner,
+  not per tenant (`ROADMAP.md`).
 
 * **The device registers** (`src/hw.rs`, outside `verus!`): how each
   operation of `Transport` reaches the device over virtio-pci, and the
