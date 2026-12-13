@@ -27,11 +27,22 @@ pub struct sockaddr {
     pub sa_data: [u8; 14],
 }
 
+/// WASI's `fdstat` (its file type first).
+#[repr(C)]
+pub struct fdstat {
+    pub filetype: u8,
+    pub flags: u16,
+    pub rights_base: u64,
+    pub rights_inheriting: u64,
+}
+
 pub const POLLIN: i16 = 0x1;
 pub const POLLOUT: i16 = 0x2;
 pub const POLLHUP: i16 = 0x2000;
 pub const POLLNVAL: i16 = 0x4000;
-pub const F_GETFL: c_int = 3;
+/// wasi-libc's O_RDONLY (a WASI right, not 0).
+pub const O_RDONLY: c_int = 0x0400_0000;
+pub const ENOENT: c_int = 44;
 pub const F_SETFL: c_int = 4;
 pub const O_NONBLOCK: c_int = 4;
 pub const SOCK_NONBLOCK: c_int = 0x4000;
@@ -48,6 +59,11 @@ extern "C" {
     pub fn read(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
+    /// Beneath a preopened directory (`dir=HOST::GUEST:ro`) only.
+    pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    /// Read the preopened directories again: a layer's own (`dir=` on
+    /// the layer or its registry line) arrive after the constructors ran.
+    pub fn __wasilibc_rescan_preopens();
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn shutdown(fd: c_int, how: c_int) -> c_int;
     pub fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut u32, flags: c_int) -> c_int;
@@ -60,6 +76,7 @@ extern "C" {
     /// environment as the core gives them now. A layer of a shared base
     /// (`clone_of=` a `shared=1` template) gets its own, where wasi-libc's
     /// `environ` and `main`'s arguments are still the base's.
+    pub fn __wasi_fd_fdstat_get(fd: c_int, stat: *mut fdstat) -> u16;
     pub fn __wasi_args_sizes_get(argc: *mut size_t, bytes: *mut size_t) -> u16;
     pub fn __wasi_args_get(argv: *mut *mut u8, buf: *mut u8) -> u16;
     pub fn __wasi_environ_sizes_get(n: *mut size_t, bytes: *mut size_t) -> u16;
@@ -165,4 +182,43 @@ pub fn task_freeze() -> u64 {
         core::arch::asm!("svc #2", inout("x0") 0u64 => r, in("x8") 72u64, options(nostack));
     }
     r
+}
+
+/// A whole file, beneath a preopened directory, at most `max` bytes; else
+/// errno.
+pub fn read_file(path: &str, max: usize) -> Result<alloc::vec::Vec<u8>, c_int> {
+    let mut p = alloc::vec::Vec::with_capacity(path.len() + 1);
+    p.extend_from_slice(path.as_bytes());
+    if p.contains(&0) {
+        return Err(ENOENT);
+    }
+    p.push(0);
+    let fd = unsafe { open(p.as_ptr() as *const c_char, O_RDONLY) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    let r = loop {
+        let k = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if k < 0 {
+            break Err(errno());
+        }
+        if k == 0 {
+            break Ok(());
+        }
+        if out.len() + k as usize > max {
+            break Err(22); // EFBIG
+        }
+        out.extend_from_slice(&buf[..k as usize]);
+    };
+    unsafe { close(fd) };
+    r.map(|()| out)
+}
+
+/// Whether `fd` is a socket: a listener (`listen=`), not a preopened
+/// directory (`dir=`, numbered after the listeners).
+pub fn is_socket(fd: c_int) -> bool {
+    let mut st = fdstat { filetype: 0, flags: 0, rights_base: 0, rights_inheriting: 0 };
+    unsafe { __wasi_fd_fdstat_get(fd, &mut st) == 0 && st.filetype == 6 } // SOCKET_STREAM
 }

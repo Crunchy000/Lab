@@ -244,7 +244,8 @@ thread and its own poll loop for timers, microtasks and connections.
   As a template (`template=NAME`), it freezes once the module has run,
   and each request gets a fresh clone. As a shared base (`shared=1`, no
   listener), it freezes with no tenant code. Each tenant's layer loads
-  its module (for now base64 in its `env=` file) and freezes again, adding
+  its module (`/app/app.js` in a `dir=` of its own, with the files it
+  imports) and freezes again, adding
   about 0.5–1.1 MiB of its own pages. It can be a registry's shared
   runtime, with a line per JS tenant (`guest/jsrt-registry.sh`).
 * **Without one**, the module runs to completion and the task exits.

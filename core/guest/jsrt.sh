@@ -32,10 +32,14 @@ relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
 mkdir -p "$tmp/root/app"
 cp -r linux/rootfs/. "$tmp/root/"
 printf 'GREETING=hello from env\nJSRT_RUN_MS=1000\nJSRT_REQUEST_MS=3000\n' > "$tmp/root/app/jsrt.env"
-# Two tenants' layers on a shared base (boot 4): each env= file carries its
-# module, base64, until tasks can read files.
-printf 'ALPHA_ONLY=1\nJSRT_MODULE_B64=%s\n' "$(base64 -w0 linux/jsrt/test/app.js)" > "$tmp/root/app/alpha.env"
-printf 'GREETING=hello beta\nJSRT_MODULE_B64=%s\n' "$(base64 -w0 linux/jsrt/test/tenant2.js)" > "$tmp/root/app/beta.env"
+# Two tenants' layers on a shared base (boot 4): each its own directory
+# (dir=/srv/TENANT::/app:ro), its module at /app/app.js, and its own env=.
+mkdir -p "$tmp/root/srv/alpha" "$tmp/root/srv/beta/lib"
+cp linux/jsrt/test/app.js "$tmp/root/srv/alpha/app.js"
+cp linux/jsrt/test/tenant2.js "$tmp/root/srv/beta/app.js"
+cp linux/jsrt/test/lib/greet.js "$tmp/root/srv/beta/lib/greet.js"
+printf 'ALPHA_ONLY=1\n' > "$tmp/root/app/alpha.env"
+printf 'GREETING=hello beta\n' > "$tmp/root/app/beta.env"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 log="$tmp/serial.log"
 
@@ -156,9 +160,10 @@ s, b, _ = req(c, "GET", "/apis")
 a = json.loads(b)
 want = {"enc": 10, "dec": "héllo €", "rnd": True, "uuid": True, "order": "micro,timer", "headers": "set-cookie=a=1;set-cookie=b=2;x-a=1, 2",
         "url": "https://example.com/b/c?x=1%202#f", "origin": "https://example.com", "b64": "aGkh", "unb64": "hi!",
-        "env": "hello from env", "big": "1180591620717411303424", "clone": 1}
+        "env": "hello from env", "big": "1180591620717411303424", "clone": 1,
+        "math": [1.4142135623730951, 5, -3, 3, True]}
 assert s == 200 and a == want, (a, want)
-print("ok    jsrt: TextEncoder/Decoder, crypto, microtask order, Headers, URL, atob/btoa, BigInt, structuredClone and the env= file")
+print("ok    jsrt: TextEncoder/Decoder, crypto, microtask order, Headers, URL, atob/btoa, BigInt, structuredClone, Math (sqrt, hypot, floor, cbrt) and the env= file")
 s, b, _ = req(c, "POST", "/b64", body[:3000])
 import base64
 assert s == 200 and b == base64.b64encode(body[:3000]), (s, b[:40])
@@ -298,13 +303,13 @@ wait $qpid 2>/dev/null || true
 # 4. One shared base for every tenant: jsrt frozen with no tenant code
 # (template=jsbase shared=1, no listener), then a layer per tenant
 # (clone_of=jsbase template=TENANT listen=TENANT) that resumes from it,
-# loads its tenant's module from its own env= file and freezes again;
+# loads its tenant's module from its own directory (dir=) and freezes again;
 # each tenant's clone slot serves from its layer.
 port="$(./port.sh)"
 printf '%s\0' "abi=cap tenant=6 template=jsbase shared=1 pool=8 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
-printf '%s\0' "abi=cap tenant=7 clone_of=jsbase template=alpha pool=16 listen=alpha env=/app/alpha.env slot=0+8 jsrt alpha" > "$tmp/cmd1"
+printf '%s\0' "abi=cap tenant=7 clone_of=jsbase template=alpha pool=16 listen=alpha env=/app/alpha.env dir=/srv/alpha::/app:ro slot=0+8 jsrt alpha" > "$tmp/cmd1"
 printf '%s\0' "clone abi=cap tenant=7 slot=0+8 clone_of=alpha core=0" > "$tmp/cmd2"
-printf '%s\0' "abi=cap tenant=8 clone_of=jsbase template=beta pool=8 listen=beta env=/app/beta.env slot=0+8 jsrt beta" > "$tmp/cmd3"
+printf '%s\0' "abi=cap tenant=8 clone_of=jsbase template=beta pool=8 listen=beta env=/app/beta.env dir=/srv/beta::/app:ro slot=0+8 jsrt beta" > "$tmp/cmd3"
 printf '%s\0' "clone abi=cap tenant=8 slot=0+8 clone_of=beta core=0" > "$tmp/cmd4"
 printf '%s\0' "relay 8080 alpha beta link=alpha link=beta tcp=own restarts=0 slot=8+4" > "$tmp/cmd5"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
@@ -354,13 +359,17 @@ s, b = req(c, "beta.example", "/")
 assert s == 200 and b == b"hello from tenant beta, hello beta\n", (s, b)
 s, b = req(c, "beta.example", "/env")
 j = json.loads(b)
-assert s == 200 and j == {"served": 1, "greeting": "hello beta", "module": False, "other": None}, j
+assert s == 200 and j == {"served": 1, "greeting": "hello beta", "other": None}, j
+s, b = req(c, "beta.example", "/dyn")
+assert s == 200 and b == b"hello from tenant beta, again\n", (s, b)
+s, b = req(c, "beta.example", "/outside")
+assert s == 200 and b.startswith(b"refused: "), (s, b)
 n, t = 40, time.time()
 for i in range(n):
     s, b = req(c, ("alpha.example", "beta.example")[i % 2], "/")
     assert s == 200
 rate = n / (time.time() - t)
-print(f"ok    jsrt: two tenants' layers on one shared base, each its own module and environment, each request in a fresh clone of its layer; {rate:.0f} req/s under QEMU")
+print(f"ok    jsrt: two tenants' layers on one shared base, each its own module (read from its own directory, imports and import() too, none from outside it) and environment, each request in a fresh clone of its layer; {rate:.0f} req/s under QEMU")
 PY
 need "jsrt: a layer of the shared base, for alpha" "alpha's layer did not start on the shared base"
 need "jsrt: a layer of the shared base, for beta" "beta's layer did not start on the shared base"
