@@ -1787,7 +1787,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("dir=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1881,6 +1881,7 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     if cap_only(k) {
         proc.grant_listeners(links::listeners_of(k as u8));
+        proc.grant_dirs(dirs_of(k));
     }
     let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
     Some((Ctx::start(im.entry, sp), proc))
@@ -4006,6 +4007,11 @@ fn registry_setup(nproc: usize) {
         if let Some(k) = (0..nproc).find(|&k| cmd_words(k, "listen=").contains(&e.name)) {
             fatal(&format!("process {base}: tenants={path}: process {k} listens on {}", e.name));
         }
+        for (host, _) in &e.dirs {
+            if !vfs::Vfs::new(0, e.tenant).stat(host).is_some_and(|st| st.dir) {
+                fatal(&format!("process {base}: tenants={path}: {}: {host} is not a directory it can see", e.name));
+            }
+        }
     }
     let idle_ms = match cmd_word(base, "idle_ms=").map(|v| v.parse::<u64>()) {
         None => 30_000,
@@ -4600,6 +4606,7 @@ impl Core {
                     // listener its connections made for it.
                     let (s, e) = e;
                     p.become_layer(e.args.clone(), links::listeners_of(s as u8));
+                    p.grant_dirs(e.dirs.clone());
                     for path in &e.env {
                         if let Err(why) = p.load_env(path) {
                             println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
@@ -4607,6 +4614,7 @@ impl Core {
                     }
                 } else if is_template(k) {
                     p.become_layer(args, links::listeners_of(k as u8));
+                    p.grant_dirs(dirs_of(k));
                     // And its own environment files on top of its
                     // template's (`environ_get` again), read in its own
                     // tenant's view: they may hold that tenant's secrets.
@@ -5313,6 +5321,45 @@ fn abi_setup(nproc: usize) {
     }
 }
 
+/// `dir=HOST::GUEST:ro`: a directory of the task's view of the filesystem
+/// (HOST), granted read-only as a preopened descriptor named GUEST
+/// (`cap.rs`: `path_open` and the file calls beneath it, never above).
+/// `(HOST normalized, GUEST)`, or `None` if the word is not of that form.
+pub fn parse_dir(w: &str) -> Option<(String, String)> {
+    // Bytes, not `str` patterns: it runs at every start (`load_app`), and
+    // the substring searcher has panic sites the audit cannot close.
+    let two = |p: &str| p.as_bytes().windows(2).position(|x| x == b"::");
+    let at = two(w)?;
+    let (host, rest) = (w.get(..at)?, w.get(at.checked_add(2)?..)?);
+    let guest = rest.strip_suffix(":ro")?;
+    let ok = |p: &str| p.starts_with('/') && p.len() <= 1024 && !p.bytes().any(|c| c == 0) && two(p).is_none();
+    (ok(host) && ok(guest)).then(|| (vfs::normalize(host), String::from(guest)))
+}
+
+/// Task `k`'s directories (`dir=`, checked at boot by `dirs_setup`).
+fn dirs_of(k: usize) -> Vec<(String, String)> {
+    cmd_words(k, "dir=").iter().filter_map(|w| parse_dir(w)).collect()
+}
+
+/// Check every `dir=` at boot: on a capability task, read-only (`:ro`,
+/// the only kind yet), and a directory in its tenant's view.
+fn dirs_setup(nproc: usize) {
+    for k in 0..nproc.min(MAX_PROCS) {
+        for w in cmd_words(k, "dir=") {
+            if !cap_only(k) {
+                fatal(&format!("process {k}: dir={w} is for a capability task (abi=cap)"));
+            }
+            let Some((host, guest)) = parse_dir(&w) else {
+                fatal(&format!("process {k}: dir={w}: give HOST::GUEST:ro, both absolute (read-only directories only, yet)"))
+            };
+            if !vfs::Vfs::new(0, tenant_of(k)).stat(&host).is_some_and(|st| st.dir) {
+                fatal(&format!("process {k}: dir={w}: {host} is not a directory it can see"));
+            }
+            println!("ok    dir: process {k} reads {host} as {guest} (read-only, nothing above it)");
+        }
+    }
+}
+
 /// `listen=NAME` on a capability task's command line: a listener it takes
 /// connections from (`sock_accept` on a preopened descriptor, in the order
 /// of the words); `link=NAME` on other tasks' command lines: the tasks that
@@ -5538,6 +5585,7 @@ extern "C" fn guest_main() -> ! {
     check_tenants(nproc);
     clock_setup(nproc);
     abi_setup(nproc);
+    dirs_setup(nproc);
     links_setup(nproc);
     clone_setup(nproc);
     registry_setup(nproc);

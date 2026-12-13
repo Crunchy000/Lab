@@ -45,13 +45,22 @@ fail() {
 }
 has() { grep -aq -- "$1" "$tmp/serial.log"; }
 
-boot "abi=cap restarts=0 hello one two" "restarts=0 hello"
+boot "abi=cap restarts=0 dir=/etc::/etc:ro hello one two" "restarts=0 hello"
 grep -a '^ok    wasilibc: \|^FAIL  wasilibc: \|^wasilibc: ' "$tmp/serial.log" || true
 has "^FAIL  wasilibc: " && fail "a wasi-libc check failed"
 has "wasilibc: all checks passed" || fail "the wasi-libc program did not finish"
 has "wasilibc: atexit ran" || fail "exit did not run atexit"
 has "wasilibc: argc 3, argv\[0\] hello" || fail "the arguments did not arrive"
 n="$(grep -ac '^ok    wasilibc: ' "$tmp/serial.log")"
-[[ "$n" -ge 17 ]] || fail "only $n wasi-libc checks passed"
+[[ "$n" -ge 27 ]] || fail "only $n wasi-libc checks passed"
 has "abi=cap: a system call outside" && fail "the program was stopped"
 echo "ok    wasilibc: a C program on wasi-libc passed $n checks under abi=cap, beside a Linux task"
+# Directories that must not be granted: a writable one (not yet), one the
+# task cannot see, and one for a Linux task.
+for bad in "dir=/etc::/etc|read-only directories only" "dir=/nope::/x:ro|is not a directory it can see"; do
+  boot "abi=cap restarts=0 ${bad%%|*} hello"
+  has "${bad#*|}" || fail "the boot was not refused (${bad%%|*})"
+done
+boot "restarts=0 dir=/etc::/etc:ro hello"
+has "is for a capability task" || fail "a Linux task was granted a directory"
+echo "ok    wasilibc: a writable directory, one the task cannot see, and one for a Linux task stop the boot"

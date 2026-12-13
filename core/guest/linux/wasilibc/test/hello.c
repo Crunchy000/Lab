@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/random.h>
+#include <sys/stat.h>
+#include <dirent.h>
 
 static int failed;
 static void check(int ok, const char *what) {
@@ -76,11 +78,36 @@ int main(int argc, char **argv) {
     check(getentropy(r1, sizeof r1) == 0 && getentropy(r2, sizeof r2) == 0, "getentropy");
     check(memcmp(r1, r2, sizeof r1) != 0, "two draws differ");
 
-    /* No files: nothing is preopened, so there is no path to open. */
+    /* Files: /etc is granted read-only (dir=/etc::/etc:ro), nothing else. */
+    int fd = open("/etc/hosts", O_RDONLY);
+    check(fd >= 0, "open a file beneath the granted directory");
+    char fbuf[256] = {0};
+    ssize_t n = read(fd, fbuf, sizeof fbuf - 1);
+    check(n > 0 && strncmp(fbuf, "127.0.0.1", 9) == 0, "read it");
+    struct stat st;
+    check(fstat(fd, &st) == 0 && st.st_size == n && S_ISREG(st.st_mode), "fstat: a regular file, the size read");
+    char again[16] = {0};
+    check(lseek(fd, 4, SEEK_SET) == 4 && read(fd, again, 5) == 5 && memcmp(again, fbuf + 4, 5) == 0, "lseek, then read from there");
+    check(pread(fd, again, 3, 0) == 3 && memcmp(again, "127", 3) == 0, "pread at an offset");
+    check(read(fd, again, sizeof again) >= 0 && write(fd, "x", 1) < 0, "the file cannot be written");
+    close(fd);
+    check(stat("/etc/motd", &st) == 0 && st.st_size > 0, "stat a path beneath it");
+    DIR *d = opendir("/etc");
+    int seen = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) seen |= (strcmp(e->d_name, "hosts") == 0) | (strcmp(e->d_name, "motd") == 0) << 1;
+        closedir(d);
+    }
+    check(seen == 3, "readdir lists the directory");
     errno = 0;
-    int fd = open("/etc/passwd", O_RDONLY);
-    check(fd < 0, "open of a path fails: nothing is preopened");
-    printf("wasilibc: open: %s\n", strerror(errno));
+    check(open("/etc/hosts", O_WRONLY) < 0, "no file opens for writing");
+    check(open("/etc/new", O_WRONLY | O_CREAT, 0644) < 0, "no file is created");
+    check(open("/etc/../../etc/hosts", O_RDONLY) < 0, "a path cannot climb above the directory");
+    errno = 0;
+    fd = open("/bin/sh", O_RDONLY);
+    check(fd < 0, "a path outside it fails");
+    printf("wasilibc: open outside: %s\n", strerror(errno));
     check(write(7, "x", 1) < 0 && errno == EBADF, "write to a descriptor not held: EBADF");
     char c;
     check(read(0, &c, 1) == 0, "stdin is at end of file");

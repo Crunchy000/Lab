@@ -70,7 +70,8 @@ rough order. Tick an item when it lands.
   - [x] A tenant registry (`guest/registry.rs`, `guest/registry.sh`): a shared runtime's tenants file; a tenant's layer built by a builder slot on its first request, kept apart from the process slots (48 loaded at once, `MAX_IDS`), each request run by any runner slot bound to the layer for that run, the layer dropped after `idle_ms=` (or, with every id taken, the one unused longest), a failed build refused for 10 s. So tenants are bounded by memory, not by the 16 process slots: 53 tenants on six slots in the test
   - [ ] A tenant's layer saved to disk and read back where that is faster than building it again (NVMe)
   - [ ] Registry tenants' own CPU caps (`tenant_cpu=` per tenant: a runner is charged to its runtime's tenant today), and a branch-predictor context per tenant rather than per runner slot
-  - [ ] Read-only preopened directories for capability tasks (`dir=`, `path_open`), so a tenant's code is a file rather than an `env=` variable
+  - [x] Read-only preopened directories for capability tasks (`dir=HOST::GUEST:ro`, `path_open`, `fd_read`, `fd_seek`, `fd_readdir`, the stats), so a tenant's code is a file rather than an `env=` variable (`guest/wasilibc.sh`)
+  - [ ] Writable directories for capability tasks, over a volume
   - [ ] Python and JavaScript handlers, wasi:http-style
   - [ ] Websockets through the gateway
   - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels
