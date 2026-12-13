@@ -105,7 +105,11 @@ x25519-dalek = { version = "3", features = [
   "static_secrets",
   "zeroize",
 ], default-features = false }
-# Crypto provider dependencies
+# zlib (in place of LLRT's flate2, brotlic and zstd, which need std or C)
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+brotli = { version = "8", default-features = false }
+brotli-decompressor = { version = "5", default-features = false }
+ruzstd = { version = "0.9", default-features = false, features = ["hash"] }
 
 [features]
 default = ["crypto-rust", "pqc"]

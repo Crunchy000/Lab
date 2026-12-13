@@ -73,6 +73,20 @@ console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, cry
     await S.verify({ name: "ECDSA", hash: "SHA-256" }, ec.publicKey, sig, data), bad,
     nc.randomBytes(16).length, nc.randomUUID() !== crypto.randomUUID(), nc.webcrypto === crypto);
 }
+{
+  const z = await import("node:zlib");
+  const text = Buffer.from("jsrt ".repeat(2000) + "end");
+  const rt = (c, d, o) => d(c(text, o)).equals(text);
+  const gz = z.gzipSync(text, { level: 9 });
+  const two = Buffer.concat([z.gzipSync("ab"), z.gzipSync("cd")]);
+  let bad = "no", long = "no";
+  try { z.inflateSync(Buffer.from("not deflate")); } catch (e) { bad = e.message; }
+  try { z.gunzipSync(gz, { maxOutputLength: 100 }); } catch (e) { long = e.name; }
+  const cb = await new Promise((res) => z.deflate(text, (err, out) => res(err ? String(err) : z.inflateSync(out).length)));
+  console.log("js: zlib", rt(z.deflateSync, z.inflateSync), rt(z.deflateRawSync, z.inflateRawSync), rt(z.gzipSync, z.gunzipSync),
+    rt(z.brotliCompressSync, z.brotliDecompressSync, { level: 5 }), rt(z.zstdCompressSync, z.zstdDecompressSync),
+    gz.length < 100, gz[0] === 0x1f && gz[1] === 0x8b, z.gunzipSync(two).toString(), bad, long, cb);
+}
 console.error("js: to stderr");
 Promise.reject(new Error("nobody catches this"));
 console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);

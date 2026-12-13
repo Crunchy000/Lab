@@ -1,6 +1,7 @@
 // The handler guest/jsrt.sh serves: each route checks part of the runtime.
 import { Buffer } from "node:buffer";
 import { createHash, createHmac } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
 const started = performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let served = 0;
@@ -39,6 +40,11 @@ export default {
           subtle,
           hmac: createHmac("sha512", env.GREETING).update(b).digest("base64"),
         });
+      }
+      case "/gzip": {
+        // A gzip body in, its gzip back out, with node:zlib.
+        const b = gunzipSync(new Uint8Array(await request.arrayBuffer()));
+        return new Response(gzipSync(b), { headers: { "content-encoding": "gzip", "x-plain-length": String(b.length) } });
       }
       case "/sleep": {
         // Requests overlap: each waits on its own timer.

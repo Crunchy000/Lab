@@ -7,7 +7,7 @@
 #    timers, intervals, microtasks and top-level await, the Web APIs
 #    (TextEncoder/Decoder, Headers, Request, Response, crypto), LLRT's native
 #    Buffer, URL and crypto (globals, and `node:buffer`, `node:url` and
-#    `node:crypto`), and the task
+#    `node:crypto`), `node:zlib`, and the task
 #    exits when nothing is left.
 # 2. Serve mode, behind the shared gateway (linux/relay): the Workers-style
 #    handler linux/jsrt/test/app.js (`export default { fetch }`) answers the
@@ -64,6 +64,7 @@ need "js: random 4 36" "crypto failed"
 need "js: node:url true https://user:pw@example.com/a/c?z=1&a=2#frag example.com español.com file:///tmp/a%20b.txt /tmp/a b.txt a=1&a=3&b=2 3 false http://h/p?q=1" "LLRT's URL (node:url) failed"
 need 'js: buffer true true 14 aMOpbGxvIHfDtnJsZCE= 68c3a96c6c hello deadbeef -2 2 true 3 -1 7 false true {"type":"Buffer","data":[1,2]} true' "LLRT's Buffer (node:buffer) failed"
 need 'js: crypto ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad true 1B2M2Y8AsgTpgAmY7PhCfg== a9993e364706816aba3e25717850c26c9cd0d89d abc true NotSupportedError 16 true true' "LLRT's crypto (node:crypto, crypto.subtle) failed"
+need 'js: zlib true true true true true true true abcd incorrect header check RangeError 10003' "LLRT's zlib (node:zlib: deflate, gzip, brotli, zstd) failed"
 need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
 need "js: done in" "the module did not finish"
 need "app exited normally after 0 restarts" "the runtime did not exit when nothing was left"
@@ -164,6 +165,11 @@ want = {"sha256": hashlib.sha256(body).hexdigest(), "subtle": hashlib.sha256(bod
         "hmac": base64.b64encode(hmac.new(b"hello from env", body, hashlib.sha512).digest()).decode()}
 assert s == 200 and d == want, (s, d)
 print("ok    jsrt: SHA-256 and HMAC-SHA512 of a 256 KiB body with LLRT's native crypto (node:crypto and crypto.subtle)")
+import gzip
+s, b, r = req(c, "POST", "/gzip", gzip.compress(body), {"Content-Encoding": "gzip"})
+assert s == 200 and r.getheader("content-encoding") == "gzip" and r.getheader("x-plain-length") == str(len(body)), (s, r.getheaders())
+assert gzip.decompress(b) == body
+print("ok    jsrt: a 256 KiB body gunzipped and gzipped again with LLRT's node:zlib")
 
 s, b, r = req(c, "GET", "/headers")
 assert s == 204 and b == b"" and r.getheader("X-One") == "1", (s, b, r.getheaders())

@@ -12,3 +12,4 @@ pub mod utils;
 pub mod crypto;
 pub mod exceptions;
 pub mod sysrng;
+pub mod zlib;

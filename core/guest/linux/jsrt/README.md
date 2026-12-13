@@ -64,6 +64,14 @@ adds the following on top:
   SHA-2), `randomBytes`, `randomInt`, `randomFill`, `randomFillSync`,
   `Crc32` and `Crc32c`. The `subtle` methods compute at once and return
   settled promises: nothing in them waits.
+* `zlib` and `node:zlib`: LLRT's module over codecs without std (see
+  [llrt/VENDORED.md](llrt/VENDORED.md)). It has `deflate`, `deflateRaw`,
+  `gzip`, `inflate`, `inflateRaw`, `gunzip`, `brotliCompress`,
+  `brotliDecompress`, `zstdCompress` and `zstdDecompress`, each with a
+  `*Sync` form, and the `level` and `maxOutputLength` options. There are
+  no streams (`createGzip` and the like) yet. zstd compresses at about
+  zstd's level 1 whatever level is asked for, and a zstd frame may ask
+  for a window of at most 8 MiB.
 * `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
   `atob` and `btoa`.
 * `URL` and `URLSearchParams`: LLRT's, native, on the WHATWG `url` crate.
@@ -93,8 +101,9 @@ adds the following on top:
 * `JSRT_REQUEST_MS`: how long a request may take from accept to response.
   Default 30000.
 * `JSRT_HEAP_MB`: the size of the JavaScript heap. Default 24.
-* The binary is about 4.9 MB, most of it RustCrypto, so it takes more than
-  one 4 MiB image slot: give it `slot=0+8` (as `guest/jsrt.sh` does).
+* The binary is about 6.4 MB, most of it RustCrypto and the brotli
+  encoder, so it takes more than one 4 MiB image slot: give it `slot=0+8`
+  (as `guest/jsrt.sh` does).
 
 The last three are read from the environment.
 
@@ -111,10 +120,9 @@ capability ABI has preopened directories.
 * **LLRT's native modules.** The plan is to vendor
   [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
   few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. `buffer`, the encodings, `url` and `crypto` are
-  in (see [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
-  1. `zlib`.
-  2. `events`, `path`, `string_decoder` and `util`.
+  rquickjs and quickjs-ng. `buffer`, the encodings, `url`, `crypto` and
+  `zlib` are in (see [llrt/VENDORED.md](llrt/VENDORED.md)). Next are
+  `events`, `path`, `string_decoder` and `util`.
 
   The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
   `child_process`) aren't taken. This loop and the gateway do that work.

@@ -98,6 +98,10 @@ unsafe impl<T> Sync for Global<T> {}
 static RUN_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Responses the handler gave (`respond`), for the loop to send.
 static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+/// Promises rejected with no handler yet (by address), and why. A handler
+/// attached in the same turn takes one off; what is left once the
+/// microtasks have run is reported.
+static REJECTED: Global<RefCell<Vec<(usize, String)>>> = Global(RefCell::new(Vec::new()));
 
 #[derive(PartialEq)]
 enum St {
@@ -130,6 +134,13 @@ fn describe(v: &Value) -> String {
         let stack = e.stack().unwrap_or_default();
         let name: String = e.get("name").unwrap_or_else(|_| String::from("Error"));
         return alloc::format!("{name}: {msg}\n{stack}");
+    }
+    if let Some(o) = v.as_object() {
+        // An error-like object, such as a DOMException.
+        if let Ok(msg) = o.get::<_, String>("message") {
+            let name: String = o.get("name").unwrap_or_else(|_| String::from("Error"));
+            return alloc::format!("{name}: {msg}");
+        }
     }
     match v.as_string() {
         Some(s) => s.to_string().unwrap_or_default(),
@@ -169,6 +180,9 @@ fn drain(ctx: &Ctx) {
         if r < 0 {
             log(&alloc::format!("jsrt: a promise job threw: {}\n", describe(&ctx.catch())));
         }
+    }
+    for (_, why) in core::mem::take(&mut *REJECTED.0.borrow_mut()) {
+        log(&alloc::format!("jsrt: unhandled rejection: {}\n", why));
     }
 }
 
@@ -245,9 +259,13 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         let u = RUN_UNTIL.load(Ordering::Relaxed);
         u != 0 && libc::now_ms() > u
     })));
-    rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
-        if !handled {
-            log(&alloc::format!("jsrt: unhandled rejection: {}\n", describe(&reason)));
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, p, reason, handled| {
+        let id = unsafe { qjs::JS_VALUE_GET_PTR(p.as_raw()) } as usize;
+        let mut r = REJECTED.0.borrow_mut();
+        if handled {
+            r.retain(|(k, _)| *k != id);
+        } else {
+            r.push((id, describe(&reason)));
         }
     })));
     let cx = Context::full(&rt).expect("a context");
@@ -271,6 +289,9 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             }
             for name in ["crypto", "node:crypto"] {
                 Module::declare_def::<llrt_lite::crypto::CryptoModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["zlib", "node:zlib"] {
+                Module::declare_def::<llrt_lite::zlib::ZlibModule, _>(ctx.clone(), name)?;
             }
             Ok(hooks)
         })

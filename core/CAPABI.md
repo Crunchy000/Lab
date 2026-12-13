@@ -172,9 +172,9 @@ thread and its own poll loop for timers, microtasks and connections.
 * **Without one**, the module runs to completion and the task exits.
 
 The Web APIs a handler expects (console, timers, `Headers`, `Request`,
-`Response`, `TextEncoder`) are in its prelude. `Buffer`, `URL` and
-`crypto` (with `crypto.subtle`) are LLRT's native modules, vendored
-without std; zlib and the smaller Node modules come next. `guest/jsrt.sh`
+`Response`, `TextEncoder`) are in its prelude. `Buffer`, `URL`,
+`crypto` (with `crypto.subtle`) and `node:zlib` are LLRT's native
+modules, vendored without std; the smaller Node modules come next. `guest/jsrt.sh`
 checks both modes; see its README.
 
 ## How it is built, and what comes next
