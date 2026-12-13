@@ -288,6 +288,15 @@ impl Fuzz {
                     }
                 }
                 a[0] = if self.r.chance(10) { self.ptr(64) } else { p };
+                // Subscriptions read from elsewhere in its memory (often
+                // misaligned) start with that same short clock too: junk there
+                // can be a long clock or a descriptor that is never ready, and
+                // the wait would then be as long as the junk says.
+                let sz = nr::SUBSCRIPTION_SIZE;
+                if a[0] != p && a[0] >= self.arena + PATHS && a[0] <= self.arena + ARENA - sz {
+                    let (from, to) = (0, (a[0] - self.arena) as usize);
+                    self.mem().copy_within(from..from + sz as usize, to);
+                }
                 a[1] = self.ptr(k * nr::EVENT_SIZE);
                 a[2] = if self.r.chance(10) { self.len() } else { k };
                 a[3] = self.out();
