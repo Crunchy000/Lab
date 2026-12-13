@@ -23,7 +23,7 @@ linux/wasilibc/build.sh >/dev/null
 (cd linux/dispatch && cargo build --release -q)
 (cd linux/relay && cargo build --release -q)
 disp=linux/dispatch/target/aarch64-unknown-none/release/dispatch
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -38,8 +38,8 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 tar --format=ustar --owner=0 --group=0 -C "$tmp/extra" -rf "$tmp/base.tar" etc/tenants
 log="$tmp/serial.log"
 port="$(./port.sh)"
-printf '%s\0' "relay 8080 * lambda=8080 tenant=9 image=2 core=0 link=@rt restarts=0" > "$tmp/cmd0"
-printf '%s\0' "relay 8080 * lambda=8080 tenant=9 image=2 core=1 link=@rt restarts=0" > "$tmp/cmd1"
+printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 image=2 core=0 link=@rt restarts=0" > "$tmp/cmd0"
+printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 image=2 core=1 link=@rt restarts=0" > "$tmp/cmd1"
 printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=32 tenants=/etc/tenants cpu_report_s=1 dispatch" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=6 image=0 builder=rt core=0" > "$tmp/cmd3"
 printf '%s\0' "abi=cap tenant=6 image=0 runner=rt core=0" > "$tmp/cmd4"

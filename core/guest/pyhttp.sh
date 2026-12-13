@@ -32,7 +32,7 @@ cargo build --release --features isolation -q
 py=linux/python/out-cap
 [[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/cap/build.sh >/dev/null
 (cd linux/relay && cargo build --release -q)
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -72,8 +72,8 @@ log="$tmp/serial.log"
 port="$(./port.sh)"
 pyw="abi=cap slot=0+8 env=/etc/python.env dir=/usr::/usr:ro"
 # The gateway's two copies: hello by its listener, the rest by the registry.
-printf '%s\0' "relay 8080 hello * lambda=8080 tenant=9 image=2 core=0 link=hello link=@rt restarts=0" > "$tmp/cmd0"
-printf '%s\0' "relay 8080 hello * lambda=8080 tenant=9 image=2 core=1 link=hello link=@rt restarts=0" > "$tmp/cmd1"
+printf '%s\0' "abi=cap relay 8080 hello * lambda=8080 tenant=9 image=2 core=0 link=hello link=@rt restarts=0" > "$tmp/cmd0"
+printf '%s\0' "abi=cap relay 8080 hello * lambda=8080 tenant=9 image=2 core=1 link=hello link=@rt restarts=0" > "$tmp/cmd1"
 # hello: a template, and a clone slot on each core.
 printf '%s\0' "$pyw mem=128 tenant=1 template=hello pool=64 listen=hello dir=/srv/hello::/app:ro python /usr/lib/lab/serve.py /app/app.py" > "$tmp/cmd2"
 printf '%s\0' "clone abi=cap slot=0+8 tenant=1 clone_of=hello core=0" > "$tmp/cmd3"

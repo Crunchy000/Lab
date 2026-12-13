@@ -137,6 +137,42 @@ pub const THREAD_SET_TLS: u64 = 71;
 /// wasi-libc; a snapshot is the machine's, as the calls above are.)
 pub const TASK_FREEZE: u64 = 72;
 
+// ------------------------- calls: a gateway's, for links and its own TCP --
+//
+// What the shared HTTP gateway needs and WASI preview 1 has no call for
+// (wasi:sockets is only in 0.2's component model): opening a link to a
+// tenant's listener, and the frames of the TCP it runs itself. Each is
+// granted by the task's command line, as the Linux calls they replace were:
+// `link=NAME` (or `link=@RUNTIME`) for a link, `tcp=own` or `lambda=PORT`
+// for its own TCP, with the ports its `net=` list allows. Any other task is
+// answered `NOTCAPABLE`.
+
+/// `link_connect(name: *u8, len: size, *fd: u32)`: a new descriptor, the
+/// connecting end of a link to the listener `name` (1 to 64 bytes), always
+/// non-blocking. `NOTCAPABLE` if the command line grants no such link,
+/// `AGAIN` while its backlog is full, `MFILE` with the table full. A read
+/// on a link the core refused (its tenant could take no request) says
+/// `CONNREFUSED`.
+pub const LINK_CONNECT: u64 = 73;
+/// `net_open(*fd: u32)`: a new descriptor for the frames of the task's own
+/// TCP, readable (`poll_oneoff`) while frames wait for it.
+pub const NET_OPEN: u64 = 74;
+/// `net_claim(fd, port)`: hold TCP port `port` (1 to 65535) to listen on,
+/// within the task's `net=` list. `ADDRINUSE`, `ACCES`, `NOBUFS`.
+pub const NET_CLAIM: u64 = 75;
+/// `net_take(fd, buf, len, *n: size)`: the messages waiting (frames, and a
+/// hello with the MAC after each start), each as a two-byte length and its
+/// bytes; `n` 0 if none. Never waits: poll the descriptor.
+pub const NET_TAKE: u64 = 76;
+/// `net_send(fd, buf, len, *n: size)`: send frames, each as a two-byte
+/// length and a message (kind 1, the frame), at most 256 KiB; those the
+/// core's check refuses (`netown::own_may_send`) are dropped. `n`: the
+/// count sent.
+pub const NET_SEND: u64 = 77;
+/// `net_info(fd, buf)`: the task's address, prefix length, gateway and MAC
+/// (16 bytes: 4, 1, 1 unused, 4, 6).
+pub const NET_INFO: u64 = 78;
+
 // ---------------------------------------------------------------- errno --
 // WASI's numbers (wasi_snapshot_preview1 `errno`).
 
@@ -166,6 +202,9 @@ pub const ESPIPE: u64 = 70;
 pub const EMFILE: u64 = 33;
 pub const ENOTSOCK: u64 = 57;
 pub const EPIPE: u64 = 64;
+pub const EADDRINUSE: u64 = 3;
+pub const ECONNREFUSED: u64 = 14;
+pub const ENOBUFS: u64 = 42;
 
 // ------------------------------------------------------------------ fds --
 

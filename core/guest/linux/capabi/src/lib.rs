@@ -216,3 +216,51 @@ pub fn environ_sizes() -> Result<(usize, usize), Errno> {
     ok(unsafe { call(nr::ENVIRON_SIZES_GET, &[&mut n as *mut u64 as u64, &mut b as *mut u64 as u64]) })?;
     Ok((n as usize, b as usize))
 }
+
+// ------------------------------------------------- a gateway's own calls --
+
+/// Shut down what this end sends (`SDFLAGS_WR`) on a link.
+pub fn sock_shutdown(fd: u32, how: u64) -> Result<(), Errno> {
+    ok(unsafe { call(nr::SOCK_SHUTDOWN, &[fd as u64, how]) })
+}
+
+/// Open a link to the listener `name` (`link=NAME` on this task's command
+/// line): the connecting end, non-blocking.
+pub fn link_connect(name: &[u8]) -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::LINK_CONNECT, &[name.as_ptr() as u64, name.len() as u64, &mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
+/// The descriptor of this task's own TCP frames (`tcp=own`).
+pub fn net_open() -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::NET_OPEN, &[&mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
+/// Hold TCP port `port` to listen on.
+pub fn net_claim(fd: u32, port: u16) -> Result<(), Errno> {
+    ok(unsafe { call(nr::NET_CLAIM, &[fd as u64, port as u64]) })
+}
+
+/// The messages waiting, into `buf`: the bytes written (0: none).
+pub fn net_take(fd: u32, buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::NET_TAKE, &[fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// Send the frames in `buf`: how many the core's check passed.
+pub fn net_send(fd: u32, buf: &[u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::NET_SEND, &[fd as u64, buf.as_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// This task's address, prefix length, gateway and MAC.
+pub fn net_info(fd: u32) -> Result<([u8; 4], u8, [u8; 4], [u8; 6]), Errno> {
+    let mut b = [0u8; 16];
+    ok(unsafe { call(nr::NET_INFO, &[fd as u64, b.as_mut_ptr() as u64]) })?;
+    Ok(([b[0], b[1], b[2], b[3]], b[4], [b[6], b[7], b[8], b[9]], [b[10], b[11], b[12], b[13], b[14], b[15]]))
+}

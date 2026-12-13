@@ -3,6 +3,8 @@
 # limited to it, with a Linux task beside it as a canary.
 #
 #   container A: `capfuzz` (linux/capabi, no std, no libc) under abi=cap,
+#                with its own TCP on port 9000 (tcp=own net=9000: the
+#                gateway's calls, net_*, on a real network descriptor),
 #                granted one read-only directory (dir=/etc::/etc:ro); a file
 #                outside it, /secret/CAPFUZZ-SECRET-NAME, holds
 #                CAPFUZZ-SECRET-DATA
@@ -32,7 +34,7 @@ mkdir -p "$tmp/root/secret"
 cp -r linux/rootfs/. "$tmp/root/"
 printf 'CAPFUZZ-SECRET-DATA\n' > "$tmp/root/secret/CAPFUZZ-SECRET-NAME"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf 'abi=cap restarts=0 dir=/etc::/etc:ro capfuzz secs=%s seed=%s\0' "$secs" "$seed" > "$tmp/cmd0"
+printf 'net=9000 abi=cap tcp=own restarts=0 dir=/etc::/etc:ro capfuzz secs=%s seed=%s\0' "$secs" "$seed" > "$tmp/cmd0"
 printf 'net=8081 tcp=own web 8081\0' > "$tmp/cmd1"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
@@ -119,9 +121,10 @@ if re.search(r"^FAIL  ", t, re.M):
 m = re.search(r"capfuzz: done: (\d+) calls; succeeded \(call:times\):(.*)", t)
 calls = int(m.group(1))
 ok = {int(a): int(b) for a, b in re.findall(r"(\d+):(\d+)", m.group(2))}
-# path_open 39, fd_read 11, fd_readdir 30, poll_oneoff 9, mem_map 64: each
-# must have worked at least once, or the run did not reach those paths.
-missing = [n for n in (9, 11, 30, 39, 64) if ok.get(n, 0) == 0]
+# path_open 39, fd_read 11, fd_readdir 30, poll_oneoff 9, mem_map 64,
+# net_open 74: each must have worked at least once, or the run did not
+# reach those paths.
+missing = [n for n in (9, 11, 30, 39, 64, 74) if ok.get(n, 0) == 0]
 if missing:
     fail(f"no call {missing} ever succeeded: the fuzzer did not reach them")
 print(f"ok    capfuzz: {calls} calls of the capability ABI with hostile arguments; the canary answered {served} requests throughout; nothing outside /etc reached the task")

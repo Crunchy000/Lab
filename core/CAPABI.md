@@ -5,9 +5,11 @@ trust: a customer's Python or JavaScript posted to a function service, say.
 It is WASI's interface and capability model, for native code. There is no
 WebAssembly and no interpreter in between, so the code runs at native speed.
 
-* **Small.** Sixteen WASI preview 1 calls and seven machine calls today. There
-  is no fork or exec, no signals, no sockets, no ioctl, no file mappings,
-  and no path a task can name outside a directory it was given.
+* **Small.** WASI preview 1's calls, the machine calls Wasm has as
+  instructions, and six for the shared gateway (the links it opens, and the
+  frames of its own TCP). There is no fork or exec, no signals, no sockets,
+  no ioctl, no file mappings, and no path a task can name outside a
+  directory it was given.
 * **Capabilities, not ambient authority.** A task reaches only the
   descriptors in its own table, the verified `slots.rs`, and its command line
   grants them. At its start it holds stdin, stdout and stderr, and nothing
@@ -62,10 +64,18 @@ library both include.
 | 69, 70 | `futex_wait(addr, expected, deadline)`, `futex_wake(addr, n, *woken)` | Wasm's `memory.atomic.wait32` and `notify` |
 | 71 | `thread_set_tls(tp)` | the main thread's thread pointer, set by the libc from the TLS segment |
 | 72 | `task_freeze()` | a template (`template=NAME`) stops here, set up; each clone resumes here with SUCCESS. INVAL for any other task, BUSY while it has other threads |
+| 73 | `link_connect(name, len, *fd)` | the connecting end of a link to listener NAME, which `link=NAME` (or `link=@RUNTIME`) on the task's command line grants; always non-blocking. NOTCAPABLE otherwise, AGAIN while its backlog is full; a link the core refused reads CONNREFUSED |
+| 74 | `net_open(*fd)` | the network descriptor of the task's own TCP (`tcp=own` or `lambda=PORT`), readable to `poll_oneoff` while frames wait. NOTCAPABLE for any other task |
+| 75 | `net_claim(fd, port)` | hold TCP port PORT to listen on, within its `net=` list (the verified port table) |
+| 76, 77 | `net_take(fd, buf, len, *n)`, `net_send(fd, buf, len, *n)` | the frames for its ports in; frames out, each through the verified check (`netown::own_may_send`) |
+| 78 | `net_info(fd, buf)` | its address, prefix, gateway and MAC |
 
-Calls 64 and up are the ones WebAssembly has as instructions (memory.grow,
+Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
-calls.
+calls. Calls 73 to 78 are the shared gateway's (below): WASI preview 1 has
+no call to open a connection, and wasi:sockets exists only in the
+component model. Each is granted by the command line, as the Linux calls
+they replace were, and answers NOTCAPABLE to any other task.
 
 ## Listeners and links
 
@@ -74,28 +84,59 @@ A capability task has no sockets. It is given connections:
 * `listen=NAME` on a capability task's command line makes a listener named
   NAME. The task holds it as descriptor 3 (the first after stdio) and takes
   connections from it with `sock_accept`.
-* `link=NAME` on one other task's command line (a Linux task) lets that task
-  open connections to the listener: call `0x1010(name, len)` gives a
-  non-blocking descriptor that works with read, write, shutdown, close and
-  epoll. Every listener is linked to by one task, or by the copies of one
-  gateway (a port group: `lambda=PORT` and one `tenant=`, typically one copy
-  per core). The boot stops otherwise, with the reason.
+* `link=NAME` on one other capability task's command line (the gateway)
+  lets that task open connections to the listener: `link_connect` gives a
+  non-blocking descriptor that works with `fd_read`, `fd_write`,
+  `sock_recv`, `sock_send`, `sock_shutdown`, `fd_close` and `poll_oneoff`.
+  A Linux task cannot be given `link=` (the Linux layer's call `0x1010`
+  that the gateway used is gone), so no Linux call reaches a tenant's
+  handler. Every listener is linked to by one task, or by the copies of
+  one gateway (a port group: `lambda=PORT` and one `tenant=`, typically one
+  copy per core). A task does not link to its own listener, and a
+  template, clone, builder or runner links to none (a link end is never in
+  a template's or a clone's table). The boot stops otherwise, with the
+  reason.
 * A link is a pair of byte queues (64 KiB each way) in the core
   (`guest/links.rs`), behind one leaf lock. Each end records the process
   that holds it, and every operation checks that holder, so a descriptor
   works only in its own task. A task that ends or restarts gives back every
   end it holds. A link is freed once neither end holds it.
 
-`guest/linux/relay` is that Linux task for TCP: the shared HTTP gateway
-(below). `guest/linux/dispatch` is the capability task behind it: an
-HTTP/1.1 server in Rust, no std, over wasi-libc (below), one per tenant.
-`guest/dispatch.sh` drives them from the host.
+`guest/linux/relay` is that task for TCP: the shared HTTP gateway (below),
+itself a capability task. `guest/linux/dispatch` is the capability task
+behind it: an HTTP/1.1 server in Rust, no std, over wasi-libc (below), one
+per tenant. `guest/dispatch.sh` drives them from the host.
+
+## The gateway's own TCP
+
+The gateway runs its own TCP, as every app on the core does (the core has
+no sockets): smoltcp in the task, on the Ethernet frames for its ports.
+`tcp=own` (or `lambda=PORT`, a port group's copy) on a capability task's
+command line grants it, with the ports of its `net=` list (`net=` the
+first word, as on a Linux task). `net_open` gives the network descriptor;
+`net_claim` holds a port to listen on, in the verified port table;
+`net_take` takes the frames waiting for its ports (never waiting:
+`poll_oneoff` on the descriptor waits); `net_send` sends frames, each one
+checked by the verified `netown::own_may_send` (from its own address and
+ports, to where its `out=` list allows), the rest dropped. These are the
+same checks and the same code (`linux.rs`, `own_call`) as the Linux
+layer's calls `0x1002` to `0x1008`, which `apptcp` makes for a Linux app;
+only the outgoing port block and UDP are left out, as the gateway needs
+neither. A raw disk region (`region=`) is still refused to a capability
+task. `guest/cap.sh` checks each call and refusal, and `guest/capfuzz.sh`
+fuzzes them on a real network descriptor.
 
 ## The shared gateway
 
 A load balancer's connection is long-lived and carries many tenants'
-requests one after another, so one gateway sees them all. It is kept small
-and strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
+requests one after another, so one gateway sees them all. It is the one
+task that parses what the internet sends, so it is a capability task
+(`abi=cap`): Rust without std or libc, with smoltcp for its TCP and an
+executor of its own (a task per connection, woken by its socket, its link
+or a timer through `poll_oneoff`). Every system call it can make is one of
+the capability ABI's; the Linux gateway it replaced (tokio over `apptcp`)
+made 20 different Linux calls and six of the core's. It is kept small and
+strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
 
 * **TLS stays at the balancer** (an ALB, or Hetzner's), which sends plain
   HTTP/1.1. The gateway takes only the plain RFC 9112 a balancer sends, and
@@ -437,5 +478,12 @@ checked the same way. Links and listeners are the verified
 remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 `tools/panic_audit.py`. The ROADMAP's "the Linux ABI stays" now reads: it
 stays for trusted tasks, and untrusted tasks get the capability ABI only. A
-core built without `linux.rs` and `sock.rs`, for nodes that run only
-capability tasks, is a later goal.
+core built without `linux.rs`, `sock.rs` and `vfs.rs`, for nodes that run
+only capability tasks, is a later goal. With the gateway on the capability
+ABI, a node that serves only functions (the gateway, a registry and its
+tenants) still runs two Linux tasks: the log shipper (`linux/logship`,
+outgoing TCP to object storage) and a tenant's control task
+(`linux/control`, LOAD). Everything else on the Linux layer is a
+container's own program (`web`, `lambda`, `h3`, `grpcudp`, Go, the Linux
+CPython and QuickJS) or a stateful service on a raw disk region
+(`sqlrep`, `objstore`).
