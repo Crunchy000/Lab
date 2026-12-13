@@ -492,8 +492,8 @@ jobs:
     # TCP relay through a listener (dispatch.sh): keep-alive, pipelining,
     # large bodies, the errors, a crash and its restart. Then JavaScript on
     # the same libc (jsrt.sh): quickjs-ng without std, its own event loop,
-    # a module run to completion, and Workers-style handlers behind the
-    # gateway.
+    # a module run to completion, Workers-style handlers behind the
+    # gateway, and JS tenants loaded from the registry.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
@@ -515,6 +515,8 @@ jobs:
         run: QEMU_SMP=2 guest/registry.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
+      - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
+        run: QEMU_SMP=2 guest/jsrt-registry.sh
 
   pycap:
     needs: changes

@@ -29,6 +29,7 @@ pub struct sockaddr {
 
 pub const POLLIN: i16 = 0x1;
 pub const POLLOUT: i16 = 0x2;
+pub const POLLHUP: i16 = 0x2000;
 pub const POLLNVAL: i16 = 0x4000;
 pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
