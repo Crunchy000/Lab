@@ -102,6 +102,8 @@ pub mod slots;
 pub mod linktab;
 #[path = "../src/captab.rs"]
 pub mod captab;
+#[path = "../src/regids.rs"]
+pub mod regids;
 #[path = "../src/layerhdr.rs"]
 pub mod layerhdr;
 #[path = "../src/nospec.rs"]
@@ -3628,10 +3630,10 @@ static ROLE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(ROLE_NONE) }; MAX_PR
 static BUILDING: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
 /// The runtime a builder or runner serves (its `builder=`/`runner=`).
 static ROLE_BASE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
-/// The layer, and the layer's generation (`registry::GEN`), a runner's
+/// The layer, and the layer's generation (`registry::gen`), a runner's
 /// page map was made from: another, and the next run makes a new map.
 static PM_FROM: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
-static PM_GEN: [core::sync::atomic::AtomicU32; MAX_PROCS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PROCS];
+static PM_GEN: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
 
 fn role(k: usize) -> u8 {
     ROLE.get(k).map_or(ROLE_NONE, |a| a.load(Ordering::Relaxed))
@@ -3801,9 +3803,9 @@ fn clone_idle(k: usize) -> bool {
 /// when every slot is busy or `t` has not frozen: the caller refuses the
 /// connection (the gateway's 503).
 ///
-/// Takes no lock and may be called on any core (`links::connect` holds the
-/// link table's lock, a leaf): the slot is claimed with one
-/// compare-and-swap, and its own core starts the run in its lifecycle work
+/// May be called on any core (`links::connect` holds the link table's
+/// lock; a registry layer's run is counted under the registry's id lock,
+/// taken after it, a leaf): the slot is claimed with one compare-and-swap, and its own core starts the run in its lifecycle work
 /// (`Core::respawn`), woken for it here.
 pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
     if !is_frozen(t) {
@@ -3824,11 +3826,7 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
             // Nor one past the runs its cap is worth (`cpu::max_runs`): the
             // runs of all its layers under way, counted under the link
             // table's lock as this one is.
-            let running = (MAX_PROCS..MAX_IDS)
-                .filter(|&s| DYN_TENANT.get(s).is_some_and(|a| a.load(Ordering::Acquire) == tn as u16))
-                .filter_map(|s| registry::REFS.get(s).map(|r| r.load(Ordering::Acquire) as u64))
-                .fold(0u64, u64::saturating_add);
-            if running >= cpu::max_runs(tn) {
+            if registry::runs_of_tenant(tn) >= cpu::max_runs(tn) {
                 return None;
             }
         }
@@ -3837,12 +3835,20 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
         // on core `prefer` first. Bound to the layer for this run.
         let base = base_of(t);
         let runner = |k: usize| role(k) == ROLE_RUNNER && ROLE_BASE.get(k).is_some_and(|b| b.load(Ordering::Relaxed) as usize == base);
-        let warm = |k: usize| PM_FROM.get(k).is_some_and(|a| a.load(Ordering::Relaxed) as usize == t) && PM_GEN.get(k).zip(registry::GEN.get(t)).is_some_and(|(a, b)| a.load(Ordering::Relaxed) == b.load(Ordering::Acquire));
-        let k = (0..n)
+        // The run is counted from here (verified `regids::take`: only on a
+        // layer that is built and not being dropped), and its generation
+        // read under the same lock.
+        let gen = registry::take(t)?;
+        let warm = |k: usize| PM_FROM.get(k).is_some_and(|a| a.load(Ordering::Relaxed) as usize == t) && PM_GEN.get(k).is_some_and(|a| a.load(Ordering::Relaxed) == gen);
+        let Some(k) = (0..n)
             .find(|&k| runner(k) && warm(k) && proc_home(k) == prefer && park(k))
             .or_else(|| (0..n).find(|&k| runner(k) && warm(k) && park(k)))
             .or_else(|| (0..n).find(|&k| runner(k) && proc_home(k) == prefer && park(k)))
-            .or_else(|| (0..n).find(|&k| runner(k) && park(k)))?;
+            .or_else(|| (0..n).find(|&k| runner(k) && park(k)))
+        else {
+            registry::put_back(t);
+            return None;
+        };
         if let Some(a) = CLONE_OF.get(k) {
             a.store(t as u8, Ordering::Release); // t < MAX_IDS <= 255
         }
@@ -3857,9 +3863,6 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
         // its line gives them (the slot is parked: none of its threads runs).
         let e = registry::entry_of(t);
         cpu::bind(k, e.and_then(|e| e.task_cpu).map(cpu::budget_of), e.and_then(|e| e.run_cpu_ms).map(|ms| ms.saturating_mul(1000)));
-        if let Some(r) = registry::REFS.get(t) {
-            r.fetch_add(1, Ordering::AcqRel);
-        }
         k
     } else {
         let claim = |k: usize| template_of(k) == Some(t) && on_demand(k) && park(k);
@@ -4190,8 +4193,7 @@ fn build_next() {
         if st.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             continue;
         }
-        let s = (MAX_PROCS..MAX_IDS).find(|&s| registry::STATE.get(s).is_some_and(|a| a.compare_exchange(registry::QUEUED, registry::BUILDING, Ordering::AcqRel, Ordering::Relaxed).is_ok()));
-        let Some(s) = s else {
+        let Some(s) = registry::start_build() else {
             st.store(SLOT_PARKED, Ordering::Release);
             return;
         };
@@ -4466,7 +4468,7 @@ impl Core {
         if let Some(a) = registry::LAST_US.get(s) {
             a.store(arch::now_us(), Ordering::Relaxed);
         }
-        registry::set_state(s, registry::READY);
+        registry::built(s);
         // The connections that came while it was built (or loaded).
         links::drain();
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
@@ -4765,12 +4767,12 @@ impl Core {
             links::drain();
         }
         let last_of = |s: usize| registry::LAST_US.get(s).map_or(now, |a| a.load(Ordering::Relaxed));
-        let unused = |s: usize| registry::state(s) == registry::READY && registry::REFS.get(s).is_some_and(|a| a.load(Ordering::Acquire) == 0);
+        let unused = |s: usize| registry::state(s) == registry::READY && registry::refs(s) == 0;
         // Every id taken when a tenant needed one: the layer unused for
         // longest goes now, idle long enough or not.
         // (Unless one is free by now: a claim that failed just before the
         // last drop asked too.)
-        let full = !(MAX_PROCS..MAX_IDS).any(|s| registry::state(s) == registry::FREE);
+        let full = !registry::any_free();
         let asked = registry::PRESSURE.swap(0, Ordering::Relaxed);
         let fresh = asked != 0 && asked > registry::EVICTED_US.load(Ordering::Relaxed);
         let lru = if fresh && full { (MAX_PROCS..MAX_IDS).filter(|&s| unused(s)).min_by_key(|&s| last_of(s)) } else { None };
@@ -4785,6 +4787,11 @@ impl Core {
             // No run starts once its listener is gone (`retire` checks under
             // the lock that runs are counted under).
             if !links::retire(s as u8, false) {
+                continue;
+            }
+            // From here no run of it starts (verified `regids::drop_start`:
+            // only with none under way).
+            if !registry::drop_start(s, false) {
                 continue;
             }
             let name = registry::entry_of(s).map_or(String::new(), |e| e.name.clone());
@@ -4848,7 +4855,9 @@ impl Core {
             core_note(k, &format!("its layer ended before it froze: not loaded, and its requests are refused for {} s", registry::RETRY_US / 1_000_000));
             registry::failed(s);
             links::retire(s as u8, true);
-            self.layer_drop(s);
+            if registry::drop_start(s, true) {
+                self.layer_drop(s);
+            }
             clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
             return self.builder_free(k);
         }
@@ -4859,9 +4868,7 @@ impl Core {
                 if let Some(a) = registry::LAST_US.get(t) {
                     a.store(arch::now_us(), Ordering::Relaxed);
                 }
-                if let Some(r) = registry::REFS.get(t) {
-                    let _ = r.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-                }
+                registry::put_back(t);
             }
         }
         clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
@@ -4930,7 +4937,7 @@ impl Core {
         // this id): it holds no frame between runs (`clone_discard`), so the
         // map goes, and a new one is made from this run's layer.
         if role(k) == ROLE_RUNNER {
-            let gen = registry::GEN.get(t).map_or(0, |a| a.load(Ordering::Acquire));
+            let gen = registry::gen(t);
             let same = PM_FROM.get(k).is_some_and(|a| a.load(Ordering::Relaxed) as usize == t) && PM_GEN.get(k).is_some_and(|a| a.load(Ordering::Relaxed) == gen);
             if !same {
                 drop(pm_take(k));

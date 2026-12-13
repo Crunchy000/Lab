@@ -312,3 +312,10 @@ path = "fuzz_targets/linktab.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "regids"
+path = "fuzz_targets/regids.rs"
+test = false
+doc = false
+bench = false
