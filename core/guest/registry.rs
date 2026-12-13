@@ -5,8 +5,12 @@
 //! tenants, one a line:
 //!
 //! ```text
-//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [key=HEX] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
 //! ```
+//!
+//! `key=` is the tenant's HSS/LMS public key (60 bytes, 120 hex digits,
+//! `bundle keygen` writes one): a request for its log signed by that key may
+//! reach the core through any control task (`Core::tlogs`, `tlog.rs`).
 //!
 //! `tenant_cpu=` caps the CPU all of the tenant's requests use together,
 //! `task_cpu=` each request's run on its own, both in percent of one core;
@@ -63,8 +67,27 @@ pub struct Entry {
     pub task_cpu: Option<u64>,
     /// `run_cpu_ms=`: the most CPU one run may use.
     pub run_cpu_ms: Option<u64>,
+    /// `key=`: its public key, for signed requests for its log.
+    pub key: Option<[u8; KEY]>,
     /// Its layer's arguments.
     pub args: Vec<String>,
+}
+
+/// A tenant's public key: an HSS/LMS key, 60 bytes.
+pub const KEY: usize = 60;
+
+/// `HEX` as a public key, if it is one.
+fn key_of(hex: &str) -> Option<[u8; KEY]> {
+    let b = hex.as_bytes();
+    if b.len() != 2 * KEY {
+        return None;
+    }
+    let mut k = [0u8; KEY];
+    for (i, d) in k.iter_mut().enumerate() {
+        let pair = core::str::from_utf8(b.get(2 * i..2 * i + 2)?).ok()?;
+        *d = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(k)
 }
 
 pub struct Registry {
@@ -110,7 +133,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
@@ -128,12 +151,14 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 e.task_cpu = Some(num(v)?.min(100 * 64));
             } else if let Some(v) = w.strip_prefix("run_cpu_ms=") {
                 e.run_cpu_ms = Some(num(v)?.min(1 << 32));
+            } else if let Some(v) = w.strip_prefix("key=") {
+                e.key = Some(key_of(v).ok_or_else(|| alloc::format!("line {at}: key= is not a public key (120 hex digits)"))?);
             } else if let Some(v) = w.strip_prefix("env=") {
                 e.env.push(String::from(v));
             } else if let Some(v) = w.strip_prefix("dir=") {
                 e.dirs.push(crate::parse_dir(v).ok_or_else(|| alloc::format!("line {at}: dir={v}: give HOST::GUEST:ro, both absolute"))?);
             } else if w.contains('=') && e.args.is_empty() {
-                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, env= and dir=, then its arguments"));
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, key=, env= and dir=, then its arguments"));
             } else {
                 e.args.push(String::from(w));
             }
@@ -179,6 +204,11 @@ pub fn entry_of(s: usize) -> Option<&'static Entry> {
 pub fn index_of(s: usize) -> Option<usize> {
     let i = ENTRY.get(s)?.load(Ordering::Acquire) as usize;
     (i < get()?.entries.len()).then_some(i)
+}
+
+/// The line of the file of tenant `name`, and its entry.
+pub fn find(name: &[u8]) -> Option<(usize, &'static Entry)> {
+    get()?.entries.iter().enumerate().find(|(_, e)| e.name.as_bytes() == name)
 }
 
 /// Is `name` a tenant of the registry?
