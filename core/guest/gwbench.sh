@@ -5,7 +5,8 @@
 # GET /health for SECS seconds, alternating tenants, with keep-alive and
 # then with a connection per request.
 #   guest/gwbench.sh                                  1 core, 1 gateway
-#   CORES=4 GATEWAYS=4 guest/gwbench.sh
+#   CORES=2 GATEWAYS=2 guest/gwbench.sh
+#   CORES=2 CLONES=4 guest/gwbench.sh               (each request in a fresh clone)
 #   QEMU_AARCH64=$PWD/kvm/qemu CORES=4 GATEWAYS=4 guest/gwbench.sh   (KVM, kvm/README.md)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -20,16 +21,35 @@ tmp="$(mktemp -d)"; qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="$(./port.sh)"
-printf '%s\0' "abi=cap listen=acme restarts=3 dispatch acme" > "$tmp/cmd0"
-printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
-ld=(-device "loader,file=$disp,addr=0x47000000,force-raw=on" -device "loader,file=$disp,addr=0x47400000,force-raw=on"
-    -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on")
+clones="${CLONES:-0}"
+ld=(-device "loader,file=$disp,addr=0x47000000,force-raw=on" -device "loader,file=$disp,addr=0x47400000,force-raw=on")
+cmd() { printf '%s\0' "$2" > "$tmp/cmd$1"; ld+=(-device "loader,file=$tmp/cmd$1,addr=$(printf '0x%x' $((0x46ff0000 + $1 * 0x1000))),force-raw=on"); }
+k=2
+if [[ $clones == 0 ]]; then
+  # One long-lived handler per tenant.
+  cmd 0 "abi=cap listen=acme restarts=3 dispatch acme"
+  cmd 1 "abi=cap listen=beta restarts=3 dispatch beta"
+else
+  # Each tenant a template that freezes once set up, with CLONES clone
+  # slots spread over the cores: every request runs in a fresh clone.
+  cmd 0 "abi=cap listen=acme tenant=0 template=acme pool=${POOL_MIB:-8} dispatch acme"
+  cmd 1 "abi=cap listen=beta tenant=1 template=beta pool=${POOL_MIB:-8} dispatch beta"
+  for t in 0 1; do
+    name=$([[ $t == 0 ]] && echo acme || echo beta)
+    for ((j = 0; j < clones; j++)); do
+      # (image=: the template's slot, as every process has one; a clone
+      # runs its template's memory, copied on write.)
+      cmd $k "clone abi=cap tenant=$t image=$t clone_of=$name core=$((j % cores))"
+      k=$((k + 1))
+    done
+  done
+fi
 for ((g = 0; g < gws; g++)); do
-  k=$((g + 2))
-  printf '%s\0' "relay 8080 acme beta lambda=8080 tenant=9 core=$g link=acme link=beta restarts=0" > "$tmp/cmd$k"
-  ld+=(-device "loader,file=$relay,addr=$(printf '0x%x' $((0x47000000 + k * 0x400000))),force-raw=on"
-       -device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
+  # Every copy from image slot 2 (there are four, 4 MiB each).
+  cmd $k "relay 8080 acme beta lambda=8080 tenant=9 image=2 core=$g link=acme link=beta restarts=0"
+  k=$((k + 1))
 done
+ld+=(-device "loader,file=$relay,addr=0x47800000,force-raw=on")
 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "$cores" -display none \
   -nodefaults -no-reboot -serial "file:$tmp/serial.log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -37,9 +57,9 @@ done
   "${ld[@]}" -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
-python3 - "$port" "$clients" "$secs" "$cores" "$gws" <<'PY'
+python3 - "$port" "$clients" "$secs" "$cores" "$gws" "$clones" <<'PY' || { echo "--- serial log, last 40 lines"; grep -av "^ok    abi" "$tmp/serial.log" | grep -av "os error 11" | grep -av "^ok    \(abi\|link\|disk\|memory\|pci\)" | tail -n 60; exit 1; }
 import multiprocessing as mp, socket, sys, time
-port, clients, secs, cores, gws = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
+port, clients, secs, cores, gws, clones = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6])
 
 def one(host, s=None):
     s = s or socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -76,5 +96,5 @@ for keep in (True, False):
     total = sum(q.get() for _ in ps)
     [p.join() for p in ps]
     mode = "keep-alive" if keep else "a connection each"
-    print(f"ok    gwbench: {total / secs:.0f} requests a second, {mode}: {cores} core(s), {gws} gateway(s), {clients} clients, one handler per tenant")
+    print(f"ok    gwbench: {total / secs:.0f} requests a second, {mode}: {cores} core(s), {gws} gateway(s), {clients} clients, " + (f"a fresh clone per request ({clones} slots per tenant)" if clones else "one handler per tenant"))
 PY

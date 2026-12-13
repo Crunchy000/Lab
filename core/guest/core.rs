@@ -1762,7 +1762,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3569,6 +3569,12 @@ fn is_clone_slot(k: usize) -> bool {
     template_of(k).is_some()
 }
 
+/// Task `k` has one thread (on this core, where all of a task's threads
+/// are): it may freeze.
+pub fn only_thread(k: u8) -> bool {
+    LOCAL.mine().is_some_and(|s| (0..s.slots()).filter(|&j| s.threads.get(j).is_some_and(|t| t.owner == k && !matches!(t.st, threads::St::Free))).fold(0usize, |n, _| n.saturating_add(1)) == 1)
+}
+
 pub fn is_template(k: usize) -> bool {
     POOL_UNITS.get(k).is_some_and(|a| a.load(Ordering::Relaxed) > 0)
 }
@@ -4376,8 +4382,7 @@ fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<T
         // kill(getpid() or 0, SIGSTOP) from a template: it freezes, if it
         // is its only thread (else EBUSY).
         129 if is_template(k as usize) && a[1] == 19 && (a[0] == 0 || Some(a[0]) == PIDS.get(k as usize).map(|p| p.load(Ordering::Relaxed))) => {
-            let alone = LOCAL.mine().is_some_and(|s| (0..s.slots()).filter(|&j| s.threads.get(j).is_some_and(|t| t.owner == k && !matches!(t.st, threads::St::Free))).fold(0usize, |n, _| n.saturating_add(1)) == 1);
-            if alone { TNext::Freeze } else { err(16) }
+            if only_thread(k) { TNext::Freeze } else { err(16) }
         }
         96 => {
             if let Some(mut s) = LOCAL.mine() {
@@ -5104,7 +5109,7 @@ extern "C" fn guest_main() -> ! {
         let own_tcp = proc.own_tcp;
         let ports = proc.allowed_ports().map(<[u16]>::to_vec);
         let lambda = proc.arg("lambda").and_then(|v| v.parse::<u16>().ok());
-        let tenant_arg = proc.arg("tenant").and_then(|v| v.parse::<u8>().ok());
+        let tenant_arg = cmd_word(k, "tenant=").and_then(|v| v.parse::<u8>().ok());
         roles.push(match proc.arg("role") {
             Some("control") => envelope::Role::Control,
             _ => envelope::Role::Workload,

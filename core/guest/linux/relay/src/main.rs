@@ -138,7 +138,20 @@ async fn serve(tcp: &mut TcpStream, tenants: &[String]) -> Result<(), String> {
             let _ = tcp.write_all(&reply(404, "no such tenant")).await;
             return Ok(());
         }
-        let mut hd = match connect(&name) {
+        // A tenant whose handler is a template answers each request in a
+        // fresh clone; while every clone slot is busy the core says EAGAIN.
+        // Wait for one, a little (BUSY_MS), before answering 503.
+        let mut tries = 0u64;
+        let got = loop {
+            match connect(&name) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && tries < BUSY_MS => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                r => break r,
+            }
+        };
+        let mut hd = match got {
             Ok(x) => x,
             Err(e) => {
                 let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
@@ -300,6 +313,10 @@ async fn send(tcp: &mut TcpStream, data: &[u8], inb: &mut Vec<u8>, client_gone: 
     }
     Ok(())
 }
+
+/// How long a request may wait for a free clone of its tenant's handler
+/// (about: 1 ms a try) before the gateway answers 503.
+const BUSY_MS: u64 = 2000;
 
 /// How long a balancer's connection may wait between requests (above an
 /// ALB's default idle timeout of 60 s, so the balancer closes first).
