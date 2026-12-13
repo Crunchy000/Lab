@@ -601,6 +601,91 @@ pub fn cpu_rng() -> Option<&'static str> {
     (isar0 >> 60 != 0).then_some("RNDR")
 }
 
+/// The CPU's SHA-256 instructions (FEAT_SHA256: ID_AA64ISAR0_EL1.SHA2,
+/// bits 15:12, is 1 or more; every Cortex-A76 and Neoverse core).
+pub fn cpu_sha256() -> bool {
+    let isar0: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags)) };
+    (isar0 >> 12) & 0xf != 0
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// SHA-256 of `data` with the CPU's instructions: `None` if it has none.
+/// Trusted (the instructions, and the padding here); `store::sha_setup`
+/// checks it against the verified `sha256.rs` at boot before it is used.
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+    if !cpu_sha256() {
+        return None;
+    }
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let full = data.len() - data.len() % 64;
+    let (body, rest) = data.split_at(full);
+    // The last block or two: the rest, 0x80, zeros, the length in bits.
+    let mut tail = [0u8; 128];
+    for (d, s) in tail.iter_mut().zip(rest) {
+        *d = *s;
+    }
+    if let Some(b) = tail.get_mut(rest.len()) {
+        *b = 0x80;
+    }
+    let n = if rest.len() < 56 { 64 } else { 128 };
+    let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+    for (d, s) in tail.iter_mut().skip(n - 8).zip(bits.iter()) {
+        *d = *s;
+    }
+    // SAFETY: the CPU has the instructions (checked above); each call is
+    // given whole 64-byte blocks.
+    unsafe {
+        sha256_blocks(&mut h, body);
+        sha256_blocks(&mut h, tail.get(..n).unwrap_or(&[]));
+    }
+    let mut out = [0u8; 32];
+    for (o, w) in out.chunks_exact_mut(4).zip(h.iter()) {
+        o.copy_from_slice(&w.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Compress each whole 64-byte block of `blocks` into `h` (a trailing part
+/// block is ignored).
+#[target_feature(enable = "sha2")]
+unsafe fn sha256_blocks(h: &mut [u32; 8], blocks: &[u8]) {
+    use core::arch::aarch64::*;
+    let mut abcd = vld1q_u32(h.as_ptr());
+    let mut efgh = vld1q_u32(h.as_ptr().add(4));
+    for blk in blocks.chunks_exact(64) {
+        let (abcd0, efgh0) = (abcd, efgh);
+        let p = blk.as_ptr();
+        let mut m = [
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(16)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(32)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(48)))),
+        ];
+        for (i, k) in (0..16usize).zip(SHA256_K.chunks_exact(4)) {
+            let w = m[i % 4];
+            let wk = vaddq_u32(w, vld1q_u32(k.as_ptr()));
+            let a = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, a, wk);
+            if i < 12 {
+                // The schedule's next four words, in place of these.
+                m[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w, m[(i + 1) % 4]), m[(i + 2) % 4], m[(i + 3) % 4]);
+            }
+        }
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+    }
+    vst1q_u32(h.as_mut_ptr(), abcd);
+    vst1q_u32(h.as_mut_ptr().add(4), efgh);
+}
+
 /// 64 random bits from RNDR (only once `cpu_rng` said there is one): `None`
 /// if it had none this time (it sets Z then; the next try may have some).
 pub fn cpu_random() -> Option<u64> {

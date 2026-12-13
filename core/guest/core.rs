@@ -4097,6 +4097,7 @@ fn store_setup() -> Option<store::Store> {
     let bytes = vol::region_size(store::STORE_K)?;
     match store::Store::new(bytes, r.entries.len()) {
         Some(st) => {
+            println!("ok    registry: layer store digests: {}", store::sha_setup());
             println!(
                 "ok    registry: layer store of {mib} MiB on the disk, {} KiB a tenant; a layer is saved after its first build and loaded from there after it is dropped, each {} KiB of it checked against a SHA-256 digest kept in memory (the disk is not trusted)",
                 st.slot / 1024,
