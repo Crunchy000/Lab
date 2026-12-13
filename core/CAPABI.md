@@ -206,6 +206,24 @@ A tenant whose layer fails as it sets up is refused (the gateway's 503)
 for 10 s rather than built again for each request. `registry.sh` checks
 this with 54 tenants on six slots.
 
+**A layer store.** `store=MiB` on the runtime gives the registry a raw
+region of the disk (virtio-blk or NVMe; `guest/store.rs`), split evenly
+among the tenants. Once a layer has frozen, the core writes it there: a
+header (the thread's registers, the brk and mmap area, the descriptor
+table, every page's permission, which pages are its own), then each page of
+its own. When a dropped layer is asked for again, the builder reads it back
+instead of running the tenant's set-up: each page goes into a frame of its
+own (verified `clones::cow`, within its `layer=` quota), the permissions
+and record are restored, and the thread resumes at its freeze call, so the
+layer freezes as if it had been built. The disk is not trusted: a layer is
+written in 256 KiB groups and each group's SHA-256 digest stays in the
+core's memory, never on the disk. A load checks each group before using
+any of it; a mismatch, a short read or a header that does not fit the
+runtime discards what was loaded and builds the layer again. The region is
+no process's (no call reaches it), and the store lasts as long as the boot.
+A layer holding a link or a pending poll is not saved. `pyhttp.sh` checks a
+save, a load after an idle drop, and a disk zeroed behind the core's back.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
@@ -244,7 +262,8 @@ thread and its own poll loop for timers, microtasks and connections.
   As a template (`template=NAME`), it freezes once the module has run,
   and each request gets a fresh clone. As a shared base (`shared=1`, no
   listener), it freezes with no tenant code. Each tenant's layer loads
-  its module (for now base64 in its `env=` file) and freezes again, adding
+  its module (`/app/app.js` in a `dir=` of its own, with the files it
+  imports) and freezes again, adding
   about 0.5–1.1 MiB of its own pages. It can be a registry's shared
   runtime, with a line per JS tenant (`guest/jsrt-registry.sh`).
 * **Without one**, the module runs to completion and the task exits.

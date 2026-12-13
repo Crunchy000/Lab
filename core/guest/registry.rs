@@ -157,6 +157,12 @@ pub fn entry_of(s: usize) -> Option<&'static Entry> {
     get()?.entries.get(i as usize)
 }
 
+/// The index in `entries` of the entry id `s` holds.
+pub fn index_of(s: usize) -> Option<usize> {
+    let i = ENTRY.get(s)?.load(Ordering::Acquire) as usize;
+    (i < get()?.entries.len()).then_some(i)
+}
+
 /// Is `name` a tenant of the registry?
 pub fn known(name: &str) -> bool {
     get().is_some_and(|r| r.entries.iter().any(|e| e.name == name))

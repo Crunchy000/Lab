@@ -3,14 +3,14 @@
 # frozen once as the shared runtime (rt, no tenant code), a tenants file
 # with a line per JS tenant, and each tenant's layer built on its first
 # request by a builder slot: a clone of the runtime that loads that
-# tenant's module from its own env= file and freezes. Its requests run in
+# tenant's module from its own directory (dir=) and freezes. Its requests run in
 # either of two runner slots, bound to its layer for the run; a layer
 # idle for idle_ms is dropped and built again on its next request.
 #
 # From the host: alpha (linux/jsrt/test/app.js) loaded on its first
 # request, a fresh run per request; beta (tenant2.js, reuse=3) three to a
-# run; twelve small tenants sharing one module, each told apart by its own
-# env= file; tenants at once; a tenant whose module throws as it loads
+# run; twelve small tenants sharing one directory, each told apart by its
+# own env= file; tenants at once; a tenant whose module throws as it loads
 # (503, not built again for each request); and alpha dropped once idle,
 # then loaded again. Prints each layer's own pages on top of the runtime.
 set -euo pipefail
@@ -23,22 +23,27 @@ relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
 tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/root/app" "$tmp/root/etc"
+mkdir -p "$tmp/root/app" "$tmp/root/etc" "$tmp/root/srv/alpha" "$tmp/root/srv/beta/lib" "$tmp/root/srv/boom" "$tmp/root/srv/small"
 cp -r linux/rootfs/. "$tmp/root/"
-m() { base64 -w0 "linux/jsrt/test/$1"; }
+# Each tenant's code in a directory of its own, given to its layer as
+# /app (dir=HOST::/app:ro); the twelve small tenants share one.
+t=linux/jsrt/test
+cp $t/app.js "$tmp/root/srv/alpha/app.js"
+cp $t/tenant2.js "$tmp/root/srv/beta/app.js"
+cp $t/lib/greet.js "$tmp/root/srv/beta/lib/greet.js"
+cp $t/boom.js "$tmp/root/srv/boom/app.js"
+cp $t/small.js "$tmp/root/srv/small/app.js"
 printf 'GREETING=hello from env\nJSRT_RUN_MS=1000\nJSRT_REQUEST_MS=3000\n' > "$tmp/root/app/jsrt.env"
-printf 'ALPHA_ONLY=1\nJSRT_MODULE_B64=%s\n' "$(m app.js)" > "$tmp/root/app/alpha.env"
-printf 'GREETING=hello beta\nJSRT_MODULE_B64=%s\n' "$(m tenant2.js)" > "$tmp/root/app/beta.env"
-printf 'JSRT_MODULE_B64=%s\n' "$(m boom.js)" > "$tmp/root/app/boom.env"
-printf 'JSRT_MODULE_B64=%s\n' "$(m small.js)" > "$tmp/root/app/small.env"
+printf 'ALPHA_ONLY=1\n' > "$tmp/root/app/alpha.env"
+printf 'GREETING=hello beta\n' > "$tmp/root/app/beta.env"
 {
-  echo "# NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... ARGS..."
-  echo "alpha tenant=20 env=/app/alpha.env jsrt alpha"
-  echo "beta tenant=21 reuse=3 env=/app/beta.env jsrt beta"
-  echo "boom tenant=22 env=/app/boom.env jsrt boom"
+  echo "# NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... [dir=HOST::GUEST:ro]... ARGS..."
+  echo "alpha tenant=20 env=/app/alpha.env dir=/srv/alpha::/app:ro jsrt alpha"
+  echo "beta tenant=21 reuse=3 env=/app/beta.env dir=/srv/beta::/app:ro jsrt beta"
+  echo "boom tenant=22 dir=/srv/boom::/app:ro jsrt boom"
   for i in $(seq 1 12); do
     echo "NAME=t$i" > "$tmp/root/app/t$i.env"
-    echo "t$i tenant=$((100 + i)) env=/app/small.env env=/app/t$i.env jsrt t$i"
+    echo "t$i tenant=$((100 + i)) env=/app/t$i.env dir=/srv/small::/app:ro jsrt t$i"
   done
 } > "$tmp/root/etc/tenants"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
@@ -109,7 +114,7 @@ assert s == 404, s
 print("ok    jsrt registry: an unknown tenant is 404")
 
 # alpha's first request builds its layer: test/app.js, loaded from its
-# env= file, with its own environment on top of the runtime's.
+# own directory, with its own environment on top of the runtime's.
 t0 = time.time()
 s, b = req(conn(), "alpha.example")
 first_ms = (time.time() - t0) * 1000
@@ -136,12 +141,12 @@ for _ in range(7):
     s, b = req(c, "beta.example", "/env")
     assert s == 200, (s, b)
     j = json.loads(b)
-    assert j["greeting"] == "hello beta" and j["other"] is None and not j["module"], j
+    assert j["greeting"] == "hello beta" and j["other"] is None, j
     got.append(j["served"])
 assert got == [1, 2, 3, 1, 2, 3, 1], got
 print("ok    jsrt registry: alpha (reuse=1) answered each request in a fresh run of its layer, each with its own Math.random; beta (reuse=3) three to a run")
 
-# Twelve small tenants, one module, each its own NAME; in turn on one
+# Twelve small tenants, one directory, each its own NAME; in turn on one
 # connection, each answered by its own.
 c = conn()
 for i in range(1, 13):
@@ -151,7 +156,7 @@ for i in range(24):
     name = ("alpha", "beta", "t1", "t7")[i % 4]
     s, b = req(c, f"{name}.example")
     assert s == 200, (name, s, b)
-print("ok    jsrt registry: twelve tenants sharing one module, each with its own env=, loaded on first request; four in turn on one connection")
+print("ok    jsrt registry: twelve tenants sharing one directory, each with its own env=, loaded on first request; four in turn on one connection")
 
 # Several tenants at once.
 errs = []

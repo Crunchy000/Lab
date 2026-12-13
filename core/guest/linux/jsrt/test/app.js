@@ -70,6 +70,7 @@ export default {
           order: order.join(","), headers: [...h].map((p) => p.join("=")).join(";"),
           url: u.href, origin: u.origin, b64: btoa("hi!"), unb64: atob("aGkh"),
           env: env.GREETING || null, big: (2n ** 70n).toString(), clone: structuredClone({ a: [1] }).a[0],
+          math: [Math.sqrt(2), Math.hypot(3, 4), Math.floor(-2.5), Math.cbrt(27), Math.trunc(-0.5) === 0],
         });
       }
       case "/headers":

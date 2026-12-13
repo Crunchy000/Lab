@@ -24,6 +24,6 @@ panic = "abort"
 [dependencies]
 # No std: the engine's C is compiled against wasi-libc's headers (build.sh
 # sets the compiler), and the bindings are generated for this target.
-rquickjs = { version = "=0.15.0", default-features = false, features = ["bindgen"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["bindgen", "loader"] }
 httparse = { version = "1", default-features = false }
 llrt_lite = { path = "llrt" }

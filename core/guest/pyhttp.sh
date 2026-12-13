@@ -16,7 +16,11 @@
 #          runtime (shared=1, frozen warm with no app): each one's layer
 #          loads its app on its first request, and runners answer from it.
 #          alpha's handler is async and has its own env= file; beta keeps
-#          a run for three requests (reuse=3).
+#          a run for three requests (reuse=3). The runtime has a layer
+#          store on an NVMe disk (store=): alpha's layer is saved after its
+#          build, and once dropped for being idle its next request loads it
+#          from the disk; with the disk zeroed behind the core's back, the
+#          load is refused (its digests do not match) and it is built again.
 #
 # Checks: answers and their framing, a 256 KiB echo, a handler that fails
 # (500, then the next request is fine), writes and a path above /app
@@ -46,6 +50,13 @@ echo "GREETING=alpha-from-its-own-env" > "$root/etc/alpha.env"
   echo "beta tenant=21 reuse=3 dir=/srv/beta::/app:ro python /app/app.py"
 } > "$root/etc/tenants"
 tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/base.tar" .
+disk="$tmp/disk.img"
+truncate -s 96M "$disk"
+case "${PYHTTP_DISK:-NVMe}" in
+  virtio-blk) diskdev=virtio-blk-pci ;;
+  NVMe) diskdev=nvme,serial=lab-store0 ;;
+  *) echo "PYHTTP_DISK must be virtio-blk or NVMe"; exit 2 ;;
+esac
 log="$tmp/serial.log"
 port="$(./port.sh)"
 pyw="abi=cap slot=0+8 env=/etc/python.env dir=/usr::/usr:ro"
@@ -57,7 +68,7 @@ printf '%s\0' "$pyw mem=128 tenant=1 template=hello pool=64 listen=hello dir=/sr
 printf '%s\0' "clone abi=cap slot=0+8 tenant=1 clone_of=hello core=0" > "$tmp/cmd3"
 printf '%s\0' "clone abi=cap slot=0+8 tenant=1 clone_of=hello core=1" > "$tmp/cmd4"
 # The shared runtime with the registry; a builder; two runners.
-printf '%s\0' "$pyw mem=128 tenant=6 template=rt shared=1 pool=64 tenants=/etc/tenants idle_ms=60000 python /usr/lib/lab/serve.py" > "$tmp/cmd5"
+printf '%s\0' "$pyw mem=128 tenant=6 template=rt shared=1 pool=64 tenants=/etc/tenants idle_ms=8000 store=64 python /usr/lib/lab/serve.py" > "$tmp/cmd5"
 printf '%s\0' "abi=cap slot=0+8 tenant=6 builder=rt core=0" > "$tmp/cmd6"
 printf '%s\0' "abi=cap slot=0+8 tenant=6 runner=rt core=0" > "$tmp/cmd7"
 printf '%s\0' "abi=cap slot=0+8 tenant=6 runner=rt core=1" > "$tmp/cmd8"
@@ -69,6 +80,7 @@ timeout "${PYHTTP_TIMEOUT:-400}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -drive "file=$disk,if=none,format=raw,id=d0" -device "$diskdev,drive=d0" \
   -device "loader,file=$py/python,addr=0x47000000,force-raw=on" \
   -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
@@ -83,9 +95,9 @@ fail() {
   exit 1
 }
 
-python3 - "$port" "$log" <<'PY' || fail "the HTTP checks failed"
+python3 - "$port" "$log" "$disk" <<'PY' || fail "the HTTP checks failed"
 import http.client, json, re, sys, time
-port, log = int(sys.argv[1]), sys.argv[2]
+port, log, disk = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 
 def serial():
     return open(log, "rb").read().decode("utf-8", "replace")
@@ -184,6 +196,54 @@ for _ in range(7):
     got.append(json.loads(b)["count"])
 assert got == [1, 2, 3, 1, 2, 3, 1], got
 print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms each in QEMU); beta (reuse=3) three to a run, then a fresh one")
+
+# The layer store: alpha's layer was saved after its build.
+out = serial()
+m = re.search(r"registry: alpha's layer saved to the store: (\d+) pages of its own and a (\d+) KiB header in (\d+) us", out)
+assert m, "alpha's layer was not saved"
+saved_pages, save_us = int(m.group(1)), int(m.group(3))
+print(f"ok    pyhttp: store: alpha's layer saved after its build ({saved_pages} pages, {save_us / 1000:.0f} ms in QEMU)")
+
+def dropped(n):
+    end = time.time() + 60
+    while len(re.findall(r"registry: alpha idle [^\n]*its layer dropped", serial())) < n:
+        if time.time() > end:
+            raise SystemExit(f"FAIL  alpha's layer was not dropped when idle ({n})")
+        time.sleep(0.5)
+
+def alpha_again(path):
+    t0 = time.time()
+    s, b, r = req(conn(), "alpha.example", path)
+    ms = (time.time() - t0) * 1000
+    assert s == 200, (s, b)
+    j = json.loads(b)
+    assert j == {"tenant": "alpha", "async": True, "greeting": "alpha-from-its-own-env", "path": path}, j
+    return ms
+
+dropped(1)
+back_ms = alpha_again("/back")
+out = serial()
+m = re.search(r"registry: alpha loaded from the store: (\d+) pages of its own in (\d+) us", out)
+assert m, "alpha was not loaded from the store"
+assert int(m.group(1)) == saved_pages, (m.group(1), saved_pages)
+load_us = int(m.group(2))
+assert "registry: alpha (tenant 20) loaded: its layer read from the store" in out, "no store load line"
+assert len(re.findall(r"registry: alpha's layer saved to the store", out)) == 1, "a loaded layer was saved again"
+# And it keeps answering, a fresh clone each.
+for _ in range(3):
+    alpha_again("/after")
+print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms to read and check {saved_pages} pages) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
+
+# The disk is not trusted: zeroed behind the core's back, the next load is
+# refused and the layer built again.
+dropped(2)
+with open(disk, "r+b") as f:
+    f.write(bytes(96 << 20))
+rebuilt_ms = alpha_again("/rebuilt")
+out = serial()
+assert re.search(r"registry: alpha not loaded from the store \(what the disk gave back is not what was saved", out), "a changed layer was not refused"
+assert out.count("registry: alpha (tenant 20) loaded: its layer built") == 2, "alpha was not built again"
+print(f"ok    pyhttp: store: with the disk zeroed, the load was refused (its digest did not match) and alpha was built again ({rebuilt_ms:.0f} ms)")
 PY
 grep -aq "abi=cap: a system call outside" "$log" && fail "a Python task made a call outside the capability ABI"
 echo "ok    pyhttp: Python handlers behind the gateway under the capability ABI: a template's fresh clones, and registry tenants on a shared CPython"

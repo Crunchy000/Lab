@@ -358,6 +358,42 @@ impl Mm {
         Mm { brk_start: self.brk_start, brk: self.brk, limit: self.limit, reserved }
     }
 
+    /// What a saved layer keeps of its map (`guest/core.rs`, the layer
+    /// store): its break and, per slot of the mmap area, whether the page
+    /// is handed out. The rest (heap start, limit) is its template's.
+    pub fn saved_state(&self) -> (r: (u64, Vec<bool>))
+        requires
+            self.wf(),
+        ensures
+            r.0 == self.brk_view(),
+            r.1@.len() == self.slots_view(),
+    {
+        let c = self.copy();
+        (self.brk, c.reserved)
+    }
+
+    /// A saved layer's map back onto a copy of its template's: its break
+    /// and its handed-out pages, if they fit this map (as many slots, a
+    /// break inside the heap's bounds). False, and nothing changed,
+    /// otherwise. Either way the map stays well formed, with this limit.
+    pub fn restore_state(&mut self, brk: u64, reserved: Vec<bool>) -> (ok: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).limit_view() == old(self).limit_view(),
+            final(self).slots_view() == old(self).slots_view(),
+            !ok ==> final(self).brk_view() == old(self).brk_view(),
+            ok ==> final(self).brk_view() == brk,
+    {
+        if reserved.len() != self.reserved.len() || brk < self.brk_start || brk > BRK_LIMIT {
+            return false;
+        }
+        self.brk = brk;
+        self.reserved = reserved;
+        true
+    }
+
     /// Mark `n` pages from slot `i` reserved (`v`) or free (`!v`).
     fn mark(&mut self, i: usize, n: usize, v: bool)
         requires
