@@ -28,6 +28,10 @@ tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
+# The layered tenant's own environment file, read when its layer starts.
+mkdir -p "$tmp/extra/etc"
+echo "LAYER_GREETING=hello-from-the-layer-env" > "$tmp/extra/etc/layered.env"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/extra" -rf "$tmp/base.tar" etc/layered.env
 log="$tmp/serial.log"
 port="$(./port.sh)"
 printf '%s\0' "abi=cap listen=acme restarts=3 dispatch acme" > "$tmp/cmd0"
@@ -52,7 +56,7 @@ printf '%s\0' "clone abi=cap tenant=5 image=0 clone_of=warm core=1" > "$tmp/cmd8
 # layer (tenant 7) starts from it with its own arguments and listener,
 # freezes again, and its clone slot serves each request from there.
 printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=8 dispatch" > "$tmp/cmd9"
-printf '%s\0' "abi=cap tenant=7 image=0 clone_of=rt template=layered pool=2 listen=layered dispatch layered" > "$tmp/cmd10"
+printf '%s\0' "abi=cap tenant=7 image=0 clone_of=rt template=layered pool=2 listen=layered env=/etc/layered.env dispatch layered" > "$tmp/cmd10"
 printf '%s\0' "clone abi=cap tenant=7 image=0 clone_of=layered core=0" > "$tmp/cmd11"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
@@ -289,7 +293,7 @@ need "dispatch: panic: asked to crash by /crash" "the tenant did not report its 
 need "restarting it (restart #1)" "the core did not restart the tenant"
 need "ok    template: app\[4\] froze" "the template of tenant fresh did not freeze"
 need "(a clone) .*its run is discarded" "the crashed clone was not discarded"
-need "dispatch: a layer of the shared runtime, for layered" "the layer did not set up as its own tenant"
+need "dispatch: a layer of the shared runtime, for layered (LAYER_GREETING=hello-from-the-layer-env)" "the layer did not set up as its own tenant, with its own environment file"
 need "ok    template: app\[10\] froze.*a layer" "the layer did not freeze on top of the shared runtime"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
 echo "ok    gateway: requests read by the verified strict parser, sent to their tenant's sandbox only, every response framed by the gateway"

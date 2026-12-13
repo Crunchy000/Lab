@@ -4174,6 +4174,14 @@ impl Core {
                 // freeze returns), taking its own listeners.
                 if is_template(k) {
                     p.become_layer(args, links::listeners_of(k as u8));
+                    // And its own environment files on top of its
+                    // template's (`environ_get` again), read in its own
+                    // tenant's view: they may hold that tenant's secrets.
+                    for path in cmd_words(k, "env=") {
+                        if let Err(why) = p.load_env(&path) {
+                            println!("core: process {k} (a layer): environment file {path} not loaded: {why}");
+                        }
+                    }
                 }
                 p
             })

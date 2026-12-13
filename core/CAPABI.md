@@ -168,8 +168,10 @@ use (an interpreter and its common modules) is a template marked
 and calls `task_freeze`. A tenant's layer (`clone_of=` the runtime,
 `template=NAME listen=NAME`, the tenant's own `tenant=`) resumes from
 that freeze with its own arguments (a second `args_get` returns the
-layer's command line, not the runtime's) and its own listener as the
-lowest free descriptor, loads the tenant's code and calls `task_freeze`
+layer's command line, not the runtime's), its own environment files on top
+of the runtime's environment (`env=` on the layer, read in its tenant's
+view, so they may be that tenant's secrets; a second `environ_get` sees
+them; 256 KiB in all) and its own listener as the lowest free descriptor, loads the tenant's code and calls `task_freeze`
 again. Its clone slots then serve requests as above, from the layer's
 state, which holds only the pages the layer wrote on top of the runtime.
 A shared runtime that listens or names `/secrets`, and a clone slot with a
