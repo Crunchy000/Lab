@@ -424,8 +424,13 @@ bindings), linked to this ABI's stubs.
 
 Nothing proven before changes. The gate is proved (`src/capgate.rs`, with
 three planted bugs in `tests/mutants.py`). The calls reuse the verified
-memory handlers, thread table, user copies and slot table. The new glue
-(`guest/cap.rs`) is checked panic-free on both binaries by
+memory handlers, thread table, user copies and slot table. A task's
+descriptors are the verified `src/captab.rs`: every directory and file in
+them is beneath a directory the task was granted, a clone's table holds no
+link end and only its own listeners, and a layer's restored table is
+checked the same way. Links and listeners are the verified
+`src/linktab.rs`, which answers only the task holding an end. The
+remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 `tools/panic_audit.py`. The ROADMAP's "the Linux ABI stays" now reads: it
 stays for trusted tasks, and untrusted tasks get the capability ABI only. A
 core built without `linux.rs` and `sock.rs`, for nodes that run only
