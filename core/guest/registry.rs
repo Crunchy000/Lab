@@ -39,9 +39,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::percore::BootOnce;
+use crate::regids::{self, Ids};
+use crate::rt::Locked;
 
 /// Template ids: `0..MAX_PROCS` are process slots, the rest the layers of
 /// registry tenants (`MAX_IDS - MAX_PROCS` of them loaded at once).
@@ -121,6 +123,8 @@ pub fn get() -> Option<&'static Registry> {
 }
 
 pub fn set(r: Registry) {
+    let n = u32::try_from(r.entries.len()).unwrap_or(0).min(regids::NONE - 1);
+    IDS.set(Ids::new(MAX_IDS, crate::MAX_PROCS.min(MAX_IDS), n));
     REG.set(r);
 }
 
@@ -183,37 +187,24 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-// Each layer id's state.
-pub const FREE: u8 = 0;
-/// Waiting for a builder.
-pub const QUEUED: u8 = 1;
-/// A builder runs it.
-pub const BUILDING: u8 = 2;
-/// Frozen: runners may run it.
-pub const READY: u8 = 3;
+// Each layer id's state, tenant, runs under way and generation: the
+// verified `regids::Ids`, under its own lock (taken last: nothing else is
+// locked while it is held).
+pub use crate::regids::{BUILDING, DROPPING, FREE, QUEUED, READY};
 
-const NONE: u32 = u32::MAX;
+static IDS: Locked<Ids> = Locked::new();
 
-pub static STATE: [AtomicU8; MAX_IDS] = [const { AtomicU8::new(FREE) }; MAX_IDS];
-/// The registry entry an id holds.
-static ENTRY: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(NONE) }; MAX_IDS];
-/// Runs of the id's layer under way (taken, not yet discarded).
-pub static REFS: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(0) }; MAX_IDS];
 /// When a run of it last ended, or it was built.
 pub static LAST_US: [AtomicU64; MAX_IDS] = [const { AtomicU64::new(0) }; MAX_IDS];
-/// Bumped each time the id is given to a tenant: a runner whose page map
-/// was made from an older one makes a new one (`Core::respawn`).
-pub static GEN: [AtomicU32; MAX_IDS] = [const { AtomicU32::new(0) }; MAX_IDS];
 
 /// The entry id `s` holds.
 pub fn entry_of(s: usize) -> Option<&'static Entry> {
-    let i = ENTRY.get(s)?.load(Ordering::Acquire);
-    get()?.entries.get(i as usize)
+    get()?.entries.get(index_of(s)?)
 }
 
 /// The index in `entries` of the entry id `s` holds.
 pub fn index_of(s: usize) -> Option<usize> {
-    let i = ENTRY.get(s)?.load(Ordering::Acquire) as usize;
+    let i = IDS.lock()?.entry(s)? as usize;
     (i < get()?.entries.len()).then_some(i)
 }
 
@@ -227,11 +218,12 @@ pub fn known(name: &str) -> bool {
     get().is_some_and(|r| r.entries.iter().any(|e| e.name == name))
 }
 
-/// Give a free id to entry `name` (QUEUED). Called under the link table's
-/// lock (`links::connect`), the only place ids are given out, so two
-/// connects cannot give one entry two ids. `None` if no tenant has that
-/// name, its last build failed less than `RETRY_US` ago, or every id is
-/// taken (the next sweep then drops the layer idle longest, `PRESSURE`).
+/// Give a free id to entry `name` (QUEUED), at a generation that id never
+/// had. Called under the link table's lock (`links::connect`), with no
+/// listener of `name` there. `None` if no tenant has that name, its last
+/// build failed less than `RETRY_US` ago, it holds an id still (its layer
+/// being dropped), or every id is taken (the next sweep then drops the
+/// layer idle longest, `PRESSURE`).
 pub fn claim(name: &str) -> Option<usize> {
     let r = get()?;
     let i = r.entries.iter().position(|e| e.name == name)?;
@@ -239,14 +231,14 @@ pub fn claim(name: &str) -> Option<usize> {
     if failed != 0 && crate::arch::now_us().saturating_sub(failed) < RETRY_US {
         return None;
     }
-    let s = (crate::MAX_PROCS..MAX_IDS).find(|&s| STATE.get(s).is_some_and(|a| a.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Relaxed).is_ok()));
-    let Some(s) = s else {
-        PRESSURE.fetch_max(crate::arch::now_us(), Ordering::Relaxed);
+    let mut ids = IDS.lock()?;
+    let Some(s) = ids.claim(u32::try_from(i).ok()?) else {
+        if !ids.any_free() {
+            PRESSURE.fetch_max(crate::arch::now_us(), Ordering::Relaxed);
+        }
         return None;
     };
-    ENTRY.get(s)?.store(u32::try_from(i).ok()?, Ordering::Release);
-    GEN.get(s)?.fetch_add(1, Ordering::AcqRel);
-    REFS.get(s)?.store(0, Ordering::Relaxed);
+    drop(ids);
     LAST_US.get(s)?.store(crate::arch::now_us(), Ordering::Relaxed);
     Some(s)
 }
@@ -261,30 +253,76 @@ pub static EVICTED_US: AtomicU64 = AtomicU64::new(0);
 
 /// The build of id `s`'s layer failed.
 pub fn failed(s: usize) {
-    let (Some(r), Some(i)) = (get(), ENTRY.get(s).map(|a| a.load(Ordering::Acquire) as usize)) else { return };
+    let (Some(r), Some(i)) = (get(), index_of(s)) else { return };
     if let Some(a) = r.failed_at.get(i) {
         a.store(crate::arch::now_us().max(1), Ordering::Relaxed);
     }
 }
 
-/// Id `s` is free again (its layer dropped, or its build failed).
-pub fn release(s: usize) {
-    if let Some(a) = ENTRY.get(s) {
-        a.store(NONE, Ordering::Release);
+/// The first id waiting for a builder, now being built.
+pub fn start_build() -> Option<usize> {
+    IDS.lock()?.start_build()
+}
+
+/// Id `s`'s layer is built: runs may start.
+pub fn built(s: usize) -> bool {
+    IDS.lock().is_some_and(|mut ids| ids.built(s))
+}
+
+/// A run of id `s`'s layer starts: its generation. `None` unless the
+/// layer is ready (built, not being dropped).
+pub fn take(s: usize) -> Option<u64> {
+    IDS.lock()?.take(s).map(|(_, g)| g)
+}
+
+/// A run of id `s`'s layer ended.
+pub fn put_back(s: usize) {
+    if let Some(mut ids) = IDS.lock() {
+        ids.put_back(s);
     }
-    if let Some(a) = STATE.get(s) {
-        a.store(FREE, Ordering::Release);
+}
+
+/// Id `s`'s layer is dropped from now on: no run starts. Only a ready
+/// layer with no run under way (`fail`: or one whose build failed).
+pub fn drop_start(s: usize, fail: bool) -> bool {
+    IDS.lock().is_some_and(|mut ids| ids.drop_start(s, fail))
+}
+
+/// Id `s`, dropped (`drop_start`), is free again.
+pub fn release(s: usize) {
+    if let Some(mut ids) = IDS.lock() {
+        ids.release(s);
     }
 }
 
 pub fn state(s: usize) -> u8 {
-    STATE.get(s).map_or(FREE, |a| a.load(Ordering::Acquire))
+    IDS.lock().and_then(|ids| ids.get(s)).map_or(FREE, |d| d.state)
 }
 
-pub fn set_state(s: usize, st: u8) {
-    if let Some(a) = STATE.get(s) {
-        a.store(st, Ordering::Release);
-    }
+/// Runs of id `s`'s layer under way.
+pub fn refs(s: usize) -> u32 {
+    IDS.lock().and_then(|ids| ids.get(s)).map_or(0, |d| d.refs)
+}
+
+/// Id `s`'s generation: bumped each time it is given to a tenant (a
+/// runner whose page map was made from an older one makes a new one,
+/// `Core::respawn`).
+pub fn gen(s: usize) -> u64 {
+    IDS.lock().and_then(|ids| ids.get(s)).map_or(0, |d| d.gen)
+}
+
+/// Is any id free?
+pub fn any_free() -> bool {
+    IDS.lock().is_some_and(|ids| ids.any_free())
+}
+
+/// The runs under way of every layer of tenant `tn` (the registry's
+/// tenant number, `tenant=`), together.
+pub fn runs_of_tenant(tn: u8) -> u64 {
+    let Some(r) = get() else { return 0 };
+    let n = u32::try_from(r.entries.len()).unwrap_or(u32::MAX);
+    let of: Vec<u32> = (0..n).filter(|&i| r.entries.get(i as usize).is_some_and(|e| e.tenant == tn)).collect();
+    IDS.lock().map_or(0, |ids| ids.runs_of(&of))
 }
 
 /// When the idle sweep last ran.

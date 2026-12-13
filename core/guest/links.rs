@@ -149,12 +149,12 @@ pub fn drain() {
 /// failed): no connection reaches it any more, and runner copies bound to
 /// it are unbound. Its index stays free for another tenant, as descriptors
 /// name listeners by index. False, and nothing changed, unless `force` or
-/// no run of the layer is under way (`registry::REFS`, read here under the
+/// no run of the layer is under way (`registry::refs`, read here under the
 /// lock `clone_take` counts under) and nothing waits for it. Forced, what
 /// waits is refused.
 pub fn retire(s: u8, force: bool) -> bool {
     let Some(mut t) = LINKS.lock() else { return false };
-    let busy = crate::registry::REFS.get(s as usize).is_some_and(|r| r.load(Ordering::Acquire) != 0);
+    let busy = crate::registry::refs(s as usize) != 0;
     t.retire(s, force, busy)
 }
 

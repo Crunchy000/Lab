@@ -78,18 +78,10 @@ impl Store {
     }
 }
 
-/// What a layer's header says.
-pub struct Header {
-    pub n_pages: u64,
-    pub ctx: Vec<u8>,
-    pub brk: u64,
-    pub reserved: Vec<bool>,
-    pub fds: Vec<u8>,
-    /// Runs of (permission, pages), covering every page.
-    pub perm: Vec<(u8, u64)>,
-    /// The pages of its own, in order.
-    pub own: Vec<u64>,
-}
+/// What a layer's header says, and reading one back: the verified
+/// `src/layerhdr.rs` (whatever the bytes, a header it gives back fits the
+/// window it is applied to).
+pub use crate::layerhdr::{parse, Header};
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
@@ -149,84 +141,6 @@ fn bits(b: &[bool]) -> Vec<u8> {
         }
     }
     v
-}
-
-/// The bit `i` of `bits`.
-fn bit(bits: &[u8], i: usize) -> Option<bool> {
-    Some(bits.get(i / 8)? & (1 << (i % 8)) != 0)
-}
-
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(n)?;
-        let s = self.b.get(self.at..end)?;
-        self.at = end;
-        Some(s)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let n = self.u32()? as usize;
-        self.take(n)
-    }
-}
-
-/// Read a header back. `None` if it is not one for a window of `n_pages`
-/// pages (every permission at most `max_perm`, runs covering every page,
-/// nothing past its bitmap but zeros).
-pub fn parse(b: &[u8], n_pages: u64, max_perm: u8) -> Option<Header> {
-    let mut r = Reader { b, at: 0 };
-    if r.take(8)? != MAGIC || r.u64()? != n_pages {
-        return None;
-    }
-    let n = usize::try_from(n_pages).ok()?;
-    let ctx = r.bytes()?.to_vec();
-    let brk = r.u64()?;
-    let nres = r.u32()? as usize;
-    let rbits = r.take(nres.div_ceil(8))?;
-    let mut reserved = Vec::new();
-    for i in 0..nres {
-        reserved.push(bit(rbits, i)?);
-    }
-    let fds = r.bytes()?.to_vec();
-    let nruns = r.u32()? as usize;
-    let mut perm = Vec::new();
-    let mut covered = 0u64;
-    for _ in 0..nruns {
-        let p = r.u8()?;
-        let len = r.u32()? as u64;
-        if p > max_perm || len == 0 {
-            return None;
-        }
-        covered = covered.checked_add(len)?;
-        perm.push((p, len));
-    }
-    if covered != n_pages {
-        return None;
-    }
-    let obits = r.take(n.div_ceil(8))?;
-    let mut own = Vec::new();
-    for i in 0..n {
-        if bit(obits, i)? {
-            own.push(i as u64);
-        }
-    }
-    if r.b.get(r.at..)?.iter().any(|&x| x != 0) {
-        return None;
-    }
-    Some(Header { n_pages, ctx, brk, reserved, fds, perm, own })
 }
 
 /// Bytes `[g * GROUP, ...)` of a layer `len` long: how many there are in
