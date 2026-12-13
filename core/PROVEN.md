@@ -178,10 +178,9 @@ time, and a container never sees what a previous owner left in it.
 **Why it matters.** Without it, secrets (keys, request bodies) could leak
 from one tenant to the next through reused memory.
 
-**Page pool for clones** (`src/frames.rs`; built, not yet used by the core).
-Clones of a frozen template will own only the pages they write, taken one
-4 KiB frame at a time from a per-core pool made of units no process was
-given at boot. Proven: each frame is free or has exactly one owner; a
+**Page pool for clones** (`src/frames.rs`). Clones of a frozen template
+own only the pages they write, taken one 4 KiB frame at a time from their
+template's pool, made of units no process was given at boot. Proven: each frame is free or has exactly one owner; a
 process can take only a free frame and give back only its own; ending a
 process frees exactly its frames; frames never overlap and never touch a
 process's units; a frame asked for zeroed is handed over only once it is
@@ -190,7 +189,9 @@ template, or zeroed) before it can be read comes with the page tables that
 map pool frames.
 
 **Clones of a frozen template** (`src/clones.rs`, the clone half of
-`src/mmu.rs`; built, not yet used by the core). A clone's window is its
+`src/mmu.rs`). A template (a CPython that has done its imports) freezes
+itself, and each clone slot runs from it one run after another, every run
+from where it froze, discarded when it ends. A clone's window is its
 template's. Proven for all 2^32 addresses: each page lands either on the
 template's page, which neither the clone nor the core can write through
 the clone's tables, or on the clone's own frame for that page. A write to a
@@ -200,6 +201,10 @@ clone's map uses are exactly the frames it owns in the pool, each used by
 one page, and when its run ends `discard` gives every one back and resets
 the map to the template's. With the pool's one owner per frame, no clone
 can reach another clone's pages, and no clone can change the template.
+A clone's record of its memory map starts as the template's where it
+froze (`Mm::copy`), so its next `mmap` never hands out a page the frozen
+program uses. Trusted: the 4 KiB copy into a new frame, and that the core
+breaks a page before it writes into it for the clone.
 
 **Rests on.** The wipe itself is trusted to zero the chunk it is told to:
 it works out where the owner sees that chunk and calls one `memset`. Tests

@@ -52,6 +52,10 @@ pub mod spsc;
 pub mod chunks;
 #[path = "../src/elf.rs"]
 pub mod elf;
+#[path = "../src/frames.rs"]
+pub mod frames;
+#[path = "../src/clones.rs"]
+pub mod clones;
 #[path = "../src/fdt.rs"]
 pub mod fdt;
 #[path = "../src/envelope.rs"]
@@ -549,7 +553,10 @@ fn syslog_recent(k: usize, max: usize) -> String {
 fn build_tables(k: usize) {
     let Some(_) = root_addr(k) else { return };
     let k = k % MAX_PROCS;
-    let (first, n) = units(k);
+    // A clone slot's window is its template's size; its page map comes
+    // with its first run (`Core::respawn`).
+    let clone = template_of(k);
+    let (first, n) = units(clone.unwrap_or(k));
     if !(1..=mmu::MAX_UNITS).contains(&n) || first.saturating_add(n) > mmu::TOTAL_UNITS {
         fatal("a process has no memory units");
     }
@@ -565,10 +572,11 @@ fn build_tables(k: usize) {
     if l2_addr & 0xfff != 0 || !below_4g(l2_addr, 1) || l3 & 0xfff != 0 || !below_4g(l3, n * mmu::UNIT_L3_BYTES) {
         fatal("page tables are not page-aligned below 4 GiB");
     }
-    unsafe {
-        build_upper(k, l2_addr, l3, n);
-        *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::unit_bases(first, n)));
+    unsafe { build_upper(k, l2_addr, l3, n) };
+    if clone.is_some() {
+        return;
     }
+    unsafe { *core::ptr::addr_of_mut!(PMS[k]) = Some(mmu::PageMap::new(mmu::unit_bases(first, n))) };
     install(k, 0, n * mmu::UNIT_PAGES);
 }
 
@@ -1403,11 +1411,27 @@ const _: () = assert!(STAGE_AT < CMDLINE && CMDLINE < APP_IMAGE && arch::HEAP.1 
 /// within the RAM QEMU gave the machine. The layout is the verified
 /// `mmu::plan_units` (no two processes share a unit); anything that does not
 /// fit stops the boot with what it would need.
-fn plan_memory(images: &[Image]) {
+fn plan_memory(images: &[Image]) -> Vec<(usize, u64, u64)> {
     let nproc = images.len();
     let mut sizes: Vec<u64> = Vec::new();
     for k in 0..nproc {
-        sizes.push(mem_units(k, images.get(k).and_then(|im| im.grant.as_ref())));
+        // A clone slot has no units: its memory is its template's, and its
+        // own pages come from the template's pool.
+        sizes.push(if is_clone_slot(k) { 0 } else { mem_units(k, images.get(k).and_then(|im| im.grant.as_ref())) });
+    }
+    // What is planned: each process with units, then each template's pool
+    // (`who`: the process, and whether it is its pool).
+    let mut who: Vec<(usize, bool)> = Vec::new();
+    let mut plan: Vec<u64> = Vec::new();
+    for k in 0..nproc {
+        if let Some(&n) = sizes.get(k).filter(|&&n| n > 0) {
+            who.push((k, false));
+            plan.push(n);
+        }
+    }
+    for k in (0..nproc).filter(|&k| is_template(k)) {
+        who.push((k, true));
+        plan.push(POOL_UNITS.get(k).map_or(1, |a| a.load(Ordering::Relaxed)));
     }
     let unit = mmu::APP_SIZE >> 20;
     for k in 0..nproc {
@@ -1426,8 +1450,8 @@ fn plan_memory(images: &[Image]) {
     }
     let free: u64 = runs.iter().fold(0u64, |a, &(lo, hi)| a.saturating_add(hi.saturating_sub(lo)));
     describe_memory(&runs, free);
-    let Some(firsts) = mmu::plan_units(&sizes, &runs) else {
-        let want = sizes.iter().fold(0u64, |a, &n| a.saturating_add(n));
+    let Some(firsts) = mmu::plan_units(&plan, &runs) else {
+        let want = plan.iter().fold(0u64, |a, &n| a.saturating_add(n));
         let largest = runs.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).max().unwrap_or(0);
         fatal(&format!(
             "the processes ask for {} MiB of memory units, the machine has room for {} MiB ({} MiB in its largest run; QEMU -m {}M or more)",
@@ -1437,8 +1461,15 @@ fn plan_memory(images: &[Image]) {
             want.saturating_mul(unit).saturating_add(128)
         ));
     };
-    for k in 0..nproc.min(MAX_PROCS) {
-        let (Some(&first), Some(&n)) = (firsts.get(k), sizes.get(k)) else { continue };
+    let mut pools: Vec<(usize, u64, u64)> = Vec::new();
+    for ((&(k, pool), &first), &n) in who.iter().zip(firsts.iter()).zip(plan.iter()) {
+        if pool {
+            pools.push((k, first, n));
+            continue;
+        }
+        if k >= MAX_PROCS {
+            continue;
+        }
         unsafe { (*core::ptr::addr_of_mut!(UNITS))[k % MAX_PROCS] = (first, n) };
         let pb = mmu::APP_PHYS0.saturating_add(first.saturating_mul(mmu::APP_SIZE));
         let pe = pb.saturating_add(n.saturating_mul(mmu::APP_SIZE));
@@ -1461,6 +1492,7 @@ fn plan_memory(images: &[Image]) {
         let used = tenant_mib(&sizes, t);
         println!("ok    memory: tenant {t} holds {used} MiB of its tenant_mem={} MiB", tenant_word(t, "tenant_mem=").unwrap_or(0));
     }
+    pools
 }
 
 /// Say what RAM the firmware gave, and how much of it is process memory:
@@ -1725,7 +1757,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") => {} // read by `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2120,6 +2152,8 @@ const RECHECK_US: u64 = 100_000;
 enum End {
     Restart(String),
     Exit(u64),
+    /// A template froze itself (`Core::freeze`).
+    Freeze,
 }
 
 /// A thread's syscall, done.
@@ -2132,6 +2166,8 @@ enum TNext {
     Block,
     ExitThread(u64),
     ExitGroup(u64),
+    /// A template freezes (`kill(getpid(), SIGSTOP)`, its only thread).
+    Freeze,
 }
 
 /// Thread ids are slot + 1 (0 is not a tid).
@@ -2201,6 +2237,9 @@ struct Core {
     /// when it sleeps (`sleep`); a busy core's calls look at the card on
     /// their way in, wherever they run.
     net_home: usize,
+    /// Each template's registers where it froze (`Core::freeze`): where
+    /// each of its clones' runs starts.
+    frozen: Vec<Option<Ctx>>,
 }
 
 /// The lock over the shared state (the device, the network stack, the
@@ -3084,7 +3123,11 @@ impl Core {
 
     /// Container `k` has no thread left anywhere.
     fn finish(&mut self, k: usize, end: End) {
+        if is_clone_slot(k) {
+            return self.clone_end(k, end);
+        }
         match end {
+            End::Freeze => self.frozen_now(k),
             End::Restart(why) => self.restart(k, why),
             End::Exit(0) => {
                 let tag = self.tag(k);
@@ -3110,6 +3153,7 @@ impl Core {
                     if let Some(irq) = self.net_irq {
                         println!("core: idle: the network card's interrupt ({} {irq}) woke a sleeping core {} times", intc::NAME, NET_WAKES.load(Ordering::Relaxed));
                     }
+                    clone_report();
                     println!("core: {tag} exited normally after {r} restarts; {i} frames in, {o} out; powering off");
                     arch::exit(0)
                 }
@@ -3350,6 +3394,9 @@ impl Core {
     /// whole segment. Only while it is to be reloaded and has no thread left
     /// anywhere (verified, `life::Life::may_load`).
     fn reload(&mut self, k: usize) {
+        if is_clone_slot(k) {
+            return self.respawn(k);
+        }
         let tag = self.tag(k);
         let held = self.held();
         let Some(p) = self.procs.get_mut(k) else { return };
@@ -3431,6 +3478,468 @@ impl Core {
             // SAFETY: on k's own core, before its first thread runs.
             unsafe { netstack::own_reset(k as u8) };
         }
+    }
+}
+
+// ------------------------------------------------- clones (unverified glue) --
+//
+// A template (`template=NAME`, with `pool=MiB`) is a process that sets
+// itself up (a Python interpreter with its imports done) and then freezes:
+// `kill(getpid(), SIGSTOP)` with no other thread of it left. It never runs
+// again, and its memory is never written again: its units stay its own
+// (nothing releases or wipes them) and no LOAD may replace it.
+//
+// A clone slot (`clone_of=NAME`, with `runs=N` to stop after N runs) runs
+// from a copy-on-write image of it (verified, `src/clones.rs`): each run
+// starts where the template froze, with the template's registers, memory
+// and memory map, and a record of its own (`linux::Proc::for_clone`: fresh
+// descriptors, generator and capabilities). It owns only the pages it
+// writes, frames of the template's pool (`src/frames.rs`, units no process
+// was given). When the run ends (exit, fault, watchdog), its frames go
+// back and the slot starts the next run from the frozen state again.
+//
+// A clone lives on its template's core (`homes`), so the pool, the
+// template's page map and every clone's are that core's alone: no lock.
+// Arm only (the x86 tables have no copy-on-write descriptors yet).
+
+const NO_TEMPLATE: u8 = u8::MAX;
+/// A clone slot's template (`clone_of=`), or `NO_TEMPLATE`. Set at boot.
+static CLONE_OF: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(NO_TEMPLATE) }; MAX_PROCS];
+/// A template's pool, in units (`pool=`; 0: not a template). Set at boot.
+static POOL_UNITS: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+/// A template has frozen: its clones may run.
+static FROZEN: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+/// The runs a clone slot has left (`runs=N`; `u64::MAX`: no limit).
+static RUNS_LEFT: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(u64::MAX) }; MAX_PROCS];
+/// A clone's write the pool could not back (`cow_prep`): its run ends
+/// when the call that made it returns.
+static POOL_OUT: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+/// Each template's pool (verified, `frames.rs`), on the template's core.
+static POOLS: percore::PerProc<frames::Pool, MAX_PROCS> = percore::PerProc::new();
+/// One page per core for `cow_fill`'s copy (the core has no map of RAM:
+/// it reaches a frame only through a window).
+#[repr(C, align(4096))]
+struct Bounce([u8; 4096]);
+static mut BOUNCE: [Bounce; arch::MAX_CORES] = [const { Bounce([0; 4096]) }; arch::MAX_CORES];
+
+/// Clone counters, for the log at power-off and `clone.sh`: runs ended,
+/// spawn and discard time (µs, all runs), pages copied, runs' own time (µs).
+const CS_RUNS: usize = 0;
+const CS_SPAWN_US: usize = 1;
+const CS_DISCARD_US: usize = 2;
+const CS_PAGES: usize = 3;
+const CS_RUN_US: usize = 4;
+const CS_PEAK: usize = 5;
+static CLONE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn clone_stat(what: usize, n: u64) {
+    if let Some(a) = CLONE_STATS.get(what) {
+        a.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Clone slot `k`'s template.
+fn template_of(k: usize) -> Option<usize> {
+    let t = CLONE_OF.get(k)?.load(Ordering::Relaxed);
+    (t != NO_TEMPLATE).then_some(t as usize)
+}
+
+fn is_clone_slot(k: usize) -> bool {
+    template_of(k).is_some()
+}
+
+fn is_template(k: usize) -> bool {
+    POOL_UNITS.get(k).is_some_and(|a| a.load(Ordering::Relaxed) > 0)
+}
+
+fn is_frozen(k: usize) -> bool {
+    FROZEN.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
+}
+
+/// Read the templates and clone slots off the command lines (boot, before
+/// `plan_memory`). Stops the boot on anything it cannot honour.
+fn clone_setup(nproc: usize) {
+    let unit = mmu::APP_SIZE >> 20;
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(name) = cmd_word(k, "template=") else {
+            if cmd_word(k, "pool=").is_some() {
+                fatal(&format!("process {k}: pool= without template="));
+            }
+            continue;
+        };
+        if cfg!(not(target_arch = "aarch64")) {
+            fatal(&format!("process {k}: template={name}: clones are Arm only"));
+        }
+        if cmd_word(k, "clone_of=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || cap_only(k) {
+            fatal(&format!("process {k}: template={name}: a template is not a clone, and has no scratch region, TCP of its own, lambda port or capability ABI (yet)"));
+        }
+        if (0..k).any(|j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) {
+            fatal(&format!("process {k}: template={name}: two templates of that name"));
+        }
+        let mib = match cmd_word(k, "pool=").map(|v| v.parse::<u64>()) {
+            None => unit,
+            Some(Ok(m)) if m > 0 => m,
+            Some(_) => fatal(&format!("process {k}: pool= is not a number of MiB")),
+        };
+        let n = mib.div_ceil(unit);
+        if n > mmu::MAX_UNITS {
+            fatal(&format!("process {k}: pool={mib} is more than {} MiB", mmu::MAX_UNITS.wrapping_mul(unit)));
+        }
+        if let Some(a) = POOL_UNITS.get(k) {
+            a.store(n, Ordering::Relaxed);
+        }
+    }
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(name) = cmd_word(k, "clone_of=") else {
+            if cmd_word(k, "runs=").is_some() {
+                fatal(&format!("process {k}: runs= without clone_of="));
+            }
+            continue;
+        };
+        let Some(t) = (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) else {
+            fatal(&format!("process {k}: clone_of={name}: no process is template={name}"))
+        };
+        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || cap_only(k) {
+            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory, and no scratch region, TCP of its own, lambda port or capability ABI (yet)"));
+        }
+        // Its template's memory holds its template's tenant's data (its
+        // environment may hold that tenant's secrets).
+        if tenant_of(k) != tenant_of(t) {
+            fatal(&format!("process {k}: clone_of={name}: a clone is its template's tenant (tenant={} here, {} there)", tenant_of(k), tenant_of(t)));
+        }
+        if let Some(w) = cmd_word(k, "runs=") {
+            match w.parse::<u64>() {
+                Ok(n) if n > 0 => {
+                    if let Some(a) = RUNS_LEFT.get(k) {
+                        a.store(n, Ordering::Relaxed);
+                    }
+                }
+                _ => fatal(&format!("process {k}: runs={w} is not a number of runs")),
+            }
+        }
+        if let Some(a) = CLONE_OF.get(k) {
+            a.store(t as u8, Ordering::Relaxed); // t < MAX_PROCS <= 256
+        }
+    }
+    for k in (0..nproc.min(MAX_PROCS)).filter(|&k| is_template(k)) {
+        let clones = (0..nproc).filter(|&j| template_of(j) == Some(k)).fold(0usize, |n, _| n.saturating_add(1));
+        let pool = POOL_UNITS.get(k).map_or(0, |a| a.load(Ordering::Relaxed)).saturating_mul(unit);
+        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, their own pages from a {pool} MiB pool (verified)");
+    }
+}
+
+/// Make each template's pool (boot, after `plan_memory`, before the other
+/// cores run): from units `plan_memory` gave no process, checked apart
+/// from every process's units (`frames::apart_from`).
+fn pools_setup(nproc: usize, at: &[(usize, u64, u64)]) {
+    let plan: Vec<(u64, u64)> = (0..nproc).map(units).filter(|&(_, n)| n > 0).collect();
+    for &(k, first, n) in at {
+        if !frames::apart_from(first, n, &plan) {
+            fatal(&format!("process {k}: its pool overlaps a process's memory"));
+        }
+        let Some(pool) = frames::Pool::new(first, n) else { fatal(&format!("process {k}: its pool is past the machine's units")) };
+        // SAFETY: boot, on core 0, with no other core released.
+        if let Some(slot) = unsafe { POOLS.boot(k) } {
+            *slot = Some(pool);
+        }
+        let pb = mmu::APP_PHYS0.saturating_add(first.saturating_mul(mmu::APP_SIZE));
+        println!("ok    memory: process {k}'s pool is {} frames of 4 KiB at {pb:#x}, apart from every process's units (verified)", n.saturating_mul(mmu::UNIT_PAGES));
+    }
+}
+
+/// The trusted step of a copy-on-write fault (`clones::Fill::copy`): fill
+/// machine frame `g` with what page `i` of the active clone's window holds
+/// now (its template's page, mapped read-only). The core has no map of RAM,
+/// so the page is read into this core's bounce page through the window,
+/// the window's descriptor for page `i` is pointed at frame `g`
+/// read-write, and the bytes are written back through it. `clones::cow`
+/// then gives the page that frame (`set_own`), whose descriptor is this
+/// same one (`install` finds nothing to change). False, with nothing
+/// changed, for anything but a page of a clone's window and a frame below
+/// `MAX_GFRAMES`.
+pub fn cow_fill(i: u64, g: u32) -> bool {
+    let k = active();
+    let (Some(t), Some(l3)) = (template_of(k), l3_addr(k)) else { return false };
+    let pages = units(t).1.saturating_mul(mmu::UNIT_PAGES);
+    if i >= pages || g as u64 >= mmu::MAX_GFRAMES {
+        return false;
+    }
+    let c = arch::core_id() % arch::MAX_CORES;
+    // i < pages <= MAX_UNITS * UNIT_PAGES: inside the window.
+    let va = mmu::APP_START.wrapping_add(i.wrapping_mul(4096));
+    // g < MAX_GFRAMES: below PA_LIMIT.
+    let d = mmu::APP_PHYS0.wrapping_add((g as u64).wrapping_mul(4096)) | mmu::PG_RW;
+    unsafe {
+        let b = core::ptr::addr_of_mut!(BOUNCE[c]) as *mut u8;
+        core::ptr::copy_nonoverlapping(va as *const u8, b, 4096);
+        core::ptr::write_volatile((l3 as *mut u64).add(i as usize), d);
+        user::inval_page(va);
+        core::ptr::copy_nonoverlapping(b as *const u8, va as *mut u8, 4096);
+    }
+    true
+}
+
+/// Page `i` of clone `k` (its window active on this core) is one it may
+/// write (`P_RW`): give it a frame of its own if it is still the
+/// template's (`clones::cow`, verified) and install it. True if the page is
+/// now its own. A write fault (`fault`) on a page that is already its own
+/// is not a copy-on-write fault: false.
+fn clone_cow(k: usize, i: u64, fault: bool) -> bool {
+    let Some(t) = template_of(k) else { return false };
+    let Some(pm) = pm_of(k) else { return false };
+    if pm.own.is_empty() || i >= pm.n_pages() || pm.perm.get(i as usize) != Some(&mmu::P_RW) {
+        return false;
+    }
+    if pm.own_at(i) != mmu::NO_FRAME {
+        return !fault;
+    }
+    let Some(mut pool) = POOLS.mine(t, proc_home(t)) else { return false };
+    let mut fill = clones::Fill::new(pm.n_pages());
+    if !clones::cow(pm, &mut pool, k as u16, i, &mut fill) {
+        return false;
+    }
+    let used = pool.frames().saturating_sub(pool.free_frames());
+    drop(pool);
+    install(k, i, i.saturating_add(1));
+    clone_stat(CS_PAGES, 1);
+    if let Some(p) = CLONE_STATS.get(CS_PEAK) {
+        p.fetch_max(used, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Before the core writes `[addr, addr + len)` of the active process
+/// (`sys.rs`, after the verified check that the process could write it
+/// itself): if it is a clone, every page of the range becomes its own
+/// first, since the template's are mapped read-only, to the core as well.
+/// False if the pool has no frame left: the write is not made, and the
+/// clone's run ends when its call returns (`POOL_OUT`).
+pub fn cow_prep(addr: u64, len: usize) -> bool {
+    let k = active();
+    if len == 0 || !is_clone_slot(k) {
+        return true;
+    }
+    let lo = addr.saturating_sub(mmu::APP_START) / 4096;
+    let hi = addr.saturating_add((len as u64).wrapping_sub(1)).saturating_sub(mmu::APP_START) / 4096;
+    for i in lo..=hi {
+        if !clone_cow(k, i, false) {
+            if let Some(o) = POOL_OUT.get(k) {
+                o.store(true, Ordering::Relaxed);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Clone `k`'s run is over: every frame of its own goes back to its
+/// template's pool and its map is the template's again (verified,
+/// `clones::discard`), installed.
+fn clone_discard(k: usize) {
+    let Some(t) = template_of(k) else { return };
+    let t0 = arch::now_us();
+    let (Some(pm), Some(tpl)) = (pm_of(k), pm_of(t)) else { return };
+    {
+        let Some(mut pool) = POOLS.mine(t, proc_home(t)) else { return };
+        clones::discard(pm, &mut pool, k as u16, tpl);
+    }
+    install(k, 0, pm.n_pages());
+    clone_stat(CS_DISCARD_US, arch::now_us().saturating_sub(t0));
+}
+
+/// Say what the clones did (at power-off).
+fn clone_report() {
+    let get = |w: usize| CLONE_STATS.get(w).map_or(0, |a| a.load(Ordering::Relaxed));
+    let runs = get(CS_RUNS);
+    if runs == 0 {
+        return;
+    }
+    let per = |w: usize| get(w).checked_div(runs).unwrap_or(0);
+    println!(
+        "core: clones: {runs} runs; per run on average: spawn {} us, run {} us, discard {} us, {} pages copied on write; at most {} pool frames in use at once",
+        per(CS_SPAWN_US),
+        per(CS_RUN_US),
+        per(CS_DISCARD_US),
+        per(CS_PAGES),
+        get(CS_PEAK)
+    );
+}
+
+impl Core {
+    /// Template `k`'s one thread `i`, on core `c`, froze it
+    /// (`kill(getpid(), SIGSTOP)`): its registers as they are, the call
+    /// returning 0, are where every clone starts.
+    fn freeze(&mut self, i: usize, c: usize, k: usize) {
+        let mut snap = ctx(i).copy();
+        snap.set_ret(0);
+        if let Some(f) = self.frozen.get_mut(k) {
+            *f = Some(snap);
+        }
+        self.fail(i, c, End::Freeze);
+    }
+
+    /// Template `k` has no thread left after freezing: it is done, and its
+    /// clones on this core start.
+    fn frozen_now(&mut self, k: usize) {
+        let tag = self.tag(k);
+        let Some(p) = self.procs.get_mut(k) else { return };
+        // Verified: only with no thread of it left.
+        if !LOCAL.mine().is_some_and(|s| p.life.exited(&s.threads, k as u8)) {
+            println!("FAIL  core: {tag} froze with threads left; not frozen");
+            return;
+        }
+        if let Some(a) = FROZEN.get(k) {
+            a.store(true, Ordering::Relaxed);
+        }
+        let (mapped, rw) = pm_of(k).map_or((0, 0), |pm| {
+            pm.perm.iter().fold((0u64, 0u64), |(m, w), &p| (m.saturating_add((p != mmu::P_NONE) as u64), w.saturating_add((p == mmu::P_RW) as u64)))
+        });
+        println!("ok    template: {tag} froze after {} ms: {mapped} pages mapped, {rw} of them writable; its clones start from here", arch::now_us().saturating_sub(p.life.run_start()) / 1000);
+        for j in 0..self.procs.len() {
+            if template_of(j) == Some(k) && is_mine(j) {
+                self.reload(j);
+            }
+        }
+    }
+
+    /// Clone slot `k`'s run ended (`end`): it is discarded, and the next
+    /// run starts at once.
+    fn clone_end(&mut self, k: usize, end: End) {
+        let tag = self.tag(k);
+        let now = arch::now_us();
+        let why = match end {
+            End::Exit(0) => None,
+            End::Exit(code) => Some(format!("exited with code {code}")),
+            End::Restart(why) => Some(why),
+            End::Freeze => Some(String::from("tried to freeze")),
+        };
+        let Some(p) = self.procs.get_mut(k) else { return };
+        if let Some(why) = &why {
+            println!("core: {tag} (a clone) {why}; its run is discarded");
+            proc_log(k, format!("[core] {why}; the run is discarded\n").as_bytes());
+        }
+        clone_stat(CS_RUNS, 1);
+        clone_stat(CS_RUN_US, now.saturating_sub(p.life.run_start()));
+        if let Some(r) = RUNS_LEFT.get(k) {
+            // Only this core changes it (the slot's own).
+            let n = r.load(Ordering::Relaxed);
+            if n != u64::MAX {
+                r.store(n.saturating_sub(1), Ordering::Relaxed);
+            }
+        }
+        teardown(&mut self.net, k);
+        p.ports = set_proc(k, linux::Proc::stopped(k as u8));
+        new_run(k);
+        clone_discard(k);
+        if let Some(o) = POOL_OUT.get(k) {
+            o.store(false, Ordering::Relaxed);
+        }
+        // Verified: only with no thread of it left.
+        if !LOCAL.mine().is_some_and(|s| p.life.load(&s.threads, k as u8)) {
+            println!("FAIL  core: {tag} (a clone) ended with threads left; not started again");
+            return;
+        }
+        self.reload(k);
+    }
+
+    /// Start clone slot `k`'s next run, once its template has frozen
+    /// (until then it waits, `Reloading`). Done once it has made its runs
+    /// (`runs=`), or if its template exited without freezing.
+    fn respawn(&mut self, k: usize) {
+        let tag = self.tag(k);
+        let held = self.held();
+        let Some(t) = template_of(k) else { return };
+        let tpl_done = self.procs.get(t).is_some_and(|p| p.life.is_done());
+        let Some(p) = self.procs.get_mut(k) else { return };
+        if !LOCAL.mine().is_some_and(|s| p.life.may_load(&s.threads, k as u8)) {
+            return;
+        }
+        let no_runs = RUNS_LEFT.get(k).is_some_and(|r| r.load(Ordering::Relaxed) == 0);
+        if no_runs || (tpl_done && !is_frozen(t)) {
+            p.life.failed();
+            if no_runs {
+                println!("core: {tag} (a clone of process {t}) made its runs");
+            } else {
+                println!("core: {tag}: its template (process {t}) ended without freezing; no clone runs");
+            }
+            self.power_off_if_done(k);
+            return;
+        }
+        if !is_frozen(t) || !rt::reserve_clear(k) {
+            return;
+        }
+        let Some(snap) = self.frozen.get(t).and_then(|f| f.as_ref()).map(|c| c.copy()) else { return };
+        let t0 = arch::now_us();
+        rt::arena_reset_if_idle(k);
+        let mut why = "";
+        if !activate(k) {
+            why = "no address space";
+        } else if pm_of(k).is_none() {
+            // Its first run: a map of its own, every page the template's.
+            let pm = match (pm_of(t), POOLS.mine(t, proc_home(t))) {
+                (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, k as u16)),
+                _ => None,
+            };
+            match pm {
+                Some(pm) => {
+                    let n = pm.n_pages();
+                    unsafe { *core::ptr::addr_of_mut!(PMS[k % MAX_PROCS]) = Some(pm) };
+                    install(k, 0, n);
+                }
+                None => why = "no page map or pool",
+            }
+        }
+        let prev = rt::op_begin(k);
+        let (_, ports, outs) = cmdline(k);
+        let proc = if why.is_empty() {
+            proc_mut(t).map(|tp| tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k)))
+        } else {
+            None
+        };
+        if rt::op_end(prev) {
+            why = "its start needed more heap than its share";
+        }
+        let started = match proc {
+            Some(proc) if why.is_empty() => {
+                if let Some(p) = self.procs.get_mut(k) {
+                    p.ports = set_proc(k, proc);
+                }
+                new_run(k);
+                let ok = self.first_thread(k, snap);
+                if !ok {
+                    why = "no free thread slot";
+                }
+                ok
+            }
+            _ => {
+                if why.is_empty() {
+                    why = "its template has no record";
+                }
+                false
+            }
+        };
+        let Some(p) = self.procs.get_mut(k) else { return };
+        if !started {
+            p.ports = set_proc(k, linux::Proc::stopped(k as u8));
+            new_run(k);
+            println!("FAIL  core: {tag} (a clone) could not start a run ({why}); it stays stopped");
+            p.life.failed();
+            self.power_off_if_done(k);
+            return;
+        }
+        p.life.started();
+        clone_stat(CS_SPAWN_US, arch::now_us().saturating_sub(t0));
+    }
+
+    /// Every process is done: say so and power off (with success).
+    fn power_off_if_done(&mut self, k: usize) {
+        if !self.procs.iter().all(|p| p.life.is_done()) {
+            return;
+        }
+        clone_report();
+        self.cpu_report(k);
+        println!("core: every process is done; powering off");
+        arch::exit(0)
     }
 }
 
@@ -3635,6 +4144,12 @@ impl Core {
             println!("core: process {k} may not load into process {t}: refused (verified gate: only its tenant's control task, only into that tenant's own workloads)");
             return err(EPERM);
         }
+        // A template's memory is its clones' (and they run from it): never
+        // replaced. Nor is a clone slot's: it runs its template.
+        if is_template(tgt) || is_clone_slot(tgt) {
+            println!("core: process {k} may not load into process {t}: it is a template or a clone");
+            return err(EPERM);
+        }
         let Some(base) = image_base(tgt) else { return err(EPERM) };
         // Its slot's size: the room for the new program (and the old one).
         let slot_len = slot_size(tgt);
@@ -3771,6 +4286,12 @@ fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<T
         220 => clone_thread(i, k, a),
         93 => TNext::ExitThread(a[0]),
         94 => TNext::ExitGroup(a[0]),
+        // kill(getpid() or 0, SIGSTOP) from a template: it freezes, if it
+        // is its only thread (else EBUSY).
+        129 if is_template(k as usize) && a[1] == 19 && (a[0] == 0 || Some(a[0]) == PIDS.get(k as usize).map(|p| p.load(Ordering::Relaxed))) => {
+            let alone = LOCAL.mine().is_some_and(|s| (0..s.slots()).filter(|&j| s.threads.get(j).is_some_and(|t| t.owner == k && !matches!(t.st, threads::St::Free))).fold(0usize, |n, _| n.saturating_add(1)) == 1);
+            if alone { TNext::Freeze } else { err(16) }
+        }
         96 => {
             if let Some(mut s) = LOCAL.mine() {
                 if let Some(t) = s.tinfo.get_mut(i) {
@@ -4005,6 +4526,15 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
             *x = h.checked_rem(ncores).unwrap_or(0) as u8; // ncores <= MAX_CORES = 64
         }
     }
+    // A clone runs on its template's core: the pool and the template's page
+    // map are that core's.
+    for k in 0..n {
+        if let Some(h) = template_of(k).and_then(|t| home.get(t).copied()) {
+            if let Some(x) = home.get_mut(k) {
+                *x = h;
+            }
+        }
+    }
     if ncores > 1 {
         for k in 0..n {
             let h = home.get(k).copied().unwrap_or(0);
@@ -4226,6 +4756,7 @@ extern "C" fn guest_main() -> ! {
     clock_setup(nproc);
     abi_setup(nproc);
     links_setup(nproc);
+    clone_setup(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
@@ -4252,7 +4783,8 @@ extern "C" fn guest_main() -> ! {
             Err(why) => fatal(&why),
         }
     }
-    plan_memory(&images);
+    let pools = plan_memory(&images);
+    pools_setup(nproc, &pools);
     plan_scratch(nproc);
     pages::set_backing(&SCRATCH_BACKING);
     mmu_on(nproc);
@@ -4397,6 +4929,7 @@ extern "C" fn guest_main() -> ! {
         },
         net_irq,
         net_home: 0,
+        frozen: Vec::new(),
     };
     NCORES.store(ncores, Ordering::Relaxed);
     let mut firsts: Vec<(usize, Ctx)> = Vec::new();
@@ -4405,6 +4938,36 @@ extern "C" fn guest_main() -> ! {
     // the panic audit has nothing to prove (enumerate's add is checked).
     let nimages = images.len();
     for (k, image) in (0..nimages).zip(images) {
+        core.frozen.push(None);
+        if let Some(t) = template_of(k) {
+            // A clone slot: nothing to load; it waits for its template to
+            // freeze (`Core::respawn`).
+            // SAFETY: boot, on core 0, with no other core released.
+            if let Some(slot) = unsafe { PROCS.boot(k) } {
+                *slot = Some(linux::Proc::stopped(k as u8));
+            }
+            roles.push(envelope::Role::Workload);
+            core.procs.push(Process {
+                image,
+                own_tcp: false,
+                ports: None,
+                last_fault: String::new(),
+                pid: 0,
+                load_pending: None,
+                ending: None,
+                life: life::Life::new(None, true),
+                lambda: None,
+                tenant: tenant_of(k),
+                heap_told: false,
+                prev_image: None,
+                #[cfg(feature = "fuzz")]
+                fz: Default::default(),
+            });
+            let runs = RUNS_LEFT.get(k).map_or(u64::MAX, |r| r.load(Ordering::Relaxed));
+            let runs = if runs == u64::MAX { String::from("no limit") } else { format!("{runs} runs") };
+            println!("ok    clone: process {k} runs clones of process {t} ({runs}), each from where it froze, each run discarded after");
+            continue;
+        }
         if !activate(k) {
             fatal("no address space for a process");
         }
@@ -4593,6 +5156,15 @@ extern "C" fn guest_main() -> ! {
         let Some(Some(s)) = (unsafe { LOCAL.boot(proc_home(k)) }) else { fatal("no scheduler for a process's core") };
         if !core.first_thread_in(s, k, c) {
             fatal("no thread slot for a process");
+        }
+    }
+    // The clone slots wait to be loaded (verified `Life::load`: with no
+    // thread of theirs anywhere) until their template freezes.
+    for k in (0..core.procs.len()).filter(|&k| is_clone_slot(k)) {
+        // SAFETY: as above.
+        let Some(Some(s)) = (unsafe { LOCAL.boot(proc_home(k)) }) else { fatal("no scheduler for a process's core") };
+        if !core.procs.get_mut(k).is_some_and(|p| p.life.load(&s.threads, k as u8)) {
+            fatal("a clone slot could not wait for its template");
         }
     }
     if let Some(n) = core.net.as_mut() {
@@ -5120,6 +5692,18 @@ fn run(c: usize) -> ! {
                 cur = i;
                 continue;
             }
+            // A clone's first write to a page that is still its template's:
+            // the page becomes its own (verified `clones::cow`), and the
+            // write is made again. Not a sign of life for the watchdog.
+            if let Some(a) = user::cow_write(f).filter(|_| is_clone_slot(k)) {
+                if a >= mmu::APP_START && clone_cow(k, a.wrapping_sub(mmu::APP_START) / 4096, true) {
+                    held = Some(s);
+                    resume = Some((i, k));
+                    going = Some(i);
+                    cur = i;
+                    continue;
+                }
+            }
             drop(s);
             let mut why = user::describe(f, ctx(i).pc());
             // The log of a fault says what the core knew of it: the
@@ -5336,6 +5920,15 @@ fn run(c: usize) -> ! {
             cur = after;
             continue;
         }
+        if POOL_OUT.get(k).is_some_and(|o| o.swap(false, Ordering::Relaxed)) {
+            // A clone's write its template's pool could not back
+            // (`cow_prep`): the write was not made, and the run ends.
+            big.take().fail(i, c, End::Restart(String::from("its template's pool has no free page for a write")));
+            drop(big);
+            wake_others(c);
+            cur = after;
+            continue;
+        }
         // A call that took the lock polled the network on its way in. If
         // that moved anything (a frame handed to a TCP server, a datagram
         // queued for a process), the threads parked until something changes
@@ -5366,6 +5959,7 @@ fn run(c: usize) -> ! {
                 }
             }
             TNext::ExitGroup(code) => big.take().fail(i, c, End::Exit(code)),
+            TNext::Freeze => big.take().freeze(i, c, k),
             _ => {}
         }
         #[cfg(feature = "fuzz")]
@@ -5382,7 +5976,7 @@ fn run(c: usize) -> ! {
         match next {
             // Gone, or waiting (and another core may already have woken it
             // and be running it): this core is done with it.
-            TNext::ExitThread(_) | TNext::ExitGroup(_) | TNext::Block => {}
+            TNext::ExitThread(_) | TNext::ExitGroup(_) | TNext::Freeze | TNext::Block => {}
             _ if !s.runs_on(i, c) => {
                 // Its container ended (on another core) during the call: it
                 // is dying here.

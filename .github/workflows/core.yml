@@ -230,6 +230,8 @@ jobs:
         run: guest/python.sh
       - name: The same with a coarse clock (clock_us=100) - its counter reads trap, every clock rounded
         run: PYTHON_EXTRA=clock_us=100 guest/python.sh
+      - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's (aarch64)
+        run: guest/clone.sh
       - name: QuickJS runs a module at EL0 under the core (aarch64)
         run: guest/quickjs.sh
       - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
