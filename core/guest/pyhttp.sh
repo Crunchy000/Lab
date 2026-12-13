@@ -41,6 +41,15 @@ mkdir -p "$root/srv/hello" "$root/srv/alpha" "$root/srv/beta"
 cp -r linux/rootfs/. "$py/rootfs/." "$root/"
 cp linux/python/cap/test/hello.py "$root/srv/hello/app.py"
 cp linux/python/cap/test/alpha.py "$root/srv/alpha/app.py"
+# PYHTTP_HEAVY=1: alpha imports much of the standard library and builds a
+# large table at its top level (a layer of about 29 MiB), to time the
+# store against a build that is not trivial.
+if [[ -n ${PYHTTP_HEAVY:-} ]]; then
+  cat >> "$root/srv/alpha/app.py" <<'APP'
+import json, email.parser, http.client, decimal, fractions, statistics, urllib.parse, xml.etree.ElementTree, html.parser, difflib, textwrap, dataclasses, typing, enum, datetime, calendar, zlib, base64, hashlib, csv, string, re, collections, functools, itertools, pathlib, uuid, logging, argparse, pprint, inspect, ast, tokenize, unittest
+TABLE = {i: str(i) * 8 for i in range(100000)}
+APP
+fi
 cp linux/python/cap/test/beta.py "$root/srv/beta/app.py"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$root/etc/python.env"
 echo "GREETING=alpha-from-its-own-env" > "$root/etc/alpha.env"
@@ -223,16 +232,16 @@ def alpha_again(path):
 dropped(1)
 back_ms = alpha_again("/back")
 out = serial()
-m = re.search(r"registry: alpha loaded from the store: (\d+) pages of its own in (\d+) us", out)
+m = re.search(r"registry: alpha loaded from the store: (\d+) pages of its own in (\d+) us \((\d+) us reading the disk, (\d+) us checking digests\)", out)
 assert m, "alpha was not loaded from the store"
 assert int(m.group(1)) == saved_pages, (m.group(1), saved_pages)
-load_us = int(m.group(2))
+load_us, read_us, hash_us = int(m.group(2)), int(m.group(3)), int(m.group(4))
 assert "registry: alpha (tenant 20) loaded: its layer read from the store" in out, "no store load line"
 assert len(re.findall(r"registry: alpha's layer saved to the store", out)) == 1, "a loaded layer was saved again"
 # And it keeps answering, a fresh clone each.
 for _ in range(3):
     alpha_again("/after")
-print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms to read and check {saved_pages} pages) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
+print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms for {saved_pages} pages: {read_us / 1000:.0f} ms reading, {hash_us / 1000:.0f} ms checking digests) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
 
 # The disk is not trusted: zeroed behind the core's back, the next load is
 # refused and the layer built again.
