@@ -17,6 +17,8 @@ taken here do no I/O, so they only needed std swapped for `core` and
 | `src/utils/{bytes,error_messages,macros,module,object,primordials,result,string}.rs` | `libs/llrt_utils/src/` | see below; `Float16Array` dropped from `ObjectBytes` |
 | `src/encoding.rs` | `libs/llrt_encoding/src/lib.rs` | see below |
 | `src/buffer/{mod,buffer,array_buffer_view}.rs` | `modules/llrt_buffer/src/{lib,buffer,array_buffer_view}.rs` | see below; `Blob` and `File` left out |
+| `src/url/{mod,url_class,url_search_params}.rs` | `modules/llrt_url/src/{lib,url_class,url_search_params}.rs` | see below; `HashMap`/`HashSet` are `BTreeMap`/`BTreeSet`; `pathToFileURL` and `fileURLToPath` work on strings, since there are no std paths |
+| `src/utils/class.rs` | `libs/llrt_utils/src/class.rs` | see below |
 
 These changes apply to every file:
 
@@ -40,7 +42,6 @@ The modules tied to tokio aren't taken: `timers`, `fetch`, `fs`, `net`,
 
 These are to be vendored the same way:
 
-1. `url` (the `url` crate).
-2. `crypto`: RustCrypto hashes, HMAC and SubtleCrypto.
-3. `zlib`.
-4. `events`, `path`, `string_decoder` and `util`.
+1. `crypto`: RustCrypto hashes, HMAC and SubtleCrypto.
+2. `zlib`.
+3. `events`, `path`, `string_decoder` and `util`.

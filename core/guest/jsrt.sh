@@ -5,9 +5,9 @@
 #
 # 1. Script mode (no listener): linux/jsrt/test/script.js runs, with its
 #    timers, intervals, microtasks and top-level await, the Web APIs
-#    (TextEncoder/Decoder, URL, Headers, Request, Response, crypto), LLRT's
-#    native Buffer (global and `node:buffer`), and the task exits when
-#    nothing is left.
+#    (TextEncoder/Decoder, Headers, Request, Response, crypto), LLRT's native
+#    Buffer and URL (globals, and `node:buffer` and `node:url`), and the task
+#    exits when nothing is left.
 # 2. Serve mode, behind the shared gateway (linux/relay): the Workers-style
 #    handler linux/jsrt/test/app.js (`export default { fetch }`) answers the
 #    requests the gateway sends tenant "js": text, JSON, a 256 KiB POST
@@ -60,6 +60,7 @@ need "js: url https://host.example:8443/q?a=1&b=two+words&c=3+4#h two words xy" 
 need "js: response 201 true z text/plain;charset=UTF-8 true" "Response failed"
 need "js: request POST http://a.example/x hi" "Request failed"
 need "js: random 4 36" "crypto failed"
+need "js: node:url true https://user:pw@example.com/a/c?z=1&a=2#frag example.com español.com file:///tmp/a%20b.txt /tmp/a b.txt a=1&a=3&b=2 3 false http://h/p?q=1" "LLRT's URL (node:url) failed"
 need 'js: buffer true true 14 aMOpbGxvIHfDtnJsZCE= 68c3a96c6c hello deadbeef -2 2 true 3 -1 7 false true {"type":"Buffer","data":[1,2]} true' "LLRT's Buffer (node:buffer) failed"
 need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
 need "js: done in" "the module did not finish"

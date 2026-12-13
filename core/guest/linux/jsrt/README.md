@@ -60,8 +60,10 @@ adds the following on top:
   `crypto.randomUUID`.
 * `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
   `atob` and `btoa`.
-* `URL` and `URLSearchParams`. `URL` is a small parser for absolute and
-  relative URLs that stands in until a full one is vendored (see below).
+* `URL` and `URLSearchParams`: LLRT's, native, on the WHATWG `url` crate.
+  They are globals, and the `url` and `node:url` modules add
+  `fileURLToPath`, `pathToFileURL`, `domainToASCII`, `domainToUnicode`,
+  `urlToHttpOptions` and `format`.
 * `Headers` (with `getSetCookie`), `Request` and `Response` (with `json`,
   `redirect` and `error`). Bodies are bytes: `text`, `json`, `arrayBuffer`
   and `bytes`. There's no `ReadableStream` yet.
@@ -101,13 +103,12 @@ capability ABI has preopened directories.
 * **LLRT's native modules.** The plan is to vendor
   [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
   few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. `buffer` and the encodings are in (see
+  rquickjs and quickjs-ng. `buffer`, the encodings and `url` are in (see
   [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
-  1. `url` (the `url` crate), in place of the parser here.
-  2. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
+  1. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
      time.
-  3. `zlib`.
-  4. `events`, `path`, `string_decoder` and `util`.
+  2. `zlib`.
+  3. `events`, `path`, `string_decoder` and `util`.
 
   The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
   `child_process`) aren't taken. This loop and the gateway do that work.

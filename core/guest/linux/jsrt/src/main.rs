@@ -268,10 +268,14 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         // import by name.
         let hooks = enter(&ctx, "the prelude", || {
             llrt_lite::buffer::init(&ctx)?;
+            llrt_lite::url::init(&ctx)?;
             let f: Function = ctx.eval(PRELUDE)?;
             let hooks = f.call::<_, Object>((natives(&ctx)?,))?;
             for name in ["buffer", "node:buffer"] {
                 Module::declare_def::<llrt_lite::buffer::BufferModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["url", "node:url"] {
+                Module::declare_def::<llrt_lite::url::UrlModule, _>(ctx.clone(), name)?;
             }
             Ok(hooks)
         })

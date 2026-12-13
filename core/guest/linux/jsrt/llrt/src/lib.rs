@@ -6,4 +6,5 @@ extern crate alloc;
 
 pub mod buffer;
 pub mod encoding;
+pub mod url;
 pub mod utils;
