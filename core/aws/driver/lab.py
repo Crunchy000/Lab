@@ -1079,6 +1079,47 @@ def furthest(c, nodes, within=30):
     return max(nodes, key=lambda i: (s[i]["lsn_term"], s[i]["lsn"]) if s[i] else (-1, -1))
 
 
+def promote_furthest(c, nodes):
+    """Promote the replica of `nodes` furthest ahead, as a person would, and
+    make sure it stays the primary. The promotion is answered at once, but
+    in write-all a promoted node steps down later, once another replica
+    shows it holds more of the old history than this node did (sqlrep's
+    resync: "No longer the primary: promote node N instead"). That can
+    happen when `furthest` read a replica a moment before its last frame
+    from the old primary landed. So wait until the others have heard the
+    new term, give the resync a moment, and if the node stepped down,
+    promote the one it names. Returns the node that is the primary."""
+    def promote(i):
+        st, said = c.promote(i)
+        if st != 200 and "promote node" in said:
+            other = next(j for j in nodes if j != i)
+            note(f"node {i} declined: {said.strip()}; promoting node {other}")
+            i = other
+            st, said = c.promote(i)
+        check(st == 200, f"promote node {i}: {st} {said}")
+        return i
+
+    best = promote(furthest(c, nodes))
+    others = [j for j in nodes if j != best]
+
+    def heard():
+        s = c.sql_status(best)
+        if s and s["role"] != "primary":
+            return True
+        return bool(s) and all((o := c.sql_status(j)) and o["term"] >= s["term"] for j in others)
+    try:
+        wait(f"the other replicas to hear node {best}'s new term", heard, 20)
+    except Fail:
+        note(f"the other replicas did not report node {best}'s new term within 20 s")
+    time.sleep(2)
+    s = c.sql_status(best)
+    if s and s["role"] != "primary":
+        other = others[0]
+        note(f"node {best} stepped down after its promotion: another replica held more; promoting node {other}")
+        best = promote(other)
+    return best
+
+
 @with_stack
 def sc_failover(c, wl):
     """The primary node killed during writes: the replica furthest ahead promoted by hand, the dead primary removed
@@ -1087,14 +1128,7 @@ def sc_failover(c, wl):
     c.kill_node(0)
     wl.targets = [1, 2]
     refused_fast(wl, t, [1, 2], "writes to be refused with the primary down")
-    best = furthest(c, (1, 2))
-    st, said = c.promote(best)
-    if st != 200 and "promote node" in said:
-        other = 3 - best
-        note(f"node {best} declined: {said.strip()}; promoting node {other}")
-        best = other
-        st, said = c.promote(best)
-    check(st == 200, f"promote node {best}: {st} {said}")
+    best = promote_furthest(c, (1, 2))
     c.primary = best
     c.remove(0, via_sql=best, via_obj=best)
     t1 = time.time()
@@ -1118,13 +1152,8 @@ def sc_cut_primary(c, wl):
     refused_fast(wl, t, [0, 1, 2], "writes to be refused with the primary cut off")
     wl.targets = [1, 2]
     time.sleep(c.lease / 1000 * 1.2)
-    best = furthest(c, (1, 2))
-    st, said = c.promote(best)
-    if st != 200 and "promote node" in said:
-        best = 3 - best
-        st, said = c.promote(best)
-    check(st == 200, f"promote node {best}: {st} {said}")
     tp = time.time()
+    best = promote_furthest(c, (1, 2))
     c.primary = best
     c.remove(0, via_sql=best, via_obj=best)
     wait("writes on the new primary", lambda: wl.acked_since(time.time() - 1) >= 5, 60)
@@ -1173,13 +1202,7 @@ def sc_rolling_restart(c, wl):
     wl.targets = [1, 2]
     # The replica furthest ahead, as a person would choose (and as
     # failover does): a promoted node that holds less steps down.
-    best = furthest(c, (1, 2))
-    st, said = c.promote(best)
-    if st != 200:
-        best = 3 - best
-        st, said = c.promote(best)
-    c.primary = best
-    check(st == 200, f"promote: {said}")
+    c.primary = promote_furthest(c, (1, 2))
     c.remove(0, via_sql=c.primary, via_obj=c.primary)
     c.start_node(0, primary=c.primary)
     wait_rejoined(c, 0)
