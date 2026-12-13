@@ -214,3 +214,77 @@ need "interrupted" "the spinning handler was not interrupted"
 grep -aq "abi=cap: a system call outside" "$log" && fail "the runtime made a call outside the capability ABI"
 grep -aq "jsrt: panic" "$log" && fail "the runtime panicked"
 echo "ok    jsrt: JavaScript handlers under abi=cap behind the gateway"
+kill $qpid 2>/dev/null || true
+wait $qpid 2>/dev/null || true
+
+# 3. A fresh clone for each request: the handler as a template, which
+# freezes once its module has run and it is listening (task_freeze), and
+# two clone slots that resume from it, one request each.
+port="$(./port.sh)"
+printf '%s\0' "abi=cap listen=js tenant=4 template=js pool=16 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
+printf '%s\0' "clone abi=cap tenant=4 slot=0+8 clone_of=js core=0" > "$tmp/cmd1"
+printf '%s\0' "clone abi=cap tenant=4 slot=0+8 clone_of=js core=0" > "$tmp/cmd2"
+printf '%s\0' "relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd3"
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M -smp "${QEMU_SMP:-1}" -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -device "loader,file=$tmp/app,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+  -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
+  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+
+python3 - "$port" <<'PY' || fail "the HTTP checks of the cloned handler failed"
+import http.client, json, sys, time
+port = int(sys.argv[1])
+
+def req(c, path):
+    c.request("GET", path, headers={"Host": "js.example"})
+    r = c.getresponse()
+    return r.status, r.read()
+
+end = time.time() + 180
+while True:
+    try:
+        s, b = req(http.client.HTTPConnection("127.0.0.1", port, timeout=5), "/")
+        if s == 200:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    if time.time() > end:
+        raise SystemExit("FAIL  no answer at boot")
+    time.sleep(0.5)
+
+# On one kept-alive connection, each request is its handler's first, and
+# each clone draws its own random numbers.
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+seen, uuids = set(), set()
+for _ in range(6):
+    s, b = req(c, "/rand")
+    assert s == 200, (s, b)
+    j = json.loads(b)
+    assert j["served"] == 1, j
+    seen.add(j["math"])
+    uuids.add(j["uuid"])
+assert len(seen) == 6 and len(uuids) == 6, (seen, uuids)
+# A handler that throws costs only its own clone.
+s, _ = req(c, "/throw")
+assert s == 500, s
+s, b = req(c, "/")
+assert s == 200 and b == b"hello from jsrt\n", (s, b)
+n, t = 50, time.time()
+for _ in range(n):
+    s, b = req(c, "/")
+    assert s == 200
+rate = n / (time.time() - t)
+print(f"ok    jsrt: each request in a fresh clone of the frozen handler (6 on one connection, each its handler's first, each with its own Math.random and randomUUID); {rate:.0f} req/s under QEMU")
+PY
+need "ok    template: app[0] froze" "the handler did not freeze as a template"
+grep -aq "abi=cap: a system call outside" "$log" && fail "a clone made a call outside the capability ABI"
+grep -aq "jsrt: panic" "$log" && fail "the runtime panicked in a clone"
+echo "ok    jsrt: the handler frozen after start-up, one fresh clone per request"

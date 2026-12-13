@@ -96,6 +96,8 @@ export default {
       case "/wait":
         ctx.waitUntil(sleep(10));
         return new Response("ok\n");
+      case "/rand":
+        return Response.json({ served, math: Math.random(), uuid: crypto.randomUUID() });
       case "/info":
         return Response.json({ served, up: Math.round(performance.now() - started) });
       default:
