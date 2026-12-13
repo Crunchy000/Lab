@@ -60,6 +60,14 @@ jsrt runs a tenant's JavaScript in a capability-only sandbox (`abi=cap`,
   freezes again, and the tenant's clone slots serve from the layer.
   Outside a template the base's freeze answers INVAL, and the runtime
   runs its module as a script.
+* **From the registry.** The same base can be a registry's shared
+  runtime (`template=rt shared=1 tenants=FILE`), with one line per JS
+  tenant: `acme tenant=20 env=/app/acme.env jsrt acme`. A builder slot
+  builds a tenant's layer on its first request, runner slots run its
+  requests, and an idle layer is dropped. A clone serves what its run is
+  given (`reuse=N` on the tenant's line) and exits once the listener hangs
+  up and its connections are done, or after a second with none.
+  `guest/jsrt-registry.sh` checks this with 15 tenants on four slots.
 
 The tenant's module comes from `JSRT_MODULE_B64` in the task's
 environment (base64, from its `env=` file), or else the module built in.
@@ -189,7 +197,10 @@ program under the Linux ABI (linux/quickjs).
   About 110 pages is the floor for any layer (the resumed task's own
   heap, stack and libc state). Running a GC before the layer freezes
   doesn't change the count. The Hono tenant was measured locally; it isn't
-  in the test.
+  in the test. Loaded from the registry (`guest/jsrt-registry.sh`), a
+  tenant whose module is a few lines builds its layer in 6–7 ms (108
+  pages), and requests spread over twelve such tenants run at about 115
+  a second under QEMU on two runners, each in a fresh run of its layer.
 * Start-up, from boot to exit for an empty module: about 75 ms more than
   QuickJS's under TCG. That time goes on the native modules, the prelude
   and compiling the Node modules in JS. A template pays it once: the
