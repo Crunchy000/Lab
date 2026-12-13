@@ -232,6 +232,8 @@ jobs:
         run: PYTHON_EXTRA=clock_us=100 guest/python.sh
       - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another (aarch64)
         run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
+      - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
+        run: BENCH_RUNS=10 guest/clone-bench.sh
       - name: QuickJS runs a module at EL0 under the core (aarch64)
         run: guest/quickjs.sh
       - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
