@@ -48,8 +48,9 @@ pub const FD_READ: u64 = 11;
 pub const FD_CLOSE: u64 = 12;
 /// `fd_fdstat_get(fd, *fdstat)`.
 pub const FD_FDSTAT_GET: u64 = 13;
-/// `fd_prestat_get(fd, *prestat)`: `BADF` past the last preopen, which is
-/// how a C library finds them all.
+/// `fd_prestat_get(fd, *prestat)`: `NOTSUP` on an open descriptor that is
+/// no preopened directory (a listener), `BADF` past the last descriptor,
+/// which is how a C library finds them all.
 pub const FD_PRESTAT_GET: u64 = 14;
 /// `fd_prestat_dir_name(fd, path: *u8, len)`.
 pub const FD_PRESTAT_DIR_NAME: u64 = 15;
