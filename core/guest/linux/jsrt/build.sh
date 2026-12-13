@@ -25,7 +25,9 @@ if grep -q 'define INTPTR_MAX *INT32_MAX' "$sr/include/bits/stdint.h"; then
       "$sr/include/bits/stdint.h" > "$fix/bits/stdint.h"
   inc=(-isystem "$fix" "${inc[@]}")
 fi
-cflags="--target=aarch64-unknown-none-elf -D__wasi__ -fno-pic -ffreestanding -fno-stack-protector -mno-outline-atomics ${inc[*]}"
+# Not -ffreestanding: it stops clang treating memcpy, the math functions
+# and the like as builtins, which cost quickjs-ng about 15% (README).
+cflags="--target=aarch64-unknown-none-elf -D__wasi__ -fno-pic -fno-stack-protector -mno-outline-atomics ${inc[*]}"
 export CC_aarch64_unknown_none=clang AR_aarch64_unknown_none=llvm-ar
 export CFLAGS_aarch64_unknown_none="$cflags"
 export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-unknown-none-elf -D__wasi__ ${inc[*]}"
