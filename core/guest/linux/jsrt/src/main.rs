@@ -81,6 +81,10 @@ const APP: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
 
 const LISTENER: c_int = 3;
 const MAX_CONNS: usize = 120;
+/// A clone with no connections ends after this long without one (as
+/// linux/dispatch does), so a run the core keeps for more (`reuse=N`)
+/// still gives its slot back.
+const CLONE_IDLE_MS: u64 = 1_000;
 /// Running JavaScript, per entry (a request, a timer, the module), in ms
 /// (JSRT_RUN_MS in the environment).
 static RUN_MS: AtomicU64 = AtomicU64::new(10_000);
@@ -463,8 +467,10 @@ fn due(c: &Conn) -> u64 {
     if c.st == St::Writing { c.deadline + REQUEST_MS.load(Ordering::Relaxed) } else { c.deadline }
 }
 
-/// `clone`: a clone of a frozen template, which exits once it has
-/// answered what it accepted.
+/// `clone`: a clone of a frozen template or layer. It serves the
+/// connections the core gives its run (one with `reuse=1`, up to N with
+/// `reuse=N`) and exits once the listener hangs up (the run is spent) and
+/// its connections are done, or after CLONE_IDLE_MS with none.
 fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
     if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
         panic!("fd 3 would not take O_NONBLOCK: errno {}", libc::errno());
@@ -477,7 +483,8 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
     let mut who: Vec<usize> = Vec::new();
     let mut buf = alloc::vec![0u8; 16 * 1024];
     let mut next_id: u32 = 1;
-    let mut accepted = false;
+    let mut spent = false;
+    let mut busy_at = libc::now_ms();
     loop {
         fds.clear();
         who.clear();
@@ -501,6 +508,10 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
             let d = due(c).saturating_sub(now);
             wait = Some(wait.map_or(d, |w| w.min(d)));
         }
+        if clone && conns.is_empty() {
+            let d = (busy_at + CLONE_IDLE_MS).saturating_sub(now);
+            wait = Some(wait.map_or(d, |w| w.min(d)));
+        }
         let t = wait.map_or(-1, |w| w.min(i32::MAX as u64) as c_int);
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len(), t) };
         if n < 0 && libc::errno() != libc::EINTR {
@@ -513,6 +524,9 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                 continue;
             }
             if i == usize::MAX {
+                if p.revents & libc::POLLHUP != 0 {
+                    spent = true;
+                }
                 while conns.len() < MAX_CONNS {
                     let mut sa = libc::sockaddr { sa_family: 0, sa_data: [0; 14] };
                     let mut len = core::mem::size_of::<libc::sockaddr>() as u32;
@@ -520,7 +534,6 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                     if fd < 0 {
                         break;
                     }
-                    accepted = true;
                     conns.push(Conn { id: next_id, fd, st: St::Reading, inb: Vec::new(), out: Vec::new(), sent: 0, deadline: now + REQUEST_MS.load(Ordering::Relaxed) });
                     next_id = next_id.wrapping_add(1).max(1);
                 }
@@ -630,7 +643,10 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
             }
             !done
         });
-        if clone && accepted && conns.is_empty() {
+        if !conns.is_empty() {
+            busy_at = now;
+        }
+        if clone && conns.is_empty() && (spent || now.saturating_sub(busy_at) >= CLONE_IDLE_MS) {
             unsafe { libc::exit(0) }
         }
     }
