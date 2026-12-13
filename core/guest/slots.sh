@@ -51,7 +51,7 @@ for k in $(seq 0 15); do
   args+=(-device "loader,file=$tmp/copy$k,addr=$(printf '0x%x' $((0x47000000 + k * 0x100000))),force-raw=on")
   args+=($(cmd "$k" "hello slot p$k slot=$k+1"))
 done
-qemu 1280M "$tmp/b.log" "${args[@]}"
+qemu 2304M "$tmp/b.log" "${args[@]}"
 
 # Boot 3: overlapping slots.
 qemu 512M "$tmp/c.log" \

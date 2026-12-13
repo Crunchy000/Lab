@@ -57,6 +57,8 @@ pub mod gateway;
 pub mod h1;
 pub mod linktab;
 pub mod regids;
+pub mod sharing;
+pub mod shapad;
 pub mod captab;
 pub mod layerhdr;
 

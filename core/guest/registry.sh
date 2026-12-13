@@ -102,6 +102,7 @@ while True:
 assert s == 404, s
 assert "registry: nope" not in serial()
 print("ok    registry: an unknown tenant is 404, and nothing is loaded for it")
+assert "ok    sharing: each process starts only from its own tenant's memory" in serial(), "the verified sharing gate did not admit the machine"
 
 # A tenant's first request: its layer is built (the gateway waits for it),
 # then answered by a runner, as the tenant.

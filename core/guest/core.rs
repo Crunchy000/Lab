@@ -104,6 +104,8 @@ pub mod linktab;
 pub mod captab;
 #[path = "../src/regids.rs"]
 pub mod regids;
+#[path = "../src/sharing.rs"]
+pub mod sharing;
 #[path = "../src/layerhdr.rs"]
 pub mod layerhdr;
 #[path = "../src/nospec.rs"]
@@ -254,8 +256,13 @@ const CPU_WINDOW_US: u64 = cpu::WINDOW_US;
 /// The core's own share of the heap after boot (on top of what boot used):
 /// its tables, messages and the work it does for no container in particular.
 const CORE_HEAP: usize = 4 << 20;
-/// And this much more for each layer a registry may hold (`registry.rs`).
-const LAYER_HEAP: usize = 256 << 10;
+/// And this much more for each layer a registry may hold (`registry.rs`):
+/// `LAYER_HEAP`, and `LAYER_HEAP_UNIT` for each 64 MiB unit of its
+/// runtime's window (a layer's page map is 9 bytes a page, 144 KiB a
+/// unit). A 64 MiB window takes 256 KiB a layer, as it always has; the
+/// default 128 MiB one 416 KiB, about 20 MiB for all 48.
+const LAYER_HEAP: usize = 96 << 10;
+const LAYER_HEAP_UNIT: usize = 160 << 10;
 /// Scheduler tick: also the preemption slice (10 ms).
 const TICK_HZ: u64 = 100;
 /// A thread whose turn has lasted this long gives way at its next call to
@@ -1306,16 +1313,23 @@ fn tenant_split(k: usize, name: &str) -> Option<u64> {
     Some(tenant_word(t, name)? / tenant_size(t).max(1))
 }
 
+/// A process's memory when nothing asks for more or less: 128 MiB (two
+/// units), what a Cloudflare Workers isolate or the smallest AWS Lambda
+/// has. A clone slot has no units of its own (its template's window), so
+/// this is what a template, and so each of its tenants, can address.
+pub const DEFAULT_UNITS: u64 = 2;
+const _: () = assert!(DEFAULT_UNITS * mmu::APP_SIZE == 128 << 20 && DEFAULT_UNITS <= mmu::MAX_UNITS);
+
 /// How many 64 MiB units process `k` asks for: its signed manifest's
 /// `mem_units` if it came in a bundle that sets it (the verified admit caps
 /// it at `MAX_UNITS`), else `mem=<MiB>` on its command line, rounded up to
-/// whole units; one if neither. An ask over the most one process may have
-/// (`mmu::MAX_UNITS`, 896 MiB) stops the boot.
+/// whole units; `DEFAULT_UNITS` (128 MiB) if neither. An ask over the most
+/// one process may have (`mmu::MAX_UNITS`, 896 MiB) stops the boot.
 fn mem_units(k: usize, grant: Option<&bundle::Admitted>) -> u64 {
     if let Some(n) = grant.map(|g| g.mem_units as u64).filter(|&n| n > 0) {
         return n.min(mmu::MAX_UNITS);
     }
-    let Some(mib) = cmd_word(k, "mem=").and_then(|v| v.parse::<u64>().ok()) else { return 1 };
+    let Some(mib) = cmd_word(k, "mem=").and_then(|v| v.parse::<u64>().ok()) else { return DEFAULT_UNITS };
     let unit = mmu::APP_SIZE >> 20;
     let n = mib.div_ceil(unit).max(1);
     if n > mmu::MAX_UNITS {
@@ -1521,9 +1535,14 @@ fn plan_memory(images: &[Image]) -> Vec<(usize, u64, u64)> {
         } else if pe > 0x1_0000_0000 {
             println!("ok    memory: process {k}'s units are at {pb:#x}..{pe:#x}, {} MiB of them above 4 GiB", pe.saturating_sub(0x1_0000_0000) >> 20);
         }
-        if n > 1 {
-            let from = if images.get(k).and_then(|im| im.grant.as_ref()).is_some_and(|g| g.mem_units > 0) { "signed manifest" } else { "mem=" };
-            println!("ok    memory: process {k} has {} MiB ({n} units, {from})", n.saturating_mul(unit));
+        // Only a size that was asked for: the default is every process's.
+        let from = if images.get(k).and_then(|im| im.grant.as_ref()).is_some_and(|g| g.mem_units > 0) {
+            Some("signed manifest")
+        } else {
+            cmd_word(k, "mem=").map(|_| "mem=")
+        };
+        if let Some(from) = from {
+            println!("ok    memory: process {k} has {} MiB ({n} unit{}, {from})", n.saturating_mul(unit), if n == 1 { "" } else { "s" });
         }
     }
     // Once per tenant: at its first process that states tenant_mem=.
@@ -4055,6 +4074,41 @@ fn clone_setup(nproc: usize) {
     }
 }
 
+/// The verified gate on whose memory each process starts from
+/// (`src/sharing.rs`), on the state the core runs them by: their
+/// templates (`CLONE_OF`), roles, tenants, ABIs and `shared=1`, after the
+/// checks above (which say what is wrong in more words).
+fn sharing_check(nproc: usize) {
+    let ps: Vec<sharing::Proc> = (0..nproc.min(MAX_PROCS))
+        .map(|k| sharing::Proc {
+            template: cmd_word(k, "template=").is_some(),
+            shared: is_shared(k),
+            clone_of: template_of(k).unwrap_or(sharing::NO),
+            tenant: tenant_of(k),
+            cap: cap_only(k),
+            listens: !cmd_words(k, "listen=").is_empty(),
+            secrets: cmd_text(k).is_some_and(|t| t.as_bytes().windows(8).any(|w| w == b"/secrets")),
+            role: role(k),
+            tenants_file: cmd_word(k, "tenants=").is_some(),
+        })
+        .collect();
+    if let Err((k, why)) = sharing::check(&ps) {
+        let what = match why {
+            sharing::Why::Shared => "a shared template reads no secrets and does not listen",
+            sharing::Why::Tenants => "the registry's runtime is a shared capability template, no clone",
+            sharing::Why::TwoRegistries => "one registry a machine",
+            sharing::Why::Template => "a clone's template is another process, a template, with its ABI",
+            sharing::Why::Tenant => "a clone is its template's tenant, unless that template is shared and the clone is a layer",
+            sharing::Why::Listens => "only a layer among clones listens",
+            sharing::Why::Role => "a builder or runner is a capability clone of the registry's runtime, no template or listener",
+        };
+        fatal(&format!("process {k}: {what} (verified rule, src/sharing.rs)"));
+    }
+    if ps.iter().any(|p| p.clone_of != sharing::NO) {
+        println!("ok    sharing: each process starts only from its own tenant's memory, or from a shared runtime that reads no secrets and takes no connections (verified rules)");
+    }
+}
+
 /// Read the tenants file of the shared runtime that has one (`tenants=PATH`,
 /// `registry.rs`), at boot. One registry a machine.
 fn registry_setup(nproc: usize) {
@@ -6119,6 +6173,7 @@ extern "C" fn guest_main() -> ! {
     links_setup(nproc);
     clone_setup(nproc);
     registry_setup(nproc);
+    sharing_check(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {
@@ -6248,8 +6303,12 @@ extern "C" fn guest_main() -> ! {
     // Split the heap: the core keeps what it has used and CORE_HEAP more,
     // then the reserve, then one share per container (`rt::partition`).
     // A registry's layers keep their page maps and records in the core's
-    // share (`Core::built`): about 170 KiB each for a 64 MiB window.
-    let layers = if registry::get().is_some() { (MAX_IDS - MAX_PROCS).saturating_mul(LAYER_HEAP) } else { 0 };
+    // share (`Core::built`): about 170 KiB each for a 64 MiB window, 320
+    // KiB for the default 128 MiB.
+    let layers = registry::get().map_or(0, |r| {
+        let each = LAYER_HEAP.saturating_add(LAYER_HEAP_UNIT.saturating_mul(units(r.base).1.max(1) as usize));
+        (MAX_IDS - MAX_PROCS).saturating_mul(each)
+    });
     if !rt::partition(CORE_HEAP.saturating_add(layers), nproc, arch::core_id) {
         fatal("the heap is too small to give each container its share");
     }

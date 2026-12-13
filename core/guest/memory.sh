@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Memory sizes per process. A asks for mem=512 (8 units of 64 MiB) and maps
 # 400 MiB, writes every page and reads it back, and has the core write the
-# end of that mapping to the console; B has the default 64 MiB, is refused
+# end of that mapping to the console; B asks for the smallest, mem=64 (the
+# default is 128 MiB, `control.sh` checks it), is refused
 # 400 MiB and cannot have the core read from 0x4c000000, past its window
 # (EFAULT). Then two boots that must stop with a reason: a tenant
 # whose processes ask for more than its tenant_mem=, and processes that ask
@@ -27,9 +28,9 @@ boot() { # boot MEM LOG CMD0 CMD1
     \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
 }
-boot 768M "$tmp/a.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=600" "image=0 hello memprobe B 400 tenant=2"
-boot 768M "$tmp/b.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=256" "image=0 hello memprobe B 400 tenant=2"
-boot 512M "$tmp/c.log" "hello memprobe A 400 mem=512 tenant=1" "image=0 hello memprobe B 400 tenant=2"
+boot 768M "$tmp/a.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=600" "image=0 hello memprobe B 400 mem=64 tenant=2"
+boot 768M "$tmp/b.log" "hello memprobe A 400 mem=512 tenant=1 tenant_mem=256" "image=0 hello memprobe B 400 mem=64 tenant=2"
+boot 512M "$tmp/c.log" "hello memprobe A 400 mem=512 tenant=1" "image=0 hello memprobe B 400 mem=64 tenant=2"
 python3 - "$tmp" <<'PY'
 import re, sys
 d = sys.argv[1]

@@ -14,7 +14,7 @@
 #     that instead): four processes of 896 MiB, the fourth reaching above
 #     4 GiB, each writes 800 MiB
 #   * 256M: room for one 64 MiB unit below the firmware's memory: two
-#     processes stop the boot (before, the second one's unit was the
+#     processes of mem=64 stop the boot (before, the second one's unit was the
 #     firmware's runtime memory)
 # Needs UEFI_LOADER built (uefi.sh builds it), or builds it.
 set -euo pipefail
@@ -50,7 +50,7 @@ boot 1G "$tmp/a.log" "hello memprobe A 700 mem=768"
 boot 1G "$tmp/b.log" "hello memprobe A 700 mem=896"
 boot 3G "$tmp/c.log" "hello memprobe A 800 mem=896"
 boot 5G "$tmp/d.log" "hello memprobe A 800 mem=896" "image=0 hello memprobe B 800 mem=896" "image=0 hello memprobe C 800 mem=896" "image=0 hello memprobe D 800 mem=896"
-boot 256M "$tmp/e.log" "hello memprobe A 10" "image=0 hello memprobe B 10"
+boot 256M "$tmp/e.log" "hello memprobe A 10 mem=64" "image=0 hello memprobe B 10 mem=64"
 python3 - "$tmp" <<'PY'
 import re, sys
 d = sys.argv[1]

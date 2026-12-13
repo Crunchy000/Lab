@@ -616,34 +616,26 @@ const SHA256_K: [u32; 64] = [
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[path = "../../src/shapad.rs"]
+mod shapad;
+
 /// SHA-256 of `data` with the CPU's instructions: `None` if it has none.
-/// Trusted (the instructions, and the padding here); `store::sha_setup`
+/// Trusted: the instructions (the padding is verified, `shapad.rs`); `store::sha_setup`
 /// checks it against the verified `sha256.rs` at boot before it is used.
 pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     if !cpu_sha256() {
         return None;
     }
     let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let full = data.len() - data.len() % 64;
-    let (body, rest) = data.split_at(full);
-    // The last block or two: the rest, 0x80, zeros, the length in bits.
-    let mut tail = [0u8; 128];
-    for (d, s) in tail.iter_mut().zip(rest) {
-        *d = *s;
-    }
-    if let Some(b) = tail.get_mut(rest.len()) {
-        *b = 0x80;
-    }
-    let n = if rest.len() < 56 { 64 } else { 128 };
-    let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
-    for (d, s) in tail.iter_mut().skip(n - 8).zip(bits.iter()) {
-        *d = *s;
-    }
+    // The message's whole blocks, then the rest padded as FIPS 180-4 says
+    // (verified, `src/shapad.rs`: together exactly the padded message).
+    let (full, tail) = shapad::tail(data);
+    let body = data.get(..full).unwrap_or(&[]);
     // SAFETY: the CPU has the instructions (checked above); each call is
     // given whole 64-byte blocks.
     unsafe {
         sha256_blocks(&mut h, body);
-        sha256_blocks(&mut h, tail.get(..n).unwrap_or(&[]));
+        sha256_blocks(&mut h, &tail);
     }
     let mut out = [0u8; 32];
     for (o, w) in out.chunks_exact_mut(4).zip(h.iter()) {
