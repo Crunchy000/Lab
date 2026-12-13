@@ -60,6 +60,8 @@ pub mod clones;
 pub mod fdt;
 #[path = "../src/envelope.rs"]
 pub mod envelope;
+#[path = "../src/logauth.rs"]
+pub mod logauth;
 #[path = "../src/threads.rs"]
 pub mod threads;
 #[path = "../src/life.rs"]
@@ -141,6 +143,7 @@ mod slots_ext;
 mod sock;
 mod links;
 mod registry;
+mod tlog;
 mod cpu;
 mod store;
 use registry::MAX_IDS;
@@ -1914,6 +1917,12 @@ mod nr {
     /// STATS(target, buf, len), Linux ABI: a control task reads the state
     /// and counters of one of its own tenant's processes (`Core::stats`).
     pub const STATS: u64 = 0x1202;
+    /// TNONCE(buf), Linux ABI: a control task gets a fresh 16-byte nonce for
+    /// a registry tenant to sign a request for its log over (`Core::tnonce`).
+    pub const TNONCE: u64 = 0x1203;
+    /// TLOGS(req, req_len, buf, len), Linux ABI: a control task relays a
+    /// registry tenant's signed request for its log (`Core::tlogs`).
+    pub const TLOGS: u64 = 0x1204;
 }
 
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
@@ -2045,73 +2054,57 @@ static SCRATCH_BACKING: pages::Backing = pages::Backing { alloc: scratch_alloc, 
 const LOG_BYTES: usize = 32 * 1024;
 
 /// A process's log: the last `LOG_BYTES` of what it wrote to stdout and
-/// stderr, and the core's lines about it (each restart and why). `total`
-/// counts every byte ever written, so a reader's cursor names a byte for
-/// good: what has scrolled out is skipped, never repeated. It survives the
-/// process's restarts (that is when it is most wanted).
-struct Log {
-    buf: [AtomicU8; LOG_BYTES],
-    /// Bytes claimed by writers, ever; and bytes written, ever (`total`
-    /// trails `claimed` while a write is under way).
-    claimed: AtomicU64,
-    total: AtomicU64,
-}
-
-/// The logs, by process, with no lock. Written mostly by the process's own
-/// core (its write calls, its restarts), but any core may append (a line
-/// about a new program): a writer claims its range of byte numbers with one
-/// `fetch_add`, writes the bytes, then waits for the writers before it to
-/// finish (rare: two cores writing one process's log at once) and moves
-/// `total` past its range (release). A reader (LOGS, STATS, any core) reads
-/// `total` (acquire), copies, and then drops from the front whatever a
-/// writer may have overwritten meanwhile (anything `claimed` has passed by
-/// more than the ring's size), so it never returns a byte that is not the
-/// one its number names.
-static LOGS: [Log; MAX_PROCS] =
-    [const { Log { buf: [const { AtomicU8::new(0) }; LOG_BYTES], claimed: AtomicU64::new(0), total: AtomicU64::new(0) } }; MAX_PROCS];
+/// stderr, and the core's lines about it (each restart and why), in a ring
+/// with no lock (`tlog::Ring`). It survives the process's restarts (that is
+/// when it is most wanted). A runner or builder running for a registry
+/// tenant writes to that tenant's log instead (`log_write`, `tlog.rs`).
+static LOGS: [tlog::Ring<LOG_BYTES>; MAX_PROCS] = [const { tlog::Ring::new() }; MAX_PROCS];
 
 /// Append `b` to process `k`'s log, from any core, with no lock.
 pub fn proc_log(k: usize, b: &[u8]) {
-    let Some(l) = LOGS.get(k) else { return };
-    let n = b.len() as u64;
-    let start = l.claimed.fetch_add(n, Ordering::Relaxed);
-    for (i, &c) in b.iter().enumerate() {
-        if let Some(d) = l.buf.get((start.wrapping_add(i as u64) % LOG_BYTES as u64) as usize) {
-            d.store(c, Ordering::Relaxed);
-        }
+    if let Some(l) = LOGS.get(k) {
+        l.append(b);
     }
-    // In order: after every writer that claimed bytes before these.
-    while l.total.load(Ordering::Acquire) != start {
-        core::hint::spin_loop();
-    }
-    l.total.store(start.wrapping_add(n), Ordering::Release);
 }
 
 /// Bytes ever written to process `k`'s log.
 fn log_total(k: usize) -> u64 {
-    LOGS.get(k).map_or(0, |l| l.total.load(Ordering::Acquire))
+    LOGS.get(k).map_or(0, |l| l.total())
 }
 
 /// Up to `max` bytes of process `k`'s log from byte `cursor` (or from the
 /// oldest byte still kept, if that is later): where they start, and them.
 /// From any core, with no lock.
 fn log_read(k: usize, cursor: u64, max: usize) -> (u64, Vec<u8>) {
-    let Some(l) = LOGS.get(k) else { return (cursor, Vec::new()) };
-    let total = l.total.load(Ordering::Acquire);
-    let first = total.saturating_sub(LOG_BYTES as u64);
-    let start = cursor.max(first).min(total);
-    let n = (total.saturating_sub(start) as usize).min(max);
-    let mut v = Vec::with_capacity(n);
-    let mut at = start;
-    for _ in 0..n {
-        v.push(l.buf.get((at % LOG_BYTES as u64) as usize).map_or(0, |d| d.load(Ordering::Relaxed)));
-        at = at.wrapping_add(1);
+    match LOGS.get(k) {
+        Some(l) => l.read(cursor, max),
+        None => (cursor, Vec::new()),
     }
-    // What a writer may have overwritten while we copied: dropped.
-    core::sync::atomic::fence(Ordering::Acquire);
-    let kept = l.claimed.load(Ordering::Relaxed).saturating_sub(LOG_BYTES as u64);
-    let skip = (kept.saturating_sub(start) as usize).min(v.len());
-    (start.wrapping_add(skip as u64), v.get(skip..).map(|s| s.to_vec()).unwrap_or_default())
+}
+
+/// The registry tenant (its line in the file) and run slot `k` acts for
+/// now, if it is a runner or builder running a registry layer.
+fn acting_for(k: usize) -> Option<(usize, u64)> {
+    match role(k) {
+        ROLE_BUILDER => Some((registry::index_of(building(k)?)?, tlog::BUILD)),
+        ROLE_RUNNER => {
+            let t = template_of(k).filter(|&t| t >= MAX_PROCS)?;
+            Some((registry::index_of(t)?, SLOT_RUN.get(k)?.load(Ordering::Acquire)))
+        }
+        _ => None,
+    }
+}
+
+/// The run number of each runner's current run of a registry layer.
+static SLOT_RUN: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+
+/// A line of the core's about slot `k`'s run: to the registry tenant's log
+/// it runs for, else to its own.
+fn core_note(k: usize, text: &str) {
+    match acting_for(k) {
+        Some((e, run)) => tlog::core_line(e, run, text),
+        None => proc_log(k, format!("[core] {text}\n").as_bytes()),
+    }
 }
 const EFAULT: u64 = u64::MAX;
 
@@ -2264,6 +2257,9 @@ struct Core {
     /// Verified, fixed at boot: each process's tenant, role and image slot;
     /// the gate for LOAD (`envelope::Envelopes::may_load`).
     env: envelope::Envelopes,
+    /// Verified: the nonces given to control tasks for registry tenants'
+    /// signed log requests, each good once (`logauth.rs`).
+    nonces: logauth::Nonces,
     /// The GIC's number for the network card's interrupt line (`None`: no
     /// card, or a number this GIC does not have; idle cores then look at
     /// the card on a short timer, `NAP_US`).
@@ -2421,9 +2417,14 @@ impl Big {
     }
 }
 
-/// Append to process `k`'s log, from a system call (no lock: `proc_log`).
+/// Append to process `k`'s log, from a system call (no lock: `proc_log`);
+/// or, for a runner or builder running for a registry tenant, to that
+/// tenant's log, a line at a time (`tlog::write`).
 pub fn log_write(k: usize, b: &[u8]) {
-    proc_log(k, b);
+    match acting_for(k) {
+        Some((e, run)) => tlog::write(k, e, run, b),
+        None => proc_log(k, b),
+    }
 }
 
 /// The entropy device, from a system call or a start: under the lock.
@@ -3838,6 +3839,10 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
         if let Some(a) = DYN_TENANT.get(k) {
             a.store(tenant_of(t) as u16, Ordering::Release);
         }
+        // Its output goes to the tenant's log, as this run (`tlog.rs`).
+        if let (Some(a), Some(e)) = (SLOT_RUN.get(k), registry::index_of(t)) {
+            a.store(tlog::next_run(e), Ordering::Release);
+        }
         // Its CPU cap and limit for this run are the tenant's own, where
         // its line gives them (the slot is parked: none of its threads runs).
         let e = registry::entry_of(t);
@@ -4102,8 +4107,18 @@ fn registry_setup(nproc: usize) {
         entries.len(),
         MAX_IDS - MAX_PROCS
     );
+    // A log per tenant, kept while the machine runs (`tlog.rs`).
+    tlog::setup(entries.len());
+    println!("ok    registry: a {} KiB log for each tenant, its runs' output alone (not the runners' logs)", tlog::TENANT_LOG / 1024);
     let failed_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
     registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at });
+}
+
+/// `b` in 4 KiB pieces (the last one shorter, if it is): as
+/// `b.chunks(4096)`, which the panic audit cannot always see is never
+/// asked for pieces of 0 bytes once the compiler keeps it out of line.
+fn pages_of(b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    (0..b.len().div_ceil(4096)).filter_map(move |i| b.get(i.saturating_mul(4096)..i.saturating_add(1).saturating_mul(4096).min(b.len())))
 }
 
 /// `store=` of the registry's runtime, in MiB (0: no layer store).
@@ -4447,6 +4462,8 @@ impl Core {
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
         let how = if FROM_STORE.get(k).is_some_and(|a| a.load(Ordering::Relaxed)) { "read from the store" } else { "built" };
         println!("ok    registry: {name} (tenant {}) loaded: its layer {how} by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
+        tlog::flush(k);
+        core_note(k, &format!("layer {how} in {ms} ms, {} KiB of its own", own.saturating_mul(4)));
         self.builder_free(k);
     }
 
@@ -4611,7 +4628,7 @@ impl Core {
             }
             let first = g.saturating_mul(store::GROUP) / 4096;
             let end = first.saturating_add(glen / 4096);
-            for (b, blk) in (first..end).zip(buf.chunks(4096)) {
+            for (b, blk) in (first..end).zip(pages_of(&buf)) {
                 if b.saturating_mul(4096) < hdr_len {
                     head.extend_from_slice(blk);
                     if head.len() as u64 == hdr_len {
@@ -4778,11 +4795,14 @@ impl Core {
             End::Restart(why) => Some(why),
             End::Freeze => Some(String::from("tried to freeze")),
         };
-        let Some(p) = self.procs.get_mut(k) else { return };
+        // The line it left open, then the core's (to the registry tenant's
+        // log, for a runner or builder running for one).
+        tlog::flush(k);
         if let Some(why) = &why {
             println!("core: {tag} (a clone) {why}; its run is discarded");
-            proc_log(k, format!("[core] {why}; the run is discarded\n").as_bytes());
+            core_note(k, &format!("{why}; the run is discarded"));
         }
+        let Some(p) = self.procs.get_mut(k) else { return };
         clone_stat(CS_RUNS, 1);
         clone_stat(CS_RUN_US, now.saturating_sub(p.life.run_start()));
         // One more run for the tenant it ran for (a request, for a runner).
@@ -4812,6 +4832,7 @@ impl Core {
         if let Some(s) = building(k) {
             let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
             println!("core: registry tenant {name}: its layer ended before it froze; not loaded, and refused for {} s", registry::RETRY_US / 1_000_000);
+            core_note(k, &format!("its layer ended before it froze: not loaded, and its requests are refused for {} s", registry::RETRY_US / 1_000_000));
             registry::failed(s);
             links::retire(s as u8, true);
             self.layer_drop(s);
@@ -5109,6 +5130,8 @@ impl Core {
             nr::LOAD => self.load(k, a),
             nr::LOGS => self.logs(k, a),
             nr::STATS => self.stats(k, a),
+            nr::TNONCE => self.tnonce(k, a),
+            nr::TLOGS => self.tlogs(k, a),
             _ => return None,
         })
     }
@@ -5151,6 +5174,76 @@ impl Core {
         }
         let max = (len.saturating_sub(8)).min(LOG_BYTES as u64) as usize;
         let (start, bytes) = log_read(tgt, cursor, max);
+        let mut out = Vec::with_capacity(bytes.len().saturating_add(8));
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&bytes);
+        if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(out.len() as u64)
+    }
+
+    /// TNONCE(buf) from process `k`: a fresh 16-byte nonce into `buf`, good
+    /// for one TLOGS by `k` within `logauth::TTL_US`. Returns 16. Only for a
+    /// control task (`-EPERM` otherwise), so nobody else fills the table.
+    fn tnonce(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        if !matches!(self.env.role(k), Some(envelope::Role::Control)) {
+            println!("core: process {k} asked for a log nonce: refused (only a control task relays log requests)");
+            return err(EPERM);
+        }
+        let buf = a[0];
+        if !user_can(buf, 16, true) {
+            return err(linux::EFAULT);
+        }
+        let mut n = [0u8; 16];
+        if !matches!(entropy_locked(self.held(), &mut n, entropy::CALL_WAIT_US), entropy::Fill::Done) {
+            return err(linux::EAGAIN);
+        }
+        self.nonces.give(k as u8, u128::from_le_bytes(n), arch::now_us());
+        if !sys::write_user(cur_pm(), buf, 16, &n) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(16)
+    }
+
+    /// TLOGS(req, req_len, buf, len) from process `k`: registry tenant
+    /// NAME's log, for request `req` (`logauth.rs`: "LABTLG01", a nonce,
+    /// a cursor, NAME, and the tenant's signature over those). Written to
+    /// `buf` as LOGS writes a process's: an 8-byte start, then up to
+    /// `len - 8` bytes from the cursor. Returns the bytes written.
+    ///
+    /// The verified gate (`envelope::may_read_tenant_log_exec`): `k` is a
+    /// control task, and either of NAME's own tenant number, or the request
+    /// is signed by the key on NAME's line (`key=`) over a nonce the core
+    /// gave `k` (TNONCE) and nobody has used (`logauth::authorize`, which
+    /// spends it whatever the answer). `-EPERM` otherwise; `-ENOENT` for no
+    /// tenant called NAME; `-EINVAL` for a malformed request.
+    fn tlogs(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const ENOENT: i64 = 2;
+        let (req, req_len, buf, len) = (a[0], a[1], a[2], a[3]);
+        if req_len <= logauth::HDR as u64 || req_len > 64 * 1024 || len < 8 {
+            return err(linux::EINVAL);
+        }
+        if !user_can(req, req_len, false) || !user_can(buf, len, true) {
+            return err(linux::EFAULT);
+        }
+        let Some(b) = sys::read_user(cur_pm(), req, req_len) else { return err(linux::EFAULT) };
+        let Some(n) = logauth::parse(&b) else { return err(linux::EINVAL) };
+        let Some(name) = b.get(logauth::NAME_AT..logauth::NAME_AT.saturating_add(n)) else { return err(linux::EINVAL) };
+        let Some((line, e)) = registry::find(name) else { return err(ENOENT) };
+        let mine = self.env.tenant(k) == Some(e.tenant);
+        // Another tenant's control task: only with the tenant's signature,
+        // over a nonce it was given (spent now, whatever the answer).
+        let signed = !mine && e.key.is_some_and(|key| logauth::authorize(&mut self.nonces, k as u8, &b, &key, arch::now_us()));
+        if !self.env.may_read_tenant_log_exec(k, e.tenant, signed) {
+            println!("core: process {k} may not read registry tenant {}'s log: refused (verified gate: a control task, of that tenant or with a request signed by its key over an unused nonce)", e.name);
+            return err(EPERM);
+        }
+        let cursor = b.get(24..32).and_then(|c| c.try_into().ok()).map_or(0, u64::from_le_bytes);
+        let max = (len.saturating_sub(8)).min(tlog::TENANT_LOG as u64) as usize;
+        let (start, bytes) = tlog::read(line, cursor, max);
         let mut out = Vec::with_capacity(bytes.len().saturating_add(8));
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&bytes);
@@ -6144,6 +6237,7 @@ extern "C" fn guest_main() -> ! {
             Some(e) => e,
             None => fatal("no envelope table"),
         },
+        nonces: logauth::Nonces::new(),
         net_irq,
         net_home: 0,
         frozen: Vec::new(),
@@ -7155,7 +7249,7 @@ fn run(c: usize) -> ! {
             }
             let n = match thread_syscall(i, c, k, nr, a) {
                 Some(n) => n,
-                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS) => {
+                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS | nr::TNONCE | nr::TLOGS) => {
                     big.take().control_call(k, nr, a).unwrap_or(err(linux::ENOSYS))
                 }
                 None => match proc_mut(k) {

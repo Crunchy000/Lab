@@ -17,6 +17,7 @@ pub mod sha256;
 pub mod lms;
 pub mod elf;
 pub mod envelope;
+pub mod logauth;
 pub mod hw;
 pub mod ip;
 pub mod mmu;
