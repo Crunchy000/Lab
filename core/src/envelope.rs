@@ -40,6 +40,15 @@
 //!   `may_read_log(c, t)`: `c` is its tenant's control task and `t` is any
 //!   process of the same tenant (`lemma_log_within_tenant`,
 //!   `lemma_other_tenant_logs_unreadable`).
+//! * **A registry tenant's log stays its own.** A tenant of a shared
+//!   runtime has no process; the core keeps its runs' output apart
+//!   (`guest/core.rs`, tenant logs). TLOGS hands it to process `c` exactly
+//!   when `may_read_tenant_log(c, owner, signed)`: `c` is a control task,
+//!   and either of the same tenant number or relaying a request the tenant
+//!   signed with its own key over a nonce the core gave `c`, unused till then
+//!   (`logauth.rs`). So a control task never reads another tenant's log on
+//!   its own say-so (`lemma_tenant_log_unsigned_unreadable`), and a
+//!   workload never does (`lemma_tenant_log_control_only`).
 //! * **Fixed after boot.** The fields are private and every method takes
 //!   `&self`: no call can move a process to another tenant, make it a
 //!   control task, or give it another slot.
@@ -108,6 +117,15 @@ impl Envelopes {
         &&& self.tenant_of(t) == self.tenant_of(c)
     }
 
+    /// May process `c` read the log of registry tenant `owner`? `signed`:
+    /// the request is signed by that tenant's own key over a nonce the core
+    /// gave `c`, used now for the first time (`logauth::authorize`).
+    pub open spec fn may_read_tenant_log(self, c: int, owner: u8, signed: bool) -> bool {
+        &&& 0 <= c < self.len()
+        &&& self.role_of(c) is Control
+        &&& (self.tenant_of(c) == owner || signed)
+    }
+
     /// The table, from boot: process `k` is `tenant[k]`'s, in role `role[k]`,
     /// running from slot `slot[k]`. `None` if the lengths differ.
     pub fn new(tenant: Vec<u8>, role: Vec<Role>, slot: Vec<Option<u8>>) -> (r: Option<Envelopes>)
@@ -166,6 +184,16 @@ impl Envelopes {
     {
         let n = self.tenant.len();
         c < n && t < n && matches!(self.role[c], Role::Control) && self.tenant[c] == self.tenant[t]
+    }
+
+    /// The gate for TLOGS: exactly `may_read_tenant_log`.
+    pub fn may_read_tenant_log_exec(&self, c: usize, owner: u8, signed: bool) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.may_read_tenant_log(c as int, owner, signed),
+    {
+        c < self.tenant.len() && matches!(self.role[c], Role::Control) && (self.tenant[c] == owner || signed)
     }
 
     /// The gate for LOAD: exactly `may_load`.
@@ -248,6 +276,27 @@ pub proof fn lemma_other_tenant_logs_unreadable(e: Envelopes, c: int, t: int)
         e.tenant_of(c) != e.tenant_of(t),
     ensures
         !e.may_read_log(c, t),
+{
+}
+
+/// Without the tenant's signature, a control task of another tenant never
+/// reads a registry tenant's log.
+pub proof fn lemma_tenant_log_unsigned_unreadable(e: Envelopes, c: int, owner: u8)
+    requires
+        0 <= c < e.len(),
+        e.tenant_of(c) != owner,
+    ensures
+        !e.may_read_tenant_log(c, owner, false),
+{
+}
+
+/// Only a control task reads a registry tenant's log, signed or not.
+pub proof fn lemma_tenant_log_control_only(e: Envelopes, c: int, owner: u8, signed: bool)
+    requires
+        e.may_read_tenant_log(c, owner, signed),
+    ensures
+        e.role_of(c) is Control,
+        e.tenant_of(c) == owner || signed,
 {
 }
 

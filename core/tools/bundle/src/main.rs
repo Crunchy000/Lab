@@ -132,6 +132,21 @@ pub fn stats_request(key: &mut SigningKey, nonce: &[u8; 16]) -> Vec<u8> {
     request(key, b"LABSTA01", nonce, 0, 0)
 }
 
+/// A registry tenant's signed request for its log (`src/logauth.rs`): the
+/// nonce the core gave the relaying control task, a cursor, its name.
+pub fn tenant_log_request(key: &mut SigningKey, nonce: &[u8; 16], name: &str, cursor: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"LABTLG01");
+    b.extend_from_slice(nonce);
+    b.extend_from_slice(&cursor.to_le_bytes());
+    let mut n = [0u8; 64];
+    n[..name.len()].copy_from_slice(name.as_bytes());
+    b.extend_from_slice(&n);
+    let sig = sign_msg(key, &b);
+    b.extend_from_slice(&sig);
+    b
+}
+
 fn request(key: &mut SigningKey, magic: &[u8; 8], nonce: &[u8; 16], target: u32, cursor: u64) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(magic);
@@ -229,6 +244,23 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[5], b).unwrap_or_else(|e| die(&e.to_string()));
         }
+        Some("tlogreq") if a.len() == 6 => {
+            let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
+            let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
+            let nonce: [u8; 16] = (0..16)
+                .map(|i| a[2].get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                .collect::<Option<Vec<u8>>>()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_else(|| die("the nonce is 32 hex digits"));
+            let name = &a[3];
+            if name.is_empty() || name.len() > 64 || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+                die("a tenant's name is 1 to 64 of a-z, 0-9 and -");
+            }
+            let cursor = a[4].parse().unwrap_or_else(|_| die("bad cursor"));
+            let b = tenant_log_request(&mut key, &nonce, name, cursor);
+            save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
+            fs::write(&a[5], b).unwrap_or_else(|e| die(&e.to_string()));
+        }
         Some("statreq") if a.len() == 4 => {
             let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
             let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
@@ -241,7 +273,7 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT | statreq KEY NONCE_HEX OUT"),
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT | statreq KEY NONCE_HEX OUT | tlogreq KEY NONCE_HEX NAME CURSOR OUT"),
     }
 }
 

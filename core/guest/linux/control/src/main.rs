@@ -46,6 +46,18 @@
 //! `ok START NEXT\n` and the bytes from START up to NEXT (the cursor to ask
 //! from next time), or `refused: ...`.
 //!
+//! **Registry tenants' logs.** A tenant of a shared runtime (a line of
+//! its registry file) has no control task of its own, so any control task
+//! relays for it, without its key: a connection that starts with `TLOG`
+//! gets a nonce from the core (TNONCE), sends it, and takes back a 4-byte
+//! length and a request signed by the tenant's key (`LABTLG01`, the nonce,
+//! a cursor and the tenant's name: `bundle tlogreq`), which it hands to the
+//! core as it is (TLOGS). The core checks the signature against the key on
+//! the tenant's line (`key=`) and spends the nonce, so this task can read
+//! no tenant's log that has not just asked for it. The answer is as for
+//! `LOG?`. A control task built without a key (`TENANT_KEY` unset) does only
+//! this: a shared log endpoint for the registry's tenants.
+//!
 //! **Metrics and health.** A connection that starts with `STAT` works the
 //! same way (nonce, then a signed request under the magic `LABSTA01`) and
 //! is answered with `ok\n` and one line per metric and process of this
@@ -112,6 +124,51 @@ const LOG_REQ: usize = 40;
 /// `cursor`, after an 8-byte start. The byte count, or a negative errno.
 fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
     unsafe { sc(SYS_LOGS, 0, target as u64, buf.as_mut_ptr() as u64, buf.len() as u64, cursor) }
+}
+
+/// The core's TNONCE and TLOGS calls (registry tenants' logs).
+const SYS_TNONCE: u64 = 0x1203;
+const SYS_TLOGS: u64 = 0x1204;
+/// A registry tenant's request: 96 signed bytes and the signature.
+const TLOG_REQ: usize = 96;
+
+/// The relay for a registry tenant's log: a nonce from the core, the
+/// tenant's signed request over it, the core's answer.
+fn handle_tlogs(s: &mut TcpStream) -> Vec<u8> {
+    let mut nonce = [0u8; 16];
+    let r = unsafe { sc(SYS_TNONCE, 0, nonce.as_mut_ptr() as u64, 0, 0, 0) };
+    if r != 16 {
+        return format!("refused by the core: errno {}", -r).into_bytes();
+    }
+    if s.write_all(&nonce).is_err() {
+        return Vec::new();
+    }
+    let mut len = [0u8; 4];
+    if s.read_exact(&mut len).is_err() {
+        return b"refused: no length".to_vec();
+    }
+    let n = u32::from_le_bytes(len) as usize;
+    if n <= TLOG_REQ || n > TLOG_REQ + MAX_SIG {
+        return format!("refused: a {n}-byte request is malformed").into_bytes();
+    }
+    let mut req = vec![0u8; n];
+    if s.read_exact(&mut req).is_err() {
+        return b"refused: truncated".to_vec();
+    }
+    let name: String = req[32..96].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+    // The whole log fits in one answer (the core keeps 64 KiB a tenant).
+    let mut buf = vec![0u8; (64 << 10) + 8];
+    let r = unsafe { sc(SYS_TLOGS, 0, req.as_ptr() as u64, n as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if r < 8 {
+        println!("control: the core refused registry tenant {name}'s log (errno {})", -r);
+        return format!("refused by the core: errno {}", -r).into_bytes();
+    }
+    let start = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
+    let next = start + (r as u64 - 8);
+    println!("control: relayed registry tenant {name}'s log, bytes {start}..{next}");
+    let mut out = format!("ok {start} {next}\n").into_bytes();
+    out.extend_from_slice(&buf[8..r as usize]);
+    out
 }
 
 /// The core's STATS call.
@@ -326,10 +383,7 @@ fn handle(s: &mut TcpStream, len: [u8; 4], key: &[u8; KEY], last: &mut [u64; 16]
 }
 
 fn main() {
-    let Some(key) = TENANT_KEY else {
-        println!("control: built without a tenant key (TENANT_KEY); taking no updates");
-        return;
-    };
+    let key = TENANT_KEY;
     let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(7000);
     let l = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(l) => l,
@@ -338,23 +392,33 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("control: listening on port {port} for updates signed by this tenant's key (HSS/LMS)");
+    match key {
+        Some(_) => println!("control: listening on port {port} for updates signed by this tenant's key (HSS/LMS)"),
+        None => println!("control: listening on port {port}: no tenant key built in (TENANT_KEY), so only registry tenants' log requests, checked by the core"),
+    }
     let mut last = [0u64; 16];
     for s in l.incoming() {
         let Ok(mut s) = s else { continue };
         let mut head = [0u8; 4];
         if s.read_exact(&mut head).is_err() {
             let _ = s.write_all(b"refused: no length\n");
-        } else if &head == b"LOG?" {
-            let reply = handle_logs(&mut s, &key);
+        } else if &head == b"TLOG" {
+            let reply = handle_tlogs(&mut s);
             let _ = s.write_all(&reply);
-        } else if &head == b"STAT" {
-            let reply = handle_stats(&mut s, &key);
-            let _ = s.write_all(&reply);
+        } else if let Some(key) = &key {
+            if &head == b"LOG?" {
+                let reply = handle_logs(&mut s, key);
+                let _ = s.write_all(&reply);
+            } else if &head == b"STAT" {
+                let reply = handle_stats(&mut s, key);
+                let _ = s.write_all(&reply);
+            } else {
+                let reply = handle(&mut s, head, key, &mut last);
+                let _ = s.write_all(reply.as_bytes());
+                let _ = s.write_all(b"\n");
+            }
         } else {
-            let reply = handle(&mut s, head, &key, &mut last);
-            let _ = s.write_all(reply.as_bytes());
-            let _ = s.write_all(b"\n");
+            let _ = s.write_all(b"refused: this control task has no tenant key; it relays only registry tenants' log requests (TLOG)\n");
         }
         let _ = s.shutdown(Shutdown::Write);
         let mut buf = [0u8; 256];

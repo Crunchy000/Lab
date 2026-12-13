@@ -82,6 +82,14 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
             let n = p.strip_prefix("/spin/").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0).min(60_000);
             (200, "OK", "application/json", spin(n).into_bytes())
         }
+        // A line on stdout, written in two pieces (`guest/logs-registry.sh`:
+        // the core gathers a registry tenant's output into lines).
+        ("GET", p) if p.starts_with("/log/") => {
+            let text = p.strip_prefix("/log/").unwrap_or("");
+            crate::libc::print(format!("{} says ", if st.tenant.is_empty() { "the dispatcher" } else { st.tenant.as_str() }).as_bytes());
+            crate::libc::print(format!("{text}\n").as_bytes());
+            (200, "OK", "text/plain", b"logged\n".to_vec())
+        }
         // A hostile handler, for the gateway's tests: framing of its own
         // and a forged second response in its body (the gateway drops the
         // first and chunks the second as body), or a status line the
