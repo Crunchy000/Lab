@@ -517,6 +517,8 @@ jobs:
         run: guest/cpu-registry.sh
       - name: Registry tenants' own logs - each tenant's runs in a log of its own, stamped by time and run, read through a shared control task only with the tenant's signature over a single-use nonce (two cores)
         run: guest/logs-registry.sh
+      - name: Shipping registry tenants' logs to object storage - the log shipper stores each tenant's log in our own objstore (on the host), in pieces by byte range, apart from the others (two cores)
+        run: guest/logship.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
