@@ -56,8 +56,14 @@ adds the following on top:
   stderr for `warn`, `error` and `trace`.
 * `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` and
   `queueMicrotask`.
-* `crypto.getRandomValues` (from the entropy device) and
-  `crypto.randomUUID`.
+* `crypto`: LLRT's, native, on RustCrypto, with random bytes from the
+  entropy device. It is a global, with `getRandomValues`, `randomUUID` and
+  `crypto.subtle` (Web Crypto: digests, HMAC, AES-GCM/CBC/CTR/KW, ECDSA,
+  ECDH, Ed25519, X25519, RSA, HKDF, PBKDF2, ML-DSA and ML-KEM). The `crypto`
+  and `node:crypto` modules add `createHash` and `createHmac` (MD5, SHA-1,
+  SHA-2), `randomBytes`, `randomInt`, `randomFill`, `randomFillSync`,
+  `Crc32` and `Crc32c`. The `subtle` methods compute at once and return
+  settled promises: nothing in them waits.
 * `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
   `atob` and `btoa`.
 * `URL` and `URLSearchParams`: LLRT's, native, on the WHATWG `url` crate.
@@ -87,6 +93,8 @@ adds the following on top:
 * `JSRT_REQUEST_MS`: how long a request may take from accept to response.
   Default 30000.
 * `JSRT_HEAP_MB`: the size of the JavaScript heap. Default 24.
+* The binary is about 4.9 MB, most of it RustCrypto, so it takes more than
+  one 4 MiB image slot: give it `slot=0+8` (as `guest/jsrt.sh` does).
 
 The last three are read from the environment.
 
@@ -103,12 +111,10 @@ capability ABI has preopened directories.
 * **LLRT's native modules.** The plan is to vendor
   [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
   few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. `buffer`, the encodings and `url` are in (see
-  [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
-  1. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
-     time.
-  2. `zlib`.
-  3. `events`, `path`, `string_decoder` and `util`.
+  rquickjs and quickjs-ng. `buffer`, the encodings, `url` and `crypto` are
+  in (see [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
+  1. `zlib`.
+  2. `events`, `path`, `string_decoder` and `util`.
 
   The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
   `child_process`) aren't taken. This loop and the gateway do that work.

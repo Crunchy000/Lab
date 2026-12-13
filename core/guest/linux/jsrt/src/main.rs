@@ -13,8 +13,8 @@
 //!   promises, and the task exits when nothing is left (1 if the module
 //!   threw).
 //!
-//! The Web APIs (console, timers, Headers, Request, Response, URL,
-//! TextEncoder, crypto.getRandomValues, ...) are in prelude.js, over the
+//! The Web APIs (console, timers, Headers, Request, Response,
+//! TextEncoder, ...) are in prelude.js, over the
 //! few natives below. Limits: 120 connections at once, a request head of
 //! 16 KiB and a body of 1 MiB (http.rs), 10 s of running JavaScript for
 //! any one entry into it (the interrupt handler), and 30 s for a handler's
@@ -183,16 +183,6 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     )?;
     n.set("now", Function::new(ctx.clone(), || libc::now_ns() as f64 / 1e6)?)?;
     n.set(
-        "random",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, a: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-            let Some(raw) = a.as_raw() else { return Err(Exception::throw_type(&ctx, "detached buffer")) };
-            // The array's bytes, written in place (one thread: no other
-            // reference to them is live while this runs).
-            let b = unsafe { &mut *raw.as_ptr() };
-            if libc::random(b) { Ok(()) } else { Err(Exception::throw_internal(&ctx, "no entropy")) }
-        })?,
-    )?;
-    n.set(
         "utf8Encode",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, s: String| TypedArray::<u8>::new(ctx, s.into_bytes()))?,
     )?;
@@ -263,12 +253,14 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     let cx = Context::full(&rt).expect("a context");
     let serve = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
     cx.with(|ctx| {
-        // LLRT's Buffer (a global), then the prelude: a function of the
+        // LLRT's Buffer, URL and crypto (globals), then the prelude: a function of the
         // natives, giving the loop's hooks; then the modules a handler may
         // import by name.
         let hooks = enter(&ctx, "the prelude", || {
             llrt_lite::buffer::init(&ctx)?;
             llrt_lite::url::init(&ctx)?;
+            llrt_lite::exceptions::init(&ctx)?;
+            llrt_lite::crypto::init(&ctx)?;
             let f: Function = ctx.eval(PRELUDE)?;
             let hooks = f.call::<_, Object>((natives(&ctx)?,))?;
             for name in ["buffer", "node:buffer"] {
@@ -276,6 +268,9 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             }
             for name in ["url", "node:url"] {
                 Module::declare_def::<llrt_lite::url::UrlModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["crypto", "node:crypto"] {
+                Module::declare_def::<llrt_lite::crypto::CryptoModule, _>(ctx.clone(), name)?;
             }
             Ok(hooks)
         })

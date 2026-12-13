@@ -64,7 +64,7 @@ impl From<BufferModule> for ModuleInfo<BufferModule> {
 }
 
 pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
-    let globals = ctx.globals();
+    let _globals = ctx.globals();
     BasePrimordials::init(ctx)?;
 
     // Buffer extends the native Uint8Array: it forwards construction to the

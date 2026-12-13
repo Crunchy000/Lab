@@ -52,7 +52,6 @@ extern "C" {
     pub fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut u32, flags: c_int) -> c_int;
     pub fn poll(fds: *mut pollfd, n: size_t, timeout_ms: c_int) -> c_int;
     pub fn clock_gettime(clock: *const c_void, ts: *mut timespec) -> c_int;
-    pub fn getentropy(buf: *mut c_void, n: size_t) -> c_int;
     pub fn __errno_location() -> *mut c_int;
     pub fn abort() -> !;
     pub fn exit(code: c_int) -> !;
@@ -89,11 +88,6 @@ pub fn write_all(fd: c_int, b: &[u8]) {
         }
         b = &b[n as usize..];
     }
-}
-
-/// Fill `b` from the entropy device (getentropy takes 256 bytes a call).
-pub fn random(b: &mut [u8]) -> bool {
-    b.chunks_mut(256).all(|c| unsafe { getentropy(c.as_mut_ptr() as *mut c_void, c.len()) } == 0)
 }
 
 /// The environment as (name, value) pairs.

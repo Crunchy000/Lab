@@ -2,11 +2,12 @@
 // handler expects, over a few natives (N), and the hooks the loop calls.
 //
 //   console, setTimeout/setInterval/clear*, queueMicrotask, performance.now,
-//   crypto.getRandomValues/randomUUID, TextEncoder/TextDecoder, atob/btoa,
+//   TextEncoder/TextDecoder, atob/btoa,
 //   Headers, Request, Response.
 //
-// Bodies are bytes (no ReadableStream yet). Buffer, URL and
-// URLSearchParams are LLRT's, native (../llrt), defined before this runs.
+// Bodies are bytes (no ReadableStream yet). Buffer, URL,
+// URLSearchParams and crypto (with crypto.subtle) are LLRT's, native
+// (../llrt), defined before this runs.
 (function (N) {
   "use strict";
   const G = globalThis;
@@ -170,23 +171,22 @@
     return out;
   }
 
-  // ---- crypto
-  const crypto = {
-    getRandomValues(a) {
-      if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array || a instanceof DataView)
-        throw new TypeError("expected an integer typed array");
-      if (a.byteLength > 65536) throw new DOMException("at most 65536 bytes", "QuotaExceededError");
-      N.random(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-      return a;
-    },
-    randomUUID() {
-      const b = crypto.getRandomValues(new Uint8Array(16));
-      b[6] = (b[6] & 0x0f) | 0x40;
-      b[8] = (b[8] & 0x3f) | 0x80;
-      const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-    },
-  };
+  // ---- crypto: LLRT's (native, ../llrt/src/crypto), defined before this
+  // runs. Its SubtleCrypto methods are synchronous natives here (there is
+  // no I/O to wait for), so each is wrapped to return a promise, as Web
+  // Crypto's do, with a throw becoming a rejection.
+  const crypto = G.crypto;
+  {
+    const later = (f) => function (...a) {
+      try { return Promise.resolve(f.apply(this, a)); } catch (e) { return Promise.reject(e); }
+    };
+    const S = crypto.subtle;
+    for (const k of Object.getOwnPropertyNames(S))
+      if (typeof S[k] === "function") Object.defineProperty(S, k, { value: later(S[k]), writable: true, configurable: true });
+    const SP = Object.getPrototypeOf(S);
+    if (typeof SP.getPublicKey === "function")
+      Object.defineProperty(SP, "getPublicKey", { value: later(SP.getPublicKey), writable: true, configurable: true });
+  }
 
   // ---- Headers
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -361,7 +361,7 @@
       if (typeof fn !== "function") throw new TypeError("the callback must be a function");
       Promise.resolve().then(() => fn());
     },
-    TextEncoder, TextDecoder, crypto, Headers, Request, Response,
+    TextEncoder, TextDecoder, Headers, Request, Response,
   });
   if (typeof G.performance !== "object") define(G, { performance });
   if (typeof G.atob !== "function") define(G, { atob, btoa });

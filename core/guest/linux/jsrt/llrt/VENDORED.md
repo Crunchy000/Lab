@@ -18,20 +18,44 @@ taken here do no I/O, so they only needed std swapped for `core` and
 | `src/encoding.rs` | `libs/llrt_encoding/src/lib.rs` | see below |
 | `src/buffer/{mod,buffer,array_buffer_view}.rs` | `modules/llrt_buffer/src/{lib,buffer,array_buffer_view}.rs` | see below; `Blob` and `File` left out |
 | `src/url/{mod,url_class,url_search_params}.rs` | `modules/llrt_url/src/{lib,url_class,url_search_params}.rs` | see below; `HashMap`/`HashSet` are `BTreeMap`/`BTreeSet`; `pathToFileURL` and `fileURLToPath` work on strings, since there are no std paths |
-| `src/utils/class.rs` | `libs/llrt_utils/src/class.rs` | see below |
+| `src/utils/{class,clone,error,option}.rs` | `libs/llrt_utils/src/` | see below |
+| `src/exceptions.rs`, `src/exceptions_invalid_arg_type.rs` | `libs/llrt_exceptions/src/{lib,invalid_arg_type}.rs` | see below |
+| `src/crypto/` | `modules/llrt_crypto/src/` | see below, and the crypto notes |
+| `src/sysrng.rs` | (new) | rand's RNG over `getentropy`, in place of `rand::rng()` |
 
 These changes apply to every file:
 
 * `std::` paths are `core::` or `alloc::`.
 * Each file imports `alloc`'s `Vec`, `String`, `Box`, `format!` and `vec!`.
-* `llrt_utils::` and `llrt_encoding::` are `crate::utils::` and
-  `crate::encoding::`.
+* `llrt_utils::`, `llrt_encoding::`, `llrt_buffer::` and
+  `llrt_exceptions::` are `crate::utils::`, `crate::encoding::`,
+  `crate::buffer::` and `crate::exceptions::`.
 * The `#[cfg(test)]` modules are removed, since they need LLRT's test
   harness on tokio.
 
 Two pieces are dropped. `Float16Array` support needs the `half` crate with
 std, and rquickjs's `half` feature turns that on. `Blob` and `File` need
 LLRT's web streams, which come later.
+
+## Crypto notes
+
+Only the `crypto-rust` provider (RustCrypto) is taken, with `pqc`; the
+OpenSSL, ring and Graviola providers are deleted, and their `cfg` branches
+are left in place but never on. Beyond the changes above:
+
+* `rand::rng()` and `rand::random()` are `crate::sysrng`'s, which reads
+  `getentropy` (WASI's `random_get`, so the core's entropy device).
+* The `crc32c` crate needs std, so `Crc32c` uses a small table-driven
+  CRC-32C in `crc32.rs`.
+* `once_cell`'s `Lazy` provider is a plain `static`, since it has no state.
+* SubtleCrypto's operations were `async` (or returned futures) without
+  awaiting anything. Here they are plain functions, and jsrt's prelude
+  wraps each method to return a promise, a throw becoming a rejection.
+  rquickjs's `futures` feature isn't needed.
+* `randomFill` fills at once and calls back from a microtask, where LLRT
+  spawns a task.
+* `wrapKey` and `unwrapKey` use quickjs's `JSON` in place of `llrt_json`.
+* `f64::trunc` (std only) is a cast below 2^53 in `subtle/mod.rs`.
 
 ## Not taken
 
@@ -42,6 +66,5 @@ The modules tied to tokio aren't taken: `timers`, `fetch`, `fs`, `net`,
 
 These are to be vendored the same way:
 
-1. `crypto`: RustCrypto hashes, HMAC and SubtleCrypto.
-2. `zlib`.
-3. `events`, `path`, `string_decoder` and `util`.
+1. `zlib`.
+2. `events`, `path`, `string_decoder` and `util`.

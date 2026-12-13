@@ -6,7 +6,8 @@
 # 1. Script mode (no listener): linux/jsrt/test/script.js runs, with its
 #    timers, intervals, microtasks and top-level await, the Web APIs
 #    (TextEncoder/Decoder, Headers, Request, Response, crypto), LLRT's native
-#    Buffer and URL (globals, and `node:buffer` and `node:url`), and the task
+#    Buffer, URL and crypto (globals, and `node:buffer`, `node:url` and
+#    `node:crypto`), and the task
 #    exits when nothing is left.
 # 2. Serve mode, behind the shared gateway (linux/relay): the Workers-style
 #    handler linux/jsrt/test/app.js (`export default { fetch }`) answers the
@@ -43,7 +44,7 @@ fail() {
 need() { grep -aqF -- "$1" "$log" || fail "$2"; }
 
 # 1. Script mode.
-printf '%s\0' "abi=cap restarts=0 jsrt" > "$tmp/cmd0"
+printf '%s\0' "abi=cap restarts=0 slot=0+8 jsrt" > "$tmp/cmd0"
 timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -62,6 +63,7 @@ need "js: request POST http://a.example/x hi" "Request failed"
 need "js: random 4 36" "crypto failed"
 need "js: node:url true https://user:pw@example.com/a/c?z=1&a=2#frag example.com español.com file:///tmp/a%20b.txt /tmp/a b.txt a=1&a=3&b=2 3 false http://h/p?q=1" "LLRT's URL (node:url) failed"
 need 'js: buffer true true 14 aMOpbGxvIHfDtnJsZCE= 68c3a96c6c hello deadbeef -2 2 true 3 -1 7 false true {"type":"Buffer","data":[1,2]} true' "LLRT's Buffer (node:buffer) failed"
+need 'js: crypto ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad true 1B2M2Y8AsgTpgAmY7PhCfg== a9993e364706816aba3e25717850c26c9cd0d89d abc true NotSupportedError 16 true true' "LLRT's crypto (node:crypto, crypto.subtle) failed"
 need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
 need "js: done in" "the module did not finish"
 need "app exited normally after 0 restarts" "the runtime did not exit when nothing was left"
@@ -70,14 +72,14 @@ echo "ok    jsrt: a module ran to completion under abi=cap: timers, microtasks, 
 
 # 2. Serve mode, behind the gateway.
 port="$(./port.sh)"
-printf '%s\0' "abi=cap listen=js restarts=3 env=/app/jsrt.env jsrt" > "$tmp/cmd0"
-printf '%s\0' "relay 8080 js link=js tcp=own restarts=0" > "$tmp/cmd1"
+printf '%s\0' "abi=cap listen=js restarts=3 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
+printf '%s\0' "relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd1"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$tmp/app,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$relay,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
@@ -155,6 +157,13 @@ s, b, _ = req(c, "POST", "/b64", body[:3000])
 import base64
 assert s == 200 and b == base64.b64encode(body[:3000]), (s, b[:40])
 print("ok    jsrt: a body to base64 with LLRT's native Buffer, imported as node:buffer")
+import hashlib, hmac
+s, b, _ = req(c, "POST", "/sha", body)
+d = json.loads(b)
+want = {"sha256": hashlib.sha256(body).hexdigest(), "subtle": hashlib.sha256(body).hexdigest(),
+        "hmac": base64.b64encode(hmac.new(b"hello from env", body, hashlib.sha512).digest()).decode()}
+assert s == 200 and d == want, (s, d)
+print("ok    jsrt: SHA-256 and HMAC-SHA512 of a 256 KiB body with LLRT's native crypto (node:crypto and crypto.subtle)")
 
 s, b, r = req(c, "GET", "/headers")
 assert s == 204 and b == b"" and r.getheader("X-One") == "1", (s, b, r.getheaders())

@@ -1,5 +1,6 @@
 // The handler guest/jsrt.sh serves: each route checks part of the runtime.
 import { Buffer } from "node:buffer";
+import { createHash, createHmac } from "node:crypto";
 const started = performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let served = 0;
@@ -29,6 +30,16 @@ export default {
       }
       case "/b64":
         return new Response(Buffer.from(await request.arrayBuffer()).toString("base64"));
+      case "/sha": {
+        // node:crypto and crypto.subtle over the same body.
+        const b = new Uint8Array(await request.arrayBuffer());
+        const subtle = Buffer.from(await crypto.subtle.digest("SHA-256", b)).toString("hex");
+        return Response.json({
+          sha256: createHash("sha256").update(b).digest("hex"),
+          subtle,
+          hmac: createHmac("sha512", env.GREETING).update(b).digest("base64"),
+        });
+      }
       case "/sleep": {
         // Requests overlap: each waits on its own timer.
         const ms = Number(url.searchParams.get("ms") || 50);

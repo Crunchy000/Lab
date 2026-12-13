@@ -52,6 +52,27 @@ console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, cry
     url.pathToFileURL("/tmp/a b.txt").href, url.fileURLToPath("file:///tmp/a%20b.txt"), sp.toString(), sp.size,
     URL.canParse("nope"), new URL("?q=1", "http://h/p").href);
 }
+{
+  const nc = await import("node:crypto");
+  const hex = (b) => Buffer.from(b).toString("hex");
+  const S = crypto.subtle;
+  const data = new TextEncoder().encode("abc");
+  const key = await S.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await S.encrypt({ name: "AES-GCM", iv }, key, data);
+  const opened = new TextDecoder().decode(await S.decrypt({ name: "AES-GCM", iv }, key, sealed));
+  const ec = await S.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const sig = await S.sign({ name: "ECDSA", hash: "SHA-256" }, ec.privateKey, data);
+  const hk = await S.importKey("raw", new TextEncoder().encode("key"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = hex(await S.sign("HMAC", hk, new TextEncoder().encode("The quick brown fox jumps over the lazy dog")));
+  let bad = "no";
+  await S.digest("SHA-0", data).catch((e) => { bad = e.name; });
+  console.log("js: crypto", nc.createHash("sha256").update("abc").digest("hex"),
+    nc.createHmac("sha256", "key").update("The quick brown fox jumps over the lazy dog").digest("hex") === mac,
+    nc.createHash("md5").update("").digest("base64"), hex(await S.digest("SHA-1", data)), opened,
+    await S.verify({ name: "ECDSA", hash: "SHA-256" }, ec.publicKey, sig, data), bad,
+    nc.randomBytes(16).length, nc.randomUUID() !== crypto.randomUUID(), nc.webcrypto === crypto);
+}
 console.error("js: to stderr");
 Promise.reject(new Error("nobody catches this"));
 console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);
