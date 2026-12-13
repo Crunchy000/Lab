@@ -243,44 +243,102 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     Ok(n)
 }
 
-/// The handler's `env`: the task's environment, less the module itself.
+/// The handler's `env`: the task's environment.
 fn env_object<'js>(ctx: &Ctx<'js>, env: &[(String, String)]) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
     for (k, v) in env {
-        if k != MODULE_VAR {
-            o.set(k.as_str(), v.as_str())?;
-        }
+        o.set(k.as_str(), v.as_str())?;
     }
     Ok(o)
 }
 
-/// The variable that carries a tenant's module, base64 (from its env=
-/// file), until the capability ABI has preopened directories to read it
-/// from. Without it, the module built in (`APP`) runs.
-const MODULE_VAR: &str = "JSRT_MODULE_B64";
+/// Where a tenant's module is: `JSRT_MODULE` in its environment, else
+/// this, beneath a directory it was given (`dir=HOST::/app:ro`).
+const MODULE_PATH: &str = "/app/app.js";
+/// The most a module file may hold.
+const MODULE_MAX: usize = 8 << 20;
 
-/// The tenant's module: its name and source, from `MODULE_VAR` in `env`,
-/// else the one built in.
-fn module_source(env: &[(String, String)], name: &str) -> Option<(String, String)> {
-    let Some((_, b64)) = env.iter().find(|(k, _)| k == MODULE_VAR) else {
-        return Some((String::from("app.js"), String::from(APP)));
-    };
-    let enc = llrt_lite::encoding::Encoder::from_label("base64").ok()?;
-    let bytes = match enc.decode(b64.trim().as_bytes()) {
-        Ok(b) => b,
-        Err(_) => {
-            log(&alloc::format!("jsrt: {MODULE_VAR} is not base64\n"));
-            return None;
+/// A module file's source, or why not.
+fn read_module(path: &str) -> Result<String, String> {
+    let bytes = libc::read_file(path, MODULE_MAX).map_err(|e| alloc::format!("{path}: errno {e}"))?;
+    String::from_utf8(bytes).map_err(|_| alloc::format!("{path}: not UTF-8"))
+}
+
+/// The tenant's module: its path and source. From `JSRT_MODULE` (a path)
+/// or `MODULE_PATH`; outside a layer (`need` false), a task with neither
+/// file runs the module built in (`APP`).
+fn module_source(env: &[(String, String)], need: bool) -> Option<(String, String)> {
+    let named = env.iter().find(|(k, _)| k == "JSRT_MODULE").map(|(_, v)| v.clone());
+    let path = named.clone().unwrap_or_else(|| String::from(MODULE_PATH));
+    match read_module(&path) {
+        Ok(src) => Some((normalize(&path), src)),
+        Err(_) if named.is_none() && !need => Some((String::from("app.js"), String::from(APP))),
+        Err(e) => {
+            log(&alloc::format!("jsrt: the module: {e}\n"));
+            None
         }
-    };
-    let src = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            log(&alloc::format!("jsrt: the module in {MODULE_VAR} is not UTF-8\n"));
-            return None;
+    }
+}
+
+/// `path` with `.` and `..` folded away, from `/`. (The core resolves the
+/// same way beneath a directory, never above it; this only names modules.)
+fn normalize(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
         }
-    };
-    Some((alloc::format!("{name}.js"), src))
+    }
+    let mut p = String::new();
+    for s in out {
+        p.push('/');
+        p.push_str(s);
+    }
+    if p.is_empty() {
+        p.push('/');
+    }
+    p
+}
+
+/// Imports: a path (`./x.js`, `../x.js`, `/app/x.js`) names a file, from
+/// the importing module's directory; any other name (`node:buffer`,
+/// `buffer`) is one of the modules declared at start-up.
+struct Files;
+
+impl rquickjs::loader::Resolver for Files {
+    fn resolve<'js>(&mut self, ctx: &Ctx<'js>, base: &str, name: &str, _: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<String> {
+        // A stale exception: rquickjs's ArrayBuffer::from_object (LLRT's
+        // byte helpers, any TypedArray argument) leaves quickjs-ng's
+        // "ArrayBuffer object expected" pending when it answers None, and
+        // the engine takes a pending exception after this call as the
+        // import's failure. None can be real here: the engine stops at a
+        // real one before resolving.
+        if unsafe { qjs::JS_HasException(ctx.as_raw().as_ptr()) } {
+            drop(ctx.catch());
+        }
+        Ok(if name.starts_with('/') {
+            normalize(name)
+        } else if name.starts_with("./") || name.starts_with("../") {
+            let dir = base.rsplit_once('/').map_or("", |(d, _)| d);
+            normalize(&alloc::format!("{dir}/{name}"))
+        } else {
+            String::from(name)
+        })
+    }
+}
+
+impl rquickjs::loader::Loader for Files {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        if !name.starts_with('/') {
+            return Err(Exception::throw_reference(ctx, &alloc::format!("no module {name}")));
+        }
+        let src = read_module(name).map_err(|e| Exception::throw_reference(ctx, &alloc::format!("cannot import {e}")))?;
+        Module::declare(ctx.clone(), name, src)
+    }
 }
 
 /// The limits from the environment.
@@ -305,6 +363,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     RUN_MS.store(env_num(&env, "JSRT_RUN_MS", RUN_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
     REQUEST_MS.store(env_num(&env, "JSRT_REQUEST_MS", REQUEST_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
     rt.set_max_stack_size(STACK);
+    rt.set_loader(Files, Files);
     rt.set_interrupt_handler(Some(Box::new(|| {
         let u = RUN_UNTIL.load(Ordering::Relaxed);
         u != 0 && libc::now_ms() > u
@@ -319,7 +378,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         }
     })));
     let cx = Context::full(&rt).expect("a context");
-    let listening = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
+    let listening = libc::is_socket(LISTENER);
     cx.with(|ctx| {
         // LLRT's Buffer, URL and crypto (globals), then the prelude: a function of the
         // natives, giving the loop's hooks; then the modules a handler may
@@ -357,7 +416,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
 
         if listening {
             // A tenant's own handler: serve it.
-            let Some((name, src)) = module_source(&env, "app") else { unsafe { libc::exit(1) } };
+            let Some((name, src)) = module_source(&env, false) else { unsafe { libc::exit(1) } };
             serve_module(&ctx, &hooks, &name, src)
         }
         // No listener. A shared base (`template=NAME shared=1`) freezes
@@ -372,6 +431,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             let args = libc::args_now();
             let tenant = args.get(1).cloned().unwrap_or_else(|| String::from("tenant"));
             let env = libc::env_now();
+            unsafe { libc::__wasilibc_rescan_preopens() };
             limits(unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) }, &env);
             log(&alloc::format!("jsrt: a layer of the shared base, for {tenant}\n"));
             let ok = enter(&ctx, "the layer", || {
@@ -381,14 +441,14 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             if ok.is_none() {
                 unsafe { libc::exit(70) }
             }
-            if unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } < 0 {
+            if !libc::is_socket(LISTENER) {
                 log("jsrt: a layer with no listener on fd 3 (listen=NAME)\n");
                 unsafe { libc::exit(1) }
             }
-            let Some((name, src)) = module_source(&env, &tenant) else { unsafe { libc::exit(1) } };
+            let Some((name, src)) = module_source(&env, true) else { unsafe { libc::exit(1) } };
             serve_module(&ctx, &hooks, &name, src)
         }
-        let Some((name, src)) = module_source(&env, "app") else { unsafe { libc::exit(1) } };
+        let Some((name, src)) = module_source(&env, false) else { unsafe { libc::exit(1) } };
         let ok = enter(&ctx, "the module", || Module::declare(ctx.clone(), name.as_str(), src)?.eval());
         drain(&ctx);
         let Some((_, p)) = ok else { unsafe { libc::exit(1) } };

@@ -62,18 +62,26 @@ jsrt runs a tenant's JavaScript in a capability-only sandbox (`abi=cap`,
   runs its module as a script.
 * **From the registry.** The same base can be a registry's shared
   runtime (`template=rt shared=1 tenants=FILE`), with one line per JS
-  tenant: `acme tenant=20 env=/app/acme.env jsrt acme`. A builder slot
+  tenant: `acme tenant=20 env=/app/acme.env dir=/srv/acme::/app:ro jsrt
+  acme`. A builder slot
   builds a tenant's layer on its first request, runner slots run its
   requests, and an idle layer is dropped. A clone serves what its run is
   given (`reuse=N` on the tenant's line) and exits once the listener hangs
   up and its connections are done, or after a second with none.
   `guest/jsrt-registry.sh` checks this with 15 tenants on four slots.
 
-The tenant's module comes from `JSRT_MODULE_B64` in the task's
-environment (base64, from its `env=` file), or else the module built in.
-That variable is left out of the handler's `env`. It's a stopgap until
-tasks can read files (preopened directories, CAPABI.md step 2). The
-environment holds at most 256 KiB, which is about 180 KiB of source.
+The tenant's module is a file: `/app/app.js`, or the path in
+`JSRT_MODULE`, beneath a directory the task was given read-only
+(`dir=HOST::/app:ro` on its command line, its layer or its registry
+line). A layer reads its own directories after it resumes, since they
+arrive after wasi-libc's start-up. A path import (`./lib.js`,
+`../x.js`, `/app/x.js`, and `import()` of one) is read the same way,
+from the importing module's directory. Any other name (`node:buffer`,
+`zlib`) is one of the modules built in. Nothing outside the task's
+directories can be read: the core resolves every path beneath one, never
+above it. A layer with no module file fails to build. A task that isn't
+a layer and has no file runs the module built in.
+
 * **Script.** This mode is used when there is no listener. The module runs,
   then its timers and promises (top-level await included), and the task
   exits once nothing is left. The exit code is 1 if the module threw.
@@ -161,9 +169,9 @@ The last three are read from the environment.
 
 `./build.sh [APP.js]` builds `target/aarch64-unknown-none/release/jsrt`
 with `APP.js` embedded (by default `test/app.js`, the handler the test
-serves). A tenant's `JSRT_MODULE_B64` takes its place at run time. It needs clang, lld, llvm-ar, libclang (for the bindings) and the
-`aarch64-unknown-none` Rust target. The module is embedded until the
-capability ABI has preopened directories.
+serves). A task given a module file runs that instead. It needs clang,
+lld, llvm-ar, libclang (for the bindings) and the `aarch64-unknown-none`
+Rust target.
 
 ## Performance
 
