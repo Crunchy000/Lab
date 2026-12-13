@@ -268,9 +268,12 @@ need(0 < m['lab_process_uptime_seconds{process="1"}'] < 60 and m['lab_process_up
      "its uptime is since its last start; the control task's is longer")
 need(m['lab_process_cpu_seconds_total{process="0"}'] > 0 and m['lab_process_heap_used_bytes{process="0"}'] > 0 and m['lab_process_log_bytes_total{process="1"}'] > 0,
      "CPU, heap and log counters are live")
-t_cpu = m['lab_tenant_cpu_seconds_total{process="0"}']
-need(t_cpu == m['lab_tenant_cpu_seconds_total{process="1"}'] and t_cpu >= m['lab_process_cpu_seconds_total{process="0"}'] + m['lab_process_cpu_seconds_total{process="1"}'] - 0.01,
-     f"the tenant's CPU since boot covers both its processes: {t_cpu:.3f} s")
+# The control task asks for process 0's numbers, then process 1's, while
+# both run: the tenant's total as of the second call covers process 0's as
+# of the first and process 1's as of the second (less rounding).
+t0, t1 = m['lab_tenant_cpu_seconds_total{process="0"}'], m['lab_tenant_cpu_seconds_total{process="1"}']
+p0, p1 = m['lab_process_cpu_seconds_total{process="0"}'], m['lab_process_cpu_seconds_total{process="1"}']
+need(t0 <= t1 and t1 >= p0 + p1 - 0.002, f"the tenant's CPU since boot covers both its processes: {t1:.3f} s, of {p0:.3f} + {p1:.3f}")
 need('lab_process_core_cpu_seconds_total{process="0"}' in m and m['lab_process_cpu_cap_ratio{process="0"}'] == 0, "the time in the core and the own cap are there too")
 head, _, _ = log_req(0, 0, key="other.key", kind=b"STAT", sign="statreq")
 need(head == "refused: bad signature", f"metrics request signed by another key: {head}")
