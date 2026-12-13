@@ -32,6 +32,10 @@ relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
 mkdir -p "$tmp/root/app"
 cp -r linux/rootfs/. "$tmp/root/"
 printf 'GREETING=hello from env\nJSRT_RUN_MS=1000\nJSRT_REQUEST_MS=3000\n' > "$tmp/root/app/jsrt.env"
+# Two tenants' layers on a shared base (boot 4): each env= file carries its
+# module, base64, until tasks can read files.
+printf 'ALPHA_ONLY=1\nJSRT_MODULE_B64=%s\n' "$(base64 -w0 linux/jsrt/test/app.js)" > "$tmp/root/app/alpha.env"
+printf 'GREETING=hello beta\nJSRT_MODULE_B64=%s\n' "$(base64 -w0 linux/jsrt/test/tenant2.js)" > "$tmp/root/app/beta.env"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 log="$tmp/serial.log"
 
@@ -288,3 +292,82 @@ need "ok    template: app[0] froze" "the handler did not freeze as a template"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a clone made a call outside the capability ABI"
 grep -aq "jsrt: panic" "$log" && fail "the runtime panicked in a clone"
 echo "ok    jsrt: the handler frozen after start-up, one fresh clone per request"
+kill $qpid 2>/dev/null || true
+wait $qpid 2>/dev/null || true
+
+# 4. One shared base for every tenant: jsrt frozen with no tenant code
+# (template=jsbase shared=1, no listener), then a layer per tenant
+# (clone_of=jsbase template=TENANT listen=TENANT) that resumes from it,
+# loads its tenant's module from its own env= file and freezes again;
+# each tenant's clone slot serves from its layer.
+port="$(./port.sh)"
+printf '%s\0' "abi=cap tenant=6 template=jsbase shared=1 pool=8 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
+printf '%s\0' "abi=cap tenant=7 clone_of=jsbase template=alpha pool=16 listen=alpha env=/app/alpha.env slot=0+8 jsrt alpha" > "$tmp/cmd1"
+printf '%s\0' "clone abi=cap tenant=7 slot=0+8 clone_of=alpha core=0" > "$tmp/cmd2"
+printf '%s\0' "abi=cap tenant=8 clone_of=jsbase template=beta pool=8 listen=beta env=/app/beta.env slot=0+8 jsrt beta" > "$tmp/cmd3"
+printf '%s\0' "clone abi=cap tenant=8 slot=0+8 clone_of=beta core=0" > "$tmp/cmd4"
+printf '%s\0' "relay 8080 alpha beta link=alpha link=beta tcp=own restarts=0 slot=8+4" > "$tmp/cmd5"
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
+  -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+  -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -device "loader,file=$tmp/app,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
+  -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
+  -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
+  -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
+  -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
+  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
+  -device "loader,file=$tmp/cmd4,addr=0x46ff4000,force-raw=on" \
+  -device "loader,file=$tmp/cmd5,addr=0x46ff5000,force-raw=on" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
+qpid=$!
+
+python3 - "$port" <<'PY' || fail "the HTTP checks of the tenants on the shared base failed"
+import http.client, json, sys, time
+port = int(sys.argv[1])
+
+def req(c, host, path):
+    c.request("GET", path, headers={"Host": host})
+    r = c.getresponse()
+    return r.status, r.read()
+
+end = time.time() + 180
+for host in ("alpha.example", "beta.example"):
+    while True:
+        try:
+            s, b = req(http.client.HTTPConnection("127.0.0.1", port, timeout=5), host, "/")
+            if s == 200:
+                break
+        except (OSError, http.client.HTTPException):
+            pass
+        if time.time() > end:
+            raise SystemExit(f"FAIL  no answer from {host} at boot")
+        time.sleep(0.5)
+
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+s, b = req(c, "alpha.example", "/")
+assert s == 200 and b == b"hello from jsrt\n", (s, b)
+s, b = req(c, "alpha.example", "/rand")
+assert s == 200 and json.loads(b)["served"] == 1, (s, b)
+s, b = req(c, "beta.example", "/")
+assert s == 200 and b == b"hello from tenant beta, hello beta\n", (s, b)
+s, b = req(c, "beta.example", "/env")
+j = json.loads(b)
+assert s == 200 and j == {"served": 1, "greeting": "hello beta", "module": False, "other": None}, j
+n, t = 40, time.time()
+for i in range(n):
+    s, b = req(c, ("alpha.example", "beta.example")[i % 2], "/")
+    assert s == 200
+rate = n / (time.time() - t)
+print(f"ok    jsrt: two tenants' layers on one shared base, each its own module and environment, each request in a fresh clone of its layer; {rate:.0f} req/s under QEMU")
+PY
+need "jsrt: a layer of the shared base, for alpha" "alpha's layer did not start on the shared base"
+need "jsrt: a layer of the shared base, for beta" "beta's layer did not start on the shared base"
+for k in 1 3; do
+  grep -aq "ok    template: app\[$k\] froze.*a layer" "$log" || fail "a tenant's layer did not freeze on the shared base"
+done
+grep -ao 'ok    template: app\[[0-9]\] froze.*' "$log" | sed 's/^ok    /      /'
+grep -aq "abi=cap: a system call outside" "$log" && fail "a layer made a call outside the capability ABI"
+grep -aq "jsrt: panic" "$log" && fail "the runtime panicked on the shared base"
+echo "ok    jsrt: one shared base for every tenant, each tenant's module loaded on top"
