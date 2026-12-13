@@ -57,6 +57,38 @@ impl Caps {
         Caps { fds, polls: Vec::new() }
     }
 
+    /// A clone's table (`linux::Proc::for_clone`): the template's where it
+    /// froze, descriptor for descriptor, each listener replaced by the
+    /// clone's own copy of it (`listener`: `links::copy_of`). Anything
+    /// else is dropped: a link end is the template's connection (a template
+    /// freezes holding none), and a listener with no copy is not the
+    /// clone's to accept on.
+    pub fn for_clone(&self, listener: impl Fn(usize) -> Option<usize>) -> Caps {
+        let n = self.fds.len();
+        let mut fds = Slots::new(n);
+        let mut holes: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let fd = match self.fds.get(i) {
+                Some(Fd::Stdin) => Some(Fd::Stdin),
+                Some(Fd::Stdout) => Some(Fd::Stdout),
+                Some(Fd::Stderr) => Some(Fd::Stderr),
+                Some(&Fd::Listener { li, nonblock }) => listener(li).map(|li| Fd::Listener { li, nonblock }),
+                Some(Fd::Link { .. }) | None => None,
+            };
+            // The same numbers: a slot left empty is held by a placeholder
+            // until the table is filled, then freed.
+            let hole = fd.is_none();
+            let held = fds.insert(fd.unwrap_or(Fd::Stdin)).is_ok();
+            if hole && held {
+                holes.push(i);
+            }
+        }
+        for i in holes {
+            let _ = fds.remove(i);
+        }
+        Caps { fds, polls: Vec::new() }
+    }
+
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
         Caps { fds: Slots::new(0), polls: Vec::new() }

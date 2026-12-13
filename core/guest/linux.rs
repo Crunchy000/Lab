@@ -175,10 +175,12 @@ impl Proc {
     /// (its brk heap and mmap area, verified copy `vmem::Mm::copy`), its
     /// arguments and environment, and everything else fresh: its own
     /// generator seed, descriptors (the console only) and capabilities,
-    /// as a new process would have. Its memory is the template's, copied on
+    /// as a new process would have, but for its capabilities: the
+    /// template's table, each listener its copy for the clone (`listener`,
+    /// `cap::Caps::for_clone`). Its memory is the template's, copied on
     /// write (`clones.rs`).
     #[allow(clippy::too_many_arguments)]
-    pub fn for_clone(&self, held: crate::Held, seed: u64, own_tcp: bool, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
+    pub fn for_clone(&self, held: crate::Held, seed: u64, own_tcp: bool, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64, listener: impl Fn(usize) -> Option<usize>) -> Proc {
         crate::netstack::mark_own(owner, own_tcp);
         Proc {
             own_tcp,
@@ -190,7 +192,7 @@ impl Proc {
             args: self.args.clone(),
             env: self.env.clone(),
             cpu_us: 0,
-            cap: cap::Caps::new(),
+            cap: self.cap.for_clone(listener),
         }
     }
 

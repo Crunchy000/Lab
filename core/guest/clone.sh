@@ -23,7 +23,7 @@ printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$tmp/root/etc/python.en
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
 printf '%s\0' "python /app/clone.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py pool=64${CLONE_EXTRA:+ $CLONE_EXTRA}" > "$tmp/cmd0"
 printf '%s\0' "clone slot=0+16 tenant=0 clone_of=py runs=$runs" > "$tmp/cmd1"
-printf '%s\0' "clone slot=0+16 tenant=0 clone_of=py runs=$runs" > "$tmp/cmd2"
+printf '%s\0' "clone slot=0+16 tenant=0 clone_of=py runs=$runs${CLONE_CORE2:+ core=$CLONE_CORE2}" > "$tmp/cmd2"
 timeout "${CLONE_TIMEOUT:-300}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1G -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
