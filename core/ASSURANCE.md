@@ -55,6 +55,7 @@ The design properties behind the proven claims, in plain words:
 | **The TLB shootdown reaches threads on other cores.** In Arm's own axiomatic model of translation and TLB maintenance (herd7 `Variant=vmsa`, every execution enumerated), with the exact `tlb_inval_page` and `tlb_inval_all` sequences the binary proof pins (the script checks they match), after the core stores an invalid descriptor and runs the routine on one core: a thread of the same container on another core that has heard of the unmap (an acquire load of a flag set afterwards) faults on its next access to the page; a thread with no synchronisation never reads data the core then puts in the frame through another mapping; and its store never lands in the frame after the core has wiped it. Each test is also run with no maintenance, where the bad outcome must be possible. Dropping `dsb ishst`, the `tlbi` or the `dsb ish` makes each bad outcome possible; the final `isb` is not needed for these (it orders this core's own later accesses) | `tests/tlb_litmus.py` (PR CI, `--mutants`; herdtools7 pinned) |
 | **The assembly proof's instruction semantics match Arm's own model.** Each of the 123 distinct instruction words in the entry/exit code is run through Isla on the Armv8.5-A Sail model (generated from Arm's ASL), at EL1 on `SP_EL1` with FP/SIMD enabled and the MMU off, for every register and memory value and every path that completes without an exception. Every register and memory write the model makes equals the hand-written version's, and neither writes anything the other does not. `eret` is checked directly: with an SPSR holding only NZCV, it lands at the PC in `ELR_EL1` at EL0t, AArch64, with D, A, I, F clear and NZCV copied. Deliberately wrong semantics (wrong mask, swapped registers, wrong offset, ...) are each caught | `tests/isla_check.py` (nightly; pinned Isla and snapshot) |
 | **Task table.** Each task the core hosts has one slot, named by an id of the slot and its generation. A lookup with an id finds that slot or nothing; starting, changing or ending one task leaves every other slot (state, liveness, generation) exactly as it was; ending a task raises its slot's generation and none ever goes down, so an ended task's id never names anything again; a slot whose generation reaches the maximum is retired; the table never passes its cap | `src/tasks.rs`: `Tasks::start`, `get`, `get_mut`, `end`, `lemma_ended_id_dead` |
+| **The link table: gateway to handlers, and the request queue.** Every read, write, poll and shutdown of a link acts only for the task that holds that end, and on an accepting end only once it was accepted; it changes no other link and no listener, and what one end writes is what the other reads, in order, at most 64 KiB of it unread. A link is made only by a task its listener grants (`link=NAME`, or the registry's gateways), and its connecting end is that task's. A request made for a template (a tenant's handler, or a registry layer) waits only in that template's backlog or on a run's copy bound to the listener it was made for, whose task the core said runs that template when it was handed over (`tpl_of`); it is accepted only by that copy's task, never by the template itself, so a template cannot take, before it freezes, a request meant for its clones. A registry runner is bound to another layer only with nothing waiting on it. A link is removed by its ends only once neither holds it. A task that ends holds no end afterwards. At most 1,024 links, and a link joins a listener's queue or a backlog only while fewer than 64 wait there. Trusted (the glue, `guest/links.rs`): the lock around every call, that `tpl_of` (read from the core's slot state) is true, and the order requests are placed in, which decides who waits, not who may read what | `src/linktab.rs`: `Table::wf` (`at_ok`), `read`, `write`, `shut`, `connect`, `accept`, `hand`, `bind`, `retire`, `drop_owner`, `Bytes`; 12 mutants |
 | **Slot tables.** The descriptor table is a verified type with private storage (the TCP socket table is `netown::Owned` and the table of UDP ports apps hold is `netown::UdpTable`, which proves the same and adds each slot's owner, below): a table never holds more slots than its cap; `insert` fills the lowest vacant slot (appending only below the cap) and never touches another slot, so a live descriptor or socket is never overwritten; a full table refuses and changes nothing; `remove` empties exactly one slot. Handles and descriptor numbers out of range, or negative, name no slot | `src/slots.rs`: `insert`, `remove`, `clear`; `policy::fd_index`; `netown.rs`: `Owned::insert`, `remove` |
 | **Memory system calls cannot crash the core.** `brk`, `mmap`, `munmap`, `mremap`, `mprotect` and `madvise` are verified whole, not just their pointer checks: for every value an app can put in its registers, no arithmetic overflows or wraps, no index is out of bounds and nothing can panic (so one container cannot stop the machine through them, the class of the bug fuzzing found in #39). Every page range they ask the core to change is whole pages inside the app window, so the core's `set_pages` check never fires; `mmap` and `mremap` return only ranges inside the mmap area made of pages no live mapping held; `brk` stays in the brk heap; `madvise` is all or nothing: it succeeds only if every page of the range is the process's (mapped, or held in its mmap area), and a refused call changes nothing | `src/vmem.rs`: `Mm::{brk, mmap, munmap, mremap, mprotect, madvise, copy}`, trait `Space` |
 | **System-call structures are decoded without panics.** Every structure an app passes in memory (`timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`, `epoll_event`, `pollfd`, 32- and 64-bit words) is read and written by verified functions: no index out of bounds, no failed `unwrap`, no overflow in a count, size, offset or time conversion (a huge `timespec` saturates to "never"), each field exactly the little-endian bytes at its offset, every access through `sys::read_user`/`write_user`. Used by `writev`, `readv`, `ppoll`, `futex`, `nanosleep`, `clock_nanosleep`, `getcpu`, `clone`, `sendmsg`, `epoll_ctl` and `epoll_wait` (socket calls themselves are answered inside the app, by `apptcp`) | `src/abi.rs` |
@@ -620,8 +621,9 @@ which modules have tests so far and the rules the tests are written by.
 ## Trusted (not proven)
 
 * **The tenant registry** (`guest/registry.rs`, and its parts of
-  `guest/core.rs` and `guest/links.rs`): which layer id a tenant holds,
-  which runner a run is bound to, and when a layer is dropped. The pages
+  `guest/core.rs`): which layer id a tenant holds, which runner a run is
+  bound to (the link table checks each request's run against the core's
+  word for it, `src/linktab.rs`), and when a layer is dropped. The pages
   themselves stay under the proofs: a builder's frames are owned in the
   pool by its layer's id from the start (`owner_id`), a runner's map is
   made by `spawn_layer` from the layer it is bound to and given back by
@@ -632,12 +634,12 @@ which modules have tests so far and the rules the tests are written by.
   `clone_take`), so no runner can start from a map that is gone; a runner
   makes a new map whenever its layer, or the generation of its layer id,
   differs from the last run's; and a runner or builder acts with its
-  layer's tenant number (`DYN_TENANT`) for that run only. Two limits:
-  CPU caps (`tenant_cpu=`) are charged to the runtime's tenant, not to the
-  registry tenant a runner serves; and a runner slot keeps one ASID across
-  the tenants it serves, so its TLB entries are dropped whenever its map
-  changes (`install`) but the branch predictors' context is per runner,
-  not per tenant (`ROADMAP.md`).
+  layer's tenant number (`DYN_TENANT`) for that run only, and its CPU is
+  charged, and capped, as that tenant's for that run (`guest/cpu.rs`). One
+  limit: a runner slot keeps one ASID across the tenants it serves, so its
+  TLB entries are dropped whenever its map changes (`install`) but the
+  branch predictors' context is per runner, not per tenant
+  (`ROADMAP.md`).
 
 * **The device registers** (`src/hw.rs`, outside `verus!`): how each
   operation of `Transport` reaches the device over virtio-pci, and the
@@ -762,8 +764,9 @@ which modules have tests so far and the rules the tests are written by.
   process; the boot stops if another process names that number, or if a
   `tenant=` is not a number from 0 to 255.) The control
   task's rollback counter is in memory only. Its channel is a small signed
-  message over TCP, not gRPC. A tenant's CPU cap (`tenant_cpu=`) is a
-  ceiling kept by unverified scheduler code; there are no shares. A tenant's signing key is stateful
+  message over TCP, not gRPC. A tenant's and a task's CPU caps
+  (`tenant_cpu=`, `task_cpu=`, `run_cpu_ms=`) and the CPU accounting are
+  kept by unverified scheduler code (`guest/cpu.rs`); there are no shares. A tenant's signing key is stateful
   HSS/LMS, like the release key: the tenant must keep one key file.
 * Scratch regions (`scratch=`). The overlay's file bytes then live in 4 KiB
   blocks of the process's own memory rather than the core's heap.
@@ -865,7 +868,7 @@ which modules have tests so far and the rules the tests are written by.
   `TPIDR_EL1` at boot, and one guard at a time on that core. Trusted: that
   core number being unique, and the `unsafe` lines in `percore::PerCore` and
   `percore::BootOnce` (what boot writes once and every core then only reads:
-  each process's core, tenant and name, the CPU caps). Each process's
+  each process's core, tenant and name). Each process's
   record (`linux::Proc`: its descriptors, files, memory map and arguments)
   is its own core's, with no lock (`PROCS`, a `percore::PerProc`, which
   hands it out only on the core boot pinned the process to, one guard at
@@ -926,8 +929,9 @@ which modules have tests so far and the rules the tests are written by.
   are atomics: the progress count, which moves under `BKL` in the same
   section as the change it counts (so a thread that would block never parks
   on a count that already includes what it waits for), each process's CPU
-  time, the tenants' CPU counts (added to by each core, reset by the first
-  core to see a new window), the cores with lifecycle work (`CHORES`) and
+  time, and each process's and tenant's CPU counts and caps (`guest/cpu.rs`:
+  added to by each core; a cap's window and its count are one word,
+  changed by compare-and-swap, so a new window loses no charge), the cores with lifecycle work (`CHORES`) and
   the cores with a thread parked until progress (`WANTS`): a core sets its
   own bit before it says it naps, and a waker reads both after it sees the
   nap, so no wake-up is lost. The
@@ -975,7 +979,7 @@ which modules have tests so far and the rules the tests are written by.
   (found in the proof review; `guest/backoff.sh` on one core fails on a
   core without the change). What remains: a restart's wipe and load run to
   the end with the lock held, and time in the core is charged to nobody (the
-  CPU caps count time at EL0). On one core the others wait that long behind
+  CPU caps count time at EL0 and in a task's own calls). On one core the others wait that long behind
   every restart of a `backoff=off` container. (Lambda copies were once
   wiped after every connection: under QEMU, 24 connections a second to one
   held a neighbouring service to 34 requests a second, from over 800. They

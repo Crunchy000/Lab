@@ -118,7 +118,7 @@ fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
 const SYS_STATS: u64 = 0x1202;
 const STAT_MAGIC: &[u8; 8] = b"LABSTA01";
 /// The words of a STATS answer this task knows, in order (`Core::stats`).
-const STAT_NAMES: [(&str, &str); 14] = [
+const STAT_NAMES: [(&str, &str); STAT_WORDS] = [
     ("lab_process_state", "0 running, 1 waiting to restart (crash loop), 2 waiting for heap, 3 exited, 4 lambda idle, 5 stopped"),
     ("lab_process_restarts_total", "Restarts since boot"),
     ("lab_process_quick_crashes", "Runs in a row that ended within 2 s"),
@@ -133,18 +133,23 @@ const STAT_NAMES: [(&str, &str); 14] = [
     ("lab_process_lambda_served_total", "Lambda connections served"),
     ("lab_tenant_cpu_throttled_windows_total", "Windows in which the tenant used up its CPU cap"),
     ("lab_tenant_cpu_cap_ratio", "The tenant's CPU cap in cores (0: none)"),
+    ("lab_process_core_cpu_seconds_total", "CPU time since boot spent in the core on its behalf (part of lab_process_cpu_seconds_total)"),
+    ("lab_tenant_cpu_seconds_total", "The tenant's CPU time since boot, all its processes and registry runs"),
+    ("lab_process_cpu_throttled_windows_total", "Windows in which the process used up its own CPU cap (task_cpu=)"),
+    ("lab_process_cpu_cap_ratio", "The process's own CPU cap in cores (0: none)"),
 ];
+const STAT_WORDS: usize = 18;
 
-fn stats(target: u32, buf: &mut [u64; 14]) -> i64 {
-    unsafe { sc(SYS_STATS, 0, target as u64, buf.as_mut_ptr() as u64, 14u64 * 8, 0) }
+fn stats(target: u32, buf: &mut [u64; STAT_WORDS]) -> i64 {
+    unsafe { sc(SYS_STATS, 0, target as u64, buf.as_mut_ptr() as u64, STAT_WORDS as u64 * 8, 0) }
 }
 
 /// The tenant's metrics: one line per metric and process the core lets
 /// this task see.
 fn metrics() -> String {
-    let mut rows: Vec<(u32, [u64; 14], usize)> = Vec::new();
+    let mut rows: Vec<(u32, [u64; STAT_WORDS], usize)> = Vec::new();
     for p in 0..16u32 {
-        let mut w = [0u64; 14];
+        let mut w = [0u64; STAT_WORDS];
         let r = stats(p, &mut w);
         if r >= 8 {
             rows.push((p, w, r as usize / 8));
@@ -159,8 +164,8 @@ fn metrics() -> String {
             }
             let v = w[i];
             let text = match i {
-                4 | 5 | 6 => format!("{:.3}", v as f64 / 1e6),
-                13 => format!("{:.2}", v as f64 / 100_000.0),
+                4 | 5 | 6 | 14 | 15 => format!("{:.3}", v as f64 / 1e6),
+                13 | 17 => format!("{:.2}", v as f64 / 100_000.0),
                 _ => v.to_string(),
             };
             out.push_str(&format!("{name}{{process=\"{p}\"}} {text}\n"));

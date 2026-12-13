@@ -513,6 +513,8 @@ jobs:
         run: guest/dispatch.sh
       - name: The tenant registry - 53 tenants on six slots, each layer built on its first request, run by shared runners, dropped when idle (two cores)
         run: QEMU_SMP=2 guest/registry.sh
+      - name: CPU accounting and caps for registry tenants - each request charged and capped as its own tenant, per tenant and per request (two cores)
+        run: guest/cpu-registry.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
