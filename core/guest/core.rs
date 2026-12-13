@@ -4391,6 +4391,8 @@ impl Core {
     /// `owner_id`), runners may run it, and the builder waits for the next.
     fn built(&mut self, k: usize, s: usize, rec: Option<linux::Proc>) {
         let tag = self.tag(k);
+        // How long the build took (or the load), before the save adds to it.
+        let ms = self.procs.get(k).map_or(0, |p| arch::now_us().saturating_sub(p.life.run_start()) / 1000);
         rt::as_core(|| self.layer_save(k, s, rec.as_ref()));
         let snap = self.frozen.get_mut(k).and_then(|f| f.take());
         if let Some(f) = self.frozen.get_mut(s) {
@@ -4417,7 +4419,6 @@ impl Core {
         }
         registry::set_state(s, registry::READY);
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
-        let ms = self.procs.get(k).map_or(0, |p| arch::now_us().saturating_sub(p.life.run_start()) / 1000);
         let how = if FROM_STORE.get(k).is_some_and(|a| a.load(Ordering::Relaxed)) { "read from the store" } else { "built" };
         println!("ok    registry: {name} (tenant {}) loaded: its layer {how} by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
         self.builder_free(k);
