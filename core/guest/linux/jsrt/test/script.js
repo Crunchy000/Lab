@@ -43,6 +43,15 @@ console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, cry
     c instanceof Uint8Array, Buffer.byteLength("€"), Buffer.compare(Buffer.from("a"), Buffer.from("b")),
     c.indexOf("wö"), c.includes("zz"), c.equals(Buffer.concat([b, Buffer.from("!")])), JSON.stringify(Buffer.from([1, 2])), Buffer.isBuffer(c.slice(0, 2)));
 }
+{
+  const url = await import("node:url");
+  const u = new URL("https://user:pw@EXAMPLE.com:443/a/./b/../c?z=1&a=2#frag");
+  const sp = new URLSearchParams("b=2&a=1&a=3");
+  sp.sort();
+  console.log("js: node:url", url.URL === URL, u.href, u.hostname, url.domainToUnicode("xn--espaol-zwa.com"),
+    url.pathToFileURL("/tmp/a b.txt").href, url.fileURLToPath("file:///tmp/a%20b.txt"), sp.toString(), sp.size,
+    URL.canParse("nope"), new URL("?q=1", "http://h/p").href);
+}
 console.error("js: to stderr");
 Promise.reject(new Error("nobody catches this"));
 console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);

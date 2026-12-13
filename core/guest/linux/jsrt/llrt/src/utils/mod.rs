@@ -7,3 +7,4 @@ pub mod object;
 pub mod primordials;
 pub mod result;
 pub mod string;
+pub mod class;

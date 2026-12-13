@@ -3,10 +3,10 @@
 //
 //   console, setTimeout/setInterval/clear*, queueMicrotask, performance.now,
 //   crypto.getRandomValues/randomUUID, TextEncoder/TextDecoder, atob/btoa,
-//   URL/URLSearchParams, Headers, Request, Response.
+//   Headers, Request, Response.
 //
-// Bodies are bytes (no ReadableStream yet). URL is a small parser for
-// absolute URLs until a full one is vendored.
+// Bodies are bytes (no ReadableStream yet). Buffer, URL and
+// URLSearchParams are LLRT's, native (../llrt), defined before this runs.
 (function (N) {
   "use strict";
   const G = globalThis;
@@ -188,197 +188,6 @@
     },
   };
 
-  // ---- URLSearchParams and URL
-  const formEncode = (s) =>
-    encodeURIComponent(s).replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
-  const formDecode = (s) => {
-    s = s.replace(/\+/g, " ");
-    try { return decodeURIComponent(s); } catch { return s.replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))); }
-  };
-  class URLSearchParams {
-    #l = [];
-    #url = null;
-    constructor(init = "") {
-      if (init instanceof URLSearchParams) this.#l = init.#l.map((p) => p.slice());
-      else if (typeof init === "object" && init !== null) {
-        if (typeof init[Symbol.iterator] === "function")
-          for (const p of init) { const a = [...p]; if (a.length !== 2) throw new TypeError("each pair needs a name and a value"); this.#l.push([String(a[0]), String(a[1])]); }
-        else for (const k of Object.keys(init)) this.#l.push([k, String(init[k])]);
-      } else this.#parse(String(init));
-    }
-    #parse(s) {
-      this.#l = [];
-      if (s.startsWith("?")) s = s.slice(1);
-      for (const part of s.split("&")) {
-        if (!part) continue;
-        const i = part.indexOf("=");
-        this.#l.push(i < 0 ? [formDecode(part), ""] : [formDecode(part.slice(0, i)), formDecode(part.slice(i + 1))]);
-      }
-    }
-    static _attach(p, url, query) { p.#url = url; p.#parse(query); }
-    static _reset(p, query) { p.#parse(query); }
-    #update() { if (this.#url) URL._setQuery(this.#url, this.toString()); }
-    get size() { return this.#l.length; }
-    append(k, v) { this.#l.push([String(k), String(v)]); this.#update(); }
-    delete(k, v) { k = String(k); this.#l = this.#l.filter((p) => p[0] !== k || (v !== undefined && p[1] !== String(v))); this.#update(); }
-    get(k) { k = String(k); const p = this.#l.find((p) => p[0] === k); return p ? p[1] : null; }
-    getAll(k) { k = String(k); return this.#l.filter((p) => p[0] === k).map((p) => p[1]); }
-    has(k, v) { k = String(k); return this.#l.some((p) => p[0] === k && (v === undefined || p[1] === String(v))); }
-    set(k, v) {
-      k = String(k); v = String(v);
-      const i = this.#l.findIndex((p) => p[0] === k);
-      if (i < 0) this.#l.push([k, v]);
-      else { this.#l[i][1] = v; this.#l = this.#l.filter((p, j) => j <= i || p[0] !== k); }
-      this.#update();
-    }
-    sort() { this.#l.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this.#update(); }
-    forEach(cb, self) { for (const [k, v] of this.#l) cb.call(self, v, k, this); }
-    *entries() { for (const p of this.#l) yield [p[0], p[1]]; }
-    *keys() { for (const p of this.#l) yield p[0]; }
-    *values() { for (const p of this.#l) yield p[1]; }
-    [Symbol.iterator]() { return this.entries(); }
-    toString() { return this.#l.map(([k, v]) => `${formEncode(k)}=${formEncode(v)}`).join("&"); }
-    get [Symbol.toStringTag]() { return "URLSearchParams"; }
-  }
-
-  const SPECIAL = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21", "file:": "" };
-  // Percent-encode what may not appear raw in a part, keeping %XX.
-  const pct = (s, re) => s.replace(re, (c) => Array.from(N.utf8Encode(c), (b) => "%" + b.toString(16).toUpperCase().padStart(2, "0")).join(""));
-  const PATH_RE = /[^\x21\x24-\x3b\x3d\x40-\x5f\x61-\x7a\x7c\x7e]|[\ud800-\udbff][\udc00-\udfff]/gu;
-  const QUERY_RE = /[^\x21\x24-\x3b\x3d\x3f-\x7e]|[\ud800-\udbff][\udc00-\udfff]/gu;
-  const FRAG_RE = /[^\x21\x23-\x3b\x3d\x3f-\x5f\x61-\x7e]|[\ud800-\udbff][\udc00-\udfff]/gu;
-  function normPath(path, special) {
-    if (special) path = path.replace(/\\/g, "/");
-    const segs = path.split("/");
-    const out = [];
-    for (let i = 0; i < segs.length; i++) {
-      const s = segs[i];
-      const last = i === segs.length - 1;
-      if (s === "." || /^%2e$/i.test(s)) { if (last) out.push(""); }
-      else if (s === ".." || /^(\.|%2e)(\.|%2e)$/i.test(s)) { if (out.length > 1) out.pop(); if (last) out.push(""); }
-      else out.push(s);
-    }
-    let p = out.join("/");
-    if (special && !p.startsWith("/")) p = "/" + p;
-    return pct(p, PATH_RE);
-  }
-  const ABS_RE = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/s;
-  class URL {
-    #protocol = ""; #username = ""; #password = ""; #hostname = ""; #port = ""; #pathname = ""; #search = ""; #hash = "";
-    #params = new URLSearchParams();
-    constructor(input, base) {
-      input = String(input).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "").replace(/[\t\n\r]/g, "");
-      let m = ABS_RE.exec(input);
-      if (!m) {
-        if (base === undefined) throw new TypeError(`Invalid URL: ${input}`);
-        const b = base instanceof URL ? base : new URL(base);
-        this.#resolve(input, b);
-      } else this.#parseAbs(m[1].toLowerCase() + ":", m[2], base !== undefined && !m[2].startsWith("/") && SPECIAL[m[1].toLowerCase() + ":"] !== undefined ? (base instanceof URL ? base : new URL(base)) : null);
-      URLSearchParams._attach(this.#params, this, this.#search);
-    }
-    #parseAbs(protocol, rest, base) {
-      this.#protocol = protocol;
-      const special = SPECIAL[protocol] !== undefined;
-      if (special) rest = rest.replace(/\\/g, "/");
-      if (base && base.protocol === protocol && !rest.startsWith("/")) { this.#resolve(rest, base); return; }
-      let h = rest.indexOf("#");
-      if (h >= 0) { this.#hash = rest.slice(h); rest = rest.slice(0, h); }
-      let q = rest.indexOf("?");
-      if (q >= 0) { this.#search = rest.slice(q); rest = rest.slice(0, q); }
-      if (rest.startsWith("//") || (special && protocol !== "file:")) {
-        rest = rest.replace(/^\/*/, "");
-        const e = rest.search(/[/]/);
-        const auth = e < 0 ? rest : rest.slice(0, e);
-        rest = e < 0 ? "" : rest.slice(e);
-        this.#authority(auth, special);
-        this.#pathname = normPath(rest, special);
-      } else {
-        this.#pathname = special ? normPath(rest, true) : pct(rest, PATH_RE);
-      }
-      this.#search = this.#search.length > 1 ? pct(this.#search, QUERY_RE) : "";
-      this.#hash = this.#hash.length > 1 ? pct(this.#hash, FRAG_RE) : "";
-    }
-    #authority(auth, special) {
-      const at = auth.lastIndexOf("@");
-      if (at >= 0) {
-        const ui = auth.slice(0, at);
-        auth = auth.slice(at + 1);
-        const c = ui.indexOf(":");
-        this.#username = pct(c < 0 ? ui : ui.slice(0, c), /[^\x21\x24-\x2e\x30-\x39\x41-\x5a\x5f\x61-\x7a\x7e%]/gu);
-        this.#password = c < 0 ? "" : pct(ui.slice(c + 1), /[^\x21\x24-\x2e\x30-\x39\x41-\x5a\x5f\x61-\x7a\x7e%]/gu);
-      }
-      const pm = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(auth);
-      if (!pm) throw new TypeError(`Invalid URL: bad host or port in ${auth}`);
-      let host = pm[1];
-      if (special) {
-        try { host = decodeURIComponent(host); } catch { throw new TypeError(`Invalid URL: bad host ${host}`); }
-        host = host.toLowerCase();
-        if (!host && this.#protocol !== "file:") throw new TypeError("Invalid URL: empty host");
-        if (/[\x00-\x20#%/:<>?@[\\\]^|]/.test(host.replace(/^\[.*\]$/, ""))) throw new TypeError(`Invalid URL: bad host ${host}`);
-      }
-      this.#hostname = host;
-      const port = pm[2] || "";
-      if (port && (Number(port) > 65535)) throw new TypeError(`Invalid URL: bad port ${port}`);
-      this.#port = port === "" ? "" : String(Number(port));
-      if (SPECIAL[this.#protocol] === this.#port) this.#port = "";
-    }
-    #resolve(input, b) {
-      this.#protocol = b.protocol;
-      const special = SPECIAL[b.protocol] !== undefined;
-      if (special) input = input.replace(/\\/g, "/");
-      if (input.startsWith("//")) { this.#parseAbs(b.protocol, input, null); return; }
-      this.#username = b.username; this.#password = b.password; this.#hostname = b.hostname; this.#port = b.port;
-      let h = input.indexOf("#");
-      let frag = "";
-      if (h >= 0) { frag = input.slice(h); input = input.slice(0, h); }
-      let q = input.indexOf("?");
-      let query = null;
-      if (q >= 0) { query = input.slice(q); input = input.slice(0, q); }
-      if (input === "") {
-        this.#pathname = b.pathname;
-        this.#search = query === null ? b.search : query.length > 1 ? pct(query, QUERY_RE) : "";
-      } else {
-        const dir = input.startsWith("/") ? "" : b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1);
-        this.#pathname = normPath(dir + input, special);
-        this.#search = query && query.length > 1 ? pct(query, QUERY_RE) : "";
-      }
-      this.#hash = frag.length > 1 ? pct(frag, FRAG_RE) : "";
-    }
-    static _setQuery(u, q) { u.#search = q ? "?" + q : ""; }
-    static canParse(u, b) { try { new URL(u, b); return true; } catch { return false; } }
-    static parse(u, b) { try { return new URL(u, b); } catch { return null; } }
-    get protocol() { return this.#protocol; }
-    set protocol(v) { v = String(v).replace(/:.*$/, "").toLowerCase() + ":"; if ((SPECIAL[v] !== undefined) === (SPECIAL[this.#protocol] !== undefined) && /^[a-z][a-z0-9+.-]*:$/.test(v)) { this.#protocol = v; if (SPECIAL[v] === this.#port) this.#port = ""; } }
-    get username() { return this.#username; }
-    set username(v) { this.#username = pct(String(v), /[^\x21\x24-\x2e\x30-\x39\x41-\x5a\x5f\x61-\x7a\x7e%]/gu); }
-    get password() { return this.#password; }
-    set password(v) { this.#password = pct(String(v), /[^\x21\x24-\x2e\x30-\x39\x41-\x5a\x5f\x61-\x7a\x7e%]/gu); }
-    get hostname() { return this.#hostname; }
-    set hostname(v) { const old = [this.#username, this.#password, this.#port]; this.#authority(String(v), SPECIAL[this.#protocol] !== undefined); [this.#username, this.#password, this.#port] = old; }
-    get port() { return this.#port; }
-    set port(v) { v = String(v).replace(/\D.*$/, ""); if (v === "") this.#port = ""; else if (Number(v) <= 65535) this.#port = SPECIAL[this.#protocol] === String(Number(v)) ? "" : String(Number(v)); }
-    get host() { return this.#port ? `${this.#hostname}:${this.#port}` : this.#hostname; }
-    set host(v) { const old = [this.#username, this.#password]; this.#authority(String(v), SPECIAL[this.#protocol] !== undefined); [this.#username, this.#password] = old; }
-    get origin() { return SPECIAL[this.#protocol] !== undefined && this.#protocol !== "file:" ? `${this.#protocol}//${this.host}` : "null"; }
-    get pathname() { return this.#pathname; }
-    set pathname(v) { this.#pathname = normPath(String(v), SPECIAL[this.#protocol] !== undefined); }
-    get search() { return this.#search; }
-    set search(v) { v = String(v); if (v.startsWith("?")) v = v.slice(1); this.#search = v ? "?" + pct(v, QUERY_RE) : ""; URLSearchParams._reset(this.#params, this.#search); }
-    get searchParams() { return this.#params; }
-    get hash() { return this.#hash; }
-    set hash(v) { v = String(v); if (v.startsWith("#")) v = v.slice(1); this.#hash = v ? "#" + pct(v, FRAG_RE) : ""; }
-    get href() {
-      const auth = this.#hostname !== "" || SPECIAL[this.#protocol] !== undefined
-        ? "//" + (this.#username || this.#password ? this.#username + (this.#password ? ":" + this.#password : "") + "@" : "") + this.host
-        : "";
-      return this.#protocol + auth + this.#pathname + this.#search + this.#hash;
-    }
-    set href(v) { const u = new URL(v); this.#protocol = u.protocol; this.#username = u.username; this.#password = u.password; this.#hostname = u.hostname; this.#port = u.port; this.#pathname = u.pathname; this.#search = u.search; this.#hash = u.hash; URLSearchParams._reset(this.#params, this.#search); }
-    toString() { return this.href; }
-    toJSON() { return this.href; }
-    get [Symbol.toStringTag]() { return "URL"; }
-  }
-
   // ---- Headers
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
   const hName = (n) => { n = String(n); if (!TOKEN.test(n)) throw new TypeError(`invalid header name: ${JSON.stringify(n)}`); return n.toLowerCase(); };
@@ -552,7 +361,7 @@
       if (typeof fn !== "function") throw new TypeError("the callback must be a function");
       Promise.resolve().then(() => fn());
     },
-    TextEncoder, TextDecoder, crypto, URL, URLSearchParams, Headers, Request, Response,
+    TextEncoder, TextDecoder, crypto, Headers, Request, Response,
   });
   if (typeof G.performance !== "object") define(G, { performance });
   if (typeof G.atob !== "function") define(G, { atob, btoa });
