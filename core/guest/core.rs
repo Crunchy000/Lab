@@ -4372,6 +4372,8 @@ impl Core {
         if let Some(a) = FROZEN.get(k) {
             a.store(true, Ordering::Release);
         }
+        // The connections that came while it set up: to its clones.
+        links::drain();
         let (mapped, rw) = pm_of(k).map_or((0, 0), |pm| {
             pm.perm.iter().fold((0u64, 0u64), |(m, w), &p| (m.saturating_add((p != mmu::P_NONE) as u64), w.saturating_add((p == mmu::P_RW) as u64)))
         });
@@ -4418,6 +4420,8 @@ impl Core {
             a.store(arch::now_us(), Ordering::Relaxed);
         }
         registry::set_state(s, registry::READY);
+        // The connections that came while it was built (or loaded).
+        links::drain();
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
         let how = if FROM_STORE.get(k).is_some_and(|a| a.load(Ordering::Relaxed)) { "read from the store" } else { "built" };
         println!("ok    registry: {name} (tenant {}) loaded: its layer {how} by {tag} in {ms} ms, {own} pages of its own ({} KiB) on top of the runtime's; its requests run on any runner", tenant_of(s), own.saturating_mul(4));
@@ -4798,10 +4802,12 @@ impl Core {
             }
         }
         clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
-        // Parked until the next connection asks for it (`clone_take`).
+        // Parked until the next connection asks for it (`clone_take`): the
+        // oldest waiting, if any (`links::drain`), so it starts again now.
         if let Some(s) = SLOT_STATE.get(k) {
             s.store(SLOT_PARKED, Ordering::Release);
         }
+        links::drain();
         // Verified: only with no thread of it left.
         if !LOCAL.mine().is_some_and(|s| p.life.load(&s.threads, k as u8)) {
             println!("FAIL  core: {tag} (a clone) ended with threads left; not started again");

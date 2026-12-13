@@ -39,6 +39,8 @@ trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 root="$tmp/root"
 mkdir -p "$root/srv/hello" "$root/srv/alpha" "$root/srv/beta"
 cp -r linux/rootfs/. "$py/rootfs/." "$root/"
+# The runtime's own files as they are now (the build copies them once).
+cp linux/python/cap/lib/*.py "$root/usr/lib/lab/"
 cp linux/python/cap/test/hello.py "$root/srv/hello/app.py"
 cp linux/python/cap/test/alpha.py "$root/srv/alpha/app.py"
 # PYHTTP_HEAVY=1: alpha imports much of the standard library and builds a
@@ -222,6 +224,37 @@ for _ in range(7):
     got.append(json.loads(b)["count"])
 assert got == [1, 2, 3, 1, 2, 3, 1], got
 print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms each in QEMU); beta (reuse=3) three to a run, then a fresh one")
+
+# What a request costs, by kind, one at a time; then two at once.
+import threading
+def timed(host, path, n=20):
+    c = conn()
+    t0 = time.time()
+    for _ in range(n):
+        s, b, r = req(c, host, path)
+        assert s == 200, (host, path, s, b)
+    return (time.time() - t0) * 1000 / n
+hello_ms = timed("hello.example", "/json")
+alpha_ms = timed("alpha.example", "/nosleep")
+beta_ms = timed("beta.example", "/", 21)
+def at_once(host, path, clients, n=20):
+    errs = []
+    def run():
+        try:
+            timed(host, path, n)
+        except BaseException as e:
+            errs.append(e)
+    ts = [threading.Thread(target=run) for _ in range(clients)]
+    t0 = time.time()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errs, errs
+    return clients * n / (time.time() - t0)
+rates = {h: [at_once(h + ".example", p, c) for c in (1, 2, 4, 8)] for h, p in (("hello", "/json"), ("alpha", "/nosleep"))}
+print(f"ok    pyhttp: per request, one at a time: hello (a fresh clone of a template) {hello_ms:.1f} ms, alpha (a fresh clone of a registry layer, async, no sleep) {alpha_ms:.1f} ms, beta (a layer's run kept for 3) {beta_ms:.1f} ms")
+print("ok    pyhttp: requests a second with 1, 2, 4 and 8 clients at once: " + "; ".join(f"{h} " + ", ".join(f"{r:.0f}" for r in rs) for h, rs in rates.items()) + " (QEMU)")
 
 # The layer store: alpha's layer was saved after its build.
 out = settled(r"registry: alpha's layer saved")

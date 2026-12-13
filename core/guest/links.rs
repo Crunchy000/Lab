@@ -51,6 +51,11 @@ struct Link {
     /// Counts each change an end could be waiting for (the other end wrote,
     /// read, or closed): what an edge-triggered epoll reports on.
     gen: [u64; 2],
+    /// Refused before any run took it (`Table::refuse`): its tenant is not
+    /// taking requests. The connecting end's read says so
+    /// (`Read::Refused`), not just the end of the stream, so its gateway
+    /// answers 503 rather than 502.
+    refused: bool,
 }
 
 pub struct Listener {
@@ -61,6 +66,14 @@ pub struct Listener {
     /// of one gateway (a port group, one per core).
     pub relays: Vec<u8>,
     pending: VecDeque<usize>,
+    /// A template's listener (never accepted on): the connections that came
+    /// while no run could take them, oldest first, at most `MAX_PENDING`.
+    /// Each goes to the next run that can (`Table::drain`), so a free slot
+    /// is used at once and no gateway polls for one. Never seen by
+    /// `accept` or `pending`: a template, before it freezes, never takes a
+    /// connection meant for its clones (it would freeze a request into
+    /// every clone).
+    backlog: VecDeque<usize>,
     /// A clone slot's copy of its template's listener: how many more
     /// connections its current run may be given (`connect`), 0 between
     /// runs. `None` for any other listener.
@@ -72,7 +85,7 @@ pub struct Listener {
 
 impl Listener {
     pub fn new(name: String, owner: u8) -> Listener {
-        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new(), left: None, runner: false }
+        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new(), backlog: VecDeque::new(), left: None, runner: false }
     }
 }
 
@@ -113,6 +126,92 @@ impl Table {
             None => None,
         }
     }
+
+    /// Link `id`, waiting on no run yet, goes to the run `route` picks for
+    /// template `tpl`'s listener `name`. False, and nothing changed, if no
+    /// run can take it now.
+    fn hand(&mut self, tpl: u8, name: &str, id: usize, prefer: usize, avoid: u8) -> bool {
+        let Some((j, to)) = self.route(tpl, name, prefer, avoid) else { return false };
+        if let Some(l) = self.links.get_mut(id) {
+            l.owner[ACCEPTOR] = to;
+        }
+        if let Some(l) = self.listeners.get_mut(j) {
+            l.pending.push_back(id);
+        }
+        true
+    }
+
+    /// The connections in the templates' backlogs go to the runs that can
+    /// take them now: one from each backlog in turn, starting after the
+    /// last one served (`turn`), so a tenant with many waiting does not
+    /// keep another's one waiting behind them all (the registry's runners
+    /// are shared). A connection whose gateway has closed it goes. Called
+    /// whenever a run may have become free: a slot parks, a template or a
+    /// layer freezes, a run that takes more than one accepts.
+    fn drain(&mut self) {
+        let n = self.listeners.len();
+        if n == 0 {
+            return;
+        }
+        // Each round hands at most one from each backlog; one with nothing
+        // handed ends it. At most MAX_PENDING rounds: each takes from a
+        // backlog of at most MAX_PENDING.
+        for _ in 0..MAX_PENDING {
+            let mut handed = false;
+            let from = self.turn % n;
+            for i in 0..n {
+                // from < n and i < n: no overflow.
+                let j = from.wrapping_add(1).wrapping_add(i) % n;
+                if self.serve_one(j) {
+                    handed = true;
+                    self.turn = j;
+                }
+            }
+            if !handed {
+                return;
+            }
+        }
+    }
+
+    /// Hand the oldest live connection in listener `j`'s backlog to a run.
+    /// True if one went.
+    fn serve_one(&mut self, j: usize) -> bool {
+        let Some((tpl, name)) = self.listeners.get(j).filter(|l| !l.backlog.is_empty()).map(|l| (l.owner, l.name.clone())) else { return false };
+        loop {
+            let Some(&id) = self.listeners.get(j).and_then(|l| l.backlog.front()) else { return false };
+            // Its gateway gave up on it: gone, unread.
+            if self.links.get(id).is_none_or(|l| l.held.get(CONNECTOR) != Some(&true)) {
+                if let Some(l) = self.listeners.get_mut(j) {
+                    l.backlog.pop_front();
+                }
+                let _ = self.links.remove(id);
+                continue;
+            }
+            if !self.hand(tpl, &name, id, crate::arch::core_id(), u8::MAX) {
+                return false;
+            }
+            if let Some(l) = self.listeners.get_mut(j) {
+                l.backlog.pop_front();
+            }
+            return true;
+        }
+    }
+
+    /// Refuse link `id`, which no run took, at its accepting end: its
+    /// gateway's read says so (`Read::Refused`), and it answers 503.
+    fn refuse(&mut self, id: usize) {
+        let Some(l) = self.links.get_mut(id) else { return };
+        l.open[ACCEPTOR] = false;
+        l.held[ACCEPTOR] = false;
+        l.refused = true;
+        l.q[CONNECTOR].clear();
+        for g in l.gen.iter_mut() {
+            *g = g.wrapping_add(1);
+        }
+        if !l.held.iter().any(|&h| h) {
+            let _ = self.links.remove(id);
+        }
+    }
 }
 
 struct Table {
@@ -122,13 +221,15 @@ struct Table {
     /// (`link=@RUNTIME`): each listener a tenant's first connection makes
     /// (`connect`) lets them, and only them, connect.
     registry_relays: Vec<u8>,
+    /// The listener whose backlog `drain` served last.
+    turn: usize,
 }
 
 static LINKS: Locked<Table> = Locked::new();
 
 /// The listeners, from the command lines, at boot (before any task runs).
 pub fn setup(listeners: Vec<Listener>, registry_relays: Vec<u8>) {
-    LINKS.set(Table { links: Slots::new(MAX_LINKS), listeners, registry_relays });
+    LINKS.set(Table { links: Slots::new(MAX_LINKS), listeners, registry_relays, turn: 0 });
 }
 
 /// Layer `s`'s listener goes (its layer is dropped, `force`: or its build
@@ -143,9 +244,14 @@ pub fn retire(s: u8, force: bool) -> bool {
     let busy = crate::registry::REFS.get(s as usize).is_some_and(|r| r.load(core::sync::atomic::Ordering::Acquire) != 0);
     let Some(li) = t.listeners.iter().position(|l| l.owner == s && l.left.is_none() && !l.name.is_empty()) else { return true };
     let name = t.listeners.get(li).map(|l| l.name.clone()).unwrap_or_default();
-    let waiting = t.listeners.iter().any(|l| l.name == name && !l.pending.is_empty());
+    let waiting = t.listeners.iter().any(|l| l.name == name && !(l.pending.is_empty() && l.backlog.is_empty()));
     if !force && (busy || waiting) {
         return false;
+    }
+    // Forced (its build failed): the connections waiting for it are refused.
+    let queued: Vec<usize> = t.listeners.get_mut(li).map_or(Vec::new(), |l| l.backlog.drain(..).collect());
+    for id in queued {
+        t.refuse(id);
     }
     for l in t.listeners.iter_mut().filter(|l| l.name == name && (l.runner || (l.owner == s && l.left.is_none()))) {
         l.name = String::new();
@@ -188,8 +294,10 @@ pub enum Connect {
 /// `reuse=1` on the template (the default) that is always a new run, so
 /// every request has a fresh clone of its own; with `reuse=N` a run takes
 /// up to N connections, one at a time, and a new run starts only when
-/// every run is busy or spent. No slot free (or not frozen yet) is `Full`:
-/// the gateway answers 503.
+/// every run is busy or spent. No slot free (or not frozen yet): the link
+/// waits in the template's backlog for the next run that can take it
+/// (`Table::drain`); only with the backlog full is it `Full`, and the
+/// gateway retries, then answers 503.
 pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
     // A clone slot's copy is never connected to by name (`route` picks it).
@@ -227,20 +335,23 @@ pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(li) = found else { return Connect::NotAllowed };
     let Some(owner) = t.listeners.get(li).map(|l| l.owner) else { return Connect::NotAllowed };
     let template = crate::is_template(owner as usize);
-    if !template && t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING) {
+    if t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING || l.backlog.len() >= MAX_PENDING) {
         return Connect::Full;
     }
-    let link = Link { q: [VecDeque::new(), VecDeque::new()], open: [true; 2], held: [true; 2], owner: [caller, owner], gen: [0; 2] };
+    let link = Link { q: [VecDeque::new(), VecDeque::new()], open: [true; 2], held: [true; 2], owner: [caller, owner], gen: [0; 2], refused: false };
     let Ok(id) = t.links.insert(link) else { return Connect::Full };
     let (into, acceptor) = if template {
+        // A run that can take it now, unless others wait before it; else it
+        // waits its turn in the backlog (`Table::drain`), its request
+        // written meanwhile.
         let lname = t.listeners.get(li).map(|l| l.name.clone()).unwrap_or_default();
-        match t.route(owner, &lname, crate::arch::core_id(), u8::MAX) {
-            Some(r) => r,
-            None => {
-                let _ = t.links.remove(id);
-                return Connect::Full;
+        let queued = t.listeners.get(li).is_some_and(|l| !l.backlog.is_empty());
+        if queued || !t.hand(owner, &lname, id, crate::arch::core_id(), u8::MAX) {
+            if let Some(l) = t.listeners.get_mut(li) {
+                l.backlog.push_back(id);
             }
         }
+        return Connect::Made(id);
     } else {
         (li, owner)
     };
@@ -258,7 +369,21 @@ pub fn connect(caller: u8, name: &[u8]) -> Connect {
 pub fn accept(caller: u8, li: usize) -> Option<usize> {
     let mut t = LINKS.lock()?;
     let l = t.listeners.get_mut(li).filter(|l| l.owner == caller)?;
-    l.pending.pop_front()
+    let id = l.pending.pop_front();
+    // A run that takes more than one (`reuse=`) may take the next waiting.
+    if id.is_some() && l.left.is_some_and(|x| x > 0) {
+        t.drain();
+    }
+    id
+}
+
+/// A run may have become free (a clone slot parked, a template or a layer
+/// froze): the connections waiting in the backlogs go to the runs that can
+/// take them now (`Table::drain`).
+pub fn drain() {
+    if let Some(mut t) = LINKS.lock() {
+        t.drain();
+    }
 }
 
 /// A connection waits on task `caller`'s listener `li`.
@@ -287,6 +412,8 @@ pub enum Read {
     End,
     /// Nothing yet.
     Wait,
+    /// The other end never took the link: refused (`Table::refuse`).
+    Refused,
     Bad,
 }
 
@@ -298,7 +425,13 @@ pub fn read(caller: u8, id: usize, side: usize, max: usize) -> Read {
     let peer_open = l.open.get(o).copied().unwrap_or(false);
     let Some(q) = l.q.get_mut(o) else { return Read::Bad };
     if q.is_empty() {
-        return if peer_open { Read::Wait } else { Read::End };
+        return if peer_open {
+            Read::Wait
+        } else if l.refused && side == CONNECTOR {
+            Read::Refused
+        } else {
+            Read::End
+        };
     }
     let n = q.len().min(max);
     let v: Vec<u8> = q.drain(..n).collect();
@@ -394,20 +527,33 @@ pub fn drop_owner(k: u8) {
             moving.extend(l.pending.drain(..).map(|id| (l.name.clone(), id)));
         } else {
             waiting.extend(l.pending.drain(..));
+            waiting.extend(l.backlog.drain(..));
         }
     }
     let tpl = crate::template_of_slot(k);
+    // Back to the front of its template's backlog (they came first), in
+    // order, if no run can take them now.
+    let mut back: Vec<(usize, usize)> = Vec::new();
     for (name, id) in moving {
-        match tpl.and_then(|tpl| t.route(tpl, &name, crate::home_of(k), k)) {
-            Some((j, to)) => {
-                if let Some(l) = t.links.get_mut(id) {
-                    l.owner[ACCEPTOR] = to;
-                }
-                if let Some(l) = t.listeners.get_mut(j) {
-                    l.pending.push_back(id);
-                }
-            }
+        let Some(tpl) = tpl else {
+            waiting.push(id);
+            continue;
+        };
+        if t.hand(tpl, &name, id, crate::home_of(k), k) {
+            continue;
+        }
+        match t.listeners.iter().position(|l| l.owner == tpl && l.left.is_none() && l.name == name) {
+            Some(j) => back.push((j, id)),
             None => waiting.push(id),
+        }
+    }
+    for &(j, id) in back.iter().rev() {
+        let owner = t.listeners.get(j).map_or(u8::MAX, |l| l.owner);
+        if let Some(l) = t.links.get_mut(id) {
+            l.owner[ACCEPTOR] = owner;
+        }
+        if let Some(l) = t.listeners.get_mut(j) {
+            l.backlog.push_front(id);
         }
     }
     let n = t.links.len();

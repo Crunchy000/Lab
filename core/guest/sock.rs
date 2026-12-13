@@ -358,6 +358,8 @@ impl Fds {
                         return v.len() as i64;
                     }
                     crate::links::Read::End => return 0,
+                    // Its tenant took no request (a layer that failed to build).
+                    crate::links::Read::Refused => return -ECONNREFUSED,
                     crate::links::Read::Bad => return -EBADF,
                     crate::links::Read::Wait => {}
                 },

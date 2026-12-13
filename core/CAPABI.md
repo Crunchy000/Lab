@@ -149,8 +149,18 @@ one lock of the link table. The clone resumes from the freeze with its
 template's memory, copy-on-write, accepts its one link, answers the
 request on it and exits; its run is discarded and the slot parks again. So a
 request can affect no later request, even of its own tenant, and a crash
-loses only that request. With every slot busy, the connect
-says EAGAIN and the gateway retries for up to 2 s before answering 503.
+loses only that request. With every slot busy, the connect still
+succeeds: the link waits in its template's backlog (at most 64), its
+request written meanwhile, and the next slot to park takes the oldest
+waiting at once (`links::drain`), with no gateway polling for it. The
+registry's runners, shared by every tenant, take from the tenants'
+backlogs in turn, so a tenant with many waiting does not keep another's
+one waiting behind them all. A template never sees its own backlog, so it
+cannot take, before it freezes, a request meant for its clones. Only with
+the backlog full does the connect say EAGAIN; the gateway retries for up
+to 2 s before answering 503. A request waiting for a layer that then
+fails to build is refused (the gateway's read says ECONNREFUSED) and
+answered 503.
 `guest/dispatch.sh` checks this with a third tenant: six requests on one
 connection, each the handler's first since the freeze, each with its own
 random seed, and a crashed clone losing only its own request. A tenant
