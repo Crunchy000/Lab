@@ -35,14 +35,18 @@ printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
 # Two copies of the gateway, one per core (a port group: lambda=8080, one
 # tenant of their own): the core spreads the balancer's connections over
 # them, and both may link to each tenant.
-printf '%s\0' "relay 8080 acme beta fresh lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh restarts=0" > "$tmp/cmd2"
-printf '%s\0' "relay 8080 acme beta fresh lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh restarts=0" > "$tmp/cmd3"
+printf '%s\0' "relay 8080 acme beta fresh warm lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh link=warm restarts=0" > "$tmp/cmd2"
+printf '%s\0' "relay 8080 acme beta fresh warm lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh link=warm restarts=0" > "$tmp/cmd3"
 # A third tenant, fresh, answers each request in a fresh clone: its
 # handler is a template (it freezes once listening, task_freeze) with two
 # clone slots, one per core, all from image slot 0 (the same program).
 printf '%s\0' "abi=cap listen=fresh tenant=4 image=0 template=fresh pool=8 dispatch fresh" > "$tmp/cmd4"
 printf '%s\0' "clone abi=cap tenant=4 image=0 clone_of=fresh core=0" > "$tmp/cmd5"
 printf '%s\0' "clone abi=cap tenant=4 image=0 clone_of=fresh core=1" > "$tmp/cmd6"
+# A fourth, warm, reuses a clone for up to 3 requests (reuse=3), with one
+# clone slot: a run serves three, then the next request gets a new run.
+printf '%s\0' "abi=cap listen=warm tenant=5 image=0 template=warm pool=8 reuse=3 dispatch warm" > "$tmp/cmd7"
+printf '%s\0' "clone abi=cap tenant=5 image=0 clone_of=warm core=1" > "$tmp/cmd8"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -58,6 +62,8 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -device "loader,file=$tmp/cmd4,addr=0x46ff4000,force-raw=on" \
   -device "loader,file=$tmp/cmd5,addr=0x46ff5000,force-raw=on" \
   -device "loader,file=$tmp/cmd6,addr=0x46ff6000,force-raw=on" \
+  -device "loader,file=$tmp/cmd7,addr=0x46ff7000,force-raw=on" \
+  -device "loader,file=$tmp/cmd8,addr=0x46ff8000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
@@ -217,6 +223,19 @@ s, b, _ = req(conn(), "fresh.example")
 assert s == 200 and b.startswith(b"hello from tenant fresh"), (s, b)
 print(f"ok    gateway: tenant fresh answered each request in a fresh clone (6 on one connection, each its handler's first, each its own seed); a crashed clone lost only its request, the next answered in {(time.time() - t0) * 1000:.0f} ms")
 
+# warm (reuse=3): one clone run serves three requests (its count goes on),
+# then it is spent and ends, and a new run, from the template's state again,
+# serves the next.
+c = conn()
+got = []
+for _ in range(7):
+    s, b, _ = req(c, "warm.example", path="/info")
+    assert s == 200, s
+    j = json.loads(b)
+    got.append((j["served"], j["connections"]))
+assert got == [(1, 1), (2, 2), (3, 3), (1, 1), (2, 2), (3, 3), (1, 1)], got
+print("ok    gateway: tenant warm (reuse=3) served 7 requests in 3 clone runs, three to a run, each run starting from the frozen template's state")
+
 for mode in ("keep-alive", "a connection each"):
     n, t0, c = 0, time.time(), conn()
     while n < 300:
@@ -236,7 +255,7 @@ PY
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 need() { grep -aq -- "$1" "$log" || fail "$2"; }
-for t in "0 acme 2" "1 beta 2" "4 fresh 2" "0 acme 3" "1 beta 3" "4 fresh 3"; do
+for t in "0 acme 2" "1 beta 2" "4 fresh 2" "7 warm 2" "0 acme 3" "1 beta 3" "4 fresh 3" "7 warm 3"; do
   set -- $t
   need "ok    link: process $3 may open connections to listener $2 of process $1" "gateway copy $3 was not allowed $2"
 done

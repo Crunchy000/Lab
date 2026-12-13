@@ -61,11 +61,48 @@ pub struct Listener {
     /// of one gateway (a port group, one per core).
     pub relays: Vec<u8>,
     pending: VecDeque<usize>,
+    /// A clone slot's copy of its template's listener: how many more
+    /// connections its current run may be given (`connect`), 0 between
+    /// runs. `None` for any other listener.
+    pub left: Option<u32>,
 }
 
 impl Listener {
     pub fn new(name: String, owner: u8) -> Listener {
-        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new() }
+        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new(), left: None }
+    }
+}
+
+impl Table {
+    /// Where a connection for template `tpl`'s listener `name` goes: a
+    /// warm clone first (a run of one of its slots that may take more, with
+    /// none waiting, on core `prefer` if there is one), else a parked slot
+    /// started for it (`crate::clone_take`). The copy listener's index and
+    /// its slot; its count of connections left is taken from here. `None`
+    /// when every slot is busy. Never `avoid`'s copy (a run that is ending).
+    fn route(&mut self, tpl: u8, name: &str, prefer: usize, avoid: u8) -> Option<(usize, u8)> {
+        let n = self.listeners.len();
+        let warm = |t: &Table, j: usize| {
+            t.listeners.get(j).is_some_and(|l| l.owner != avoid && l.name == name && l.left.is_some_and(|x| x > 0) && l.pending.is_empty() && crate::template_of_slot(l.owner) == Some(tpl))
+        };
+        let j = (0..n).find(|&j| warm(self, j) && self.listeners.get(j).is_some_and(|l| crate::home_of(l.owner) == prefer)).or_else(|| (0..n).find(|&j| warm(self, j)));
+        if let Some(j) = j {
+            let l = self.listeners.get_mut(j)?;
+            l.left = l.left.map(|x| x.saturating_sub(1));
+            return Some((j, l.owner));
+        }
+        // A new run: claimed last, once nothing else can fail.
+        let k = crate::clone_take(tpl as usize, prefer).and_then(|k| u8::try_from(k).ok())?;
+        match (0..n).find(|&j| self.listeners.get(j).is_some_and(|l| l.owner == k && l.name == name)) {
+            Some(j) => {
+                let l = self.listeners.get_mut(j)?;
+                l.left = Some(crate::reuse_of(tpl as usize).saturating_sub(1));
+                Some((j, k))
+            }
+            // Boot made a copy for every slot (`links_setup`); a slot
+            // without one gets nothing, and its run finds no connection.
+            None => None,
+        }
     }
 }
 
@@ -108,10 +145,11 @@ pub enum Connect {
 /// number. The accepting task takes it with `accept`.
 ///
 /// A template's listener (`template=`, frozen) is never accepted on: each
-/// connection starts a run of one of its parked clone slots
-/// (`crate::clone_take`, on the caller's core if one is parked there) and
-/// waits on that slot's copy of the listener, so every request has a
-/// fresh clone of its own. No slot free (or not frozen yet) is `Full`:
+/// connection waits on a clone slot's copy of it (`Table::route`). With
+/// `reuse=1` on the template (the default) that is always a new run, so
+/// every request has a fresh clone of its own; with `reuse=N` a run takes
+/// up to N connections, one at a time, and a new run starts only when
+/// every run is busy or spent. No slot free (or not frozen yet) is `Full`:
 /// the gateway answers 503.
 pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
@@ -124,16 +162,9 @@ pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let link = Link { q: [VecDeque::new(), VecDeque::new()], open: [true; 2], held: [true; 2], owner: [caller, owner], gen: [0; 2] };
     let Ok(id) = t.links.insert(link) else { return Connect::Full };
     let (into, acceptor) = if template {
-        // The clone that takes it: claimed last, once nothing can fail.
-        let Some(k) = crate::clone_take(owner as usize, crate::arch::core_id()).and_then(|k| u8::try_from(k).ok()) else {
-            let _ = t.links.remove(id);
-            return Connect::Full;
-        };
         let lname = t.listeners.get(li).map(|l| l.name.clone()).unwrap_or_default();
-        match (0..t.listeners.len()).find(|&j| t.listeners.get(j).is_some_and(|l| l.owner == k && l.name == lname)) {
-            Some(j) => (j, k),
-            // Boot made a copy for every slot (`links_setup`); a slot
-            // without one gets nothing, and its run finds no connection.
+        match t.route(owner, &lname, crate::arch::core_id(), u8::MAX) {
+            Some(r) => r,
             None => {
                 let _ = t.links.remove(id);
                 return Connect::Full;
@@ -162,6 +193,13 @@ pub fn accept(caller: u8, li: usize) -> Option<usize> {
 /// A connection waits on task `caller`'s listener `li`.
 pub fn pending(caller: u8, li: usize) -> bool {
     LINKS.lock().is_some_and(|t| t.listeners.get(li).is_some_and(|l| l.owner == caller && !l.pending.is_empty()))
+}
+
+/// Task `caller`'s listener `li` will be given nothing more in this run:
+/// a clone's copy whose run has taken all it may (`reuse=`), with none
+/// waiting. Its poll says hang-up, and the clone may end.
+pub fn spent(caller: u8, li: usize) -> bool {
+    LINKS.lock().is_some_and(|t| t.listeners.get(li).is_some_and(|l| l.owner == caller && l.left == Some(0) && l.pending.is_empty()))
 }
 
 fn other(side: usize) -> usize {
@@ -272,12 +310,34 @@ pub fn shut(caller: u8, id: usize, side: usize, close: bool) -> bool {
 }
 
 /// Task `k` has ended: every end it held is closed, and the connections
-/// still waiting on its listeners are refused.
+/// still waiting on its listeners are refused. A clone's run takes no
+/// more, and a connection waiting on its copy (none of it read yet) goes
+/// to another run of the template (`Table::route`) if one can take it.
 pub fn drop_owner(k: u8) {
     let Some(mut t) = LINKS.lock() else { return };
     let mut waiting: Vec<usize> = Vec::new();
+    let mut moving: Vec<(String, usize)> = Vec::new();
     for l in t.listeners.iter_mut().filter(|l| l.owner == k) {
-        waiting.extend(l.pending.drain(..));
+        if l.left.is_some() {
+            l.left = Some(0);
+            moving.extend(l.pending.drain(..).map(|id| (l.name.clone(), id)));
+        } else {
+            waiting.extend(l.pending.drain(..));
+        }
+    }
+    let tpl = crate::template_of_slot(k);
+    for (name, id) in moving {
+        match tpl.and_then(|tpl| t.route(tpl, &name, crate::home_of(k), k)) {
+            Some((j, to)) => {
+                if let Some(l) = t.links.get_mut(id) {
+                    l.owner[ACCEPTOR] = to;
+                }
+                if let Some(l) = t.listeners.get_mut(j) {
+                    l.pending.push_back(id);
+                }
+            }
+            None => waiting.push(id),
+        }
     }
     let n = t.links.len();
     for id in 0..n {

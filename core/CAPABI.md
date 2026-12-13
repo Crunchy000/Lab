@@ -150,6 +150,18 @@ random seed, and a crashed clone losing only its own request. A tenant
 without `template=` keeps one long-lived handler (a crash restarts it, and
 the other tenants go on).
 
+**Or a warm clone, reused.** With `reuse=N` on the template, one clone run
+takes up to N requests: a connect goes to a running clone that may take
+more and has none waiting (on the gateway's core first), and starts a new
+run only when every run is busy or spent. A spent run's listener polls as
+hang-up, so the clone ends once its connections are done (the dispatcher
+also ends one idle for a second), and its slot is free for a fresh run.
+A connection still waiting on a run that ends, none of it read, moves to
+another run. Tenants are kept apart by the hardware either way; `reuse=`
+only decides whether a tenant's requests share a clone. `dispatch.sh`
+checks `reuse=3`: seven requests served by three runs, three to a run,
+each run starting from the template's state.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,

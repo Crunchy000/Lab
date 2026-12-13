@@ -317,7 +317,7 @@ impl Proc {
 
     /// The app is gone: give its sockets back to the stack.
     pub fn teardown(&mut self, net: &mut Option<NetStack>) {
-        self.fds.close_all(net);
+        self.fds.close_all(net, !crate::cap_only(self.fds.owner() as usize));
         // Its ends of links, and the connections waiting on its listeners.
         crate::links::drop_owner(self.fds.owner());
     }

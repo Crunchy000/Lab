@@ -33,6 +33,9 @@ const LISTENER: c_int = 3;
 const MAX_CONNS: usize = 120;
 const DEBUG: bool = false;
 const IDLE_MS: u64 = 30_000;
+/// A clone with no connection for this long ends, and its slot is free
+/// for another run.
+const CLONE_IDLE_MS: u64 = 1_000;
 
 struct Conn {
     fd: c_int,
@@ -60,10 +63,15 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     }
     libc::print(b"dispatch: serving HTTP/1.1 on the connections of fd 3 (wasi-libc, WASI preview 1 only)\n");
     // A template (`template=NAME`) freezes here, set up and listening; each
-    // clone resumes here (SUCCESS), takes the one connection it was
-    // started for, answers it and exits, and the next request gets a fresh
-    // clone. Any other task is told INVAL and serves on as before.
+    // clone resumes here (SUCCESS) and serves the connections the core
+    // gives its run: one with `reuse=1` (a fresh clone per request), up to
+    // N with `reuse=N`. It exits once the core says the listener will give
+    // no more (hang-up) and its connections are done, or after
+    // CLONE_IDLE_MS with none. Any other task is told INVAL and serves on
+    // as before.
     let clone = task_freeze() == 0;
+    let mut spent = false;
+    let mut busy_at = libc::now_ms();
     loop {
         fds.clear();
         let room = conns.len() < MAX_CONNS && !st.quit;
@@ -84,7 +92,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         // an event on each entry).
         let skip = usize::from(!room);
         let now = libc::now_ms();
-        let wait = conns.iter().map(|c| (c.last + IDLE_MS).saturating_sub(now)).min().unwrap_or(IDLE_MS);
+        let mut wait = conns.iter().map(|c| (c.last + IDLE_MS).saturating_sub(now)).min().unwrap_or(IDLE_MS);
+        if clone && conns.is_empty() {
+            wait = wait.min((busy_at + CLONE_IDLE_MS).saturating_sub(now));
+        }
         if DEBUG { libc::print(alloc::format!("dbg: poll {} fds, wait {}\n", fds.len() - skip, wait).as_bytes()); }
         let n = unsafe { libc::poll(fds.as_mut_ptr().add(skip), fds.len() - skip, wait.min(i32::MAX as u64) as c_int) };
         if n < 0 && libc::errno() != libc::EINTR {
@@ -94,6 +105,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         if DEBUG { libc::print(alloc::format!("dbg: poll -> {n} errno {} revents {:?}\n", libc::errno(), fds.iter().map(|p| p.revents).collect::<Vec<_>>()).as_bytes()); }
 
         // New connections.
+        if room && fds[0].revents & libc::POLLHUP != 0 {
+            spent = true;
+        }
         if room && fds[0].revents & libc::POLLIN != 0 {
             while conns.len() < MAX_CONNS {
                 let mut sa = libc::sockaddr { sa_family: 0, sa_data: [0; 14] };
@@ -182,7 +196,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                 true
             }
         });
-        if clone && st.conns > 0 && conns.is_empty() {
+        if !conns.is_empty() {
+            busy_at = now;
+        }
+        if clone && conns.is_empty() && (spent || now.saturating_sub(busy_at) >= CLONE_IDLE_MS) {
             unsafe { libc::exit(0) }
         }
         if st.quit && conns.is_empty() {

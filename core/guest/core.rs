@@ -1762,7 +1762,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -2612,6 +2612,11 @@ fn teardown(net: &mut Option<netstack::NetStack>, k: usize) {
     if let Some(mut g) = proc_mut(k) {
         g.teardown(net);
     }
+}
+
+/// Process `k`'s core (for `links`).
+pub fn home_of(k: u8) -> usize {
+    proc_home(k as usize)
 }
 
 /// Process `k`'s core.
@@ -3551,7 +3556,16 @@ const CS_DISCARD_US: usize = 2;
 const CS_PAGES: usize = 3;
 const CS_RUN_US: usize = 4;
 const CS_PEAK: usize = 5;
-static CLONE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// From a connection's `clone_take` to its slot's core starting the run.
+const CS_WAKE_US: usize = 6;
+/// The whole of `clone_end`: the run's links and sockets dropped, its
+/// frames back to the pool, the slot parked.
+const CS_END_US: usize = 7;
+/// Runs started on demand (`clone_take`), for `CS_WAKE_US`'s average.
+const CS_TAKES: usize = 8;
+static CLONE_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// When each slot was last taken (`clone_take`), in µs.
+static TAKEN_AT: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
 
 fn clone_stat(what: usize, n: u64) {
     if let Some(a) = CLONE_STATS.get(what) {
@@ -3564,6 +3578,20 @@ fn template_of(k: usize) -> Option<usize> {
     let t = CLONE_OF.get(k)?.load(Ordering::Relaxed);
     (t != NO_TEMPLATE).then_some(t as usize)
 }
+
+/// Clone slot `k`'s template (for `links`).
+pub fn template_of_slot(k: u8) -> Option<u8> {
+    template_of(k as usize).and_then(|t| u8::try_from(t).ok())
+}
+
+/// How many connections one run of template `t`'s clones may take
+/// (`reuse=N`; 1, a fresh clone for each, if not given).
+pub fn reuse_of(t: usize) -> u32 {
+    REUSE.get(t).map_or(1, |a| a.load(Ordering::Relaxed).max(1))
+}
+
+/// `reuse=` of each template (0: not given).
+static REUSE: [core::sync::atomic::AtomicU32; MAX_PROCS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PROCS];
 
 fn is_clone_slot(k: usize) -> bool {
     template_of(k).is_some()
@@ -3622,6 +3650,9 @@ pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
     // A slot on core `prefer` first (the caller's: the gateway on core N
     // gets a clone on core N), then any.
     let k = (0..n).find(|&k| proc_home(k) == prefer && claim(k)).or_else(|| (0..n).find(|&k| claim(k)))?;
+    if let Some(a) = TAKEN_AT.get(k) {
+        a.store(arch::now_us(), Ordering::Relaxed);
+    }
     let home = proc_home(k) % arch::MAX_CORES;
     let bit = 1u64 << home;
     CHORES.fetch_or(bit, Ordering::SeqCst);
@@ -3637,11 +3668,21 @@ fn clone_setup(nproc: usize) {
     let unit = mmu::APP_SIZE >> 20;
     for k in 0..nproc.min(MAX_PROCS) {
         let Some(name) = cmd_word(k, "template=") else {
-            if cmd_word(k, "pool=").is_some() {
-                fatal(&format!("process {k}: pool= without template="));
+            if cmd_word(k, "pool=").is_some() || cmd_word(k, "reuse=").is_some() {
+                fatal(&format!("process {k}: pool= or reuse= without template="));
             }
             continue;
         };
+        if let Some(w) = cmd_word(k, "reuse=") {
+            match w.parse::<u32>() {
+                Ok(n) if n > 0 => {
+                    if let Some(a) = REUSE.get(k) {
+                        a.store(n, Ordering::Relaxed);
+                    }
+                }
+                _ => fatal(&format!("process {k}: reuse={w} is not a number of connections (1 or more)")),
+            }
+        }
         if cfg!(not(target_arch = "aarch64")) {
             fatal(&format!("process {k}: template={name}: clones are Arm only"));
         }
@@ -3812,6 +3853,10 @@ pub fn cow_prep(addr: u64, len: usize) -> bool {
     true
 }
 
+/// Up to this many pages of its own, a clone's discard installs them one
+/// by one; more, and the whole window is installed at once.
+const DISCARD_FEW: usize = 64;
+
 /// Clone `k`'s run is over: every frame of its own goes back to its
 /// template's pool and its map is the template's again (verified,
 /// `clones::discard`), installed.
@@ -3819,11 +3864,29 @@ fn clone_discard(k: usize) {
     let Some(t) = template_of(k) else { return };
     let t0 = arch::now_us();
     let (Some(pm), Some(tpl)) = (pm_of(k), pm_of(t)) else { return };
+    // The pages that were its own: only their descriptors change (to the
+    // template's again). A short list is installed page by page, rather
+    // than every descriptor of the window compared.
+    let n = pm.n_pages();
+    let mut own: Vec<u64> = Vec::new();
+    let mut i = 0u64;
+    while i < n && own.len() <= DISCARD_FEW {
+        if pm.own_at(i) != mmu::NO_FRAME {
+            own.push(i);
+        }
+        i = i.saturating_add(1);
+    }
     {
         let Some(mut pool) = POOLS.mine(k, proc_home(k)) else { return };
         clones::discard(pm, &mut pool, k as u16, tpl);
     }
-    install(k, 0, pm.n_pages());
+    if own.len() <= DISCARD_FEW {
+        for &i in &own {
+            install(k, i, i.saturating_add(1));
+        }
+    } else {
+        install(k, 0, n);
+    }
     clone_stat(CS_DISCARD_US, arch::now_us().saturating_sub(t0));
 }
 
@@ -3835,10 +3898,12 @@ fn clone_report() {
         return;
     }
     let per = |w: usize| get(w).checked_div(runs).unwrap_or(0);
+    let wake = get(CS_WAKE_US).checked_div(get(CS_TAKES)).unwrap_or(0);
     println!(
-        "core: clones: {runs} runs; per run on average: spawn {} us, run {} us, discard {} us, {} pages copied on write; at most {} pool frames in use at once",
+        "core: clones: {runs} runs; per run on average: woken {wake} us after its connection, spawn {} us, run {} us, end {} us (discard {} us), {} pages copied on write; at most {} pool frames in use at once",
         per(CS_SPAWN_US),
         per(CS_RUN_US),
+        per(CS_END_US),
         per(CS_DISCARD_US),
         per(CS_PAGES),
         get(CS_PEAK)
@@ -3906,6 +3971,11 @@ impl Core {
         }
         clone_stat(CS_RUNS, 1);
         clone_stat(CS_RUN_US, now.saturating_sub(p.life.run_start()));
+        // Every 1024th run, so a run that never powers off (a server) still
+        // says what its clones cost.
+        if CLONE_STATS.get(CS_RUNS).is_some_and(|a| a.load(Ordering::Relaxed) % 1024 == 0) {
+            clone_report();
+        }
         if let Some(r) = RUNS_LEFT.get(k) {
             // Only this core changes it (the slot's own).
             let n = r.load(Ordering::Relaxed);
@@ -3920,6 +3990,7 @@ impl Core {
         if let Some(o) = POOL_OUT.get(k) {
             o.store(false, Ordering::Relaxed);
         }
+        clone_stat(CS_END_US, arch::now_us().saturating_sub(now));
         // Parked until the next connection asks for it (`clone_take`).
         if let Some(s) = SLOT_STATE.get(k) {
             s.store(SLOT_PARKED, Ordering::Release);
@@ -3960,6 +4031,10 @@ impl Core {
         }
         let Some(snap) = self.frozen.get(t).and_then(|f| f.as_ref()).map(|c| c.copy()) else { return };
         let t0 = arch::now_us();
+        if on_demand(k) {
+            clone_stat(CS_TAKES, 1);
+            clone_stat(CS_WAKE_US, t0.saturating_sub(TAKEN_AT.get(k).map_or(t0, |a| a.load(Ordering::Relaxed))));
+        }
         rt::arena_reset_if_idle(k);
         let mut why = "";
         if !activate(k) {
@@ -4735,6 +4810,7 @@ fn links_setup(nproc: usize) {
         for l in ls.iter().filter(|l| l.owner as usize == t) {
             let mut c = links::Listener::new(l.name.clone(), k as u8);
             c.relays = l.relays.clone();
+            c.left = Some(0);
             copies.push(c);
         }
     }
