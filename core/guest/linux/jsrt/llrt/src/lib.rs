@@ -13,3 +13,5 @@ pub mod crypto;
 pub mod exceptions;
 pub mod sysrng;
 pub mod zlib;
+pub mod events;
+pub mod string_decoder;

@@ -23,6 +23,9 @@ taken here do no I/O, so they only needed std swapped for `core` and
 | `src/crypto/` | `modules/llrt_crypto/src/` | see below, and the crypto notes |
 | `src/zlib/{mod,zlib,brotli,zstd}.rs` | `modules/llrt_zlib/src/{lib,zlib,brotli,zstd}.rs` | see the zlib notes |
 | `src/zlib/codec.rs` | (new) | the codecs, in place of `libs/llrt_compression` |
+| `src/events/{mod,event,event_target,custom_event}.rs` | `modules/llrt_events/src/` | see below; std's `RwLock` is `utils/rwlock.rs`; `tracing` dropped |
+| `src/string_decoder/{mod,string_decoder}.rs` | `modules/llrt_string_decoder/src/{lib,string_decoder}.rs` | see below |
+| `src/utils/rwlock.rs` | (new) | std's `RwLock` over a `RefCell`, for one thread |
 | `src/sysrng.rs` | (new) | rand's RNG over `getentropy`, in place of `rand::rng()` |
 
 These changes apply to every file:
@@ -80,14 +83,19 @@ converters; each converter calls `codec.rs`, and `finish` raises LLRT's
 callback forms convert at once and call back from a microtask, where LLRT
 spawns a task.
 
+## events notes
+
+The event lists sit behind std's `RwLock` in LLRT; here it is a
+`RefCell` (`utils/rwlock.rs`), as jsrt has one thread. A conflicting
+borrow is an error where LLRT's lock would block, and the garbage
+collector's trace reads the list without borrowing, since a collection
+can start inside a borrow. The two lookups that `unwrap`ped a read lock
+treat a conflict as "no listeners".
+
 ## Not taken
 
 The modules tied to tokio aren't taken: `timers`, `fetch`, `fs`, `net`,
-`dns` and `child_process`. jsrt's own loop and the gateway do that work.
-
-## Next
-
-These are to be vendored the same way:
-
-1. `zlib`.
-2. `events`, `path`, `string_decoder` and `util`.
+`dns` and `child_process`. jsrt's own loop and the gateway do that work,
+and jsrt stubs them (`src/node.rs`). `path` is built on std's paths and
+`util` on LLRT's logging and web streams, so jsrt has them in JS
+(`src/node/`).

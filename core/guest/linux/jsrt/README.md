@@ -72,6 +72,21 @@ adds the following on top:
   no streams (`createGzip` and the like) yet. zstd compresses at about
   zstd's level 1 whatever level is asked for, and a zstd frame may ask
   for a window of at most 8 MiB.
+* `events` and `node:events`: LLRT's `EventEmitter` (native), with the
+  globals `EventTarget`, `Event` and `CustomEvent`.
+* `string_decoder` and `node:string_decoder`: LLRT's `StringDecoder`.
+* In JS ([src/node](src/node)): `path` (POSIX), `util` (`format`,
+  `inspect`, `promisify`, `callbackify`, `inherits`, `deprecate`,
+  `isDeepStrictEqual`, `types`), `os` and `process`, with a global
+  `process` (`env`, `nextTick`, `hrtime`, `cwd` of `/`, and an `exit` that
+  throws).
+* Stubs, so a library that imports them still loads: `fs`,
+  `fs/promises`, `child_process`, `net`, `http`, `https`, `http2`, `dns`,
+  `tls`, `dgram`, `worker_threads`, `cluster` and `vm`. Their functions
+  throw an Error with code `ERR_JSRT_UNSUPPORTED`; `fs.existsSync` says
+  `false`, and `net.isIP` works.
+
+Each Node module has its `node:` name as well.
 * `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
   `atob` and `btoa`.
 * `URL` and `URLSearchParams`: LLRT's, native, on the WHATWG `url` crate.
@@ -117,17 +132,7 @@ capability ABI has preopened directories.
 
 ## Next
 
-* **LLRT's native modules.** The plan is to vendor
-  [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
-  few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. `buffer`, the encodings, `url`, `crypto` and
-  `zlib` are in (see [llrt/VENDORED.md](llrt/VENDORED.md)). Next are
-  `events`, `path`, `string_decoder` and `util`.
-
-  The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
-  `child_process`) aren't taken. This loop and the gateway do that work.
-* **Pure JS for the rest.** `node:stream` uses `readable-stream`, as
-  LLRT's own does. `fs`, `net` and `child_process` are stubs that throw,
-  since a handler is given none of them.
+* **Streams.** `node:stream` from `readable-stream`, as LLRT's own does,
+  then `ReadableStream` bodies and zlib's `createGzip` and the like.
 * **Outgoing `fetch`**, through the gateway to hosts on the tenant's
   allow-list (CAPABI.md step 6).

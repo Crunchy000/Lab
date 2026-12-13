@@ -65,6 +65,7 @@ need "js: node:url true https://user:pw@example.com/a/c?z=1&a=2#frag example.com
 need 'js: buffer true true 14 aMOpbGxvIHfDtnJsZCE= 68c3a96c6c hello deadbeef -2 2 true 3 -1 7 false true {"type":"Buffer","data":[1,2]} true' "LLRT's Buffer (node:buffer) failed"
 need 'js: crypto ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad true 1B2M2Y8AsgTpgAmY7PhCfg== a9993e364706816aba3e25717850c26c9cd0d89d abc true NotSupportedError 16 true true' "LLRT's crypto (node:crypto, crypto.subtle) failed"
 need 'js: zlib true true true true true true true abcd incorrect header check RangeError 10003' "LLRT's zlib (node:zlib: deflate, gzip, brotli, zstd) failed"
+need 'js: node 1,once1,2,ping 1 /a/c/d.txt /x/z ../../d .gz q {"root":"/","dir":"/home/u","base":"f.txt","ext":".txt","name":"f"} n=7 true 5 true |€ ERR_JSRT_UNSUPPORTED false linux true noenv function true' "node:events, path, util, string_decoder, os or the fs stub failed"
 need "jsrt: unhandled rejection: Error: nobody catches this" "an unhandled rejection was not reported"
 need "js: done in" "the module did not finish"
 need "app exited normally after 0 restarts" "the runtime did not exit when nothing was left"

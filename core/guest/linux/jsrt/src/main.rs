@@ -25,6 +25,7 @@
 extern crate alloc;
 
 mod http;
+mod node;
 mod libc;
 
 use alloc::boxed::Box;
@@ -279,6 +280,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             llrt_lite::url::init(&ctx)?;
             llrt_lite::exceptions::init(&ctx)?;
             llrt_lite::crypto::init(&ctx)?;
+            llrt_lite::events::init(&ctx)?;
             let f: Function = ctx.eval(PRELUDE)?;
             let hooks = f.call::<_, Object>((natives(&ctx)?,))?;
             for name in ["buffer", "node:buffer"] {
@@ -293,6 +295,13 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             for name in ["zlib", "node:zlib"] {
                 Module::declare_def::<llrt_lite::zlib::ZlibModule, _>(ctx.clone(), name)?;
             }
+            for name in ["events", "node:events"] {
+                Module::declare_def::<llrt_lite::events::EventsModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["string_decoder", "node:string_decoder"] {
+                Module::declare_def::<llrt_lite::string_decoder::StringDecoderModule, _>(ctx.clone(), name)?;
+            }
+            node::declare(&ctx)?;
             Ok(hooks)
         })
         .unwrap_or_else(|| unsafe { libc::exit(70) });

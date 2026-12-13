@@ -368,6 +368,53 @@
   if (typeof G.structuredClone !== "function")
     define(G, { structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))) });
 
+  // ---- process (Node's global), and what src/node/util.js takes from
+  // the console.
+  Object.defineProperty(G, Symbol.for("jsrt.internal"), { value: Object.freeze({ format, inspect }) });
+  if (typeof G.process !== "object") {
+    const t0 = N.now();
+    const hr = () => { const ns = BigInt(Math.round(N.now() * 1e6)); return [Number(ns / 1000000000n), Number(ns % 1000000000n)]; };
+    const hrtime = (prev) => {
+      const [s, ns] = hr();
+      if (!prev) return [s, ns];
+      let ds = s - prev[0], dn = ns - prev[1];
+      if (dn < 0) { ds--; dn += 1e9; }
+      return [ds, dn];
+    };
+    hrtime.bigint = () => BigInt(Math.round(N.now() * 1e6));
+    const process = {
+      env: Object.assign({}, N.env),
+      argv: ["jsrt", "app.js"],
+      execArgv: [],
+      platform: "linux",
+      arch: "arm64",
+      version: "v22.0.0",
+      versions: { node: "22.0.0", jsrt: "1", quickjs: "ng" },
+      release: { name: "jsrt" },
+      pid: 1,
+      ppid: 0,
+      title: "jsrt",
+      exitCode: undefined,
+      nextTick: (fn, ...a) => { if (typeof fn !== "function") throw new TypeError("the callback must be a function"); Promise.resolve().then(() => fn(...a)); },
+      hrtime,
+      cwd: () => "/",
+      chdir: () => { throw new Error("process.chdir is not available in jsrt"); },
+      uptime: () => (N.now() - t0) / 1000,
+      memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
+      emitWarning: (w) => console.warn(`Warning: ${w && w.message ? w.message : w}`),
+      exit: () => { throw new Error("process.exit is not available in jsrt: return a Response, or throw"); },
+      on() { return process; },
+      once() { return process; },
+      off() { return process; },
+      removeListener() { return process; },
+      emit() { return false; },
+      listenerCount() { return 0; },
+      stdout: { write: (s) => { N.print(1, String(s)); return true; }, isTTY: false },
+      stderr: { write: (s) => { N.print(2, String(s)); return true; }, isTTY: false },
+    };
+    define(G, { process });
+  }
+
   // ---- Buffer (LLRT's, native) and the parts of Node's it leaves out
   if (typeof G.Buffer === "function") {
     const Buf = G.Buffer;

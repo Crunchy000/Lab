@@ -87,6 +87,35 @@ console.log("js: random", crypto.getRandomValues(new Uint32Array(4)).length, cry
     rt(z.brotliCompressSync, z.brotliDecompressSync, { level: 5 }), rt(z.zstdCompressSync, z.zstdDecompressSync),
     gz.length < 100, gz[0] === 0x1f && gz[1] === 0x8b, z.gunzipSync(two).toString(), bad, long, cb);
 }
+{
+  const { EventEmitter } = await import("node:events");
+  const path = (await import("node:path")).default;
+  const util = await import("node:util");
+  const { StringDecoder } = await import("node:string_decoder");
+  const fs = await import("node:fs");
+  const os = await import("os");
+  const e = new EventEmitter();
+  const got = [];
+  e.on("x", (a) => got.push(a));
+  e.once("x", (a) => got.push(`once${a}`));
+  e.emit("x", 1);
+  e.emit("x", 2);
+  const et = new EventTarget();
+  et.addEventListener("ping", (ev) => got.push(ev.type));
+  et.dispatchEvent(new Event("ping"));
+  const sd = new StringDecoder("utf8");
+  const euro = Buffer.from("€");
+  const parts = sd.write(euro.subarray(0, 1)) + "|" + sd.write(euro.subarray(1)) + sd.end();
+  let unsupported = "no";
+  try { fs.readFileSync("/etc/passwd"); } catch (err) { unsupported = err.code; }
+  const sleepCb = (ms, cb) => setTimeout(() => cb(null, ms), ms);
+  console.log("js: node", got.join(","), e.listenerCount("x"),
+    path.join("/a/b", "../c", "./d.txt"), path.resolve("x/y", "..", "z"), path.relative("/a/b/c", "/a/d"),
+    path.extname("f.tar.gz"), path.basename("/p/q.js", ".js"), JSON.stringify(path.parse("/home/u/f.txt")),
+    util.format("%s=%d", "n", 7), util.isDeepStrictEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] }), await util.promisify(sleepCb)(5),
+    util.types.isPromise(Promise.resolve()), parts, unsupported, fs.existsSync("/x"), os.platform(), os.EOL === "\n",
+    process.env.GREETING === undefined ? "noenv" : "env", typeof process.nextTick, (await import("node:path")).default === path);
+}
 console.error("js: to stderr");
 Promise.reject(new Error("nobody catches this"));
 console.log(`js: done in ${Math.round(performance.now() - t0)} ms`);
