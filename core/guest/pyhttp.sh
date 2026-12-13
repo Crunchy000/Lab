@@ -266,6 +266,11 @@ print("ok    pyhttp: requests a second with 1, 2, 4 and 8 clients at once: " + "
 
 # The layer store: alpha's layer was saved after its build.
 out = settled(r"registry: alpha's layer saved")
+# The CPU's SHA-256 instructions, where it has them, agree with the
+# verified code at boot (their padding is verified, src/shapad.rs).
+d = re.search(r"registry: layer store digests: ([^\n]*)", out)
+assert d and "disagreed" not in d.group(1), d and d.group(1)
+print(f"ok    pyhttp: store digests: {d.group(1)}")
 m = re.search(r"registry: alpha's layer saved to the store: (\d+) pages of its own and a (\d+) KiB header in (\d+) us", out)
 assert m, "alpha's layer was not saved"
 saved_pages, save_us = int(m.group(1)), int(m.group(3))
