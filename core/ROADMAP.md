@@ -65,7 +65,8 @@ rough order. Tick an item when it lands.
   - [x] A fresh clone of the tenant's handler for each request: `task_freeze`, the gateway's connect takes a parked clone (`guest/links.rs`, `guest/dispatch.sh`, `guest/gwbench.sh CLONES=N`)
   - [x] A warm clone reused for up to N requests of its tenant (`reuse=N`); a clone's end no longer scans every port or the whole page table
   - [x] Layered templates: a tenant's template is a clone of a shared runtime (`shared=1`), holding only the pages it wrote on top (`guest/layers.sh`: about 5.5 MiB for a small Python app on a 39 MiB CPython)
-  - [ ] Memory back from idle tenants: one shared pool of clone pages for the whole machine (not a pool per slot)
+  - [x] Memory back from idle tenants: one pool of clone pages per base template, shared by all its clones and layers on every core (not a pool per slot), with a per-clone cap (`pool=` on a layer)
+  - [x] Layers that take a tenant's traffic: a layer listens on its own (`listen=` on the layer; a shared runtime does not listen) and starts with its own arguments (`args_get` again once its template's freeze returns), so one runtime serves many tenants over the gateway (`guest/dispatch.sh`: tenant layered)
   - [ ] Tenant slots assigned at run time (not the 16 fixed at boot), and a registry: a tenant's layer built on its first request, dropped after an idle period, its pages saved to disk and read back where that is faster
   - [ ] Python and JavaScript handlers, wasi:http-style
   - [ ] Websockets through the gateway

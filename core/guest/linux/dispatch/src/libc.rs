@@ -55,11 +55,52 @@ extern "C" {
     pub fn clock_gettime(clock: *const c_void, ts: *mut timespec) -> c_int;
     pub fn getentropy(buf: *mut c_void, n: size_t) -> c_int;
     pub fn __errno_location() -> *mut c_int;
+    /// WASI's own calls, under wasi-libc's names: the arguments again (a
+    /// layer's are its own, not its template's, `main`).
+    pub fn __wasi_args_sizes_get(argc: *mut size_t, bytes: *mut size_t) -> u16;
+    pub fn __wasi_args_get(argv: *mut *mut u8, buf: *mut u8) -> u16;
+    pub fn __wasi_environ_sizes_get(n: *mut size_t, bytes: *mut size_t) -> u16;
+    pub fn __wasi_environ_get(env: *mut *mut u8, buf: *mut u8) -> u16;
     pub fn abort() -> !;
     pub fn exit(code: c_int) -> !;
     /// wasi-libc's clocks are pointers to these (`CLOCK_MONOTONIC` is
     /// `&_CLOCK_MONOTONIC`).
     pub static _CLOCK_MONOTONIC: u8;
+}
+
+/// The program's arguments as the core says now (`args_get`), the first
+/// after the program's name: a layer's own (`main`).
+pub fn arg1_now() -> Option<alloc::string::String> {
+    let (mut n, mut bytes) = (0usize, 0usize);
+    if unsafe { __wasi_args_sizes_get(&mut n, &mut bytes) } != 0 || n < 2 {
+        return None;
+    }
+    let mut ptrs = alloc::vec![core::ptr::null_mut::<u8>(); n];
+    let mut buf = alloc::vec![0u8; bytes];
+    if unsafe { __wasi_args_get(ptrs.as_mut_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let s = unsafe { core::ffi::CStr::from_ptr(*ptrs.get(1)? as *const core::ffi::c_char) };
+    s.to_str().ok().map(alloc::string::String::from)
+}
+
+/// The value of environment variable `name` as the core says now
+/// (`environ_get`): a layer's own environment files are on top (`main`).
+pub fn env_now(name: &str) -> Option<alloc::string::String> {
+    let (mut n, mut bytes) = (0usize, 0usize);
+    if unsafe { __wasi_environ_sizes_get(&mut n, &mut bytes) } != 0 {
+        return None;
+    }
+    let mut ptrs = alloc::vec![core::ptr::null_mut::<u8>(); n];
+    let mut buf = alloc::vec![0u8; bytes];
+    if unsafe { __wasi_environ_get(ptrs.as_mut_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    ptrs.iter().find_map(|&p| {
+        let s = unsafe { core::ffi::CStr::from_ptr(p as *const core::ffi::c_char) }.to_str().ok()?;
+        let (k, v) = s.split_once('=')?;
+        (k == name).then(|| alloc::string::String::from(v))
+    })
 }
 
 pub fn errno() -> c_int {

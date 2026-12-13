@@ -1429,13 +1429,12 @@ fn plan_memory(images: &[Image]) -> Vec<(usize, u64, u64)> {
             plan.push(n);
         }
     }
-    // One pool per clone slot, of its template's `pool=`: the slot's own
-    // core takes frames from it with no lock, and no frame ever passes
-    // from one slot to another.
+    // One pool per base template that has clones (`pool=` on it), shared
+    // by its clones and layers and theirs.
     for k in 0..nproc {
-        if let Some(t) = template_of(k) {
+        if is_template(k) && !is_clone_slot(k) && (0..nproc).any(|j| j != k && base_of(j) == k) {
             who.push((k, true));
-            plan.push(POOL_UNITS.get(t).map_or(1, |a| a.load(Ordering::Relaxed)).max(1));
+            plan.push(POOL_UNITS.get(k).map_or(1, |a| a.load(Ordering::Relaxed)).max(1));
         }
     }
     let unit = mmu::APP_SIZE >> 20;
@@ -3541,8 +3540,32 @@ static SLOT_STATE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(SLOT_PARKED) }
 /// A clone's write the pool could not back (`cow_prep`): its run ends
 /// when the call that made it returns.
 static POOL_OUT: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
-/// Each clone slot's pool (verified, `frames.rs`), on the slot's core.
-static POOLS: percore::PerProc<frames::Pool, MAX_PROCS> = percore::PerProc::new();
+/// The page pools (verified, `frames.rs`): one for each base template
+/// (`base_of`), shared by every clone slot and layer that starts from it,
+/// on any core, under its own lock (a leaf). Each frame has one owner, the
+/// slot it backs; what one slot gives back the next may take, filled
+/// before it is mapped (`clones::cow`). So an idle tenant's pages are
+/// back for the busy ones.
+static POOLS: [rt::Locked<frames::Pool>; MAX_PROCS] = [const { rt::Locked::new() }; MAX_PROCS];
+/// How many frames of its pool each slot holds now, and the most it may
+/// (`pool=` on a layer: the most each of its clones may hold; else the
+/// pool's size).
+static HELD: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PROCS];
+
+/// Clone slot `k`'s pool, locked.
+fn pool_of(k: usize) -> Option<rt::Guard<'static, frames::Pool>> {
+    POOLS.get(base_of(k))?.lock()
+}
+
+/// The most frames clone slot `k` may hold at once: its template's
+/// `pool=` if that template is a layer, else no more than the pool has.
+fn quota(k: usize) -> u64 {
+    match template_of(k) {
+        // pool= is in MiB: 256 frames each.
+        Some(t) if is_clone_slot(t) => cmd_word(t, "pool=").and_then(|v| v.parse::<u64>().ok()).map_or(u64::MAX, |m| m.saturating_mul(256)),
+        _ => u64::MAX,
+    }
+}
 /// One page per core for `cow_fill`'s copy (the core has no map of RAM:
 /// it reaches a frame only through a window).
 #[repr(C, align(4096))]
@@ -3725,6 +3748,10 @@ fn clone_setup(nproc: usize) {
                 if cmd_text(k).is_some_and(|t| t.contains("/secrets")) {
                     fatal(&format!("process {k}: template={name} shared=1: a shared template reads no tenant's secrets"));
                 }
+                // Nor takes any tenant's connections: its layers listen.
+                if !cmd_words(k, "listen=").is_empty() {
+                    fatal(&format!("process {k}: template={name} shared=1: a shared template does not listen (its layers do, listen= on each)"));
+                }
                 if let Some(a) = SHARED.get(k) {
                     a.store(true, Ordering::Relaxed);
                 }
@@ -3757,8 +3784,15 @@ fn clone_setup(nproc: usize) {
         let Some(t) = (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) else {
             fatal(&format!("process {k}: clone_of={name}: no process is template={name}"))
         };
-        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || !cmd_words(k, "listen=").is_empty() {
-            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory and listeners, and no scratch region, TCP of its own or lambda port"));
+        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() {
+            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory, and no scratch region, TCP of its own or lambda port"));
+        }
+        // A clone takes its template's listeners (a copy each, `links_setup`);
+        // a layer listens on its own (`listen=`, its clones take copies of
+        // those), since its template is a runtime no tenant's traffic
+        // reaches (`shared=1` templates do not listen).
+        if !cmd_words(k, "listen=").is_empty() && !is_template(k) {
+            fatal(&format!("process {k}: clone_of={name}: a clone takes its template's listeners (listen= is for a template, or a layer: template= too)"));
         }
         // It runs its template's code, so the template's ABI: a capability
         // template's clones are capability tasks too (`abi=cap` on both).
@@ -3793,7 +3827,13 @@ fn clone_setup(nproc: usize) {
     for k in (0..nproc.min(MAX_PROCS)).filter(|&k| is_template(k)) {
         let clones = (0..nproc).filter(|&j| template_of(j) == Some(k)).fold(0usize, |n, _| n.saturating_add(1));
         let pool = POOL_UNITS.get(k).map_or(0, |a| a.load(Ordering::Relaxed)).saturating_mul(unit);
-        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, each slot's own pages from a {pool} MiB pool of its own (verified)");
+        let pages = if is_clone_slot(k) {
+            let mib = cmd_word(k, "pool=").unwrap_or_default();
+            format!("each holding at most {mib} MiB of its own at once, from its base's shared pool")
+        } else {
+            format!("their own pages, and their layers', from a {pool} MiB pool they share")
+        };
+        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
     }
 }
 
@@ -3807,12 +3847,11 @@ fn pools_setup(nproc: usize, at: &[(usize, u64, u64)]) {
             fatal(&format!("process {k}: its pool overlaps a process's memory"));
         }
         let Some(pool) = frames::Pool::new(first, n) else { fatal(&format!("process {k}: its pool is past the machine's units")) };
-        // SAFETY: boot, on core 0, with no other core released.
-        if let Some(slot) = unsafe { POOLS.boot(k) } {
-            *slot = Some(pool);
+        if let Some(slot) = POOLS.get(k) {
+            slot.set(pool);
         }
         let pb = mmu::APP_PHYS0.saturating_add(first.saturating_mul(mmu::APP_SIZE));
-        println!("ok    memory: process {k}'s pool is {} frames of 4 KiB at {pb:#x}, apart from every process's units (verified)", n.saturating_mul(mmu::UNIT_PAGES));
+        println!("ok    memory: process {k}'s pool is {} frames of 4 KiB at {pb:#x}, apart from every process's units (verified), shared by every clone and layer that starts from it", n.saturating_mul(mmu::UNIT_PAGES));
     }
 }
 
@@ -3862,13 +3901,20 @@ fn clone_cow(k: usize, i: u64, fault: bool) -> bool {
     if pm.own_at(i) != mmu::NO_FRAME {
         return !fault;
     }
-    let Some(mut pool) = POOLS.mine(k, proc_home(k)) else { return false };
+    let held = HELD.get(k).map_or(0, |a| a.load(Ordering::Relaxed));
+    if held >= quota(k) {
+        return false;
+    }
+    let Some(mut pool) = pool_of(k) else { return false };
     let mut fill = clones::Fill::new(pm.n_pages());
     if !clones::cow(pm, &mut pool, k as u16, i, &mut fill) {
         return false;
     }
     let used = pool.frames().saturating_sub(pool.free_frames());
     drop(pool);
+    if let Some(a) = HELD.get(k) {
+        a.store(held.saturating_add(1), Ordering::Relaxed);
+    }
     install(k, i, i.saturating_add(1));
     clone_stat(CS_PAGES, 1);
     if let Some(p) = CLONE_STATS.get(CS_PEAK) {
@@ -3925,8 +3971,11 @@ fn clone_discard(k: usize) {
         i = i.saturating_add(1);
     }
     {
-        let Some(mut pool) = POOLS.mine(k, proc_home(k)) else { return };
+        let Some(mut pool) = pool_of(k) else { return };
         clones::discard(pm, &mut pool, k as u16, tpl);
+    }
+    if let Some(a) = HELD.get(k) {
+        a.store(0, Ordering::Relaxed);
     }
     if own.len() <= DISCARD_FEW {
         for &i in &own {
@@ -4100,7 +4149,7 @@ impl Core {
             why = "no address space";
         } else if pm_of(k).is_none() {
             // Its first run: a map of its own, every page the template's.
-            let pm = match (pm_of(t), POOLS.mine(k, proc_home(k))) {
+            let pm = match (pm_of(t), pool_of(k)) {
                 // A layer's clone: below its own pages, the layer's.
                 (Some(tpl), Some(pool)) if tpl.is_clone_map() => Some(clones::spawn_layer(tpl, &pool, k as u16)),
                 (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, k as u16)),
@@ -4116,9 +4165,26 @@ impl Core {
             }
         }
         let prev = rt::op_begin(k);
-        let (_, ports, outs) = cmdline(k);
+        let (args, ports, outs) = cmdline(k);
         let proc = if why.is_empty() {
-            self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8)))
+            self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| {
+                let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8));
+                // A layer sets itself up for its tenant: from its own
+                // command line (`args_get` again after its template's
+                // freeze returns), taking its own listeners.
+                if is_template(k) {
+                    p.become_layer(args, links::listeners_of(k as u8));
+                    // And its own environment files on top of its
+                    // template's (`environ_get` again), read in its own
+                    // tenant's view: they may hold that tenant's secrets.
+                    for path in cmd_words(k, "env=") {
+                        if let Err(why) = p.load_env(&path) {
+                            println!("core: process {k} (a layer): environment file {path} not loaded: {why}");
+                        }
+                    }
+                }
+                p
+            })
         } else {
             None
         };

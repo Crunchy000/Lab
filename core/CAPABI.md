@@ -162,6 +162,25 @@ only decides whether a tenant's requests share a clone. `dispatch.sh`
 checks `reuse=3`: seven requests served by three runs, three to a run,
 each run starting from the template's state.
 
+**Or a tenant's layer on a shared runtime.** A runtime that many tenants
+use (an interpreter and its common modules) is a template marked
+`shared=1`, its own tenant, with no listener: it sets up for no tenant
+and calls `task_freeze`. A tenant's layer (`clone_of=` the runtime,
+`template=NAME listen=NAME`, the tenant's own `tenant=`) resumes from
+that freeze with its own arguments (a second `args_get` returns the
+layer's command line, not the runtime's), its own environment files on top
+of the runtime's environment (`env=` on the layer, read in its tenant's
+view, so they may be that tenant's secrets; a second `environ_get` sees
+them; 256 KiB in all) and its own listener as the lowest free descriptor, loads the tenant's code and calls `task_freeze`
+again. Its clone slots then serve requests as above, from the layer's
+state, which holds only the pages the layer wrote on top of the runtime.
+A shared runtime that listens or names `/secrets`, and a clone slot with a
+listener of its own, stop the boot. `dispatch.sh` checks a fifth tenant
+this way: the `dispatch` handler freezes once as the runtime (it finds no
+listener on fd 3), resumes as the layer, reads its tenant's name from
+`args_get`, and its requests are each answered by a fresh clone of the
+layer, as that tenant.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,

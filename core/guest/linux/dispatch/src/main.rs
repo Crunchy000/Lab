@@ -52,15 +52,27 @@ struct Conn {
 #[no_mangle]
 pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     // `dispatch TENANT`: the name it says it answers for.
-    let tenant = if argc > 1 { unsafe { core::ffi::CStr::from_ptr(*argv.add(1)) }.to_str().unwrap_or("?") } else { "" };
-    let mut st = http::State { served: 0, conns: 0, started: libc::now_ms(), quit: false, tenant: alloc::string::String::from(tenant) };
+    let mut tenant = alloc::string::String::from(if argc > 1 { unsafe { core::ffi::CStr::from_ptr(*argv.add(1)) }.to_str().unwrap_or("?") } else { "" });
+    // Accept until there is nothing waiting, never blocking there.
+    if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        // No listener: a shared runtime's template (`shared=1`). It freezes
+        // here, set up for no tenant; each layer (`clone_of=` it,
+        // `template=`, `listen=`) resumes here with its own arguments and
+        // listener, sets up as its tenant, and freezes again below.
+        if task_freeze() != 0 {
+            panic!("no listener on fd 3 (listen=NAME): errno {}", libc::errno());
+        }
+        tenant = libc::arg1_now().unwrap_or_default();
+        let greeting = libc::env_now("LAYER_GREETING").unwrap_or_default();
+        libc::print(alloc::format!("dispatch: a layer of the shared runtime, for {tenant} (LAYER_GREETING={greeting})\n").as_bytes());
+        if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+            panic!("a layer with no listener on fd 3 (listen=NAME): errno {}", libc::errno());
+        }
+    }
+    let mut st = http::State { served: 0, conns: 0, started: libc::now_ms(), quit: false, tenant };
     let mut conns: Vec<Conn> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut buf = alloc::vec![0u8; 16 * 1024];
-    // Accept until there is nothing waiting, never blocking there.
-    if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
-        panic!("no listener on fd 3 (listen=NAME): errno {}", libc::errno());
-    }
     libc::print(b"dispatch: serving HTTP/1.1 on the connections of fd 3 (wasi-libc, WASI preview 1 only)\n");
     // A template (`template=NAME`) freezes here, set up and listening; each
     // clone resumes here (SUCCESS) and serves the connections the core
