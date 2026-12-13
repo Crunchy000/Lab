@@ -65,11 +65,14 @@ pub struct Listener {
     /// connections its current run may be given (`connect`), 0 between
     /// runs. `None` for any other listener.
     pub left: Option<u32>,
+    /// A registry runner's copy (`registry.rs`): named for the layer its
+    /// run is bound to (`Table::route`), not for one template.
+    pub runner: bool,
 }
 
 impl Listener {
     pub fn new(name: String, owner: u8) -> Listener {
-        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new(), left: None }
+        Listener { name, owner, relays: Vec::new(), pending: VecDeque::new(), left: None, runner: false }
     }
 }
 
@@ -93,6 +96,12 @@ impl Table {
         }
         // A new run: claimed last, once nothing else can fail.
         let k = crate::clone_take(tpl as usize, prefer).and_then(|k| u8::try_from(k).ok())?;
+        // A runner's one copy takes the name of the layer it now runs.
+        if !(0..n).any(|j| self.listeners.get(j).is_some_and(|l| l.owner == k && l.name == name)) {
+            if let Some(l) = self.listeners.iter_mut().find(|l| l.owner == k && l.runner && l.pending.is_empty()) {
+                l.name = String::from(name);
+            }
+        }
         match (0..n).find(|&j| self.listeners.get(j).is_some_and(|l| l.owner == k && l.name == name)) {
             Some(j) => {
                 let l = self.listeners.get_mut(j)?;
@@ -109,13 +118,43 @@ impl Table {
 struct Table {
     links: Slots<Link>,
     listeners: Vec<Listener>,
+    /// The gateways that may connect to the registry's tenants
+    /// (`link=@RUNTIME`): each listener a tenant's first connection makes
+    /// (`connect`) lets them, and only them, connect.
+    registry_relays: Vec<u8>,
 }
 
 static LINKS: Locked<Table> = Locked::new();
 
 /// The listeners, from the command lines, at boot (before any task runs).
-pub fn setup(listeners: Vec<Listener>) {
-    LINKS.set(Table { links: Slots::new(MAX_LINKS), listeners });
+pub fn setup(listeners: Vec<Listener>, registry_relays: Vec<u8>) {
+    LINKS.set(Table { links: Slots::new(MAX_LINKS), listeners, registry_relays });
+}
+
+/// Layer `s`'s listener goes (its layer is dropped, `force`: or its build
+/// failed): no connection reaches it any more, and runner copies named for
+/// it are unnamed. Its index stays (a tombstone, reused by `connect`), as
+/// descriptors name listeners by index. False, and nothing changed, unless
+/// `force` or no run of the layer is under way
+/// (`registry::REFS`, read here under the lock `clone_take` counts under)
+/// and no connection waits.
+pub fn retire(s: u8, force: bool) -> bool {
+    let Some(mut t) = LINKS.lock() else { return false };
+    let busy = crate::registry::REFS.get(s as usize).is_some_and(|r| r.load(core::sync::atomic::Ordering::Acquire) != 0);
+    let Some(li) = t.listeners.iter().position(|l| l.owner == s && l.left.is_none() && !l.name.is_empty()) else { return true };
+    let name = t.listeners.get(li).map(|l| l.name.clone()).unwrap_or_default();
+    let waiting = t.listeners.iter().any(|l| l.name == name && !l.pending.is_empty());
+    if !force && (busy || waiting) {
+        return false;
+    }
+    for l in t.listeners.iter_mut().filter(|l| l.name == name && (l.runner || (l.owner == s && l.left.is_none()))) {
+        l.name = String::new();
+        if !l.runner {
+            l.relays.clear();
+            l.owner = u8::MAX;
+        }
+    }
+    true
 }
 
 /// The listeners task `k` accepts on, in order: its preopened descriptors.
@@ -153,7 +192,39 @@ pub enum Connect {
 /// the gateway answers 503.
 pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
-    let Some(li) = t.listeners.iter().position(|l| l.name.as_bytes() == name && l.relays.contains(&caller)) else { return Connect::NotAllowed };
+    // A clone slot's copy is never connected to by name (`route` picks it).
+    let found = t.listeners.iter().position(|l| !name.is_empty() && l.name.as_bytes() == name && l.relays.contains(&caller) && l.left.is_none());
+    let found = match found {
+        Some(li) => Some(li),
+        // A registry tenant with no layer loaded: its first connection
+        // loads it (`crate::registry_load`, which asks a builder) under a
+        // listener of its own, and is told to come back (`Full`: the
+        // gateway retries) until the layer has frozen.
+        None if t.registry_relays.contains(&caller) => {
+            let Some(text) = core::str::from_utf8(name).ok().filter(|n| !n.is_empty()) else { return Connect::NotAllowed };
+            // A tenant it cannot load now (no id free, or a build that
+            // failed lately): come back later; a name it has not: refused.
+            let Some(s) = crate::registry_load(text).and_then(|s| u8::try_from(s).ok()) else {
+                return if crate::registry::known(text) { Connect::Full } else { Connect::NotAllowed };
+            };
+            let mut l = Listener::new(String::from(text), s);
+            l.relays = t.registry_relays.clone();
+            match t.listeners.iter().position(|l| l.name.is_empty() && !l.runner && l.left.is_none() && l.pending.is_empty()) {
+                Some(j) => {
+                    if let Some(slot) = t.listeners.get_mut(j) {
+                        *slot = l;
+                    }
+                    Some(j)
+                }
+                None => {
+                    t.listeners.push(l);
+                    Some(t.listeners.len().saturating_sub(1))
+                }
+            }
+        }
+        None => None,
+    };
+    let Some(li) = found else { return Connect::NotAllowed };
     let Some(owner) = t.listeners.get(li).map(|l| l.owner) else { return Connect::NotAllowed };
     let template = crate::is_template(owner as usize);
     if !template && t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING) {

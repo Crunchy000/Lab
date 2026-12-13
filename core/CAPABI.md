@@ -181,6 +181,24 @@ listener on fd 3), resumes as the layer, reads its tenant's name from
 `args_get`, and its requests are each answered by a fresh clone of the
 layer, as that tenant.
 
+**Or loaded on demand, from a registry.** With many tenants, a process
+slot each does not scale. A shared runtime may name a tenants file
+(`template=rt shared=1 tenants=/etc/tenants idle_ms=MS`), one tenant a
+line: `NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... ARG...`.
+None has a process. The gateway links to all of them at once
+(`link=@rt`, and `*` among the relay's tenants). A tenant's first
+connection gives it a layer id and a listener and asks a builder slot
+(`builder=rt`) to build its layer, as above, with ARG... and its `env=`
+files; the connect says EAGAIN until the layer has frozen. The layer's
+pages, registers and record are then the id's, apart from any slot, and
+each request runs in a runner slot (`runner=rt`), any that is parked,
+bound to the layer for that run. A layer no run has used for `idle_ms`
+(30 s by default) is dropped and its frames go back to the runtime's pool;
+with all 48 ids taken, the one unused longest is dropped for a new one.
+A tenant whose layer fails as it sets up is refused (the gateway's 503)
+for 10 s rather than built again for each request. `registry.sh` checks
+this with 54 tenants on six slots.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
