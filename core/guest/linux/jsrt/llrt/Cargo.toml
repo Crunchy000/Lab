@@ -1,0 +1,19 @@
+[package]
+name = "llrt_lite"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+# LLRT's native modules (https://github.com/awslabs/llrt, Apache-2.0),
+# vendored without Rust's std for jsrt (VENDORED.md).
+
+[dependencies]
+rquickjs = { version = "=0.15.0", default-features = false, features = ["macro"] }
+memchr = { version = "2", default-features = false, features = ["alloc"] }
+simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon"] }
+base64-simd = { version = "0.8", default-features = false, features = ["alloc"] }
+hex-simd = { version = "0.8", default-features = false, features = ["alloc"] }
+phf = { version = "0.14", default-features = false, features = ["macros"] }
+itoa = { version = "1", default-features = false }
+ryu-js = { version = "1", default-features = false }

@@ -26,3 +26,4 @@ panic = "abort"
 # sets the compiler), and the bindings are generated for this target.
 rquickjs = { version = "=0.15.0", default-features = false, features = ["bindgen"] }
 httparse = { version = "1", default-features = false }
+llrt_lite = { path = "llrt" }

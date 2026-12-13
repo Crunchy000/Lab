@@ -559,6 +559,39 @@
   if (typeof G.structuredClone !== "function")
     define(G, { structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))) });
 
+  // ---- Buffer (LLRT's, native) and the parts of Node's it leaves out
+  if (typeof G.Buffer === "function") {
+    const Buf = G.Buffer;
+    const P = Buf.prototype;
+    const cmp = (a, b) => {
+      if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) throw new TypeError("the arguments must be Buffers or Uint8Arrays");
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    };
+    const needle = (v, enc) => (typeof v === "string" ? Buf.from(v, enc) : typeof v === "number" ? Uint8Array.of(v & 255) : v);
+    const find = (h, v, from, enc) => {
+      const n = needle(v, enc);
+      let i = from === undefined ? 0 : Math.trunc(from) < 0 ? Math.max(0, h.length + Math.trunc(from)) : Math.trunc(from);
+      if (n.length === 0) return Math.min(i, h.length);
+      outer: for (; i + n.length <= h.length; i++) {
+        for (let j = 0; j < n.length; j++) if (h[i + j] !== n[j]) continue outer;
+        return i;
+      }
+      return -1;
+    };
+    const extra = {
+      equals(o) { return cmp(this, o) === 0; },
+      compare(o) { return cmp(this, o); },
+      indexOf(v, from, enc) { return find(this, v, typeof from === "string" ? undefined : from, typeof from === "string" ? from : enc); },
+      includes(v, from, enc) { return this.indexOf(v, from, enc) !== -1; },
+      slice(start, end) { return this.subarray(start, end); },
+      toJSON() { return { type: "Buffer", data: Array.from(this) }; },
+    };
+    for (const k of Object.keys(extra)) if (!Object.prototype.hasOwnProperty.call(P, k)) define(P, { [k]: extra[k] });
+    if (typeof Buf.compare !== "function") define(Buf, { compare: cmp });
+  }
+
   // ---- the handler
   let app = null;
   const env = Object.freeze(Object.assign(Object.create(null), N.env));
