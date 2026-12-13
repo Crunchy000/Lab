@@ -41,6 +41,15 @@ mkdir -p "$root/srv/hello" "$root/srv/alpha" "$root/srv/beta"
 cp -r linux/rootfs/. "$py/rootfs/." "$root/"
 cp linux/python/cap/test/hello.py "$root/srv/hello/app.py"
 cp linux/python/cap/test/alpha.py "$root/srv/alpha/app.py"
+# PYHTTP_HEAVY=1: alpha imports much of the standard library and builds a
+# large table at its top level (a layer of about 29 MiB), to time the
+# store against a build that is not trivial.
+if [[ -n ${PYHTTP_HEAVY:-} ]]; then
+  cat >> "$root/srv/alpha/app.py" <<'APP'
+import json, email.parser, http.client, decimal, fractions, statistics, urllib.parse, xml.etree.ElementTree, html.parser, difflib, textwrap, dataclasses, typing, enum, datetime, calendar, zlib, base64, hashlib, csv, string, re, collections, functools, itertools, pathlib, uuid, logging, argparse, pprint, inspect, ast, tokenize, unittest
+TABLE = {i: str(i) * 8 for i in range(100000)}
+APP
+fi
 cp linux/python/cap/test/beta.py "$root/srv/beta/app.py"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$root/etc/python.env"
 echo "GREETING=alpha-from-its-own-env" > "$root/etc/alpha.env"
@@ -157,7 +166,24 @@ print("ok    pyhttp: a 256 KiB echo, a hash, (body, status, headers), None as 20
 
 s, b, r = req(c, "hello.example", "/crash")
 assert s == 500 and b == b"internal server error\n", (s, b)
-assert "RuntimeError: asked to fail" in serial(), "no traceback in the log"
+# The core's console drains a little at a time: under KVM the 500 can
+# arrive before the traceback reaches the log.
+def logged(text, secs=5):
+    end = time.time() + secs
+    while text not in serial():
+        if time.time() > end:
+            return False
+        time.sleep(0.1)
+    return True
+
+assert logged("RuntimeError: asked to fail"), "no traceback in the log"
+
+def settled(pattern, n=1, secs=5):
+    """The log once `pattern` is in it `n` times (or after `secs`)."""
+    end = time.time() + secs
+    while len(re.findall(pattern, serial())) < n and time.time() < end:
+        time.sleep(0.1)
+    return serial()
 s, b, r = req(c, "hello.example", "/")
 assert s == 200, s
 s, b, r = req(c, "hello.example", "/split")
@@ -179,7 +205,7 @@ first_ms = (time.time() - t0) * 1000
 assert s == 200, (s, b)
 j = json.loads(b)
 assert j == {"tenant": "alpha", "async": True, "greeting": "alpha-from-its-own-env", "path": "/first"}, j
-out = serial()
+out = settled(r"registry: alpha \(tenant 20\) loaded")
 m = re.search(r"registry: alpha \(tenant 20\) loaded: its layer built by app\[\d+\] in (\d+) ms, (\d+) pages", out)
 assert m, "no load line for alpha"
 print(f"ok    pyhttp: registry: alpha's first request built its layer ({m.group(1)} ms, {m.group(2)} pages of its own) and was answered in {first_ms:.0f} ms (QEMU); its handler is async and has its own env= file")
@@ -198,7 +224,7 @@ assert got == [1, 2, 3, 1, 2, 3, 1], got
 print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms each in QEMU); beta (reuse=3) three to a run, then a fresh one")
 
 # The layer store: alpha's layer was saved after its build.
-out = serial()
+out = settled(r"registry: alpha's layer saved")
 m = re.search(r"registry: alpha's layer saved to the store: (\d+) pages of its own and a (\d+) KiB header in (\d+) us", out)
 assert m, "alpha's layer was not saved"
 saved_pages, save_us = int(m.group(1)), int(m.group(3))
@@ -222,17 +248,17 @@ def alpha_again(path):
 
 dropped(1)
 back_ms = alpha_again("/back")
-out = serial()
-m = re.search(r"registry: alpha loaded from the store: (\d+) pages of its own in (\d+) us", out)
+out = settled(r"registry: alpha \(tenant 20\) loaded: its layer read from the store")
+m = re.search(r"registry: alpha loaded from the store: (\d+) pages of its own in (\d+) us \((\d+) us reading the disk, (\d+) us checking digests\)", out)
 assert m, "alpha was not loaded from the store"
 assert int(m.group(1)) == saved_pages, (m.group(1), saved_pages)
-load_us = int(m.group(2))
+load_us, read_us, hash_us = int(m.group(2)), int(m.group(3)), int(m.group(4))
 assert "registry: alpha (tenant 20) loaded: its layer read from the store" in out, "no store load line"
 assert len(re.findall(r"registry: alpha's layer saved to the store", out)) == 1, "a loaded layer was saved again"
 # And it keeps answering, a fresh clone each.
 for _ in range(3):
     alpha_again("/after")
-print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms to read and check {saved_pages} pages) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
+print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms for {saved_pages} pages: {read_us / 1000:.0f} ms reading, {hash_us / 1000:.0f} ms checking digests) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
 
 # The disk is not trusted: zeroed behind the core's back, the next load is
 # refused and the layer built again.
@@ -240,7 +266,7 @@ dropped(2)
 with open(disk, "r+b") as f:
     f.write(bytes(96 << 20))
 rebuilt_ms = alpha_again("/rebuilt")
-out = serial()
+out = settled(r"registry: alpha \(tenant 20\) loaded: its layer built", 2)
 assert re.search(r"registry: alpha not loaded from the store \(what the disk gave back is not what was saved", out), "a changed layer was not refused"
 assert out.count("registry: alpha (tenant 20) loaded: its layer built") == 2, "alpha was not built again"
 print(f"ok    pyhttp: store: with the disk zeroed, the load was refused (its digest did not match) and alpha was built again ({rebuilt_ms:.0f} ms)")
