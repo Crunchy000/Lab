@@ -56,8 +56,37 @@ adds the following on top:
   stderr for `warn`, `error` and `trace`.
 * `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` and
   `queueMicrotask`.
-* `crypto.getRandomValues` (from the entropy device) and
-  `crypto.randomUUID`.
+* `crypto`: LLRT's, native, on RustCrypto, with random bytes from the
+  entropy device. It is a global, with `getRandomValues`, `randomUUID` and
+  `crypto.subtle` (Web Crypto: digests, HMAC, AES-GCM/CBC/CTR/KW, ECDSA,
+  ECDH, Ed25519, X25519, RSA, HKDF, PBKDF2, ML-DSA and ML-KEM). The `crypto`
+  and `node:crypto` modules add `createHash` and `createHmac` (MD5, SHA-1,
+  SHA-2), `randomBytes`, `randomInt`, `randomFill`, `randomFillSync`,
+  `Crc32` and `Crc32c`. The `subtle` methods compute at once and return
+  settled promises: nothing in them waits.
+* `zlib` and `node:zlib`: LLRT's module over codecs without std (see
+  [llrt/VENDORED.md](llrt/VENDORED.md)). It has `deflate`, `deflateRaw`,
+  `gzip`, `inflate`, `inflateRaw`, `gunzip`, `brotliCompress`,
+  `brotliDecompress`, `zstdCompress` and `zstdDecompress`, each with a
+  `*Sync` form, and the `level` and `maxOutputLength` options. There are
+  no streams (`createGzip` and the like) yet. zstd compresses at about
+  zstd's level 1 whatever level is asked for, and a zstd frame may ask
+  for a window of at most 8 MiB.
+* `events` and `node:events`: LLRT's `EventEmitter` (native), with the
+  globals `EventTarget`, `Event` and `CustomEvent`.
+* `string_decoder` and `node:string_decoder`: LLRT's `StringDecoder`.
+* In JS ([src/node](src/node)): `path` (POSIX), `util` (`format`,
+  `inspect`, `promisify`, `callbackify`, `inherits`, `deprecate`,
+  `isDeepStrictEqual`, `types`), `os` and `process`, with a global
+  `process` (`env`, `nextTick`, `hrtime`, `cwd` of `/`, and an `exit` that
+  throws).
+* Stubs, so a library that imports them still loads: `fs`,
+  `fs/promises`, `child_process`, `net`, `http`, `https`, `http2`, `dns`,
+  `tls`, `dgram`, `worker_threads`, `cluster` and `vm`. Their functions
+  throw an Error with code `ERR_JSRT_UNSUPPORTED`; `fs.existsSync` says
+  `false`, and `net.isIP` works.
+
+Each Node module has its `node:` name as well.
 * `TextEncoder` and `TextDecoder` (UTF-8, natively, with `fatal`),
   `atob` and `btoa`.
 * `URL` and `URLSearchParams`: LLRT's, native, on the WHATWG `url` crate.
@@ -87,6 +116,9 @@ adds the following on top:
 * `JSRT_REQUEST_MS`: how long a request may take from accept to response.
   Default 30000.
 * `JSRT_HEAP_MB`: the size of the JavaScript heap. Default 24.
+* The binary is about 6.4 MB, most of it RustCrypto and the brotli
+  encoder, so it takes more than one 4 MiB image slot: give it `slot=0+8`
+  (as `guest/jsrt.sh` does).
 
 The last three are read from the environment.
 
@@ -98,22 +130,35 @@ serves). It needs clang, lld, llvm-ar, libclang (for the bindings) and the
 `aarch64-unknown-none` Rust target. The module is embedded until the
 capability ABI has preopened directories.
 
+## Performance
+
+The five workloads of `guest/interp-bench.sh` (linux/interp-bench/bench.js),
+under QEMU's emulation (TCG, cortex-a57, one core), so the ratios matter
+and the milliseconds don't. jsrt runs quickjs-ng through rquickjs under
+`abi=cap`. "QuickJS" is Bellard's engine as `jsrun`, a static musl
+program under the Linux ABI (linux/quickjs).
+
+| ms | fib | float | sort | dict | json | total |
+|---|---|---|---|---|---|---|
+| QuickJS (Linux ABI) | 23 | 58 | 224 | 170 | 135 | 610 |
+| jsrt (quickjs-ng) | 26 | 67 | 246 | 223 | 184 | 740 |
+
+* jsrt is about 1.2x the time overall. Most of the gap is in `dict` and
+  `json`, where allocation is a large part of the work. jsrt uses
+  wasi-libc's dlmalloc and QuickJS uses musl's malloc, and quickjs-ng has
+  its own engine differences.
+* Building quickjs-ng with `-ffreestanding` made it 1.4x. That flag is
+  now gone (build.sh).
+* Start-up, from boot to exit for an empty module: about 75 ms more than
+  QuickJS's under TCG. That time goes on the native modules, the prelude
+  and compiling the Node modules in JS. A tenant frozen after start-up
+  and cloned per request pays it once.
+* The serve test's keep-alive run gets about 450–480 requests per second
+  through the gateway under TCG.
+
 ## Next
 
-* **LLRT's native modules.** The plan is to vendor
-  [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
-  few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. `buffer`, the encodings and `url` are in (see
-  [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
-  1. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
-     time.
-  2. `zlib`.
-  3. `events`, `path`, `string_decoder` and `util`.
-
-  The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
-  `child_process`) aren't taken. This loop and the gateway do that work.
-* **Pure JS for the rest.** `node:stream` uses `readable-stream`, as
-  LLRT's own does. `fs`, `net` and `child_process` are stubs that throw,
-  since a handler is given none of them.
+* **Streams.** `node:stream` from `readable-stream`, as LLRT's own does,
+  then `ReadableStream` bodies and zlib's `createGzip` and the like.
 * **Outgoing `fetch`**, through the gateway to hosts on the tenant's
   allow-list (CAPABI.md step 6).

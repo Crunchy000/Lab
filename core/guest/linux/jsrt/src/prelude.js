@@ -2,11 +2,12 @@
 // handler expects, over a few natives (N), and the hooks the loop calls.
 //
 //   console, setTimeout/setInterval/clear*, queueMicrotask, performance.now,
-//   crypto.getRandomValues/randomUUID, TextEncoder/TextDecoder, atob/btoa,
+//   TextEncoder/TextDecoder, atob/btoa,
 //   Headers, Request, Response.
 //
-// Bodies are bytes (no ReadableStream yet). Buffer, URL and
-// URLSearchParams are LLRT's, native (../llrt), defined before this runs.
+// Bodies are bytes (no ReadableStream yet). Buffer, URL,
+// URLSearchParams and crypto (with crypto.subtle) are LLRT's, native
+// (../llrt), defined before this runs.
 (function (N) {
   "use strict";
   const G = globalThis;
@@ -170,23 +171,22 @@
     return out;
   }
 
-  // ---- crypto
-  const crypto = {
-    getRandomValues(a) {
-      if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array || a instanceof DataView)
-        throw new TypeError("expected an integer typed array");
-      if (a.byteLength > 65536) throw new DOMException("at most 65536 bytes", "QuotaExceededError");
-      N.random(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-      return a;
-    },
-    randomUUID() {
-      const b = crypto.getRandomValues(new Uint8Array(16));
-      b[6] = (b[6] & 0x0f) | 0x40;
-      b[8] = (b[8] & 0x3f) | 0x80;
-      const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-    },
-  };
+  // ---- crypto: LLRT's (native, ../llrt/src/crypto), defined before this
+  // runs. Its SubtleCrypto methods are synchronous natives here (there is
+  // no I/O to wait for), so each is wrapped to return a promise, as Web
+  // Crypto's do, with a throw becoming a rejection.
+  const crypto = G.crypto;
+  {
+    const later = (f) => function (...a) {
+      try { return Promise.resolve(f.apply(this, a)); } catch (e) { return Promise.reject(e); }
+    };
+    const S = crypto.subtle;
+    for (const k of Object.getOwnPropertyNames(S))
+      if (typeof S[k] === "function") Object.defineProperty(S, k, { value: later(S[k]), writable: true, configurable: true });
+    const SP = Object.getPrototypeOf(S);
+    if (typeof SP.getPublicKey === "function")
+      Object.defineProperty(SP, "getPublicKey", { value: later(SP.getPublicKey), writable: true, configurable: true });
+  }
 
   // ---- Headers
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -361,12 +361,59 @@
       if (typeof fn !== "function") throw new TypeError("the callback must be a function");
       Promise.resolve().then(() => fn());
     },
-    TextEncoder, TextDecoder, crypto, Headers, Request, Response,
+    TextEncoder, TextDecoder, Headers, Request, Response,
   });
   if (typeof G.performance !== "object") define(G, { performance });
   if (typeof G.atob !== "function") define(G, { atob, btoa });
   if (typeof G.structuredClone !== "function")
     define(G, { structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))) });
+
+  // ---- process (Node's global), and what src/node/util.js takes from
+  // the console.
+  Object.defineProperty(G, Symbol.for("jsrt.internal"), { value: Object.freeze({ format, inspect }) });
+  if (typeof G.process !== "object") {
+    const t0 = N.now();
+    const hr = () => { const ns = BigInt(Math.round(N.now() * 1e6)); return [Number(ns / 1000000000n), Number(ns % 1000000000n)]; };
+    const hrtime = (prev) => {
+      const [s, ns] = hr();
+      if (!prev) return [s, ns];
+      let ds = s - prev[0], dn = ns - prev[1];
+      if (dn < 0) { ds--; dn += 1e9; }
+      return [ds, dn];
+    };
+    hrtime.bigint = () => BigInt(Math.round(N.now() * 1e6));
+    const process = {
+      env: Object.assign({}, N.env),
+      argv: ["jsrt", "app.js"],
+      execArgv: [],
+      platform: "linux",
+      arch: "arm64",
+      version: "v22.0.0",
+      versions: { node: "22.0.0", jsrt: "1", quickjs: "ng" },
+      release: { name: "jsrt" },
+      pid: 1,
+      ppid: 0,
+      title: "jsrt",
+      exitCode: undefined,
+      nextTick: (fn, ...a) => { if (typeof fn !== "function") throw new TypeError("the callback must be a function"); Promise.resolve().then(() => fn(...a)); },
+      hrtime,
+      cwd: () => "/",
+      chdir: () => { throw new Error("process.chdir is not available in jsrt"); },
+      uptime: () => (N.now() - t0) / 1000,
+      memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
+      emitWarning: (w) => console.warn(`Warning: ${w && w.message ? w.message : w}`),
+      exit: () => { throw new Error("process.exit is not available in jsrt: return a Response, or throw"); },
+      on() { return process; },
+      once() { return process; },
+      off() { return process; },
+      removeListener() { return process; },
+      emit() { return false; },
+      listenerCount() { return 0; },
+      stdout: { write: (s) => { N.print(1, String(s)); return true; }, isTTY: false },
+      stderr: { write: (s) => { N.print(2, String(s)); return true; }, isTTY: false },
+    };
+    define(G, { process });
+  }
 
   // ---- Buffer (LLRT's, native) and the parts of Node's it leaves out
   if (typeof G.Buffer === "function") {

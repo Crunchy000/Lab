@@ -13,8 +13,8 @@
 //!   promises, and the task exits when nothing is left (1 if the module
 //!   threw).
 //!
-//! The Web APIs (console, timers, Headers, Request, Response, URL,
-//! TextEncoder, crypto.getRandomValues, ...) are in prelude.js, over the
+//! The Web APIs (console, timers, Headers, Request, Response,
+//! TextEncoder, ...) are in prelude.js, over the
 //! few natives below. Limits: 120 connections at once, a request head of
 //! 16 KiB and a body of 1 MiB (http.rs), 10 s of running JavaScript for
 //! any one entry into it (the interrupt handler), and 30 s for a handler's
@@ -25,6 +25,7 @@
 extern crate alloc;
 
 mod http;
+mod node;
 mod libc;
 
 use alloc::boxed::Box;
@@ -98,6 +99,10 @@ unsafe impl<T> Sync for Global<T> {}
 static RUN_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Responses the handler gave (`respond`), for the loop to send.
 static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+/// Promises rejected with no handler yet (by address), and why. A handler
+/// attached in the same turn takes one off; what is left once the
+/// microtasks have run is reported.
+static REJECTED: Global<RefCell<Vec<(usize, String)>>> = Global(RefCell::new(Vec::new()));
 
 #[derive(PartialEq)]
 enum St {
@@ -130,6 +135,13 @@ fn describe(v: &Value) -> String {
         let stack = e.stack().unwrap_or_default();
         let name: String = e.get("name").unwrap_or_else(|_| String::from("Error"));
         return alloc::format!("{name}: {msg}\n{stack}");
+    }
+    if let Some(o) = v.as_object() {
+        // An error-like object, such as a DOMException.
+        if let Ok(msg) = o.get::<_, String>("message") {
+            let name: String = o.get("name").unwrap_or_else(|_| String::from("Error"));
+            return alloc::format!("{name}: {msg}");
+        }
     }
     match v.as_string() {
         Some(s) => s.to_string().unwrap_or_default(),
@@ -170,6 +182,9 @@ fn drain(ctx: &Ctx) {
             log(&alloc::format!("jsrt: a promise job threw: {}\n", describe(&ctx.catch())));
         }
     }
+    for (_, why) in core::mem::take(&mut *REJECTED.0.borrow_mut()) {
+        log(&alloc::format!("jsrt: unhandled rejection: {}\n", why));
+    }
 }
 
 /// The natives prelude.js builds on.
@@ -182,16 +197,6 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         })?,
     )?;
     n.set("now", Function::new(ctx.clone(), || libc::now_ns() as f64 / 1e6)?)?;
-    n.set(
-        "random",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, a: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-            let Some(raw) = a.as_raw() else { return Err(Exception::throw_type(&ctx, "detached buffer")) };
-            // The array's bytes, written in place (one thread: no other
-            // reference to them is live while this runs).
-            let b = unsafe { &mut *raw.as_ptr() };
-            if libc::random(b) { Ok(()) } else { Err(Exception::throw_internal(&ctx, "no entropy")) }
-        })?,
-    )?;
     n.set(
         "utf8Encode",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, s: String| TypedArray::<u8>::new(ctx, s.into_bytes()))?,
@@ -255,20 +260,27 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         let u = RUN_UNTIL.load(Ordering::Relaxed);
         u != 0 && libc::now_ms() > u
     })));
-    rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
-        if !handled {
-            log(&alloc::format!("jsrt: unhandled rejection: {}\n", describe(&reason)));
+    rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, p, reason, handled| {
+        let id = unsafe { qjs::JS_VALUE_GET_PTR(p.as_raw()) } as usize;
+        let mut r = REJECTED.0.borrow_mut();
+        if handled {
+            r.retain(|(k, _)| *k != id);
+        } else {
+            r.push((id, describe(&reason)));
         }
     })));
     let cx = Context::full(&rt).expect("a context");
     let serve = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
     cx.with(|ctx| {
-        // LLRT's Buffer (a global), then the prelude: a function of the
+        // LLRT's Buffer, URL and crypto (globals), then the prelude: a function of the
         // natives, giving the loop's hooks; then the modules a handler may
         // import by name.
         let hooks = enter(&ctx, "the prelude", || {
             llrt_lite::buffer::init(&ctx)?;
             llrt_lite::url::init(&ctx)?;
+            llrt_lite::exceptions::init(&ctx)?;
+            llrt_lite::crypto::init(&ctx)?;
+            llrt_lite::events::init(&ctx)?;
             let f: Function = ctx.eval(PRELUDE)?;
             let hooks = f.call::<_, Object>((natives(&ctx)?,))?;
             for name in ["buffer", "node:buffer"] {
@@ -277,6 +289,19 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
             for name in ["url", "node:url"] {
                 Module::declare_def::<llrt_lite::url::UrlModule, _>(ctx.clone(), name)?;
             }
+            for name in ["crypto", "node:crypto"] {
+                Module::declare_def::<llrt_lite::crypto::CryptoModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["zlib", "node:zlib"] {
+                Module::declare_def::<llrt_lite::zlib::ZlibModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["events", "node:events"] {
+                Module::declare_def::<llrt_lite::events::EventsModule, _>(ctx.clone(), name)?;
+            }
+            for name in ["string_decoder", "node:string_decoder"] {
+                Module::declare_def::<llrt_lite::string_decoder::StringDecoderModule, _>(ctx.clone(), name)?;
+            }
+            node::declare(&ctx)?;
             Ok(hooks)
         })
         .unwrap_or_else(|| unsafe { libc::exit(70) });
