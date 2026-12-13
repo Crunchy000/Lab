@@ -73,7 +73,9 @@ rough order. Tick an item when it lands.
   - [x] Layer store digests with the Armv8 SHA-256 instructions, checked against the verified code at boot (KVM on a Pi 5: 300 ms to 48 ms for a 29 MiB layer)
   - [x] NVMe requests up to 128 KiB (a verified PRP list, within the controller's MDTS), for the layer store and raw regions
   - [ ] The layer store, faster: the save not delaying the layer's first request and the core's lock not held across the disk I/O, and the store kept across reboots (a persisted runtime)
-  - [ ] Registry tenants' own CPU caps (`tenant_cpu=` per tenant: a runner is charged to its runtime's tenant today), and a branch-predictor context per tenant rather than per runner slot
+  - [x] CPU accounting and caps per tenant and per task (`guest/cpu.rs`, `guest/cpu.sh`, `guest/cpu-registry.sh`): a runner or builder charged to the registry tenant it serves; time in the core counted as well as time at EL0; `tenant_cpu=` and `task_cpu=` on command lines and registry lines, a turn cut when its cap runs out; a capped registry tenant held to the runners its cap is worth; `run_cpu_ms=` ends a run over its CPU; a cumulative usage report per tenant for billing, and the tenant's CPU in its control task's metrics
+  - [ ] An operator endpoint for the CPU usage report (it is on the console only), and the core's own work (restarts, polls) charged to whoever caused it
+  - [ ] A branch-predictor context per registry tenant rather than per runner slot
   - [x] Read-only preopened directories for capability tasks (`dir=HOST::GUEST:ro`, `path_open`, `fd_read`, `fd_seek`, `fd_readdir`, the stats), so a tenant's code is a file rather than an `env=` variable (`guest/wasilibc.sh`)
   - [ ] Writable directories for capability tasks, over a volume
   - [x] Python handlers, wasi:http-style: CPython 3.14's own WASI port built native against wasi-libc (`guest/linux/python/cap`: its only system calls WASI preview 1 calls and `task_freeze`), serving an app's `handle(request)` (sync or async; str, bytes, a dict, None or a `Response`) behind the gateway, as a template (a fresh clone per request) or as registry tenants on a shared CPython (`guest/pyhttp.sh`)

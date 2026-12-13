@@ -5,8 +5,13 @@
 //! tenants, one a line:
 //!
 //! ```text
-//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
 //! ```
+//!
+//! `tenant_cpu=` caps the CPU all of the tenant's requests use together,
+//! `task_cpu=` each request's run on its own, both in percent of one core;
+//! `run_cpu_ms=` ends a run that has used that much CPU (`cpu.rs`). A runner
+//! or builder's CPU is charged to the tenant whose layer it runs.
 //!
 //! None of them has a process of its own. The first connection the gateway
 //! opens to NAME (`links::connect`, from a gateway with `link=@RUNTIME`)
@@ -51,6 +56,13 @@ pub struct Entry {
     pub env: Vec<String>,
     /// `dir=HOST::GUEST:ro`: directories its layer reads (`crate::parse_dir`).
     pub dirs: Vec<(String, String)>,
+    /// `tenant_cpu=`: percent of one core for all its runs together (the
+    /// smallest of the lines with its tenant number).
+    pub tenant_cpu: Option<u64>,
+    /// `task_cpu=`: percent of one core for each run.
+    pub task_cpu: Option<u64>,
+    /// `run_cpu_ms=`: the most CPU one run may use.
+    pub run_cpu_ms: Option<u64>,
     /// Its layer's arguments.
     pub args: Vec<String>,
 }
@@ -98,7 +110,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), dirs: Vec::new(), args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
@@ -110,12 +122,18 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 e.pool_mib = num(v)?.min(1 << 20);
             } else if let Some(v) = w.strip_prefix("layer=") {
                 e.layer_mib = num(v)?.min(1 << 20);
+            } else if let Some(v) = w.strip_prefix("tenant_cpu=") {
+                e.tenant_cpu = Some(num(v)?.min(100 * 64));
+            } else if let Some(v) = w.strip_prefix("task_cpu=") {
+                e.task_cpu = Some(num(v)?.min(100 * 64));
+            } else if let Some(v) = w.strip_prefix("run_cpu_ms=") {
+                e.run_cpu_ms = Some(num(v)?.min(1 << 32));
             } else if let Some(v) = w.strip_prefix("env=") {
                 e.env.push(String::from(v));
             } else if let Some(v) = w.strip_prefix("dir=") {
                 e.dirs.push(crate::parse_dir(v).ok_or_else(|| alloc::format!("line {at}: dir={v}: give HOST::GUEST:ro, both absolute"))?);
             } else if w.contains('=') && e.args.is_empty() {
-                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, env= and dir=, then its arguments"));
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, env= and dir=, then its arguments"));
             } else {
                 e.args.push(String::from(w));
             }
