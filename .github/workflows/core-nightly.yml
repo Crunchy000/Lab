@@ -278,6 +278,9 @@ jobs:
           if [ "$(wc -l < /tmp/corpus.txt)" -ge "$(cat fuzz/state/guest-corpus.txt 2>/dev/null | wc -l)" ]; then
             cp /tmp/corpus.txt fuzz/state/guest-corpus.txt
           fi
+      - name: Capability ABI fuzzing (5 min), a fresh seed
+        if: ${{ !cancelled() }}
+        run: FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
       - name: System-call fuzzing, four cores (5 min)
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 FUZZ_SECS=300 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" guest/fuzz.sh

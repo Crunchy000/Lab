@@ -100,6 +100,8 @@ pub mod rng;
 pub mod slots;
 #[path = "../src/linktab.rs"]
 pub mod linktab;
+#[path = "../src/captab.rs"]
+pub mod captab;
 #[path = "../src/nospec.rs"]
 pub mod nospec;
 #[path = "../src/sys.rs"]
@@ -4599,6 +4601,9 @@ impl Core {
         };
         let tp = self.frozen_proc.get(t)?.as_ref()?;
         let listeners = links::listeners_of(s as u8);
+        // The directories a builder grants the layer before its table is
+        // restored (`grant_dirs`): what its paths are checked against.
+        let dirs: &[(String, String)] = registry::entry_of(s).map_or(&[], |e| e.dirs.as_slice());
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
         let t0 = arch::now_us();
         let mut head: Vec<u8> = Vec::new();
@@ -4641,7 +4646,7 @@ impl Core {
                         let h = store::parse(&head, n, mmu::P_RX).filter(|h| h.own.len() as u64 == pages);
                         let fits = h.as_ref().and_then(|h| {
                             let c = Ctx::from_saved(&h.ctx, like)?;
-                            (tp.mm_fits(h.brk, &h.reserved) && linux::Proc::fds_fit(&h.fds, &listeners)).then_some(c)
+                            (tp.mm_fits(h.brk, &h.reserved) && tp.fds_fit(&h.fds, &listeners, dirs)).then_some(c)
                         });
                         match (h, fits) {
                             (Some(h), Some(c)) => loaded = Some((h, c)),
