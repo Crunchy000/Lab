@@ -227,8 +227,8 @@ print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms
 
 # What a request costs, by kind, one at a time; then two at once.
 import threading
-def timed(host, path, n=20):
-    c = conn()
+def timed(host, path, n=20, c=None):
+    c = c or conn()
     t0 = time.time()
     for _ in range(n):
         s, b, r = req(c, host, path)
@@ -239,12 +239,20 @@ alpha_ms = timed("alpha.example", "/nosleep")
 beta_ms = timed("beta.example", "/", 21)
 def at_once(host, path, clients, n=20):
     errs = []
-    def run():
+    def run(c):
         try:
-            timed(host, path, n)
+            timed(host, path, n, c)
         except BaseException as e:
             errs.append(e)
-    ts = [threading.Thread(target=run) for _ in range(clients)]
+    # Connected one at a time first: QEMU's port forward listens with a
+    # backlog of 1, and a burst of connects loses a SYN to the host's
+    # listen queue (resent after Linux's 1 s timeout), which is the test's
+    # network, not the gateway's.
+    cs = [conn() for _ in range(clients)]
+    for c in cs:
+        s, _, _ = req(c, host, path)
+        assert s == 200, (host, path, s)
+    ts = [threading.Thread(target=run, args=(c,)) for c in cs]
     t0 = time.time()
     for t in ts:
         t.start()
