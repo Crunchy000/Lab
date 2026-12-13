@@ -96,6 +96,8 @@ pub mod policy;
 pub mod rng;
 #[path = "../src/slots.rs"]
 pub mod slots;
+#[path = "../src/linktab.rs"]
+pub mod linktab;
 #[path = "../src/nospec.rs"]
 pub mod nospec;
 #[path = "../src/sys.rs"]
