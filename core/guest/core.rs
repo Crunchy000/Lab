@@ -1429,9 +1429,14 @@ fn plan_memory(images: &[Image]) -> Vec<(usize, u64, u64)> {
             plan.push(n);
         }
     }
-    for k in (0..nproc).filter(|&k| is_template(k)) {
-        who.push((k, true));
-        plan.push(POOL_UNITS.get(k).map_or(1, |a| a.load(Ordering::Relaxed)));
+    // One pool per clone slot, of its template's `pool=`: the slot's own
+    // core takes frames from it with no lock, and no frame ever passes
+    // from one slot to another.
+    for k in 0..nproc {
+        if let Some(t) = template_of(k) {
+            who.push((k, true));
+            plan.push(POOL_UNITS.get(t).map_or(1, |a| a.load(Ordering::Relaxed)).max(1));
+        }
     }
     let unit = mmu::APP_SIZE >> 20;
     for k in 0..nproc {
@@ -2240,6 +2245,10 @@ struct Core {
     /// Each template's registers where it froze (`Core::freeze`): where
     /// each of its clones' runs starts.
     frozen: Vec<Option<Ctx>>,
+    /// Each template's record where it froze, taken off its core
+    /// (`Core::frozen_now`): what each clone's record is made from, on any
+    /// core (`linux::Proc::for_clone`).
+    frozen_proc: Vec<Option<linux::Proc>>,
 }
 
 /// The lock over the shared state (the device, the network stack, the
@@ -3063,7 +3072,7 @@ impl Core {
     /// look at one waiting for its heap reserve (after `NAP_US`).
     fn due_procs(&self, now: u64) -> u64 {
         let mut due = u64::MAX;
-        for p in (0..self.procs.len()).filter(|&k| is_mine(k)).filter_map(|k| self.procs.get(k)) {
+        for p in (0..self.procs.len()).filter(|&k| is_mine(k) && !clone_idle(k)).filter_map(|k| self.procs.get(k)) {
             match p.life.phase() {
                 life::Phase::Backoff(t) => due = due.min(t),
                 life::Phase::Reloading(Some(_)) => due = due.min(now),
@@ -3371,7 +3380,7 @@ impl Core {
         let mut mask = 0u64;
         for k in 0..self.procs.len() {
             let Some(p) = self.procs.get(k) else { continue };
-            if p.life.waits() || p.load_pending.is_some() {
+            if (p.life.waits() && !clone_idle(k)) || p.load_pending.is_some() {
                 mask |= 1u64 << (proc_home(k) % arch::MAX_CORES);
             }
             let (at, reload) = match p.life.phase() {
@@ -3494,12 +3503,16 @@ impl Core {
 // starts where the template froze, with the template's registers, memory
 // and memory map, and a record of its own (`linux::Proc::for_clone`: fresh
 // descriptors, generator and capabilities). It owns only the pages it
-// writes, frames of the template's pool (`src/frames.rs`, units no process
-// was given). When the run ends (exit, fault, watchdog), its frames go
+// writes, frames of its own pool (`src/frames.rs`, units no process was
+// given; `pool=` on the template sets each slot's). When the run ends (exit, fault, watchdog), its frames go
 // back and the slot starts the next run from the frozen state again.
 //
-// A clone lives on its template's core (`homes`), so the pool, the
-// template's page map and every clone's are that core's alone: no lock.
+// A clone slot lives on the core its `core=` names, or its template's
+// (`homes`). Its pool and page map are that core's alone: no lock. What it
+// shares with its template's other slots, on any core, does not change
+// once the template froze: the template's page map and units (read only),
+// and its registers and record (`Core::frozen`, `frozen_proc`, under the
+// lock).
 // Arm only (the x86 tables have no copy-on-write descriptors yet).
 
 const NO_TEMPLATE: u8 = u8::MAX;
@@ -3511,10 +3524,18 @@ static POOL_UNITS: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(0) }; MAX_PR
 static FROZEN: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
 /// The runs a clone slot has left (`runs=N`; `u64::MAX`: no limit).
 static RUNS_LEFT: [AtomicU64; MAX_PROCS] = [const { AtomicU64::new(u64::MAX) }; MAX_PROCS];
+/// Where an on-demand clone slot is (`clone_take`): parked, asked for a
+/// run, or running one. A slot of a capability template is on demand:
+/// it starts a run only when a connection comes for it. Any other slot
+/// starts its next run as soon as the last ends.
+const SLOT_PARKED: u8 = 0;
+const SLOT_WANTED: u8 = 1;
+const SLOT_RUNNING: u8 = 2;
+static SLOT_STATE: [AtomicU8; MAX_PROCS] = [const { AtomicU8::new(SLOT_PARKED) }; MAX_PROCS];
 /// A clone's write the pool could not back (`cow_prep`): its run ends
 /// when the call that made it returns.
 static POOL_OUT: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
-/// Each template's pool (verified, `frames.rs`), on the template's core.
+/// Each clone slot's pool (verified, `frames.rs`), on the slot's core.
 static POOLS: percore::PerProc<frames::Pool, MAX_PROCS> = percore::PerProc::new();
 /// One page per core for `cow_fill`'s copy (the core has no map of RAM:
 /// it reaches a frame only through a window).
@@ -3548,12 +3569,60 @@ fn is_clone_slot(k: usize) -> bool {
     template_of(k).is_some()
 }
 
-fn is_template(k: usize) -> bool {
+pub fn is_template(k: usize) -> bool {
     POOL_UNITS.get(k).is_some_and(|a| a.load(Ordering::Relaxed) > 0)
 }
 
 fn is_frozen(k: usize) -> bool {
-    FROZEN.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
+    FROZEN.get(k).is_some_and(|a| a.load(Ordering::Acquire))
+}
+
+/// Clone slot `k` starts a run only when asked (`clone_take`): its
+/// template is a capability task, whose runs serve connections.
+fn on_demand(k: usize) -> bool {
+    template_of(k).is_some_and(cap_only)
+}
+
+/// Clone slot `k` has nothing for the scheduler to do: its template has
+/// not frozen (the freeze starts it, `frozen_now`), or it is on demand
+/// and nobody asked for a run. Its core then neither looks at it in its
+/// lifecycle work nor wakes for it.
+fn clone_idle(k: usize) -> bool {
+    let Some(t) = template_of(k) else { return false };
+    !is_frozen(t) || (on_demand(k) && SLOT_STATE.get(k).is_none_or(|s| s.load(Ordering::Acquire) != SLOT_WANTED))
+}
+
+/// A connection came for template `t`'s listener: start a run of one of
+/// its parked clone slots for it (one on core `prefer` if one is parked),
+/// and say which (the connection is then
+/// queued on that slot's copy of the listener, `links::copy_of`). `None`
+/// when every slot is busy or `t` has not frozen: the caller refuses the
+/// connection (the gateway's 503).
+///
+/// Takes no lock and may be called on any core (`links::connect` holds the
+/// link table's lock, a leaf): the slot is claimed with one
+/// compare-and-swap, and its own core starts the run in its lifecycle work
+/// (`Core::respawn`), woken for it here.
+pub fn clone_take(t: usize, prefer: usize) -> Option<usize> {
+    if !is_frozen(t) {
+        return None;
+    }
+    let n = FIXED.get().map_or(0, |f| f.home.len()).min(MAX_PROCS);
+    let claim = |k: usize| {
+        template_of(k) == Some(t)
+            && on_demand(k)
+            && SLOT_STATE.get(k).is_some_and(|s| s.compare_exchange(SLOT_PARKED, SLOT_WANTED, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+    };
+    // A slot on core `prefer` first (the caller's: the gateway on core N
+    // gets a clone on core N), then any.
+    let k = (0..n).find(|&k| proc_home(k) == prefer && claim(k)).or_else(|| (0..n).find(|&k| claim(k)))?;
+    let home = proc_home(k) % arch::MAX_CORES;
+    let bit = 1u64 << home;
+    CHORES.fetch_or(bit, Ordering::SeqCst);
+    if home != arch::core_id() {
+        send_wake(bit);
+    }
+    Some(k)
 }
 
 /// Read the templates and clone slots off the command lines (boot, before
@@ -3570,8 +3639,8 @@ fn clone_setup(nproc: usize) {
         if cfg!(not(target_arch = "aarch64")) {
             fatal(&format!("process {k}: template={name}: clones are Arm only"));
         }
-        if cmd_word(k, "clone_of=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || cap_only(k) {
-            fatal(&format!("process {k}: template={name}: a template is not a clone, and has no scratch region, TCP of its own, lambda port or capability ABI (yet)"));
+        if cmd_word(k, "clone_of=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() {
+            fatal(&format!("process {k}: template={name}: a template is not a clone, and has no scratch region, TCP of its own or lambda port (yet)"));
         }
         if (0..k).any(|j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) {
             fatal(&format!("process {k}: template={name}: two templates of that name"));
@@ -3599,8 +3668,13 @@ fn clone_setup(nproc: usize) {
         let Some(t) = (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) else {
             fatal(&format!("process {k}: clone_of={name}: no process is template={name}"))
         };
-        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || cap_only(k) {
-            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory, and no scratch region, TCP of its own, lambda port or capability ABI (yet)"));
+        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || !cmd_words(k, "listen=").is_empty() {
+            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory and listeners, and no scratch region, TCP of its own or lambda port"));
+        }
+        // It runs its template's code, so the template's ABI: a capability
+        // template's clones are capability tasks too (`abi=cap` on both).
+        if cap_only(k) != cap_only(t) {
+            fatal(&format!("process {k}: clone_of={name}: a clone has its template's ABI (abi=cap on both or neither)"));
         }
         // Its template's memory holds its template's tenant's data (its
         // environment may hold that tenant's secrets).
@@ -3624,7 +3698,7 @@ fn clone_setup(nproc: usize) {
     for k in (0..nproc.min(MAX_PROCS)).filter(|&k| is_template(k)) {
         let clones = (0..nproc).filter(|&j| template_of(j) == Some(k)).fold(0usize, |n, _| n.saturating_add(1));
         let pool = POOL_UNITS.get(k).map_or(0, |a| a.load(Ordering::Relaxed)).saturating_mul(unit);
-        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, their own pages from a {pool} MiB pool (verified)");
+        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, each slot's own pages from a {pool} MiB pool of its own (verified)");
     }
 }
 
@@ -3693,7 +3767,7 @@ fn clone_cow(k: usize, i: u64, fault: bool) -> bool {
     if pm.own_at(i) != mmu::NO_FRAME {
         return !fault;
     }
-    let Some(mut pool) = POOLS.mine(t, proc_home(t)) else { return false };
+    let Some(mut pool) = POOLS.mine(k, proc_home(k)) else { return false };
     let mut fill = clones::Fill::new(pm.n_pages());
     if !clones::cow(pm, &mut pool, k as u16, i, &mut fill) {
         return false;
@@ -3740,7 +3814,7 @@ fn clone_discard(k: usize) {
     let t0 = arch::now_us();
     let (Some(pm), Some(tpl)) = (pm_of(k), pm_of(t)) else { return };
     {
-        let Some(mut pool) = POOLS.mine(t, proc_home(t)) else { return };
+        let Some(mut pool) = POOLS.mine(k, proc_home(k)) else { return };
         clones::discard(pm, &mut pool, k as u16, tpl);
     }
     install(k, 0, pm.n_pages());
@@ -3788,8 +3862,14 @@ impl Core {
             println!("FAIL  core: {tag} froze with threads left; not frozen");
             return;
         }
+        // Its record leaves its core (`PROCS` is per core): the clones, on
+        // any core, are made from it under the lock.
+        let rec = proc_mut(k).map(|mut g| core::mem::replace(&mut *g, linux::Proc::stopped(k as u8)));
+        if let Some(f) = self.frozen_proc.get_mut(k) {
+            *f = rec;
+        }
         if let Some(a) = FROZEN.get(k) {
-            a.store(true, Ordering::Relaxed);
+            a.store(true, Ordering::Release);
         }
         let (mapped, rw) = pm_of(k).map_or((0, 0), |pm| {
             pm.perm.iter().fold((0u64, 0u64), |(m, w), &p| (m.saturating_add((p != mmu::P_NONE) as u64), w.saturating_add((p == mmu::P_RW) as u64)))
@@ -3834,6 +3914,10 @@ impl Core {
         if let Some(o) = POOL_OUT.get(k) {
             o.store(false, Ordering::Relaxed);
         }
+        // Parked until the next connection asks for it (`clone_take`).
+        if let Some(s) = SLOT_STATE.get(k) {
+            s.store(SLOT_PARKED, Ordering::Release);
+        }
         // Verified: only with no thread of it left.
         if !LOCAL.mine().is_some_and(|s| p.life.load(&s.threads, k as u8)) {
             println!("FAIL  core: {tag} (a clone) ended with threads left; not started again");
@@ -3865,7 +3949,7 @@ impl Core {
             self.power_off_if_done(k);
             return;
         }
-        if !is_frozen(t) || !rt::reserve_clear(k) {
+        if !is_frozen(t) || clone_idle(k) || !rt::reserve_clear(k) {
             return;
         }
         let Some(snap) = self.frozen.get(t).and_then(|f| f.as_ref()).map(|c| c.copy()) else { return };
@@ -3876,7 +3960,7 @@ impl Core {
             why = "no address space";
         } else if pm_of(k).is_none() {
             // Its first run: a map of its own, every page the template's.
-            let pm = match (pm_of(t), POOLS.mine(t, proc_home(t))) {
+            let pm = match (pm_of(t), POOLS.mine(k, proc_home(k))) {
                 (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, k as u16)),
                 _ => None,
             };
@@ -3892,7 +3976,7 @@ impl Core {
         let prev = rt::op_begin(k);
         let (_, ports, outs) = cmdline(k);
         let proc = if why.is_empty() {
-            proc_mut(t).map(|tp| tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k)))
+            self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8)))
         } else {
             None
         };
@@ -3928,6 +4012,9 @@ impl Core {
             return;
         }
         p.life.started();
+        if let Some(s) = SLOT_STATE.get(k) {
+            s.store(SLOT_RUNNING, Ordering::Release);
+        }
         clone_stat(CS_SPAWN_US, arch::now_us().saturating_sub(t0));
     }
 
@@ -4526,10 +4613,12 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
             *x = h.checked_rem(ncores).unwrap_or(0) as u8; // ncores <= MAX_CORES = 64
         }
     }
-    // A clone runs on its template's core: the pool and the template's page
-    // map are that core's.
+    // A clone slot runs on the core its `core=` names, or else on its
+    // template's. It needs nothing of the template's core: its pool is its
+    // own, and the template's page map and record are not changed again
+    // once it froze.
     for k in 0..n {
-        if let Some(h) = template_of(k).and_then(|t| home.get(t).copied()) {
+        if let Some(h) = template_of(k).filter(|_| asked(k).is_none()).and_then(|t| home.get(t).copied()) {
             if let Some(x) = home.get_mut(k) {
                 *x = h;
             }
@@ -4620,6 +4709,19 @@ fn links_setup(nproc: usize) {
     if let Some(l) = ls.iter().find(|l| l.relay.is_none()) {
         fatal(&format!("process {}: listen={}: no task links to it (link=)", l.owner, l.name));
     }
+    // Each clone slot of a template that listens has a copy of each of its
+    // listeners, owned by the slot: a run takes its connection from its
+    // own copy (`links::copy_of`), queued there by `clone_take`'s caller.
+    let mut copies: Vec<links::Listener> = Vec::new();
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(t) = cmd_word(k, "clone_of=").and_then(|name| (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str()))) else { continue };
+        for l in ls.iter().filter(|l| l.owner as usize == t) {
+            let mut c = links::Listener::new(l.name.clone(), k as u8);
+            c.relay = l.relay;
+            copies.push(c);
+        }
+    }
+    ls.extend(copies);
     links::setup(ls);
 }
 
@@ -4930,6 +5032,7 @@ extern "C" fn guest_main() -> ! {
         net_irq,
         net_home: 0,
         frozen: Vec::new(),
+        frozen_proc: Vec::new(),
     };
     NCORES.store(ncores, Ordering::Relaxed);
     let mut firsts: Vec<(usize, Ctx)> = Vec::new();
@@ -4939,6 +5042,7 @@ extern "C" fn guest_main() -> ! {
     let nimages = images.len();
     for (k, image) in (0..nimages).zip(images) {
         core.frozen.push(None);
+        core.frozen_proc.push(None);
         if let Some(t) = template_of(k) {
             // A clone slot: nothing to load; it waits for its template to
             // freeze (`Core::respawn`).

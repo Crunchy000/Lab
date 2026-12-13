@@ -86,6 +86,15 @@ pub fn listeners_of(k: u8) -> Vec<usize> {
     LINKS.lock().map_or(Vec::new(), |t| (0..t.listeners.len()).filter(|&i| t.listeners.get(i).is_some_and(|l| l.owner == k)).collect())
 }
 
+/// Clone slot `k`'s copy of listener `li` (the one of the same name it
+/// owns, made at boot for each clone slot of a template that listens):
+/// where a run of `k` takes the connection it was started for.
+pub fn copy_of(li: usize, k: u8) -> Option<usize> {
+    let t = LINKS.lock()?;
+    let name = &t.listeners.get(li)?.name;
+    (0..t.listeners.len()).find(|&j| t.listeners.get(j).is_some_and(|l| l.owner == k && l.name == *name))
+}
+
 pub enum Connect {
     Made(usize),
     /// No listener of that name lets this task connect.
