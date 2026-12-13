@@ -325,7 +325,16 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
                 log("jsrt: the module's default export has no fetch(request, env, ctx)\n");
                 unsafe { libc::exit(1) }
             }
-            serve_loop(&ctx, &hooks)
+            // Set up and listening: a template (template=NAME) freezes
+            // here, after a collection so its clones copy less. Each clone
+            // resumes here, reseeds Math.random, answers the connection it
+            // was started for and exits (serve_loop).
+            unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+            let clone = libc::task_freeze() == 0;
+            if clone {
+                enter(&ctx, "reseeding", || hooks.get::<_, Function>("reseed")?.call::<_, ()>(()));
+            }
+            serve_loop(&ctx, &hooks, clone)
         } else {
             if let Some(Err(_)) = p.result::<Value>() {
                 log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
@@ -375,16 +384,21 @@ fn due(c: &Conn) -> u64 {
     if c.st == St::Writing { c.deadline + REQUEST_MS.load(Ordering::Relaxed) } else { c.deadline }
 }
 
-fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>) -> ! {
+/// `clone`: a clone of a frozen template, which exits once it has
+/// answered what it accepted.
+fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
     if unsafe { libc::fcntl(LISTENER, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
         panic!("fd 3 would not take O_NONBLOCK: errno {}", libc::errno());
     }
-    log("jsrt: serving fetch() on the connections of fd 3 (quickjs-ng, WASI preview 1 only)\n");
+    if !clone {
+        log("jsrt: serving fetch() on the connections of fd 3 (quickjs-ng, WASI preview 1 only)\n");
+    }
     let mut conns: Vec<Conn> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut who: Vec<usize> = Vec::new();
     let mut buf = alloc::vec![0u8; 16 * 1024];
     let mut next_id: u32 = 1;
+    let mut accepted = false;
     loop {
         fds.clear();
         who.clear();
@@ -427,6 +441,7 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>) -> ! {
                     if fd < 0 {
                         break;
                     }
+                    accepted = true;
                     conns.push(Conn { id: next_id, fd, st: St::Reading, inb: Vec::new(), out: Vec::new(), sent: 0, deadline: now + REQUEST_MS.load(Ordering::Relaxed) });
                     next_id = next_id.wrapping_add(1).max(1);
                 }
@@ -536,5 +551,8 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>) -> ! {
             }
             !done
         });
+        if clone && accepted && conns.is_empty() {
+            unsafe { libc::exit(0) }
+        }
     }
 }

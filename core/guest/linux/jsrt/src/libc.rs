@@ -108,3 +108,18 @@ pub fn env() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> 
     }
     v
 }
+
+/// The capability ABI's `task_freeze` (capabi/src/nr.rs TASK_FREEZE, 72;
+/// wasilibc/native/cap.h). In a template (`template=NAME`) it doesn't
+/// return: the task is frozen there, and each clone resumes from it with
+/// 0. Any other task gets INVAL (28), or BUSY (10) with other threads
+/// running, and carries on.
+pub fn task_freeze() -> u64 {
+    let r: u64;
+    // SAFETY: a system call with no arguments that touches none of our
+    // memory: the core either stops the task here or returns in x0.
+    unsafe {
+        core::arch::asm!("svc #2", inout("x0") 0u64 => r, in("x8") 72u64, options(nostack));
+    }
+    r
+}

@@ -39,6 +39,17 @@ jsrt runs a tenant's JavaScript in a capability-only sandbox (`abi=cap`,
   * JavaScript that runs past its limit is interrupted and gets 500.
   * A request with no response by its deadline gets 504.
   * A request the runtime refuses gets 400, 413, 431 or 501.
+* **Serve, a fresh clone per request.** Run as a template
+  (`abi=cap listen=NAME template=NAME pool=MiB`, with clone slots
+  `clone_of=NAME`), the runtime runs the module and checks the handler,
+  collects garbage, then freezes (`task_freeze`, CAPABI.md). Each request
+  then runs in a clone that resumes from that point with the template's
+  memory, copy-on-write. The clone reseeds `Math.random` (the engine's
+  seed would otherwise be the same in every clone), answers its one
+  connection and exits. Nothing a request does can reach a later one,
+  and start-up is paid once. Outside a template the runtime serves on as
+  above. `guest/jsrt.sh` gets about 240 requests a second this way under
+  QEMU, against about 450 for one long-lived handler.
 * **Script.** This mode is used when there is no listener. The module runs,
   then its timers and promises (top-level await included), and the task
   exits once nothing is left. The exit code is 1 if the module threw.
@@ -151,8 +162,9 @@ program under the Linux ABI (linux/quickjs).
   now gone (build.sh).
 * Start-up, from boot to exit for an empty module: about 75 ms more than
   QuickJS's under TCG. That time goes on the native modules, the prelude
-  and compiling the Node modules in JS. A tenant frozen after start-up
-  and cloned per request pays it once.
+  and compiling the Node modules in JS. A template pays it once: the
+  test's freezes after about 165 ms, with 1,691 pages mapped (403
+  writable).
 * The serve test's keep-alive run gets about 450–480 requests per second
   through the gateway under TCG.
 

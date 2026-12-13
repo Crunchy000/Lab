@@ -486,5 +486,28 @@
       N.respond(id, res.status, res.statusText, [...res.headers], b);
     }).catch((e) => fail(id, e));
   }
-  return { init, serve, next, tick };
+  // ---- Math.random: xoshiro128** seeded from the entropy device, in
+  // place of the engine's own, whose seed is fixed when the context is
+  // made. A clone of a frozen template (main.rs) would share that seed
+  // with every other clone; reseed() gives each its own.
+  let r0 = 1, r1 = 0, r2 = 0, r3 = 0;
+  const rotl = (x, k) => (x << k) | (x >>> (32 - k));
+  const next32 = () => {
+    const out = Math.imul(rotl(Math.imul(r1, 5), 7), 9) >>> 0;
+    const t = r1 << 9;
+    r2 ^= r0; r3 ^= r1; r1 ^= r2; r0 ^= r3; r2 ^= t; r3 = rotl(r3, 11);
+    return out;
+  };
+  const reseed = () => {
+    const a = crypto.getRandomValues(new Uint32Array(4));
+    [r0, r1, r2, r3] = a;
+    if ((r0 | r1 | r2 | r3) === 0) r0 = 1;
+  };
+  reseed();
+  Object.defineProperty(Math, "random", {
+    value: function random() { return ((next32() >>> 5) * 67108864 + (next32() >>> 6)) / 9007199254740992; },
+    writable: true, configurable: true, enumerable: false,
+  });
+
+  return { init, serve, next, tick, reseed };
 })

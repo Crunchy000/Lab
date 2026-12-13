@@ -234,6 +234,8 @@ thread and its own poll loop for timers, microtasks and connections.
 * **With a listener**, its module's default export is a Workers-style
   handler, `fetch(request, env, ctx)`. Each connection from the gateway
   carries one request and gets one `Response` back.
+  As a template (`template=NAME`), it freezes once the module has run,
+  and each request gets a fresh clone.
 * **Without one**, the module runs to completion and the task exits.
 
 The Web APIs a handler expects (console, timers, `Headers`, `Request`,
