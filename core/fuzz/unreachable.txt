@@ -135,3 +135,15 @@ hw.rs:227 | return; | as above, for `fill` (`src.len() == len`)
 hw.rs:243 | return; | as above, for `write_at`
 hw.rs:260 | return Vec::new(); | as above, for `read_range`
 hw.rs:306 | None => return None, | every caller asks for an alignment of at most 4096, and the allocator's next address is inside the DMA window, so rounding up never passes 2^64
+
+# captab.rs: the `Err` arms after `Slots::from_vec` of a vector at most
+# `MAX_FDS` long, and `set_pos`'s arm for a slot it has just checked holds a
+# file, are dead; Verus proves each (`assert(false)`).
+captab.rs:413 | assert(false); | `new`: three entries are under `MAX_FDS`, so `from_vec` takes them
+captab.rs:414 | Caps { fds: Slots::new(MAX_FDS), roots } | as above
+captab.rs:580 | None => {}, | `set_nonblock`: `what` is Some on every path that reaches the match
+captab.rs:629 | assert(false); | `set_pos`: the slot was checked to hold a file just above
+captab.rs:630 | false | as above
+captab.rs:950 | assert(false); | `for_clone`: the vector is as long as the template's table, at most `MAX_FDS`
+captab.rs:951 | Caps { fds: Slots::new(MAX_FDS), roots } | as above
+captab.rs:1056 | Err(_) => None, | `restore`: the vector is `n` long, refused above if over `MAX_FDS`

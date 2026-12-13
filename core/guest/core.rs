@@ -102,6 +102,8 @@ pub mod slots;
 pub mod linktab;
 #[path = "../src/captab.rs"]
 pub mod captab;
+#[path = "../src/layerhdr.rs"]
+pub mod layerhdr;
 #[path = "../src/nospec.rs"]
 pub mod nospec;
 #[path = "../src/sys.rs"]

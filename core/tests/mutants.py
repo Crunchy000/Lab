@@ -305,6 +305,13 @@ MUTANTS = [
      "                let _ = self.fds.replace(i, Fd::Listener { li, nonblock: nb });", "                let _ = self.fds.replace(i, Fd::Link { id: li, nonblock: nb });"),
     ("captab.rs", "closing one descriptor empties another",
      "        let r = self.fds.remove(fd as usize);", "        let r = self.fds.remove(0);"),
+    # ---- verified reading of a saved layer's header (layerhdr.rs)
+    ("layerhdr.rs", "a permission run above the one asked is taken (a writable and executable page)",
+     "if p > max_perm || len == 0 || len > u64::MAX - total {", "if len == 0 || len > u64::MAX - total {"),
+    ("layerhdr.rs", "runs that do not cover the window are taken",
+     "    if total != n_pages {\n        return None;\n    }", "    if total > n_pages {\n        return None;\n    }"),
+    ("layerhdr.rs", "an own page past the window is taken",
+     "            own.push(i as u64);", "            own.push(i as u64 + 1);"),
     # ---- verified slot tables: descriptors, TCP and UDP sockets (slots.rs)
     ("slots.rs", "a table grows past its cap",
      "        } else if n < self.cap {\n            self.v.push(Some(x));", "        } else if true {\n            self.v.push(Some(x));"),

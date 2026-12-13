@@ -67,6 +67,10 @@ pub mod rng;
 pub mod sha256;
 #[path = "../../src/slots.rs"]
 pub mod slots;
+#[path = "../../src/captab.rs"]
+pub mod captab;
+#[path = "../../src/layerhdr.rs"]
+pub mod layerhdr;
 #[path = "../../src/nospec.rs"]
 pub mod nospec;
 #[path = "../../src/sys.rs"]
