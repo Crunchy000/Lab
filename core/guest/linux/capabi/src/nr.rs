@@ -48,8 +48,9 @@ pub const FD_READ: u64 = 11;
 pub const FD_CLOSE: u64 = 12;
 /// `fd_fdstat_get(fd, *fdstat)`.
 pub const FD_FDSTAT_GET: u64 = 13;
-/// `fd_prestat_get(fd, *prestat)`: `BADF` past the last preopen, which is
-/// how a C library finds them all.
+/// `fd_prestat_get(fd, *prestat)`: `NOTSUP` on an open descriptor that is
+/// no preopened directory (a listener), `BADF` past the last descriptor,
+/// which is how a C library finds them all.
 pub const FD_PRESTAT_GET: u64 = 14;
 /// `fd_prestat_dir_name(fd, path: *u8, len)`.
 pub const FD_PRESTAT_DIR_NAME: u64 = 15;
@@ -160,6 +161,8 @@ pub const ENOTSUP: u64 = 58;
 pub const EPERM: u64 = 63;
 pub const ETIMEDOUT: u64 = 73;
 pub const ENOTCAPABLE: u64 = 76;
+pub const ENAMETOOLONG: u64 = 37;
+pub const ESPIPE: u64 = 70;
 pub const EMFILE: u64 = 33;
 pub const ENOTSOCK: u64 = 57;
 pub const EPIPE: u64 = 64;
@@ -189,6 +192,33 @@ pub const SDFLAGS_WR: u64 = 2;
 
 /// `rights` bits.
 pub const RIGHT_FD_READ: u64 = 1 << 1;
+pub const RIGHT_FD_SEEK: u64 = 1 << 2;
+pub const RIGHT_FD_TELL: u64 = 1 << 5;
+pub const RIGHT_FD_ADVISE: u64 = 1 << 7;
+pub const RIGHT_PATH_OPEN: u64 = 1 << 13;
+pub const RIGHT_FD_READDIR: u64 = 1 << 14;
+pub const RIGHT_PATH_FILESTAT_GET: u64 = 1 << 18;
+pub const RIGHT_FD_FILESTAT_GET: u64 = 1 << 21;
+/// A read-only file's rights, and a read-only directory's (whose
+/// inheriting rights are a file's: what `path_open` beneath it may ask).
+pub const RIGHTS_RO_FILE: u64 = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL | RIGHT_FD_ADVISE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE;
+pub const RIGHTS_RO_DIR: u64 = RIGHT_PATH_OPEN | RIGHT_FD_READDIR | RIGHT_PATH_FILESTAT_GET | RIGHT_FD_FILESTAT_GET;
+/// `path_open`'s `oflags`: create, directory, exclusive, truncate.
+pub const OFLAGS_CREAT: u64 = 1;
+pub const OFLAGS_DIRECTORY: u64 = 2;
+pub const OFLAGS_EXCL: u64 = 4;
+pub const OFLAGS_TRUNC: u64 = 8;
+pub const FDFLAGS_APPEND: u64 = 1;
+pub const WHENCE_SET: u64 = 0;
+pub const WHENCE_CUR: u64 = 1;
+pub const WHENCE_END: u64 = 2;
+/// `filestat`, a `dirent` header, a `prestat` (natively: its name length
+/// is a 64-bit `size_t` at 8).
+pub const FILESTAT_SIZE: u64 = 64;
+pub const DIRENT_SIZE: u64 = 24;
+pub const PRESTAT_SIZE: u64 = 16;
+/// The longest path a call takes.
+pub const PATH_MAX: u64 = 4096;
 pub const RIGHT_FD_WRITE: u64 = 1 << 6;
 pub const RIGHT_POLL_FD_READWRITE: u64 = 1 << 27;
 pub const RIGHT_SOCK_SHUTDOWN: u64 = 1 << 28;

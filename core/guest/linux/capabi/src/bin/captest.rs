@@ -138,9 +138,17 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     check!("fd_read from stdout is BADF", r == Err(nr::EBADF), "{r:?}");
     let r = fd_fdstat_get(nr::STDOUT);
     check!("fd_fdstat_get: stdout is a character device that may be written", matches!(r, Ok((nr::FILETYPE_CHARACTER_DEVICE, rights)) if rights & nr::RIGHT_FD_WRITE != 0 && rights & nr::RIGHT_FD_READ == 0), "{r:?}");
+    // No directory is granted: NOTSUP on each open descriptor from 3 (a
+    // listener, when it has one), then EBADF past the last.
     let mut pre = [0u64; 2];
-    let e = unsafe { call(nr::FD_PRESTAT_GET, &[3, pre.as_mut_ptr() as u64]) };
-    check!("fd_prestat_get: no preopened directory was granted", e == nr::EBADF, "errno {e}");
+    let mut fd = 3u32;
+    while fd < 16 && fd_fdstat_get(fd).is_ok() {
+        let e = unsafe { call(nr::FD_PRESTAT_GET, &[u64::from(fd), pre.as_mut_ptr() as u64]) };
+        check!("fd_prestat_get: an open descriptor that is no preopened directory is NOTSUP", e == nr::ENOTSUP, "fd {fd} errno {e}");
+        fd += 1;
+    }
+    let e = unsafe { call(nr::FD_PRESTAT_GET, &[u64::from(fd), pre.as_mut_ptr() as u64]) };
+    check!("fd_prestat_get: no preopened directory was granted (BADF past the last descriptor)", e == nr::EBADF, "errno {e}");
     let e = unsafe { call(50, &[]) };
     check!("a call number that is not one is NOSYS", e == nr::ENOSYS, "errno {e}");
 

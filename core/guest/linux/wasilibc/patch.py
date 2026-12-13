@@ -79,3 +79,44 @@ edit("libc-top-half/musl/arch/wasm32/bits/stdint.h",
                       re.sub(r"(#define (?:UINTPTR|SIZE)_MAX\s+)UINT32_MAX", r"\1UINT64_MAX", s)))
 edit("libc-top-half/musl/arch/wasm32/bits/posix.h",
      lambda s: s.replace("_POSIX_V6_ILP32_OFFBIG (1)", "_POSIX_V6_LP64_OFF64 (1)").replace("_POSIX_V7_ILP32_OFFBIG (1)", "_POSIX_V7_LP64_OFF64 (1)"))
+
+# The time-zone stub (no zoneinfo: always UTC) writes through `oppoff`,
+# which localtime_r passes as NULL: address 0 is ordinary memory in Wasm,
+# not here. Guard it, as musl's own __secs_to_zone does.
+edit("libc-top-half/musl/src/time/__tz.c",
+     lambda s: s.replace("\t*oppoff = 0;\n\t*zonename = __utc;", "\tif (oppoff) *oppoff = 0;\n\t*zonename = __utc;", 1))
+
+# The preopened directories need not come first: a task's listeners
+# (`listen=`) are descriptors too, and a layer of a shared runtime gets its
+# own after its runtime's directories. The core answers `fd_prestat_get`
+# on an open descriptor that is no directory with NOTSUP (EBADF only past
+# the last): skip those rather than stop the program. And a layer's own
+# directories arrive after the constructors ran: `__wasilibc_rescan_preopens`
+# (wasi/libc.h) reads the table again.
+pre = "libc-bottom-half/sources/preopens.c"
+edit(pre, lambda s: s.replace("        if (ret == __WASI_ERRNO_BADF)\n            break;\n",
+                              "        if (ret == __WASI_ERRNO_BADF)\n            break;\n"
+                              "        if (ret == __WASI_ERRNO_NOTSUP)\n            continue;\n", 1))
+edit(pre, lambda s: s + """
+void __wasilibc_rescan_preopens(void) {
+    for (size_t i = 0; i < num_preopens; ++i)
+        free((void *)preopens[i].prefix);
+    num_preopens = 0;
+    __wasilibc_populate_preopens();
+}
+""")
+edit("libc-bottom-half/headers/public/wasi/libc.h",
+     lambda s: s.replace("int __wasilibc_register_preopened_fd(int fd, const char *prefix);\n",
+                         "int __wasilibc_register_preopened_fd(int fd, const char *prefix);\n\n"
+                         "/// Read the preopened directories again (patch.py: a layer's own arrive\n"
+                         "/// after the constructors ran).\nvoid __wasilibc_rescan_preopens(void);\n", 1))
+
+# accept and accept4 clear the peer's address through `addr` and `addrlen`
+# even when they are NULL, as POSIX lets a caller pass (reading address 0
+# is harmless in Wasm, a fault here).
+edit("libc-bottom-half/sources/accept.c",
+     lambda s: s.replace("  // Clear sockaddr to indicate undefined address\n  memset(addr, 0, *addrlen);\n"
+                         "  // might be AF_UNIX or AF_INET\n  addr->sa_family = AF_UNSPEC;\n  *addrlen = sizeof(struct sockaddr);\n",
+                         "  if (addr != NULL && addrlen != NULL) {\n"
+                         "    // Clear sockaddr to indicate undefined address\n    memset(addr, 0, *addrlen);\n"
+                         "    // might be AF_UNIX or AF_INET\n    addr->sa_family = AF_UNSPEC;\n    *addrlen = sizeof(struct sockaddr);\n  }\n"))

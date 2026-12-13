@@ -32,7 +32,11 @@ tar -C "$src" --strip-components=1 -xf "$tarball"
 python3 -I "$here/patch.py" "$src" "$here/../capabi/src/nr.rs" "$here/native"
 
 triple="$arch-unknown-none-elf"
-flags="-O2 -DNDEBUG -D__wasi__ -ffreestanding -fno-pic -fno-stack-protector -fno-builtin-malloc"
+# -fno-math-errno: wasi-libc's math-builtins.c is sqrt() { return
+# __builtin_sqrt(x); } and the like, one instruction each in Wasm; with
+# errno semantics (as -ffreestanding implies) clang compiles each to a call
+# of itself, a loop.
+flags="-O2 -DNDEBUG -D__wasi__ -ffreestanding -fno-math-errno -fno-pic -fno-stack-protector -fno-builtin-malloc"
 flags+=" -Wno-unused-command-line-argument -Wno-unknown-attributes -Wno-ignored-attributes"
 # The heap: dlmalloc over sbrk (native/sbrk.c), whose memory need not be
 # contiguous.

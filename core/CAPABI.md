@@ -41,13 +41,20 @@ library both include.
 | 7 | `random_get(buf, len)` | the entropy device; waits for it, never weaker bytes |
 | 8 | `sched_yield()` | |
 | 9 | `poll_oneoff(in, out, n, *nevents)` | clocks (relative or absolute) and descriptors |
-| 10, 11 | `fd_write`, `fd_read` | iovecs |
+| 10, 11 | `fd_write`, `fd_read` | iovecs; a file opened beneath a granted directory reads at most 1 MiB a call |
 | 12 | `fd_close(fd)` | |
 | 13 | `fd_fdstat_get(fd, *fdstat)` | type and rights |
-| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (none yet) |
+| 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (`dir=HOST::GUEST:ro`), named GUEST, numbered after the task's listeners; NOTSUP for any other open descriptor and EBADF past the last, so wasi-libc's scan skips a listener (its `__wasilibc_rescan_preopens` reads them again after a layer's start) |
 | 16 | `sock_accept(fd, flags, *fd)` | a connection on a listener the task was granted (`listen=`) |
 | 17, 18, 19 | `sock_recv`, `sock_send`, `sock_shutdown` | on a link (below) |
 | 20 | `fd_fdstat_set_flags(fd, flags)` | `NONBLOCK` |
+| 21 | `fd_advise` | files: accepted, ignored |
+| 25 | `fd_filestat_get(fd, *filestat)` | any descriptor: type, size, an inode from the path |
+| 28 | `fd_pread(fd, iovs, n, offset, *nread)` | files |
+| 30 | `fd_readdir(fd, buf, len, cookie, *used)` | `.`, `..`, then the entries in name order |
+| 32, 34 | `fd_seek`, `fd_tell` | files |
+| 36 | `path_filestat_get(fd, flags, path, len, *filestat)` | beneath a directory held |
+| 39 | `path_open(block)` | its nine arguments as a block; read-only: create, truncate, append or a write right is ENOTCAPABLE |
 | 64 | `mem_map(len, prot, *addr)` | the verified `vmem.rs`; never writable and executable |
 | 65, 66 | `mem_unmap`, `mem_protect` | |
 | 67 | `thread_spawn(entry, sp, tls, arg, done, *tid)` | wasi-threads' `thread-spawn` with what a machine needs; the verified `threads.rs` |
@@ -256,16 +263,24 @@ Each step is one pull request, merged once CI is green:
 
 1. **The gate and the base calls** (this one). The verified gate, the calls
    above, `captest` (no std, no libc) checking each, and the refusals.
-2. **Preopened directories and files.** `dir=HOST_PATH::GUEST_PATH[:ro]` on
-   the command line grants a directory of the task's overlay or volume as a
-   descriptor. Then come `path_open`, `fd_seek`, `fd_pread`, `fd_pwrite`,
-   `fd_readdir`, `path_filestat_get`, `path_create_directory`,
-   `path_unlink_file`, `path_remove_directory`, `path_rename` and
-   `fd_filestat_get`. Every path is relative to a descriptor the task holds
-   and is resolved lexically with the verified `policy::normalize`, so never
-   above it. Rights are checked per descriptor (a read-only preopen gives
-   read-only files). A call with more than six arguments (`path_open` has
-   nine) passes them as a block in memory.
+2. **Preopened directories and files.** Read-only, done:
+   `dir=HOST::GUEST:ro` on a capability task's command line (or a layer's,
+   or a registry tenant's line) grants HOST, a directory of the task's
+   view of the filesystem, as the next descriptor after its listeners,
+   named GUEST. Beneath it: `path_open`, `fd_read`, `fd_pread`, `fd_seek`,
+   `fd_tell`, `fd_readdir`, `fd_filestat_get` and `path_filestat_get`.
+   Every path is relative to a directory the task holds and is resolved
+   lexically with the verified `policy::normalize`, as if that directory
+   were the root, so never above it. Opening for writing, creating,
+   truncating or appending is ENOTCAPABLE. A boot with a writable
+   `dir=`, or one the task cannot see, stops. (On a Linux task `dir=` is
+   no grant but its program's own argument, as sqlrep and objstore use
+   it.)
+   `guest/wasilibc.sh` checks each from C (open, read, fstat, lseek,
+   pread, stat, readdir, and the refusals, `..` included). Still to come:
+   writable directories (`path_create_directory`, `path_unlink_file`,
+   `path_remove_directory`, `path_rename`, `fd_pwrite`, `fd_write` to a
+   file) over a volume.
 3. **A libc for Python and JavaScript** (wasi-libc chosen and built; see
    above). CPython and QuickJS already build
    against wasi-libc for the Wasm runs (`guest/linux/python`,
