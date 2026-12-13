@@ -51,6 +51,7 @@ flowchart TB
       watchdog["Watchdog and process restart"]:::tested
       vdso["vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own)"]:::tested
       checksum["Checksum algorithm"]:::tested
+      tlog["Registry tenants' logs: each run's output in its tenant's log, a line at a time"]:::tested
     end
     subgraph core_model["Checked in Arm's memory model (herd7, VMSA), every execution"]
       direction LR
@@ -87,7 +88,8 @@ flowchart TB
       wipeat["Wipe placement: the bytes written are exactly the physical range, inside one unit of one process"]:::proven
       heapres["Heap reserve: one segment per container, never overlapping, room for a whole call"]:::proven
       bundle["Signed task bundles: admitted iff signed by the pinned key and inside the limits"]:::proven
-      envelope["Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes"]:::proven
+      envelope["Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature"]:::proven
+      logauth["Signed log requests: single-use nonces, the tenant's own signature"]:::proven
       elf["ELF check (boot and LOAD): in bounds, in the window, W^X, no panic"]:::proven
       lms["HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum"]:::proven
       spanproof["Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page"]:::proven
@@ -128,7 +130,7 @@ flowchart TB
 | HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap) | contained | guest/dispatch.sh, guest/wasilibc.sh | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
 | Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway | tested | guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs | Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines; Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
 | Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines | proven | src/h1.rs: parse_head, good, response_head, resp_field; src/gateway.rs: status, head_end, client_dest, may_hold |  |
-| Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes |
+| Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | guest/control.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature |
 | TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
 | Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device |
@@ -170,7 +172,9 @@ flowchart TB
 | vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own) | tested | guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in) | User pointer checks, ELF loading; Page tables: isolation, no cross-process reach |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
 | Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
-| Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable; guest/control.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer |
+| Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable; guest/control.sh, guest/logs-registry.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer; Signed log requests: single-use nonces, the tenant's own signature |
+| Signed log requests: single-use nonces, the tenant's own signature | proven | src/logauth.rs: Nonces::take, authorize, lemma_no_replay; 5 mutants | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
+| Registry tenants' logs: each run's output in its tenant's log, a line at a time | tested | guest/tlog.rs, Core::tlogs in guest/core.rs; guest/logs-registry.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature; Signed log requests: single-use nonces, the tenant's own signature |
 | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |
 | Space for the memory syscalls: forwarding to set_pages, page_perm and the copies | trusted | guest/linux.rs: Cur | Page ranges: set_pages changes whole window pages below the scratch region; page_perm reads the right page |

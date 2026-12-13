@@ -1555,8 +1555,57 @@ so only the tenant reads its logs and a captured request cannot be replayed.
 part, and checks that another tenant's process (refused by the core),
 another key and a replayed request (refused by the task) give nothing.
 
-**Not done.** Logs are in memory only (lost at power-off) and not
-timestamped line by line; there is no streaming, a client polls.
+**Registry tenants' logs** (`guest/tlog.rs`, `src/logauth.rs`,
+`guest/logs-registry.sh`). A tenant of a shared runtime (a line of its
+tenants file) has no process: its requests run in runner slots that every
+tenant shares. So the core keeps a 64 KiB log per registry tenant, made at
+boot and kept while the machine runs (dropping an idle layer keeps it).
+Whatever a runner or builder writes while it runs for that tenant, and the
+core's lines about those runs, go there and not into the slot's own log,
+which the runtime's tenant can read. Each line carries the wall-clock time
+and the run it came from, numbered per tenant from 1 (`build` for the run
+that builds its layer):
+
+```text
+2026-12-13T15:36:33.123Z run 17: alpha says apple-1
+2026-12-13T15:36:33.130Z run 18: [core] exited with code 101; the run is discarded
+```
+
+A slot gathers its output into lines (512 bytes at most) before they go to
+the log, so two runs of one tenant on two cores never cut into each other's
+lines, and a slot's line always goes to the tenant it was gathered for
+before the slot gathers for another.
+
+A registry tenant has no control task of its own, so a control task it
+shares with others relays for it, and the core, not that task, checks that
+the tenant asked. The tenant's public key goes on its line
+(`key=` and 120 hex digits; `bundle keygen` makes one). A connection to the
+control task that starts `TLOG` gets a nonce from the core (**TNONCE**,
+`0x1203`); the client answers with a request signed by the tenant's key
+(`bundle tlogreq KEY NONCE NAME CURSOR OUT`: `LABTLG01`, the nonce, a cursor
+and the tenant's name), which the task hands to the core as it is
+(**TLOGS**, `0x1204`). The core spends the nonce, whatever happens next,
+checks the signature against the key on that tenant's line, and the verified
+gate (`envelope::may_read_tenant_log_exec`) answers yes exactly when the
+caller is a control task and either has the tenant's own number or relays a
+request the tenant signed over a nonce the core gave that caller and nobody
+has used. So the relaying task reads no tenant's log that has not just asked
+for it (`lemma_tenant_log_unsigned_unreadable`), and a captured request is
+good for nothing (`lemma_no_replay`). A control task built without a key
+does only this: a shared log endpoint. The answer is as for `LOG?`
+(`ok START NEXT` and the bytes); ask again from `NEXT` for what is new.
+
+`logs-registry.sh` runs two registry tenants on one runtime, with tenant 6's
+control task (the runtime's) as their endpoint: each tenant's log holds its
+own lines, stamped, its layer's build and the core's line about a run that
+crashed, and nothing of the other's; a request signed by the other tenant's
+key, a replayed one and one for an unknown tenant are refused by the core;
+and the runners' own logs, which tenant 6 may read, hold none of it.
+
+**Not done.** Logs are in memory only (lost at power-off); shipping them to
+object storage is next. Process logs are not timestamped line by line;
+there is no streaming, a client polls. The relaying control task sees the
+logs it relays.
 
 The channel is a first step in place of gRPC: one TCP connection per
 update, a 4-byte length and a signed update (`LABUPD01`, version, target,

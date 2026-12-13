@@ -478,7 +478,7 @@ checked before it is loaded. A tenant's update mechanism can replace only
 that tenant's own workloads.
 
 **What is proven** (`src/bundle.rs`, `src/lms.rs`, `src/sha256.rs`,
-`src/elf.rs`, `src/envelope.rs`)
+`src/elf.rs`, `src/envelope.rs`, `src/logauth.rs`)
 
 * **Bundle admission is exact.** For every byte string, key and set of
   limits, the check accepts if and only if the bundle is well formed, every
@@ -501,6 +501,14 @@ that tenant's own workloads.
   the target's alone. So an update never reaches another tenant's container
   (`lemma_load_within_tenant`, `lemma_other_tenant_untouchable`,
   `lemma_slot_exclusive`).
+* **A shared runtime's tenants read only their own logs.** A tenant with no
+  process of its own reads its log through a control task it shares with
+  others. The core hands the log over only for a request the tenant signed
+  with its own key over a nonce the core issued to that control task, and
+  each nonce works once: a captured request cannot be replayed, and the
+  relaying task cannot read a tenant's log on its own say-so
+  (`src/logauth.rs`, `lemma_no_replay`;
+  `lemma_tenant_log_unsigned_unreadable`).
 
 **Why it matters.** This is the supply chain: what code is allowed to run,
 and who may change it.
@@ -508,7 +516,10 @@ and who may change it.
 **Rests on.** That HSS/LMS with SHA-256 cannot be forged is assumed, as is
 usual for cryptography. That the code computes the standard's algorithm is
 tested (the RFC's own vectors and an independent implementation), not
-proven, and one stated assumption links the two. Which container is a
+proven, and one stated assumption links the two. That the core checks a
+registry tenant's request against the key on that tenant's own line, and
+keeps each tenant's output in its own log, is core code that is tested
+(`guest/logs-registry.sh`), not proven. Which container is a
 control task, and its tenant, come from the machine's configuration. The
 proof is about bundles: that a core with a release key starts nothing else
 is the boot code's doing and is tested, not proven (`guest/bundle.sh`: a
