@@ -11,6 +11,7 @@ use crate::arch;
 use crate::nospec;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The app's registers while it is not running.
 #[repr(C, align(16))]
@@ -38,6 +39,12 @@ const _: () = {
     assert!(core::mem::offset_of!(Ctx, q) == 288);
     assert!(core::mem::offset_of!(Ctx, tpidr) == 800);
 };
+
+/// Bytes of `Ctx::saved`: 37 registers of 8 bytes, 32 of 16.
+pub const SAVED_LEN: usize = 37 * 8 + 32 * 16;
+
+/// The instruction `task_freeze` is made with: `svc #2`.
+pub const FREEZE_INSN: u32 = 0xd400_0041;
 
 impl Ctx {
     /// No thread's registers: every one zero.
@@ -69,6 +76,52 @@ impl Ctx {
     /// What the thread's system call returns (x0).
     pub fn set_ret(&mut self, r: u64) {
         self.x[0] = r;
+    }
+
+    /// The registers as bytes, field by field: a saved layer's (the layer
+    /// store in `core.rs`), read back by `from_saved`.
+    pub fn saved(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(SAVED_LEN);
+        for r in self.x.iter().chain([self.sp, self.elr, self.spsr, self.fpcr, self.fpsr, self.tpidr].iter()) {
+            v.extend_from_slice(&r.to_le_bytes());
+        }
+        for q in &self.q {
+            v.extend_from_slice(&q.to_le_bytes());
+        }
+        v
+    }
+
+    /// Registers from `saved` bytes, set to run again the `task_freeze`
+    /// call that froze them (`svc #2` with x8 = 72, just before `pc`), so the core
+    /// sees that call and freezes as it would have. Only what EL0 may set
+    /// comes from the bytes: the mode, the exception masks and the rest
+    /// of PSTATE are `like`'s (the frozen template's, an EL0 thread), only
+    /// the condition flags are the saved ones. None if the bytes are not a
+    /// `saved` of this size.
+    pub fn from_saved(b: &[u8], like: &Ctx) -> Option<Ctx> {
+        if b.len() != SAVED_LEN {
+            return None;
+        }
+        let mut words = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])));
+        let mut c = Ctx::ZERO;
+        for r in c.x.iter_mut() {
+            *r = words.next()?;
+        }
+        let [sp, elr, spsr, fpcr, fpsr, tpidr] = [words.next()?, words.next()?, words.next()?, words.next()?, words.next()?, words.next()?];
+        let rest = b.get(37 * 8..)?;
+        for (q, ch) in c.q.iter_mut().zip(rest.chunks_exact(16)) {
+            *q = u128::from_le_bytes(ch.try_into().unwrap_or([0; 16]));
+        }
+        const NZCV: u64 = 0xf000_0000;
+        c.sp = sp;
+        c.elr = elr.wrapping_sub(4);
+        c.spsr = (like.spsr & !NZCV) | (spsr & NZCV);
+        c.fpcr = fpcr;
+        c.fpsr = fpsr;
+        c.tpidr = tpidr;
+        c.x[0] = 0;
+        c.x[8] = 72;
+        Some(c)
     }
 
     pub fn set_sp(&mut self, sp: u64) {
