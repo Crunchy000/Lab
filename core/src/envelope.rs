@@ -48,7 +48,11 @@
 //!   signed with its own key over a nonce the core gave `c`, unused till then
 //!   (`logauth.rs`). So a control task never reads another tenant's log on
 //!   its own say-so (`lemma_tenant_log_unsigned_unreadable`), and a
-//!   workload never does (`lemma_tenant_log_control_only`).
+//!   workload never does (`lemma_tenant_log_control_only`). The one
+//!   exception is the machine's log shipper (`role=logship`, which the
+//!   operator's configuration names), which reads every registry tenant's
+//!   log to store it elsewhere, and may do nothing else: it reads no
+//!   process's log and loads nothing (`lemma_shipper_only_tenant_logs`).
 //! * **Fixed after boot.** The fields are private and every method takes
 //!   `&self`: no call can move a process to another tenant, make it a
 //!   control task, or give it another slot.
@@ -66,6 +70,10 @@ pub enum Role {
     Workload,
     /// Its tenant's control task: may load into its tenant's workloads.
     Control,
+    /// The machine's log shipper (`role=logship`, the operator's): reads
+    /// every registry tenant's log, to store it elsewhere, and nothing else:
+    /// no process's log, and it loads nothing.
+    Shipper,
 }
 
 pub struct Envelopes {
@@ -122,8 +130,10 @@ impl Envelopes {
     /// gave `c`, used now for the first time (`logauth::authorize`).
     pub open spec fn may_read_tenant_log(self, c: int, owner: u8, signed: bool) -> bool {
         &&& 0 <= c < self.len()
-        &&& self.role_of(c) is Control
-        &&& (self.tenant_of(c) == owner || signed)
+        &&& {
+            ||| self.role_of(c) is Control && (self.tenant_of(c) == owner || signed)
+            ||| self.role_of(c) is Shipper
+        }
     }
 
     /// The table, from boot: process `k` is `tenant[k]`'s, in role `role[k]`,
@@ -193,7 +203,11 @@ impl Envelopes {
         ensures
             r == self.may_read_tenant_log(c as int, owner, signed),
     {
-        c < self.tenant.len() && matches!(self.role[c], Role::Control) && (self.tenant[c] == owner || signed)
+        c < self.tenant.len() && match self.role[c] {
+            Role::Control => self.tenant[c] == owner || signed,
+            Role::Shipper => true,
+            Role::Workload => false,
+        }
     }
 
     /// The gate for LOAD: exactly `may_load`.
@@ -279,24 +293,39 @@ pub proof fn lemma_other_tenant_logs_unreadable(e: Envelopes, c: int, t: int)
 {
 }
 
-/// Without the tenant's signature, a control task of another tenant never
-/// reads a registry tenant's log.
+/// Without the tenant's signature, a control task of another tenant (or
+/// any process but the machine's log shipper) never reads a registry
+/// tenant's log.
 pub proof fn lemma_tenant_log_unsigned_unreadable(e: Envelopes, c: int, owner: u8)
     requires
         0 <= c < e.len(),
         e.tenant_of(c) != owner,
+        !(e.role_of(c) is Shipper),
     ensures
         !e.may_read_tenant_log(c, owner, false),
 {
 }
 
-/// Only a control task reads a registry tenant's log, signed or not.
+/// Only a control task or the log shipper reads a registry tenant's log;
+/// a control task only of its number or with its signature.
 pub proof fn lemma_tenant_log_control_only(e: Envelopes, c: int, owner: u8, signed: bool)
     requires
         e.may_read_tenant_log(c, owner, signed),
     ensures
-        e.role_of(c) is Control,
-        e.tenant_of(c) == owner || signed,
+        e.role_of(c) is Shipper || (e.role_of(c) is Control && (e.tenant_of(c) == owner || signed)),
+        !(e.role_of(c) is Workload),
+{
+}
+
+/// The log shipper reads registry tenants' logs and nothing else: no
+/// process's log, and it loads into no process.
+pub proof fn lemma_shipper_only_tenant_logs(e: Envelopes, c: int, t: int)
+    requires
+        0 <= c < e.len(),
+        e.role_of(c) is Shipper,
+    ensures
+        !e.may_load(c, t),
+        !e.may_read_log(c, t),
 {
 }
 

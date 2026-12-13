@@ -508,7 +508,10 @@ that tenant's own workloads.
   each nonce works once: a captured request cannot be replayed, and the
   relaying task cannot read a tenant's log on its own say-so
   (`src/logauth.rs`, `lemma_no_replay`;
-  `lemma_tenant_log_unsigned_unreadable`).
+  `lemma_tenant_log_unsigned_unreadable`). The operator's log shipper,
+  which stores every tenant's log in object storage, reads tenants' logs
+  and nothing else: no process's log, and it can load no program
+  (`lemma_shipper_only_tenant_logs`).
 
 **Why it matters.** This is the supply chain: what code is allowed to run,
 and who may change it.

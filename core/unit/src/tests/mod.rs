@@ -20,6 +20,7 @@ mod heap;
 mod hw;
 mod ip;
 mod limits;
+mod logauth;
 mod mmio;
 mod mmu;
 mod mmu_x86;

@@ -1584,10 +1584,50 @@ crashed, and nothing of the other's; a request signed by the other tenant's
 key, a replayed one and one for an unknown tenant are refused by the core;
 and the runners' own logs, which tenant 6 may read, hold none of it.
 
-**Not done.** Logs are in memory only (lost at power-off); shipping them to
-object storage is next. Process logs are not timestamped line by line;
-there is no streaming, a client polls. The relaying control task sees the
-logs it relays.
+**Shipping them to object storage** (`guest/linux/logship`,
+`guest/logship.sh`). The core keeps the last 64 KiB of a tenant's log; the
+log shipper keeps all of it, in S3-compatible object storage (our own
+`objstore`, or S3):
+
+```text
+logship s3://BUCKET[/PREFIX]?endpoint=HOST:PORT [piece_kib=64] [flush_s=10] [poll_ms=500]
+        role=logship tcp=own out=HOST:PORT env=/secrets/T/logship.env
+```
+
+It is the operator's process, named by `role=logship` on its command line,
+and reads each registry tenant's log with one more call, **TSHIP**
+(`0x1205`: tenant line, buffer, length, cursor). The verified gate lets the
+shipper read every registry tenant's log and nothing else: it reads no
+process's log and loads no program (`lemma_shipper_only_tenant_logs`). A
+tenant's new lines are stored once there are `piece_kib` of them, cut after
+a whole line, or once the first has waited `flush_s`:
+
+```text
+PREFIX/alpha/20261213T153000Z/0000000000000000-0000000000001010.log
+PREFIX/alpha/20261213T153000Z/0000000000001010-0000000000002011.log
+```
+
+The middle part is when the machine started and the names are byte ranges
+of the tenant's log since then, so a boot's pieces in name order are its
+log, and a gap between one end and the next start is output that scrolled
+out before it was shipped (the shipper says so on the console). A
+restarted shipper lists what it stored for this boot and goes on from
+there. A piece the store refuses is tried again at the next poll. The keys
+come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, best in an
+`env=` file under `/secrets/T/`, which only the shipper's tenant sees.
+
+`logship.sh` runs the store on the host with signed requests on and the
+shipper in the VM with 1 KiB pieces: alpha's 40 lines arrive in pieces in a
+row from byte 0, each at most 1 KiB and ending with a whole line, every
+line in order and stamped, nothing of beta's; beta's 3 lines arrive after
+2 s, nothing of alpha's.
+
+**Not done.** Tenants cannot read their stored logs from the store
+themselves yet: `objstore` has one key, the operator's (per-tenant
+credentials limited to a tenant's own prefix are operator work). A
+restarted shipper's resume is not tested. Process logs are not shipped and
+not timestamped line by line; there is no streaming, a client polls. The
+relaying control task sees the logs it relays.
 
 The channel is a first step in place of gRPC: one TCP connection per
 update, a 4-byte length and a signed update (`LABUPD01`, version, target,

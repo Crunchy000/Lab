@@ -18,6 +18,7 @@ flowchart TB
       control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
       tls["TLS (rustls)"]:::contained
       edge["Edge proxy: forwarding, pools, health checks"]:::contained
+      logship["Log shipper: registry tenants' logs to object storage, in pieces (the operator's)"]:::contained
     end
     subgraph el0_tested["Tested under QEMU"]
       direction LR
@@ -172,8 +173,9 @@ flowchart TB
 | vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own) | tested | guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in) | User pointer checks, ELF loading; Page tables: isolation, no cross-process reach |
 | Checksum algorithm | tested | bit-flip self-test at every boot |  |
 | Signed task bundles: admitted iff signed by the pinned key and inside the limits | proven | src/bundle.rs: admit; guest/bundle.sh, tools/bundle (cargo test) | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
-| Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable; guest/control.sh, guest/logs-registry.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer; Signed log requests: single-use nonces, the tenant's own signature |
+| Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature | proven | src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable, lemma_shipper_only_tenant_logs; guest/control.sh, guest/logs-registry.sh | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic; Memory chunks: ownership, zero on transfer; Signed log requests: single-use nonces, the tenant's own signature |
 | Signed log requests: single-use nonces, the tenant's own signature | proven | src/logauth.rs: Nonces::take, authorize, lemma_no_replay; 5 mutants | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum |
+| Log shipper: registry tenants' logs to object storage, in pieces (the operator's) | contained | guest/linux/logship; the core lets it read registry tenants' logs only (envelope: lemma_shipper_only_tenant_logs); guest/logship.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature; Registry tenants' logs: each run's output in its tenant's log, a line at a time |
 | Registry tenants' logs: each run's output in its tenant's log, a line at a time | tested | guest/tlog.rs, Core::tlogs in guest/core.rs; guest/logs-registry.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature; Signed log requests: single-use nonces, the tenant's own signature |
 | ELF check (boot and LOAD): in bounds, in the window, W^X, no panic | proven | src/elf.rs: check; guest/control.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
 | HSS/LMS signature check over SHA-256 (RFC 8554): total, no panics; post-quantum | proven | src/lms.rs, src/sha256.rs (Verus: bounds, overflow, termination); RFC 8554 vectors and hbs-lms cross-check in tools/bundle |  |

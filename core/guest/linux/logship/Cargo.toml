@@ -1,0 +1,21 @@
+[package]
+name = "logship"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The machine's log shipper: each registry tenant's log, from the core (TSHIP), to S3-compatible object storage in pieces"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[dependencies]
+libc = "0.2"
+sha2 = { version = "0.10", default-features = false }
+
+# TCP inside the app when the core starts it with tcp=own.
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
+apptcp = { path = "../apptcp" }

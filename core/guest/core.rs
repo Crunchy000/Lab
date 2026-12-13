@@ -1925,6 +1925,10 @@ mod nr {
     /// TLOGS(req, req_len, buf, len), Linux ABI: a control task relays a
     /// registry tenant's signed request for its log (`Core::tlogs`).
     pub const TLOGS: u64 = 0x1204;
+    /// TSHIP(line, buf, len, cursor), Linux ABI: the log shipper (or the
+    /// tenant's own control task) reads registry tenant `line`'s log
+    /// (`Core::tship`).
+    pub const TSHIP: u64 = 0x1205;
 }
 
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
@@ -5134,6 +5138,7 @@ impl Core {
             nr::STATS => self.stats(k, a),
             nr::TNONCE => self.tnonce(k, a),
             nr::TLOGS => self.tlogs(k, a),
+            nr::TSHIP => self.tship(k, a),
             _ => return None,
         })
     }
@@ -5248,6 +5253,48 @@ impl Core {
         let (start, bytes) = tlog::read(line, cursor, max);
         let mut out = Vec::with_capacity(bytes.len().saturating_add(8));
         out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&bytes);
+        if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(out.len() as u64)
+    }
+
+    /// TSHIP(line, buf, len, cursor) from process `k`: the log of the
+    /// registry tenant on line `line` of the tenants file (from 0), from
+    /// byte `cursor`, into `buf`: an 8-byte start (the cursor of the first
+    /// byte given), the tenant's name in 64 bytes (zero-padded), then up to
+    /// `len - 72` bytes. Returns the bytes written; `-ENOENT` past the last
+    /// line, so a caller finds every tenant by counting up.
+    ///
+    /// The verified gate, unsigned (`envelope::may_read_tenant_log_exec`
+    /// with `signed` false): the machine's log shipper (`role=logship`), or
+    /// a control task of the tenant's own number. `-EPERM` otherwise.
+    fn tship(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const ENOENT: i64 = 2;
+        const HEAD: u64 = 8 + 64;
+        let (line, buf, len, cursor) = (a[0], a[1], a[2], a[3]);
+        let Some(e) = registry::get().and_then(|r| r.entries.get(usize::try_from(line).unwrap_or(usize::MAX))) else { return err(ENOENT) };
+        if !self.env.may_read_tenant_log_exec(k, e.tenant, false) {
+            println!("core: process {k} may not ship registry tenant {}'s log: refused (verified gate: the log shipper, or that tenant's control task)", e.name);
+            return err(EPERM);
+        }
+        if len < HEAD {
+            return err(linux::EINVAL);
+        }
+        if !user_can(buf, len, true) {
+            return err(linux::EFAULT);
+        }
+        let max = (len.saturating_sub(HEAD)).min(tlog::TENANT_LOG as u64) as usize;
+        let (start, bytes) = tlog::read(line as usize, cursor, max);
+        let mut out = Vec::with_capacity(bytes.len().saturating_add(HEAD as usize));
+        out.extend_from_slice(&start.to_le_bytes());
+        let mut name = [0u8; 64];
+        for (d, &c) in name.iter_mut().zip(e.name.as_bytes()) {
+            *d = c;
+        }
+        out.extend_from_slice(&name);
         out.extend_from_slice(&bytes);
         if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
             return err(linux::EFAULT);
@@ -6307,6 +6354,7 @@ extern "C" fn guest_main() -> ! {
         let tenant_arg = cmd_word(k, "tenant=").and_then(|v| v.parse::<u8>().ok());
         roles.push(match proc.arg("role") {
             Some("control") => envelope::Role::Control,
+            Some("logship") => envelope::Role::Shipper,
             _ => envelope::Role::Workload,
         });
         // Its record is its core's from here on (`PROCS`); core 0 sets it
@@ -6355,6 +6403,9 @@ extern "C" fn guest_main() -> ! {
     // process runs from. Fixed from here on.
     let slots: Vec<Option<u8>> = (0..core.procs.len()).map(|k| image_slot(k).map(|s| s as u8)).collect();
     for (k, r) in roles.iter().enumerate() {
+        if matches!(r, envelope::Role::Shipper) {
+            println!("ok    logship: process {k} ships the registry tenants' logs; it may read no process's log and load nothing (verified gate)");
+        }
         if matches!(r, envelope::Role::Control) {
             let t = tenants.get(k).copied().unwrap_or(0);
             let mine: Vec<usize> = (0..core.procs.len())
@@ -7251,7 +7302,7 @@ fn run(c: usize) -> ! {
             }
             let n = match thread_syscall(i, c, k, nr, a) {
                 Some(n) => n,
-                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS | nr::TNONCE | nr::TLOGS) => {
+                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS | nr::TNONCE | nr::TLOGS | nr::TSHIP) => {
                     big.take().control_call(k, nr, a).unwrap_or(err(linux::ENOSYS))
                 }
                 None => match proc_mut(k) {
