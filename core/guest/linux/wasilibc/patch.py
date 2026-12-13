@@ -110,3 +110,13 @@ edit("libc-bottom-half/headers/public/wasi/libc.h",
                          "int __wasilibc_register_preopened_fd(int fd, const char *prefix);\n\n"
                          "/// Read the preopened directories again (patch.py: a layer's own arrive\n"
                          "/// after the constructors ran).\nvoid __wasilibc_rescan_preopens(void);\n", 1))
+
+# accept and accept4 clear the peer's address through `addr` and `addrlen`
+# even when they are NULL, as POSIX lets a caller pass (reading address 0
+# is harmless in Wasm, a fault here).
+edit("libc-bottom-half/sources/accept.c",
+     lambda s: s.replace("  // Clear sockaddr to indicate undefined address\n  memset(addr, 0, *addrlen);\n"
+                         "  // might be AF_UNIX or AF_INET\n  addr->sa_family = AF_UNSPEC;\n  *addrlen = sizeof(struct sockaddr);\n",
+                         "  if (addr != NULL && addrlen != NULL) {\n"
+                         "    // Clear sockaddr to indicate undefined address\n    memset(addr, 0, *addrlen);\n"
+                         "    // might be AF_UNIX or AF_INET\n    addr->sa_family = AF_UNSPEC;\n    *addrlen = sizeof(struct sockaddr);\n  }\n"))

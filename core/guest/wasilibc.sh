@@ -62,12 +62,16 @@ boot "abi=cap restarts=0 listen=web dir=/etc::/etc:ro hello one two" "restarts=0
 has "^FAIL  wasilibc: " && fail "a wasi-libc check failed with a listener at descriptor 3"
 has "wasilibc: all checks passed" || fail "the wasi-libc program did not finish with a listener at descriptor 3"
 echo "ok    wasilibc: with a listener at descriptor 3, the preopened directory after it is found"
-# Directories that must not be granted: a writable one (not yet), one the
-# task cannot see, and one for a Linux task.
+# Directories that must not be granted: a writable one (not yet), and one
+# the task cannot see.
 for bad in "dir=/etc::/etc|read-only directories only" "dir=/nope::/x:ro|is not a directory it can see"; do
   boot "abi=cap restarts=0 ${bad%%|*} hello"
   has "${bad#*|}" || fail "the boot was not refused (${bad%%|*})"
 done
-boot "restarts=0 dir=/etc::/etc:ro hello"
-has "is for a capability task" || fail "a Linux task was granted a directory"
-echo "ok    wasilibc: a writable directory, one the task cannot see, and one for a Linux task stop the boot"
+echo "ok    wasilibc: a writable directory, or one the task cannot see, stops the boot"
+# On a Linux task dir= is no grant: its program's own argument (sqlrep's
+# and objstore's data directory), passed through.
+boot "restarts=0 image=1 dir=/etc::/etc:ro hello"
+has "hello from std" || fail "a Linux task with dir= on its command line did not run"
+has "dir: process 0 reads" && fail "a Linux task was granted a directory"
+echo "ok    wasilibc: on a Linux task dir= is its program's argument, not a grant"

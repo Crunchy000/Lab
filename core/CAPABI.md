@@ -272,7 +272,9 @@ Each step is one pull request, merged once CI is green:
    lexically with the verified `policy::normalize`, as if that directory
    were the root, so never above it. Opening for writing, creating,
    truncating or appending is ENOTCAPABLE. A boot with a writable
-   `dir=`, one the task cannot see, or one on a Linux task stops.
+   `dir=`, or one the task cannot see, stops. (On a Linux task `dir=` is
+   no grant but its program's own argument, as sqlrep and objstore use
+   it.)
    `guest/wasilibc.sh` checks each from C (open, read, fstat, lseek,
    pread, stat, readdir, and the refusals, `..` included). Still to come:
    writable directories (`path_create_directory`, `path_unlink_file`,

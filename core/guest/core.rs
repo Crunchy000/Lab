@@ -1781,13 +1781,17 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
     let mut ports = None;
     let mut outs = None;
     if let Some(text) = cmd_text(k) {
+        let cap = text.split_whitespace().any(|w| w == "abi=cap");
         let mut first = true;
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("dir=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                // A capability task's directories (`dirs_setup`); on a Linux
+                // task `dir=` is the program's own argument (sqlrep, objstore).
+                _ if w.starts_with("dir=") && cap => {}
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -5338,6 +5342,9 @@ pub fn parse_dir(w: &str) -> Option<(String, String)> {
 
 /// Task `k`'s directories (`dir=`, checked at boot by `dirs_setup`).
 fn dirs_of(k: usize) -> Vec<(String, String)> {
+    if !cap_only(k) {
+        return Vec::new();
+    }
     cmd_words(k, "dir=").iter().filter_map(|w| parse_dir(w)).collect()
 }
 
@@ -5345,10 +5352,11 @@ fn dirs_of(k: usize) -> Vec<(String, String)> {
 /// the only kind yet), and a directory in its tenant's view.
 fn dirs_setup(nproc: usize) {
     for k in 0..nproc.min(MAX_PROCS) {
+        // A Linux task's `dir=` is its program's own argument.
+        if !cap_only(k) {
+            continue;
+        }
         for w in cmd_words(k, "dir=") {
-            if !cap_only(k) {
-                fatal(&format!("process {k}: dir={w} is for a capability task (abi=cap)"));
-            }
             let Some((host, guest)) = parse_dir(&w) else {
                 fatal(&format!("process {k}: dir={w}: give HOST::GUEST:ro, both absolute (read-only directories only, yet)"))
             };
