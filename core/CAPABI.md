@@ -155,6 +155,22 @@ pinned by hash. `guest/wasilibc.sh` runs a C program on it under `abi=cap`.
 It is single-threaded for now; posix threads over `thread_spawn` and the
 futexes come with CPython.
 
+## JavaScript: jsrt
+
+`guest/linux/jsrt` runs a tenant's JavaScript on this libc under
+`abi=cap`. It is quickjs-ng through rquickjs, without Rust's std, with one
+thread and its own poll loop for timers, microtasks and connections.
+
+* **With a listener**, its module's default export is a Workers-style
+  handler, `fetch(request, env, ctx)`. Each connection from the gateway
+  carries one request and gets one `Response` back.
+* **Without one**, the module runs to completion and the task exits.
+
+The Web APIs a handler expects (console, timers, `URL`, `Headers`,
+`Request`, `Response`, `TextEncoder`, `crypto.getRandomValues`) are in its
+prelude. LLRT's native Node modules (Buffer, crypto, zlib) are to be
+vendored next. `guest/jsrt.sh` checks both modes; see its README.
+
 ## How it is built, and what comes next
 
 Each step is one pull request, merged once CI is green:

@@ -1,0 +1,8 @@
+[build]
+target = "aarch64-unknown-none"
+
+# Static, non-PIE, at the bottom of the app window (src/mmu.rs), like every
+# guest/linux program; wasi-libc's crt1.o and libc.a come from build.rs.
+# Build with ./build.sh, which points the C compiler at wasi-libc.
+[target.aarch64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x48000000"]

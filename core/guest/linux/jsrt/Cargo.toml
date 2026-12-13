@@ -1,0 +1,28 @@
+[package]
+name = "jsrt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The JavaScript runtime for untrusted handlers (../../../CAPABI.md): a
+# sandboxed task (`abi=cap`) that runs a Workers-style module,
+# `export default { fetch(request, env, ctx) }`, on the connections the
+# gateway hands it through its listener. The engine is quickjs-ng through
+# rquickjs, without Rust's std, over wasi-libc built native (../wasilibc):
+# every system call it can make is a WASI preview 1 call. One thread, one
+# poll loop: timers, microtasks and connections. See README.md.
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+# No std: the engine's C is compiled against wasi-libc's headers (build.sh
+# sets the compiler), and the bindings are generated for this target.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["bindgen"] }
+httparse = { version = "1", default-features = false }
