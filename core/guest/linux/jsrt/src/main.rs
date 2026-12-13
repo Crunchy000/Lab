@@ -235,12 +235,57 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
             },
         )?,
     )?;
-    let env = Object::new(ctx.clone())?;
-    for (k, v) in libc::env() {
-        env.set(k, v)?;
-    }
-    n.set("env", env)?;
+    n.set("env", env_object(ctx, &libc::env())?)?;
     Ok(n)
+}
+
+/// The handler's `env`: the task's environment, less the module itself.
+fn env_object<'js>(ctx: &Ctx<'js>, env: &[(String, String)]) -> rquickjs::Result<Object<'js>> {
+    let o = Object::new(ctx.clone())?;
+    for (k, v) in env {
+        if k != MODULE_VAR {
+            o.set(k.as_str(), v.as_str())?;
+        }
+    }
+    Ok(o)
+}
+
+/// The variable that carries a tenant's module, base64 (from its env=
+/// file), until the capability ABI has preopened directories to read it
+/// from. Without it, the module built in (`APP`) runs.
+const MODULE_VAR: &str = "JSRT_MODULE_B64";
+
+/// The tenant's module: its name and source, from `MODULE_VAR` in `env`,
+/// else the one built in.
+fn module_source(env: &[(String, String)], name: &str) -> Option<(String, String)> {
+    let Some((_, b64)) = env.iter().find(|(k, _)| k == MODULE_VAR) else {
+        return Some((String::from("app.js"), String::from(APP)));
+    };
+    let enc = llrt_lite::encoding::Encoder::from_label("base64").ok()?;
+    let bytes = match enc.decode(b64.trim().as_bytes()) {
+        Ok(b) => b,
+        Err(_) => {
+            log(&alloc::format!("jsrt: {MODULE_VAR} is not base64\n"));
+            return None;
+        }
+    };
+    let src = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            log(&alloc::format!("jsrt: the module in {MODULE_VAR} is not UTF-8\n"));
+            return None;
+        }
+    };
+    Some((alloc::format!("{name}.js"), src))
+}
+
+/// The limits from the environment.
+/// (The heap limit through the engine itself: a layer sets it inside
+/// `Context::with`, which holds the `Runtime`.)
+fn limits(rt: *mut qjs::JSRuntime, env: &[(String, String)]) {
+    RUN_MS.store(env_num(env, "JSRT_RUN_MS", RUN_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    REQUEST_MS.store(env_num(env, "JSRT_REQUEST_MS", REQUEST_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    unsafe { qjs::JS_SetMemoryLimit(rt, (env_num(env, "JSRT_HEAP_MB", HEAP_MB).min(1 << 20) << 20) as _) };
 }
 
 /// A number from the environment, else `default`.
@@ -252,9 +297,9 @@ fn env_num(env: &[(String, String)], name: &str, default: u64) -> u64 {
 pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     let rt = Runtime::new().expect("a runtime");
     let env = libc::env();
+    rt.set_memory_limit((env_num(&env, "JSRT_HEAP_MB", HEAP_MB).min(1 << 20) as usize) << 20);
     RUN_MS.store(env_num(&env, "JSRT_RUN_MS", RUN_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
     REQUEST_MS.store(env_num(&env, "JSRT_REQUEST_MS", REQUEST_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
-    rt.set_memory_limit((env_num(&env, "JSRT_HEAP_MB", HEAP_MB).min(1 << 20) as usize) << 20);
     rt.set_max_stack_size(STACK);
     rt.set_interrupt_handler(Some(Box::new(|| {
         let u = RUN_UNTIL.load(Ordering::Relaxed);
@@ -270,7 +315,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         }
     })));
     let cx = Context::full(&rt).expect("a context");
-    let serve = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
+    let listening = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
     cx.with(|ctx| {
         // LLRT's Buffer, URL and crypto (globals), then the prelude: a function of the
         // natives, giving the loop's hooks; then the modules a handler may
@@ -306,43 +351,77 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
         })
         .unwrap_or_else(|| unsafe { libc::exit(70) });
 
-        // The module.
-        let ok = enter(&ctx, "the module", || {
-            Module::declare(ctx.clone(), "app.js", APP)?.eval()
-        });
-        drain(&ctx);
-        let Some((m, p)) = ok else { unsafe { libc::exit(1) } };
-        if serve {
-            if let Some(Err(_)) = p.result::<Value>() {
-                log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
-                unsafe { libc::exit(1) }
-            }
-            let has = enter(&ctx, "the handler", || {
-                let app: Value = m.namespace()?.get("default")?;
-                hooks.get::<_, Function>("init")?.call::<_, bool>((app,))
-            });
-            if has != Some(true) {
-                log("jsrt: the module's default export has no fetch(request, env, ctx)\n");
-                unsafe { libc::exit(1) }
-            }
-            // Set up and listening: a template (template=NAME) freezes
-            // here, after a collection so its clones copy less. Each clone
-            // resumes here, reseeds Math.random, answers the connection it
-            // was started for and exits (serve_loop).
-            unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
-            let clone = libc::task_freeze() == 0;
-            if clone {
-                enter(&ctx, "reseeding", || hooks.get::<_, Function>("reseed")?.call::<_, ()>(()));
-            }
-            serve_loop(&ctx, &hooks, clone)
-        } else {
-            if let Some(Err(_)) = p.result::<Value>() {
-                log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
-                unsafe { libc::exit(1) }
-            }
-            script_loop(&ctx, &hooks)
+        if listening {
+            // A tenant's own handler: serve it.
+            let Some((name, src)) = module_source(&env, "app") else { unsafe { libc::exit(1) } };
+            serve_module(&ctx, &hooks, &name, src)
         }
+        // No listener. A shared base (`template=NAME shared=1`) freezes
+        // here, set up for no tenant: the engine, the native modules, the
+        // prelude and the Node modules. Each layer (`clone_of=NAME
+        // template=TENANT listen=TENANT`) resumes here with its own
+        // arguments, environment and listener, loads its tenant's module
+        // and freezes again (serve_module); its clones serve from there.
+        // Any other task is told INVAL: a script, run to the end.
+        unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+        if libc::task_freeze() == 0 {
+            let args = libc::args_now();
+            let tenant = args.get(1).cloned().unwrap_or_else(|| String::from("tenant"));
+            let env = libc::env_now();
+            limits(unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) }, &env);
+            log(&alloc::format!("jsrt: a layer of the shared base, for {tenant}\n"));
+            let ok = enter(&ctx, "the layer", || {
+                hooks.get::<_, Function>("reseed")?.call::<_, ()>(())?;
+                hooks.get::<_, Function>("setEnv")?.call::<_, ()>((env_object(&ctx, &env)?,))
+            });
+            if ok.is_none() {
+                unsafe { libc::exit(70) }
+            }
+            if unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } < 0 {
+                log("jsrt: a layer with no listener on fd 3 (listen=NAME)\n");
+                unsafe { libc::exit(1) }
+            }
+            let Some((name, src)) = module_source(&env, &tenant) else { unsafe { libc::exit(1) } };
+            serve_module(&ctx, &hooks, &name, src)
+        }
+        let Some((name, src)) = module_source(&env, "app") else { unsafe { libc::exit(1) } };
+        let ok = enter(&ctx, "the module", || Module::declare(ctx.clone(), name.as_str(), src)?.eval());
+        drain(&ctx);
+        let Some((_, p)) = ok else { unsafe { libc::exit(1) } };
+        if let Some(Err(_)) = p.result::<Value>() {
+            log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
+            unsafe { libc::exit(1) }
+        }
+        script_loop(&ctx, &hooks)
     })
+}
+
+/// Run the tenant's module, check its handler, and serve it. A template
+/// (`template=NAME`) freezes once that is done, after a collection so
+/// its clones copy less; each clone resumes there, reseeds Math.random,
+/// answers the connection it was started for and exits (serve_loop).
+fn serve_module<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, name: &str, src: String) -> ! {
+    let ok = enter(ctx, "the module", || Module::declare(ctx.clone(), name, src)?.eval());
+    drain(ctx);
+    let Some((m, p)) = ok else { unsafe { libc::exit(1) } };
+    if let Some(Err(_)) = p.result::<Value>() {
+        log(&alloc::format!("jsrt: the module: {}\n", describe(&ctx.catch())));
+        unsafe { libc::exit(1) }
+    }
+    let has = enter(ctx, "the handler", || {
+        let app: Value = m.namespace()?.get("default")?;
+        hooks.get::<_, Function>("init")?.call::<_, bool>((app,))
+    });
+    if has != Some(true) {
+        log("jsrt: the module's default export has no fetch(request, env, ctx)\n");
+        unsafe { libc::exit(1) }
+    }
+    unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+    let clone = libc::task_freeze() == 0;
+    if clone {
+        enter(ctx, "reseeding", || hooks.get::<_, Function>("reseed")?.call::<_, ()>(()));
+    }
+    serve_loop(ctx, hooks, clone)
 }
 
 /// The next timer's delay in ms (None: no timers).

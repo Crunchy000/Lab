@@ -217,7 +217,10 @@ thread and its own poll loop for timers, microtasks and connections.
   handler, `fetch(request, env, ctx)`. Each connection from the gateway
   carries one request and gets one `Response` back.
   As a template (`template=NAME`), it freezes once the module has run,
-  and each request gets a fresh clone.
+  and each request gets a fresh clone. As a shared base (`shared=1`, no
+  listener), it freezes with no tenant code. Each tenant's layer loads
+  its module (for now base64 in its `env=` file) and freezes again, adding
+  about 0.5–1.1 MiB of its own pages.
 * **Without one**, the module runs to completion and the task exits.
 
 The Web APIs a handler expects (console, timers, `Headers`, `Request`,

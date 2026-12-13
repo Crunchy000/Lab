@@ -55,6 +55,14 @@ extern "C" {
     pub fn __errno_location() -> *mut c_int;
     pub fn abort() -> !;
     pub fn exit(code: c_int) -> !;
+    /// WASI's own calls, under wasi-libc's names: the arguments and the
+    /// environment as the core gives them now. A layer of a shared base
+    /// (`clone_of=` a `shared=1` template) gets its own, where wasi-libc's
+    /// `environ` and `main`'s arguments are still the base's.
+    pub fn __wasi_args_sizes_get(argc: *mut size_t, bytes: *mut size_t) -> u16;
+    pub fn __wasi_args_get(argv: *mut *mut u8, buf: *mut u8) -> u16;
+    pub fn __wasi_environ_sizes_get(n: *mut size_t, bytes: *mut size_t) -> u16;
+    pub fn __wasi_environ_get(env: *mut *mut u8, buf: *mut u8) -> u16;
     /// The task's environment (its `env=` files), `NAME=value` strings.
     pub static environ: *const *const c_char;
     /// wasi-libc's clocks are pointers to these (`CLOCK_MONOTONIC` is
@@ -88,6 +96,40 @@ pub fn write_all(fd: c_int, b: &[u8]) {
         }
         b = &b[n as usize..];
     }
+}
+
+/// Strings from a WASI sizes/get pair (arguments or environment).
+fn wasi_strings(
+    sizes: unsafe extern "C" fn(*mut size_t, *mut size_t) -> u16,
+    get: unsafe extern "C" fn(*mut *mut u8, *mut u8) -> u16,
+) -> alloc::vec::Vec<alloc::string::String> {
+    let (mut n, mut bytes) = (0usize, 0usize);
+    if unsafe { sizes(&mut n, &mut bytes) } != 0 {
+        return alloc::vec::Vec::new();
+    }
+    let mut ptrs = alloc::vec![core::ptr::null_mut::<u8>(); n];
+    let mut buf = alloc::vec![0u8; bytes];
+    if unsafe { get(ptrs.as_mut_ptr(), buf.as_mut_ptr()) } != 0 {
+        return alloc::vec::Vec::new();
+    }
+    ptrs.iter()
+        .filter(|p| !p.is_null())
+        .map(|&p| alloc::string::String::from_utf8_lossy(unsafe { core::ffi::CStr::from_ptr(p as *const c_char) }.to_bytes()).into_owned())
+        .collect()
+}
+
+/// The arguments as the core gives them now (a layer's own).
+pub fn args_now() -> alloc::vec::Vec<alloc::string::String> {
+    wasi_strings(__wasi_args_sizes_get, __wasi_args_get)
+}
+
+/// The environment as the core gives it now (a layer's own env= files on
+/// top of its base's), as (name, value) pairs.
+pub fn env_now() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> {
+    wasi_strings(__wasi_environ_sizes_get, __wasi_environ_get)
+        .into_iter()
+        .filter_map(|s| s.split_once('=').map(|(k, v)| (alloc::string::String::from(k), alloc::string::String::from(v))))
+        .collect()
 }
 
 /// The environment as (name, value) pairs.
