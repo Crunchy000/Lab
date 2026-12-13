@@ -4484,6 +4484,7 @@ impl Core {
         }
         let at = st.at(e);
         let mut sums = Vec::new();
+        let mut hash_us = 0u64;
         for g in 0..store::groups(len) {
             let glen = store::group_len(len, g);
             let mut buf: Vec<u8> = Vec::with_capacity(glen as usize);
@@ -4501,7 +4502,9 @@ impl Core {
                 };
                 buf.extend_from_slice(&page);
             }
+            let tb = arch::now_us();
             sums.push(store::digest(&buf));
+            hash_us = hash_us.saturating_add(arch::now_us().saturating_sub(tb));
             let mut fill = |o: u64, dst: &mut [u8]| match buf.get(o as usize..(o as usize).saturating_add(dst.len())) {
                 Some(src) => {
                     for (d, s) in dst.iter_mut().zip(src) {
@@ -4520,7 +4523,7 @@ impl Core {
         if let Some(x) = self.store.as_mut().and_then(|st| st.saved.get_mut(e)) {
             *x = Some(store::Saved { hdr_len, len, sums, pages });
         }
-        println!("ok    registry: {name}'s layer saved to the store: {pages} pages of its own and a {} KiB header in {} us", hdr_len / 1024, arch::now_us().saturating_sub(t0));
+        println!("ok    registry: {name}'s layer saved to the store: {pages} pages of its own and a {} KiB header in {} us ({hash_us} us of it hashing)", hdr_len / 1024, arch::now_us().saturating_sub(t0));
     }
 
     /// Builder `k` starts on layer `s`, which the store holds: fill its
@@ -4551,6 +4554,8 @@ impl Core {
         let mut loaded: Option<(store::Header, Ctx)> = None;
         let mut next = 0usize;
         let mut why = "";
+        // Time spent reading the disk, and checking digests.
+        let (mut read_us, mut hash_us) = (0u64, 0u64);
         'groups: for g in 0..store::groups(len) {
             let glen = store::group_len(len, g);
             let mut buf = alloc::vec![0u8; glen as usize];
@@ -4563,11 +4568,16 @@ impl Core {
                 }
                 None => false,
             };
+            let ta = arch::now_us();
             if vol::region_io(store::STORE_K, at.saturating_add(g.saturating_mul(store::GROUP)), glen, vol::Io::Read(&mut put)) != glen as i64 {
                 why = "the disk could not be read";
                 break;
             }
-            if saved.sums.get(g as usize) != Some(&store::digest(&buf)) {
+            let tb = arch::now_us();
+            let sum = store::digest(&buf);
+            read_us = read_us.saturating_add(tb.saturating_sub(ta));
+            hash_us = hash_us.saturating_add(arch::now_us().saturating_sub(tb));
+            if saved.sums.get(g as usize) != Some(&sum) {
                 why = "what the disk gave back is not what was saved (a digest did not match)";
                 break;
             }
@@ -4626,7 +4636,7 @@ impl Core {
         }
         if why.is_empty() {
             println!(
-                "ok    registry: {name} loaded from the store: {next} pages of its own in {} us, each group checked against its digest; its thread resumes at its freeze call",
+                "ok    registry: {name} loaded from the store: {next} pages of its own in {} us ({read_us} us reading the disk, {hash_us} us checking digests), each group checked against its digest; its thread resumes at its freeze call",
                 arch::now_us().saturating_sub(t0)
             );
             return loaded;
