@@ -58,7 +58,7 @@ printf '%s\0' "clone abi=cap tenant=5 image=0 clone_of=warm core=1" > "$tmp/cmd8
 printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=8 dispatch" > "$tmp/cmd9"
 printf '%s\0' "abi=cap tenant=7 image=0 clone_of=rt template=layered pool=2 listen=layered env=/etc/layered.env dispatch layered" > "$tmp/cmd10"
 printf '%s\0' "clone abi=cap tenant=7 image=0 clone_of=layered core=0" > "$tmp/cmd11"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1280M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \

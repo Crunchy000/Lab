@@ -21,7 +21,7 @@ printf 'image=0 hello spin B 10 tenant=2\0' > "$tmp/cmd1"
 printf 'image=0 hello spin C 10 tenant=3 tenant_cpu=20\0' > "$tmp/cmd2"
 printf 'image=0 hello spin D 10 tenant=3 task_cpu=5\0' > "$tmp/cmd3"
 log="$tmp/serial.log"
-timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp 1 -display none \
+timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 640M -smp 1 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$hello,addr=0x47000000,force-raw=on" \

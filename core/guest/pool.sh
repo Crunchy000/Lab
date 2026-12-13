@@ -18,8 +18,8 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 n="${POOL:-3}"
 [ "$n" -ge 1 ] && [ "$n" -le 16 ] || { echo "POOL must be 1..16"; exit 2; }
 for ((k = 0; k < n; k++)); do printf 'image=0 net=8090 lambda=8090 tenant=0 lambda\0' > "$tmp/cmd$k"; done
-# Memory: the core's 128 MiB, then 64 MiB per copy.
-mem=$((128 + 64 * n))
+# Memory: the core's 128 MiB, then 128 MiB (the default) per copy.
+mem=$((128 + 128 * n))
 loaders=()
 for ((k = 0; k < n; k++)); do loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on"); done
 pl="${LAMBDA_PORT:-$(./port.sh)}"

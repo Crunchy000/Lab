@@ -263,7 +263,7 @@ need(m['lab_process_up{process="0"}'] == 1 and m['lab_process_up{process="1"}'] 
 need(m['lab_process_rollbacks_total{process="1"}'] == 1 and m['lab_process_rollbacks_total{process="0"}'] == 0, "a's one rollback is counted")
 r1 = m['lab_process_restarts_total{process="1"}']
 need(r1 >= 3, f"and its restarts: {r1:.0f}")
-need(m['lab_process_memory_bytes{process="1"}'] == 64 << 20, "its memory is 64 MiB")
+need(m['lab_process_memory_bytes{process="1"}'] == 128 << 20, "its memory is the default 128 MiB")
 need(0 < m['lab_process_uptime_seconds{process="1"}'] < 60 and m['lab_process_uptime_seconds{process="0"}'] > m['lab_process_uptime_seconds{process="1"}'],
      "its uptime is since its last start; the control task's is longer")
 need(m['lab_process_cpu_seconds_total{process="0"}'] > 0 and m['lab_process_heap_used_bytes{process="0"}'] > 0 and m['lab_process_log_bytes_total{process="1"}'] > 0,
