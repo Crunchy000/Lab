@@ -513,6 +513,12 @@ MUTANTS = [
      "            (pbs[(i >> 14u64) as usize] | ((i & 0x3fffu64) << 12u64)) | PG_R\n", "            (pbs[(i >> 14u64) as usize] | ((i & 0x3fffu64) << 12u64)) | PG_RW\n"),
     ("mmu.rs", "a clone's own page is mapped at the template's page instead of its frame",
      "            let a = APP_PHYS0 + (g as u64) * 4096;\n", "            let a = APP_PHYS0 + (i as u64) * 4096;\n"),
+    ("mmu.rs", "a layer's frame is mapped read-write in its clones: a clone writes its layer, which every other clone reads",
+     "        } else if l != NO_FRAME {\n            let a = APP_PHYS0 + (l as u64) * 4096;\n            if p == P_RX {\n                a | PG_RX\n            } else {\n                a | PG_R\n            }",
+     "        } else if l != NO_FRAME {\n            let a = APP_PHYS0 + (l as u64) * 4096;\n            if p == P_RX {\n                a | PG_RX\n            } else {\n                a | PG_RW\n            }"),
+    ("mmu.rs", "a layer's clone sees the base's page where the layer has its own (the tenant's setup is lost below)",
+     "            let l = if g != NO_FRAME {\n                g\n            } else if",
+     "            let l = if g != NO_FRAME {\n                NO_FRAME\n            } else if"),
     ("mmu.rs", "a clone's descriptors ignore its own frames (its writes go nowhere it can read back)",
      "        if self.own.len() == 0 {\n            PageMap::pte_of", "        if true {\n            PageMap::pte_of"),
     # ---- the frame gate: what an app may hand the core to send (egress.rs)

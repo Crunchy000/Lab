@@ -556,7 +556,7 @@ fn build_tables(k: usize) {
     // A clone slot's window is its template's size; its page map comes
     // with its first run (`Core::respawn`).
     let clone = template_of(k);
-    let (first, n) = units(clone.unwrap_or(k));
+    let (first, n) = units(base_of(k));
     if !(1..=mmu::MAX_UNITS).contains(&n) || first.saturating_add(n) > mmu::TOTAL_UNITS {
         fatal("a process has no memory units");
     }
@@ -1762,7 +1762,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 Some(list) if first => ports = Some(list.split(',').filter_map(|p| p.parse().ok()).collect()),
                 _ if w.starts_with("out=") => outs = w.strip_prefix("out=").map(out_list),
                 _ if w == "tcp=own" => {} // read by `load`: the app runs its own TCP; not part of its argv
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3137,7 +3137,8 @@ impl Core {
 
     /// Container `k` has no thread left anywhere.
     fn finish(&mut self, k: usize, end: End) {
-        if is_clone_slot(k) {
+        // A layer that froze keeps its pages: its clones start from them.
+        if is_clone_slot(k) && !(is_template(k) && matches!(end, End::Freeze)) {
             return self.clone_end(k, end);
         }
         match end {
@@ -3593,6 +3594,21 @@ pub fn reuse_of(t: usize) -> u32 {
 /// `reuse=` of each template (0: not given).
 static REUSE: [core::sync::atomic::AtomicU32; MAX_PROCS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_PROCS];
 
+/// The process whose units clone slot `k`'s window is (its template's,
+/// or for a layer's clone the base the layers start from); `k` itself for
+/// any other process.
+fn base_of(k: usize) -> usize {
+    let mut b = k;
+    // A chain of templates is at most MAX_PROCS long (each a process).
+    for _ in 0..MAX_PROCS {
+        match template_of(b) {
+            Some(t) => b = t,
+            None => break,
+        }
+    }
+    b
+}
+
 fn is_clone_slot(k: usize) -> bool {
     template_of(k).is_some()
 }
@@ -3612,9 +3628,18 @@ fn is_frozen(k: usize) -> bool {
 }
 
 /// Clone slot `k` starts a run only when asked (`clone_take`): its
-/// template is a capability task, whose runs serve connections.
+/// template is a capability task, whose runs serve connections. A layer
+/// (a clone slot that is a template too) runs once, as soon as its
+/// template has frozen, to set itself up.
 fn on_demand(k: usize) -> bool {
-    template_of(k).is_some_and(cap_only)
+    template_of(k).is_some_and(cap_only) && !is_template(k)
+}
+
+/// `shared=1` on template `k`: other tenants' layers may start from it.
+static SHARED: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+fn is_shared(k: usize) -> bool {
+    SHARED.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
 /// Clone slot `k` has nothing for the scheduler to do: its template has
@@ -3686,8 +3711,25 @@ fn clone_setup(nproc: usize) {
         if cfg!(not(target_arch = "aarch64")) {
             fatal(&format!("process {k}: template={name}: clones are Arm only"));
         }
-        if cmd_word(k, "clone_of=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() {
-            fatal(&format!("process {k}: template={name}: a template is not a clone, and has no scratch region, TCP of its own or lambda port (yet)"));
+        // A template that is also a clone (`clone_of=`) is a layer: it
+        // starts from its template's state, sets itself up further, and
+        // freezes again; its own clones start from there.
+        if scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() {
+            fatal(&format!("process {k}: template={name}: a template has no scratch region, TCP of its own or lambda port (yet)"));
+        }
+        match cmd_word(k, "shared=").as_deref() {
+            None | Some("0") => {}
+            Some("1") => {
+                // Its memory is read by every tenant that layers on it: a
+                // runtime, set up from public files, never a tenant's.
+                if cmd_text(k).is_some_and(|t| t.contains("/secrets")) {
+                    fatal(&format!("process {k}: template={name} shared=1: a shared template reads no tenant's secrets"));
+                }
+                if let Some(a) = SHARED.get(k) {
+                    a.store(true, Ordering::Relaxed);
+                }
+            }
+            Some(w) => fatal(&format!("process {k}: shared={w}: 1 (other tenants' layers may start from it) or 0")),
         }
         if (0..k).any(|j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) {
             fatal(&format!("process {k}: template={name}: two templates of that name"));
@@ -3725,8 +3767,14 @@ fn clone_setup(nproc: usize) {
         }
         // Its template's memory holds its template's tenant's data (its
         // environment may hold that tenant's secrets).
-        if tenant_of(k) != tenant_of(t) {
-            fatal(&format!("process {k}: clone_of={name}: a clone is its template's tenant (tenant={} here, {} there)", tenant_of(k), tenant_of(t)));
+        // Its template's memory holds its template's tenant's data, unless
+        // that is a shared runtime (`shared=1`), which another tenant's
+        // layer may start from (and then hold its own data, on top).
+        if tenant_of(k) != tenant_of(t) && !(is_shared(t) && is_template(k)) {
+            fatal(&format!("process {k}: clone_of={name}: a clone is its template's tenant (tenant={} here, {} there), unless that template is shared=1 and this is a layer (template=)", tenant_of(k), tenant_of(t)));
+        }
+        if is_template(k) && cmd_word(k, "runs=").is_some() {
+            fatal(&format!("process {k}: clone_of={name} template=: a layer runs once, to set up (no runs=)"));
         }
         if let Some(w) = cmd_word(k, "runs=") {
             match w.parse::<u64>() {
@@ -3781,7 +3829,7 @@ fn pools_setup(nproc: usize, at: &[(usize, u64, u64)]) {
 pub fn cow_fill(i: u64, g: u32) -> bool {
     let k = active();
     let (Some(t), Some(l3)) = (template_of(k), l3_addr(k)) else { return false };
-    let pages = units(t).1.saturating_mul(mmu::UNIT_PAGES);
+    let pages = units(base_of(t)).1.saturating_mul(mmu::UNIT_PAGES);
     if i >= pages || g as u64 >= mmu::MAX_GFRAMES {
         return false;
     }
@@ -3945,7 +3993,10 @@ impl Core {
         let (mapped, rw) = pm_of(k).map_or((0, 0), |pm| {
             pm.perm.iter().fold((0u64, 0u64), |(m, w), &p| (m.saturating_add((p != mmu::P_NONE) as u64), w.saturating_add((p == mmu::P_RW) as u64)))
         });
-        println!("ok    template: {tag} froze after {} ms: {mapped} pages mapped, {rw} of them writable; its clones start from here", arch::now_us().saturating_sub(p.life.run_start()) / 1000);
+        // A layer: the pages it made its own on top of its template's.
+        let own = pm_of(k).filter(|pm| pm.is_clone_map()).map(|pm| (0..pm.n_pages()).filter(|&i| pm.own_at(i) != mmu::NO_FRAME).fold(0u64, |n, _| n.saturating_add(1)));
+        let layer = own.map_or(String::new(), |n| format!(" (a layer: {n} of them its own, on top of its template's)"));
+        println!("ok    template: {tag} froze after {} ms: {mapped} pages mapped, {rw} of them writable{layer}; its clones start from here", arch::now_us().saturating_sub(p.life.run_start()) / 1000);
         for j in 0..self.procs.len() {
             if template_of(j) == Some(k) && is_mine(j) {
                 self.reload(j);
@@ -4000,6 +4051,14 @@ impl Core {
             println!("FAIL  core: {tag} (a clone) ended with threads left; not started again");
             return;
         }
+        // A layer that ended without freezing is not tried again: its
+        // clones have nothing to start from (`respawn` stops them).
+        if is_template(k) {
+            println!("FAIL  core: {tag} (a layer) ended before it froze; its clones do not run");
+            p.life.failed();
+            self.power_off_if_done(k);
+            return;
+        }
         self.reload(k);
     }
 
@@ -4042,6 +4101,8 @@ impl Core {
         } else if pm_of(k).is_none() {
             // Its first run: a map of its own, every page the template's.
             let pm = match (pm_of(t), POOLS.mine(k, proc_home(k))) {
+                // A layer's clone: below its own pages, the layer's.
+                (Some(tpl), Some(pool)) if tpl.is_clone_map() => Some(clones::spawn_layer(tpl, &pool, k as u16)),
                 (Some(tpl), Some(pool)) => Some(clones::spawn(tpl, &pool, k as u16)),
                 _ => None,
             };

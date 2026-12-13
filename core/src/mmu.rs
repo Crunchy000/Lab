@@ -523,6 +523,12 @@ pub struct PageMap {
     /// clone's `pbs` are the template's units, which it only ever reads
     /// (`cpte`).
     pub own: Vec<u32>,
+    /// Empty, except for a clone of a layer (`layer_of`: a clone that set
+    /// itself up further, then froze): then, per page, the frame the layer
+    /// left there (its own, or one of its layer's), or `NO_FRAME` where the
+    /// page is still the base template's. A clone only ever reads these
+    /// (`cpte`), as it reads the base's units.
+    pub low: Vec<u32>,
 }
 
 /// May an access that needs `write` touch a page with permission `p`?
@@ -542,6 +548,8 @@ impl PageMap {
         &&& forall|i: int| 0 <= i < self.perm@.len() ==> #[trigger] self.perm@[i] <= P_RX
         &&& self.own@.len() == 0 || self.own@.len() == self.perm@.len()
         &&& forall|i: int| 0 <= i < self.own@.len() ==> #[trigger] frame_ok(self.own@[i])
+        &&& self.low@.len() == 0 || (self.own@.len() > 0 && self.low@.len() == self.perm@.len())
+        &&& forall|i: int| 0 <= i < self.low@.len() ==> #[trigger] frame_ok(self.low@[i])
     }
 
     /// A clone of a frozen template.
@@ -554,7 +562,7 @@ impl PageMap {
     /// What the core installs (`pte_at`).
     pub open spec fn l3(self) -> Seq<u64> {
         if self.is_clone() {
-            Seq::new(self.perm@.len(), |i: int| cpte(self.pbs@, self.own@, i as u64, self.perm@[i]))
+            Seq::new(self.perm@.len(), |i: int| cpte(self.pbs@, self.low@, self.own@, i as u64, self.perm@[i]))
         } else {
             Seq::new(self.perm@.len(), |i: int| pte(self.pbs@, i as u64, self.perm@[i]))
         }
@@ -590,7 +598,17 @@ impl PageMap {
             perm.push(P_NONE);
             i = i + 1;
         }
-        PageMap { pbs, perm, own: Vec::new() }
+        PageMap { pbs, perm, own: Vec::new(), low: Vec::new() }
+    }
+
+    /// Is this a clone's map (`is_clone`)?
+    pub fn is_clone_map(&self) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.is_clone(),
+    {
+        self.own.len() > 0
     }
 
     /// Pages in the window.
@@ -648,19 +666,22 @@ impl PageMap {
         if self.own.len() == 0 {
             PageMap::pte_of(&self.pbs, i, self.perm[i as usize])
         } else {
-            PageMap::cpte_of(&self.pbs, self.own[i as usize], i, self.perm[i as usize])
+            let l = if self.low.len() == 0 { NO_FRAME } else { self.low[i as usize] };
+            PageMap::cpte_of(&self.pbs, l, self.own[i as usize], i, self.perm[i as usize])
         }
     }
 
     /// A clone's descriptor for page `i` with permission `p`, backed by its
-    /// own frame `g` (or the template's page, for `NO_FRAME`).
-    pub fn cpte_of(pbs: &Vec<u64>, g: u32, i: u64, p: u8) -> (r: u64)
+    /// own frame `g`, or else its layer's frame `l`, or else (both
+    /// `NO_FRAME`) the base template's page.
+    pub fn cpte_of(pbs: &Vec<u64>, l: u32, g: u32, i: u64, p: u8) -> (r: u64)
         requires
             units_ok(pbs@),
             i < pbs@.len() * UNIT_PAGES,
             frame_ok(g),
+            frame_ok(l),
         ensures
-            forall|own: Seq<u32>| i < own.len() && own[i as int] == g ==> r == #[trigger] cpte(pbs@, own, i, p),
+            forall|low: Seq<u32>, own: Seq<u32>| i < own.len() && own[i as int] == g && lowf(low, i) == l ==> r == #[trigger] cpte(pbs@, low, own, i, p),
     {
         if p == P_NONE {
             0
@@ -674,6 +695,13 @@ impl PageMap {
                 a | PG_RX
             } else {
                 0
+            }
+        } else if l != NO_FRAME {
+            let a = APP_PHYS0 + (l as u64) * 4096;
+            if p == P_RX {
+                a | PG_RX
+            } else {
+                a | PG_R
             }
         } else if p == P_RW {
             proof {
@@ -697,6 +725,7 @@ impl PageMap {
             m.is_clone(),
             m.pbs@ == self.pbs@,
             m.perm@ == self.perm@,
+            m.low@.len() == 0,
             forall|i: int| 0 <= i < m.pages() ==> #[trigger] m.own@[i] == NO_FRAME,
     {
         let n = self.n_pages();
@@ -717,7 +746,56 @@ impl PageMap {
             assert(n > 0) by (nonlinear_arith)
                 requires n == self.pbs@.len() * UNIT_PAGES, self.pbs@.len() >= 1;
         }
-        PageMap { pbs: self.pbs.clone(), perm: self.perm.clone(), own }
+        PageMap { pbs: self.pbs.clone(), perm: self.perm.clone(), own, low: Vec::new() }
+    }
+
+    /// A clone of this clone, which set itself up and froze (a layer): the
+    /// same units, the same permissions, no page of its own yet, and below
+    /// that each page as the layer has it, read, never written: the
+    /// layer's own frame, or its layer's (`low`), or the base's unit.
+    pub fn layer_of(&self) -> (m: PageMap)
+        requires
+            self.wf(),
+            self.is_clone(),
+        ensures
+            m.wf(),
+            m.is_clone(),
+            m.pbs@ == self.pbs@,
+            m.perm@ == self.perm@,
+            m.low@.len() == m.pages(),
+            forall|i: int| 0 <= i < m.pages() ==> #[trigger] m.own@[i] == NO_FRAME,
+            forall|i: int| 0 <= i < m.pages() ==> #[trigger] m.low@[i] == (if self.own@[i] != NO_FRAME { self.own@[i] } else { lowf(self.low@, i as u64) }),
+    {
+        let n = self.n_pages();
+        let mut own: Vec<u32> = Vec::new();
+        let mut low: Vec<u32> = Vec::new();
+        let mut i: u64 = 0;
+        while i < n
+            invariant
+                self.wf(),
+                self.is_clone(),
+                i <= n,
+                n == self.pages(),
+                own@.len() == i,
+                low@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] own@[k] == NO_FRAME,
+                forall|k: int| 0 <= k < i ==> #[trigger] low@[k] == (if self.own@[k] != NO_FRAME { self.own@[k] } else { lowf(self.low@, k as u64) }),
+                forall|k: int| 0 <= k < i ==> #[trigger] frame_ok(low@[k]),
+            decreases n - i,
+        {
+            let g = self.own[i as usize];
+            let l = if g != NO_FRAME {
+                g
+            } else if self.low.len() == 0 {
+                NO_FRAME
+            } else {
+                self.low[i as usize]
+            };
+            own.push(NO_FRAME);
+            low.push(l);
+            i = i + 1;
+        }
+        PageMap { pbs: self.pbs.clone(), perm: self.perm.clone(), own, low }
     }
 
     /// A clone's permissions back to its template's `tpl` (same units);
@@ -731,6 +809,7 @@ impl PageMap {
             final(self).wf(),
             final(self).pbs@ == old(self).pbs@,
             final(self).own@ == old(self).own@,
+            final(self).low@ == old(self).low@,
             final(self).perm@ == tpl.perm@,
     {
         self.perm = tpl.perm.clone();
@@ -767,6 +846,7 @@ impl PageMap {
             final(self).pbs@ == old(self).pbs@,
             final(self).perm@ == old(self).perm@,
             final(self).own@ == old(self).own@.update(i as int, g),
+            final(self).low@ == old(self).low@,
     {
         self.own.set(i as usize, g);
     }
@@ -809,6 +889,7 @@ impl PageMap {
             final(self).wf(),
             final(self).pbs@ == old(self).pbs@,
             final(self).own@ == old(self).own@,
+            final(self).low@ == old(self).low@,
             forall|i: int| lo <= i < hi ==> #[trigger] final(self).perm@[i] == p,
             forall|i: int| 0 <= i < old(self).pages() && !(lo <= i < hi) ==> #[trigger] final(self).perm@[i] == old(self).perm@[i],
     {
@@ -820,6 +901,7 @@ impl PageMap {
                 self.wf(),
                 self.pbs@ == old(self).pbs@,
                 self.own@ == old(self).own@,
+                self.low@ == old(self).low@,
                 forall|k: int| lo <= k < i ==> #[trigger] self.perm@[k] == p,
                 forall|k: int| 0 <= k < old(self).pages() && !(lo <= k < i) ==> #[trigger] self.perm@[k] == old(self).perm@[k],
             decreases hi - i,
@@ -995,10 +1077,16 @@ pub open spec fn frame_addr(g: u32) -> u64 {
     (APP_PHYS0 + (g as u64) * 4096) as u64
 }
 
+/// The frame a clone's layer left at page `i` (`NO_FRAME`: none, the base's
+/// page; also for a clone of the base itself, whose `low` is empty).
+pub open spec fn lowf(low: Seq<u32>, i: u64) -> u32 {
+    if (i as int) < low.len() { low[i as int] } else { NO_FRAME }
+}
+
 /// A clone's level-3 descriptor for page `i` with permission `p`: its own
-/// frame with `p`, or else the template's page, read-only if `p` would let
-/// it be written.
-pub open spec fn cpte(pbs: Seq<u64>, own: Seq<u32>, i: u64, p: u8) -> u64 {
+/// frame with `p`; or else its layer's frame, read-only; or else the base
+/// template's page, read-only if `p` would let it be written.
+pub open spec fn cpte(pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>, i: u64, p: u8) -> u64 {
     if p == P_NONE {
         0
     } else if own[i as int] != NO_FRAME {
@@ -1010,6 +1098,12 @@ pub open spec fn cpte(pbs: Seq<u64>, own: Seq<u32>, i: u64, p: u8) -> u64 {
             frame_addr(own[i as int]) | PG_RX
         } else {
             0
+        }
+    } else if lowf(low, i) != NO_FRAME {
+        if p == P_RX {
+            frame_addr(lowf(low, i)) | PG_RX
+        } else {
+            frame_addr(lowf(low, i)) | PG_R
         }
     } else if p == P_RW {
         page_pa(pbs, i) | PG_R
@@ -1737,13 +1831,14 @@ pub fn wipe_at(pa: u64, len: u64, first: u64, n: u64) -> (r: Option<(u64, u64, u
 /// page of the window lands either on the template's page, which neither
 /// the clone nor the core can write through these tables, or on the
 /// clone's own frame for that page.
-pub open spec fn isolated_c(w: Walk, va: u64, pbs: Seq<u64>, own: Seq<u32>) -> bool {
+pub open spec fn isolated_c(w: Walk, va: u64, pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>) -> bool {
     match w {
         Walk::Wild => false,
         Walk::Fault => !in_core(va),
         Walk::Map(a) => {
             &&& in_win(va, pbs.len()) ==> (
                     (a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64)) && !a.el0_write && !a.el1_write)
+                    || (lowf(low, page_of(va) as u64) != NO_FRAME && a.pa == (frame_addr(lowf(low, page_of(va) as u64)) | (va & 0xfffu64)) && !a.el0_write && !a.el1_write)
                     || (own[page_of(va)] != NO_FRAME && a.pa == (frame_addr(own[page_of(va)]) | (va & 0xfffu64))))
             &&& !in_win(va, pbs.len()) ==> a.pa == phys(va)
             &&& (a.el0_read || a.el0_write || a.el0_exec) ==> in_win(va, pbs.len()) && !a.device
@@ -1763,6 +1858,7 @@ pub open spec fn tables_ok_c(
     l3: Seq<u64>,
     l3_addr: u64,
     pbs: Seq<u64>,
+    low: Seq<u32>,
     own: Seq<u32>,
     perm: Seq<u8>,
 ) -> bool {
@@ -1773,6 +1869,7 @@ pub open spec fn tables_ok_c(
     &&& perm.len() == pbs.len() * UNIT_PAGES
     &&& own.len() == perm.len()
     &&& forall|i: int| 0 <= i < own.len() ==> #[trigger] frame_ok(own[i])
+    &&& forall|i: int| 0 <= i < low.len() ==> #[trigger] frame_ok(low[i])
     &&& forall|i: int| 0 <= i < perm.len() ==> #[trigger] perm[i] <= P_RX
     &&& l2_addr & 0xfff == 0
     &&& l2_addr < 0x1_0000_0000
@@ -1783,23 +1880,24 @@ pub open spec fn tables_ok_c(
     &&& l1[2] == 0
     &&& l1[3] == DEV2_BLOCK
     &&& forall|j: int| 0 <= j < 512 ==> #[trigger] l2[j] == l2_entry(l3_addr, j as u64, pbs.len())
-    &&& forall|i: int| 0 <= i < l3.len() ==> #[trigger] l3[i] == cpte(pbs, own, i as u64, perm[i])
+    &&& forall|i: int| 0 <= i < l3.len() ==> #[trigger] l3[i] == cpte(pbs, low, own, i as u64, perm[i])
 }
 
 /// A clone page's descriptor: where it points and which bits it has.
-proof fn lemma_cpte(pbs: Seq<u64>, own: Seq<u32>, va: u64, p: u8)
+proof fn lemma_cpte(pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>, va: u64, p: u8)
     requires
         units_ok(pbs),
         in_win(va, pbs.len()),
         own.len() == pbs.len() * UNIT_PAGES,
         forall|i: int| 0 <= i < own.len() ==> #[trigger] frame_ok(own[i]),
+        forall|i: int| 0 <= i < low.len() ==> #[trigger] frame_ok(low[i]),
         p <= P_RX,
     ensures
         0 <= page_of(va) < pbs.len() * UNIT_PAGES,
         0 <= unit_of(va) < pbs.len(),
         ({
             let i = page_of(va);
-            let f = cpte(pbs, own, i as u64, p);
+            let f = cpte(pbs, low, own, i as u64, p);
             &&& (p == P_NONE) ==> f & 1 == 0
             &&& (p != P_NONE) ==> {
                 &&& f & 1 == 1
@@ -1812,7 +1910,11 @@ proof fn lemma_cpte(pbs: Seq<u64>, own: Seq<u32>, va: u64, p: u8)
                     &&& (f & TBL) | (va & 0xfffu64) == (frame_addr(own[i]) | (va & 0xfffu64))
                     &&& (f & 0x80 == 0x80) == (p != P_RW)
                 }
-                &&& own[i] == NO_FRAME ==> {
+                &&& own[i] == NO_FRAME && lowf(low, i as u64) != NO_FRAME ==> {
+                    &&& (f & TBL) | (va & 0xfffu64) == (frame_addr(lowf(low, i as u64)) | (va & 0xfffu64))
+                    &&& f & 0x80 == 0x80
+                }
+                &&& own[i] == NO_FRAME && lowf(low, i as u64) == NO_FRAME ==> {
                     &&& (f & TBL) | (va & 0xfffu64) == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
                     &&& f & 0x80 == 0x80
                 }
@@ -1844,6 +1946,25 @@ proof fn lemma_cpte(pbs: Seq<u64>, own: Seq<u32>, va: u64, p: u8)
             && (a | PG_RX) & 0x40 == 0x40 && (a | PG_RX) & 0x1c != 0 && (a | PG_RX) & 0x0020_0000_0000_0000 != 0
             && (a | PG_RX) & 0x80 == 0x80 && (a | PG_RX) & 0x0040_0000_0000_0000 == 0) by (bit_vector)
             requires a & 0xfff == 0, a < 0x100_0000_0000u64;
+    } else if p != P_NONE && lowf(low, i as u64) != NO_FRAME {
+        // The layer's frame, read-only.
+        let g = lowf(low, i as u64);
+        let a = frame_addr(g);
+        assert(frame_ok(low[i]));
+        assert((g as u64) < MAX_GFRAMES);
+        assert(a & 0xfff == 0 && a < 0x100_0000_0000u64) by (bit_vector)
+            requires
+                a == 0x4800_0000u64 + (g as u64) * 4096,
+                (g as u64) < 268_140_544u64,
+        ;
+        assert((a | PG_R) & 1 == 1 && (a | PG_R) & 3 == 3 && (a | PG_R) & 0x0000_ffff_ffff_f000u64 == a
+            && (a | PG_R) & 0x40 == 0x40 && (a | PG_R) & 0x1c != 0 && (a | PG_R) & 0x0020_0000_0000_0000 != 0
+            && (a | PG_R) & 0x80 == 0x80 && (a | PG_R) & 0x0040_0000_0000_0000 != 0) by (bit_vector)
+            requires a & 0xfff == 0, a < 0x100_0000_0000u64;
+        assert((a | PG_RX) & 1 == 1 && (a | PG_RX) & 3 == 3 && (a | PG_RX) & 0x0000_ffff_ffff_f000u64 == a
+            && (a | PG_RX) & 0x40 == 0x40 && (a | PG_RX) & 0x1c != 0 && (a | PG_RX) & 0x0020_0000_0000_0000 != 0
+            && (a | PG_RX) & 0x80 == 0x80 && (a | PG_RX) & 0x0040_0000_0000_0000 == 0) by (bit_vector)
+            requires a & 0xfff == 0, a < 0x100_0000_0000u64;
     } else if p == P_RW {
         // The template's page, read-only.
         let pb = pbs[unit_of(va)];
@@ -1870,9 +1991,9 @@ proof fn lemma_cpte(pbs: Seq<u64>, own: Seq<u32>, va: u64, p: u8)
 /// a page of its own lands on its own frame with the map's permissions; a
 /// page that is still the template's lands on the template's page, and
 /// neither the clone nor the core can write it.
-pub proof fn lemma_page_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, own: Seq<u32>, perm: Seq<u8>, va: u64)
+pub proof fn lemma_page_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>, perm: Seq<u8>, va: u64)
     requires
-        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, own, perm),
+        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, low, own, perm),
         in_win(va, pbs.len()),
     ensures
         0 <= page_of(va) < pbs.len() * UNIT_PAGES,
@@ -1887,7 +2008,12 @@ pub proof fn lemma_page_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>
                 &&& a.pa == (frame_addr(own[page_of(va)]) | (va & 0xfffu64))
                 &&& a.el0_write == (perm[page_of(va)] == P_RW)
             }
-            &&& own[page_of(va)] == NO_FRAME ==> {
+            &&& own[page_of(va)] == NO_FRAME && lowf(low, page_of(va) as u64) != NO_FRAME ==> {
+                &&& a.pa == (frame_addr(lowf(low, page_of(va) as u64)) | (va & 0xfffu64))
+                &&& !a.el0_write
+                &&& !a.el1_write
+            }
+            &&& own[page_of(va)] == NO_FRAME && lowf(low, page_of(va) as u64) == NO_FRAME ==> {
                 &&& a.pa == (pbs[unit_of(va)] | (va & 0x3ff_ffffu64))
                 &&& !a.el0_write
                 &&& !a.el1_write
@@ -1899,19 +2025,19 @@ pub proof fn lemma_page_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>
     let j = (va >> 21u64) & 0x1ffu64;
     assert(l2[j as int] == l2_entry(l3_addr, j, pbs.len()));
     let i = page_of(va);
-    assert(l3[i] == cpte(pbs, own, i as u64, perm[i]));
+    assert(l3[i] == cpte(pbs, low, own, i as u64, perm[i]));
     assert(perm[i] <= P_RX);
-    lemma_cpte(pbs, own, va, perm[i]);
+    lemma_cpte(pbs, low, own, va, perm[i]);
 }
 
 /// **The isolation theorem for a clone**: with its tables, every one of the
 /// 2^32 virtual addresses satisfies `isolated_c`, whatever its map says.
-pub proof fn lemma_isolated_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, own: Seq<u32>, perm: Seq<u8>, va: u64)
+pub proof fn lemma_isolated_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>, perm: Seq<u8>, va: u64)
     requires
-        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, own, perm),
+        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, low, own, perm),
         va < 0x1_0000_0000,
     ensures
-        isolated_c(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pbs, own),
+        isolated_c(walk(l1, l2, l2_addr, l3, l3_addr, va), va, pbs, low, own),
 {
     let i = va >> 30u64;
     assert(i < 4) by (bit_vector)
@@ -1920,7 +2046,7 @@ pub proof fn lemma_isolated_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<
             va < 0x1_0000_0000,
     ;
     if in_win(va, pbs.len()) {
-        lemma_page_c(l1, l2, l2_addr, l3, l3_addr, pbs, own, perm, va);
+        lemma_page_c(l1, l2, l2_addr, l3, l3_addr, pbs, low, own, perm, va);
         assert(!in_core(va));
     } else if i == 0 {
         lemma_dev(va);
@@ -1966,9 +2092,9 @@ pub proof fn lemma_isolated_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<
 /// (`clone.rs` proves those are its own in the pool, which no one else
 /// holds), and the template is never written by any clone; nothing in the
 /// core's memory or a device is reachable.
-pub proof fn lemma_reach_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, own: Seq<u32>, perm: Seq<u8>, va: u64)
+pub proof fn lemma_reach_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64>, l3_addr: u64, pbs: Seq<u64>, low: Seq<u32>, own: Seq<u32>, perm: Seq<u8>, va: u64)
     requires
-        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, own, perm),
+        tables_ok_c(l1, l2, l2_addr, l3, l3_addr, pbs, low, own, perm),
         va < 0x1_0000_0000,
     ensures
         walk(l1, l2, l2_addr, l3, l3_addr, va) matches Walk::Map(a) ==> ((a.el0_read || a.el0_write || a.el0_exec) ==> {
@@ -1978,10 +2104,11 @@ pub proof fn lemma_reach_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64
             &&& !a.device
             &&& !(CORE_START <= a.pa < CORE_END)
             &&& ((pbs[unit_of(va)] <= a.pa < pbs[unit_of(va)] + APP_SIZE && !a.el0_write && !a.el1_write)
+                || (lowf(low, page_of(va) as u64) != NO_FRAME && frame_addr(lowf(low, page_of(va) as u64)) <= a.pa < frame_addr(lowf(low, page_of(va) as u64)) + 4096 && !a.el0_write && !a.el1_write)
                 || (own[page_of(va)] != NO_FRAME && frame_addr(own[page_of(va)]) <= a.pa < frame_addr(own[page_of(va)]) + 4096))
         }),
 {
-    lemma_isolated_c(l1, l2, l2_addr, l3, l3_addr, pbs, own, perm, va);
+    lemma_isolated_c(l1, l2, l2_addr, l3, l3_addr, pbs, low, own, perm, va);
     if let Walk::Map(a) = walk(l1, l2, l2_addr, l3, l3_addr, va) {
         if a.el0_read || a.el0_write || a.el0_exec {
             lemma_pte(pbs, va, P_R);
@@ -1992,6 +2119,16 @@ pub proof fn lemma_reach_c(l1: Seq<u64>, l2: Seq<u64>, l2_addr: u64, l3: Seq<u64
             if own[i] != NO_FRAME && a.pa == (frame_addr(own[i]) | (va & 0xfffu64)) {
                 let g = own[i];
                 assert(frame_ok(g));
+                let fa = frame_addr(g);
+                assert(fa <= (fa | (va & 0xfffu64)) && (fa | (va & 0xfffu64)) < fa + 4096 && fa >= 0x4800_0000u64)
+                    by (bit_vector)
+                    requires
+                        fa == 0x4800_0000u64 + (g as u64) * 4096,
+                        (g as u64) < 268_140_544u64,
+                ;
+            } else if lowf(low, i as u64) != NO_FRAME && a.pa == (frame_addr(lowf(low, i as u64)) | (va & 0xfffu64)) {
+                let g = lowf(low, i as u64);
+                assert(frame_ok(low[i]));
                 let fa = frame_addr(g);
                 assert(fa <= (fa | (va & 0xfffu64)) && (fa | (va & 0xfffu64)) < fa + 4096 && fa >= 0x4800_0000u64)
                     by (bit_vector)
