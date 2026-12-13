@@ -213,13 +213,17 @@ impl Fds {
     }
 
     /// The app is gone: give every socket back.
-    pub fn close_all(&mut self, net: &mut Option<NetStack>) {
+    /// `may_hold_ports`: false for a capability task, which has no call
+    /// that claims a port (`abi=cap` refuses every word that would give it
+    /// one, `not_for_cap`), so the backstop's scans of every port can be
+    /// skipped: they are most of the cost of ending a clone's run.
+    pub fn close_all(&mut self, net: &mut Option<NetStack>, may_hold_ports: bool) {
         for fd in 0..self.table.len() {
             self.close(net, (fd as i64).saturating_add(3));
         }
         self.table.clear();
         // Backstop: whatever the descriptor bookkeeping missed, this process holds no port.
-        if let Some(n) = net.as_mut() {
+        if let Some(n) = net.as_mut().filter(|_| may_hold_ports) {
             n.release_owner(self.owner);
         }
     }

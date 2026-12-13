@@ -63,6 +63,8 @@ rough order. Tick an item when it lands.
   - [ ] CPython and QuickJS on native wasi-libc, with posix threads
   - [x] A strict shared gateway: verified RFC 9112 request heads (`src/h1.rs`), each request to its tenant's handler, every response framed by the gateway (`src/gateway.rs`, `fuzz/fuzz_targets/h1.rs`, `guest/dispatch.sh`)
   - [x] A fresh clone of the tenant's handler for each request: `task_freeze`, the gateway's connect takes a parked clone (`guest/links.rs`, `guest/dispatch.sh`, `guest/gwbench.sh CLONES=N`)
+  - [x] A warm clone reused for up to N requests of its tenant (`reuse=N`); a clone's end no longer scans every port or the whole page table
+  - [ ] Memory back from idle tenants: one shared pool of clone pages for the whole machine (not a pool per slot), and templates that hold only the pages they touched (not a whole 64 MiB unit)
   - [ ] Python and JavaScript handlers, wasi:http-style
   - [ ] Websockets through the gateway
   - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels

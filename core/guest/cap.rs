@@ -364,6 +364,9 @@ fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> (TNext, u64) {
                     Some(Fd::Listener { li, .. }) if read => {
                         if crate::links::pending(k8, *li) {
                             event(&mut out, userdata, nr::SUCCESS, tag, 0);
+                        } else if crate::links::spent(k8, *li) {
+                            // A clone's run that may take no more: it may end.
+                            event(&mut out, userdata, nr::SUCCESS, tag, nr::EVENT_FD_READWRITE_HANGUP);
                         } else {
                             later = true;
                         }
@@ -499,7 +502,9 @@ impl Proc {
                 }
                 let owner = self.fds.owner();
                 let Some(id) = crate::links::accept(owner, li) else {
-                    return if nonblock { Some(nr::EAGAIN) } else { None };
+                    // A spent copy (`links::spent`) is given nothing more:
+                    // waiting for it would be forever.
+                    return if nonblock || crate::links::spent(owner, li) { Some(nr::EAGAIN) } else { None };
                 };
                 match self.cap.fds.insert(Fd::Link { id, nonblock: a[1] != 0 }) {
                     Ok(fd) if abi::write_u32(pm, a[2], fd as u32) => nr::SUCCESS,

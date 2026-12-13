@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The shared gateway's request rate: GATEWAYS copies of the gateway (one per
-# core, a port group) in front of two tenants' handlers (one each, no
-# clones yet), on CORES cores; CLIENTS processes on the host each send
+# core, a port group) in front of two tenants' handlers (one long-lived
+# handler each, or clones with CLONES=N), on CORES cores; CLIENTS processes on the host each send
 # GET /health for SECS seconds, alternating tenants, with keep-alive and
 # then with a connection per request.
 #   guest/gwbench.sh                                  1 core, 1 gateway
 #   CORES=2 GATEWAYS=2 guest/gwbench.sh
 #   CORES=2 CLONES=4 guest/gwbench.sh               (each request in a fresh clone)
+#   CORES=2 CLONES=2 REUSE=1000 guest/gwbench.sh    (a clone serves up to 1000 requests)
 #   QEMU_AARCH64=$PWD/kvm/qemu CORES=4 GATEWAYS=4 guest/gwbench.sh   (KVM, kvm/README.md)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -32,8 +33,8 @@ if [[ $clones == 0 ]]; then
 else
   # Each tenant a template that freezes once set up, with CLONES clone
   # slots spread over the cores: every request runs in a fresh clone.
-  cmd 0 "abi=cap listen=acme tenant=0 template=acme pool=${POOL_MIB:-8} dispatch acme"
-  cmd 1 "abi=cap listen=beta tenant=1 template=beta pool=${POOL_MIB:-8} dispatch beta"
+  cmd 0 "abi=cap listen=acme tenant=0 template=acme pool=${POOL_MIB:-8} reuse=${REUSE:-1} dispatch acme"
+  cmd 1 "abi=cap listen=beta tenant=1 template=beta pool=${POOL_MIB:-8} reuse=${REUSE:-1} dispatch beta"
   for t in 0 1; do
     name=$([[ $t == 0 ]] && echo acme || echo beta)
     for ((j = 0; j < clones; j++)); do
@@ -57,9 +58,9 @@ ld+=(-device "loader,file=$relay,addr=0x47800000,force-raw=on")
   "${ld[@]}" -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
-python3 - "$port" "$clients" "$secs" "$cores" "$gws" "$clones" <<'PY' || { echo "--- serial log, last 40 lines"; grep -av "^ok    abi" "$tmp/serial.log" | grep -av "os error 11" | grep -av "^ok    \(abi\|link\|disk\|memory\|pci\)" | tail -n 60; exit 1; }
+python3 - "$port" "$clients" "$secs" "$cores" "$gws" "$clones" "${REUSE:-1}" <<'PY' || { echo "--- serial log, last 40 lines"; grep -av "^ok    abi" "$tmp/serial.log" | grep -av "os error 11" | grep -av "^ok    \(abi\|link\|disk\|memory\|pci\)" | tail -n 60; exit 1; }
 import multiprocessing as mp, socket, sys, time
-port, clients, secs, cores, gws, clones = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6])
+port, clients, secs, cores, gws, clones, reuse = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
 
 def one(host, s=None):
     s = s or socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -96,5 +97,7 @@ for keep in (True, False):
     total = sum(q.get() for _ in ps)
     [p.join() for p in ps]
     mode = "keep-alive" if keep else "a connection each"
-    print(f"ok    gwbench: {total / secs:.0f} requests a second, {mode}: {cores} core(s), {gws} gateway(s), {clients} clients, " + (f"a fresh clone per request ({clones} slots per tenant)" if clones else "one handler per tenant"))
+    print(f"ok    gwbench: {total / secs:.0f} requests a second, {mode}: {cores} core(s), {gws} gateway(s), {clients} clients, " + ((f"a fresh clone per request ({clones} slots per tenant)" if reuse == 1 else f"a clone reused for up to {reuse} requests ({clones} slots per tenant)") if clones else "one handler per tenant"))
 PY
+# What a clone cost, as the core last said (every 1024 runs).
+grep -ao "core: clones: .*" "$tmp/serial.log" | tail -n 1 | sed 's/^/      /' || true
