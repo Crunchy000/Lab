@@ -69,8 +69,9 @@ A capability task has no sockets. It is given connections:
 * `link=NAME` on one other task's command line (a Linux task) lets that task
   open connections to the listener: call `0x1010(name, len)` gives a
   non-blocking descriptor that works with read, write, shutdown, close and
-  epoll. One task may link to a listener, and every listener has one. The
-  boot stops otherwise, with the reason.
+  epoll. Every listener is linked to by one task, or by the copies of one
+  gateway (a port group: `lambda=PORT` and one `tenant=`, typically one copy
+  per core). The boot stops otherwise, with the reason.
 * A link is a pair of byte queues (64 KiB each way) in the core
   (`guest/links.rs`), behind one leaf lock. Each end records the process
   that holds it, and every operation checks that holder, so a descriptor
@@ -113,6 +114,10 @@ and strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
 * **Once a response has begun, nothing from the client reaches that
   handler** (`gateway::client_dest`), and the bytes held for a head never
   exceed 16 KiB (`gateway::may_hold`).
+* **One copy per core.** The gateway keeps nothing between requests, so it
+  runs as a port group: copies on one port (`lambda=8080 tenant=G
+  core=N`), each linked to every tenant, and the core spreads the
+  balancer's connections over them (verified, `netown::Groups`).
 * **Keep-alive with the balancer.** The connection stays open after each
   response unless the request said `Connection: close`; it is closed after
   75 s idle, above an ALB's 60 s, so the balancer closes first.

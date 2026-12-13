@@ -32,18 +32,24 @@ log="$tmp/serial.log"
 port="$(./port.sh)"
 printf '%s\0' "abi=cap listen=acme restarts=3 dispatch acme" > "$tmp/cmd0"
 printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
-printf '%s\0' "relay 8080 acme beta link=acme link=beta tcp=own restarts=0" > "$tmp/cmd2"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
+# Two copies of the gateway, one per core (a port group: lambda=8080, one
+# tenant of their own): the core spreads the balancer's connections over
+# them, and both may link to each tenant.
+printf '%s\0' "relay 8080 acme beta lambda=8080 tenant=9 core=0 link=acme link=beta restarts=0" > "$tmp/cmd2"
+printf '%s\0' "relay 8080 acme beta lambda=8080 tenant=9 core=1 link=acme link=beta restarts=0" > "$tmp/cmd3"
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$disp,addr=0x47000000,force-raw=on" \
   -device "loader,file=$disp,addr=0x47400000,force-raw=on" \
   -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47c00000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
+  -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
@@ -55,7 +61,7 @@ fail() {
 }
 
 python3 - "$port" <<'PY' || fail "the HTTP checks failed"
-import http.client, socket, sys, time
+import http.client, os, socket, sys, time
 port = int(sys.argv[1])
 
 def conn(timeout=20):
@@ -187,15 +193,16 @@ for mode in ("keep-alive", "a connection each"):
         s, b, _ = req(c, ("acme.example", "beta.example")[n % 2], path="/health")
         assert s == 200
         n += 1
-    print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second with {mode} (QEMU, one core, one handler per tenant: no clones yet)")
+    print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second with {mode} (QEMU, {os.environ.get('QEMU_SMP', '1')} core(s), two gateway copies, one handler per tenant: no clones yet)")
 PY
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 need() { grep -aq -- "$1" "$log" || fail "$2"; }
-for t in "0 acme" "1 beta"; do
+for t in "0 acme 2" "1 beta 2" "0 acme 3" "1 beta 3"; do
   set -- $t
-  need "ok    link: process 2 may open connections to listener $2 of process $1" "the gateway was not allowed $2"
+  need "ok    link: process $3 may open connections to listener $2 of process $1" "gateway copy $3 was not allowed $2"
 done
+[[ "$(grep -ac '^relay: 1 connections' "$log")" == 2 ]] || fail "the connections did not reach both gateway copies"
 need "dispatch: panic: asked to crash by /crash" "the tenant did not report its panic"
 need "restarting it (restart #1)" "the core did not restart the tenant"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"

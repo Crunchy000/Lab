@@ -4586,9 +4586,11 @@ fn abi_setup(nproc: usize) {
 
 /// `listen=NAME` on a capability task's command line: a listener it takes
 /// connections from (`sock_accept` on a preopened descriptor, in the order
-/// of the words); `link=NAME` on one other task's: the task that may open
-/// connections to it (the HTTP relay). Each name is listened on once and
-/// linked to once; both must be there. `links.rs`.
+/// of the words); `link=NAME` on other tasks' command lines: the tasks that
+/// may open connections to it (the HTTP gateway). Each name is listened on
+/// once. It is linked to by one task, or by the copies of one gateway: a
+/// port group (`lambda=PORT`, one tenant), typically one copy per core.
+/// `links.rs`.
 fn links_setup(nproc: usize) {
     let mut ls: Vec<links::Listener> = Vec::new();
     for k in 0..nproc.min(MAX_PROCS) {
@@ -4602,22 +4604,32 @@ fn links_setup(nproc: usize) {
             ls.push(links::Listener::new(name, k as u8));
         }
     }
+    // The copies of one gateway: one tenant, one shared port.
+    let group = |k: usize| (tenant_of(k), cmd_word(k, "lambda=").and_then(|p| p.parse::<u16>().ok()));
     for k in 0..nproc.min(MAX_PROCS) {
         for name in cmd_words(k, "link=") {
             if cap_only(k) {
                 fatal(&format!("process {k}: link={name}: a capability task accepts connections, it does not open them"));
             }
             match ls.iter_mut().find(|l| l.name == name) {
-                Some(l) if l.relay.is_none() => {
-                    l.relay = Some(k as u8);
+                Some(l) => {
+                    if l.relays.contains(&(k as u8)) {
+                        fatal(&format!("process {k}: link={name} twice"));
+                    }
+                    if let Some(&j) = l.relays.first() {
+                        let (gj, gk) = (group(j as usize), group(k));
+                        if gj.1.is_none() || gj != gk {
+                            fatal(&format!("process {k}: link={name}: process {j} links to it too, and they are not copies of one task sharing a port (lambda=PORT, the same tenant)"));
+                        }
+                    }
+                    l.relays.push(k as u8);
                     println!("ok    link: process {k} may open connections to listener {name} of process {}", l.owner);
                 }
-                Some(_) => fatal(&format!("process {k}: link={name}: another task already links to it")),
                 None => fatal(&format!("process {k}: link={name}: no task listens on {name} (listen=)")),
             }
         }
     }
-    if let Some(l) = ls.iter().find(|l| l.relay.is_none()) {
+    if let Some(l) = ls.iter().find(|l| l.relays.is_empty()) {
         fatal(&format!("process {}: listen={}: no task links to it (link=)", l.owner, l.name));
     }
     links::setup(ls);

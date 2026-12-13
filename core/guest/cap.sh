@@ -28,7 +28,7 @@ trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 
 # boot CMDLINE...: one process per command line, process 0 the captest
-# image and process 1 the std program, until the machine powers off; its
+# image and processes 1 and 2 the std program, until the machine powers off; its
 # log in $tmp/serial.log.
 boot() {
   local k=0
@@ -43,6 +43,7 @@ boot() {
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$cap,addr=0x47000000,force-raw=on" \
     -device "loader,file=$hello,addr=0x47400000,force-raw=on" \
+    -device "loader,file=$hello,addr=0x47800000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     "${loaders[@]}" \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
@@ -104,7 +105,15 @@ for c in "restarts=0 listen=api hello|abi=cap captest all|listen=api is for a ca
   boot "$a" "$b"
   has "$want" || fail "not refused: $a / $b"
 done
+# Two linkers only if they are copies of one task on one port (a gateway
+# per core): not two unrelated tasks, nor copies of different tenants.
+boot "abi=cap listen=api captest all" "restarts=0 link=api hello" "restarts=0 link=api hello"
+has "they are not copies of one task sharing a port" || fail "two unrelated tasks were both let link to api"
+boot "abi=cap listen=api captest all" "restarts=0 lambda=8090 tenant=1 link=api hello" "restarts=0 lambda=8090 tenant=2 link=api hello"
+has "they are not copies of one task sharing a port" || fail "copies of two tenants were both let link to api"
+boot "abi=cap listen=api captest all" "restarts=0 link=api link=api hello"
+has "link=api twice" || fail "link=api twice was not refused"
 boot "abi=cap listen=api captest all" "restarts=0 link=api hello"
 has "ok    link: process 1 may open connections to listener api of process 0" || fail "listen=api with link=api was not allowed"
 has "cap: all checks passed" || fail "captest did not finish with a listener"
-echo "ok    listen= only on a capability task, link= only from another, each listener with one link: the boot stops otherwise"
+echo "ok    listen= only on a capability task, link= only from another, several links only from copies of one task on one port: the boot stops otherwise"

@@ -81,6 +81,9 @@ HEAP = re.compile(r"^(alloc::alloc::handle_alloc_error|alloc::raw_vec::(handle_e
 LIBRARY = re.compile(
     r"^<?alloc::collections::(btree|vec_deque)::"
     r"|^<alloc::collections::(btree|vec_deque)::"
+    # Dropping one: the drop glue of a B-tree or deque type, outlined (seen
+    # first as `drop_glue::<btree::map::IntoIter<..>>` on x86-64).
+    r"|^core::ptr::drop_glue::<alloc::collections::(btree|vec_deque)::"
     r"|^alloc::fmt::format::format_inner$"    # panics only if a Display impl fails; String never does
     r"|^core::slice::memchr::"
     r"|^core::fmt::"
