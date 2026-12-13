@@ -66,7 +66,11 @@ fn check_clone(c: &PageMap, tpl: &PageMap) {
         let a = d.expect("a mapped page has a valid descriptor");
         assert_eq!(a.el0_x, p == P_RX, "page {i}: executable exactly when its permission says so");
         let g = c.own_at(i);
-        if g == NO_FRAME {
+        let l = c.low.get(i as usize).copied().unwrap_or(NO_FRAME);
+        if g == NO_FRAME && l != NO_FRAME {
+            assert_eq!(a.pa, APP_PHYS0 + l as u64 * 4096, "page {i} is its layer's frame");
+            assert!(!a.el0_w && !a.el1_w, "page {i} is its layer's, and writable");
+        } else if g == NO_FRAME {
             let at = tpl.pbs[(i / UNIT_PAGES) as usize] + i % UNIT_PAGES * 4096;
             assert_eq!(a.pa, at, "page {i} is the template's");
             assert!(!a.el0_w && !a.el1_w, "page {i} is the template's, and writable");
@@ -120,6 +124,59 @@ fn a_write_gives_the_page_a_filled_frame_of_its_own() {
     machine::refuse_fills(false);
     assert_eq!(c.own_at(j), NO_FRAME);
     assert_eq!(pool.free_frames(), free);
+}
+
+/// A layer: a clone that wrote some pages and froze. A clone of it sees
+/// each page as the layer left it (its frame, or the template's page), all
+/// read-only; its own writes take frames of its own pool; its discard gives
+/// back only those, and the layer's frames stay the layer's.
+#[test]
+fn a_clone_of_a_layer_reads_the_layer_and_writes_only_its_own() {
+    cases(4, |r: &mut Rng| {
+        let tpl = template(r, 2, 1);
+        let mut pool = Pool::new(10, 1).unwrap();
+        let mut layer = spawn(&tpl, &pool, 3);
+        let mut fill = Fill::new(layer.n_pages());
+        machine::refuse_fills(false);
+        let rw: Vec<u64> = (0..layer.n_pages()).filter(|&i| layer.get(i) == P_RW).collect();
+        assert!(!rw.is_empty());
+        for &i in rw.iter().step_by(3) {
+            assert!(cow(&mut layer, &mut pool, 3, i, &mut fill));
+        }
+        let _ = machine::take_fills();
+        let mut pool2 = Pool::new(11, 1).unwrap();
+        let mut c = spawn_layer(&layer, &pool2, 4);
+        assert_eq!(c.perm, layer.perm);
+        for i in 0..c.n_pages() {
+            let want = if layer.own_at(i) != NO_FRAME { layer.own_at(i) } else { NO_FRAME };
+            assert_eq!(c.low[i as usize], want, "page {i}: the layer's frame below");
+        }
+        check_clone(&c, &tpl);
+        // Its own writes: a page the layer wrote, and one it did not.
+        let mut fill2 = Fill::new(c.n_pages());
+        let a = rw[0];
+        let b = rw.iter().copied().find(|&i| layer.own_at(i) == NO_FRAME);
+        assert!(cow(&mut c, &mut pool2, 4, a, &mut fill2));
+        assert_eq!(machine::take_fills(), [(a, c.own_at(a))], "filled once, the frame then mapped");
+        if let Some(b) = b {
+            assert!(cow(&mut c, &mut pool2, 4, b, &mut fill2));
+        }
+        check_clone(&c, &tpl);
+        assert_ne!(c.own_at(a), layer.own_at(a), "a frame of its own, not the layer's");
+        // The discard: back to the layer's state, the layer's frames kept.
+        let layer_frames: Vec<u32> = (0..layer.n_pages()).map(|i| layer.own_at(i)).filter(|&g| g != NO_FRAME).collect();
+        discard(&mut c, &mut pool2, 4, &layer);
+        assert!((0..c.n_pages()).all(|i| c.own_at(i) == NO_FRAME));
+        assert_eq!(pool2.free_frames(), pool2.frames(), "the clone's frames all back");
+        for g in layer_frames {
+            assert_eq!(pool.owner_of(g - 10 * UNIT_PAGES as u32), 3, "the layer's frame is still the layer's");
+        }
+        check_clone(&c, &tpl);
+        // A layer of a layer: below each page, the nearest layer's frame.
+        let c2 = spawn_layer(&c, &pool2, 5);
+        assert_eq!(c2.low, c.low, "nothing of its own, so the same frames below");
+        check_clone(&c2, &tpl);
+    });
 }
 
 #[test]

@@ -122,6 +122,27 @@ pub fn spawn(tpl: &PageMap, pool: &Pool, me: u16) -> (pm: PageMap)
     tpl.clone_of()
 }
 
+/// A new clone `me` of a layer: a clone that set itself up further and
+/// froze, whose map is `layer` (its own frames stay its own, never written
+/// again). Every page is as the layer left it, read-only (`mmu::cpte`, the
+/// map's `low`); nothing of its own. `me` must own no frame of the pool.
+pub fn spawn_layer(layer: &PageMap, pool: &Pool, me: u16) -> (pm: PageMap)
+    requires
+        layer.wf(),
+        layer.is_clone(),
+        pool.wf(),
+        me != FREE,
+        forall|f: int| 0 <= f < pool.size() ==> #[trigger] pool.owner_spec(f) != me,
+    ensures
+        holds(pm, *pool, me),
+        pm.pbs@ == layer.pbs@,
+        pm.perm@ == layer.perm@,
+        forall|i: int| 0 <= i < pm.own@.len() ==> #[trigger] pm.own@[i] == NO_FRAME,
+        forall|i: int| 0 <= i < pm.pages() ==> #[trigger] pm.low@[i] == (if layer.own@[i] != NO_FRAME { layer.own@[i] } else { crate::mmu::lowf(layer.low@, i as u64) }),
+{
+    layer.layer_of()
+}
+
 /// The clone `me` wrote page `i`, which is still the template's: give it a
 /// page of its own. A free frame of the pool, filled with the template's
 /// page, then the map uses it (the caller installs `pm.pte_at(i)`). False,
@@ -137,6 +158,7 @@ pub fn cow(pm: &mut PageMap, pool: &mut Pool, me: u16, i: u64, fill: &mut Fill) 
         holds(*final(pm), *final(pool), me),
         final(pm).pbs@ == old(pm).pbs@,
         final(pm).perm@ == old(pm).perm@,
+        final(pm).low@ == old(pm).low@,
         final(fill).filled@.len() == old(fill).filled@.len(),
         ok ==> final(pm).own@ == old(pm).own@.update(i as int, final(pm).own@[i as int]),
         ok ==> final(pm).own@[i as int] != NO_FRAME && final(fill).filled@[i as int],
@@ -227,12 +249,12 @@ pub fn discard(pm: &mut PageMap, pool: &mut Pool, me: u16, tpl: &PageMap)
     requires
         holds(*old(pm), *old(pool), me),
         tpl.wf(),
-        !tpl.is_clone(),
         tpl.pbs@ == old(pm).pbs@,
     ensures
         holds(*final(pm), *final(pool), me),
         final(pm).pbs@ == tpl.pbs@,
         final(pm).perm@ == tpl.perm@,
+        final(pm).low@ == old(pm).low@,
         forall|i: int| 0 <= i < final(pm).own@.len() ==> #[trigger] final(pm).own@[i] == NO_FRAME,
         forall|f: int| 0 <= f < final(pool).size() ==> #[trigger] final(pool).owner_spec(f) != me,
         forall|f: int| 0 <= f < old(pool).size() && old(pool).owner_spec(f) != me ==>
@@ -260,6 +282,7 @@ pub fn discard(pm: &mut PageMap, pool: &mut Pool, me: u16, tpl: &PageMap)
             me != FREE,
             pm.pbs@ == pm0.pbs@,
             pm.perm@ == pm0.perm@,
+            pm.low@ == pm0.low@,
             pm.own@.len() == pm0.own@.len(),
             pool.size() == p0.size(),
             pool.first_spec() == p0.first_spec(),
