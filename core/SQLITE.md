@@ -13,7 +13,12 @@ any one node answer a read ("Write-all, read-one", below).
 The code: `guest/linux/sqlrep` (an app, Rust, libSQL linked in, its own TCP
 on the core). The tests: `guest/linux/sqlrep/test/linux.py` (three
 processes), `guest/linux/sqlrep/test/archive.py` (the archive's restore
-drills), `guest/linux/sqlrep/test/durable.py` (the durable mode) and `guest/sqlrep.sh` (three VMs), all in CI (`sqlite` job).
+drills), `guest/linux/sqlrep/test/durable.py` (the durable mode) and `guest/sqlrep.sh` (three VMs), all in CI (`sqlite` job in `core.yml`): in full
+on pushes to main and on pull requests that touch this stack (its apps, their
+scripts, the node image's stage, `aws/`), and otherwise only `guest/sqlrep.sh`
+once, as a smoke test of the core under it. The AWS driver's rehearsal on QEMU
+(`aws/local/native-rehearse.sh all`) runs nightly (`core-nightly.yml`) and on
+pull requests that touch the driver, the node image or the node's apps.
 
 ## Why libSQL, and what it is used for
 

@@ -36,17 +36,40 @@ jobs:
       pull-requests: read
     outputs:
       arm: ${{ steps.diff.outputs.arm }}
+      sqlite: ${{ steps.diff.outputs.sqlite }}
+      rehearse: ${{ steps.diff.outputs.rehearse }}
     steps:
       - id: diff
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          if [ "${{ github.event_name }}" != pull_request ]; then echo "arm=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Pushes to main run the whole sqlite job but leave the AWS
+          # driver's rehearsal to core-nightly.yml; a manual run does both.
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            rehearse=true; [ "${{ github.event_name }}" = push ] && rehearse=false
+            { echo "arm=true"; echo "sqlite=full"; echo "rehearse=$rehearse"; } >> "$GITHUB_OUTPUT"; exit 0
+          fi
           files="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
           echo "$files"
           other="$(echo "$files" | grep -vE '^core/wasm/(web|test|editor)/|\.md$' || true)"
           if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm and tlb"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
+          # The sqlite job in full only when the replicated SQLite stack or
+          # its tests change (its apps, the scripts that drive them, the
+          # node image's stage, the AWS driver, this file); otherwise only
+          # its smoke test, three VMs on the core.
+          if [ -z "$files" ] || echo "$files" | grep -qE '^core/guest/linux/(sqlrep|objstore|writeall|grpcudp|apptcp|rootfs)/|^core/guest/linux/zig\.sh$|^core/guest/(sqlrep|nodes)\.sh$|^core/guest/kvm/|^core/aws/|^core/images/node-stage\.sh$|^\.github/workflows/core\.yml$'; then
+            echo "sqlite=full" >> "$GITHUB_OUTPUT"
+          else
+            echo "sqlite=smoke" >> "$GITHUB_OUTPUT"; echo "the replicated SQLite stack is unchanged: its smoke test only"
+          fi
+          # The AWS driver's rehearsal on QEMU (about 5 minutes) only for
+          # the driver, the node image and the apps on it.
+          if [ -z "$files" ] || echo "$files" | grep -qE '^core/aws/|^core/images/node-stage\.sh$|^core/guest/nodes\.sh$|^core/guest/linux/(sqlrep|objstore|writeall|apptcp)/|^\.github/workflows/core\.yml$'; then
+            echo "rehearse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rehearse=false" >> "$GITHUB_OUTPUT"
+          fi
 
   diagram:
     # ASSURANCE-DIAGRAM.md must match assurance.toml, and every file it names must exist.
@@ -256,6 +279,11 @@ jobs:
     # where a false primary must also be refused. And on Linux with each
     # database on a raw region (region.rs: no filesystem), through
     # simulated power cuts.
+    # In full on pushes to main, and on pull requests that touch that stack
+    # (the changes job's `sqlite`); any other pull request runs only the
+    # smoke test, three VMs on the core over the apps' own TCP, which checks
+    # the core under it. The AWS driver's rehearsal runs on pull requests
+    # that touch the driver or the node's apps (`rehearse`), and nightly.
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     defaults:
@@ -269,57 +297,84 @@ jobs:
         with:
           path: core/guest/linux/sqlrep/cache
           key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
+      - name: Smoke test - three VMs on the core (aarch64), replication over the apps' own TCP, volumes, VM restarts, promotion
+        if: ${{ needs.changes.outputs.sqlite == 'smoke' }}
+        run: guest/sqlrep.sh
       - name: An S3 server for the archive tests (moto)
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
       - name: Unit tests (SigV4 against AWS's worked example, UTC dates)
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: cd guest/linux/sqlrep && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: Three nodes on Linux - catch-up, snapshot rebuild, chain hash check, failover, fencing
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same three nodes over gRPC on UDP, and a false primary refused (no pinned certificate; another node's)
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" grpc
       - name: The durable mode - answered only once archived, the store down, a lagging replica promoted, an old primary refused
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same with the archive on our object store (guest/linux/objstore) - its own fence, the server killed and started again
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: |
           (cd guest/linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
           python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
       - name: The same on three store nodes (a put on 2 of 3) - one store node down, two down, the primary killed with its store node
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/durable.py "$(guest/linux/sqlrep/build.sh host)" guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore 3
       - name: Write-all, read-one (writeall) - on every node when answered, a replica down and removed and rejoining, a cut-off replica refusing reads, failover, writes sent to any node, removals kept through restarts
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: |
           (cd guest/linux/writeall && cargo test -q --target x86_64-unknown-linux-gnu)
           python3 guest/linux/sqlrep/test/writeall.py "$(guest/linux/sqlrep/build.sh host)"
       - name: The same write-all checks over gRPC on UDP
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/writeall.py "$(guest/linux/sqlrep/build.sh host)" grpc
       - name: The same three nodes with each database on a raw region (region.rs, a file here) instead of a directory
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/linux.py "$(guest/linux/sqlrep/build.sh host)" region
       - name: Power cuts on a region - unflushed sectors lost, torn and reordered at random; every acknowledged write survives
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/region.py "$(guest/linux/sqlrep/build.sh host)"
       - name: Restore drills - archive to S3, time travel, uploads killed half way, a killed primary, damaged and missing objects
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/archive.py "$(guest/linux/sqlrep/build.sh host)" /tmp/moto/bin/moto_server
       - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion, archive to S3
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_SYNC=normal guest/sqlrep.sh
       - name: The same three VMs with each database on the app's raw region (/dev/region, region.rs VFS), the archive restore checked
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_STORE=region SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
       - name: Three VMs on the core in the durable mode - writes answered once the archive holds them, takeover at promotion
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_DURABLE=1 SQLREP_SYNC=normal SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
       - name: Three VMs on the core over gRPC on the core's UDP - VM restarts, promotion
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: The same, commits fsynced only at checkpoints
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
       - name: Over gRPC with each database on a raw region
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_STORE=region SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: Three VMs on the core in write-all, read-one, each database on its raw region - a replica VM removed while down and rejoining, the dead primary removed at promotion
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_WRITEALL=1 SQLREP_STORE=region guest/sqlrep.sh
       - name: The same in write-all over gRPC on the core's UDP
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: SQLREP_WRITEALL=1 SQLREP_TRANSPORT=grpc guest/sqlrep.sh
       - name: The lab's storage node on the core, as on AWS - objstore and sqlrep on each of three VMs at fixed addresses, each its id from its own address (nodes=), checked by the AWS driver's nodecheck
+        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: guest/nodes.sh
       - name: The AWS driver's stages and scenarios against three native nodes rehearsed on QEMU - kills as power cuts, restarts from the same disk, cuts, a node replaced with an empty one
+        if: ${{ needs.changes.outputs.rehearse != 'false' }}
         run: aws/local/native-rehearse.sh all
 
   objstore:

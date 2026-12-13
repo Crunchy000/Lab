@@ -331,3 +331,24 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
       - name: Build, then fuzz the p3 host calls (200000 calls, new seed; the log says how to replay it)
         run: FUZZ_SEED=$((RANDOM * 32768 + RANDOM + 1)) FUZZ_CALLS=200000 ./build.sh
+
+  aws-rehearse:
+    # The AWS driver's stages and scenarios against three native nodes
+    # rehearsed on QEMU (aws/local/native-rehearse.sh). Pushes to main no
+    # longer run it in core.yml's sqlite job; pull requests that touch the
+    # driver, the node image or the node's apps still do.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/sqlrep/cache
+          key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
+      - name: The AWS driver's stages and scenarios against three native nodes rehearsed on QEMU - kills as power cuts, restarts from the same disk, cuts, a node replaced with an empty one
+        run: aws/local/native-rehearse.sh all
