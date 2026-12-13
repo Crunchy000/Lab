@@ -64,8 +64,11 @@ impl Caps {
     /// freezes holding none), and a listener with no copy is not the
     /// clone's to accept on.
     pub fn for_clone(&self, listener: impl Fn(usize) -> Option<usize>) -> Caps {
+        // The same room as any task's table (`new`): `len` is only the
+        // template's slots in use, and a table that full would refuse the
+        // clone's own connection (EMFILE at its accept).
         let n = self.fds.len();
-        let mut fds = Slots::new(n);
+        let mut fds = Slots::new(nr::MAX_FDS);
         let mut holes: Vec<usize> = Vec::new();
         for i in 0..n {
             let fd = match self.fds.get(i) {
@@ -189,6 +192,10 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         }
         nr::FUTEX_WAIT => futex_wait(i, c, a[0], a[1], a[2]),
         nr::FUTEX_WAKE => futex_wake(k8, a[0], a[1], a[2]),
+        // A template's snapshot point (nr.rs); a clone resumes here with 0.
+        nr::TASK_FREEZE if !crate::is_template(k) => ret(nr::EINVAL),
+        nr::TASK_FREEZE if !crate::only_thread(k8) => ret(nr::EBUSY),
+        nr::TASK_FREEZE => TNext::Freeze,
         nr::POLL_ONEOFF => return poll(i, c, k, a),
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };

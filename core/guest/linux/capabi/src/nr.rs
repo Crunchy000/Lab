@@ -128,6 +128,13 @@ pub const FUTEX_WAKE: u64 = 70;
 /// spawned thread gets its own from `thread_spawn`). On x86-64 user code
 /// cannot set the FS base itself. (Wasm's `__tls_base` global.)
 pub const THREAD_SET_TLS: u64 = 71;
+/// `task_freeze()`: a template (`template=NAME`) stops here, its only
+/// thread, and becomes the image its clones start from: each clone starts
+/// as if this call had just returned `SUCCESS`, with the template's memory
+/// copied on write. `INVAL` for a task that is not a template, `BUSY` if
+/// it has other threads. (WASI preview 1's `proc_raise` is gone from
+/// wasi-libc; a snapshot is the machine's, as the calls above are.)
+pub const TASK_FREEZE: u64 = 72;
 
 // ---------------------------------------------------------------- errno --
 // WASI's numbers (wasi_snapshot_preview1 `errno`).
@@ -137,6 +144,7 @@ pub const E2BIG: u64 = 1;
 pub const EACCES: u64 = 2;
 pub const EAGAIN: u64 = 6;
 pub const EBADF: u64 = 8;
+pub const EBUSY: u64 = 10;
 pub const EEXIST: u64 = 20;
 pub const EFAULT: u64 = 21;
 pub const EINVAL: u64 = 28;

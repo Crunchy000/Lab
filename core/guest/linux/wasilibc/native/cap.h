@@ -30,4 +30,8 @@ static inline uint64_t __cap_svc(uint64_t n, uint64_t a0, uint64_t a1, uint64_t 
 #endif
 }
 
+/* task_freeze() (nr.rs TASK_FREEZE): a template's snapshot point. In the
+ * template it does not return; in each clone it returns 0. */
+static inline uint64_t cap_task_freeze(void) { return __cap_svc(72, 0, 0, 0, 0, 0, 0); }
+
 #endif

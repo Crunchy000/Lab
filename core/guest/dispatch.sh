@@ -35,21 +35,29 @@ printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
 # Two copies of the gateway, one per core (a port group: lambda=8080, one
 # tenant of their own): the core spreads the balancer's connections over
 # them, and both may link to each tenant.
-printf '%s\0' "relay 8080 acme beta lambda=8080 tenant=9 core=0 link=acme link=beta restarts=0" > "$tmp/cmd2"
-printf '%s\0' "relay 8080 acme beta lambda=8080 tenant=9 core=1 link=acme link=beta restarts=0" > "$tmp/cmd3"
-timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M -smp "${QEMU_SMP:-1}" -display none \
+printf '%s\0' "relay 8080 acme beta fresh lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh restarts=0" > "$tmp/cmd2"
+printf '%s\0' "relay 8080 acme beta fresh lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh restarts=0" > "$tmp/cmd3"
+# A third tenant, fresh, answers each request in a fresh clone: its
+# handler is a template (it freezes once listening, task_freeze) with two
+# clone slots, one per core, all from image slot 0 (the same program).
+printf '%s\0' "abi=cap listen=fresh tenant=4 image=0 template=fresh pool=8 dispatch fresh" > "$tmp/cmd4"
+printf '%s\0' "clone abi=cap tenant=4 image=0 clone_of=fresh core=0" > "$tmp/cmd5"
+printf '%s\0' "clone abi=cap tenant=4 image=0 clone_of=fresh core=1" > "$tmp/cmd6"
+timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$disp,addr=0x47000000,force-raw=on" \
   -device "loader,file=$disp,addr=0x47400000,force-raw=on" \
   -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
-  -device "loader,file=$relay,addr=0x47c00000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
   -device "loader,file=$tmp/cmd2,addr=0x46ff2000,force-raw=on" \
   -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" \
+  -device "loader,file=$tmp/cmd4,addr=0x46ff4000,force-raw=on" \
+  -device "loader,file=$tmp/cmd5,addr=0x46ff5000,force-raw=on" \
+  -device "loader,file=$tmp/cmd6,addr=0x46ff6000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
@@ -61,7 +69,7 @@ fail() {
 }
 
 python3 - "$port" <<'PY' || fail "the HTTP checks failed"
-import http.client, os, socket, sys, time
+import http.client, json, os, socket, sys, time
 port = int(sys.argv[1])
 
 def conn(timeout=20):
@@ -185,6 +193,30 @@ while True:
     time.sleep(0.3)
 print("ok    gateway: /crash restarted acme alone; beta answered throughout on a kept-alive connection, and acme answers again")
 
+# Each request to fresh runs in a fresh clone of its frozen template: on
+# one kept-alive connection, every /info is a handler's first request on
+# its first connection, and each has its own random seed.
+c = conn()
+seen = set()
+for _ in range(6):
+    s, b, _ = req(c, "fresh.example", path="/info")
+    assert s == 200, s
+    j = json.loads(b)
+    assert j["served"] == 1 and j["connections"] == 1, j
+    seen.add(j["random"])
+assert len(seen) == 6, seen
+# A clone that crashes loses only its own request: the next is answered at
+# once by another fresh clone, with no restart.
+try:
+    s, _, _ = req(conn(10), "fresh.example", path="/crash")
+    assert s == 502, s
+except (OSError, http.client.HTTPException):
+    pass
+t0 = time.time()
+s, b, _ = req(conn(), "fresh.example")
+assert s == 200 and b.startswith(b"hello from tenant fresh"), (s, b)
+print(f"ok    gateway: tenant fresh answered each request in a fresh clone (6 on one connection, each its handler's first, each its own seed); a crashed clone lost only its request, the next answered in {(time.time() - t0) * 1000:.0f} ms")
+
 for mode in ("keep-alive", "a connection each"):
     n, t0, c = 0, time.time(), conn()
     while n < 300:
@@ -193,17 +225,25 @@ for mode in ("keep-alive", "a connection each"):
         s, b, _ = req(c, ("acme.example", "beta.example")[n % 2], path="/health")
         assert s == 200
         n += 1
-    print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second with {mode} (QEMU, {os.environ.get('QEMU_SMP', '1')} core(s), two gateway copies, one handler per tenant: no clones yet)")
+    print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second with {mode} (QEMU, {os.environ.get('QEMU_SMP', '1')} core(s), two gateway copies, acme and beta each one long-lived handler)")
+n, t0 = 0, time.time()
+while n < 100:
+    s, b, _ = req(conn(), "fresh.example", path="/health")
+    assert s == 200
+    n += 1
+print(f"ok    gateway: {n / (time.time() - t0):.0f} requests a second, each in a fresh clone, a connection each (QEMU, {os.environ.get('QEMU_SMP', '1')} core(s))")
 PY
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 need() { grep -aq -- "$1" "$log" || fail "$2"; }
-for t in "0 acme 2" "1 beta 2" "0 acme 3" "1 beta 3"; do
+for t in "0 acme 2" "1 beta 2" "4 fresh 2" "0 acme 3" "1 beta 3" "4 fresh 3"; do
   set -- $t
   need "ok    link: process $3 may open connections to listener $2 of process $1" "gateway copy $3 was not allowed $2"
 done
 [[ "$(grep -ac '^relay: 1 connections' "$log")" == 2 ]] || fail "the connections did not reach both gateway copies"
 need "dispatch: panic: asked to crash by /crash" "the tenant did not report its panic"
 need "restarting it (restart #1)" "the core did not restart the tenant"
+need "ok    template: app\[4\] froze" "the template of tenant fresh did not freeze"
+need "(a clone) .*its run is discarded" "the crashed clone was not discarded"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
 echo "ok    gateway: requests read by the verified strict parser, sent to their tenant's sandbox only, every response framed by the gateway"

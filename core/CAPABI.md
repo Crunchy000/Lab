@@ -54,6 +54,7 @@ library both include.
 | 68 | `thread_exit()` | `done` is cleared and woken: a join |
 | 69, 70 | `futex_wait(addr, expected, deadline)`, `futex_wake(addr, n, *woken)` | Wasm's `memory.atomic.wait32` and `notify` |
 | 71 | `thread_set_tls(tp)` | the main thread's thread pointer, set by the libc from the TLS segment |
+| 72 | `task_freeze()` | a template (`template=NAME`) stops here, set up; each clone resumes here with SUCCESS. INVAL for any other task, BUSY while it has other threads |
 
 Calls 64 and up are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -129,10 +130,25 @@ same functions against a reference written line by line from RFC 9112, and
 Content-Length, and a handler's forged response through the running
 gateway.
 
-Each request's handler is, for now, one long-lived task per tenant (a crash
-restarts it, and the other tenants go on). Once copy-on-write clones land,
-each request gets a fresh clone of the tenant's frozen template, so a
-request can affect no other request even of its own tenant.
+**A fresh clone for each request.** A tenant's handler can be a
+template (`abi=cap listen=NAME template=NAME pool=MiB`) with clone slots
+(`clone_of=NAME core=N`). The handler starts, opens its listener, sets up
+whatever it keeps (an interpreter, imported modules) and calls
+`task_freeze`. From then on each connect to that listener (the gateway
+opens a link for each request) takes a
+parked clone slot (`clone_take`, preferring the gateway's own core), and
+the link goes to that clone's own copy of the listener, inside the
+one lock of the link table. The clone resumes from the freeze with its
+template's memory, copy-on-write, accepts its one link, answers the
+request on it and exits; its run is discarded and the slot parks again. So a
+request can affect no later request, even of its own tenant, and a crash
+loses only that request. With every slot busy, the connect
+says EAGAIN and the gateway retries for up to 2 s before answering 503.
+`guest/dispatch.sh` checks this with a third tenant: six requests on one
+connection, each the handler's first since the freeze, each with its own
+random seed, and a crashed clone losing only its own request. A tenant
+without `template=` keeps one long-lived handler (a crash restarts it, and
+the other tenants go on).
 
 ## wasi-libc, native
 
@@ -213,9 +229,9 @@ Each step is one pull request, merged once CI is green:
      Linux-shaped emulator inside every task. It is untrusted code either
      way: the core's surface is the same.
 4. **HTTP dispatch.** Done: listeners and links, the dispatcher on
-   wasi-libc, and the strict shared gateway with its proofs (above). Next:
-   a fresh clone of the tenant's handler for each request (with the
-   snapshot work), and CPython and QuickJS as handlers.
+   wasi-libc, the strict shared gateway with its proofs (above), and a
+   fresh clone of the tenant's handler for each request. Next: CPython
+   and QuickJS as handlers.
 
    For the handler side, wasi:http-style dispatch is still the aim: the
    core never parses HTTP. The gateway hands each request

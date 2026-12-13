@@ -59,6 +59,11 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         panic!("no listener on fd 3 (listen=NAME): errno {}", libc::errno());
     }
     libc::print(b"dispatch: serving HTTP/1.1 on the connections of fd 3 (wasi-libc, WASI preview 1 only)\n");
+    // A template (`template=NAME`) freezes here, set up and listening; each
+    // clone resumes here (SUCCESS), takes the one connection it was
+    // started for, answers it and exits, and the next request gets a fresh
+    // clone. Any other task is told INVAL and serves on as before.
+    let clone = task_freeze() == 0;
     loop {
         fds.clear();
         let room = conns.len() < MAX_CONNS && !st.quit;
@@ -177,9 +182,29 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                 true
             }
         });
+        if clone && st.conns > 0 && conns.is_empty() {
+            unsafe { libc::exit(0) }
+        }
         if st.quit && conns.is_empty() {
             libc::print(alloc::format!("dispatch: served {} requests on {} connections; quitting\n", st.served, st.conns).as_bytes());
             unsafe { libc::exit(0) }
         }
     }
+}
+
+/// The capability ABI's `task_freeze` (`capabi/src/nr.rs` TASK_FREEZE):
+/// wasi-libc has no wrapper for it, so the call itself.
+fn task_freeze() -> u64 {
+    let r: u64;
+    // SAFETY: a system call that takes no arguments and touches no memory
+    // of ours (the core either stops this task or returns in x0).
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("svc #2", inout("x0") 0u64 => r, in("x8") 72u64, options(nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inout("rax") 72u64 | (1u64 << 62) => r, out("rcx") _, out("r11") _, options(nostack));
+    }
+    r
 }

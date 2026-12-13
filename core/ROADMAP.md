@@ -62,7 +62,7 @@ rough order. Tick an item when it lands.
   - [x] Listeners and links (`listen=`, `link=`, `guest/links.rs`); an HTTP dispatcher in Rust on wasi-libc (`guest/dispatch.sh`)
   - [ ] CPython and QuickJS on native wasi-libc, with posix threads
   - [x] A strict shared gateway: verified RFC 9112 request heads (`src/h1.rs`), each request to its tenant's handler, every response framed by the gateway (`src/gateway.rs`, `fuzz/fuzz_targets/h1.rs`, `guest/dispatch.sh`)
-  - [ ] A fresh clone of the tenant's handler for each request (with the snapshot work)
+  - [x] A fresh clone of the tenant's handler for each request: `task_freeze`, the gateway's connect takes a parked clone (`guest/links.rs`, `guest/dispatch.sh`, `guest/gwbench.sh CLONES=N`)
   - [ ] Python and JavaScript handlers, wasi:http-style
   - [ ] Websockets through the gateway
   - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels

@@ -106,16 +106,46 @@ pub enum Connect {
 
 /// Task `caller` opens a link to listener `name`: the connecting end's
 /// number. The accepting task takes it with `accept`.
+///
+/// A template's listener (`template=`, frozen) is never accepted on: each
+/// connection starts a run of one of its parked clone slots
+/// (`crate::clone_take`, on the caller's core if one is parked there) and
+/// waits on that slot's copy of the listener, so every request has a
+/// fresh clone of its own. No slot free (or not frozen yet) is `Full`:
+/// the gateway answers 503.
 pub fn connect(caller: u8, name: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
     let Some(li) = t.listeners.iter().position(|l| l.name.as_bytes() == name && l.relays.contains(&caller)) else { return Connect::NotAllowed };
     let Some(owner) = t.listeners.get(li).map(|l| l.owner) else { return Connect::NotAllowed };
-    if t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING) {
+    let template = crate::is_template(owner as usize);
+    if !template && t.listeners.get(li).is_none_or(|l| l.pending.len() >= MAX_PENDING) {
         return Connect::Full;
     }
     let link = Link { q: [VecDeque::new(), VecDeque::new()], open: [true; 2], held: [true; 2], owner: [caller, owner], gen: [0; 2] };
     let Ok(id) = t.links.insert(link) else { return Connect::Full };
-    if let Some(l) = t.listeners.get_mut(li) {
+    let (into, acceptor) = if template {
+        // The clone that takes it: claimed last, once nothing can fail.
+        let Some(k) = crate::clone_take(owner as usize, crate::arch::core_id()).and_then(|k| u8::try_from(k).ok()) else {
+            let _ = t.links.remove(id);
+            return Connect::Full;
+        };
+        let lname = t.listeners.get(li).map(|l| l.name.clone()).unwrap_or_default();
+        match (0..t.listeners.len()).find(|&j| t.listeners.get(j).is_some_and(|l| l.owner == k && l.name == lname)) {
+            Some(j) => (j, k),
+            // Boot made a copy for every slot (`links_setup`); a slot
+            // without one gets nothing, and its run finds no connection.
+            None => {
+                let _ = t.links.remove(id);
+                return Connect::Full;
+            }
+        }
+    } else {
+        (li, owner)
+    };
+    if let Some(l) = t.links.get_mut(id) {
+        l.owner[ACCEPTOR] = acceptor;
+    }
+    if let Some(l) = t.listeners.get_mut(into) {
         l.pending.push_back(id);
     }
     Connect::Made(id)
