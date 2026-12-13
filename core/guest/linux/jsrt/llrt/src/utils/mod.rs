@@ -8,3 +8,7 @@ pub mod primordials;
 pub mod result;
 pub mod string;
 pub mod class;
+pub mod error;
+pub mod clone;
+pub mod option;
+pub mod rwlock;
