@@ -60,6 +60,7 @@ fuzz_target!(|data: &[u8]| {
     let admin_fail = if knobs & 16 != 0 && i.u8() % 2 == 0 { Some(([0x06u8, 0x05, 0x01][i.below(3)], 1 + i.below(0x7ff) as u16)) } else { None };
     let cap_xor = if knobs & 32 != 0 && i.u8() % 4 == 0 { [1u64 << 37, 1 << 48, 0xf << 48, 0xff << 24][i.below(4)] } else { 0 };
     let backwards = i.bool();
+    let mdts = [7u8, 0, 1, 2, 3, 4, 5, 255][i.below(8)];
     let init_lie = match i.u8() % 8 {
         0 => NvmeLie::Cid(i.below(9) as u16),
         1 => NvmeLie::Twice,
@@ -78,6 +79,7 @@ fuzz_target!(|data: &[u8]| {
     n.admin_fail = admin_fail;
     n.cap_xor = cap_xor;
     n.backwards = backwards;
+    n.mdts = mdts;
     n.lie = init_lie;
     device::plug_nvme(SLOT, n);
     let mut bus = Bus::model();
@@ -112,9 +114,12 @@ fuzz_target!(|data: &[u8]| {
         "AdminFailed"
     } else if nsze == 0 || ms != 0 || !(9..=12).contains(&lbads) {
         "BadNamespace"
+    } else if init_lie == NvmeLie::Twice {
+        // Identify Controller, next, sees the first Identify's duplicate.
+        "AdminFailed"
     } else if !room(5) {
         "OutOfDmaMemory"
-    } else if init_lie == NvmeLie::Twice || fails(0x05) || fails(0x01) {
+    } else if fails(0x05) || fails(0x01) {
         "AdminFailed"
     } else {
         "comes up"
@@ -177,6 +182,7 @@ fuzz_target!(|data: &[u8]| {
                 let kind = if write { Kind::Write } else { Kind::Read };
                 let len: u32 = match i.u8() % 4 {
                     0 => [0, 512, 700, 2048, MAX_IO + 512][i.below(5)],
+                    1 => [12288u32, 65536, MAX_IO, 12288 + 512][i.below(4)],
                     _ => [512u32, 1024, 4096, 8192][i.below(4)],
                 };
                 let align = if i.u8() % 8 == 0 { 512 } else { 4096 };
@@ -191,9 +197,13 @@ fuzz_target!(|data: &[u8]| {
                     _ => 0,
                 };
                 let sector = if i.u8() % 4 == 0 { sector } else { sector / per * per };
+                // A PRP list page, most of the time (needed past two pages).
+                let list = if i.u8() % 8 == 0 { None } else { alloc.alloc(4096, 4096) };
+                let listed = list.is_some();
                 let fits = b.get_addr() % 4096 == 0
+                    && (len <= 8192 || (len % 4096 == 0 && listed))
                     && len > 0
-                    && len <= MAX_IO
+                    && len <= d.max_io()
                     && len % 512 == 0
                     && n % per == 0
                     && sector % per == 0
@@ -214,16 +224,17 @@ fuzz_target!(|data: &[u8]| {
                 // with others back (completions in another order).
                 let free = out.len() < entries - 1 && !out.contains_key(&(tail % entries as u16));
                 device::watch();
-                match d.submit(&mut bus, kind, sector, b) {
+                match d.submit(&mut bus, kind, sector, b, list) {
                     Ok(c) => {
                         assert!(fits && free, "taken: {len} at {sector} ({at:#x}), {} in flight", out.len());
                         assert_eq!(c, tail % entries as u16, "the slot at the tail");
                         tail = tail.wrapping_add(1);
                         assert!(out.insert(c, (write, sector, n, at, bytes)).is_none(), "slot {c} given to a second command");
                     }
-                    Err(back) => {
+                    Err((back, l)) => {
                         assert!(!(fits && free), "refused: {len} at {sector}");
                         assert_eq!(back.get_addr(), at);
+                        assert_eq!(l.is_some(), listed, "the list came back");
                         if !fits {
                             assert!(device::log().is_empty(), "a refused request touches nothing");
                         }
@@ -259,7 +270,7 @@ fuzz_target!(|data: &[u8]| {
                 device::with_nvme(|n| n.lie = lie);
                 let b = alloc.alloc(512 * per as u32, 4096).unwrap();
                 let at = b.get_addr();
-                let c = d.submit(&mut bus, Kind::Read, 0, b).ok().expect("an empty queue takes a command");
+                let c = d.submit(&mut bus, Kind::Read, 0, b, None).ok().expect("an empty queue takes a command");
                 out.insert(c, (false, 0, per, at, Vec::new()));
                 let mut bug = false;
                 for _ in 0..2 * entries + 4 {
@@ -277,7 +288,7 @@ fuzz_target!(|data: &[u8]| {
                     assert!(bug, "{lie:?}: a device bug");
                     assert!(matches!(d.poll(&mut bus), Completion::Broken));
                     let b = alloc.alloc(512 * per as u32, 4096).unwrap();
-                    assert!(d.submit(&mut bus, Kind::Read, 0, b).is_err(), "a broken queue took a command");
+                    assert!(d.submit(&mut bus, Kind::Read, 0, b, None).is_err(), "a broken queue took a command");
                 }
                 return;
             }
