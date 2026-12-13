@@ -65,22 +65,35 @@ grep -aq "py: request" "$tmp/out.log" && fail "a clone answered with more pages 
 [[ "$(grep -ac '(a clone) data abort .*its run is discarded' "$tmp/out.log")" -eq 2 ]] || fail "the clones over their pool= were not stopped"
 echo "ok    layers: the shared pool is the base's (pool=64); a layer's pool=1 caps each of its clones at 1 MiB of it, and a run that needs more is stopped"
 
-# Two boots that must not start: a layer of another tenant on a template
+# Boots that must not start: a layer of another tenant on a template
 # that is not shared (its memory is its own tenant's), and a shared
-# template that reads a tenant's secrets.
+# template that reads a tenant's secrets, and listeners where they do not belong.
 refuse() {
-  printf '%s\0' "$1" > "$tmp/cmd0"
-  printf '%s\0' "layer slot=0+16 tenant=1 clone_of=py template=acme pool=16" > "$tmp/cmd1"
+  local want="$1" what="$2" i=0 loaders=()
+  shift 2
+  for c in "$@"; do
+    printf '%s\0' "$c" > "$tmp/cmd$i"
+    loaders+=(-device "loader,file=$tmp/cmd$i,addr=$(printf '0x%x' $((0x46ff0000 + i * 0x1000))),force-raw=on")
+    i=$((i + 1))
+  done
   timeout 60 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1G -smp 1 -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -device "loader,file=$py/python,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
-    -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
-    -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" > "$tmp/no.log" 2>&1 || true
-  grep -aqF -- "$2" "$tmp/no.log" || { echo "FAIL  the boot was not refused ($3)"; tail -n 20 "$tmp/no.log"; exit 1; }
+    "${loaders[@]}" > "$tmp/no.log" 2>&1 || true
+  grep -aqF -- "$want" "$tmp/no.log" || { echo "FAIL  the boot was not refused ($what)"; tail -n 20 "$tmp/no.log"; exit 1; }
 }
-refuse "python /app/layers.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py pool=64" "a clone is its template's tenant" "another tenant's layer on a template that is not shared"
-refuse "python /app/layers.py env=/secrets/0/python.env mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64" "a shared template reads no tenant's secrets" "a shared template with a tenant's secrets"
-echo "ok    layers: another tenant's layer is refused on a template that is not shared=1, and a shared template may not read a tenant's secrets"
+layer="layer slot=0+16 tenant=1 clone_of=py template=acme pool=16"
+refuse "a clone is its template's tenant" "another tenant's layer on a template that is not shared" \
+  "python /app/layers.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py pool=64" "$layer"
+refuse "a shared template reads no tenant's secrets" "a shared template with a tenant's secrets" \
+  "python /app/layers.py env=/secrets/0/python.env mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64" "$layer"
+# Listeners (capability tasks; the boot stops before any runs): a shared
+# runtime takes no tenant's connections, and a clone takes its template's.
+refuse "a shared template does not listen" "a shared template with a listener" \
+  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 listen=rt rt" "abi=cap $layer listen=acme" "gw slot=0+16 tenant=2 link=rt link=acme"
+refuse "a clone takes its template's listeners" "a clone with a listener of its own" \
+  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 rt" "abi=cap $layer listen=acme" "clone abi=cap slot=0+16 tenant=1 clone_of=acme listen=own" "gw slot=0+16 tenant=2 link=acme link=own"
+echo "ok    layers: another tenant's layer is refused on a template that is not shared=1; a shared template may not read a tenant's secrets or listen; a clone listens only on its template's (or layer's) listeners"
 

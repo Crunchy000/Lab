@@ -35,8 +35,8 @@ printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
 # Two copies of the gateway, one per core (a port group: lambda=8080, one
 # tenant of their own): the core spreads the balancer's connections over
 # them, and both may link to each tenant.
-printf '%s\0' "relay 8080 acme beta fresh warm lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh link=warm restarts=0" > "$tmp/cmd2"
-printf '%s\0' "relay 8080 acme beta fresh warm lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh link=warm restarts=0" > "$tmp/cmd3"
+printf '%s\0' "relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd2"
+printf '%s\0' "relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd3"
 # A third tenant, fresh, answers each request in a fresh clone: its
 # handler is a template (it freezes once listening, task_freeze) with two
 # clone slots, one per core, all from image slot 0 (the same program).
@@ -47,6 +47,13 @@ printf '%s\0' "clone abi=cap tenant=4 image=0 clone_of=fresh core=1" > "$tmp/cmd
 # clone slot: a run serves three, then the next request gets a new run.
 printf '%s\0' "abi=cap listen=warm tenant=5 image=0 template=warm pool=8 reuse=3 dispatch warm" > "$tmp/cmd7"
 printf '%s\0' "clone abi=cap tenant=5 image=0 clone_of=warm core=1" > "$tmp/cmd8"
+# A fifth, layered, is a layer on a shared runtime: the runtime (rt,
+# shared=1, its own tenant, no listener) freezes set up for no tenant; the
+# layer (tenant 7) starts from it with its own arguments and listener,
+# freezes again, and its clone slot serves each request from there.
+printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=8 dispatch" > "$tmp/cmd9"
+printf '%s\0' "abi=cap tenant=7 image=0 clone_of=rt template=layered pool=2 listen=layered dispatch layered" > "$tmp/cmd10"
+printf '%s\0' "clone abi=cap tenant=7 image=0 clone_of=layered core=0" > "$tmp/cmd11"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -64,6 +71,9 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -device "loader,file=$tmp/cmd6,addr=0x46ff6000,force-raw=on" \
   -device "loader,file=$tmp/cmd7,addr=0x46ff7000,force-raw=on" \
   -device "loader,file=$tmp/cmd8,addr=0x46ff8000,force-raw=on" \
+  -device "loader,file=$tmp/cmd9,addr=0x46ff9000,force-raw=on" \
+  -device "loader,file=$tmp/cmd10,addr=0x46ffa000,force-raw=on" \
+  -device "loader,file=$tmp/cmd11,addr=0x46ffb000,force-raw=on" \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
@@ -236,6 +246,21 @@ for _ in range(7):
 assert got == [(1, 1), (2, 2), (3, 3), (1, 1), (2, 2), (3, 3), (1, 1)], got
 print("ok    gateway: tenant warm (reuse=3) served 7 requests in 3 clone runs, three to a run, each run starting from the frozen template's state")
 
+# layered: each request in a fresh clone of the layer, which answers as
+# its own tenant (its own arguments, not the shared runtime's).
+c = conn()
+seen = set()
+for _ in range(4):
+    s, b, _ = req(c, "layered.example", path="/info")
+    assert s == 200, s
+    j = json.loads(b)
+    assert j["served"] == 1 and j["connections"] == 1, j
+    seen.add(j["random"])
+assert len(seen) == 4, seen
+s, b, _ = req(c, "layered.example")
+assert s == 200 and b.startswith(b"hello from tenant layered"), (s, b)
+print("ok    gateway: tenant layered (a layer on a shared runtime, listening on its own) answered as itself, each request in a fresh clone of the layer")
+
 for mode in ("keep-alive", "a connection each"):
     n, t0, c = 0, time.time(), conn()
     while n < 300:
@@ -255,7 +280,7 @@ PY
 kill $qpid 2>/dev/null || true
 wait $qpid 2>/dev/null || true
 need() { grep -aq -- "$1" "$log" || fail "$2"; }
-for t in "0 acme 2" "1 beta 2" "4 fresh 2" "7 warm 2" "0 acme 3" "1 beta 3" "4 fresh 3" "7 warm 3"; do
+for t in "0 acme 2" "1 beta 2" "4 fresh 2" "7 warm 2" "10 layered 2" "0 acme 3" "1 beta 3" "4 fresh 3" "7 warm 3" "10 layered 3"; do
   set -- $t
   need "ok    link: process $3 may open connections to listener $2 of process $1" "gateway copy $3 was not allowed $2"
 done
@@ -264,5 +289,7 @@ need "dispatch: panic: asked to crash by /crash" "the tenant did not report its 
 need "restarting it (restart #1)" "the core did not restart the tenant"
 need "ok    template: app\[4\] froze" "the template of tenant fresh did not freeze"
 need "(a clone) .*its run is discarded" "the crashed clone was not discarded"
+need "dispatch: a layer of the shared runtime, for layered" "the layer did not set up as its own tenant"
+need "ok    template: app\[10\] froze.*a layer" "the layer did not freeze on top of the shared runtime"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
 echo "ok    gateway: requests read by the verified strict parser, sent to their tenant's sandbox only, every response framed by the gateway"

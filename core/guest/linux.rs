@@ -196,6 +196,15 @@ impl Proc {
         }
     }
 
+    /// A layer's start (`for_clone` of its template, then this): its own
+    /// arguments in place of its template's, and its own listeners, as the
+    /// lowest free descriptors in order (its template, a shared runtime,
+    /// has none).
+    pub fn become_layer(&mut self, args: Vec<String>, listeners: Vec<usize>) {
+        self.args = args;
+        self.grant_listeners(listeners);
+    }
+
     pub fn stopped(owner: u8) -> Proc {
         crate::netstack::mark_own(owner, false);
         Proc { own_tcp: false, mm: crate::vmem::Mm::new(0, 0), rng: 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::stopped(owner), args: Vec::new(), env: Vec::new(), cpu_us: 0, cap: cap::Caps::none() }

@@ -3748,6 +3748,10 @@ fn clone_setup(nproc: usize) {
                 if cmd_text(k).is_some_and(|t| t.contains("/secrets")) {
                     fatal(&format!("process {k}: template={name} shared=1: a shared template reads no tenant's secrets"));
                 }
+                // Nor takes any tenant's connections: its layers listen.
+                if !cmd_words(k, "listen=").is_empty() {
+                    fatal(&format!("process {k}: template={name} shared=1: a shared template does not listen (its layers do, listen= on each)"));
+                }
                 if let Some(a) = SHARED.get(k) {
                     a.store(true, Ordering::Relaxed);
                 }
@@ -3780,8 +3784,15 @@ fn clone_setup(nproc: usize) {
         let Some(t) = (0..nproc).find(|&j| cmd_word(j, "template=").as_deref() == Some(name.as_str())) else {
             fatal(&format!("process {k}: clone_of={name}: no process is template={name}"))
         };
-        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() || !cmd_words(k, "listen=").is_empty() {
-            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory and listeners, and no scratch region, TCP of its own or lambda port"));
+        if cmd_word(k, "mem=").is_some() || scratch_bytes(k) > 0 || cmd_word(k, "tcp=").is_some() || cmd_word(k, "lambda=").is_some() {
+            fatal(&format!("process {k}: clone_of={name}: a clone has its template's memory, and no scratch region, TCP of its own or lambda port"));
+        }
+        // A clone takes its template's listeners (a copy each, `links_setup`);
+        // a layer listens on its own (`listen=`, its clones take copies of
+        // those), since its template is a runtime no tenant's traffic
+        // reaches (`shared=1` templates do not listen).
+        if !cmd_words(k, "listen=").is_empty() && !is_template(k) {
+            fatal(&format!("process {k}: clone_of={name}: a clone takes its template's listeners (listen= is for a template, or a layer: template= too)"));
         }
         // It runs its template's code, so the template's ABI: a capability
         // template's clones are capability tasks too (`abi=cap` on both).
@@ -4154,9 +4165,18 @@ impl Core {
             }
         }
         let prev = rt::op_begin(k);
-        let (_, ports, outs) = cmdline(k);
+        let (args, ports, outs) = cmdline(k);
         let proc = if why.is_empty() {
-            self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8)))
+            self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| {
+                let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8));
+                // A layer sets itself up for its tenant: from its own
+                // command line (`args_get` again after its template's
+                // freeze returns), taking its own listeners.
+                if is_template(k) {
+                    p.become_layer(args, links::listeners_of(k as u8));
+                }
+                p
+            })
         } else {
             None
         };
