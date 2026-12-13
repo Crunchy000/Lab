@@ -56,7 +56,9 @@ pub mod capgate;
 pub mod gateway;
 pub mod h1;
 pub mod linktab;
+pub mod regids;
 pub mod captab;
+pub mod layerhdr;
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
 /// binary never hands out memory chunks, so it refuses every wipe.

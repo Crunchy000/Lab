@@ -291,3 +291,31 @@ path = "fuzz_targets/firmware.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "captab"
+path = "fuzz_targets/captab.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layerhdr"
+path = "fuzz_targets/layerhdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linktab"
+path = "fuzz_targets/linktab.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "regids"
+path = "fuzz_targets/regids.rs"
+test = false
+doc = false
+bench = false

@@ -58,6 +58,9 @@ pub mod hw;
 #[path = "../../src/ip.rs"]
 pub mod ip;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/logauth.rs"]
+pub mod logauth;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/lms.rs"]
 pub mod lms;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]

@@ -5,8 +5,10 @@
 //! tenant's control task and the target is a workload of the same tenant,
 //! not the caller, with a staged-image slot no other process uses;
 //! `may_read_log` exactly when the caller is its tenant's control task and
-//! the target is a process of the same tenant; nothing changes the table
-//! after boot.
+//! the target is a process of the same tenant; `may_read_tenant_log`
+//! (a registry tenant's log) exactly when the caller is a control task of
+//! that tenant's number or relaying its signed request, or the machine's
+//! log shipper; nothing changes the table after boot.
 //!
 //! Added here: both gates against the rule written out here in plain Rust,
 //! for every pair of processes of many tables, and the consequences a
@@ -19,6 +21,7 @@ use crate::support::{cases, Rng};
 enum R {
     Workload,
     Control,
+    Shipper,
 }
 
 /// One process as the operator configured it.
@@ -33,6 +36,7 @@ fn table(ps: &[P]) -> Envelopes {
     let role = |r: R| match r {
         R::Workload => Role::Workload,
         R::Control => Role::Control,
+        R::Shipper => Role::Shipper,
     };
     Envelopes::new(ps.iter().map(|p| p.tenant).collect(), ps.iter().map(|p| role(p.role)).collect(), ps.iter().map(|p| p.slot).collect())
         .expect("three lists of one length")
@@ -53,6 +57,17 @@ fn may_load(ps: &[P], c: usize, t: usize) -> bool {
 fn may_read_log(ps: &[P], c: usize, t: usize) -> bool {
     let (Some(caller), Some(target)) = (ps.get(c), ps.get(t)) else { return false };
     caller.role == R::Control && caller.tenant == target.tenant
+}
+
+/// The rule for TLOGS and TSHIP: registry tenant `owner`'s log, with or
+/// without the tenant's signature.
+fn may_read_tenant_log(ps: &[P], c: usize, owner: u8, signed: bool) -> bool {
+    let Some(caller) = ps.get(c) else { return false };
+    match caller.role {
+        R::Control => caller.tenant == owner || signed,
+        R::Shipper => true,
+        R::Workload => false,
+    }
 }
 
 /// Tenant 1: a control task, two workloads and a workload with no slot of
@@ -132,6 +147,30 @@ fn a_control_task_reads_its_own_tenants_logs_and_no_others() {
     assert!(!e.may_read_log_exec(0, 6) && !e.may_read_log_exec(6, 0) && !e.may_read_log_exec(usize::MAX, 0));
 }
 
+/// Registry tenants 40 and 41 have no process. Tenant 1's control task
+/// reads their logs only with their signature; the shipper (tenant 8)
+/// reads them all and nothing else.
+#[test]
+fn a_registry_tenants_log_needs_its_signature_or_the_shipper() {
+    let mut ps = two_tenants();
+    ps.push(P { tenant: 8, role: R::Shipper, slot: None });
+    let e = table(&ps);
+    for owner in [40u8, 41] {
+        assert!(!e.may_read_tenant_log_exec(0, owner, false), "tenant 1's control task, unsigned");
+        assert!(e.may_read_tenant_log_exec(0, owner, true), "relaying the tenant's signed request");
+        assert!(e.may_read_tenant_log_exec(6, owner, false), "the shipper");
+        for c in [1usize, 2, 3, 5] {
+            assert!(!e.may_read_tenant_log_exec(c, owner, true), "a workload, even signed");
+        }
+    }
+    assert!(e.may_read_tenant_log_exec(0, 1, false), "a control task of the tenant's own number");
+    assert!(!e.may_read_tenant_log_exec(7, 40, true) && !e.may_read_tenant_log_exec(usize::MAX, 40, true), "no such process");
+    // The shipper reads no process's log and loads nothing.
+    for t in 0..8 {
+        assert!(!e.may_read_log_exec(6, t) && !e.may_load_exec(6, t), "the shipper and process {t}");
+    }
+}
+
 #[test]
 fn the_table_is_what_boot_gave_it() {
     let ps = two_tenants();
@@ -142,6 +181,7 @@ fn the_table_is_what_boot_gave_it() {
         let role = match e.role(k).expect("a process") {
             Role::Workload => R::Workload,
             Role::Control => R::Control,
+            Role::Shipper => R::Shipper,
         };
         assert_eq!(role, p.role);
     }
@@ -167,7 +207,7 @@ fn both_gates_are_exactly_the_rule() {
         let ps: Vec<P> = (0..n)
             .map(|_| P {
                 tenant: r.below(3) as u8,
-                role: r.pick(&[R::Workload, R::Workload, R::Control]),
+                role: r.pick(&[R::Workload, R::Workload, R::Control, R::Shipper]),
                 slot: if r.chance(1, 5) { None } else { Some(r.below(6) as u8) },
             })
             .collect();
@@ -185,6 +225,15 @@ fn both_gates_are_exactly_the_rule() {
                 if e.may_read_log_exec(c, t) {
                     assert_eq!(ps[c].tenant, ps[t].tenant, "a log left its tenant");
                     assert_eq!(ps[c].role, R::Control);
+                }
+            }
+            for owner in 0..4u8 {
+                for signed in [false, true] {
+                    let got = e.may_read_tenant_log_exec(c, owner, signed);
+                    assert_eq!(got, may_read_tenant_log(&ps, c, owner, signed), "tenant log {c} <- {owner} ({signed}) in {ps:?}");
+                    if got && !signed {
+                        assert!(ps[c].role == R::Shipper || ps[c].tenant == owner, "an unsigned read of another tenant's log");
+                    }
                 }
             }
         }

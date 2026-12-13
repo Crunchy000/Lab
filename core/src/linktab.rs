@@ -26,7 +26,8 @@
 //!   if anywhere, only in that listener's backlog or on a copy bound to that
 //!   same listener, whose task the core said (`tpl_of`, at that moment) is
 //!   a run of that template; it is accepted only by the task of the copy it
-//!   waits on (`at_ok`). A template's own task never accepts one, so a
+//!   waits on (`at_ok`). A template's own task never accepts one, nor reads,
+//!   writes, polls or shuts one that no run has taken yet (`may`), so a
 //!   template cannot take, before it freezes, a request meant for its
 //!   clones. A link made to a plain listener is accepted only by that
 //!   listener's task.
@@ -407,6 +408,10 @@ pub closed spec fn may(l: Link, caller: u8, side: usize) -> bool {
     &&& l.owner@[side as int] == caller
     &&& l.held@[side as int]
     &&& (side == ACCEPTOR ==> l.at is Taken)
+    // A request for a template that no run has taken yet (made, or handed
+    // back when its run ended) is held for the template, but is not its
+    // task's: a template never touches a request meant for its runs.
+    &&& !(side == ACCEPTOR && l.to_tpl && l.owner@[ACCEPTOR as int] == l.tpl)
 }
 
 fn bump(g: u64) -> u64 {
@@ -922,6 +927,8 @@ impl Table {
             final(self).registry_relays@ == old(self).registry_relays@,
             final(self).lsn().len() == old(self).lsn().len(),
             !r ==> final(self).lks() == old(self).lks() && final(self).lsn() == old(self).lsn(),
+            // A link a run has accepted is never handed to another.
+            r ==> old(self).link(id) is Some && forall|c: u8| !#[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR),
             r ==> {
                 &&& j < final(self).lsn().len()
                 &&& final(self).link(id) is Some
@@ -937,8 +944,10 @@ impl Table {
             return false;
         }
         let (lis, tpl, to_tpl, ok_at) = match &self.links[id] {
+            // Only a request no run has taken (held for its template), or
+            // one queued: never one a run has accepted.
             Some(l) => (l.lis, l.tpl, l.to_tpl, match l.at {
-                At::Taken => l.held[ACCEPTOR],
+                At::Taken => l.held[ACCEPTOR] && l.owner[ACCEPTOR] == l.tpl,
                 At::Queued(y) => true,
                 At::Pending(_) => false,
             }),
@@ -1000,6 +1009,8 @@ impl Table {
             old(self).wf(),
         ensures
             final(self).wf(),
+            // A link a run has accepted stays as it is.
+            forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> final(self).lks() == old(self).lks(),
             final(self).lsn().len() == old(self).lsn().len(),
     {
         let lis = match self.target(id) {
@@ -1013,6 +1024,7 @@ impl Table {
                 links_ok(self.links@, self.listeners@),
                 n == self.listeners@.len(),
                 n == old(self).lsn().len(),
+                forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> self.lks() == old(self).lks(),
             decreases 2 - pass,
         {
             let mut j: usize = 0;
@@ -1021,6 +1033,7 @@ impl Table {
                     links_ok(self.links@, self.listeners@),
                     n == self.listeners@.len(),
                     n == old(self).lsn().len(),
+                    forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> self.lks() == old(self).lks(),
                     j <= n,
                 decreases n - j,
             {
@@ -1053,6 +1066,8 @@ impl Table {
             old(self).wf(),
         ensures
             final(self).wf(),
+            // A link a run has accepted stays as it is.
+            forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> final(self).lks() == old(self).lks(),
     {
         let lis = match self.target(id) {
             Some((lis, _)) => lis,
@@ -1159,11 +1174,14 @@ impl Table {
         ensures
             final(self).wf(),
             final(self).lsn() == old(self).lsn(),
+            // A link a run has accepted stays as it is.
+            forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> final(self).lks() == old(self).lks(),
     {
         let (lis, tpl, ok) = match self.target(id) {
             Some((lis, tpl)) => {
+                // Only a request no run has taken: never one a run accepted.
                 let ok = match &self.links[id] {
-                    Some(l) => l.to_tpl && match l.at {
+                    Some(l) => l.to_tpl && l.held[ACCEPTOR] && l.owner[ACCEPTOR] == l.tpl && match l.at {
                         At::Taken => true,
                         _ => false,
                     },
@@ -1213,13 +1231,18 @@ impl Table {
             final(self).wf(),
             final(self).lsn() == old(self).lsn(),
             final(self).lks().len() == old(self).lks().len(),
+            // An accepted link is never refused: its task keeps its end.
+            forall|c: u8| old(self).link(id) is Some && #[trigger] may(old(self).link(id)->Some_0, c, ACCEPTOR) ==> final(self).lks() == old(self).lks(),
     {
         let mut l = match self.take_link(id) {
             Some(l) => l,
             None => return,
         };
+        // Only a request no task has accepted: one waiting (pending or
+        // queued), or one for a template that no run has taken. An accepted
+        // link stays its accepting task's until that task lets it go.
         let ok = match l.at {
-            At::Taken => !l.to_tpl || !l.held[ACCEPTOR] || l.owner[ACCEPTOR] == l.tpl,
+            At::Taken => l.to_tpl && (!l.held[ACCEPTOR] || l.owner[ACCEPTOR] == l.tpl),
             _ => true,
         };
         if !ok {
@@ -1464,10 +1487,10 @@ impl Table {
             return false;
         }
         match &self.links[id] {
-            Some(l) => l.owner[side] == caller && l.held[side] && (side != ACCEPTOR || match l.at {
+            Some(l) => l.owner[side] == caller && l.held[side] && (side != ACCEPTOR || (match l.at {
                 At::Taken => true,
                 _ => false,
-            }),
+            } && !(l.to_tpl && l.owner[ACCEPTOR] == l.tpl))),
             None => false,
         }
     }
