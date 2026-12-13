@@ -68,3 +68,12 @@ It needed one fix in the core: a path argument near the top of the stack
 (as `qjs FILE` passes its `argv`) was refused, because the path was read
 as one 255-byte block that ran into the unmapped page above; paths are
 now read a page at a time up to their NUL.
+
+## Under the capability ABI (`cap/`)
+
+`cap/build.sh` builds the same CPython a second way: its own WASI port,
+compiled natively against `../wasilibc`, so it runs under `abi=cap` with
+WASI preview 1 calls only (`out-cap/python`, 7 MiB). `cap/lib/serve.py`
+serves an app's `handle(request)` behind the gateway, as a template or as
+registry tenants on a shared runtime (`../../pyhttp.sh`, and
+`../../../CAPABI.md`, "Python: CPython on this libc").

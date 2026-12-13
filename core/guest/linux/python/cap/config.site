@@ -1,0 +1,9 @@
+# CPython on the native wasi-libc (build.sh): CPython's own answers for
+# WASI (Tools/wasm/wasi/config.site-wasm32-wasi), then what differs here.
+. "$PY_WASI_SITE"
+# wasi-libc of January 2023 installs no <pthread.h> without threads:
+# CPython's stubs (Include/cpython/pthread_stubs.h) take the types from
+# <bits/alltypes.h>, which are a 64-bit target's here.
+ac_cv_have_pthread_t=yes
+ac_cv_sizeof_pthread_t=8
+ac_cv_sizeof_pthread_key_t=4

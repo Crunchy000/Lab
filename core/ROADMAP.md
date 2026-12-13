@@ -60,7 +60,7 @@ rough order. Tick an item when it lands.
   - [ ] Preopened directories and files
   - [x] wasi-libc ported native: every WASI import a `svc #2` call (`guest/linux/wasilibc`, `guest/wasilibc.sh`)
   - [x] Listeners and links (`listen=`, `link=`, `guest/links.rs`); an HTTP dispatcher in Rust on wasi-libc (`guest/dispatch.sh`)
-  - [ ] CPython and QuickJS on native wasi-libc, with posix threads
+  - [x] CPython and QuickJS on native wasi-libc (no threads: CPython's WASI build stubs them)
   - [x] A strict shared gateway: verified RFC 9112 request heads (`src/h1.rs`), each request to its tenant's handler, every response framed by the gateway (`src/gateway.rs`, `fuzz/fuzz_targets/h1.rs`, `guest/dispatch.sh`)
   - [x] A fresh clone of the tenant's handler for each request: `task_freeze`, the gateway's connect takes a parked clone (`guest/links.rs`, `guest/dispatch.sh`, `guest/gwbench.sh CLONES=N`)
   - [x] A warm clone reused for up to N requests of its tenant (`reuse=N`); a clone's end no longer scans every port or the whole page table
@@ -72,7 +72,8 @@ rough order. Tick an item when it lands.
   - [ ] Registry tenants' own CPU caps (`tenant_cpu=` per tenant: a runner is charged to its runtime's tenant today), and a branch-predictor context per tenant rather than per runner slot
   - [x] Read-only preopened directories for capability tasks (`dir=HOST::GUEST:ro`, `path_open`, `fd_read`, `fd_seek`, `fd_readdir`, the stats), so a tenant's code is a file rather than an `env=` variable (`guest/wasilibc.sh`)
   - [ ] Writable directories for capability tasks, over a volume
-  - [ ] Python and JavaScript handlers, wasi:http-style
+  - [x] Python handlers, wasi:http-style: CPython 3.14's own WASI port built native against wasi-libc (`guest/linux/python/cap`: its only system calls WASI preview 1 calls and `task_freeze`), serving an app's `handle(request)` (sync or async; str, bytes, a dict, None or a `Response`) behind the gateway, as a template (a fresh clone per request) or as registry tenants on a shared CPython (`guest/pyhttp.sh`)
+  - [ ] JavaScript handlers on the registry, code from a preopened directory (jsrt)
   - [ ] Websockets through the gateway
   - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels
 
