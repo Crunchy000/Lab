@@ -172,7 +172,7 @@ pub fn claim(name: &str) -> Option<usize> {
     }
     let s = (crate::MAX_PROCS..MAX_IDS).find(|&s| STATE.get(s).is_some_and(|a| a.compare_exchange(FREE, QUEUED, Ordering::AcqRel, Ordering::Relaxed).is_ok()));
     let Some(s) = s else {
-        PRESSURE.store(true, Ordering::Relaxed);
+        PRESSURE.fetch_max(crate::arch::now_us(), Ordering::Relaxed);
         return None;
     };
     ENTRY.get(s)?.store(u32::try_from(i).ok()?, Ordering::Release);
@@ -182,9 +182,13 @@ pub fn claim(name: &str) -> Option<usize> {
     Some(s)
 }
 
-/// Every id was taken when one was wanted: the next sweep drops the layer
-/// no run has used for longest, idle or not.
-pub static PRESSURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// When a claim last found every id taken (0: not since the last sweep):
+/// the next sweep drops the layer no run has used for longest, idle or
+/// not, unless an id was freed after that claim (`EVICTED_US`: a retry
+/// that failed just before the last drop is not a new need).
+pub static PRESSURE: AtomicU64 = AtomicU64::new(0);
+/// When the sweep last dropped a layer to make room.
+pub static EVICTED_US: AtomicU64 = AtomicU64::new(0);
 
 /// The build of id `s`'s layer failed.
 pub fn failed(s: usize) {

@@ -4407,7 +4407,9 @@ impl Core {
         // (Unless one is free by now: a claim that failed just before the
         // last drop asked too.)
         let full = !(MAX_PROCS..MAX_IDS).any(|s| registry::state(s) == registry::FREE);
-        let lru = if registry::PRESSURE.swap(false, Ordering::Relaxed) && full { (MAX_PROCS..MAX_IDS).filter(|&s| unused(s)).min_by_key(|&s| last_of(s)) } else { None };
+        let asked = registry::PRESSURE.swap(0, Ordering::Relaxed);
+        let fresh = asked != 0 && asked > registry::EVICTED_US.load(Ordering::Relaxed);
+        let lru = if fresh && full { (MAX_PROCS..MAX_IDS).filter(|&s| unused(s)).min_by_key(|&s| last_of(s)) } else { None };
         for s in MAX_PROCS..MAX_IDS {
             if !unused(s) {
                 continue;
@@ -4423,6 +4425,9 @@ impl Core {
             }
             let name = registry::entry_of(s).map_or(String::new(), |e| e.name.clone());
             let pages = self.layer_drop(s);
+            if lru == Some(s) {
+                registry::EVICTED_US.store(arch::now_us(), Ordering::Relaxed);
+            }
             let why = if now.saturating_sub(last) < r.idle_us { String::from("dropped to make room for another (every id taken)") } else { format!("idle for {} ms", now.saturating_sub(last) / 1000) };
             println!("ok    registry: {name} {why}: its layer dropped, {pages} pages back to the runtime's pool; its next request loads it again");
         }
