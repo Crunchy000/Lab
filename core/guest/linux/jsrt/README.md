@@ -130,6 +130,32 @@ serves). It needs clang, lld, llvm-ar, libclang (for the bindings) and the
 `aarch64-unknown-none` Rust target. The module is embedded until the
 capability ABI has preopened directories.
 
+## Performance
+
+The five workloads of `guest/interp-bench.sh` (linux/interp-bench/bench.js),
+under QEMU's emulation (TCG, cortex-a57, one core), so the ratios matter
+and the milliseconds don't. jsrt runs quickjs-ng through rquickjs under
+`abi=cap`. "QuickJS" is Bellard's engine as `jsrun`, a static musl
+program under the Linux ABI (linux/quickjs).
+
+| ms | fib | float | sort | dict | json | total |
+|---|---|---|---|---|---|---|
+| QuickJS (Linux ABI) | 23 | 58 | 224 | 170 | 135 | 610 |
+| jsrt (quickjs-ng) | 26 | 67 | 246 | 223 | 184 | 740 |
+
+* jsrt is about 1.2x the time overall. Most of the gap is in `dict` and
+  `json`, where allocation is a large part of the work. jsrt uses
+  wasi-libc's dlmalloc and QuickJS uses musl's malloc, and quickjs-ng has
+  its own engine differences.
+* Building quickjs-ng with `-ffreestanding` made it 1.4x. That flag is
+  now gone (build.sh).
+* Start-up, from boot to exit for an empty module: about 75 ms more than
+  QuickJS's under TCG. That time goes on the native modules, the prelude
+  and compiling the Node modules in JS. A tenant frozen after start-up
+  and cloned per request pays it once.
+* The serve test's keep-alive run gets about 450–480 requests per second
+  through the gateway under TCG.
+
 ## Next
 
 * **Streams.** `node:stream` from `readable-stream`, as LLRT's own does,
