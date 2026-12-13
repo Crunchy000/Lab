@@ -152,9 +152,10 @@ status bytes, read data, config) has a spec, so the proofs cannot depend on it.
   completes once, with its own buffer; a completion naming a slot out of
   range or not in flight is a `DeviceBug`, and the queue then stops.
 * **Every Read and Write the controller can see** (`io_ok`) is of namespace
-  1, inside it, a whole number of its blocks starting on one, with PRP1 and
-  PRP2 covering exactly the caller's page-aligned buffer of one or two
-  pages, and writes carry Force Unit Access.
+  1, inside it, a whole number of its blocks starting on one, with PRP1,
+  PRP2 and, past two pages, the PRP list PRP2 points to covering exactly
+  the caller's page-aligned buffer (up to 128 KiB, less if the
+  controller's MDTS says so), and writes carry Force Unit Access.
 * **Initialization in order** (NVMe §3.5.1): disabled before the admin
   queue is set, enabled only after.
 
@@ -764,7 +765,7 @@ ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
   device's cache. For SQLite (through its own VFS, `SQLITE.md`) and the object store (`OBJSTORE.md`),
   which lay out their own bytes. Only a number is the core's: an app's own
   `region=/dev/region` stays in its argv. Requests are 4 KiB blocks, sent as up to
-  128 KiB each (8 KiB on NVMe) with four in flight; a partial first or last
+  128 KiB each (on NVMe, as much of 128 KiB as its MDTS allows) with four in flight; a partial first or last
   block is read and written back whole; only 512-byte sectors are atomic.
   A write past the end is cut short there, one at the end is `ENOSPC`.
   Verified (`src/volume.rs`: `Layout`, `at`): every request's sectors lie in

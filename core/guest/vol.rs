@@ -86,6 +86,9 @@ struct Slot {
     req: Option<Req>,
     rest: Option<DmaBuf>,
     held: Option<(DmaBuf, DmaBuf)>,
+    /// On NVMe, the page for a request's PRP list (with the device while
+    /// the request is in flight).
+    list: Option<DmaBuf>,
     /// The data buffer's address: how a completion finds its slot.
     addr: u64,
     /// First block (relative to the region) and blocks, of the request in flight.
@@ -181,7 +184,7 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
     let nregions = sizes.len().saturating_sub(nvols);
     let max = match &dev {
         Disk::Virtio(_) => VIRTIO_MAX,
-        Disk::Nvme(_) => nvme::MAX_IO,
+        Disk::Nvme(d) => d.max_io(),
     };
     let mut slots = Vec::new();
     if nregions > 0 {
@@ -189,7 +192,11 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
             let data = alloc.alloc(max, 4096).ok_or("no DMA memory for the raw regions")?;
             let addr = data.get_addr();
             let r = Req { hdr: alloc.alloc(16, 16).ok_or("no DMA memory")?, data, status: alloc.alloc(1, 1).ok_or("no DMA memory")? };
-            slots.push(Slot { req: Some(r), rest: None, held: None, addr, job: None });
+            let list = match &dev {
+                Disk::Nvme(_) => Some(alloc.alloc(4096, 4096).ok_or("no DMA memory for the raw regions")?),
+                Disk::Virtio(_) => None,
+            };
+            slots.push(Slot { req: Some(r), rest: None, held: None, list, addr, job: None });
         }
     }
     let cap = match &dev {
@@ -302,7 +309,7 @@ impl Vol {
                     }
                 };
                 let Req { hdr, data, status } = req;
-                if let Err(data) = dev.submit(&mut self.bus, k, sector, data) {
+                if let Err((data, _)) = dev.submit(&mut self.bus, k, sector, data, None) {
                     self.req = Some(Req { hdr, data, status });
                     return None;
                 }
@@ -570,9 +577,9 @@ impl Vol {
 
     /// Blocks one request may move on this device.
     fn max_blocks(&self) -> u64 {
-        match self.dev {
+        match &self.dev {
             Disk::Virtio(_) => VIRTIO_MAX as u64 / BLOCK,
-            Disk::Nvme(_) => nvme::MAX_IO as u64 / BLOCK,
+            Disk::Nvme(d) => d.max_io() as u64 / BLOCK,
         }
     }
 
@@ -609,12 +616,13 @@ impl Vol {
                     Kind::Read => nvme::Kind::Read,
                     _ => nvme::Kind::Write,
                 };
-                match dev.submit(&mut self.bus, k, sector, part) {
+                match dev.submit(&mut self.bus, k, sector, part, slot.list.take()) {
                     Ok(_) => {
                         slot.held = Some((hdr, status));
                         true
                     }
-                    Err(data) => {
+                    Err((data, list)) => {
+                        slot.list = list;
                         slot.req = Some(rejoin(hdr, data, rest, status));
                         return false;
                     }
@@ -653,7 +661,9 @@ impl Vol {
                         let read = matches!(ticket.kind, nvme::Kind::Read);
                         let addr = ticket.data.get_addr();
                         let i = self.slots.iter().position(|s| s.addr == addr)?;
-                        let (hdr, st) = self.slots.get_mut(i)?.held.take()?;
+                        let slot = self.slots.get_mut(i)?;
+                        slot.list = ticket.list;
+                        let (hdr, st) = slot.held.take()?;
                         Some((hdr, ticket.data, st, status == 0, read))
                     }
                     nvme::Completion::DeviceBug(_) | nvme::Completion::Broken => {
