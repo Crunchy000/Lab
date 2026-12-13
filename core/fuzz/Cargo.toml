@@ -305,3 +305,10 @@ path = "fuzz_targets/layerhdr.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "linktab"
+path = "fuzz_targets/linktab.rs"
+test = false
+doc = false
+bench = false

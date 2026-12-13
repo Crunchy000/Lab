@@ -147,3 +147,16 @@ captab.rs:630 | false | as above
 captab.rs:950 | assert(false); | `for_clone`: the vector is as long as the template's table, at most `MAX_FDS`
 captab.rs:951 | Caps { fds: Slots::new(MAX_FDS), roots } | as above
 captab.rs:1056 | Err(_) => None, | `restore`: the vector is `n` long, refused above if over `MAX_FDS`
+
+# linktab.rs: arms after the link or listener was found in the same call, and limits the target does not reach
+linktab.rs:499 | return usize::MAX; | `add` is used only to build the boot table, before any link
+linktab.rs:771 | return None; | the fuzz target never holds MAX_LINKS (4096) links at once
+linktab.rs:876 | return None; | the back counter starts at 2^62 and moves by one per request
+linktab.rs:994 | None => return false, | `hand`: `take_link` after the link was read in the same call
+linktab.rs:1215 | None => return false, | `take_link` after the link was read in the same call
+linktab.rs:1374 | None => return None, | `take_link` after the link was read in the same call
+linktab.rs:1521 | None => return Read::Bad, | `take_link` after `mine` found the link
+linktab.rs:1561 | None => None, | `room` after `mine` found the link
+linktab.rs:1588 | None => return None, | `take_link` after `mine` found the link
+linktab.rs:1626 | None => None, | `ready` after `mine` found the link
+linktab.rs:1651 | None => return false, | `take_link` after `mine` found the link

@@ -69,6 +69,8 @@ pub mod sha256;
 pub mod slots;
 #[path = "../../src/captab.rs"]
 pub mod captab;
+#[path = "../../src/linktab.rs"]
+pub mod linktab;
 #[path = "../../src/layerhdr.rs"]
 pub mod layerhdr;
 #[path = "../../src/nospec.rs"]
