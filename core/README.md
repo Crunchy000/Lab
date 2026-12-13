@@ -911,8 +911,9 @@ The core runs up to sixteen programs at EL0, each in its own address space.
 * **Setup.** Process `k`'s ELF is staged at `0x4700_0000 + k * 0x40_0000` and
   its command line (NUL-terminated text, optional leading `net=PORTS`) at
   `0x46ff_0000 + k * 0x1000`. The machine needs 128 MiB for the core plus
-  each process's memory (64 MiB unless it asks for more, `## Memory sizes`
-  below; `-m 512M` fits six of 64 MiB, `-m 1152M` all sixteen). There are
+  each process's memory (128 MiB unless it asks for more or less,
+  `## Memory sizes` below; `-m 512M` fits three of 128 MiB, `-m 2176M` all
+  sixteen; with `mem=64`, `-m 512M` fits six). There are
   four image slots of 4 MiB (`0x4700_0000 + j * 4 MiB`); a process whose
   command line says `image=J` runs the program staged in slot `J`, so copies
   of one program (a lambda pool) share one image. `slot=OFF+SIZE` gives a
@@ -1180,13 +1181,29 @@ capped per tenant with `tenant_mem=` (below).
 
 ## Memory sizes (`guest/memory.sh`)
 
-Each process has as much memory as it asks for, in units of 64 MiB, up to
-896 MiB (14 units):
+Each process has as much memory as it asks for, in units of 64 MiB, from
+64 MiB up to 896 MiB (14 units), and 128 MiB if it asks for none:
 
 * **Asking.** A signed bundle's manifest says how many units (`mem_units`,
   `bundle sign ... --mem-mib M`; the verified `bundle::admit` refuses more
   than 14, and 0 means the default). Otherwise `mem=<MiB>` on the command
-  line, rounded up to whole units. Neither: 64 MiB, as before.
+  line, rounded up to whole units. Neither: 128 MiB (`DEFAULT_UNITS`),
+  what a Cloudflare Workers isolate or the smallest AWS Lambda function
+  has; it was 64 MiB until December 2026. A small program that wants to
+  hold less can still say `mem=64`.
+* **Tenants on a shared runtime.** A clone slot, a layer and a registry
+  tenant have no units of their own: they address their template's window
+  (so 128 MiB unless the runtime says `mem=`), read its pages, and hold
+  only the pages they write, from the runtime's pool. A registry tenant's
+  layer and each of its runs may hold up to 64 MiB of that pool each by
+  default (`layer=` and `pool=` on its line of the tenants
+  file, `CAPABI.md`), together the whole window. Those are caps, not
+  reservations: an idle tenant holds only what its layer wrote, so a
+  larger window costs the machine no memory per tenant. What it does cost
+  is page-map room in the core's heap, 9 bytes a page: a loaded layer
+  takes about 300 KiB of it for a 128 MiB window rather than 150 KiB
+  (`LAYER_HEAP_UNIT`), and each slot's tables twice as many level-3
+  tables.
 * **Tenant cap.** `tenant_mem=<MiB>` on any of a tenant's command lines
   (the smallest wins, as for the other tenant caps) caps the sum of its
   processes' memory. A tenant over it stops the boot, saying what it asks
@@ -1216,11 +1233,12 @@ Each process has as much memory as it asks for, in units of 64 MiB, up to
   hands them out). So `malloc` of large blocks, and anything that maps
   memory, gets the rest: `memory.sh` maps 400 MiB in a 512 MiB process and
   writes every page, and has the core copy from its last unit; a 64 MiB
-  process is refused the same 400 MiB (`ENOMEM`) and cannot have the core
+  process (`mem=64`) is refused the same 400 MiB (`ENOMEM`) and cannot have the core
   read past its window (`EFAULT`).
 * **Restarts.** A process's units are wiped through the verified chunk table
   at boot and on every restart, as before; a larger process takes longer
-  to wipe.
+  to wipe (a default process of 128 MiB about 18 ms on a Pi 5, twice what
+  a 64 MiB one took). Clones are not wiped: their pages go back to the pool.
 * **Not done.** Sizes are fixed at boot (no growing a running process).
   Programs larger than 16 MiB are not supported (the staged-image area is
   16 MiB, `## Image slots`; and a program must fit its first unit).
@@ -1388,7 +1406,7 @@ pinned to one core, its own TCP in its own memory):
   only (verified `netown::Groups`; the tenant table is fixed at boot from
   the operator's configuration), and a copy may send only from its own
   ports or its group's (verified `may_use_port`). A copy is a whole process
-  with its own memory (64 MiB unless `mem=`), so a pool of N copies needs N
+  with its own memory (128 MiB unless `mem=`), so a pool of N copies needs N
   times that, and the machine holds up to 16 processes. `guest/pool.sh`
   (`POOL=N`, 1 to 16 copies): every copy answers and counts its own
   requests, slow requests (1.5 s each) at once are answered together by

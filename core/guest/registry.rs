@@ -43,15 +43,26 @@ use crate::percore::BootOnce;
 /// registry tenants (`MAX_IDS - MAX_PROCS` of them loaded at once).
 pub const MAX_IDS: usize = 64;
 
+/// A tenant's caps when its line sets none: its layer (its code and what
+/// it set up) and each of its runs may each hold up to 64 MiB of the
+/// runtime's pool, so the two together reach the runtime's window, 128
+/// MiB by default (`crate::DEFAULT_UNITS`), as much as a Workers isolate.
+/// They are caps, not reservations: an idle tenant holds only the pages
+/// its layer wrote, and the pool (`pool=` on the runtime) is what the
+/// machine sets aside for all of them.
+pub const DEFAULT_POOL_MIB: u64 = 64;
+pub const DEFAULT_LAYER_MIB: u64 = 64;
+
 /// One tenant of the registry file.
 pub struct Entry {
     pub name: String,
     pub tenant: u8,
     /// `reuse=`: connections a run of its layer takes (1: a fresh clone each).
     pub reuse: u32,
-    /// `pool=`: the most each of its runs may hold of the runtime's pool, MiB.
+    /// `pool=`: the most each of its runs may hold of the runtime's pool,
+    /// MiB (`DEFAULT_POOL_MIB` if not given).
     pub pool_mib: u64,
-    /// `layer=`: the most its layer may hold, MiB.
+    /// `layer=`: the most its layer may hold, MiB (`DEFAULT_LAYER_MIB`).
     pub layer_mib: u64,
     pub env: Vec<String>,
     /// `dir=HOST::GUEST:ro`: directories its layer reads (`crate::parse_dir`).
@@ -110,7 +121,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: 16, layer_mib: 32, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));

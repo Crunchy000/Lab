@@ -29,7 +29,9 @@ tmp="$(mktemp -d)"
 # interrupt follows it there.
 # ip=dhcp: the core asks QEMU's DHCP server for its address, as on an AWS
 # instance (where it is the default), and must be given 10.0.2.15.
-printf 'tcp=own core=2 ip=dhcp\0' > "$tmp/cmd0"
+# mem=64: the app's attacks and page-map checks use a one-unit window's
+# addresses (the guard gap under the stack, 0x4c00_0000 just past the end).
+printf 'tcp=own core=2 ip=dhcp mem=64\0' > "$tmp/cmd0"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 port="${HTTPD_PORT:-$(./port.sh)}"
 log="$tmp/serial.log"

@@ -50,7 +50,7 @@ PY
 $tool check "$pub" "$tmp/good.pkg"
 
 boot() { # process 0's image, then process 1's if there is to be one
-  timeout 20 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 384M -display none \
+  timeout 20 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 448M -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "$kernel" \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \

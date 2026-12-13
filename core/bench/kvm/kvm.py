@@ -29,8 +29,8 @@ GUEST_IP = "10.0.2.15"
 TAP = "tap,id=n0,ifname=tap-bench,script=no,downscript=no,vhost=on"
 NCPU = os.cpu_count()
 # Each connection's buffers (2 x 16 KiB) are in the app's own memory (it runs
-# its own TCP): 256 connections need more than the default 64 MiB (mem=128,
-# as guest/conns.sh).
+# its own TCP): 256 connections need more than 64 MiB (mem=128, as
+# guest/conns.sh; now also the default).
 BIG_MEM = 128
 os.makedirs(OUT, exist_ok=True)
 raw_path = os.path.join(OUT, "raw.json")
@@ -121,8 +121,8 @@ class QMP:
 
 
 def units_of(n, appmem):
-    """64 MiB units of process memory: n processes of appmem MiB (default 64)."""
-    return n * max(1, (appmem or 64) // 64)
+    """64 MiB units of process memory: n processes of appmem MiB (default 128)."""
+    return n * max(1, (appmem or 128) // 64)
 
 
 class VM:

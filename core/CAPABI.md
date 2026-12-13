@@ -202,7 +202,11 @@ layer, as that tenant.
 slot each does not scale. A shared runtime may name a tenants file
 (`template=rt shared=1 tenants=/etc/tenants idle_ms=MS`), one tenant a
 line: `NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH]... ARG...`.
-None has a process. The gateway links to all of them at once
+`layer=` caps what its layer may hold of the runtime's pool and `pool=`
+what each of its runs may, 64 MiB each by default, so a tenant can fill
+the runtime's window (128 MiB unless the runtime says `mem=`), as a
+Workers isolate may use 128 MB. They are caps, not reservations: an idle
+tenant holds only what its layer wrote. None has a process. The gateway links to all of them at once
 (`link=@rt`, and `*` among the relay's tenants). A tenant's first
 connection gives it a layer id and a listener and asks a builder slot
 (`builder=rt`) to build its layer, as above, with ARG... and its `env=`

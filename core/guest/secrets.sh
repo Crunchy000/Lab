@@ -37,7 +37,7 @@ printf 'image=0 hello secrets C 1 2 tenant=1 env=/secrets/2/env\0' > "$tmp/cmd2"
 printf 'image=0 hello secrets D 3 1 tenant=3 env=/etc/env/big\0' > "$tmp/cmd3"
 printf 'image=0 hello secrets E 4 1 tenant=4 env=/etc/env/huge\0' > "$tmp/cmd4"
 log="$tmp/serial.log"
-timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
+timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
