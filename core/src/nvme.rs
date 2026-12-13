@@ -22,10 +22,11 @@
 //!   not in flight (a duplicate) is reported as `DeviceBug`; the queue then
 //!   refuses further work and its invariant still holds.
 //! * **Every I/O command the device can see is well formed** (`io_ok`): a
-//!   Read or Write of the namespace, its data pointers (PRP1, PRP2) covering
-//!   exactly the caller's buffer and nothing else, its LBA range inside the
-//!   namespace, writes with Force Unit Access. While the device holds a
-//!   buffer the driver cannot touch it: it is moved into the queue.
+//!   Read or Write of the namespace, its data pointers (PRP1, PRP2, and for
+//!   more than two pages the PRP list PRP2 points to) covering exactly the
+//!   caller's buffer and nothing else, its LBA range inside the namespace,
+//!   writes with Force Unit Access. While the device holds a buffer (and its
+//!   PRP list) the driver cannot touch it: it is moved into the queue.
 //! * **Initialization in order** (NVMe §3.5.1): the controller is disabled
 //!   before the admin queue is set, and enabled only after
 //!   (`NvmeRegs::phase`).
@@ -54,10 +55,11 @@ pub const ADMIN_IDENTIFY: u8 = 0x06;
 /// before it completes (NVM §3.2.6), so a completed write is durable
 /// whether or not the controller has a volatile write cache.
 pub const FUA: u32 = 0x4000_0000;
-/// Memory page size (CC.MPS = 0) and the largest transfer: two pages, so
-/// PRP1 and PRP2 alone describe it (NVMe §4.1.1).
+/// Memory page size (CC.MPS = 0) and the largest transfer this driver
+/// asks for: 32 pages, PRP1 the first and a list of the rest at PRP2 (NVMe
+/// §4.1.1), when the controller's MDTS allows that much (`max_io`).
 pub const PAGE: u64 = 4096;
-pub const MAX_IO: u32 = 8192;
+pub const MAX_IO: u32 = 128 * 1024;
 /// Admin queue entries.
 pub const ADMIN_Q: u16 = 8;
 /// The namespace this driver uses.
@@ -286,6 +288,8 @@ pub open spec fn opcode_of(k: Kind) -> u8 {
 /// and what was asked of it (`sector` in 512-byte units).
 pub struct Ticket {
     pub data: DmaBuf,
+    /// The page holding its PRP list (a request of more than two pages).
+    pub list: Option<DmaBuf>,
     pub kind: Kind,
     pub sector: u64,
 }
@@ -300,14 +304,36 @@ pub open spec fn lbas(len: nat, per: u64) -> int {
     len as int / 512 / per as int
 }
 
+/// The data pointers of a buffer of `len` bytes at `addr` (page-aligned):
+/// PRP1 its first page; PRP2 0 for one page, its second for two, and for
+/// more (whole pages) a page-aligned PRP list holding the address of each
+/// page after the first, in order (NVMe §4.1.1). The device may reach
+/// exactly the buffer.
+pub open spec fn prp_ok(e: Sqe, addr: u64, len: nat, list: Option<DmaBuf>) -> bool {
+    &&& e.prp1 == addr
+    &&& if len <= PAGE {
+        e.prp2 == 0
+    } else if len <= 2 * PAGE {
+        e.prp2 == addr + PAGE
+    } else {
+        &&& len % (PAGE as nat) == 0
+        &&& list is Some
+        &&& e.prp2 == list->Some_0.addr()
+        &&& list->Some_0.addr() % PAGE == 0
+        &&& list->Some_0.len() >= 8 * (len / (PAGE as nat) - 1)
+        &&& forall|i: int|
+            0 <= i < len / (PAGE as nat) - 1 ==> #[trigger] list->Some_0.bytes().subrange(8 * i, 8 * i + 8) == crate::hw::le64(
+                (addr + PAGE * (i + 1)) as u64,
+            )
+    }
+}
+
 /// The command a request is allowed to be, whatever the device: NVM §3.2.4
 /// (Read) and §3.2.6 (Write).
 ///
 /// * the right opcode, for namespace `nsid`;
-/// * a buffer of one or two whole 4 KiB pages, page-aligned, holding a
-///   whole number of the namespace's blocks; PRP1 its first page, PRP2 its
-///   second (or 0 for one page): the device may reach exactly the buffer
-///   (NVMe §4.1.1);
+/// * a page-aligned buffer of at most `MAX_IO` bytes holding a whole number
+///   of the namespace's blocks, its data pointers as `prp_ok` has them;
 /// * the starting LBA (dwords 10 and 11) and the 0-based number of blocks
 ///   (dword 12 bits 0..16) of exactly the sectors asked for, all inside the
 ///   namespace's `nsze` blocks;
@@ -321,8 +347,7 @@ pub open spec fn io_ok(e: Sqe, t: Ticket, nsid: u32, per: u64, nsze: u64) -> boo
     &&& len % 512 == 0
     &&& (len as int / 512) % (per as int) == 0
     &&& t.sector as int % (per as int) == 0
-    &&& e.prp1 == t.data.addr()
-    &&& e.prp2 == (if len > PAGE { t.data.addr() + PAGE } else { 0 })
+    &&& prp_ok(e, t.data.addr(), len, t.list)
     &&& e.cdw10 as int == slba(t.sector, per) % 0x1_0000_0000
     &&& e.cdw11 as int == slba(t.sector, per) / 0x1_0000_0000
     &&& e.cdw12 as int == lbas(len, per) - 1 + (if t.kind is Write { FUA as int } else { 0 })
@@ -362,6 +387,9 @@ pub struct NvmeDev {
     per: u64,
     /// The namespace's size in logical blocks.
     nsze: u64,
+    /// The largest transfer: `MAX_IO`, or less if the controller's MDTS
+    /// says so (Identify Controller byte 77).
+    max_io: u32,
 }
 
 /// Polls of the admin queue before an admin command counts as lost.
@@ -441,6 +469,12 @@ impl NvmeDev {
         &&& self.io.qid() == 1
         &&& self.regs.phase() is On
         &&& self.per == 1 || self.per == 2 || self.per == 4 || self.per == 8
+        &&& 2 * PAGE <= self.max_io <= MAX_IO
+        &&& self.max_io as u64 % PAGE == 0
+    }
+
+    pub closed spec fn max_io_spec(&self) -> u32 {
+        self.max_io
     }
 
     pub closed spec fn pending(&self) -> Seq<Option<Ticket>> {
@@ -467,6 +501,19 @@ impl NvmeDev {
         self.nsze.saturating_mul(self.per)
     }
 
+    /// The largest request `submit` takes, in bytes: a multiple of 4 KiB,
+    /// from 8 KiB to `MAX_IO`.
+    pub fn max_io(&self) -> (r: u32)
+        requires
+            self.wf(),
+        ensures
+            r == self.max_io_spec(),
+            2 * PAGE <= r <= MAX_IO,
+            r as u64 % PAGE == 0,
+    {
+        self.max_io
+    }
+
     /// Bytes in one of the namespace's logical blocks.
     pub fn block_size(&self) -> (r: u64)
         requires
@@ -481,7 +528,8 @@ impl NvmeDev {
 
     /// Bring the controller up (NVMe §3.5.1): reset it, give it the admin
     /// queue, enable it; read namespace 1's size and block format
-    /// (Identify, CNS 0); then create one I/O queue pair, completions first.
+    /// (Identify, CNS 0) and the controller's largest transfer (CNS 1, MDTS);
+    /// then create one I/O queue pair, completions first.
     pub fn init(bus: &mut Bus, regs: NvmeRegs, alloc: &mut DmaAlloc) -> (r: Result<NvmeDev, InitErr>)
         ensures
             r matches Ok(d) ==> d.wf() && forall|i: int| 0 <= i < d.pending().len() ==> d.pending()[i] is None,
@@ -534,6 +582,31 @@ impl NvmeDev {
             8
         };
 
+        // Identify the controller: MDTS (byte 77), the largest transfer as
+        // a power of two of the smallest page (4 KiB, CAP.MPSMIN as
+        // `NvmeRegs` requires), 0 for no limit.
+        let id = Sqe { opcode: ADMIN_IDENTIFY, nsid: 0, prp1: buf.get_addr(), prp2: 0, cdw10: 1, cdw11: 0, cdw12: 0 };
+        let mut buf = match admin_run(bus, &mut admin, id, Some(buf)) {
+            Some((0, Some(b))) => b,
+            _ => return Err(InitErr::AdminFailed),
+        };
+        let ctrl = buf.read_all(bus);
+        if ctrl.len() < 4096 {
+            return Err(InitErr::AdminFailed);
+        }
+        let mdts = ctrl[77];
+        let max_io: u32 = if mdts == 0 || mdts >= 5 {
+            MAX_IO
+        } else if mdts == 4 {
+            65536
+        } else if mdts == 3 {
+            32768
+        } else if mdts == 2 {
+            16384
+        } else {
+            8192
+        };
+
         // One I/O queue pair: its completion queue, then its submission
         // queue on it. Physically contiguous (one page each), no interrupt.
         let n = regs.max_entries();
@@ -561,19 +634,24 @@ impl NvmeDev {
             _ => return Err(InitErr::AdminFailed),
         }
         let io: Queue<Ticket> = Queue::new(iomem);
-        Ok(NvmeDev { regs, admin, io, per, nsze })
+        Ok(NvmeDev { regs, admin, io, per, nsze, max_io })
     }
 
     /// Queue a read or write of `data.len() / 512` sectors at `sector`. For
-    /// a write, fill `data` first. `Err(data)` gives the buffer back if the
-    /// request is malformed (see `io_ok`) or the queue is full.
-    pub fn submit(&mut self, bus: &mut Bus, kind: Kind, sector: u64, data: DmaBuf) -> (r: Result<u16, DmaBuf>)
+    /// a write, fill `data` first. A request of more than two pages takes
+    /// `list`, a page of its own for the PRP list (written here); any list
+    /// given is held with the buffer until the command completes (and
+    /// unused by a smaller one). `Err` gives both back if the
+    /// request is malformed (see `io_ok`), over `max_io`, or the queue is
+    /// full.
+    pub fn submit(&mut self, bus: &mut Bus, kind: Kind, sector: u64, data: DmaBuf, list: Option<DmaBuf>) -> (r: Result<u16, (DmaBuf, Option<DmaBuf>)>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).per_spec() == old(self).per_spec(),
             final(self).nsze_spec() == old(self).nsze_spec(),
+            final(self).max_io_spec() == old(self).max_io_spec(),
             final(self).pending().len() == old(self).pending().len(),
             match r {
                 Ok(c) => {
@@ -585,6 +663,7 @@ impl NvmeDev {
                     &&& t.sector == sector
                     &&& t.data.addr() == data.addr()
                     &&& t.data.bytes() == data.bytes()
+                    &&& t.data.len() <= old(self).max_io_spec()
                     &&& io_ok(final(self).device_view(c as nat), t, NSID, final(self).per_spec(), final(self).nsze_spec())
                 },
                 Err(back) => final(self).pending() == old(self).pending(),
@@ -593,20 +672,72 @@ impl NvmeDev {
         let addr = data.get_addr();
         let len = data.get_len();
         let per = self.per;
-        if addr % PAGE != 0 || len == 0 || len > MAX_IO || len % 512 != 0 || (len as u64 / 512) % per != 0
-            || sector % per != 0 {
-            return Err(data);
+        if addr % PAGE != 0 || len == 0 || len > self.max_io || len % 512 != 0 || (len as u64 / 512) % per != 0
+            || sector % per != 0 || (len as u64 > 2 * PAGE && len as u64 % PAGE != 0) {
+            return Err((data, list));
         }
         let first = sector / per;
         let count = len as u64 / 512 / per;
         if count == 0 || first > self.nsze || count > self.nsze - first {
-            return Err(data);
+            return Err((data, list));
         }
         assert(data.bytes().len() == data.len());
-        let prp2 = if len as u64 > PAGE {
-            addr + PAGE
+        let (prp2, list) = if len as u64 > 2 * PAGE {
+            let mut l = match list {
+                Some(l) => l,
+                None => return Err((data, None)),
+            };
+            // The address of each page after the first, in order.
+            let rest = len as u64 / PAGE - 1;
+            if l.get_addr() % PAGE != 0 || (l.get_len() as u64) < 8 * rest {
+                return Err((data, Some(l)));
+            }
+            let ghost la = l.addr();
+            let ghost ln = l.len();
+            let mut i: u64 = 0;
+            while i < rest
+                invariant
+                    i <= rest,
+                    rest == len as u64 / PAGE - 1,
+                    len as u64 > 2 * PAGE,
+                    len as u64 % PAGE == 0,
+                    len <= MAX_IO,
+                    addr + len <= u64::MAX,
+                    l.addr() == la,
+                    l.len() == ln,
+                    ln >= 8 * rest,
+                    forall|j: int| 0 <= j < i ==> #[trigger] l.bytes().subrange(8 * j, 8 * j + 8) == crate::hw::le64(
+                        (addr + PAGE * (j + 1)) as u64,
+                    ),
+                decreases rest - i,
+            {
+                let ghost before = l.bytes();
+                assert(PAGE * (i + 1) <= PAGE * rest) by (nonlinear_arith)
+                    requires i < rest;
+                assert(PAGE * rest < len as u64) by (nonlinear_arith)
+                    requires rest == len as u64 / PAGE - 1, len as u64 % PAGE == 0, len as u64 > 2 * PAGE;
+                let v = addr + PAGE * (i + 1);
+                l.write_le64(bus, (8 * i) as u32, v);
+                proof {
+                    let after = l.bytes();
+                    assert(before.len() == ln);
+                    assert forall|j: int| 0 <= j < i + 1 implies #[trigger] after.subrange(8 * j, 8 * j + 8) == crate::hw::le64(
+                        (addr + PAGE * (j + 1)) as u64,
+                    ) by {
+                        if j < i {
+                            assert(after.subrange(8 * j, 8 * j + 8) =~= before.subrange(8 * j, 8 * j + 8));
+                        } else {
+                            assert(after.subrange(8 * j, 8 * j + 8) =~= crate::hw::le64(v));
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            (l.get_addr(), Some(l))
+        } else if len as u64 > PAGE {
+            (addr + PAGE, list)
         } else {
-            0
+            (0, list)
         };
         let opcode = match kind {
             Kind::Read => OP_READ,
@@ -625,14 +756,14 @@ impl NvmeDev {
             cdw11: (first / 0x1_0000_0000) as u32,
             cdw12: (count - 1) as u32 + fua,
         };
-        let ticket = Ticket { data, kind, sector };
+        let ticket = Ticket { data, list, kind, sector };
         let ghost t = ticket;
         match self.io.submit(bus, e, ticket) {
             Ok(c) => {
                 assert(io_ok(self.device_view(c as nat), t, NSID, self.per, self.nsze));
                 Ok(c)
             },
-            Err(t) => Err(t.data),
+            Err(t) => Err((t.data, t.list)),
         }
     }
 

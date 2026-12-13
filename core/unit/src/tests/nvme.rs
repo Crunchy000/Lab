@@ -16,10 +16,13 @@
 //! before its admin queue is set and enabled only after.
 //!
 //! Added here: the same seen by the controller, in memory and registers;
-//! that what is written is what is read back, through one- and two-page
-//! requests, against a disk kept by the test; that each refusal (a buffer
-//! not page-aligned, not whole blocks, over two pages, past the end, a
-//! sector not on a block) gives the buffer back and sends nothing; that a
+//! that what is written is what is read back, through requests of one page
+//! to 32 (a PRP list past two), against a disk kept by the test; that the
+//! largest request follows the controller's MDTS; that each refusal (a
+//! buffer not page-aligned, not whole blocks, over the largest, more than
+//! two pages without a list or not whole pages, a list not on a page or
+//! too short, past the end, a sector not on a block) gives the buffer and
+//! the list back and sends nothing; that a
 //! full queue refuses the next command and takes it once one completes;
 //! that each way a controller can turn initialisation down is an error;
 //! and that the volumes (`guest/vol.rs`) run on an NVMe disk.
@@ -65,7 +68,12 @@ fn buf(alloc: &mut DmaAlloc, len: u32) -> DmaBuf {
 
 /// Submit and wait for one request; its status and buffer.
 fn run(bus: &mut Bus, d: &mut NvmeDev, kind: Kind, sector: u64, data: DmaBuf) -> (u16, DmaBuf) {
-    let c = match d.submit(bus, kind, sector, data) {
+    run_list(bus, d, kind, sector, data, None).0
+}
+
+/// The same with a PRP list page; the list back too.
+fn run_list(bus: &mut Bus, d: &mut NvmeDev, kind: Kind, sector: u64, data: DmaBuf, list: Option<DmaBuf>) -> ((u16, DmaBuf), Option<DmaBuf>) {
+    let c = match d.submit(bus, kind, sector, data, list) {
         Ok(c) => c,
         Err(_) => panic!("a good request was refused"),
     };
@@ -74,7 +82,7 @@ fn run(bus: &mut Bus, d: &mut NvmeDev, kind: Kind, sector: u64, data: DmaBuf) ->
             Completion::Empty => device::serve_nvme(),
             Completion::Done { cid, ticket, status } => {
                 assert_eq!(cid, c, "the completion is of the command submitted");
-                return (status, ticket.data);
+                return ((status, ticket.data), ticket.list);
             }
             Completion::DeviceBug(_) | Completion::Broken => panic!("a well-behaved controller was called buggy"),
         }
@@ -96,26 +104,30 @@ fn the_controller_is_found_by_its_class_and_comes_up_with_its_namespace() {
 }
 
 #[test]
-fn what_is_written_is_read_back_in_one_and_two_page_requests() {
+fn what_is_written_is_read_back_in_requests_of_one_page_to_32() {
     cases(40, |r: &mut Rng| {
-        let blocks = 64 + r.below(4096);
+        let blocks = 512 + r.below(4096);
         let (mut bus, mut d, mut alloc) = up(blocks);
+        assert_eq!(d.max_io(), MAX_IO, "QEMU's MDTS (7) allows the driver's largest");
+        let mut list = Some(buf(&mut alloc, 4096));
         let mut model: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for _ in 0..30 {
-            let len = r.pick(&[512u32, 1024, 4096, 8192]);
+            let len = r.pick(&[512u32, 1024, 4096, 8192, 12288, 65536, MAX_IO]);
             let sector = r.below(blocks - len as u64 / 512 + 1);
             if r.chance(1, 2) {
                 let bytes = r.bytes(len as usize);
                 let mut b = buf(&mut alloc, len);
                 b.fill(&mut bus, &bytes);
-                let (st, _) = run(&mut bus, &mut d, Kind::Write, sector, b);
+                let ((st, _), l) = run_list(&mut bus, &mut d, Kind::Write, sector, b, list.take());
+                list = l;
                 assert_eq!(st, 0);
                 for (i, s) in bytes.chunks(512).enumerate() {
                     model.insert(sector + i as u64, s.to_vec());
                 }
             } else {
                 let b = buf(&mut alloc, len);
-                let (st, mut b) = run(&mut bus, &mut d, Kind::Read, sector, b);
+                let ((st, mut b), l) = run_list(&mut bus, &mut d, Kind::Read, sector, b, list.take());
+                list = l;
                 assert_eq!(st, 0);
                 let got = b.read_all(&mut bus);
                 for (i, s) in got.chunks(512).enumerate() {
@@ -145,21 +157,33 @@ fn a_request_outside_the_rules_is_refused_with_its_buffer_and_nothing_sent() {
     let _ = buf(&mut alloc, 512);
     let odd = alloc.alloc(4096, 512).unwrap(); // just after a 512-byte buffer on a page
     assert_ne!(odd.get_addr() % 4096, 0);
-    let cases: Vec<(&str, DmaBuf, u64)> = vec![
-        ("a buffer not on a page", odd, 0),
-        ("data not in whole blocks", buf(&mut alloc, 700), 0),
-        ("no data", buf(&mut alloc, 0), 0),
-        ("more than two pages", buf(&mut alloc, MAX_IO + 512), 0),
-        ("past the end", buf(&mut alloc, 4096), 256 - 7),
-        ("starting past the end", buf(&mut alloc, 512), 257),
-        ("a sector near 2^64", buf(&mut alloc, 512), u64::MAX),
+    let _ = buf(&mut alloc, 512);
+    let odd_list = alloc.alloc(4096, 512).unwrap();
+    assert_ne!(odd_list.get_addr() % 4096, 0);
+    let page = |alloc: &mut DmaAlloc| Some(buf(alloc, 4096));
+    let cases: Vec<(&str, DmaBuf, Option<DmaBuf>, u64)> = vec![
+        ("a buffer not on a page", odd, None, 0),
+        ("data not in whole blocks", buf(&mut alloc, 700), None, 0),
+        ("no data", buf(&mut alloc, 0), None, 0),
+        ("more than the largest", buf(&mut alloc, MAX_IO + 4096), page(&mut alloc), 0),
+        ("more than two pages and no list", buf(&mut alloc, 12288), None, 0),
+        ("more than two pages, not whole pages", buf(&mut alloc, 12288 + 512), page(&mut alloc), 0),
+        ("a list not on a page", buf(&mut alloc, 12288), Some(odd_list), 0),
+        ("a list too short", buf(&mut alloc, 65536), Some(buf(&mut alloc, 64)), 0),
+        ("past the end", buf(&mut alloc, 4096), None, 256 - 7),
+        ("starting past the end", buf(&mut alloc, 512), None, 257),
+        ("a sector near 2^64", buf(&mut alloc, 512), None, u64::MAX),
     ];
-    for (what, b, sector) in cases {
+    for (what, b, list, sector) in cases {
         let at = b.get_addr();
+        let list_at = list.as_ref().map(|l| l.get_addr());
         device::watch();
-        match d.submit(&mut bus, Kind::Write, sector, b) {
+        match d.submit(&mut bus, Kind::Write, sector, b, list) {
             Ok(_) => panic!("{what}: was sent"),
-            Err(back) => assert_eq!(back.get_addr(), at, "{what}: a different buffer came back"),
+            Err((back, l)) => {
+                assert_eq!(back.get_addr(), at, "{what}: a different buffer came back");
+                assert_eq!(l.map(|l| l.get_addr()), list_at, "{what}: the list did not come back");
+            }
         }
         assert!(device::log().is_empty(), "{what}: the refused request touched the machine");
         assert!(device::with_nvme(|n| n.done.is_empty()), "{what}: the controller saw it");
@@ -169,7 +193,7 @@ fn a_request_outside_the_rules_is_refused_with_its_buffer_and_nothing_sent() {
     let (mut bus, mut d, mut alloc) = up_with(256, |n| n.lbads = 12).ok().unwrap();
     for (what, len, sector) in [("a sector not on a block", 4096u32, 3u64), ("half a block", 2048, 0)] {
         let b = buf(&mut alloc, len);
-        assert!(d.submit(&mut bus, Kind::Read, sector, b).is_err(), "{what}: was sent");
+        assert!(d.submit(&mut bus, Kind::Read, sector, b, None).is_err(), "{what}: was sent");
     }
     let b = buf(&mut alloc, 8192);
     let (st, _) = run(&mut bus, &mut d, Kind::Write, 16, b);
@@ -187,7 +211,7 @@ fn a_full_queue_refuses_the_next_command_and_takes_one_once_a_command_completes(
         let mut sent = 0;
         loop {
             let b = buf(&mut alloc, 512);
-            match d.submit(&mut bus, Kind::Read, sent as u64, b) {
+            match d.submit(&mut bus, Kind::Read, sent as u64, b, None) {
                 Ok(_) => sent += 1,
                 Err(_) => break,
             }
@@ -197,7 +221,7 @@ fn a_full_queue_refuses_the_next_command_and_takes_one_once_a_command_completes(
         device::serve_nvme();
         assert!(matches!(d.poll(&mut bus), Completion::Done { .. }));
         let b = buf(&mut alloc, 512);
-        assert!(d.submit(&mut bus, Kind::Read, 0, b).is_ok(), "a completed command's slot is taken again");
+        assert!(d.submit(&mut bus, Kind::Read, 0, b, None).is_ok(), "a completed command's slot is taken again");
         device::clean();
     }
 }
@@ -213,9 +237,10 @@ fn the_driver_writes_no_buffer_or_entry_the_controller_holds() {
                 device::serve_nvme();
             }
             if r.chance(1, 2) {
-                let b = buf(&mut alloc, r.pick(&[512u32, 4096, 8192]));
+                let b = buf(&mut alloc, r.pick(&[512u32, 4096, 8192, 16384, MAX_IO]));
                 let k = if r.chance(1, 2) { Kind::Read } else { Kind::Write };
-                if d.submit(&mut bus, k, r.below(1000), b).is_ok() {
+                let list = Some(buf(&mut alloc, 4096));
+                if d.submit(&mut bus, k, r.below(700), b, list).is_ok() {
                     out += 1;
                 }
             } else {
@@ -251,7 +276,7 @@ fn a_completion_naming_a_command_not_in_flight_is_a_device_bug_and_the_queue_sto
         let (mut bus, mut d, mut alloc) = up(256);
         device::with_nvme(|n| n.lie = lie);
         let b = buf(&mut alloc, 512);
-        d.submit(&mut bus, Kind::Read, 0, b).ok().expect("sent");
+        d.submit(&mut bus, Kind::Read, 0, b, None).ok().expect("sent");
         let mut saw = Vec::new();
         for _ in 0..4 {
             saw.push(match d.poll(&mut bus) {
@@ -264,7 +289,7 @@ fn a_completion_naming_a_command_not_in_flight_is_a_device_bug_and_the_queue_sto
         let want = if lie == NvmeLie::Twice { vec!["done", "bug", "broken", "broken"] } else { vec!["bug", "broken", "broken", "broken"] };
         assert_eq!(saw, want, "{lie:?}");
         let b = buf(&mut alloc, 512);
-        assert!(d.submit(&mut bus, Kind::Read, 0, b).is_err(), "{lie:?}: a broken queue took a command");
+        assert!(d.submit(&mut bus, Kind::Read, 0, b, None).is_err(), "{lie:?}: a broken queue took a command");
         device::clean();
     }
 }
@@ -327,25 +352,25 @@ fn a_command_still_out_in_the_tail_slot_refuses_the_next_though_the_queue_has_ro
     });
     for s in 0..3u64 {
         let b = buf(&mut alloc, 512);
-        assert_eq!(d.submit(&mut bus, Kind::Read, s, b).ok(), Some(s as u16));
+        assert_eq!(d.submit(&mut bus, Kind::Read, s, b, None).ok(), Some(s as u16));
     }
     device::serve_nvme();
     for want in [2u16, 1] {
         assert!(matches!(d.poll(&mut bus), Completion::Done { cid, .. } if cid == want));
     }
     let b = buf(&mut alloc, 512);
-    assert_eq!(d.submit(&mut bus, Kind::Read, 3, b).ok(), Some(3), "slot 3 is free");
+    assert_eq!(d.submit(&mut bus, Kind::Read, 3, b, None).ok(), Some(3), "slot 3 is free");
     let b = buf(&mut alloc, 512);
     let at = b.get_addr();
     device::watch();
-    let back = d.submit(&mut bus, Kind::Read, 4, b).err().expect("slot 0 is still out");
+    let (back, _) = d.submit(&mut bus, Kind::Read, 4, b, None).err().expect("slot 0 is still out");
     assert_eq!(back.get_addr(), at);
     assert!(device::log().is_empty(), "a refused command touches nothing");
     device::serve_nvme();
     for want in [0u16, 3] {
         assert!(matches!(d.poll(&mut bus), Completion::Done { cid, .. } if cid == want));
     }
-    assert_eq!(d.submit(&mut bus, Kind::Read, 4, back).ok(), Some(0), "slot 0 is taken once it is back");
+    assert_eq!(d.submit(&mut bus, Kind::Read, 4, back, None).ok(), Some(0), "slot 0 is taken once it is back");
     device::clean();
 }
 
@@ -367,7 +392,7 @@ fn with_completions_in_any_order_every_buffer_comes_back_exactly_once() {
                 1 => {
                     let b = buf(&mut alloc, 512);
                     let at = b.get_addr();
-                    if let Ok(c) = d.submit(&mut bus, Kind::Read, r.below(4000), b) {
+                    if let Ok(c) = d.submit(&mut bus, Kind::Read, r.below(4000), b, None) {
                         assert!(out.insert(c, at).is_none(), "slot {c} given to a second command while the first is out");
                     }
                 }
@@ -465,6 +490,21 @@ fn a_controller_without_the_nvm_command_set_or_4_kib_pages_is_not_driven() {
         device::plug_nvme(SLOT, n);
         let mut bus = Bus::model();
         assert!(NvmeRegs::find(&mut bus).is_none(), "{what}: found");
+        device::clean();
+    }
+}
+
+#[test]
+fn the_largest_request_is_the_controllers_mdts_or_the_drivers_own() {
+    for (mdts, want) in [(0u8, MAX_IO), (1, 8192), (2, 16384), (3, 32768), (4, 65536), (5, MAX_IO), (7, MAX_IO), (255, MAX_IO)] {
+        let (mut bus, mut d, mut alloc) = up_with(1024, |n| n.mdts = mdts).ok().unwrap();
+        assert_eq!(d.max_io(), want, "MDTS {mdts}");
+        let l = Some(buf(&mut alloc, 4096));
+        let ((st, _), l) = run_list(&mut bus, &mut d, Kind::Write, 0, buf(&mut alloc, want), l);
+        assert_eq!(st, 0, "MDTS {mdts}: {want} bytes");
+        if want < MAX_IO {
+            assert!(d.submit(&mut bus, Kind::Write, 0, buf(&mut alloc, want + 4096), l).is_err(), "MDTS {mdts}: over it was sent");
+        }
         device::clean();
     }
 }

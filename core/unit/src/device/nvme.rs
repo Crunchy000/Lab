@@ -27,10 +27,11 @@
 //!   Queue (§5.4, §5.5) for unused queue ids, physically contiguous,
 //!   page-aligned, no larger than CAP.MQES allows, a submission queue on an
 //!   existing completion queue; Read and Write (NVM §3.2.4, §3.2.6) of
-//!   namespace 1, inside it, with PRP1 and PRP2 as NVMe §4.1.1 has them
-//!   and every byte of the transfer in the DMA window;
+//!   namespace 1, inside it, no larger than its MDTS allows, with PRP1,
+//!   PRP2 and a PRP list as NVMe §4.1.1 has them and every byte of the
+//!   transfer, and the list, in the DMA window;
 //! * and, while the controller holds a command (`hold`), neither writes its
-//!   buffer nor reads a buffer the controller writes.
+//!   buffer or its PRP list nor reads a buffer the controller writes.
 //!
 //! A test can also make the controller misbehave: fail a command with any
 //! status, name a command identifier it was not given, post a completion
@@ -84,6 +85,9 @@ pub struct Nvme {
     pub nsze: u64,
     pub lbads: u8,
     pub ms: u16,
+    /// Identify Controller's MDTS: the largest transfer is 4 KiB << mdts
+    /// (0: no limit). QEMU's is 7.
+    pub mdts: u8,
     /// Never sets CSTS.RDY / sets CSTS.CFS once enabled.
     pub never_ready: bool,
     pub fatal: bool,
@@ -149,6 +153,7 @@ pub fn nvme(nsze: u64) -> Nvme {
         nsze,
         lbads: 9,
         ms: 0,
+        mdts: 7,
         never_ready: false,
         fatal: false,
         hold: false,
@@ -499,6 +504,7 @@ impl Machine {
                         (0, _) => 0x000b, // invalid namespace
                         (1, _) => {
                             b[0..2].copy_from_slice(&0x1b36u16.to_le_bytes());
+                            b[77] = n.mdts;
                             b[516..520].copy_from_slice(&1u32.to_le_bytes());
                             self.ram.write(prp1, &b);
                             0
@@ -566,21 +572,14 @@ impl Machine {
         if slba.checked_add(nlb as u64).is_none_or(|e| e > n.nsze) {
             faults.push(format!("blocks {slba}..+{nlb} outside the namespace's {}", n.nsze));
         }
-        // NVMe §4.1.1: PRP1 to the end of its page, then PRP2: the next
-        // page if the rest fits in one, else a list (which this driver
-        // never sends).
         let len = nlb as u64 * n.block();
-        let first = (PAGE - prp1 % PAGE).min(len);
-        let mut pieces = vec![(prp1, first)];
-        if len > first {
-            if len - first > PAGE || prp2 % PAGE != 0 {
-                faults.push(format!("a transfer of {len} bytes at PRP1 {prp1:#x}, PRP2 {prp2:#x}: more than two pages, or PRP2 not a page"));
+        if let Some(most) = PAGE.checked_shl(n.mdts as u32).filter(|&m| n.mdts != 0 && m >> n.mdts == PAGE) {
+            if len > most {
+                faults.push(format!("a transfer of {len} bytes, over the {most} bytes MDTS allows"));
             }
-            pieces.push((prp2, len - first));
-        } else if prp2 != 0 {
-            faults.push(format!("PRP2 {prp2:#x} set for a transfer of one page"));
         }
-        if prp1 % 4 != 0 || pieces.iter().any(|&(a, l)| !in_dma(a, l)) {
+        let (pieces, list) = prps(&self.ram, prp1, prp2, len, &mut faults);
+        if prp1 % 4 != 0 || pieces.iter().any(|&(a, l)| !in_dma(a, l)) || list.is_some_and(|(a, l)| !in_dma(a, l)) {
             faults.push(format!("a transfer at PRP1 {prp1:#x}, PRP2 {prp2:#x} not all in the DMA window"));
         }
         let lie = match n.lie {
@@ -667,10 +666,14 @@ impl Machine {
                     let dw = |i: usize| le(&raw[4 * i..4 * i + 4]) as u32;
                     let (op, prp1, prp2) = (dw(0) as u8, le(&raw[24..32]), le(&raw[32..40]));
                     let blen = ((dw(12) & 0xffff) as u64 + 1) * bs;
-                    let first = (PAGE - prp1 % PAGE).min(blen);
-                    let held = overlap(a, len, prp1, first) || (blen > first && overlap(a, len, prp2, blen - first));
+                    let mut ignore = Vec::new();
+                    let (pieces, list) = prps(&self.ram, prp1, prp2, blen, &mut ignore);
+                    let held = pieces.iter().any(|&(b, l)| overlap(a, len, b, l));
                     if held && (write || op == 0x02) {
                         f.push(format!("NVMe: {} the buffer of a command in submission queue {q} while the controller holds it", if write { "wrote" } else { "read" }));
+                    }
+                    if write && list.is_some_and(|(b, l)| overlap(a, len, b, l)) {
+                        f.push(format!("NVMe: wrote the PRP list of a command in submission queue {q} while the controller holds it"));
                     }
                 }
                 p = (p + 1) % sq.size;
@@ -681,4 +684,45 @@ impl Machine {
         }
         f
     }
+}
+
+/// NVMe §4.1.1: the pieces of memory a transfer of `len` bytes at PRP1,
+/// PRP2 is (PRP1 to the end of its page; then PRP2 the next page if the
+/// rest fits in one, else a PRP list of page addresses, at most one page of
+/// it as this model takes it), and the list's own bytes. What breaks the
+/// rules is added to `faults`.
+fn prps(ram: &crate::machine::Bytes, prp1: u64, prp2: u64, len: u64, faults: &mut Vec<String>) -> (Vec<(u64, u64)>, Option<(u64, u64)>) {
+    let first = (PAGE - prp1 % PAGE).min(len);
+    let mut pieces = vec![(prp1, first)];
+    let rest = len - first;
+    if rest == 0 {
+        if prp2 != 0 {
+            faults.push(format!("PRP2 {prp2:#x} set for a transfer of one page"));
+        }
+        return (pieces, None);
+    }
+    if rest <= PAGE {
+        if prp2 % PAGE != 0 {
+            faults.push(format!("a transfer of {len} bytes at PRP1 {prp1:#x}: PRP2 {prp2:#x} is not a page"));
+        }
+        pieces.push((prp2, rest));
+        return (pieces, None);
+    }
+    let n = rest.div_ceil(PAGE);
+    if prp2 % 8 != 0 || prp2 % PAGE + 8 * n > PAGE {
+        faults.push(format!("a transfer of {len} bytes: its PRP list at {prp2:#x} of {n} entries is not 8-byte aligned or crosses a page"));
+        return (pieces, Some((prp2, 8 * n)));
+    }
+    let raw = ram.read(prp2, 8 * n as usize);
+    let mut left = rest;
+    for e in raw.chunks(8) {
+        let a = le(e);
+        if a % PAGE != 0 {
+            faults.push(format!("PRP list entry {a:#x} is not a page"));
+        }
+        let l = left.min(PAGE);
+        pieces.push((a, l));
+        left -= l;
+    }
+    (pieces, Some((prp2, 8 * n)))
 }
