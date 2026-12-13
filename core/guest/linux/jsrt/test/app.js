@@ -1,4 +1,5 @@
 // The handler guest/jsrt.sh serves: each route checks part of the runtime.
+import { Buffer } from "node:buffer";
 const started = performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let served = 0;
@@ -26,6 +27,8 @@ export default {
         const t = await request.text();
         return new Response(`${t.length}:${[...t].reverse().join("")}`);
       }
+      case "/b64":
+        return new Response(Buffer.from(await request.arrayBuffer()).toString("base64"));
       case "/sleep": {
         // Requests overlap: each waits on its own timer.
         const ms = Number(url.searchParams.get("ms") || 50);

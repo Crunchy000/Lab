@@ -263,10 +263,17 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     let cx = Context::full(&rt).expect("a context");
     let serve = unsafe { libc::fcntl(LISTENER, libc::F_GETFL) } >= 0;
     cx.with(|ctx| {
-        // The prelude: a function of the natives, giving the loop's hooks.
+        // LLRT's Buffer (a global), then the prelude: a function of the
+        // natives, giving the loop's hooks; then the modules a handler may
+        // import by name.
         let hooks = enter(&ctx, "the prelude", || {
+            llrt_lite::buffer::init(&ctx)?;
             let f: Function = ctx.eval(PRELUDE)?;
-            f.call::<_, Object>((natives(&ctx)?,))
+            let hooks = f.call::<_, Object>((natives(&ctx)?,))?;
+            for name in ["buffer", "node:buffer"] {
+                Module::declare_def::<llrt_lite::buffer::BufferModule, _>(ctx.clone(), name)?;
+            }
+            Ok(hooks)
         })
         .unwrap_or_else(|| unsafe { libc::exit(70) });
 

@@ -66,6 +66,15 @@ adds the following on top:
   `redirect` and `error`). Bodies are bytes: `text`, `json`, `arrayBuffer`
   and `bytes`. There's no `ReadableStream` yet.
 * `structuredClone`, by JSON for now.
+* `Buffer`, LLRT's native one (see [llrt/VENDORED.md](llrt/VENDORED.md)), as a
+  global and as `buffer` or `node:buffer`. It has:
+  * `from`, `alloc`, `concat`, `byteLength` and `isBuffer`;
+  * the utf8, base64, base64url, hex, latin1 and utf16le encodings;
+  * `toString`, `write`, `subarray` and `copy`;
+  * the integer and float `read*` and `write*` methods.
+
+  The prelude adds `compare`, `equals`, `indexOf`, `includes`, `slice` and
+  `toJSON`, which LLRT leaves out.
 
 ## Limits
 
@@ -92,13 +101,13 @@ capability ABI has preopened directories.
 * **LLRT's native modules.** The plan is to vendor
   [LLRT](https://github.com/awslabs/llrt)'s modules (Apache-2.0), with the
   few `std` uses changed to `core` and `alloc`. LLRT is also built on
-  rquickjs and quickjs-ng. In order:
-  1. `buffer` and the encodings (base64, hex).
-  2. `url` (the `url` crate), in place of the parser here.
-  3. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
+  rquickjs and quickjs-ng. `buffer` and the encodings are in (see
+  [llrt/VENDORED.md](llrt/VENDORED.md)). The rest, in order:
+  1. `url` (the `url` crate), in place of the parser here.
+  2. `crypto`: hashes, HMAC and SubtleCrypto from RustCrypto, constant
      time.
-  4. `zlib`.
-  5. `events`, `path`, `string_decoder` and `util`.
+  3. `zlib`.
+  4. `events`, `path`, `string_decoder` and `util`.
 
   The modules tied to tokio (`timers`, `fetch`, `fs`, `net`, `dns`,
   `child_process`) aren't taken. This loop and the gateway do that work.

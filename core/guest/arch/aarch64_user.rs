@@ -299,7 +299,22 @@ pub fn init() -> String {
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) table);
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) 0b11u64); // EL0 may read the counters
         if ssbs {
-            core::arch::asm!(".inst 0xd503403f", "isb"); // msr ssbs, #0
+            // PSTATE.SSBS 0 by an exception return to the next instruction
+            // (FEAT_SSBS: SPSR.SSBS is bit 12), not `msr ssbs, #0`: under
+            // KVM on a Raspberry Pi 5 (Cortex-A76) that instruction hung
+            // the boot. The SPSR is EL1h with the current DAIF masks; the
+            // flags are given up (the asm clobbers them).
+            core::arch::asm!(
+                "mrs {t}, daif",
+                "orr {t}, {t}, #0x4",
+                "orr {t}, {t}, #0x1",
+                "msr spsr_el1, {t}",
+                "adr {t}, 2f",
+                "msr elr_el1, {t}",
+                "eret",
+                "2:",
+                t = out(reg) _,
+            );
         }
     }
     let bhb = match plan {

@@ -3,6 +3,8 @@
  * preview 1 calls. Prints "ok    wasilibc: ..." for each check, then
  * "wasilibc: all checks passed". */
 #include <errno.h>
+#include <stdint.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,13 @@ static void check(int ok, const char *what) {
 static int ctor_ran;
 __attribute__((constructor)) static void ctor(void) { ctor_ran = 1; }
 static void at_exit(void) { printf("wasilibc: atexit ran\n"); }
+
+/* LP64: the limits agree with the types (bits/stdint.h is wasm32's,
+ * patched; patch.py). */
+_Static_assert(SIZE_MAX == UINT64_MAX && sizeof(size_t) == 8, "SIZE_MAX is 64-bit");
+_Static_assert(INTPTR_MAX == INT64_MAX && UINTPTR_MAX == UINT64_MAX, "INTPTR is 64-bit");
+_Static_assert(PTRDIFF_MAX == INT64_MAX && PTRDIFF_MIN == INT64_MIN, "PTRDIFF is 64-bit");
+_Static_assert(LONG_MAX == INT64_MAX && LONG_BIT == 64, "long is 64-bit");
 
 int main(int argc, char **argv) {
     check(ctor_ran, "constructors ran before main");
