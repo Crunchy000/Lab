@@ -22,6 +22,10 @@ vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features 
 # ../tools/bundle, and an independent SHA-256.
 hbs-lms = { version = "=0.2.0-alpha.1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+# A tenant's uploaded code (codezip target): the crate the deploy service
+# and the code loader share, and the loader's inflate, the same release.
+codezip = { path = "../guest/linux/codezip" }
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
 
 [lib]
 path = "src/lib.rs"
@@ -322,6 +326,13 @@ bench = false
 [[bin]]
 name = "regids"
 path = "fuzz_targets/regids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codezip"
+path = "fuzz_targets/codezip.rs"
 test = false
 doc = false
 bench = false
