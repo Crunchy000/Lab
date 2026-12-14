@@ -367,6 +367,8 @@ jobs:
         run: FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
       - name: The same as a tenant's control task (30 s); the control calls run past the verified gate with hostile arguments, and a load into the canary never takes
         run: FUZZ_ROLE=control FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
+      - name: Two fuzzers linked to each other (30 s) - threads, live links and messages between them, connects to the peer's name and to near misses
+        run: FUZZ_ROLE=links FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
 
   dispatch:
     needs: changes
@@ -418,6 +420,14 @@ jobs:
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
         run: QEMU_SMP=2 guest/jsrt-registry.sh
+      - name: The capability ABI fuzzed as the code loader beside a registry (30 s) - hostile and valid core_code records into other tenants' layers; the invariants hold, the canary tenant keeps serving
+        run: FUZZ_ROLE=loader FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
+      - name: The same as the log shipper (30 s) - hostile core_tship calls; nothing granted to no role succeeds
+        run: FUZZ_ROLE=logship FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
+      - name: Hostile HTTP into the gateway and its registry (30 s, dispatch then jsrt) - no response reaches the wrong connection or tenant, a canary tenant keeps answering, the invariants hold
+        run: |
+          GW_RT=dispatch FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/gwfuzz.sh
+          GW_RT=jsrt FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/gwfuzz.sh
 
   pycap:
     needs: changes
@@ -455,6 +465,8 @@ jobs:
         run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
       - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
         run: BENCH_RUNS=10 guest/clone-bench.sh
+      - name: Hostile HTTP into the gateway and Python registry tenants (30 s) - no response reaches the wrong connection or tenant, a canary tenant keeps answering, the invariants hold
+        run: GW_RT=python FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/gwfuzz.sh
 
   net:
     needs: changes

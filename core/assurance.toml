@@ -59,8 +59,8 @@ id = "gateway"
 layer = "el0"
 name = "Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway"
 status = "tested"
-evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs; a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh"
-files = ["guest/linux/relay", "guest/linux/caprt", "guest/dispatch.sh", "fuzz/fuzz_targets/h1.rs"]
+evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs; hostile HTTP into it and a registry behind it on each runtime, on the fuzz build (guest/gwfuzz.sh: no response to the wrong connection or tenant); a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh"
+files = ["guest/linux/relay", "guest/linux/caprt", "guest/dispatch.sh", "guest/gwfuzz.sh", "fuzz/fuzz_targets/h1.rs"]
 relies = ["h1gate", "links", "capgate", "capglue"]
 
 [[component]]
@@ -454,8 +454,8 @@ id = "deploy"
 layer = "el0"
 name = "Deploy service: a tenant's code zip, signed by its key, to object storage with a manifest (the operator's)"
 status = "contained"
-evidence = "guest/linux/deploy, a capability task (abi=cap: capgate, its own TCP, out only to its out= address, netown); the tenant's signature checked with the verified lms.rs, the zip hashed with the verified sha256.rs; the zip check and message parse unit-tested and mutated (guest/linux/codezip); guest/deploy.sh"
-files = ["guest/linux/deploy/src/main.rs", "guest/linux/codezip/src/msg.rs", "guest/linux/codezip/src/zip.rs", "guest/deploy.sh"]
+evidence = "guest/linux/deploy, a capability task (abi=cap: capgate, its own TCP, out only to its out= address, netown); the tenant's signature checked with the verified lms.rs, the zip hashed with the verified sha256.rs; the zip check and message parse unit-tested, mutated and fuzzed against an APPNOTE reader (guest/linux/codezip, fuzz/fuzz_targets/codezip.rs); guest/deploy.sh"
+files = ["guest/linux/deploy/src/main.rs", "guest/linux/codezip/src/msg.rs", "guest/linux/codezip/src/zip.rs", "fuzz/fuzz_targets/codezip.rs", "guest/deploy.sh"]
 relies = ["lms", "capgate", "capglue"]
 
 [[component]]
@@ -463,7 +463,7 @@ id = "loader"
 layer = "el0"
 name = "Code loader: registry tenants' code from object storage, checked and handed to the core on first request (the operator's)"
 status = "contained"
-evidence = "guest/linux/loader, a capability task (abi=cap, its own TCP out only to its out= address); only role=loader may install code and that role does nothing else (envelope: may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only); SHA-256 against the manifest and the zip's name, the zip check and CRC-32s (guest/linux/codezip); the core's vfs::Tree parse; guest/codeload.sh"
+evidence = "guest/linux/loader, a capability task (abi=cap, its own TCP out only to its out= address); only role=loader may install code and that role does nothing else (envelope: may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only); SHA-256 against the manifest and the zip's name, the zip check and CRC-32s (guest/linux/codezip); the core's vfs::Tree parse (fuzzed with the zip check, fuzz/fuzz_targets/codezip.rs); core_code with hostile records from the loader's role beside a registry (FUZZ_ROLE=loader guest/capfuzz.sh); guest/codeload.sh"
 files = ["guest/linux/loader/src/main.rs", "guest/vfs.rs", "guest/registry.rs", "guest/codeload.sh"]
 relies = ["envelope", "capgate", "capglue", "deploy"]
 
