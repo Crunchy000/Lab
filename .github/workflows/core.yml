@@ -224,32 +224,6 @@ jobs:
           pip install capstone z3-solver
           python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core
 
-  python:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # Templates and clones of a frozen CPython (the static aarch64 musl
-    # build, guest/linux/python/build.sh, cached on its inputs): until these
-    # move to the capability ABI's CPython (guest/pyhttp.sh covers templates,
-    # clones and layers there), they are the last users of the Linux one.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: core
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU and llvm-strip
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm llvm
-      - uses: actions/cache@v4
-        with:
-          path: core/guest/linux/python/out
-          key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
-      - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another (aarch64)
-        run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
-      - name: Layered templates - a tenant's layer on a shared CPython, its clones from the layer, on its core and another (aarch64)
-        run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
-      - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
-        run: BENCH_RUNS=10 guest/clone-bench.sh
   sqlite:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
@@ -534,9 +508,11 @@ jobs:
     # system calls WASI preview 1 calls and task_freeze, serving an app's
     # handle(request) behind the gateway: a template's fresh clone per
     # request, and registry tenants on a shared CPython (guest/pyhttp.sh).
-    # The interpreter is cached on its inputs (about 6 minutes without).
+    # Then templates, clones and layers on their own (clone.sh, layers.sh,
+    # clone-bench.sh). The interpreter is cached on its inputs (about 6
+    # minutes without).
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: core
@@ -554,6 +530,12 @@ jobs:
           key: cpython-cap-aarch64-${{ hashFiles('core/guest/linux/python/cap/**', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/wasilibc/**', 'core/guest/linux/capabi/src/nr.rs') }}
       - name: Python handlers behind the gateway under abi=cap - a template's fresh clones, and registry tenants on a shared CPython (two cores)
         run: guest/pyhttp.sh
+      - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another
+        run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
+      - name: Layered templates - a tenant's layer on a shared CPython, its clones from the layer, on its core and another
+        run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
+      - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
+        run: BENCH_RUNS=10 guest/clone-bench.sh
 
   net:
     needs: changes

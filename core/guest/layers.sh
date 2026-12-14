@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
-# Layered templates (src/mmu.rs `layer_of`, src/clones.rs `spawn_layer`):
+# Layered templates (src/mmu.rs `layer_of`, src/clones.rs `spawn_layer`),
+# on the capability task build of CPython (linux/python/cap, abi=cap):
 # process 0 is a shared CPython runtime (template=py shared=1, tenant 0)
 # that imports the modules handlers commonly use and freezes; process 1 is
 # tenant 1's layer (clone_of=py template=acme): it resumes from the base,
-# imports the tenant's app (linux/python/test/tenant.py) and freezes again;
+# imports the tenant's app (linux/python/cap/test/tenant.py) and freezes again;
 # processes 2 and 3 are tenant 1's clone slots (clone_of=acme), each run
-# from the layer's state: it answers one request, writes, and exits.
+# from the layer's state: it answers one request, writes (2 MiB of its
+# own), and exits.
 # Checks every run answers from the layer's state with none of an earlier
 # run's writes, and prints what the base and the layer hold.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
-py=linux/python/out
-[[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/build.sh
+cargo build --release --features isolation -q
+py=linux/python/out-cap
+[[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/cap/build.sh >/dev/null
 runs="${LAYER_RUNS:-5}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/root/app"
 cp -r linux/rootfs/. "$py/rootfs/." "$tmp/root/"
-cp linux/python/test/layers.py linux/python/test/tenant.py "$tmp/root/app/"
+cp linux/python/cap/test/layers.py linux/python/cap/test/tenant.py "$tmp/root/app/"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$tmp/root/etc/python.env"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf '%s\0' "python /app/layers.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64" > "$tmp/cmd0"
+pyw="abi=cap env=/etc/python.env dir=/usr::/usr:ro dir=/app::/app:ro"
+printf '%s\0' "$pyw mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64 python /app/layers.py" > "$tmp/cmd0"
 # boot <the layer's pool= in MiB, the most each of its clones may hold>
 # <runs per clone slot>
 boot() {
-  printf '%s\0' "layer slot=0+16 tenant=1 clone_of=py template=acme pool=$1" > "$tmp/cmd1"
-  printf '%s\0' "clone slot=0+16 tenant=1 clone_of=acme runs=$2" > "$tmp/cmd2"
-  printf '%s\0' "clone slot=0+16 tenant=1 clone_of=acme runs=$2${LAYER_CORE2:+ core=$LAYER_CORE2}" > "$tmp/cmd3"
+  printf '%s\0' "layer abi=cap dir=/app::/app:ro slot=0+16 tenant=1 clone_of=py template=acme pool=$1" > "$tmp/cmd1"
+  printf '%s\0' "clone abi=cap slot=0+16 tenant=1 clone_of=acme runs=$2" > "$tmp/cmd2"
+  printf '%s\0' "clone abi=cap slot=0+16 tenant=1 clone_of=acme runs=$2${LAYER_CORE2:+ core=$LAYER_CORE2}" > "$tmp/cmd3"
   timeout "${LAYER_TIMEOUT:-300}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1G -smp "${QEMU_SMP:-1}" -display none \
     -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -40,7 +43,7 @@ boot() {
     -device "loader,file=$tmp/cmd3,addr=0x46ff3000,force-raw=on" > "$tmp/out.log" 2>&1 || true
 }
 boot 16 "$runs"
-fail() { echo "FAIL  $1"; grep -av "^ok    \(abi\|link\|disk\|memory\|pci\)" "$tmp/out.log" | tail -n 40; exit 1; }
+fail() { cp "$tmp/out.log" /tmp/layers-last.log; echo "FAIL  $1"; grep -av "^ok    \(abi\|link\|disk\|memory\|pci\)" "$tmp/out.log" | tail -n 40; exit 1; }
 need() { grep -aqF -- "$1" "$tmp/out.log" || fail "$2"; }
 need "py: base ready" "the base did not set up"
 need "py: layer ready" "the layer did not import the tenant"
@@ -58,11 +61,11 @@ echo "ok    layers: tenant 1's layer on it imported its app and froze: $own page
 echo "ok    layers: $total runs of tenant 1's clones, each from the layer's state, none seeing another's ($(grep -ao 'clones: [0-9]* runs; per run on average: [^;]*;' "$tmp/out.log" | tail -1))"
 
 # The layer's pool= is the most each of its clones may hold of the shared
-# pool: at 1 MiB (256 pages), a request that needs about 490 is stopped
-# (its run discarded), and no answer comes.
+# pool: at 1 MiB (256 pages), a request that writes 2 MiB is stopped (its
+# run discarded), and no answer comes.
 boot 1 1
 grep -aq "py: request" "$tmp/out.log" && fail "a clone answered with more pages than its layer's pool=1 allows"
-[[ "$(grep -ac '(a clone) data abort .*its run is discarded' "$tmp/out.log")" -eq 2 ]] || fail "the clones over their pool= were not stopped"
+[[ "$(grep -ac '(a clone) .*its run is discarded' "$tmp/out.log")" -eq 2 ]] || fail "the clones over their pool= were not stopped"
 echo "ok    layers: the shared pool is the base's (pool=64); a layer's pool=1 caps each of its clones at 1 MiB of it, and a run that needs more is stopped"
 
 # Boots that must not start: a layer of another tenant on a template
@@ -86,9 +89,9 @@ refuse() {
 }
 layer="layer slot=0+16 tenant=1 clone_of=py template=acme pool=16"
 refuse "a clone is its template's tenant" "another tenant's layer on a template that is not shared" \
-  "python /app/layers.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py pool=64" "$layer"
+  "$pyw mem=128 slot=0+16 tenant=0 template=py pool=64 python /app/layers.py" "abi=cap $layer"
 refuse "a shared template reads no tenant's secrets" "a shared template with a tenant's secrets" \
-  "python /app/layers.py env=/secrets/0/python.env mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64" "$layer"
+  "abi=cap env=/secrets/0/python.env dir=/usr::/usr:ro mem=128 slot=0+16 tenant=0 template=py shared=1 pool=64 python /app/layers.py" "abi=cap $layer"
 # Listeners (capability tasks; the boot stops before any runs): a shared
 # runtime takes no tenant's connections, and a clone takes its template's.
 refuse "a shared template does not listen" "a shared template with a listener" \

@@ -26,6 +26,12 @@
 //! - `probe wiped SECS`: fault at every start until SECS seconds after boot,
 //!   each run checking that its stack holds nothing of the run before
 //!   (guest/hostile.sh).
+//! - `probe threads`: threads on `thread_spawn`, joined through `done`; a
+//!   lock over `futex_wait`/`futex_wake` under contention; a hand-off; the
+//!   container's sixteen thread slots; busy threads taking turns on the
+//!   task's one core (guest/threads.sh, guest/gic3.sh).
+//! - `probe shootdown`: one thread reads a page in a loop while the main
+//!   thread unmaps it: the reader's next read must fault (guest/threads.sh).
 //! - `probe serve PORT`: HTTP on PORT, on its own TCP (`tcp=own
 //!   net=PORT`): a canary beside a test (guest/capfuzz.sh), and the target
 //!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`).
@@ -68,6 +74,8 @@ fn main() {
         "serve" => serve(num(2, 8081) as u16),
         "unknown" => unknown(num(2, 1000)),
         "wiped" => wiped(num(2, 12)),
+        "threads" => threads(),
+        "shootdown" => shootdown(),
         "" => plain(),
         other => fail("probe", format!("no such mode {other:?}")),
     }
@@ -95,6 +103,248 @@ fn raw_write(at: u64, len: u64) -> Result<u64, u64> {
         nr::SUCCESS => Ok(n),
         e => Err(e),
     }
+}
+
+// ----------------------------------------------------------- threads --
+//
+// The threads spawned here touch nothing of caprt (its heap and console
+// are the main thread's alone): atomics and `capabi` calls only.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+const T_STACK: u64 = 64 * 1024;
+const MS: u64 = 1_000_000;
+
+/// The top of a fresh 64 KiB stack.
+fn stack() -> u64 {
+    match capabi::mem_map(T_STACK, nr::PROT_READ | nr::PROT_WRITE) {
+        Ok(p) => p as u64 + T_STACK,
+        Err(e) => fail("threads", format!("no memory for a thread's stack: {}", rt::errno_name(e))),
+    }
+}
+
+/// Spawn `entry(arg)` on the stack at `sp`; `done` is 1 until it exits.
+fn spawn(entry: extern "C" fn(u64) -> !, sp: u64, arg: u64, done: &AtomicU32) -> Result<u32, u64> {
+    done.store(1, SeqCst);
+    let r = unsafe { capabi::thread_spawn(entry, sp, 0, arg, done.as_ptr()) };
+    if r.is_err() {
+        done.store(0, SeqCst);
+    }
+    r
+}
+
+/// Wait for `done` to clear: false if it has not after `ms`.
+fn join(done: &AtomicU32, ms: u64) -> bool {
+    let end = mono_ns() + ms * MS;
+    while done.load(SeqCst) != 0 {
+        let now = mono_ns();
+        if now > end {
+            return false;
+        }
+        let _ = capabi::futex_wait(done.as_ptr(), 1, now + 100 * MS);
+    }
+    true
+}
+
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static LOCK: AtomicU32 = AtomicU32::new(0);
+static WAITS: AtomicU32 = AtomicU32::new(0);
+static mut SHARED: u64 = 0;
+static GATE: AtomicU32 = AtomicU32::new(0);
+static HANDED: AtomicU32 = AtomicU32::new(0);
+static RAN: AtomicU32 = AtomicU32::new(0);
+
+/// 0 free, 1 held, 2 held with a waiter.
+fn lock() {
+    if LOCK.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+        return;
+    }
+    while LOCK.swap(2, SeqCst) != 0 {
+        WAITS.fetch_add(1, SeqCst);
+        let _ = capabi::futex_wait(LOCK.as_ptr(), 2, nr::NEVER);
+    }
+}
+
+fn unlock() {
+    if LOCK.swap(0, SeqCst) == 2 {
+        let _ = capabi::futex_wake(LOCK.as_ptr(), 1);
+    }
+}
+
+extern "C" fn adder(arg: u64) -> ! {
+    COUNT.fetch_add(arg, SeqCst);
+    capabi::thread_exit()
+}
+
+/// `n` increments of a plain counter under the lock, yielding inside it
+/// now and then so that the others find it held.
+extern "C" fn locker(n: u64) -> ! {
+    for i in 0..n {
+        lock();
+        unsafe {
+            let v = core::ptr::read_volatile(&raw const SHARED);
+            if i % 64 == 0 {
+                capabi::sched_yield();
+            }
+            core::ptr::write_volatile(&raw mut SHARED, v + 1);
+        }
+        unlock();
+    }
+    capabi::thread_exit()
+}
+
+/// Wait at the gate until it opens; `arg` 1: then hand back through HANDED.
+extern "C" fn gated(arg: u64) -> ! {
+    while GATE.load(SeqCst) == 0 {
+        let _ = capabi::futex_wait(GATE.as_ptr(), 0, nr::NEVER);
+    }
+    if arg == 1 {
+        HANDED.store(1, SeqCst);
+        let _ = capabi::futex_wake(HANDED.as_ptr(), 1);
+    }
+    capabi::thread_exit()
+}
+
+/// Compute for `ms` of the monotonic clock.
+extern "C" fn busy(ms: u64) -> ! {
+    let end = mono_ns() + ms * MS;
+    let mut x: u64 = 1;
+    while mono_ns() < end {
+        for _ in 0..1000 {
+            x = core::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+    }
+    RAN.fetch_add(1, SeqCst);
+    capabi::thread_exit()
+}
+
+fn check(name: &str, ok: bool, what: String) {
+    if !ok {
+        fail("threads", format!("{name}: {what}"));
+    }
+    say!("{name}: ok ({what})");
+}
+
+fn threads() {
+    // spawn and join: eight threads, each adding its argument
+    let dones: Vec<AtomicU32> = (0..15).map(|_| AtomicU32::new(0)).collect();
+    let sps: Vec<u64> = (0..15).map(|_| stack()).collect();
+    for i in 0..8 {
+        if let Err(e) = spawn(adder, sps[i], i as u64 + 1, &dones[i]) {
+            fail("threads", format!("spawn {i}: {}", rt::errno_name(e)));
+        }
+    }
+    let joined = (0..8).all(|i| join(&dones[i], 5000));
+    let sum = COUNT.load(SeqCst);
+    check("spawn/join", joined && sum == 36, format!("8 threads joined, their sum {sum}"));
+
+    // a lock over futex_wait and futex_wake, four threads contending
+    const N: u64 = 20_000;
+    for i in 0..4 {
+        if let Err(e) = spawn(locker, sps[i], N, &dones[i]) {
+            fail("threads", format!("spawn locker {i}: {}", rt::errno_name(e)));
+        }
+    }
+    let joined = (0..4).all(|i| join(&dones[i], 30_000));
+    let total = unsafe { core::ptr::read_volatile(&raw const SHARED) };
+    let waits = WAITS.load(SeqCst);
+    check("mutex", joined && total == 4 * N && waits > 0, format!("{total} of {} increments, {waits} waits for the lock", 4 * N));
+
+    // a hand-off: a thread waits for the gate, then wakes this one
+    if let Err(e) = spawn(gated, sps[0], 1, &dones[0]) {
+        fail("threads", format!("spawn gated: {}", rt::errno_name(e)));
+    }
+    GATE.store(1, SeqCst);
+    let _ = capabi::futex_wake(GATE.as_ptr(), 1);
+    let end = mono_ns() + 5000 * MS;
+    while HANDED.load(SeqCst) == 0 && mono_ns() < end {
+        let _ = capabi::futex_wait(HANDED.as_ptr(), 0, mono_ns() + 100 * MS);
+    }
+    check("handoff", HANDED.load(SeqCst) == 1 && join(&dones[0], 5000), String::from("woken through futex_wake"));
+
+    // the container's 16 thread slots: this thread and 15 more, then the
+    // next spawn is AGAIN; once they are joined, a slot is free again
+    GATE.store(0, SeqCst);
+    for i in 0..15 {
+        let mut r = spawn(gated, sps[i], 0, &dones[i]);
+        // (a joined thread may still be on its way out of its slot)
+        for _ in 0..100 {
+            if r != Err(nr::EAGAIN) {
+                break;
+            }
+            capabi::sched_yield();
+            r = spawn(gated, sps[i], 0, &dones[i]);
+        }
+        if let Err(e) = r {
+            fail("threads", format!("slot {} of 15: {}", i + 1, rt::errno_name(e)));
+        }
+    }
+    let extra = AtomicU32::new(0);
+    let sp = stack();
+    let refused = spawn(adder, sp, 0, &extra);
+    GATE.store(1, SeqCst);
+    let _ = capabi::futex_wake(GATE.as_ptr(), u32::MAX);
+    let joined = (0..15).all(|i| join(&dones[i], 5000));
+    COUNT.store(0, SeqCst);
+    let mut again = spawn(adder, sp, 7, &extra);
+    for _ in 0..100 {
+        if again != Err(nr::EAGAIN) {
+            break;
+        }
+        capabi::sched_yield();
+        again = spawn(adder, sp, 7, &extra);
+    }
+    let reused = again.is_ok() && join(&extra, 5000) && COUNT.load(SeqCst) == 7;
+    check("slots", refused == Err(nr::EAGAIN) && joined && reused, format!("the 16th thread {}, a slot reused after the joins", if refused == Err(nr::EAGAIN) { "refused with EAGAIN" } else { "not refused" }));
+
+    // busy threads, all on the task's one core, each getting its turn
+    let t = mono_ns();
+    for i in 0..4 {
+        if let Err(e) = spawn(busy, sps[i], 300, &dones[i]) {
+            fail("threads", format!("spawn busy {i}: {}", rt::errno_name(e)));
+        }
+    }
+    let joined = (0..4).all(|i| join(&dones[i], 30_000));
+    let ran = RAN.load(SeqCst);
+    check("busy", joined && ran == 4, format!("4 busy threads of 300 ms each ran in {} ms", (mono_ns() - t) / MS));
+    say!("threads: all ok");
+}
+
+static READER: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn reader(page: u64) -> ! {
+    READER.store(1, SeqCst);
+    loop {
+        let v = unsafe { core::ptr::read_volatile(page as *const u64) };
+        core::hint::black_box(v);
+        READER.store(2, SeqCst);
+    }
+}
+
+/// One thread reads a page in a loop; this one unmaps the page. The
+/// reader must fault on its next read, and that stops the task.
+fn shootdown() {
+    let page = match capabi::mem_map(4096, nr::PROT_READ | nr::PROT_WRITE) {
+        Ok(p) => p,
+        Err(e) => fail("shootdown", format!("mem_map: {}", rt::errno_name(e))),
+    };
+    unsafe { core::ptr::write_volatile(page as *mut u64, 42) };
+    let done = AtomicU32::new(0);
+    if let Err(e) = spawn(reader, stack(), page as u64, &done) {
+        fail("shootdown", format!("spawn: {}", rt::errno_name(e)));
+    }
+    while READER.load(SeqCst) != 2 {
+        capabi::sched_yield();
+    }
+    let t = mono_ns();
+    while mono_ns() < t + 50 * MS {} // the reader is reading
+    say!("shootdown: the reader is reading, unmapping {:#x}", page as u64);
+    let _ = unsafe { capabi::mem_unmap(page, 4096) };
+    // From here the reader must fault and stop the task; if it is still
+    // reading after a second, the unmap did not reach it.
+    let t = mono_ns();
+    while mono_ns() < t + 1000 * MS {}
+    fail("shootdown", String::from("the reader still reads the unmapped page"));
 }
 
 // ------------------------------------------------------------- plain --

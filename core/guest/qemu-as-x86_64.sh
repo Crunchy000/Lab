@@ -11,12 +11,6 @@ args=()
 build() {
   local f=$1 x d
   x=${f//aarch64-unknown-linux-musl/x86_64-unknown-linux-musl}
-  case $f in
-    */linux/python/out/*|linux/python/out/*)
-      d=${f%/out/*}
-      [[ -e $d/out-x86_64/${f##*/} ]] || CORE_ARCH=x86_64 "$g/$d/build.sh" >&2 || exit 1
-      return ;;
-  esac
   d=${f%%/target/*}
   case $d in
     */linux/sqlrep|linux/sqlrep)   # libSQL's C, through Zig
@@ -47,8 +41,6 @@ while (($#)); do
             ex=(); [[ $f == */release/examples/* ]] && ex=(--example "${f##*/}")
             (cd "$g/$d" && cargo build --release -q --target x86_64-unknown-none "${ex[@]}") >&2 || exit 1
             v=${v//aarch64-unknown-none/x86_64-unknown-none} ;;
-          */linux/python/out/*|linux/python/out/*)
-            build "$f"; v=${v/\/out\//\/out-x86_64\/} ;;
         esac
       fi
       args+=(-device "$v"); shift 2 ;;
