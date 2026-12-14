@@ -1,10 +1,12 @@
 //! The thread table (`threads.rs`) against a plain model, under random
-//! sequences of every operation the core makes: spawn, install, dispatch,
-//! park, wait, timeout, exit, futex wake and requeue, kill, quiet. The model
+//! sequences of every operation the core makes: pin, spawn, install,
+//! dispatch, park, wait, timeout, exit, futex wake and requeue, kill, quiet;
+//! and tables built per core (`for_core`) from any placement. The model
 //! is the table's own contract written out per thread (the module header);
-//! after each step every slot, every core's tables and the record of who is
-//! on each core must agree with it, and the invariants must hold: one
-//! thread per core, each under its own task's tables. Threads, cores and
+//! after each step every slot, every core's tables, every task's core and
+//! the record of who is on each core must agree with it, and the invariants
+//! must hold: one thread per core, each under its own task's tables, each
+//! on the core its task is pinned to. Threads, cores and
 //! tasks are drawn from small sets so operations meet, plus values past
 //! every limit.
 #![no_main]
@@ -39,11 +41,18 @@ fn on_core(m: M, c: usize) -> bool {
 struct Model {
     t: Vec<(u8, M)>,
     sp: Vec<Option<u8>>,
+    pin: Vec<Option<usize>>,
 }
 
 impl Model {
     fn busy(&self, c: usize) -> bool {
         self.t.iter().any(|&(_, m)| on_core(m, c))
+    }
+    fn quiet(&self, o: u8) -> bool {
+        !self.t.iter().any(|&(w, s)| w == o && s != M::Free)
+    }
+    fn pinned(&self, o: u8, c: usize) -> bool {
+        (o as usize) < PROCS && self.pin[o as usize] == Some(c)
     }
 }
 
@@ -82,12 +91,22 @@ fn addr(i: &mut Input) -> u64 {
 
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
-    let mut tt = ThreadTable::new();
-    let mut m = Model { t: vec![(0, M::Free); MAX_THREADS], sp: vec![None; MAX_CORES] };
+    // A fresh table, or one core's own table for a placement of the tasks
+    // on a few cores (`for_core`): exactly the tasks placed on that core
+    // are pinned, to it, and nothing else is.
+    let (mut tt, pin0) = if i.bool() {
+        (ThreadTable::new(), vec![None; PROCS])
+    } else {
+        let home: Vec<usize> = (0..i.below(PROCS + 2)).map(|_| core(&mut i)).collect();
+        let c = i.below(4);
+        let pin: Vec<Option<usize>> = (0..PROCS).map(|o| (home.get(o) == Some(&c)).then_some(c)).collect();
+        (ThreadTable::for_core(&home, c), pin)
+    };
+    let mut m = Model { t: vec![(0, M::Free); MAX_THREADS], sp: vec![None; MAX_CORES], pin: pin0 };
     let mut step = 0;
     while !i.done() && step < 300 {
         step += 1;
-        match i.u8() % 14 {
+        match i.u8() % 15 {
             0 | 1 => {
                 let o = owner(&mut i);
                 let want = if (o as usize) < PROCS {
@@ -102,7 +121,7 @@ fuzz_target!(|data: &[u8]| {
             }
             2 => {
                 let (c, o) = (core(&mut i), owner(&mut i));
-                let want = c < MAX_CORES && !m.busy(c);
+                let want = c < MAX_CORES && m.pinned(o, c) && !m.busy(c);
                 assert_eq!(tt.install(c, o), want, "install({c}, {o})");
                 if want {
                     m.sp[c] = Some(o);
@@ -110,7 +129,7 @@ fuzz_target!(|data: &[u8]| {
             }
             3 | 4 => {
                 let (k, c) = (slot(&mut i), core(&mut i));
-                let want = k < MAX_THREADS && c < MAX_CORES && m.t[k].1 == M::Ready && m.sp[c] == Some(m.t[k].0) && !m.busy(c);
+                let want = k < MAX_THREADS && c < MAX_CORES && m.t[k].1 == M::Ready && m.pinned(m.t[k].0, c) && m.sp[c] == Some(m.t[k].0) && !m.busy(c);
                 assert_eq!(tt.dispatch(k, c), want, "dispatch({k}, {c})");
                 if want {
                     m.t[k].1 = M::Running(c);
@@ -182,11 +201,21 @@ fuzz_target!(|data: &[u8]| {
             12 => {
                 // A task's new thread, put on an empty core under its tables,
                 // then waiting on a futex: what most of the others need first.
+                // A task with no thread yet is pinned to the first empty core.
                 let (o, a) = (i.below(4) as u8, addr(&mut i));
+                if m.quiet(o) {
+                    if let Some(c) = (0..4).find(|&c| !m.busy(c)) {
+                        assert!(tt.pin(o, c), "pin({o}, {c}) of a task with no thread");
+                        m.pin[o as usize] = Some(c);
+                    }
+                }
                 let Some(k) = tt.spawn_in(o) else { continue };
                 assert_eq!(m.t[k].1, M::Free);
                 m.t[k] = (o, M::Ready);
-                let Some(c) = (0..4).find(|&c| !m.busy(c)) else { continue };
+                let Some(c) = m.pin[o as usize] else { continue };
+                if m.busy(c) {
+                    continue;
+                }
                 assert!(tt.install(c, o));
                 m.sp[c] = Some(o);
                 assert!(tt.dispatch(k, c), "dispatch({k}, {c}) onto an empty core with its tables");
@@ -196,10 +225,20 @@ fuzz_target!(|data: &[u8]| {
                     m.t[k].1 = M::Waiting(a);
                 }
             }
+            13 => {
+                // Pinned (or moved) only while the task has no thread at all.
+                let (o, c) = (owner(&mut i), core(&mut i));
+                let want = (o as usize) < PROCS && c < MAX_CORES && m.quiet(o);
+                assert_eq!(tt.pin(o, c), want, "pin({o}, {c})");
+                if want {
+                    m.pin[o as usize] = Some(c);
+                }
+            }
             _ => {
                 let o = owner(&mut i);
-                let want = !m.t.iter().any(|&(w, s)| w == o && s != M::Free);
+                let want = m.quiet(o);
                 assert_eq!(tt.quiet(o), want, "quiet({o})");
+                assert_eq!(tt.pinned_to(o), m.pin.get(o as usize).copied().flatten(), "pinned_to({o})");
                 let k = slot(&mut i);
                 let got = tt.get(k).map(|t| (t.owner, of(t.st)));
                 assert_eq!(got, m.t.get(k).copied(), "get({k})");
@@ -210,6 +249,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!((t.owner, of(t.st)), *w, "slot {k}");
         }
         assert_eq!(tt.sp, m.sp, "the cores' tables");
+        assert_eq!(tt.pin, m.pin, "the tasks' cores");
         // Who is on each core: exact, one at most, under its own task's tables.
         for c in 0..MAX_CORES {
             let here: Vec<usize> = (0..MAX_THREADS).filter(|&k| on_core(m.t[k].1, c)).collect();
@@ -217,6 +257,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(tt.on[c], here.first().copied(), "on[{c}]");
             if let Some(&k) = here.first() {
                 assert_eq!(m.sp[c], Some(m.t[k].0), "core {c} runs task {}'s thread under other tables", m.t[k].0);
+                assert_eq!(m.pin[m.t[k].0 as usize], Some(c), "core {c} runs task {}'s thread, pinned elsewhere", m.t[k].0);
             }
         }
     }

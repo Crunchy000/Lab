@@ -1653,21 +1653,31 @@ the core (EPERM); a correctly signed image with a segment below the window
 is refused by the core (ENOEXEC); an older version is refused. Both
 workloads keep running throughout.
 
-## Fuzzing (`guest/capfuzz.sh`, `fuzz/run.sh`)
+## Fuzzing (`guest/capfuzz.sh`, `guest/gwfuzz.sh`, `fuzz/run.sh`)
 
-Two kinds, both in CI (short on every PR, longer nightly); what they check
+Three kinds, all in CI (short on every PR, longer nightly); what they check
 and what they found is in [ASSURANCE.md](ASSURANCE.md#fuzzed-guestfuzzsh-fuzzrunsh).
 
 * **System calls, from inside a task.** `guest/capfuzz.sh` boots the *fuzz
   build* of the core (`--features fuzz`, `guest/fuzz.rs`; never production)
   with a capability task that calls the capability ABI with hostile
-  arguments (with no role, or as a tenant's control task) and `probe serve`
-  as a canary, running its own TCP. The fuzz build re-checks the proven
-  invariants (page tables, W^X, chunk, core and port ownership) after every
-  call. The host checks the canary answers throughout. (`guest/fuzz.sh`, the
+  arguments (with no role, as a tenant's control task, as two fuzzers
+  linked to each other, or as the code loader or log shipper beside a
+  registry) and `probe serve` as a canary, running its own TCP. The fuzz
+  build re-checks the proven invariants (page tables, W^X, chunk, core and
+  port ownership) after every call. The host checks the canary answers
+  throughout.
+* **The functions path, from the network.** `guest/gwfuzz.sh` boots the
+  fuzz build with the shared gateway and a registry of tenants on one
+  runtime (`GW_RT=dispatch`, `jsrt` or `python`) and sends it hostile HTTP
+  from several clients at once: random bytes, requests built and then
+  broken, pipelined, slow, idle and cut-off connections, and bodies with a
+  token for each connection. No response may reach another connection or
+  tenant, a canary tenant must keep answering, and no invariant may break. (`guest/fuzz.sh`, the
   coverage-guided Linux call fuzzer, went with the Linux layer.)
 * **The verified parsers and tables, on the host.** `fuzz/run.sh` builds the
   targets in `fuzz/fuzz_targets/` with libFuzzer (stable Rust, no
-  `cargo fuzz` needed) and runs each for `FUZZ_SECS`. Each one compares the
+  `cargo fuzz` needed) and runs each for `FUZZ_SECS` (10 s on every PR,
+  4 min nightly). Each one compares the
   verified code with an independent reference, so a spec that says less than
   the claim fails too.

@@ -3,8 +3,9 @@
 //! release only your own, release everything on restart), the slot table
 //! behind descriptors and sockets (lowest free slot, never overwrite a live
 //! one, cap), the thread table on a pool of cores (one thread per core, each
-//! under its own task's page tables, tables switched only on an empty core),
-//! and the budgets (never over the cap, exact give-backs).
+//! under its own task's page tables, tables switched only on an empty core
+//! and only to a task pinned there, a task pinned only while it has no
+//! thread), and the budgets (never over the cap, exact give-backs).
 #![no_main]
 
 use core_fuzz::{policy, slots::Slots, threads, Input};
@@ -21,6 +22,16 @@ fuzz_target!(|data: &[u8]| {
     assert!(zero.insert(1).is_err(), "a zero-cap table took an entry");
     let mut sm: Vec<Option<u32>> = Vec::new();
     let mut tt = threads::ThreadTable::new();
+    // Each task's core (`pin`): placed at the start, moved only while the
+    // task has no thread.
+    let mut pinm: Vec<Option<usize>> = vec![None; threads::PROCS];
+    for o in 0..4u8 {
+        if i.bool() {
+            let c = i.below(6);
+            assert!(tt.pin(o, c), "pin({o}, {c}) at the start");
+            pinm[o as usize] = Some(c);
+        }
+    }
     let mut b = policy::Budget::new(i.u64() % 10_000);
     let (bcap, mut bused) = (b.cap, 0u64);
     let mut scap_known: Option<usize> = None;
@@ -88,13 +99,15 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(r, want, "remove({k})");
             }
             7 => {
-                // A core switches tables: only with no thread on it.
+                // A core switches tables: only with no thread on it, and only
+                // to a task pinned to it.
                 let c = i.below(6);
                 let o = i.below(4) as u8;
                 let empty = !tt.t.iter().any(|t| matches!(t.st, threads::St::Running(x) | threads::St::Dying(x) if x == c));
+                let here = pinm[o as usize] == Some(c);
                 let was = tt.sp.get(c).copied();
                 let r = tt.install(c, o);
-                assert_eq!(r, empty, "install({c}, {o}) with the core empty: {empty}");
+                assert_eq!(r, empty && here, "install({c}, {o}) with the core empty: {empty}, the task pinned there: {here}");
                 assert_eq!(tt.sp[c], if r { Some(o) } else { was.flatten() });
             }
             8 => {
@@ -104,15 +117,24 @@ fuzz_target!(|data: &[u8]| {
                 }
                 let (t, c) = (i.below(threads::MAX_THREADS), i.below(6));
                 let ok = matches!(tt.t[t].st, threads::St::Ready) && tt.sp[c] == Some(tt.t[t].owner)
+                    && pinm.get(tt.t[t].owner as usize) == Some(&Some(c))
                     && !tt.t.iter().any(|x| matches!(x.st, threads::St::Running(y) | threads::St::Dying(y) if y == c));
                 assert_eq!(tt.dispatch(t, c), ok, "dispatch({t}, {c})");
             }
             9 => {
                 let (t, c) = (i.below(threads::MAX_THREADS), i.below(6));
-                match i.below(4) {
+                match i.below(5) {
                     0 => { tt.park(t, c); }
                     1 => { tt.exit(t, c); }
                     2 => tt.kill(i.below(4) as u8),
+                    3 => {
+                        let o = i.below(4) as u8;
+                        let quiet = !tt.t.iter().any(|x| x.owner == o && !matches!(x.st, threads::St::Free));
+                        assert_eq!(tt.pin(o, c), quiet, "pin({o}, {c}) with the task quiet: {quiet}");
+                        if quiet {
+                            pinm[o as usize] = Some(c);
+                        }
+                    }
                     _ => { tt.wait(t, c, 0x1000); }
                 }
             }
@@ -151,6 +173,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(on.len() <= 1, "two threads on core {c}");
             if let Some(t) = on.first() {
                 assert_eq!(tt.sp[c], Some(t.owner), "core {c} runs a thread under another task's tables");
+                assert_eq!(pinm[t.owner as usize], Some(c), "core {c} runs a thread of a task pinned elsewhere");
             }
         }
         assert_eq!(slots.len(), sm.len());

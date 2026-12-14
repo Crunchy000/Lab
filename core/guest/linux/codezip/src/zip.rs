@@ -65,7 +65,9 @@ fn good_name(n: &[u8]) -> bool {
 /// Check `z` and list its entries, or say why it is refused.
 pub fn check(z: &[u8], max_unpacked: u64) -> Result<Vec<Entry>, &'static str> {
     let e = z.len().checked_sub(22).ok_or("not a zip (too short)")?;
-    if u32_at(z, e) != Some(EOCD) {
+    // The end record's last field is its comment's length: 0, or the
+    // record is not the last 22 bytes (found by the codezip fuzz target).
+    if u32_at(z, e) != Some(EOCD) || u16_at(z, e + 20) != Some(0) {
         return Err("not a zip, or one with a comment or bytes after it (no end record in its last 22 bytes)");
     }
     let (disk, cd_disk) = (u16_at(z, e + 4).ok_or("short")?, u16_at(z, e + 6).ok_or("short")?);
@@ -331,6 +333,11 @@ pub mod tests {
         let mut z = zip(&[("app.py", b"x")]);
         z.push(0);
         assert!(check(&z, 1 << 20).is_err(), "bytes after the end");
+        // An end record that says a comment follows it, with none there.
+        let mut z = zip(&[("app.py", b"x")]);
+        let n = z.len();
+        z[n - 2] = 5;
+        assert!(check(&z, 1 << 20).is_err(), "a comment length with no comment");
         assert!(check(b"", 1 << 20).is_err());
     }
 

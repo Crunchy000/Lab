@@ -157,7 +157,9 @@ jobs:
         run: QEMU_SMP=4 guest/backoff.sh
 
   fuzz:
-    # All fuzzing is here, nightly (none on pull requests). Each night starts
+    # The host fuzz targets for minutes each (pull requests run them for
+    # seconds, core-unit.yml), and the capability ABI fuzzed from EL0; the
+    # functions path is functions-fuzz below. Each night starts
     # from the corpora the last night saved, so coverage builds up; the
     # coverage report (job summary and the fuzz-nightly artifact) says how far
     # the corpora reach into the core and what changed since the last night.
@@ -229,6 +231,49 @@ jobs:
             /tmp/fuzz-coverage.md
             /tmp/host-coverage.json
           if-no-files-found: ignore
+
+  functions-fuzz:
+    # The functions path fuzzed: the capability ABI from EL0 as the roles
+    # that run past the verified gate beside a registry (two fuzzers linked
+    # to each other, the code loader, the log shipper), and hostile HTTP
+    # into the gateway and the tenants behind it on each runtime
+    # (gwfuzz.sh), all on the fuzz build of the core, a fresh seed each.
+    # A failure prints its seed; replay with FUZZ_SEED=.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc and CPython; libclang for jsrt's bindings)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm libclang-dev
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/wasilibc/cache/*.tar.xz
+          key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/python/out-cap
+          key: cpython-cap-aarch64-${{ hashFiles('core/guest/linux/python/cap/**', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/wasilibc/**', 'core/guest/linux/capabi/src/nr.rs') }}
+      - name: Two capability fuzzers linked to each other (5 min) - threads, live links, connects to the peer and near misses
+        if: ${{ !cancelled() }}
+        run: FUZZ_ROLE=links FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
+      - name: The capability ABI fuzzed as the code loader beside a registry (5 min)
+        if: ${{ !cancelled() }}
+        run: FUZZ_ROLE=loader FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
+      - name: The capability ABI fuzzed as the log shipper beside a registry (5 min)
+        if: ${{ !cancelled() }}
+        run: FUZZ_ROLE=logship FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
+      - name: Hostile HTTP into the gateway and dispatch tenants (5 min)
+        if: ${{ !cancelled() }}
+        run: GW_RT=dispatch FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/gwfuzz.sh
+      - name: Hostile HTTP into the gateway and JavaScript tenants (5 min)
+        if: ${{ !cancelled() }}
+        run: GW_RT=jsrt FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/gwfuzz.sh
+      - name: Hostile HTTP into the gateway and Python tenants (5 min)
+        if: ${{ !cancelled() }}
+        run: GW_RT=python FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/gwfuzz.sh
 
   p3-fuzz:
     # The browser core's WASI 0.3 host calls (test/fuzz-p3.mjs), a new seed

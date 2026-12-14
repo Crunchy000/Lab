@@ -127,7 +127,8 @@ pub fn hex(b: &[u8]) -> String {
 
 pub fn unhex32(s: &str) -> Option<[u8; 32]> {
     let b = s.as_bytes();
-    if b.len() != 64 {
+    // Hex digits only: `from_str_radix` alone also takes a sign (`+f`).
+    if b.len() != 64 || !b.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut o = [0u8; 32];
@@ -160,6 +161,10 @@ impl Manifest {
         format!("{MAN_MAGIC}\nversion {}\nsha256 {}\nsize {}\n", self.version, hex(&self.sha256), self.size)
     }
 
+    /// A manifest in exactly the form `text` writes, or None. One spelling
+    /// only: no sign, leading zero, upper-case digit, `\r`, repeated or
+    /// reordered line is taken (Rust's own number parsers take `+7`, so
+    /// without this a manifest could name the same values in many ways).
     pub fn parse(b: &[u8]) -> Option<Manifest> {
         let s = core::str::from_utf8(b).ok()?;
         let mut lines = s.lines();
@@ -175,7 +180,8 @@ impl Manifest {
                 _ => return None,
             }
         }
-        Some(Manifest { version: version?, sha256: sha256?, size: size? })
+        let m = Manifest { version: version?, sha256: sha256?, size: size? };
+        (m.text().as_bytes() == b).then_some(m)
     }
 }
 
@@ -234,6 +240,14 @@ mod tests {
         assert_eq!(Manifest::parse(m.text().as_bytes()), Some(m));
         assert!(Manifest::parse(b"LABMAN01\nversion 3\n").is_none());
         assert!(Manifest::parse(b"nope").is_none());
+        // One spelling: found by the codezip fuzz target.
+        let t = m.text();
+        for (from, to) in [("version 3", "version +3"), ("version 3", "version 03"), ("size 77", "size +77"), ("abab", "+bab"), ("abab", "ABAB"), ("\nsize", "\r\nsize")] {
+            assert!(Manifest::parse(t.replacen(from, to, 1).as_bytes()).is_none(), "{to}");
+        }
+        let reordered = format!("LABMAN01\nsize 77\nversion 3\nsha256 {}\n", hex(&[0xab; 32]));
+        assert!(Manifest::parse(reordered.as_bytes()).is_none());
+        assert!(unhex32(&"+f".repeat(32)).is_none());
         assert_eq!(zip_key("a", &[0; 32]), format!("tenant/a/{}.zip", "0".repeat(64)));
     }
 }

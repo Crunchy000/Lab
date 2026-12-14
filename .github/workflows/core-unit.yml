@@ -66,11 +66,15 @@ jobs:
             core/unit/coverage.json
 
   fuzz-build:
-    # The host fuzz targets (core/fuzz) run nightly. Here they only have to
-    # still build, so a change to a module's interface cannot leave its fuzz
-    # target behind until the night finds out (page_map, after #80).
+    # The host fuzz targets (core/fuzz) run for minutes nightly. Here each
+    # has to build and run for a few seconds from its seeds, so a change to
+    # a module cannot leave its fuzz target behind until the night finds
+    # out: not its interface (page_map, after #80), nor what its oracle
+    # expects (install needing a pin, #302; a flushing disk; DEV2 mapped;
+    # devices behind root ports, all of which kept the nightly red for
+    # days in December 2026).
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: core/fuzz
@@ -78,6 +82,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: The host fuzz targets build
         run: cargo check --bins
+      - name: Each host fuzz target runs 10 s from its seeds, and nothing it finds fails
+        run: FUZZ_SECS=10 ./run.sh
+      - name: Keep a crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: core/fuzz/artifacts
+          if-no-files-found: ignore
 
   nightly:
     # The tests too slow for every pull request.

@@ -58,10 +58,27 @@ pub fn dirty(k: usize, lo: u64, hi: u64) {
     }
 }
 
+/// Units in each process's window as `build_tables` made it at boot: its
+/// own, or for a clone slot (a runner, a builder) its template's. Kept
+/// here: a runner's template changes with each layer it runs (`base_of`
+/// then names the layer, which has no units of its own), its window never.
+static WINDOW: [AtomicU64; crate::MAX_PROCS] = [const { AtomicU64::new(0) }; crate::MAX_PROCS];
+
+/// `build_tables` made process `k`'s tables for a window of `n` units.
+pub fn built(k: usize, n: u64) {
+    if let Some(w) = WINDOW.get(k) {
+        w.store(n, Ordering::Relaxed);
+    }
+}
+
+fn window_units(k: usize) -> u64 {
+    WINDOW.get(k).map_or(0, |w| w.load(Ordering::Relaxed))
+}
+
 /// Process `k`'s installed level-3 tables: what the hardware walks.
 fn installed_l3(k: usize) -> &'static [u64] {
     let a = crate::l3_addr(k).expect("fuzz build: a process number");
-    let n = crate::units(k).1 * mmu::UNIT_PAGES;
+    let n = window_units(k) * mmu::UNIT_PAGES;
     unsafe { core::slice::from_raw_parts(a as *const u64, n as usize) }
 }
 
@@ -76,12 +93,21 @@ fn check_pages(k: usize, full: bool) -> Result<(), String> {
     let d = unsafe { &mut (*core::ptr::addr_of_mut!(DIRTY))[k] };
     let ranges = match (full, d.take()) {
         (false, Some(v)) => v,
-        _ => alloc::vec![(0, crate::units(k).1 * mmu::UNIT_PAGES)],
+        _ => alloc::vec![(0, window_units(k) * mmu::UNIT_PAGES)],
     };
     *d = Some(Vec::new());
-    let pm = crate::pm_of(k).expect("fuzz build: a process with a page map");
+    // A registry builder's page map moves to the layer it built
+    // (`pm_take`), and a slot that has run nothing yet has none: nothing
+    // of it is installed to check (found by capfuzz.sh as the code loader,
+    // the first run of the fuzz build beside a registry, which stopped
+    // here).
+    let Some(pm) = crate::pm_of(k) else { return Ok(()) };
     // A process's units are next to each other: one region from the first.
-    let pb = mmu::APP_PHYS0 + crate::units(k).0 * mmu::APP_SIZE;
+    // A clone slot's pages are its template's (and its layers') frames and
+    // its own from the clone pool, not a region of its own: which frames
+    // those are is `clones.rs`'s verified invariant, so only the rest is
+    // checked here (`None`).
+    let pb = crate::template_of(k).is_none().then(|| mmu::APP_PHYS0 + crate::units(k).0 * mmu::APP_SIZE);
     let t = installed_l3(k);
     for (lo, hi) in ranges {
         for i in lo as usize..hi as usize {
@@ -91,7 +117,7 @@ fn check_pages(k: usize, full: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<(), String> {
+fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: Option<u64>) -> Result<(), String> {
     let want = pm.pte_at(i as u64);
     if d != want {
         return Err(alloc::format!("process {k}: installed descriptor for page {i} is {d:#x}, page map says {want:#x}"));
@@ -111,7 +137,7 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<
     let uxn = d & UXN != 0;
     let why = if d & 3 != 3 {
         "not a page descriptor"
-    } else if oa != pb + i as u64 * 4096 {
+    } else if pb.is_some_and(|pb| oa != pb + i as u64 * 4096) {
         "maps memory outside its own region"
     } else if d & AF == 0 {
         "has no access flag"
@@ -124,6 +150,9 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<
     } else if (p, el0_write, uxn) != (mmu::P_RW, true, true)
         && (p, el0_write, uxn) != (mmu::P_R, false, true)
         && (p, el0_write, uxn) != (mmu::P_RX, false, false)
+        // A clone's writable page still shared with its template is mapped
+        // read-only until its first write copies it (`clones::cow`).
+        && !(pb.is_none() && (p, el0_write, uxn) == (mmu::P_RW, false, true))
     {
         "does not match its permission"
     } else {
@@ -136,13 +165,13 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: u64) -> Result<
 /// `mmu::build` made at boot.
 fn check_upper(k: usize) -> Result<(), String> {
     let l2_addr = unsafe { core::ptr::addr_of!(crate::L2[k]) as u64 };
-    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k).expect("fuzz build: a process number"), crate::units(k).1);
+    let (l1, l2) = mmu::build(l2_addr, crate::l3_addr(k).expect("fuzz build: a process number"), window_units(k));
     let (t1, t2) = unsafe { (&(*core::ptr::addr_of!(crate::L1[k])).0, &(*core::ptr::addr_of!(crate::L2[k])).0) };
     if t1[..4] != l1[..] || t1[4..].iter().any(|&d| d != 0) {
         return Err(alloc::format!("process {k}: level-1 table changed since boot"));
     }
-    if t2[..] != l2[..] {
-        return Err(alloc::format!("process {k}: level-2 table changed since boot"));
+    if let Some(i) = (0..l2.len()).find(|&i| t2[i] != l2[i]) {
+        return Err(alloc::format!("process {k}: level-2 table changed since boot: entry {i} is {:#x}, the build gives {:#x}", t2[i], l2[i]));
     }
     Ok(())
 }
@@ -190,6 +219,22 @@ fn check_ownership(core: &crate::Core, sched: &crate::Sched) -> Result<(), Strin
         for &port in &ports {
             for (kind, o) in [("TCP", net.tcp_owner(port)), ("UDP", net.udp_owner(port))] {
                 let Some(o) = o else { continue };
+                // A port group's port (a lambda pool's, `lambda=PORT`) is
+                // held by owner `GROUP_BASE + g`, group `g` led by process
+                // `g`, and stays the group's while its copies restart: the
+                // leader must be a process whose allow-list has the port.
+                if kind == "TCP" && o >= crate::netown::GROUP_BASE {
+                    let g = (o - crate::netown::GROUP_BASE) as usize;
+                    if g >= n {
+                        return Err(alloc::format!("TCP port {port} is held by group {g}, whose leader is no process"));
+                    }
+                    if let Some(a) = core.procs[g].ports.as_deref() {
+                        if !a.contains(&port) {
+                            return Err(alloc::format!("TCP port {port} is held by group {g}, whose leader's allow-list is {a:?}"));
+                        }
+                    }
+                    continue;
+                }
                 let o = o as usize;
                 if o >= n || core.procs[o].life.is_done() {
                     return Err(alloc::format!("{kind} port {port} is held by process {o}, which has ended"));

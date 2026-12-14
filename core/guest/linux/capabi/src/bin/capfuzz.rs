@@ -18,7 +18,29 @@
 //! unmapped and re-protected, and a call that could wait does so for at
 //! most a millisecond.
 //!
-//! Arguments: `secs=N` (run time, default 30), `seed=N`.
+//! It runs threads of its own as well (`thread_spawn`), each making random
+//! calls the same way on the same arena for a while and then ending: some
+//! joined through a word of its own, some with no word to clear, or one in
+//! a region it may unmap before they end, or one it may not write (the
+//! spawn must then be refused); and stacks the core must refuse (none,
+//! misaligned).
+//!
+//! What else it can reach is what its command line grants, and its own
+//! arguments say:
+//!
+//! * `peer=NAME`: the listener it may link to (`link=NAME`). With
+//!   `listen=` of its own, two fuzzers linked to each other (capfuzz.sh,
+//!   FUZZ_ROLE=links) connect, accept, send, receive and shut down on live
+//!   links with hostile arguments, each end held by a task that is itself
+//!   making hostile calls.
+//! * `as=loader` / `as=logship` (with that `role=` on its command line):
+//!   besides the hostile arguments, half its `core_code` calls hand over
+//!   code the core's parse takes (records of names and bytes, some broken
+//!   in a field), for any registry line, and half its `core_tship` calls
+//!   read a registry tenant's log into a buffer that fits.
+//!
+//! Arguments: `secs=N` (run time, default 30), `seed=N`, `peer=NAME`,
+//! `as=loader` or `as=logship`.
 
 #![no_std]
 #![no_main]
@@ -100,8 +122,44 @@ const SECRET: &[u8] = b"CAPFUZZ-SECRET-DATA";
 /// of the address space, the null page.
 const HOSTILE: [u64; 8] = [0, 8, 0x3f00_0000, 0x4000_0000, 0x4008_0000, 0xffff_ffff_ffff_f000, 0x0000_ffff_ffff_0000, 0x8000_0000_0000_0000];
 
+/// What every thread of the fuzzer shares, set by the main thread before
+/// its first spawn.
+#[derive(Clone, Copy)]
+struct Cfg {
+    arena: u64,
+    net: u64,
+    keep: [u64; 2],
+    role: u8,
+}
+
+const ROLE_LOADER: u8 = 1;
+const ROLE_LOGSHIP: u8 = 2;
+
+static mut CFG: Cfg = Cfg { arena: 0, net: 0, keep: [u64::MAX; 2], role: 0 };
+/// The listener it may link to (`peer=`), and its length.
+static mut PEER: [u8; 64] = [0; 64];
+static mut PEER_LEN: usize = 0;
+
+/// Threads it joins: one stack each, and the word the core clears (and
+/// wakes) when the thread ends: 1 while it runs.
+const JOINED: usize = 4;
+const STACK: u64 = 32 * 1024;
+static mut JOIN: [u32; JOINED] = [0; JOINED];
+/// Threads it does not join (no word, or one it may unmap or not write)
+/// each get a stack of their own, never reused: at most this many.
+const UNJOINED: u64 = 48;
+
 struct Fuzz {
     r: Rng,
+    /// A spawned thread: it spawns none.
+    worker: bool,
+    /// Descriptors it never closes: its directory and its listener.
+    keep: [u64; 2],
+    role: u8,
+    /// The joined threads' stacks (`JOINED` of them, a guard page below
+    /// each), and how many fresh stacks it may still map.
+    stacks: u64,
+    spare: u64,
     arena: u64,
     /// Regions it mapped to be unmapped and re-protected: (addr, len).
     victims: [(u64, u64); 8],
@@ -113,6 +171,27 @@ struct Fuzz {
 }
 
 impl Fuzz {
+    fn new(c: Cfg, seed: u64, worker: bool) -> Fuzz {
+        Fuzz {
+            r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            worker,
+            keep: c.keep,
+            role: c.role,
+            stacks: 0,
+            spare: 0,
+            arena: c.arena,
+            victims: [(0, 0); 8],
+            net: c.net,
+            calls: 0,
+            ok: [0; 96],
+            tried: [0; 96],
+        }
+    }
+
+    fn peer(&self) -> &'static [u8] {
+        unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(PEER) as *const u8, PEER_LEN) }
+    }
+
     fn mem(&self) -> &'static mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.arena as *mut u8, ARENA as usize) }
     }
@@ -234,7 +313,13 @@ impl Fuzz {
         }
         match n {
             // Never: the fuzzer would end.
-            nr::PROC_EXIT | nr::THREAD_EXIT | nr::THREAD_SPAWN => return,
+            nr::PROC_EXIT | nr::THREAD_EXIT => return,
+            nr::THREAD_SPAWN => {
+                if !self.worker {
+                    self.spawn();
+                }
+                return;
+            }
             nr::ARGS_GET | nr::ENVIRON_GET => {
                 a[0] = self.ptr(64);
                 a[1] = self.ptr(256);
@@ -333,12 +418,12 @@ impl Fuzz {
                 self.no_wait(a[0]);
             }
             nr::FD_CLOSE => {
-                // Never its directory (3): every open beneath it needs it,
-                // and a run that closed it early would reach no file (CI
-                // seed 771). The standard streams rarely, and as stdin: it
-                // needs its log.
+                // Never its directory: every open beneath it needs it, and a
+                // run that closed it early would reach no file (CI seed
+                // 771); nor its listener, or no link would be accepted. The
+                // standard streams rarely, and as stdin: it needs its log.
                 a[0] = self.fd();
-                if a[0] == 3 || (a[0] < 3 && !self.r.chance(50)) {
+                if self.keep.contains(&a[0]) || (a[0] < 3 && !self.r.chance(50)) {
                     return;
                 }
                 if a[0] < 3 {
@@ -450,9 +535,25 @@ impl Fuzz {
             // its own TCP (`tcp=own`): the network descriptor it opened at
             // its start (3, or 4 after the directory), or any other.
             nr::LINK_CONNECT => {
-                let len = if self.r.chance(4) { self.len() } else { 1 + self.r.below(70) };
-                a[0] = self.ptr(len);
-                a[1] = len;
+                let peer = self.peer();
+                if !peer.is_empty() && self.r.chance(2) {
+                    // The listener it may link to; sometimes a byte off, or
+                    // cut short.
+                    let mut len = peer.len() as u64;
+                    self.mem()[..peer.len()].copy_from_slice(peer);
+                    if self.r.chance(8) {
+                        let at = self.r.below(len) as usize;
+                        self.mem()[at] ^= 1 << self.r.below(8);
+                    } else if self.r.chance(8) {
+                        len = self.r.below(len);
+                    }
+                    a[0] = p;
+                    a[1] = len;
+                } else {
+                    let len = if self.r.chance(4) { self.len() } else { 1 + self.r.below(70) };
+                    a[0] = self.ptr(len);
+                    a[1] = len;
+                }
                 a[2] = self.out();
             }
             nr::NET_OPEN => a[0] = self.out(),
@@ -470,6 +571,52 @@ impl Fuzz {
             nr::NET_BLOCK => {
                 a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
                 a[1] = self.out();
+            }
+            // As the code loader: code the core's parse takes (records of a
+            // name's length, the name, the file's length, its bytes), for
+            // any registry line, sometimes with one byte changed.
+            nr::CORE_CODE if self.role == ROLE_LOADER && self.r.chance(2) => {
+                const NAMES: [&[u8]; 6] = [b"app.py", b"app.js", b"lib/u.py", b"a/b/c.js", b"x", b"lib"];
+                let (head, files) = (p + 1024, p + 2048);
+                for k in 0..5 {
+                    let v = self.r.next();
+                    self.put_u64(head + 8 * k, v);
+                }
+                let mut at = (files - self.arena) as usize;
+                let start = at;
+                for _ in 0..1 + self.r.below(4) {
+                    let name = self.r.pick(&NAMES);
+                    let dlen = self.r.below(64) as usize;
+                    let m = self.mem();
+                    m[at..at + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                    m[at + 2..at + 2 + name.len()].copy_from_slice(name);
+                    at += 2 + name.len();
+                    m[at..at + 4].copy_from_slice(&(dlen as u32).to_le_bytes());
+                    at += 4;
+                    for b in m[at..at + dlen].iter_mut() {
+                        *b = b'a' + (at as u8 % 26);
+                    }
+                    at += dlen;
+                }
+                let len = (at - start) as u64;
+                if self.r.chance(6) {
+                    let k = start + self.r.below(len) as usize;
+                    self.mem()[k] = self.r.next() as u8;
+                }
+                a[0] = self.r.below(4);
+                a[1] = head;
+                a[2] = files;
+                a[3] = len;
+            }
+            // As the log shipper: a registry tenant's log, into a buffer
+            // with room for the record's head and some of it.
+            nr::CORE_TSHIP if self.role == ROLE_LOGSHIP && self.r.chance(2) => {
+                let len = 72 + self.r.below(2048);
+                a[0] = self.r.below(4);
+                a[1] = self.ptr(len);
+                a[2] = len;
+                a[3] = if self.r.chance(2) { 0 } else { self.r.next() % (1 << self.r.below(64)) };
+                a[4] = self.out();
             }
             // A control task's, the shipper's and the code loader's calls:
             // with no role the verified envelope refuses each (the code
@@ -526,6 +673,61 @@ impl Fuzz {
         self.count(n, r);
     }
 
+    /// A thread of its own: joined through a word in `JOIN`, or with no
+    /// word, one it may unmap, one it may not write (refused), or a stack
+    /// the core must refuse.
+    fn spawn(&mut self) {
+        let n = nr::THREAD_SPAWN;
+        let entry = worker as extern "C" fn(u64) -> ! as usize as u64;
+        let seed = self.r.next();
+        let tls = self.r.next();
+        let ptid = if self.r.chance(8) { self.ptr(4) } else { self.out() };
+        match self.r.below(8) {
+            0 => {
+                // No stack, or a misaligned one: refused before any thread.
+                let sp = self.r.pick(&[0, 8, self.stacks + STACK - 8, self.stacks + 1]);
+                let r = unsafe { call6(n, entry, sp, tls, seed, 0, ptid) };
+                if r == nr::SUCCESS {
+                    say!("\nFAIL  capfuzz: thread_spawn took a stack at {sp:#x}");
+                    proc_exit(1);
+                }
+                self.count(n, r);
+            }
+            1 | 2 => {
+                if self.spare == 0 {
+                    return;
+                }
+                let mut sp: u64 = 0;
+                if unsafe { call(nr::MEM_MAP, &[STACK, nr::PROT_READ | nr::PROT_WRITE, &mut sp as *mut u64 as u64]) } != nr::SUCCESS {
+                    return;
+                }
+                self.spare -= 1;
+                // No word; one in a region it may unmap while the thread
+                // runs; one in the arena; or one it may not write.
+                let (v, vl) = self.r.pick(&self.victims);
+                let done = match self.r.below(4) {
+                    0 => 0,
+                    1 if v != 0 => (v + self.r.below(vl)) & !3,
+                    2 => (self.arena + PATHS + self.r.below(ARENA - PATHS)) & !3,
+                    _ => self.r.pick(&HOSTILE),
+                };
+                let r = unsafe { call6(n, entry, sp + STACK, tls, seed, done, ptid) };
+                self.count(n, r);
+            }
+            _ => {
+                let join = unsafe { &mut *core::ptr::addr_of_mut!(JOIN) };
+                let Some(k) = (0..JOINED).find(|&k| unsafe { core::ptr::read_volatile(&join[k]) } == 0) else { return };
+                unsafe { core::ptr::write_volatile(&mut join[k], 1) };
+                let sp = self.stacks + (k as u64 + 1) * (STACK + PAGE);
+                let r = unsafe { call6(n, entry, sp, tls, seed, &mut join[k] as *mut u32 as u64, ptid) };
+                if r != nr::SUCCESS {
+                    unsafe { core::ptr::write_volatile(&mut join[k], 0) };
+                }
+                self.count(n, r);
+            }
+        }
+    }
+
     fn count(&mut self, n: u64, r: u64) {
         self.calls += 1;
         if let Some(t) = self.tried.get_mut(n as usize) {
@@ -559,6 +761,16 @@ const CALLS: [u64; 63] = [
     nr::CORE_CODEWANT, nr::CORE_CODE,
 ];
 
+/// A thread of the fuzzer: random calls on the shared arena for a while,
+/// then its end.
+extern "C" fn worker(seed: u64) -> ! {
+    let mut f = Fuzz::new(unsafe { CFG }, seed, true);
+    for _ in 0..32 + seed % 256 {
+        f.one();
+    }
+    capabi::thread_exit()
+}
+
 fn clock_ns(id: u64) -> u64 {
     let mut t: u64 = 0;
     unsafe { call(nr::CLOCK_TIME_GET, &[id, 1, &mut t as *mut u64 as u64]) };
@@ -588,6 +800,19 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     let _ = args_get(&mut ptrs, &mut buf);
     let secs = arg_u64(&buf, b"secs=").unwrap_or(30);
     let seed = arg_u64(&buf, b"seed=").unwrap_or(1) | 1;
+    let words = || buf.split(|&c| c == 0 || c == b' ');
+    if let Some(name) = words().find_map(|w| w.strip_prefix(b"peer=")) {
+        let n = name.len().min(64);
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), core::ptr::addr_of_mut!(PEER) as *mut u8, n);
+            PEER_LEN = n;
+        }
+    }
+    let role = match words().find_map(|w| w.strip_prefix(b"as=")) {
+        Some(b"loader") => ROLE_LOADER,
+        Some(b"logship") => ROLE_LOGSHIP,
+        _ => 0,
+    };
 
     // The arena, with a guard page each side.
     let mut at: u64 = 0;
@@ -608,8 +833,33 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
         say!("FAIL  capfuzz: no network descriptor with tcp=own (errno {e})");
         proc_exit(1);
     }
-    let mut f = Fuzz { r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), arena: at + PAGE, victims: [(0, 0); 8], net: u64::from(net), calls: 0, ok: [0; 96], tried: [0; 96] };
-    say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}", f.arena);
+    // Its directory (a preopen) and its listener (a socket that is not its
+    // network descriptor), found by asking: it never closes them.
+    let mut keep = [u64::MAX; 2];
+    for fd in 3..16u32 {
+        let mut pre = [0u64; 2];
+        if unsafe { call(nr::FD_PRESTAT_GET, &[fd as u64, pre.as_mut_ptr() as u64]) } == nr::SUCCESS {
+            keep[0] = fd as u64;
+        } else if fd != net && matches!(fd_fdstat_get(fd), Ok((nr::FILETYPE_SOCKET_STREAM, _))) {
+            keep[1] = fd as u64;
+        }
+    }
+    // The joined threads' stacks, each with a guard page below it.
+    let mut stacks: u64 = 0;
+    let whole = JOINED as u64 * (STACK + PAGE);
+    if unsafe { call(nr::MEM_MAP, &[whole, nr::PROT_READ | nr::PROT_WRITE, &mut stacks as *mut u64 as u64]) } != nr::SUCCESS {
+        say!("FAIL  capfuzz: no stacks for its threads");
+        proc_exit(1);
+    }
+    for k in 0..JOINED as u64 {
+        unsafe { call(nr::MEM_PROTECT, &[stacks + k * (STACK + PAGE), PAGE, 0]) };
+    }
+    let cfg = Cfg { arena: at + PAGE, net: u64::from(net), keep, role };
+    unsafe { CFG = cfg };
+    let mut f = Fuzz::new(cfg, seed, false);
+    f.stacks = stacks;
+    f.spare = UNJOINED;
+    say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}, keeps descriptors {:?}, peer {:?}, role {role}", f.arena, keep, core::str::from_utf8(f.peer()).unwrap_or("?"));
 
     let start = clock_ns(nr::CLOCK_MONOTONIC);
     let end = start.saturating_add(secs.saturating_mul(1_000_000_000));
