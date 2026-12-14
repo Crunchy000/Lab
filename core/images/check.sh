@@ -32,22 +32,21 @@ else
 fi
 case "$test" in
   threads)
-    for c in spawn/join atomics mutex condvar barrier sleep timeout slots; do need "^$c: ok" "threads: $c"; done
+    for c in spawn/join mutex handoff slots busy; do need "^$c: ok" "threads: $c"; done
     need 'threads: all ok' "threads finished"
     need 'app exited normally after 0 restarts' "the core saw a clean exit"
-    n=$(grep -a '^cores: ' "$log" | awk '{print $2}' | head -1)
-    if [[ $n == 1 ]]; then ok "busy threads all ran on their process's one core (pinned)"; else echo "FAIL  a pinned process's busy threads ran on ${n:-?} cores"; fail=1; fi
     ;;
   hello)
-    need 'hello from std: 1000 entries' "a std program ran"
-    need 'heap ok: 100000 bytes' "its heap"
-    need 'all pointer checks held' "bad pointers refused"
-    need 'filesystem ok' "the container filesystem"
+    need 'probe: 1000 entries' "a capability task ran"
+    need 'probe: heap ok: 100000 bytes' "its heap"
+    need 'probe: all pointer checks held' "bad pointers refused"
+    need 'probe: /etc/motd: ' "its read-only directory"
+    need 'probe: all checks passed' "all its checks passed"
     need 'app exited normally after 0 restarts' "the core saw a clean exit"
     ;;
   shootdown)
-    need '^shootdown: reader on core' "reader and unmapper started"
-    never 'shootdown: FAIL' "the reader stopped at once"
+    need '^shootdown: the reader is reading, unmapping' "reader and unmapper started"
+    never 'shootdown: FAILED' "the reader stopped at once"
     need '(data abort|page fault) at' "the reader faulted on the unmapped page"
     need 'no restarts left \(restarts=0' "the fault ended the run (restarts=0)"
     ;;
@@ -61,8 +60,6 @@ case "$test" in
     done
     need '^res-probe P0: cpu 4 threads did 4x the work' "four threads timed against one"
     need '^ok    resources: PCI [0-9]+ device' "the PCI devices are listed"
-    need '^ok    volumes: .*NVMe disk' "the NVMe disk behind the root port holds the first process's volume"
-    need '^res-probe P0: disk 1 MiB written and synced to the volume in .* read back intact' "the first process wrote 1 MiB to its volume, synced it and read it back"
     python3 - "$log" <<'PY' || true
 import re, sys
 log = open(sys.argv[1], errors="replace").read()

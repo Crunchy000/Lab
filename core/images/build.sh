@@ -36,14 +36,11 @@ info() { # bundle dir, what
 # tests use.
 kvm="$work/core-kvm-arm64"
 mkdir -p "$kvm/stage"
-(cd "$core/guest" && cargo build --release --features isolation,linux --bin core -q)
+(cd "$core/guest" && cargo build --release --features isolation --bin core -q)
 elf="$core/guest/target/aarch64-unknown-none/release/core"
 cp "$elf" "$kvm/core"
 for t in "${tests[@]}"; do
-  # The resources test has an NVMe disk in the VM (run.sh): its first
-  # process gets a volume there and times it.
-  vol=""; [[ $t == resources ]] && vol=16384
-  RES_VOL=$vol "$here/stage.sh" "$t" "$work/stage/$t" >/dev/null
+  "$here/stage.sh" "$t" "$work/stage/$t" >/dev/null
   cp "$work/stage/$t/stage.img" "$kvm/stage/$t.img"
 done
 cp "$here/run.sh" "$here/check.sh" "$kvm/"
@@ -60,11 +57,10 @@ echo aarch64 > "$kvm/ARCH"
 # the x86-64 guest tests use. No EFI loader yet.
 x86="$work/core-kvm-x86_64"
 mkdir -p "$x86/stage"
-(cd "$core/guest" && cargo build --release --features isolation,linux --bin core -q --target x86_64-unknown-none)
+(cd "$core/guest" && cargo build --release --features isolation --bin core -q --target x86_64-unknown-none)
 cp "$core/guest/target/x86_64-unknown-none/release/core" "$x86/core"
 for t in "${tests[@]}"; do
-  vol=""; [[ $t == resources ]] && vol=16384
-  ARCH=x86_64 RES_VOL=$vol "$here/stage.sh" "$t" "$work/stage-x86_64/$t" >/dev/null
+  ARCH=x86_64 "$here/stage.sh" "$t" "$work/stage-x86_64/$t" >/dev/null
   cp "$work/stage-x86_64/$t/stage.img" "$x86/stage/$t.img"
 done
 cp "$here/run.sh" "$here/check.sh" "$x86/"

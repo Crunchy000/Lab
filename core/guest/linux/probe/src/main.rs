@@ -32,9 +32,14 @@
 //!   task's one core (guest/threads.sh, guest/gic3.sh).
 //! - `probe shootdown`: one thread reads a page in a loop while the main
 //!   thread unmaps it: the reader's next read must fault (guest/threads.sh).
+//! - `probe resprobe NAME MIB THREADS`: how much of the machine it can
+//!   use: MIB MiB mapped, every word written and read back, timed; then
+//!   the same work on one thread and on THREADS (images/stage.sh
+//!   `resources`).
 //! - `probe serve PORT`: HTTP on PORT, on its own TCP (`tcp=own
 //!   net=PORT`): a canary beside a test (guest/capfuzz.sh), and the target
-//!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`).
+//!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`),
+//!   and of the Graviton image's web test (images/graviton.sh).
 //!
 //! Each line starts with the mode's tag, as the Linux `hello` program's did,
 //! so the tests read both the same way.
@@ -76,6 +81,7 @@ fn main() {
         "wiped" => wiped(num(2, 12)),
         "threads" => threads(),
         "shootdown" => shootdown(),
+        "resprobe" => resprobe(&arg(2), num(3, 64), num(4, 1).clamp(1, 15)),
         "" => plain(),
         other => fail("probe", format!("no such mode {other:?}")),
     }
@@ -345,6 +351,95 @@ fn shootdown() {
     let t = mono_ns();
     while mono_ns() < t + 1000 * MS {}
     fail("shootdown", String::from("the reader still reads the unmapped page"));
+}
+
+// ---------------------------------------------------------- resprobe --
+
+/// `n` rounds of xorshift, with a call every 4M rounds (the core's watchdog
+/// wants one every 3 s of CPU time, and emulated runs are slow).
+fn work(n: u64) -> u64 {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if i % (1 << 22) == 0 {
+            capabi::sched_yield();
+        }
+    }
+    x
+}
+
+const OPS: u64 = 40_000_000;
+static SINK: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn worker(n: u64) -> ! {
+    SINK.fetch_xor(work(n), SeqCst);
+    capabi::thread_exit()
+}
+
+fn resprobe(name: &str, mib: u64, threads: u64) {
+    let tag = format!("res-probe {name}");
+    let len = mib << 20;
+    match capabi::mem_map(len, nr::PROT_READ | nr::PROT_WRITE) {
+        Err(e) => say!("{tag}: memory: mem_map {mib} MiB refused ({})", rt::errno_name(e)),
+        Ok(p) => {
+            let s = unsafe { core::slice::from_raw_parts_mut(p as *mut u64, (len / 8) as usize) };
+            const CHUNK: usize = 8 << 20; // words: 64 MiB, then a call
+            let t = mono_ns();
+            for (c, part) in s.chunks_mut(CHUNK).enumerate() {
+                for (i, w) in part.iter_mut().enumerate() {
+                    *w = (c * CHUNK + i) as u64 ^ 0x5a5a_5a5a;
+                }
+                capabi::sched_yield();
+            }
+            let wt = (mono_ns() - t) as f64 / 1e9;
+            let t = mono_ns();
+            let mut ok = true;
+            for (c, part) in s.chunks(CHUNK).enumerate() {
+                ok &= part.iter().enumerate().all(|(i, &w)| w == (c * CHUNK + i) as u64 ^ 0x5a5a_5a5a);
+                capabi::sched_yield();
+            }
+            let rt = (mono_ns() - t) as f64 / 1e9;
+            say!(
+                "{tag}: memory {mib} MiB at {:#x}, every word written and read back: {ok}; write {:.0} MiB/s, read {:.0} MiB/s",
+                p as u64,
+                mib as f64 / wt.max(1e-9),
+                mib as f64 / rt.max(1e-9)
+            );
+            let _ = unsafe { capabi::mem_unmap(p, len) };
+        }
+    }
+    if threads > 1 {
+        // One thread, then THREADS, three times over; the best of each. A
+        // task's threads share its one core, so THREADS at once take about
+        // THREADS times as long as one: what is measured is that they all
+        // ran, and what a switch between them costs.
+        let dones: Vec<AtomicU32> = (0..threads).map(|_| AtomicU32::new(0)).collect();
+        let sps: Vec<u64> = (0..threads).map(|_| stack()).collect();
+        let (mut one, mut all) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let t = mono_ns();
+            SINK.fetch_xor(work(OPS), SeqCst);
+            one = one.min((mono_ns() - t) as f64 / 1e9);
+            let t = mono_ns();
+            for i in 0..threads as usize {
+                if let Err(e) = spawn(worker, sps[i], OPS, &dones[i]) {
+                    fail(&tag, format!("spawn {i}: {}", rt::errno_name(e)));
+                }
+            }
+            if !(0..threads as usize).all(|i| join(&dones[i], 600_000)) {
+                fail(&tag, String::from("a worker did not finish"));
+            }
+            all = all.min((mono_ns() - t) as f64 / 1e9);
+        }
+        let speedup = threads as f64 * one / all.max(1e-9);
+        say!(
+            "{tag}: cpu {threads} threads did {threads}x the work of one in {all:.2} s (one: {one:.2} s, best of 3): {speedup:.2}x one thread, {:.0} M ops/s in all",
+            threads as f64 * OPS as f64 / all.max(1e-9) / 1e6
+        );
+    }
+    capabi::proc_exit(0)
 }
 
 // ------------------------------------------------------------- plain --
@@ -732,21 +827,43 @@ fn serve(port: u16) {
         open.set(open.get() + 1);
         let open = open.clone();
         ex.spawn(async move {
+            // 20 s to send a request; a long download (/mib/N) gets 120 s.
             let at = rt::now_us().saturating_add(20_000_000);
-            let _ = exec::deadline(at, async {
+            let req = exec::deadline(at, async {
                 let mut req = Vec::new();
                 let mut b = [0u8; 1024];
                 while !req.windows(4).any(|w| w == b"\r\n\r\n") {
                     if req.len() > 16384 {
-                        return;
+                        return None;
                     }
                     match tcp.read(&mut b).await {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => return None,
                         Ok(n) => req.extend_from_slice(&b[..n]),
                     }
                 }
+                Some(req)
+            })
+            .await
+            .flatten();
+            let at = at.saturating_add(if req.as_deref().is_some_and(|r| r.starts_with(b"GET /mib/")) { 100_000_000 } else { 0 });
+            let _ = exec::deadline(at, async {
+                let Some(req) = req else { return };
                 let line = req.split(|&c| c == b'\r').next().unwrap_or_default();
                 let path = core::str::from_utf8(line).unwrap_or("").split(' ').nth(1).unwrap_or("/");
+                // /mib/N: N MiB of zeros (N at most 64), streamed from one
+                // 64 KiB block: four of them at once need no heap.
+                if let Some(n) = path.strip_prefix("/mib/").and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= 64) {
+                    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", n << 20);
+                    if tcp.write_all(head.as_bytes()).await.is_ok() {
+                        for _ in 0..n * 16 {
+                            if tcp.write_all(&ZEROS).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
                 let body = route(path, marker);
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 if tcp.write_all(head.as_bytes()).await.is_ok() {

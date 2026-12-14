@@ -69,10 +69,10 @@ GIC=3 ./run.sh --uefi all    # a GICv3 (not on a Pi 5 under KVM)
 
 | Test | What it runs | A pass ends with |
 |---|---|---|
-| `threads` | a Rust std program: threads, futexes, a mutex, a condvar, barriers and sleeps, busy threads on every vCPU | `=== exit 0` |
-| `hello` | a std program with its heap, the container filesystem and refused bad pointers | `=== exit 0` |
-| `shootdown` | one thread reads a page while another, on a different vCPU, unmaps it; the reader must fault at once | `=== exit 3` (the reader's fault, by design) |
-| `resources` | the machine, used whole: the core reports every vCPU it runs, the RAM it was given and plans for processes, and the PCIe devices it reaches. Seven processes of 896 MiB each write and read back 800 MiB and time it; one times four threads against one, and writes a volume on the NVMe disk | `=== exit 0` |
+| `threads` | the capability task `probe` (`guest/linux/probe`): threads, a futex lock under contention, a hand-off, the sixteen thread slots, busy threads on its one core | `=== exit 0` |
+| `hello` | the probe with its heap, entropy, a read-only `/etc` and refused bad pointers | `=== exit 0` |
+| `shootdown` | one thread reads a page while another unmaps it; the reader must fault at once | `=== exit 3` (the reader's fault, by design) |
+| `resources` | the machine, used whole: the core reports every vCPU it runs, the RAM it was given and plans for processes, and the PCIe devices it reaches. Seven processes of 896 MiB each write and read back 800 MiB and time it; one times four threads against one. (The NVMe disk is listed; no task can write a volume until a capability task can: ROADMAP.md) | `=== exit 0` |
 
 Each test prints its checks and one line such as
 `pass  threads (direct boot, kvm, exit 0, 1 s): results/direct-threads.log`.
