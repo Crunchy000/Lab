@@ -4,9 +4,11 @@
 //! or virtio-mmio, among other devices. Initialisation ends in the first
 //! error §3.1.1's order meets (another type of device, no VERSION_1,
 //! features refused, a queue too small, no DMA memory left), with FAILED
-//! set, or comes up having accepted VERSION_1 alone with the capacity the
-//! device gives. Then any mix of reads and writes, inside the disk or not,
-//! with any header and status lengths, finished in any order: a request
+//! set, or comes up having accepted VERSION_1, and FLUSH exactly when
+//! offered, with the capacity the device gives. Then any mix of reads,
+//! writes and flushes (taken only with FLUSH, for sector 0), inside the
+//! disk or not, with any header and status lengths, finished in any order:
+//! a request
 //! outside the rules or one the queue has no room for comes back refused
 //! with its own buffers; every other one comes back once with its kind,
 //! sector and buffers and the status byte the device wrote; a read gives
@@ -47,6 +49,12 @@ fn addrs(r: &Req) -> [(u64, u32); 3] {
 /// In flight, by head: write?, sector, sectors, data address, what a read
 /// must give (None: nothing to check).
 type Out = BTreeMap<u16, (bool, u64, u64, u64, Option<Vec<u8>>)>;
+
+/// Descriptors in flight: three for a read or write, two for a flush (no
+/// sectors).
+fn descs(out: &Out) -> u64 {
+    out.values().map(|&(_, _, n, ..)| if n == 0 { 2 } else { 3 }).sum()
+}
 
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
@@ -170,7 +178,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     assert_eq!(status, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-    assert_eq!(device::with(slot, |d| d.accepted()), device::VERSION_1);
+    // VERSION_1, and FLUSH when offered (§5.2.3); nothing else.
+    let flush = offered & device::BLK_FLUSH != 0;
+    assert_eq!(device::with(slot, |d| d.accepted()), device::VERSION_1 | (offered & device::BLK_FLUSH));
+    assert_eq!(dev.can_flush(), flush);
     assert_eq!(dev.capacity(), capacity);
     let used = dev.queue_mem().used_addr();
     assert_eq!(device::with(slot, |d| d.queue(0).3), used);
@@ -210,10 +221,45 @@ fuzz_target!(|data: &[u8]| {
             Completion::Broken => panic!("an honest device: Broken"),
         }
     };
+    let mut flushes = 0;
     let mut steps = 0;
     while !i.done() && steps < 300 {
         steps += 1;
         match i.u8() % 10 {
+            0 if i.u8() % 4 == 0 => {
+                // A flush (§5.2.6): the header and the status, for sector 0,
+                // taken only when FLUSH was accepted; any data buffer given
+                // with it is not sent.
+                let honest = i.u8() % 4 != 0;
+                let (hdr, status_len) = if honest { (16, 1) } else { ([15, 16, 17, 64][i.below(4)], [0, 1, 2][i.below(3)]) };
+                let sector = if honest || i.bool() { 0 } else { [1, capacity, u64::MAX][i.below(3)] };
+                let fits = flush && hdr >= 16 && status_len >= 1 && sector == 0;
+                let req = Req {
+                    hdr: alloc.alloc(hdr, 16).unwrap(),
+                    data: alloc.alloc(512, 512).unwrap(),
+                    status: alloc.alloc(status_len, 1).unwrap(),
+                };
+                let given = addrs(&req);
+                let data_at = req.data.get_addr();
+                let room = descs(&out) + 2 <= QSIZE as u64;
+                device::watch();
+                match dev.submit(&mut bus, Kind::Flush, sector, req) {
+                    Ok(head) => {
+                        assert!(fits && room, "flush taken: {hdr}/{status_len} at {sector}, FLUSH accepted: {flush}");
+                        flushes += 1;
+                        assert!(out.insert(head, (false, 0, 0, data_at, None)).is_none(), "head {head} was in flight");
+                    }
+                    Err(back) => {
+                        assert!(!(fits && room), "flush refused: {hdr}/{status_len} at {sector}");
+                        assert_eq!(addrs(&back), given, "the buffers come back");
+                        for a in device::log() {
+                            if let device::Access::Write { addr, len } = a {
+                                assert!(fits && addr >= given[0].0 && addr + len as u64 <= given[0].0 + given[0].1 as u64, "a refused flush writes only its own header");
+                            }
+                        }
+                    }
+                }
+            }
             0..=3 => {
                 let write = i.bool();
                 let kind = if write { Kind::Write } else { Kind::Read };
@@ -249,7 +295,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 let given = addrs(&req);
                 let data_at = req.data.get_addr();
-                let room = out.len() < QSIZE as usize / 3;
+                let room = descs(&out) + 3 <= QSIZE as u64;
                 device::watch();
                 match dev.submit(&mut bus, kind, sector, req) {
                     Ok(head) => {
@@ -332,6 +378,9 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     assert!(out.is_empty(), "every request came back");
+    if status_lie.is_none() {
+        assert_eq!(device::with(slot, |d| d.blk().flushes), flushes, "every flush taken reached the device, once");
+    }
     for (s, b) in &disk {
         assert!(device::with(slot, |d| d.blk().disk.read(s * 512, 512)) == *b, "the disk holds what was written at {s}");
     }

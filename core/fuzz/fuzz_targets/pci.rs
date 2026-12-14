@@ -323,10 +323,19 @@ fn allowed(pci: &[Pdev], strict: bool, want: Option<Result<&Pdev, u8>>) -> Vec<u
 }
 
 /// Everything the driver touched since `watch`: bus 0's configuration
-/// space, the part of the window one of `slots`' BARs may be in, the
-/// GICv2m frame, the DMA window, or a virtio-mmio slot.
+/// space, the configuration space of the one function the core looks at
+/// behind a bus-0 device that reads as a root port (device 0, function 0
+/// of the bus `bridge_bus` gives it, inside ECAM), the part of the window
+/// one of `slots`' BARs may be in, the GICv2m frame, the DMA window, or a
+/// virtio-mmio slot.
 fn check_touched(host: &Option<PciHost>, slots: &[u8]) {
     for a in device::log().iter().filter_map(addr) {
+        let behind = host.as_ref().is_some_and(|h| {
+            (0..32u8).filter_map(|s| h.bridge_bus(s)).any(|b| {
+                let cfg = h.ecam + ((b as u64) << 20);
+                (cfg..cfg + 0x1000).contains(&a)
+            })
+        });
         let in_window = host.as_ref().is_some_and(|h| {
             slots.iter().any(|&s| {
                 let (lo, hi) = h.slot_window(s);
@@ -334,6 +343,7 @@ fn check_touched(host: &Option<PciHost>, slots: &[u8]) {
             })
         });
         let ok = (ECAM..ECAM + 0x10_0000).contains(&a)
+            || behind
             || in_window
             || (V2M..V2M + 0x1000).contains(&a)
             || DMA.contains(&a)

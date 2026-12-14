@@ -176,8 +176,16 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(pa, va);
             assert_eq!(el0(attrs), (false, false, false), "va {va:#x}: a device reachable from EL0");
             assert!(attrs >> 53 & 3 == 3, "va {va:#x}: device memory executable");
+        } else if (mmu::DEV2_PA..1 << 32).contains(&va) {
+            // The second device gigabyte (the top of the PCI window, where
+            // the BARs are): flat, EL1 only, never executable.
+            let Walk::Pa(pa, attrs) = got else { panic!("va {va:#x}: the second device gigabyte is not mapped") };
+            assert_eq!(pa, va);
+            assert_eq!(attrs & 0x1c, 0, "va {va:#x}: not device memory");
+            assert_eq!(el0(attrs), (false, false, false), "va {va:#x}: a device reachable from EL0");
+            assert!(attrs >> 53 & 3 == 3, "va {va:#x}: device memory executable");
         } else {
-            assert_eq!(got, Walk::Fault, "va {va:#x}: outside the window and the core, yet mapped");
+            assert_eq!(got, Walk::Fault, "va {va:#x}: outside the window, the core and the devices, yet mapped");
         }
     }
 });
