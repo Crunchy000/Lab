@@ -7,7 +7,7 @@ publish = false
 # The shared HTTP gateway in front of sandboxed tasks, itself a capability
 # task (`abi=cap`, ../../../CAPABI.md): no std, no libc, no Linux call.
 # It runs its own TCP (smoltcp, on the frames of its network descriptor,
-# `net_open`) for the load balancer's connections; reads each request's
+# `net_open`: ../caprt) for the load balancer's connections; reads each request's
 # head with the verified strict parser (../../../src/h1.rs, compiled here
 # unchanged); sends exactly that request to the tenant its Host names (a
 # link, `link_connect`, as its command line's `link=NAME` allows); and
@@ -29,6 +29,6 @@ panic = "abort"
 
 [dependencies]
 capabi = { path = "../capabi" }
-smoltcp = { path = "../smoltcp", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "async"] }
+caprt = { path = "../caprt" }
 # Must match ../../Cargo.toml and ../../../tools/get-verus.sh.
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

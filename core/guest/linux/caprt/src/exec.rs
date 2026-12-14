@@ -1,8 +1,8 @@
-//! A small executor for the gateway's one thread: a task per balancer
-//! connection, each an `async` function, woken by what it waits on. A TCP
-//! socket wakes its task through smoltcp's wakers; a link (a descriptor in
-//! the core) and a timer are waited on with `poll_oneoff`, together with the
-//! network descriptor, in the main loop (`wait`).
+//! A small executor for a capability task's one thread: tasks (a gateway's
+//! one per connection), each an `async` function, woken by what it waits
+//! on. A TCP socket wakes its task through smoltcp's wakers; a link (a
+//! descriptor in the core) and a timer are waited on with `poll_oneoff`,
+//! together with the network descriptor, in the main loop (`wait`, `run`).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -98,6 +98,22 @@ pub async fn sleep_until(at: u64) {
             wait_until(at);
             Poll::Pending
         }
+    })
+    .await
+}
+
+/// `f`, or `None` if the monotonic clock reaches `at` (µs) first.
+pub async fn deadline<F: Future>(at: u64, f: F) -> Option<F::Output> {
+    let mut f = core::pin::pin!(f);
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = f.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if now_us() >= at {
+            return Poll::Ready(None);
+        }
+        wait_until(at);
+        Poll::Pending
     })
     .await
 }
@@ -218,4 +234,26 @@ pub fn wait(net: u32, until: u64) -> bool {
         wake_task(t);
     }
     frames
+}
+
+/// The main loop of a task with its own TCP on network descriptor `net`
+/// (`net::Stack::start` first): frames in and out, each connection set up
+/// on its port to `accept` (which spawns a task for it, or drops it), the
+/// tasks woken run, then a wait for what comes next. Never returns.
+pub fn run_net(ex: &mut Exec, net: u32, mut accept: impl FnMut(&mut Exec, crate::net::Tcp)) -> ! {
+    let mut take = true;
+    loop {
+        for h in crate::net::with(|st| st.drive(take)) {
+            accept(ex, crate::net::Tcp::new(h));
+        }
+        // The tasks woken: what they wrote goes out on the next drive.
+        if ex.run() {
+            take = false;
+            continue;
+        }
+        let until = crate::net::with(|st| st.next_us());
+        take = wait(net, until);
+        // A timer of the stack's own (a retransmission) runs on the drive.
+        take |= until <= now_us();
+    }
 }

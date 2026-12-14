@@ -178,6 +178,7 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     check!("net_take on a descriptor it does not hold is BADF", net_take(99, &mut b) == Err(nr::EBADF), "");
     check!("net_claim on stdout is NOTCAPABLE", net_claim(nr::STDOUT, 8080) == Err(nr::ENOTCAPABLE), "");
     check!("net_send on stdout is NOTCAPABLE", net_send(nr::STDOUT, &[]) == Err(nr::ENOTCAPABLE), "");
+    check!("net_block on stdout is NOTCAPABLE", net_block(nr::STDOUT) == Err(nr::ENOTCAPABLE), "");
     match net_open() {
         Ok(nfd) => {
             check!("net_open: its own TCP was granted (tcp=own)", own, "fd {nfd}");
@@ -189,11 +190,30 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
             let mut frames = [0u8; 2048];
             check!("net_take answers at once, waiting or not", net_take(nfd, &mut frames).is_ok(), "");
             check!("net_send of nothing sends nothing", net_send(nfd, &[]) == Ok(0), "");
+            let blk = net_block(nfd);
+            check!("net_block: a block of local ports for connections out", blk.is_ok_and(|p| p >= 32768 && (p - 32768) % 1024 == 0), "{blk:?}");
+            let bad = unsafe { call(nr::NET_BLOCK, &[nfd as u64, 0]) };
+            check!("net_block with nowhere to put the port is FAULT", bad == nr::EFAULT, "errno {bad}");
             check!("fd_read on the network descriptor is BADF", fd_read(nfd, &mut b) == Err(nr::EBADF), "");
             check!("fd_close of the network descriptor", fd_close(nfd).is_ok(), "");
         }
         Err(e) => check!("net_open without tcp=own is NOTCAPABLE", !own && e == nr::ENOTCAPABLE, "errno {e}"),
     }
+
+    // ------------------------- a control task's and a shipper's calls --
+    // The verified envelope decides who may make them (`role=control`,
+    // `role=logship`); this task has no role, so the core refuses each.
+    check!("core_load without role=control is PERM", core_load(1, &[0u8; 64]) == Err(nr::EPERM), "");
+    check!("core_logs without role=control is PERM", core_logs(0, &mut b, 0) == Err(nr::EPERM), "");
+    let mut w = [0u64; 4];
+    check!("core_stats without role=control is PERM", core_stats(0, &mut w) == Err(nr::EPERM), "");
+    let mut nonce = [0u8; 16];
+    check!("core_tnonce without role=control is PERM", core_tnonce(&mut nonce) == Err(nr::EPERM), "");
+    check!("core_tlogs of a malformed request is INVAL", core_tlogs(&[0u8; 8], &mut b) == Err(nr::EINVAL), "");
+    let t = core_tship(0, &mut b, 0);
+    check!("core_tship without role=logship is PERM (NOENT with no registry)", t == Err(nr::EPERM) || t == Err(nr::ENOENT), "{t:?}");
+    let bad = unsafe { call(nr::CORE_LOGS, &[0, b.as_mut_ptr() as u64, b.len() as u64, 0, 8]) };
+    check!("core_logs with nowhere to put the count is FAULT, before anything else", bad == nr::EFAULT, "errno {bad}");
 
     // --------------------------------------------------------- clocks --
     let t0 = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);

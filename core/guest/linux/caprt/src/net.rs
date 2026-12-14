@@ -1,8 +1,11 @@
-//! The gateway's own TCP: smoltcp on the frames of its network descriptor
-//! (`net_open`). The core hands it the frames for its port and checks every
-//! frame it sends (verified: `netown::own_may_send`, the port table), as it
-//! did for the Linux gateway's `apptcp`; the stack is the same, without
-//! the libc socket layer in between.
+//! A task's own TCP: smoltcp on the frames of its network descriptor
+//! (`net_open`, granted by `tcp=own`). The core hands it the frames for
+//! its ports and checks every frame it sends (verified:
+//! `netown::own_may_send`, the port table and the `out=` list), as it did
+//! for a Linux task's `apptcp`; the stack is the same, without the libc
+//! socket layer in between. It listens on one port (`Stack::start`), and
+//! connects out from a block of local ports the core gives it
+//! (`net_block`, on the first `connect`).
 
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -26,6 +29,8 @@ const TX_FLUSH: usize = 128 * 1024;
 const SOCK_BUF: usize = 32 * 1024;
 /// The most connections waiting to be taken (set up, or being set up).
 const BACKLOG: usize = 1024;
+/// The local ports in a block (`net_block`; the core's `policy::BLOCK_PORTS`).
+const BLOCK_PORTS: u16 = 1024;
 
 pub struct Dev {
     fd: u32,
@@ -107,7 +112,12 @@ pub struct Stack {
     iface: Interface,
     dev: Dev,
     sockets: SocketSet<'static>,
+    /// The port it listens on (0: none).
     port: u16,
+    /// Its block of local ports for outgoing connections, once it has one,
+    /// and the next to try in it.
+    block: Option<u16>,
+    next_local: u16,
     /// Sockets listening on `port`, or holding a connection not yet taken.
     pool: Vec<SocketHandle>,
     /// Connections whose task is done, kept until they are finished.
@@ -127,7 +137,7 @@ fn now() -> Instant {
 
 impl Stack {
     /// The stack on network descriptor `fd`, listening on `port` (claimed
-    /// in the core already).
+    /// in the core already; 0: it listens on none).
     pub fn start(fd: u32, port: u16) -> Result<(), u64> {
         let (ip, prefix, gw, mac) = capabi::net_info(fd)?;
         let mut dev = Dev { fd, rxbuf: vec![0; RXBUF], rxq: VecDeque::new(), tx: Vec::with_capacity(64 * 1024) };
@@ -141,7 +151,7 @@ impl Stack {
             let _ = a.push(IpCidr::new(IpAddress::Ipv4(our_ip), prefix));
         });
         let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(gw[0], gw[1], gw[2], gw[3]));
-        let st = Stack { iface, dev, sockets: SocketSet::new(vec![]), port, pool: Vec::new(), closing: Vec::new() };
+        let st = Stack { iface, dev, sockets: SocketSet::new(vec![]), port, block: None, next_local: 0, pool: Vec::new(), closing: Vec::new() };
         STACK.with(|s| *s = Some(st));
         Ok(())
     }
@@ -237,7 +247,7 @@ impl Stack {
     /// and make a second connection). True: dropped.
     fn syn_waits(&mut self, off: usize, len: usize, batch: &mut Vec<([u8; 4], u16, u16)>) -> bool {
         let Some((ip, sport, port)) = syn_of(&self.dev.rxbuf[off..off + len]) else { return false };
-        if port != self.port {
+        if port != self.port || port == 0 {
             return false;
         }
         if batch.contains(&(ip, sport, port)) {
@@ -284,6 +294,44 @@ impl Stack {
         false
     }
 
+    /// A connection to `ip:port` (which the task's `out=` list must name:
+    /// the core drops any other frame), from a local port of its block.
+    /// It is set up once `Tcp::connected` says so.
+    pub fn connect(&mut self, ip: [u8; 4], port: u16) -> Result<Tcp, u64> {
+        let base = match self.block {
+            Some(b) => b,
+            None => {
+                let b = capabi::net_block(self.dev.fd)?;
+                self.block = Some(b);
+                b
+            }
+        };
+        // The next local port of the block that no socket holds (a port
+        // just let go is used again only after the other 1023).
+        let mut local = None;
+        for _ in 0..BLOCK_PORTS {
+            let p = base.wrapping_add(self.next_local % BLOCK_PORTS);
+            self.next_local = (self.next_local + 1) % BLOCK_PORTS;
+            let held = self.sockets.iter().any(|(_, s)| match s {
+                smoltcp::socket::Socket::Tcp(t) => t.local_endpoint().is_some_and(|e| e.port == p),
+                #[allow(unreachable_patterns)]
+                _ => false,
+            });
+            if !held {
+                local = Some(p);
+                break;
+            }
+        }
+        let Some(local) = local else { return Err(capabi::nr::EADDRNOTAVAIL) };
+        let h = self.new_tcp();
+        let remote = (IpAddress::Ipv4(Ipv4Address::from(ip)), port);
+        if self.sockets.get_mut::<tcp::Socket>(h).connect(self.iface.context(), remote, local).is_err() {
+            self.sockets.remove(h);
+            return Err(capabi::nr::EINVAL);
+        }
+        Ok(Tcp(h))
+    }
+
     fn reap(&mut self) {
         if self.closing.is_empty() {
             return;
@@ -299,12 +347,14 @@ impl Stack {
     }
 }
 
-/// A balancer's connection, served by one task. Closed (a FIN once what
+/// A TCP connection, served (or made) by one task. Closed (a FIN once what
 /// was written has gone) when dropped.
 pub struct Tcp(SocketHandle);
 
 /// Why a connection failed.
 pub const RESET: &str = "the connection was reset";
+pub const REFUSED: &str = "the connection was refused";
+pub const SHORT: &str = "the other end stopped sending early";
 
 impl Tcp {
     pub fn new(h: SocketHandle) -> Tcp {
@@ -347,6 +397,40 @@ impl Tcp {
             s.register_send_waker(cx.waker());
             Poll::Pending
         })
+    }
+
+    /// Ready once a connection this task made (`Stack::connect`) is set
+    /// up; an error if the other end refused it or it was reset.
+    pub fn poll_connected(&self, cx: &mut Context<'_>) -> Poll<Result<(), &'static str>> {
+        with(|st| {
+            let s = st.tcp(self.0);
+            match s.state() {
+                State::SynSent | State::SynReceived => {
+                    s.register_send_waker(cx.waker());
+                    Poll::Pending
+                }
+                State::Closed | State::Closing | State::TimeWait | State::LastAck => Poll::Ready(Err(REFUSED)),
+                _ => Poll::Ready(Ok(())),
+            }
+        })
+    }
+
+    /// Read some bytes into `b`: how many (0: the other end is done
+    /// sending).
+    pub async fn read(&self, b: &mut [u8]) -> Result<usize, &'static str> {
+        core::future::poll_fn(|cx| self.poll_read(cx, b)).await
+    }
+
+    /// Fill `b` whole; an error if the other end stops sending first.
+    pub async fn read_exact(&self, b: &mut [u8]) -> Result<(), &'static str> {
+        let mut at = 0;
+        while at < b.len() {
+            match self.read(&mut b[at..]).await? {
+                0 => return Err(SHORT),
+                n => at += n,
+            }
+        }
+        Ok(())
     }
 
     /// Write all of `b`.

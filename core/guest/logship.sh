@@ -30,7 +30,7 @@ linux/wasilibc/build.sh >/dev/null
 (cd linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
 disp=linux/dispatch/target/aarch64-unknown-none/release/dispatch
 relay=linux/relay/target/aarch64-unknown-none/release/relay
-ship=linux/logship/target/aarch64-unknown-linux-musl/release/logship
+ship=linux/logship/target/aarch64-unknown-none/release/logship
 objstore=linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
 
 s3port="$(./port.sh)"
@@ -53,7 +53,7 @@ printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=32 tenants=/et
 printf '%s\0' "abi=cap tenant=6 image=0 builder=rt core=0" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=6 image=0 runner=rt core=0" > "$tmp/cmd3"
 printf '%s\0' "abi=cap tenant=6 image=0 runner=rt core=1" > "$tmp/cmd4"
-printf '%s\0' "logship s3://logs/m1?endpoint=10.0.2.2:$s3port piece_kib=1 flush_s=2 poll_ms=200 role=logship tenant=8 image=1 core=1 tcp=own out=10.0.2.2:$s3port env=/secrets/8/logship.env" > "$tmp/cmd5"
+printf '%s\0' "abi=cap logship s3://logs/m1?endpoint=10.0.2.2:$s3port piece_kib=1 flush_s=2 poll_ms=200 role=logship tenant=8 image=1 core=1 tcp=own out=10.0.2.2:$s3port env=/secrets/8/logship.env" > "$tmp/cmd5"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp 2 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \

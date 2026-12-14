@@ -4,15 +4,21 @@
 //! the 64 KiB the core keeps and the machine's power-off.
 //!
 //! ```text
-//! logship s3://BUCKET[/PREFIX]?endpoint=HOST:PORT [piece_kib=64] [flush_s=10] [poll_ms=500]
-//!         role=logship tcp=own out=HOST:PORT env=/secrets/T/logship.env
+//! logship s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [piece_kib=64] [flush_s=10] [poll_ms=500]
+//!         abi=cap role=logship tcp=own out=A.B.C.D:PORT env=/secrets/T/logship.env
 //! ```
+//!
+//! A capability task (`abi=cap`, `../caprt`): every system call it makes
+//! is one of the capability ABI's. The log comes from `core_tship`; the
+//! store is reached over the task's own TCP (`tcp=own`), to the one
+//! address its `out=` allows (the core drops any other frame), signed with
+//! the verified SHA-256.
 //!
 //! The keys come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (an
 //! `env=` file; under `/secrets/T/` only this process's tenant sees it).
 //!
 //! The core lets only a process it started with `role=logship` (or a
-//! tenant's own control task) read a tenant's log this way, and the
+//! tenant's own control task) read a tenant's log this way (`core_tship`), and the
 //! verified gate lets the shipper do nothing else: it reads no process's
 //! log and loads no program (`src/envelope.rs`,
 //! `lemma_shipper_only_tenant_logs`). It is the operator's, as the
@@ -35,49 +41,32 @@
 //! boot and goes on from the highest END, so nothing is stored twice.
 //! A piece the store refuses is tried again at the next poll.
 
-#[cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "aarch64", target_arch = "x86_64")))]
-use apptcp as _;
+#![no_std]
+#![no_main]
 
-#[path = "../../sqlrep/src/objstore.rs"]
-#[allow(dead_code)]
-mod objstore;
+extern crate alloc;
 
-/// What `objstore.rs` takes from sqlrep's `node.rs`.
-mod node {
-    pub fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    }
-}
+#[macro_use]
+extern crate caprt;
 
-use std::time::{Duration, Instant};
+caprt::entry!("logship", main);
 
-/// TSHIP(line, buf, len, cursor): the log of the registry tenant on line
-/// `line`, as an 8-byte start, its name in 64 bytes, then the bytes.
-const SYS_TSHIP: u64 = 0x1205;
+#[path = "../../../../src/sha256.rs"]
+#[allow(dead_code, unused_imports)]
+mod sha256;
+mod s3;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use capabi::nr;
+use caprt::exec;
+use caprt::rt::{self, errno_name, now_us, wall_us};
+
+/// What `core_tship` writes ahead of the bytes: an 8-byte start and the
+/// tenant's name in 64.
 const HEAD: usize = 8 + 64;
-const ENOENT: i64 = 2;
-const EPERM: i64 = 1;
-
-/// One system call in the Linux ABI (the core's own numbers are the same
-/// on both processors).
-#[inline(always)]
-unsafe fn sc(n: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-    let r: i64;
-    #[cfg(target_arch = "aarch64")]
-    {
-        core::arch::asm!("svc #0", in("x8") n, inlateout("x0") a0 as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a0, in("rsi") a1, in("rdx") a2, in("r10") a3,
-                         lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
-    r
-}
-
-fn tship(line: u64, buf: &mut [u8], cursor: u64) -> i64 {
-    unsafe { sc(SYS_TSHIP, line, buf.as_mut_ptr() as u64, buf.len() as u64, cursor) }
-}
 
 /// A tenant's log on its way to the store.
 struct Tenant {
@@ -88,14 +77,15 @@ struct Tenant {
     /// Read, not yet stored: from byte `start`.
     pending: Vec<u8>,
     start: u64,
-    since: Option<Instant>,
+    /// When the first pending byte was read (µs, monotonic).
+    since: Option<u64>,
 }
 
 struct Shipper {
-    store: objstore::Store,
+    store: s3::S3,
     boot: String,
     piece: usize,
-    flush: Duration,
+    flush_us: u64,
     tenants: Vec<Tenant>,
 }
 
@@ -106,53 +96,57 @@ impl Shipper {
 
     /// Where to go on from for `name`: the highest END stored for this
     /// boot (0: none).
-    fn resume(&self, name: &str) -> Result<u64, String> {
+    async fn resume(&self, name: &str) -> Result<u64, String> {
         let dir = self.dir(name);
-        let keys = self.store.list(&dir)?;
+        let keys = self.store.list(&dir).await?;
         Ok(keys
             .iter()
-            .filter_map(|k| k.strip_prefix(&dir)?.strip_suffix(".log")?.split_once('-')?.1.parse::<u64>().ok())
+            .filter_map(|k| k.strip_prefix(dir.as_str())?.strip_suffix(".log")?.split_once('-')?.1.parse::<u64>().ok())
             .max()
             .unwrap_or(0))
     }
 
     /// Store `bytes` of `name`'s log, from byte `start`.
-    fn put(&self, name: &str, start: u64, bytes: &[u8]) -> Result<(), String> {
+    async fn put(&self, name: &str, start: u64, bytes: &[u8]) -> Result<(), String> {
         let end = start + bytes.len() as u64;
         let key = format!("{}{start:016}-{end:016}.log", self.dir(name));
-        self.store.put_fenced(&key, bytes, None)?;
-        println!("logship: {name}: stored bytes {start}..{end} as {key}");
+        self.store.put(&key, bytes).await?;
+        say!("logship: {name}: stored bytes {start}..{end} as {key}");
         Ok(())
     }
 
     /// Read what is new for line `line`. False past the last line.
-    fn read(&mut self, line: usize, buf: &mut [u8]) -> bool {
+    async fn read(&mut self, line: usize, buf: &mut [u8]) -> bool {
         let cursor = self.tenants.get(line).and_then(|t| t.cursor).unwrap_or(0);
-        let r = tship(line as u64, buf, cursor);
-        if r == -ENOENT {
-            return false;
-        }
-        if r == -EPERM {
-            println!("logship: the core refused tenant line {line}'s log: this process needs role=logship");
-            std::process::exit(1);
-        }
-        if r < HEAD as i64 {
-            println!("logship: tenant line {line}: the core said errno {}", -r);
+        let r = match capabi::core_tship(line as u64, buf, cursor) {
+            Ok(n) => n,
+            Err(nr::ENOENT) => return false,
+            Err(nr::EPERM) => {
+                say!("logship: the core refused tenant line {line}'s log: this process needs role=logship");
+                capabi::proc_exit(1);
+            }
+            Err(e) => {
+                say!("logship: tenant line {line}: the core said {}", errno_name(e));
+                return true;
+            }
+        };
+        if r < HEAD || r > buf.len() {
+            say!("logship: tenant line {line}: the core gave {r} bytes");
             return true;
         }
         let at = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
         let name: String = buf[8..HEAD].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
-        let got = &buf[HEAD..r as usize];
+        let got = buf[HEAD..r].to_vec();
         if self.tenants.len() <= line {
-            println!("logship: shipping registry tenant {name}'s log to {}", self.dir(&name));
+            say!("logship: shipping registry tenant {name}'s log to {}", self.dir(&name));
             self.tenants.push(Tenant { name: name.clone(), cursor: None, pending: Vec::new(), start: 0, since: None });
         }
         let resumed = match self.tenants[line].cursor {
             Some(_) => None,
-            None => match self.resume(&name) {
+            None => match self.resume(&name).await {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    println!("logship: {name}: cannot list what the store holds ({e}); trying again");
+                    say!("logship: {name}: cannot list what the store holds ({e}); trying again");
                     return true;
                 }
             },
@@ -160,7 +154,7 @@ impl Shipper {
         let t = &mut self.tenants[line];
         if let Some(c) = resumed {
             if c > 0 {
-                println!("logship: {name}: the store holds bytes up to {c} of this boot; going on from there");
+                say!("logship: {name}: the store holds bytes up to {c} of this boot; going on from there");
             }
             t.cursor = Some(c);
             t.start = c;
@@ -170,16 +164,16 @@ impl Shipper {
         }
         let expect = t.start + t.pending.len() as u64;
         if at > expect {
-            println!("logship: {name}: bytes {expect}..{at} scrolled out of the core's log before they were shipped");
+            say!("logship: {name}: bytes {expect}..{at} scrolled out of the core's log before they were shipped");
             if t.pending.is_empty() {
                 t.start = at;
             } else {
                 // A piece holds bytes in a row only: what came before the
                 // gap goes on its own.
-                let (start, body) = (t.start, std::mem::take(&mut t.pending));
+                let (start, body) = (t.start, core::mem::take(&mut t.pending));
                 let name = t.name.clone();
-                if self.put(&name, start, &body).is_err() {
-                    println!("logship: {name}: bytes {start}..{expect} not stored (the store refused) and dropped");
+                if self.put(&name, start, &body).await.is_err() {
+                    say!("logship: {name}: bytes {start}..{expect} not stored (the store refused) and dropped");
                 }
                 let t = &mut self.tenants[line];
                 t.start = at;
@@ -188,19 +182,20 @@ impl Shipper {
         }
         let t = &mut self.tenants[line];
         if !got.is_empty() {
-            t.since.get_or_insert_with(Instant::now);
-            t.pending.extend_from_slice(got);
+            t.since.get_or_insert_with(now_us);
+            t.pending.extend_from_slice(&got);
         }
         t.cursor = Some(at + got.len() as u64);
         true
     }
 
     /// Store what is due: whole pieces, then what has waited `flush`.
-    fn flush(&mut self) {
+    async fn flush(&mut self) {
         for i in 0..self.tenants.len() {
             loop {
                 let t = &self.tenants[i];
-                let due = t.pending.len() >= self.piece || (!t.pending.is_empty() && t.since.is_some_and(|s| s.elapsed() >= self.flush));
+                let waited = t.since.is_some_and(|s| now_us().saturating_sub(s) >= self.flush_us);
+                let due = t.pending.len() >= self.piece || (!t.pending.is_empty() && waited);
                 if !due {
                     break;
                 }
@@ -211,14 +206,14 @@ impl Shipper {
                 };
                 let (name, start) = (t.name.clone(), t.start);
                 let body = t.pending[..cut].to_vec();
-                if let Err(e) = self.put(&name, start, &body) {
-                    println!("logship: {name}: bytes {start}..{} not stored yet: {e}", start + cut as u64);
+                if let Err(e) = self.put(&name, start, &body).await {
+                    say!("logship: {name}: bytes {start}..{} not stored yet: {e}", start + cut as u64);
                     break;
                 }
                 let t = &mut self.tenants[i];
                 t.pending.drain(..cut);
                 t.start += cut as u64;
-                t.since = if t.pending.is_empty() { None } else { Some(Instant::now()) };
+                t.since = if t.pending.is_empty() { None } else { Some(now_us()) };
             }
         }
     }
@@ -226,22 +221,15 @@ impl Shipper {
 
 /// When the machine started: wall-clock time less the time since boot.
 fn boot_stamp() -> String {
-    let mut rt = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    let mut mono = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_REALTIME, &mut rt);
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono);
-    }
-    let us = |t: &libc::timespec| t.tv_sec as i64 * 1_000_000 + t.tv_nsec as i64 / 1000;
-    let boot = (us(&rt) - us(&mono) + 500_000).max(0) / 1_000_000;
-    objstore::amz_date(boot as u64)
+    let boot = (wall_us() as i64 - now_us() as i64 + 500_000).max(0) / 1_000_000;
+    s3::amz_date(boot as u64)
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = rt::args();
     let mut store = None;
     let (mut piece_kib, mut flush_s, mut poll_ms) = (64usize, 10u64, 500u64);
-    for a in &args {
+    for a in args.iter().skip(1) {
         let num = |v: &str| v.parse::<u64>().ok().filter(|&n| n > 0);
         if let Some(v) = a.strip_prefix("piece_kib=") {
             piece_kib = num(v).map_or(piece_kib, |n| n.min(1 << 20) as usize);
@@ -249,31 +237,43 @@ fn main() {
             flush_s = num(v).unwrap_or(flush_s);
         } else if let Some(v) = a.strip_prefix("poll_ms=") {
             poll_ms = num(v).unwrap_or(poll_ms);
-        } else if a.starts_with("s3://") || a.starts_with("dir:") {
+        } else if a.starts_with("s3://") {
             store = Some(a.clone());
         }
     }
     let Some(store) = store else {
-        println!("logship: usage: logship s3://BUCKET[/PREFIX]?endpoint=HOST:PORT [piece_kib=64] [flush_s=10] [poll_ms=500]");
-        std::process::exit(2);
+        say!("logship: usage: logship s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [piece_kib=64] [flush_s=10] [poll_ms=500]");
+        capabi::proc_exit(2);
     };
-    let store = match objstore::Store::parse(&store) {
+    let store = match s3::S3::parse(&store, rt::env) {
         Ok(s) => s,
         Err(e) => {
-            println!("logship: {e}");
-            std::process::exit(2);
+            say!("logship: {e}");
+            capabi::proc_exit(2);
         }
     };
-    let mut s = Shipper { store, boot: boot_stamp(), piece: piece_kib << 10, flush: Duration::from_secs(flush_s), tenants: Vec::new() };
-    println!("logship: shipping the registry tenants' logs in pieces of {piece_kib} KiB (or after {flush_s} s), this boot as {}", s.boot);
-    // Room for the whole of a tenant's log in one read.
-    let mut buf = vec![0u8; HEAD + (64 << 10)];
-    loop {
-        let mut line = 0;
-        while s.read(line, &mut buf) {
-            line += 1;
+    // Its own TCP, listening on nothing: connections out only.
+    let fd = match capabi::net_open().and_then(|fd| caprt::net::Stack::start(fd, 0).map(|()| fd)) {
+        Ok(fd) => fd,
+        Err(e) => {
+            say!("logship: no network of its own (tcp=own): {}", errno_name(e));
+            capabi::proc_exit(1);
         }
-        s.flush();
-        std::thread::sleep(Duration::from_millis(poll_ms));
-    }
+    };
+    let mut s = Shipper { store, boot: boot_stamp(), piece: piece_kib << 10, flush_us: flush_s * 1_000_000, tenants: Vec::new() };
+    say!("logship: shipping the registry tenants' logs in pieces of {piece_kib} KiB (or after {flush_s} s), this boot as {}", s.boot);
+    let mut ex = exec::Exec::new();
+    ex.spawn(async move {
+        // Room for the whole of a tenant's log in one read.
+        let mut buf = alloc::vec![0u8; HEAD + (64 << 10)];
+        loop {
+            let mut line = 0;
+            while s.read(line, &mut buf).await {
+                line += 1;
+            }
+            s.flush().await;
+            exec::sleep_until(now_us().saturating_add(poll_ms * 1000)).await;
+        }
+    });
+    exec::run_net(&mut ex, fd, |_, _| {})
 }
