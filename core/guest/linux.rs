@@ -200,6 +200,12 @@ impl Proc {
     /// arguments in place of its template's, and its own listeners, as the
     /// lowest free descriptors in order (its template, a shared runtime,
     /// has none).
+    /// Show a registry tenant's code at `vfs::CODE_ROOT`, read-only (its
+    /// layer, and that layer's runs).
+    pub fn mount_code(&mut self, tree: alloc::sync::Arc<crate::vfs::Tree>) {
+        self.fds.vfs.mount_code(tree);
+    }
+
     pub fn become_layer(&mut self, args: Vec<String>, listeners: Vec<usize>) {
         self.args = args;
         self.grant_listeners(listeners);

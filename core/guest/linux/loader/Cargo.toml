@@ -1,0 +1,29 @@
+[package]
+name = "loader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The machine's code loader: registry tenants' code from S3-compatible object storage (their manifest and zip), checked and unpacked, handed to the core on a tenant's first request (core_code); a capability task"
+
+[workspace]
+
+[[bin]]
+name = "loader"
+path = "src/main.rs"
+test = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }
+codezip = { path = "../codezip" }
+s3cap = { path = "../s3cap" }
+# Inflate (deflate decoding) for the zips' entries: no std, alloc only.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

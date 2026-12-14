@@ -1954,6 +1954,12 @@ mod nr {
     /// tenant's own control task) reads registry tenant `line`'s log
     /// (`Core::tship`).
     pub const TSHIP: u64 = 0x1205;
+    /// CODEWANT(buf, len): the code loader learns which registry tenants'
+    /// code is wanted or held (`Core::codewant`). Capability ABI only.
+    pub const CODEWANT: u64 = 0x1206;
+    /// CODE(line, head, files, len): the code loader hands registry tenant
+    /// `line` its code (`Core::code`). Capability ABI only.
+    pub const CODE: u64 = 0x1207;
 }
 
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
@@ -4177,8 +4183,25 @@ fn registry_setup(nproc: usize) {
     // A log per tenant, kept while the machine runs (`tlog.rs`).
     tlog::setup(entries.len());
     println!("ok    registry: a {} KiB log for each tenant, its runs' output alone (not the runners' logs)", tlog::TENANT_LOG / 1024);
+    // Tenants whose code comes from object storage (`code=`): the machine's
+    // code loader fetches it, and the core holds it in the loader's share of
+    // the heap, so that share is the budget for all of them.
+    if entries.iter().any(|e| e.code.is_some()) {
+        let loaders: Vec<usize> = (0..nproc).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "loader")).collect();
+        let Some(&l) = loaders.first() else { fatal(&format!("process {base}: tenants={path}: code= needs the machine's code loader (a process with role=loader)")) };
+        let kib = heap_kib(l).unwrap_or(0) as u64;
+        let budget = kib.saturating_mul(1024).saturating_mul(3) / 4;
+        if budget < 1 << 20 {
+            fatal(&format!("process {l}: the code loader needs heap= of at least 1366 KiB: the code it hands over is held in its share"));
+        }
+        registry::CODE_BUDGET.store(budget, Ordering::Relaxed);
+        let n = entries.iter().filter(|e| e.code.is_some()).fold(0usize, |n, _| n.saturating_add(1));
+        println!("ok    registry: {n} tenants' code from object storage, fetched by process {l} (the code loader) on a tenant's first request; up to {} KiB held for all of them", budget / 1024);
+    }
     let failed_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
-    registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at });
+    let want_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
+    let has_code = entries.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
+    registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at, want_at, has_code });
 }
 
 /// `b` in 4 KiB pieces (the last one shorter, if it is): as
@@ -4568,7 +4591,10 @@ impl Core {
     fn layer_save(&mut self, k: usize, s: usize, rec: Option<&linux::Proc>) {
         let Some(e) = registry::index_of(s) else { return };
         let Some(st) = self.store.as_ref() else { return };
-        if user::SAVED_LEN == 0 || st.saved.get(e).is_none_or(|x| x.is_some()) {
+        // Saved already, unless from other code (a tenant's new code from
+        // object storage replaces its layer, and the saved one with it).
+        let code = registry::layer_code(s).map_or([0u8; 32], |c| c.sha256);
+        if user::SAVED_LEN == 0 || st.saved.get(e).is_none_or(|x| x.as_ref().is_some_and(|x| x.code == code)) {
             return;
         }
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
@@ -4632,7 +4658,7 @@ impl Core {
             }
         }
         if let Some(x) = self.store.as_mut().and_then(|st| st.saved.get_mut(e)) {
-            *x = Some(store::Saved { hdr_len, len, sums, pages });
+            *x = Some(store::Saved { hdr_len, len, sums, pages, code });
         }
         println!("ok    registry: {name}'s layer saved to the store: {pages} pages of its own and a {} KiB header in {} us ({hash_us} us of it hashing)", hdr_len / 1024, arch::now_us().saturating_sub(t0));
     }
@@ -4661,8 +4687,15 @@ impl Core {
         let listeners = links::listeners_of(s as u8);
         // The directories a builder grants the layer before its table is
         // restored (`grant_dirs`): what its paths are checked against.
-        let dirs: &[(String, String)] = registry::entry_of(s).map_or(&[], |e| e.dirs.as_slice());
+        let dirs: Vec<(String, String)> = registry::entry_of(s).map_or(Vec::new(), layer_dirs);
+        let dirs = dirs.as_slice();
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+        // A layer saved from other code than this id was claimed with is
+        // not loaded back: it is built again from the new.
+        let code = registry::layer_code(s).map_or([0u8; 32], |c| c.sha256);
+        if saved.code != code {
+            return None;
+        }
         let t0 = arch::now_us();
         let mut head: Vec<u8> = Vec::new();
         let mut loaded: Option<(store::Header, Ctx)> = None;
@@ -4806,6 +4839,7 @@ impl Core {
         if let Some(a) = CLONE_OF.get(s) {
             a.store(NO_TEMPLATE, Ordering::Release);
         }
+        registry::layer_code_release(s);
         registry::release(s);
         freed
     }
@@ -4835,7 +4869,9 @@ impl Core {
                 continue;
             }
             let last = last_of(s);
-            if now.saturating_sub(last) < r.idle_us && lru != Some(s) {
+            // Newer code came for its tenant: it goes as soon as it is unused.
+            let stale = registry::STALE.get(s).is_some_and(|a| a.load(Ordering::Relaxed));
+            if now.saturating_sub(last) < r.idle_us && lru != Some(s) && !stale {
                 continue;
             }
             // No run starts once its listener is gone (`retire` checks under
@@ -4853,7 +4889,13 @@ impl Core {
             if lru == Some(s) {
                 registry::EVICTED_US.store(arch::now_us(), Ordering::Relaxed);
             }
-            let why = if now.saturating_sub(last) < r.idle_us { String::from("dropped to make room for another (every id taken)") } else { format!("idle for {} ms", now.saturating_sub(last) / 1000) };
+            let why = if stale {
+                String::from("replaced: new code came for it, and no run uses the old layer")
+            } else if now.saturating_sub(last) < r.idle_us {
+                String::from("dropped to make room for another (every id taken)")
+            } else {
+                format!("idle for {} ms", now.saturating_sub(last) / 1000)
+            };
             println!("ok    registry: {name} {why}: its layer dropped, {pages} pages back to the runtime's pool; its next request loads it again");
         }
     }
@@ -5037,6 +5079,12 @@ impl Core {
         let proc = if why.is_empty() {
             self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| {
                 let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8));
+                // A registry tenant's code from object storage (`code=`):
+                // the code its layer id was claimed with, for the builder
+                // and for every run of the layer.
+                if let Some(code) = registry::layer_code(building(k).unwrap_or(t)) {
+                    p.mount_code(code.tree.clone());
+                }
                 // A layer sets itself up for its tenant: from its own
                 // command line (`args_get` again after its template's
                 // freeze returns), taking its own listeners.
@@ -5045,7 +5093,7 @@ impl Core {
                     // listener its connections made for it.
                     let (s, e) = e;
                     p.become_layer(e.args.clone(), links::listeners_of(s as u8));
-                    p.grant_dirs(e.dirs.clone());
+                    p.grant_dirs(layer_dirs(e));
                     for path in &e.env {
                         if let Err(why) = p.load_env(path) {
                             println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
@@ -5209,6 +5257,8 @@ impl Core {
             nr::TNONCE => self.tnonce(k, a),
             nr::TLOGS => self.tlogs(k, a),
             nr::TSHIP => self.tship(k, a),
+            nr::CODEWANT => self.codewant(k, a),
+            nr::CODE => self.code(k, a),
             _ => return None,
         })
     }
@@ -5378,6 +5428,98 @@ impl Core {
             return err(linux::EFAULT);
         }
         TNext::Ret(out.len() as u64)
+    }
+
+    /// CODEWANT(buf, len) from process `k`: a record for each registry
+    /// tenant whose code comes from object storage (`code=`), as many whole
+    /// ones as fit in `len` (`capabi::nr::CODE_REC` bytes each: its line,
+    /// flags, the version and SHA-256 of the code held, its name). Returns
+    /// the bytes written. Only the code loader (verified gate,
+    /// `envelope::may_install_code_exec`); `-EPERM` otherwise.
+    #[inline(never)]
+    fn codewant(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const REC: usize = 4 + 4 + 8 + 32 + 64;
+        if !self.env.may_install_code_exec(k) {
+            println!("core: process {k} asked which tenants' code is wanted: refused (verified gate: only the code loader)");
+            return err(EPERM);
+        }
+        let (buf, len) = (a[0], a[1]);
+        if !user_can(buf, len, true) {
+            return err(linux::EFAULT);
+        }
+        let Some(r) = registry::get() else { return TNext::Ret(0) };
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..r.entries.len() {
+            let Some(e) = r.entries.get(i).filter(|e| e.code.is_some()) else { continue };
+            if out.len().saturating_add(REC) as u64 > len {
+                break;
+            }
+            let held = registry::code_of(i);
+            let wanted = held.is_none() && r.want_at.get(i).is_some_and(|w| w.load(Ordering::Relaxed) != 0);
+            let flags: u32 = u32::from(wanted) | if held.is_some() { 2 } else { 0 };
+            out.extend_from_slice(&u32::try_from(i).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&held.as_ref().map_or(0, |c| c.version).to_le_bytes());
+            out.extend_from_slice(&held.as_ref().map_or([0u8; 32], |c| c.sha256));
+            let mut name = [0u8; 64];
+            for (d, &c) in name.iter_mut().zip(e.name.as_bytes()) {
+                *d = c;
+            }
+            out.extend_from_slice(&name);
+        }
+        if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(out.len() as u64)
+    }
+
+    /// CODE(line, head, files, len) from process `k`: registry tenant
+    /// `line`'s code, from object storage: `head` its version and SHA-256
+    /// (40 bytes), `files` the records `vfs::Tree::parse` takes. The
+    /// tenant's next layer is built from it, and one built from other code
+    /// is dropped once no run uses it (`registry::install`, `STALE`).
+    /// Only the code loader (verified gate, `may_install_code_exec`):
+    /// `-EPERM`; `-ENOENT` for a line without `code=`; `-EINVAL` for
+    /// malformed files; `-ENOMEM` over the code budget.
+    #[inline(never)]
+    fn code(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const ENOENT: i64 = 2;
+        const ENOMEM: i64 = 12;
+        if !self.env.may_install_code_exec(k) {
+            println!("core: process {k} tried to hand over a tenant's code: refused (verified gate: only the code loader)");
+            return err(EPERM);
+        }
+        let (line, head, files, len) = (a[0], a[1], a[2], a[3]);
+        let Some(i) = usize::try_from(line).ok() else { return err(ENOENT) };
+        let Some(e) = registry::get().and_then(|r| r.entries.get(i)) else { return err(ENOENT) };
+        if e.code.is_none() {
+            return err(ENOENT);
+        }
+        if len > registry::CODE_BUDGET.load(Ordering::Relaxed) {
+            return err(ENOMEM);
+        }
+        if !user_can(head, 40, false) || !user_can(files, len, false) {
+            return err(linux::EFAULT);
+        }
+        let Some(h) = sys::read_user(cur_pm(), head, 40) else { return err(linux::EFAULT) };
+        let version = h.get(..8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
+        let Some(sha256) = h.get(8..40).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return err(linux::EINVAL) };
+        let Some(b) = sys::read_user(cur_pm(), files, len) else { return err(linux::EFAULT) };
+        let Some(tree) = vfs::Tree::parse(&b) else {
+            println!("core: registry tenant {}: the code loader handed over malformed files: refused", e.name);
+            return err(linux::EINVAL);
+        };
+        drop(b);
+        let size = tree.size();
+        if !registry::install(i, registry::Code { version, sha256, tree: alloc::sync::Arc::new(tree) }) {
+            println!("core: registry tenant {}: its code ({} KiB) does not fit the code budget: refused", e.name, size / 1024);
+            return err(ENOMEM);
+        }
+        let hx: String = sha256.iter().take(6).map(|x| format!("{x:02x}")).collect();
+        println!("ok    registry: {}'s code version {version} ({} KiB, sha256 {hx}...) from object storage; its next layer is built from it", e.name, size / 1024);
+        TNext::Ret(0)
     }
 
     /// STATS(target, buf, len) from process `k`: write process `target`'s
@@ -5940,6 +6082,16 @@ pub fn parse_dir(w: &str) -> Option<(String, String)> {
     (ok(host) && ok(guest)).then(|| (vfs::normalize(host), String::from(guest)))
 }
 
+/// The directories a registry tenant's layer is granted: its `dir=` words,
+/// and its code from object storage (`code=GUEST`) at `vfs::CODE_ROOT`.
+fn layer_dirs(e: &registry::Entry) -> Vec<(String, String)> {
+    let mut d = e.dirs.clone();
+    if let Some(g) = &e.code {
+        d.push((String::from(vfs::CODE_ROOT), g.clone()));
+    }
+    d
+}
+
 /// Task `k`'s directories (`dir=`, checked at boot by `dirs_setup`).
 fn dirs_of(k: usize) -> Vec<(String, String)> {
     if !cap_only(k) {
@@ -6461,6 +6613,7 @@ extern "C" fn guest_main() -> ! {
         roles.push(match proc.arg("role") {
             Some("control") => envelope::Role::Control,
             Some("logship") => envelope::Role::Shipper,
+            Some("loader") => envelope::Role::Loader,
             _ => envelope::Role::Workload,
         });
         // Its record is its core's from here on (`PROCS`); core 0 sets it
@@ -6509,6 +6662,9 @@ extern "C" fn guest_main() -> ! {
     // process runs from. Fixed from here on.
     let slots: Vec<Option<u8>> = (0..core.procs.len()).map(|k| image_slot(k).map(|s| s as u8)).collect();
     for (k, r) in roles.iter().enumerate() {
+        if matches!(r, envelope::Role::Loader) {
+            println!("ok    loader: process {k} hands registry tenants' code from object storage to the core; it may read no log and load nothing (verified gate)");
+        }
         if matches!(r, envelope::Role::Shipper) {
             println!("ok    logship: process {k} ships the registry tenants' logs; it may read no process's log and load nothing (verified gate)");
         }

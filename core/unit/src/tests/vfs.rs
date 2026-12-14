@@ -867,3 +867,43 @@ fn a_snapshot_outside_the_rules_is_refused_and_makes_nothing_outside_data() {
         }
     }
 }
+
+/// A registry tenant's code (`vfs::Tree`, from the code loader): records of
+/// a name and its bytes, every name its own normal form, shown read-only at
+/// `CODE_ROOT` in the view it is mounted in, and nowhere else.
+#[test]
+fn a_tenants_code_tree_is_read_only_and_only_where_mounted() {
+    use crate::vfs::{Tree, CODE_ROOT};
+    fn rec(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (n, d) in files {
+            b.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            b.extend_from_slice(n.as_bytes());
+            b.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            b.extend_from_slice(d);
+        }
+        b
+    }
+    let t = Tree::parse(&rec(&[("app.js", b"export default 1"), ("lib/greet.js", b"x")])).expect("a good tree");
+    assert_eq!(t.size(), 17);
+    for bad in [&[("../x", &b"x"[..])][..], &[("/x", b"x")], &[("a//b", b"x")], &[("a/./b", b"x")], &[("a", b"x"), ("a", b"y")], &[("a", b"x"), ("a/b", b"y")], &[("a b", b"x")], &[("", b"x")]] {
+        assert!(Tree::parse(&rec(bad)).is_none(), "{bad:?}");
+    }
+    let good = rec(&[("app.js", b"abc")]);
+    for n in 1..good.len() {
+        assert!(Tree::parse(&good[..n]).is_none(), "truncated at {n}");
+    }
+    let mut v = Vfs::empty();
+    assert!(v.stat(&format!("{CODE_ROOT}/app.js")).is_none(), "nothing before it is mounted");
+    v.mount_code(std::sync::Arc::new(t));
+    let app = format!("{CODE_ROOT}/app.js");
+    assert_eq!(v.read(&app, 0, 100).as_deref(), Some(&b"export default 1"[..]));
+    assert_eq!(v.read(&app, 7, 3).as_deref(), Some(&b"def"[..]));
+    assert!(v.stat(&format!("{CODE_ROOT}/lib")).is_some_and(|s| s.dir));
+    let names: Vec<String> = v.list(CODE_ROOT).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["app.js", "lib"]);
+    assert!(v.open(&app, O_RDWR).is_err() && v.open(&format!("{CODE_ROOT}/new"), O_CREAT | O_WRONLY).is_err());
+    assert!(v.write(&app, 0, b"x").is_err() && v.truncate(&app, 0).is_err() && v.remove(&app, false).is_err());
+    assert!(v.mkdir(&format!("{CODE_ROOT}/d")).is_err() && v.rename(&app, "/elsewhere").is_err() && v.rename("/x", &app).is_err());
+    assert_eq!(v.read(&app, 0, 100).as_deref(), Some(&b"export default 1"[..]), "unchanged");
+}

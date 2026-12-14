@@ -5,8 +5,18 @@
 //! tenants, one a line:
 //!
 //! ```text
-//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [key=HEX] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [key=HEX] [code=GUEST] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
 //! ```
+//!
+//! `code=GUEST` (an absolute path, `/app` say): the tenant's code comes from
+//! object storage, not from the machine's image. The machine's code loader
+//! (`role=loader`, `guest/linux/loader`) fetches it on the tenant's first
+//! request and hands it to the core (`core_code`); its layer sees it,
+//! read-only, as directory GUEST. Until the core holds it, a connection for
+//! the tenant is asked to wait (`claim`, the gateway's retry), and the
+//! loader is told it is wanted (`core_codewant`). New code replaces the
+//! old for the next layer; the layer built from the old is dropped once no
+//! run uses it (`Core::registry_sweep`).
 //!
 //! `key=` is the tenant's HSS/LMS public key (60 bytes, 120 hex digits,
 //! `bundle keygen` writes one): a request for its log signed by that key may
@@ -38,6 +48,7 @@
 //! once.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,6 +93,8 @@ pub struct Entry {
     pub run_cpu_ms: Option<u64>,
     /// `key=`: its public key, for signed requests for its log.
     pub key: Option<[u8; KEY]>,
+    /// `code=GUEST`: its code comes from the code loader, shown as GUEST.
+    pub code: Option<String>,
     /// Its layer's arguments.
     pub args: Vec<String>,
 }
@@ -111,6 +124,11 @@ pub struct Registry {
     /// Per entry: when its last build failed (0: never). Its requests are
     /// refused for `RETRY_US` after, not built again each time.
     pub failed_at: Vec<AtomicU64>,
+    /// Per entry: when a connection first found no code held for it
+    /// (`code=`; 0: none waits).
+    pub want_at: Vec<AtomicU64>,
+    /// Per entry: the core holds its code (`CODE`).
+    pub has_code: Vec<core::sync::atomic::AtomicBool>,
 }
 
 /// How long a tenant whose layer failed to build is refused.
@@ -125,8 +143,124 @@ pub fn get() -> Option<&'static Registry> {
 pub fn set(r: Registry) {
     let n = u32::try_from(r.entries.len()).unwrap_or(0).min(regids::NONE - 1);
     IDS.set(Ids::new(MAX_IDS, crate::MAX_PROCS.min(MAX_IDS), n));
+    CODE.set(r.entries.iter().map(|_| None).collect());
+    LAYER_CODE.set((0..MAX_IDS).map(|_| None).collect());
     REG.set(r);
 }
+
+/// A registry tenant's code, as the code loader handed it over.
+pub struct Code {
+    pub version: u64,
+    pub sha256: [u8; 32],
+    pub tree: Arc<crate::vfs::Tree>,
+}
+
+/// Per entry: the code the core holds for it (`code=`), the next layer's.
+static CODE: Locked<Vec<Option<Arc<Code>>>> = Locked::new();
+/// Per layer id: the code its layer was built from (taken when the id was
+/// claimed), shown to the layer and its runs.
+static LAYER_CODE: Locked<Vec<Option<Arc<Code>>>> = Locked::new();
+/// Per layer id: newer code came for its tenant after it was claimed; it is
+/// dropped once no run uses it (`Core::registry_sweep`).
+pub static STALE: [core::sync::atomic::AtomicBool; MAX_IDS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_IDS];
+/// The most bytes of code the core holds for all tenants together (the
+/// code loader's heap share, less a margin: the code is allocated there).
+pub static CODE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// The code entry `i` holds now.
+pub fn code_of(i: usize) -> Option<Arc<Code>> {
+    CODE.lock()?.get(i)?.clone()
+}
+
+/// The code layer id `s` was claimed with.
+pub fn layer_code(s: usize) -> Option<Arc<Code>> {
+    LAYER_CODE.lock()?.get(s)?.clone()
+}
+
+fn set_layer_code(s: usize, c: Option<Arc<Code>>) {
+    // Dropped outside the lock: the last reference frees the tree.
+    let old = LAYER_CODE.lock().and_then(|mut v| v.get_mut(s).map(|x| core::mem::replace(x, c)));
+    drop(old);
+}
+
+/// Id `s`'s layer is gone: its code with it (if no other holds it).
+pub fn layer_code_release(s: usize) {
+    set_layer_code(s, None);
+    if let Some(a) = STALE.get(s) {
+        a.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Install `code` for entry `i`, within `CODE_BUDGET`: code held for
+/// tenants with no layer is let go first, as needed. The layer ids of `i`
+/// whose layer was claimed with other code are marked `STALE`. False (and
+/// nothing changed) if it does not fit.
+pub fn install(i: usize, code: Code) -> bool {
+    let Some(r) = get() else { return false };
+    let budget = CODE_BUDGET.load(Ordering::Relaxed);
+    // Which entries have a layer id (claimed, building, ready, dropping).
+    let mut with_layer: Vec<bool> = r.entries.iter().map(|_| false).collect();
+    if let Some(ids) = IDS.lock() {
+        for s in crate::MAX_PROCS.min(MAX_IDS)..MAX_IDS {
+            if let Some(x) = ids.entry(s).and_then(|e| with_layer.get_mut(e as usize)) {
+                *x = true;
+            }
+        }
+    }
+    let sha = code.sha256;
+    let mut gone: Vec<Arc<Code>> = Vec::new();
+    {
+        let Some(mut held) = CODE.lock() else { return false };
+        let size_of = |c: &Option<Arc<Code>>| c.as_ref().map_or(0u64, |c| c.tree.size());
+        let mut total: u64 = held.iter().fold(0u64, |a, c| a.saturating_add(size_of(c))).saturating_sub(held.get(i).map_or(0, size_of));
+        let need = code.tree.size();
+        // Choose what to let go first; change nothing unless it all fits.
+        let mut evict: Vec<usize> = Vec::new();
+        for j in 0..held.len() {
+            if total.saturating_add(need) <= budget {
+                break;
+            }
+            let idle = j != i && !with_layer.get(j).copied().unwrap_or(true) && r.want_at.get(j).is_none_or(|a| a.load(Ordering::Relaxed) == 0);
+            let sz = held.get(j).map_or(0, size_of);
+            if idle && sz > 0 {
+                total = total.saturating_sub(sz);
+                evict.push(j);
+            }
+        }
+        if total.saturating_add(need) > budget {
+            return false;
+        }
+        for j in evict {
+            if let Some(c) = held.get_mut(j).and_then(Option::take) {
+                if let Some(h) = r.has_code.get(j) {
+                    h.store(false, Ordering::Relaxed);
+                }
+                gone.push(c);
+            }
+        }
+        match held.get_mut(i) {
+            Some(x) => *x = Some(Arc::new(code)),
+            None => return false,
+        }
+    }
+    drop(gone);
+    if let Some(h) = r.has_code.get(i) {
+        h.store(true, Ordering::Relaxed);
+    }
+    if let Some(w) = r.want_at.get(i) {
+        w.store(0, Ordering::Relaxed);
+    }
+    // Layers of `i` from other code: dropped once unused.
+    for s in crate::MAX_PROCS.min(MAX_IDS)..MAX_IDS {
+        if index_of(s) == Some(i) && layer_code(s).is_none_or(|c| c.sha256 != sha) {
+            if let Some(a) = STALE.get(s) {
+                a.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    true
+}
+
 
 /// Parse a registry file. Names are 1 to 64 bytes of `a-z`, `0-9` and `-`
 /// (a Host's first label), each once.
@@ -148,7 +282,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, code: None, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
@@ -168,12 +302,18 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 e.run_cpu_ms = Some(num(v)?.min(1 << 32));
             } else if let Some(v) = w.strip_prefix("key=") {
                 e.key = Some(key_of(v).ok_or_else(|| alloc::format!("line {at}: key= is not a public key (120 hex digits)"))?);
+            } else if let Some(v) = w.strip_prefix("code=") {
+                let ok = v.starts_with('/') && v.len() > 1 && crate::vfs::normalize(v) == v;
+                if !ok || e.code.is_some() {
+                    return Err(alloc::format!("line {at}: code={v}: give one absolute path, where its layer sees its code"));
+                }
+                e.code = Some(String::from(v));
             } else if let Some(v) = w.strip_prefix("env=") {
                 e.env.push(String::from(v));
             } else if let Some(v) = w.strip_prefix("dir=") {
                 e.dirs.push(crate::parse_dir(v).ok_or_else(|| alloc::format!("line {at}: dir={v}: give HOST::GUEST:ro, both absolute"))?);
             } else if w.contains('=') && e.args.is_empty() {
-                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, key=, env= and dir=, then its arguments"));
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, key=, code=, env= and dir=, then its arguments"));
             } else {
                 e.args.push(String::from(w));
             }
@@ -210,7 +350,9 @@ pub fn index_of(s: usize) -> Option<usize> {
 
 /// The line of the file of tenant `name`, and its entry.
 pub fn find(name: &[u8]) -> Option<(usize, &'static Entry)> {
-    get()?.entries.iter().enumerate().find(|(_, e)| e.name.as_bytes() == name)
+    let entries = &get()?.entries;
+    let i = entries.iter().position(|e| e.name.as_bytes() == name)?;
+    Some((i, entries.get(i)?))
 }
 
 /// Is `name` a tenant of the registry?
@@ -231,6 +373,14 @@ pub fn claim(name: &str) -> Option<usize> {
     if failed != 0 && crate::arch::now_us().saturating_sub(failed) < RETRY_US {
         return None;
     }
+    // Its code from object storage, not here yet: the loader is told it is
+    // wanted (`core_codewant`), and the connection comes back.
+    if r.entries.get(i).is_some_and(|e| e.code.is_some()) && !r.has_code.get(i).is_some_and(|h| h.load(Ordering::Relaxed)) {
+        if let Some(w) = r.want_at.get(i) {
+            let _ = w.compare_exchange(0, crate::arch::now_us().max(1), Ordering::Relaxed, Ordering::Relaxed);
+        }
+        return None;
+    }
     let mut ids = IDS.lock()?;
     let Some(s) = ids.claim(u32::try_from(i).ok()?) else {
         if !ids.any_free() {
@@ -240,6 +390,11 @@ pub fn claim(name: &str) -> Option<usize> {
     };
     drop(ids);
     LAST_US.get(s)?.store(crate::arch::now_us(), Ordering::Relaxed);
+    // The code its layer is built from, whatever comes after.
+    set_layer_code(s, code_of(i));
+    if let Some(a) = STALE.get(s) {
+        a.store(false, Ordering::Relaxed);
+    }
     Some(s)
 }
 

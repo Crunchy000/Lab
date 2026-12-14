@@ -517,6 +517,8 @@ jobs:
         run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/deploy.sh
       - name: The zip check and the deploy message, on the host
         run: cd guest/linux/codezip && cargo test --release -q --target x86_64-unknown-linux-gnu
+      - name: Tenants' code from object storage, end to end - deployed, fetched by the code loader on a tenant's first request, a new version swapped in under steady requests, a rollback, a tampered zip refused (JS tenants, two cores)
+        run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/codeload.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)

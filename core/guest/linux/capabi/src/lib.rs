@@ -329,3 +329,20 @@ pub fn path_open_ro(dir: u32, path: &[u8]) -> Result<u32, Errno> {
     ok(unsafe { call(nr::PATH_OPEN, &[blk.as_ptr() as u64]) })?;
     Ok(fd)
 }
+
+/// The registry tenants whose code comes from object storage: records of
+/// `nr::CODE_REC` bytes into `buf` (the code loader); the bytes written.
+pub fn core_codewant(buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::CORE_CODEWANT, &[buf.as_mut_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// Hand registry tenant `line` its code (the code loader): `files` as
+/// `core_code` takes them.
+pub fn core_code(line: u32, version: u64, sha256: &[u8; 32], files: &[u8]) -> Result<(), Errno> {
+    let mut head = [0u8; 40];
+    head[..8].copy_from_slice(&version.to_le_bytes());
+    head[8..].copy_from_slice(sha256);
+    ok(unsafe { call(nr::CORE_CODE, &[line as u64, head.as_ptr() as u64, files.as_ptr() as u64, files.len() as u64]) })
+}
