@@ -447,9 +447,11 @@ fn wiped(secs: u64) {
 /// - `/`: that it is up. `/big`: 256 KiB, byte `i` is `i % 251`.
 /// - `/attack-syscalls`: pointers outside the task given to the core,
 ///   each refused (EFAULT). `/pagemap`: its memory map's rules, from inside.
+/// - `/poke`, `/peek`: a static counter. `/claim/N`: `net_claim` of port N.
 /// - `/plant`, `/residue`: a marker in memory it maps first thing; whether
 ///   it is there (after a restart it must not be).
-/// - `/panic`, `/attack` (the core's code and DMA region), `/attack-device`
+/// - `/panic`, `/attack` (the core's code and DMA region), `/attack-other`
+///   (just past a one-unit window), `/attack-device`
 ///   (a device register), `/attack-privileged` (an instruction only the core
 ///   may run), `/read-unmapped`, `/write-ro`, `/exec-data` (W^X), `/hang`
 ///   (no system call again): the core stops it and restarts it.
@@ -470,6 +472,7 @@ fn serve(port: u16) {
     }
     say!("serve: listening on port {port}");
     PORT.store(port, core::sync::atomic::Ordering::Relaxed);
+    NET_FD.store(fd, core::sync::atomic::Ordering::Relaxed);
     let open = alloc::rc::Rc::new(core::cell::Cell::new(0usize));
     let mut ex = exec::Exec::new();
     exec::run_net(&mut ex, fd, |ex, tcp| {
@@ -514,6 +517,10 @@ fn serve(port: u16) {
 }
 
 static PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static NET_FD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// `/poke` adds one, `/peek` says it: the same variable, at the same
+/// address, in every copy of the program.
+static POKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 const PLANT_LEN: usize = 64 * 1024;
 const PLANT: &[u8; 16] = b"PROBE-RESIDUE-42";
@@ -539,6 +546,21 @@ fn route(path: &str, marker: usize) -> Vec<u8> {
             text(out)
         }
         "/pagemap" => text(pagemap()),
+        "/poke" => text(format!("pokes: {}\n", POKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1)),
+        "/peek" => text(format!("pokes: {}\n", POKES.load(core::sync::atomic::Ordering::Relaxed))),
+        _ if path.starts_with("/claim/") => {
+            let p: u16 = path["/claim/".len()..].parse().unwrap_or(0);
+            let r = capabi::net_claim(NET_FD.load(core::sync::atomic::Ordering::Relaxed), p);
+            text(format!("net_claim {p}: {}\n", match r {
+                Ok(()) => "ok",
+                Err(e) => rt::errno_name(e),
+            }))
+        }
+        "/attack-other" => {
+            // Just past a one-unit window (mem=64): another task's memory.
+            let v = unsafe { core::ptr::read_volatile(0x4c00_0000 as *const u64) };
+            text(format!("read {v:#x} from another task's memory\n"))
+        }
         "/plant" => {
             unsafe { core::ptr::copy_nonoverlapping(PLANT.as_ptr(), marker as *mut u8, PLANT.len()) };
             text(String::from("planted\n"))
