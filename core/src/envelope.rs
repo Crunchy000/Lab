@@ -53,6 +53,13 @@
 //!   operator's configuration names), which reads every registry tenant's
 //!   log to store it elsewhere, and may do nothing else: it reads no
 //!   process's log and loads nothing (`lemma_shipper_only_tenant_logs`).
+//! * **Tenant code, only from the code loader.** A registry tenant's code
+//!   (the files its layer loads, fetched from object storage) is handed to
+//!   the core by the machine's code loader (`role=loader`, the operator's)
+//!   and by nobody else: `may_install_code` is exactly that role. The
+//!   loader reads no log and loads no program
+//!   (`lemma_loader_only_code`), and no other role installs code
+//!   (`lemma_code_loader_only`).
 //! * **Fixed after boot.** The fields are private and every method takes
 //!   `&self`: no call can move a process to another tenant, make it a
 //!   control task, or give it another slot.
@@ -74,6 +81,10 @@ pub enum Role {
     /// every registry tenant's log, to store it elsewhere, and nothing else:
     /// no process's log, and it loads nothing.
     Shipper,
+    /// The machine's code loader (`role=loader`, the operator's): hands
+    /// registry tenants' code, fetched from object storage, to the core,
+    /// and nothing else: it reads no log and loads no program.
+    Loader,
 }
 
 pub struct Envelopes {
@@ -134,6 +145,12 @@ impl Envelopes {
             ||| self.role_of(c) is Control && (self.tenant_of(c) == owner || signed)
             ||| self.role_of(c) is Shipper
         }
+    }
+
+    /// May process `c` install a registry tenant's code (CODE)?
+    pub open spec fn may_install_code(self, c: int) -> bool {
+        &&& 0 <= c < self.len()
+        &&& self.role_of(c) is Loader
     }
 
     /// The table, from boot: process `k` is `tenant[k]`'s, in role `role[k]`,
@@ -207,7 +224,18 @@ impl Envelopes {
             Role::Control => self.tenant[c] == owner || signed,
             Role::Shipper => true,
             Role::Workload => false,
+            Role::Loader => false,
         }
+    }
+
+    /// The gate for CODEWANT and CODE: exactly `may_install_code`.
+    pub fn may_install_code_exec(&self, c: usize) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.may_install_code(c as int),
+    {
+        c < self.role.len() && matches!(self.role[c], Role::Loader)
     }
 
     /// The gate for LOAD: exactly `may_load`.
@@ -326,6 +354,33 @@ pub proof fn lemma_shipper_only_tenant_logs(e: Envelopes, c: int, t: int)
     ensures
         !e.may_load(c, t),
         !e.may_read_log(c, t),
+{
+}
+
+/// The code loader installs tenants' code and nothing else: it reads no
+/// log, a process's or a registry tenant's, and loads into no process.
+pub proof fn lemma_loader_only_code(e: Envelopes, c: int, t: int, owner: u8, signed: bool)
+    requires
+        0 <= c < e.len(),
+        e.role_of(c) is Loader,
+    ensures
+        !e.may_load(c, t),
+        !e.may_read_log(c, t),
+        !e.may_read_tenant_log(c, owner, signed),
+        e.may_install_code(c),
+{
+}
+
+/// Only the code loader installs tenants' code: no workload, control task
+/// or log shipper.
+pub proof fn lemma_code_loader_only(e: Envelopes, c: int)
+    requires
+        e.may_install_code(c),
+    ensures
+        e.role_of(c) is Loader,
+        !(e.role_of(c) is Workload),
+        !(e.role_of(c) is Control),
+        !(e.role_of(c) is Shipper),
 {
 }
 

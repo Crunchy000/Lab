@@ -161,8 +161,90 @@ impl Base {
     }
 }
 
+/// Where a registry tenant's code (`Tree`) appears in the view of the
+/// layer built from it and of that layer's runs. Nothing else is there: the
+/// base image's own `/.code`, if any, is hidden behind it.
+pub const CODE_ROOT: &str = "/.code";
+
+/// A registry tenant's code, fetched from object storage by the code loader
+/// (`core_code`): its files, read-only, by full path under `CODE_ROOT`.
+pub struct Tree {
+    files: BTreeMap<String, (usize, usize)>,
+    dirs: BTreeSet<String>,
+    bytes: Vec<u8>,
+}
+
+impl Tree {
+    /// The most files a tree holds.
+    pub const MAX_FILES: usize = 4096;
+
+    /// Parse `b`: records of a name's length (u16 LE), the name (a relative
+    /// path), the file's length (u32 LE), the file's bytes. Each name must
+    /// be its own normal form (no `.`, `..`, empty part, or leading `/`) of
+    /// `a-z A-Z 0-9 . _ - /`, at most 255 bytes, there once, and not also a
+    /// directory of another. `None` if any is not.
+    pub fn parse(b: &[u8]) -> Option<Tree> {
+        let mut t = Tree { files: BTreeMap::new(), dirs: BTreeSet::new(), bytes: Vec::new() };
+        t.dirs.insert(String::from(CODE_ROOT));
+        let mut at = 0usize;
+        while at < b.len() {
+            let nl = u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?) as usize;
+            let name = b.get(at.checked_add(2)?..at.checked_add(2)?.checked_add(nl)?)?;
+            let sat = at.checked_add(2)?.checked_add(nl)?;
+            let size = u32::from_le_bytes(b.get(sat..sat.checked_add(4)?)?.try_into().ok()?) as usize;
+            let data = b.get(sat.checked_add(4)?..sat.checked_add(4)?.checked_add(size)?)?;
+            at = sat.checked_add(4)?.checked_add(size)?;
+            if name.is_empty() || name.len() > 255 || !name.iter().all(|&c| c.is_ascii_alphanumeric() || b"._-/".contains(&c)) {
+                return None;
+            }
+            let name = core::str::from_utf8(name).ok()?;
+            let full = alloc::format!("{CODE_ROOT}/{name}");
+            if normalize(&full) != full || t.files.contains_key(&full) || t.dirs.contains(&full) || t.files.len() >= Tree::MAX_FILES {
+                return None;
+            }
+            let off = t.bytes.len();
+            t.bytes.extend_from_slice(data);
+            let mut p = parent(&full);
+            while p != CODE_ROOT && p != "/" {
+                if t.files.contains_key(p) {
+                    return None;
+                }
+                t.dirs.insert(String::from(p));
+                p = parent(p);
+            }
+            t.files.insert(full, (off, size));
+        }
+        Some(t)
+    }
+
+    /// Its files' bytes in all.
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn stat(&self, path: &str) -> Option<Stat> {
+        if let Some(&(_, n)) = self.files.get(path) {
+            return Some(Stat { dir: false, size: n as u64 });
+        }
+        self.dirs.contains(path).then_some(Stat { dir: true, size: 0 })
+    }
+
+    fn bytes_of(&self, path: &str) -> Option<&[u8]> {
+        let &(o, n) = self.files.get(path)?;
+        self.bytes.get(o..o.checked_add(n)?)
+    }
+}
+
+/// Is `path` (normalized) `CODE_ROOT` or beneath it?
+fn in_code(path: &str) -> bool {
+    path.strip_prefix(CODE_ROOT).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
 pub struct Vfs {
     base: Base,
+    /// A registry tenant's code, for its layer and the layer's runs
+    /// (`mount_code`): read-only, at `CODE_ROOT`.
+    code: Option<alloc::sync::Arc<Tree>>,
     /// Overlay files: name -> file number in `store`.
     over: BTreeMap<String, usize>,
     odirs: BTreeSet<String>,
@@ -177,6 +259,7 @@ impl Vfs {
     pub fn empty() -> Vfs {
         Vfs {
             base: Base { files: BTreeMap::new(), dirs: BTreeSet::new() },
+            code: None,
             over: BTreeMap::new(),
             odirs: BTreeSet::new(),
             gone: BTreeSet::new(),
@@ -188,7 +271,13 @@ impl Vfs {
     /// most `cap` bytes (the verified `Store::with_cap` clamps it to
     /// `files::MAX_BYTES`), as tenant `tenant` sees it.
     pub fn new(cap: u64, tenant: u8) -> Vfs {
-        Vfs { base: Base::parse(tenant), over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::with_cap(cap) }
+        Vfs { base: Base::parse(tenant), code: None, over: BTreeMap::new(), odirs: BTreeSet::new(), gone: BTreeSet::new(), store: Store::with_cap(cap) }
+    }
+
+    /// Show `tree` at `CODE_ROOT`, read-only (a registry tenant's layer
+    /// and its runs).
+    pub fn mount_code(&mut self, tree: alloc::sync::Arc<Tree>) {
+        self.code = Some(tree);
     }
 
     fn is_gone(&self, path: &str) -> bool {
@@ -205,6 +294,9 @@ impl Vfs {
     }
 
     pub fn stat(&self, path: &str) -> Option<Stat> {
+        if in_code(path) {
+            return self.code.as_ref()?.stat(path);
+        }
         if path == "/" {
             return Some(Stat { dir: true, size: 0 });
         }
@@ -232,6 +324,11 @@ impl Vfs {
     /// so a base file deleted since, or whose name is now a directory, is
     /// not read through it.
     pub fn read(&self, path: &str, off: u64, len: usize) -> Option<Vec<u8>> {
+        if in_code(path) {
+            let data = self.code.as_ref()?.bytes_of(path)?;
+            let (a, b) = files::span(off, len, data.len());
+            return Some(data.get(a..b)?.to_vec());
+        }
         if let Some(&id) = self.over.get(path) {
             return self.store.read(id, off, len);
         }
@@ -251,6 +348,10 @@ impl Vfs {
     /// Open (and maybe create or truncate) a file. Ok(true) if it is a directory.
     pub fn open(&mut self, path: &str, flags: u64) -> Result<bool, i64> {
         let write = flags & (O_WRONLY | O_RDWR) != 0;
+        // A tenant's code is read-only: nothing is created or written there.
+        if in_code(path) && (write || flags & O_CREAT != 0) {
+            return Err(EINVAL);
+        }
         match self.stat(path) {
             Some(s) => {
                 if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -316,16 +417,25 @@ impl Vfs {
     }
 
     pub fn truncate(&mut self, path: &str, len: u64) -> Result<(), i64> {
+        if in_code(path) {
+            return Err(EINVAL); // a tenant's code is read-only
+        }
         self.copy_up(path)?;
         self.store.truncate(self.id(path)?, len)
     }
 
     pub fn write(&mut self, path: &str, off: u64, data: &[u8]) -> Result<usize, i64> {
+        if in_code(path) {
+            return Err(EINVAL); // a tenant's code is read-only
+        }
         self.copy_up(path)?;
         self.store.write(self.id(path)?, off, data)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), i64> {
+        if in_code(path) {
+            return Err(EINVAL); // a tenant's code is read-only
+        }
         if self.stat(path).is_some() {
             return Err(EEXIST);
         }
@@ -344,6 +454,9 @@ impl Vfs {
 
     /// unlink (`dir` false) or rmdir (`dir` true).
     pub fn remove(&mut self, path: &str, dir: bool) -> Result<(), i64> {
+        if in_code(path) {
+            return Err(EINVAL); // a tenant's code is read-only
+        }
         let s = self.stat(path).ok_or(ENOENT)?;
         if path == "/" {
             return Err(EISDIR);
@@ -371,6 +484,9 @@ impl Vfs {
     /// An open descriptor follows the name, not the file (files are tracked
     /// by path).
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        if in_code(from) || in_code(to) {
+            return Err(EINVAL); // a tenant's code is read-only
+        }
         let s = self.stat(from).ok_or(ENOENT)?;
         if from == "/" || to == "/" {
             return Err(EINVAL);
@@ -518,6 +634,18 @@ impl Vfs {
     pub fn list(&self, path: &str) -> Vec<(String, bool)> {
         let prefix = if path == "/" { String::from("/") } else { alloc::format!("{path}/") };
         let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        if in_code(path) {
+            if let Some(t) = &self.code {
+                for (k, dir) in t.files.keys().map(|k| (k, false)).chain(t.dirs.iter().map(|k| (k, true))) {
+                    if let Some(rest) = k.strip_prefix(prefix.as_str()) {
+                        if !rest.is_empty() && !rest.contains('/') {
+                            out.insert(String::from(rest), dir);
+                        }
+                    }
+                }
+            }
+            return out.into_iter().collect();
+        }
         let mut add = |k: &String, dir: bool| {
             if let Some(rest) = k.strip_prefix(prefix.as_str()) {
                 if !rest.is_empty() && !rest.contains('/') {

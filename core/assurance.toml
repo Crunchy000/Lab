@@ -436,7 +436,7 @@ id = "envelope"
 layer = "core"
 name = "Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature"
 status = "proven"
-evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable, lemma_shipper_only_tenant_logs; guest/control.sh, guest/logs-registry.sh"
+evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable, lemma_shipper_only_tenant_logs, may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only; guest/control.sh, guest/logs-registry.sh, guest/codeload.sh"
 files = ["src/envelope.rs", "guest/control.sh", "guest/logs-registry.sh"]
 relies = ["elf", "chunks", "logauth"]
 
@@ -466,6 +466,15 @@ status = "contained"
 evidence = "guest/linux/deploy, a capability task (abi=cap: capgate, its own TCP, out only to its out= address, netown); the tenant's signature checked with the verified lms.rs, the zip hashed with the verified sha256.rs; the zip check and message parse unit-tested and mutated (guest/linux/codezip); guest/deploy.sh"
 files = ["guest/linux/deploy/src/main.rs", "guest/linux/codezip/src/msg.rs", "guest/linux/codezip/src/zip.rs", "guest/deploy.sh"]
 relies = ["lms", "capgate", "capglue"]
+
+[[component]]
+id = "loader"
+layer = "el0"
+name = "Code loader: registry tenants' code from object storage, checked and handed to the core on first request (the operator's)"
+status = "contained"
+evidence = "guest/linux/loader, a capability task (abi=cap, its own TCP out only to its out= address); only role=loader may install code and that role does nothing else (envelope: may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only); SHA-256 against the manifest and the zip's name, the zip check and CRC-32s (guest/linux/codezip); the core's vfs::Tree parse; guest/codeload.sh"
+files = ["guest/linux/loader/src/main.rs", "guest/vfs.rs", "guest/registry.rs", "guest/codeload.sh"]
+relies = ["envelope", "capgate", "capglue", "deploy"]
 
 [[component]]
 id = "tlog"

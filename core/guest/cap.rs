@@ -265,7 +265,7 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         }
         // A control task's and the log shipper's calls: the core's own,
         // gated by the verified envelope (`Shared::control_call`).
-        nr::CORE_LOAD..=nr::CORE_TSHIP => ret(core_call(big, k, n, a)),
+        nr::CORE_LOAD..=nr::CORE_CODE => ret(core_call(big, k, n, a)),
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
@@ -1196,8 +1196,8 @@ impl Proc {
     }
 }
 
-/// `core_load` .. `core_tship` (nr.rs): the core's calls for a control task
-/// and the log shipper, as the Linux ABI's 0x1200..0x1205 make them, the
+/// `core_load` .. `core_code` (nr.rs): the core's calls for a control task,
+/// the log shipper and the code loader, as the Linux ABI's 0x1200..0x1205 make them, the
 /// result in WASI's form (an errno, and the byte count through the last
 /// pointer). Who may make each is the verified envelope's to say, in
 /// `Shared::control_call`; nothing here grants anything.
@@ -1209,6 +1209,8 @@ fn core_call(big: &mut crate::Big, k: usize, n: u64, a: [u64; 6]) -> u64 {
         nr::CORE_TNONCE => (crate::nr::TNONCE, [a[0], 0, 0, 0, 0, 0], None),
         nr::CORE_TLOGS => (crate::nr::TLOGS, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
         nr::CORE_TSHIP => (crate::nr::TSHIP, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
+        nr::CORE_CODEWANT => (crate::nr::CODEWANT, [a[0], a[1], 0, 0, 0, 0], Some(a[2])),
+        nr::CORE_CODE => (crate::nr::CODE, [a[0], a[1], a[2], a[3], 0, 0], None),
         _ => return nr::ENOSYS,
     };
     // The count's place first: a call that did its work must be able to

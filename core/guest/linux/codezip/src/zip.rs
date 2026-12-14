@@ -176,17 +176,58 @@ pub fn check(z: &[u8], max_unpacked: u64) -> Result<Vec<Entry>, &'static str> {
     Ok(out)
 }
 
-/// CRC-32 (ISO-HDLC, as zip uses), bit by bit: small, and fast enough for a
-/// tenant's code.
+/// CRC-32 (ISO-HDLC, as zip uses), a byte at a time from a table made
+/// for the call.
 pub fn crc32(b: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &x in b {
-        c ^= x as u32;
+    let mut t = [0u32; 256];
+    for (i, x) in t.iter_mut().enumerate() {
+        let mut c = i as u32;
         for _ in 0..8 {
             c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
         }
+        *x = c;
+    }
+    let mut c = !0u32;
+    for &x in b {
+        c = t[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8);
     }
     !c
+}
+
+/// Unpack the files of checked zip `z` (`entries`, from `check`) into the
+/// records `core_code` takes: each a name's length (u16 LE), the name, the
+/// file's length (u32 LE), its bytes. `inflate(data, size)` decodes a
+/// deflated entry of `size` bytes (`None`: it does not decode to at most
+/// that). Each file must be exactly its header's size, with its CRC-32,
+/// and all of them at most `max_unpacked` bytes.
+pub fn unpack(z: &[u8], entries: &[Entry], max_unpacked: u64, inflate: impl Fn(&[u8], usize) -> Option<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut sum: u64 = 0;
+    for e in entries.iter().filter(|e| !e.dir) {
+        let data = z.get(e.data_at..e.data_at.checked_add(e.packed).ok_or("short")?).ok_or("an entry outside the zip")?;
+        let size = usize::try_from(e.size).map_err(|_| "a file too large")?;
+        sum = sum.saturating_add(e.size);
+        if sum > max_unpacked {
+            return Err("its files are over the unpacked size limit");
+        }
+        let bytes: Vec<u8> = match e.method {
+            0 => data.to_vec(),
+            8 => inflate(data, size).ok_or("an entry that does not inflate to its size")?,
+            _ => return Err("an entry neither stored nor deflated"),
+        };
+        if bytes.len() != size {
+            return Err("an entry whose bytes are not its size");
+        }
+        if crc32(&bytes) != e.crc32 {
+            return Err("an entry whose CRC-32 is wrong");
+        }
+        let n = u16::try_from(e.name.len()).map_err(|_| "a name too long")?;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(e.name.as_bytes());
+        out.extend_from_slice(&u32::try_from(size).map_err(|_| "a file too large")?.to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -229,6 +270,27 @@ pub mod tests {
         z.extend_from_slice(&cd_at.to_le_bytes());
         z.extend_from_slice(&0u16.to_le_bytes());
         z
+    }
+
+    #[test]
+    fn unpacks() {
+        let z = zip(&[("app.py", b"print(1)"), ("lib/", b""), ("lib/u.py", b"x=1")]);
+        let e = check(&z, 1 << 20).unwrap();
+        let r = unpack(&z, &e, 1 << 20, |_, _| None).unwrap();
+        let mut want = Vec::new();
+        for (n, d) in [("app.py", &b"print(1)"[..]), ("lib/u.py", b"x=1")] {
+            want.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            want.extend_from_slice(n.as_bytes());
+            want.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            want.extend_from_slice(d);
+        }
+        assert_eq!(r, want);
+        assert!(unpack(&z, &e, 5, |_, _| None).is_err(), "over the limit");
+        // A wrong CRC.
+        let mut m = z.clone();
+        let i = e[0].data_at;
+        m[i] ^= 1;
+        assert!(unpack(&m, &e, 1 << 20, |_, _| None).is_err());
     }
 
     #[test]

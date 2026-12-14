@@ -471,19 +471,32 @@ impl Fuzz {
                 a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
                 a[1] = self.out();
             }
-            // A control task's and the shipper's calls: with no role the
-            // verified envelope refuses each; as tenant 1's control task
+            // A control task's, the shipper's and the code loader's calls:
+            // with no role the verified envelope refuses each (the code
+            // loader's always: no fuzzing role is the loader); as tenant
+            // 1's control task
             // (capfuzz.sh, FUZZ_ROLE=control) the logs, stats and nonce
             // calls run, and a load into the canary meets the ELF check.
             // What is fuzzed is everything around the gate (its pointers,
             // lengths, numbers).
-            nr::CORE_LOAD..=nr::CORE_TSHIP => {
+            nr::CORE_LOAD..=nr::CORE_CODE => {
                 // Processes 0 and 1 (itself, the canary) are tenant 1's.
                 a[0] = if self.r.chance(2) { self.r.below(2) } else if self.r.chance(2) { self.r.below(20) } else { self.r.next() };
                 let len = self.len();
                 let p = self.ptr(len.min(4096));
                 match n {
                     nr::CORE_TNONCE => a[0] = self.ptr(16),
+                    nr::CORE_CODEWANT => {
+                        a[0] = p;
+                        a[1] = len;
+                        a[2] = self.out();
+                    }
+                    nr::CORE_CODE => {
+                        let l2 = self.len();
+                        a[1] = self.ptr(40);
+                        a[2] = self.ptr(l2.min(4096));
+                        a[3] = l2;
+                    }
                     nr::CORE_TLOGS => {
                         let l2 = self.len();
                         a[0] = p;
@@ -533,7 +546,7 @@ impl Fuzz {
 }
 
 /// The calls it makes, as a weighted pool (repeats are weights).
-const CALLS: [u64; 61] = [
+const CALLS: [u64; 63] = [
     nr::ARGS_SIZES_GET, nr::ARGS_GET, nr::ENVIRON_SIZES_GET, nr::ENVIRON_GET, nr::CLOCK_RES_GET, nr::CLOCK_TIME_GET,
     nr::RANDOM_GET, nr::SCHED_YIELD, nr::POLL_ONEOFF, nr::POLL_ONEOFF, nr::FD_WRITE, nr::FD_READ, nr::FD_READ, nr::FD_READ,
     nr::FD_CLOSE, nr::FD_FDSTAT_GET, nr::FD_PRESTAT_GET, nr::FD_PRESTAT_DIR_NAME, nr::SOCK_ACCEPT, nr::SOCK_RECV, nr::SOCK_SEND,
@@ -543,6 +556,7 @@ const CALLS: [u64; 61] = [
     nr::THREAD_SET_TLS, nr::TASK_FREEZE, nr::FD_PWRITE, nr::PATH_UNLINK_FILE, nr::FD_RENUMBER,
     nr::LINK_CONNECT, nr::NET_OPEN, nr::NET_CLAIM, nr::NET_TAKE, nr::NET_SEND, nr::NET_INFO, nr::NET_BLOCK,
     nr::CORE_LOAD, nr::CORE_LOGS, nr::CORE_STATS, nr::CORE_TNONCE, nr::CORE_TLOGS, nr::CORE_TSHIP,
+    nr::CORE_CODEWANT, nr::CORE_CODE,
 ];
 
 fn clock_ns(id: u64) -> u64 {
