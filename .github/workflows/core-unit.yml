@@ -113,29 +113,32 @@ jobs:
     # stopped (unit/mutants.py, MEMORY), so a bug cannot take the runner
     # down with it. Each bug is a build of the tests here: one after
     # another, the 381 of 6 December 2026 ran for over an hour of the 90
-    # minutes their one job had. So four jobs side by side, each with every
-    # fourth (`PART`); more parts when these take too long again.
+    # minutes their one job had. Four jobs side by side then hit their 45
+    # minutes every night from 7 December, each bug running the whole
+    # suite (about 45 s). Now a bug runs its own module's tests first
+    # (most take under a second) and the whole suite only if they pass,
+    # and eight jobs each take every eighth (`PART`).
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     defaults:
       run:
         working-directory: core/unit
     steps:
       - uses: actions/checkout@v4
-      - name: Planted bugs (each must fail a unit test), part ${{ matrix.part }} of 4
+      - name: Planted bugs (each must fail a unit test), part ${{ matrix.part }} of 8
         run: |
           set -o pipefail
-          PART=${{ matrix.part }}/4 python3 mutants.py | tee planted.txt
+          PART=${{ matrix.part }}/8 python3 mutants.py | tee planted.txt
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
           {
-            echo "### Planted bugs against the unit tests, part ${{ matrix.part }} of 4"
+            echo "### Planted bugs against the unit tests, part ${{ matrix.part }} of 8"
             echo
             echo '```'
             grep -vE '^killed ' planted.txt || true

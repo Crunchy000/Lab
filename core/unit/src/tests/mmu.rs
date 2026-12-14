@@ -471,3 +471,75 @@ fn the_system_registers_say_what_the_tables_assume() {
         assert!(field(d, 4, 2) <= 1, "descriptor {d:#x} uses attribute {}", field(d, 4, 2));
     }
 }
+
+// ------------------------------- wipes, page spans, permissions by address --
+// Planted bugs in `wipe_at`, `page_span` and `perm_at_addr` survived every
+// test here until December 2026 (their only callers' tests went with the
+// Linux layer): each is checked against a reference written from its
+// comment.
+
+/// `wipe_at`, as its comment says: `[pa, pa + len)` inside one of the
+/// process's units (machine units `first..first + n`), and where that is
+/// in its window.
+fn wipe_ref(pa: u64, len: u64, first: u64, n: u64) -> Option<(u64, u64, u64)> {
+    let off = pa.checked_sub(APP_PHYS0)?;
+    let (u, inner) = (off / APP_SIZE, off % APP_SIZE);
+    let i = u.checked_sub(first).filter(|&i| i < n)?;
+    (inner as u128 + len as u128 <= APP_SIZE as u128).then_some((APP_START + i * APP_SIZE + inner, i, inner))
+}
+
+#[test]
+fn a_wipe_is_placed_in_the_window_only_inside_one_of_the_processs_own_units() {
+    cases(4000, |r| {
+        let n = 1 + r.below(MAX_UNITS);
+        let first = if r.chance(1, 2) { r.below(4) } else { r.below(TOTAL_UNITS - n + 1) };
+        let edges: Vec<u64> = (0..=n + 1).flat_map(|i| [APP_PHYS0 + (first + i).saturating_sub(1) * APP_SIZE, APP_PHYS0 + (first + i) * APP_SIZE]).collect();
+        let pa = r.near(&edges);
+        let len = r.near(&[0, 4096, APP_SIZE / 2, APP_SIZE, APP_SIZE + 4096, 2 * APP_SIZE]);
+        assert_eq!(wipe_at(pa, len, first, n), wipe_ref(pa, len, first, n), "pa {pa:#x} len {len:#x} first {first} n {n}");
+    });
+    // The edges themselves, every unit.
+    for n in [1, 2, MAX_UNITS] {
+        let first = 7;
+        for i in 0..n + 2 {
+            let base = APP_PHYS0 + (first + i).wrapping_sub(1) * APP_SIZE;
+            for (pa, len) in [(base, APP_SIZE), (base, APP_SIZE + 1), (base + 4096, APP_SIZE - 4096), (base + 4096, APP_SIZE), (base, 1)] {
+                assert_eq!(wipe_at(pa, len, first, n), wipe_ref(pa, len, first, n), "pa {pa:#x} len {len:#x} n {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_whole_pages_of_the_window_below_the_scratch_region_can_change_permission() {
+    cases(3000, |r| {
+        let n = 1 + r.below(4);
+        let pm = PageMap::new(unit_bases(r.below(64), n));
+        let end = pm.window_end();
+        let limit = if r.chance(1, 3) { u64::MAX } else { APP_START + r.below(n * UNIT_PAGES + 2) * 4096 + if r.chance(1, 8) { 1 } else { 0 } };
+        let top = end.min(limit);
+        let addr = r.near(&[APP_START, APP_START + 4096, top - 4096, top, end, limit]) & if r.chance(3, 4) { !0xfff } else { !0 };
+        let len = r.near(&[0, 4096, top.wrapping_sub(addr), top.wrapping_sub(addr).wrapping_add(4096), APP_SIZE]) & if r.chance(3, 4) { !0xfff } else { !0 };
+        let want = (addr % 4096 == 0 && len % 4096 == 0 && addr >= APP_START && (addr as u128 + len as u128) <= top as u128)
+            .then(|| ((addr - APP_START) / 4096, (addr - APP_START + len) / 4096));
+        assert_eq!(pm.page_span(addr, len, limit), want, "addr {addr:#x} len {len:#x} limit {limit:#x} end {end:#x}");
+    });
+}
+
+#[test]
+fn the_scratch_region_and_what_is_outside_the_window_read_as_not_mapped() {
+    cases(500, |r| {
+        let n = 1 + r.below(3);
+        let mut pm = PageMap::new(unit_bases(r.below(64), n));
+        let pages = pm.n_pages();
+        let mut model = vec![P_NONE; pages as usize];
+        scribble(r, &mut pm, &mut model, 8);
+        let end = pm.window_end();
+        let limit = if r.chance(1, 4) { u64::MAX } else { APP_START + r.below(pages + 1) * 4096 };
+        for _ in 0..200 {
+            let addr = r.near(&[APP_START, limit, end, limit - 1, end - 1]);
+            let want = if addr >= limit || addr < APP_START || addr >= end { P_NONE } else { model[((addr - APP_START) / 4096) as usize] };
+            assert_eq!(pm.perm_at_addr(addr, limit), want, "addr {addr:#x} limit {limit:#x}");
+        }
+    });
+}
