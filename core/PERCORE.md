@@ -16,7 +16,7 @@ The goal, decided on 2026-12-09:
   rings, not copies across system calls.
 * **SMP stays verified.** And more: everything in the core gets proof
   coverage again, except TCP (smoltcp, in each app), the drivers' unverified
-  glue and the system call glue (`linux.rs`, `sock.rs`, `vfs.rs`).
+  glue and the system call glue (`cap.rs`, `linux.rs`, `vfs.rs`).
 * The Raspberry Pi 5 bare-metal build and the hypervisor are gone: the core
   is a KVM or QEMU guest only.
 

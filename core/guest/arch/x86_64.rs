@@ -197,8 +197,6 @@ pub const MACHINE: &str = "QEMU -M q35";
 pub const RTC: &str = "the PC's real-time clock (CMOS)";
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "ring 3";
-/// What `uname` calls this architecture.
-pub const UNAME: &str = "x86_64";
 pub const CPU_ON: &str = "INIT and start-up messages from the local APIC";
 
 /// Who is running, for the panic message.
@@ -1125,20 +1123,6 @@ pub fn rtc_init() -> u64 {
 /// Microseconds since the Unix epoch (since boot if there is no clock).
 pub fn wall_us() -> u64 {
     BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
-}
-
-/// What a process's own clock (the vDSO, `vdso.rs`) needs to tell the time
-/// exactly as `now_us` and `wall_us` do: the multiplier and the boot's
-/// microseconds since the epoch. None (every clock read is a system call)
-/// for a processor with no `rdtscp`, which the vDSO reads the TSC and the
-/// moment of `set_checkin` with, and for a TSC of 1 MHz or slower.
-pub fn clock_params() -> Option<(u64, u64)> {
-    // CPUID.80000001H:EDX bit 27 is RDTSCP.
-    let rdtscp = unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx } >> 27 & 1 != 0;
-    match US_MULT.load(core::sync::atomic::Ordering::Relaxed) {
-        m if m != 0 && rdtscp => Some((m, BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed))),
-        _ => None,
-    }
 }
 
 const MSR_TSC_AUX: u32 = 0xc000_0103;

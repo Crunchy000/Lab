@@ -44,8 +44,7 @@ if command -v qemu-system-x86_64 >/dev/null; then
   guest/httpd.sh x86_64
   echo "== the isolation core on x86-64, its app in ring 3, attacked from the host =="
   guest/isolation.sh x86_64
-  echo "== Linux programs on the x86-64 core: a std program, threads, the tokio web server =="
-  guest/linux.sh x86_64
+  echo "== capability tasks on the x86-64 core: threads, an HTTP server =="
   guest/threads.sh x86_64
   guest/web.sh x86_64
   guest/procs.sh x86_64
@@ -60,28 +59,19 @@ fi
 echo "== isolation core: picoserve at EL0, attacked from the host (aarch64) =="
 guest/isolation.sh
 
-echo "== isolation core: a std program at EL0 through the Linux-style syscalls =="
-guest/linux.sh
-
-echo "== isolation core: a tokio HTTP server at EL0, attacked from the host =="
+echo "== isolation core: a capability task serving HTTP at EL0, attacked from the host =="
 guest/web.sh
 
 echo "== isolation core: two isolated processes, one attacked (aarch64) =="
 guest/procs.sh
 
-echo '== persistent volume: /data survives crashes and reboots, a corrupt copy falls back =='
-guest/persist.sh
-
-echo '== per-tenant caps: two processes of one tenant share its sockets, disk and heap =='
-guest/tenants.sh
-
 echo '== environment files and tenant secrets; tenant numbers nobody wrote stop the boot =='
 guest/secrets.sh
 
-echo '== one container cannot stop the machine: unknown system calls, a volume sync or reload, LOAD, a scratch disk, a crash on any of four cores =='
+echo '== one task cannot stop the machine: unknown calls, crashes on any of four cores =='
 guest/hostile.sh
 
-echo '== getrandom: bytes from the entropy device or a wait, never weaker ones =='
+echo '== random_get: bytes from the entropy device or a wait, never weaker ones =='
 guest/entropy.sh
 
 echo '== signed task bundles: only what the release key signed boots, and nothing unsigned =='

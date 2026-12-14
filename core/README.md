@@ -253,7 +253,7 @@ guest/run.sh x86_64        # the same two on x86-64 (QEMU -M q35; under KVM on a
 guest/httpd.sh x86_64
 guest/isolation.sh         # isolation core + app at EL0, attacked from the host
 guest/isolation.sh x86_64  # the same on x86-64, the app in ring 3
-guest/clock.sh x86_64      # wall clock and the vDSO on x86-64
+guest/clock.sh x86_64      # wall clock on x86-64
 guest/linux.sh x86_64      # Linux programs on the x86-64 core: a std program,
 guest/threads.sh x86_64    #   threads,
 guest/web.sh x86_64        #   the tokio + hyper server,
@@ -556,6 +556,11 @@ maintenance for the DMA buffers is not exercised.
 
 ### Linux-style syscalls: ordinary `std` programs at EL0
 
+> **History.** This section describes the Linux layer, which the core no
+> longer has (December 2026): every task is now on the capability ABI
+> ([CAPABI.md](CAPABI.md)). It is kept for what was learned; the code it
+> names is gone.
+
 `guest/linux.rs` gives the core a Linux system-call layer (aarch64 numbering,
 `svc #0`; the core's own five calls moved to `svc #1`). A plain Rust program
 built for `aarch64-unknown-linux-musl` (`guest/linux/hello`, static, loaded at
@@ -610,6 +615,11 @@ allocator.
   host's entropy device rather than a seeded generator (Entropy).
 
 ### Sockets, epoll and eventfd (`guest/netstack.rs`, `guest/sock.rs`)
+
+> **History.** This section describes the Linux layer, which the core no
+> longer has (December 2026): every task is now on the capability ABI
+> ([CAPABI.md](CAPABI.md)). It is kept for what was learned; the code it
+> names is gone.
 
 The core owns the verified virtio-net driver and a smoltcp stack. The app
 holds only file descriptors. Supported: TCP `socket`/`bind`/`listen`/`accept4`,
@@ -690,6 +700,14 @@ Everything the proofs assume is in `src/hw.rs`, and each item there is a
   the verified SPSC rings from `verus-multicore`.
 
 ## The container filesystem (`guest/vfs.rs`)
+
+> **Now.** A task's files are a read-only view: the base image (with its
+> tenant's secrets only) and, for a registry tenant's layer and its runs,
+> its code at `/.code`. A capability task reaches them through the
+> directories its `dir=` grants, read-only. The writable overlay, the
+> scratch disk and the persistent `/data` volumes below went with the
+> Linux layer (December 2026); app storage is to fix (ROADMAP.md). The rest
+> of this section is history.
 
 A read-only base image with an ephemeral writable overlay, reached through
 ordinary `std::fs` (`openat`, `read`, `write`, `pread`/`pwrite`, `lseek`,
@@ -897,8 +915,7 @@ The core runs up to sixteen programs at EL0, each in its own address space.
   ended early leaves its timer running until the next nap or turn: a turn
   stops it, so it never cuts the turn short.
   The watchdog counts a process's own CPU time without a syscall (3 s), so a
-  process that spins is restarted without the others noticing (a read of the
-  vDSO's clock makes a system call at least every 100 ms of CPU time). A fault, panic
+  process that spins is restarted without the others noticing. A fault, panic
   or hang restarts only that process; the others keep their memory and their
   connections.
 * **Network.** One TCP/IP stack in the core, one owner per TCP port: binding
@@ -1152,8 +1169,6 @@ smallest wins, so no process can raise its tenant's cap.
   cores are shared (`note  core N runs processes of tenants ...`).
 * `tenant_heap=<KiB>`: split evenly among the tenant's processes, each
   getting the smaller of that part and its own share.
-* `tenant_disk=<KiB>`: split evenly the same way; each process's overlay
-  cap is the smaller of its part and its own cap.
 
 Socket caps are counted from the core's verified socket tables each time
 (nothing to drift), and the comparison is the verified `policy::Budget`. The
@@ -1438,7 +1453,7 @@ tenant's updates itself, with the same verified HSS/LMS check as the core's
 boot check (`src/lms.rs`, compiled into the task), but inside the tenant's
 envelope, so any bug in it, or in the tenant's key handling, is that
 tenant's problem only. The core offers it one
-call, **LOAD** (`0x1200`, `svc #0`: target process, image, length), and
+call, **LOAD** (`core_load` in the capability ABI, `0x1200` inside the core: target process, image, length), and
 checks only two things, both verified:
 
 * the caller may load into the target (`src/envelope.rs`): the caller is its
@@ -1638,23 +1653,19 @@ the core (EPERM); a correctly signed image with a segment below the window
 is refused by the core (ENOEXEC); an older version is refused. Both
 workloads keep running throughout.
 
-## Fuzzing (`guest/fuzz.sh`, `fuzz/run.sh`)
+## Fuzzing (`guest/capfuzz.sh`, `fuzz/run.sh`)
 
 Two kinds, both in CI (short on every PR, longer nightly); what they check
 and what they found is in [ASSURANCE.md](ASSURANCE.md#fuzzed-guestfuzzsh-fuzzrunsh).
 
-* **System calls, from inside a container.** `guest/fuzz.sh` boots the *fuzz
-  build* of the core (`--features fuzz-cov`, `guest/fuzz.rs`; never
-  production) with two containers: `guest/linux/fuzz`, a coverage-guided
-  system-call fuzzer, and the tokio web app as a canary, running its own
-  TCP. The fuzz build counts edges with SanitizerCoverage inline 8-bit
-  counters and hands the fuzzer the edges each call reached (`FUZZ_COV`), and
-  re-checks the proven invariants (page tables, W^X, chunk, core and port
-  ownership) after every call. The host checks the canary answers throughout.
-  `FUZZ_SECS`, `FUZZ_SEED`, `QEMU_SMP`, `FUZZ_CHECKS=0`, `FUZZ_COV=0`,
-  `FUZZ_DUMP=file` / `FUZZ_REPLAY=file` (replay a corpus on a build without
-  counters), `FUZZ_TRACE=1` (print each call), `FUZZ_PROBE=1` (the native-ABI
-  probe).
+* **System calls, from inside a task.** `guest/capfuzz.sh` boots the *fuzz
+  build* of the core (`--features fuzz`, `guest/fuzz.rs`; never production)
+  with a capability task that calls the capability ABI with hostile
+  arguments (with no role, or as a tenant's control task) and `probe serve`
+  as a canary, running its own TCP. The fuzz build re-checks the proven
+  invariants (page tables, W^X, chunk, core and port ownership) after every
+  call. The host checks the canary answers throughout. (`guest/fuzz.sh`, the
+  coverage-guided Linux call fuzzer, went with the Linux layer.)
 * **The verified parsers and tables, on the host.** `fuzz/run.sh` builds the
   targets in `fuzz/fuzz_targets/` with libFuzzer (stable Rust, no
   `cargo fuzz` needed) and runs each for `FUZZ_SECS`. Each one compares the

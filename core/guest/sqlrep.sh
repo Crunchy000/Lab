@@ -39,6 +39,10 @@
 # KVM: QEMU_AARCH64=$PWD/kvm/qemu runs the same VMs under KVM on an arm64
 # host (kvm/README.md), or in CI under emulation with the same command line.
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "sqlrep.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 cd "$(dirname "$0")"
 cargo build --release --features isolation,linux -q
 app="$(linux/sqlrep/build.sh core | tail -1)"

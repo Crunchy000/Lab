@@ -63,11 +63,6 @@ const FX_INIT: [u8; 512] = {
     fx
 };
 
-/// What `clone` asks of a new thread's stack pointer: nothing. (The C
-/// library hands over one that is 8 below a multiple of 16, as after a
-/// `call`.)
-pub const CLONE_STACK_ALIGN: u64 = 1;
-
 /// A system call in the core's own ABI has this bit of rax set (`svc #1`
 /// on aarch64; `syscall` has no operand to tell the two apart).
 const NATIVE: u64 = 1 << 63;
@@ -115,11 +110,12 @@ impl Ctx {
     }
 
     /// The system call the thread made: its number and its arguments
-    /// (rdi, rsi, rdx, r10, r8, r9). One of the core's own calls is its
-    /// number in rax without the bit that says so. A Linux call comes out
-    /// as the core knows it, with aarch64's number and arguments
-    /// (`abi_x86::translate`); rax itself is left as the program set it,
-    /// so a call that is made again (`redo_call`) is the same call.
+    /// (rdi, rsi, rdx, r10, r8, r9). A capability call is its number in
+    /// rax without the bit that says so; any other call is stopped by the
+    /// gate before its number is used (the core has no Linux layer, so no
+    /// translation of Linux's x86-64 numbers). rax itself is left as the
+    /// program set it, so a call that is made again (`redo_call`) is the
+    /// same call.
     pub fn call(&self) -> (u64, [u64; 6]) {
         let r = &self.r;
         let a = [r[RDI], r[RSI], r[RDX], r[R10], r[R8], r[R9]];
@@ -128,7 +124,7 @@ impl Ctx {
         } else if r[RAX] & CAP != 0 {
             (r[RAX] & !CAP, a)
         } else {
-            crate::abi_x86::translate(r[RAX], a)
+            (r[RAX], a)
         }
     }
 
@@ -458,8 +454,8 @@ pub enum Counter {
     Count,
 }
 
-/// Nothing on x86-64: the TSC stays readable (`clock_us=` rounds the system
-/// calls and the vDSO only).
+/// Nothing on x86-64: the TSC stays readable (`clock_us=` rounds the
+/// clock calls only).
 pub fn counter_access(_on: bool) {}
 
 /// No clones on x86: a write fault is the thread's own.

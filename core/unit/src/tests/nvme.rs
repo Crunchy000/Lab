@@ -27,8 +27,9 @@
 //! that each way a controller can turn initialisation down is an error;
 //! and that the volumes (`guest/vol.rs`) run on an NVMe disk.
 //!
-//! Tested in QEMU: `guest/nvme.sh` (the volume tests on QEMU's NVMe
-//! controller, through a reboot and a corrupted copy).
+//! Tested in QEMU: found behind a root port (`guest/rootport.sh`); the
+//! volume tests on it (`guest/nvme.sh`) went with the Linux layer, to fix
+//! with objstore and sqlrep (ROADMAP.md).
 //!
 //! Not pinned down: which slot a command gets; how many entries the admin
 //! queue has; how long an admin command is waited for.

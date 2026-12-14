@@ -124,10 +124,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: guest/isolation.sh
 
-      - name: Isolation core, a std program at EL0 through Linux-style syscalls
-        if: ${{ !cancelled() }}
-        run: guest/linux.sh
-
       - name: Isolation core, a capability task serving HTTP at EL0, attacked from the host
         if: ${{ !cancelled() }}
         run: guest/web.sh
@@ -139,20 +135,6 @@ jobs:
       - name: Threads (thread_spawn, futexes) of a capability task under the verified thread table
         if: ${{ !cancelled() }}
         run: guest/threads.sh
-
-      - uses: actions/setup-go@v5
-        if: ${{ !cancelled() }}
-        with:
-          go-version: '1.24'
-          cache: false
-
-      - name: Edge proxy - TLS passthrough routed by server name and ECH config_id (Go ECH client and backends)
-        if: ${{ !cancelled() }}
-        run: guest/edge.sh
-
-      - name: One container using up its heap share is restarted alone (4 cores)
-        if: ${{ !cancelled() }}
-        run: QEMU_SMP=4 guest/heap.sh
 
       - name: Unknown calls and a crash on any core cannot stop the machine (4 cores)
         if: ${{ !cancelled() }}
@@ -198,21 +180,9 @@ jobs:
           restore-keys: fuzz-nightly-
       - name: Host fuzz targets (4 min each)
         run: FUZZ_SECS=240 fuzz/run.sh
-      - name: A Linux process cannot reach the raw device through the native ABI
-        if: ${{ !cancelled() }}
-        run: FUZZ_PROBE=1 FUZZ_SECS=15 guest/fuzz.sh
-      - name: One container using up its heap share is restarted alone; the others keep serving
-        if: ${{ !cancelled() }}
-        run: guest/heap.sh
-      - name: A tenant's processes together stay inside its caps; another tenant keeps its own
-        if: ${{ !cancelled() }}
-        run: guest/tenants.sh
       - name: A process gets the memory it asks for, within its tenant's cap and the machine's RAM
         if: ${{ !cancelled() }}
         run: guest/memory.sh
-      - name: A scratch disk in the process's own memory - 112 MiB of files, read back, reused
-        if: ${{ !cancelled() }}
-        run: guest/scratch.sh
       - name: Image slots of any size - a 9 MiB program, sixteen programs, overlapping slots refused
         if: ${{ !cancelled() }}
         run: guest/slots.sh
@@ -222,42 +192,23 @@ jobs:
       - name: A process in a crash loop waits before each restart; others keep running
         if: ${{ !cancelled() }}
         run: guest/backoff.sh
-      - name: CLOCK_REALTIME and gettimeofday read the real-time clock; CLOCK_MONOTONIC counts from boot
+      - name: The real-time clock, the monotonic clock from boot, and CPU time, read by a capability task
         if: ${{ !cancelled() }}
         run: guest/clock.sh
       - name: Environment files load; a tenant sees only its own secrets; tenant numbers nobody wrote stop the boot
         if: ${{ !cancelled() }}
         run: guest/secrets.sh
-      - name: A persistent volume survives crashes and reboots; a corrupt copy falls back
-        if: ${{ !cancelled() }}
-        run: guest/persist.sh
-      - name: System-call fuzzing, one core (10 min), from the saved corpus
-        if: ${{ !cancelled() }}
-        run: |
-          mkdir -p fuzz/state
-          FUZZ_SECS=600 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" FUZZ_DUMP=/tmp/corpus.txt \
-            FUZZ_EDGES=/tmp/edges.txt guest/fuzz.sh
-          # Keep it for tomorrow only if it is not smaller than what it started from.
-          if [ "$(wc -l < /tmp/corpus.txt)" -ge "$(cat fuzz/state/guest-corpus.txt 2>/dev/null | wc -l)" ]; then
-            cp /tmp/corpus.txt fuzz/state/guest-corpus.txt
-          fi
       - name: Capability ABI fuzzing (5 min), a fresh seed
         if: ${{ !cancelled() }}
         run: FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
       - name: Capability ABI fuzzing as a tenant's control task (5 min), a fresh seed
         if: ${{ !cancelled() }}
         run: FUZZ_ROLE=control FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
-      - name: System-call fuzzing, four cores (5 min)
-        if: ${{ !cancelled() }}
-        run: QEMU_SMP=4 FUZZ_SECS=300 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" guest/fuzz.sh
-      - name: The corpus on four cores, no coverage counters, no checks (5 min)
-        if: ${{ !cancelled() }}
-        run: FUZZ_COV=0 FUZZ_CHECKS=0 QEMU_SMP=4 FUZZ_REPLAY="$PWD/fuzz/state/guest-corpus.txt" FUZZ_SECS=300 guest/fuzz.sh
       - name: Coverage report (what the corpora reach, and what changed since the last night)
         if: ${{ !cancelled() }}
         run: |
           fuzz/coverage.sh /tmp/host-coverage.json
-          python3 tools/fuzz_coverage.py --host /tmp/host-coverage.json --guest /tmp/edges.txt \
+          python3 tools/fuzz_coverage.py --host /tmp/host-coverage.json \
             --state fuzz/state --out /tmp/fuzz-coverage.md > /dev/null
       - name: Save the corpora and the coverage history
         if: ${{ !cancelled() }}
@@ -277,7 +228,6 @@ jobs:
             core/fuzz/state
             /tmp/fuzz-coverage.md
             /tmp/host-coverage.json
-            /tmp/edges.txt
           if-no-files-found: ignore
 
   p3-fuzz:
@@ -300,24 +250,3 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang-23 llvm-23 ninja-build
       - name: Build, then fuzz the p3 host calls (200000 calls, new seed; the log says how to replay it)
         run: FUZZ_SEED=$((RANDOM * 32768 + RANDOM + 1)) FUZZ_CALLS=200000 ./build.sh
-
-  aws-rehearse:
-    # The AWS driver's stages and scenarios against three native nodes
-    # rehearsed on QEMU (aws/local/native-rehearse.sh). Pushes to main no
-    # longer run it in core.yml's sqlite job; pull requests that touch the
-    # driver, the node image or the node's apps still do.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: core
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - uses: actions/cache@v4
-        with:
-          path: core/guest/linux/sqlrep/cache
-          key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
-      - name: The AWS driver's stages and scenarios against three native nodes rehearsed on QEMU - kills as power cuts, restarts from the same disk, cuts, a node replaced with an empty one
-        run: aws/local/native-rehearse.sh all

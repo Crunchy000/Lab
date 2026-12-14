@@ -21,6 +21,10 @@
 # passes words to the core: NODE_FLAGS="lockstats=on netpoll=on" polls the
 # card as an ENA is polled on AWS.
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "nodes.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 cd "$(dirname "$0")"
 command -v nc > /dev/null || { echo "nodes.sh: needs nc (netcat)"; exit 1; }
 cargo build --release --features isolation,linux -q

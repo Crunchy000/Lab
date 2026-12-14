@@ -14,11 +14,11 @@ WebAssembly and no interpreter in between, so the code runs at native speed.
   descriptors in its own table, the verified `slots.rs`, and its command line
   grants them. At its start it holds stdin, stdout and stderr, and nothing
   else.
-* **Opt in per task.** `abi=cap` on a task's command line limits it to this
-  ABI. Any other system call (Linux's `svc #0`, the native `svc #1`) stops
-  it before a single argument is read. The decision is the verified
-  `src/capgate.rs`. Every other task is answered as before, so the Linux
-  layer stays for trusted tasks.
+* **The only ABI.** Every task is on it (`abi=cap` on a command line says
+  so and changes nothing; a signed bundle has no command line). Any other
+  system call (what was Linux's `svc #0`, the native `svc #1`) stops the
+  task before a single argument is read. The decision is the verified
+  `src/capgate.rs`. The core has had no Linux layer since December 2026.
 
 `guest/cap.sh` runs every call and every refusal at EL0 on aarch64, and
 `guest/x86.sh cap` does the same on x86-64.
@@ -84,8 +84,8 @@ calls. Calls 73 to 79 are the shared gateway's and the log shipper's
 exists only in the component model. Each is granted by the command line,
 as the Linux calls they replace were, and answers NOTCAPABLE to any other
 task. Calls 80 to 85 are the core's own calls for a tenant's control task
-and the machine's log shipper, the Linux layer's `0x1200` to `0x1205`
-made through this ABI: the same code (`Shared::control_call`), behind the
+and the machine's log shipper (numbered `0x1200` to `0x1205` inside the
+core, where the Linux layer once took them): the same code (`Shared::control_call`), behind the
 same verified gate (`src/envelope.rs`: only a control task, only for its
 own tenant; a registry tenant's log only with its signature, or for the
 shipper), so they grant nothing new; any other task is answered PERM.
@@ -105,9 +105,7 @@ A capability task has no sockets. It is given connections:
   lets that task open connections to the listener: `link_connect` gives a
   non-blocking descriptor that works with `fd_read`, `fd_write`,
   `sock_recv`, `sock_send`, `sock_shutdown`, `fd_close` and `poll_oneoff`.
-  A Linux task cannot be given `link=` (the Linux layer's call `0x1010`
-  that the gateway used is gone), so no Linux call reaches a tenant's
-  handler. Every listener is linked to by one task, or by the copies of
+  Every listener is linked to by one task, or by the copies of
   one gateway (a port group: `lambda=PORT` and one `tenant=`, typically one
   copy per core). A task does not link to its own listener, and a
   template, clone, builder or runner links to none (a link end is never in
@@ -130,14 +128,14 @@ The gateway runs its own TCP, as every app on the core does (the core has
 no sockets): smoltcp in the task, on the Ethernet frames for its ports.
 `tcp=own` (or `lambda=PORT`, a port group's copy) on a capability task's
 command line grants it, with the ports of its `net=` list (`net=` the
-first word, as on a Linux task). `net_open` gives the network descriptor;
+first word). `net_open` gives the network descriptor;
 `net_claim` holds a port to listen on, in the verified port table;
 `net_take` takes the frames waiting for its ports (never waiting:
 `poll_oneoff` on the descriptor waits); `net_send` sends frames, each one
 checked by the verified `netown::own_may_send` (from its own address and
 ports, to where its `out=` list allows), the rest dropped. These are the
-same checks and the same code (`linux.rs`, `own_call`) as the Linux
-layer's calls `0x1002` to `0x1008`, which `apptcp` makes for a Linux app.
+same checks and the same code (`linux.rs`, `own_call`) the Linux layer's
+calls `0x1002` to `0x1008` used for `apptcp` until December 2026.
 `net_block` gives a block of local ports for connections out (the log
 shipper's to object storage); the frames of those connections come in on
 the same descriptor, and go out only to an address its `out=` list names.
@@ -494,9 +492,7 @@ Each step is one pull request, merged once CI is green:
    lexically with the verified `policy::normalize`, as if that directory
    were the root, so never above it. Opening for writing, creating,
    truncating or appending is ENOTCAPABLE. A boot with a writable
-   `dir=`, or one the task cannot see, stops. (On a Linux task `dir=` is
-   no grant but its program's own argument, as sqlrep and objstore use
-   it.)
+   `dir=`, or one the task cannot see, stops.
    `guest/wasilibc.sh` checks each from C (open, read, fstat, lseek,
    pread, stat, readdir, and the refusals, `..` included). Still to come:
    writable directories (`path_create_directory`, `path_unlink_file`,
@@ -583,17 +579,14 @@ checked the same way. Links and listeners are the verified
 remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 `tools/panic_audit.py`.
 
-**The core without the Linux layer.** The core's default build has no
-Linux layer: without the `linux` feature every task is a capability task,
-with `abi=cap` on its command line or without it (a signed bundle has no
-command line), the gate is asked only whether a call is the capability
-ABI's, and the code of the Linux and native layers is never reached, so
-none of it is in the binary (no Linux call handler, no socket or epoll
-call, no vDSO; `guest/nolinux.sh` checks the symbols, a task with no
-`abi=`, captest, and a Linux program stopped at its first call). The
-core's tests run the capability task `probe` (`linux/probe`) as their
-workload; those whose programs are still Linux ones build the core with
-`--features linux` until they are ported or dropped (ROADMAP.md). With the gateway on the capability
+**The core without the Linux layer.** The core has no Linux layer: every
+task is a capability task, with `abi=cap` on its command line or without
+it, the gate is asked only whether a call is the capability ABI's, and the
+code of the Linux and native layers is gone from the source (no Linux call
+handler, no socket or epoll call, no clone, no vDSO, no writable file
+overlay; `guest/nolinux.sh` checks the symbols, a task with no `abi=`,
+captest, and a Linux system call stopped unread). The core's tests run the
+capability task `probe` (`linux/probe`) as their workload. With the gateway on the capability
 ABI, and the log shipper (`linux/logship`) and a tenant's control task
 (`linux/control`) on it too, a node that serves only functions (the
 gateway, a registry and its tenants, the shipper, control) runs no Linux
@@ -604,6 +597,7 @@ signs its object store requests with the verified SHA-256 and reaches the
 store only at the address its `out=` names (a capability task looks up no
 names); control checks updates with the verified HSS/LMS, as before, and
 serves its connections together, one update at a time, each within 60 s.
-Everything else on the Linux layer is a container's own program (`web`,
-`lambda`, `h3`, `grpcudp`, Go, the Linux CPython and QuickJS) or a
-stateful service on a raw disk region (`sqlrep`, `objstore`).
+What was left on the Linux layer is to fix (ROADMAP.md): the stateful
+services on a raw disk region (`sqlrep`, `objstore`), the edge proxy and
+`grpcudp`; the containers and the Linux builds of the interpreters are
+dropped.

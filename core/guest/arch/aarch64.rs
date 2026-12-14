@@ -10,8 +10,6 @@ pub const MACHINE: &str = "QEMU -M virt";
 pub const RTC: &str = "PL031 real-time clock";
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "EL0";
-/// What `uname` calls this architecture.
-pub const UNAME: &str = "aarch64";
 pub const CPU_ON: &str = "PSCI CPU_ON";
 
 // ------------------------------------------------------------------ boot ----
@@ -724,17 +722,6 @@ pub fn rtc_init() -> u64 {
 /// clock).
 pub fn wall_us() -> u64 {
     BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed).saturating_add(now_us())
-}
-
-/// What a process's own clock (the vDSO, `vdso.rs`) needs to tell the time
-/// exactly as `now_us` and `wall_us` do: `US_MULT` and the boot's
-/// microseconds since the epoch. None for a timer of 1 MHz or slower,
-/// which divides instead: every clock read is then a system call.
-pub fn clock_params() -> Option<(u64, u64)> {
-    match us_mult() {
-        0 => None,
-        m => Some((m, BOOT_EPOCH_US.load(core::sync::atomic::Ordering::Relaxed))),
-    }
 }
 
 /// Tell the thread about to run when it is next due to make a system call
