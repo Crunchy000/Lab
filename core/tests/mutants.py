@@ -323,6 +323,15 @@ MUTANTS = [
      "t.push(0x80);", "t.push(0x00);"),
     ("shapad.rs", "the length is in bytes, not bits",
      "let bits: u64 = (len as u64).wrapping_mul(8);", "let bits: u64 = len as u64;"),
+    # ---- SHA-256 against FIPS 180-4 (sha256.rs)
+    ("sha256.rs", "a round's rotation is off by one",
+     "x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)", "x.rotate_right(2) ^ x.rotate_right(12) ^ x.rotate_right(22)"),
+    ("sha256.rs", "the message schedule takes the wrong earlier word",
+     "w[t] = wadd(wadd(wadd(w[t - 16], s0), w[t - 7]), s1);", "w[t] = wadd(wadd(wadd(w[t - 16], s0), w[t - 6]), s1);"),
+    ("sha256.rs", "a message 56 bytes into its last block gets no second padding block",
+     "if self.fill > 56 {", "if self.fill > 57 {"),
+    ("sha256.rs", "a digest byte is shifted wrong",
+     "out[4 * j + 2] = (v >> 8u32) as u8;", "out[4 * j + 2] = (v >> 9u32) as u8;"),
     # ---- verified descriptor table of the capability ABI (captab.rs)
     ("captab.rs", "an open is taken without checking it is beneath a granted directory",
      "        if !self.admits(path.as_slice()) {\n            return Err(true);", "        if false {\n            return Err(true);"),

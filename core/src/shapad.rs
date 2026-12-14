@@ -125,4 +125,20 @@ pub fn tail(data: &[u8]) -> (r: (usize, Vec<u8>))
     (full, t)
 }
 
+/// This padding is `sha256.rs`'s, so the CPU's instructions on `tail` and
+/// the message's whole blocks compute `sha256::digest` exactly when they
+/// compress as FIPS 180-4 says.
+pub proof fn same_padding(len: nat)
+    ensures
+        padding(len) == crate::sha256::padding(len),
+{
+    let v = ((len * 8) % 0x1_0000_0000_0000_0000) as u64;
+    assert forall|i: int| 0 <= i < 8 implies #[trigger] be64(v)[i] == crate::sha256::be64(v)[i] by {
+        let s = (56 - 8 * i) as u64;
+        assert(((v >> s) & 0xff) as u8 == (v >> s) as u8) by (bit_vector);
+    }
+    assert(be64(v) =~= crate::sha256::be64(v));
+    assert(padding(len) =~= crate::sha256::padding(len));
+}
+
 } // verus!
