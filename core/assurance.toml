@@ -131,7 +131,7 @@ layer = "core"
 name = "Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads"
 status = "tested"
 evidence = "guest/cap.sh, guest/x86.sh cap; panic audit"
-files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi"]
+files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi", "guest/linux/probe"]
 relies = ["capgate", "usercopy", "vmem", "threads"]
 
 [[component]]

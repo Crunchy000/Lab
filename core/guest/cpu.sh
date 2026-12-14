@@ -5,26 +5,26 @@
 #   B  tenant 2, no cap: gets what the others leave (about 60%)
 #   C, D  tenant 3, tenant_cpu=20: 20% between the two of them, and D
 #         task_cpu=5: no more than 5% of it for D, the rest for C
-# Each says how much CPU time it got (CLOCK_PROCESS_CPUTIME_ID); the core's
+# Each says how much CPU time it got (CLOCK_PROCESS_CPUTIME, `probe spin`); the core's
 # own count, and its usage report per tenant, must agree. One core, so the
 # shares are of that core.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+cargo build --release --features isolation -q
+(cd linux/probe && cargo build --release -q)
+probe=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'hello spin A 10 tenant=1 tenant_cpu=20\0' > "$tmp/cmd0"
-printf 'image=0 hello spin B 10 tenant=2\0' > "$tmp/cmd1"
-printf 'image=0 hello spin C 10 tenant=3 tenant_cpu=20\0' > "$tmp/cmd2"
-printf 'image=0 hello spin D 10 tenant=3 task_cpu=5\0' > "$tmp/cmd3"
+printf 'abi=cap probe spin A 10 tenant=1 tenant_cpu=20\0' > "$tmp/cmd0"
+printf 'abi=cap image=0 probe spin B 10 tenant=2\0' > "$tmp/cmd1"
+printf 'abi=cap image=0 probe spin C 10 tenant=3 tenant_cpu=20\0' > "$tmp/cmd2"
+printf 'abi=cap image=0 probe spin D 10 tenant=3 task_cpu=5\0' > "$tmp/cmd3"
 log="$tmp/serial.log"
 timeout 120 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 640M -smp 1 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \

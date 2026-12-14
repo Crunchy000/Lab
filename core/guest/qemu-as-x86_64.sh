@@ -40,7 +40,8 @@ while (($#)); do
           *aarch64-unknown-linux-musl*) build "$f"; v=${v//aarch64-unknown-linux-musl/x86_64-unknown-linux-musl} ;;
           */linux/capabi/target/aarch64-unknown-none/*|linux/capabi/target/aarch64-unknown-none/*|\
           */linux/relay/target/aarch64-unknown-none/*|linux/relay/target/aarch64-unknown-none/*|\
-          */linux/logship/target/aarch64-unknown-none/*|linux/logship/target/aarch64-unknown-none/*)
+          */linux/logship/target/aarch64-unknown-none/*|linux/logship/target/aarch64-unknown-none/*|\
+          */linux/probe/target/aarch64-unknown-none/*|linux/probe/target/aarch64-unknown-none/*)
             # A capability task: no libc, built for the bare target.
             d=${f%%/target/*}; d=${d#"$g"/}
             ex=(); [[ $f == */release/examples/* ]] && ex=(--example "${f##*/}")

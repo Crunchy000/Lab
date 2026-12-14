@@ -3,8 +3,8 @@
 # pins signed it (src/bundle.rs, verified; the signature is HSS/LMS,
 # RFC 8554, hash-only, checked by src/lms.rs, also verified). A fresh key is made for the
 # run and its public half built into the core (CORE_RELEASE_KEY). Then, each in its own boot:
-#   * a std program (linux/hello) in a signed bundle runs, with the heap,
-#     memory (192 MiB) and ports its signed manifest grants
+#   * a program (the capability task linux/probe) in a signed bundle runs,
+#     with the heap, memory (192 MiB) and ports its signed manifest grants
 #   * two processes, each from its own signed bundle, both run
 #   * the same bundle with one payload byte changed is refused at boot
 #   * the same bundle with one manifest byte changed is refused at boot
@@ -25,10 +25,10 @@ $tool keygen "$tmp/release.key"
 pub="$tmp/release.key.pub"
 $tool keygen "$tmp/other.key" >/dev/null
 # A core with this run's key pinned, in its own target directory.
-CORE_RELEASE_KEY="$(cd "$tmp" && pwd)/release.key.pub" CARGO_TARGET_DIR=target/bundle cargo build --release --features isolation,linux --bin core -q
+CORE_RELEASE_KEY="$(cd "$tmp" && pwd)/release.key.pub" CARGO_TARGET_DIR=target/bundle cargo build --release --features isolation --bin core -q
 kernel=target/bundle/aarch64-unknown-none/release/core
-(cd linux/hello && cargo build --release -q)
-elf=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+(cd linux/probe && cargo build --release -q)
+elf=linux/probe/target/aarch64-unknown-none/release/probe
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 
 cp "$tmp/release.key" "$tmp/fresh.key"
@@ -66,8 +66,8 @@ grep -aq "memory: process 0 has 192 MiB (3 units, signed manifest)" "$tmp/out.lo
   || { cat "$tmp/out.log"; echo "FAIL  the signed manifest's memory was not granted"; exit 1; }
 grep -aq "heap: process 0 is limited to 16384 KiB of the core's heap (signed manifest)" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the manifest's heap was not applied"; exit 1; }
-# Only that it ran: whether linux/hello's own checks all pass is guest/linux.sh's job.
-grep -aq "hello from std: 1000 entries" "$tmp/out.log" && grep -aq "all pointer checks held" "$tmp/out.log" \
+# Only that it ran: the probe's own checks are guest/nolinux.sh's job.
+grep -aq "probe: 1000 entries" "$tmp/out.log" && grep -aq "probe: all pointer checks held" "$tmp/out.log" \
   || { cat "$tmp/out.log"; echo "FAIL  the signed program did not run"; exit 1; }
 echo "ok    a signed bundle was admitted and its program ran at EL0 under its signed manifest"
 
@@ -82,7 +82,7 @@ echo "ok    two processes, each from its own signed bundle, were admitted and ra
 
 refused() { # the core's reason, what, process 0's image, process 1's if any
   boot "$3" "${4:-}"
-  if grep -aq "hello from std" "$tmp/out.log"; then cat "$tmp/out.log"; echo "FAIL  $2: a program ran"; exit 1; fi
+  if grep -aq "probe: 1000 entries" "$tmp/out.log"; then cat "$tmp/out.log"; echo "FAIL  $2: a program ran"; exit 1; fi
   grep -aq "FAIL  core: process $1" "$tmp/out.log" \
     || { cat "$tmp/out.log"; echo "FAIL  $2: not refused with: process $1"; exit 1; }
   echo "ok    refused at boot (process $1): $2"
