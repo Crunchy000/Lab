@@ -340,8 +340,8 @@ id = "arenas"
 layer = "core"
 name = "Heap shares per container, charging each call, restart on spill"
 status = "tested"
-evidence = "guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build"
-files = ["guest/rt.rs", "guest/heap.sh", "src/pages.rs"]
+evidence = "per-call peak checked by the fuzz build (guest/capfuzz.sh); heap.sh, which used a share up from a Linux program, went with the Linux layer (ROADMAP.md)"
+files = ["guest/rt.rs", "src/pages.rs"]
 relies = ["heapres"]
 
 [[component]]
@@ -377,8 +377,8 @@ id = "glue"
 layer = "core"
 name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
 status = "tested"
-evidence = "guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs)"
-files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh", "guest/secrets.sh", "unit/src/tests/vfs.rs"]
+evidence = "guest/cap.sh, web.sh, procs.sh, secrets.sh; planted bugs; capability ABI fuzzing (guest/capfuzz.sh); the VFS on the host (unit/src/tests/vfs.rs)"
+files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/capfuzz.sh", "guest/secrets.sh", "unit/src/tests/vfs.rs"]
 relies = ["usercopy", "vmem", "abi"]
 
 [[component]]

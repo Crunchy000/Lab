@@ -9,17 +9,15 @@
 #      command line, is one too: guest/bundle.sh).
 #   3. A capability task runs every check of captest, its own TCP included
 #      (`tcp=own`, with a network card).
-#   4. A task that makes a Linux system call (the std `hello`, with
-#      `abi=cap` and without it) is stopped at its first call, unread.
+#   4. A task that makes a Linux system call (`probe foreign`, with
+#      `abi=cap` and without it) is stopped at that call, unread.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
 (cd linux/capabi && cargo build --release -q)
-(cd linux/hello && cargo build --release -q)
 (cd linux/probe && cargo build --release -q)
 core=target/aarch64-unknown-none/release/core
 cap=linux/capabi/target/aarch64-unknown-none/release/captest
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 probe=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -46,7 +44,7 @@ else
 fi
 
 # boot CMDLINE...: one process per command line, from the images in
-# `imgs` (captest by default; the std hello where it says so).
+# `imgs`.
 imgs=()
 boot() {
   local k=0 loaders=()
@@ -78,11 +76,12 @@ has "cap: all checks passed" || fail "captest did not finish"
 has "ok    cap: net_open: its own TCP was granted (tcp=own)" || fail "net_open was refused with tcp=own"
 echo "ok    nolinux: a capability task passes every captest check, its own TCP included"
 
-imgs=(-device "loader,file=$hello,addr=0x47000000,force-raw=on")
+imgs=(-device "loader,file=$probe,addr=0x47000000,force-raw=on")
 for abi in "abi=cap " ""; do
-  boot "${abi}restarts=0 hello"
+  boot "${abi}restarts=0 probe foreign"
+  has "foreign: making a Linux system call" || fail "the probe did not start (${abi:-no abi=})"
   has "abi=cap: a system call outside the capability ABI" || fail "a Linux system call was not stopped (${abi:-no abi=})"
-  has "hello from std" && fail "a Linux program ran (${abi:-no abi=})"
+  has "foreign: the Linux write ran\|foreign: FAILED" && fail "a Linux system call ran (${abi:-no abi=})"
 done
-echo "ok    nolinux: a Linux program is stopped at its first system call, unread, with abi=cap or without"
+echo "ok    nolinux: a Linux system call is stopped, unread, with abi=cap or without"
 echo "ok    nolinux: the core without its Linux layer runs capability tasks only"

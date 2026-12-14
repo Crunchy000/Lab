@@ -36,6 +36,9 @@
 //!   use: MIB MiB mapped, every word written and read back, timed; then
 //!   the same work on one thread and on THREADS (images/stage.sh
 //!   `resources`).
+//! - `probe foreign`: a Linux system call (`write` to stdout, by the Linux
+//!   ABI: `svc #0` on aarch64, `syscall` without bit 62 on x86-64), which
+//!   the core must stop unread (guest/nolinux.sh).
 //! - `probe serve PORT`: HTTP on PORT, on its own TCP (`tcp=own
 //!   net=PORT`): a canary beside a test (guest/capfuzz.sh), and the target
 //!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`),
@@ -81,6 +84,7 @@ fn main() {
         "wiped" => wiped(num(2, 12)),
         "threads" => threads(),
         "shootdown" => shootdown(),
+        "foreign" => foreign(),
         "resprobe" => resprobe(&arg(2), num(3, 64), num(4, 1).clamp(1, 15)),
         "" => plain(),
         other => fail("probe", format!("no such mode {other:?}")),
@@ -351,6 +355,28 @@ fn shootdown() {
     let t = mono_ns();
     while mono_ns() < t + 1000 * MS {}
     fail("shootdown", String::from("the reader still reads the unmapped page"));
+}
+
+// ----------------------------------------------------------- foreign --
+
+/// `write(1, msg, len)` by the Linux ABI. The core must stop the task at
+/// the call: the line after it is never printed.
+fn foreign() {
+    say!("foreign: making a Linux system call");
+    let msg = b"foreign: the Linux write ran\n";
+    let r: u64;
+    // SAFETY: a system call; whatever the core does, it touches nothing of
+    // this program but its registers.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("svc #0", inlateout("x0") 1u64 => r, in("x1") msg.as_ptr(), in("x2") msg.len(), in("x8") 64u64, options(nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") 1u64 => r, in("rdi") 1u64, in("rsi") msg.as_ptr(), in("rdx") msg.len(),
+                         lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    fail("foreign", format!("the Linux call returned {r:#x}"));
 }
 
 // ---------------------------------------------------------- resprobe --

@@ -4,9 +4,9 @@
 //!
 //! Proven: the overlay's bytes and limits (`files.rs`, the `Store`), which
 //! secrets a tenant sees (`policy::visible`) and the path rules
-//! (`policy::normalize`). Tested in QEMU (`guest/linux.sh`, `secrets.sh`,
-//! `persist.sh` and others) and by the system-call fuzzer, through Linux
-//! programs. Unverified, and so the subject here: the parse of the archive,
+//! (`policy::normalize`). Tested in QEMU (`guest/secrets.sh`, `wasilibc.sh`,
+//! the CPython tests) and by the capability ABI fuzzer, through
+//! capability tasks' directories (`dir=`). Unverified, and so the subject here: the parse of the archive,
 //! the map from names to the store's files, the whiteouts that delete base
 //! files, the directory tree, and the `/data` snapshot a volume holds.
 //!

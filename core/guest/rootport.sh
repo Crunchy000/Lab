@@ -9,8 +9,9 @@
 #   * web.sh: virtio-net behind a port, MSI-X through the GICv2m frame
 #   * web.sh on a GICv3: the same MSI-X vector as an LPI through the ITS,
 #     with the requester id of the bus behind the port (bus << 8)
-#   * nvme.sh: the volumes on an NVMe controller behind a port
-#   * persist.sh: the volumes on virtio-blk behind a port
+#   * an NVMe controller and a virtio-blk disk, each behind a port, found
+#     there (the volumes that ran on them were the Linux layer's: to fix
+#     with objstore and sqlrep, ROADMAP.md)
 set -euo pipefail
 cd "$(dirname "$0")"
 export QEMU_AARCH64="$PWD/qemu-rootport.sh"
@@ -35,13 +36,19 @@ check "woken by (the network card's|its) MSI-X vector \(GIC (8[0-9]{3}|9[0-9]{3}
 check "the network card's interrupt \(GIC (8[0-9]{3}|9[0-9]{3})\) woke a sleeping core" "gic3: and the LPI arrives (the ITS maps the requester id of the bus behind the port)"
 echo "ok    web.sh on a GICv3 behind a root port"
 
-PERSIST_LOG="$plog" ./nvme.sh > "$out" 2>&1 || { tail -60 "$out"; echo "FAIL  nvme.sh behind a root port"; exit 1; }
-cat "$plog" >> "$out"
-check "root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00\.0 1b36:0010 NVMe disk controller" "nvme: the NVMe controller is found behind a root port"
-check "ok    the core's volumes run on an NVMe disk" "nvme: the volumes run on it"
-
-PERSIST_LOG="$plog" ./persist.sh > "$out" 2>&1 || { tail -60 "$out"; echo "FAIL  persist.sh behind a root port"; exit 1; }
-cat "$plog" >> "$out"
-check "root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00\.0 1af4:1042 virtio disk" "persist: the virtio disk is found behind a root port"
-check "ok    persistent volume: synced data survives" "persist: the volumes run on it"
-echo "ok    devices behind PCIe root ports: network (GICv2m and ITS) and disks (NVMe, virtio-blk)"
+# The disks: found behind their ports with the probe running beside them.
+(cd linux/probe && cargo build --release -q --target aarch64-unknown-none)
+printf 'restarts=0 probe\0' > "$plog.cmd"
+truncate -s 1M "$plog.nvme" "$plog.blk"
+timeout 120 "$QEMU_AARCH64" -M virt,highmem-ecam=off -cpu cortex-a57 -m 256M -display none \
+  -nodefaults -no-reboot -serial "file:$out" -semihosting-config enable=on,target=native \
+  -kernel target/aarch64-unknown-none/release/core \
+  -device "loader,file=linux/probe/target/aarch64-unknown-none/release/probe,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$plog.cmd,addr=0x46ff0000,force-raw=on" \
+  -drive "if=none,file=$plog.nvme,format=raw,id=d0" -device nvme,drive=d0,serial=lab0 \
+  -drive "if=none,file=$plog.blk,format=raw,id=d1" -device virtio-blk-pci,drive=d1 || true
+rm -f "$plog.cmd" "$plog.nvme" "$plog.blk"
+check "root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00\.0 1b36:0010 NVMe disk controller" "disks: the NVMe controller is found behind a root port"
+check "root port 1b36:000c, bus 0[0-9a-f] behind it: 0[0-9a-f]:00\.0 1af4:1042 virtio disk" "disks: the virtio disk is found behind a root port"
+check "probe: all checks passed" "disks: the probe ran beside them"
+echo "ok    devices behind PCIe root ports: network (GICv2m and ITS) and disks (NVMe, virtio-blk) found"

@@ -5,9 +5,10 @@
 //!
 //! Proven (`volume.rs`): the regions are disjoint and on the disk, each half
 //! stays inside its region, and a header is believed only when it is whole
-//! and its payload fits the half. Tested in QEMU (`guest/persist.sh`): one
-//! crash, a reboot, a corrupted copy, a sync over the volume's size, nothing
-//! written outside the region.
+//! and its payload fits the half. Tested in QEMU (`guest/persist.sh`, until it
+//! went with the Linux layer: the volumes are to fix with objstore and
+//! sqlrep, ROADMAP.md): one crash, a reboot, a corrupted copy, a sync over
+//! the volume's size, nothing written outside the region.
 //!
 //! Added here: a save cut short after any of its writes, or part way
 //! through one, leaves a disk from which the next start loads the copy
