@@ -167,17 +167,13 @@ jobs:
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: No panic reachable after boot, except where proven or an allocation failure
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
-      - name: The same audit on a core with the Linux layer (the tests still built with it)
-        run: |
-          (cd guest && CARGO_TARGET_DIR=target/linux cargo build --release --features isolation,linux --bin core -q)
-          python3 tools/panic_audit.py guest/target/linux/aarch64-unknown-none/release/core
-      - name: The panic audit catches each of ten planted panics
+      - name: The panic audit catches each of nine planted panics
         run: python3 tests/panic_mutants.py
       - name: The same audit on the x86-64 core
         run: |
           (cd guest && cargo build --release --features isolation --bin core -q --target x86_64-unknown-none)
           python3 tools/panic_audit.py guest/target/x86_64-unknown-none/release/core
-      - name: It catches each of twelve panics planted in the x86-64 build
+      - name: It catches each of eleven panics planted in the x86-64 build
         run: python3 tests/panic_mutants.py x86_64
       - name: Prove the x86-64 core's ring 3 entry and exit code, and that removing any instruction of it is noticed
         run: python3 tests/asm_proof_x86.py --mutants guest/target/x86_64-unknown-none/release/core

@@ -43,7 +43,7 @@ pub const PAGE: u64 = 4096;
 ///   0x4800_0000  image (musl static ELF, loaded here by the core)
 ///   0x4900_0000  brk heap  .. 0x4a00_0000
 ///   0x4a00_0000  mmap area .. 0x4be0_0000
-///   0x4be4_0000  vDSO, one page (guest/vdso.rs), alone in the guard gap
+///   0x4be4_0000  (the vDSO's page until December 2026), in the guard gap
 ///   0x4bef_f000  stack     .. 0x4bff_f000 (grows down)
 ///   0x4c00_0000  more mmap area, up to the end of the window, for a
 ///                process of more than one 64 MiB unit

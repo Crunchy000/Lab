@@ -19,6 +19,10 @@
 # VM 2 out (its superblock's note on /dev/region); VM 2 booted again
 # rejoins both by itself.
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "objcluster.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 cd "$(dirname "$0")"
 cargo build --release --features isolation,linux -q
 (cd linux/objstore && cargo build --release -q --target aarch64-unknown-linux-musl)

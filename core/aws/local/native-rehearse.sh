@@ -11,6 +11,10 @@
 # Needs QEMU (aarch64), nc, and the repository's toolchains (the core,
 # objstore, sqlrep through Zig).
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "native-rehearse.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 here="$(cd "$(dirname "$0")" && pwd)"
 core="$(dirname "$(dirname "$here")")"
 tmp="$(mktemp -d)"

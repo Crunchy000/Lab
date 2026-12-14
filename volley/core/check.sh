@@ -11,6 +11,11 @@
 # Needs qemu-system-aarch64, the core (built here from ../core/guest) and a
 # host build of volley (cargo build --release).
 set -euo pipefail
+# To fix: volley ran on the core as a Linux program (svc #0, apptcp), and the
+# core has no Linux layer any more. It needs a port to the capability ABI
+# (core/CAPABI.md) before this runs again.
+echo "volley/core/check.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 here="$(cd "$(dirname "$0")" && pwd)"
 guest="$here/../../core/guest"
 n="${N:-2}" secs="${SECS:-3}" conns="${CONNS:-8}"

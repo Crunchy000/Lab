@@ -25,6 +25,10 @@
 #     deadline, a spliced connection quiet both ways is closed after `idle`,
 #     and clients past `maxconn` are closed at once.
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "edge.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 cd "$(dirname "$0")"
 cargo build --release --features isolation,linux -q
 (cd linux/edge && cargo build --release -q)
