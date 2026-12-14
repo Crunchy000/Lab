@@ -73,6 +73,8 @@ pub mod captab;
 pub mod linktab;
 #[path = "../../src/layerhdr.rs"]
 pub mod layerhdr;
+#[path = "../../src/codetree.rs"]
+pub mod codetree;
 #[path = "../../src/regids.rs"]
 pub mod regids;
 #[path = "../../src/nospec.rs"]

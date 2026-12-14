@@ -61,6 +61,7 @@ pub mod sharing;
 pub mod shapad;
 pub mod captab;
 pub mod layerhdr;
+pub mod codetree;
 
 /// The chunk table's one trusted write (`chunks::Ram::zero`). The host test
 /// binary never hands out memory chunks, so it refuses every wipe.

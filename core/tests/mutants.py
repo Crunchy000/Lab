@@ -365,6 +365,15 @@ MUTANTS = [
      "                let _ = self.fds.replace(i, Fd::Listener { li, nonblock: nb });", "                let _ = self.fds.replace(i, Fd::Link { id: li, nonblock: nb });"),
     ("captab.rs", "closing one descriptor empties another",
      "        let r = self.fds.remove(fd as usize);", "        let r = self.fds.remove(0);"),
+    # ---- verified reading of a tenant's code records (codetree.rs)
+    ("codetree.rs", "a name of any byte is taken (a NUL, a backslash)",
+     "    if !name_ok(b, name, s) {\n        return None;\n    }", "    if false {\n        return None;\n    }"),
+    ("codetree.rs", "a file's bytes may run past the end of the input",
+     "    if len - data < dlen {\n        return None;\n    }", "    if len < data {\n        return None;\n    }"),
+    ("codetree.rs", "an empty name is taken",
+     "    if nlen == 0 || nlen > MAX_NAME || len - name < nlen + 4 {", "    if nlen > MAX_NAME || len - name < nlen + 4 {"),
+    ("codetree.rs", "the next record is read from inside this one's bytes",
+     "        at = r.data + r.dlen;", "        at = r.data;"),
     # ---- verified reading of a saved layer's header (layerhdr.rs)
     ("layerhdr.rs", "a permission run above the one asked is taken (a writable and executable page)",
      "if p > max_perm || len == 0 || len > u64::MAX - total {", "if len == 0 || len > u64::MAX - total {"),
