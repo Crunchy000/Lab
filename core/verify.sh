@@ -84,12 +84,6 @@ guest/hostile.sh
 echo '== getrandom: bytes from the entropy device or a wait, never weaker ones =='
 guest/entropy.sh
 
-echo '== UDP in the apps, routed and checked by the verified UDP/IP layer, two processes =='
-guest/udp.sh
-
-echo "== HTTP/3 (quinn + h3) at EL0 over the app's own UDP =="
-guest/h3.sh
-
 echo '== signed task bundles: only what the release key signed boots, and nothing unsigned =='
 guest/bundle.sh
 
@@ -99,12 +93,3 @@ guest/control.sh
 echo '== threads: clone, futex, condvar, barriers, sleeps under the verified thread table =='
 guest/threads.sh
 
-echo '== one web server per container, each running its own TCP: one crashes, the other never notices =='
-guest/containers.sh
-
-echo '== a lambda task and a service; a pool of lambda copies sharing one port =='
-guest/lambda.sh
-guest/pool.sh
-
-echo '== TLS with ALPN, terminated inside the isolated process =='
-guest/tls.sh

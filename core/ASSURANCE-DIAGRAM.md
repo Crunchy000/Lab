@@ -12,12 +12,11 @@ flowchart TB
     direction TB
     subgraph el0_contained["Untrusted at EL0, contained by the proofs"]
       direction LR
-      apps["Container apps (tokio, hyper, std, quinn + h3)"]:::contained
-      apptcp["Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port"]:::contained
+      apps["Linux test programs (tokio, hyper, std), on a core built with the linux feature only"]:::contained
+      apptcp["A Linux test program's own TCP (smoltcp linked in, tcp=own)"]:::contained
       dispatch["HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap)"]:::contained
       control["Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0)"]:::contained
-      tls["TLS (rustls)"]:::contained
-      edge["Edge proxy: forwarding, pools, health checks"]:::contained
+      edge["Edge proxy: forwarding, pools, health checks (TO FIX: a Linux task; must move to the capability ABI before the Linux layer is deleted)"]:::contained
       logship["Log shipper: registry tenants' logs to object storage, in pieces (the operator's)"]:::contained
     end
     subgraph el0_tested["Tested under QEMU"]
@@ -126,15 +125,14 @@ flowchart TB
 
 | Component | Status | Evidence | Relies on |
 |---|---|---|---|
-| Container apps (tokio, hyper, std, quinn + h3) | contained | guest/web.sh, procs.sh, containers.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
-| Each app's own TCP (smoltcp linked in, tcp=own); lambda copies sharing a port | contained | guest/web.sh, apptcp.sh, containers.sh, lambda.sh, pool.sh | App frame gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; ICMP, IP fragments, ARP, TCP routing |
+| Linux test programs (tokio, hyper, std), on a core built with the linux feature only | contained | guest/web.sh, procs.sh | Page tables: isolation, no cross-process reach; User pointer checks, ELF loading |
+| A Linux test program's own TCP (smoltcp linked in, tcp=own) | contained | guest/web.sh | App frame gate (no spoofing); Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device; ICMP, IP fragments, ARP, TCP routing |
 | HTTP handlers, one per tenant (Rust on wasi-libc built native, abi=cap) | contained | guest/dispatch.sh, guest/wasilibc.sh | Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder |
 | Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway | tested | guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs; a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh | Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines; Listeners and links (links.rs): byte streams into a capability task, each end checked against its holder; Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors); Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads |
 | Gateway heads: strict RFC 9112 request heads (end, body length, tenant), handler status lines and header lines | proven | src/h1.rs: parse_head, good, response_head, resp_field; src/gateway.rs: status, head_end, client_dest, may_hold |  |
 | Tenant control task: checks its tenant's signed updates (HSS/LMS, verified lms.rs, at EL0) | contained | a capability task (abi=cap: capgate); its calls core_load .. core_tlogs behind the verified envelope; guest/control.sh (aarch64 and x86-64), guest/logs-registry.sh, guest/cap.sh (each refused without the role), guest/capfuzz.sh | Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature; Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors); Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads |
-| TLS (rustls) | contained | guest/tls.sh |  |
 | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision | proven | src/edge.rs: client_hello, Rules, select, decide, lemma_selects_functional |  |
-| Edge proxy: forwarding, pools, health checks | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device |
+| Edge proxy: forwarding, pools, health checks (TO FIX: a Linux task; must move to the capability ABI before the Linux layer is deleted) | contained | guest/edge.sh | Edge proxy routing: ClientHello SNI and ECH config_id, rule table, decision; Filesystem paths, tenant secrets, caps, descriptors, ports; Network ownership: sockets, UDP delivery and source ports, TCP routing to a port's holder or its group, app egress, raw device |
 | Page tables: isolation, no cross-process reach | proven | src/mmu.rs: lemma_isolated, lemma_no_cross_process, plan_units (1 to 14 units of 64 MiB per process) | Table install: copying descriptors, calling the proved routines; Hardware page-table walk matches mmu::walk |
 | Per-process page map, 4 KiB pages, W^X (#28) | proven | src/mmu.rs: lemma_page, lemma_range | Table install: copying descriptors, calling the proved routines |
 | Capability ABI gate: an abi=cap task reaches only svc #2 (WASI preview 1 calls on granted descriptors) | proven | src/capgate.rs: gate; tests/mutants.py; guest/cap.sh |  |
@@ -167,7 +165,7 @@ flowchart TB
 | Cross-core TLB shootdown: a thread on another core stops using an unmapped page | model | tests/tlb_litmus.py (PR CI): stop, reuse, write with both routines | MMU enable, TTBR0 switch, TLB invalidation (32 instructions); Arm's VMSA memory model and herd7 |
 | Table install: copying descriptors, calling the proved routines | trusted | guest/core.rs; compared with the page map at run time while fuzzing (guest/fuzz.rs) |  |
 | Syscall dispatch, sockets, epoll, VFS, policy glue | tested | guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs) | User pointer checks, ELF loading; Memory syscalls (brk, mmap, munmap, mremap, mprotect, madvise): no panic, no wraparound; Syscall structures (timespec, iovec, msghdr, sockaddr, epoll, pollfd): no panic, no wraparound |
-| Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh, containers.sh (nightly) |  |
+| Secondary start (PSCI), spinlock, idle wake | tested | QEMU_SMP=4 guest/web.sh; QEMU_SMP=2 guest/registry.sh, jsrt-registry.sh (capability tasks on two cores) |  |
 | Thread glue (clone, futex, scheduler loop) | tested | guest/threads.sh (QEMU_SMP=4, nightly) |  |
 | Watchdog and process restart | tested | guest/procs.sh, web.sh |  |
 | vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own) | tested | guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in) | User pointer checks, ELF loading; Page tables: isolation, no cross-process reach |
