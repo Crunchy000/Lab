@@ -38,6 +38,12 @@
 //!   gives back a table with no link end or network descriptor, whose listeners are among the
 //!   layer's own, whose paths pass the same check as an open against the
 //!   task's own roots, or nothing; and nothing past the table's bytes.
+//! * **Only the gateway reaches the card.** A table is made knowing
+//!   whether its task runs its own TCP (`tcp=own`: `owns`, fixed for the
+//!   table's life); one that does not never holds `Fd::Net`, however it was
+//!   made (`new`, `for_clone`, `restore`), so `net_claim`, `net_take`,
+//!   `net_send` and `net_info`, which the glue makes only on `Fd::Net`, are
+//!   the gateway's alone. (`wf`, `no_net`.)
 //!
 //! Trusted (the glue): which call is made with which descriptor's contents.
 //! What it can reach that way is bounded here and in `linktab.rs`, which
@@ -111,6 +117,11 @@ pub open spec fn fd_ok(f: Fd, roots: Seq<Seq<u8>>) -> bool {
 /// Every live slot of `s` is `fd_ok`.
 pub open spec fn confined(s: Seq<Option<Fd>>, roots: Seq<Seq<u8>>) -> bool {
     forall|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] is Some ==> fd_ok(s[i]->Some_0, roots)
+}
+
+/// No slot of `s` is the network descriptor.
+pub open spec fn no_net(s: Seq<Option<Fd>>) -> bool {
+    forall|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] is Some ==> !(s[i]->Some_0 is Net)
 }
 
 /// `b` is `a` copied: the same kind, listener or link, and paths.
@@ -377,6 +388,9 @@ pub struct Caps {
     /// The directories it was granted, each `ok_path`: everything it opens
     /// is at or beneath one.
     roots: Vec<Vec<u8>>,
+    /// The task runs its own TCP (`tcp=own`: the gateway). Only such a
+    /// table holds `Fd::Net`.
+    own: bool,
 }
 
 impl Caps {
@@ -386,6 +400,11 @@ impl Caps {
 
     pub closed spec fn rootv(self) -> Seq<Seq<u8>> {
         self.roots@.map_values(|r: Vec<u8>| r@)
+    }
+
+    /// The task runs its own TCP: set when the table is made, never after.
+    pub closed spec fn owns(self) -> bool {
+        self.own
     }
 
     pub closed spec fn inner(self) -> bool {
@@ -399,12 +418,15 @@ impl Caps {
         &&& self.inner()
         &&& self.slots().len() <= MAX_FDS
         &&& confined(self.slots(), self.rootv())
+        &&& (!self.owns() ==> no_net(self.slots()))
     }
 
-    /// A task's table at its start: its three standard streams.
-    pub fn new() -> (c: Caps)
+    /// A task's table at its start: its three standard streams. `own`:
+    /// the task runs its own TCP, so may open its network descriptor.
+    pub fn new(own: bool) -> (c: Caps)
         ensures
             c.wf(),
+            c.owns() == own,
             c.rootv().len() == 0,
             c.slots() == seq![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)],
     {
@@ -416,13 +438,13 @@ impl Caps {
         assert(roots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
         match Slots::from_vec(v, MAX_FDS) {
             Ok(fds) => {
-                let c = Caps { fds, roots };
+                let c = Caps { fds, roots, own };
                 assert(c.slots() =~= seq![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)]);
                 c
             },
             Err(_) => {
                 assert(false);
-                Caps { fds: Slots::new(MAX_FDS), roots }
+                Caps { fds: Slots::new(MAX_FDS), roots, own }
             },
         }
     }
@@ -433,10 +455,11 @@ impl Caps {
             c.wf(),
             c.slots().len() == 0,
             c.rootv().len() == 0,
+            !c.owns(),
     {
         let roots: Vec<Vec<u8>> = Vec::new();
         assert(roots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
-        Caps { fds: Slots::new(0), roots }
+        Caps { fds: Slots::new(0), roots, own: false }
     }
 
     /// One past the highest slot in use.
@@ -470,8 +493,10 @@ impl Caps {
         requires
             old(self).wf(),
             fd_ok(x, old(self).rootv()),
+            x is Net ==> old(self).owns(),
         ensures
             final(self).wf(),
+            final(self).owns() == old(self).owns(),
             final(self).rootv() == old(self).rootv(),
             final(self).roots@ == old(self).roots@,
             r is Some ==> put(old(self).slots(), final(self).slots(), r->Some_0 as int, x),
@@ -669,16 +694,21 @@ impl Caps {
         self.add(Fd::Conn { id })
     }
 
-    /// The task's own frames, as the lowest free descriptor.
+    /// The task's own frames, as the lowest free descriptor; none unless
+    /// the task runs its own TCP (`owns`).
     pub fn net(&mut self) -> (r: Option<usize>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).rootv() == old(self).rootv(),
+            r is Some ==> old(self).owns(),
             r is Some ==> put(old(self).slots(), final(self).slots(), r->Some_0 as int, Fd::Net),
             r is None ==> final(self).slots() == old(self).slots(),
     {
+        if !self.own {
+            return None;
+        }
         self.add(Fd::Net)
     }
 
@@ -865,11 +895,12 @@ impl Caps {
     /// numbers, every link end dropped, each listener as the copy `copies`
     /// names for it (its first `(template's, copy)` pair) or dropped, and
     /// everything else copied.
-    pub fn for_clone(&self, copies: &[(usize, usize)]) -> (c: Caps)
+    pub fn for_clone(&self, copies: &[(usize, usize)], own: bool) -> (c: Caps)
         requires
             self.wf(),
         ensures
             c.wf(),
+            c.owns() == own,
             c.rootv() == self.rootv(),
             c.slots().len() == self.slots().len(),
             forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() ==> match self.slots()[i] {
@@ -982,10 +1013,10 @@ impl Caps {
         }
         let roots = self.copy_roots();
         match Slots::from_vec(v, MAX_FDS) {
-            Ok(fds) => Caps { fds, roots },
+            Ok(fds) => Caps { fds, roots, own },
             Err(_) => {
                 assert(false);
-                Caps { fds: Slots::new(MAX_FDS), roots }
+                Caps { fds: Slots::new(MAX_FDS), roots, own }
             },
         }
     }
@@ -1002,6 +1033,7 @@ impl Caps {
             r is Some ==> {
                 let c = r->Some_0;
                 &&& c.wf()
+                &&& c.owns() == self.owns()
                 &&& c.rootv() == self.rootv()
                 &&& forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() && c.slots()[i] is Some ==> match c.slots()[i]->Some_0 {
                     Fd::Link { .. } | Fd::Conn { .. } | Fd::Net => false,
@@ -1089,7 +1121,7 @@ impl Caps {
         }
         let roots = self.copy_roots();
         match Slots::from_vec(v, MAX_FDS) {
-            Ok(fds) => Some(Caps { fds, roots }),
+            Ok(fds) => Some(Caps { fds, roots, own: self.own }),
             Err(_) => None,
         }
     }

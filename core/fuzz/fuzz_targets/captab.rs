@@ -146,7 +146,8 @@ fn put(m: &mut Vec<Option<M>>, x: M) -> Option<usize> {
     }
 }
 
-fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>]) {
+fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>], own: bool) {
+    assert!(own || !m.iter().any(|e| matches!(e, Some(M::Net))), "a network descriptor in a table that runs no TCP");
     assert_eq!(t.len(), m.len(), "the table's length");
     for (k, e) in m.iter().enumerate() {
         assert_eq!(t.get(k as u64).map(view), *e, "slot {k}");
@@ -160,7 +161,10 @@ fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>]) {
 
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
-    let mut t = Caps::new();
+    // Does the task run its own TCP (the gateway)? Only then a network
+    // descriptor.
+    let mut own = i.bool();
+    let mut t = Caps::new(own);
     let mut m: Vec<Option<M>> = vec![Some(M::Stdin), Some(M::Stdout), Some(M::Stderr)];
     let mut roots: Vec<Vec<u8>> = Vec::new();
     let mut step = 0;
@@ -225,7 +229,10 @@ fuzz_target!(|data: &[u8]| {
                     let id = i.below(64);
                     assert_eq!(t.connected(id), put(&mut m, M::Conn(id)));
                 }
-                _ => assert_eq!(t.net(), put(&mut m, M::Net)),
+                _ => {
+                    let want = if own { put(&mut m, M::Net) } else { None };
+                    assert_eq!(t.net(), want, "net, own {own}");
+                }
             },
             5 | 6 => {
                 // An open: beneath a descriptor, then open what it names.
@@ -285,7 +292,8 @@ fuzz_target!(|data: &[u8]| {
                 if i.bool() {
                     // A clone: each listener to its copy, if it has one.
                     let copies: Vec<(usize, usize)> = (0..i.below(6)).map(|_| (i.below(8), 100 + i.below(8))).collect();
-                    t = t.for_clone(&copies);
+                    own = i.bool();
+                    t = t.for_clone(&copies, own);
                     for e in m.iter_mut() {
                         *e = match e.take() {
                             Some(M::Link(..) | M::Conn(..) | M::Net) | None => None,
@@ -312,7 +320,7 @@ fuzz_target!(|data: &[u8]| {
                                 }
                                 rm.push(e);
                             }
-                            check(&r, &rm, &roots);
+                            check(&r, &rm, &roots, own);
                             if i.bool() {
                                 t = r;
                                 m = rm;
@@ -324,6 +332,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        check(&t, &m, &roots);
+        check(&t, &m, &roots, own);
     }
 });
