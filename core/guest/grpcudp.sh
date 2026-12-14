@@ -12,7 +12,7 @@
 # HTTP on it from the same tokio runtime, as an app with both would.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/grpcudp && cargo build --release -q --example echo && cargo build --release -q --example echo --target aarch64-unknown-linux-musl)
 host_echo="linux/grpcudp/target/$(rustc -vV | sed -n 's/host: //p')/release/examples/echo"
 elf=linux/grpcudp/target/aarch64-unknown-linux-musl/release/examples/echo

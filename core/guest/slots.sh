@@ -9,7 +9,7 @@
 #   boot 3: two slots that overlap: the boot stops and says so.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 # CORE_ARCH=x86_64 (x86.sh): the programs for the x86-64 core.
 triple="${CORE_ARCH:-aarch64}-unknown-linux-musl"
 (cd linux/hello && cargo build --release -q --target "$triple")

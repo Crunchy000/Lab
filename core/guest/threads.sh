@@ -20,7 +20,7 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); fault="page fault" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation -q
+cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
 (cd linux/threads && cargo build --release -q --target "$arch-unknown-linux-musl")
 elf=linux/threads/target/$arch-unknown-linux-musl/release/threads
 tmp="$(mktemp -d)"

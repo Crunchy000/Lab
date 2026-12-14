@@ -67,7 +67,7 @@ MUTANTS = ONLY_ARCH[ARCH] + [
 
 def build():
     env = dict(os.environ, CARGO_TARGET_DIR=TARGET)
-    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation", "--bin", "core", "-q",
+    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation,linux", "--bin", "core", "-q",
                         "--target", f"{ARCH}-unknown-none"],
                        cwd=GUEST, env=env, capture_output=True, text=True)
     return r.returncode == 0, r.stderr

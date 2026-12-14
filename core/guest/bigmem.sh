@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 MEM="${MEM:-8G}"
 PROCS="${PROCS:-8}"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/hello && cargo build --release -q)
 hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 tmp="$(mktemp -d)"

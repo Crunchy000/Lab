@@ -18,7 +18,7 @@ port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0));
 ctl=""
 cleanup() { [[ -n $ctl ]] && kill "$ctl" 2>/dev/null; pkill -KILL -f "file:$tmp/vm" 2>/dev/null || true; rm -rf "$tmp"; }
 trap cleanup EXIT
-(cd "$core/guest" && cargo build --release --features isolation -q)
+(cd "$core/guest" && cargo build --release --features isolation,linux -q)
 cp "$core/guest/target/aarch64-unknown-none/release/core" "$tmp/core"
 for i in 0 1 2; do "$core/images/node-stage.sh" "$tmp/stage$i.img" "10.42.$((i + 1)).51/16" > /dev/null; done
 python3 "$here/qemuctl.py" "$port" "$tmp" > "$tmp/qemuctl.log" 2>&1 &

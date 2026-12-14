@@ -16,7 +16,7 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); rtc="wall clock: the PC's real-time clock" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation -q
+cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
 (cd linux/hello && cargo build --release -q --target "$arch-unknown-linux-musl")
 hello=linux/hello/target/$arch-unknown-linux-musl/release/hello
 tmp="$(mktemp -d)"

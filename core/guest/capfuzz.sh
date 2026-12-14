@@ -23,7 +23,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 secs="${FUZZ_SECS:-30}"
 seed="${FUZZ_SEED:-$RANDOM}"
-cargo build --release --features fuzz --bin core --target-dir target/fuzz -q
+cargo build --release --features fuzz,linux --bin core --target-dir target/fuzz -q
 kernel=target/fuzz/aarch64-unknown-none/release/core
 (cd linux/capabi && cargo build --release -q)
 (cd linux/web && cargo build --release -q)

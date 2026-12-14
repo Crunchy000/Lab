@@ -23,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 command -v nc > /dev/null || { echo "nodes.sh: needs nc (netcat)"; exit 1; }
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 tmp="$(mktemp -d)"
 # NODES_LOGS=DIR keeps the three consoles there.
 cleanup() {

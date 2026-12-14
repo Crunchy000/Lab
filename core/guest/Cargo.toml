@@ -39,6 +39,12 @@ required-features = ["isolation"]
 
 [features]
 isolation = []
+# The Linux layer: the Linux system calls (linux.rs, sock.rs, vfs.rs) and
+# the core's native calls, for tasks without `abi=cap`. Off, every task is
+# a capability task and the core holds no code of the other two layers
+# (`LINUX` in core.rs). On only for the tests whose programs are still
+# Linux ones; it is going away.
+linux = []
 # The fuzz build (fuzz.sh; never for production): fuzzing calls, run-time
 # checks of the proven invariants, and with fuzz-cov, coverage from
 # SanitizerCoverage counters (needs the RUSTFLAGS fuzz.sh sets).

@@ -6,7 +6,7 @@
 # program to the core: the same Linux-style system calls as any other.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 py=linux/python/out
 [[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/build.sh
 tmp="$(mktemp -d)"
