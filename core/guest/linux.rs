@@ -127,7 +127,7 @@ impl Proc {
     /// unset).
     pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, own_tcp: bool, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         crate::netstack::mark_own(owner, own_tcp);
-        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0, cap: cap::Caps::new() }
+        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0, cap: cap::Caps::new(own_tcp) }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -192,7 +192,7 @@ impl Proc {
             args: self.args.clone(),
             env: self.env.clone(),
             cpu_us: 0,
-            cap: self.cap.for_clone(listener),
+            cap: self.cap.for_clone(own_tcp, listener),
         }
     }
 
