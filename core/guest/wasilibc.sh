@@ -58,7 +58,7 @@ echo "ok    wasilibc: a C program on wasi-libc passed $n checks under abi=cap, b
 # A listener ahead of the directory: descriptor 3 is the listener, /etc is
 # 4, and the C library's scan for preopened directories skips the one to
 # find the other.
-boot "abi=cap restarts=0 listen=web dir=/etc::/etc:ro hello one two" "restarts=0 link=web hello"
+boot "abi=cap restarts=0 listen=web dir=/etc::/etc:ro hello one two" "abi=cap restarts=0 image=0 link=web dir=/etc::/etc:ro hello"
 has "^FAIL  wasilibc: " && fail "a wasi-libc check failed with a listener at descriptor 3"
 has "wasilibc: all checks passed" || fail "the wasi-libc program did not finish with a listener at descriptor 3"
 echo "ok    wasilibc: with a listener at descriptor 3, the preopened directory after it is found"
