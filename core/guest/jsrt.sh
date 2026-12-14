@@ -83,13 +83,13 @@ echo "ok    jsrt: a module ran to completion under abi=cap: timers, microtasks, 
 # 2. Serve mode, behind the gateway.
 port="$(./port.sh)"
 printf '%s\0' "abi=cap listen=js restarts=3 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
-printf '%s\0' "abi=cap relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd1"
+printf '%s\0' "abi=cap relay 8080 js link=js tcp=own restarts=0 slot=12+4" > "$tmp/cmd1"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
   -device "loader,file=$tmp/app,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
+  -device "loader,file=$relay,addr=0x47C00000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
