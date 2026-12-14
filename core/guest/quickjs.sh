@@ -5,7 +5,7 @@
 # (python.sh), it is an ordinary program to the core.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 qjs=linux/quickjs/out/qjs
 [[ -x $qjs ]] || linux/quickjs/build.sh
 tmp="$(mktemp -d)"

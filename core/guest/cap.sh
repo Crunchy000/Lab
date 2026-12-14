@@ -19,7 +19,7 @@
 #      network descriptor (the gateway's).
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/capabi && cargo build --release -q)
 (cd linux/hello && cargo build --release -q)
 cap=linux/capabi/target/aarch64-unknown-none/release/captest

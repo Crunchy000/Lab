@@ -56,7 +56,7 @@
 #            QEMU_SMP says; the rest of the per-PR run is on one.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/web && cargo build --release -q)
 (cd linux/hostile && cargo build --release -q)
 web=linux/web/target/aarch64-unknown-linux-musl/release/web

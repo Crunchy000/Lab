@@ -26,7 +26,7 @@
 #     and clients past `maxconn` are closed at once.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/edge && cargo build --release -q)
 (cd edgetest && go build -o "${EDGETEST:-/tmp/edgetest}" .)
 et="${EDGETEST:-/tmp/edgetest}"

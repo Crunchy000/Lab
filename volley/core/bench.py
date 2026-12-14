@@ -83,7 +83,7 @@ def sh(cmd, **kw):
 def build():
     log("build: volley for the core (static aarch64 musl), the core, volley for the host (glibc)")
     sh([os.path.join(HERE, "build.sh")])
-    sh(["cargo", "build", "--release", "-q", "--features", "isolation"], cwd=os.path.join(LAB, "core", "guest"))
+    sh(["cargo", "build", "--release", "-q", "--features", "isolation,linux"], cwd=os.path.join(LAB, "core", "guest"))
     try:
         sh(["cargo", "build", "--release", "-q", "--no-default-features", "--target-dir", "target/host"], cwd=VOLLEY_DIR)
     except subprocess.CalledProcessError:

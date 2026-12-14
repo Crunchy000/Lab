@@ -9,7 +9,7 @@
 # refused, reports what it got, and holds on to it.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/hello && cargo build --release -q)
 hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 tmp="$(mktemp -d)"

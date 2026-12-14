@@ -40,7 +40,7 @@
 # host (kvm/README.md), or in CI under emulation with the same command line.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 app="$(linux/sqlrep/build.sh core | tail -1)"
 tmp="$(mktemp -d)"
 pids=()

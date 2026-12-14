@@ -19,7 +19,7 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); level="ring 3"; fault="page fault"; refused="general protection fault" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation -q
+cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
 rel=target/$arch-unknown-none/release
 port="${HTTPD_PORT:-$(./port.sh)}"
 tmp="$(mktemp -d)"

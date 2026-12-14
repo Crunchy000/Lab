@@ -12,7 +12,7 @@
 # the share runs out, and it is never restarted.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/web && cargo build --release -q)
 (cd linux/hello && cargo build --release -q)
 web=linux/web/target/aarch64-unknown-linux-musl/release/web

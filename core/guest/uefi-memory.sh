@@ -19,7 +19,7 @@
 # Needs UEFI_LOADER built (uefi.sh builds it), or builds it.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation --bin core -q
+cargo build --release --features isolation,linux --bin core -q
 (cd ../uefi && CORE_ELF="$PWD/../guest/target/aarch64-unknown-none/release/core" cargo build --release --target aarch64-unknown-uefi -q)
 export UEFI_LOADER="$PWD/../uefi/target/aarch64-unknown-uefi/release/core-uefi.efi"
 (cd linux/hello && cargo build --release -q)

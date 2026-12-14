@@ -33,10 +33,10 @@ if [[ "$cov" == 1 ]]; then
   # call) and a table of their addresses, for the core crate and its deps.
   RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3 \
 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table" \
-    cargo build --release --features fuzz-cov --bin core --target-dir target/fuzz-cov -q
+    cargo build --release --features fuzz-cov,linux --bin core --target-dir target/fuzz-cov -q
   kernel=target/fuzz-cov/aarch64-unknown-none/release/core
 else
-  cargo build --release --features fuzz --bin core --target-dir target/fuzz -q
+  cargo build --release --features fuzz,linux --bin core --target-dir target/fuzz -q
   kernel=target/fuzz/aarch64-unknown-none/release/core
 fi
 (cd linux/fuzz && cargo build --release -q)

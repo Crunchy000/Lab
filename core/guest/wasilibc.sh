@@ -10,7 +10,7 @@
 #   program runs beside it.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 linux/wasilibc/build.sh >/dev/null
 (cd linux/hello && cargo build --release -q)
 prog=linux/wasilibc/out/hello
