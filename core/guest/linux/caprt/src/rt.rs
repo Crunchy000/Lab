@@ -1,6 +1,7 @@
-//! What the gateway needs from the machine, all of it through the
-//! capability ABI (`capabi`): its start, a heap over `mem_map`, the console,
-//! the monotonic clock, and its arguments. No libc.
+//! What a capability task needs from the machine, all of it through the
+//! capability ABI (`capabi`): a heap over `mem_map`, the console, the
+//! clocks, its arguments and environment. No libc. (Its start and panic
+//! are the program's own: `entry!`.)
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,25 +10,12 @@ use core::cell::RefCell;
 
 use capabi::nr;
 
-// The start: the core enters at `_start` with the stack set up and nothing
-// else; there are no constructors and no thread-local storage to set up.
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(".globl _start", "_start:", "bl gw_start", "1: b 1b");
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(".globl _start", "_start:", "and rsp, -16", "call gw_start", "ud2");
-
-#[no_mangle]
-extern "C" fn gw_start() -> ! {
-    crate::main();
-    capabi::proc_exit(0)
-}
-
-/// A value the one thread of the gateway uses; a second borrow while one is
-/// held is a bug, and panics.
+/// A value the task's one thread uses; a second borrow while one is held is
+/// a bug, and panics.
 pub struct Global<T>(RefCell<T>);
 
-// SAFETY: the gateway has one thread (it never calls `thread_spawn`).
+// SAFETY: a task on this runtime has one thread (nothing here calls
+// `thread_spawn`, and a program on it must not).
 unsafe impl<T> Sync for Global<T> {}
 
 impl<T> Global<T> {
@@ -108,14 +96,6 @@ unsafe impl GlobalAlloc for Alloc {
 #[global_allocator]
 static HEAP: Alloc = Alloc(Global::new(Heap { free: [0; CLASSES] }));
 
-/// A panic is a crash: say why, then end (the core restarts the task if
-/// its `restarts=` allows).
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    print(alloc::format!("relay: panic: {}\n", info.message()).as_bytes());
-    capabi::proc_exit(101)
-}
-
 // ------------------------------------------------------------ console --
 
 /// All of `b` to stdout (the console).
@@ -145,14 +125,41 @@ pub fn now_us() -> u64 {
     capabi::clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0) / 1000
 }
 
+/// The wall clock, in microseconds since the Unix epoch.
+pub fn wall_us() -> u64 {
+    capabi::clock_time_get(nr::CLOCK_REALTIME).unwrap_or(0) / 1000
+}
+
+/// Wait `ms` milliseconds (the whole task: for a program with no
+/// executor, `exec::sleep_until` otherwise).
+pub fn sleep_ms(ms: u64) {
+    let sub = [capabi::Subscription::clock(0, ms.saturating_mul(1_000_000), false)];
+    let mut ev = [capabi::Event::default()];
+    let _ = capabi::poll_oneoff(&sub, &mut ev);
+}
+
 // ---------------------------------------------------------- arguments --
 
 /// The command line, as the core gives it (its own words left out).
 pub fn args() -> Vec<String> {
-    let Ok((n, bytes)) = capabi::args_sizes() else { return Vec::new() };
+    strings(capabi::args_sizes(), capabi::args_get)
+}
+
+/// The environment (`KEY=VALUE` each: its `env=` files).
+pub fn environ() -> Vec<String> {
+    strings(capabi::environ_sizes(), capabi::environ_get)
+}
+
+/// The variable `key` of the environment.
+pub fn env(key: &str) -> Option<String> {
+    environ().into_iter().find_map(|kv| kv.strip_prefix(key)?.strip_prefix('=').map(String::from))
+}
+
+fn strings(sizes: Result<(usize, usize), u64>, get: fn(&mut [u64], &mut [u8]) -> Result<(), u64>) -> Vec<String> {
+    let Ok((n, bytes)) = sizes else { return Vec::new() };
     let mut ptrs = alloc::vec![0u64; n];
     let mut buf = alloc::vec![0u8; bytes];
-    if capabi::args_get(&mut ptrs, &mut buf).is_err() {
+    if get(&mut ptrs, &mut buf).is_err() {
         return Vec::new();
     }
     let base = buf.as_ptr() as u64;
@@ -177,6 +184,14 @@ pub fn errno_name(e: u64) -> &'static str {
         nr::EMFILE => "too many descriptors (EMFILE)",
         nr::EFAULT => "bad address (EFAULT)",
         nr::EINVAL => "invalid argument (EINVAL)",
+        nr::EPERM => "not permitted (EPERM)",
+        nr::ENOENT => "no such entry (ENOENT)",
+        nr::EADDRINUSE => "address in use (EADDRINUSE)",
+        nr::EADDRNOTAVAIL => "no local ports left (EADDRNOTAVAIL)",
+        nr::EACCES => "not allowed (EACCES)",
+        nr::E2BIG => "too big (E2BIG)",
+        nr::ENOEXEC => "not a program this core loads (ENOEXEC)",
+        nr::ETIMEDOUT => "timed out (ETIMEDOUT)",
         _ => "error",
     }
 }

@@ -69,13 +69,24 @@ library both include.
 | 75 | `net_claim(fd, port)` | hold TCP port PORT to listen on, within its `net=` list (the verified port table) |
 | 76, 77 | `net_take(fd, buf, len, *n)`, `net_send(fd, buf, len, *n)` | the frames for its ports in; frames out, each through the verified check (`netown::own_may_send`) |
 | 78 | `net_info(fd, buf)` | its address, prefix, gateway and MAC |
+| 79 | `net_block(fd, *port)` | a block of 1024 local ports for its connections out (the verified block table), to the addresses its `out=` list names; ADDRNOTAVAIL when every block is taken |
+| 80 | `core_load(target, image, len)` | a control task (`role=control`) puts a program into one of its own tenant's workloads and restarts it (the verified envelope, `elf.rs`); PERM, 2BIG, NOEXEC |
+| 81, 82 | `core_logs(target, buf, len, cursor, *n)`, `core_stats(target, buf, len, *n)` | a control task reads one of its own tenant's processes' log, or its state and counters |
+| 83, 84 | `core_tnonce(buf)`, `core_tlogs(req, req_len, buf, len, *n)` | a control task relays a registry tenant's request for its log, signed by the tenant's key over a nonce the core gave |
+| 85 | `core_tship(line, buf, len, cursor, *n)` | the log shipper (`role=logship`) reads registry tenant LINE's log; NOENT past the last |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
-calls. Calls 73 to 78 are the shared gateway's (below): WASI preview 1 has
-no call to open a connection, and wasi:sockets exists only in the
-component model. Each is granted by the command line, as the Linux calls
-they replace were, and answers NOTCAPABLE to any other task.
+calls. Calls 73 to 79 are the shared gateway's and the log shipper's
+(below): WASI preview 1 has no call to open a connection, and wasi:sockets
+exists only in the component model. Each is granted by the command line,
+as the Linux calls they replace were, and answers NOTCAPABLE to any other
+task. Calls 80 to 85 are the core's own calls for a tenant's control task
+and the machine's log shipper, the Linux layer's `0x1200` to `0x1205`
+made through this ABI: the same code (`Shared::control_call`), behind the
+same verified gate (`src/envelope.rs`: only a control task, only for its
+own tenant; a registry tenant's log only with its signature, or for the
+shipper), so they grant nothing new; any other task is answered PERM.
 
 ## Listeners and links
 
@@ -120,9 +131,11 @@ first word, as on a Linux task). `net_open` gives the network descriptor;
 checked by the verified `netown::own_may_send` (from its own address and
 ports, to where its `out=` list allows), the rest dropped. These are the
 same checks and the same code (`linux.rs`, `own_call`) as the Linux
-layer's calls `0x1002` to `0x1008`, which `apptcp` makes for a Linux app;
-only the outgoing port block and UDP are left out, as the gateway needs
-neither. A raw disk region (`region=`) is still refused to a capability
+layer's calls `0x1002` to `0x1008`, which `apptcp` makes for a Linux app.
+`net_block` gives a block of local ports for connections out (the log
+shipper's to object storage); the frames of those connections come in on
+the same descriptor, and go out only to an address its `out=` list names.
+UDP is left out. A raw disk region (`region=`) is still refused to a capability
 task. `guest/cap.sh` checks each call and refusal, and `guest/capfuzz.sh`
 fuzzes them on a real network descriptor.
 
@@ -480,10 +493,16 @@ remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 stays for trusted tasks, and untrusted tasks get the capability ABI only. A
 core built without `linux.rs`, `sock.rs` and `vfs.rs`, for nodes that run
 only capability tasks, is a later goal. With the gateway on the capability
-ABI, a node that serves only functions (the gateway, a registry and its
-tenants) still runs two Linux tasks: the log shipper (`linux/logship`,
-outgoing TCP to object storage) and a tenant's control task
-(`linux/control`, LOAD). Everything else on the Linux layer is a
-container's own program (`web`, `lambda`, `h3`, `grpcudp`, Go, the Linux
-CPython and QuickJS) or a stateful service on a raw disk region
-(`sqlrep`, `objstore`).
+ABI, and the log shipper (`linux/logship`) and a tenant's control task
+(`linux/control`) on it too, a node that serves only functions (the
+gateway, a registry and its tenants, the shipper, control) runs no Linux
+task at all. The three are Rust without std or libc on one small runtime,
+`linux/caprt` (its start, a heap over `mem_map`, the console and clocks,
+an executor, its own TCP listening and connecting, links). The shipper
+signs its object store requests with the verified SHA-256 and reaches the
+store only at the address its `out=` names (a capability task looks up no
+names); control checks updates with the verified HSS/LMS, as before, and
+serves its connections together, one update at a time, each within 60 s.
+Everything else on the Linux layer is a container's own program (`web`,
+`lambda`, `h3`, `grpcudp`, Go, the Linux CPython and QuickJS) or a
+stateful service on a raw disk region (`sqlrep`, `objstore`).

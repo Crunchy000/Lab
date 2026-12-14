@@ -104,8 +104,9 @@ boot "net=8080 abi=cap tcp=own restarts=0 captest all own" "restarts=0 hello"
 nic=()
 has "^FAIL  cap: " && fail "a check failed with tcp=own"
 has "ok    cap: net_open: its own TCP was granted (tcp=own)" || fail "net_open was refused with tcp=own"
+has "ok    cap: net_block: a block of local ports for connections out" || fail "net_block gave no block with tcp=own"
 has "cap: all checks passed" || fail "captest did not finish with tcp=own"
-echo "ok    abi=cap with tcp=own: the network descriptor, its address, and its frames' calls (net_open, net_info, net_claim, net_take, net_send)"
+echo "ok    abi=cap with tcp=own: the network descriptor, its address, and its frames' calls (net_open, net_info, net_claim, net_take, net_send, net_block)"
 
 # 5. Listeners and links (listen=, link=) that cannot be. Both ends are
 # capability tasks: no Linux call reaches a tenant's handler.

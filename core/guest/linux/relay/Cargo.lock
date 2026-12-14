@@ -19,6 +19,14 @@ name = "capabi"
 version = "0.1.0"
 
 [[package]]
+name = "caprt"
+version = "0.1.0"
+dependencies = [
+ "capabi",
+ "smoltcp",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -131,7 +139,7 @@ name = "relay"
 version = "0.1.0"
 dependencies = [
  "capabi",
- "smoltcp",
+ "caprt",
  "vstd",
 ]
 

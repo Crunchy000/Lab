@@ -172,6 +172,43 @@ pub const NET_SEND: u64 = 77;
 /// `net_info(fd, buf)`: the task's address, prefix length, gateway and MAC
 /// (16 bytes: 4, 1, 1 unused, 4, 6).
 pub const NET_INFO: u64 = 78;
+/// `net_block(fd, *port: u64)`: a block of local ports for the task's
+/// outgoing connections (`policy::BLOCK_PORTS` of them from `port`), to
+/// the addresses its `out=` list names; the frames of those connections
+/// come in on `fd` too. `ADDRNOTAVAIL` when every block is taken.
+pub const NET_BLOCK: u64 = 79;
+
+// ----------------------------------- calls: a control task's, a shipper's --
+//
+// The core's calls for a tenant's control task (`role=control`) and the
+// machine's log shipper (`role=logship`), as the Linux ABI had them at
+// 0x1200..0x1205: who may make each is the verified envelope's to say
+// (`src/envelope.rs`), never the caller's; any other task gets `PERM`.
+
+/// `core_load(target, image, len)`: put the program `image` into process
+/// `target` (one of the control task's own tenant's workloads) and restart
+/// it with it. `PERM`, `FAULT`, `2BIG`, `NOEXEC`.
+pub const CORE_LOAD: u64 = 80;
+/// `core_logs(target, buf, len, cursor, *n: size)`: process `target`'s log
+/// from byte `cursor`, as an 8-byte start and then the bytes; `n` the bytes
+/// written (8 when nothing is new).
+pub const CORE_LOGS: u64 = 81;
+/// `core_stats(target, buf, len, *n: size)`: process `target`'s state and
+/// counters, 8 bytes each (the core's `STATS_FIELDS`, a prefix if `len` is
+/// short).
+pub const CORE_STATS: u64 = 82;
+/// `core_tnonce(buf)`: a fresh 16-byte nonce for a registry tenant to sign
+/// a log request over (`core_tlogs`). Only a control task.
+pub const CORE_TNONCE: u64 = 83;
+/// `core_tlogs(req, req_len, buf, len, *n: size)`: a registry tenant's log,
+/// for its signed request (`LABTLG01`, the nonce, a cursor, its name, its
+/// signature); written as `core_logs` writes. `NOENT`: no such tenant.
+pub const CORE_TLOGS: u64 = 84;
+/// `core_tship(line, buf, len, cursor, *n: size)`: the log of the registry
+/// tenant on line `line`, as an 8-byte start, its name in 64 bytes, then
+/// the bytes. `NOENT` past the last line. Only the log shipper (or that
+/// tenant's own control task).
+pub const CORE_TSHIP: u64 = 85;
 
 // ---------------------------------------------------------------- errno --
 // WASI's numbers (wasi_snapshot_preview1 `errno`).
@@ -205,6 +242,8 @@ pub const EPIPE: u64 = 64;
 pub const EADDRINUSE: u64 = 3;
 pub const ECONNREFUSED: u64 = 14;
 pub const ENOBUFS: u64 = 42;
+pub const EADDRNOTAVAIL: u64 = 4;
+pub const ENOEXEC: u64 = 45;
 
 // ------------------------------------------------------------------ fds --
 

@@ -5294,6 +5294,10 @@ impl Core {
     /// gave `k` (TNONCE) and nobody has used (`logauth::authorize`, which
     /// spends it whatever the answer). `-EPERM` otherwise; `-ENOENT` for no
     /// tenant called NAME; `-EINVAL` for a malformed request.
+    // Kept apart (not inlined into `control_call`): its gate's bounds
+    // check stays at its own line in the debug info, where the panic
+    // audit finds it in verified code (`tools/panic_audit.py`).
+    #[inline(never)]
     fn tlogs(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         const ENOENT: i64 = 2;
@@ -5338,6 +5342,10 @@ impl Core {
     /// The verified gate, unsigned (`envelope::may_read_tenant_log_exec`
     /// with `signed` false): the machine's log shipper (`role=logship`), or
     /// a control task of the tenant's own number. `-EPERM` otherwise.
+    // Kept apart (not inlined into `control_call`): its gate's bounds
+    // check stays at its own line in the debug info, where the panic
+    // audit finds it in verified code (`tools/panic_audit.py`).
+    #[inline(never)]
     fn tship(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         const ENOENT: i64 = 2;

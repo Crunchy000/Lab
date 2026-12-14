@@ -217,6 +217,16 @@ pub fn environ_sizes() -> Result<(usize, usize), Errno> {
     Ok((n as usize, b as usize))
 }
 
+/// The environment, into `ptrs` and `buf` (`environ_get`); sized by
+/// `environ_sizes`.
+pub fn environ_get(ptrs: &mut [u64], buf: &mut [u8]) -> Result<(), Errno> {
+    let (n, b) = environ_sizes()?;
+    if ptrs.len() < n || buf.len() < b {
+        return Err(nr::E2BIG);
+    }
+    ok(unsafe { call(nr::ENVIRON_GET, &[ptrs.as_mut_ptr() as u64, buf.as_mut_ptr() as u64]) })
+}
+
 // ------------------------------------------------- a gateway's own calls --
 
 /// Shut down what this end sends (`SDFLAGS_WR`) on a link.
@@ -263,4 +273,50 @@ pub fn net_info(fd: u32) -> Result<([u8; 4], u8, [u8; 4], [u8; 6]), Errno> {
     let mut b = [0u8; 16];
     ok(unsafe { call(nr::NET_INFO, &[fd as u64, b.as_mut_ptr() as u64]) })?;
     Ok(([b[0], b[1], b[2], b[3]], b[4], [b[6], b[7], b[8], b[9]], [b[10], b[11], b[12], b[13], b[14], b[15]]))
+}
+
+/// A block of local ports for outgoing connections: its first port.
+pub fn net_block(fd: u32) -> Result<u16, Errno> {
+    let mut p: u64 = 0;
+    ok(unsafe { call(nr::NET_BLOCK, &[fd as u64, &mut p as *mut u64 as u64]) })?;
+    Ok(p as u16)
+}
+
+/// Put `image` into process `target` and restart it (a control task).
+pub fn core_load(target: u32, image: &[u8]) -> Result<(), Errno> {
+    ok(unsafe { call(nr::CORE_LOAD, &[target as u64, image.as_ptr() as u64, image.len() as u64]) })
+}
+
+/// Process `target`'s log from `cursor`: the bytes written to `buf`.
+pub fn core_logs(target: u32, buf: &mut [u8], cursor: u64) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::CORE_LOGS, &[target as u64, buf.as_mut_ptr() as u64, buf.len() as u64, cursor, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// Process `target`'s state and counters: the bytes written to `buf`.
+pub fn core_stats(target: u32, buf: &mut [u64]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::CORE_STATS, &[target as u64, buf.as_mut_ptr() as u64, (buf.len() * 8) as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// A fresh nonce for a registry tenant's signed log request.
+pub fn core_tnonce(buf: &mut [u8; 16]) -> Result<(), Errno> {
+    ok(unsafe { call(nr::CORE_TNONCE, &[buf.as_mut_ptr() as u64]) })
+}
+
+/// A registry tenant's log, for its signed request: the bytes written.
+pub fn core_tlogs(req: &[u8], buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::CORE_TLOGS, &[req.as_ptr() as u64, req.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// Registry tenant `line`'s log from `cursor` (the log shipper): the bytes
+/// written.
+pub fn core_tship(line: u64, buf: &mut [u8], cursor: u64) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::CORE_TSHIP, &[line, buf.as_mut_ptr() as u64, buf.len() as u64, cursor, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
 }
