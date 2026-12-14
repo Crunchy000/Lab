@@ -104,6 +104,8 @@ pub mod linktab;
 pub mod captab;
 #[path = "../src/regids.rs"]
 pub mod regids;
+#[path = "../src/sharing.rs"]
+pub mod sharing;
 #[path = "../src/layerhdr.rs"]
 pub mod layerhdr;
 #[path = "../src/nospec.rs"]
@@ -4072,6 +4074,41 @@ fn clone_setup(nproc: usize) {
     }
 }
 
+/// The verified gate on whose memory each process starts from
+/// (`src/sharing.rs`), on the state the core runs them by: their
+/// templates (`CLONE_OF`), roles, tenants, ABIs and `shared=1`, after the
+/// checks above (which say what is wrong in more words).
+fn sharing_check(nproc: usize) {
+    let ps: Vec<sharing::Proc> = (0..nproc.min(MAX_PROCS))
+        .map(|k| sharing::Proc {
+            template: cmd_word(k, "template=").is_some(),
+            shared: is_shared(k),
+            clone_of: template_of(k).unwrap_or(sharing::NO),
+            tenant: tenant_of(k),
+            cap: cap_only(k),
+            listens: !cmd_words(k, "listen=").is_empty(),
+            secrets: cmd_text(k).is_some_and(|t| t.as_bytes().windows(8).any(|w| w == b"/secrets")),
+            role: role(k),
+            tenants_file: cmd_word(k, "tenants=").is_some(),
+        })
+        .collect();
+    if let Err((k, why)) = sharing::check(&ps) {
+        let what = match why {
+            sharing::Why::Shared => "a shared template reads no secrets and does not listen",
+            sharing::Why::Tenants => "the registry's runtime is a shared capability template, no clone",
+            sharing::Why::TwoRegistries => "one registry a machine",
+            sharing::Why::Template => "a clone's template is another process, a template, with its ABI",
+            sharing::Why::Tenant => "a clone is its template's tenant, unless that template is shared and the clone is a layer",
+            sharing::Why::Listens => "only a layer among clones listens",
+            sharing::Why::Role => "a builder or runner is a capability clone of the registry's runtime, no template or listener",
+        };
+        fatal(&format!("process {k}: {what} (verified rule, src/sharing.rs)"));
+    }
+    if ps.iter().any(|p| p.clone_of != sharing::NO) {
+        println!("ok    sharing: each process starts only from its own tenant's memory, or from a shared runtime that reads no secrets and takes no connections (verified rules)");
+    }
+}
+
 /// Read the tenants file of the shared runtime that has one (`tenants=PATH`,
 /// `registry.rs`), at boot. One registry a machine.
 fn registry_setup(nproc: usize) {
@@ -6136,6 +6173,7 @@ extern "C" fn guest_main() -> ! {
     links_setup(nproc);
     clone_setup(nproc);
     registry_setup(nproc);
+    sharing_check(nproc);
     deadline_setup();
     for k in 0..nproc {
         if let Some(w) = cmd_word(k, "restarts=").filter(|w| w.parse::<u64>().is_err()) {

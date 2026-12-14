@@ -331,10 +331,12 @@ impl Fuzz {
                 self.no_wait(a[0]);
             }
             nr::FD_CLOSE => {
-                // Not the standard streams or its directory (3), mostly: it
-                // needs its log, and the directory to open beneath.
+                // Never its directory (3): every open beneath it needs it,
+                // and a run that closed it early would reach no file (CI
+                // seed 771). The standard streams rarely, and as stdin: it
+                // needs its log.
                 a[0] = self.fd();
-                if a[0] <= 3 && !self.r.chance(50) {
+                if a[0] == 3 || (a[0] < 3 && !self.r.chance(50)) {
                     return;
                 }
                 if a[0] < 3 {
