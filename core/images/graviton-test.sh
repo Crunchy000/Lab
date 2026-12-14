@@ -3,7 +3,7 @@
 # (AAVMF, with a variable store that lasts from boot to boot) finds the EFI
 # system partition on an NVMe disk and starts \EFI\BOOT\BOOTAA64.EFI, on a
 # Neoverse N1 with a GICv3 and 1 GiB of RAM below 4 GiB. Checks:
-#   * hello: the loader prints the tables (in hex too: tables-from-log.py
+#   * hello (the probe): the loader prints the tables (in hex too: tables-from-log.py
 #     gets them back whole) and the memory map; the core runs the program
 #     to the end and powers off
 #   * crash: the program's panic ends the run (restarts=0, exit 3)
@@ -11,11 +11,12 @@
 #   * boot limit: the same instance booted again and again: the loader
 #     starts the core BOOT_LIMIT times (3), then powers off at once
 #   * threads, on 4 cores
-#   * web: the tokio + hyper server on a virtio-net card, its address from
-#     DHCP (ip=dhcp, as on an instance), serving the host until GET /quit
+#   * web: the probe's HTTP server on a virtio-net card, its own TCP, its
+#     address from DHCP (ip=dhcp, as on an instance), serving the host
+#     until GET /quit
 #   * node: the cluster node image (objstore and sqlrep) as node 0 of 3,
 #     at a fixed address, its regions on a data disk
-#   * resources: hello on 6 GiB with its NVMe disk behind a PCIe root port,
+#   * resources: the probe (hello) on 6 GiB with its NVMe disk behind a PCIe root port,
 #     as on a metal instance: the core reports all 4 cores, the RAM above
 #     4 GiB as process memory, and the disk found behind the port
 #   images/graviton-test.sh [OUT]     OUT: default images/out/graviton-test
@@ -157,7 +158,7 @@ while True:
         if time.time() > end:
             raise
         time.sleep(1)
-assert st == 200 and b"tokio and hyper" in page, (st, page[:200])
+assert st == 200 and b"probe serve: up" in page, (st, page[:200])
 st, big = get("/big")
 assert st == 200 and len(big) == 256 * 1024 and all(b == i % 251 for i, b in enumerate(big)), "download corrupted"
 t = time.time()
@@ -175,7 +176,7 @@ tr -d '\r' < "$l" | sed 's/\x1b\[[0-9;=]*[a-zA-Z]//g' > "$l.txt"
 l="$l.txt"
 need "$web" "web: the server answered the host (the page, 256 KiB and 16 MiB downloads intact), then /quit" "$l"
 need "$(has 'ok    address: 10.0.2.15/24, gateway 10.0.2.2, from DHCP' "$l")" "web: the core took its address from DHCP" "$l"
-need "$(has 'web: quit requested' "$l")" "web: /quit ended the server" "$l"
+need "$(has 'serve: quitting' "$l")" "web: /quit ended the server" "$l"
 [[ $rc == 0 ]]; need $? "web: exit 0 (got $rc)" "$l"
 # node: the cluster node image (objstore and sqlrep) as one node of three,
 # at 10.42.1.51 (fixed here: QEMU's user network as 10.42.0.0/16), its

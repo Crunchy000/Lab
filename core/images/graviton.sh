@@ -14,9 +14,11 @@
 #                                       disk, node, or crash and hang, which
 #                                       must end early
 #
-# web: the tokio + hyper server (linux/web) on port 8080, running its own
+# web: the probe's HTTP server (probe serve) on port 8080, running its own
 # TCP over the network card (ENA on an instance), its address from DHCP;
 # GET /quit ends the run. lab-aws boot-native talks to it from the helper.
+#
+# disk and node still run Linux programs, to fix (ROADMAP.md):
 #
 # disk: a 64 MiB raw region on the instance's data volume (the second NVMe
 # disk: the boot disk, partitioned, is never written), checked from boot to
@@ -60,42 +62,37 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cd "$core/guest"
-cargo build --release --features isolation,linux --bin core -q
+# disk and node still run Linux programs (hello disk; objstore and sqlrep):
+# to fix on the capability ABI, and until then on the core's Linux layer
+# (ROADMAP.md). Every other test runs the capability task `probe`
+# (linux/probe), on a core without that layer.
+features=isolation; [[ $test == disk || $test == node ]] && features=isolation,linux
+cargo build --release --features "$features" --bin core -q
 elf="$core/guest/target/aarch64-unknown-none/release/core"
+(cd linux/probe && cargo build --release -q --target aarch64-unknown-none)
+prog=linux/probe/target/aarch64-unknown-none/release/probe
 tar=()
 case "$test" in
   hello|crash|hang)
-    (cd linux/hello && cargo build --release -q)
-    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
     # crash: the program panics after 0.2 s, and the run must end there
     # (exit 3); hang: it sleeps 10 minutes, and the deadline must end the
     # run first (exit 4). images/graviton-test.sh boots both.
     case "$test" in
-      hello) cmd="hello" ;;
-      crash) cmd="hello crash first 200" ;;
-      hang) cmd="hello crash late 600000" ;;
+      hello) cmd="dir=/etc::/etc:ro probe" ;;
+      crash) cmd="probe crash first 200" ;;
+      hang) cmd="probe crash late 600000" ;;
     esac
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
     tar=(--tar "$work/base.tar")
     ;;
-  web)
-    (cd linux/web && cargo build --release -q --target aarch64-unknown-linux-musl)
-    prog=linux/web/target/aarch64-unknown-linux-musl/release/web
-    cmd="web tcp=own"
-    tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
-    tar=(--tar "$work/base.tar")
-    ;;
+  web) cmd="net=8080 tcp=own probe serve 8080" ;;
+  threads) cmd="probe threads" ;;
   disk)
     (cd linux/hello && cargo build --release -q)
     prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
     cmd="hello disk region=64"
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
     tar=(--tar "$work/base.tar")
-    ;;
-  threads)
-    (cd linux/threads && cargo build --release -q)
-    prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
-    cmd="threads"
     ;;
   node) ;;
   *) echo "graviton.sh: unknown test $test (hello, threads, web, disk, node, crash, hang)"; exit 1 ;;
