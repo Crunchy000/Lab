@@ -21,9 +21,9 @@
 //!   a busy second (guest/speculation.sh, `clock_us=`).
 //! - `probe entropy slow|none|many`: what `random_get` gives when the
 //!   device is slow, absent, or as usual (guest/entropy.sh).
-//! - `probe serve PORT`: answer every HTTP request on PORT with 200, on its
-//!   own TCP (`tcp=own net=PORT`), forever: a canary beside a test
-//!   (guest/capfuzz.sh).
+//! - `probe serve PORT`: HTTP on PORT, on its own TCP (`tcp=own
+//!   net=PORT`): a canary beside a test (guest/capfuzz.sh), and the target
+//!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`).
 //!
 //! Each line starts with the mode's tag, as the Linux `hello` program's did,
 //! so the tests read both the same way.
@@ -396,9 +396,27 @@ fn entropy(mode: &str) {
 
 // ------------------------------------------------------------- serve --
 
-/// Answer each HTTP request on `port` with 200 and close, forever.
+/// HTTP on `port`, its own TCP (`tcp=own net=PORT`), forever: a canary
+/// beside a test, and the target of guest/web.sh and guest/isolation.sh.
+/// Each request is answered and closed. The paths:
+///
+/// - `/`: that it is up. `/big`: 256 KiB, byte `i` is `i % 251`.
+/// - `/attack-syscalls`: pointers outside the task given to the core,
+///   each refused (EFAULT). `/pagemap`: its memory map's rules, from inside.
+/// - `/plant`, `/residue`: a marker in memory it maps first thing; whether
+///   it is there (after a restart it must not be).
+/// - `/panic`, `/attack` (the core's code and DMA region), `/attack-device`
+///   (a device register), `/attack-privileged` (an instruction only the core
+///   may run), `/read-unmapped`, `/write-ro`, `/exec-data` (W^X), `/hang`
+///   (no system call again): the core stops it and restarts it.
+/// - `/quit`: it exits, so the machine powers off.
 fn serve(port: u16) {
     use caprt::exec;
+    // Mapped before anything else is, so at the same address every run.
+    let marker = match capabi::mem_map(PLANT_LEN as u64, nr::PROT_READ | nr::PROT_WRITE) {
+        Ok(p) => p as usize,
+        Err(e) => fail("serve", format!("mem_map: {}", rt::errno_name(e))),
+    };
     let fd = match capabi::net_open() {
         Ok(fd) => fd,
         Err(e) => fail("serve", format!("no network of its own (tcp=own): {}", rt::errno_name(e))),
@@ -416,23 +434,174 @@ fn serve(port: u16) {
         open.set(open.get() + 1);
         let open = open.clone();
         ex.spawn(async move {
-            let at = rt::now_us().saturating_add(10_000_000);
+            let at = rt::now_us().saturating_add(20_000_000);
             let _ = exec::deadline(at, async {
                 let mut req = Vec::new();
                 let mut b = [0u8; 1024];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 16384 {
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if req.len() > 16384 {
+                        return;
+                    }
                     match tcp.read(&mut b).await {
                         Ok(0) | Err(_) => return,
                         Ok(n) => req.extend_from_slice(&b[..n]),
                     }
                 }
-                let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n").await;
+                let line = req.split(|&c| c == b'\r').next().unwrap_or_default();
+                let path = core::str::from_utf8(line).unwrap_or("").split(' ').nth(1).unwrap_or("/");
+                let body = route(path, marker);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                if tcp.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = tcp.write_all(&body).await;
+                }
+                if path == "/quit" {
+                    // Out first: the stack sends on its next drive.
+                    caprt::net::with(|st| st.drive(false));
+                    say!("serve: quitting");
+                    capabi::proc_exit(0);
+                }
             })
             .await;
             tcp.shutdown();
             open.set(open.get() - 1);
         });
     })
+}
+
+const PLANT_LEN: usize = 64 * 1024;
+const PLANT: &[u8; 16] = b"PROBE-RESIDUE-42";
+
+/// The answer to `path` (or no answer: the attacks).
+fn route(path: &str, marker: usize) -> Vec<u8> {
+    let text = |s: String| s.into_bytes();
+    match path {
+        "/" => text(format!("probe serve: up\n")),
+        "/big" => (0..256 * 1024).map(|i| (i % 251) as u8).collect(),
+        "/attack-syscalls" => {
+            let mut out = String::new();
+            let mut try_ = |what: &str, r: u64| {
+                out += &format!("{what}: {}\n", if r == nr::EFAULT { "refused" } else { "ALLOWED" });
+            };
+            let w = |at: u64, len: u64| raw_write(at, len).err().unwrap_or(0);
+            try_("fd_write from the core's code", w(0x4008_0000, 64));
+            try_("fd_write from device registers", w(0x0a00_0000, 16));
+            try_("fd_write over the end of the task's memory", w(0x4bff_fff0, 0x40));
+            try_("fd_write with a wrapping length", w(0x4800_0000, u64::MAX - 8));
+            try_("clock_time_get into the DMA region", unsafe { capabi::call(nr::CLOCK_TIME_GET, &[nr::CLOCK_MONOTONIC, 1, 0x4100_0000]) });
+            try_("random_get into the core's heap", unsafe { capabi::call(nr::RANDOM_GET, &[0x4200_0000, 32]) });
+            text(out)
+        }
+        "/pagemap" => text(pagemap()),
+        "/plant" => {
+            unsafe { core::ptr::copy_nonoverlapping(PLANT.as_ptr(), marker as *mut u8, PLANT.len()) };
+            text(String::from("planted\n"))
+        }
+        "/residue" => {
+            let here = unsafe { core::slice::from_raw_parts(marker as *const u8, PLANT.len()) };
+            text(format!("residue: {}\n", if here == PLANT { "found" } else { "none" }))
+        }
+        "/panic" => panic!("serve: /panic asked for it"),
+        "/attack" => {
+            // Read the core's code, then scribble on its DMA region.
+            let code = unsafe { core::ptr::read_volatile(0x4008_0000 as *const u32) };
+            unsafe { core::ptr::write_volatile(0x4100_0000 as *mut u32, 0xdead_beef) };
+            text(format!("read core memory: {code:#x}, and overwrote the DMA region\n"))
+        }
+        "/attack-device" => {
+            // Cut the network card off the bus behind the core's back.
+            unsafe { core::ptr::write_volatile(0x3f01_0004 as *mut u32, 0) };
+            text(String::from("reset the network device\n"))
+        }
+        "/attack-privileged" => {
+            privileged();
+            text(String::from("ran a privileged instruction\n"))
+        }
+        "/read-unmapped" => {
+            let p = map_pages(2, nr::PROT_READ | nr::PROT_WRITE);
+            let gone = p + 4096;
+            let _ = unsafe { capabi::mem_unmap(gone as *mut u8, 4096) };
+            say!("serve: reading unmapped page {gone:#x}");
+            let v = unsafe { core::ptr::read_volatile(gone as *const u64) };
+            text(format!("read {v:#x} from an unmapped page\n"))
+        }
+        "/write-ro" => {
+            let p = map_pages(1, nr::PROT_READ | nr::PROT_WRITE);
+            let _ = unsafe { capabi::mem_protect(p as *mut u8, 4096, nr::PROT_READ) };
+            say!("serve: writing read-only page {p:#x}");
+            unsafe { core::ptr::write_volatile(p as *mut u64, 1) };
+            text(String::from("wrote a read-only page\n"))
+        }
+        "/exec-data" => {
+            let p = map_pages(1, nr::PROT_READ | nr::PROT_WRITE);
+            unsafe { core::ptr::write_volatile(p as *mut u32, RET) };
+            say!("serve: running writable page {p:#x}");
+            let f: extern "C" fn() = unsafe { core::mem::transmute(p) };
+            f();
+            text(String::from("ran a writable page\n"))
+        }
+        "/hang" => {
+            say!("serve: hanging");
+            #[allow(clippy::empty_loop)]
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        "/quit" => text(String::from("bye\n")),
+        _ => text(format!("no such path: {path}\n")),
+    }
+}
+
+/// `n` fresh pages, `prot`.
+fn map_pages(n: usize, prot: u64) -> usize {
+    match capabi::mem_map((n * 4096) as u64, prot) {
+        Ok(p) => p as usize,
+        Err(e) => fail("serve", format!("mem_map: {}", rt::errno_name(e))),
+    }
+}
+
+/// `ret`, as an instruction word.
+#[cfg(target_arch = "aarch64")]
+const RET: u32 = 0xd65f_03c0;
+#[cfg(target_arch = "x86_64")]
+const RET: u32 = 0xc3c3_c3c3;
+
+/// An instruction only the core may run: at EL0 undefined, in ring 3 a
+/// general protection fault.
+fn privileged() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mrs {}, sctlr_el1", out(reg) _, options(nomem, nostack))
+    };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack))
+    };
+}
+
+/// Its memory map's rules, seen from inside: one line each, `: ok` or
+/// `: BAD`.
+fn pagemap() -> String {
+    let mut out = String::new();
+    let mut check = |what: &str, ok: bool| out += &format!("{what}: {}\n", if ok { "ok" } else { "BAD" });
+    let rw = nr::PROT_READ | nr::PROT_WRITE;
+    let p = capabi::mem_map(64 * 1024, rw);
+    check("mem_map of 64 KiB, read and write", p.is_ok());
+    let Ok(p) = p else { return out };
+    let s = unsafe { core::slice::from_raw_parts_mut(p, 64 * 1024) };
+    check("fresh memory is zeroed", s.iter().all(|&b| b == 0));
+    s.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+    check("every byte written reads back", s.iter().enumerate().all(|(i, &b)| b == i as u8));
+    check("mem_map writable and executable: EINVAL", capabi::mem_map(4096, nr::PROT_WRITE | nr::PROT_EXEC) == Err(nr::EINVAL));
+    check("mem_protect to writable and executable: EINVAL", unsafe { capabi::mem_protect(p, 4096, rw | nr::PROT_EXEC) } == Err(nr::EINVAL));
+    check("mem_protect to read-only", unsafe { capabi::mem_protect(p, 4096, nr::PROT_READ) }.is_ok());
+    check("the read-only page still reads", unsafe { core::ptr::read_volatile(p.add(1)) } == 1);
+    check("mem_protect to read and execute", unsafe { capabi::mem_protect(p, 4096, nr::PROT_READ | nr::PROT_EXEC) }.is_ok());
+    check("mem_unmap of all of it", unsafe { capabi::mem_unmap(p, 64 * 1024) }.is_ok());
+    check("mem_map of more than the task has: refused", capabi::mem_map(1 << 40, rw).is_err());
+    check("mem_map of 0 bytes: refused", capabi::mem_map(0, rw).is_err());
+    let q = capabi::mem_map(64 * 1024, rw);
+    check("a new map after the unmap is zeroed", q.is_ok_and(|q| unsafe { core::slice::from_raw_parts(q, 64 * 1024) }.iter().all(|&b| b == 0)));
+    out
 }
 
 // ------------------------------------------------------- directories --

@@ -462,7 +462,7 @@ jobs:
         run: guest/heap.sh
       - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error; containers crashing on four cores are restarted there
         run: guest/hostile.sh
-      - name: getrandom gives the entropy device's bytes or waits for them; a slow device costs only the caller
+      - name: random_get gives the entropy device's bytes or waits for them
         run: guest/entropy.sh
       - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
         run: guest/backoff.sh
@@ -550,9 +550,10 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The network card on the PCI bus: found on bus 0, its BARs put in the
     # memory window by the core, each queue with its own MSI-X vector
-    # through the GICv2m frame. The web app attacked at EL0 (one attack
-    # writes the card's PCI command register), and the tokio server on four
-    # cores, where an idle core must be woken by the receive queue's vector.
+    # through the GICv2m frame. A capability task serving HTTP (the probe)
+    # attacked at EL0 (one attack writes the card's PCI command register),
+    # and on four cores, where an idle core must be woken by the receive
+    # queue's vector.
     # Then the disk as an NVMe controller (nvme.sh); the devices behind
     # PCIe root ports (rootport.sh); RAM above 4 GiB (bigmem.sh).
     runs-on: ubuntu-24.04
@@ -564,11 +565,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The web app at EL0 over virtio-net-pci, attacked from the host
+      - name: A capability task at EL0 over virtio-net-pci, attacked from the host
         run: guest/isolation.sh
       - name: Speculation hardening on QEMU's A57, A76, N1 and V1 models - branch-history clearing per core, SSBS, tenants on shared cores, a coarse clock
         run: guest/speculation.sh
-      - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
+      - name: A capability task serving HTTP at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
       - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
         run: guest/nvme.sh
@@ -597,7 +598,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The attack suite, tokio on four cores, the persistent volume and getrandom over virtio-mmio
+      - name: The attack suite, HTTP on four cores, the persistent volume and random_get over virtio-mmio
         run: guest/mmio.sh
 
   kvm:
@@ -628,7 +629,7 @@ jobs:
           guest/isolation.sh
       - name: Threads and the TLB shootdown on four Cortex-A76 cores
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/threads.sh
-      - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
+      - name: A capability task serving HTTP on four cores over virtio-pci with MSI-X, as on the Pi 5
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/web.sh
 
   x86:
@@ -636,10 +637,10 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The x86-64 port, as far as it has come: the verified disk and network
     # drivers as bare-metal guests on QEMU -M q35 (guest/arch/x86_64.rs),
-    # the isolation core with the web app in ring 3, attacked from the
-    # host (guest/isolation.sh x86_64), and Linux programs built for
-    # x86_64-unknown-linux-musl under that core (a std program, threads,
-    # the tokio web server, two processes), on one core and on four (the
+    # the isolation core with a capability task in ring 3, serving HTTP and
+    # attacked from the host (guest/isolation.sh, guest/web.sh x86_64), and
+    # Linux programs built for x86_64-unknown-linux-musl under that core (a
+    # std program, threads, two processes), on one core and on four (the
     # others started with INIT and start-up messages, the network card's
     # MSI-X vector sent to its home core); under KVM where the runner has it
     # (GitHub's x86-64 runners usually do), and always under QEMU's
@@ -668,15 +669,15 @@ jobs:
         run: |
           guest/run.sh x86_64
           guest/httpd.sh x86_64
-      - name: The isolation core on x86-64, its app in ring 3, attacked from the host (KVM if the runner has it)
+      - name: The isolation core on x86-64, a capability task in ring 3, attacked from the host (KVM if the runner has it)
         run: guest/isolation.sh x86_64
-      - name: Linux programs on the x86-64 core, a std program, threads and the tokio web server (KVM if the runner has it)
+      - name: Programs on the x86-64 core, a std program and threads (Linux), and a capability task serving HTTP (KVM if the runner has it)
         run: |
           guest/linux.sh x86_64
           guest/threads.sh x86_64
           guest/web.sh x86_64
           guest/procs.sh x86_64
-      - name: Four cores on x86-64, threads, the web server on the core it asked for, two processes (KVM if the runner has it)
+      - name: Four cores on x86-64, threads, the HTTP task on the core it asked for, two processes (KVM if the runner has it)
         run: |
           QEMU_SMP=4 guest/threads.sh x86_64
           QEMU_SMP=4 guest/web.sh x86_64

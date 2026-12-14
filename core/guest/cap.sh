@@ -31,7 +31,7 @@ tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 nic=()
 
 # boot CMDLINE...: one process per command line, process 0 the captest
-# image and processes 1 and 2 the std program, until the machine powers off; its
+# image and processes 1 and 2 the probe, until the machine powers off; its
 # log in $tmp/serial.log.
 boot() {
   local k=0

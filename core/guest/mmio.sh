@@ -31,5 +31,5 @@ echo "ok    web: the slot's interrupt woke sleeping cores"
 check "persistent volume: synced data survives" "persist: the volume on virtio-blk-device"
 
 ./entropy.sh 2>&1 | tee "$out"
-check "getrandom gives the entropy device" "entropy: virtio-rng-device"
+check "random_get gives the entropy device" "entropy: virtio-rng-device"
 echo "ok    the core runs over virtio-mmio: network, entropy and disk"
