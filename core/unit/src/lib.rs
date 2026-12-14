@@ -90,6 +90,9 @@ pub mod pages;
 #[path = "../../src/policy.rs"]
 pub mod policy;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
+#[path = "../../src/codetree.rs"]
+pub mod codetree;
+#[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
 #[path = "../../src/rng.rs"]
 pub mod rng;
 #[allow(unused_imports, unused_variables, dead_code, unused_parens, unused_braces, deprecated)]
