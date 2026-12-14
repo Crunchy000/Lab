@@ -227,16 +227,10 @@ jobs:
   python:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # Interpreters as ordinary EL0 programs, cross-built static for aarch64
-    # musl with Zig's C compiler (guest/linux/zig.sh): CPython 3.14 (every
-    # module built in) runs a script using the container's files, threads,
-    # asyncio and socket pairs; QuickJS runs a module using files, timers
-    # and promises; and the Wasmi interpreter runs both again as unmodified
-    # WASI programs (guest/wasm.sh). Then the two native ones run their own
-    # TCP (tcp=own: linux/apptcp, smoltcp linked in), serving HTTP
-    # and making a request out (guest/apptcp.sh). Each build is cached on
-    # its inputs (CPython, native and WASI, takes about 10 minutes without
-    # the cache).
+    # Templates and clones of a frozen CPython (the static aarch64 musl
+    # build, guest/linux/python/build.sh, cached on its inputs): until these
+    # move to the capability ABI's CPython (guest/pyhttp.sh covers templates,
+    # clones and layers there), they are the last users of the Linux one.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -250,27 +244,12 @@ jobs:
         with:
           path: core/guest/linux/python/out
           key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
-      - uses: actions/cache@v4
-        with:
-          path: core/guest/linux/quickjs/out
-          key: quickjs-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/quickjs/build.sh', 'core/guest/linux/quickjs/jsrun.c', 'core/guest/linux/quickjs/wasi/*', 'core/guest/linux/quickjs/net.c', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
-      - name: CPython runs a script at EL0 under the core (aarch64)
-        run: guest/python.sh
-      - name: The same with a coarse clock (clock_us=100) - its counter reads trap, every clock rounded
-        run: PYTHON_EXTRA=clock_us=100 guest/python.sh
       - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another (aarch64)
         run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
       - name: Layered templates - a tenant's layer on a shared CPython, its clones from the layer, on its core and another (aarch64)
         run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
       - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
         run: BENCH_RUNS=10 guest/clone-bench.sh
-      - name: QuickJS runs a module at EL0 under the core (aarch64)
-        run: guest/quickjs.sh
-      - name: Unmodified Wasm (WASI preview 1) runs in Wasmi at EL0 - CPython 3.14 and QuickJS built for WASI (aarch64)
-        run: guest/wasm.sh
-      - name: QuickJS and CPython run their own TCP (aarch64)
-        run: guest/apptcp.sh
-
   sqlite:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
@@ -705,7 +684,6 @@ jobs:
           guest/clock.sh x86_64
           guest/x86.sh cpu
           guest/x86.sh tenants
-          guest/x86.sh containers
           guest/x86.sh hostile
           guest/x86.sh control
           guest/x86.sh slots

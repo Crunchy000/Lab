@@ -997,16 +997,6 @@ unverified socket and filesystem code calls them:
 What is proven is the policy; that the glue calls it for every change is
 checked by the scripts and by planted bugs (see `ASSURANCE.md`).
 
-## TLS and ALPN (`guest/tls.sh`)
-
-The tokio + hyper server can also listen with TLS (rustls, pure-Rust crypto
-provider, so no C cross-compiler is needed). The certificate and key are DER
-files in the base image under `/etc/tls`; `tls.sh` generates a throwaway pair
-per run, so no key lives in the repository. ALPN offers `h2` and `http/1.1` on
-one port, which is what an AWS ALB needs to reach an HTTP/2 or gRPC target. TLS
-runs inside the isolated process: the core only moves bytes, and a bug in TLS
-harms only that process.
-
 ## Edge proxy: TLS passthrough by name and ECH (`src/edge.rs`, `guest/edge.sh`)
 
 `edge` (`guest/linux/edge`) is an HAProxy-style TCP-mode front door: one
@@ -1056,15 +1046,17 @@ backends on the host, `guest/edgetest`): two backends with different ECH keys
 under one public name, a plain backend, a dead pool member, a stopped and
 restarted backend, a member not on `out=`, 24 connections at once.
 
-## UDP in the app (`guest/linux/apptcp`, `src/udp.rs`, `guest/udp.sh`)
+## UDP in the app (`guest/linux/apptcp`, `src/udp.rs`)
 
 The core contains no UDP sockets either. An app started with `tcp=own` gets
 UDP from the same `apptcp` library as its TCP: smoltcp's UDP sockets in its
 own process, behind the ordinary libc calls (`socket(SOCK_DGRAM)`, `bind`,
 `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `read`, `write`,
-`poll`, `epoll`, `FIONREAD`, `MSG_TRUNC`). `guest/linux/udp` is a plain
-`std::net::UdpSocket` echo server. A program that does not link `apptcp`
-gets `EAFNOSUPPORT` from `socket`.
+`poll`, `epoll`, `FIONREAD`, `MSG_TRUNC`). A program that does not link
+`apptcp` gets `EAFNOSUPPORT` from `socket`. (UDP is a Linux-layer service:
+a capability task has none, and the UDP echo, DNS and HTTP/3 tests,
+`udp.sh` and `h3.sh`, were dropped in December 2026 with the other
+container demos; it goes with the Linux layer.)
 
 What the core keeps is small and verified. Each UDP port an app binds is
 claimed through the verified `UdpTable` (`src/netown.rs`, own-call `0x1002`
@@ -1089,24 +1081,13 @@ reassembly state never lives where one app could fill it for another.
 
 **Names.** The container image has `/etc/hosts` and an `/etc/resolv.conf`
 naming QEMU's DNS forwarder (10.0.2.3), so a std program resolves names with
-musl's own resolver over the app's UDP; nothing in the core knows DNS
-(`guest/udp.sh` resolves `localhost` and, when the host itself can,
-`example.com`).
+musl's own resolver over the app's UDP; nothing in the core knows DNS.
 
 Until December 2026 the core had UDP sockets of its own, with a ring
 interface (`src/uring.rs`) for batches of datagrams. Both went when UDP
 moved into the app: an app's sends now leave in batches through the same
 own-call as its TCP frames (`0x1005`), and its datagrams arrive through the
 same inbox.
-
-**HTTP/3 (`guest/linux/h3`, `guest/h3.sh`).** quinn (QUIC) and h3, with
-rustls on the `ring` provider, run inside the container on a tokio
-`UdpSocket` over the app's own UDP; the core knows nothing about QUIC or
-TLS. From the host, an aioquic client does the TLS 1.3 handshake with ALPN
-`h3` against a certificate made per run, fetches `/` and a 256 KiB body byte
-for byte, runs 8 requests on parallel streams of one connection and 4
-connections at once, and is refused when it offers only `h2`. `ring` has
-some C and assembly, built with clang (`.cargo/config.toml`).
 
 **gRPC over UDP (`guest/linux/grpcudp`, `guest/grpcudp.sh`).** A library an
 app links in: tonic (services from `.proto` files) over HTTP/3 (h3) over
@@ -1385,7 +1366,7 @@ and keeps the epoch time of boot:
 * **Not done.** No NTP: the time is the host's at boot, and drifts with the
   generic timer. No `clock_settime`.
 
-## Task classes: lambda and service (`guest/lambda.sh`)
+## Task classes: lambda and service
 
 A process is one of two classes, on the same task model (own page tables,
 pinned to one core, its own TCP in its own memory):
@@ -1407,16 +1388,12 @@ pinned to one core, its own TCP in its own memory):
   the operator's configuration), and a copy may send only from its own
   ports or its group's (verified `may_use_port`). A copy is a whole process
   with its own memory (128 MiB unless `mem=`), so a pool of N copies needs N
-  times that, and the machine holds up to 16 processes. `guest/pool.sh`
-  (`POOL=N`, 1 to 16 copies): every copy answers and counts its own
-  requests, slow requests (1.5 s each) at once are answered together by
-  different copies, and a copy that crashes comes back wiped while the
-  others go on serving.
+  times that, and the machine holds up to 16 processes.
 
-`guest/lambda.sh` runs one of each: the lambda's request counter keeps
-growing and it finds the file an earlier request wrote, for requests in a
-row and at once, until a crash, after which its counter starts again at 1;
-the service's counter keeps growing throughout.
+The shared gateway runs as a port group of capability tasks (`lambda=8080`,
+one copy a core: `guest/registry.sh`, `guest/pyhttp.sh`). The Linux lambda
+and pool tests (`lambda.sh`, `pool.sh`) were dropped in December 2026 with
+the other container demos.
 
 ## TCP in the app (`guest/linux/apptcp`, `guest/web.sh`)
 
@@ -1424,14 +1401,12 @@ The core contains no TCP stack. An app started with `tcp=own` runs
 smoltcp in its own process: `apptcp`, linked in ahead of libc, answers the
 libc socket calls (`socket`, `bind`, `listen`, `accept`, `connect`, `read`,
 `write`, `poll`, `epoll`, ...) for TCP and passes everything else through.
-Rust programs (`use apptcp as _;`), CPython and QuickJS (`guest/apptcp.sh`)
-use it unchanged. The core claims each port for the app through the
+Rust programs (`use apptcp as _;`) use it unchanged. The core claims each port for the app through the
 verified port table (its `net=` allow-list applies), gives it the frames
 for its ports (verified header parse, verified port table), and lets its
 frames out only from its own ports, an opening segment only to a
 destination on its `out=` list. A crash of one app's TCP is a crash of
-that app: the core restarts it and no other container notices
-(`containers.sh`). Until December 2026 TCP ran in `netd`, a separate
+that app: the core restarts it and no other container notices. Until December 2026 TCP ran in `netd`, a separate
 process per container; an app's own TCP serves about 1.6 times as many
 requests on KVM.
 
@@ -1449,8 +1424,7 @@ aarch64, and `aws/lab-aws ami web` on an instance.
 A listener's connections wait in its backlog. When a burst fills it, the
 app's TCP leaves the next connection attempts unanswered instead of
 answering them with a reset, as Linux does when an accept queue is full,
-and each client sends its attempt again a moment later (`burst.sh`, on
-one core or four: 300 at once, every one answered in full, none refused).
+and each client sends its attempt again a moment later.
 A port nobody listens on is still refused at once.
 
 ## Per-tenant control (`guest/linux/control`, `guest/control.sh`)
@@ -1686,6 +1660,3 @@ and what they found is in [ASSURANCE.md](ASSURANCE.md#fuzzed-guestfuzzsh-fuzzrun
   `cargo fuzz` needed) and runs each for `FUZZ_SECS`. Each one compares the
   verified code with an independent reference, so a spec that says less than
   the claim fails too.
-
-`guest/bench.sh` measures requests per second through the core
-(`CORE_KERNEL=` picks a build), to compare the fuzz build with production.
