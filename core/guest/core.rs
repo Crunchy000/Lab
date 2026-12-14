@@ -540,6 +540,8 @@ fn build_tables(k: usize) {
         fatal("page tables are not page-aligned below 4 GiB");
     }
     unsafe { build_upper(k, l2_addr, l3, n) };
+    #[cfg(feature = "fuzz")]
+    fuzz::built(k, n);
     if clone.is_some() {
         return;
     }
