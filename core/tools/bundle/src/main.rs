@@ -166,13 +166,13 @@ fn request(key: &mut SigningKey, magic: &[u8; 8], nonce: &[u8; 16], target: u32,
     b
 }
 
-/// A deploy message (`codezip::msg`): its signed head, the zip, the
-/// signature over the head.
+/// A deploy message (`codezip::msg`): its signed head, the signature over
+/// the head, the zip.
 fn deploy_msg(key: &mut SigningKey, version: u64, sha: &[u8; 32], zip: &[u8], name: &str) -> Vec<u8> {
     let mut b = codezip::msg::head(version, sha, zip.len() as u64, name);
     let sig = sign_msg(key, &b);
-    b.extend_from_slice(zip);
     b.extend_from_slice(&sig);
+    b.extend_from_slice(zip);
     b
 }
 

@@ -203,7 +203,7 @@ jobs:
         run: guest/bundle.sh
       - name: Per-tenant control - a control task loads only its tenant's signed updates, only into its own tenant (aarch64)
         run: guest/control.sh
-      - name: A tenant sees only its own secrets; no process is in a tenant its command line does not name (aarch64)
+      - name: A tenant sees only its own secrets; no process is in a tenant its command line does not name; tenant caps that would cap nothing stop the boot (aarch64)
         run: guest/secrets.sh
       - name: Panic audit of a core with a release key (the signature check linked in)
         run: |
@@ -410,11 +410,11 @@ jobs:
         run: guest/logship.sh
       - name: An S3 emulator for the deploy service (moto)
         run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
-      - name: The deploy service - a tenant's zip, signed by its key, stored in external object storage (moto) with its manifest; replays, other keys, edits and bad zips refused
+      - name: The deploy service - a tenant's zip, signed by its key, stored in external object storage (moto) with its manifest and signed record; replays, other keys, edits and bad zips refused; the client checked before it holds the lock, idle and slow clients keep no one out
         run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/deploy.sh
       - name: The zip check and the deploy message, on the host
         run: cd guest/linux/codezip && cargo test --release -q --target x86_64-unknown-linux-gnu
-      - name: Tenants' code from object storage, end to end - deployed, fetched by the code loader on a tenant's first request, a new version swapped in under steady requests, a rollback, a tampered zip refused (JS tenants, two cores)
+      - name: Tenants' code from object storage, end to end - deployed, fetched by the code loader on a tenant's first request, a new version swapped in under steady requests, a rollback, a tampered zip refused; code the tenant never signed and older versions refused by the loader; tenant_heap= holds (JS tenants, two cores)
         run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/codeload.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh

@@ -571,13 +571,22 @@ class Worker:
         if text.count(old) != 1:
             return "STALE", "its anchor is not in the source exactly once"
         f.write_text(text.replace(old, new))
+        mod = f"tests::{pathlib.Path(fname).stem}::"
+        # The bug's own module's tests first: they catch most bugs, in a
+        # second or two, where the whole suite takes most of a minute (and
+        # every bug running the whole suite is what kept the nightly from
+        # finishing from 7 December 2026). Only a bug they let through runs
+        # every test, then the module's slow tests, which the default run
+        # skips. The verdict is the same as the whole suite's alone: a bug
+        # is SURVIVED only when every one of these passes.
+        runs = ([(mod,)] if has_tests(fname) else []) + [(), ("--ignored", mod)]
         try:
-            code, out, why = self.test()
-            if code == 0:
-                # The slow tests of this module, which the default run skips.
-                code, out, why = self.test("--ignored", f"tests::{pathlib.Path(fname).stem}::")
-                if code == 0:
-                    return "SURVIVED", ""
+            for args in runs:
+                code, out, why = self.test(*args)
+                if code != 0:
+                    break
+            else:
+                return "SURVIVED", ""
             if code is None:
                 return "killed", why
             if "error: could not compile" in out:

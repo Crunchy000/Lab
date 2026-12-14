@@ -17,7 +17,15 @@
 #     tenant with no key, a zip whose bytes are not the hash signed, and
 #     zips signed by the tenant that name ../, have no app.py or app.js, or
 #     are not zips, and one over the limit, are refused; none of them
-#     changes the store.
+#     changes the store;
+#   * each version's signed head and signature are stored beside the zip
+#     (tenant/NAME/V.sig), for the nodes' loaders to check;
+#   * the client is checked before it holds anything: a message whose
+#     signature is bad, or whose version was taken, is answered before its
+#     zip is sent; an unsigned client sending slowly does not hold the
+#     deploy lock (a signed deploy meanwhile is served, not told "busy"),
+#     and 24 idle connections (more than the service's 16 slots) do not
+#     keep a signed deploy out.
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp="$(mktemp -d)"
@@ -68,7 +76,7 @@ fail() {
 }
 
 python3 - "$port" "$s3port" "$log" "$tool" "$tmp" <<'PY' || fail "the checks failed"
-import hashlib, http.client, io, os, re, subprocess, sys, time, zipfile
+import hashlib, http.client, io, os, re, socket, subprocess, sys, time, zipfile
 port, s3port, log, tool, tmp = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 
 def serial():
@@ -153,6 +161,8 @@ need(s == 200 and b == f"ok alpha version 100 sha256 {h1}", f"alpha's first zip 
 s, stored = s3("GET", f"/code/fn/tenant/alpha/{h1}.zip")
 need(s == 200 and stored == v1, "stored as tenant/alpha/HASH.zip, byte for byte")
 need(manifest("alpha") == f"LABMAN01\nversion 100\nsha256 {h1}\nsize {len(v1)}\n", "its manifest names version 100 and that hash", manifest("alpha"))
+s, rec = s3("GET", "/code/fn/tenant/alpha/100.sig")
+need(s == 200 and rec == m1[:len(m1) - len(v1)], "its signed head and signature stored as tenant/alpha/100.sig, for the loaders")
 
 s, b = post(m1)
 need(s == 409 and "not above" in b, f"the same message again is refused: no replay ({s} {b})")
@@ -178,7 +188,7 @@ m[8] ^= 1  # the version, after signing
 s, b = post(bytes(m))
 need(s == 403, f"a head changed after signing: refused ({s} {b})")
 m = bytearray(sign("deploy", "alpha.key", zpath(v3), "alpha", 500))
-m[120 + 40] ^= 1  # a byte of the zip
+m[-40] ^= 1  # a byte of the zip (the zip is last)
 s, b = post(bytes(m))
 need(s == 400 and "not the one signed" in b, f"a zip changed after signing: refused ({s} {b})")
 s, b = post(sign("deploy", "other.key", zpath(v3), "beta", 500))
@@ -208,6 +218,73 @@ big = mkzip({"app.py": "x", "blob.bin": os.urandom(1200 * 1024)})
 s, b = post(sign("deploy", "alpha.key", zpath(big), "alpha", 700))
 need(s == 413 or (s == 400 and "size limit" in b), f"a zip over max_mib=1 is refused ({s} {b})")
 need((keys(), manifest("alpha")) == before, "none of the refused deploys changed the store", (keys(), before))
+
+# Who the client is, before it holds anything. `start` sends the request's
+# head and the first `k` bytes of `body`, which claims to be whole.
+def start(body, k):
+    c = socket.create_connection(("127.0.0.1", port), timeout=60)
+    c.sendall(f"POST /deploy HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[:k])
+    return c
+
+def answer(c):
+    out = b""
+    while True:
+        try:
+            d = c.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        out += d
+    c.close()
+    head = out.split(b"\r\n", 1)[0].decode(errors="replace")
+    return int(head.split()[1]) if head.startswith("HTTP/1.1 ") else None, out.decode(errors="replace")
+
+v4 = mkzip({"app.py": "def handle(req):\n    return 'v4'\n", "blob.bin": os.urandom(200 * 1024)})
+m4 = sign("deploy", "alpha.key", zpath(v4), "alpha", 800)
+zat = len(m4) - len(v4)
+# A bad signature is answered before the zip is sent: the head and the
+# signature alone, the zip held back.
+bad = bytearray(m4)
+bad[130] ^= 1
+c = start(bytes(bad), zat)
+t0 = time.time()
+st, out = answer(c)
+need(st == 403 and "bad signature" in out and time.time() - t0 < 10, f"a bad signature is refused before the zip is sent ({st}, {time.time() - t0:.1f} s)", out)
+# So is a version already taken (a replay), signed though it is.
+c = start(m1, len(m1) - len(v1))
+st, out = answer(c)
+need(st == 409 and "not above" in out, f"a replayed message is refused before its zip is sent ({st})", out)
+
+# An unsigned client that sends its head and then nothing (as slowly as it
+# likes): before, it held the one deploy lock for up to 120 s. A signed
+# deploy meanwhile is served.
+junk = bytearray(m4)
+junk[56:61] = b"alpha"
+junk[130:200] = os.urandom(70)
+slow = start(bytes(junk), 100)
+time.sleep(1)
+t0 = time.time()
+s, b = post(m4)
+need(s == 200 and "version 800" in b, f"an unsigned slow client holds nothing: a signed deploy meanwhile is served ({s} {b}, {time.time() - t0:.1f} s)", serial())
+# It is let go without an answer once its time to sign in is up.
+slow.settimeout(30)
+t0 = time.time()
+st, out = answer(slow)
+need(st is None and time.time() - t0 < 25, f"the slow client is closed within the time it has to sign in ({time.time() - t0:.1f} s)", out)
+
+# More idle connections than the service has slots: the oldest give their
+# slots to new ones, so a signed deploy still gets in.
+idle = [socket.create_connection(("127.0.0.1", port), timeout=30) for _ in range(24)]
+time.sleep(1)
+v5 = mkzip({"app.py": "def handle(req):\n    return 'v5'\n"})
+t0 = time.time()
+s, b = post(sign("deploy", "alpha.key", zpath(v5), "alpha", 900))
+need(s == 200 and "version 900" in b, f"24 idle connections do not keep a signed deploy out ({s} {b}, {time.time() - t0:.1f} s)", serial())
+for c in idle:
+    c.close()
+s, b = post(None, "/health", "GET")
+need(s == 200, f"the service answers after them ({s})")
 
 need("panic" not in serial(), "the service never panicked")
 PY

@@ -129,6 +129,7 @@ dependencies = [
  "codezip",
  "miniz_oxide",
  "s3cap",
+ "vstd",
 ]
 
 [[package]]

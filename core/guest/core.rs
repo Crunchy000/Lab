@@ -1218,8 +1218,8 @@ fn tenant_size(t: u8) -> u64 {
     n
 }
 
-/// A tenant-wide cap `name<N>` (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
-/// `tenant_disk=`), from the operator's command lines: the smallest value any
+/// A tenant-wide cap `name<N>` (`tenant_heap=`), from the operator's
+/// command lines: the smallest value any
 /// of the tenant's processes states, so no process can raise it.
 fn tenant_word(t: u8, name: &str) -> Option<u64> {
     (0..MAX_PROCS)
@@ -4018,10 +4018,12 @@ fn registry_setup(nproc: usize) {
     if entries.iter().any(|e| e.code.is_some()) {
         let loaders: Vec<usize> = (0..nproc).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "loader")).collect();
         let Some(&l) = loaders.first() else { fatal(&format!("process {base}: tenants={path}: code= needs the machine's code loader (a process with role=loader)")) };
-        let kib = heap_kib(l).unwrap_or(0) as u64;
+        // Its heap= or its part of its tenant's tenant_heap=, the smaller
+        // (as `rt::limit` holds it to both).
+        let kib = [heap_kib(l).map(|k| k as u64), tenant_split(l, "tenant_heap=")].into_iter().flatten().min().unwrap_or(0);
         let budget = kib.saturating_mul(1024).saturating_mul(3) / 4;
         if budget < 1 << 20 {
-            fatal(&format!("process {l}: the code loader needs heap= of at least 1366 KiB: the code it hands over is held in its share"));
+            fatal(&format!("process {l}: the code loader needs heap= (or a part of its tenant's tenant_heap=) of at least 1366 KiB: the code it hands over is held in its share"));
         }
         registry::CODE_BUDGET.store(budget, Ordering::Relaxed);
         let n = entries.iter().filter(|e| e.code.is_some()).fold(0usize, |n, _| n.saturating_add(1));
@@ -6363,18 +6365,14 @@ extern "C" fn guest_main() -> ! {
             fatal(&format!("process {k}: conns= is gone with netd: an app's connections are in its own memory (give it more with mem=)"));
         }
     }
-    let mut caps: Vec<(u8, netstack::TenantCaps)> = Vec::new();
     for &t in &tenants {
-        if caps.iter().any(|(u, _)| *u == t) {
-            continue;
-        }
         if tenant_word(t, "tenant_tcp=").is_some() {
             fatal(&format!("tenant {t}: tenant_tcp= is gone with netd: an app's TCP sockets are in its own memory, under its heap share (tenant_heap=, mem=)"));
         }
-        let c = netstack::TenantCaps { udp: tenant_word(t, "tenant_udp=") };
-        if let Some(v) = c.udp {
-            println!("ok    tenant {t}: its {} processes hold at most {v} UDP sockets together (tenant_udp=)", tenant_size(t));
-            caps.push((t, c));
+        // Capability tasks have no UDP (CAPABI.md): a cap on it would hold
+        // nothing back, so it is refused rather than taken in silence.
+        if tenant_word(t, "tenant_udp=").is_some() {
+            fatal(&format!("tenant {t}: tenant_udp= is gone with the Linux layer: no capability task holds a UDP socket"));
         }
     }
     let home = homes(&core, ncores);
@@ -6462,7 +6460,6 @@ extern "C" fn guest_main() -> ! {
     }
     if let Some(n) = core.net.as_mut() {
         n.set_tenants(tenants);
-        n.set_tenant_caps(caps);
         // The lambda pools: the copies of one task and tenant share its port.
         let port_of: Vec<u16> = core.procs.iter().map(|p| p.lambda.unwrap_or(0)).collect();
         let allowed: Vec<Option<Vec<u16>>> = core.procs.iter().map(|p| p.ports.clone()).collect();

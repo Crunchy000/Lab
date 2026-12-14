@@ -27,3 +27,4 @@ codezip = { path = "../codezip" }
 s3cap = { path = "../s3cap" }
 # Inflate (deflate decoding) for the zips' entries: no std, alloc only.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

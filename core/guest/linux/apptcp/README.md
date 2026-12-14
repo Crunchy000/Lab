@@ -23,7 +23,7 @@ pselect. Every other descriptor goes to the core unchanged.
 Environment: `APPTCP_RX`, `APPTCP_TX` (bytes per TCP socket buffer, default
 32 KiB each way); `APPTCP_UDP_RX`, `APPTCP_UDP_TX` (bytes per UDP socket
 buffer, default 256 KiB and 128 KiB). A UDP port counts against the
-process's 4 and its tenant's `tenant_udp=`.
+process's 4.
 
 Not yet: IPv6, loopback (the core
 has none), `sendfile` on a socket.
