@@ -28,7 +28,7 @@ cp linux/jsrt/target/aarch64-unknown-none/release/jsrt "$tmp/script"
 linux/jsrt/build.sh linux/jsrt/test/app.js
 cp linux/jsrt/target/aarch64-unknown-none/release/jsrt "$tmp/app"
 (cd linux/relay && cargo build --release -q)
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 mkdir -p "$tmp/root/app"
 cp -r linux/rootfs/. "$tmp/root/"
 printf 'GREETING=hello from env\nJSRT_RUN_MS=1000\nJSRT_REQUEST_MS=3000\n' > "$tmp/root/app/jsrt.env"
@@ -83,7 +83,7 @@ echo "ok    jsrt: a module ran to completion under abi=cap: timers, microtasks, 
 # 2. Serve mode, behind the gateway.
 port="$(./port.sh)"
 printf '%s\0' "abi=cap listen=js restarts=3 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
-printf '%s\0' "relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd1"
+printf '%s\0' "abi=cap relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd1"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -233,7 +233,7 @@ port="$(./port.sh)"
 printf '%s\0' "abi=cap listen=js tenant=4 template=js pool=16 env=/app/jsrt.env slot=0+8 jsrt" > "$tmp/cmd0"
 printf '%s\0' "clone abi=cap tenant=4 slot=0+8 clone_of=js core=0" > "$tmp/cmd1"
 printf '%s\0' "clone abi=cap tenant=4 slot=0+8 clone_of=js core=0" > "$tmp/cmd2"
-printf '%s\0' "relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd3"
+printf '%s\0' "abi=cap relay 8080 js link=js tcp=own restarts=0 slot=8+4" > "$tmp/cmd3"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -311,7 +311,7 @@ printf '%s\0' "abi=cap tenant=7 clone_of=jsbase template=alpha pool=16 listen=al
 printf '%s\0' "clone abi=cap tenant=7 slot=0+8 clone_of=alpha core=0" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=8 clone_of=jsbase template=beta pool=8 listen=beta env=/app/beta.env dir=/srv/beta::/app:ro slot=0+8 jsrt beta" > "$tmp/cmd3"
 printf '%s\0' "clone abi=cap tenant=8 slot=0+8 clone_of=beta core=0" > "$tmp/cmd4"
-printf '%s\0' "relay 8080 alpha beta link=alpha link=beta tcp=own restarts=0 slot=8+4" > "$tmp/cmd5"
+printf '%s\0' "abi=cap relay 8080 alpha beta link=alpha link=beta tcp=own restarts=0 slot=8+4" > "$tmp/cmd5"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \

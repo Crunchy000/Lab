@@ -19,7 +19,7 @@ cargo build --release --features isolation -q
 linux/jsrt/build.sh linux/jsrt/test/app.js
 (cd linux/relay && cargo build --release -q)
 js=linux/jsrt/target/aarch64-unknown-none/release/jsrt
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -51,8 +51,8 @@ log="$tmp/serial.log"
 port="$(./port.sh)"
 idle="${IDLE_MS:-15000}"
 # The gateway's two copies (one tenant of their own, one port).
-printf '%s\0' "relay 8080 * lambda=8080 tenant=9 slot=8+4 core=0 link=@rt restarts=0" > "$tmp/cmd0"
-printf '%s\0' "relay 8080 * lambda=8080 tenant=9 slot=8+4 core=1 link=@rt restarts=0" > "$tmp/cmd1"
+printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=0 link=@rt restarts=0" > "$tmp/cmd0"
+printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=1 link=@rt restarts=0" > "$tmp/cmd1"
 # jsrt as the shared runtime and its registry; a builder; two runners.
 printf '%s\0' "abi=cap tenant=6 slot=0+8 template=rt shared=1 pool=64 tenants=/etc/tenants idle_ms=$idle env=/app/jsrt.env jsrt" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=6 slot=0+8 builder=rt core=0" > "$tmp/cmd3"

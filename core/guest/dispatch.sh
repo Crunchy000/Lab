@@ -23,7 +23,7 @@ linux/wasilibc/build.sh >/dev/null
 (cd linux/dispatch && cargo build --release -q)
 (cd linux/relay && cargo build --release -q)
 disp=linux/dispatch/target/aarch64-unknown-none/release/dispatch
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 tmp="$(mktemp -d)"
 qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -39,8 +39,8 @@ printf '%s\0' "abi=cap listen=beta restarts=3 dispatch beta" > "$tmp/cmd1"
 # Two copies of the gateway, one per core (a port group: lambda=8080, one
 # tenant of their own): the core spreads the balancer's connections over
 # them, and both may link to each tenant.
-printf '%s\0' "relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd2"
-printf '%s\0' "relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd3"
+printf '%s\0' "abi=cap relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 core=0 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd2"
+printf '%s\0' "abi=cap relay 8080 acme beta fresh warm layered lambda=8080 tenant=9 image=2 core=1 link=acme link=beta link=fresh link=warm link=layered restarts=0" > "$tmp/cmd3"
 # A third tenant, fresh, answers each request in a fresh clone: its
 # handler is a template (it freezes once listening, task_freeze) with two
 # clone slots, one per core, all from image slot 0 (the same program).

@@ -2,10 +2,12 @@
 //! under `abi=cap`. No std and no libc, so nothing in it makes any other
 //! system call unless told to.
 //!
-//! * `captest all [res=NS]`: every call, its errors included; one
+//! * `captest all [res=NS] [own] [linked]`: every call, its errors included; one
 //!   `ok    cap: ...` line each, `cap: all checks passed` at the end, then
 //!   exit 0. With `res=NS`, the task's clocks must have that resolution
-//!   (`clock_us=` on its command line).
+//!   (`clock_us=` on its command line). With `own`, it must have been
+//!   granted its own TCP (`tcp=own`): `net_open` must succeed. With
+//!   `linked`, a link to `api` (`link=api`): `link_connect` must succeed.
 //! * `captest linux`: makes a Linux system call (`svc #0`, getpid). The
 //!   core must stop it there.
 //! * `captest native`: makes one of the core's native calls (`svc #1`).
@@ -151,6 +153,47 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     check!("fd_prestat_get: no preopened directory was granted (BADF past the last descriptor)", e == nr::EBADF, "errno {e}");
     let e = unsafe { call(50, &[]) };
     check!("a call number that is not one is NOSYS", e == nr::ENOSYS, "errno {e}");
+
+    // ------------------------------------------- a gateway's own calls --
+    // Granted only by the command line: `link=NAME` for a link, `tcp=own`
+    // for its own TCP (`captest all own`, run with `tcp=own`).
+    let own = (2..argc).any(|i| arg(i) == "own");
+    check!("link_connect to a listener the command line does not grant is NOTCAPABLE", link_connect(b"other") == Err(nr::ENOTCAPABLE), "");
+    if (2..argc).any(|i| arg(i) == "linked") {
+        // `link=api` on its command line: the connecting end, non-blocking.
+        match link_connect(b"api") {
+            Ok(lfd) => {
+                let st = fd_fdstat_get(lfd);
+                check!("link_connect: a stream that may be read, written and shut down", st.is_ok_and(|(t, r)| t == nr::FILETYPE_SOCKET_STREAM && r & nr::RIGHT_SOCK_SHUTDOWN != 0), "{st:?}");
+                check!("fd_write on a link it opened", fd_write(lfd, b"GET").is_ok_and(|n| n == 3), "");
+                check!("fd_read on a link nobody answered yet is AGAIN (always non-blocking)", fd_read(lfd, &mut b) == Err(nr::EAGAIN), "");
+                check!("sock_shutdown on a link it opened", sock_shutdown(lfd, nr::SDFLAGS_WR).is_ok(), "");
+                check!("fd_close of a link it opened", fd_close(lfd).is_ok(), "");
+            }
+            Err(e) => check!("link_connect to a listener the command line grants (link=api)", false, "errno {e}"),
+        }
+    }
+    check!("link_connect with no name is INVAL", link_connect(b"") == Err(nr::EINVAL), "");
+    check!("net_info on a descriptor that is not the network is NOTCAPABLE", net_info(nr::STDOUT).is_err_and(|e| e == nr::ENOTCAPABLE), "");
+    check!("net_take on a descriptor it does not hold is BADF", net_take(99, &mut b) == Err(nr::EBADF), "");
+    check!("net_claim on stdout is NOTCAPABLE", net_claim(nr::STDOUT, 8080) == Err(nr::ENOTCAPABLE), "");
+    check!("net_send on stdout is NOTCAPABLE", net_send(nr::STDOUT, &[]) == Err(nr::ENOTCAPABLE), "");
+    match net_open() {
+        Ok(nfd) => {
+            check!("net_open: its own TCP was granted (tcp=own)", own, "fd {nfd}");
+            let st = fd_fdstat_get(nfd);
+            check!("fd_fdstat_get: the network descriptor may be polled, and nothing else", st == Ok((nr::FILETYPE_UNKNOWN, nr::RIGHT_POLL_FD_READWRITE)), "{st:?}");
+            let info = net_info(nfd);
+            check!("net_info gives an address and a MAC", info.is_ok_and(|(ip, _, _, mac)| ip != [0; 4] && mac != [0; 6]), "");
+            check!("net_claim of port 0 is INVAL", net_claim(nfd, 0) == Err(nr::EINVAL), "");
+            let mut frames = [0u8; 2048];
+            check!("net_take answers at once, waiting or not", net_take(nfd, &mut frames).is_ok(), "");
+            check!("net_send of nothing sends nothing", net_send(nfd, &[]) == Ok(0), "");
+            check!("fd_read on the network descriptor is BADF", fd_read(nfd, &mut b) == Err(nr::EBADF), "");
+            check!("fd_close of the network descriptor", fd_close(nfd).is_ok(), "");
+        }
+        Err(e) => check!("net_open without tcp=own is NOTCAPABLE", !own && e == nr::ENOTCAPABLE, "errno {e}"),
+    }
 
     // --------------------------------------------------------- clocks --
     let t0 = clock_time_get(nr::CLOCK_MONOTONIC).unwrap_or(0);

@@ -6,8 +6,10 @@
 //!
 //! A descriptor is one of: the three standard streams; a listener the task
 //! was granted (`listen=NAME`), or a clone's copy of it; the accepting end
-//! of a link it accepted; a directory it was granted (`dir=HOST::GUEST:ro`)
-//! or one opened beneath it; a file opened beneath one.
+//! of a link it accepted, or the connecting end of one it opened
+//! (`link=NAME`: the gateway); the frames of its own TCP (`tcp=own`: the
+//! gateway); a directory it was granted (`dir=HOST::GUEST:ro`) or one
+//! opened beneath it; a file opened beneath one.
 //!
 //! Proven here, for every sequence of calls with any arguments:
 //!
@@ -29,11 +31,11 @@
 //!   `MAX_FDS` slots (`slots.rs`).
 //! * **A clone starts with nothing of its template's but what it may
 //!   have.** `for_clone` keeps the numbers, drops every link end (its
-//!   template's connections), and gives each listener only as the copy the
+//!   template's connections, either end) and network descriptor, and gives each listener only as the copy the
 //!   caller names for it, or not at all.
 //! * **A restored table holds only what the task may hold.** `restore`
 //!   (a saved layer's table, from the layer store) takes every input: it
-//!   gives back a table with no link end, whose listeners are among the
+//!   gives back a table with no link end or network descriptor, whose listeners are among the
 //!   layer's own, whose paths pass the same check as an open against the
 //!   task's own roots, or nothing; and nothing past the table's bytes.
 //!
@@ -64,6 +66,11 @@ pub enum Fd {
     Listener { li: usize, nonblock: bool },
     /// The accepting end of a link.
     Link { id: usize, nonblock: bool },
+    /// The connecting end of a link the task opened (`link=NAME` on its
+    /// command line: the gateway), always non-blocking.
+    Conn { id: usize },
+    /// The frames of the TCP the task runs itself (`tcp=own`: the gateway).
+    Net,
     /// A directory, read-only: granted (`name`: the guest name wasi-libc
     /// sees it as), or opened beneath one.
     Dir { path: Vec<u8>, name: Option<Vec<u8>> },
@@ -114,6 +121,8 @@ pub open spec fn same(a: Fd, b: Fd) -> bool {
         (Fd::Stderr, Fd::Stderr) => true,
         (Fd::Listener { li: x, nonblock: m }, Fd::Listener { li: y, nonblock: n }) => x == y && m == n,
         (Fd::Link { id: x, nonblock: m }, Fd::Link { id: y, nonblock: n }) => x == y && m == n,
+        (Fd::Conn { id: x }, Fd::Conn { id: y }) => x == y,
+        (Fd::Net, Fd::Net) => true,
         (Fd::Dir { path: p, name: m }, Fd::Dir { path: q, name: n }) => p@ == q@ && match (m, n) {
             (Some(x), Some(y)) => x@ == y@,
             (None, None) => true,
@@ -133,6 +142,8 @@ pub open spec fn same_thing(a: Fd, b: Fd) -> bool {
         (Fd::Stderr, Fd::Stderr) => true,
         (Fd::Listener { li: x, .. }, Fd::Listener { li: y, .. }) => x == y,
         (Fd::Link { id: x, .. }, Fd::Link { id: y, .. }) => x == y,
+        (Fd::Conn { id: x }, Fd::Conn { id: y }) => x == y,
+        (Fd::Net, Fd::Net) => true,
         (Fd::Dir { path: p, .. }, Fd::Dir { path: q, .. }) => p@ == q@,
         (Fd::File { path: p, .. }, Fd::File { path: q, .. }) => p@ == q@,
         _ => false,
@@ -645,6 +656,32 @@ impl Caps {
         self.add(Fd::Link { id, nonblock })
     }
 
+    /// The connecting end of link `id`, as the lowest free descriptor.
+    pub fn connected(&mut self, id: usize) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rootv() == old(self).rootv(),
+            r is Some ==> put(old(self).slots(), final(self).slots(), r->Some_0 as int, Fd::Conn { id }),
+            r is None ==> final(self).slots() == old(self).slots(),
+    {
+        self.add(Fd::Conn { id })
+    }
+
+    /// The task's own frames, as the lowest free descriptor.
+    pub fn net(&mut self) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).rootv() == old(self).rootv(),
+            r is Some ==> put(old(self).slots(), final(self).slots(), r->Some_0 as int, Fd::Net),
+            r is None ==> final(self).slots() == old(self).slots(),
+    {
+        self.add(Fd::Net)
+    }
+
     /// Does the table take `p` as a path (`admitted`)?
     pub fn admits(&self, p: &[u8]) -> (r: bool)
         requires
@@ -837,7 +874,7 @@ impl Caps {
             c.slots().len() == self.slots().len(),
             forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() ==> match self.slots()[i] {
                 None => c.slots()[i] is None,
-                Some(Fd::Link { .. }) => c.slots()[i] is None,
+                Some(Fd::Link { .. }) | Some(Fd::Conn { .. }) | Some(Fd::Net) => c.slots()[i] is None,
                 Some(Fd::Listener { li, nonblock }) => match c.slots()[i] {
                     Some(f) => exists|k: int| 0 <= k < copies@.len() && copies@[k].0 == li && f == Fd::Listener { li: #[trigger] copies@[k].1, nonblock },
                     None => forall|k: int| 0 <= k < copies@.len() ==> #[trigger] copies@[k].0 != li,
@@ -858,7 +895,7 @@ impl Caps {
                 v@.len() == i,
                 forall|j: int| #![trigger v@[j]] 0 <= j < i ==> match s[j] {
                     None => v@[j] is None,
-                    Some(Fd::Link { .. }) => v@[j] is None,
+                    Some(Fd::Link { .. }) | Some(Fd::Conn { .. }) | Some(Fd::Net) => v@[j] is None,
                     Some(Fd::Listener { li, nonblock }) => match v@[j] {
                         Some(f) => exists|k: int| 0 <= k < copies@.len() && copies@[k].0 == li && f == Fd::Listener { li: #[trigger] copies@[k].1, nonblock },
                         None => forall|k: int| 0 <= k < copies@.len() ==> #[trigger] copies@[k].0 != li,
@@ -873,7 +910,7 @@ impl Caps {
                 Some(Fd::Stdin) => Some(Fd::Stdin),
                 Some(Fd::Stdout) => Some(Fd::Stdout),
                 Some(Fd::Stderr) => Some(Fd::Stderr),
-                Some(Fd::Link { .. }) => None,
+                Some(Fd::Link { .. }) | Some(Fd::Conn { .. }) | Some(Fd::Net) => None,
                 Some(Fd::Listener { li, nonblock }) => {
                     let mut found: Option<usize> = None;
                     let mut k: usize = 0;
@@ -933,7 +970,7 @@ impl Caps {
             }
             assert(match s[i as int] {
                 None => x is None,
-                Some(Fd::Link { .. }) => x is None,
+                Some(Fd::Link { .. }) | Some(Fd::Conn { .. }) | Some(Fd::Net) => x is None,
                 Some(Fd::Listener { li, nonblock }) => match x {
                     Some(f) => exists|k: int| 0 <= k < copies@.len() && copies@[k].0 == li && f == Fd::Listener { li: #[trigger] copies@[k].1, nonblock },
                     None => forall|k: int| 0 <= k < copies@.len() ==> #[trigger] copies@[k].0 != li,
@@ -967,7 +1004,7 @@ impl Caps {
                 &&& c.wf()
                 &&& c.rootv() == self.rootv()
                 &&& forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() && c.slots()[i] is Some ==> match c.slots()[i]->Some_0 {
-                    Fd::Link { .. } => false,
+                    Fd::Link { .. } | Fd::Conn { .. } | Fd::Net => false,
                     Fd::Listener { li, .. } => listeners@.contains(li),
                     _ => true,
                 }
@@ -989,7 +1026,7 @@ impl Caps {
                 v@.len() == i,
                 confined(v@, self.rootv()),
                 forall|j: int| #![trigger v@[j]] 0 <= j < i && v@[j] is Some ==> match v@[j]->Some_0 {
-                    Fd::Link { .. } => false,
+                    Fd::Link { .. } | Fd::Conn { .. } | Fd::Net => false,
                     Fd::Listener { li, .. } => listeners@.contains(li),
                     _ => true,
                 },

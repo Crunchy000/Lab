@@ -344,7 +344,9 @@ impl Proc {
 
     /// The app is gone: give its sockets back to the stack.
     pub fn teardown(&mut self, net: &mut Option<NetStack>) {
-        self.fds.close_all(net, !crate::cap_only(self.fds.owner() as usize));
+        // A capability task holds ports only through its own TCP (the
+        // gateway's network descriptor).
+        self.fds.close_all(net, !crate::cap_only(self.fds.owner() as usize) || self.own_tcp);
         // Its ends of links, and the connections waiting on its listeners.
         crate::links::drop_owner(self.fds.owner());
     }
@@ -424,7 +426,6 @@ impl Proc {
             198 => self.fds.socket(a[0]),
             // bind, listen, accept, connect, getsockname, getpeername, accept4
             200 | 201 | 202 | 203 | 204 | 205 | 242 => self.fds.not_socket(a[0] as i64, n, a[1], a[2]),
-            0x1010 => self.fds.link_connect(a[0], a[1]),
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // Not running its own TCP: ENOSYS, but known, so not reported as
             // unsupported (apptcp, linked into a program, asks with 0x1006 at
@@ -434,7 +435,7 @@ impl Proc {
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
             209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
-            210 => self.fds.shutdown(a[0] as i64, a[1]),
+            210 => self.fds.shutdown(a[0] as i64),
             211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
             23 => self.fds.dup(a[0] as i64),

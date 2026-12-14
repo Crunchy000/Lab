@@ -5,8 +5,9 @@
 //! a listener on the accepting task's command line (`listen=NAME`, a
 //! capability task: the listener is one of its preopened descriptors, which
 //! it takes connections from with WASI's `sock_accept`), and grants one other
-//! task the right to connect to it (`link=NAME`, a Linux task: the HTTP
-//! relay, which runs TCP and hands each connection over). A link is two
+//! task the right to connect to it (`link=NAME`, a capability task too:
+//! the HTTP gateway, which runs its own TCP and opens a link for each
+//! request with `link_connect`). A link is two
 //! bounded queues of bytes, one each way; it carries bytes only, never
 //! descriptors or memory.
 //!
