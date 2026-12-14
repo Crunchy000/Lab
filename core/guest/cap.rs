@@ -46,9 +46,11 @@ fn text(p: &[u8]) -> Option<&str> {
 }
 
 impl Caps {
-    /// A task's table at its start: its three standard streams.
-    pub fn new() -> Caps {
-        Caps { t: crate::captab::Caps::new(), polls: Vec::new() }
+    /// A task's table at its start: its three standard streams. `own`: it
+    /// runs its own TCP (`tcp=own`), the only table that may open its
+    /// network descriptor (verified `captab::Caps::net`).
+    pub fn new(own: bool) -> Caps {
+        Caps { t: crate::captab::Caps::new(own), polls: Vec::new() }
     }
 
     /// A clone's table (`linux::Proc::for_clone`): the template's where it
@@ -57,9 +59,9 @@ impl Caps {
     /// else is dropped: a link end is the template's connection (a template
     /// freezes holding none), and a listener with no copy is not the
     /// clone's to accept on (verified `captab::Caps::for_clone`).
-    pub fn for_clone(&self, listener: impl Fn(usize) -> Option<usize>) -> Caps {
+    pub fn for_clone(&self, own: bool, listener: impl Fn(usize) -> Option<usize>) -> Caps {
         let copies: Vec<(usize, usize)> = self.t.listener_ids().into_iter().filter_map(|li| listener(li).map(|c| (li, c))).collect();
-        Caps { t: self.t.for_clone(&copies), polls: Vec::new() }
+        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new() }
     }
 
     /// The table as a saved layer keeps it (the layer store, `core.rs`):
@@ -159,7 +161,7 @@ impl Proc {
     /// Would a clone of this template, granted `dirs` (`grant_dirs`),
     /// take these bytes in `restore_fds`?
     pub fn fds_fit(&self, b: &[u8], listeners: &[usize], dirs: &[(String, String)]) -> bool {
-        let mut t = self.cap.t.for_clone(&[]);
+        let mut t = self.cap.t.for_clone(&[], self.own_tcp);
         for (path, name) in dirs {
             let _ = t.grant_dir(path.as_bytes().to_vec(), name.as_bytes().to_vec());
         }
