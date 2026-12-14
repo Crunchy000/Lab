@@ -6,7 +6,7 @@
 #   * web.sh on four cores: the tick and nap timers, wake-up SGIs between
 #     cores, and the network card's MSI-X vector, through the ITS as an LPI
 #     (8192 and up), routed to a sleeping core
-#   * hostile.sh: containers crashing on four cores, restarted there
+#   * hostile.sh: tasks crashing on four cores, restarted there
 #   * threads.sh on four cores: an unmap under a reading thread,
 #     and on twenty: every vCPU runs, those of the second cluster too
 set -euo pipefail
@@ -34,7 +34,7 @@ echo "ok    web: the network card's MSI-X vector is an LPI, through the ITS"
 check "one task could not stop the machine" "hostile: crashing tasks on four cores, with a GICv3"
 
 QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
-grep -aE "ok    shootdown: unmapping stopped a thread reading on the same pinned core [0-9]+ at once" "$out" >/dev/null \
+grep -aE "ok    shootdown: unmapping stopped a thread reading on the same pinned core at once" "$out" >/dev/null \
   || { echo "FAIL  threads: an unmap under a reading thread, with a GICv3"; exit 1; }
 echo "ok    threads: an unmap under a reading thread, with a GICv3"
 # More cores than a GICv2 reaches and than one QEMU cluster holds (16):

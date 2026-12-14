@@ -1823,7 +1823,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3798,9 +3798,18 @@ fn is_frozen(k: usize) -> bool {
 /// Clone slot `k` starts a run only when asked (`clone_take`): its
 /// template is a capability task, whose runs serve connections. A layer
 /// (a clone slot that is a template too) runs once, as soon as its
-/// template has frozen, to set itself up.
+/// template has frozen, to set itself up; so does a slot with `runs=`
+/// its runs, one after another (a batch, `guest/clone.sh`).
 fn on_demand(k: usize) -> bool {
-    role(k) == ROLE_RUNNER || (template_of(k).is_some_and(cap_only) && !is_template(k) && role(k) == ROLE_NONE)
+    role(k) == ROLE_RUNNER || (template_of(k).is_some_and(cap_only) && !is_template(k) && role(k) == ROLE_NONE && !is_batch(k))
+}
+
+/// `runs=` on clone slot `k`: its runs start as soon as its template has
+/// frozen, not on demand.
+static BATCH: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+fn is_batch(k: usize) -> bool {
+    BATCH.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
 /// `shared=1` on template `k`: other tenants' layers may start from it.
@@ -4019,6 +4028,9 @@ fn clone_setup(nproc: usize) {
                     if let Some(a) = RUNS_LEFT.get(k) {
                         a.store(n, Ordering::Relaxed);
                     }
+                    if let Some(a) = BATCH.get(k) {
+                        a.store(true, Ordering::Relaxed);
+                    }
                 }
                 _ => fatal(&format!("process {k}: runs={w} is not a number of runs")),
             }
@@ -4076,7 +4088,8 @@ fn clone_setup(nproc: usize) {
         } else {
             format!("their own pages, and their layers', from a {pool} MiB pool they share")
         };
-        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
+        let how = if cap_only(k) { "task_freeze" } else { "kill(getpid(), SIGSTOP)" };
+        println!("ok    template: process {k} freezes itself ({how}); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
     }
 }
 

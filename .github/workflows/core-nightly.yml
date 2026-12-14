@@ -136,7 +136,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: guest/procs.sh
 
-      - name: Threads (clone, futex) under the verified thread table
+      - name: Threads (thread_spawn, futexes) of a capability task under the verified thread table
         if: ${{ !cancelled() }}
         run: guest/threads.sh
 
@@ -166,7 +166,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/web.sh
 
-      - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core
+      - name: Threads of one capability task on 4 cores, and an unmap seen at once by a reading thread
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/threads.sh
 

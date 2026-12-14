@@ -10,7 +10,7 @@
 #                out-cap/rootfs/usr/lib/lab/         the HTTP runtime (lib/)
 #
 # Needs clang, lld, llvm-ar (as wasi-libc does) and a host C compiler for
-# the build Python. Sources as ../build.sh fetches them, checked the same.
+# the build Python. Sources are fetched once into cache/ (PY_CACHE).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 py="$(dirname "$here")"
@@ -19,7 +19,7 @@ arch="${CORE_ARCH:-aarch64}"
 out="$py/out-cap"; [[ $arch == aarch64 ]] || out="$py/out-cap-$arch"
 jobs="$(nproc)"
 
-# The same versions and hashes as ../build.sh.
+# Pinned versions, each checked against its SHA-256.
 PY_VER=3.14.11
 PY_SHA=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
 ZLIB_VER=1.3.1
@@ -50,7 +50,7 @@ grep -q '__DragonFly__) || (defined(__wasi__)' "$src/Modules/timemodule.c" ||
   sed -i 's/^#elif defined(__DragonFly__)$/#elif defined(__DragonFly__) || (defined(__wasi__) \&\& SIZEOF_LONG == 8)/' "$src/Modules/timemodule.c"
 grep -q '__DragonFly__) || (defined(__wasi__)' "$src/Modules/timemodule.c" || { echo "build.sh: timemodule.c did not take the edit" >&2; exit 1; }
 
-# 1. The build Python (as ../build.sh).
+# 1. The build Python.
 hostpy="$work/hostpy/bin/python$mm"
 if [[ ! -x $hostpy ]]; then
   mkdir -p "$work/build-host"
@@ -116,7 +116,7 @@ printf '*static*\n_lab _lab.c\n' > "$bld/Modules/Setup.local"
 rm -rf "$out" && mkdir -p "$out/rootfs/usr/lib/lab"
 "${LLVM_STRIP:-llvm-strip}" -o "$out/python" "$bld/python.wasm"
 
-# 5. The stdlib zip (as ../build.sh, with this build's sysconfig data) and
+# 5. The stdlib zip (stdlib_zip.py, with this build's sysconfig data) and
 #    the HTTP runtime.
 "$hostpy" "$py/stdlib_zip.py" "$src/Lib" "$bld" "$out/rootfs/usr/lib/python${mm/./}.zip"
 cp "$here"/lib/*.py "$out/rootfs/usr/lib/lab/"

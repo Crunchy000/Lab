@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Clones of a frozen CPython (src/clones.rs, src/frames.rs): process 0 is a
-# template (template=py): it imports and builds a table, then freezes itself
-# with kill(getpid(), SIGSTOP). Processes 1 and 2 are clone slots
-# (clone_of=py): each run starts from a copy-on-write image of the
-# template where it froze, writes some memory and a file, prints a random
-# token and exits; the run is discarded and the next starts from the
-# template again. Every run must see the template's state as it froze
-# (state["runs"] == 1, no file left by an earlier run), fresh memory as
-# zeros, and a token of its own.
+# Clones of a frozen CPython (src/clones.rs, src/frames.rs), the capability
+# task build (linux/python/cap: CPython on wasi-libc, abi=cap): process 0 is
+# a template (template=py): it imports and builds a table, then freezes
+# itself (task_freeze). Processes 1 and 2 are clone slots (clone_of=py):
+# each run starts from a copy-on-write image of the template where it
+# froze, writes some memory, prints a random token and exits; the run is
+# discarded and the next starts from the template again. Every run must
+# see the template's state as it froze (state["runs"] == 1, no mark left by
+# an earlier run), fresh memory as zeros, and a token of its own.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
-py=linux/python/out
-[[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/build.sh
+cargo build --release --features isolation -q
+py=linux/python/out-cap
+[[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/cap/build.sh >/dev/null
 runs="${CLONE_RUNS:-10}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/root/app"
 cp -r linux/rootfs/. "$py/rootfs/." "$tmp/root/"
-cp linux/python/test/clone.py "$tmp/root/app/"
+cp linux/python/cap/test/clone.py "$tmp/root/app/"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$tmp/root/etc/python.env"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf '%s\0' "python /app/clone.py env=/etc/python.env mem=128 slot=0+16 tenant=0 template=py pool=64${CLONE_EXTRA:+ $CLONE_EXTRA}" > "$tmp/cmd0"
-printf '%s\0' "clone slot=0+16 tenant=0 clone_of=py runs=$runs" > "$tmp/cmd1"
-printf '%s\0' "clone slot=0+16 tenant=0 clone_of=py runs=$runs${CLONE_CORE2:+ core=$CLONE_CORE2}" > "$tmp/cmd2"
+printf '%s\0' "abi=cap env=/etc/python.env dir=/usr::/usr:ro dir=/app::/app:ro mem=128 slot=0+16 tenant=0 template=py pool=64${CLONE_EXTRA:+ $CLONE_EXTRA} python /app/clone.py" > "$tmp/cmd0"
+printf '%s\0' "clone abi=cap slot=0+16 tenant=0 clone_of=py runs=$runs" > "$tmp/cmd1"
+printf '%s\0' "clone abi=cap slot=0+16 tenant=0 clone_of=py runs=$runs${CLONE_CORE2:+ core=$CLONE_CORE2}" > "$tmp/cmd2"
 timeout "${CLONE_TIMEOUT:-300}" "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1G -smp "${QEMU_SMP:-1}" -display none \
   -nodefaults -no-reboot -serial stdio -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
