@@ -1431,6 +1431,14 @@ impl DmaAlloc {
     pub fn guest_ram() -> DmaAlloc {
         DmaAlloc { next: platform::DMA.0, end: platform::DMA.1 }
     }
+
+    /// Buffers from `[next, end)`, wherever that is: for the unit tests of
+    /// what a driver does with a buffer its device cannot reach (no core
+    /// build has it).
+    #[cfg(test)]
+    pub fn span(next: u64, end: u64) -> DmaAlloc {
+        DmaAlloc { next, end }
+    }
 }
 
 /// virtio-mmio v2 register block (virtio 1.2 §4.2.2).

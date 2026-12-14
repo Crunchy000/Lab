@@ -46,7 +46,10 @@ SPEC_ONLY = "changes only what the proof states (ghost code, erased before the c
 EXPECTED = {
     ("envelope.rs", "the gate's spec forgets the tenant"): SPEC_ONLY,
     ("envelope.rs", "LOGS: the gate's spec forgets the tenant"): SPEC_ONLY,
+    ("envelope.rs", "TLOGS: the gate's spec forgets the tenant and the signature"): SPEC_ONLY,
+    ("envelope.rs", "TLOGS: every process but a control task reads as the log shipper does"): SPEC_ONLY,
     ("mmu.rs", "region base only 2 MiB aligned: a window can straddle another process's region"): SPEC_ONLY,
+    ("mmu.rs", "a unit may be at a physical address the tables cannot hold (past 2^40)"): SPEC_ONLY,
     ("virtq.rs", "descriptors recycled without unlocking (device may still be reading them)"):
         "removes a call to `VqMem::reclaim`, which has no code (it moves the proof's record of what the device may read): the compiled core is the same",
     ("ena.rs", "slot recycled without unlocking it (the card may still read the descriptor)"):

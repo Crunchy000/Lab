@@ -536,6 +536,13 @@ fn a_tcp_frame_goes_to_the_holder_of_its_port_or_a_member_of_its_group() {
     assert!(matches!(ports.claim(80, 0, false, &[]), Grant::Granted));
     assert!(matches!(ports.claim(8090, GROUP_BASE + 1, false, &[]), Grant::Granted));
     assert_eq!(tcp_target(&ports, &blocks, &g, 80, 5, &up), Some(0));
+    // Its holder, whoever it is (process 0 held the only port until
+    // December 2026, so a frame sent to process 0 whatever the holder
+    // passed).
+    for p in [1u8, 5, 7] {
+        assert!(matches!(ports.claim(7000 + p as u16, p, false, &[]), Grant::Granted));
+        assert_eq!(tcp_target(&ports, &blocks, &g, 7000 + p as u16, 5, &up), Some(p), "process {p}'s port");
+    }
     for h in 0..50u32 {
         let p = tcp_target(&ports, &blocks, &g, 8090, h, &up).expect("a member");
         assert!([1, 2, 3].contains(&p), "{p}");
@@ -591,6 +598,14 @@ fn a_frame_to_a_port_in_a_block_goes_to_the_blocks_holder() {
         n += 1;
     }
     assert_eq!(n, BLOCKS, "every block but the one with a listener");
+
+    // A block whose owner is a group's number, not a process, routes to no
+    // one (a group's members share a listening port, never a block).
+    let mut blocks = PortBlocks::new();
+    let ports = PortTable::new();
+    let s = blocks.claim(GROUP_BASE + 1, &ports).expect("a free block");
+    assert_eq!(tcp_target(&ports, &blocks, &g, s, 0, &up), None, "a block held under a group's number");
+    assert_eq!(tcp_target(&ports, &blocks, &g, s + 1, 7, &up), None);
 }
 
 // --------------------------------------------------------- what an app sends --

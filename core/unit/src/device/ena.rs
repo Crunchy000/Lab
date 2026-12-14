@@ -57,6 +57,9 @@ pub enum EnaLie {
     Len(u16),
     /// The next frame received is spread over two buffers.
     Split,
+    /// The next I/O completion is never posted (its request stays the
+    /// card's, while later ones complete).
+    Lost,
 }
 
 pub const ENA_BAR0: u64 = 0x4000;
@@ -724,6 +727,7 @@ impl Machine {
             EnaLie::Id(x) => (x, len, 1),
             EnaLie::Twice => (id, len, 2),
             EnaLie::Len(l) if e.cqs[&cq].words == 4 => (id, l, 1),
+            EnaLie::Lost => (id, len, 0),
             other => {
                 e.lie = other;
                 (id, len, 1)

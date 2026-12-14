@@ -175,7 +175,7 @@ memory (and at least 4 GiB). (One bug in the path normaliser loops, growing a
 path forever; the first nightly run, before this check, lost its machine part
 way through the list, most likely to it.) A bug that survives fails the run
 unless it is listed in the script with the reason no test can see it (today:
-four that change only what the proofs see, so the compiled core is the same,
+nine that change only what the proofs see, so the compiled core is the same,
 and one in the glue that another guard makes harmless: a save that wrote its
 header first would still go to the half without the newest copy, and a torn
 copy would still fail its digest).
@@ -245,5 +245,7 @@ a clock, a console and the base archive, which this crate plays.
 `core/`, the tests, the coverage table in the run's summary (a report, not a
 gate), and a build of the host fuzz targets in `../fuzz` (they run nightly;
 this keeps a changed interface from leaving one behind); nightly, the slow
-tests, and the planted bugs in four parts side by side (`PART=i/4
-./mutants.py`: every fourth bug, from the i-th).
+tests, and the planted bugs in eight parts side by side (`PART=i/8
+./mutants.py`: every eighth bug, from the i-th). Each bug runs its own
+module's tests first and the whole suite only if they pass, so a bug its
+module catches costs a rebuild and a second, not the suite's 45 s.

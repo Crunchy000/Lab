@@ -111,3 +111,31 @@ fn authorize_spends_the_requests_nonce_even_for_a_bad_signature() {
     assert!(!authorize(&mut n, 3, &b, &[0u8; 60], 11), "no real signature");
     assert!(!n.take(3, nonce, 12), "the nonce is spent");
 }
+
+/// A request tenant `alpha` signed (`bundle tlogreq`, HSS/LMS, two levels)
+/// over nonce 01 02 .. 10, and its public key.
+const SIGNED: &[u8] = include_bytes!("data/tlog-request.bin");
+const SIGNED_KEY: &[u8] = include_bytes!("data/tlog-key.pub");
+
+/// A request with a good signature is taken only with its nonce: given to
+/// this caller, not spent, not expired. (A planted bug that checked the
+/// signature alone survived every test until December 2026: no test had a
+/// real signature.)
+#[test]
+fn a_well_signed_request_is_taken_only_with_a_nonce_given_to_its_caller() {
+    let nonce = u128::from_le_bytes(SIGNED[8..24].try_into().unwrap());
+    assert_eq!(parse(SIGNED), Some(5), "a request from alpha");
+    let mut n = Nonces::new();
+    assert!(!authorize(&mut n, 3, SIGNED, SIGNED_KEY, 10), "a nonce never given");
+    n.give(4, nonce, 10);
+    assert!(!authorize(&mut n, 3, SIGNED, SIGNED_KEY, 11), "a nonce given to another caller");
+    n.give(3, nonce, 20);
+    assert!(!authorize(&mut n, 3, SIGNED, SIGNED_KEY, 20 + TTL_US), "an expired nonce");
+    n.give(3, nonce, 30);
+    assert!(authorize(&mut n, 3, SIGNED, SIGNED_KEY, 31), "its nonce, given to it, in time");
+    assert!(!authorize(&mut n, 3, SIGNED, SIGNED_KEY, 32), "a replay");
+    let mut other = SIGNED_KEY.to_vec();
+    other[59] ^= 1;
+    n.give(3, nonce, 40);
+    assert!(!authorize(&mut n, 3, SIGNED, &other, 41), "another key");
+}

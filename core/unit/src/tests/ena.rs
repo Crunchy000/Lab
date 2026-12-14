@@ -443,3 +443,43 @@ fn a_card_that_never_answers_a_register_read_is_not_ready() {
     }
     device::clean();
 }
+
+/// A frame the card has not given back keeps its slot: when the ring comes
+/// round to it, with room in the ring otherwise, the next frame is refused
+/// rather than written over a descriptor the card may still read. (A
+/// planted bug that dropped this check survived every test until December
+/// 2026: the model card gave frames back in order.)
+#[test]
+fn a_slot_the_card_still_holds_is_not_written_when_the_ring_comes_round_to_it() {
+    let (mut bus, mut d, mut alloc) = up(8);
+    device::with_ena(|e| e.hold = true);
+    // Slot 0's completion never comes.
+    device::with_ena(|e| e.lie = EnaLie::Lost);
+    assert!(send(&mut bus, &mut d, &mut alloc, &[1; 60]).is_ok());
+    device::serve_ena();
+    assert!(d.tx_poll(&mut bus).is_none(), "slot 0 came back");
+    // Slots 1 to 7, each sent and given back.
+    for i in 2..9u8 {
+        assert!(send(&mut bus, &mut d, &mut alloc, &[i; 60]).is_ok(), "frame {i}");
+        device::serve_ena();
+        assert!(d.tx_poll(&mut bus).is_some(), "frame {i} came back");
+    }
+    // The ring is at slot 0 again, which the card still holds.
+    assert!(send(&mut bus, &mut d, &mut alloc, &[9; 60]).is_err(), "a frame written into the slot the card still holds");
+    assert!(!device::with_ena(|e| e.sent.iter().any(|f| f[0] == 9)));
+    device::clean();
+}
+
+/// A buffer the card cannot reach (its addresses are 48 bits) is given
+/// back, not sent.
+#[test]
+fn a_buffer_past_the_cards_reach_is_refused() {
+    let (mut bus, mut d, _) = up(16);
+    for (at, n) in [(ENA_ADDR_LIMIT - 64, 64u32), (ENA_ADDR_LIMIT - 64, 100), (ENA_ADDR_LIMIT, 60), (ENA_ADDR_LIMIT + 4096, 60), (u64::MAX - 4096, 60)] {
+        let mut far = DmaAlloc::span(at, u64::MAX);
+        let b = far.alloc(4096.min((u64::MAX - at) as u32), 1).expect("a buffer there");
+        assert!(d.tx_send(&mut bus, b, n).is_err(), "a buffer at {at:#x} of {n} bytes was taken");
+    }
+    assert!(device::with_ena(|e| e.sent.is_empty()));
+    device::clean();
+}

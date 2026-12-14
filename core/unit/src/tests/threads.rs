@@ -124,6 +124,22 @@ fn a_core_runs_one_thread_at_a_time() {
     assert_eq!((state(&t, a), state(&t, b)), (S::Ready, S::Running(0)));
 }
 
+/// Only a ready thread is put on a core: one waiting on a futex stays
+/// waiting until it is woken, though its core is free and holds its tables.
+/// (A planted bug that dispatched any thread but a free one survived every
+/// test until December 2026.)
+#[test]
+fn a_waiting_thread_is_not_dispatched_until_it_is_woken() {
+    let mut t = ThreadTable::new();
+    let i = waiting(&mut t, 1, 0, 0x1000);
+    assert_eq!(state(&t, i), S::Waiting(0x1000));
+    assert!(!t.dispatch(i, 0), "a waiting thread was put on its own core");
+    assert_eq!(state(&t, i), S::Waiting(0x1000));
+    assert_eq!(t.wake(1, 0x1000, 1), 1);
+    assert_eq!(state(&t, i), S::Ready);
+    assert!(t.dispatch(i, 0), "once woken it runs");
+}
+
 // ------------------------------------------------------------------- pins --
 
 /// No multicore threading: a task's threads all run on the one core it is

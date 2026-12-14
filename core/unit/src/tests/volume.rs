@@ -199,3 +199,19 @@ fn a_header_with_any_bit_wrong_is_not_believed() {
     assert_eq!(decode(&[0; 512], 1 << 20), None);
     assert_eq!(decode(&[0xff; 512], 1 << 20), None);
 }
+
+/// `at`: sectors `rel .. rel + count` of a region, only when every one of
+/// them is inside it. (A planted bug that dropped the check of the end
+/// survived every test until December 2026: the layer store's own tests,
+/// `vol.rs`, never ask for sectors past it.)
+#[test]
+fn sectors_are_given_only_when_all_of_them_lie_in_the_region() {
+    cases(20000, |r| {
+        let start = r.near(&[0, 1, 1 << 20, u64::MAX / 2]);
+        let n = r.near(&[0, 1, 8, 4096]).min(u64::MAX - start);
+        let rel = r.near(&[0, 1, n, n.wrapping_sub(1), n.wrapping_add(1)]);
+        let count = r.near(&[0, 1, 8, n.wrapping_sub(rel), n.wrapping_sub(rel).wrapping_add(1)]);
+        let inside = (rel as u128 + count as u128) <= n as u128;
+        assert_eq!(at(start, n, rel, count), inside.then(|| start + rel), "start {start} n {n} rel {rel} count {count}");
+    });
+}
