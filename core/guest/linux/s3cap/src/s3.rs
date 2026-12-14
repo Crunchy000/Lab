@@ -1,7 +1,9 @@
-//! The log shipper's object store client: S3's `PUT` of an object and its
-//! `ListObjectsV2`, path-style, signed with AWS Signature Version 4, over
-//! the task's own TCP (`caprt::net`), plain HTTP. Our own object store
-//! (`linux/objstore`) answers these; so does S3.
+//! An object store client for capability tasks: S3's `PUT` of an object
+//! (plain, or only if the object is as last read: `If-Match`, or absent:
+//! `If-None-Match: *`), its `GET` and its `ListObjectsV2`, path-style,
+//! signed with AWS Signature Version 4, over the task's own TCP
+//! (`caprt::net`), plain HTTP. Any S3-compatible store answers these (our
+//! own `linux/objstore`, MinIO, S3).
 //!
 //! A capability task has no name lookup: the endpoint is an address,
 //! `A.B.C.D:PORT`, and the task's command line must allow it (`out=`), or
@@ -16,11 +18,12 @@ use caprt::exec;
 use caprt::net;
 use caprt::rt::{now_us, wall_us};
 
-use crate::sha256::Sha256;
+
 
 /// How long a request may take, connection and answer.
 const REQUEST_US: u64 = 30_000_000;
-/// The largest answer taken (a listing is 1000 keys at most).
+/// The largest answer taken unless a call says otherwise (a listing is
+/// 1000 keys at most).
 const MAX_ANSWER: usize = 4 << 20;
 
 pub struct S3 {
@@ -39,6 +42,25 @@ pub struct S3 {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The `ETag` header, if any, as sent (quotes included).
+    pub etag: Option<String>,
+}
+
+/// What a `put_if` asks of the object already there.
+pub enum Cond<'a> {
+    /// Nothing: stored whatever is there.
+    Any,
+    /// Only if it is the version this `ETag` names (`If-Match`).
+    Match(&'a str),
+    /// Only if there is none (`If-None-Match: *`).
+    Absent,
+}
+
+/// Why a `put_if` did not store.
+pub enum PutErr {
+    /// The object was not as asked (412 or 409): someone else wrote first.
+    Conflict,
+    Other(String),
 }
 
 /// `A.B.C.D:PORT` (the port 80 if not given).
@@ -93,13 +115,45 @@ impl S3 {
         })
     }
 
+    /// The store's address, as in the Host header.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     /// Store `body` as `key`.
     pub async fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
+        self.put_if(key, body, Cond::Any).await.map_err(|e| match e {
+            PutErr::Conflict => format!("PUT {key}: a conflict"),
+            PutErr::Other(e) => e,
+        })
+    }
+
+    /// Store `body` as `key`, only if the object there is as `cond` says.
+    pub async fn put_if(&self, key: &str, body: &[u8], cond: Cond<'_>) -> Result<(), PutErr> {
         let path = format!("/{}/{}{}", self.bucket, self.prefix, key);
-        let r = self.call(&self.request("PUT", &path, &[], body)).await?;
+        let extra = match cond {
+            Cond::Any => None,
+            Cond::Match(e) => Some((String::from("if-match"), String::from(e))),
+            Cond::Absent => Some((String::from("if-none-match"), String::from("*"))),
+        };
+        let r = self.call(&self.request("PUT", &path, &[], extra, body), MAX_ANSWER).await.map_err(PutErr::Other)?;
         match r.status {
             200 | 201 | 204 => Ok(()),
-            st => Err(format!("PUT {key}: HTTP {st}")),
+            409 | 412 => Err(PutErr::Conflict),
+            st => Err(PutErr::Other(format!("PUT {key}: HTTP {st}"))),
+        }
+    }
+
+    /// The object `key` and its `ETag` (`None`: there is none), if it is
+    /// at most `max` bytes.
+    pub async fn get(&self, key: &str, max: usize) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
+        let path = format!("/{}/{}{}", self.bucket, self.prefix, key);
+        let r = self.call(&self.request("GET", &path, &[], None, b""), max.saturating_add(64 << 10)).await?;
+        match r.status {
+            200 if r.body.len() <= max => Ok(Some((r.body, r.etag))),
+            200 => Err(format!("GET {key}: over {max} bytes")),
+            404 => Ok(None),
+            st => Err(format!("GET {key}: HTTP {st}")),
         }
     }
 
@@ -112,7 +166,7 @@ impl S3 {
             if let Some(t) = &token {
                 q.push((String::from("continuation-token"), t.clone()));
             }
-            let r = self.call(&self.request("GET", &format!("/{}", self.bucket), &q, b"")).await?;
+            let r = self.call(&self.request("GET", &format!("/{}", self.bucket), &q, None, b""), MAX_ANSWER).await?;
             if r.status != 200 {
                 return Err(format!("LIST {prefix}: HTTP {}", r.status));
             }
@@ -132,17 +186,23 @@ impl S3 {
         Ok(out)
     }
 
-    /// A whole HTTP/1.1 request, signed.
-    fn request(&self, method: &str, path: &str, query: &[(String, String)], body: &[u8]) -> Vec<u8> {
+    /// A whole HTTP/1.1 request, signed (with `extra`, a lower-case header
+    /// name and its value, signed too).
+    fn request(&self, method: &str, path: &str, query: &[(String, String)], extra: Option<(String, String)>, body: &[u8]) -> Vec<u8> {
         let date = amz_date(wall_us() / 1_000_000);
         let ph = hex(&sha256(&[body]));
-        let headers = [(String::from("host"), self.host.clone()), (String::from("x-amz-content-sha256"), ph.clone()), (String::from("x-amz-date"), date.clone())];
+        let mut headers = alloc::vec![(String::from("host"), self.host.clone()), (String::from("x-amz-content-sha256"), ph.clone()), (String::from("x-amz-date"), date.clone())];
+        let more = match &extra {
+            Some((k, v)) => format!("{k}: {v}\r\n"),
+            None => String::new(),
+        };
+        headers.extend(extra);
         let auth = sign(method, path, query, &headers, &ph, &date, &self.region, &self.key_id, &self.secret);
         let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k, false), enc(v, false))).collect();
         q.sort();
         let target = if q.is_empty() { enc(path, true) } else { format!("{}?{}", enc(path, true), q.join("&")) };
         let mut r = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\n{more}Authorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host,
             body.len()
         )
@@ -151,8 +211,9 @@ impl S3 {
         r
     }
 
-    /// One request on a connection of its own, and its answer.
-    async fn call(&self, req: &[u8]) -> Result<Response, String> {
+    /// One request on a connection of its own, and its answer (at most
+    /// `max` bytes of it).
+    async fn call(&self, req: &[u8], max: usize) -> Result<Response, String> {
         let at = now_us().saturating_add(REQUEST_US);
         let tcp = net::with(|st| st.connect(self.ip, self.port)).map_err(|e| format!("{}: {}", self.host, caprt::rt::errno_name(e)))?;
         let go = async {
@@ -160,12 +221,18 @@ impl S3 {
             tcp.write_all(req).await?;
             let mut buf = Vec::new();
             let mut b = alloc::vec![0u8; 16 * 1024];
+            // Once the head is in, the whole answer's length (with a
+            // Content-Length): no parse until it has all arrived.
+            let mut want: Option<usize> = None;
             loop {
-                if let Some(r) = parse_response(&buf).map_err(|_| "a malformed answer")? {
-                    return Ok(r);
+                if want.is_none_or(|w| buf.len() >= w) {
+                    if let Some(r) = parse_response(&buf).map_err(|_| "a malformed answer")? {
+                        return Ok(r);
+                    }
+                    want = whole_len(&buf);
                 }
-                if buf.len() > MAX_ANSWER {
-                    return Err("an answer over 4 MiB");
+                if buf.len() > max {
+                    return Err("an answer too large");
                 }
                 match tcp.read(&mut b).await? {
                     0 => return Err("the connection closed before a whole answer"),
@@ -206,10 +273,13 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
     let status: u16 = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).ok_or(())?;
     let mut len = None;
     let mut chunked = false;
+    let mut etag = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
-            if k == "content-length" {
+            if k == "etag" {
+                etag = Some(v.trim().to_string());
+            } else if k == "content-length" {
                 len = Some(v.trim().parse::<usize>().map_err(|_| ())?);
             } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
@@ -228,7 +298,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
             if n == 0 {
                 let Some(e2) = buf.get(i..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")) else { return Ok(None) };
                 let _ = e2;
-                return Ok(Some(Response { status, body }));
+                return Ok(Some(Response { status, body, etag }));
             }
             let Some(chunk) = i.checked_add(n).and_then(|j| buf.get(i..j)) else { return Ok(None) };
             if buf.len() < i + n + 2 {
@@ -240,7 +310,26 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
     }
     let n = len.unwrap_or(0);
     let Some(body) = at.checked_add(n).and_then(|j| buf.get(at..j)) else { return Ok(None) };
-    Ok(Some(Response { status, body: body.to_vec() }))
+    Ok(Some(Response { status, body: body.to_vec(), etag }))
+}
+
+/// The length of the whole answer at the front of `buf`, once its head has
+/// arrived and says it with a Content-Length (not chunked).
+fn whole_len(buf: &[u8]) -> Option<usize> {
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut len = None;
+    for l in head.split("\r\n").skip(1) {
+        let (k, v) = l.split_once(':')?;
+        let k = k.trim().to_ascii_lowercase();
+        if k == "transfer-encoding" {
+            return None;
+        }
+        if k == "content-length" {
+            len = v.trim().parse::<usize>().ok();
+        }
+    }
+    end.checked_add(4)?.checked_add(len?)
 }
 
 /// Percent-encode as SigV4 wants: everything but A-Z a-z 0-9 - _ . ~ (and
@@ -257,14 +346,8 @@ fn enc(s: &str, path: bool) -> String {
     o
 }
 
-/// SHA-256 of the parts, one after the other (verified: `src/sha256.rs`).
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    for p in parts {
-        // Only past 2^61 bytes is anything refused.
-        let _ = h.update(p);
-    }
-    h.finish()
+    crate::sha256(parts)
 }
 
 pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {

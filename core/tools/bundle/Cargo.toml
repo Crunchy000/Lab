@@ -18,6 +18,10 @@ vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features 
 # The signer only (stateful HSS/LMS, RFC 8554). The core never links it.
 hbs-lms = { version = "=0.2.0-alpha.1", default-features = false }
 
+# The deploy message and the zip check, shared with the deploy service
+# (../../guest/linux/deploy) and the code loader.
+codezip = { path = "../../guest/linux/codezip" }
+
 [dev-dependencies]
 # An independent SHA-256, only to cross-check src/sha256.rs in tests.
 sha2 = { version = "0.10", default-features = false }

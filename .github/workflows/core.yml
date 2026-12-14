@@ -511,6 +511,12 @@ jobs:
         run: guest/logs-registry.sh
       - name: Shipping registry tenants' logs to object storage - the log shipper stores each tenant's log in our own objstore (on the host), in pieces by byte range, apart from the others (two cores)
         run: guest/logship.sh
+      - name: An S3 emulator for the deploy service (moto)
+        run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
+      - name: The deploy service - a tenant's zip, signed by its key, stored in external object storage (moto) with its manifest; replays, other keys, edits and bad zips refused
+        run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/deploy.sh
+      - name: The zip check and the deploy message, on the host
+        run: cd guest/linux/codezip && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)

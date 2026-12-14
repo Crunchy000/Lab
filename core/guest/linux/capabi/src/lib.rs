@@ -320,3 +320,12 @@ pub fn core_tship(line: u64, buf: &mut [u8], cursor: u64) -> Result<usize, Errno
     ok(unsafe { call(nr::CORE_TSHIP, &[line, buf.as_mut_ptr() as u64, buf.len() as u64, cursor, &mut n as *mut u64 as u64]) })?;
     Ok(n as usize)
 }
+
+/// Open `path` beneath directory descriptor `dir` for reading (a file:
+/// `path_open` is read-only on this ABI): the new descriptor.
+pub fn path_open_ro(dir: u32, path: &[u8]) -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    let blk: [u64; 9] = [dir as u64, 0, path.as_ptr() as u64, path.len() as u64, 0, nr::RIGHTS_RO_FILE, 0, 0, &mut fd as *mut u32 as u64];
+    ok(unsafe { call(nr::PATH_OPEN, &[blk.as_ptr() as u64]) })?;
+    Ok(fd)
+}

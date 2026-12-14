@@ -1,0 +1,31 @@
+[package]
+name = "deploy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The deploy service: takes a tenant's code as a zip, signed by the tenant's key, checks it, and stores it in S3-compatible object storage with a manifest naming the current version; a capability task"
+
+[workspace]
+
+[[bin]]
+name = "deploy"
+path = "src/main.rs"
+test = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }
+codezip = { path = "../codezip" }
+s3cap = { path = "../s3cap" }
+# The tenant's signature check: the verified HSS/LMS (../../../src/lms.rs)
+# over the verified SHA-256, as the control task checks updates.
+# Must match ../../Cargo.toml (and tools/get-verus.sh).
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
