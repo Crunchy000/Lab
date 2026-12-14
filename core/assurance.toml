@@ -463,8 +463,17 @@ layer = "el0"
 name = "Log shipper: registry tenants' logs to object storage, in pieces (the operator's)"
 status = "contained"
 evidence = "guest/linux/logship, a capability task (abi=cap: capgate, its own TCP out only to its out= address, netown); the core lets it read registry tenants' logs only (envelope: lemma_shipper_only_tenant_logs); SigV4 over the verified sha256.rs; guest/logship.sh"
-files = ["guest/linux/logship/src/main.rs", "guest/linux/logship/src/s3.rs", "guest/logship.sh"]
+files = ["guest/linux/logship/src/main.rs", "guest/linux/s3cap/src/s3.rs", "guest/logship.sh"]
 relies = ["envelope", "tlog", "capgate", "capglue"]
+
+[[component]]
+id = "deploy"
+layer = "el0"
+name = "Deploy service: a tenant's code zip, signed by its key, to object storage with a manifest (the operator's)"
+status = "contained"
+evidence = "guest/linux/deploy, a capability task (abi=cap: capgate, its own TCP, out only to its out= address, netown); the tenant's signature checked with the verified lms.rs, the zip hashed with the verified sha256.rs; the zip check and message parse unit-tested and mutated (guest/linux/codezip); guest/deploy.sh"
+files = ["guest/linux/deploy/src/main.rs", "guest/linux/codezip/src/msg.rs", "guest/linux/codezip/src/zip.rs", "guest/deploy.sh"]
+relies = ["lms", "capgate", "capglue"]
 
 [[component]]
 id = "tlog"

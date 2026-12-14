@@ -51,10 +51,7 @@ extern crate caprt;
 
 caprt::entry!("logship", main);
 
-#[path = "../../../../src/sha256.rs"]
-#[allow(dead_code, unused_imports)]
-mod sha256;
-mod s3;
+use s3cap::s3;
 
 use alloc::format;
 use alloc::string::String;

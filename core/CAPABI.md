@@ -292,6 +292,50 @@ no process's (no call reaches it), and the store lasts as long as the boot.
 A layer holding a link or a pending poll is not saved. `pyhttp.sh` checks a
 save, a load after an idle drop, and a disk zeroed behind the core's back.
 
+## Tenant code from object storage
+
+A registry tenant's code (`app.py` or `app.js` and the files it imports)
+is deployed as a zip, to external S3-compatible object storage, and any
+node can serve it.
+
+**The deploy service** (`guest/linux/deploy`) is a stateless capability
+task: its own TCP on one port (plain HTTP behind the balancer, as the
+gateway), and the object store at the one address its `out=` names. Its
+command line names the bucket, its endpoint and its limits; the store's
+keys are an `env=` file under its own `/secrets/T/`:
+
+```text
+net=8090 abi=cap deploy 8090 s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] [max_mib=16] [unpacked_mib=64] [keys=tenants]
+    tcp=own out=A.B.C.D:PORT dir=/etc::/etc:ro env=/secrets/T/deploy.env
+```
+
+A tenant signs a deploy with its own HSS/LMS key, the `key=` on its line
+of the registry file, which the service reads beneath its `dir=` for each
+deploy (`bundle deploy KEY ZIP NAME OUT`, then `POST /deploy` with that
+body). The message (`guest/linux/codezip/src/msg.rs`) is a 120-byte head
+(magic `LABDEP01`, a version, the zip's SHA-256, its length, the tenant's
+name), the zip, and the signature over the head. The service checks the
+signature, hashes the zip with the verified SHA-256 and compares, and
+checks the zip (`codezip/src/zip.rs`: one zip with nothing after it, at most
+4096 entries, stored or deflated and none encrypted, relative names of
+`a-z A-Z 0-9 . _ - /` with no `.` or `..` part and none twice, its local
+headers where its directory says, at most `unpacked_mib` unpacked, and
+`app.py` or `app.js` at its top). It then stores the zip as
+`tenant/NAME/HASH.zip`, which is never written again once there, and
+writes `tenant/NAME/manifest` (the version, the hash, the size) only if
+the manifest is still the one it read (`If-Match`), so two deploys at once
+cannot both win. A version not above the manifest's is refused, so a
+signed message is taken once. A message with no zip (`bundle rollback KEY
+HASH NAME OUT`) points the manifest back at a zip stored before, under a
+new version. Tenants never hold the store's keys: the service is its only
+writer. `guest/deploy.sh` checks all of this against moto, an S3
+emulator, on the host.
+
+The store is reached by address, over plain HTTP, as for the log shipper:
+a capability task looks up no names and has no TLS yet. So the store is
+one on the machines' own network (MinIO, or our own object store once it
+is back) or a TLS-ending proxy there in front of S3 or R2.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
