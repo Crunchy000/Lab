@@ -79,8 +79,12 @@ has "^FAIL  cap: " && fail "a check failed with clock_us=100"
 has "ok    cap: clock_res_get is the task's resolution, and every clock is rounded to it" || fail "no clock resolution check"
 echo "ok    captest: with clock_us=100 every clock is rounded to 100 µs and clock_res_get says so"
 
-# 3. Any other system call stops the task, unread.
-for mode in linux:0:172 native:1:1; do
+# 3. Any other system call stops the task, unread. The Linux call is
+# getpid, by its own architecture's number (the core no longer translates
+# x86-64's numbers: it has no Linux layer to translate them for).
+getpid=172
+[[ ${CORE_ARCH:-} == x86_64 ]] && getpid=39
+for mode in linux:0:$getpid native:1:1; do
   IFS=: read -r m abi num <<< "$mode"
   boot "abi=cap restarts=0 captest $m" "abi=cap restarts=0 probe"
   has "abi=cap: a system call outside the capability ABI (ABI $abi, number $num), refused unread" || fail "captest $m was not stopped"
