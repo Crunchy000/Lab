@@ -76,6 +76,7 @@ library both include.
 | 85 | `core_tship(line, buf, len, cursor, *n)` | the log shipper (`role=logship`) reads registry tenant LINE's log; NOENT past the last |
 | 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
 | 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
+| 88 | `fetch_open(*fd)` | a registry run's outgoing request: the connecting end of a link to the egress task (`role=egress`), the core's tag for the run's tenant already in it. NOTCAPABLE without `fetch=` on its tenant's line, DQUOT once this request has made its `fetch=`, BUSY with six open, AGAIN while the egress task's backlog is full (below, "Outgoing requests") |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -93,6 +94,9 @@ Calls 86 and 87 are the code loader's (below): only a process the
 operator's command line names `role=loader` may make them (the verified
 gate `envelope::may_install_code_exec`), and that role may make no other
 core call (`lemma_loader_only_code`).
+Call 88 is a run's outgoing request (below): any task may make it, and
+only a run of a registry tenant whose line says `fetch=N` gets anything
+but NOTCAPABLE.
 
 ## Listeners and links
 
@@ -411,6 +415,74 @@ a capability task looks up no names and has no TLS yet. So the store is
 one on the machines' own network (MinIO, or our own object store once it
 is back) or a TLS-ending proxy there in front of S3 or R2.
 
+## Outgoing requests
+
+A function makes outgoing HTTP requests as a Cloudflare Worker makes
+subrequests: `fetch()` in JavaScript, `wasi_http.fetch` or `send` in
+Python. Each is counted by the core, so code inside the run cannot make
+more than its tenant was given, and goes through one task on the node,
+the egress task, so no tenant holds a socket.
+
+* **The count.** A registry tenant's line says `fetch=N` (0 to 10,000,
+  Cloudflare's paid limit; none means no outgoing requests). Each request
+  a run accepts starts its count again (`sock_accept`), and each
+  `fetch_open` takes one, at most six open at once. The count is the
+  verified `src/fetch.rs` (`Fetches`): granted exactly while fewer than
+  `fetch=` were made for this request and fewer than six are open; a
+  grant the egress task's backlog had no room for is given back. A
+  redirect followed is a new request and counts, as in Cloudflare.
+* **The link.** `fetch_open` opens a link to the egress task's listener,
+  which no task reaches by name or `link=`. Before the run holds its end,
+  the core writes a tag into it, `LAB-FETCH/1 TENANT NAME`, from the
+  run's own tenant and registry line (verified
+  `linktab::Table::connect_tagged`: only an egress listener, the tag
+  first, nothing the run writes before it). The egress task trusts that
+  line and nothing the run writes about itself.
+* **The egress task** (`guest/linux/egress`, `role=egress`, one on a
+  node, its own TCP, not a template or a clone) reads the run's request
+  (`METHOD http(s)://HOST[:PORT]/PATH HTTP/1.1`, fields, a body with
+  Content-Length), resolves the name over TCP (`dns=IP:PORT`, answers
+  cached by their TTL within 5 to 300 s), refuses any address that is not
+  public, opens the connection, does TLS with rustls (Mozilla's roots
+  from `webpki-roots`, and `ca=PATH`, a DER certificate beneath its
+  `dir=`), sends the request with `Connection: close`, and writes back
+  the status, fields and body (chunked), or `LAB-ERR CODE` with
+  wasi:http 0.3's `error-code` name (`destination-IP-prohibited`,
+  `destination-not-found`, `TLS-certificate-error`,
+  `HTTP-response-timeout`, `HTTP-response-body-size` and the rest). It
+  logs each request as `tenant T NAME: METHOD scheme://host -> status`,
+  never the path or the query, which may carry a tenant's secrets.
+  Limits: 256 requests at once, 64 for one tenant, an 8 MiB request
+  (`req_mib=`), a 32 MiB answer (`max_mib=`), 10 s to connect, 30 s
+  idle, 120 s in all.
+* **Where it may connect.** The core checks every connection the egress
+  task opens (`netstack.rs`, beside `own_may_send`): to its `out=` list,
+  or to a public address (verified `fetch::public_dest`) on port 80, 443,
+  8080 or 8443. A public address is outside IANA's special-purpose ranges
+  (private, loopback, link-local and so cloud metadata at 169.254.169.254,
+  shared, documentation, benchmarking, multicast, reserved), outside the
+  node's own network, and outside every `deny=CIDR,...` on its command
+  line. So a name that resolves to an address of ours is refused, and a
+  taken-over egress task still cannot reach one. The egress task checks
+  the same function first, and its `allow=IP:PORT,...` names the
+  operator's own exceptions (which `out=` must also name, for the core).
+
+The wire between a run and the egress task, and between the egress task
+and an origin, is parsed by `guest/linux/fetchproto` (no std, strict:
+only `chunked` as a transfer coding, one Content-Length, no userinfo,
+fragments, IPv6 literals or octal addresses in a URL), fuzzed by
+`fuzz/fuzz_targets/fetchproto.rs`. `guest/fetch.sh` checks it all from
+JS and from Python tenants, with an origin and a DNS server on the host.
+
+This follows the HTTP part of wasi-cloud-core: wasi:http 0.3's
+`client.send(request) -> result<response, error-code>`. Python's `send`
+takes a `Request` with a scheme and authority and gives a response or
+`HTTPError(code)`; `fetch` and JS's `fetch()` add redirects. Not yet: an
+x86-64 egress task (ring's assembly for that target needs SSE, which the
+task build turns off), HTTP/2 to origins, streaming bodies, and
+wasi:config (configuration by name), which is the next part of
+wasi-cloud-core to follow.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
@@ -456,7 +528,8 @@ thread and its own poll loop for timers, microtasks and connections.
 * **Without one**, the module runs to completion and the task exits.
 
 The Web APIs a handler expects (console, timers, `Headers`, `Request`,
-`Response`, `TextEncoder`) are in its prelude. `Buffer`, `URL`,
+`Response`, `TextEncoder`, and `fetch` for outgoing requests, above)
+are in its prelude. `Buffer`, `URL`,
 `crypto` (with `crypto.subtle`), `zlib`, `events` and `string_decoder`
 are LLRT's native modules, vendored without std; `path`, `util`, `os` and
 `process` are JS, and `fs`, `net`, `child_process` and the like are
@@ -478,7 +551,9 @@ files) comes from a read-only `dir=/usr::/usr:ro`. There are no threads
 `lib/serve.py` serves an app's `handle(request)`. `lib/wasi_http.py`
 shapes it after wasi:http 0.3's `handler.handle(request) -> response`:
 `Fields`, `Request` (method, path with query, headers, body) and
-`Response`. The friendly layer on top lets a handler be sync or async and
+`Response`, and for outgoing requests (above) wasi:http's `client.send`
+as `send(request)`, with `fetch(url, ...)` and `HTTPError(code)` on top.
+The friendly layer on top lets a handler be sync or async and
 return a `str`, `bytes`, a `dict` or `list` (as JSON), `None` (204),
 `(body, status[, headers])`, or a `Response`. The app's top-level code
 runs once, before the freeze:
@@ -565,8 +640,11 @@ Each step is one pull request, merged once CI is green:
    size limits, and gives the handler a two-way descriptor of messages
    (text, binary, close). Long-lived connections need concurrency, so the
    Python SDK runs on asyncio over `poll_oneoff`.
-6. **Outgoing HTTP, fuzzing, proofs.** The gateway connects to hosts on the
-   task's allow-list and hands it a stream, so a task never needs a socket.
+6. **Outgoing HTTP, fuzzing, proofs.** Outgoing HTTP is done another way
+   than first planned: not the gateway but one egress task makes the
+   connections, so a task never needs a socket, and the core counts each
+   run's requests against its tenant's `fetch=` and lets the egress task
+   reach only public addresses (above, "Outgoing requests").
    The fuzz build learns `svc #2`. The descriptor table and the channel are
    proved: a descriptor works only in the task that holds it, and a channel
    moves it.

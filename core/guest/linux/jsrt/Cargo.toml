@@ -26,4 +26,6 @@ panic = "abort"
 # sets the compiler), and the bindings are generated for this target.
 rquickjs = { version = "=0.15.0", default-features = false, features = ["bindgen", "loader"] }
 httparse = { version = "1", default-features = false }
+# Outgoing requests (fetch()): the egress task's answer, read back.
+fetchproto = { path = "../fetchproto" }
 llrt_lite = { path = "llrt" }

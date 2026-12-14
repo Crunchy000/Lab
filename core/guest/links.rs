@@ -47,11 +47,14 @@ pub struct Listener {
     /// A registry runner's copy (`registry.rs`), bound for each run to the
     /// layer it runs.
     pub runner: bool,
+    /// The egress task's (`role=egress`): reached only by a run's
+    /// `fetch_open`, never by name.
+    pub egress: bool,
 }
 
 impl Listener {
     pub fn new(name: String, owner: u8) -> Listener {
-        Listener { name, owner, relays: Vec::new(), left: None, runner: false }
+        Listener { name, owner, relays: Vec::new(), left: None, runner: false, egress: false }
     }
 }
 
@@ -67,7 +70,9 @@ pub fn setup(listeners: Vec<Listener>, registry_relays: Vec<u8>) {
     let mut plain: Vec<(String, usize)> = Vec::new();
     for l in listeners {
         let name = l.name.clone();
-        let x = if l.runner {
+        let x = if l.egress {
+            linktab::Listener::egress(name.clone().into_bytes(), l.owner)
+        } else if l.runner {
             linktab::Listener::runner(l.owner, l.relays)
         } else if l.left.is_some() {
             let bound = plain.iter().find(|(n, _)| *n == name).map_or(linktab::UNBOUND, |&(_, j)| j);
@@ -76,7 +81,7 @@ pub fn setup(listeners: Vec<Listener>, registry_relays: Vec<u8>) {
             linktab::Listener::new(name.clone().into_bytes(), l.owner, l.relays)
         };
         let j = t.add(x);
-        if l.left.is_none() && !l.runner {
+        if l.left.is_none() && !l.runner && !l.egress {
             plain.push((name, j));
         }
     }
@@ -225,6 +230,24 @@ pub fn connect(caller: u8, name: &[u8]) -> Connect {
         }
     }
     Connect::Made(id)
+}
+
+/// Task `caller`, a run its tenant lets make outgoing requests (the glue
+/// has counted this one, `cap.rs`), opens a link to the egress task, its
+/// first bytes `tag`, the core's word for who asks (verified
+/// `Table::connect_tagged`).
+pub fn fetch_connect(caller: u8, tag: &[u8]) -> Connect {
+    let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };
+    let Some(j) = t.egress_listener() else { return Connect::NotAllowed };
+    match t.connect_tagged(caller, j, tag) {
+        Some(id) => Connect::Made(id),
+        None => Connect::Full,
+    }
+}
+
+/// How many outgoing requests task `k` holds open.
+pub fn fetches_of(k: u8) -> usize {
+    LINKS.lock().map_or(0, |t| t.fetches_of(k))
 }
 
 /// Task `caller` takes the next connection waiting on its listener `li`:

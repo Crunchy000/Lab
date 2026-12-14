@@ -144,6 +144,15 @@ files = ["guest/links.rs"]
 relies = ["usercopy"]
 
 [[component]]
+id = "fetch"
+layer = "core"
+name = "Outgoing requests: each run at most its tenant's fetch= a request, six open; the egress task's connections to public addresses only"
+status = "proven"
+evidence = "src/fetch.rs (Fetches, public_dest) and linktab::connect_tagged, Verus; 15 mutants; fuzz targets fetch, fetchproto, linktab; guest/fetch.sh"
+files = ["src/fetch.rs", "src/linktab.rs", "guest/netstack.rs", "fuzz/fuzz_targets/fetch.rs", "guest/fetch.sh"]
+relies = ["links", "netown", "capglue"]
+
+[[component]]
 id = "usercopy"
 layer = "core"
 name = "User pointer checks, ELF loading"
@@ -448,6 +457,15 @@ status = "contained"
 evidence = "guest/linux/logship, a capability task (abi=cap: capgate, its own TCP out only to its out= address, netown); the core lets it read registry tenants' logs only (envelope: lemma_shipper_only_tenant_logs); SigV4 over the verified sha256.rs; guest/logship.sh"
 files = ["guest/linux/logship/src/main.rs", "guest/linux/s3cap/src/s3.rs", "guest/logship.sh"]
 relies = ["envelope", "tlog", "capgate", "capglue"]
+
+[[component]]
+id = "egress"
+layer = "el0"
+name = "Egress task: tenants' outgoing requests over DNS, TLS (rustls) and HTTP/1.1 (the operator's)"
+status = "contained"
+evidence = "guest/linux/egress, a capability task (abi=cap: capgate, its own TCP; the core opens its connections only to public addresses, fetch); it learns a request's tenant from the core's tag; parsers fuzzed (fetchproto); guest/fetch.sh"
+files = ["guest/linux/egress/src/main.rs", "guest/linux/fetchproto/src/lib.rs", "fuzz/fuzz_targets/fetchproto.rs"]
+relies = ["fetch", "capgate", "capglue"]
 
 [[component]]
 id = "deploy"

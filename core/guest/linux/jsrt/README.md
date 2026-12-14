@@ -139,6 +139,15 @@ Each Node module has its `node:` name as well.
 * `Headers` (with `getSetCookie`), `Request` and `Response` (with `json`,
   `redirect` and `error`). Bodies are bytes: `text`, `json`, `arrayBuffer`
   and `bytes`. There's no `ReadableStream` yet.
+* `fetch(input, init)` for outgoing requests, from a registry tenant whose
+  line says `fetch=N` (CAPABI.md, "Outgoing requests"): each one a link to
+  the node's egress task (`fetch_open`), at most N for each request the
+  handler serves and six open at once (a seventh waits for one to end).
+  Redirects are followed as the Fetch spec says (each counts), and
+  `redirect: "manual"` and `"error"` work. A refusal is a `TypeError` with
+  `code`, wasi:http's error name (`HTTP-request-denied` past the cap,
+  `destination-IP-prohibited` for an address that is not public). Answers
+  are read whole, up to `JSRT_FETCH_MB` (32 MiB). `guest/fetch.sh`.
 * `structuredClone`, by JSON for now.
 * `Buffer`, LLRT's native one (see [llrt/VENDORED.md](llrt/VENDORED.md)), as a
   global and as `buffer` or `node:buffer`. It has:
@@ -221,5 +230,5 @@ program under the Linux ABI (linux/quickjs).
 
 * **Streams.** `node:stream` from `readable-stream`, as LLRT's own does,
   then `ReadableStream` bodies and zlib's `createGzip` and the like.
-* **Outgoing `fetch`**, through the gateway to hosts on the tenant's
-  allow-list (CAPABI.md step 6).
+* **Outgoing `fetch`, more**: response bodies as streams, `AbortSignal`,
+  and a request body that is not whole up front.

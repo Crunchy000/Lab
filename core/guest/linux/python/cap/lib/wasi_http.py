@@ -15,12 +15,29 @@ A handler may return a `Response`, or, the friendly way:
     None             204, no body
     (body, status)   or (body, status, headers): any of the above, with
                      that status and those headers added
+
+Outgoing requests (wasi:http's `client.send`), when the tenant's line
+allows them (`fetch=N`: N for each request it serves):
+
+    r = fetch("https://api.example.com/v1", headers={"accept": "application/json"})
+    r.status_code, r.headers.get("content-type"), r.json()
+
+    send(Request("POST", "/v1", {"content-type": "text/plain"}, b"hi",
+                 scheme="https", authority="api.example.com"))
+
+Both return an `IncomingResponse`, or raise `HTTPError`, whose `code` is
+wasi:http's error-code name (`destination-IP-prohibited`, say). `fetch`
+follows redirects (each a request of its own against the cap); `send`
+makes exactly the one request.
 """
 
 import json as _json
-from urllib.parse import parse_qsl as _parse_qsl
+import os as _os
+import select as _select
+import time as _time
+from urllib.parse import parse_qsl as _parse_qsl, urljoin as _urljoin, urlsplit as _urlsplit
 
-__all__ = ["Fields", "Request", "Response", "to_response"]
+__all__ = ["Fields", "Request", "Response", "IncomingResponse", "HTTPError", "to_response", "send", "fetch"]
 
 
 class Fields:
@@ -159,6 +176,8 @@ def to_response(result):
     """What a handler returned, as a Response (the friendly wrapper)."""
     if isinstance(result, Response):
         return result
+    if isinstance(result, IncomingResponse):
+        return Response(result.body, result.status_code, Fields([(k, v) for k, v in result.headers if k != "content-length"]))
     if result is None:
         return Response(b"", 204)
     if isinstance(result, tuple) and 2 <= len(result) <= 3:
@@ -171,3 +190,198 @@ def to_response(result):
             return body
         return Response(b"" if body is None else body, status, headers)
     return Response(result)
+
+
+# ---- outgoing requests (wasi:http `client.send`) ----------------------------
+
+
+class HTTPError(Exception):
+    """An outgoing request that got no response: `code` is wasi:http's
+    error-code name."""
+
+    def __init__(self, code, message=None):
+        super().__init__(message or code)
+        self.code = code
+
+
+class IncomingResponse:
+    """A response to an outgoing request (wasi:http `incoming-response`)."""
+
+    __slots__ = ("status_code", "headers", "body", "url", "redirected")
+
+    def __init__(self, status, headers, body, url, redirected=False):
+        self.status_code = status
+        self.headers = headers
+        self.body = body
+        self.url = url
+        self.redirected = redirected
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 300
+
+    def text(self):
+        return self.body.decode("utf-8", "replace")
+
+    def json(self):
+        return _json.loads(self.body)
+
+    def __repr__(self):
+        return f"IncomingResponse({self.status_code}, {len(self.body)} bytes, {self.url})"
+
+
+# The WASI errno fetch_open gives (CAPABI.md, call 88).
+_EAGAIN, _EBUSY, _EDQUOT, _ENOTCAPABLE = 6, 10, 19, 76
+_MAX = int(_os.environ.get("PY_FETCH_MB", "32")) << 20
+_DROP = {"host", "content-length", "transfer-encoding", "connection"}
+
+
+def _wire(method, url, headers, body):
+    lines = [f"{method} {url} HTTP/1.1"]
+    for k, v in headers:
+        if k.lower() in _DROP:
+            continue
+        if any(c in str(v) for c in "\r\n\0"):
+            raise HTTPError("HTTP-request-denied", f"header {k}: a CR, LF or NUL in its value")
+        lines.append(f"{k}: {v}")
+    if body:
+        lines.append(f"content-length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + (body or b"")
+
+
+def _open():
+    import _lab
+
+    for _ in range(100):
+        fd = _lab.fetch_open()
+        if fd >= 0:
+            return fd
+        if -fd in (_EAGAIN, _EBUSY):
+            _time.sleep(0.02)
+            continue
+        if -fd == _EDQUOT:
+            raise HTTPError("HTTP-request-denied", "too many subrequests: this request has made all its tenant allows (fetch=)")
+        if -fd == _ENOTCAPABLE:
+            raise HTTPError("HTTP-request-denied", "this function may make no outgoing requests (no fetch= on its tenant's line)")
+        raise HTTPError("internal-error", f"fetch_open: errno {-fd}")
+    raise HTTPError("connection-limit-reached")
+
+
+def _dechunk(b):
+    """A chunked body, whole: (bytes, complete)."""
+    out, at = bytearray(), 0
+    while True:
+        nl = b.find(b"\r\n", at)
+        if nl < 0:
+            return bytes(out), False
+        size = b[at:nl].split(b";", 1)[0].strip()
+        try:
+            n = int(size, 16)
+        except ValueError:
+            return bytes(out), False
+        at = nl + 2
+        if n == 0:
+            return bytes(out), b.find(b"\r\n\r\n", nl) >= 0
+        if len(b) < at + n + 2 or b[at + n:at + n + 2] != b"\r\n":
+            return bytes(out), False
+        out += b[at:at + n]
+        at += n + 2
+
+
+def _exchange(wire, timeout):
+    fd = _open()
+    try:
+        sent = 0
+        got = bytearray()
+        end = _time.monotonic() + timeout
+        while True:
+            left = end - _time.monotonic()
+            if left <= 0:
+                raise HTTPError("HTTP-response-timeout")
+            if sent < len(wire):
+                _select.select([], [fd], [], left)
+                try:
+                    sent += _os.write(fd, wire[sent:sent + 65536])
+                except BlockingIOError:
+                    pass
+                continue
+            _select.select([fd], [], [], left)
+            try:
+                k = _os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not k:
+                return bytes(got)
+            got += k
+            if len(got) > _MAX + (1 << 20):
+                raise HTTPError("HTTP-response-body-size")
+    finally:
+        _os.close(fd)
+
+
+def send(request, timeout=60):
+    """One outgoing request (wasi:http `client.send`): a `Request` with
+    its scheme and authority. Its response, or `HTTPError`."""
+    url = f"{request.scheme}://{request.authority}{request.path_with_query or '/'}"
+    raw = _exchange(_wire(request.method, url, request.headers, request.body), timeout)
+    if raw.startswith(b"LAB-ERR "):
+        raise HTTPError(raw[8:].split(b"\r\n", 1)[0].decode("ascii", "replace"))
+    head, sep, rest = raw.partition(b"\r\n\r\n")
+    if not sep:
+        raise HTTPError("HTTP-response-incomplete")
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or parts[0] != "HTTP/1.1" or not parts[1].isdigit():
+        raise HTTPError("HTTP-protocol-error")
+    fields = Fields()
+    for ln in lines[1:]:
+        k, _, v = ln.partition(":")
+        if k.lower() != "transfer-encoding":
+            fields.append(k.strip(), v.strip())
+    body, whole = _dechunk(rest)
+    if not whole:
+        raise HTTPError("HTTP-response-incomplete")
+    if len(body) > _MAX:
+        raise HTTPError("HTTP-response-body-size")
+    return IncomingResponse(int(parts[1]), fields, body, url)
+
+
+def fetch(url, method="GET", headers=None, body=None, *, redirect="follow", timeout=60):
+    """An outgoing request to `url`, as the Fetch API makes it: redirects
+    followed (each one a request against the tenant's cap) unless
+    `redirect` is "manual" (or "error": an HTTPError). `body` may be str,
+    bytes, or a dict or list (sent as JSON)."""
+    hs = headers if isinstance(headers, Fields) else Fields(headers)
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+        if "content-type" not in hs:
+            hs.append("content-type", "text/plain;charset=UTF-8")
+    elif isinstance(body, (dict, list)):
+        body = _json.dumps(body, separators=(",", ":")).encode("utf-8")
+        if "content-type" not in hs:
+            hs.append("content-type", "application/json")
+    elif body is not None:
+        body = bytes(body)
+    method = method.upper()
+    for hop in range(21):
+        u = _urlsplit(url)._replace(fragment="")
+        url = u.geturl()
+        if u.scheme not in ("http", "https") or not u.netloc:
+            raise HTTPError("HTTP-request-URI-invalid", f"{url}: not an http or https URL")
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        r = send(Request(method, path, hs, body or b"", scheme=u.scheme, authority=u.netloc), timeout)
+        loc = r.headers.get("location")
+        if r.status_code in (301, 302, 303, 307, 308) and loc and redirect != "manual":
+            if redirect == "error":
+                raise HTTPError("HTTP-request-denied", "redirected, and redirect is 'error'")
+            nxt = _urljoin(url, loc)
+            if _urlsplit(nxt).netloc != u.netloc or _urlsplit(nxt).scheme != u.scheme:
+                hs.delete("authorization")
+            if (r.status_code == 303 and method != "HEAD") or (r.status_code in (301, 302) and method == "POST"):
+                method, body = "GET", None
+                hs.delete("content-type")
+            url = nxt
+            continue
+        r.url, r.redirected = url, hop > 0
+        return r
+    raise HTTPError("loop-detected", "more than 20 redirects")

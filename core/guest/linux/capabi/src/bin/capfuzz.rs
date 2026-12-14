@@ -557,6 +557,9 @@ impl Fuzz {
                 a[2] = self.out();
             }
             nr::NET_OPEN => a[0] = self.out(),
+            // An outgoing request: no task here is a registry run with
+            // `fetch=`, so it is refused, whatever the pointer.
+            nr::FETCH_OPEN => a[0] = self.out(),
             nr::NET_CLAIM => {
                 a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
                 a[1] = if self.r.chance(2) { self.r.below(65536) } else { self.r.next() };
@@ -728,6 +731,55 @@ impl Fuzz {
         }
     }
 
+    /// With a peer (FUZZ_ROLE=links): one live exchange first, on proper
+    /// arguments, whatever the seed. It links to the peer and sends a byte,
+    /// then (for up to two seconds) accepts the peer's link on its own
+    /// listener and receives the byte the peer sent. So `link_connect`,
+    /// `sock_send`, `sock_accept` and `sock_recv` each work at least once
+    /// on a link each fuzzer holds, and the random calls after find live
+    /// links with bytes waiting (their descriptors are kept open).
+    fn handshake(&mut self) {
+        let peer = self.peer();
+        let lis = self.keep[1];
+        if peer.is_empty() || lis == u64::MAX {
+            return;
+        }
+        let mut fd: u32 = u32::MAX;
+        let r = unsafe { call(nr::LINK_CONNECT, &[peer.as_ptr() as u64, peer.len() as u64, &mut fd as *mut u32 as u64]) };
+        self.count(nr::LINK_CONNECT, r);
+        if r == nr::SUCCESS {
+            let byte = [b'x'];
+            let iov = [byte.as_ptr() as u64, 1u64];
+            let mut n: u64 = 0;
+            let r = unsafe { call(nr::SOCK_SEND, &[u64::from(fd), iov.as_ptr() as u64, 1, 0, &mut n as *mut u64 as u64]) };
+            self.count(nr::SOCK_SEND, r);
+        }
+        self.no_wait(lis);
+        let until = self.now_ns().saturating_add(2_000_000_000);
+        let mut got: u32 = u32::MAX;
+        while self.now_ns() < until {
+            if got == u32::MAX {
+                let r = unsafe { call(nr::SOCK_ACCEPT, &[lis, u64::from(nr::FDFLAGS_NONBLOCK), &mut got as *mut u32 as u64]) };
+                self.count(nr::SOCK_ACCEPT, r);
+                if r != nr::SUCCESS {
+                    got = u32::MAX;
+                }
+            } else {
+                let mut b = [0u8; 8];
+                let iov = [b.as_mut_ptr() as u64, b.len() as u64];
+                let (mut n, mut fl) = (0u64, 0u64);
+                let r = unsafe {
+                    call6(nr::SOCK_RECV, u64::from(got), iov.as_ptr() as u64, 1, 0, &mut n as *mut u64 as u64, &mut fl as *mut u64 as u64)
+                };
+                if r == nr::SUCCESS && n > 0 {
+                    self.count(nr::SOCK_RECV, r);
+                    return;
+                }
+            }
+            unsafe { call(nr::SCHED_YIELD, &[]) };
+        }
+    }
+
     fn count(&mut self, n: u64, r: u64) {
         self.calls += 1;
         if let Some(t) = self.tried.get_mut(n as usize) {
@@ -748,7 +800,7 @@ impl Fuzz {
 }
 
 /// The calls it makes, as a weighted pool (repeats are weights).
-const CALLS: [u64; 63] = [
+const CALLS: [u64; 64] = [
     nr::ARGS_SIZES_GET, nr::ARGS_GET, nr::ENVIRON_SIZES_GET, nr::ENVIRON_GET, nr::CLOCK_RES_GET, nr::CLOCK_TIME_GET,
     nr::RANDOM_GET, nr::SCHED_YIELD, nr::POLL_ONEOFF, nr::POLL_ONEOFF, nr::FD_WRITE, nr::FD_READ, nr::FD_READ, nr::FD_READ,
     nr::FD_CLOSE, nr::FD_FDSTAT_GET, nr::FD_PRESTAT_GET, nr::FD_PRESTAT_DIR_NAME, nr::SOCK_ACCEPT, nr::SOCK_RECV, nr::SOCK_SEND,
@@ -758,7 +810,7 @@ const CALLS: [u64; 63] = [
     nr::THREAD_SET_TLS, nr::TASK_FREEZE, nr::FD_PWRITE, nr::PATH_UNLINK_FILE, nr::FD_RENUMBER,
     nr::LINK_CONNECT, nr::NET_OPEN, nr::NET_CLAIM, nr::NET_TAKE, nr::NET_SEND, nr::NET_INFO, nr::NET_BLOCK,
     nr::CORE_LOAD, nr::CORE_LOGS, nr::CORE_STATS, nr::CORE_TNONCE, nr::CORE_TLOGS, nr::CORE_TSHIP,
-    nr::CORE_CODEWANT, nr::CORE_CODE,
+    nr::CORE_CODEWANT, nr::CORE_CODE, nr::FETCH_OPEN,
 ];
 
 /// A thread of the fuzzer: random calls on the shared arena for a while,
@@ -861,6 +913,7 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     f.spare = UNJOINED;
     say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}, keeps descriptors {:?}, peer {:?}, role {role}", f.arena, keep, core::str::from_utf8(f.peer()).unwrap_or("?"));
 
+    f.handshake();
     let start = clock_ns(nr::CLOCK_MONOTONIC);
     let end = start.saturating_add(secs.saturating_mul(1_000_000_000));
     let mut last = start;

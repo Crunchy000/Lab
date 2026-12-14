@@ -1,0 +1,51 @@
+[package]
+name = "egress"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The machine's egress task (role=egress): tenants' outgoing requests (fetch_open, call 88) to public addresses, with DNS over TCP and TLS (rustls); a capability task"
+
+# A capability task (`abi=cap`, ../../../CAPABI.md, "Outgoing requests"):
+# no std, no libc. It accepts the runs' requests on its one listener (each
+# link tagged by the core with the run's tenant), resolves the host over TCP
+# DNS, opens a connection on its own TCP (caprt's `net`), speaks TLS with
+# rustls on ring for https://, and streams the origin's answer back in
+# chunks. The core checks every connection it opens: only to a public
+# address (../../../src/fetch.rs, compiled here unchanged for its own
+# check first).
+
+[workspace]
+
+[[bin]]
+name = "egress"
+path = "src/main.rs"
+test = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }
+fetchproto = { path = "../fetchproto" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# ring's randomness on a target with no OS: getrandom's custom hook, which
+# this task points at the core's entropy (random_get).
+ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2", features = ["custom"] }
+# Must match ../../Cargo.toml and ../../../tools/get-verus.sh.
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+
+# ring builds its assembly only for the operating systems it names, and
+# this target has none, although the assembly needs nothing from one (ELF,
+# the platform's standard calling convention). build.sh fetches ring's
+# crate, pinned by its SHA-256, and adds `none` to the systems that take
+# the Linux assembly: nothing else in it changes.
+[patch.crates-io]
+ring = { path = "ring-none" }

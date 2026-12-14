@@ -86,7 +86,9 @@ rough order. Tick an item when it lands.
   - [x] Python handlers, wasi:http-style: CPython 3.14's own WASI port built native against wasi-libc (`guest/linux/python/cap`: its only system calls WASI preview 1 calls and `task_freeze`), serving an app's `handle(request)` (sync or async; str, bytes, a dict, None or a `Response`) behind the gateway, as a template (a fresh clone per request) or as registry tenants on a shared CPython (`guest/pyhttp.sh`)
   - [ ] JavaScript handlers on the registry, code from a preopened directory (jsrt)
   - [ ] Websockets through the gateway
-  - [ ] Outgoing HTTP by allow-list; `svc #2` in the fuzz build; proofs of the descriptor table and channels
+  - [x] Outgoing HTTP from functions, as Cloudflare's subrequests (`CAPABI.md`, "Outgoing requests"; `guest/fetch.sh`): `fetch()` in JS, `wasi_http.fetch` and `send` in Python (wasi:http 0.3's `client.send` and its error codes); each request a run serves may make at most its tenant's `fetch=` (verified `src/fetch.rs`), six open at once, each through a tagged link to the node's egress task (verified `linktab::connect_tagged`), which does DNS over TCP, TLS (rustls) and HTTP/1.1, and whose connections the core lets reach only public addresses on 80/443/8080/8443 outside the node's network and `deny=` (verified `fetch::public_dest`); fuzzed (`fetch`, `fetchproto`)
+  - [ ] Outgoing requests, more: an x86-64 egress task (ring's assembly needs SSE there), HTTP/2 and connection reuse to origins, streamed bodies, wasi:config (wasi-cloud-core's configuration interface), a per-tenant allow-list of hosts
+  - [ ] `svc #2` in the fuzz build; proofs of channels
 
 ## Security items to resolve
 

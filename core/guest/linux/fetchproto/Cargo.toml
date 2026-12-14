@@ -1,0 +1,18 @@
+[package]
+name = "fetchproto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Tenants' outgoing requests (fetch_open, call 88): the bytes between a run and the egress task, and between the egress task and an origin (request, response head, chunked bodies, DNS over TCP), parsed strictly with no std"
+
+# No std: used by the egress task (../egress) and the JS runtime (../jsrt),
+# fuzzed by ../../../fuzz (fuzz_targets/fetchproto.rs). `cargo test` here
+# runs on the host.
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+httparse = { version = "1", default-features = false }

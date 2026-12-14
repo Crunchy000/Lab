@@ -26,6 +26,10 @@ sha2 = { version = "0.10", default-features = false }
 # and the code loader share, and the loader's inflate, the same release.
 codezip = { path = "../guest/linux/codezip" }
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+# Outgoing requests (fetchproto target): the egress task's and the
+# runtimes' parsers, and the HTTP parser they use, as a reference too.
+fetchproto = { path = "../guest/linux/fetchproto" }
+httparse = { version = "1", default-features = false }
 
 [lib]
 path = "src/lib.rs"
@@ -333,6 +337,20 @@ bench = false
 [[bin]]
 name = "codezip"
 path = "fuzz_targets/codezip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fetch"
+path = "fuzz_targets/fetch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fetchproto"
+path = "fuzz_targets/fetchproto.rs"
 test = false
 doc = false
 bench = false

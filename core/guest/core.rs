@@ -100,6 +100,8 @@ pub mod rng;
 pub mod slots;
 #[path = "../src/linktab.rs"]
 pub mod linktab;
+#[path = "../src/fetch.rs"]
+pub mod fetch;
 #[path = "../src/captab.rs"]
 pub mod captab;
 #[path = "../src/regids.rs"]
@@ -1709,6 +1711,19 @@ fn heap_kib(k: usize) -> Option<usize> {
     cmd_word(k, "heap=")?.parse().ok()
 }
 
+/// `A.B.C.D` as its four bytes.
+fn ipv4_of(s: &str) -> Option<[u8; 4]> {
+    let mut o = [0u8; 4];
+    let mut it = s.split('.');
+    for b in o.iter_mut() {
+        *b = it.next()?.parse().ok()?;
+    }
+    if it.next().is_some() {
+        return None;
+    }
+    Some(o)
+}
+
 /// An `out=IP:PORT,...` word: the only destinations process `k` may open
 /// outgoing TCP connections to (none without it). Each as `policy::dest`.
 fn out_list(w: &str) -> Vec<u64> {
@@ -1744,7 +1759,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("fetch=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3584,6 +3599,33 @@ pub fn reuse_of(t: usize) -> u32 {
     REUSE.get(t).map_or(1, |a| a.load(Ordering::Relaxed).max(1))
 }
 
+/// The outgoing requests a run of template `t` may make for each request
+/// it serves (`fetch=` on its command line or its registry line; 0: none).
+static FETCH: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
+
+/// What task `k`'s tenant lets each of its requests make: its template's
+/// `fetch=`, if `k` is a run of one (a clone slot, or a runner bound to a
+/// layer); 0 for any other task.
+pub fn fetch_cap_of(k: u8) -> u32 {
+    template_of(k as usize).and_then(|t| FETCH.get(t)).map_or(0, |a| a.load(Ordering::Acquire))
+}
+
+/// The core's tag on task `k`'s outgoing request (`nr::FETCH_TAG`): its
+/// tenant's number and name, which the egress task reads before anything
+/// `k` writes.
+pub fn fetch_tag(k: u8) -> Vec<u8> {
+    let t = template_of(k as usize);
+    let name = match t {
+        Some(t) if t >= MAX_PROCS => registry::entry_of(t).map(|e| e.name.clone()),
+        Some(t) => cmd_word(t, "listen="),
+        None => None,
+    }
+    .unwrap_or_else(|| String::from("-"));
+    let mut v = Vec::from(linux::cap::nr::FETCH_TAG);
+    v.extend_from_slice(format!("{} {}\n", tenant_of(k as usize), name).as_bytes());
+    v
+}
+
 /// `reuse=` of each template (0: not given).
 static REUSE: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
 
@@ -3747,11 +3789,21 @@ fn clone_setup(nproc: usize) {
     let unit = mmu::APP_SIZE >> 20;
     for k in 0..nproc.min(MAX_PROCS) {
         let Some(name) = cmd_word(k, "template=") else {
-            if cmd_word(k, "pool=").is_some() || cmd_word(k, "reuse=").is_some() {
-                fatal(&format!("process {k}: pool= or reuse= without template="));
+            if cmd_word(k, "pool=").is_some() || cmd_word(k, "reuse=").is_some() || cmd_word(k, "fetch=").is_some() {
+                fatal(&format!("process {k}: pool=, reuse= or fetch= without template="));
             }
             continue;
         };
+        if let Some(w) = cmd_word(k, "fetch=") {
+            match w.parse::<u32>() {
+                Ok(n) if n <= fetch::MAX_CAP && cmd_word(k, "shared=").as_deref() != Some("1") => {
+                    if let Some(a) = FETCH.get(k) {
+                        a.store(n, Ordering::Relaxed);
+                    }
+                }
+                _ => fatal(&format!("process {k}: fetch={w}: a template's outgoing requests per request, 0 to {} (on a tenant's template or registry line, not a shared runtime)", fetch::MAX_CAP)),
+            }
+        }
         if let Some(w) = cmd_word(k, "reuse=") {
             match w.parse::<u32>() {
                 Ok(n) if n > 0 => {
@@ -4083,6 +4135,7 @@ pub fn registry_load(name: &str) -> Option<usize> {
     CLONE_OF.get(s)?.store(base as u8, Ordering::Release);
     POOL_UNITS.get(s)?.store(1, Ordering::Release);
     REUSE.get(s)?.store(e.reuse, Ordering::Release);
+    FETCH.get(s)?.store(e.fetch, Ordering::Release);
     QUOTA.get(s)?.store(e.pool_mib.saturating_mul(256), Ordering::Release);
     DYN_TENANT.get(s)?.store(e.tenant as u16, Ordering::Release);
     FROZEN.get(s)?.store(false, Ordering::Release);
@@ -5759,6 +5812,40 @@ fn links_setup(nproc: usize) {
             ls.push(links::Listener::new(name, k as u8));
         }
     }
+    // The egress task (`role=egress`, `CAPABI.md`, "Outgoing requests"):
+    // its one listener takes the runs' outgoing requests (`fetch_open`),
+    // which no task reaches by name. One on the machine, with its own TCP,
+    // and not a template or a clone (its memory is no tenant's).
+    let egress: Vec<usize> = (0..nproc.min(MAX_PROCS)).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "egress")).collect();
+    if egress.len() > 1 {
+        fatal(&format!("processes {egress:?}: role=egress: one egress task on a machine"));
+    }
+    if let Some(&k) = egress.first() {
+        let mine: Vec<&mut links::Listener> = ls.iter_mut().filter(|l| l.owner as usize == k).collect();
+        if mine.len() != 1 || cmd_word(k, "tcp=").as_deref() != Some("own") {
+            fatal(&format!("process {k}: role=egress: the egress task listens on one listener (listen=NAME) and runs its own TCP (tcp=own)"));
+        }
+        if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
+            fatal(&format!("process {k}: role=egress: not a template, clone, builder or runner"));
+        }
+        // `deny=CIDR,...`: ranges it may not reach besides the special-
+        // purpose ones and our own network (a provider's public ranges).
+        let mut deny: Vec<(u32, u8)> = Vec::new();
+        for w in cmd_words(k, "deny=") {
+            for c in w.split(',') {
+                let Some((ip, p)) = c.split_once('/').and_then(|(ip, p)| Some((ipv4_of(ip)?, p.parse::<u8>().ok().filter(|&p| p <= 32)?))) else {
+                    fatal(&format!("process {k}: deny={c}: give A.B.C.D/PREFIX"));
+                };
+                deny.push((u32::from_be_bytes(ip), p));
+            }
+        }
+        println!("ok    egress: process {k} may connect to public addresses on ports {:?} (not our network, not {} denied ranges)", fetch::PORTS, deny.len());
+        netstack::set_egress(k as u8, deny);
+        for l in mine {
+            l.egress = true;
+            println!("ok    egress: process {k} takes the outgoing requests of tenants with fetch= on listener {}, reached by no task by name", l.name);
+        }
+    }
     // The copies of one gateway: one tenant, one shared port.
     let group = |k: usize| (tenant_of(k), cmd_word(k, "lambda=").and_then(|p| p.parse::<u16>().ok()));
     // `link=@RUNTIME`: the gateway may connect to every tenant of that
@@ -5790,6 +5877,7 @@ fn links_setup(nproc: usize) {
                 continue;
             }
             match ls.iter_mut().find(|l| l.name == name) {
+                Some(l) if l.egress => fatal(&format!("process {k}: link={name}: the egress task's listener is reached only by tenants' fetch_open")),
                 Some(l) if l.owner as usize == k => fatal(&format!("process {k}: link={name}: a task does not link to its own listener")),
                 Some(l) => {
                     if l.relays.contains(&(k as u8)) {
@@ -5808,7 +5896,7 @@ fn links_setup(nproc: usize) {
             }
         }
     }
-    if let Some(l) = ls.iter().find(|l| l.relays.is_empty()) {
+    if let Some(l) = ls.iter().find(|l| l.relays.is_empty() && !l.egress) {
         fatal(&format!("process {}: listen={}: no task links to it (link=)", l.owner, l.name));
     }
     // Each clone slot of a template that listens has a copy of each of its
