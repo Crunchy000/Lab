@@ -19,6 +19,21 @@ impl Link {
         capabi::link_connect(name.as_bytes()).map(Link)
     }
 
+    /// The next connection waiting on listener `fd` (a task's `listen=`,
+    /// which it holds as a descriptor, made non-blocking here); waits for
+    /// one.
+    pub async fn accept(fd: u32) -> Result<Link, Errno> {
+        capabi::fd_set_nonblock(fd)?;
+        core::future::poll_fn(|_| match capabi::sock_accept(fd, true) {
+            Err(nr::EAGAIN) => {
+                exec::wait_fd(fd, false);
+                Poll::Pending
+            }
+            r => Poll::Ready(r.map(Link)),
+        })
+        .await
+    }
+
     /// Read into `b` now: how many bytes (0: the handler is done), or
     /// `EAGAIN`.
     pub fn read_now(&self, b: &mut [u8]) -> Result<usize, Errno> {

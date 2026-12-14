@@ -242,6 +242,29 @@ pub fn link_connect(name: &[u8]) -> Result<u32, Errno> {
     Ok(fd)
 }
 
+/// The next connection waiting on listener `fd` (`sock_accept`), the new
+/// descriptor non-blocking with `nonblock`. Whether it waits for one is
+/// the listener's own flag (`fd_set_nonblock`): non-blocking, `EAGAIN`.
+pub fn sock_accept(fd: u32, nonblock: bool) -> Result<u32, Errno> {
+    let mut nfd: u32 = 0;
+    let flags = if nonblock { nr::FDFLAGS_NONBLOCK as u64 } else { 0 };
+    ok(unsafe { call(nr::SOCK_ACCEPT, &[fd as u64, flags, &mut nfd as *mut u32 as u64]) })?;
+    Ok(nfd)
+}
+
+/// Make descriptor `fd` non-blocking (`fd_fdstat_set_flags`).
+pub fn fd_set_nonblock(fd: u32) -> Result<(), Errno> {
+    ok(unsafe { call(nr::FD_FDSTAT_SET_FLAGS, &[fd as u64, nr::FDFLAGS_NONBLOCK as u64]) })
+}
+
+/// An outgoing request: the connecting end of a link to the egress task
+/// (`fetch_open`), its tag already written by the core.
+pub fn fetch_open() -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::FETCH_OPEN, &[&mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
 /// The descriptor of this task's own TCP frames (`tcp=own`).
 pub fn net_open() -> Result<u32, Errno> {
     let mut fd: u32 = 0;

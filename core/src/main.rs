@@ -56,6 +56,7 @@ pub mod capgate;
 pub mod gateway;
 pub mod h1;
 pub mod linktab;
+pub mod fetch;
 pub mod regids;
 pub mod sharing;
 pub mod shapad;

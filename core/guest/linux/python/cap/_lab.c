@@ -12,6 +12,10 @@
  *   accept(fd)      a connection on a listener, non-blocking, or None
  *                   when none is waiting
  *   shutdown(fd)    no more to send on a connection
+ *   fetch_open()    fetch_open (call 88): an outgoing request's link to the
+ *                   egress task, non-blocking, or minus the WASI errno
+ *                   (NOTCAPABLE 76: none allowed; DQUOT 19: all made for
+ *                   this request; BUSY 10: six open; AGAIN 6: try again)
  *
  * No other system call: each is the C library's or the core's own.
  */
@@ -131,6 +135,25 @@ static PyObject *lab_shutdown(PyObject *self, PyObject *arg) {
     Py_RETURN_NONE;
 }
 
+static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) {
+    uint32_t fd = 0;
+    unsigned long r;
+#if defined(__aarch64__)
+    register unsigned long x0 __asm__("x0") = (unsigned long)&fd;
+    register unsigned long x8 __asm__("x8") = 88;
+    __asm__ volatile("svc #2" : "+r"(x0) : "r"(x8) : "memory");
+    r = x0;
+#elif defined(__x86_64__)
+    unsigned long rax = 88UL | (1UL << 62);
+    register unsigned long rdi __asm__("rdi") = (unsigned long)&fd;
+    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi) : "rcx", "r11", "memory");
+    r = rax;
+#endif
+    if (r != 0)
+        return PyLong_FromLong(-(long)r);
+    return PyLong_FromUnsignedLong(fd);
+}
+
 static PyMethodDef methods[] = {
     {"freeze", lab_freeze, METH_NOARGS, "task_freeze: 0 in a clone or layer of the frozen task, else the WASI errno."},
     {"args", lab_args, METH_NOARGS, "The command line as the core holds it now."},
@@ -138,6 +161,7 @@ static PyMethodDef methods[] = {
     {"rescan", lab_rescan, METH_NOARGS, "Read the preopened directories again."},
     {"accept", lab_accept, METH_O, "A connection on a listener (non-blocking), or None."},
     {"shutdown", lab_shutdown, METH_O, "No more to send on a connection."},
+    {"fetch_open", lab_fetch_open, METH_NOARGS, "An outgoing request's link to the egress task, or minus the WASI errno."},
     {NULL, NULL, 0, NULL},
 };
 

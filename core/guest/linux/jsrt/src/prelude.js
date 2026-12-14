@@ -3,7 +3,8 @@
 //
 //   console, setTimeout/setInterval/clear*, queueMicrotask, performance.now,
 //   TextEncoder/TextDecoder, atob/btoa,
-//   Headers, Request, Response.
+//   Headers, Request, Response, fetch (outgoing requests through the
+//   machine's egress task: fetch_open, CAPABI.md "Outgoing requests").
 //
 // Bodies are bytes (no ReadableStream yet). Buffer, URL,
 // URLSearchParams and crypto (with crypto.subtle) are LLRT's, native
@@ -291,8 +292,10 @@
     get [Symbol.toStringTag]() { return "Request"; }
   }
 
+  const SETURL = Symbol("setUrl");
   class Response extends Body {
-    #status; #statusText; #headers; #type = "default"; #url = "";
+    #status; #statusText; #headers; #type = "default"; #url = ""; #redirected = false;
+    static [SETURL](r, url, redirected) { r.#url = url; r.#redirected = redirected; r.#type = "basic"; }
     constructor(body = null, init = {}) {
       super();
       const status = init.status === undefined ? 200 : Number(init.status);
@@ -330,7 +333,7 @@
     get headers() { return this.#headers; }
     get type() { return this.#type; }
     get url() { return this.#url; }
-    get redirected() { return false; }
+    get redirected() { return this.#redirected; }
     get body() { return null; }
     clone() {
       if (this[USED]) throw new TypeError("Body has already been used");
@@ -343,6 +346,100 @@
     get [Symbol.toStringTag]() { return "Response"; }
   }
 
+  // ---- fetch: an outgoing request, as one link to the egress task
+  // (N.fetchStart: fetch_open), which writes back the origin's status,
+  // fields and body, or a wasi:http error code. The core counts each
+  // request (and each redirect followed) against the tenant's fetch=, and
+  // lets six be open at once: a seventh waits for one to end.
+  const inflight = new Map();
+  const waiting = [];
+  function wire(method, url, headers, bytes) {
+    let head = `${method} ${url} HTTP/1.1\r\n`;
+    for (const [k, v] of headers) {
+      if (k === "content-length" || k === "host" || k === "transfer-encoding" || k === "connection") continue;
+      if (k === "set-cookie") continue;
+      head += `${k}: ${v}\r\n`;
+    }
+    if (bytes && bytes.length) head += `content-length: ${bytes.length}\r\n`;
+    const h = N.utf8Encode(head + "\r\n");
+    if (!bytes || !bytes.length) return h;
+    const all = new Uint8Array(h.length + bytes.length);
+    all.set(h);
+    all.set(bytes, h.length);
+    return all;
+  }
+  function failure(msg, code) {
+    const e = new TypeError(msg);
+    if (code) e.code = code;
+    return e;
+  }
+  function send(bytes) {
+    return new Promise((resolve, reject) => {
+      let tries = 0;
+      const go = () => {
+        const id = N.fetchStart(bytes);
+        if (id > 0) { inflight.set(id, { resolve, reject }); return; }
+        const e = -id;
+        if (e === 10 && inflight.size > 0) { waiting.push(go); return; } // BUSY: when one of ours ends
+        if ((e === 6 || e === 10) && tries++ < 100) { setTimeout(go, 20); return; } // AGAIN: the egress task is full
+        if (e === 19) reject(failure("fetch: too many subrequests: this request has made all its tenant allows (fetch=)", "HTTP-request-denied"));
+        else if (e === 76) reject(failure("fetch: this function may make no outgoing requests (no fetch= on its tenant's line)", "HTTP-request-denied"));
+        else reject(failure(`fetch: the request could not be made (errno ${e})`, "connection-limit-reached"));
+      };
+      go();
+    });
+  }
+  function settle(id) {
+    const f = inflight.get(id);
+    inflight.delete(id);
+    const w = waiting.splice(0);
+    for (const go of w) go();
+    return f;
+  }
+  function fetched(id, status, headers, body) {
+    const f = settle(id);
+    if (f) f.resolve({ status, headers, body });
+  }
+  function fetchFailed(id, code) {
+    const f = settle(id);
+    if (f) f.reject(failure(`fetch failed: ${code}`, code));
+  }
+  const REDIRECTS = [301, 302, 303, 307, 308];
+  const NULL_BODY = [101, 103, 204, 205, 304];
+  async function fetch(input, init) {
+    const req = new Request(input, init);
+    let url = req.url, method = req.method, body = req[BYTES] || null;
+    const headers = new Headers(req.headers);
+    for (let hop = 0; ; hop++) {
+      const u = new URL(url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw failure(`fetch: ${u.protocol} is not http: or https:`, "HTTP-request-URI-invalid");
+      u.hash = "";
+      const r = await send(wire(method, u.href, headers, body));
+      const loc = r.headers.find((p) => p[0].toLowerCase() === "location");
+      if (REDIRECTS.includes(r.status) && loc && req.redirect !== "manual") {
+        if (req.redirect === "error") throw failure("fetch: redirected, and redirect is \"error\"");
+        if (hop >= 20) throw failure("fetch: more than 20 redirects", "loop-detected");
+        const next = new URL(loc[1], u.href);
+        if (next.origin !== u.origin) headers.delete("authorization");
+        if ((r.status === 303 && method !== "HEAD") || ((r.status === 301 || r.status === 302) && method === "POST")) {
+          method = "GET";
+          body = null;
+          for (const h of ["content-type", "content-encoding", "content-language", "content-location"]) headers.delete(h);
+        }
+        url = next.href;
+        continue;
+      }
+      const hs = new Headers();
+      for (const [k, v] of r.headers) {
+        try { hs.append(k, v); } catch (_) { /* a field a Headers cannot hold */ }
+      }
+      const nobody = NULL_BODY.includes(r.status) || r.body.length === 0;
+      const res = new Response(nobody ? null : r.body, { status: r.status < 200 ? 200 : r.status, headers: hs });
+      Response[SETURL](res, u.href, hop > 0);
+      return res;
+    }
+  }
+
   if (typeof G.DOMException !== "function") {
     G.DOMException = class DOMException extends Error {
       constructor(message = "", name = "Error") { super(message); this.name = name; }
@@ -353,6 +450,7 @@
   const performance = { timeOrigin: Date.now() - t0, now: () => N.now() - t0 };
   define(G, {
     console,
+    fetch,
     setTimeout: (fn, ms, ...a) => addTimer(fn, ms, a, false),
     setInterval: (fn, ms, ...a) => addTimer(fn, ms, a, true),
     clearTimeout: clearTimer,
@@ -514,5 +612,5 @@
     writable: true, configurable: true, enumerable: false,
   });
 
-  return { init, serve, next, tick, reseed, setEnv };
+  return { init, serve, next, tick, reseed, setEnv, fetched, fetchFailed };
 })

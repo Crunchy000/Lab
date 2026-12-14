@@ -65,6 +65,8 @@ pub const ACCEPTOR: usize = 1;
 pub const UNBOUND: usize = usize::MAX;
 /// No task.
 pub const NOBODY: u8 = 255;
+/// The most bytes of a tag (`Table::connect_tagged`).
+pub const MAX_TAG: usize = 256;
 
 pub open spec fn other(s: usize) -> usize {
     if s == CONNECTOR { ACCEPTOR } else { CONNECTOR }
@@ -293,6 +295,9 @@ pub struct Listener {
     runner: bool,
     /// A copy's template listener (`UNBOUND`: none).
     bound: usize,
+    /// The machine's egress listener (`role=egress`): no task is granted it
+    /// by name; a run's fetch reaches it only through `connect_tagged`.
+    egress: bool,
 }
 
 impl Listener {
@@ -301,6 +306,7 @@ impl Listener {
     pub closed spec fn pleft(&self) -> Option<u32> { self.left }
     pub closed spec fn pbound(&self) -> usize { self.bound }
     pub closed spec fn prunner(&self) -> bool { self.runner }
+    pub closed spec fn pegress(&self) -> bool { self.egress }
 
     /// A plain listener, or a template's: `owner` accepts (or its runs).
     pub fn new(name: Vec<u8>, owner: u8, relays: Vec<u8>) -> (r: Listener)
@@ -310,8 +316,24 @@ impl Listener {
             r.pleft() is None,
             !r.prunner(),
             r.pbound() == UNBOUND,
+            !r.pegress(),
     {
-        Listener { name, owner, relays, left: None, runner: false, bound: UNBOUND }
+        Listener { name, owner, relays, left: None, runner: false, bound: UNBOUND, egress: false }
+    }
+
+    /// The egress task `owner`'s listener: granted to no task by name
+    /// (no relays), so `find` and `connect` never reach it; only
+    /// `connect_tagged` does.
+    pub fn egress(name: Vec<u8>, owner: u8) -> (r: Listener)
+        ensures
+            r.prelays().len() == 0,
+            r.powner() == owner,
+            r.pleft() is None,
+            !r.prunner(),
+            r.pbound() == UNBOUND,
+            r.pegress(),
+    {
+        Listener { name, owner, relays: Vec::new(), left: None, runner: false, bound: UNBOUND, egress: true }
     }
 
     /// Clone slot `owner`'s copy of template listener `bound`.
@@ -321,8 +343,9 @@ impl Listener {
             r.pleft() is Some,
             !r.prunner(),
             r.pbound() == bound,
+            !r.pegress(),
     {
-        Listener { name, owner, relays, left: Some(0), runner: false, bound }
+        Listener { name, owner, relays, left: Some(0), runner: false, bound, egress: false }
     }
 
     /// Registry runner `owner`'s copy, bound to no layer yet.
@@ -332,8 +355,9 @@ impl Listener {
             r.pleft() is Some,
             r.prunner(),
             r.pbound() == UNBOUND,
+            !r.pegress(),
     {
-        Listener { name: Vec::new(), owner, relays, left: Some(0), runner: true, bound: UNBOUND }
+        Listener { name: Vec::new(), owner, relays, left: Some(0), runner: true, bound: UNBOUND, egress: false }
     }
 }
 
@@ -895,6 +919,118 @@ impl Table {
         assert(l.owner@[ACCEPTOR as int] == owner);
         assert(l.held@[ACCEPTOR as int]);
         self.put_new(l)
+    }
+
+    /// A run's outgoing request (`fetch_open`): a link from `caller` to
+    /// the egress listener `j`, its first bytes `tag`, written here before
+    /// `caller` holds its end, so the egress task reads first the core's
+    /// word for who asked, which nothing `caller` writes can come before.
+    /// Any caller: who may fetch, and how often, is the glue's to decide
+    /// (`fetch::Fetches`, before this is called); only an egress listener
+    /// is reached this way, and no other listener is reached by it.
+    pub fn connect_tagged(&mut self, caller: u8, j: usize, tag: &[u8]) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).lsn() == old(self).lsn(),
+            forall|i: usize| r is None ==> final(self).link(i) == old(self).link(i),
+            r matches Some(id) ==> {
+                &&& j < old(self).lsn().len()
+                &&& old(self).lsn()[j as int].pegress()
+                &&& old(self).lsn()[j as int].powner() != NOBODY
+                &&& old(self).link(id) is None
+                &&& final(self).link(id) is Some
+                &&& final(self).link(id)->Some_0.pown(CONNECTOR) == caller
+                &&& final(self).link(id)->Some_0.pown(ACCEPTOR) == old(self).lsn()[j as int].powner()
+                &&& final(self).link(id)->Some_0.plis() == j
+                &&& !final(self).link(id)->Some_0.pto_tpl()
+                &&& final(self).link(id)->Some_0.q(CONNECTOR) == tag@
+                &&& final(self).link(id)->Some_0.q(ACCEPTOR).len() == 0
+                &&& forall|i: usize| i != id ==> final(self).link(i) == old(self).link(i)
+            },
+    {
+        if j >= self.listeners.len() || !self.listeners[j].egress || self.listeners[j].left.is_some() || self.listeners[j].owner == NOBODY || tag.len() > MAX_TAG {
+            return None;
+        }
+        if self.count(j, false) >= MAX_PENDING || self.back == u64::MAX {
+            return None;
+        }
+        let owner = self.listeners[j].owner;
+        let seq = self.back;
+        self.back = self.back + 1;
+        let mut up = Bytes::new();
+        up.push(tag, tag.len());
+        assert(up.view() =~= tag@);
+        let l = Link {
+            up,
+            down: Bytes::new(),
+            open: [true, true],
+            held: [true, true],
+            owner: [caller, owner],
+            gen: [0, 0],
+            refused: false,
+            lis: j,
+            tpl: owner,
+            to_tpl: false,
+            at: At::Pending(j),
+            seq,
+        };
+        assert(l.owner@[CONNECTOR as int] == caller);
+        assert(l.owner@[ACCEPTOR as int] == owner);
+        assert(l.held@[ACCEPTOR as int]);
+        assert(l.wf());
+        self.put_new(l)
+    }
+
+    /// The egress listener, if the machine has one.
+    pub fn egress_listener(&self) -> (r: Option<usize>)
+        ensures
+            r matches Some(j) ==> j < self.lsn().len() && self.lsn()[j as int].pegress(),
+    {
+        let n = self.listeners.len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                n == self.listeners@.len(),
+                j <= n,
+            decreases n - j,
+        {
+            if self.listeners[j].egress {
+                return Some(j);
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// How many outgoing requests task `k` holds open: connecting ends it
+    /// holds of links to an egress listener.
+    pub fn fetches_of(&self, k: u8) -> (r: usize)
+        ensures
+            r <= self.lks().len(),
+    {
+        let n = self.links.len();
+        let mut c: usize = 0;
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                n == self.links@.len(),
+                i <= n,
+                c <= i,
+            decreases n - i,
+        {
+            match &self.links[i] {
+                Some(l) => {
+                    if l.owner[CONNECTOR] == k && l.held[CONNECTOR] && l.lis < self.listeners.len() && self.listeners[l.lis].egress {
+                        c = c + 1;
+                    }
+                },
+                None => {},
+            }
+            i += 1;
+        }
+        c
     }
 
     /// The listener link `id` was made for, and its template's task.

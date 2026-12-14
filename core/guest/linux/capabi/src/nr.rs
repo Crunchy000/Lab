@@ -225,6 +225,25 @@ pub const CORE_CODEWANT: u64 = 86;
 /// tenants (the loader's `heap=` share); `INVAL`: malformed; `NOENT`: no
 /// such line, or one without `code=`. Only the code loader.
 pub const CORE_CODE: u64 = 87;
+/// `fetch_open(*fd: u32)`: an outgoing request (`CAPABI.md`, "Outgoing
+/// requests"): the connecting end of a link to the machine's egress task
+/// (`role=egress`), always non-blocking, as `link_connect` gives. The core
+/// has written its first bytes, `FETCH_TAG` and the caller's tenant, before
+/// the caller holds it; the caller then writes one request (`GET
+/// https://host/path HTTP/1.1`, its fields, a Content-Length body) and
+/// reads one response, which ends when the link does. Counted against the
+/// run: at most its tenant's `fetch=` for each request it serves, at most
+/// `FETCH_MAX_OPEN` open at once. `NOTCAPABLE`: the task may make none
+/// (no `fetch=`, or not serving a request); `DQUOT`: it has made all its
+/// tenant allows for this request; `BUSY`: `FETCH_MAX_OPEN` are open;
+/// `AGAIN`: the egress task's backlog is full.
+pub const FETCH_OPEN: u64 = 88;
+/// The most of a run's requests open at once (`src/fetch.rs`).
+pub const FETCH_MAX_OPEN: u32 = 6;
+/// What the core's tag on a request's link starts with: `FETCH_TAG`, the
+/// tenant's number, a space, its name, a newline.
+pub const FETCH_TAG: &[u8] = b"LAB-FETCH/1 ";
+
 /// A `core_codewant` record's size, and its flags.
 pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;
 /// A request waits for this tenant and the core holds no code for it.
@@ -241,6 +260,7 @@ pub const EACCES: u64 = 2;
 pub const EAGAIN: u64 = 6;
 pub const EBADF: u64 = 8;
 pub const EBUSY: u64 = 10;
+pub const EDQUOT: u64 = 19;
 pub const EEXIST: u64 = 20;
 pub const EFAULT: u64 = 21;
 pub const EINVAL: u64 = 28;

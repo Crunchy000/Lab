@@ -184,6 +184,27 @@ pub fn task_freeze() -> u64 {
     r
 }
 
+/// The capability ABI's `fetch_open` (capabi/src/nr.rs FETCH_OPEN, 88):
+/// the connecting end of a link to the machine's egress task, for one
+/// outgoing request, non-blocking; else the WASI errno (NOTCAPABLE: this
+/// run may make none; DQUOT: it has made all its tenant allows for this
+/// request; BUSY: six are open; AGAIN: the egress task is full).
+pub fn fetch_open() -> Result<c_int, u64> {
+    let mut fd: u32 = 0;
+    let p = &mut fd as *mut u32 as u64;
+    let r: u64;
+    // SAFETY: the core writes four bytes at `p`, our own `fd`, or nothing.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("svc #2", inout("x0") p => r, in("x8") 88u64, options(nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inout("rax") 88u64 | (1u64 << 62) => r, in("rdi") p, out("rcx") _, out("r11") _, options(nostack));
+    }
+    if r == 0 { Ok(fd as c_int) } else { Err(r) }
+}
+
 /// A whole file, beneath a preopened directory, at most `max` bytes; else
 /// errno.
 pub fn read_file(path: &str, max: usize) -> Result<alloc::vec::Vec<u8>, c_int> {

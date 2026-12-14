@@ -103,6 +103,23 @@ unsafe impl<T> Sync for Global<T> {}
 static RUN_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Responses the handler gave (`respond`), for the loop to send.
 static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+/// Outgoing requests the handler started (`fetchStart`): (id, the
+/// descriptor, the request's bytes), for the loop to take.
+static FETCH_NEW: Global<RefCell<Vec<(u32, c_int, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+static FETCH_ID: AtomicU64 = AtomicU64::new(1);
+/// The most of an answer a fetch() holds (JSRT_FETCH_MB).
+static FETCH_MAX: AtomicU64 = AtomicU64::new(32 << 20);
+
+/// An outgoing request under way: its request written, then the egress
+/// task's answer read to its end.
+struct Out {
+    id: u32,
+    fd: c_int,
+    out: Vec<u8>,
+    sent: usize,
+    inb: Vec<u8>,
+}
+
 /// Promises rejected with no handler yet (by address), and why. A handler
 /// attached in the same turn takes one off; what is left once the
 /// microtasks have run is reported.
@@ -239,6 +256,20 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
             },
         )?,
     )?;
+    n.set(
+        "fetchStart",
+        Function::new(ctx.clone(), |wire: TypedArray<'js, u8>| -> f64 {
+            let b = unsafe { wire.as_bytes() }.unwrap_or(&[]).to_vec();
+            match libc::fetch_open() {
+                Ok(fd) => {
+                    let id = (FETCH_ID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff).max(1) as u32;
+                    FETCH_NEW.0.borrow_mut().push((id, fd, b));
+                    id as f64
+                }
+                Err(e) => -(e as f64),
+            }
+        })?,
+    )?;
     n.set("env", env_object(ctx, &libc::env())?)?;
     Ok(n)
 }
@@ -362,6 +393,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     rt.set_memory_limit((env_num(&env, "JSRT_HEAP_MB", HEAP_MB).min(1 << 20) as usize) << 20);
     RUN_MS.store(env_num(&env, "JSRT_RUN_MS", RUN_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
     REQUEST_MS.store(env_num(&env, "JSRT_REQUEST_MS", REQUEST_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    FETCH_MAX.store(env_num(&env, "JSRT_FETCH_MB", 32).min(1 << 12) << 20, Ordering::Relaxed);
     rt.set_max_stack_size(STACK);
     rt.set_loader(Files, Files);
     rt.set_interrupt_handler(Some(Box::new(|| {
@@ -527,6 +559,41 @@ fn due(c: &Conn) -> u64 {
     if c.st == St::Writing { c.deadline + REQUEST_MS.load(Ordering::Relaxed) } else { c.deadline }
 }
 
+/// Poll entries at and past this are outgoing requests.
+const FETCH_BASE: usize = 1 << 20;
+
+/// An outgoing request's descriptor is ready: write what is left of the
+/// request, or read what the egress task has sent. At its end (or on an
+/// error) the descriptor is closed and marked -1.
+fn fetch_io(f: &mut Out, buf: &mut [u8]) {
+    if f.sent < f.out.len() {
+        let rest = &f.out[f.sent..];
+        let k = unsafe { libc::write(f.fd, rest.as_ptr() as *const c_void, rest.len()) };
+        if k > 0 {
+            f.sent += k as usize;
+        } else if libc::errno() != libc::EAGAIN {
+            unsafe { libc::close(f.fd) };
+            f.fd = -1;
+        }
+        return;
+    }
+    loop {
+        let k = unsafe { libc::read(f.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if k > 0 {
+            f.inb.extend_from_slice(&buf[..k as usize]);
+            if f.inb.len() > FETCH_MAX.load(Ordering::Relaxed) as usize + (1 << 20) {
+                return;
+            }
+        } else {
+            if k == 0 || libc::errno() != libc::EAGAIN {
+                unsafe { libc::close(f.fd) };
+                f.fd = -1;
+            }
+            return;
+        }
+    }
+}
+
 /// `clone`: a clone of a frozen template or layer. It serves the
 /// connections the core gives its run (one with `reuse=1`, up to N with
 /// `reuse=N`) and exits once the listener hangs up (the run is spent) and
@@ -539,6 +606,7 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
         log("jsrt: serving fetch() on the connections of fd 3 (quickjs-ng, WASI preview 1 only)\n");
     }
     let mut conns: Vec<Conn> = Vec::new();
+    let mut fetches: Vec<Out> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut who: Vec<usize> = Vec::new();
     let mut buf = alloc::vec![0u8; 16 * 1024];
@@ -552,6 +620,11 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
         if room {
             fds.push(libc::pollfd { fd: LISTENER, events: libc::POLLIN, revents: 0 });
             who.push(usize::MAX);
+        }
+        fetches.extend(FETCH_NEW.0.borrow_mut().drain(..).map(|(id, fd, out)| Out { id, fd, out, sent: 0, inb: Vec::new() }));
+        for (i, f) in fetches.iter().enumerate() {
+            fds.push(libc::pollfd { fd: f.fd, events: if f.sent < f.out.len() { libc::POLLOUT } else { libc::POLLIN }, revents: 0 });
+            who.push(FETCH_BASE + i);
         }
         for (i, c) in conns.iter().enumerate() {
             let ev = match c.st {
@@ -581,6 +654,12 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
         let mut ready: Vec<(u32, http::Request)> = Vec::new();
         for (p, &i) in fds.iter().zip(who.iter()) {
             if p.revents == 0 {
+                continue;
+            }
+            if (FETCH_BASE..usize::MAX).contains(&i) {
+                if let Some(f) = fetches.get_mut(i - FETCH_BASE) {
+                    fetch_io(f, &mut buf);
+                }
                 continue;
             }
             if i == usize::MAX {
@@ -637,6 +716,41 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                     }
                 }
             }
+        }
+
+        // Outgoing requests answered (or failed): to the handler.
+        let max = FETCH_MAX.load(Ordering::Relaxed) as usize;
+        let mut k = 0;
+        while k < fetches.len() {
+            let f = &fetches[k];
+            let eof = f.fd < 0;
+            let d = fetchproto::parse_down(&f.inb, eof, max);
+            if matches!(d, fetchproto::Down::More) && !eof && f.inb.len() <= max + fetchproto::MAX_RESPONSE_HEAD + 64 * 1024 {
+                k += 1;
+                continue;
+            }
+            let f = fetches.swap_remove(k);
+            // Closed first: the run's open count is the core's.
+            if f.fd >= 0 {
+                unsafe { libc::close(f.fd) };
+            }
+            let d = if matches!(d, fetchproto::Down::More) { fetchproto::Down::Err(String::from(fetchproto::code::HTTP_RESPONSE_BODY_SIZE)) } else { d };
+            enter(ctx, "fetch()", || match d {
+                fetchproto::Down::Done { status, fields, body } => {
+                    let hs = Array::new(ctx.clone())?;
+                    for (i, (k, v)) in fields.into_iter().enumerate() {
+                        let p = Array::new(ctx.clone())?;
+                        p.set(0, k)?;
+                        p.set(1, v)?;
+                        hs.set(i, p)?;
+                    }
+                    let body = TypedArray::<u8>::new(ctx.clone(), body)?;
+                    hooks.get::<_, Function>("fetched")?.call::<_, ()>((f.id, status, hs, body))
+                }
+                fetchproto::Down::Err(c) => hooks.get::<_, Function>("fetchFailed")?.call::<_, ()>((f.id, c)),
+                fetchproto::Down::More => Ok(()),
+            });
+            drain(ctx);
         }
 
         // The new requests, to the handler.

@@ -71,6 +71,8 @@ pub mod slots;
 pub mod captab;
 #[path = "../../src/linktab.rs"]
 pub mod linktab;
+#[path = "../../src/fetch.rs"]
+pub mod fetch;
 #[path = "../../src/layerhdr.rs"]
 pub mod layerhdr;
 #[path = "../../src/codetree.rs"]

@@ -551,9 +551,31 @@ pub enum OwnOut {
 /// segment from a port `proc` may use (verified `netown::may_use_port`: it
 /// holds it, alone or through a block, or its group does; the copy of the
 /// port table, `PORT_OWNER`), one that opens a connection only to a
-/// destination on its `out=` list (`out`, verified `policy::dest_allowed`);
+/// destination on its `out=` list (`out`, verified `policy::dest_allowed`),
+/// or for the egress task a public one (verified `fetch::public_dest`);
 /// or a UDP datagram from a UDP port it holds (the copy of the UDP table,
 /// `UDP_OWNER`), which the core fragments if it is larger than a frame.
+/// The egress task (`role=egress`; `NOBODY`: none), which may open
+/// connections to any public address as well as its `out=` list (verified
+/// `fetch::public_dest`), and the ranges the operator denies it
+/// (`deny=CIDR,...` on its command line).
+static EGRESS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(crate::linktab::NOBODY);
+static DENY: crate::percore::BootOnce<Vec<(u32, u8)>> = crate::percore::BootOnce::new();
+
+/// At boot: `proc` is the egress task, denied `deny` besides the
+/// special-purpose ranges and our own network.
+pub fn set_egress(proc: u8, deny: Vec<(u32, u8)>) {
+    DENY.set(deny);
+    EGRESS.store(proc, Ordering::Release);
+}
+
+/// May the egress task open a connection to `dst`:`dport`?
+fn egress_may_open(proc: u8, dst: [u8; 4], dport: u16) -> bool {
+    proc == EGRESS.load(Ordering::Acquire)
+        && proc != crate::linktab::NOBODY
+        && crate::fetch::public_dest(u32::from_be_bytes(dst), dport, u32::from_be_bytes(our_ip()), prefix(), DENY.get().map_or(&[][..], |d| d.as_slice()))
+}
+
 pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> OwnOut {
     if !is_own(proc) {
         return OwnOut::Refuse;
@@ -564,7 +586,7 @@ pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> OwnOut {
         netown::AppEgress::Tcp { sport, dst, dport, opens } => {
             let o = PORT_OWNER.get(sport as usize).map_or(FREE, |o| o.load(Ordering::Acquire));
             GROUPS.get().is_some_and(|gs| netown::may_use_port(gs, o, proc))
-                && (!opens || crate::policy::dest_allowed(out, u32::from_be_bytes(dst), dport))
+                && (!opens || crate::policy::dest_allowed(out, u32::from_be_bytes(dst), dport) || egress_may_open(proc, dst, dport))
         }
         netown::AppEgress::Udp { sport } => udp_holder(sport) == proc,
         netown::AppEgress::UdpBig { sport, dst } => {
