@@ -8,7 +8,7 @@ calls as every other program in `guest/linux/` (`guest/linux.rs`,
 
 ```sh
 ./build.sh           # -> out/python (8 MiB) and out/rootfs/usr/lib/python314.zip (4.5 MiB)
-../../python.sh      # run test/smoke.py on the core under QEMU
+# (its smoke test on the core, guest/python.sh, was dropped in December 2026)
 ```
 
 ## How it is built

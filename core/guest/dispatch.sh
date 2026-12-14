@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # HTTP into sandboxes through the shared gateway (../CAPABI.md): the
-# gateway (linux/relay, a Linux task with its own TCP) reads each request's
+# gateway (linux/relay, a capability task with its own TCP) reads each request's
 # head with the verified ../src/h1.rs (strict HTTP/1.1: where the request
 # ends, which tenant its Host names), sends exactly that request to the
 # tenant's handler (linux/dispatch, abi=cap, WASI preview 1 calls only: one

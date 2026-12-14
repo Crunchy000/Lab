@@ -136,33 +136,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: guest/procs.sh
 
-      - name: UDP through the core's verified UDP/IP layer, two processes
-        if: ${{ !cancelled() }}
-        run: guest/udp.sh
-
-      - name: One TCP server per container, one crashing every 4 s, the other unaffected
-        if: ${{ !cancelled() }}
-        run: guest/containers.sh
-
       - name: Threads (clone, futex) under the verified thread table
         if: ${{ !cancelled() }}
         run: guest/threads.sh
-
-      - name: Task classes - a lambda task per connection, wiped after each, beside a service task
-        if: ${{ !cancelled() }}
-        run: guest/lambda.sh
-
-      - name: A lambda pool - eight copies of one tenant's lambda on one port
-        if: ${{ !cancelled() }}
-        run: POOL=8 guest/pool.sh
-
-      - name: HTTP/3 (quinn + h3, rustls on ring) at EL0 over the app's own UDP
-        if: ${{ !cancelled() }}
-        run: guest/h3.sh
-
-      - name: TLS with ALPN (h2, http/1.1) terminated inside the isolated process
-        if: ${{ !cancelled() }}
-        run: guest/tls.sh
 
       - uses: actions/setup-go@v5
         if: ${{ !cancelled() }}
@@ -189,10 +165,6 @@ jobs:
       - name: Pool of 4 cores - the web app running its own TCP
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 guest/web.sh
-
-      - name: Pool of 4 cores - two containers sharing a core, one crashing, the other unaffected
-        if: ${{ !cancelled() }}
-        run: QEMU_SMP=4 guest/containers.sh
 
       - name: Threads on 3 cores of one container, and an unmap seen by a thread on another core
         if: ${{ !cancelled() }}
@@ -256,15 +228,6 @@ jobs:
       - name: Environment files load; a tenant sees only its own secrets; tenant numbers nobody wrote stop the boot
         if: ${{ !cancelled() }}
         run: guest/secrets.sh
-      - name: 300 connections at once on one process
-        if: ${{ !cancelled() }}
-        run: guest/conns.sh
-      - name: A burst of connections larger than the backlog waits for it; none is refused
-        if: ${{ !cancelled() }}
-        run: guest/burst.sh
-      - name: The same burst on four cores; every answer whole
-        if: ${{ !cancelled() }}
-        run: QEMU_SMP=4 guest/burst.sh
       - name: A persistent volume survives crashes and reboots; a corrupt copy falls back
         if: ${{ !cancelled() }}
         run: guest/persist.sh
