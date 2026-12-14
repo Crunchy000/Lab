@@ -11,7 +11,9 @@
 #   process 2  a builder, processes 3 and 4 runners (tenant 6)
 #   process 5  the deploy service (tenant 8), port 8090
 #   process 6  the code loader (tenant 8, role=loader), manifests read
-#              again every second
+#              again every second; tenant 8 has tenant_heap=4096, so the
+#              deploy service and the loader each get 2 MiB of the core's
+#              heap, which for the loader is every tenant's code together
 #
 # From the host:
 #   * alpha before any deploy: 503, and the loader says nothing is deployed;
@@ -25,7 +27,16 @@
 #   * beta, with nothing deployed, stays 503;
 #   * gamma, whose manifest names a zip whose bytes are not its hash (the
 #     store tampered with behind the deploy service), is never served: the
-#     loader refuses it.
+#     loader refuses it;
+#   * whoever can write the store cannot make alpha run code alpha never
+#     signed, nor roll it back: a manifest naming a zip with no signed
+#     record, one whose record another key signed, and one naming an
+#     older version's genuine record are each refused by the loader, and
+#     alpha keeps answering with the version it runs;
+#   * tenant_heap= holds: tenant 8's two processes are each limited to half
+#     of it, tenant 6's to nothing of it, the code the loader may hand over
+#     is three quarters of its half, and beta's code, 2 MiB unpacked, is
+#     refused by the core while alpha keeps answering.
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp="$(mktemp -d)"
@@ -75,7 +86,7 @@ printf '%s\0' "abi=cap tenant=6 slot=0+8 builder=rt core=0" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=0" > "$tmp/cmd3"
 printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=1" > "$tmp/cmd4"
 printf '%s\0' "net=8090 abi=cap deploy 8090 $s3 keys=tenants tenant=8 slot=12+1 core=1 tcp=own out=10.0.2.2:$s3port dir=/etc::/etc:ro env=/secrets/8/s3.env" > "$tmp/cmd5"
-printf '%s\0' "abi=cap loader $s3 check_s=1 role=loader tenant=8 slot=13+1 core=1 heap=8192 tcp=own out=10.0.2.2:$s3port env=/secrets/8/s3.env" > "$tmp/cmd6"
+printf '%s\0' "abi=cap loader $s3 check_s=1 keys=tenants role=loader tenant=8 tenant_heap=4096 slot=13+1 core=1 tcp=own out=10.0.2.2:$s3port dir=/etc::/etc:ro env=/secrets/8/s3.env" > "$tmp/cmd6"
 timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp 2 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
@@ -103,7 +114,7 @@ fail() {
 }
 
 python3 - "$port" "$dport" "$s3port" "$log" "$tool" "$tmp" <<'PY' || fail "the checks failed"
-import hashlib, http.client, io, os, subprocess, sys, threading, time, zipfile
+import hashlib, http.client, io, os, re, subprocess, sys, threading, time, zipfile
 port, dport, s3port, log, tool, tmp = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
 
 def serial():
@@ -134,6 +145,15 @@ def mkzip(files):
         for name, data in files.items():
             z.writestr(name, data)
     return out.getvalue()
+
+def message(key, zip_bytes, name, version):
+    """A deploy message signed by `key`, not sent."""
+    out, p = os.path.join(tmp, "msg"), os.path.join(tmp, "app.zip")
+    with open(p, "wb") as f:
+        f.write(zip_bytes)
+    subprocess.run([tool, "deploy", os.path.join(tmp, key), p, name, out, "--version", str(version)], check=True, capture_output=True)
+    with open(out, "rb") as f:
+        return f.read()
 
 def deploy(kind, key, arg, name, version):
     out = os.path.join(tmp, "msg")
@@ -188,6 +208,11 @@ while True:
         raise SystemExit("FAIL  the gateway never answered\n" + serial()[-3000:])
     time.sleep(0.5)
 need("tenants' code from object storage, fetched by process 6" in serial(), "the registry names the code loader, and its budget", serial()[-2000:])
+out = serial()
+for k in (5, 6):
+    need(f"ok    heap: process {k} is limited to 2048 KiB of the core's heap (its part of tenant 8's tenant_heap=)" in out, f"process {k} of tenant 8 is limited to half of its tenant_heap=4096", out[-3000:])
+need(not any(f"ok    heap: process {k} is limited" in out for k in range(5)), "no other tenant's process is limited by it")
+need("fetched by process 6 (the code loader) on a tenant's first request; up to 1536 KiB held for all of them" in out, "the code the loader may hand over is three quarters of its half of tenant_heap=", out[-3000:])
 
 s, b = req("alpha.example")
 need(s == 503, f"alpha before any deploy: {s}")
@@ -238,16 +263,70 @@ s, b = req("beta.example")
 need(s == 503, f"beta, with nothing deployed, stays 503 ({s})")
 
 # gamma: a zip stored behind the deploy service's back, under a name that
-# is not its hash, and a manifest naming it.
+# is not its hash, and a manifest naming it (with the record gamma signed
+# for the good zip, so it is the hash that is caught).
 good, bad = app("gamma"), mkzip({"app.js": 'export default { fetch() { return new Response("evil\\n"); } };\n'})
 hg = hashlib.sha256(good).hexdigest()
 need(s3("PUT", f"/code/fn/tenant/gamma/{hg}.zip", bad)[0] == 200, "a tampered zip put in the store for gamma")
+need(s3("PUT", "/code/fn/tenant/gamma/1.sig", message("gamma.key", good, "gamma", 1)[:-len(good)])[0] == 200, "with gamma's own signed record for the good one")
 need(s3("PUT", "/code/fn/tenant/gamma/manifest", f"LABMAN01\nversion 1\nsha256 {hg}\nsize {len(bad)}\n".encode())[0] == 200, "and a manifest naming it")
 for _ in range(3):
     s, b = req("gamma.example")
     need(s == 503 and b"evil" not in b, f"gamma is not served from it ({s})")
     time.sleep(1)
 need("loader: gamma: zip " in serial() and "is not what its name says" in serial(), "the loader refused it: its bytes are not its hash")
+
+# Whoever can write the store (the deploy service's keys are enough) tries
+# to make alpha, which runs version 300 (the first zip), run code alpha
+# never signed, or roll it back. Each manifest is put in the store
+# directly, with the zip it names.
+evil = mkzip({"app.js": 'export default { fetch() { return new Response("evil\\n"); } };\n'})
+he = hashlib.sha256(evil).hexdigest()
+need(s3("PUT", f"/code/fn/tenant/alpha/{he}.zip", evil)[0] == 200, "an evil zip put in the store for alpha, under its own hash")
+def attempt(manifest, record, log_says, what):
+    mark = len(serial())
+    if record is not None:
+        need(s3("PUT", f"/code/fn/tenant/alpha/{record[0]}.sig", record[1])[0] == 200, f"{what}: its record put in the store")
+    need(s3("PUT", "/code/fn/tenant/alpha/manifest", manifest.encode())[0] == 200, f"{what}: the manifest put in the store")
+    t0 = time.time()
+    while time.time() - t0 < 6:
+        s, b = req("alpha.example")
+        if not (s == 200 and b == b"alpha v1\n"):
+            raise SystemExit(f"FAIL  {what}: alpha answered {s} {b[:40]}, not with the version it runs\n" + serial()[-3000:])
+        if log_says in serial()[mark:]:
+            break
+        time.sleep(0.3)
+    need(log_says in serial()[mark:], f"{what}: the loader refuses it ({log_says!r}), and alpha answers with the version it runs meanwhile", serial()[mark:][-3000:])
+attempt(f"LABMAN01\nversion 400\nsha256 {he}\nsize {len(evil)}\n", None,
+        "loader: alpha: version 400 has no signed record", "a manifest naming the evil zip, with no signed record")
+forged = message("gamma.key", evil, "alpha", 500)[:-len(evil)]
+attempt(f"LABMAN01\nversion 500\nsha256 {he}\nsize {len(evil)}\n", (500, forged),
+        "loader: alpha: version 500 is not signed by its key", "the same with a record signed by another tenant's key")
+h2 = hashlib.sha256(app("v2")).hexdigest()
+attempt(f"LABMAN01\nversion 200\nsha256 {h2}\nsize 0\n", None,
+        "loader: alpha: its manifest names version 200, below version 300", "a manifest naming version 2's genuine record (an old version replayed)")
+s, b = req("alpha.example")
+need(s == 200 and b == b"alpha v1\n" and "evil" not in serial(), f"alpha never ran code it did not sign ({s} {b})")
+
+# beta's code: 2 MiB unpacked (a small zip), over the 1.5 MiB the loader
+# may hand over of its 2 MiB of tenant 8's tenant_heap=. The core refuses
+# it; alpha is served.
+big = mkzip({"app.js": 'export default { fetch() { return new Response("big\\n"); } };\n', "blob.bin": b"\0" * (2 << 20)})
+s, b = deploy("deploy", "alpha.key", big, "beta", 100)
+need(s == 200, f"beta's 2 MiB of code deployed ({len(big)} bytes zipped; {b})")
+mark = len(serial())
+t0 = time.time()
+while time.time() - t0 < 20 and "loader: beta: the core has no room for it" not in serial()[mark:]:
+    try:
+        req("beta.example", timeout=5)
+    except (OSError, http.client.HTTPException):
+        pass
+    time.sleep(0.5)
+need("loader: beta: the core has no room for it" in serial()[mark:], "the core refused beta's code: over the loader's half of tenant 8's tenant_heap=", serial()[mark:][-3000:])
+s, b = req("beta.example")
+need(s == 503 and b"big" not in b, f"beta is not served ({s})")
+s, b = req("alpha.example")
+need(s == 200 and b == b"alpha v1\n", f"alpha is served meanwhile ({s} {b})")
 
 out = serial()
 need("panic" not in out, "nothing panicked")

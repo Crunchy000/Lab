@@ -621,18 +621,8 @@ pub struct NetStack {
     tenants: Tenants,
     /// Where the next search for an ephemeral port starts.
     next_eph: u16,
-    /// Per-tenant caps on UDP sockets, summed over all of a tenant's
-    /// processes (`tenant_udp=`). A tenant with no entry has only its
-    /// processes' own caps.
-    tenant_caps: Vec<(u8, TenantCaps)>,
     /// A `poll` moved something since the scheduler last asked (`take_moved`).
     moved: bool,
-}
-
-/// A tenant's caps on what its processes hold together.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct TenantCaps {
-    pub udp: Option<u64>,
 }
 
 impl NetStack {
@@ -646,7 +636,6 @@ impl NetStack {
             last_icmp_us: 0,
             tenants: Tenants::new(Vec::new()),
             next_eph: crate::policy::EPHEMERAL,
-            tenant_caps: Vec::new(),
             moved: false,
         }
     }
@@ -861,36 +850,6 @@ impl NetStack {
         self.tenants = Tenants::new(of);
     }
 
-    /// Set the per-tenant caps once, at boot.
-    pub fn set_tenant_caps(&mut self, caps: Vec<(u8, TenantCaps)>) {
-        self.tenant_caps = caps;
-    }
-
-    fn caps_of(&self, owner: u8) -> Option<(u8, TenantCaps)> {
-        let t = self.tenants.tenant_of(owner)?;
-        self.tenant_caps.iter().find(|(u, _)| *u == t).copied()
-    }
-
-    /// UDP sockets held by processes of tenant `t`.
-    fn tenant_udp(&self, t: u8) -> u64 {
-        let mut n = 0u64;
-        for h in 0..self.udp.len() {
-            if self.udp.tag(h).is_some_and(|tag| self.tenants.tenant_of(tag.owner) == Some(t)) {
-                n = n.saturating_add(1);
-            }
-        }
-        n
-    }
-
-    /// May process `owner` open one more UDP socket without taking its tenant
-    /// over `tenant_udp=`?
-    fn tenant_udp_room(&self, owner: u8) -> bool {
-        match self.caps_of(owner) {
-            Some((t, TenantCaps { udp: Some(cap), .. })) => crate::policy::Budget { cap, used: self.tenant_udp(t) }.take(1),
-            _ => true,
-        }
-    }
-
     // ------------------------------------------------------------- UDP ----
 
     /// UDP port `port`'s entry in the copy other cores read (`UDP_OWNER`),
@@ -927,14 +886,11 @@ impl NetStack {
     /// own: the port, or why not. A slot of the verified `UdpTable` stands
     /// for the port, so the same rules hold as for the core's sockets: a
     /// port by number only if its `net=` list (`allowed`) names it, one
-    /// holder per port, at most `MAX_UDP_PER_PROC` a process and its
-    /// tenant's `tenant_udp=`.
+    /// holder per port, at most `MAX_UDP_PER_PROC` a process. (No task
+    /// claims one since the Linux layer went: the boot self-test does.)
     pub fn claim_udp(&mut self, owner: u8, port: u16, allowed: Option<&[u16]>) -> Result<u16, Grant> {
         if !(Budget { cap: MAX_UDP_PER_PROC as u64, used: self.udp_held(owner) }).take(1) {
             return Err(Grant::Full);
-        }
-        if !self.tenant_udp_room(owner) {
-            return Err(Grant::Full); // its tenant's UDP ports are used up (tenant_udp=)
         }
         let Some(h) = self.udp.open(owner, ()) else { return Err(Grant::Full) };
         // An allow-list limits the ports a process may hold by number; an

@@ -361,9 +361,10 @@ fn check_zip(z: &[u8], max: u64, built: Option<&[File]>) {
 
 // ------------------------------------------------------------- messages --
 
-/// The deploy message's layout (`msg.rs`), read here.
+/// The deploy message's layout (`msg.rs`), read here: the head, the
+/// signature (at least a byte), the zip (the length the head names, last).
 fn ref_parse(b: &[u8], max_zip: u64) -> Option<(u64, [u8; 32], String, usize)> {
-    if b.len() <= 120 || &b[..8] != b"LABDEP01" {
+    if b.len() <= 120 || &b[..8] != b"LABDEP02" {
         return None;
     }
     let version = u64::from_le_bytes(b[8..16].try_into().unwrap());
@@ -429,8 +430,8 @@ fn messages(i: &mut Input) {
             let zip_bytes = i.some(64).to_vec();
             let sig = i.some(32).to_vec();
             let mut b = msg::head(version, &sha, zip_bytes.len() as u64, &nm);
-            b.extend_from_slice(&zip_bytes);
             b.extend_from_slice(&sig);
+            b.extend_from_slice(&zip_bytes);
             if i.bool() && !b.is_empty() {
                 let at = i.below(b.len());
                 if i.bool() {
@@ -445,8 +446,16 @@ fn messages(i: &mut Input) {
             assert_eq!(got.as_ref().ok().map(|d| (d.version, d.sha256, d.name.to_string(), d.zip.len())), want, "msg::parse of a built message");
             if let Ok(d) = got {
                 assert_eq!(d.signed, &b[..msg::HDR]);
-                assert_eq!(d.zip, &b[msg::HDR..msg::HDR + d.zip.len()]);
-                assert_eq!(d.sig, &b[msg::HDR + d.zip.len()..]);
+                assert_eq!(d.sig, &b[msg::HDR..b.len() - d.zip.len()]);
+                assert_eq!(d.zip, &b[b.len() - d.zip.len()..]);
+                // The head alone, with the whole length, says where the
+                // signature ends (what the deploy service reads before the
+                // zip); the signed record is the head and the signature.
+                let h = msg::parse_head(&b[..msg::HDR], max).unwrap();
+                assert_eq!(msg::sig_len(&h, b.len() as u64), Ok(d.sig.len() as u64));
+                let rec = [d.signed, d.sig].concat();
+                let (rh, rs, rg) = msg::parse_signed(&rec, max).unwrap();
+                assert_eq!((rh.version, rh.sha256, rh.name, rs, rg), (d.version, d.sha256, d.name, d.signed, d.sig));
             }
         }
         2 => {

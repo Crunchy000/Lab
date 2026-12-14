@@ -12,6 +12,19 @@
 //! that call's process had written are checked; every `SWEEP_US` everything
 //! is. A violation stops the machine with the last call that ran, so it can
 //! be replayed.
+//!
+//! **Layers.** A registry layer's page map (ids `MAX_PROCS..MAX_IDS`) is
+//! never installed: it is what its runners' maps are made from
+//! (`clones::spawn_layer`), so it is checked on its own, as the trusted glue
+//! that moves a builder's map to the layer's id (`Core::built`, `pm_take`,
+//! the builder's frames owned under the layer's id by `owner_id`) and drops
+//! it (`Core::layer_drop`) leaves it: `clones::holds` (each frame of its own
+//! is one its base's pool says the layer owns, no two pages share one, and
+//! the layer owns no other), every descriptor it gives a page as for a
+//! process's, and nothing of it changed while it is frozen (its runners
+//! read its frames as they were when it froze). No frame of any pool is
+//! owned by a layer id that has no map, unless a builder is building it
+//! (a frame a drop left behind, out of every pool for good).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -122,7 +135,11 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: Option<u64>) ->
     if d != want {
         return Err(alloc::format!("process {k}: installed descriptor for page {i} is {d:#x}, page map says {want:#x}"));
     }
-    let p = pm.perm[i];
+    check_desc(k, i, d, pm.perm[i], pb)
+}
+
+/// Descriptor `d` of page `i` of `k`'s map, whose permission is `p`.
+fn check_desc(k: usize, i: usize, d: u64, p: u8, pb: Option<u64>) -> Result<(), String> {
     if d & 1 == 0 {
         if p != mmu::P_NONE {
             return Err(alloc::format!("process {k}: page {i} unmapped but its permission is {p}"));
@@ -159,6 +176,114 @@ fn check_page(k: usize, i: usize, d: u64, pm: &mmu::PageMap, pb: Option<u64>) ->
         return Ok(());
     };
     Err(alloc::format!("process {k}: page {va:#x} (descriptor {d:#x}, permission {p}) {why}"))
+}
+
+/// What each layer's map was when it was first seen frozen: the
+/// generation the layer id had (`registry::gen`: bumped each time the id
+/// is given to a tenant) and a sum of the map.
+static mut LAYER_SEEN: [Option<(u64, u64)>; crate::MAX_IDS] = [const { None }; crate::MAX_IDS];
+/// The next layer id whose map a sweep decodes.
+static NEXT_LAYER: AtomicU64 = AtomicU64::new(crate::MAX_PROCS as u64);
+/// Pages of layers' maps a sweep decodes, at most (it goes on from where
+/// the last stopped): under QEMU a registry has dozens of layers.
+const LAYER_PAGES_PER_SWEEP: u64 = 1 << 18;
+
+/// A sum of what a layer's map gives its runners: per page, its
+/// permission and its own frame.
+fn layer_sum(pm: &mmu::PageMap) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, &p) in pm.perm.iter().enumerate() {
+        let o = pm.own.get(i).copied().unwrap_or(mmu::NO_FRAME);
+        h = (h ^ (u64::from(p) | u64::from(o) << 8)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The layers' maps against their pools (see the module's comment).
+fn check_layers() -> Result<(), String> {
+    use crate::{MAX_IDS, MAX_PROCS};
+    // Each pool, once: how many frames each owner holds, and no frame held
+    // by a layer id with no map that no builder is building.
+    let mut held = alloc::vec![0u64; MAX_IDS];
+    for b in 0..MAX_PROCS {
+        let Some(pool) = crate::POOLS.get(b).and_then(|p| p.lock()) else { continue };
+        for f in 0..pool.frames() {
+            let o = pool.owner_of(f as u32);
+            if o == crate::frames::FREE {
+                continue;
+            }
+            let o = o as usize;
+            if o >= MAX_IDS {
+                return Err(alloc::format!("frame {f} of process {b}'s pool is owned by {o}, no process or layer id"));
+            }
+            held[o] += 1;
+            if o >= MAX_PROCS && crate::pm_of(o).is_none() && !(0..MAX_PROCS).any(|k| crate::building(k) == Some(o)) {
+                return Err(alloc::format!("frame {f} of process {b}'s pool is owned by layer {o}, which has no page map and is not being built (left by its drop)"));
+            }
+        }
+    }
+    // The layers' maps, from where the last sweep stopped.
+    let n = (MAX_IDS - MAX_PROCS) as u64;
+    let start = NEXT_LAYER.load(Ordering::Relaxed).saturating_sub(MAX_PROCS as u64) % n.max(1);
+    let mut pages = 0u64;
+    for j in 0..n {
+        let s = MAX_PROCS + ((start + j) % n) as usize;
+        if pages >= LAYER_PAGES_PER_SWEEP {
+            NEXT_LAYER.store(s as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+        let seen = unsafe { &mut (*core::ptr::addr_of_mut!(LAYER_SEEN))[s] };
+        let Some(pm) = crate::pm_of(s) else {
+            *seen = None;
+            continue;
+        };
+        pages = pages.saturating_add(pm.n_pages());
+        check_layer(s, pm, held[s], seen)?;
+    }
+    Ok(())
+}
+
+fn check_layer(s: usize, pm: &mmu::PageMap, held: u64, seen: &mut Option<(u64, u64)>) -> Result<(), String> {
+    if !pm.is_clone_map() {
+        return Err(alloc::format!("layer {s}: its page map is not a clone's"));
+    }
+    let base = crate::base_of(s);
+    let Some(pool) = crate::POOLS.get(base).and_then(|p| p.lock()) else {
+        return Err(alloc::format!("layer {s}: its base, process {base}, has no pool"));
+    };
+    let first = pool.first_unit().saturating_mul(mmu::UNIT_PAGES);
+    let mut frames: Vec<u32> = Vec::new();
+    for i in 0..pm.n_pages() {
+        let g = pm.own_at(i);
+        if g == mmu::NO_FRAME {
+            continue;
+        }
+        let f = u64::from(g).wrapping_sub(first);
+        if f >= pool.frames() || pool.owner_of(f as u32) != s as u16 {
+            let o = if f < pool.frames() { pool.owner_of(f as u32) } else { crate::frames::FREE };
+            return Err(alloc::format!("layer {s}: page {i} is frame {g:#x}, which its base's pool says is owned by {o:#x}, not the layer"));
+        }
+        frames.push(g);
+        check_desc(s, i as usize, pm.pte_at(i), pm.perm[i as usize], None)?;
+    }
+    let mine = frames.len() as u64;
+    frames.sort_unstable();
+    if frames.windows(2).any(|w| w[0] == w[1]) {
+        return Err(alloc::format!("layer {s}: two of its pages are one frame"));
+    }
+    if held != mine {
+        return Err(alloc::format!("layer {s}: its base's pool says it owns {held} frames, its page map uses {mine}"));
+    }
+    drop(pool);
+    let gen = crate::registry::gen(s);
+    let sum = layer_sum(pm);
+    match *seen {
+        Some((g, x)) if g == gen && x != sum => Err(alloc::format!("layer {s}: its page map changed while it was frozen (generation {gen})")),
+        _ => {
+            *seen = Some((gen, sum));
+            Ok(())
+        }
+    }
 }
 
 /// Process `k`'s level-1 and level-2 tables are still what the verified
@@ -287,6 +412,7 @@ pub fn after_trap(core: &crate::Core, sched: &crate::Sched, k: usize, i: usize, 
                 check_upper(j)?;
             }
             check_ownership(core, sched)?;
+            check_layers()?;
         }
         Ok(())
     })();

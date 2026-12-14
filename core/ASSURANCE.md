@@ -569,10 +569,23 @@ call's process wrote) and, for every process, at most every 0.5 s:
   and the saved SPSR holds only NZCV (EL0t);
 * every running process owns its memory chunks and nobody else may map them;
   every owned core belongs to a running process that may run on it; every
-  TCP and UDP port in use belongs to a running process whose allow-list has it.
+  TCP and UDP port in use belongs to a running process whose allow-list has it;
+* every registry layer's page map (never installed: its runners' maps are
+  made from it) against its base's page pool, as `clones::holds` states it:
+  each frame of its own is one the pool says the layer owns, no two pages
+  share one, the layer owns no other; each descriptor it gives a page passes
+  the decode above; and nothing of it changes while it is frozen. No frame
+  of any pool is owned by a layer id with no map that no builder is
+  building (a frame a drop left behind). This checks the trusted glue that
+  moves a builder's map to its layer (`Core::built`, `pm_take`, `owner_id`)
+  and drops it (`Core::layer_drop`), which no check reached before
+  December 2026. A sweep decodes up to 2^18 layer pages, from where the last
+  stopped.
 
 Planting a bug in `install` (one descriptor written without UXN) is caught
-within a second of fuzzing.
+within a second of fuzzing. Planting one in `owner_id` (a builder's frames
+owned under its own slot, not its layer's id) is caught by the layer check
+seconds into `FUZZ_ROLE=loader capfuzz.sh`, at the first layer built.
 
 **Cost.** Coverage and the checks cost nothing measurable when no process is
 fuzzing (a bench script since dropped, the tokio app with the TCP server of the time, `netd`, keep-alive GETs from the
@@ -585,6 +598,7 @@ checks (decoding only the descriptors written since the last check) and 1,700
 without.
 | **Only signed bundles run.** A fresh HSS/LMS release key is built into the core. A std program in a bundle signed with it boots and runs under its signed manifest (the heap cap comes from the manifest, the command line's `net=` and `heap=` are ignored for it). The same bundle with one bit of the program changed, with one bit of the manifest changed, signed by another key, or correctly signed but asking for 1 GiB of heap is each refused at boot and nothing runs. So is the program itself with no bundle around it, alone or as a second process beside a good bundle: a core with a release key starts nothing unsigned (before this check it started a plain program without looking for a signature). Signing advances the stateful key file | `guest/bundle.sh` |
 | **A tenant's control task updates only its own tenant.** A control task holding tenant 1's HSS/LMS key (checking signatures at EL0 with the same verified `lms.rs`, not in the core) loads `job v2` into tenant 1's workload, which restarts with it while tenant 2's workload keeps running `job v1`. An update signed by another key is refused by the control task. Correctly signed updates for tenant 2's workload and for the control task itself are passed to the core and refused by it (EPERM); a correctly signed image with a segment outside the window is refused by the core (ENOEXEC); an older version is refused by the control task. Both workloads run throughout and the core reports no failure | `guest/control.sh` |
+| **Deploys are checked before the client holds anything, and nodes run only code its tenant signed.** The deploy service reads a message's signed head and signature (they come before the zip) and checks them against the tenant's key, and the version against the manifest's, before it takes its one-deploy-at-a-time lock or reads the zip: a bad signature and a replayed version are answered before the zip is sent; an unsigned client that sends its head and then nothing holds no lock (a signed deploy meanwhile is served) and is closed after 10 s; 24 idle connections, more than its 16 slots, do not keep a signed deploy out (the oldest not holding the lock gives up its slot). Each version's head and signature are stored beside the zip. A node's code loader checks them against the tenant's key in the registry file before it runs a zip: a manifest put in the store naming code with no signed record, one whose record another tenant's key signed, and one naming an older version's genuine record (a rollback) are each refused, and the tenant keeps answering with the version it runs | `guest/deploy.sh`, `guest/codeload.sh` |
 | The signature check computes RFC 8554: both of the RFC's HSS test vectors (Appendix F) verify, and each is refused with any bit of its key or message flipped, a bit of any signature byte flipped, or the signature cut or extended. Against an independent implementation (Fraunhofer AISEC's `hbs-lms`, which signs): every LM-OTS type at heights 5 and 10, one and two levels, its signatures verify here and both refuse the same corrupted ones. SHA-256 matches FIPS 180-4's examples and the `sha2` crate for every length to 1000 bytes, whole and in pieces | `tools/bundle` (`cargo test`) |
 | `admit` with the real check on the host: a signed bundle is admitted with its manifest; every single flipped bit (header, ports, payload, signature) is refused, as is every truncation, another key, another bundle's signature, lying length fields (payload, ports, signature), signed-but-over-limit manifests and random bytes | `tools/bundle` (`cargo test`) |
 
@@ -1051,11 +1065,13 @@ which modules have tests so far and the rules the tests are written by.
   disk finishing requests in any order, read back against a model,
   requests never outside the region), not proven. (The per-process `/data`
   volumes, their save order and SHA-256 check, went with the Linux layer.)
-* **Per-tenant caps** (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`): the
-  comparison is the verified `policy::Budget`, the counts come from the
-  verified socket tables; that the glue checks before every `tcp_new` and
-  each UDP port claim, and splits the heap evenly, is tested
-  (`guest/tenants.sh`), not proven.
+* **Per-tenant caps** (`tenant_heap=`): that the glue splits it evenly
+  among the tenant's processes and holds each to its part is tested
+  (`guest/codeload.sh`: the code loader's tenant, whose loader is refused
+  code over its half), not proven. `tenant_tcp=` and `tenant_udp=` are
+  refused at boot: capability tasks keep their TCP in their own memory and
+  hold no UDP, so there was nothing left for them to cap (their test,
+  `tenants.sh`, ran Linux programs and went with that layer in #349).
 * The glue that calls the verified policy: that every file change and every
   port goes through `policy.rs`, and that the per-process stream and UDP
   port counts are checked, is checked by tests and planted bugs, not proven. (The

@@ -8,8 +8,8 @@
 //! core drops the layer built from the old once no run uses it.
 //!
 //! ```text
-//! loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64]
-//!        abi=cap role=loader tcp=own out=A.B.C.D:PORT env=/secrets/T/loader.env heap=KiB
+//! loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64] [keys=tenants]
+//!        abi=cap role=loader tcp=own out=A.B.C.D:PORT dir=/etc::/etc:ro env=/secrets/T/loader.env heap=KiB
 //! ```
 //!
 //! A capability task (`abi=cap`, `../caprt`): every system call it makes
@@ -22,7 +22,19 @@
 //! holds is kept in this task's share of the core's heap (`heap=`): that
 //! is the budget for every tenant's code together.
 //!
-//! **Checks.** The zip must be what the manifest names (its SHA-256, the
+//! **Checks.** The store is not trusted: whoever can write it (the deploy
+//! service's keys are enough) could otherwise make every node run any code
+//! as any tenant, with its secrets. So the version the manifest names must
+//! have its signed record (`tenant/NAME/V.sig`, `codezip::msg`): the head
+//! of the message the tenant sent, and its signature, which must verify
+//! against the tenant's own key (the `key=` on its line of the registry
+//! file, read beneath the first directory granted, `dir=`, for each check,
+//! as the deploy service reads it) with the same verified HSS/LMS
+//! (`src/lms.rs`), and name this tenant, this version and the manifest's
+//! SHA-256. A manifest naming a version below the one the core holds for
+//! the tenant (an old signed record replayed, to roll it back) is refused.
+//! A tenant with no `key=` gets no code from the store. Then the zip must
+//! be what the manifest names (its SHA-256, the
 //! verified one, against the hash in its name and the manifest), pass the
 //! deploy service's own check again (`codezip::zip::check`: names,
 //! methods, sizes), and unpack to exactly its headers' sizes and CRC-32s
@@ -43,6 +55,13 @@ extern crate caprt;
 
 caprt::entry!("loader", main);
 
+#[path = "../../../../src/sha256.rs"]
+#[allow(dead_code, unused_imports, unused_variables)]
+mod sha256;
+#[path = "../../../../src/lms.rs"]
+#[allow(dead_code, unused_imports)]
+mod lms;
+
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -56,6 +75,12 @@ use codezip::msg::{self, Manifest};
 use s3cap::s3;
 
 const MAX_MANIFEST: usize = 4 << 10;
+/// The largest signed record read: the head and a signature (the deploy
+/// service takes none longer).
+const MAX_SIGNED: usize = msg::HDR + (64 << 10);
+/// The first directory granted (`dir=`): after stdio, as the task has no
+/// listener.
+const KEYS_DIR: u32 = 3;
 /// After a fetch that failed, or a tenant with nothing deployed: how long
 /// before it is tried again.
 const RETRY_US: u64 = 2_000_000;
@@ -68,6 +93,55 @@ struct Config {
     cache_bytes: usize,
     max_zip: usize,
     max_unpacked: u64,
+    /// The registry file, beneath descriptor `KEYS_DIR`.
+    keys: String,
+}
+
+/// The whole of the registry file (at most 1 MiB, as the core reads it).
+fn read_keys_file(path: &str) -> Result<Vec<u8>, String> {
+    let fd = capabi::path_open_ro(KEYS_DIR, path.as_bytes()).map_err(|e| format!("{path}: {}", errno_name(e)))?;
+    let mut out = Vec::new();
+    let mut b = alloc::vec![0u8; 64 << 10];
+    loop {
+        match capabi::fd_read(fd, &mut b) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&b[..n]),
+            Err(e) => {
+                let _ = capabi::fd_close(fd);
+                return Err(format!("{path}: {}", errno_name(e)));
+            }
+        }
+        if out.len() > 1 << 20 {
+            let _ = capabi::fd_close(fd);
+            return Err(format!("{path}: over 1 MiB"));
+        }
+    }
+    let _ = capabi::fd_close(fd);
+    Ok(out)
+}
+
+/// Did tenant `name` sign manifest `m`? Its signed record for `m`'s version
+/// must name it, that version and that SHA-256, and verify against its
+/// key in the registry file. The reason, if not.
+async fn signed_by_tenant(cfg: &Config, name: &str, m: &Manifest) -> Result<(), String> {
+    let keys = read_keys_file(&cfg.keys).map_err(|e| format!("cannot read the tenants' keys: {e}"))?;
+    let Some(key) = msg::registry_key::<{ lms::HSS_PK }>(&keys, name) else {
+        return Err(String::from("no key= on its line of the registry file: no code from the store runs without its signature"));
+    };
+    let skey = msg::sig_key(name, m.version);
+    let rec = match cfg.store.get(&skey, MAX_SIGNED).await {
+        Ok(Some((b, _))) => b,
+        Ok(None) => return Err(format!("version {} has no signed record ({skey}): not deployed through the deploy service", m.version)),
+        Err(e) => return Err(format!("its signed record: {e}")),
+    };
+    let (h, signed, sig) = msg::parse_signed(&rec, cfg.max_zip as u64).map_err(|why| format!("its signed record for version {}: {why}", m.version))?;
+    if h.name != name || h.version != m.version || h.sha256 != m.sha256 {
+        return Err(format!("its signed record for version {} names {} version {}, not what the manifest names", m.version, h.name, h.version));
+    }
+    if !lms::hss_verify(&key, sig, 0, sig.len(), signed, 0, signed.len()) {
+        return Err(format!("version {} is not signed by its key", m.version));
+    }
+    Ok(())
 }
 
 /// What this task knows of one tenant (by its line in the registry file).
@@ -171,12 +245,21 @@ async fn fetch(cfg: &Config, st: &RefCell<State>, line: u32, name: &str, held: O
         Err(e) => return Outcome::Failed(format!("its manifest: {e}")),
     };
     let now = (m.version, m.sha256);
+    // Never back: the deploy service only ever moves a manifest to a higher
+    // version (a rollback too), so a lower one is an old record replayed.
+    let floor = held.map_or(0, |(v, _)| v).max(seen.map_or(0, |(v, _)| v));
+    if m.version < floor {
+        return Outcome::Failed(format!("its manifest names version {}, below version {floor}, which this node has run: refused", m.version));
+    }
     // The core holds this code already (or the same bytes under another
     // version: a layer from them is as good).
     if held.is_some_and(|(_, h)| h == m.sha256) || seen == Some(now) && held.is_some() {
         return Outcome::Done(m.version, m.sha256);
     }
     let hx = msg::hex(&m.sha256);
+    if let Err(why) = signed_by_tenant(cfg, name, &m).await {
+        return Outcome::Failed(why);
+    }
     let cached = st.borrow_mut().cached(&m.sha256);
     let (zip, from) = match cached {
         Some(z) => (z, "the cache"),
@@ -214,15 +297,16 @@ async fn fetch(cfg: &Config, st: &RefCell<State>, line: u32, name: &str, held: O
             );
             Outcome::Done(m.version, m.sha256)
         }
-        Err(nr::ENOMEM) => Outcome::Failed(String::from("the core has no room for it now (every tenant's code together is over this task's heap= share)")),
+        Err(nr::ENOMEM) => Outcome::Failed(String::from("the core has no room for it now (every tenant's code together is over this task's heap= or tenant_heap= share)")),
         Err(e) => Outcome::Failed(format!("the core refused it ({})", errno_name(e))),
     }
 }
 
 fn main() {
     let args = rt::args();
-    let usage = "loader: usage: loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64]";
+    let usage = "loader: usage: loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64] [keys=tenants]";
     let (mut store, mut check_s, mut poll_ms, mut cache_mib, mut max_mib, mut unpacked_mib) = (None, 5u64, 20u64, 32usize, 16usize, 64u64);
+    let mut keys = String::from("tenants");
     for a in args.iter().skip(1) {
         let num = |v: &str| v.parse::<u64>().ok().filter(|&n| n > 0 && n <= 1 << 20);
         if let Some(v) = a.strip_prefix("check_s=") {
@@ -235,6 +319,8 @@ fn main() {
             max_mib = num(v).map_or(max_mib, |n| n.min(1024) as usize);
         } else if let Some(v) = a.strip_prefix("unpacked_mib=") {
             unpacked_mib = num(v).map_or(unpacked_mib, |n| n.min(1024));
+        } else if let Some(v) = a.strip_prefix("keys=") {
+            keys = String::from(v.trim_start_matches('/'));
         } else if a.starts_with("s3://") {
             store = Some(a.clone());
         }
@@ -243,6 +329,10 @@ fn main() {
         say!("{usage}");
         capabi::proc_exit(2);
     };
+    if let Err(e) = read_keys_file(&keys) {
+        say!("loader: the tenants' keys: {e} (give dir=HOST::GUEST:ro and keys=PATH beneath it: no code runs without its tenant's signature)");
+        capabi::proc_exit(2);
+    }
     let store = match s3::S3::parse(&store, rt::env) {
         Ok(s) => s,
         Err(e) => {
@@ -257,8 +347,8 @@ fn main() {
             capabi::proc_exit(1);
         }
     };
-    say!("loader: tenants' code from {} on their first request, their manifests read again every {check_s} s; zips cached up to {cache_mib} MiB", store.host());
-    let cfg = Rc::new(Config { store, check_us: check_s * 1_000_000, cache_bytes: cache_mib << 20, max_zip: max_mib << 20, max_unpacked: unpacked_mib << 20 });
+    say!("loader: tenants' code from {} on their first request, each version's signature checked against its tenant's key, their manifests read again every {check_s} s; zips cached up to {cache_mib} MiB", store.host());
+    let cfg = Rc::new(Config { store, check_us: check_s * 1_000_000, cache_bytes: cache_mib << 20, max_zip: max_mib << 20, max_unpacked: unpacked_mib << 20, keys });
     let st = Rc::new(RefCell::new(State { tenants: Vec::new(), cache: Vec::new(), fetches: 0 }));
     let mut ex = exec::Exec::new();
     let spawner = Rc::new(RefCell::new(Vec::<(u32, String, Option<(u64, [u8; 32])>, Option<(u64, [u8; 32])>)>::new()));

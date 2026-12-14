@@ -1078,8 +1078,8 @@ container demos; it goes with the Linux layer.)
 What the core keeps is small and verified. Each UDP port an app binds is
 claimed through the verified `UdpTable` (`src/netown.rs`, own-call `0x1002`
 with protocol 17; its `net=` allow-list applies, an ephemeral port from
-49152 up is always granted, at most 4 ports a process and `tenant_udp=` a
-tenant). `udp::parse` takes a frame straight off the device and either
+49152 up is always granted, at most 4 ports a process; no capability task
+claims one, so `tenant_udp=`, the tenant-wide cap, is refused at boot). `udp::parse` takes a frame straight off the device and either
 refuses it or returns a datagram whose payload is provably inside the frame
 (and inside the packet's own claimed length), with a valid IPv4 header
 checksum, addressed to us; the datagram goes, whole, into the inbox of the
@@ -1149,7 +1149,7 @@ are TCP only.
 * **Not done.** Secrets are fixed when the base image is staged at boot
   (no rotation while running), and are not encrypted at rest in the image.
 
-## Per-tenant caps (`guest/tenants.sh`)
+## Per-tenant caps (`guest/codeload.sh`)
 
 Every per-process limit above also has a tenant-wide form, so a tenant
 cannot multiply its share by running more processes (a lambda pool of 8
@@ -1157,22 +1157,23 @@ copies gets 8 of everything per process). The operator sets them on the
 command lines of the tenant's processes; where several state one, the
 smallest wins, so no process can raise its tenant's cap.
 
-* `tenant_tcp=N`: TCP socket records in the core across the tenant
-  (listeners' ready sockets, connections, and ones opening or closing; each
-  takes one of the machine's 1024 slots). Past it, `accept`, `connect` and
-  `listen` fail with `EMFILE`/`ENOMEM`.
-* `tenant_udp=N`: UDP sockets across the tenant; past it, `EMFILE`.
+* `tenant_tcp=` and `tenant_udp=` are gone, and the boot stops if a command
+  line has one: a capability task's TCP sockets are in its own memory
+  (under `tenant_heap=` and `mem=`), and no capability task holds a UDP
+  socket, so neither would hold anything back.
 * `tenant_cores=own`: none of the tenant's processes is at home on a core
   with another tenant's, or the boot stops (place them with `core=`). A
   core runs its processes one after another, and its caches keep what one
   tenant touched for the next to time. Without it the boot log says which
   cores are shared (`note  core N runs processes of tenants ...`).
 * `tenant_heap=<KiB>`: split evenly among the tenant's processes, each
-  getting the smaller of that part and its own share.
+  getting the smaller of that part and its own share. `guest/codeload.sh`
+  gives it to the code loader's tenant (the deploy service and the loader):
+  each is limited to half, and code for a tenant that is over the loader's
+  half is refused (`ENOMEM` to `core_code`) while the other tenants are
+  served.
 
-Socket caps are counted from the core's verified socket tables each time
-(nothing to drift), and the comparison is the verified `policy::Budget`. The
-heap and disk parts are fixed at boot, like tenants themselves. Memory is
+The heap parts are fixed at boot, like tenants themselves. Memory is
 capped per tenant with `tenant_mem=` (below).
 
 ## Memory sizes (`guest/memory.sh`)

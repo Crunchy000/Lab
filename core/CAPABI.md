@@ -317,16 +317,25 @@ A tenant signs a deploy with its own HSS/LMS key, the `key=` on its line
 of the registry file, which the service reads beneath its `dir=` for each
 deploy (`bundle deploy KEY ZIP NAME OUT`, then `POST /deploy` with that
 body). The message (`guest/linux/codezip/src/msg.rs`) is a 120-byte head
-(magic `LABDEP01`, a version, the zip's SHA-256, its length, the tenant's
-name), the zip, and the signature over the head. The service checks the
-signature, hashes the zip with the verified SHA-256 and compares, and
+(magic `LABDEP02`, a version, the zip's SHA-256, its length, the tenant's
+name), the signature over the head, and the zip. The signature comes
+before the zip so that the service knows who sent a message, and that its
+version is above the manifest's, before the client holds anything: until
+then a connection has 10 s and only a slot, which the oldest such client
+gives up when all 16 are in use, and only then is the one-deploy-at-a-time
+lock taken and the zip read. (With the zip first, a slow unsigned upload
+held that lock for up to 120 s, and 16 idle connections took every slot.)
+The service then checks the signature again, hashes the zip with the
+verified SHA-256 and compares, and
 checks the zip (`codezip/src/zip.rs`: one zip with nothing after it, at most
 4096 entries, stored or deflated and none encrypted, relative names of
 `a-z A-Z 0-9 . _ - /` with no `.` or `..` part and none twice, its local
 headers where its directory says, at most `unpacked_mib` unpacked, and
 `app.py` or `app.js` at its top). It then stores the zip as
-`tenant/NAME/HASH.zip`, which is never written again once there, and
-writes `tenant/NAME/manifest` (the version, the hash, the size) only if
+`tenant/NAME/HASH.zip`, which is never written again once there, then the
+message's head and signature as `tenant/NAME/V.sig` (the tenant's own word
+for version V, for the loaders), and writes `tenant/NAME/manifest` (the
+version, the hash, the size) only if
 the manifest is still the one it read (`If-Match`), so two deploys at once
 cannot both win. A version not above the manifest's is refused, so a
 signed message is taken once. A message with no zip (`bundle rollback KEY
@@ -342,7 +351,8 @@ On the tenant's first request the core has no code for it: the
 connection is asked to come back (the gateway retries for 2 s), and
 `core_codewant` tells the loader it is wanted. The loader (polling every
 20 ms) reads the tenant's manifest, fetches the zip it names (or takes it
-from its own cache of recent zips), checks the SHA-256 against the
+from its own cache of recent zips), checks that the tenant signed that
+version (below), checks the SHA-256 against the
 manifest and the zip's name, runs the same zip check again, unpacks it
 (each file exactly its header's size and CRC-32), and hands the files to
 the core (`core_code`). The core parses them once more (`vfs::Tree`:
@@ -353,9 +363,25 @@ them. On QEMU a small JS tenant's first request is answered about a second
 after its deploy.
 
 ```text
-abi=cap loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64]
-    role=loader tcp=own out=A.B.C.D:PORT env=/secrets/T/loader.env heap=KiB
+abi=cap loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64] [keys=tenants]
+    role=loader tcp=own out=A.B.C.D:PORT dir=/etc::/etc:ro env=/secrets/T/loader.env heap=KiB
 ```
+
+**The store is not trusted.** Whoever can write the bucket (the deploy
+service's keys are enough) could otherwise make every node run any code
+as any tenant that takes its code from the store, with that tenant's
+secrets, or roll it back. So the loader checks the tenant's signature
+again: the manifest's version must have its signed record
+(`tenant/NAME/V.sig`), which must name this tenant, this version and the
+manifest's SHA-256 and verify against the `key=` on the tenant's line of
+the registry file (read beneath the loader's `dir=` for each check, as the
+deploy service reads it) with the same verified HSS/LMS. A tenant with no
+`key=` gets no code from the store. A manifest naming a version below the
+one the core holds for the tenant is refused, so a genuine old record
+cannot be replayed to roll a node back. What remains: a node that holds
+nothing for a tenant yet (just booted) takes any version the tenant ever
+signed, so a store writer could start it on an old one until the next
+deploy.
 
 **New versions.** The loader reads each held tenant's manifest again
 every `check_s` and hands over a new version when there is one. The core
@@ -368,7 +394,10 @@ records the hash of its code and is not loaded back for other code.
 first request, a second version deployed under steady requests (every one
 answered, by the old version and then only by the new), a rollback from
 the loader's cache, a tenant with nothing deployed, and a zip tampered
-with in the store, which the loader refuses.
+with in the store, which the loader refuses; so are a manifest naming
+code with no signed record, one whose record another key signed, and one
+naming an older version's genuine record, while the tenant keeps
+answering with the version it runs.
 
 What is still to come: a push from the deploy service instead of polling
 the manifest, soft routing of a tenant to two or three preferred nodes

@@ -13,6 +13,9 @@
 # nobody wrote on its command line (and would read that tenant's secrets): a
 # process with no tenant=, whose tenant is its own number, beside a process
 # that names that number; and a tenant= that is not a number from 0 to 255.
+# Then two that must not start because a tenant cap would cap nothing:
+# tenant_udp= (no capability task holds a UDP socket) and tenant_tcp= (a
+# task's TCP sockets are in its own memory).
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -110,3 +113,13 @@ unstarted "a tenant= that is not a number from 0 to 255" \
   "process 1: tenant=256 is not a number from 0 to 255" \
   "abi=cap probe secrets A 1 2 tenant=1 env=/secrets/1/env" "abi=cap image=0 probe secrets B 1 2 tenant=256 env=/secrets/1/env"
 echo "ok    no process is in a tenant its command line does not name"
+# Caps that would hold nothing back stop the boot rather than be taken in
+# silence: no capability task holds a UDP socket, and its TCP sockets are
+# in its own memory.
+unstarted "a tenant_udp= cap (capability tasks have no UDP)" \
+  "tenant 1: tenant_udp= is gone with the Linux layer" \
+  "abi=cap probe secrets A 1 2 tenant=1 tenant_udp=6 env=/secrets/1/env" "abi=cap image=0 probe secrets B 1 2 tenant=2 env=/secrets/1/env"
+unstarted "a tenant_tcp= cap (a task's TCP is in its own memory)" \
+  "tenant 1: tenant_tcp= is gone with netd" \
+  "abi=cap probe secrets A 1 2 tenant=1 tenant_tcp=6 env=/secrets/1/env" "abi=cap image=0 probe secrets B 1 2 tenant=2 env=/secrets/1/env"
+echo "ok    tenant caps that would cap nothing stop the boot"
