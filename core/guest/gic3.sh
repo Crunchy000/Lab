@@ -31,7 +31,7 @@ grep -aE "woken by (the network card's|its) MSI-X vector \(GIC (8[0-9]{3}|9[0-9]
 echo "ok    web: the network card's MSI-X vector is an LPI, through the ITS"
 
 ./hostile.sh 2>&1 | tee "$out"
-check "one container could not stop the machine" "hostile: crashing containers on four cores, with a GICv3"
+check "one task could not stop the machine" "hostile: crashing tasks on four cores, with a GICv3"
 
 QEMU_SMP=4 ./threads.sh 2>&1 | tee "$out"
 grep -aE "ok    shootdown: unmapping stopped a thread reading on the same pinned core [0-9]+ at once" "$out" >/dev/null \

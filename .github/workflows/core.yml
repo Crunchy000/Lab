@@ -438,10 +438,12 @@ jobs:
     # One container cannot stop the machine. Using up its share of the
     # core's heap is a restart of that container alone (heap.sh), and the
     # calls that once asked for more in one step than a share and its
-    # reserve segment hold end in an error (hostile.sh). The panic audit
-    # cannot see these: it accepts every allocation-failure site. Nor can
-    # it see a fault in the core: hostile.sh's last case restarts crashing
-    # containers on four cores, the one boot here on more than one core.
+    # reserve segment hold end in an error (heap.sh, on the Linux layer
+    # until it goes). The panic audit cannot see these: it accepts every
+    # allocation-failure site. Nor can it see a fault in the core:
+    # hostile.sh restarts crashing tasks on four cores, the one boot here on
+    # more than one core, after one that calls 200,000 numbers the
+    # capability ABI does not have.
     # And a slow entropy device makes its callers wait, not the machine,
     # and never gets them weaker bytes (entropy.sh). Nor can one container
     # take the others' turns: beside one that restarts in a loop, on one
@@ -460,7 +462,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: One container using up its heap share is restarted alone; the others keep serving
         run: guest/heap.sh
-      - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error; containers crashing on four cores are restarted there
+      - name: Unknown calls end in an error; tasks crashing on four cores are restarted there, in wiped memory; a canary keeps serving
         run: guest/hostile.sh
       - name: random_get gives the entropy device's bytes or waits for them
         run: guest/entropy.sh
@@ -468,7 +470,7 @@ jobs:
         run: guest/backoff.sh
       - name: The capability ABI (abi=cap) - every WASI preview 1 call and its errors at EL0; any other system call stops the task unread
         run: guest/cap.sh
-      - name: The capability ABI fuzzed from EL0 (30 s, hostile arguments); nothing outside the task's directory reaches it, the invariants hold, a Linux canary keeps serving
+      - name: The capability ABI fuzzed from EL0 (30 s, hostile arguments); nothing outside the task's directory reaches it, the invariants hold, a canary task keeps serving
         run: FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
       - name: The same as a tenant's control task (30 s); the control calls run past the verified gate with hostile arguments, and a load into the canary never takes
         run: FUZZ_ROLE=control FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh

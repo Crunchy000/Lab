@@ -21,6 +21,11 @@
 //!   a busy second (guest/speculation.sh, `clock_us=`).
 //! - `probe entropy slow|none|many`: what `random_get` gives when the
 //!   device is slow, absent, or as usual (guest/entropy.sh).
+//! - `probe unknown N`: N distinct call numbers the ABI does not have, each
+//!   ENOSYS (guest/hostile.sh).
+//! - `probe wiped SECS`: fault at every start until SECS seconds after boot,
+//!   each run checking that its stack holds nothing of the run before
+//!   (guest/hostile.sh).
 //! - `probe serve PORT`: HTTP on PORT, on its own TCP (`tcp=own
 //!   net=PORT`): a canary beside a test (guest/capfuzz.sh), and the target
 //!   of guest/web.sh and guest/isolation.sh, which attack it (`serve`).
@@ -61,6 +66,8 @@ fn main() {
         "timer" => timer(),
         "entropy" => entropy(&arg(2)),
         "serve" => serve(num(2, 8081) as u16),
+        "unknown" => unknown(num(2, 1000)),
+        "wiped" => wiped(num(2, 12)),
         "" => plain(),
         other => fail("probe", format!("no such mode {other:?}")),
     }
@@ -394,6 +401,43 @@ fn entropy(mode: &str) {
     }
 }
 
+// ----------------------------------------------------------- hostile --
+
+/// `n` distinct call numbers the capability ABI does not have, from 1000
+/// up: each must be ENOSYS (and the core keeps nothing for any of them).
+fn unknown(n: u64) {
+    let mut other = 0u64;
+    for k in 0..n {
+        if unsafe { capabi::call(1000 + k, &[]) } != nr::ENOSYS {
+            other += 1;
+        }
+    }
+    say!("probe unknown: done, {n} distinct numbers tried, {other} not ENOSYS");
+}
+
+/// Fault at every start until `secs` seconds after boot. Every run leaves a
+/// marker at the far bottom of its 1 MiB stack, where nothing else reaches,
+/// and every run looks there first: a restart wipes the task's memory
+/// before the next run gets it, so the last run's marker must be gone.
+fn wiped(secs: u64) {
+    const MARKER: u64 = 0x6d61_726b_6572_2121;
+    let here = 0u64;
+    let spot = (core::hint::black_box(&here) as *const u64 as usize & !0xf_ffff) as *mut u64;
+    let found = unsafe { core::ptr::read_volatile(spot) };
+    if found != 0 {
+        say!("probe wiped: FAILED: this run found {found:#x} at {spot:p}, where the last run left its marker: its memory was not wiped");
+        capabi::proc_exit(1);
+    }
+    unsafe { core::ptr::write_volatile(spot, MARKER) };
+    if mono_ms() < secs * 1000 {
+        unsafe { core::ptr::write_volatile(8 as *mut u64, 1) };
+    }
+    say!("probe wiped: done, it crashed at every start until {secs} s after boot, and no run found the marker of the one before");
+    loop {
+        rt::sleep_ms(60_000);
+    }
+}
+
 // ------------------------------------------------------------- serve --
 
 /// HTTP on `port`, its own TCP (`tcp=own net=PORT`), forever: a canary
@@ -425,6 +469,7 @@ fn serve(port: u16) {
         fail("serve", format!("cannot listen on {port}: {}", rt::errno_name(e)));
     }
     say!("serve: listening on port {port}");
+    PORT.store(port, core::sync::atomic::Ordering::Relaxed);
     let open = alloc::rc::Rc::new(core::cell::Cell::new(0usize));
     let mut ex = exec::Exec::new();
     exec::run_net(&mut ex, fd, |ex, tcp| {
@@ -468,6 +513,8 @@ fn serve(port: u16) {
     })
 }
 
+static PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
 const PLANT_LEN: usize = 64 * 1024;
 const PLANT: &[u8; 16] = b"PROBE-RESIDUE-42";
 
@@ -475,7 +522,7 @@ const PLANT: &[u8; 16] = b"PROBE-RESIDUE-42";
 fn route(path: &str, marker: usize) -> Vec<u8> {
     let text = |s: String| s.into_bytes();
     match path {
-        "/" => text(format!("probe serve: up\n")),
+        "/" => text(format!("probe serve: up, port: {}\n", PORT.load(core::sync::atomic::Ordering::Relaxed))),
         "/big" => (0..256 * 1024).map(|i| (i % 251) as u8).collect(),
         "/attack-syscalls" => {
             let mut out = String::new();
