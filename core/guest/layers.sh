@@ -92,8 +92,8 @@ refuse "a shared template reads no tenant's secrets" "a shared template with a t
 # Listeners (capability tasks; the boot stops before any runs): a shared
 # runtime takes no tenant's connections, and a clone takes its template's.
 refuse "a shared template does not listen" "a shared template with a listener" \
-  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 listen=rt rt" "abi=cap $layer listen=acme" "gw slot=0+16 tenant=2 link=rt link=acme"
+  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 listen=rt rt" "abi=cap $layer listen=acme" "abi=cap gw slot=0+16 tenant=2 link=rt link=acme"
 refuse "a clone takes its template's listeners" "a clone with a listener of its own" \
-  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 rt" "abi=cap $layer listen=acme" "clone abi=cap slot=0+16 tenant=1 clone_of=acme listen=own" "gw slot=0+16 tenant=2 link=acme link=own"
+  "abi=cap slot=0+16 tenant=0 template=py shared=1 pool=64 rt" "abi=cap $layer listen=acme" "clone abi=cap slot=0+16 tenant=1 clone_of=acme listen=own" "abi=cap gw slot=0+16 tenant=2 link=acme link=own"
 echo "ok    layers: another tenant's layer is refused on a template that is not shared=1; a shared template may not read a tenant's secrets or listen; a clone listens only on its template's (or layer's) listeners"
 

@@ -5943,7 +5943,7 @@ fn links_setup(nproc: usize) {
             if !cap_only(k) {
                 fatal(&format!("process {k}: link={name} is for a capability task (abi=cap): the gateway"));
             }
-            if (cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some()) {
+            if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
                 fatal(&format!("process {k}: link={name}: a template, clone, builder or runner accepts connections, it does not open them"));
             }
             if let Some(rt) = name.strip_prefix('@') {
