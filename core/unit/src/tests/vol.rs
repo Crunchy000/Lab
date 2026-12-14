@@ -199,3 +199,49 @@ fn a_region_access_without_a_region_or_with_bad_memory_is_refused() {
     assert_eq!(vol::region_io(0, 0, 8192, vol::Io::Write(&mut fill)), -14, "EFAULT");
     assert_eq!(device::with(SLOT, |d| d.blk().written.len()), before, "nothing written");
 }
+
+// ------------------------------------------------------- an NVMe disk --
+
+/// The machine has an NVMe controller (no virtio-blk), made by `f` from a
+/// namespace of `sectors`, and one raw region of 1 MiB; what `vol::init`
+/// says.
+fn boot_nvme(sectors: u64, f: impl FnOnce(&mut device::Nvme)) -> Result<String, &'static str> {
+    device::fresh();
+    arch::reset();
+    let mut n = device::nvme(sectors);
+    f(&mut n);
+    device::plug_nvme(SLOT, n);
+    let mut alloc = DmaAlloc::guest_ram();
+    let r = vol::init(&mut alloc, &[Some(1)]);
+    device::clean();
+    r
+}
+
+/// The second sector of a partitioned disk: a GPT header.
+fn gpt_block() -> Vec<u8> {
+    let mut b = vec![0u8; 512];
+    b[..8].copy_from_slice(b"EFI PART");
+    b
+}
+
+/// An NVMe disk with no partition table is used, and its first sectors are
+/// read, not written, to find that out; one with a GPT header (a boot
+/// disk) is never written; one whose read fails, or that does not answer,
+/// is not taken for a free disk; one that takes its time to answer is
+/// waited for.
+#[test]
+fn an_nvme_disk_is_used_only_when_it_reads_and_holds_no_partition_table() {
+    let _t = turn();
+    let what = boot_nvme(64 + 2048 + 100, |_| {}).expect("a free NVMe disk");
+    assert!(what.contains("NVMe disk"), "{what}");
+    assert!(device::with_nvme(|n| n.done.iter().all(|d| d.0 == 0x02)), "only reads at boot");
+
+    assert!(boot_nvme(64 + 2048 + 100, |n| n.set_block(1, &gpt_block())).is_err(), "a partitioned disk is taken");
+    assert!(device::with_nvme(|n| n.done.iter().all(|d| d.0 == 0x02)), "a partitioned disk was written");
+
+    let r = boot_nvme(64 + 2048 + 100, |n| n.lie = device::NvmeLie::Status(0x0281));
+    assert!(r.is_err(), "a disk whose read failed was taken for a free one: {r:?}");
+
+    let r = boot_nvme(64 + 2048 + 100, |n| n.hold_io = true);
+    assert!(r.as_ref().is_ok_and(|w| w.contains("NVMe disk")), "a disk that takes its time was given up on: {r:?}");
+}
