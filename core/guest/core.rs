@@ -5163,15 +5163,17 @@ const COPY_PIECE: u64 = 64 * 1024;
 
 /// `len` bytes of the calling app's memory at `addr`, for a call that takes
 /// more than the heap is sure to have (LOAD: a whole program). The buffer is
-/// asked for in a way that can fail: if the caller's share of the core's
-/// heap cannot hold it the answer is ENOMEM, where an ordinary allocation of
-/// more than a reserve segment would stop the machine. It is then filled in
+/// asked for in a way that can fail, and from the caller's own arena alone
+/// (`rt::arena_only`): if that cannot hold it the answer is ENOMEM, where
+/// an ordinary allocation of more than a reserve segment would stop the
+/// machine, and one taken from the reserve could leave too little of it for
+/// the rest of the call. It is then filled in
 /// pieces through the verified `sys::read_user` (EFAULT if the app could not
 /// read some of it itself).
 fn read_user_large(addr: u64, len: u64) -> Result<Vec<u8>, i64> {
     let mut bytes: Vec<u8> = Vec::new();
     let Ok(want) = usize::try_from(len) else { return Err(linux::ENOMEM) };
-    if bytes.try_reserve_exact(want).is_err() {
+    if crate::rt::arena_only(|| bytes.try_reserve_exact(want)).is_err() {
         return Err(linux::ENOMEM);
     }
     let mut off = 0u64;
@@ -5294,6 +5296,10 @@ impl Core {
     /// gave `k` (TNONCE) and nobody has used (`logauth::authorize`, which
     /// spends it whatever the answer). `-EPERM` otherwise; `-ENOENT` for no
     /// tenant called NAME; `-EINVAL` for a malformed request.
+    // Kept apart (not inlined into `control_call`): its gate's bounds
+    // check stays at its own line in the debug info, where the panic
+    // audit finds it in verified code (`tools/panic_audit.py`).
+    #[inline(never)]
     fn tlogs(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         const ENOENT: i64 = 2;
@@ -5338,6 +5344,10 @@ impl Core {
     /// The verified gate, unsigned (`envelope::may_read_tenant_log_exec`
     /// with `signed` false): the machine's log shipper (`role=logship`), or
     /// a control task of the tenant's own number. `-EPERM` otherwise.
+    // Kept apart (not inlined into `control_call`): its gate's bounds
+    // check stays at its own line in the debug info, where the panic
+    // audit finds it in verified code (`tools/panic_audit.py`).
+    #[inline(never)]
     fn tship(&mut self, k: usize, a: [u64; 6]) -> TNext {
         const EPERM: i64 = 1;
         const ENOENT: i64 = 2;

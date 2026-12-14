@@ -108,8 +108,8 @@ struct Fuzz {
     /// Its network descriptor (`tcp=own`), opened at its start.
     net: u64,
     calls: u64,
-    ok: [u64; 80],
-    tried: [u64; 80],
+    ok: [u64; 96],
+    tried: [u64; 96],
 }
 
 impl Fuzz {
@@ -467,6 +467,46 @@ impl Fuzz {
                 a[2] = len;
                 a[3] = self.out();
             }
+            nr::NET_BLOCK => {
+                a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
+                a[1] = self.out();
+            }
+            // A control task's and the shipper's calls: with no role the
+            // verified envelope refuses each; as tenant 1's control task
+            // (capfuzz.sh, FUZZ_ROLE=control) the logs, stats and nonce
+            // calls run, and a load into the canary meets the ELF check.
+            // What is fuzzed is everything around the gate (its pointers,
+            // lengths, numbers).
+            nr::CORE_LOAD..=nr::CORE_TSHIP => {
+                // Processes 0 and 1 (itself, the canary) are tenant 1's.
+                a[0] = if self.r.chance(2) { self.r.below(2) } else if self.r.chance(2) { self.r.below(20) } else { self.r.next() };
+                let len = self.len();
+                let p = self.ptr(len.min(4096));
+                match n {
+                    nr::CORE_TNONCE => a[0] = self.ptr(16),
+                    nr::CORE_TLOGS => {
+                        let l2 = self.len();
+                        a[0] = p;
+                        a[1] = len;
+                        a[2] = self.ptr(l2.min(4096));
+                        a[3] = l2;
+                        a[4] = self.out();
+                    }
+                    // core_stats(target, buf, len, *n): the count's place
+                    // is the fourth.
+                    nr::CORE_STATS => {
+                        a[1] = p;
+                        a[2] = len;
+                        a[3] = self.out();
+                    }
+                    _ => {
+                        a[1] = p;
+                        a[2] = len;
+                        a[3] = self.r.next();
+                        a[4] = self.out();
+                    }
+                }
+            }
             _ => {}
         }
         let r = unsafe { call6(n, a[0], a[1], a[2], a[3], a[4], a[5]) };
@@ -493,7 +533,7 @@ impl Fuzz {
 }
 
 /// The calls it makes, as a weighted pool (repeats are weights).
-const CALLS: [u64; 54] = [
+const CALLS: [u64; 61] = [
     nr::ARGS_SIZES_GET, nr::ARGS_GET, nr::ENVIRON_SIZES_GET, nr::ENVIRON_GET, nr::CLOCK_RES_GET, nr::CLOCK_TIME_GET,
     nr::RANDOM_GET, nr::SCHED_YIELD, nr::POLL_ONEOFF, nr::POLL_ONEOFF, nr::FD_WRITE, nr::FD_READ, nr::FD_READ, nr::FD_READ,
     nr::FD_CLOSE, nr::FD_FDSTAT_GET, nr::FD_PRESTAT_GET, nr::FD_PRESTAT_DIR_NAME, nr::SOCK_ACCEPT, nr::SOCK_RECV, nr::SOCK_SEND,
@@ -501,7 +541,8 @@ const CALLS: [u64; 54] = [
     nr::FD_READDIR, nr::FD_SEEK, nr::FD_TELL, nr::PATH_FILESTAT_GET, nr::PATH_FILESTAT_GET, nr::PATH_OPEN, nr::PATH_OPEN,
     nr::PATH_OPEN, nr::PATH_OPEN, nr::PATH_OPEN, nr::MEM_MAP, nr::MEM_UNMAP, nr::MEM_PROTECT, nr::FUTEX_WAIT, nr::FUTEX_WAKE,
     nr::THREAD_SET_TLS, nr::TASK_FREEZE, nr::FD_PWRITE, nr::PATH_UNLINK_FILE, nr::FD_RENUMBER,
-    nr::LINK_CONNECT, nr::NET_OPEN, nr::NET_CLAIM, nr::NET_TAKE, nr::NET_SEND, nr::NET_INFO,
+    nr::LINK_CONNECT, nr::NET_OPEN, nr::NET_CLAIM, nr::NET_TAKE, nr::NET_SEND, nr::NET_INFO, nr::NET_BLOCK,
+    nr::CORE_LOAD, nr::CORE_LOGS, nr::CORE_STATS, nr::CORE_TNONCE, nr::CORE_TLOGS, nr::CORE_TSHIP,
 ];
 
 fn clock_ns(id: u64) -> u64 {
@@ -553,7 +594,7 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
         say!("FAIL  capfuzz: no network descriptor with tcp=own (errno {e})");
         proc_exit(1);
     }
-    let mut f = Fuzz { r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), arena: at + PAGE, victims: [(0, 0); 8], net: u64::from(net), calls: 0, ok: [0; 80], tried: [0; 80] };
+    let mut f = Fuzz { r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), arena: at + PAGE, victims: [(0, 0); 8], net: u64::from(net), calls: 0, ok: [0; 96], tried: [0; 96] };
     say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}", f.arena);
 
     let start = clock_ns(nr::CLOCK_MONOTONIC);

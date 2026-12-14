@@ -34,11 +34,22 @@ mkdir -p "$tmp/root/secret"
 cp -r linux/rootfs/. "$tmp/root/"
 printf 'CAPFUZZ-SECRET-DATA\n' > "$tmp/root/secret/CAPFUZZ-SECRET-NAME"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf 'net=9000 abi=cap tcp=own restarts=0 dir=/etc::/etc:ro capfuzz secs=%s seed=%s\0' "$secs" "$seed" > "$tmp/cmd0"
-printf 'net=8081 tcp=own web 8081\0' > "$tmp/cmd1"
+# FUZZ_ROLE=control: the fuzzer is tenant 1's control task, and the canary
+# tenant 1's workload, so the control calls (core_load, core_logs,
+# core_stats, core_tnonce) pass the verified envelope gate and run with
+# hostile arguments: a load into the canary must be refused (no image of
+# random bytes passes the ELF check), or the canary stops answering.
+role="${FUZZ_ROLE:-none}"
+case "$role" in
+  none) ctl=""; ten="" ;;
+  control) ctl=" role=control tenant=1"; ten=" tenant=1" ;;
+  *) echo "capfuzz.sh: FUZZ_ROLE is none or control" >&2; exit 2 ;;
+esac
+printf 'net=9000 abi=cap tcp=own restarts=0 dir=/etc::/etc:ro%s capfuzz secs=%s seed=%s\0' "$ctl" "$secs" "$seed" > "$tmp/cmd0"
+printf 'net=8081 tcp=own%s web 8081\0' "$ten" > "$tmp/cmd1"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
-echo "capfuzz.sh: seed $seed, $secs s"
+echo "capfuzz.sh: seed $seed, $secs s, role $role"
 timeout $((secs + 240)) "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "$kernel" \
@@ -53,9 +64,9 @@ qpid=$!
 trap 'kill $qpid 2>/dev/null || true; cp "$log" /tmp/capfuzz-last.log 2>/dev/null; rm -rf "$tmp"' EXIT
 
 status=0
-python3 - "$pb" "$log" "$qpid" "$secs" <<'PY' || status=$?
+python3 - "$pb" "$log" "$qpid" "$secs" "$role" <<'PY' || status=$?
 import http.client, os, re, sys, time
-port, log, qpid, secs = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+port, log, qpid, secs, role = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 
 def text():
     try:
@@ -124,7 +135,13 @@ ok = {int(a): int(b) for a, b in re.findall(r"(\d+):(\d+)", m.group(2))}
 # path_open 39, fd_read 11, fd_readdir 30, poll_oneoff 9, mem_map 64,
 # net_open 74: each must have worked at least once, or the run did not
 # reach those paths.
-missing = [n for n in (9, 11, 30, 39, 64, 74) if ok.get(n, 0) == 0]
+# As the control task: core_logs 81, core_stats 82, core_tnonce 83 too.
+want = (9, 11, 30, 39, 64, 74) + ((81, 82, 83) if role == "control" else ())
+missing = [n for n in want if ok.get(n, 0) == 0]
+if role != "control" and any(ok.get(n, 0) for n in range(80, 86)):
+    fail("a control call succeeded for a task with no role")
+if ok.get(80, 0):
+    fail("core_load took an image of random bytes")
 if missing:
     fail(f"no call {missing} ever succeeded: the fuzzer did not reach them")
 print(f"ok    capfuzz: {calls} calls of the capability ABI with hostile arguments; the canary answered {served} requests throughout; nothing outside /etc reached the task")

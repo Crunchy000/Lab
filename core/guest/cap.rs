@@ -210,6 +210,8 @@ fn from_linux(r: i64) -> u64 {
         38 => nr::ENOSYS,
         39 => nr::ENOTEMPTY,
         110 => nr::ETIMEDOUT,
+        7 => nr::E2BIG,
+        8 => nr::ENOEXEC,
         _ => nr::EIO,
     }
 }
@@ -257,10 +259,13 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         nr::TASK_FREEZE => TNext::Freeze,
         nr::POLL_ONEOFF => return poll(i, c, k, a),
         // A gateway's own TCP: the calls that reach the network stack.
-        nr::NET_CLAIM | nr::NET_TAKE | nr::NET_SEND => {
+        nr::NET_CLAIM | nr::NET_TAKE | nr::NET_SEND | nr::NET_BLOCK => {
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
             ret(p.net_call(big, n, a))
         }
+        // A control task's and the log shipper's calls: the core's own,
+        // gated by the verified envelope (`Shared::control_call`).
+        nr::CORE_LOAD..=nr::CORE_TSHIP => ret(core_call(big, k, n, a)),
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
@@ -1159,7 +1164,8 @@ impl Proc {
             Some(_) => return nr::ENOTCAPABLE,
             None => return nr::EBADF,
         }
-        if n != nr::NET_CLAIM && !crate::user_can(a[3], 8, true) {
+        let out = if n == nr::NET_BLOCK { a[1] } else { a[3] };
+        if n != nr::NET_CLAIM && !crate::user_can(out, 8, true) {
             return nr::EFAULT;
         }
         // Claiming a port and taking frames reach the stack (under the
@@ -1175,6 +1181,10 @@ impl Proc {
                 r => from_linux(r),
             },
             nr::NET_SEND if a[2] == 0 => put_u64(a[3], 0),
+            nr::NET_BLOCK => match self.own_call(net, 0x1007, [0; 6]) {
+                r if r > 0 => put_u64(a[1], r as u64),
+                _ => nr::EADDRNOTAVAIL,
+            },
             _ => {
                 let call = if n == nr::NET_TAKE { 0x1004 } else { 0x1005 };
                 match self.own_call(net, call, [a[1], a[2], 0, 0, 0, 0]) {
@@ -1183,5 +1193,37 @@ impl Proc {
                 }
             }
         }
+    }
+}
+
+/// `core_load` .. `core_tship` (nr.rs): the core's calls for a control task
+/// and the log shipper, as the Linux ABI's 0x1200..0x1205 make them, the
+/// result in WASI's form (an errno, and the byte count through the last
+/// pointer). Who may make each is the verified envelope's to say, in
+/// `Shared::control_call`; nothing here grants anything.
+fn core_call(big: &mut crate::Big, k: usize, n: u64, a: [u64; 6]) -> u64 {
+    let (call, args, out) = match n {
+        nr::CORE_LOAD => (crate::nr::LOAD, [a[0], a[1], a[2], 0, 0, 0], None),
+        nr::CORE_LOGS => (crate::nr::LOGS, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
+        nr::CORE_STATS => (crate::nr::STATS, [a[0], a[1], a[2], 0, 0, 0], Some(a[3])),
+        nr::CORE_TNONCE => (crate::nr::TNONCE, [a[0], 0, 0, 0, 0, 0], None),
+        nr::CORE_TLOGS => (crate::nr::TLOGS, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
+        nr::CORE_TSHIP => (crate::nr::TSHIP, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
+        _ => return nr::ENOSYS,
+    };
+    // The count's place first: a call that did its work must be able to
+    // say so.
+    if let Some(o) = out {
+        if !crate::user_can(o, 8, true) {
+            return nr::EFAULT;
+        }
+    }
+    match big.take().control_call(k, call, args) {
+        Some(TNext::Ret(r)) if (r as i64) < 0 => from_linux(r as i64),
+        Some(TNext::Ret(r)) => match out {
+            Some(o) => put_u64(o, r),
+            None => nr::SUCCESS,
+        },
+        _ => nr::ENOSYS,
     }
 }

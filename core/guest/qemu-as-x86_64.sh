@@ -38,9 +38,13 @@ while (($#)); do
         f=${v#loader,file=}; f=${f%%,*}
         case $f in
           *aarch64-unknown-linux-musl*) build "$f"; v=${v//aarch64-unknown-linux-musl/x86_64-unknown-linux-musl} ;;
-          */linux/capabi/target/aarch64-unknown-none/*|linux/capabi/target/aarch64-unknown-none/*)
+          */linux/capabi/target/aarch64-unknown-none/*|linux/capabi/target/aarch64-unknown-none/*|\
+          */linux/relay/target/aarch64-unknown-none/*|linux/relay/target/aarch64-unknown-none/*|\
+          */linux/logship/target/aarch64-unknown-none/*|linux/logship/target/aarch64-unknown-none/*)
             # A capability task: no libc, built for the bare target.
-            (cd "$g/linux/capabi" && cargo build --release -q --target x86_64-unknown-none) >&2 || exit 1
+            d=${f%%/target/*}; d=${d#"$g"/}
+            ex=(); [[ $f == */release/examples/* ]] && ex=(--example "${f##*/}")
+            (cd "$g/$d" && cargo build --release -q --target x86_64-unknown-none "${ex[@]}") >&2 || exit 1
             v=${v//aarch64-unknown-none/x86_64-unknown-none} ;;
           */linux/quickjs/out/*|*/linux/python/out/*|linux/quickjs/out/*|linux/python/out/*)
             build "$f"; v=${v/\/out\//\/out-x86_64\/} ;;

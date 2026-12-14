@@ -1,6 +1,15 @@
 //! A tenant's control task: an ordinary EL0 process that takes program
 //! updates for its tenant, checks them against the tenant's own key, and
-//! hands the good ones to the core's LOAD call.
+//! hands the good ones to the core's LOAD call (`core_load`).
+//!
+//! A capability task (`abi=cap`, `../caprt`): every system call it makes
+//! is one of the capability ABI's. Its TCP is its own (`tcp=own`: smoltcp
+//! on the frames of its network descriptor), on the port its first
+//! argument names (7000 if none):
+//!
+//! ```text
+//! net=7000 abi=cap control 7000 role=control tenant=T tcp=own
+//! ```
 //!
 //! The signature check (HSS/LMS over SHA-256, RFC 8554: the same verified
 //! `src/lms.rs` as the core's boot check, proven total in Verus) runs here,
@@ -64,15 +73,23 @@
 //! tenant, in the Prometheus text format (`lab_process_up{process="1"} 1`),
 //! from the core's STATS call (the same verified gate as LOGS).
 //!
+//! Connections are served together, each within `CONN_S`; one update at
+//! a time (an update may be 16 MiB, and is read whole before it is
+//! checked), so an unsigned sender holds at most one update's memory.
+//!
 //! The last version loaded into each target is kept in memory only: after
 //! this task restarts it accepts any version again (a rollback counter that
 //! survives restarts is follow-up work).
 
-use apptcp as _;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+#![no_std]
+#![no_main]
 
 extern crate alloc;
+
+#[macro_use]
+extern crate caprt;
+
+caprt::entry!("control", main);
 
 #[path = "../../../../src/sha256.rs"]
 #[allow(dead_code, unused_imports)]
@@ -80,6 +97,17 @@ mod sha256;
 #[path = "../../../../src/lms.rs"]
 #[allow(dead_code, unused_imports)]
 mod lms;
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+
+use capabi::nr;
+use caprt::exec;
+use caprt::net::Tcp;
+use caprt::rt::{self, errno_name, now_us};
 
 const TENANT_KEY: Option<[u8; KEY]> = include!(concat!(env!("OUT_DIR"), "/tenant_key.rs"));
 const KEY: usize = lms::HSS_PK;
@@ -91,89 +119,72 @@ const MAGIC: &[u8; 8] = b"LABUPD01";
 /// The largest update taken (the core's LOAD takes at most the target's
 /// image slot, and the largest slot is 16 MiB).
 const MAX_MSG: usize = HDR + (16 << 20) + MAX_SIG;
-/// One system call, in the Linux ABI of whichever processor this runs on
-/// (`svc #0` on aarch64; `syscall` on x86-64, where the core takes numbers
-/// from 424 up, its own calls included, as they are). `n` is the number
-/// aarch64 gives the call: `x86` is x86-64's, for the few Linux calls
-/// that have one.
-#[inline(always)]
-unsafe fn sc(n: u64, x86: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-    let r: i64;
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = x86;
-        core::arch::asm!("svc #0", in("x8") n, inlateout("x0") a0 as i64 => r, in("x1") a1, in("x2") a2, in("x3") a3, options(nostack));
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let n = if n >= 424 { n } else { x86 };
-        core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a0, in("rsi") a1, in("rdx") a2, in("r10") a3,
-                         lateout("rcx") _, lateout("r11") _, options(nostack));
-    }
-    r
-}
-
-/// The core's LOAD call (Linux ABI, `svc #0`).
-const SYS_LOAD: u64 = 0x1200;
-/// The core's LOGS call.
-const SYS_LOGS: u64 = 0x1201;
 const LOG_MAGIC: &[u8; 8] = b"LABLOG01";
 const LOG_REQ: usize = 40;
-
-/// LOGS: up to `buf.len() - 8` bytes of process `target`'s log from
-/// `cursor`, after an 8-byte start. The byte count, or a negative errno.
-fn logs(target: u32, buf: &mut [u8], cursor: u64) -> i64 {
-    unsafe { sc(SYS_LOGS, 0, target as u64, buf.as_mut_ptr() as u64, buf.len() as u64, cursor) }
-}
-
-/// The core's TNONCE and TLOGS calls (registry tenants' logs).
-const SYS_TNONCE: u64 = 0x1203;
-const SYS_TLOGS: u64 = 0x1204;
 /// A registry tenant's request: 96 signed bytes and the signature.
 const TLOG_REQ: usize = 96;
+/// How long one connection may take, all of it.
+const CONN_S: u64 = 60;
+/// The most connections served at once.
+const MAX_CONNS: usize = 16;
+
+/// What the core says when it refuses, as the Linux control task said it
+/// (`errno N`, Linux's numbers), so a client reads the same answers.
+fn core_errno(e: u64) -> u64 {
+    match e {
+        nr::EPERM => 1,
+        nr::ENOENT => 2,
+        nr::E2BIG => 7,
+        nr::ENOEXEC => 8,
+        nr::EAGAIN => 11,
+        nr::ENOMEM => 12,
+        nr::EFAULT => 14,
+        nr::EINVAL => 22,
+        _ => 5,
+    }
+}
 
 /// The relay for a registry tenant's log: a nonce from the core, the
 /// tenant's signed request over it, the core's answer.
-fn handle_tlogs(s: &mut TcpStream) -> Vec<u8> {
+async fn handle_tlogs(s: &Tcp) -> Vec<u8> {
     let mut nonce = [0u8; 16];
-    let r = unsafe { sc(SYS_TNONCE, 0, nonce.as_mut_ptr() as u64, 0, 0, 0) };
-    if r != 16 {
-        return format!("refused by the core: errno {}", -r).into_bytes();
+    if let Err(e) = capabi::core_tnonce(&mut nonce) {
+        return format!("refused by the core: errno {}", core_errno(e)).into_bytes();
     }
-    if s.write_all(&nonce).is_err() {
+    if s.write_all(&nonce).await.is_err() {
         return Vec::new();
     }
     let mut len = [0u8; 4];
-    if s.read_exact(&mut len).is_err() {
+    if s.read_exact(&mut len).await.is_err() {
         return b"refused: no length".to_vec();
     }
     let n = u32::from_le_bytes(len) as usize;
     if n <= TLOG_REQ || n > TLOG_REQ + MAX_SIG {
         return format!("refused: a {n}-byte request is malformed").into_bytes();
     }
-    let mut req = vec![0u8; n];
-    if s.read_exact(&mut req).is_err() {
+    let mut req = alloc::vec![0u8; n];
+    if s.read_exact(&mut req).await.is_err() {
         return b"refused: truncated".to_vec();
     }
     let name: String = req[32..96].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
     // The whole log fits in one answer (the core keeps 64 KiB a tenant).
-    let mut buf = vec![0u8; (64 << 10) + 8];
-    let r = unsafe { sc(SYS_TLOGS, 0, req.as_ptr() as u64, n as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
-    if r < 8 {
-        println!("control: the core refused registry tenant {name}'s log (errno {})", -r);
-        return format!("refused by the core: errno {}", -r).into_bytes();
-    }
+    let mut buf = alloc::vec![0u8; (64 << 10) + 8];
+    let r = match capabi::core_tlogs(&req, &mut buf) {
+        Ok(r) if (8..=buf.len()).contains(&r) => r,
+        Ok(r) => return format!("refused by the core: {r} bytes").into_bytes(),
+        Err(e) => {
+            say!("control: the core refused registry tenant {name}'s log ({})", errno_name(e));
+            return format!("refused by the core: errno {}", core_errno(e)).into_bytes();
+        }
+    };
     let start = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
     let next = start + (r as u64 - 8);
-    println!("control: relayed registry tenant {name}'s log, bytes {start}..{next}");
+    say!("control: relayed registry tenant {name}'s log, bytes {start}..{next}");
     let mut out = format!("ok {start} {next}\n").into_bytes();
-    out.extend_from_slice(&buf[8..r as usize]);
+    out.extend_from_slice(&buf[8..r]);
     out
 }
 
-/// The core's STATS call.
-const SYS_STATS: u64 = 0x1202;
-const STAT_MAGIC: &[u8; 8] = b"LABSTA01";
 /// The words of a STATS answer this task knows, in order (`Core::stats`).
 const STAT_NAMES: [(&str, &str); STAT_WORDS] = [
     ("lab_process_state", "0 running, 1 waiting to restart (crash loop), 2 waiting for heap, 3 exited, 4 lambda idle, 5 stopped"),
@@ -197,8 +208,12 @@ const STAT_NAMES: [(&str, &str); STAT_WORDS] = [
 ];
 const STAT_WORDS: usize = 18;
 
-fn stats(target: u32, buf: &mut [u64; STAT_WORDS]) -> i64 {
-    unsafe { sc(SYS_STATS, 0, target as u64, buf.as_mut_ptr() as u64, STAT_WORDS as u64 * 8, 0) }
+/// `v / div` with `places` decimals (no floating point needed).
+fn fixed(v: u64, div: u64, places: u32) -> String {
+    let scale = 10u64.pow(places);
+    let scaled = (v as u128 * scale as u128 + div as u128 / 2) / div as u128;
+    let (whole, frac) = (scaled / scale as u128, scaled % scale as u128);
+    format!("{whole}.{frac:0width$}", width = places as usize)
 }
 
 /// The tenant's metrics: one line per metric and process the core lets
@@ -207,9 +222,10 @@ fn metrics() -> String {
     let mut rows: Vec<(u32, [u64; STAT_WORDS], usize)> = Vec::new();
     for p in 0..16u32 {
         let mut w = [0u64; STAT_WORDS];
-        let r = stats(p, &mut w);
-        if r >= 8 {
-            rows.push((p, w, r as usize / 8));
+        if let Ok(r) = capabi::core_stats(p, &mut w) {
+            if r >= 8 {
+                rows.push((p, w, (r / 8).min(STAT_WORDS)));
+            }
         }
     }
     let mut out = String::from("ok\n");
@@ -221,9 +237,9 @@ fn metrics() -> String {
             }
             let v = w[i];
             let text = match i {
-                4 | 5 | 6 | 14 | 15 => format!("{:.3}", v as f64 / 1e6),
-                13 | 17 => format!("{:.2}", v as f64 / 100_000.0),
-                _ => v.to_string(),
+                4 | 5 | 6 | 14 | 15 => fixed(v, 1_000_000, 3),
+                13 | 17 => fixed(v, 100_000, 2),
+                _ => format!("{v}"),
             };
             out.push_str(&format!("{name}{{process=\"{p}\"}} {text}\n"));
         }
@@ -239,31 +255,31 @@ fn metrics() -> String {
 
 /// A signed request over a fresh nonce, under `magic`: the request's 40
 /// bytes if the tenant signed it, or why not.
-fn signed_request(s: &mut TcpStream, key: &[u8; KEY], magic: &[u8; 8]) -> Result<Vec<u8>, Vec<u8>> {
+async fn signed_request(s: &Tcp, key: &[u8; KEY], magic: &[u8; 8]) -> Result<Vec<u8>, Vec<u8>> {
     let mut nonce = [0u8; 16];
-    if getrandom(&mut nonce).is_err() {
+    if capabi::random_get(&mut nonce).is_err() {
         return Err(b"refused: no randomness".to_vec());
     }
-    if s.write_all(&nonce).is_err() {
+    if s.write_all(&nonce).await.is_err() {
         return Err(Vec::new());
     }
     let mut len = [0u8; 4];
-    if s.read_exact(&mut len).is_err() {
+    if s.read_exact(&mut len).await.is_err() {
         return Err(b"refused: no length".to_vec());
     }
     let n = u32::from_le_bytes(len) as usize;
     if n < LOG_REQ + 4 || n > LOG_REQ + MAX_SIG {
         return Err(format!("refused: a {n}-byte request is malformed").into_bytes());
     }
-    let mut b = vec![0u8; n];
-    if s.read_exact(&mut b).is_err() {
+    let mut b = alloc::vec![0u8; n];
+    if s.read_exact(&mut b).await.is_err() {
         return Err(b"refused: truncated".to_vec());
     }
     if &b[..8] != magic || b[8..24] != nonce {
         return Err(b"refused: malformed or stale".to_vec());
     }
     if !lms::hss_verify(key, &b, LOG_REQ, n - LOG_REQ, &b, 0, LOG_REQ) {
-        println!("control: refused a request: not signed by this tenant's key");
+        say!("control: refused a request: not signed by this tenant's key");
         return Err(b"refused: bad signature".to_vec());
     }
     b.truncate(LOG_REQ);
@@ -271,17 +287,18 @@ fn signed_request(s: &mut TcpStream, key: &[u8; KEY], magic: &[u8; 8]) -> Result
 }
 
 /// A metrics request: nonce, signed request, the tenant's metrics.
-fn handle_stats(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
-    match signed_request(s, key, STAT_MAGIC) {
+async fn handle_stats(s: &Tcp, key: &[u8; KEY]) -> Vec<u8> {
+    match signed_request(s, key, STAT_MAGIC).await {
         Ok(_) => metrics().into_bytes(),
         Err(why) => why,
     }
 }
+const STAT_MAGIC: &[u8; 8] = b"LABSTA01";
 
 /// A log request: give a nonce, take a signed request over it, answer with
 /// the log.
-fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
-    let b = match signed_request(s, key, LOG_MAGIC) {
+async fn handle_logs(s: &Tcp, key: &[u8; KEY]) -> Vec<u8> {
+    let b = match signed_request(s, key, LOG_MAGIC).await {
         Ok(b) => b,
         Err(why) => return why,
     };
@@ -289,18 +306,21 @@ fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
     let mut cursor = u64::from_le_bytes(b[32..40].try_into().unwrap_or([0; 8]));
     let mut start = None;
     let mut text = Vec::new();
-    let mut buf = vec![0u8; 16 << 10];
+    let mut buf = alloc::vec![0u8; 16 << 10];
     loop {
-        let r = logs(target, &mut buf, cursor);
-        if r < 8 {
-            if start.is_none() {
-                println!("control: the core refused process {target}'s log (errno {})", -r);
-                return format!("refused by the core: errno {}", -r).into_bytes();
+        let r = match capabi::core_logs(target, &mut buf, cursor) {
+            Ok(r) if (8..=buf.len()).contains(&r) => r,
+            res => {
+                if start.is_none() {
+                    let e = res.err().unwrap_or(nr::EIO);
+                    say!("control: the core refused process {target}'s log ({})", errno_name(e));
+                    return format!("refused by the core: errno {}", core_errno(e)).into_bytes();
+                }
+                break;
             }
-            break;
-        }
+        };
         let at = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-        let got = &buf[8..r as usize];
+        let got = &buf[8..r];
         start.get_or_insert(at);
         text.extend_from_slice(got);
         cursor = at + got.len() as u64;
@@ -309,23 +329,10 @@ fn handle_logs(s: &mut TcpStream, key: &[u8; KEY]) -> Vec<u8> {
         }
     }
     let start = start.unwrap_or(cursor);
-    println!("control: sent process {target}'s log, bytes {start}..{cursor}");
+    say!("control: sent process {target}'s log, bytes {start}..{cursor}");
     let mut out = format!("ok {start} {cursor}\n").into_bytes();
     out.extend_from_slice(&text);
     out
-}
-
-fn getrandom(b: &mut [u8]) -> Result<(), ()> {
-    let r = unsafe { libc_getrandom(b.as_mut_ptr(), b.len()) };
-    if r == b.len() as i64 { Ok(()) } else { Err(()) }
-}
-
-unsafe fn libc_getrandom(p: *mut u8, n: usize) -> i64 {
-    sc(278, 318, p as u64, n as u64, 0, 0) // getrandom
-}
-
-fn load(target: u32, image: &[u8]) -> i64 {
-    unsafe { sc(SYS_LOAD, 0, target as u64, image.as_ptr() as u64, image.len() as u64, 0) }
 }
 
 fn u32_at(b: &[u8], i: usize) -> u32 {
@@ -333,20 +340,38 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 }
 
 /// One update: check it, load it, say what happened.
-fn handle(s: &mut TcpStream, len: [u8; 4], key: &[u8; KEY], last: &mut [u64; 16]) -> String {
+async fn handle(s: &Tcp, len: [u8; 4], key: &[u8; KEY], last: &RefCell<[u64; 16]>, busy: &Cell<bool>) -> String {
     let n = u32::from_le_bytes(len) as usize;
     if n < HDR + 4 || n > MAX_MSG {
         return format!("refused: a {n}-byte update is malformed");
     }
-    let mut b = vec![0u8; n];
+    // One update at a time: the next is refused, not queued.
+    if busy.replace(true) {
+        return String::from("refused: busy with another update; try again");
+    }
+    // Free again when this one ends, however it ends (a connection cut off
+    // at its deadline drops this future, and the guard with it).
+    let _held = Held(busy);
+    update(s, n, key, last).await
+}
+
+struct Held<'a>(&'a Cell<bool>);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+async fn update(s: &Tcp, n: usize, key: &[u8; KEY], last: &RefCell<[u64; 16]>) -> String {
+    let mut b = alloc::vec![0u8; n];
     let mut got = 0;
     while got < n {
-        match s.read(&mut b[got..]) {
+        match s.read(&mut b[got..]).await {
             Ok(0) => break,
             Ok(k) => got += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted || e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => {
-                println!("control: connection failed after {got} of {n} bytes: {e}");
+                say!("control: connection failed after {got} of {n} bytes: {e}");
                 break;
             }
         }
@@ -359,73 +384,94 @@ fn handle(s: &mut TcpStream, len: [u8; 4], key: &[u8; KEY], last: &mut [u64; 16]
         return String::from("refused: malformed");
     }
     let signed = HDR + plen;
-    let ok = lms::hss_verify(key, &b, signed, n - signed, &b, 0, signed);
-    if !ok {
-        println!("control: refused an update: not signed by this tenant's key");
+    if !lms::hss_verify(key, &b, signed, n - signed, &b, 0, signed) {
+        say!("control: refused an update: not signed by this tenant's key");
         return String::from("refused: bad signature");
     }
     // Authentic from here on: the tenant signed it.
     let version = u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]));
     let target = u32_at(&b, 16);
+    let mut last = last.borrow_mut();
     let Some(prev) = last.get_mut(target as usize) else { return format!("refused: no process {target}") };
     if version <= *prev {
-        println!("control: refused version {version} for process {target}: not newer than {} (rollback)", *prev);
+        say!("control: refused version {version} for process {target}: not newer than {} (rollback)", *prev);
         return format!("refused: version {version} is not newer than {}", *prev);
     }
-    let r = load(target, &b[HDR..signed]);
-    if r != 0 {
-        println!("control: the core refused to load version {version} into process {target} (errno {})", -r);
-        return format!("refused by the core: errno {}", -r);
+    if let Err(e) = capabi::core_load(target, &b[HDR..signed]) {
+        say!("control: the core refused to load version {version} into process {target} ({})", errno_name(e));
+        return format!("refused by the core: errno {}", core_errno(e));
     }
     *prev = version;
-    println!("control: signature valid for the tenant's key; version {version} loaded into process {target}");
+    say!("control: signature valid for the tenant's key; version {version} loaded into process {target}");
     format!("ok: version {version} loaded into process {target}")
+}
+
+/// One connection, whatever it asks.
+async fn serve(s: &Tcp, key: Option<[u8; KEY]>, last: &RefCell<[u64; 16]>, busy: &Cell<bool>) {
+    let mut head = [0u8; 4];
+    let reply: Vec<u8> = if s.read_exact(&mut head).await.is_err() {
+        b"refused: no length\n".to_vec()
+    } else if &head == b"TLOG" {
+        handle_tlogs(s).await
+    } else if let Some(key) = &key {
+        if &head == b"LOG?" {
+            handle_logs(s, key).await
+        } else if &head == b"STAT" {
+            handle_stats(s, key).await
+        } else {
+            let mut r = handle(s, head, key, last, busy).await.into_bytes();
+            r.push(b'\n');
+            r
+        }
+    } else {
+        b"refused: this control task has no tenant key; it relays only registry tenants' log requests (TLOG)\n".to_vec()
+    };
+    let _ = s.write_all(&reply).await;
+    s.shutdown();
+    // What the client still sends, until it is done (its FIN).
+    let mut buf = [0u8; 256];
+    while let Ok(k) = s.read(&mut buf).await {
+        if k == 0 {
+            break;
+        }
+    }
 }
 
 fn main() {
     let key = TENANT_KEY;
-    let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(7000);
-    let l = match TcpListener::bind(("0.0.0.0", port)) {
-        Ok(l) => l,
+    let port: u16 = rt::args().get(1).and_then(|p| p.parse().ok()).filter(|&p| p > 0).unwrap_or(7000);
+    let fd = match capabi::net_open() {
+        Ok(fd) => fd,
         Err(e) => {
-            println!("control: cannot listen on {port}: {e}");
-            std::process::exit(1);
+            say!("control: no network of its own (tcp=own): {}", errno_name(e));
+            capabi::proc_exit(1);
         }
     };
+    if let Err(e) = capabi::net_claim(fd, port).and_then(|()| caprt::net::Stack::start(fd, port)) {
+        say!("control: cannot listen on {port}: {}", errno_name(e));
+        capabi::proc_exit(1);
+    }
     match key {
-        Some(_) => println!("control: listening on port {port} for updates signed by this tenant's key (HSS/LMS)"),
-        None => println!("control: listening on port {port}: no tenant key built in (TENANT_KEY), so only registry tenants' log requests, checked by the core"),
+        Some(_) => say!("control: listening on port {port} for updates signed by this tenant's key (HSS/LMS)"),
+        None => say!("control: listening on port {port}: no tenant key built in (TENANT_KEY), so only registry tenants' log requests, checked by the core"),
     }
-    let mut last = [0u64; 16];
-    for s in l.incoming() {
-        let Ok(mut s) = s else { continue };
-        let mut head = [0u8; 4];
-        if s.read_exact(&mut head).is_err() {
-            let _ = s.write_all(b"refused: no length\n");
-        } else if &head == b"TLOG" {
-            let reply = handle_tlogs(&mut s);
-            let _ = s.write_all(&reply);
-        } else if let Some(key) = &key {
-            if &head == b"LOG?" {
-                let reply = handle_logs(&mut s, key);
-                let _ = s.write_all(&reply);
-            } else if &head == b"STAT" {
-                let reply = handle_stats(&mut s, key);
-                let _ = s.write_all(&reply);
-            } else {
-                let reply = handle(&mut s, head, key, &mut last);
-                let _ = s.write_all(reply.as_bytes());
-                let _ = s.write_all(b"\n");
-            }
-        } else {
-            let _ = s.write_all(b"refused: this control task has no tenant key; it relays only registry tenants' log requests (TLOG)\n");
+    let last = Rc::new(RefCell::new([0u64; 16]));
+    let busy = Rc::new(Cell::new(false));
+    let open = Rc::new(Cell::new(0usize));
+    let mut ex = exec::Exec::new();
+    exec::run_net(&mut ex, fd, |ex, tcp| {
+        if open.get() >= MAX_CONNS {
+            // Dropped: closed at once.
+            return;
         }
-        let _ = s.shutdown(Shutdown::Write);
-        let mut buf = [0u8; 256];
-        while let Ok(k) = s.read(&mut buf) {
-            if k == 0 {
-                break;
+        open.set(open.get() + 1);
+        let (last, busy, open) = (last.clone(), busy.clone(), open.clone());
+        ex.spawn(async move {
+            let at = now_us().saturating_add(CONN_S * 1_000_000);
+            if exec::deadline(at, serve(&tcp, key, &last, &busy)).await.is_none() {
+                say!("control: a connection took over {CONN_S} s: closed");
             }
-        }
-    }
+            open.set(open.get() - 1);
+        });
+    })
 }

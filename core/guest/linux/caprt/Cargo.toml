@@ -1,0 +1,22 @@
+[package]
+name = "caprt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# What a capability task (`abi=cap`, ../../../CAPABI.md) written in Rust
+# needs and std would have given it, through the capability ABI alone: its
+# start and panic, a heap over `mem_map`, the console, clocks, arguments
+# and environment; a small executor; its own TCP (smoltcp on the frames of
+# its network descriptor), listening and connecting; and links. No std, no
+# libc, no Linux call. The gateway (../relay), the log shipper
+# (../logship) and the control task (../control) are built on it.
+
+[workspace]
+
+[lib]
+test = false
+
+[dependencies]
+capabi = { path = "../capabi" }
+smoltcp = { path = "../smoltcp", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "async"] }

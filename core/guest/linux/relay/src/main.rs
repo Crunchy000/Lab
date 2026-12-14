@@ -7,9 +7,10 @@
 //! (`CAPABI.md`, "The shared gateway"). Anything unusual is answered with a
 //! status and the connection closed.
 //!
-//! The balancer's connections are TCP the gateway runs itself (`net.rs`,
-//! on its network descriptor); each request goes to its handler over a
-//! link (`link.rs`); a task per connection (`exec.rs`) does what follows.
+//! The balancer's connections are TCP the gateway runs itself (`caprt`'s
+//! `net`, on its network descriptor); each request goes to its handler
+//! over a link (`caprt::link`); a task per connection (`caprt::exec`) does
+//! what follows.
 
 #![no_std]
 #![no_main]
@@ -24,10 +25,9 @@ mod gateway;
 mod h1;
 
 #[macro_use]
-mod rt;
-mod exec;
-mod link;
-mod net;
+extern crate caprt;
+
+caprt::entry!("relay", main);
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -38,9 +38,10 @@ use core::task::Poll;
 
 use capabi::nr;
 
-use link::{Errno, Link};
-use net::Tcp;
-use rt::{errno_name, now_us};
+use caprt::link::{Errno, Link};
+use caprt::net::{self, Tcp};
+use caprt::rt::{self, errno_name, now_us};
+use caprt::exec;
 
 fn reply(code: u16, why: &str) -> Vec<u8> {
     let reason = match code {
@@ -394,30 +395,16 @@ fn main() {
     say!("relay: HTTP/1.1 on port {port}, each request to the tenant its Host names, of {:?}", tenants);
     let mut ex = exec::Exec::new();
     let mut n: u64 = 0;
-    let mut take = true;
-    loop {
-        // Frames in and out, and the connections set up, each to a task.
-        for h in net::with(|st| st.drive(take)) {
-            n += 1;
-            if n == 1 || n % 100 == 0 {
-                say!("relay: {n} connections");
+    exec::run_net(&mut ex, fd, |ex, tcp| {
+        n += 1;
+        if n == 1 || n % 100 == 0 {
+            say!("relay: {n} connections");
+        }
+        let tenants = tenants.clone();
+        ex.spawn(async move {
+            if let Err(e) = serve(&tcp, &tenants).await {
+                say!("relay: {e}");
             }
-            let tenants = tenants.clone();
-            ex.spawn(async move {
-                let tcp = Tcp::new(h);
-                if let Err(e) = serve(&tcp, &tenants).await {
-                    say!("relay: {e}");
-                }
-            });
-        }
-        // The tasks woken: what they wrote goes out on the next drive.
-        if ex.run() {
-            take = false;
-            continue;
-        }
-        let until = net::with(|st| st.next_us());
-        take = exec::wait(fd, until);
-        // A timer of the stack's own (a retransmission) runs on the drive.
-        take |= until <= now_us();
-    }
+        });
+    })
 }

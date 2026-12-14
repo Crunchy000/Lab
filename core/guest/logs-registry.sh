@@ -32,10 +32,10 @@ cargo build --release --features isolation --bin core -q
 linux/wasilibc/build.sh >/dev/null
 (cd linux/dispatch && cargo build --release -q)
 (cd linux/relay && cargo build --release -q)
-(cd linux/control && TENANT_KEY="$tmp/runtime.key.pub" cargo build --release -q --target aarch64-unknown-linux-musl)
+(cd linux/control && TENANT_KEY="$tmp/runtime.key.pub" cargo build --release -q)
 disp=linux/dispatch/target/aarch64-unknown-none/release/dispatch
 relay=linux/relay/target/aarch64-unknown-none/release/relay
-control=linux/control/target/aarch64-unknown-linux-musl/release/control
+control=linux/control/target/aarch64-unknown-none/release/control
 hex() { od -An -tx1 -v "$1" | tr -d ' \n'; }
 mkdir -p "$tmp/extra/etc"
 {
@@ -52,7 +52,7 @@ printf '%s\0' "abi=cap tenant=6 image=0 template=rt shared=1 pool=32 tenants=/et
 printf '%s\0' "abi=cap tenant=6 image=0 builder=rt core=0" > "$tmp/cmd2"
 printf '%s\0' "abi=cap tenant=6 image=0 runner=rt core=0" > "$tmp/cmd3"
 printf '%s\0' "abi=cap tenant=6 image=0 runner=rt core=1" > "$tmp/cmd4"
-printf '%s\0' "net=7000 control 7000 role=control tenant=6 tcp=own image=1 core=1" > "$tmp/cmd5"
+printf '%s\0' "net=7000 abi=cap control 7000 role=control tenant=6 tcp=own image=1 core=1" > "$tmp/cmd5"
 timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp 2 -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \

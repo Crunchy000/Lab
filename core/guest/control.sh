@@ -41,13 +41,13 @@ $tool keygen "$tmp/tenant.key"
 $tool keygen "$tmp/other.key"
 cargo build --release --features isolation --bin core -q
 # CORE_ARCH=x86_64 (x86.sh): the programs for the x86-64 core.
-triple="${CORE_ARCH:-aarch64}-unknown-linux-musl"
+triple="${CORE_ARCH:-aarch64}-unknown-none"
 (cd linux/control && TENANT_KEY="$tmp/tenant.key.pub" cargo build --release -q --target "$triple")
 bin=linux/control/target/$triple/release
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=7000 control 7000 role=control tenant=1 tcp=own\0' > "$tmp/cmd0"
-printf 'job a tenant=1\0' > "$tmp/cmd1"
-printf 'job b tenant=2\0' > "$tmp/cmd2"
+printf 'net=7000 abi=cap control 7000 role=control tenant=1 tcp=own\0' > "$tmp/cmd0"
+printf 'abi=cap job a tenant=1\0' > "$tmp/cmd1"
+printf 'abi=cap job b tenant=2\0' > "$tmp/cmd2"
 
 python3 - "$bin/job-v1" "$tmp/outside.elf" <<'PY'
 import struct, sys
