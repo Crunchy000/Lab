@@ -304,6 +304,12 @@ name = "layerhdr"
 path = "fuzz_targets/layerhdr.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "codetree"
+path = "fuzz_targets/codetree.rs"
+test = false
+doc = false
 bench = false
 
 [[bin]]

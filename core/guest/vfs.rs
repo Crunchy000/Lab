@@ -134,30 +134,25 @@ pub struct Tree {
 
 impl Tree {
     /// The most files a tree holds.
-    pub const MAX_FILES: usize = 4096;
+    pub const MAX_FILES: usize = crate::codetree::MAX_FILES;
 
     /// Parse `b`: records of a name's length (u16 LE), the name (a relative
-    /// path), the file's length (u32 LE), the file's bytes. Each name must
-    /// be its own normal form (no `.`, `..`, empty part, or leading `/`) of
-    /// `a-z A-Z 0-9 . _ - /`, at most 255 bytes, there once, and not also a
+    /// path), the file's length (u32 LE), the file's bytes, read by the
+    /// verified `codetree::records` (every record inside `b`, tiling it;
+    /// each name 1 to 255 bytes of `a-z A-Z 0-9 . _ - /`; at most
+    /// `MAX_FILES`). Each name must also be its own normal form (no `.`,
+    /// `..`, empty part, or leading `/`), there once, and not also a
     /// directory of another. `None` if any is not.
     pub fn parse(b: &[u8]) -> Option<Tree> {
         let mut t = Tree { files: BTreeMap::new(), dirs: BTreeSet::new(), bytes: Vec::new() };
         t.dirs.insert(String::from(CODE_ROOT));
-        let mut at = 0usize;
-        while at < b.len() {
-            let nl = u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?) as usize;
-            let name = b.get(at.checked_add(2)?..at.checked_add(2)?.checked_add(nl)?)?;
-            let sat = at.checked_add(2)?.checked_add(nl)?;
-            let size = u32::from_le_bytes(b.get(sat..sat.checked_add(4)?)?.try_into().ok()?) as usize;
-            let data = b.get(sat.checked_add(4)?..sat.checked_add(4)?.checked_add(size)?)?;
-            at = sat.checked_add(4)?.checked_add(size)?;
-            if name.is_empty() || name.len() > 255 || !name.iter().all(|&c| c.is_ascii_alphanumeric() || b"._-/".contains(&c)) {
-                return None;
-            }
+        for r in crate::codetree::records(b)? {
+            let name = b.get(r.name..r.name.checked_add(r.nlen)?)?;
+            let data = b.get(r.data..r.data.checked_add(r.dlen)?)?;
+            let size = r.dlen;
             let name = core::str::from_utf8(name).ok()?;
             let full = alloc::format!("{CODE_ROOT}/{name}");
-            if normalize(&full) != full || t.files.contains_key(&full) || t.dirs.contains(&full) || t.files.len() >= Tree::MAX_FILES {
+            if normalize(&full) != full || t.files.contains_key(&full) || t.dirs.contains(&full) {
                 return None;
             }
             let off = t.bytes.len();

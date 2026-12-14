@@ -108,6 +108,8 @@ pub mod regids;
 pub mod sharing;
 #[path = "../src/layerhdr.rs"]
 pub mod layerhdr;
+#[path = "../src/codetree.rs"]
+pub mod codetree;
 #[path = "../src/nospec.rs"]
 pub mod nospec;
 #[path = "../src/sys.rs"]
