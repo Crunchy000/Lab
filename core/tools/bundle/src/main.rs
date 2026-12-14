@@ -7,6 +7,13 @@
 //!                                     a tenant's program update for its control task
 //!                                     (guest/linux/control), signed by the tenant's (HSS/LMS) key
 //!
+//!   bundle deploy KEY ZIP NAME OUT [--version N]
+//!                                     a registry tenant's code (a zip with app.py or app.js) for the
+//!                                     deploy service (guest/linux/deploy), signed by the tenant's key;
+//!                                     the version is the time in milliseconds unless given
+//!   bundle rollback KEY SHA256 NAME OUT [--version N]
+//!                                     point the tenant back at a zip deployed before
+//!
 //! The signer is an offline tool: keep KEY off the device. The core only
 //! ever holds the public half (`CORE_RELEASE_KEY`, see guest/build.rs).
 //!
@@ -159,6 +166,32 @@ fn request(key: &mut SigningKey, magic: &[u8; 8], nonce: &[u8; 16], target: u32,
     b
 }
 
+/// A deploy message (`codezip::msg`): its signed head, the zip, the
+/// signature over the head.
+fn deploy_msg(key: &mut SigningKey, version: u64, sha: &[u8; 32], zip: &[u8], name: &str) -> Vec<u8> {
+    let mut b = codezip::msg::head(version, sha, zip.len() as u64, name);
+    let sig = sign_msg(key, &b);
+    b.extend_from_slice(zip);
+    b.extend_from_slice(&sig);
+    b
+}
+
+/// `--version N` from the flags after the positional words, or the time in
+/// milliseconds (above any version a signer made a moment before).
+fn deploy_version(rest: &[String]) -> u64 {
+    let mut it = rest.iter();
+    let mut version = None;
+    while let Some(flag) = it.next() {
+        let v = it.next().unwrap_or_else(|| die("flag without a value"));
+        match flag.as_str() {
+            "--version" => version = Some(v.parse().unwrap_or_else(|_| die("bad --version"))),
+            "--unchecked" => {}
+            _ => die("unknown flag"),
+        }
+    }
+    version.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1))
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("bundle: {msg}");
     exit(2)
@@ -273,7 +306,35 @@ fn main() {
             save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
             fs::write(&a[3], b).unwrap_or_else(|e| die(&e.to_string()));
         }
-        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT | statreq KEY NONCE_HEX OUT | tlogreq KEY NONCE_HEX NAME CURSOR OUT"),
+        Some(w @ ("deploy" | "rollback")) if a.len() >= 5 => {
+            let bytes = fs::read(&a[1]).unwrap_or_else(|e| die(&e.to_string()));
+            let mut key = SigningKey::from_bytes(&bytes).unwrap_or_else(|_| die("not a signing key"));
+            let name = &a[3];
+            if !codezip::msg::is_name(name.as_bytes()) {
+                die("a tenant's name is 1 to 64 of a-z, 0-9 and -");
+            }
+            let (zip, sha) = if w == "deploy" {
+                let zip = fs::read(&a[2]).unwrap_or_else(|e| die(&e.to_string()));
+                // `--unchecked 1`: sign it anyway (for tests of the
+                // service's own check).
+                let unchecked = a[5..].windows(2).any(|w| w[0] == "--unchecked" && w[1] == "1");
+                if let (false, Err(why)) = (unchecked, codezip::zip::check(&zip, 1 << 30)) {
+                    die(&format!("{}: {why}", a[2]));
+                }
+                let mut h = sha256::Sha256::new();
+                let _ = h.update(&zip);
+                let sha = h.finish();
+                (zip, sha)
+            } else {
+                (Vec::new(), codezip::msg::unhex32(&a[2]).unwrap_or_else(|| die("SHA256 is 64 hex digits")))
+            };
+            let version = deploy_version(&a[5..]);
+            let b = deploy_msg(&mut key, version, &sha, &zip, name);
+            save(&a[1], key.as_slice()); // the one-time key is spent before the signature leaves
+            fs::write(&a[4], b).unwrap_or_else(|e| die(&e.to_string()));
+            println!("version {version} sha256 {}", codezip::msg::hex(&sha));
+        }
+        _ => die("usage: bundle keygen KEY | sign KEY ELF OUT [--version N] [--heap-kib K] [--mem-mib M] [--ports A,B] | check PUB FILE | update KEY ELF OUT --target P [--version N] | logreq KEY NONCE_HEX TARGET CURSOR OUT | statreq KEY NONCE_HEX OUT | tlogreq KEY NONCE_HEX NAME CURSOR OUT | deploy KEY ZIP NAME OUT [--version N] | rollback KEY SHA256 NAME OUT [--version N]"),
     }
 }
 
@@ -507,6 +568,34 @@ mod tests {
             long.push(0);
             assert!(!ours(&pk, &long, &msg), "a byte after the signature");
         }
+    }
+
+    /// A deploy message parses back to what was signed, and the deploy
+    /// service's check (the verified HSS/LMS over its 120-byte head)
+    /// accepts it; with any byte of the head changed, or another key, it
+    /// does not.
+    #[test]
+    fn deploy_message_verifies_over_its_head() {
+        let zip = b"PK-not-checked-here".to_vec();
+        let sha = [9u8; 32];
+        let (b, pk) = {
+            let mut k = key(0).lock().unwrap();
+            let pk = k.1;
+            (deploy_msg(&mut k.0, 77, &sha, &zip, "alpha"), pk)
+        };
+        let d = codezip::msg::parse(&b, 1 << 20).unwrap();
+        assert_eq!((d.version, d.name, d.zip, d.sha256), (77, "alpha", &zip[..], sha));
+        let ok = |pk: &[u8], d: &codezip::msg::Deploy| lms::hss_verify(pk, d.sig, 0, d.sig.len(), d.signed, 0, d.signed.len());
+        assert!(ok(&pk, &d));
+        for i in 0..codezip::msg::HDR {
+            let mut t = b.clone();
+            t[i] ^= 1;
+            if let Ok(d) = codezip::msg::parse(&t, 1 << 20) {
+                assert!(!ok(&pk, &d), "byte {i} of the head changed");
+            }
+        }
+        let other = key(1).lock().unwrap().1;
+        assert!(!ok(&other, &d));
     }
 
     /// Against an independent implementation (hbs-lms): every LM-OTS type

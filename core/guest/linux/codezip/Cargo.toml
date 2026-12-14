@@ -1,0 +1,14 @@
+[package]
+name = "codezip"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A tenant's code as a zip: the signed deploy message, the manifest, and the zip check (its central directory: names, methods, sizes), shared by the deploy service, the code loader and the bundle tool"
+
+# No std: used by capability tasks (../deploy, ../loader) and by the host
+# tool (../../../tools/bundle). `cargo test` here runs on the host.
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

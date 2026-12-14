@@ -131,7 +131,7 @@ layer = "core"
 name = "Capability ABI calls (cap.rs): descriptors, clocks, random, poll, memory, threads"
 status = "tested"
 evidence = "guest/cap.sh, guest/x86.sh cap; panic audit"
-files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi"]
+files = ["guest/cap.rs", "guest/cap.sh", "guest/linux/capabi", "guest/linux/probe"]
 relies = ["capgate", "usercopy", "vmem", "threads"]
 
 [[component]]
@@ -250,9 +250,9 @@ relies = ["glue"]
 [[component]]
 id = "files"
 layer = "core"
-name = "Overlay storage: disk limits, in-bounds reads and writes"
+name = "File reads in bounds (the core's span; the browser runtime's Store: limits, in-bounds reads and writes)"
 status = "proven"
-evidence = "src/files.rs: Store (create, read, write, truncate, remove), span"
+evidence = "src/files.rs: span (every read of a task's files), Store (create, read, write, truncate, remove; wasm/)"
 files = ["src/files.rs", "guest/vfs.rs"]
 relies = ["glue"]
 
@@ -340,8 +340,8 @@ id = "arenas"
 layer = "core"
 name = "Heap shares per container, charging each call, restart on spill"
 status = "tested"
-evidence = "guest/heap.sh (PR CI; 4 cores nightly); per-call peak checked by the fuzz build"
-files = ["guest/rt.rs", "guest/heap.sh", "src/pages.rs"]
+evidence = "per-call peak checked by the fuzz build (guest/capfuzz.sh); heap.sh, which used a share up from a Linux program, went with the Linux layer (ROADMAP.md)"
+files = ["guest/rt.rs", "src/pages.rs"]
 relies = ["heapres"]
 
 [[component]]
@@ -375,10 +375,10 @@ files = ["guest/core.rs"]
 [[component]]
 id = "glue"
 layer = "core"
-name = "Syscall dispatch, sockets, epoll, VFS, policy glue"
+name = "A task's per-run record, its own TCP's frames, the read-only file view, policy glue"
 status = "tested"
-evidence = "guest/linux.sh, web.sh, procs.sh, secrets.sh; planted bugs; syscall fuzzing (guest/fuzz.sh); the VFS on the host (unit/src/tests/vfs.rs)"
-files = ["guest/linux.rs", "guest/sock.rs", "guest/vfs.rs", "guest/fuzz.sh", "guest/secrets.sh", "unit/src/tests/vfs.rs"]
+evidence = "guest/cap.sh, web.sh, procs.sh, secrets.sh; planted bugs; capability ABI fuzzing (guest/capfuzz.sh); the file view on the host (unit/src/tests/vfs.rs)"
+files = ["guest/linux.rs", "guest/vfs.rs", "guest/capfuzz.sh", "guest/secrets.sh", "unit/src/tests/vfs.rs"]
 relies = ["usercopy", "vmem", "abi"]
 
 [[component]]
@@ -392,7 +392,7 @@ files = ["guest/asm/secondary.S"]
 [[component]]
 id = "threadglue"
 layer = "core"
-name = "Thread glue (clone, futex, scheduler loop)"
+name = "Thread glue (thread_spawn, futex, scheduler loop)"
 status = "tested"
 evidence = "guest/threads.sh (QEMU_SMP=4, nightly)"
 files = ["guest/core.rs"]
@@ -404,15 +404,6 @@ name = "Watchdog and process restart"
 status = "tested"
 evidence = "guest/procs.sh, web.sh"
 files = ["guest/core.rs"]
-
-[[component]]
-id = "vdso"
-layer = "core"
-name = "vDSO: the clock page each process gets (built by the core, run at EL0 as the process's own)"
-status = "tested"
-evidence = "guest/clock.sh (agrees with the system call, cheaper), cpu.sh (the watchdog check-in)"
-files = ["guest/vdso.rs", "guest/asm/vdso.S", "guest/clock.sh", "guest/cpu.sh"]
-relies = ["usercopy", "mmu"]
 
 [[component]]
 id = "checksum"
@@ -436,7 +427,7 @@ id = "envelope"
 layer = "core"
 name = "Tenant envelopes: LOAD and LOGS only by a tenant's control task, only for its own tenant's processes; a registry tenant's log only with its signature"
 status = "proven"
-evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable, lemma_shipper_only_tenant_logs; guest/control.sh, guest/logs-registry.sh"
+evidence = "src/envelope.rs: may_load_exec, lemma_other_tenant_untouchable, may_read_log_exec, lemma_other_tenant_logs_unreadable, may_read_tenant_log_exec, lemma_tenant_log_unsigned_unreadable, lemma_shipper_only_tenant_logs, may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only; guest/control.sh, guest/logs-registry.sh, guest/codeload.sh"
 files = ["src/envelope.rs", "guest/control.sh", "guest/logs-registry.sh"]
 relies = ["elf", "chunks", "logauth"]
 
@@ -455,8 +446,26 @@ layer = "el0"
 name = "Log shipper: registry tenants' logs to object storage, in pieces (the operator's)"
 status = "contained"
 evidence = "guest/linux/logship, a capability task (abi=cap: capgate, its own TCP out only to its out= address, netown); the core lets it read registry tenants' logs only (envelope: lemma_shipper_only_tenant_logs); SigV4 over the verified sha256.rs; guest/logship.sh"
-files = ["guest/linux/logship/src/main.rs", "guest/linux/logship/src/s3.rs", "guest/logship.sh"]
+files = ["guest/linux/logship/src/main.rs", "guest/linux/s3cap/src/s3.rs", "guest/logship.sh"]
 relies = ["envelope", "tlog", "capgate", "capglue"]
+
+[[component]]
+id = "deploy"
+layer = "el0"
+name = "Deploy service: a tenant's code zip, signed by its key, to object storage with a manifest (the operator's)"
+status = "contained"
+evidence = "guest/linux/deploy, a capability task (abi=cap: capgate, its own TCP, out only to its out= address, netown); the tenant's signature checked with the verified lms.rs, the zip hashed with the verified sha256.rs; the zip check and message parse unit-tested and mutated (guest/linux/codezip); guest/deploy.sh"
+files = ["guest/linux/deploy/src/main.rs", "guest/linux/codezip/src/msg.rs", "guest/linux/codezip/src/zip.rs", "guest/deploy.sh"]
+relies = ["lms", "capgate", "capglue"]
+
+[[component]]
+id = "loader"
+layer = "el0"
+name = "Code loader: registry tenants' code from object storage, checked and handed to the core on first request (the operator's)"
+status = "contained"
+evidence = "guest/linux/loader, a capability task (abi=cap, its own TCP out only to its out= address); only role=loader may install code and that role does nothing else (envelope: may_install_code_exec, lemma_loader_only_code, lemma_code_loader_only); SHA-256 against the manifest and the zip's name, the zip check and CRC-32s (guest/linux/codezip); the core's vfs::Tree parse; guest/codeload.sh"
+files = ["guest/linux/loader/src/main.rs", "guest/vfs.rs", "guest/registry.rs", "guest/codeload.sh"]
+relies = ["envelope", "capgate", "capglue", "deploy"]
 
 [[component]]
 id = "tlog"

@@ -11,6 +11,10 @@
 # The VM's server also runs its own TCP (apptcp, `tcp=own`) and answers
 # HTTP on it from the same tokio runtime, as an app with both would.
 set -euo pipefail
+# To fix: this runs Linux programs on the core, which has no Linux layer
+# any more (core/ROADMAP.md, "Removing the Linux layer").
+echo "grpcudp.sh: to fix: the core has no Linux layer (core/ROADMAP.md)" >&2
+exit 2
 cd "$(dirname "$0")"
 cargo build --release --features isolation,linux -q
 (cd linux/grpcudp && cargo build --release -q --example echo && cargo build --release -q --example echo --target aarch64-unknown-linux-musl)

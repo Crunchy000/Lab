@@ -180,9 +180,16 @@ pub mod vfs;
 pub mod vol;
 
 /// What the core does while `vol.rs` waits for the disk (`core.rs`: look
-/// at a card that cannot interrupt): nothing here, where no card waits.
+/// at a card that cannot interrupt). No card waits here; instead, on its
+/// third look in one wait, an NVMe controller that holds its I/O commands
+/// (`hold_io`) does them: a request that takes its time.
 #[cfg(test)]
-pub fn disk_waiting(_looked: &mut u64) {}
+pub fn disk_waiting(looked: &mut u64) {
+    *looked += 1;
+    if *looked == 3 {
+        device::serve_nvme();
+    }
+}
 
 /// The glue's console, `crate::println!` as in the guest: each line goes to
 /// `arch::said`. It is defined after every module, so none of them picks

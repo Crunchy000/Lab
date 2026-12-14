@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Image slots of any size. The staged-image area is 16 MiB; `slot=OFF+SIZE`
-# (MiB) on a command line gives a process any part of it.
+# (MiB) on a command line gives a process any part of it. The programs are
+# the capability task `probe` (guest/linux/probe), in `slot` mode.
 #   boot 1: a 9 MiB program in a 12 MiB slot (the fixed slots are 4 MiB),
 #           beside a small one in a 1 MiB slot: it reads all its data back.
 #   boot 2: sixteen processes, each its own program in its own 1 MiB slot
@@ -9,18 +10,18 @@
 #   boot 3: two slots that overlap: the boot stops and says so.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
+cargo build --release --features isolation -q
 # CORE_ARCH=x86_64 (x86.sh): the programs for the x86-64 core.
-triple="${CORE_ARCH:-aarch64}-unknown-linux-musl"
-(cd linux/hello && cargo build --release -q --target "$triple")
-hello=linux/hello/target/$triple/release/hello
+triple="${CORE_ARCH:-aarch64}-unknown-none"
+(cd linux/probe && cargo build --release -q --target "$triple")
+probe=linux/probe/target/$triple/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 head -c $((9 << 20)) /dev/urandom > "$tmp/blob"
-(cd linux/hello && BIG_BLOB="$tmp/blob" cargo build --release -q --features big --target "$triple" --target-dir "$tmp/big")
-big="$tmp/big/$triple/release/hello"
+(cd linux/probe && BIG_BLOB="$tmp/blob" cargo build --release -q --features big --target "$triple" --target-dir "$tmp/big")
+big="$tmp/big/$triple/release/probe"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-python3 - "$hello" "$tmp" <<'PY'
+python3 - "$probe" "$tmp" <<'PY'
 import sys
 b = open(sys.argv[1], "rb").read()
 old = b"slot-marker:unpatched!"
@@ -42,22 +43,22 @@ cmd() { printf '%s\0' "$2" > "$tmp/cmd$1"; echo "-device loader,file=$tmp/cmd$1,
 # Boot 1: 12 MiB + 1 MiB.
 qemu 512M "$tmp/a.log" \
   -device "loader,file=$big,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$hello,addr=0x47c00000,force-raw=on" \
-  $(cmd 0 "hello slot big slot=0+12") $(cmd 1 "hello slot small slot=12+1")
+  -device "loader,file=$probe,addr=0x47c00000,force-raw=on" \
+  $(cmd 0 "abi=cap probe slot big slot=0+12") $(cmd 1 "abi=cap probe slot small slot=12+1")
 
 # Boot 2: sixteen programs.
 args=()
 for k in $(seq 0 15); do
   args+=(-device "loader,file=$tmp/copy$k,addr=$(printf '0x%x' $((0x47000000 + k * 0x100000))),force-raw=on")
-  args+=($(cmd "$k" "hello slot p$k slot=$k+1"))
+  args+=($(cmd "$k" "abi=cap probe slot p$k slot=$k+1"))
 done
 qemu 2304M "$tmp/b.log" "${args[@]}"
 
 # Boot 3: overlapping slots.
 qemu 512M "$tmp/c.log" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$hello,addr=0x47100000,force-raw=on" \
-  $(cmd 0 "hello slot x slot=0+2") $(cmd 1 "hello slot y slot=1+2")
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47100000,force-raw=on" \
+  $(cmd 0 "abi=cap probe slot x slot=0+2") $(cmd 1 "abi=cap probe slot y slot=1+2")
 
 python3 - "$tmp" "$(stat -c %s "$big")" <<'PY'
 import re, sys

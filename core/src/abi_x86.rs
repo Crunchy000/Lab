@@ -1,6 +1,9 @@
 //! Linux on x86-64, where it differs from Linux on aarch64.
 //!
-//! Inside the core a Linux system call has aarch64's number and aarch64's
+//! Not built into the core since its Linux layer went (December 2026); kept,
+//! with its proofs and tests, until it is retired with them (ROADMAP.md).
+//!
+//! Inside the core a Linux system call had aarch64's number and aarch64's
 //! arguments (`guest/linux.rs`, `guest/sock.rs`, the thread calls in
 //! `guest/core.rs`). A program built for x86-64 uses another numbering,
 //! still has the calls aarch64 never had (`open`, `stat`, `poll`, ...), and

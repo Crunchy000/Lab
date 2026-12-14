@@ -11,12 +11,14 @@
 #   OUT/test                  which test, and the deadline it runs under
 #
 #   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, web,
-#                                       disk, node, or crash and hang, which
-#                                       must end early
+#                                       or crash and hang, which must end
+#                                       early (disk and node: to fix)
 #
-# web: the tokio + hyper server (linux/web) on port 8080, running its own
+# web: the probe's HTTP server (probe serve) on port 8080, running its own
 # TCP over the network card (ENA on an instance), its address from DHCP;
 # GET /quit ends the run. lab-aws boot-native talks to it from the helper.
+#
+# disk and node are to fix: they ran Linux programs (ROADMAP.md).
 #
 # disk: a 64 MiB raw region on the instance's data volume (the second NVMe
 # disk: the boot disk, partitioned, is never written), checked from boot to
@@ -60,52 +62,35 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cd "$core/guest"
-cargo build --release --features isolation,linux --bin core -q
+cargo build --release --features isolation --bin core -q
 elf="$core/guest/target/aarch64-unknown-none/release/core"
+# Every test runs the capability task `probe` (linux/probe).
+(cd linux/probe && cargo build --release -q --target aarch64-unknown-none)
+prog=linux/probe/target/aarch64-unknown-none/release/probe
 tar=()
 case "$test" in
   hello|crash|hang)
-    (cd linux/hello && cargo build --release -q)
-    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
     # crash: the program panics after 0.2 s, and the run must end there
     # (exit 3); hang: it sleeps 10 minutes, and the deadline must end the
     # run first (exit 4). images/graviton-test.sh boots both.
     case "$test" in
-      hello) cmd="hello" ;;
-      crash) cmd="hello crash first 200" ;;
-      hang) cmd="hello crash late 600000" ;;
+      hello) cmd="dir=/etc::/etc:ro probe" ;;
+      crash) cmd="probe crash first 200" ;;
+      hang) cmd="probe crash late 600000" ;;
     esac
     tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
     tar=(--tar "$work/base.tar")
     ;;
-  web)
-    (cd linux/web && cargo build --release -q --target aarch64-unknown-linux-musl)
-    prog=linux/web/target/aarch64-unknown-linux-musl/release/web
-    cmd="web tcp=own"
-    tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
-    tar=(--tar "$work/base.tar")
-    ;;
-  disk)
-    (cd linux/hello && cargo build --release -q)
-    prog=linux/hello/target/aarch64-unknown-linux-musl/release/hello
-    cmd="hello disk region=64"
-    tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$work/base.tar" .
-    tar=(--tar "$work/base.tar")
-    ;;
-  threads)
-    (cd linux/threads && cargo build --release -q)
-    prog=linux/threads/target/aarch64-unknown-linux-musl/release/threads
-    cmd="threads"
-    ;;
-  node) ;;
-  *) echo "graviton.sh: unknown test $test (hello, threads, web, disk, node, crash, hang)"; exit 1 ;;
+  web) cmd="net=8080 tcp=own probe serve 8080" ;;
+  threads) cmd="probe threads" ;;
+  disk|node)
+    # They ran Linux programs (hello disk; objstore and sqlrep) on the
+    # core's Linux layer, which is gone: to fix on the capability ABI.
+    echo "graviton.sh: the $test image is to fix: it ran Linux programs (ROADMAP.md)"; exit 1 ;;
+  *) echo "graviton.sh: unknown test $test (hello, threads, web, crash, hang; disk and node are to fix)"; exit 1 ;;
 esac
-if [[ $test == node ]]; then
-  DEADLINE="$deadline" "$here/node-stage.sh" "$out/stage.img" ${NODE_IP:-} > /dev/null
-else
-  cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
-  python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
-fi
+cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
+python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
 (( $(stat -c %s "$out/stage.img") <= 0x2000000 )) || { echo "graviton.sh: stage.img is over the 32 MiB at 0x4600_0000"; exit 1; }
 
 (cd "$core/uefi" && CORE_ELF="$elf" STAGE_IMG="$out/stage.img" BOOT_LIMIT="${BOOT_LIMIT:-3}" \

@@ -23,6 +23,5 @@ panic = "abort"
 [dependencies]
 capabi = { path = "../capabi" }
 caprt = { path = "../caprt" }
-# The verified SHA-256 (../../../src/sha256.rs) for the requests' SigV4
-# signatures. Must match ../../Cargo.toml (and tools/get-verus.sh).
-vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+# The object store client (SigV4 over the verified SHA-256).
+s3cap = { path = "../s3cap" }

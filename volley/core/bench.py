@@ -81,6 +81,9 @@ def sh(cmd, **kw):
 # ------------------------------------------------------------------ build --
 
 def build():
+    # To fix: volley ran on the core as a Linux program, and the core has no
+    # Linux layer any more (core/ROADMAP.md).
+    sys.exit("bench.py: to fix: the core has no Linux layer (core/ROADMAP.md)")
     log("build: volley for the core (static aarch64 musl), the core, volley for the host (glibc)")
     sh([os.path.join(HERE, "build.sh")])
     sh(["cargo", "build", "--release", "-q", "--features", "isolation,linux"], cwd=os.path.join(LAB, "core", "guest"))

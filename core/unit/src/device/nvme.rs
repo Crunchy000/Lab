@@ -93,6 +93,9 @@ pub struct Nvme {
     pub fatal: bool,
     /// Commands wait until `serve_nvme`.
     pub hold: bool,
+    /// I/O commands (not admin ones) wait until `serve_nvme`, or until the
+    /// driver has waited for them (`disk_waiting`, the unit build's).
+    pub hold_io: bool,
     /// The commands one `serve_nvme` fetches complete last first.
     pub backwards: bool,
     /// Firmware left the controller enabled, with admin queues of its own
@@ -140,6 +143,11 @@ impl Nvme {
         1 << self.lbads
     }
 
+    /// Put `bytes` (one block) at block `lba`, as if it had been written.
+    pub fn set_block(&mut self, lba: u64, bytes: &[u8]) {
+        self.disk.insert(lba, bytes.to_vec());
+    }
+
     /// The bytes of block `lba` (zeros if never written).
     pub fn block_bytes(&self, lba: u64) -> Vec<u8> {
         self.disk.get(&lba).cloned().unwrap_or_else(|| vec![0; self.block() as usize])
@@ -157,6 +165,7 @@ pub fn nvme(nsze: u64) -> Nvme {
         never_ready: false,
         fatal: false,
         hold: false,
+        hold_io: false,
         backwards: false,
         running: false,
         lie: NvmeLie::None,
@@ -386,7 +395,7 @@ impl Machine {
         let queued = (old + size - head) % size;
         let more = (t + size - old) % size;
         sq.tail = t;
-        let hold = n.hold;
+        let hold = n.hold || (q != 0 && n.hold_io);
         let slow = q == 0 && n.slow_admin > 0;
         if slow {
             n.admin_wait = n.slow_admin;

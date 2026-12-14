@@ -10,6 +10,19 @@ The same map as a component diagram: [ASSURANCE-DIAGRAM.md](ASSURANCE-DIAGRAM.md
 The design properties behind the proven claims, in plain words:
 [PROVEN.md](PROVEN.md).
 
+**Since December 2026 the core has no Linux layer.** Every task is on the
+capability ABI (`svc #2`, [CAPABI.md](CAPABI.md)); the Linux calls (`svc #0`),
+the native calls (`svc #1`), the vDSO, the socket and epoll layer, clone,
+the writable file overlay and the per-process `/data` volumes are gone from
+the core. Rows below about those (the x86-64 Linux translation in
+`src/abi_x86.rs`, the native device calls, persistent volumes, the overlay's
+disk limits) are proofs of code the core no longer runs on that path; they
+stand until those modules are retired with the proofs that cover them.
+Tests and results that name a Linux program (tokio, musl, CPython's own
+HTTP server, `persist.sh`, `region.sh`) were run on the Linux layer and are
+history; the apps behind them (sqlrep, objstore, edge) are to fix
+(ROADMAP.md).
+
 ## Proven (Verus, `./verify.sh --verify`)
 
 | Claim | Where |
@@ -58,6 +71,7 @@ The design properties behind the proven claims, in plain words:
 | **The link table: gateway to handlers, and the request queue.** Every read, write, poll and shutdown of a link acts only for the task that holds that end, and on an accepting end only once it was accepted; it changes no other link and no listener, and what one end writes is what the other reads, in order, at most 64 KiB of it unread. A link is made only by a task its listener grants (`link=NAME`, or the registry's gateways), and its connecting end is that task's. A request made for a template (a tenant's handler, or a registry layer) waits only in that template's backlog or on a run's copy bound to the listener it was made for, whose task the core said runs that template when it was handed over (`tpl_of`); it is accepted only by that copy's task, never by the template itself, so a template cannot take, before it freezes, a request meant for its clones. The template's task never reads, writes, polls or shuts a request no run has taken, and once a run has accepted a link it is never refused, handed or queued again. A registry runner is bound to another layer only with nothing waiting on it. A link is removed by its ends only once neither holds it. A task that ends holds no end afterwards. At most 1,024 links, and a link joins a listener's queue or a backlog only while fewer than 64 wait there. Trusted (the glue, `guest/links.rs`): the lock around every call, that `tpl_of` (read from the core's slot state) is true, and the order requests are placed in, which decides who waits, not who may read what | `src/linktab.rs`: `Table::wf` (`at_ok`), `read`, `write`, `shut`, `connect`, `accept`, `hand`, `bind`, `retire`, `drop_owner`, `refuse`, `queue`, `warm`, `Bytes`; 16 mutants; fuzzed against a record of who holds what (`fuzz/fuzz_targets/linktab.rs`) |
 | **The capability ABI's descriptors (`abi=cap`).** A task on the capability ABI holds only: its three standard streams, the listeners it was granted (a clone, its own copies of them), the link ends it accepted or opened (the gateway's, `link=NAME`), the network descriptor of its own TCP (the gateway's, `tcp=own`; a table made for a task that runs no TCP of its own never holds one, however it was made or restored, so only the gateway's calls reach the card), the read-only directories it was granted and what it opened beneath them. Every directory or file in its table is a canonical path (no empty, `.` or `..` component) at or beneath one of its granted directories: every way in (a grant, an open, a layer's restored table) checks this at run time against the task's own grants, and nothing else adds a path. A call changes at most the slot it names (or the lowest free one, for a new descriptor), and never what a live slot names; nothing writes a file or directory. A clone keeps its template's numbers, with no link end (of either kind) or network descriptor, and each listener only as the clone's own copy. A table restored from the layer store, from any bytes, has no link end or network descriptor, listeners only among the layer's own, and paths only beneath the directories the layer was granted, or is refused. Trusted (the glue, `guest/cap.rs`): which call is made with a descriptor's contents; what that reaches is bounded here and by the link table, which answers only the holder | `src/captab.rs`: `Caps::wf` (`confined`, `no_net`), `open`, `admits`, `grant_dir`, `accepted`, `connected`, `net`, `for_clone`, `restore`, `set_nonblock`, `set_pos`, `close`; 14 mutants |
 | **A saved layer's header is read safely.** Whatever bytes the layer store gives back (they are first checked against digests kept only in the core's memory), the header read from them is refused or fits the window it is applied to: exactly that many pages, every permission run non-empty and at most read-execute (never writable and executable) and covering every page, its own pages each inside the window and none twice, and nothing but zeros after its bitmap; nothing outside the bytes is read | `src/layerhdr.rs`: `parse`, `fits`; 3 mutants |
+| **A tenant's uploaded code is read safely.** The code loader hands the core a tenant's files from object storage (`core_code`, untrusted bytes): the records it reads tile those bytes exactly, from the first to the last with nothing left over, each name and file inside them, its lengths the ones its own header gives, each name 1 to 255 bytes of `a-z A-Z 0-9 . _ - /`, at most 4096 files; nothing outside the bytes is read. Trusted (the glue, `vfs::Tree::parse`): each name's normal form (verified `policy::normalize`), no name twice, no file also another's directory | `src/codetree.rs`: `records`, `rec`, `name_ok` (`tiles`, `rec_at`); 4 mutants |
 | **The layer store's digests: the padding fed to the CPU's SHA-256 instructions.** Where the CPU has SHA-256 instructions, the store's digests are computed with them: the message's whole 64-byte blocks, then `tail`. For every message, those blocks followed by `tail` are exactly the message followed by its FIPS 180-4 padding (0x80, the fewest zeros, the length in bits as 8 bytes most significant first), a whole number of blocks. Trusted: the instructions' compression, which the store uses only after they give the verified `sha256.rs`'s digest for every length from 0 to 200 bytes and a whole 256 KiB group at boot (`store::sha_setup`; `guest/pyhttp.sh` checks they are used and agree); `sha256.rs` is proven to compute FIPS 180-4 (below), and this padding is proven to be its padding (`same_padding`) | `src/shapad.rs`: `tail`, `padded`; 3 mutants |
 | **The registry's layer ids.** A layer id holds a tenant of the registry file exactly when it is not free, a process slot's id never does, and no tenant holds two: a tenant's requests reach one layer, its own. A run of a layer is counted from when it starts (`take`, only on a layer that is built and not being dropped) until it ends (`put_back`); a layer is dropped (`drop_start`) only with no run counted, none is counted after, and only a dropped layer is freed (`release`). Each `claim` gives its id a generation it never had, and the record of which tenant each (id, generation) went to only grows, so a runner whose page map was made at one generation and finds the same generation there again serves the same tenant. Trusted (the glue, `guest/registry.rs`, `guest/core.rs`): the lock around every call, that a run's end is reported once, and the order of drop and retire (listener first, under the link table's lock) | `src/regids.rs`: `Ids::wf` (`tenure`), `claim`, `take`, `put_back`, `drop_start`, `release`; 7 mutants; fuzzed against a model (`fuzz/fuzz_targets/regids.rs`) |
 | **Whose memory a process starts from.** At boot, the core describes each process as it will run it (its template, role, tenant, ABI, `shared=1`, `tenants=`, whether it listens or names a tenant's secrets) and admits the machine only if: a clone's template is another process and a template, with the clone's ABI; a clone is its template's tenant unless that template is shared and the clone is a layer; a shared template names no secrets and does not listen; a clone listens only if it is a layer; the registry's runtime (one a machine) is a shared capability template and no clone, and its builders and runners are capability clones of it that are neither templates nor listeners. Proven from these (`chain`): any number of steps up a process's chain of templates, the memory is its own tenant's until the chain passes a shared template, so a process holds another tenant's memory only below a runtime that reads no secrets and takes no connections; and every registry tenant's layer is admitted on the registry's runtime (`registry_layers`). Trusted (the glue, `sharing_check`): that the description is read from the state the core then runs by, and that a command line naming `/secrets` is how a tenant's secrets are reached | `src/sharing.rs`: `ok`, `check`, `chain`, `registry_layers`; 6 mutants |
@@ -70,9 +84,9 @@ The design properties behind the proven claims, in plain words:
 | **An app's TCP is its own.** TCP is not in the core: an app started with `tcp=own` runs smoltcp in its own process (`guest/linux/apptcp`, linked in behind the libc socket calls). A TCP frame goes only to the process that holds its destination port, alone or through a block of its outgoing ports, or, when a port group holds the port, to a member of that group; a group (the copies of one lambda task) has the processes of one tenant only, and it is fixed at boot. A frame from an app goes on the wire only if it is our own ARP, or an unfragmented TCP segment (its source port read at the offset its IP header length gives) from a port it or its group holds, so one container cannot send as another; one that opens a connection (SYN without ACK) only to a destination its `out=` list names. The local ports of its outgoing connections come a block at a time (`PortBlocks`): a block is granted only if no one holds it and no port in it is held in the port table, and a port in someone else's block is never granted to listen on, so no port has two holders | `netown.rs`: `app_frame_kind` (`tcp_from`, `tcp_to`, `opens`), `tcp_route`; `policy.rs`: `PortBlocks` (`claim`, `owner_of`, `release_owner`), `claim_listen`, `PortTable::any_in`, `dest_allowed`; `netown.rs`: `Groups` (`new`, `pick`, `is_member`), `tcp_target`, `may_use_port`; the glue's rule in `netstack::own_may_send`; 17 mutants |
 | **The raw device only on a single-process machine.** The native calls that hand over the device (`svc #1` RECV, SEND, INFO) are allowed exactly when the machine runs one process; with two or more, no process takes another's frames or sends a raw frame through them (the hole fuzzing found) | `netown.rs`: `device_call_allowed` |
 | **Persistent volumes.** Each process's region of the disk lies on the disk and shares no sector with another's; the two halves of a region lie inside it and apart, each with room for its header; a header from the disk is believed only if it carries the magic and its own check and its payload fits in its half, so the payload read back is inside that process's region, whatever the disk holds | `src/volume.rs`: `Layout::new`, `region`, `lemma_disjoint`, `half`, `room`, `decode` (the SHA-256 self-check is named, not modelled); 5 mutants |
-| **Raw disk regions.** A process's raw region (`region=<MiB>`, `/dev/region`) is laid out by the same `Layout`, after the volumes; every request the glue sends for it goes through `at`, which gives a first sector only when the whole request lies in that process's region, so no offset or length an app passes reaches another process's sectors | `src/volume.rs`: `at`, `bytes`; 1 mutant. Tested: `unit/src/tests/vol.rs` (random accesses at any offsets, a disk finishing in any order, read back against a model, requests never outside the region), `guest/region.sh` (a crash, a reboot, the region's edges, nothing written past it; virtio-blk and NVMe) |
-| **Cache flushes (virtio-blk).** FLUSH is accepted only when offered; a flush request is the 16-byte header (type FLUSH, sector 0) and the status byte, and is sent only when FLUSH was negotiated | `src/blk.rs`: `init`, `submit_flush`, `request_ok`; 3 mutants. Tested: `unit/src/tests/blk.rs`; a volume save's order (payload, flush, header, flush) in `unit/src/tests/vol.rs` |
-| **Disk limits.** A container's writable overlay never holds more than its cap in all (16 MiB unless the core asks for more, and never over 1 GiB; on arm the core sets it to three quarters of the container's heap share, or what `disk=` says, at most 16 MiB, so a full overlay is `ENOSPC` rather than a restart, `guest/heap.sh`, or to its scratch region's size when it has one, `scratch=`), no file is longer than the store's own limit (8 MiB; 1 GiB in a store of more than 16 MiB), and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
+| **Raw disk regions.** A raw region of the disk (the layer store's; until December 2026 also a process's own, `region=<MiB>`, `/dev/region`) is laid out by `Layout`; every request the glue sends for it goes through `at`, which gives a first sector only when the whole request lies in that process's region, so no offset or length an app passes reaches another process's sectors | `src/volume.rs`: `at`, `bytes`; 1 mutant. Tested: `unit/src/tests/vol.rs` (random accesses at any offsets, a disk finishing in any order, read back against a model, requests never outside the region) |
+| **Cache flushes (virtio-blk).** FLUSH is accepted only when offered; a flush request is the 16-byte header (type FLUSH, sector 0) and the status byte, and is sent only when FLUSH was negotiated | `src/blk.rs`: `init`, `submit_flush`, `request_ok`; 3 mutants. Tested: `unit/src/tests/blk.rs` |
+| **Disk limits.** A file store (`files::Store`: the browser runtime's, `wasm/`; until December 2026 also a container's writable overlay in the core, which is now read-only) never holds more than its cap in all (16 MiB unless asked for more, and never over 1 GiB), no file is longer than the store's own limit (8 MiB; 1 GiB in a store of more than 16 MiB), and files plus directories never number more than 128, whatever it asks; the byte count the limit is checked against is always exactly the sum of the files' lengths, so it cannot drift; a refused request changes nothing | `src/files.rs`: `Store` (invariant `wf`, `lemma_limits`, `with_cap`, `create`, `write`, `truncate`, `remove`, `add_dir`) |
 | **Tenant secrets.** A path in the base image under `/secrets/` is visible to a tenant exactly when its next component is that tenant's name, followed by `/` or the end; so two tenants with different names never both see a path inside `/secrets/<name>` (`lemma_secrets_apart`), however the names relate (one a prefix of the other included). The core drops every entry this refuses when it builds a process's view of the base image, so no later lookup, listing, copy-up or `env=` file can reach it (tested, `guest/secrets.sh`). Which tenant a process is comes from its command line; the boot stops rather than put a process in a tenant its command line does not name (unverified `check_tenants` in `guest/core.rs`, tested by the same script) | `src/policy.rs`: `visible`, `visible_spec`, `lemma_secrets_apart` |
 | **The heap reserve.** Each container's reserve segment (and the core's) hands out only addresses inside its own 1 MiB, each block aligned as asked and after every block still live there, so segments never overlap; a segment whose blocks are all freed starts over, and a block is refused exactly when it does not fit after what the segment has handed out since it was last empty, so an empty segment serves any allocations whose sizes, each with the padding its alignment can cost (one byte less than the alignment), add up to 1 MiB. With the per-container shares this is what makes running out of heap a restart of one container rather than a stop (No panics, below) | `src/heap.rs`: `Reserve::alloc`, `free`, invariant `wf`, `seg_addr`, `seg_of` |
 | **File reads and writes stay in the file.** A read returns exactly the bytes in `[off, off + len)` cut at the end of the file (overlay or base image); a write puts exactly the given bytes at `off`, zero-fills any gap and changes no other file; no offset or length, however large, overflows or panics | `files.rs`: `Store::read`, `Store::write` (`written`), `span` |
@@ -236,26 +250,14 @@ and one for the core:
   machine by growing files of holes (`hostile.sh`). The allocator counts every
   byte each call allocates: the most in any test is 152 KiB (`linux.sh`),
   and the fuzz build stops with a violation if any call goes over 1 MiB.
-* **The calls that need more can be refused.** Three buffers are as large
+* **The calls that need more can be refused.** One buffer is as large
   as the app's own data: the program a control task passes to LOAD (up to
-  the target's image slot), the snapshot of `/data` a sync writes to a
-  volume, and the saved `/data` read back at a start. Each is asked for
-  whole, in a way that can fail (`try_reserve_exact`), and filled 64 KiB
-  (the volume: 4 KiB) at a time. If the caller's share cannot hold it,
-  LOAD and the sync return `ENOMEM` and nothing has changed (a sync larger
-  than the volume is `ENOSPC` before anything is built); a process whose
-  saved `/data` cannot be read back starts without `/data`, and its syncs
-  return `EIO` rather than write over the copy. The same holds when the
-  copy is read but does not fit the process's disk limit (`disk=` made
-  smaller) or is not a snapshot this core reads: it is mounted whole or not
-  at all. Until December 2026 the part that fitted was mounted, and that
-  run's syncs saved the part over the whole (found in the proof review).
-  One case is left to the general rule that a boot stops when a process's
-  start does not fit its share: a copy that fits the share once but not
-  twice (the share made smaller, or more containers sharing the heap) is
-  read, and the store's own copy of it is then an allocation that cannot
-  fail. The machine stops at that boot with the allocator's message, not
-  the core's, and the saved copy is untouched. The list of unsupported
+  the target's image slot). It is asked for whole, in a way that can fail
+  (`try_reserve_exact`), and filled 64 KiB at a time. If the caller's share
+  cannot hold it, LOAD returns `ENOMEM` and nothing has changed. (Until
+  December 2026 the snapshot of `/data` a sync wrote to a volume, and the
+  copy read back at a start, were two more; they went with the Linux
+  layer.) The list of unsupported
   system call numbers the core has reported for a process stops at 32.
   Before this each was an allocation that could not fail, larger than a
   reserve segment, and one container could stop the machine: with 200,000
@@ -383,7 +385,7 @@ The browser build has the same two guarantees, checked the same way.
 
 | Claim | Script |
 |---|---|
-| **The functions path, end to end, on the default build.** The core built without the `linux` feature, so every task is on the capability ABI (`svc #2`) and any other call stops it unread. On that build: every capability call and its errors at EL0, the network descriptor only with `tcp=own` (`cap.sh`); the shared gateway, a capability task with its own TCP and the verified strict HTTP/1.1 parser, dispatching each request over a link to its tenant's handler (Rust on WASI preview 1 calls, Python, JavaScript) (`dispatch.sh`, `pyhttp.sh`, `jsrt-registry.sh`); registry tenants loaded on first request, run by shared runners, dropped when idle, with CPU accounting and caps per tenant (`registry.sh`, `cpu-registry.sh`); per-tenant logs and the log shipper (`logs-registry.sh`, `logship.sh`); the tenants file (`tenants.sh`); per-tenant control with signed updates, metrics and logs (`control.sh`); and the capability ABI fuzzed with hostile arguments with no role and as a tenant's control task (`capfuzz.sh`). Rows below that name a Linux program (tokio, musl, CPython's own HTTP server) need the core built with `--features linux` | `guest/cap.sh`, `dispatch.sh`, `pyhttp.sh`, `jsrt-registry.sh`, `registry.sh`, `cpu-registry.sh`, `logs-registry.sh`, `logship.sh`, `tenants.sh`, `control.sh`, `capfuzz.sh` |
+| **The functions path, end to end, on the default build.** Every task is on the capability ABI (`svc #2`) and any other call stops it unread. On that build: every capability call and its errors at EL0, the network descriptor only with `tcp=own` (`cap.sh`); the shared gateway, a capability task with its own TCP and the verified strict HTTP/1.1 parser, dispatching each request over a link to its tenant's handler (Rust on WASI preview 1 calls, Python, JavaScript) (`dispatch.sh`, `pyhttp.sh`, `jsrt-registry.sh`); registry tenants loaded on first request, run by shared runners, dropped when idle, with CPU accounting and caps per tenant (`registry.sh`, `cpu-registry.sh`); per-tenant logs and the log shipper (`logs-registry.sh`, `logship.sh`); the tenants file (`tenants.sh`); per-tenant control with signed updates, metrics and logs (`control.sh`); and the capability ABI fuzzed with hostile arguments with no role and as a tenant's control task (`capfuzz.sh`). Rows below that name a Linux program (tokio, musl, CPython's own HTTP server) were run on the Linux layer, which is gone (the note at the top) | `guest/cap.sh`, `dispatch.sh`, `pyhttp.sh`, `jsrt-registry.sh`, `registry.sh`, `cpu-registry.sh`, `logs-registry.sh`, `logship.sh`, `tenants.sh`, `control.sh`, `capfuzz.sh` |
 | A tokio + hyper server runs unmodified at EL0 and speaks HTTP/1.1 and HTTP/2 (h2c) on one port; a 256 KiB download is byte-identical over both | `guest/web.sh` |
 | **The devices are virtio-pci.** QEMU's virtio-net-pci, virtio-rng-pci and virtio-blk-pci on the PCI root bus: the core finds them on bus 0, puts their BARs in the PCI memory window and gives each queue its own MSI-X vector through the GICv2m frame; an idle core is woken by the network card's receive-queue vector; an app writing the card's PCI command register faults and is restarted | every guest test; `QEMU_SMP=4 guest/web.sh`, `guest/isolation.sh` |
 | **virtio-mmio too (Firecracker's transport).** With QEMU's virtio-mmio devices in place of the virtio-pci ones, the core finds no virtio device on the PCI bus and takes the slots' (PCI first, then virtio-mmio, as Linux does): the attack suite, the tokio server on four cores (an idle core woken by the slot's interrupt), the persistent volume and the entropy device all pass unchanged | `guest/mmio.sh` |
@@ -392,8 +394,7 @@ The browser build has the same two guarantees, checked the same way.
 | Bad pointers passed to the core, including a wrapping length, are refused with `EFAULT` | `guest/linux.sh`, `web.sh`, `procs.sh` |
 | A panic, a read of core memory, a read of another process's memory, and a hang are each contained: the core reports the fault, restarts only that process, and it serves again | `guest/web.sh`, `guest/procs.sh` |
 | A hung process is restarted by the CPU-time watchdog while the other keeps answering | `guest/procs.sh` |
-| **The vDSO tells the time without a system call, and the same time.** A program gets the page at `0x4be4_0000` as `AT_SYSINFO_EHDR`; for each of the six clocks it answers, a read through libc (which uses it), one by the system call and another through libc never go backwards (3000 of 3000); the CPU-time clocks still reach the core; a read through it costs about a twentieth of the system call. A program that reads only the clock while it computes for about 6 s of CPU is not taken for hung (and is, every 3 s, when the core never tells it to check in) | `guest/clock.sh` (also `x86_64`), `guest/cpu.sh` (also as `guest/x86.sh cpu`) |
-| **Speculation hardening per core, tenants apart, a coarse clock.** On QEMU's models of a Cortex-A57 (CI), Cortex-A76 (Pi 5) and Neoverse N1 and V1 (Graviton 2 and 3), the boot log names the core and the branch-history loop Arm lists for it (8, 24, 24, 32), speculative store bypass off where the core has SSBS, and a std program runs to its end through that table. Two tenants on one core are reported at boot; with `tenant_cores=own` on one of them the boot stops; on cores of their own (`core=`) it says so. With `clock_us=100` the counter read straight from the processor (`mrs cntvct_el0`, trapped and answered by the core), `CLOCK_MONOTONIC` through the vDSO, `gettimeofday` and `clock_getres` are all at 100 µs and never go backwards; without it the counter is the processor's own. QEMU does not speculate, so this checks the choices and that the code runs, not the processor | `guest/speculation.sh` |
+| **Speculation hardening per core, tenants apart, a coarse clock.** On QEMU's models of a Cortex-A57 (CI), Cortex-A76 (Pi 5) and Neoverse N1 and V1 (Graviton 2 and 3), the boot log names the core and the branch-history loop Arm lists for it (8, 24, 24, 32), speculative store bypass off where the core has SSBS, and a std program runs to its end through that table. Two tenants on one core are reported at boot; with `tenant_cores=own` on one of them the boot stops; on cores of their own (`core=`) it says so. With `clock_us=100` the counter read straight from the processor (`mrs cntvct_el0`, trapped and answered by the core), and the capability ABI's clock calls are all at 100 µs and never go backwards; without it the counter is the processor's own. QEMU does not speculate, so this checks the choices and that the code runs, not the processor | `guest/speculation.sh` |
 | **Clones of a frozen CPython.** A template imports and builds a table, then freezes itself (`kill(getpid(), SIGSTOP)`); two clone slots run 10 runs each from it, one on the template's core and one on another (`QEMU_SMP=2 CLONE_CORE2=1`). Every run sees the template's state as it froze (a counter it bumps is 1 every time, a file an earlier run wrote is not there), fresh memory reads as zeros, the table is intact, and each run's `os.urandom` token is its own; the machine powers off once every run is made. Under QEMU on one core a run took about 1 ms to start, 13 ms to run and 1 ms to discard, with about 430 pages copied on write | `guest/clone.sh` |
 | **A clone per request is about 100 times a fresh process.** The same CPython request (start, imports, a 2000-entry table, then the request) made the way the core restarts a process today (wipe, reload, interpreter start; `restarts=N backoff=off`) and as a run of a clone of a template that did the setup once: under QEMU on one core, 1.3 requests a second against 167 (128x; a clone run about 0.6 ms to spawn, 5 ms to run, 1 ms to discard). The ratio, not the numbers, is the point under QEMU's emulation | `guest/clone-bench.sh` |
 | **Layered templates: a tenant on a shared CPython.** A shared runtime (tenant 0, `template=py shared=1`) imports the modules handlers commonly use and freezes; tenant 1's layer resumes from it, imports a 100-line app (routing, signed tokens, dataclasses, 700 objects of tables) and freezes again with about 1,400 pages (5.5 MiB) of its own; two of tenant 1's clone slots then answer a request per run from the layer's state, none seeing an earlier run's write, on one core and on two. Another tenant's layer on a template that is not shared, a shared template that names `/secrets` or listens, and a clone with a listener of its own stop the boot. Over HTTP (`guest/dispatch.sh`): a capability runtime (`shared=1`, no listener) freezes, tenant 7's layer starts from it with its own arguments and its own listener and freezes again, and the gateway's requests for it are answered by fresh clones of the layer, as tenant 7 | `guest/layers.sh`, `guest/dispatch.sh` |
@@ -461,6 +462,7 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 | Load and log rights | `envelope.rs` | a control process loads only into a workload of its own tenant holding a slot no one else holds, and reads only its own tenant's logs; nobody else may do either; a registry tenant's log only for a control task of its number or with its signature, or the log shipper, which may do nothing else |
 | The capability ABI's descriptor table | `captab.rs` | a model, slot for slot; `beneath` resolves like a plain resolver; every directory and file in the table, however it got there (`grant_dir`, `open`, `for_clone`, `restore` from any bytes), is canonical and beneath a granted directory; a restored table holds no link end or network descriptor and only the layer's listeners; a clone's none either; a table of a task that runs no TCP of its own never holds the network descriptor |
 | A saved layer's header | `layerhdr.rs` | a header written from random fields reads back as them; any bytes, or a real header changed or cut, are refused or read as one that fits its window |
+| A tenant's uploaded code records | `codetree.rs` | records written from random names and files read back as exactly those; any bytes read the same as by a plain reader written from the layout, or refused by both; a cut record or a stray byte after the last is refused; 4096 files are taken and 4097 are not |
 | The link table | `linktab.rs` | a record of who was given what, not the table's specs: an end answers only its holder; a template's request is accepted only by a run of it, never the template or another tenant's run; bytes arrive in order; a task that ended holds nothing; a registry listener in a retired slot never gets a request made for the one before |
 | The registry's layer ids | `regids.rs` | a model of each id's state, tenant and runs: claims, builds, runs started and ended, drops and frees, on any id and for any tenant; no tenant holds two ids; an (id, generation) never names two tenants |
 | Volume layout and headers | `volume.rs` | volumes packed in order, inside the disk, never overlapping; a header decodes exactly when its magic, check and length are right; `encode` round-trips |
@@ -545,19 +547,17 @@ input can reach them (`fuzz/coverage.sh` on a fresh checkout shows it).
 
 ### The fuzz build is not production
 
-`cargo build --features fuzz` (or `fuzz-cov`) adds three system calls
-(`guest/fuzz.rs`) that break isolation on purpose: `FUZZ_COV` tells a process
-which edges of the core its last call reached, `FUZZ_PC` maps them to
-addresses of the core's code, and `FUZZ_CTL` lets a process switch the
-machine's invariant checks off and make its own blocking calls return `EINTR`
-after 20 ms. Nothing in this document's proven or tested claims is about a
-fuzz build, and no production script builds one. With `fuzz-cov` the core is
-compiled with SanitizerCoverage inline 8-bit counters (one byte increment per
-edge, no call), which changes the machine code: the binary proofs
+`cargo build --features fuzz` (`guest/capfuzz.sh`) adds the run-time
+invariant checks below (`guest/fuzz.rs`), which stop the machine on a
+violation with the last call that ran. It adds no system call (the
+coverage calls `FUZZ_CTL`, `FUZZ_COV` and `FUZZ_PC`, and `fuzz-cov`'s
+SanitizerCoverage build, were the Linux fuzzer's and went with the Linux
+layer). Nothing in this document's proven or tested claims is about a fuzz
+build, and no production script builds one; the binary proofs
 (`asm_proof.py`, `mmu_asm_proof.py`) are about the production build only.
 
-The invariant checks (`fuzz.rs`), run after each call of the fuzzing process
-and, for every process, at most every 0.5 s:
+The invariant checks (`fuzz.rs`), run after each call (on the pages that
+call's process wrote) and, for every process, at most every 0.5 s:
 
 * the installed level-3 tables equal the verified page map (this checks the
   trusted `install` glue), and every valid descriptor, decoded independently
@@ -730,28 +730,14 @@ which modules have tests so far and the rules the tests are written by.
   booting through QEMU's edk2 (`guest/uefi.sh`) and at
   RAM sizes from 256 MiB to 5 GiB (`guest/uefi-memory.sh`).
 
-* **The vDSO** (`guest/vdso.rs`, `guest/asm/vdso.S`): the page the core
-  builds and the clock code in it are unverified, and outside the isolation
-  argument. The page is the process's own memory, mapped read-only and
-  executable in its own window (it may `mprotect` it, and change only its
-  own clock); the code runs at EL0 with the process's permissions, so a store
-  through a bad pointer faults there as any of its stores would; the two
-  numbers in it (the timer's multiplier and the boot's wall-clock time) are
-  ones the process could work out itself. What is trusted is that it tells
-  the time right, which `guest/clock.sh` checks against the system call. The
-  core writes `TPIDRRO_EL0` (on x86-64 `IA32_TSC_AUX`, which `rdtscp` reads; the
-  moment the running thread is due to make a system call) before every turn of
-  every thread, so no thread reads a value written for another. The x86-64
-  page is `guest/asm/vdso_x86.S`; the one `wrmsr` that sets `IA32_TSC_AUX` is a
-  row of the instruction census (`tests/mmu_asm_proof_x86.py`).
 * **The edge proxy's forwarding** (`guest/linux/edge`): copying bytes between
   client and backend, which healthy member of a pool gets a connection, and
   the health checks. It runs as an ordinary tenant at EL0 (contained), and it
   only ever sees TLS ciphertext: a bug in it can misdeliver or drop
   connections, not read them. Its routing decision is proven (above).
-  Outgoing TCP's wiring in the core (`tcp_connect` in `guest/netstack.rs`,
-  `connect` in `guest/sock.rs`) is unverified glue around the verified
-  allow-list and port checks.
+  Outgoing TCP's wiring in the core (`tcp_connect` in `guest/netstack.rs`)
+  is unverified glue around the verified allow-list and port checks. (The
+  edge proxy is a Linux program, to fix: ROADMAP.md.)
 
 * **The signature check's verdict.** Bundle admission (`src/bundle.rs`) is
   proven around an uninterpreted `sig_ok`, and one `assume` in `sig_verify`
@@ -840,9 +826,9 @@ which modules have tests so far and the rules the tests are written by.
   (wiping them) at boot and again on every restart. The RAM size the plan
   is checked against comes from the device tree (unverified parse).
   Moving chunks between containers comes with the per-container page map.
-* **The system-call glue's logic.** The dispatch in `guest/linux.rs`, the
-  socket and epoll state in `guest/sock.rs`, the thread calls in
-  `guest/core.rs` and the network and filesystem glue cannot panic (above),
+* **The system-call glue's logic.** The capability ABI's calls in
+  `guest/cap.rs`, a task's per-run record in `guest/linux.rs`, the thread
+  calls in `guest/core.rs` and the network and filesystem glue cannot panic (above),
   and they decode the app's structures with verified code (`abi.rs`) and
   touch its memory only through `sys.rs`; that they compute the right answer
   is tested and fuzzed with the invariant checks on (below), not proven.
@@ -1057,29 +1043,17 @@ which modules have tests so far and the rules the tests are written by.
   ARP replies go to every app that runs its own TCP and UDP (each app's smoltcp
   keeps its own neighbour cache); any other frame the verified code does not
   recognise is dropped.
-* **Volume I/O** (`guest/vol.rs`): the order of a save (payload, then
-  header, into the half not holding the newest good copy), the SHA-256
-  check of a payload, and the `/data` snapshot format are tested
-  (`guest/persist.sh`: a crash, a reboot, a corrupted copy, a sync over the
-  volume's size, nothing written outside the region), not proven. A save
-  flushes the device's cache after the payload and after the header (when
-  the device offers FLUSH; otherwise it must be write-through). On the host (`unit/src/tests/vol.rs`), against
-  a model disk that keeps a journal of its writes: a save cut short after
-  any of its writes, or part way through one, leaves a disk from which the
-  next start loads the copy before it or the new one; a copy with any byte
-  changed is passed over for the one before; and through random saves,
-  cuts and restarts no two processes' saves write the same sector. A
-  volume that could not be read at a start, or whose copy the core will
-  not use (`refuse`), is not saved over until its next start: `save`
-  itself refuses now (EIO), not only the `sync` that calls it. Which half a
-  save goes to and the digest check are what keep the copy before; the
-  order of the writes is a second guard (the planted bug that writes the
-  header first survives the tests for that reason).
-* **Per-tenant caps** (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`,
-  `tenant_disk=`): the comparison is the verified `policy::Budget`, the
-  counts come from the verified socket tables and the disk part ends up in
-  the verified `files::Store` cap; that the glue checks before every
-  `tcp_new` and each UDP port claim, and splits the heap and disk evenly, is tested
+* **Raw region I/O** (`guest/vol.rs`, the layer store's region): cutting a
+  request into 4 KiB blocks, up to four requests in flight, a partial first
+  or last block read first and written back whole. Tested on the host
+  (`unit/src/tests/vol.rs`: random accesses at any offsets and lengths, a
+  disk finishing requests in any order, read back against a model,
+  requests never outside the region), not proven. (The per-process `/data`
+  volumes, their save order and SHA-256 check, went with the Linux layer.)
+* **Per-tenant caps** (`tenant_tcp=`, `tenant_udp=`, `tenant_heap=`): the
+  comparison is the verified `policy::Budget`, the counts come from the
+  verified socket tables; that the glue checks before every `tcp_new` and
+  each UDP port claim, and splits the heap evenly, is tested
   (`guest/tenants.sh`), not proven.
 * The glue that calls the verified policy: that every file change and every
   port goes through `policy.rs`, and that the per-process stream and UDP

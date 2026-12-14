@@ -22,6 +22,7 @@ enum R {
     Workload,
     Control,
     Shipper,
+    Loader,
 }
 
 /// One process as the operator configured it.
@@ -37,6 +38,7 @@ fn table(ps: &[P]) -> Envelopes {
         R::Workload => Role::Workload,
         R::Control => Role::Control,
         R::Shipper => Role::Shipper,
+        R::Loader => Role::Loader,
     };
     Envelopes::new(ps.iter().map(|p| p.tenant).collect(), ps.iter().map(|p| role(p.role)).collect(), ps.iter().map(|p| p.slot).collect())
         .expect("three lists of one length")
@@ -66,7 +68,7 @@ fn may_read_tenant_log(ps: &[P], c: usize, owner: u8, signed: bool) -> bool {
     match caller.role {
         R::Control => caller.tenant == owner || signed,
         R::Shipper => true,
-        R::Workload => false,
+        R::Workload | R::Loader => false,
     }
 }
 
@@ -171,6 +173,30 @@ fn a_registry_tenants_log_needs_its_signature_or_the_shipper() {
     }
 }
 
+/// The code loader (tenant 8) installs tenants' code and does nothing
+/// else; nobody else installs code.
+#[test]
+fn only_the_code_loader_installs_code_and_it_does_nothing_else() {
+    let mut ps = two_tenants();
+    ps.push(P { tenant: 8, role: R::Loader, slot: None });
+    ps.push(P { tenant: 8, role: R::Shipper, slot: None });
+    let e = table(&ps);
+    let l = ps.len() - 2;
+    assert!(e.may_install_code_exec(l));
+    for c in (0..ps.len()).filter(|&c| c != l) {
+        assert!(!e.may_install_code_exec(c), "process {c} ({:?})", ps[c].role);
+    }
+    assert!(!e.may_install_code_exec(ps.len()) && !e.may_install_code_exec(usize::MAX));
+    for t in 0..ps.len() + 1 {
+        assert!(!e.may_read_log_exec(l, t) && !e.may_load_exec(l, t), "the loader and process {t}");
+    }
+    for owner in [1u8, 8, 40] {
+        for signed in [false, true] {
+            assert!(!e.may_read_tenant_log_exec(l, owner, signed), "the loader reading tenant {owner}'s log");
+        }
+    }
+}
+
 #[test]
 fn the_table_is_what_boot_gave_it() {
     let ps = two_tenants();
@@ -182,6 +208,7 @@ fn the_table_is_what_boot_gave_it() {
             Role::Workload => R::Workload,
             Role::Control => R::Control,
             Role::Shipper => R::Shipper,
+            Role::Loader => R::Loader,
         };
         assert_eq!(role, p.role);
     }
@@ -207,7 +234,7 @@ fn both_gates_are_exactly_the_rule() {
         let ps: Vec<P> = (0..n)
             .map(|_| P {
                 tenant: r.below(3) as u8,
-                role: r.pick(&[R::Workload, R::Workload, R::Control, R::Shipper]),
+                role: r.pick(&[R::Workload, R::Workload, R::Control, R::Shipper, R::Loader]),
                 slot: if r.chance(1, 5) { None } else { Some(r.below(6) as u8) },
             })
             .collect();
@@ -227,6 +254,8 @@ fn both_gates_are_exactly_the_rule() {
                     assert_eq!(ps[c].role, R::Control);
                 }
             }
+            // Only the code loader installs code.
+            assert_eq!(e.may_install_code_exec(c), ps.get(c).is_some_and(|p| p.role == R::Loader), "code by {c} in {ps:?}");
             for owner in 0..4u8 {
                 for signed in [false, true] {
                     let got = e.may_read_tenant_log_exec(c, owner, signed);

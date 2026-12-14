@@ -212,6 +212,10 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     check!("core_tlogs of a malformed request is INVAL", core_tlogs(&[0u8; 8], &mut b) == Err(nr::EINVAL), "");
     let t = core_tship(0, &mut b, 0);
     check!("core_tship without role=logship is PERM (NOENT with no registry)", t == Err(nr::EPERM) || t == Err(nr::ENOENT), "{t:?}");
+    let w = core_codewant(&mut b);
+    check!("core_codewant without role=loader is PERM", w == Err(nr::EPERM), "{w:?}");
+    let c = core_code(0, 1, &[0; 32], b"");
+    check!("core_code without role=loader is PERM", c == Err(nr::EPERM), "{c:?}");
     let bad = unsafe { call(nr::CORE_LOGS, &[0, b.as_mut_ptr() as u64, b.len() as u64, 0, 8]) };
     check!("core_logs with nowhere to put the count is FAULT, before anything else", bad == nr::EFAULT, "errno {bad}");
 

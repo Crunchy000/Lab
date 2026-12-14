@@ -40,16 +40,16 @@ ONLY_ARCH = {
 
 MUTANTS = ONLY_ARCH[ARCH] + [
     ("guest/core.rs", "an unchecked index into the per-thread bookkeeping",
-     "        let checkin = s.tinfo.get_mut(i).map_or(0, |t| {",
-     "        let checkin = Some(&mut s.tinfo[i]).map_or(0, |t| {"),
+     "        let t = self.tinfo.get_mut(i)?;",
+     "        let t = &mut self.tinfo[i];"),
     ("guest/core.rs", "the machine stopped from the scheduler (a stop reachable after boot)",
      "                let Some(k) = s.owner(i) else { continue };",
      "                let Some(k) = s.owner(i) else { fatal(\"no owner\") };"),
     ("guest/core.rs", "a watchdog sum that can overflow",
      "t.cpu_us = t.cpu_us.saturating_add(ran);",
      "t.cpu_us += ran;"),
-    ("guest/sock.rs", "an errno negated without wrapping (i64::MIN)",
-     "Err(e) => Some(e.wrapping_neg()),", "Err(e) => Some(-e),"),
+    ("guest/cap.rs", "an errno negated without wrapping (i64::MIN)",
+     "Err(e) => return Some(from_linux(e.wrapping_neg())),", "Err(e) => return Some(from_linux(-e)),"),
     ("guest/linux.rs", "a frame of an app's batch sliced by the length the app wrote",
      "let Some(m) = b.get(from..from.saturating_add(k)) else { break };",
      "let m = &b[from..from + k];"),
@@ -67,7 +67,7 @@ MUTANTS = ONLY_ARCH[ARCH] + [
 
 def build():
     env = dict(os.environ, CARGO_TARGET_DIR=TARGET)
-    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation,linux", "--bin", "core", "-q",
+    r = subprocess.run(["cargo", "build", "--release", "--features", "isolation", "--bin", "core", "-q",
                         "--target", f"{ARCH}-unknown-none"],
                        cwd=GUEST, env=env, capture_output=True, text=True)
     return r.returncode == 0, r.stderr

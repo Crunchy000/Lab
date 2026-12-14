@@ -48,6 +48,9 @@ pub struct Saved {
     pub sums: Vec<[u8; 32]>,
     /// Pages of its own.
     pub pages: u64,
+    /// The SHA-256 of the code it was built from (`code=`; zeros: none):
+    /// a layer of other code is not loaded back.
+    pub code: [u8; 32],
 }
 
 /// The store: one slot of `slot` bytes for each registry entry, in order.

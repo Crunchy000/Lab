@@ -265,7 +265,7 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         }
         // A control task's and the log shipper's calls: the core's own,
         // gated by the verified envelope (`Shared::control_call`).
-        nr::CORE_LOAD..=nr::CORE_TSHIP => ret(core_call(big, k, n, a)),
+        nr::CORE_LOAD..=nr::CORE_CODE => ret(core_call(big, k, n, a)),
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
@@ -540,7 +540,7 @@ impl Proc {
                 if !crate::user_can(pn, 8, true) {
                     return Some(nr::EFAULT);
                 }
-                match link_send(self.fds.owner(), id, side, nonblock, a[1], a[2]) {
+                match link_send(self.owner, id, side, nonblock, a[1], a[2]) {
                     Err(WAIT) => return None,
                     Err(e) => e,
                     Ok(k) => put_u64(pn, k),
@@ -555,7 +555,7 @@ impl Proc {
                 if !crate::user_can(pn, 8, true) || (n == nr::SOCK_RECV && !crate::user_can(a[5], 2, true)) {
                     return Some(nr::EFAULT);
                 }
-                match link_recv(self.fds.owner(), id, side, nonblock, a[1], a[2]) {
+                match link_recv(self.owner, id, side, nonblock, a[1], a[2]) {
                     Err(WAIT) => return None,
                     Err(e) => e,
                     Ok(k) if n == nr::SOCK_RECV && !sys::write_user(pm, a[5], 2, &[0, 0]) => nr::EFAULT,
@@ -599,7 +599,7 @@ impl Proc {
                 if !crate::user_can(a[2], 4, true) {
                     return Some(nr::EFAULT);
                 }
-                let owner = self.fds.owner();
+                let owner = self.owner;
                 let Some(id) = crate::links::accept(owner, li) else {
                     // A spent copy (`links::spent`) is given nothing more:
                     // waiting for it would be forever.
@@ -623,7 +623,7 @@ impl Proc {
                 Some((id, side, _)) => {
                     if a[1] & !(nr::SDFLAGS_RD | nr::SDFLAGS_WR) != 0 || a[1] == 0 {
                         nr::EINVAL
-                    } else if a[1] & nr::SDFLAGS_WR != 0 && !crate::links::shut(self.fds.owner(), id, side, false) {
+                    } else if a[1] & nr::SDFLAGS_WR != 0 && !crate::links::shut(self.owner, id, side, false) {
                         nr::EBADF
                     } else {
                         nr::SUCCESS
@@ -701,7 +701,7 @@ impl Proc {
             },
             nr::FD_SEEK => {
                 let (size, pos) = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, pos }) => (text(path).and_then(|p| self.fds.vfs.stat(p)).map_or(0, |st| st.size), *pos),
+                    Some(Fd::File { path, pos }) => (text(path).and_then(|p| self.vfs.stat(p)).map_or(0, |st| st.size), *pos),
                     Some(Fd::Dir { .. }) => return Some(nr::EISDIR),
                     Some(_) => return Some(nr::ESPIPE),
                     None => return Some(nr::EBADF),
@@ -730,7 +730,7 @@ impl Proc {
             },
             nr::FD_FILESTAT_GET => {
                 let st = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, .. }) | Some(Fd::Dir { path, .. }) => match text(path).and_then(|p| self.fds.vfs.stat(p)) {
+                    Some(Fd::File { path, .. }) | Some(Fd::Dir { path, .. }) => match text(path).and_then(|p| self.vfs.stat(p)) {
                         Some(st) => (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path)),
                         None => return Some(nr::ENOENT),
                     },
@@ -746,7 +746,7 @@ impl Proc {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
-                match self.fds.vfs.stat(&path) {
+                match self.vfs.stat(&path) {
                     Some(st) => write_filestat(pm, a[4], (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path.as_bytes()))),
                     None => nr::ENOENT,
                 }
@@ -761,11 +761,11 @@ impl Proc {
             }
             nr::FD_CLOSE => match self.cap.t.close(a[0]) {
                 Some(Fd::Link { id, .. }) => {
-                    crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, true);
+                    crate::links::shut(self.owner, id, crate::links::ACCEPTOR, true);
                     nr::SUCCESS
                 }
                 Some(Fd::Conn { id }) => {
-                    crate::links::shut(self.fds.owner(), id, crate::links::CONNECTOR, true);
+                    crate::links::shut(self.owner, id, crate::links::CONNECTOR, true);
                     nr::SUCCESS
                 }
                 Some(_) => nr::SUCCESS,
@@ -927,7 +927,7 @@ impl Proc {
         if oflags & !nr::OFLAGS_DIRECTORY != 0 {
             return nr::EINVAL;
         }
-        let Some(st) = self.fds.vfs.stat(&path) else { return nr::ENOENT };
+        let Some(st) = self.vfs.stat(&path) else { return nr::ENOENT };
         if oflags & nr::OFLAGS_DIRECTORY != 0 && !st.dir {
             return nr::ENOTDIR;
         }
@@ -960,7 +960,7 @@ impl Proc {
             if want == 0 {
                 break;
             }
-            let Some(b) = self.fds.vfs.read(path, off.saturating_add(total), want as usize) else {
+            let Some(b) = self.vfs.read(path, off.saturating_add(total), want as usize) else {
                 return Err(if total == 0 { nr::ENOENT } else { break });
             };
             if !b.is_empty() && !sys::write_user(pm, base, b.len() as u64, &b) {
@@ -983,7 +983,7 @@ impl Proc {
         let mut names: Vec<(String, bool)> = Vec::new();
         names.push((String::from("."), true));
         names.push((String::from(".."), true));
-        names.extend(self.fds.vfs.list(path));
+        names.extend(self.vfs.list(path));
         let mut out: Vec<u8> = Vec::new();
         // An index of our own, not enumerate (whose counter is checked).
         let mut i = cookie;
@@ -1133,7 +1133,7 @@ impl Proc {
             return nr::EFAULT;
         }
         let Some(n) = sys::read_user(crate::cur_pm(), name, len) else { return nr::EFAULT };
-        let owner = self.fds.owner();
+        let owner = self.owner;
         let id = match crate::links::connect(owner, &n) {
             crate::links::Connect::Made(id) => id,
             crate::links::Connect::NotAllowed => return nr::ENOTCAPABLE,
@@ -1196,8 +1196,8 @@ impl Proc {
     }
 }
 
-/// `core_load` .. `core_tship` (nr.rs): the core's calls for a control task
-/// and the log shipper, as the Linux ABI's 0x1200..0x1205 make them, the
+/// `core_load` .. `core_code` (nr.rs): the core's calls for a control task,
+/// the log shipper and the code loader, as the Linux ABI's 0x1200..0x1205 make them, the
 /// result in WASI's form (an errno, and the byte count through the last
 /// pointer). Who may make each is the verified envelope's to say, in
 /// `Shared::control_call`; nothing here grants anything.
@@ -1209,6 +1209,8 @@ fn core_call(big: &mut crate::Big, k: usize, n: u64, a: [u64; 6]) -> u64 {
         nr::CORE_TNONCE => (crate::nr::TNONCE, [a[0], 0, 0, 0, 0, 0], None),
         nr::CORE_TLOGS => (crate::nr::TLOGS, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
         nr::CORE_TSHIP => (crate::nr::TSHIP, [a[0], a[1], a[2], a[3], 0, 0], Some(a[4])),
+        nr::CORE_CODEWANT => (crate::nr::CODEWANT, [a[0], a[1], 0, 0, 0, 0], Some(a[2])),
+        nr::CORE_CODE => (crate::nr::CODE, [a[0], a[1], a[2], a[3], 0, 0], None),
         _ => return nr::ENOSYS,
     };
     // The count's place first: a call that did its work must be able to

@@ -35,7 +35,7 @@
 
 #![no_std]
 #![no_main]
-#![allow(unused_imports, unused_variables, dead_code)]
+#![allow(unused_imports, unused_variables)]
 
 extern crate alloc;
 
@@ -108,6 +108,8 @@ pub mod regids;
 pub mod sharing;
 #[path = "../src/layerhdr.rs"]
 pub mod layerhdr;
+#[path = "../src/codetree.rs"]
+pub mod codetree;
 #[path = "../src/nospec.rs"]
 pub mod nospec;
 #[path = "../src/sys.rs"]
@@ -122,8 +124,6 @@ pub mod virtq;
 pub mod vmem;
 #[path = "../src/abi.rs"]
 pub mod abi;
-#[path = "../src/abi_x86.rs"]
-pub mod abi_x86;
 #[path = "../src/capgate.rs"]
 pub mod capgate;
 
@@ -139,7 +139,6 @@ mod rt;
 mod user;
 use user::Ctx;
 mod phy;
-mod vdso;
 /// The interrupt controller.
 #[cfg_attr(target_arch = "aarch64", path = "gic.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64_apic.rs")]
@@ -150,7 +149,6 @@ mod dhcp;
 mod percore;
 mod card;
 mod slots_ext;
-mod sock;
 mod links;
 mod registry;
 mod tlog;
@@ -514,56 +512,6 @@ pub fn set_pages(addr: u64, len: u64, perm: u8) {
 /// leaves it alone, as `set_pages` would have.
 pub fn page_perm(addr: u64) -> u8 {
     cur_pm().perm_at_addr(addr, scratch_base(active()))
-}
-
-/// The last calls that change a process's memory or threads (brk, mmap,
-/// munmap, mremap, mprotect, madvise, clone, exit), with their results: what
-/// the log of an app's page fault shows, because a fault on a page whose
-/// permission is not what the program set says which call did not take
-/// effect. One ring for the machine; no lock, written with relaxed stores,
-/// read only while reporting a fault (a torn entry there is only a wrong
-/// line in a log).
-const SYSLOG_LEN: usize = 128;
-static SYSLOG: [[AtomicU64; 6]; SYSLOG_LEN] = [const { [const { AtomicU64::new(0) }; 6] }; SYSLOG_LEN];
-static SYSLOG_N: AtomicUsize = AtomicUsize::new(0);
-
-fn syslog_note(k: usize, i: usize, nr: u64, a: [u64; 6], ret: u64) {
-    if !matches!(nr, 214 | 215 | 216 | 220 | 222 | 226 | 233 | 93) {
-        return;
-    }
-    let e = &SYSLOG[SYSLOG_N.fetch_add(1, Ordering::Relaxed) % SYSLOG_LEN];
-    e[1].store(a[0], Ordering::Relaxed);
-    e[2].store(a[1], Ordering::Relaxed);
-    e[3].store(a[2], Ordering::Relaxed);
-    e[4].store(a[3], Ordering::Relaxed);
-    e[5].store(ret, Ordering::Relaxed);
-    e[0].store(1 << 63 | (k as u64 & 0xff) << 48 | (i as u64 & 0xffff) << 32 | nr, Ordering::Release);
-}
-
-/// The last `max` such calls of process `k`, oldest first, one line each.
-fn syslog_recent(k: usize, max: usize) -> String {
-    let n = SYSLOG_N.load(Ordering::Relaxed);
-    let mut lines: Vec<String> = Vec::new();
-    for j in (n.saturating_sub(SYSLOG_LEN)..n).rev() {
-        let e = &SYSLOG[j % SYSLOG_LEN];
-        let h = e[0].load(Ordering::Acquire);
-        if h >> 63 == 0 || (h >> 48) & 0xff != k as u64 & 0xff {
-            continue;
-        }
-        let v: Vec<u64> = e.iter().map(|x| x.load(Ordering::Relaxed)).collect();
-        lines.push(format!("t{} #{} ({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}", (h >> 32) & 0xffff, h & 0xffff_ffff, v[1], v[2], v[3], v[4], v[5]));
-        if lines.len() == max {
-            break;
-        }
-    }
-    let mut out = String::new();
-    for l in lines.iter().rev() {
-        if !out.is_empty() {
-            out.push_str("; ");
-        }
-        out.push_str(l);
-    }
-    out
 }
 
 /// Build process `k`'s tables with the verified `mmu::build` (its window
@@ -1244,35 +1192,6 @@ fn cmd_words(k: usize, name: &str) -> Vec<String> {
     cmd_text(k).map_or(Vec::new(), |t| t.split_whitespace().filter_map(|w| w.strip_prefix(name)).map(String::from).collect())
 }
 
-/// The most bytes process `k`'s writable overlay may hold.
-///
-/// Overlay files live in the process's share of the core's heap (4 KiB
-/// pieces, `src/pages.rs`), and running out of that share restarts the
-/// process and loses its state. So by default the overlay may fill three
-/// quarters of the share, leaving the rest for its sockets, descriptors and
-/// tables: a full disk is `ENOSPC`, as a program expects, not a restart.
-/// `disk=<KiB>` on the command line sets it explicitly (the operator's
-/// choice, which may overcommit the share). The verified store clamps
-/// either to `files::MAX_BYTES`.
-///
-/// A tenant's `tenant_disk=<KiB>` is split evenly among its processes, and
-/// each gets the smaller of that and its own cap.
-fn disk_cap(k: usize) -> u64 {
-    let own = match cmd_word(k, "disk=").and_then(|v| v.parse::<u64>().ok()) {
-        // In the heap (no scratch region): never over 16 MiB, as before.
-        Some(kib) if scratch_bytes(k) == 0 => kib.saturating_mul(1024).min(files::SMALL_BYTES),
-        Some(kib) => kib.saturating_mul(1024).min(scratch_bytes(k)),
-        // With a scratch region, the files' bytes are there: it is the disk.
-        None if scratch_bytes(k) != 0 => scratch_bytes(k),
-        // In the heap: three quarters of its share, and never over 16 MiB.
-        None => (rt::arena_use().get(k).map_or(0, |a| a.1) as u64 / 4 * 3).min(16 << 20),
-    };
-    match tenant_split(k, "tenant_disk=") {
-        Some(kib) => own.min(kib.saturating_mul(1024)),
-        None => own,
-    }
-}
-
 /// Process `k`'s tenant: `tenant=T` on its command line, else its own number
 /// (which no other process names: `check_tenants`).
 fn tenant_of(k: usize) -> u8 {
@@ -1813,7 +1732,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
     let mut ports = None;
     let mut outs = None;
     if let Some(text) = cmd_text(k) {
-        let cap = text.split_whitespace().any(|w| w == "abi=cap");
+        let cap = true;
         let mut first = true;
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
@@ -1823,7 +1742,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("disk=") || w.starts_with("tenant_") || w.starts_with("vol=") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `disk_cap`, `tenant_word`, the volumes, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1861,15 +1780,6 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
         // unification, so that instruction fetches see what was written.
         arch::clean_dcache(s.vaddr, s.memsz);
     }
-    // And the vDSO, unless the program put something on its page itself.
-    // (A capability task gets none: it reads its clocks through the
-    // capability ABI, and nothing of Linux is in its memory.)
-    let vdso = !cap_only(k)
-        && im.want.get(vdso::PAGE_INDEX as usize) == Some(&mmu::P_NONE)
-        && vdso::image().is_some_and(|page| sys::load_segment(crate::cur_pm(), vdso::ADDR, 4096, &page));
-    if vdso {
-        arch::clean_dcache(vdso::ADDR, 4096);
-    }
     // Then give every page its final permission, and the stack read-write.
     let pm = pm_of(k)?;
     let mut i = 0usize;
@@ -1884,9 +1794,6 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     let (slo, shi) = ((linux::STACK_BOTTOM - mmu::APP_START) / 4096, (linux::STACK_TOP - mmu::APP_START) / 4096);
     pm.set(slo, shi, mmu::P_RW);
-    if vdso {
-        pm.set(vdso::PAGE_INDEX, vdso::PAGE_INDEX + 1, mmu::P_RX);
-    }
     // The rest of a larger window is mmap area: nothing there until mmap.
     // Above it, the scratch region (if any) stays read-write: the core
     // keeps the overlay's bytes there.
@@ -1907,7 +1814,7 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     // A lambda's copies run their own TCP on their group's port.
     let own_tcp = cmd_word(k, "tcp=").as_deref() == Some("own") || args.iter().any(|a| a.starts_with("lambda="));
-    let mut proc = linux::Proc::new(held, im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, own_tcp, args, ports, outs, k as u8, tenant_of(k), disk_cap(k));
+    let mut proc = linux::Proc::new(held, im.image_end, pm.window_end().saturating_sub(scratch), arch::now_us() ^ (k as u64) << 40, own_tcp, args, ports, outs, k as u8, tenant_of(k));
     for path in cmd_words(k, "env=") {
         // The names only, never the values: they may be secrets.
         match proc.load_env(&path) {
@@ -1915,45 +1822,42 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
             Err(why) => println!("core: process {k}: environment file {path} not loaded: {why}"),
         }
     }
-    if cap_only(k) {
-        proc.grant_listeners(links::listeners_of(k as u8));
-        proc.grant_dirs(dirs_of(k));
-    }
-    let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry, vdso.then_some(vdso::ADDR))?;
+    proc.grant_listeners(links::listeners_of(k as u8));
+    proc.grant_dirs(dirs_of(k));
+    let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx::start(im.entry, sp), proc))
 }
 
 // ------------------------------------------------------------- syscalls --
 
+/// The core's control calls, as `cap.rs` maps the capability ABI's
+/// `core_*` calls onto them (`Core::control_call`).
 mod nr {
-    pub const EXIT: u64 = 0;
-    pub const WRITE: u64 = 1;
-    pub const RECV: u64 = 2;
-    pub const SEND: u64 = 3;
-    pub const INFO: u64 = 4;
-    /// x86-64 only: the rate of the time stamp counter in kHz, which a
-    /// program cannot read from the processor as it can on aarch64.
-    #[cfg(target_arch = "x86_64")]
-    pub const TSC_KHZ: u64 = 5;
-    /// LOAD(target, image, len), Linux ABI (`svc #0`): a control task puts
+    /// LOAD(target, image, len), a control task puts
     /// a new program into one of its own tenant's processes.
     pub const LOAD: u64 = 0x1200;
-    /// LOGS(target, buf, len, cursor), Linux ABI: a control task reads one
+    /// LOGS(target, buf, len, cursor): a control task reads one
     /// of its own tenant's processes' logs (`Core::logs`).
     pub const LOGS: u64 = 0x1201;
-    /// STATS(target, buf, len), Linux ABI: a control task reads the state
+    /// STATS(target, buf, len): a control task reads the state
     /// and counters of one of its own tenant's processes (`Core::stats`).
     pub const STATS: u64 = 0x1202;
-    /// TNONCE(buf), Linux ABI: a control task gets a fresh 16-byte nonce for
+    /// TNONCE(buf): a control task gets a fresh 16-byte nonce for
     /// a registry tenant to sign a request for its log over (`Core::tnonce`).
     pub const TNONCE: u64 = 0x1203;
-    /// TLOGS(req, req_len, buf, len), Linux ABI: a control task relays a
+    /// TLOGS(req, req_len, buf, len): a control task relays a
     /// registry tenant's signed request for its log (`Core::tlogs`).
     pub const TLOGS: u64 = 0x1204;
-    /// TSHIP(line, buf, len, cursor), Linux ABI: the log shipper (or the
+    /// TSHIP(line, buf, len, cursor): the log shipper (or the
     /// tenant's own control task) reads registry tenant `line`'s log
     /// (`Core::tship`).
     pub const TSHIP: u64 = 0x1205;
+    /// CODEWANT(buf, len): the code loader learns which registry tenants'
+    /// code is wanted or held (`Core::codewant`).
+    pub const CODEWANT: u64 = 0x1206;
+    /// CODE(line, head, files, len): the code loader hands registry tenant
+    /// `line` its code (`Core::code`).
+    pub const CODE: u64 = 0x1207;
 }
 
 /// The fields of a STATS answer, 8 bytes each, little-endian, in order.
@@ -2137,7 +2041,6 @@ fn core_note(k: usize, text: &str) {
         None => proc_log(k, format!("[core] {text}\n").as_bytes()),
     }
 }
-const EFAULT: u64 = u64::MAX;
 
 const MAX_THREADS: usize = threads::MAX_THREADS;
 
@@ -2956,7 +2859,7 @@ impl Sched {
             return true;
         }
         let sleeping = self.tinfo.get(i).is_some_and(|t| t.sleeping);
-        let cap = cap_only(th.owner as usize);
+        let cap = true;
         if !self.threads.timeout(i) {
             return false;
         }
@@ -3042,80 +2945,6 @@ impl Sched {
             due = due.min(cpu::next_window(now));
         }
         due
-    }
-}
-
-enum Next {
-    Resume(u64),
-    Exit(u64),
-}
-
-/// The core's own five calls (`svc #1`), for the native app. RECV, SEND and
-/// INFO hand over the raw device, so they work only for the one process of a
-/// machine that runs a single process (the native app owns the device).
-/// With more than one, any of them could take frames meant for another
-/// container and send frames as anybody (found by fuzz.sh).
-fn native_syscall(net: &mut Option<netstack::NetStack>, p: &Process, sole: bool, n: u64, a: [u64; 3]) -> Next {
-    Next::Resume(match n {
-        nr::EXIT => return Next::Exit(a[0]),
-        nr::RECV | nr::SEND | nr::INFO if !sole => EFAULT,
-        nr::WRITE => match sys::read_user(crate::cur_pm(), a[0], a[1].min(4096)) {
-            Some(bytes) => {
-                rt::console(|| bytes.iter().copied().for_each(arch::putc));
-                bytes.len() as u64
-            }
-            None => EFAULT,
-        },
-        nr::RECV | nr::SEND | nr::INFO => match net.as_mut() {
-            None => EFAULT,
-            Some(net) => native_net(net, p, n, a),
-        },
-        #[cfg(target_arch = "x86_64")]
-        nr::TSC_KHZ => arch::timer_hz() / 1000,
-        _ => EFAULT,
-    })
-}
-
-/// RECV, SEND and INFO on the device (the caller checked they are allowed).
-fn native_net(net: &mut netstack::NetStack, p: &Process, n: u64, a: [u64; 3]) -> u64 {
-    match n {
-        nr::RECV if !user_can(a[0], a[1], true) => EFAULT,
-        nr::RECV => match rt::as_core(|| card::with(|d| d.recv_frame()).flatten()) {
-            None => 0,
-            Some(f) if sys::write_user(crate::cur_pm(), a[0], a[1], &f) => f.len() as u64,
-            Some(_) => EFAULT, // dropped: the app's buffer is not app memory or too small
-        },
-        // A bad buffer is EFAULT; longer than a frame is refused before
-        // anything is copied onto the core's heap.
-        nr::SEND if !user_can(a[0], a[1], false) => EFAULT,
-        nr::SEND if a[1] > net::FRAME_MAX as u64 => 1,
-        nr::SEND => match sys::read_user(crate::cur_pm(), a[0], a[1]) {
-            Some(f) => {
-                if card::send(&f) {
-                    0
-                } else {
-                    1
-                }
-            }
-            None => EFAULT,
-        },
-        _ => {
-            // INFO: MAC, restarts, device faults, the last fault (63 bytes).
-            let mut info = [0u8; 88];
-            let msg = p.last_fault.as_bytes();
-            let parts: [&[u8]; 4] = [
-                &card::mac(),
-                &p.life.restarts().to_le_bytes(),
-                &card::with(|d| d.stats.device_faults).unwrap_or(0).to_le_bytes(),
-                msg.get(..63).unwrap_or(msg),
-            ];
-            for (at, part) in [0usize, 8, 16, 24].into_iter().zip(parts) {
-                for (d, s) in info.iter_mut().skip(at).zip(part) {
-                    *d = *s;
-                }
-            }
-            if sys::write_user(crate::cur_pm(), a[0], a[1], &info) { 0 } else { EFAULT }
-        }
     }
 }
 
@@ -3792,9 +3621,18 @@ fn is_frozen(k: usize) -> bool {
 /// Clone slot `k` starts a run only when asked (`clone_take`): its
 /// template is a capability task, whose runs serve connections. A layer
 /// (a clone slot that is a template too) runs once, as soon as its
-/// template has frozen, to set itself up.
+/// template has frozen, to set itself up; so does a slot with `runs=`
+/// its runs, one after another (a batch, `guest/clone.sh`).
 fn on_demand(k: usize) -> bool {
-    role(k) == ROLE_RUNNER || (template_of(k).is_some_and(cap_only) && !is_template(k) && role(k) == ROLE_NONE)
+    role(k) == ROLE_RUNNER || (template_of(k).is_some() && !is_template(k) && role(k) == ROLE_NONE && !is_batch(k))
+}
+
+/// `runs=` on clone slot `k`: its runs start as soon as its template has
+/// frozen, not on demand.
+static BATCH: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+fn is_batch(k: usize) -> bool {
+    BATCH.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
 /// `shared=1` on template `k`: other tenants' layers may start from it.
@@ -3991,11 +3829,6 @@ fn clone_setup(nproc: usize) {
         if !cmd_words(k, "listen=").is_empty() && !is_template(k) {
             fatal(&format!("process {k}: clone_of={name}: a clone takes its template's listeners (listen= is for a template, or a layer: template= too)"));
         }
-        // It runs its template's code, so the template's ABI: a capability
-        // template's clones are capability tasks too (`abi=cap` on both).
-        if cap_only(k) != cap_only(t) {
-            fatal(&format!("process {k}: clone_of={name}: a clone has its template's ABI (abi=cap on both or neither)"));
-        }
         // Its template's memory holds its template's tenant's data (its
         // environment may hold that tenant's secrets).
         // Its template's memory holds its template's tenant's data, unless
@@ -4012,6 +3845,9 @@ fn clone_setup(nproc: usize) {
                 Ok(n) if n > 0 => {
                     if let Some(a) = RUNS_LEFT.get(k) {
                         a.store(n, Ordering::Relaxed);
+                    }
+                    if let Some(a) = BATCH.get(k) {
+                        a.store(true, Ordering::Relaxed);
                     }
                 }
                 _ => fatal(&format!("process {k}: runs={w} is not a number of runs")),
@@ -4038,9 +3874,6 @@ fn clone_setup(nproc: usize) {
         }
         if cmd_word(k, "clone_of=").is_some() || cmd_word(k, "template=").is_some() || !cmd_words(k, "listen=").is_empty() || cmd_word(k, "mem=").is_some() || cmd_word(k, "runs=").is_some() {
             fatal(&format!("process {k}: a builder or runner takes its layer, listener and memory from the registry (no clone_of=, template=, listen=, mem= or runs=)"));
-        }
-        if !cap_only(k) || !cap_only(t) {
-            fatal(&format!("process {k}: a builder or runner, and its runtime, are capability tasks (abi=cap)"));
         }
         if tenant_of(k) != tenant_of(t) {
             fatal(&format!("process {k}: a builder or runner is its runtime's tenant until it is given a layer (tenant={})", tenant_of(t)));
@@ -4070,7 +3903,7 @@ fn clone_setup(nproc: usize) {
         } else {
             format!("their own pages, and their layers', from a {pool} MiB pool they share")
         };
-        println!("ok    template: process {k} freezes itself (kill(getpid(), SIGSTOP)); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
+        println!("ok    template: process {k} freezes itself (task_freeze); {clones} clone slot(s) run from a copy-on-write image of it, {pages} (verified)");
     }
 }
 
@@ -4085,7 +3918,7 @@ fn sharing_check(nproc: usize) {
             shared: is_shared(k),
             clone_of: template_of(k).unwrap_or(sharing::NO),
             tenant: tenant_of(k),
-            cap: cap_only(k),
+            cap: true,
             listens: !cmd_words(k, "listen=").is_empty(),
             secrets: cmd_text(k).is_some_and(|t| t.as_bytes().windows(8).any(|w| w == b"/secrets")),
             role: role(k),
@@ -4115,7 +3948,7 @@ fn registry_setup(nproc: usize) {
     let mut base = None;
     for k in 0..nproc.min(MAX_PROCS) {
         let Some(path) = cmd_word(k, "tenants=") else { continue };
-        if !is_shared(k) || is_clone_slot(k) || !cap_only(k) {
+        if !is_shared(k) || is_clone_slot(k) {
             fatal(&format!("process {k}: tenants={path}: only on a shared capability runtime (abi=cap template= shared=1)"));
         }
         if base.is_some() {
@@ -4124,7 +3957,7 @@ fn registry_setup(nproc: usize) {
         base = Some((k, path));
     }
     let Some((base, path)) = base else { return };
-    let fs = vfs::Vfs::new(0, tenant_of(base));
+    let fs = vfs::Vfs::new(tenant_of(base));
     let path = vfs::normalize(&path);
     let text = match fs.stat(&path) {
         Some(st) if !st.dir && st.size <= 1 << 20 => fs.read(&path, 0, st.size as usize).and_then(|b| String::from_utf8(b).ok()),
@@ -4145,7 +3978,7 @@ fn registry_setup(nproc: usize) {
             fatal(&format!("process {base}: tenants={path}: process {k} listens on {}", e.name));
         }
         for (host, _) in &e.dirs {
-            if !vfs::Vfs::new(0, e.tenant).stat(host).is_some_and(|st| st.dir) {
+            if !vfs::Vfs::new(e.tenant).stat(host).is_some_and(|st| st.dir) {
                 fatal(&format!("process {base}: tenants={path}: {}: {host} is not a directory it can see", e.name));
             }
         }
@@ -4177,8 +4010,25 @@ fn registry_setup(nproc: usize) {
     // A log per tenant, kept while the machine runs (`tlog.rs`).
     tlog::setup(entries.len());
     println!("ok    registry: a {} KiB log for each tenant, its runs' output alone (not the runners' logs)", tlog::TENANT_LOG / 1024);
+    // Tenants whose code comes from object storage (`code=`): the machine's
+    // code loader fetches it, and the core holds it in the loader's share of
+    // the heap, so that share is the budget for all of them.
+    if entries.iter().any(|e| e.code.is_some()) {
+        let loaders: Vec<usize> = (0..nproc).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "loader")).collect();
+        let Some(&l) = loaders.first() else { fatal(&format!("process {base}: tenants={path}: code= needs the machine's code loader (a process with role=loader)")) };
+        let kib = heap_kib(l).unwrap_or(0) as u64;
+        let budget = kib.saturating_mul(1024).saturating_mul(3) / 4;
+        if budget < 1 << 20 {
+            fatal(&format!("process {l}: the code loader needs heap= of at least 1366 KiB: the code it hands over is held in its share"));
+        }
+        registry::CODE_BUDGET.store(budget, Ordering::Relaxed);
+        let n = entries.iter().filter(|e| e.code.is_some()).fold(0usize, |n, _| n.saturating_add(1));
+        println!("ok    registry: {n} tenants' code from object storage, fetched by process {l} (the code loader) on a tenant's first request; up to {} KiB held for all of them", budget / 1024);
+    }
     let failed_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
-    registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at });
+    let want_at = entries.iter().map(|_| AtomicU64::new(0)).collect();
+    let has_code = entries.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
+    registry::set(registry::Registry { base, entries, idle_us: idle_ms.saturating_mul(1000), failed_at, want_at, has_code });
 }
 
 /// `b` in 4 KiB pieces (the last one shorter, if it is): as
@@ -4228,7 +4078,6 @@ pub fn registry_load(name: &str) -> Option<usize> {
     let base = r.base;
     CLONE_OF.get(s)?.store(base as u8, Ordering::Release);
     POOL_UNITS.get(s)?.store(1, Ordering::Release);
-    CAP_ONLY.get(s)?.store(true, Ordering::Release);
     REUSE.get(s)?.store(e.reuse, Ordering::Release);
     QUOTA.get(s)?.store(e.pool_mib.saturating_mul(256), Ordering::Release);
     DYN_TENANT.get(s)?.store(e.tenant as u16, Ordering::Release);
@@ -4509,7 +4358,7 @@ impl Core {
         // part a clone's is made from (`for_clone`): its memory map, its
         // arguments and environment, its descriptors, listeners kept.
         let held = self.held();
-        let rec = rec.map(|r| rt::as_core(|| r.for_clone(held, 0, false, None, None, k as u8, tenant_of(s), 0, Some)));
+        let rec = rec.map(|r| rt::as_core(|| r.for_clone(held, 0, false, None, None, k as u8, tenant_of(s), Some)));
         if let Some(f) = self.frozen_proc.get_mut(s) {
             *f = rec;
         }
@@ -4568,7 +4417,10 @@ impl Core {
     fn layer_save(&mut self, k: usize, s: usize, rec: Option<&linux::Proc>) {
         let Some(e) = registry::index_of(s) else { return };
         let Some(st) = self.store.as_ref() else { return };
-        if user::SAVED_LEN == 0 || st.saved.get(e).is_none_or(|x| x.is_some()) {
+        // Saved already, unless from other code (a tenant's new code from
+        // object storage replaces its layer, and the saved one with it).
+        let code = registry::layer_code(s).map_or([0u8; 32], |c| c.sha256);
+        if user::SAVED_LEN == 0 || st.saved.get(e).is_none_or(|x| x.as_ref().is_some_and(|x| x.code == code)) {
             return;
         }
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
@@ -4632,7 +4484,7 @@ impl Core {
             }
         }
         if let Some(x) = self.store.as_mut().and_then(|st| st.saved.get_mut(e)) {
-            *x = Some(store::Saved { hdr_len, len, sums, pages });
+            *x = Some(store::Saved { hdr_len, len, sums, pages, code });
         }
         println!("ok    registry: {name}'s layer saved to the store: {pages} pages of its own and a {} KiB header in {} us ({hash_us} us of it hashing)", hdr_len / 1024, arch::now_us().saturating_sub(t0));
     }
@@ -4661,8 +4513,15 @@ impl Core {
         let listeners = links::listeners_of(s as u8);
         // The directories a builder grants the layer before its table is
         // restored (`grant_dirs`): what its paths are checked against.
-        let dirs: &[(String, String)] = registry::entry_of(s).map_or(&[], |e| e.dirs.as_slice());
+        let dirs: Vec<(String, String)> = registry::entry_of(s).map_or(Vec::new(), layer_dirs);
+        let dirs = dirs.as_slice();
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
+        // A layer saved from other code than this id was claimed with is
+        // not loaded back: it is built again from the new.
+        let code = registry::layer_code(s).map_or([0u8; 32], |c| c.sha256);
+        if saved.code != code {
+            return None;
+        }
         let t0 = arch::now_us();
         let mut head: Vec<u8> = Vec::new();
         let mut loaded: Option<(store::Header, Ctx)> = None;
@@ -4797,15 +4656,13 @@ impl Core {
         if let Some(a) = FROZEN.get(s) {
             a.store(false, Ordering::Release);
         }
-        if let Some(a) = CAP_ONLY.get(s) {
-            a.store(false, Ordering::Release);
-        }
         if let Some(a) = DYN_TENANT.get(s) {
             a.store(u16::MAX, Ordering::Release);
         }
         if let Some(a) = CLONE_OF.get(s) {
             a.store(NO_TEMPLATE, Ordering::Release);
         }
+        registry::layer_code_release(s);
         registry::release(s);
         freed
     }
@@ -4835,7 +4692,9 @@ impl Core {
                 continue;
             }
             let last = last_of(s);
-            if now.saturating_sub(last) < r.idle_us && lru != Some(s) {
+            // Newer code came for its tenant: it goes as soon as it is unused.
+            let stale = registry::STALE.get(s).is_some_and(|a| a.load(Ordering::Relaxed));
+            if now.saturating_sub(last) < r.idle_us && lru != Some(s) && !stale {
                 continue;
             }
             // No run starts once its listener is gone (`retire` checks under
@@ -4853,7 +4712,13 @@ impl Core {
             if lru == Some(s) {
                 registry::EVICTED_US.store(arch::now_us(), Ordering::Relaxed);
             }
-            let why = if now.saturating_sub(last) < r.idle_us { String::from("dropped to make room for another (every id taken)") } else { format!("idle for {} ms", now.saturating_sub(last) / 1000) };
+            let why = if stale {
+                String::from("replaced: new code came for it, and no run uses the old layer")
+            } else if now.saturating_sub(last) < r.idle_us {
+                String::from("dropped to make room for another (every id taken)")
+            } else {
+                format!("idle for {} ms", now.saturating_sub(last) / 1000)
+            };
             println!("ok    registry: {name} {why}: its layer dropped, {pages} pages back to the runtime's pool; its next request loads it again");
         }
     }
@@ -5036,7 +4901,13 @@ impl Core {
         let mut restore_failed = false;
         let proc = if why.is_empty() {
             self.frozen_proc.get(t).and_then(|f| f.as_ref()).map(|tp| {
-                let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), disk_cap(k), |li| links::copy_of(li, k as u8));
+                let mut p = tp.for_clone(held, arch::now_us() ^ (k as u64) << 40, false, ports, outs, k as u8, tenant_of(k), |li| links::copy_of(li, k as u8));
+                // A registry tenant's code from object storage (`code=`):
+                // the code its layer id was claimed with, for the builder
+                // and for every run of the layer.
+                if let Some(code) = registry::layer_code(building(k).unwrap_or(t)) {
+                    p.mount_code(code.tree.clone());
+                }
                 // A layer sets itself up for its tenant: from its own
                 // command line (`args_get` again after its template's
                 // freeze returns), taking its own listeners.
@@ -5045,7 +4916,7 @@ impl Core {
                     // listener its connections made for it.
                     let (s, e) = e;
                     p.become_layer(e.args.clone(), links::listeners_of(s as u8));
-                    p.grant_dirs(e.dirs.clone());
+                    p.grant_dirs(layer_dirs(e));
                     for path in &e.env {
                         if let Err(why) = p.load_env(path) {
                             println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
@@ -5135,13 +5006,6 @@ impl Core {
 
 // ------------------------------------------------- threads (unverified glue) --
 
-const CLONE_VM: u64 = 0x100;
-const CLONE_SIGHAND: u64 = 0x800;
-const CLONE_THREAD: u64 = 0x1_0000;
-const CLONE_SETTLS: u64 = 0x8_0000;
-const CLONE_PARENT_SETTID: u64 = 0x10_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
-const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 /// The "address" a sleeping thread waits on: not 4-aligned, so no futex call
 /// can name it.
 const SLEEP: u64 = u64::MAX;
@@ -5188,17 +5052,6 @@ fn read_user_large(addr: u64, len: u64) -> Result<Vec<u8>, i64> {
     Ok(bytes)
 }
 
-/// A `struct timespec` in the app's memory, in microseconds (rounded up,
-/// saturating); verified decoding (`abi.rs`).
-fn read_ts(addr: u64) -> Result<u64, i64> {
-    abi::read_timespec_us(cur_pm(), addr)
-}
-
-/// A futex count: INT_MAX (or anything negative as an int) means everyone.
-fn count(v: u64) -> usize {
-    (v as u32 as i32).max(0) as usize
-}
-
 impl Core {
     /// The control task's calls (LOAD, LOGS, STATS), under `BKL`.
     fn control_call(&mut self, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
@@ -5209,6 +5062,8 @@ impl Core {
             nr::TNONCE => self.tnonce(k, a),
             nr::TLOGS => self.tlogs(k, a),
             nr::TSHIP => self.tship(k, a),
+            nr::CODEWANT => self.codewant(k, a),
+            nr::CODE => self.code(k, a),
             _ => return None,
         })
     }
@@ -5378,6 +5233,98 @@ impl Core {
             return err(linux::EFAULT);
         }
         TNext::Ret(out.len() as u64)
+    }
+
+    /// CODEWANT(buf, len) from process `k`: a record for each registry
+    /// tenant whose code comes from object storage (`code=`), as many whole
+    /// ones as fit in `len` (`capabi::nr::CODE_REC` bytes each: its line,
+    /// flags, the version and SHA-256 of the code held, its name). Returns
+    /// the bytes written. Only the code loader (verified gate,
+    /// `envelope::may_install_code_exec`); `-EPERM` otherwise.
+    #[inline(never)]
+    fn codewant(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const REC: usize = 4 + 4 + 8 + 32 + 64;
+        if !self.env.may_install_code_exec(k) {
+            println!("core: process {k} asked which tenants' code is wanted: refused (verified gate: only the code loader)");
+            return err(EPERM);
+        }
+        let (buf, len) = (a[0], a[1]);
+        if !user_can(buf, len, true) {
+            return err(linux::EFAULT);
+        }
+        let Some(r) = registry::get() else { return TNext::Ret(0) };
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..r.entries.len() {
+            let Some(e) = r.entries.get(i).filter(|e| e.code.is_some()) else { continue };
+            if out.len().saturating_add(REC) as u64 > len {
+                break;
+            }
+            let held = registry::code_of(i);
+            let wanted = held.is_none() && r.want_at.get(i).is_some_and(|w| w.load(Ordering::Relaxed) != 0);
+            let flags: u32 = u32::from(wanted) | if held.is_some() { 2 } else { 0 };
+            out.extend_from_slice(&u32::try_from(i).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&held.as_ref().map_or(0, |c| c.version).to_le_bytes());
+            out.extend_from_slice(&held.as_ref().map_or([0u8; 32], |c| c.sha256));
+            let mut name = [0u8; 64];
+            for (d, &c) in name.iter_mut().zip(e.name.as_bytes()) {
+                *d = c;
+            }
+            out.extend_from_slice(&name);
+        }
+        if !sys::write_user(cur_pm(), buf, out.len() as u64, &out) {
+            return err(linux::EFAULT);
+        }
+        TNext::Ret(out.len() as u64)
+    }
+
+    /// CODE(line, head, files, len) from process `k`: registry tenant
+    /// `line`'s code, from object storage: `head` its version and SHA-256
+    /// (40 bytes), `files` the records `vfs::Tree::parse` takes. The
+    /// tenant's next layer is built from it, and one built from other code
+    /// is dropped once no run uses it (`registry::install`, `STALE`).
+    /// Only the code loader (verified gate, `may_install_code_exec`):
+    /// `-EPERM`; `-ENOENT` for a line without `code=`; `-EINVAL` for
+    /// malformed files; `-ENOMEM` over the code budget.
+    #[inline(never)]
+    fn code(&mut self, k: usize, a: [u64; 6]) -> TNext {
+        const EPERM: i64 = 1;
+        const ENOENT: i64 = 2;
+        const ENOMEM: i64 = 12;
+        if !self.env.may_install_code_exec(k) {
+            println!("core: process {k} tried to hand over a tenant's code: refused (verified gate: only the code loader)");
+            return err(EPERM);
+        }
+        let (line, head, files, len) = (a[0], a[1], a[2], a[3]);
+        let Some(i) = usize::try_from(line).ok() else { return err(ENOENT) };
+        let Some(e) = registry::get().and_then(|r| r.entries.get(i)) else { return err(ENOENT) };
+        if e.code.is_none() {
+            return err(ENOENT);
+        }
+        if len > registry::CODE_BUDGET.load(Ordering::Relaxed) {
+            return err(ENOMEM);
+        }
+        if !user_can(head, 40, false) || !user_can(files, len, false) {
+            return err(linux::EFAULT);
+        }
+        let Some(h) = sys::read_user(cur_pm(), head, 40) else { return err(linux::EFAULT) };
+        let version = h.get(..8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
+        let Some(sha256) = h.get(8..40).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return err(linux::EINVAL) };
+        let Some(b) = sys::read_user(cur_pm(), files, len) else { return err(linux::EFAULT) };
+        let Some(tree) = vfs::Tree::parse(&b) else {
+            println!("core: registry tenant {}: the code loader handed over malformed files: refused", e.name);
+            return err(linux::EINVAL);
+        };
+        drop(b);
+        let size = tree.size();
+        if !registry::install(i, registry::Code { version, sha256, tree: alloc::sync::Arc::new(tree) }) {
+            println!("core: registry tenant {}: its code ({} KiB) does not fit the code budget: refused", e.name, size / 1024);
+            return err(ENOMEM);
+        }
+        let hx: String = sha256.iter().take(6).map(|x| format!("{x:02x}")).collect();
+        println!("ok    registry: {}'s code version {version} ({} KiB, sha256 {hx}...) from object storage; its next layer is built from it", e.name, size / 1024);
+        TNext::Ret(0)
     }
 
     /// STATS(target, buf, len) from process `k`: write process `target`'s
@@ -5600,63 +5547,6 @@ impl Core {
     }
 }
 
-/// The calls that are about threads, or that need to know which thread
-/// is calling (thread `i` of container `k`, on core `c`). Everything
-/// else goes to the Linux layer (`None`). With no lock: each takes this
-/// core's scheduler (`LOCAL`) for the lines that change a thread, and a
-/// process's threads are all on this core, so a futex wake cannot slip
-/// in between another thread's read and its wait.
-fn thread_syscall(i: usize, c: usize, k: usize, n: u64, a: [u64; 6]) -> Option<TNext> {
-    let k = u8::try_from(k).ok()?;
-    Some(match n {
-        220 => clone_thread(i, k, a),
-        93 => TNext::ExitThread(a[0]),
-        94 => TNext::ExitGroup(a[0]),
-        // kill(getpid() or 0, SIGSTOP) from a template: it freezes, if it
-        // is its only thread (else EBUSY).
-        129 if is_template(k as usize) && a[1] == 19 && (a[0] == 0 || Some(a[0]) == PIDS.get(k as usize).map(|p| p.load(Ordering::Relaxed))) => {
-            if only_thread(k) { TNext::Freeze } else { err(16) }
-        }
-        96 => {
-            if let Some(mut s) = LOCAL.mine() {
-                if let Some(t) = s.tinfo.get_mut(i) {
-                    t.clear_tid = a[0];
-                }
-            }
-            TNext::Ret(tid(i))
-        }
-        178 => TNext::Ret(tid(i)),
-        172 => TNext::Ret(PIDS.get(k as usize).map_or(0, |p| p.load(Ordering::Relaxed))),
-        124 => TNext::Yield(0),
-        168 => {
-            // getcpu: which core this thread is on.
-            if (a[0] != 0 && !write_u32(a[0], c as u32)) || (a[1] != 0 && !write_u32(a[1], 0)) {
-                err(linux::EFAULT)
-            } else {
-                TNext::Ret(0)
-            }
-        }
-        98 => futex(i, c, k, a),
-        // arch_prctl: a thread's own pointer (the FS base), as the C
-        // library sets it at start. Linux refuses an address that is not
-        // a program's (EPERM); any other code is EINVAL.
-        #[cfg(target_arch = "x86_64")]
-        abi_x86::ARCH_PRCTL => match a[0] {
-            abi_x86::ARCH_SET_FS if a[1] >> 47 != 0 => TNext::Ret(-1i64 as u64),
-            abi_x86::ARCH_SET_FS => {
-                ctx(i).set_tls(a[1]);
-                TNext::Ret(0)
-            }
-            abi_x86::ARCH_GET_FS if abi::write_u64(cur_pm(), a[1], ctx(i).tls()) => TNext::Ret(0),
-            abi_x86::ARCH_GET_FS => err(linux::EFAULT),
-            _ => err(linux::EINVAL),
-        },
-        101 => nanosleep(i, c, a[0], false),
-        115 => nanosleep(i, c, a[2], a[1] & 1 != 0), // clock_nanosleep; TIMER_ABSTIME
-        _ => return None,
-    })
-}
-
 /// clone(flags, stack, parent_tid, tls, child_tid): a new thread in the
 /// caller's container, sharing its memory. No fork: a new process is
 /// a new container.
@@ -5690,117 +5580,6 @@ fn slots_full_report(s: &Sched, k: u8) {
         let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}:{st}/{call}", tid(i)));
     }
     println!("FAIL  core: process {k} has no free thread slot for clone (EAGAIN); its threads (tid:state/last call):{line}");
-}
-
-fn clone_thread(i: usize, k: u8, a: [u64; 6]) -> TNext {
-    let f = a[0];
-    let need = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
-    if f & need != need {
-        return err(linux::ENOSYS);
-    }
-    if a[1] == 0 || a[1] % user::CLONE_STACK_ALIGN != 0 {
-        return err(linux::EINVAL);
-    }
-    if (f & CLONE_PARENT_SETTID != 0 && !user_can(a[2], 4, true))
-        || (f & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && !user_can(a[4], 4, true))
-    {
-        return err(linux::EFAULT);
-    }
-    // The child is ready as soon as `spawn_in` returns: its registers, its
-    // timing and its tid words are all in place before this core chooses
-    // again. It runs here: the table pins its process to this core.
-    let Some(mut s) = LOCAL.mine() else {
-        println!("FAIL  core: process {k}: clone with this core's scheduler taken; EAGAIN");
-        return err(linux::EAGAIN);
-    };
-    let Some(j) = s.threads.spawn_in(k) else {
-        // This container's thread slots are all in use: say what they are
-        // doing (the first few times a run of it hits this).
-        slots_full_report(&s, k);
-        return err(linux::EAGAIN);
-    };
-    let mut child = ctx(i).copy();
-    child.set_ret(0);
-    child.set_sp(a[1]);
-    if f & CLONE_SETTLS != 0 {
-        child.set_tls(a[3]);
-    }
-    *ctx(j) = child;
-    if let Some(t) = s.tinfo.get_mut(j) {
-        *t = Tinfo { clear_tid: if f & CLONE_CHILD_CLEARTID != 0 { a[4] } else { 0 }, ..TINFO0 };
-    }
-    if f & CLONE_PARENT_SETTID != 0 {
-        write_u32(a[2], tid(j) as u32);
-    }
-    if f & CLONE_CHILD_SETTID != 0 {
-        write_u32(a[4], tid(j) as u32);
-    }
-    drop(s);
-    TNext::Ret(tid(j))
-}
-
-/// futex(uaddr, op, val, timeout | val2, uaddr2, val3), private or not
-/// (a container's threads share one address space, so it is the same).
-fn futex(i: usize, c: usize, k: u8, a: [u64; 6]) -> TNext {
-    let (uaddr, op, val) = (a[0], a[1] & 0x7f, a[2] as u32);
-    if uaddr % 4 != 0 {
-        return err(linux::EINVAL);
-    }
-    match op {
-        // FUTEX_WAIT (relative timeout), FUTEX_WAIT_BITSET (absolute).
-        0 | 9 => {
-            if op == 9 && a[5] as u32 == 0 {
-                return err(linux::EINVAL);
-            }
-            let deadline = if a[3] == 0 {
-                u64::MAX
-            } else {
-                match read_ts(a[3]) {
-                    Ok(t) if op == 0 => abi::deadline(arch::now_us(), t),
-                    Ok(t) => t, // the clocks count from boot (clock_gettime)
-                    Err(e) => return err(e),
-                }
-            };
-            // Read and block in one go on this core: every thread that
-            // could wake it is a thread of this process, so on this core,
-            // which does one call at a time.
-            match read_u32(uaddr) {
-                None => err(linux::EFAULT),
-                Some(v) if v != val => err(linux::EAGAIN),
-                Some(_) => block(i, c, uaddr, deadline, false),
-            }
-        }
-        // FUTEX_WAKE, FUTEX_WAKE_BITSET (every waiter matches any bitset).
-        1 | 10 => TNext::Ret(LOCAL.mine().map_or(0, |mut s| s.threads.wake(k, uaddr, count(a[2]))) as u64),
-        // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE.
-        3 | 4 => {
-            if a[4] % 4 != 0 {
-                return err(linux::EINVAL);
-            }
-            if op == 4 {
-                match read_u32(uaddr) {
-                    None => return err(linux::EFAULT),
-                    Some(v) if v != a[5] as u32 => return err(linux::EAGAIN),
-                    Some(_) => {}
-                }
-            }
-            let Some(mut s) = LOCAL.mine() else { return TNext::Ret(0) };
-            let w = s.threads.wake(k, uaddr, count(a[2]));
-            let m = s.threads.requeue(k, uaddr, a[4], count(a[3]));
-            TNext::Ret((w as u64).saturating_add(m as u64))
-        }
-        _ => err(linux::ENOSYS),
-    }
-}
-
-/// nanosleep / clock_nanosleep: wait on nothing until the time is up.
-fn nanosleep(i: usize, c: usize, req: u64, absolute: bool) -> TNext {
-    let t = match read_ts(req) {
-        Ok(t) => t,
-        Err(e) => return err(e),
-    };
-    let deadline = if absolute { t } else { abi::deadline(arch::now_us(), t) };
-    block(i, c, SLEEP, deadline, true)
 }
 
 /// Thread `i`, running on core `c`, waits on `addr` until `deadline`.
@@ -5876,23 +5655,12 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
     home
 }
 
-/// `abi=cap` on a process's command line: it may use only the capability
-/// ABI (`svc #2`, `guest/cap.rs`, `CAPABI.md`): WASI preview 1's calls on
-/// the descriptors it holds. Any other system call stops it before the call
-/// is read (the verified gate, `src/capgate.rs`). Set once at boot.
-static CAP_ONLY: [AtomicBool; MAX_IDS] = [const { AtomicBool::new(false) }; MAX_IDS];
-
-/// Whether this core has the Linux layer at all (the `linux` feature):
-/// the Linux system calls (`linux.rs`, `sock.rs`, `vfs.rs`) and the native
-/// calls. Without it every task is a capability task, the gate below can
-/// answer nothing but the capability ABI (or stop the task), and the code
-/// of the other two layers is never reached, so it is not in the binary.
-pub const LINUX: bool = cfg!(feature = "linux");
-
-/// Is process `k` limited to the capability ABI (`abi=cap`)? Every
-/// process is, on a core without the Linux layer.
-pub fn cap_only(k: usize) -> bool {
-    !LINUX || CAP_ONLY.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
+/// Every task is a capability task (`svc #2`, `guest/cap.rs`,
+/// `CAPABI.md`): WASI preview 1's calls on the descriptors it holds. Any
+/// other system call stops it before the call is read (the verified gate,
+/// `src/capgate.rs`). The core has no Linux layer.
+pub fn cap_only(_k: usize) -> bool {
+    true
 }
 
 /// A word a capability task may not have: it asks for something only the
@@ -5905,21 +5673,20 @@ fn not_for_cap(w: &str) -> bool {
 
 fn abi_setup(nproc: usize) {
     for k in 0..nproc.min(MAX_PROCS) {
-        let Some(w) = cmd_word(k, "abi=") else {
-            if !LINUX {
-                fatal(&format!("process {k}: no abi=cap: this core has no Linux layer (built without the `linux` feature), so every task is a capability task"));
-            }
-            continue;
+        // A task needs no `abi=`: the capability ABI is all there is (a
+        // signed bundle has no command line at all).
+        let said = match cmd_word(k, "abi=") {
+            None => false,
+            Some(w) if w != "cap" => fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)")),
+            Some(_) => true,
         };
-        if w != "cap" {
-            fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)"));
-        }
         let text = cmd_text(k).unwrap_or_default();
         if let Some(bad) = text.split_whitespace().find(|t| not_for_cap(t)) {
             fatal(&format!("process {k}: abi=cap with {bad}: a capability task has no Linux calls to use it"));
         }
-        if let Some(a) = CAP_ONLY.get(k) {
-            a.store(true, Ordering::Relaxed);
+        if !said {
+            println!("ok    abi: process {k} is a capability task (this core has no Linux layer): any other system call stops it");
+            continue;
         }
         println!("ok    abi: process {k} may use only the capability ABI (abi=cap): any other system call stops it");
     }
@@ -5940,11 +5707,18 @@ pub fn parse_dir(w: &str) -> Option<(String, String)> {
     (ok(host) && ok(guest)).then(|| (vfs::normalize(host), String::from(guest)))
 }
 
+/// The directories a registry tenant's layer is granted: its `dir=` words,
+/// and its code from object storage (`code=GUEST`) at `vfs::CODE_ROOT`.
+fn layer_dirs(e: &registry::Entry) -> Vec<(String, String)> {
+    let mut d = e.dirs.clone();
+    if let Some(g) = &e.code {
+        d.push((String::from(vfs::CODE_ROOT), g.clone()));
+    }
+    d
+}
+
 /// Task `k`'s directories (`dir=`, checked at boot by `dirs_setup`).
 fn dirs_of(k: usize) -> Vec<(String, String)> {
-    if !cap_only(k) {
-        return Vec::new();
-    }
     cmd_words(k, "dir=").iter().filter_map(|w| parse_dir(w)).collect()
 }
 
@@ -5952,15 +5726,11 @@ fn dirs_of(k: usize) -> Vec<(String, String)> {
 /// the only kind yet), and a directory in its tenant's view.
 fn dirs_setup(nproc: usize) {
     for k in 0..nproc.min(MAX_PROCS) {
-        // A Linux task's `dir=` is its program's own argument.
-        if !cap_only(k) {
-            continue;
-        }
         for w in cmd_words(k, "dir=") {
             let Some((host, guest)) = parse_dir(&w) else {
                 fatal(&format!("process {k}: dir={w}: give HOST::GUEST:ro, both absolute (read-only directories only, yet)"))
             };
-            if !vfs::Vfs::new(0, tenant_of(k)).stat(&host).is_some_and(|st| st.dir) {
+            if !vfs::Vfs::new(tenant_of(k)).stat(&host).is_some_and(|st| st.dir) {
                 fatal(&format!("process {k}: dir={w}: {host} is not a directory it can see"));
             }
             println!("ok    dir: process {k} reads {host} as {guest} (read-only, nothing above it)");
@@ -5979,9 +5749,6 @@ fn links_setup(nproc: usize) {
     let mut ls: Vec<links::Listener> = Vec::new();
     for k in 0..nproc.min(MAX_PROCS) {
         for name in cmd_words(k, "listen=") {
-            if !cap_only(k) {
-                fatal(&format!("process {k}: listen={name} is for a capability task (abi=cap)"));
-            }
             if name.is_empty() || name.len() > 64 || ls.iter().any(|l| l.name == name) {
                 fatal(&format!("process {k}: listen={name}: a listener's name is 1 to 64 bytes, and each is listened on once"));
             }
@@ -6000,9 +5767,6 @@ fn links_setup(nproc: usize) {
             // and not one whose memory another task starts from, or that
             // starts from another's: a link end is never in a template's or
             // clone's table (verified, `captab::Caps::for_clone`).
-            if !cap_only(k) {
-                fatal(&format!("process {k}: link={name} is for a capability task (abi=cap): the gateway"));
-            }
             if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
                 fatal(&format!("process {k}: link={name}: a template, clone, builder or runner accepts connections, it does not open them"));
             }
@@ -6269,7 +6033,6 @@ extern "C" fn guest_main() -> ! {
     if let Some(d) = dev.as_mut() {
         net_address(d);
     }
-    let vols: Vec<Option<u64>> = (0..nproc).map(|k| cmd_word(k, "vol=").and_then(|v| v.parse().ok())).collect();
     let mut regions: Vec<Option<u64>> = (0..nproc).map(|k| cmd_text(k).and_then(|t| t.split_whitespace().find_map(region_mib))).collect();
     // The layer store's region: at a number no process has.
     let store_mib = STORE_MIB.load(Ordering::Relaxed);
@@ -6279,9 +6042,9 @@ extern "C" fn guest_main() -> ! {
             *r = Some(store_mib);
         }
     }
-    match vol::init(&mut alloc, &vols, &regions) {
-        Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout), /data saved on fsync, /dev/region read and written in place"),
-        Err(why) if vols.iter().chain(regions.iter()).any(|v| v.is_some()) => fatal(why),
+    match vol::init(&mut alloc, &regions) {
+        Ok(what) => println!("ok    volumes: {what}; each in its own region (verified layout)"),
+        Err(why) if regions.iter().any(|v| v.is_some()) => fatal(why),
         Err(_) => {}
     }
     match entropy::init(&mut alloc) {
@@ -6362,8 +6125,6 @@ extern "C" fn guest_main() -> ! {
                 println!("ok    heap: process {k} is limited to {kib} KiB of the core's heap (its part of tenant {}'s tenant_heap=)", tenant_of(k));
             }
         }
-        let cap = disk_cap(k).min(files::MAX_BYTES);
-        println!("ok    disk: process {k} may hold {} KiB of files in its overlay", cap >> 10);
     }
     let shares = rt::arena_use();
     println!(
@@ -6461,6 +6222,7 @@ extern "C" fn guest_main() -> ! {
         roles.push(match proc.arg("role") {
             Some("control") => envelope::Role::Control,
             Some("logship") => envelope::Role::Shipper,
+            Some("loader") => envelope::Role::Loader,
             _ => envelope::Role::Workload,
         });
         // Its record is its core's from here on (`PROCS`); core 0 sets it
@@ -6509,6 +6271,9 @@ extern "C" fn guest_main() -> ! {
     // process runs from. Fixed from here on.
     let slots: Vec<Option<u8>> = (0..core.procs.len()).map(|k| image_slot(k).map(|s| s as u8)).collect();
     for (k, r) in roles.iter().enumerate() {
+        if matches!(r, envelope::Role::Loader) {
+            println!("ok    loader: process {k} hands registry tenants' code from object storage to the core; it may read no log and load nothing (verified gate)");
+        }
         if matches!(r, envelope::Role::Shipper) {
             println!("ok    logship: process {k} ships the registry tenants' logs; it may read no process's log and load nothing (verified gate)");
         }
@@ -6968,6 +6733,10 @@ fn nap_short(c: usize, seen: u64) {
 /// lock, so they never wait for another core, and a call that returns
 /// goes straight back to its thread (`Sched::goes_on`).
 fn run(c: usize) -> ! {
+    // The register EL0 (ring 3) can read but not write, which a vDSO's
+    // clock once read its next system call from: zero on every core, so it
+    // tells no task anything.
+    arch::set_checkin(0);
     let mut cur = 0;
     // The thread this core last ran, if its turn goes on: its call returned
     // and nothing else has happened here since.
@@ -7122,15 +6891,11 @@ fn run(c: usize) -> ! {
             println!("ok    smp: core {c} runs {tag} (process {k}) at {} with its own page tables", arch::USER);
             now = arch::now_us(); // printing took a while
         }
-        // When this turn starts, and when the thread's vDSO clock should
-        // make the system call instead, so that the watchdog sees a thread
-        // that reads the clock (`vdso::CHECKIN_US`). Written for every turn:
-        // no thread reads another's.
-        let checkin = s.tinfo.get_mut(i).map_or(0, |t| {
+        // When this turn starts.
+        if let Some(t) = s.tinfo.get_mut(i) {
             t.slice_start = now;
             t.ready_at = u64::MAX;
-            now.saturating_add(vdso::CHECKIN_US.saturating_sub(t.cpu_us))
-        });
+        }
         drop(s);
         send_wake(core::mem::take(&mut wake));
         // Its own tables, whatever this core did since it placed it: a call
@@ -7145,10 +6910,9 @@ fn run(c: usize) -> ! {
             continue;
         }
         // A process with a coarse clock (`clock_us=`): its counter reads
-        // trap, and its vDSO always makes the system call.
+        // trap.
         let res = clock_res(k);
         user::counter_access(res == 0);
-        arch::set_checkin(if res == 0 { checkin } else { 0 });
         if same_turn != Some(i) {
             turn_start(now);
             turn_at = now;
@@ -7277,9 +7041,6 @@ fn run(c: usize) -> ! {
                 let walked = l3_addr(active()).filter(|_| a >= mmu::APP_START && off < cur_pm().n_pages()).map(|t| unsafe { core::ptr::read_volatile((t as *const u64).add(off as usize)) });
                 why = format!("{why} [page map: {}, descriptor {}]", page_perm(a), walked.map_or(String::from("none"), |d| format!("{d:#x}")));
             }
-            if user::fault_addr(f).is_some() {
-                why = format!("{why} [last memory and thread calls: {}]", syslog_recent(k, 24));
-            }
             if let Some(mut g) = shared() {
                 g.fail(i, c, End::Restart(why));
             }
@@ -7298,7 +7059,7 @@ fn run(c: usize) -> ! {
             user::Trap::Call(n) => n,
             _ => 0,
         };
-        let layer = capgate::gate(cap_only(k), svc);
+        let layer = capgate::gate(true, svc);
         if matches!(layer, capgate::Layer::Stop) {
             if let Some(mut g) = shared() {
                 g.fail(i, c, End::Restart(format!("abi=cap: a system call outside the capability ABI (ABI {svc}, number {}), refused unread", ctx(i).call().0)));
@@ -7306,54 +7067,16 @@ fn run(c: usize) -> ! {
             cur = after;
             continue;
         }
-        let linux_abi = LINUX && matches!(layer, capgate::Layer::Linux);
         // The call's number and arguments (not a copy of every register).
         // A new call: no look at the card is fresh for it yet (one that
         // ended without its `Big` being dropped leaves none behind).
         netstack::stale();
         let (nr, a) = ctx(i).call();
-        // An app that runs its own TCP taking its frames: with no lock, from
-        // its ring (`netstack::Inbox`): the ring's consumer side, and the
-        // memory of this process, which only its own core changes; not
-        // counted as progress (it makes no work for any other thread). If none waits, it looks at the card
-        // (no lock); frames that need the stack send the call on under the
-        // lock (`own_call`), which deals with them first.
+        // A task that runs its own TCP waiting on its descriptors
+        // (poll_oneoff): it looks at the card first, with no lock, so its
+        // frames reach it even when no other call does.
         #[cfg(not(feature = "fuzz"))]
-        if linux_abi && nr == 0x1004 && netstack::is_own(k as u8) {
-            // Safety: this is a call of process k, on its own core c.
-            let mut r = unsafe { linux::own_batch(k as u8, a[0], a[1]) };
-            if r == 0 {
-                if netstack::poll_card() {
-                    PROGRESS.fetch_add(1, Ordering::SeqCst);
-                    send_wake(wake_mask(c));
-                }
-                if !netstack::stashed() {
-                    // Safety: as above.
-                    r = unsafe { linux::own_batch(k as u8, a[0], a[1]) };
-                } else {
-                    r = -1; // on under the lock
-                }
-            }
-            if r != -1 {
-                let t = arch::now_us();
-                cpu_charge(k, payer, 0, t.saturating_sub(call_start), t);
-                if LOCKSTATS.load(Ordering::Relaxed) {
-                    OWN_TAKEN.fetch_add(1, Ordering::Relaxed);
-                }
-                ctx(i).set_ret(r as u64);
-                resume = Some((i, k));
-                going = Some(i);
-                cur = i;
-                continue;
-            }
-            netstack::mark_fresh();
-        }
-        // An app that runs its own TCP waiting on its descriptors (an epoll
-        // wait, or a capability task's poll_oneoff): it looks at the card
-        // first, with no lock, so its frames reach it even when no other
-        // call does.
-        #[cfg(not(feature = "fuzz"))]
-        if ((linux_abi && nr == 22) || (matches!(layer, capgate::Layer::Cap) && nr == linux::cap::nr::POLL_ONEOFF)) && netstack::is_own(k as u8) {
+        if nr == linux::cap::nr::POLL_ONEOFF && netstack::is_own(k as u8) {
             if netstack::poll_card() {
                 PROGRESS.fetch_add(1, Ordering::SeqCst);
                 send_wake(wake_mask(c));
@@ -7384,7 +7107,10 @@ fn run(c: usize) -> ! {
         let mut big = Big::new();
         // Fuzz build: every call under the lock (the fuzz state is in `Core`).
         #[cfg(feature = "fuzz")]
-        big.take();
+        {
+            let p = &mut big.take().procs[k];
+            p.fz.last = (nr, a);
+        }
         // The call works for container k: what it allocates comes from k's
         // share of the heap (`rt::op_begin`, `src/heap.rs`).
         let prev = rt::op_begin(k);
@@ -7394,85 +7120,10 @@ fn run(c: usize) -> ! {
         // call could already count the very frame the call did not see, and
         // nothing would wake its thread before its recheck.
         let before = PROGRESS.load(Ordering::SeqCst);
-        // When a call that would block must be tried again anyway (an epoll
-        // or entropy wait).
-        let mut hint = u64::MAX;
-        let next = if linux_abi {
-            // Fuzz build: the fuzz calls, and coverage around every other call.
-            #[cfg(feature = "fuzz")]
-            if let Some(r) = big.take().procs.get_mut(k).and_then(|p| fuzz::before(&mut p.fz, nr, a)) {
-                rt::op_end(prev);
-                ctx(i).set_ret(r as u64);
-                resume = Some((i, k));
-                going = Some(i);
-                continue;
-            }
-            let n = match thread_syscall(i, c, k, nr, a) {
-                Some(n) => n,
-                None if matches!(nr, nr::LOAD | nr::LOGS | nr::STATS | nr::TNONCE | nr::TLOGS | nr::TSHIP) => {
-                    big.take().control_call(k, nr, a).unwrap_or(err(linux::ENOSYS))
-                }
-                None => match proc_mut(k) {
-                    Some(mut pr) => {
-                        // Its CPU time, for clock_gettime.
-                        pr.cpu_us = cpu::run_us(k);
-                        match pr.syscall(&mut big, nr, a) {
-                            linux::Out::Ret(r) => TNext::Ret(r as u64),
-                            linux::Out::Exit(code) => TNext::ExitGroup(code),
-                            linux::Out::Yield => {
-                                hint = pr.wait_deadline();
-                                TNext::Retry
-                            }
-                        }
-                    }
-                    None => err(linux::ENOSYS),
-                },
-            };
-            #[cfg(feature = "fuzz")]
-            let n = match big.take().procs.get_mut(k) {
-                None => n,
-                Some(p) => {
-                    let f = &mut p.fz;
-                    fuzz::after_call(f);
-                    match n {
-                        TNext::Retry if fuzz::give_up(f) => TNext::Ret(-4i64 as u64), // EINTR
-                        TNext::Retry => n,
-                        TNext::Block if f.on() => {
-                            // A fuzzing thread's futex wait or sleep ends soon, whatever it asked.
-                            if let Some(mut s) = LOCAL.mine() {
-                                if let Some(t) = s.tinfo.get_mut(i) {
-                                    t.deadline = t.deadline.min(arch::now_us().saturating_add(fuzz::BLOCK_US));
-                                }
-                            }
-                            n
-                        }
-                        _ => {
-                            fuzz::not_blocked(f);
-                            n
-                        }
-                    }
-                }
-            };
-            if let TNext::Ret(r) = &n {
-                syslog_note(k, i, nr, a, *r);
-            }
-            n
-        } else if !LINUX || matches!(layer, capgate::Layer::Cap) {
-            // Without the Linux layer the gate gave Cap (Stop was handled
-            // above), so this is the only layer there is.
-            let (n, h) = linux::cap::call(&mut big, i, c, k, nr, a);
-            hint = h;
-            n
-        } else {
-            let Core { net, procs, .. } = &mut **big.take();
-            // Verified gate: the raw device only on a single-process machine.
-            let sole = netown::device_call_allowed(procs.len());
-            match procs.get(k).map(|p| native_syscall(net, p, sole, nr, [a[0], a[1], a[2]])) {
-                Some(Next::Resume(r)) => TNext::Ret(r),
-                Some(Next::Exit(code)) => TNext::ExitGroup(code),
-                None => TNext::Ret(EFAULT),
-            }
-        };
+        // The gate gave Cap (Stop was handled above): the only layer there
+        // is. `hint`: when a call that would block must be tried again
+        // anyway (an entropy wait).
+        let (next, hint) = linux::cap::call(&mut big, i, c, k, nr, a);
         // The call's time in the core, less any wait for the lock, is the
         // process's CPU too: charged before anything below can end its run
         // (and its slot be given to another tenant).

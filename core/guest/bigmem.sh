@@ -13,22 +13,22 @@ set -euo pipefail
 cd "$(dirname "$0")"
 MEM="${MEM:-8G}"
 PROCS="${PROCS:-8}"
-cargo build --release --features isolation,linux -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+cargo build --release --features isolation -q
+(cd linux/probe && cargo build --release -q)
+probe=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
 loaders=()
 for ((k = 0; k < PROCS; k++)); do
   img=""; [[ $k -gt 0 ]] && img="image=0 "
-  printf '%s\0' "${img}hello memprobe P$k ${PROBE_MIB:-800} mem=${PROC_MEM:-896}" > "$tmp/cmd$k"
+  printf '%s\0' "abi=cap ${img}probe memprobe P$k ${PROBE_MIB:-800} mem=${PROC_MEM:-896}" > "$tmp/cmd$k"
   loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
 done
 timeout ${TIMEOUT:-600} "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m "$MEM" -smp "${QEMU_SMP:-4}" -display none \
   -nodefaults -no-reboot -serial "file:$tmp/a.log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   "${loaders[@]}" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || true
@@ -51,8 +51,8 @@ need(ram - 128 - 64 < proc_mib <= ram - 128, "all RAM but the core's 128 MiB is 
 above = re.findall(r"process (\d+)'s units are at (0x[0-9a-f]+)\.\.(0x[0-9a-f]+), above 4 GiB", log)
 need(above, "some processes' units are above 4 GiB")
 for k in range(procs):
-    need(re.search(rf"mem-probe P{k}: mmap {mib} MiB at 0x[0-9a-f]+, every page written and read back: true", log),
+    need(re.search(rf"mem-probe P{k}: mem_map {mib} MiB at 0x[0-9a-f]+, every page written and read back: true", log),
          f"process {k} wrote and read back every page of {mib} MiB")
-    need(f"mem-probe P{k}: write from the end of the mapping: 16" in log, f"the core read process {k}'s buffer in its last unit")
+    need(f"mem-probe P{k}: fd_write from the end of the mapping: Ok(16)" in log, f"the core read process {k}'s buffer in its last unit")
 print(f"ok    RAM above 4 GiB: {len(above)} of {procs} processes ran from units above 4 GiB")
 PY

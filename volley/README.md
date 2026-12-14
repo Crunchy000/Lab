@@ -232,6 +232,12 @@ same port over UDP, and a WebSocket echo at `/ws`. Routes: `/login`
 
 ## On the isolation core
 
+**To fix.** Everything below ran volley on the core as a Linux program
+(`svc #0`, with apptcp), and the core no longer has a Linux layer: only
+capability tasks run there now (`../core/CAPABI.md`). `core/check.sh` and
+`core/bench.py` stop with a "to fix" message until volley is ported. The
+results stand as measured on 2026-12-10.
+
 `core/build.sh` builds volley for the core (`../core`): a static aarch64
 musl binary, pure Rust (no TLS, HTTP/3 or scripting: `--no-default-features
 --features core`), linked with apptcp, so each process runs its own TCP

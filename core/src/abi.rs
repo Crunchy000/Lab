@@ -2,8 +2,8 @@
 //! memory: `timespec`, `iovec` arrays, `msghdr`, `sockaddr_in`,
 //! `epoll_event`, `pollfd` and plain 32-bit words.
 //!
-//! The glue (`guest/linux.rs`, `guest/sock.rs`, the thread calls in
-//! `guest/core.rs`) used to slice and index the bytes it read and do the
+//! The glue (once `guest/linux.rs`, `guest/sock.rs` and the thread calls in
+//! `guest/core.rs`; now the capability ABI's `guest/cap.rs`) used to slice and index the bytes it read and do the
 //! size arithmetic itself, with `unwrap`s that held only because a length
 //! had been checked a few lines earlier. Here each one is a verified
 //! function, so for every value the app can pass:

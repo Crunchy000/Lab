@@ -1,38 +1,25 @@
-//! Persistent volumes: each process that asks (`vol=<KiB>`) gets its own
-//! region of the virtio-blk disk, where `/data` of its filesystem is saved
-//! on `fsync`/`sync` and from which it is loaded at each start.
+//! Raw regions of the disk: the layer store's (`store.rs`), read and
+//! written at any byte offset. (Per-process `/data` volumes and the Linux
+//! file `/dev/region` went with the Linux layer; app storage is to fix,
+//! ROADMAP.)
 //!
-//! Verified (`src/volume.rs`): the regions are disjoint and on the disk,
-//! each half stays inside its region, and a header is believed only if it is
-//! whole and its payload fits the half. Here, unverified: the I/O through the
-//! verified virtio-blk driver (one 4 KiB request at a time, polled), and the
-//! choice of half: a save goes to the half not holding the newest good copy,
-//! payload first, header (one 4 KiB request, `volume::HDR_SECTORS`) last, so a crash at any point leaves the previous
-//! copy whole. A copy is good when its header decodes and the payload's
-//! SHA-256 matches the header.
+//! Verified (`src/volume.rs`): the regions are disjoint and on the disk.
+//! Here, unverified: the I/O through the verified virtio-blk driver. Each
+//! request is cut into 4 KiB blocks, sent as requests of up to 128 KiB
+//! (8 KiB on NVMe) with up to four in flight; a partial first or last block
+//! is read first and written back whole. Every request's sectors go through
+//! the verified `volume::at`, so they lie in the region. A write returns
+//! once the device has completed it; only 512-byte sectors are atomic.
 //!
 //! The disk is a virtio-blk device or, where there is none (an AWS Nitro
 //! instance), the first namespace of the first NVMe controller whose disk
 //! holds no GPT header (verified `src/nvme.rs`): an instance's boot disk is
 //! partitioned, and is never written; its data volume is the next one.
 //!
-//! Raw regions (`region=<MiB>`): a process may also have a region of the
-//! disk that it reads and writes itself, at any byte offset, through one
-//! file, `/dev/region` (`sock.rs`). No filesystem: the app (SQLite through
-//! its VFS, the object store) lays out its own bytes. Each request is cut
-//! into 4 KiB blocks, sent as requests of up to 128 KiB (8 KiB on NVMe)
-//! with up to four in flight; a partial first or last block is read first
-//! and written back whole. Every request's sectors go through the verified
-//! `volume::at`, so they lie in the process's own region. A write returns
-//! once the device has completed it; only 512-byte sectors are atomic.
-//!
-//! Durability: a write counts as done when the device completes it, and is
-//! stable once a flush that completes after it has (`fsync`). On
+//! Durability: a write counts as done when the device completes it. On
 //! virtio-blk the driver negotiates FLUSH when the device offers it (QEMU
-//! does, for every cache mode) and sends one at each sync, between a
-//! volume's payload and its header, and after the header; a device that
-//! does not offer it must be write-through. On NVMe every write is sent
-//! with Force Unit Access, so a sync has nothing to add.
+//! does, for every cache mode); a device that does not offer it must be
+//! write-through. On NVMe every write is sent with Force Unit Access.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -46,7 +33,7 @@ use crate::volume::{self, Layout};
 const CHUNK: u32 = 8 * SECTOR; // 4 KiB per request
 const TIMEOUT_US: u64 = 5_000_000;
 
-/// The device the volumes are on.
+/// The device the regions are on.
 enum Disk {
     Virtio(BlkDev),
     Nvme(NvmeDev),
@@ -60,15 +47,6 @@ struct Vol {
     /// its data buffer (NVMe needs neither).
     spare: Option<(crate::hw::DmaBuf, crate::hw::DmaBuf)>,
     layout: Layout,
-    /// Per process: the newest good copy's half and sequence number.
-    newest: Vec<Option<(u8, u64)>>,
-    /// Which process has which volume (index into `layout`).
-    slot_of: Vec<Option<usize>>,
-    /// Per process: its volume holds a copy that could not be read at its
-    /// last start (the device failed, or its share of the heap could not
-    /// hold it). It runs without `/data` until its next start, so that
-    /// nothing is saved over that copy.
-    down: Vec<bool>,
     /// Which process has which raw region (index into `layout`).
     region_of: Vec<Option<usize>>,
     /// The raw regions' request buffers (none if no process has a region).
@@ -102,13 +80,11 @@ fn vol() -> Option<&'static mut Vol> {
     unsafe { (*core::ptr::addr_of_mut!(VOL)).as_mut() }
 }
 
-/// Bring up the disk and lay out the volumes: `kib[k]` for process `k`
-/// (`None`: no volume), room for two copies of that much `/data`. A
-/// message for the boot log, or why not.
-/// `mib[k]` is process `k`'s raw region, in MiB, laid out after the volumes.
-pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> Result<alloc::string::String, &'static str> {
-    if kib.iter().all(|k| k.is_none()) && mib.iter().all(|m| m.is_none()) {
-        return Err("no process asked for a volume or a region");
+/// Bring up the disk and lay out the raw regions: `mib[k]` is region `k`'s
+/// size in MiB (`None`: none). A message for the boot log, or why not.
+pub fn init(alloc: &mut DmaAlloc, mib: &[Option<u64>]) -> Result<alloc::string::String, &'static str> {
+    if mib.iter().all(|m| m.is_none()) {
+        return Err("nothing asked for a raw region");
     }
     // SAFETY: this bus touches only the block device's registers.
     let mut bus = unsafe { Bus::guest() };
@@ -157,20 +133,6 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
         }
     };
     let mut sizes = Vec::new();
-    let mut slot_of = Vec::new();
-    for k in kib.iter() {
-        match k {
-            Some(kib) => {
-                slot_of.push(Some(sizes.len()));
-                // Two halves, each a header sector plus the payload, rounded
-                // up to whole 4 KiB requests.
-                let half = kib.saturating_mul(1024).div_ceil(CHUNK as u64).saturating_add(1).saturating_mul(CHUNK as u64 / 512);
-                sizes.push(half.saturating_mul(2));
-            }
-            None => slot_of.push(None),
-        }
-    }
-    let nvols = sizes.len();
     let mut region_of = Vec::new();
     for m in mib.iter() {
         match m {
@@ -181,7 +143,7 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
             _ => region_of.push(None),
         }
     }
-    let nregions = sizes.len().saturating_sub(nvols);
+    let nregions = sizes.len();
     let max = match &dev {
         Disk::Virtio(_) => VIRTIO_MAX,
         Disk::Nvme(d) => d.max_io(),
@@ -203,8 +165,7 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
         Disk::Virtio(d) => d.capacity(),
         Disk::Nvme(d) => d.capacity(),
     };
-    let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the volumes do not fit on the disk")?;
-    let n = kib.len();
+    let layout = Layout::new(&sizes, cap.min(volume::MAX_SECTORS)).ok_or("the raw regions do not fit on the disk")?;
     let flush = match &dev {
         Disk::Virtio(d) if d.can_flush() => ", cache flushed at each sync",
         Disk::Virtio(_) => ", no cache flush offered (the disk must be write-through)",
@@ -212,9 +173,9 @@ pub fn init(alloc: &mut DmaAlloc, kib: &[Option<u64>], mib: &[Option<u64>]) -> R
     };
     unsafe {
         *core::ptr::addr_of_mut!(VOL) =
-            Some(Vol { bus, dev, req: Some(req), spare: None, layout, newest: vec![None; n], slot_of, down: vec![false; n], region_of, slots, rbroken: false })
+            Some(Vol { bus, dev, req: Some(req), spare: None, layout, region_of, slots, rbroken: false })
     };
-    Ok(alloc::format!("{what}, {} sectors, {nvols} volume(s), {nregions} raw region(s){flush}", cap))
+    Ok(alloc::format!("{what}, {} sectors, {nregions} raw region(s){flush}", cap))
 }
 
 /// Whether `dev`'s sector 1 begins a GPT header ("EFI PART"): a
@@ -228,9 +189,6 @@ fn has_gpt(dev: Disk, req: Req) -> Result<(Disk, Req, bool), &'static str> {
         req: Some(req),
         spare: None,
         layout: Layout::new(&[], 0).ok_or("no layout")?,
-        newest: Vec::new(),
-        slot_of: Vec::new(),
-        down: Vec::new(),
         region_of: Vec::new(),
         slots: Vec::new(),
         rbroken: false,
@@ -240,45 +198,7 @@ fn has_gpt(dev: Disk, req: Req) -> Result<(Disk, Req, bool), &'static str> {
     Ok((v.dev, req, first.get(512..520) == Some(&b"EFI PART"[..])))
 }
 
-/// Process `k` has a volume for `/data`.
-pub fn has(k: usize) -> bool {
-    vol().is_some_and(|v| v.slot_of.get(k).copied().flatten().is_some() && !v.down.get(k).copied().unwrap_or(false))
-}
-
-/// Process `k` has a volume whose saved copy could not be read or used at
-/// its last start (see `load`, `refuse`): it has no `/data` this run and
-/// nothing is saved.
-pub fn down(k: usize) -> bool {
-    vol().is_some_and(|v| v.down.get(k).copied().unwrap_or(false))
-}
-
-/// Process `k`'s saved copy was read but cannot be used whole: it does not
-/// fit in the process's disk limit, or is not a snapshot this core can read.
-/// As when it cannot be read at all (`load`), the process has no `/data`
-/// this run and nothing is saved: a `/data` with part of the copy, or an
-/// empty one, would be written over the whole copy at the next syncs.
-pub fn refuse(k: usize) {
-    if let Some(d) = vol().and_then(|v| v.down.get_mut(k)) {
-        *d = true;
-    }
-}
-
-/// Bytes process `k`'s volume holds at most.
-pub fn room(k: usize) -> u64 {
-    let Some(v) = vol() else { return 0 };
-    let Some((_, n)) = v.halves(k).and_then(|h| h.first().copied()) else { return 0 };
-    if n > volume::MAX_SECTORS {
-        return 0;
-    }
-    volume::room(n)
-}
-
 impl Vol {
-    fn halves(&self, k: usize) -> Option<[(u64, u64); 2]> {
-        let i = self.slot_of.get(k).copied().flatten()?;
-        let (s, n) = self.layout.region(i)?;
-        Some([volume::half(s, n, 0)?, volume::half(s, n, 1)?])
-    }
 
     /// One request of `CHUNK` bytes at `sector`; for a write, `data` is the
     /// bytes to write (padded with zeros). The bytes read, or `None`.
@@ -356,158 +276,6 @@ impl Vol {
         }
     }
 
-    /// Write the device's cache out, if it has one that takes flushes.
-    fn flush(&mut self) -> Option<()> {
-        match &self.dev {
-            Disk::Virtio(d) if d.can_flush() => self.io(Kind::Flush, 0, &[]).map(|_| ()),
-            _ => Some(()),
-        }
-    }
-
-    /// `n` bytes from `sector` on, read 4 KiB at a time. `None` if the device
-    /// fails or the heap cannot hold them: a saved payload can be most of a
-    /// process's share of the core's heap, so the buffer is asked for whole,
-    /// in a way that can fail, rather than grown.
-    fn read(&mut self, sector: u64, n: u64) -> Option<Vec<u8>> {
-        let mut out: Vec<u8> = Vec::new();
-        // Whole requests are appended and the tail cut off below.
-        let whole = usize::try_from(n).ok()?.checked_next_multiple_of(CHUNK as usize)?;
-        out.try_reserve_exact(whole).ok()?;
-        let mut s = sector;
-        while (out.len() as u64) < n {
-            let b = self.io(Kind::Read, s, &[])?;
-            out.extend_from_slice(&b);
-            s = s.checked_add(CHUNK as u64 / 512)?;
-        }
-        out.truncate(n as usize);
-        Some(out)
-    }
-
-    /// The header of the copy in half `(s, n)`, if it holds a believable one
-    /// (verified `volume::decode`): sequence number, payload length, digest.
-    /// `Err` if the device could not be read.
-    fn header(&mut self, s: u64, n: u64) -> Result<Option<(u64, u64, [u8; 32])>, ()> {
-        let hdr = self.io(Kind::Read, s, &[]).ok_or(())?;
-        Ok(volume::decode(&hdr, n.clamp(volume::HDR_SECTORS, volume::MAX_SECTORS)))
-    }
-
-    /// The payload of the copy whose header is at `s`: `Ok(Some)` if its
-    /// SHA-256 matches the header, `Ok(None)` if it does not (a torn or
-    /// corrupted copy), `Err` if it could not be read at all.
-    fn payload(&mut self, s: u64, plen: u64, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, ()> {
-        let at = s.checked_add(volume::HDR_SECTORS).ok_or(())?;
-        let payload = self.read(at, plen).ok_or(())?;
-        let mut h = crate::sha256::Sha256::new();
-        let _ = h.update(&payload);
-        Ok((h.finish() == *digest).then_some(payload))
-    }
-}
-
-/// Process `k`'s saved `/data`, if it has a volume and a good copy is on it
-/// (`Some(empty)` for a new volume).
-///
-/// The headers are read first and the half that claims the newer copy is
-/// tried first, so only one payload is held at a time. A copy whose digest
-/// does not match is skipped (the other half then holds the last good one).
-/// A copy that cannot be read at all, because the device failed or the
-/// process's share of the heap cannot hold it, is not skipped: starting
-/// with an older or empty `/data` would let the next sync write over it.
-/// The process then has no `/data` this run (`None`, and `has` is false).
-pub fn load(k: usize) -> Option<Vec<u8>> {
-    let v = vol()?;
-    if let Some(d) = v.down.get_mut(k) {
-        *d = false;
-    }
-    let halves = v.halves(k)?;
-    let mut found: [Option<(u64, u64, [u8; 32])>; 2] = [None, None];
-    let mut failed = false;
-    for (h, &(s, n)) in halves.iter().enumerate() {
-        match v.header(s, n) {
-            Ok(x) => {
-                if let Some(f) = found.get_mut(h) {
-                    *f = x;
-                }
-            }
-            Err(()) => failed = true,
-        }
-    }
-    let seq_of = |x: &Option<(u64, u64, [u8; 32])>| x.as_ref().map(|c| c.0);
-    let order: [usize; 2] = if seq_of(&found[1]) > seq_of(&found[0]) { [1, 0] } else { [0, 1] };
-    let mut good: Option<(u8, u64, Vec<u8>)> = None;
-    for h in order {
-        if failed {
-            break;
-        }
-        let (Some(&(seq, plen, digest)), Some(&(s, _))) = (found.get(h).and_then(|f| f.as_ref()), halves.get(h)) else { continue };
-        match v.payload(s, plen, &digest) {
-            Ok(Some(p)) => {
-                good = Some((h as u8, seq, p));
-                break;
-            }
-            Ok(None) => {}
-            Err(()) => failed = true,
-        }
-    }
-    let slot = v.newest.get_mut(k)?;
-    if failed {
-        *slot = None;
-        if let Some(d) = v.down.get_mut(k) {
-            *d = true;
-        }
-        crate::println!("core: process {k}: its volume could not be read (the device failed, or its share of the core's heap cannot hold the saved /data); it runs without /data, and nothing will be saved over the volume, until its next start");
-        return None;
-    }
-    match good {
-        Some((h, seq, p)) => {
-            *slot = Some((h, seq));
-            Some(p)
-        }
-        None => {
-            *slot = None;
-            Some(Vec::new())
-        }
-    }
-}
-
-/// Save `payload` as process `k`'s `/data`: into the half not holding the
-/// newest good copy, payload first, header last. True once the device has
-/// completed every write.
-pub fn save(k: usize, payload: &[u8]) -> Result<(), i64> {
-    let v = vol().ok_or(-22i64)?; // EINVAL: no volume
-    // A volume whose copy could not be read at this start keeps it: with no
-    // newest copy known, a save would go to the first half with sequence
-    // number 1, over what may be the newest copy, and the next start would
-    // load the one before it. (`sock.rs` asks `down` first too, to answer
-    // EIO before building a snapshot.)
-    if v.down.get(k).copied().unwrap_or(false) {
-        return Err(-5); // EIO
-    }
-    let halves = v.halves(k).ok_or(-22i64)?;
-    let (h, seq) = match v.newest.get(k).copied().flatten() {
-        Some((h, seq)) => (1 - h.min(1), seq.saturating_add(1)),
-        None => (0, 1),
-    };
-    let (s, n) = halves[h as usize];
-    if payload.len() as u64 > volume::room(n.min(volume::MAX_SECTORS)) {
-        return Err(-28); // ENOSPC
-    }
-    let mut sector = s.checked_add(volume::HDR_SECTORS).ok_or(-5i64)?;
-    for c in payload.chunks(CHUNK as usize) {
-        v.io(Kind::Write, sector, c).ok_or(-5i64)?; // EIO
-        sector = sector.checked_add(CHUNK as u64 / 512).ok_or(-5i64)?;
-    }
-    // The payload is stable before the header that vouches for it is
-    // written, and the header before the sync returns.
-    v.flush().ok_or(-5i64)?;
-    let mut d = crate::sha256::Sha256::new();
-    let _ = d.update(payload);
-    let hdr = volume::encode(seq, payload.len() as u64, &d.finish());
-    v.io(Kind::Write, s, &hdr).ok_or(-5i64)?;
-    v.flush().ok_or(-5i64)?;
-    if let Some(x) = v.newest.get_mut(k) {
-        *x = Some((h, seq));
-    }
-    Ok(())
 }
 
 // ----------------------------------------------------------- raw regions --
@@ -550,21 +318,6 @@ pub fn region_io(k: usize, off: u64, len: u64, io: Io) -> i64 {
     match v.rio(k, off, len, io) {
         Ok(n) => n as i64,
         Err(e) => e,
-    }
-}
-
-/// Make every completed write to process `k`'s raw region stable.
-pub fn region_sync(k: usize) -> i64 {
-    let Some(v) = vol() else { return EINVAL };
-    if v.region(k).is_none() {
-        return EINVAL;
-    }
-    if v.rbroken {
-        return EIO;
-    }
-    match v.flush() {
-        Some(()) => 0,
-        None => EIO,
     }
 }
 

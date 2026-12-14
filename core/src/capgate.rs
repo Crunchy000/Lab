@@ -1,8 +1,7 @@
 //! Verified gate between a task and the core's system-call layers.
 //!
-//! The core has three: the Linux ABI (`svc #0`, `guest/linux.rs`,
-//! `guest/sock.rs`), its own five native calls (`svc #1`, the picoserve
-//! app's), and the capability ABI (`svc #2`, `guest/cap.rs`,
+//! The ABI numbers are three: the Linux ABI (`svc #0`), the core's own five
+//! native calls (`svc #1`, the picoserve app's), and the capability ABI (`svc #2`, `guest/cap.rs`,
 //! `CAPABI.md`): handles granted by the operator, no ambient paths, no
 //! sockets. A task whose command line says `abi=cap` may use only the
 //! last. `gate` decides, for every call a thread makes, which layer
@@ -13,7 +12,9 @@
 //!   it before a single argument is read (`Stop`).
 //! * **Every other task is answered as before.** `svc #0` is Linux and any
 //!   other number the native calls (the core's behaviour before this
-//!   gate), so no existing program changes.
+//!   gate). Since December 2026 the core asks only with `cap_only` true:
+//!   it has no Linux or native layer left, so every task is a capability
+//!   task.
 //!
 //! On x86-64 the ABI number comes from rax's top bits instead of the `svc`
 //! immediate (`guest/arch/x86_64_user.rs`); the gate is the same.

@@ -37,39 +37,29 @@ jobs:
     outputs:
       arm: ${{ steps.diff.outputs.arm }}
       sqlite: ${{ steps.diff.outputs.sqlite }}
-      rehearse: ${{ steps.diff.outputs.rehearse }}
     steps:
       - id: diff
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          # Pushes to main run the whole sqlite job but leave the AWS
-          # driver's rehearsal to core-nightly.yml; a manual run does both.
+          # Pushes to main and manual runs run the whole sqlite job.
           if [ "${{ github.event_name }}" != pull_request ]; then
-            rehearse=true; [ "${{ github.event_name }}" = push ] && rehearse=false
-            { echo "arm=true"; echo "sqlite=full"; echo "rehearse=$rehearse"; } >> "$GITHUB_OUTPUT"; exit 0
+            { echo "arm=true"; echo "sqlite=full"; } >> "$GITHUB_OUTPUT"; exit 0
           fi
           files="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
           echo "$files"
           other="$(echo "$files" | grep -vE '^core/wasm/(web|test|editor)/|\.md$' || true)"
           if [ -n "$files" ] && [ -z "$other" ]; then echo "arm=false" >> "$GITHUB_OUTPUT"; echo "only the browser demo changed: skipping verify, asm and tlb"; else echo "arm=true" >> "$GITHUB_OUTPUT"; fi
-          # The sqlite job in full only when the replicated SQLite stack or
-          # its tests change (its apps, the scripts that drive them, the
-          # node image's stage, the AWS driver, or lines of this file that
-          # name them); otherwise only its smoke test, three VMs on the core.
+          # The sqlite job only when the replicated SQLite stack or its
+          # tests change (its apps, the scripts that drive them, the node
+          # image's stage, the AWS driver, or lines of this file that name
+          # them).
           wf="$(gh api "repos/${{ github.repository }}/pulls/$PR/files?per_page=100" --paginate --jq '.[] | select(.filename == ".github/workflows/core.yml") | .patch // "+(no patch)"' | grep -E '^[-+]' | grep -iE 'sqlrep|sqlite|rehearse|no patch' || true)"
           if [ -z "$files" ] || [ -n "$wf" ] || echo "$files" | grep -qE '^core/guest/linux/(sqlrep|objstore|writeall|grpcudp|apptcp|rootfs)/|^core/guest/linux/zig\.sh$|^core/guest/(sqlrep|nodes)\.sh$|^core/guest/kvm/|^core/aws/|^core/images/node-stage\.sh$'; then
             echo "sqlite=full" >> "$GITHUB_OUTPUT"
           else
-            echo "sqlite=smoke" >> "$GITHUB_OUTPUT"; echo "the replicated SQLite stack is unchanged: its smoke test only"
-          fi
-          # The AWS driver's rehearsal on QEMU (about 5 minutes) only for
-          # the driver, the node image and the apps on it.
-          if [ -z "$files" ] || [ -n "$wf" ] || echo "$files" | grep -qE '^core/aws/|^core/images/node-stage\.sh$|^core/guest/nodes\.sh$|^core/guest/linux/(sqlrep|objstore|writeall|apptcp)/'; then
-            echo "rehearse=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rehearse=false" >> "$GITHUB_OUTPUT"
+            echo "sqlite=smoke" >> "$GITHUB_OUTPUT"; echo "the replicated SQLite stack is unchanged: no sqlite job"
           fi
 
   diagram:
@@ -177,17 +167,13 @@ jobs:
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: No panic reachable after boot, except where proven or an allocation failure
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
-      - name: The same audit on a core with the Linux layer (the tests still built with it)
-        run: |
-          (cd guest && CARGO_TARGET_DIR=target/linux cargo build --release --features isolation,linux --bin core -q)
-          python3 tools/panic_audit.py guest/target/linux/aarch64-unknown-none/release/core
-      - name: The panic audit catches each of ten planted panics
+      - name: The panic audit catches each of nine planted panics
         run: python3 tests/panic_mutants.py
       - name: The same audit on the x86-64 core
         run: |
           (cd guest && cargo build --release --features isolation --bin core -q --target x86_64-unknown-none)
           python3 tools/panic_audit.py guest/target/x86_64-unknown-none/release/core
-      - name: It catches each of twelve panics planted in the x86-64 build
+      - name: It catches each of eleven panics planted in the x86-64 build
         run: python3 tests/panic_mutants.py x86_64
       - name: Prove the x86-64 core's ring 3 entry and exit code, and that removing any instruction of it is noticed
         run: python3 tests/asm_proof_x86.py --mutants guest/target/x86_64-unknown-none/release/core
@@ -224,54 +210,24 @@ jobs:
           pip install capstone z3-solver
           python3 tools/panic_audit.py guest/target/bundle/aarch64-unknown-none/release/core
 
-  python:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # Templates and clones of a frozen CPython (the static aarch64 musl
-    # build, guest/linux/python/build.sh, cached on its inputs): until these
-    # move to the capability ABI's CPython (guest/pyhttp.sh covers templates,
-    # clones and layers there), they are the last users of the Linux one.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: core
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU and llvm-strip
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm llvm
-      - uses: actions/cache@v4
-        with:
-          path: core/guest/linux/python/out
-          key: cpython-aarch64-${{ hashFiles('core/guest/linux/zig.sh', 'core/guest/linux/python/build.sh', 'core/guest/linux/python/config.site', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/apptcp/Cargo.*', 'core/guest/linux/apptcp/src/**') }}
-      - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another (aarch64)
-        run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
-      - name: Layered templates - a tenant's layer on a shared CPython, its clones from the layer, on its core and another (aarch64)
-        run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
-      - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
-        run: BENCH_RUNS=10 guest/clone-bench.sh
   sqlite:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' && needs.changes.outputs.sqlite == 'full' }}
     # Replicated SQLite (guest/linux/sqlrep, libSQL): the primary streams
     # each commit's WAL frames to its replicas, asynchronously, and to an
     # S3 bucket (logship: hash-chained, write-once batches and snapshots;
-    # restores checked against the running primary). On Linux:
-    # three processes through catch-up, a snapshot rebuild, a wrong chain
-    # hash, a killed primary and a promotion, a frozen primary fenced by the
-    # newer term. On the core: three VMs (the apps' own TCP, volumes), a
-    # replica VM and then the primary VM killed and booted again; then the
-    # same VMs with the KVM command line (kvm/qemu, under emulation here).
-    # All of it again with the nodes on gRPC over UDP (transport=grpc:
-    # guest/linux/grpcudp, each node's certificate pinned by the others),
-    # where a false primary must also be refused. And on Linux with each
-    # database on a raw region (region.rs: no filesystem), through
+    # restores checked against the running primary). On Linux (the
+    # runner's): three processes through catch-up, a snapshot rebuild, a
+    # wrong chain hash, a killed primary and a promotion, a frozen primary
+    # fenced by the newer term; again with the nodes on gRPC over UDP
+    # (transport=grpc: guest/linux/grpcudp, each node's certificate pinned
+    # by the others), where a false primary must also be refused; and with
+    # each database on a raw region (region.rs: no filesystem), through
     # simulated power cuts.
-    # In full on pushes to main, and on pull requests that touch that stack
-    # (the changes job's `sqlite`); any other pull request runs only the
-    # smoke test, three VMs on the core over the apps' own TCP, which checks
-    # the core under it. The AWS driver's rehearsal runs on pull requests
-    # that touch the driver or the node's apps (`rehearse`), and nightly.
+    # On the core it is to fix: it ran on the core's Linux layer, which is
+    # gone (ROADMAP.md), until it runs on the capability ABI.
+    # On pushes to main, and on pull requests that touch that stack (the
+    # changes job's `sqlite`).
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     defaults:
@@ -279,15 +235,10 @@ jobs:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/sqlrep/cache
           key: sqlrep-zig-${{ hashFiles('core/guest/linux/zig.sh') }}
-      - name: Smoke test - three VMs on the core (aarch64), replication over the apps' own TCP, volumes, VM restarts, promotion
-        if: ${{ needs.changes.outputs.sqlite == 'smoke' }}
-        run: guest/sqlrep.sh
       - name: An S3 server for the archive tests (moto)
         if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
@@ -328,42 +279,6 @@ jobs:
       - name: Restore drills - archive to S3, time travel, uploads killed half way, a killed primary, damaged and missing objects
         if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
         run: python3 guest/linux/sqlrep/test/archive.py "$(guest/linux/sqlrep/build.sh host)" /tmp/moto/bin/moto_server
-      - name: Three VMs on the core (aarch64) - replication over the apps' own TCP, volumes, VM restarts, promotion, archive to S3
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
-      - name: The same, commits fsynced only at checkpoints
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_SYNC=normal guest/sqlrep.sh
-      - name: The same three VMs with each database on the app's raw region (/dev/region, region.rs VFS), the archive restore checked
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_STORE=region SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
-      - name: The same three VMs with the KVM command line (Cortex-A76, GICv2, PSCI exit)
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: KVM_ACCEL=tcg QEMU_AARCH64="$PWD/guest/kvm/qemu" guest/sqlrep.sh
-      - name: Three VMs on the core in the durable mode - writes answered once the archive holds them, takeover at promotion
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_DURABLE=1 SQLREP_SYNC=normal SQLREP_MOTO=/tmp/moto/bin/moto_server guest/sqlrep.sh
-      - name: Three VMs on the core over gRPC on the core's UDP - VM restarts, promotion
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_TRANSPORT=grpc guest/sqlrep.sh
-      - name: The same, commits fsynced only at checkpoints
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_TRANSPORT=grpc SQLREP_SYNC=normal guest/sqlrep.sh
-      - name: Over gRPC with each database on a raw region
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_STORE=region SQLREP_TRANSPORT=grpc guest/sqlrep.sh
-      - name: Three VMs on the core in write-all, read-one, each database on its raw region - a replica VM removed while down and rejoining, the dead primary removed at promotion
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_WRITEALL=1 SQLREP_STORE=region guest/sqlrep.sh
-      - name: The same in write-all over gRPC on the core's UDP
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: SQLREP_WRITEALL=1 SQLREP_TRANSPORT=grpc guest/sqlrep.sh
-      - name: The lab's storage node on the core, as on AWS - objstore and sqlrep on each of three VMs at fixed addresses, each its id from its own address (nodes=), checked by the AWS driver's nodecheck
-        if: ${{ needs.changes.outputs.sqlite != 'smoke' }}
-        run: guest/nodes.sh
-      - name: The AWS driver's stages and scenarios against three native nodes rehearsed on QEMU - kills as power cuts, restarts from the same disk, cuts, a node replaced with an empty one
-        if: ${{ needs.changes.outputs.rehearse != 'false' }}
-        run: aws/local/native-rehearse.sh all
 
   objstore:
     needs: changes
@@ -373,10 +288,9 @@ jobs:
     # group commit, compaction. On Linux: the whole S3 suite through boto3
     # (buckets, objects, ranges, listing, copy, versioning, multipart,
     # presigned URLs, refused signatures), then SIGKILL during writes and a
-    # restart: every acknowledged put is there. On the core: the same suite
-    # against an app on its own TCP and /dev/region, the VM killed and
-    # booted again from its disk; on virtio-blk and on NVMe. Then three
-    # nodes (2-of-3 writes and reads): on Linux and as three VMs.
+    # restart: every acknowledged put is there. Then three nodes (2-of-3
+    # writes and reads). All on the runner's Linux: on the core it is to
+    # fix (it ran on the core's Linux layer, which is gone; ROADMAP.md).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -384,9 +298,8 @@ jobs:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU and boto3
+      - name: Install boto3
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
           python3 -m venv /tmp/py && /tmp/py/bin/pip install -q boto3
           echo /tmp/py/bin >> "$GITHUB_PATH"
       - name: Unit tests (log replay, versions, dedup, compaction)
@@ -395,18 +308,10 @@ jobs:
         run: |
           (cd guest/linux/objstore && cargo build --release -q --target x86_64-unknown-linux-gnu)
           python3 guest/linux/objstore/test/s3test.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
-      - name: On the core (aarch64) - the S3 suite on /dev/region and the app's own TCP; the VM killed and booted again
-        run: guest/objstore.sh
-      - name: The same on an NVMe disk
-        run: OBJSTORE_DISK=NVMe OBJSTORE_NO_BENCH=1 guest/objstore.sh
       - name: Three nodes on Linux - 2-of-3 writes and reads across nodes, nodes killed and caught up, a wiped node refilled, the fence, the S3 suite
         run: CLUSTER_BENCH=0 python3 guest/linux/objstore/test/cluster.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
       - name: Three nodes in write-all, read-one (writeall) - every put on every node, a node down and removed and rejoining, a cut-off node refusing reads, a removal kept through restarts
         run: python3 guest/linux/objstore/test/writeall.py guest/linux/objstore/target/x86_64-unknown-linux-gnu/release/objstore
-      - name: Three VMs on the core - reads across VMs, a VM killed and caught up, the fence
-        run: guest/objcluster.sh
-      - name: The same three VMs in write-all, read-one - a VM killed and removed, a removal kept through a reboot, rejoining
-        run: OBJSTORE_WRITEALL=1 guest/objcluster.sh
 
   grpcudp:
     needs: changes
@@ -415,9 +320,8 @@ jobs:
     # QUIC (quinn), linked into the app. On Linux: every kind of call,
     # deadlines, status codes, a 32 MiB message, 500 calls at once, pinned
     # and client certificates, 10% packet loss each way, a server restart,
-    # a program on a poll loop. On the core: the host and an app in the VM
-    # call each other's servers; the VM's server also serves HTTP on its
-    # own TCP.
+    # a program on a poll loop. On the core it is to fix (it ran on the
+    # core's Linux layer, which is gone; ROADMAP.md).
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
@@ -425,23 +329,16 @@ jobs:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
       - name: On Linux - every kind of call, deadlines, errors, large messages, certificates, packet loss, a restart
         run: cd guest/linux/grpcudp && cargo test --release -q
-      - name: On the core (aarch64) - the host and an app call each other over UDP; HTTP on the app's own TCP beside it
-        run: guest/grpcudp.sh
 
   contain:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
-    # One container cannot stop the machine. Using up its share of the
-    # core's heap is a restart of that container alone (heap.sh), and the
-    # calls that once asked for more in one step than a share and its
-    # reserve segment hold end in an error (hostile.sh). The panic audit
-    # cannot see these: it accepts every allocation-failure site. Nor can
-    # it see a fault in the core: hostile.sh's last case restarts crashing
-    # containers on four cores, the one boot here on more than one core.
+    # One container cannot stop the machine. The panic audit cannot see a
+    # fault in the core: hostile.sh restarts crashing tasks on four cores, the one boot here on
+    # more than one core, after one that calls 200,000 numbers the
+    # capability ABI does not have.
     # And a slow entropy device makes its callers wait, not the machine,
     # and never gets them weaker bytes (entropy.sh). Nor can one container
     # take the others' turns: beside one that restarts in a loop, on one
@@ -458,17 +355,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: One container using up its heap share is restarted alone; the others keep serving
-        run: guest/heap.sh
-      - name: The calls that once stopped the machine (unknown system calls, a volume sync or reload, LOAD, a scratch disk) end in an error; containers crashing on four cores are restarted there
+      - name: Unknown calls end in an error; tasks crashing on four cores are restarted there, in wiped memory; a canary keeps serving
         run: guest/hostile.sh
-      - name: getrandom gives the entropy device's bytes or waits for them; a slow device costs only the caller
+      - name: random_get gives the entropy device's bytes or waits for them
         run: guest/entropy.sh
       - name: A container restarting in a loop does not take the others' turns (one core); a crash loop waits before each restart
         run: guest/backoff.sh
       - name: The capability ABI (abi=cap) - every WASI preview 1 call and its errors at EL0; any other system call stops the task unread
         run: guest/cap.sh
-      - name: The capability ABI fuzzed from EL0 (30 s, hostile arguments); nothing outside the task's directory reaches it, the invariants hold, a Linux canary keeps serving
+      - name: The capability ABI fuzzed from EL0 (30 s, hostile arguments); nothing outside the task's directory reaches it, the invariants hold, a canary task keeps serving
         run: FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
       - name: The same as a tenant's control task (30 s); the control calls run past the verified gate with hostile arguments, and a load into the canary never takes
         run: FUZZ_ROLE=control FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
@@ -511,6 +406,14 @@ jobs:
         run: guest/logs-registry.sh
       - name: Shipping registry tenants' logs to object storage - the log shipper stores each tenant's log in our own objstore (on the host), in pieces by byte range, apart from the others (two cores)
         run: guest/logship.sh
+      - name: An S3 emulator for the deploy service (moto)
+        run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
+      - name: The deploy service - a tenant's zip, signed by its key, stored in external object storage (moto) with its manifest; replays, other keys, edits and bad zips refused
+        run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/deploy.sh
+      - name: The zip check and the deploy message, on the host
+        run: cd guest/linux/codezip && cargo test --release -q --target x86_64-unknown-linux-gnu
+      - name: Tenants' code from object storage, end to end - deployed, fetched by the code loader on a tenant's first request, a new version swapped in under steady requests, a rollback, a tampered zip refused (JS tenants, two cores)
+        run: DEPLOY_MOTO=/tmp/moto/bin/moto_server guest/codeload.sh
       - name: JavaScript under abi=cap - quickjs-ng with its own event loop; a module run to completion, then fetch() handlers behind the gateway
         run: guest/jsrt.sh
       - name: JavaScript tenants from the registry - one frozen jsrt, each tenant's layer built on its first request, run by shared runners, dropped when idle (two cores)
@@ -524,9 +427,11 @@ jobs:
     # system calls WASI preview 1 calls and task_freeze, serving an app's
     # handle(request) behind the gateway: a template's fresh clone per
     # request, and registry tenants on a shared CPython (guest/pyhttp.sh).
-    # The interpreter is cached on its inputs (about 6 minutes without).
+    # Then templates, clones and layers on their own (clone.sh, layers.sh,
+    # clone-bench.sh). The interpreter is cached on its inputs (about 6
+    # minutes without).
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: core
@@ -544,17 +449,25 @@ jobs:
           key: cpython-cap-aarch64-${{ hashFiles('core/guest/linux/python/cap/**', 'core/guest/linux/python/stdlib_zip.py', 'core/guest/linux/wasilibc/**', 'core/guest/linux/capabi/src/nr.rs') }}
       - name: Python handlers behind the gateway under abi=cap - a template's fresh clones, and registry tenants on a shared CPython (two cores)
         run: guest/pyhttp.sh
+      - name: Clones of a frozen CPython - each run from where its template froze, none seeing another's, on its core and another
+        run: QEMU_SMP=2 CLONE_CORE2=1 guest/clone.sh
+      - name: Layered templates - a tenant's layer on a shared CPython, its clones from the layer, on its core and another
+        run: QEMU_SMP=2 LAYER_CORE2=1 guest/layers.sh
+      - name: A clone per request against a fresh process per request (CPython, one core; prints requests per second)
+        run: BENCH_RUNS=10 guest/clone-bench.sh
 
   net:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The network card on the PCI bus: found on bus 0, its BARs put in the
     # memory window by the core, each queue with its own MSI-X vector
-    # through the GICv2m frame. The web app attacked at EL0 (one attack
-    # writes the card's PCI command register), and the tokio server on four
-    # cores, where an idle core must be woken by the receive queue's vector.
-    # Then the disk as an NVMe controller (nvme.sh); the devices behind
-    # PCIe root ports (rootport.sh); RAM above 4 GiB (bigmem.sh).
+    # through the GICv2m frame. A capability task serving HTTP (the probe)
+    # attacked at EL0 (one attack writes the card's PCI command register),
+    # and on four cores, where an idle core must be woken by the receive
+    # queue's vector.
+    # Then the devices behind PCIe root ports, disks too (rootport.sh); RAM
+    # above 4 GiB (bigmem.sh). (The volumes and raw regions on the disks
+    # were the Linux layer's: to fix with objstore and sqlrep.)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     defaults:
@@ -564,19 +477,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The web app at EL0 over virtio-net-pci, attacked from the host
+      - name: A capability task at EL0 over virtio-net-pci, attacked from the host
         run: guest/isolation.sh
       - name: Speculation hardening on QEMU's A57, A76, N1 and V1 models - branch-history clearing per core, SSBS, tenants on shared cores, a coarse clock
         run: guest/speculation.sh
-      - name: tokio at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
+      - name: A capability task serving HTTP at EL0 on four cores; the receive queue's MSI-X vector wakes idle cores
         run: QEMU_SMP=4 guest/web.sh
-      - name: The persistent volume on an NVMe disk (as on AWS Nitro), through the verified NVMe driver
-        run: guest/nvme.sh
-      - name: Raw disk regions (/dev/region) read and written in place, flushed at each sync; on virtio-blk and on NVMe
-        run: |
-          guest/region.sh
-          REGION_DISK=NVMe guest/region.sh
-      - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks
+      - name: Devices behind PCIe root ports (as on a Graviton metal instance) - network (GICv2m, ITS) and disks found
         run: guest/rootport.sh
       - name: RAM above 4 GiB is process memory - 8 processes of 896 MiB on 8 GiB
         run: guest/bigmem.sh
@@ -597,7 +504,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The attack suite, tokio on four cores, the persistent volume and getrandom over virtio-mmio
+      - name: The attack suite, HTTP on four cores, the persistent volume and random_get over virtio-mmio
         run: guest/mmio.sh
 
   kvm:
@@ -620,15 +527,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm
-      - name: The blk guest, the std program and the isolation core's attacks, as on the Pi 5 (exit status through PSCI)
+      - name: The blk guest and the isolation core's attacks, as on the Pi 5 (exit status through PSCI)
         run: |
           export QEMU_AARCH64="$PWD/guest/kvm/qemu"
           guest/run.sh
-          guest/linux.sh
           guest/isolation.sh
       - name: Threads and the TLB shootdown on four Cortex-A76 cores
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/threads.sh
-      - name: The web app on four cores over virtio-pci with MSI-X, as on the Pi 5
+      - name: A capability task serving HTTP on four cores over virtio-pci with MSI-X, as on the Pi 5
         run: QEMU_AARCH64="$PWD/guest/kvm/qemu" QEMU_SMP=4 guest/web.sh
 
   x86:
@@ -636,10 +542,10 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.arm != 'false' }}
     # The x86-64 port, as far as it has come: the verified disk and network
     # drivers as bare-metal guests on QEMU -M q35 (guest/arch/x86_64.rs),
-    # the isolation core with the web app in ring 3, attacked from the
-    # host (guest/isolation.sh x86_64), and Linux programs built for
-    # x86_64-unknown-linux-musl under that core (a std program, threads,
-    # the tokio web server, two processes), on one core and on four (the
+    # the isolation core with a capability task in ring 3, serving HTTP and
+    # attacked from the host (guest/isolation.sh, guest/web.sh x86_64), and
+    # Linux programs built for x86_64-unknown-linux-musl under that core (a
+    # std program, threads, two processes), on one core and on four (the
     # others started with INIT and start-up messages, the network card's
     # MSI-X vector sent to its home core); under KVM where the runner has it
     # (GitHub's x86-64 runners usually do), and always under QEMU's
@@ -668,15 +574,14 @@ jobs:
         run: |
           guest/run.sh x86_64
           guest/httpd.sh x86_64
-      - name: The isolation core on x86-64, its app in ring 3, attacked from the host (KVM if the runner has it)
+      - name: The isolation core on x86-64, a capability task in ring 3, attacked from the host (KVM if the runner has it)
         run: guest/isolation.sh x86_64
-      - name: Linux programs on the x86-64 core, a std program, threads and the tokio web server (KVM if the runner has it)
+      - name: Programs on the x86-64 core, threads and a capability task serving HTTP (KVM if the runner has it)
         run: |
-          guest/linux.sh x86_64
           guest/threads.sh x86_64
           guest/web.sh x86_64
           guest/procs.sh x86_64
-      - name: Four cores on x86-64, threads, the web server on the core it asked for, two processes (KVM if the runner has it)
+      - name: Four cores on x86-64, threads, the HTTP task on the core it asked for, two processes (KVM if the runner has it)
         run: |
           QEMU_SMP=4 guest/threads.sh x86_64
           QEMU_SMP=4 guest/web.sh x86_64
@@ -685,7 +590,6 @@ jobs:
         run: |
           guest/clock.sh x86_64
           guest/x86.sh cpu
-          guest/x86.sh tenants
           guest/x86.sh hostile
           guest/x86.sh control
           guest/x86.sh slots
@@ -695,7 +599,6 @@ jobs:
           X86_ACCEL=tcg guest/run.sh x86_64
           X86_ACCEL=tcg guest/httpd.sh x86_64
           X86_ACCEL=tcg guest/isolation.sh x86_64
-          X86_ACCEL=tcg guest/linux.sh x86_64
           X86_ACCEL=tcg guest/threads.sh x86_64
           X86_ACCEL=tcg guest/web.sh x86_64
           X86_ACCEL=tcg guest/procs.sh x86_64

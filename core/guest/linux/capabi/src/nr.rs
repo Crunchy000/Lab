@@ -209,6 +209,28 @@ pub const CORE_TLOGS: u64 = 84;
 /// the bytes. `NOENT` past the last line. Only the log shipper (or that
 /// tenant's own control task).
 pub const CORE_TSHIP: u64 = 85;
+/// `core_codewant(buf, len, *n: size)`: the registry tenants whose code
+/// comes from object storage (`code=` on their line), one `CODE_REC` record
+/// each: its line (u32), flags (u32: `CODE_WANTED`, `CODE_HELD`), the
+/// version and SHA-256 of the code the core holds for it (0 and zeros:
+/// none), its name in 64 bytes. As many whole records as fit. Only the code
+/// loader (`role=loader`).
+pub const CORE_CODEWANT: u64 = 86;
+/// `core_code(line, head, files, len)`: the code for registry tenant `line`:
+/// `head` is its version (u64) and its zip's SHA-256 (32 bytes); `files`
+/// is `len` bytes of records, each a name's length (u16), the name (a
+/// relative path), the file's length (u32) and its bytes. The tenant's
+/// next layer is built from it; a layer built from other code is dropped
+/// once no run uses it. `NOMEM`: over the code the core holds for all
+/// tenants (the loader's `heap=` share); `INVAL`: malformed; `NOENT`: no
+/// such line, or one without `code=`. Only the code loader.
+pub const CORE_CODE: u64 = 87;
+/// A `core_codewant` record's size, and its flags.
+pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;
+/// A request waits for this tenant and the core holds no code for it.
+pub const CODE_WANTED: u32 = 1;
+/// The core holds code for it (the version and hash in the record).
+pub const CODE_HELD: u32 = 2;
 
 // ---------------------------------------------------------------- errno --
 // WASI's numbers (wasi_snapshot_preview1 `errno`).

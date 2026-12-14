@@ -14,11 +14,11 @@ WebAssembly and no interpreter in between, so the code runs at native speed.
   descriptors in its own table, the verified `slots.rs`, and its command line
   grants them. At its start it holds stdin, stdout and stderr, and nothing
   else.
-* **Opt in per task.** `abi=cap` on a task's command line limits it to this
-  ABI. Any other system call (Linux's `svc #0`, the native `svc #1`) stops
-  it before a single argument is read. The decision is the verified
-  `src/capgate.rs`. Every other task is answered as before, so the Linux
-  layer stays for trusted tasks.
+* **The only ABI.** Every task is on it (`abi=cap` on a command line says
+  so and changes nothing; a signed bundle has no command line). Any other
+  system call (what was Linux's `svc #0`, the native `svc #1`) stops the
+  task before a single argument is read. The decision is the verified
+  `src/capgate.rs`. The core has had no Linux layer since December 2026.
 
 `guest/cap.sh` runs every call and every refusal at EL0 on aarch64, and
 `guest/x86.sh cap` does the same on x86-64.
@@ -74,6 +74,8 @@ library both include.
 | 81, 82 | `core_logs(target, buf, len, cursor, *n)`, `core_stats(target, buf, len, *n)` | a control task reads one of its own tenant's processes' log, or its state and counters |
 | 83, 84 | `core_tnonce(buf)`, `core_tlogs(req, req_len, buf, len, *n)` | a control task relays a registry tenant's request for its log, signed by the tenant's key over a nonce the core gave |
 | 85 | `core_tship(line, buf, len, cursor, *n)` | the log shipper (`role=logship`) reads registry tenant LINE's log; NOENT past the last |
+| 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
+| 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -82,11 +84,15 @@ calls. Calls 73 to 79 are the shared gateway's and the log shipper's
 exists only in the component model. Each is granted by the command line,
 as the Linux calls they replace were, and answers NOTCAPABLE to any other
 task. Calls 80 to 85 are the core's own calls for a tenant's control task
-and the machine's log shipper, the Linux layer's `0x1200` to `0x1205`
-made through this ABI: the same code (`Shared::control_call`), behind the
+and the machine's log shipper (numbered `0x1200` to `0x1205` inside the
+core, where the Linux layer once took them): the same code (`Shared::control_call`), behind the
 same verified gate (`src/envelope.rs`: only a control task, only for its
 own tenant; a registry tenant's log only with its signature, or for the
 shipper), so they grant nothing new; any other task is answered PERM.
+Calls 86 and 87 are the code loader's (below): only a process the
+operator's command line names `role=loader` may make them (the verified
+gate `envelope::may_install_code_exec`), and that role may make no other
+core call (`lemma_loader_only_code`).
 
 ## Listeners and links
 
@@ -99,9 +105,7 @@ A capability task has no sockets. It is given connections:
   lets that task open connections to the listener: `link_connect` gives a
   non-blocking descriptor that works with `fd_read`, `fd_write`,
   `sock_recv`, `sock_send`, `sock_shutdown`, `fd_close` and `poll_oneoff`.
-  A Linux task cannot be given `link=` (the Linux layer's call `0x1010`
-  that the gateway used is gone), so no Linux call reaches a tenant's
-  handler. Every listener is linked to by one task, or by the copies of
+  Every listener is linked to by one task, or by the copies of
   one gateway (a port group: `lambda=PORT` and one `tenant=`, typically one
   copy per core). A task does not link to its own listener, and a
   template, clone, builder or runner links to none (a link end is never in
@@ -124,14 +128,14 @@ The gateway runs its own TCP, as every app on the core does (the core has
 no sockets): smoltcp in the task, on the Ethernet frames for its ports.
 `tcp=own` (or `lambda=PORT`, a port group's copy) on a capability task's
 command line grants it, with the ports of its `net=` list (`net=` the
-first word, as on a Linux task). `net_open` gives the network descriptor;
+first word). `net_open` gives the network descriptor;
 `net_claim` holds a port to listen on, in the verified port table;
 `net_take` takes the frames waiting for its ports (never waiting:
 `poll_oneoff` on the descriptor waits); `net_send` sends frames, each one
 checked by the verified `netown::own_may_send` (from its own address and
 ports, to where its `out=` list allows), the rest dropped. These are the
-same checks and the same code (`linux.rs`, `own_call`) as the Linux
-layer's calls `0x1002` to `0x1008`, which `apptcp` makes for a Linux app.
+same checks and the same code (`linux.rs`, `own_call`) the Linux layer's
+calls `0x1002` to `0x1008` used for `apptcp` until December 2026.
 `net_block` gives a block of local ports for connections out (the log
 shipper's to object storage); the frames of those connections come in on
 the same descriptor, and go out only to an address its `out=` list names.
@@ -292,6 +296,92 @@ no process's (no call reaches it), and the store lasts as long as the boot.
 A layer holding a link or a pending poll is not saved. `pyhttp.sh` checks a
 save, a load after an idle drop, and a disk zeroed behind the core's back.
 
+## Tenant code from object storage
+
+A registry tenant's code (`app.py` or `app.js` and the files it imports)
+is deployed as a zip, to external S3-compatible object storage, and any
+node can serve it.
+
+**The deploy service** (`guest/linux/deploy`) is a stateless capability
+task: its own TCP on one port (plain HTTP behind the balancer, as the
+gateway), and the object store at the one address its `out=` names. Its
+command line names the bucket, its endpoint and its limits; the store's
+keys are an `env=` file under its own `/secrets/T/`:
+
+```text
+net=8090 abi=cap deploy 8090 s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] [max_mib=16] [unpacked_mib=64] [keys=tenants]
+    tcp=own out=A.B.C.D:PORT dir=/etc::/etc:ro env=/secrets/T/deploy.env
+```
+
+A tenant signs a deploy with its own HSS/LMS key, the `key=` on its line
+of the registry file, which the service reads beneath its `dir=` for each
+deploy (`bundle deploy KEY ZIP NAME OUT`, then `POST /deploy` with that
+body). The message (`guest/linux/codezip/src/msg.rs`) is a 120-byte head
+(magic `LABDEP01`, a version, the zip's SHA-256, its length, the tenant's
+name), the zip, and the signature over the head. The service checks the
+signature, hashes the zip with the verified SHA-256 and compares, and
+checks the zip (`codezip/src/zip.rs`: one zip with nothing after it, at most
+4096 entries, stored or deflated and none encrypted, relative names of
+`a-z A-Z 0-9 . _ - /` with no `.` or `..` part and none twice, its local
+headers where its directory says, at most `unpacked_mib` unpacked, and
+`app.py` or `app.js` at its top). It then stores the zip as
+`tenant/NAME/HASH.zip`, which is never written again once there, and
+writes `tenant/NAME/manifest` (the version, the hash, the size) only if
+the manifest is still the one it read (`If-Match`), so two deploys at once
+cannot both win. A version not above the manifest's is refused, so a
+signed message is taken once. A message with no zip (`bundle rollback KEY
+HASH NAME OUT`) points the manifest back at a zip stored before, under a
+new version. Tenants never hold the store's keys: the service is its only
+writer. `guest/deploy.sh` checks all of this against moto, an S3
+emulator, on the host.
+
+**The code loader** (`guest/linux/loader`, `role=loader`) puts it on a
+node. A tenant's line says where its layer sees its code
+(`NAME tenant=T key=HEX code=/app jsrt NAME`); none of it is in the image.
+On the tenant's first request the core has no code for it: the
+connection is asked to come back (the gateway retries for 2 s), and
+`core_codewant` tells the loader it is wanted. The loader (polling every
+20 ms) reads the tenant's manifest, fetches the zip it names (or takes it
+from its own cache of recent zips), checks the SHA-256 against the
+manifest and the zip's name, runs the same zip check again, unpacks it
+(each file exactly its header's size and CRC-32), and hands the files to
+the core (`core_code`). The core parses them once more (`vfs::Tree`:
+every name its own normal form), holds them in the loader's heap share,
+and shows them read-only at `/.code` to the layer built for the tenant,
+granted as GUEST (`code=`), and to that layer's runs. Nothing else sees
+them. On QEMU a small JS tenant's first request is answered about a second
+after its deploy.
+
+```text
+abi=cap loader s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT [check_s=5] [poll_ms=20] [cache_mib=32] [max_mib=16] [unpacked_mib=64]
+    role=loader tcp=own out=A.B.C.D:PORT env=/secrets/T/loader.env heap=KiB
+```
+
+**New versions.** The loader reads each held tenant's manifest again
+every `check_s` and hands over a new version when there is one. The core
+marks the tenant's layer, built from the old code, stale: runs under way
+finish on it, new requests keep going to it until the next sweep (100 ms)
+finds no run using it, and it is then dropped, so the next request builds
+the layer from the new code. A layer saved to the layer store (`store=`)
+records the hash of its code and is not loaded back for other code.
+`guest/codeload.sh` checks it end to end on QEMU with moto: a deploy, the
+first request, a second version deployed under steady requests (every one
+answered, by the old version and then only by the new), a rollback from
+the loader's cache, a tenant with nothing deployed, and a zip tampered
+with in the store, which the loader refuses.
+
+What is still to come: a push from the deploy service instead of polling
+the manifest, soft routing of a tenant to two or three preferred nodes
+(today any node serves any tenant, each fetching on its own first request),
+a hand-over under unbroken load (a layer with runs always under way stays
+until a gap of one sweep), and adding a tenant without editing the
+registry file.
+
+The store is reached by address, over plain HTTP, as for the log shipper:
+a capability task looks up no names and has no TLS yet. So the store is
+one on the machines' own network (MinIO, or our own object store once it
+is back) or a TLS-ending proxy there in front of S3 or R2.
+
 ## wasi-libc, native
 
 `guest/linux/wasilibc/build.sh` builds wasi-libc's C sources (musl above,
@@ -402,9 +492,7 @@ Each step is one pull request, merged once CI is green:
    lexically with the verified `policy::normalize`, as if that directory
    were the root, so never above it. Opening for writing, creating,
    truncating or appending is ENOTCAPABLE. A boot with a writable
-   `dir=`, or one the task cannot see, stops. (On a Linux task `dir=` is
-   no grant but its program's own argument, as sqlrep and objstore use
-   it.)
+   `dir=`, or one the task cannot see, stops.
    `guest/wasilibc.sh` checks each from C (open, read, fstat, lseek,
    pread, stat, readdir, and the refusals, `..` included). Still to come:
    writable directories (`path_create_directory`, `path_unlink_file`,
@@ -491,15 +579,14 @@ checked the same way. Links and listeners are the verified
 remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 `tools/panic_audit.py`.
 
-**The core without the Linux layer.** The core's default build has no
-Linux layer: without the `linux` feature every task must say `abi=cap`
-(the boot stops otherwise, with the reason), the gate is asked only
-whether a call is the capability ABI's, and the code of the Linux and
-native layers is never reached, so none of it is in the binary (no Linux
-call handler, no socket or epoll call, no vDSO; `guest/nolinux.sh`
-checks the symbols, the refusal, captest, and a Linux program stopped at
-its first call). The tests whose programs are still Linux ones build the
-core with `--features linux` until they are ported or dropped. With the gateway on the capability
+**The core without the Linux layer.** The core has no Linux layer: every
+task is a capability task, with `abi=cap` on its command line or without
+it, the gate is asked only whether a call is the capability ABI's, and the
+code of the Linux and native layers is gone from the source (no Linux call
+handler, no socket or epoll call, no clone, no vDSO, no writable file
+overlay; `guest/nolinux.sh` checks the symbols, a task with no `abi=`,
+captest, and a Linux system call stopped unread). The core's tests run the
+capability task `probe` (`linux/probe`) as their workload. With the gateway on the capability
 ABI, and the log shipper (`linux/logship`) and a tenant's control task
 (`linux/control`) on it too, a node that serves only functions (the
 gateway, a registry and its tenants, the shipper, control) runs no Linux
@@ -510,6 +597,7 @@ signs its object store requests with the verified SHA-256 and reaches the
 store only at the address its `out=` names (a capability task looks up no
 names); control checks updates with the verified HSS/LMS, as before, and
 serves its connections together, one update at a time, each within 60 s.
-Everything else on the Linux layer is a container's own program (`web`,
-`lambda`, `h3`, `grpcudp`, Go, the Linux CPython and QuickJS) or a
-stateful service on a raw disk region (`sqlrep`, `objstore`).
+What was left on the Linux layer is to fix (ROADMAP.md): the stateful
+services on a raw disk region (`sqlrep`, `objstore`), the edge proxy and
+`grpcudp`; the containers and the Linux builds of the interpreters are
+dropped.
