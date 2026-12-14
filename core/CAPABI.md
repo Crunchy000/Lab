@@ -584,14 +584,16 @@ remaining glue (`guest/cap.rs`) is checked panic-free on both binaries by
 `tools/panic_audit.py`.
 
 **The core without the Linux layer.** The core's default build has no
-Linux layer: without the `linux` feature every task must say `abi=cap`
-(the boot stops otherwise, with the reason), the gate is asked only
-whether a call is the capability ABI's, and the code of the Linux and
-native layers is never reached, so none of it is in the binary (no Linux
-call handler, no socket or epoll call, no vDSO; `guest/nolinux.sh`
-checks the symbols, the refusal, captest, and a Linux program stopped at
-its first call). The tests whose programs are still Linux ones build the
-core with `--features linux` until they are ported or dropped. With the gateway on the capability
+Linux layer: without the `linux` feature every task is a capability task,
+with `abi=cap` on its command line or without it (a signed bundle has no
+command line), the gate is asked only whether a call is the capability
+ABI's, and the code of the Linux and native layers is never reached, so
+none of it is in the binary (no Linux call handler, no socket or epoll
+call, no vDSO; `guest/nolinux.sh` checks the symbols, a task with no
+`abi=`, captest, and a Linux program stopped at its first call). The
+core's tests run the capability task `probe` (`linux/probe`) as their
+workload; those whose programs are still Linux ones build the core with
+`--features linux` until they are ported or dropped (ROADMAP.md). With the gateway on the capability
 ABI, and the log shipper (`linux/logship`) and a tenant's control task
 (`linux/control`) on it too, a node that serves only functions (the
 gateway, a registry and its tenants, the shipper, control) runs no Linux

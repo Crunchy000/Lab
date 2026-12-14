@@ -1813,7 +1813,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
     let mut ports = None;
     let mut outs = None;
     if let Some(text) = cmd_text(k) {
-        let cap = text.split_whitespace().any(|w| w == "abi=cap");
+        let cap = !LINUX || text.split_whitespace().any(|w| w == "abi=cap");
         let mut first = true;
         for w in text.split_whitespace() {
             match w.strip_prefix("net=") {
@@ -6047,21 +6047,24 @@ fn not_for_cap(w: &str) -> bool {
 
 fn abi_setup(nproc: usize) {
     for k in 0..nproc.min(MAX_PROCS) {
-        let Some(w) = cmd_word(k, "abi=") else {
-            if !LINUX {
-                fatal(&format!("process {k}: no abi=cap: this core has no Linux layer (built without the `linux` feature), so every task is a capability task"));
-            }
-            continue;
+        // Without the Linux layer a task needs no `abi=`: the capability ABI
+        // is all there is (a signed bundle has no command line at all).
+        let said = match cmd_word(k, "abi=") {
+            None if LINUX => continue,
+            None => false,
+            Some(w) if w != "cap" => fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)")),
+            Some(_) => true,
         };
-        if w != "cap" {
-            fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)"));
-        }
         let text = cmd_text(k).unwrap_or_default();
         if let Some(bad) = text.split_whitespace().find(|t| not_for_cap(t)) {
             fatal(&format!("process {k}: abi=cap with {bad}: a capability task has no Linux calls to use it"));
         }
         if let Some(a) = CAP_ONLY.get(k) {
             a.store(true, Ordering::Relaxed);
+        }
+        if !said {
+            println!("ok    abi: process {k} is a capability task (this core has no Linux layer): any other system call stops it");
+            continue;
         }
         println!("ok    abi: process {k} may use only the capability ABI (abi=cap): any other system call stops it");
     }

@@ -3,9 +3,11 @@
 # /secrets/1/ and /secrets/2/. Process A (tenant 1) gets its environment
 # from a public file and from its own tenant's secrets; process B (tenant 2)
 # from its own. Each prints its environment, reads its own secret, tries the
-# other tenant's and lists /secrets. A third process, C (tenant 1), names
+# other tenant's and lists /secrets (granted read-only, `dir=`: each sees
+# its own tenant's part of it). A third process, C (tenant 1), names
 # tenant 2's environment file and must start without it. A fourth, D, loads a
-# 200 KiB environment (under the 256 KiB limit) and E one over it.
+# 200 KiB environment (under the 256 KiB limit) and E one over it. Each is
+# the capability task `probe` (guest/linux/probe).
 #
 # Then two boots that must not start, because a process would be in a tenant
 # nobody wrote on its command line (and would read that tenant's secrets): a
@@ -13,9 +15,9 @@
 # that names that number; and a tenant= that is not a number from 0 to 255.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+cargo build --release --features isolation -q
+(cd linux/probe && cargo build --release -q)
+probe=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cp -r linux/rootfs "$tmp/root"
@@ -31,16 +33,16 @@ open(sys.argv[1], 'w').write(''.join(f'BIG{i}=' + 'x' * 190 + '\n' for i in rang
 open(sys.argv[2], 'w').write(''.join(f'BIG{i}=' + 'x' * 190 + '\n' for i in range(1400)))
 " "$tmp/root/etc/env/big" "$tmp/root/etc/env/huge"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/root" -cf "$tmp/base.tar" .
-printf 'hello secrets A 1 2 tenant=1 env=/etc/env/common env=/secrets/1/env\0' > "$tmp/cmd0"
-printf 'image=0 hello secrets B 2 1 tenant=2 env=/etc/env/common env=/secrets/2/env\0' > "$tmp/cmd1"
-printf 'image=0 hello secrets C 1 2 tenant=1 env=/secrets/2/env\0' > "$tmp/cmd2"
-printf 'image=0 hello secrets D 3 1 tenant=3 env=/etc/env/big\0' > "$tmp/cmd3"
-printf 'image=0 hello secrets E 4 1 tenant=4 env=/etc/env/huge\0' > "$tmp/cmd4"
+printf 'abi=cap dir=/secrets::/secrets:ro probe secrets A 1 2 tenant=1 env=/etc/env/common env=/secrets/1/env\0' > "$tmp/cmd0"
+printf 'abi=cap dir=/secrets::/secrets:ro image=0 probe secrets B 2 1 tenant=2 env=/etc/env/common env=/secrets/2/env\0' > "$tmp/cmd1"
+printf 'abi=cap image=0 probe secrets C 1 2 tenant=1 env=/secrets/2/env\0' > "$tmp/cmd2"
+printf 'abi=cap image=0 probe secrets D 3 1 tenant=3 env=/etc/env/big\0' > "$tmp/cmd3"
+printf 'abi=cap image=0 probe secrets E 4 1 tenant=4 env=/etc/env/huge\0' > "$tmp/cmd4"
 log="$tmp/serial.log"
 timeout 240 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 768M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
@@ -65,7 +67,7 @@ need("env APP_MODE=production" in A and "env REGION=us" in A and "env DB_PASSWOR
      "A got the public file and its tenant's secrets, the later file winning")
 need("env DB_PASSWORD=two-s3cret" in B and "env REGION=eu" in B, "B got its own tenant's environment")
 need("own Ok(\"tenant-one-db\")" in A and "own Ok(\"tenant-two-db\")" in B, "each reads its own tenant's secret")
-need("other Err(2)" in A and "other Err(2)" in B, "neither can read the other tenant's secret (ENOENT)")
+need("other Err(ENOENT)" in A and "other Err(ENOENT)" in B, "neither can read the other tenant's secret (ENOENT)")
 need("listing [\"1\"]" in A and "listing [\"2\"]" in B, "each lists only its own directory under /secrets")
 need(not any(l.startswith("env DB_PASSWORD") for l in C)
      and "core: process 2: environment file /secrets/2/env not loaded: no such file" in text,
@@ -85,7 +87,7 @@ unstarted() { # what, the core's reason, process 0's command line, process 1's
   timeout 60 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$tmp/t.log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-    -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/t0,addr=0x46ff0000,force-raw=on" \
     -device "loader,file=$tmp/t1,addr=0x46ff1000,force-raw=on" \
@@ -102,9 +104,9 @@ unstarted() { # what, the core's reason, process 0's command line, process 1's
 # B is process 1 and names no tenant, so it would be tenant 1: A's tenant.
 unstarted "a process with no tenant=, whose number another process names" \
   "process 1 names no tenant, so it is tenant 1, and process 0 says tenant=1" \
-  "hello secrets A 1 2 tenant=1 env=/secrets/1/env" "image=0 hello secrets B 1 2 env=/secrets/1/env"
+  "abi=cap probe secrets A 1 2 tenant=1 env=/secrets/1/env" "abi=cap image=0 probe secrets B 1 2 env=/secrets/1/env"
 # 256 is not a tenant number. Read as "no tenant=", it would make B tenant 1 again.
 unstarted "a tenant= that is not a number from 0 to 255" \
   "process 1: tenant=256 is not a number from 0 to 255" \
-  "hello secrets A 1 2 tenant=1 env=/secrets/1/env" "image=0 hello secrets B 1 2 tenant=256 env=/secrets/1/env"
+  "abi=cap probe secrets A 1 2 tenant=1 env=/secrets/1/env" "abi=cap image=0 probe secrets B 1 2 tenant=256 env=/secrets/1/env"
 echo "ok    no process is in a tenant its command line does not name"

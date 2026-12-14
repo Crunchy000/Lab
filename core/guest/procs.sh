@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Two processes at EL0 under the isolation core, each its own copy of the
-# tokio + hyper server (linux/web), each in its own verified address space,
-# with its own ports, memory and ephemeral filesystem overlay. From the
-# host: they cannot see each other's memory, files or ports; attacks on one
+# Two processes at EL0 under the isolation core, each its own copy of a
+# capability task serving HTTP (the probe, `probe serve`), each in its own
+# verified address space, with its own ports and memory. From the host:
+# they cannot see each other's memory or ports; attacks on one
 # (panic, reading memory it does not own, a hang) restart only that one while
 # the other keeps answering.
 #
@@ -16,13 +16,14 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); fault="page fault" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
-(cd linux/web && cargo build --release -q --target "$arch-unknown-linux-musl")
-elf=linux/web/target/$arch-unknown-linux-musl/release/web
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+(cd linux/probe && cargo build --release -q --target "$arch-unknown-none")
+elf=linux/probe/target/$arch-unknown-none/release/probe
 tmp="$(mktemp -d)"
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'net=8080 tcp=own web 8080\0' > "$tmp/cmd0"
-printf 'net=8081 tcp=own web 8081\0' > "$tmp/cmd1"
+# mem=64: one unit each, so 0x4c00_0000 is past A's window (/attack-other).
+printf 'net=8080 abi=cap tcp=own mem=64 probe serve 8080\0' > "$tmp/cmd0"
+printf 'net=8081 abi=cap tcp=own mem=64 probe serve 8081\0' > "$tmp/cmd1"
 pa="${HTTPD_PORT_A:-$(./port.sh)}"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
@@ -77,22 +78,17 @@ get(B, "/poke")
 assert get(A, "/peek") == "pokes: 3\n" and get(B, "/peek") == "pokes: 1\n"
 print("ok    separate address spaces: the same variable at the same address holds 3 in one and 1 in the other")
 
-# separate filesystems
-get(A, "/scratch"); sa = get(A, "/scratch"); sb = get(B, "/scratch")
-assert "scratch count: 2" in sa and "scratch count: 1" in sb, (sa, sb)
-print("ok    separate overlays: /tmp/count is 2 in one process and 1 in the other")
-
 # ports: policy and ownership
-r = get(A, "/bind-other")
-assert "refused: errno 13" in r, r
-r = get(A, "/bind-self")
-assert "refused: errno 98" in r, r
-print("ok    ports: a process may not bind the other's port (EACCES) or one that is taken (EADDRINUSE)")
+r = get(A, "/claim/8081")
+assert "not allowed (EACCES)" in r, r
+r = get(A, "/claim/8080")
+assert "address in use (EADDRINUSE)" in r, r
+print("ok    ports: a process may not claim the other's port (EACCES) or one that is taken (EADDRINUSE)")
 
 # bad pointers refused for both
 for p in (A, B):
     out = get(p, "/attack-syscalls")
-    assert "ALLOWED" not in out and out.count("refused") == 4, out
+    assert "ALLOWED" not in out and out.count("refused") == 6, out
 print("ok    bad pointers passed to the core are refused for both processes")
 
 # attacks on A: B must keep its state and keep answering

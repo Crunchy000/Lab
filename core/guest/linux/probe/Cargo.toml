@@ -1,0 +1,35 @@
+[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The core tests' program: a capability task (`abi=cap`, on ../caprt) that
+# asks the core for memory, time, entropy, CPU, its environment and its
+# directories, and says what it got, one mode per test (src/main.rs). It
+# took over from the Linux `hello` program when the core's Linux layer
+# went (ROADMAP.md). No std, no libc: every call it makes is the
+# capability ABI's.
+
+[workspace]
+
+[[bin]]
+name = "probe"
+path = "src/main.rs"
+test = false
+
+[features]
+# Link in the file BIG_BLOB names (guest/slots.sh: a program larger than
+# one slot).
+big = []
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Wall-clock time. QEMU's PL031 real-time clock is read once at boot, so
-# CLOCK_REALTIME and gettimeofday are seconds since the Unix epoch (within a
-# few seconds of the host's clock), while CLOCK_MONOTONIC still counts from
-# boot. A second boot with `-rtc base=2001-02-03` must report that date.
-# The clocks are read through the vDSO (guest/vdso.rs), which must agree
-# with the system call and be cheaper than it.
+# CLOCK_REALTIME is seconds since the Unix epoch (within a few seconds of
+# the host's clock), while CLOCK_MONOTONIC still counts from boot. A second
+# boot with `-rtc base=2001-02-03` must report that date. The program is the
+# capability task `probe` (`probe clock`): it reads every clock with
+# `clock_time_get`, and none may go backwards.
 # With `x86_64` as the argument: the same on the x86-64 core (the PC's CMOS
-# clock; the vDSO reads the TSC).
+# clock).
 set -euo pipefail
 cd "$(dirname "$0")"
 arch="${1:-aarch64}"
@@ -16,19 +16,19 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); rtc="wall clock: the PC's real-time clock" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
-(cd linux/hello && cargo build --release -q --target "$arch-unknown-linux-musl")
-hello=linux/hello/target/$arch-unknown-linux-musl/release/hello
+cargo build --release --target "$arch-unknown-none" --features isolation -q
+(cd linux/probe && cargo build --release -q --target "$arch-unknown-none")
+probe=linux/probe/target/$arch-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'hello clock\0' > "$tmp/cmd0"
+printf 'abi=cap probe clock\0' > "$tmp/cmd0"
 boot() { # boot LOG [QEMU ARGS...]
   local log="$1"; shift
   timeout 120 "${qemu[@]}" -m 256M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
     -nodefaults -no-reboot -serial "file:$log" \
     -kernel "${CORE_KERNEL:-target/$arch-unknown-none/release/core}" \
-    -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
     -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
     -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
     "$@" \
@@ -58,16 +58,13 @@ a, va = probe(f"{d}/a.log")
 need(f"ok    {rtc}" in a, "the core found the real-time clock", a)
 wall = int(va.get("realtime", ["0"])[0])
 need(before - 5 <= wall <= after + 5, f"CLOCK_REALTIME is the host's time ({wall}, host {before}..{after})", a)
-g = va.get("gettimeofday", ["-1", "0"])
-need(g[0] == "0" and abs(int(g[1]) - wall) <= 2, "gettimeofday agrees with CLOCK_REALTIME", a)
 mono = int(va.get("monotonic", ["-1"])[0])
 need(0 <= mono < 60, f"CLOCK_MONOTONIC still counts from boot ({mono} s)", a)
-need(va.get("vdso") == ["0x4be40000"], "the core gave the program its vDSO (AT_SYSINFO_EHDR, at vmem::VDSO)", a)
-need(va.get("ordered") == ["3000", "of", "3000"], "for every clock the vDSO answers, a read through it, one by the system call and another through it never go backwards", a)
+need(va.get("ordered") == ["2000", "of", "2000"], "for every clock (realtime, monotonic, the task's and the thread's CPU time) three reads in a row never go backwards", a)
 cpu = [int(x) for x in va.get("cputime", ["0", "0"])]
-need(0 < cpu[0] <= cpu[1], f"CLOCK_PROCESS_CPUTIME_ID still counts through libc, which makes the system call for it ({cpu[0]} ns, then {cpu[1]})", a)
-cost = [int(x) for x in va.get("cost_ns", ["0", "0"])]
-need(0 < 2 * cost[0] <= cost[1], f"a clock read through the vDSO costs {cost[0]} ns, by the system call {cost[1]} ns", a)
+need(0 < cpu[0] <= cpu[1], f"CLOCK_PROCESS_CPUTIME counts ({cpu[0]} ns, then {cpu[1]})", a)
+cost = int(va.get("cost_ns", ["0"])[0])
+print(f"      a clock read costs {cost} ns")
 b, vb = probe(f"{d}/b.log")
 want = 981173106  # 2001-02-03T04:05:06Z
 wb = int(vb.get("realtime", ["0"])[0])

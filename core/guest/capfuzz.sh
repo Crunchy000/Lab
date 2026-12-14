@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fuzz the capability ABI (`svc #2`, cap.rs, ../CAPABI.md) from a task
-# limited to it, with a Linux task beside it as a canary.
+# limited to it, with another capability task beside it as a canary.
 #
 #   container A: `capfuzz` (linux/capabi, no std, no libc) under abi=cap,
 #                with its own TCP on port 9000 (tcp=own net=9000: the
@@ -8,7 +8,8 @@
 #                granted one read-only directory (dir=/etc::/etc:ro); a file
 #                outside it, /secret/CAPFUZZ-SECRET-NAME, holds
 #                CAPFUZZ-SECRET-DATA
-#   container B: linux/web (the tokio server, port 8081)
+#   container B: the probe (linux/probe, `probe serve`: HTTP on its own
+#                TCP, port 8081)
 #
 # The core is the fuzz build (fuzz.rs; never production): the proven
 # invariants are re-checked after every call, and every process's every
@@ -23,12 +24,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 secs="${FUZZ_SECS:-30}"
 seed="${FUZZ_SEED:-$RANDOM}"
-cargo build --release --features fuzz,linux --bin core --target-dir target/fuzz -q
+cargo build --release --features fuzz --bin core --target-dir target/fuzz -q
 kernel=target/fuzz/aarch64-unknown-none/release/core
 (cd linux/capabi && cargo build --release -q)
-(cd linux/web && cargo build --release -q)
+(cd linux/probe && cargo build --release -q)
 fuzz=linux/capabi/target/aarch64-unknown-none/release/capfuzz
-web=linux/web/target/aarch64-unknown-linux-musl/release/web
+canary=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/root/secret"
 cp -r linux/rootfs/. "$tmp/root/"
@@ -46,7 +47,7 @@ case "$role" in
   *) echo "capfuzz.sh: FUZZ_ROLE is none or control" >&2; exit 2 ;;
 esac
 printf 'net=9000 abi=cap tcp=own restarts=0 dir=/etc::/etc:ro%s capfuzz secs=%s seed=%s\0' "$ctl" "$secs" "$seed" > "$tmp/cmd0"
-printf 'net=8081 tcp=own%s web 8081\0' "$ten" > "$tmp/cmd1"
+printf 'net=8081 abi=cap tcp=own%s probe serve 8081\0' "$ten" > "$tmp/cmd1"
 pb="${HTTPD_PORT_B:-$(./port.sh)}"
 log="$tmp/serial.log"
 echo "capfuzz.sh: seed $seed, $secs s, role $role"
@@ -54,7 +55,7 @@ timeout $((secs + 240)) "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-e
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "$kernel" \
   -device "loader,file=$fuzz,addr=0x47000000,force-raw=on" \
-  -device "loader,file=$web,addr=0x47400000,force-raw=on" \
+  -device "loader,file=$canary,addr=0x47400000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \

@@ -16,20 +16,20 @@
 # late, which the gaps below do not allow.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation,linux -q
-(cd linux/hello && cargo build --release -q)
-hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
+cargo build --release --features isolation -q
+(cd linux/probe && cargo build --release -q)
+probe=linux/probe/target/aarch64-unknown-none/release/probe
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
-printf 'hello crash A 0\0' > "$tmp/cmd0"
-printf 'image=0 hello crash B 0 backoff=off\0' > "$tmp/cmd1"
-printf 'image=0 hello crash C 2500\0' > "$tmp/cmd2"
+printf 'abi=cap probe crash A 0\0' > "$tmp/cmd0"
+printf 'abi=cap image=0 probe crash B 0 backoff=off\0' > "$tmp/cmd1"
+printf 'abi=cap image=0 probe crash C 2500\0' > "$tmp/cmd2"
 log="$tmp/serial.log"
 timeout 25 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmd0,addr=0x46ff0000,force-raw=on" \
   -device "loader,file=$tmp/cmd1,addr=0x46ff1000,force-raw=on" \
@@ -62,13 +62,13 @@ need(len(C) >= 5 and all(2500 <= g < 3400 for g in gC), f"C (crashes after 2.5 s
 print("backoff: all checks passed")
 PY
 
-printf 'hello crash D 0 backoff=off restarts=2\0' > "$tmp/cmdD"
+printf 'abi=cap probe crash D 0 backoff=off restarts=2\0' > "$tmp/cmdD"
 logD="$tmp/serialD.log"
 status=0
 timeout 30 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 512M ${QEMU_SMP:+-smp $QEMU_SMP} -display none \
   -nodefaults -no-reboot -serial "file:$logD" -semihosting-config enable=on,target=native \
   -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
-  -device "loader,file=$hello,addr=0x47000000,force-raw=on" \
+  -device "loader,file=$probe,addr=0x47000000,force-raw=on" \
   -device "loader,file=$tmp/base.tar,addr=0x46000000,force-raw=on" \
   -device "loader,file=$tmp/cmdD,addr=0x46ff0000,force-raw=on" \
   -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 || status=$?

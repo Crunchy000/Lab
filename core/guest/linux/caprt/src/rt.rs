@@ -186,6 +186,7 @@ pub fn errno_name(e: u64) -> &'static str {
         nr::EINVAL => "invalid argument (EINVAL)",
         nr::EPERM => "not permitted (EPERM)",
         nr::ENOENT => "no such entry (ENOENT)",
+        nr::ENOMEM => "out of memory (ENOMEM)",
         nr::EADDRINUSE => "address in use (EADDRINUSE)",
         nr::EADDRNOTAVAIL => "no local ports left (EADDRNOTAVAIL)",
         nr::EACCES => "not allowed (EACCES)",
