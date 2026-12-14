@@ -59,9 +59,9 @@ id = "gateway"
 layer = "el0"
 name = "Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway"
 status = "tested"
-evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs"
+evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs; a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh"
 files = ["guest/linux/relay", "guest/dispatch.sh", "fuzz/fuzz_targets/h1.rs"]
-relies = ["h1gate", "apptcp", "links"]
+relies = ["h1gate", "links", "capgate", "capglue"]
 
 [[component]]
 id = "h1gate"

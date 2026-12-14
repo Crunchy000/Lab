@@ -127,7 +127,7 @@ impl Proc {
     /// unset).
     pub fn new(held: crate::Held, image_end: u64, win_end: u64, seed: u64, own_tcp: bool, args: Vec<String>, ports: Option<Vec<u16>>, outs: Option<Vec<u64>>, owner: u8, tenant: u8, disk_cap: u64) -> Proc {
         crate::netstack::mark_own(owner, own_tcp);
-        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0, cap: cap::Caps::new() }
+        Proc { own_tcp, mm: crate::vmem::Mm::new(image_end, win_end), rng: seed | 1, rand_retry: 0, seen_unknown: Vec::new(), fds: Fds::new(held, ports, outs.unwrap_or_default(), owner, tenant, disk_cap), args, env: Vec::new(), cpu_us: 0, cap: cap::Caps::new(own_tcp) }
     }
 
     /// Add the variables of the environment file `path` (one `KEY=VALUE`
@@ -192,7 +192,7 @@ impl Proc {
             args: self.args.clone(),
             env: self.env.clone(),
             cpu_us: 0,
-            cap: self.cap.for_clone(listener),
+            cap: self.cap.for_clone(own_tcp, listener),
         }
     }
 
@@ -344,7 +344,9 @@ impl Proc {
 
     /// The app is gone: give its sockets back to the stack.
     pub fn teardown(&mut self, net: &mut Option<NetStack>) {
-        self.fds.close_all(net, !crate::cap_only(self.fds.owner() as usize));
+        // A capability task holds ports only through its own TCP (the
+        // gateway's network descriptor).
+        self.fds.close_all(net, !crate::cap_only(self.fds.owner() as usize) || self.own_tcp);
         // Its ends of links, and the connections waiting on its listeners.
         crate::links::drop_owner(self.fds.owner());
     }
@@ -424,7 +426,6 @@ impl Proc {
             198 => self.fds.socket(a[0]),
             // bind, listen, accept, connect, getsockname, getpeername, accept4
             200 | 201 | 202 | 203 | 204 | 205 | 242 => self.fds.not_socket(a[0] as i64, n, a[1], a[2]),
-            0x1010 => self.fds.link_connect(a[0], a[1]),
             0x1002..=0x1008 if self.own_tcp => self.own_call(net, n, a),
             // Not running its own TCP: ENOSYS, but known, so not reported as
             // unsupported (apptcp, linked into a program, asks with 0x1006 at
@@ -434,7 +435,7 @@ impl Proc {
             207 => self.fds.recvfrom(net, a[0] as i64, a[1], a[2], a[3]),
             208 => if self.fds.has(a[0] as i64) { 0 } else { -EBADF }, // setsockopt: accepted
             209 => self.fds.getsockopt(a[0] as i64, a[1], a[2], a[3], a[4]),
-            210 => self.fds.shutdown(a[0] as i64, a[1]),
+            210 => self.fds.shutdown(a[0] as i64),
             211 => self.fds.msg(net, a[0] as i64, a[1], a[2], true),
             212 => self.fds.msg(net, a[0] as i64, a[1], a[2], false),
             23 => self.fds.dup(a[0] as i64),

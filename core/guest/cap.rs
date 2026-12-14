@@ -46,9 +46,11 @@ fn text(p: &[u8]) -> Option<&str> {
 }
 
 impl Caps {
-    /// A task's table at its start: its three standard streams.
-    pub fn new() -> Caps {
-        Caps { t: crate::captab::Caps::new(), polls: Vec::new() }
+    /// A task's table at its start: its three standard streams. `own`: it
+    /// runs its own TCP (`tcp=own`), the only table that may open its
+    /// network descriptor (verified `captab::Caps::net`).
+    pub fn new(own: bool) -> Caps {
+        Caps { t: crate::captab::Caps::new(own), polls: Vec::new() }
     }
 
     /// A clone's table (`linux::Proc::for_clone`): the template's where it
@@ -57,9 +59,9 @@ impl Caps {
     /// else is dropped: a link end is the template's connection (a template
     /// freezes holding none), and a listener with no copy is not the
     /// clone's to accept on (verified `captab::Caps::for_clone`).
-    pub fn for_clone(&self, listener: impl Fn(usize) -> Option<usize>) -> Caps {
+    pub fn for_clone(&self, own: bool, listener: impl Fn(usize) -> Option<usize>) -> Caps {
         let copies: Vec<(usize, usize)> = self.t.listener_ids().into_iter().filter_map(|li| listener(li).map(|c| (li, c))).collect();
-        Caps { t: self.t.for_clone(&copies), polls: Vec::new() }
+        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new() }
     }
 
     /// The table as a saved layer keeps it (the layer store, `core.rs`):
@@ -105,7 +107,7 @@ impl Caps {
                     str(&mut v, path)?;
                     v.extend_from_slice(&pos.to_le_bytes());
                 }
-                Some(Fd::Link { .. }) => return None,
+                Some(Fd::Link { .. } | Fd::Conn { .. } | Fd::Net) => return None,
             }
         }
         Some(v)
@@ -159,7 +161,7 @@ impl Proc {
     /// Would a clone of this template, granted `dirs` (`grant_dirs`),
     /// take these bytes in `restore_fds`?
     pub fn fds_fit(&self, b: &[u8], listeners: &[usize], dirs: &[(String, String)]) -> bool {
-        let mut t = self.cap.t.for_clone(&[]);
+        let mut t = self.cap.t.for_clone(&[], self.own_tcp);
         for (path, name) in dirs {
             let _ = t.grant_dir(path.as_bytes().to_vec(), name.as_bytes().to_vec());
         }
@@ -254,6 +256,11 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         nr::TASK_FREEZE if !crate::only_thread(k8) => ret(nr::EBUSY),
         nr::TASK_FREEZE => TNext::Freeze,
         nr::POLL_ONEOFF => return poll(i, c, k, a),
+        // A gateway's own TCP: the calls that reach the network stack.
+        nr::NET_CLAIM | nr::NET_TAKE | nr::NET_SEND => {
+            let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
+            ret(p.net_call(big, n, a))
+        }
         _ => {
             let held = if n == nr::RANDOM_GET { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
@@ -412,7 +419,8 @@ fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> (TNext, u64) {
             }
             nr::EVENTTYPE_FD_READ | nr::EVENTTYPE_FD_WRITE => {
                 let read = tag == nr::EVENTTYPE_FD_READ;
-                match p.cap.get(u64::from(le_u32(s, 16))) {
+                let f = p.cap.get(u64::from(le_u32(s, 16)));
+                match f {
                     None => event(&mut out, userdata, nr::EBADF, tag, 0),
                     Some(Fd::Stdin) if read => event(&mut out, userdata, nr::SUCCESS, tag, nr::EVENT_FD_READWRITE_HANGUP),
                     Some(Fd::Stdout | Fd::Stderr) if !read => event(&mut out, userdata, nr::SUCCESS, tag, 0),
@@ -427,7 +435,14 @@ fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> (TNext, u64) {
                             later = true;
                         }
                     }
-                    Some(Fd::Link { id, .. }) => match crate::links::ready(k8, *id, crate::links::ACCEPTOR) {
+                    Some(Fd::Net) if read => {
+                        if crate::netstack::own_pending(k8) {
+                            event(&mut out, userdata, nr::SUCCESS, tag, 0);
+                        } else {
+                            later = true;
+                        }
+                    }
+                    Some(Fd::Link { .. } | Fd::Conn { .. }) => match end_of(f).and_then(|(id, side, _)| crate::links::ready(k8, id, side)) {
                         None => event(&mut out, userdata, nr::EBADF, tag, 0),
                         Some((r, w, hup, _)) => {
                             let flags = if hup { nr::EVENT_FD_READWRITE_HANGUP } else { 0 };
@@ -511,8 +526,8 @@ impl Proc {
                 }
                 nr::SUCCESS
             }
-            nr::FD_WRITE | nr::SOCK_SEND if matches!(self.cap.get(a[0]), Some(Fd::Link { .. })) => {
-                let Some(&Fd::Link { id, nonblock }) = self.cap.get(a[0]) else { return Some(nr::EBADF) };
+            nr::FD_WRITE | nr::SOCK_SEND if matches!(self.cap.get(a[0]), Some(Fd::Link { .. } | Fd::Conn { .. })) => {
+                let Some((id, side, nonblock)) = end_of(self.cap.get(a[0])) else { return Some(nr::EBADF) };
                 let (pn, flags) = if n == nr::SOCK_SEND { (a[4], a[3]) } else { (a[3], 0) };
                 if flags != 0 {
                     return Some(nr::ENOTSUP);
@@ -520,14 +535,14 @@ impl Proc {
                 if !crate::user_can(pn, 8, true) {
                     return Some(nr::EFAULT);
                 }
-                match link_send(self.fds.owner(), id, nonblock, a[1], a[2]) {
+                match link_send(self.fds.owner(), id, side, nonblock, a[1], a[2]) {
                     Err(WAIT) => return None,
                     Err(e) => e,
                     Ok(k) => put_u64(pn, k),
                 }
             }
-            nr::FD_READ | nr::SOCK_RECV if matches!(self.cap.get(a[0]), Some(Fd::Link { .. })) => {
-                let Some(&Fd::Link { id, nonblock }) = self.cap.get(a[0]) else { return Some(nr::EBADF) };
+            nr::FD_READ | nr::SOCK_RECV if matches!(self.cap.get(a[0]), Some(Fd::Link { .. } | Fd::Conn { .. })) => {
+                let Some((id, side, nonblock)) = end_of(self.cap.get(a[0])) else { return Some(nr::EBADF) };
                 let (pn, flags) = if n == nr::SOCK_RECV { (a[4], a[3]) } else { (a[3], 0) };
                 if flags != 0 {
                     return Some(nr::ENOTSUP);
@@ -535,12 +550,35 @@ impl Proc {
                 if !crate::user_can(pn, 8, true) || (n == nr::SOCK_RECV && !crate::user_can(a[5], 2, true)) {
                     return Some(nr::EFAULT);
                 }
-                match link_recv(self.fds.owner(), id, nonblock, a[1], a[2]) {
+                match link_recv(self.fds.owner(), id, side, nonblock, a[1], a[2]) {
                     Err(WAIT) => return None,
                     Err(e) => e,
                     Ok(k) if n == nr::SOCK_RECV && !sys::write_user(pm, a[5], 2, &[0, 0]) => nr::EFAULT,
                     Ok(k) => put_u64(pn, k),
                 }
+            }
+            nr::LINK_CONNECT => self.link_connect(a[0], a[1], a[2]),
+            nr::NET_OPEN => {
+                if !self.own_tcp {
+                    return Some(nr::ENOTCAPABLE);
+                }
+                if !crate::user_can(a[0], 4, true) {
+                    return Some(nr::EFAULT);
+                }
+                match self.cap.t.net() {
+                    Some(fd) if abi::write_u32(pm, a[0], fd as u32) => nr::SUCCESS,
+                    Some(fd) => {
+                        let _ = self.cap.t.close(fd as u64);
+                        nr::EFAULT
+                    }
+                    None => nr::EMFILE,
+                }
+            }
+            nr::NET_INFO => {
+                if !matches!(self.cap.get(a[0]), Some(Fd::Net)) {
+                    return Some(if self.cap.get(a[0]).is_some() { nr::ENOTCAPABLE } else { nr::EBADF });
+                }
+                from_linux(self.own_call(&mut None, 0x1008, [a[1], 0, 0, 0, 0, 0]))
             }
             nr::SOCK_SEND | nr::SOCK_RECV => match self.cap.get(a[0]) {
                 None => nr::EBADF,
@@ -576,23 +614,27 @@ impl Proc {
                     }
                 }
             }
-            nr::SOCK_SHUTDOWN => match self.cap.get(a[0]) {
-                Some(&Fd::Link { id, .. }) => {
+            nr::SOCK_SHUTDOWN => match end_of(self.cap.get(a[0])) {
+                Some((id, side, _)) => {
                     if a[1] & !(nr::SDFLAGS_RD | nr::SDFLAGS_WR) != 0 || a[1] == 0 {
                         nr::EINVAL
-                    } else if a[1] & nr::SDFLAGS_WR != 0 && !crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, false) {
+                    } else if a[1] & nr::SDFLAGS_WR != 0 && !crate::links::shut(self.fds.owner(), id, side, false) {
                         nr::EBADF
                     } else {
                         nr::SUCCESS
                     }
                 }
-                Some(_) => nr::ENOTSOCK,
+                None if self.cap.get(a[0]).is_some() => nr::ENOTSOCK,
                 None => nr::EBADF,
             },
             nr::FD_FDSTAT_SET_FLAGS => {
                 let nb = a[1] == u64::from(nr::FDFLAGS_NONBLOCK);
                 if a[1] != 0 && !nb {
                     return Some(nr::ENOTSUP);
+                }
+                // A link the task opened is always non-blocking.
+                if matches!(self.cap.get(a[0]), Some(Fd::Conn { .. })) {
+                    return Some(if nb { nr::SUCCESS } else { nr::ENOTSUP });
                 }
                 match self.cap.t.set_nonblock(a[0], nb) {
                     Some(true) => nr::SUCCESS,
@@ -688,7 +730,8 @@ impl Proc {
                         None => return Some(nr::ENOENT),
                     },
                     Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => (nr::FILETYPE_CHARACTER_DEVICE, 0, 0),
-                    Some(Fd::Listener { .. } | Fd::Link { .. }) => (nr::FILETYPE_SOCKET_STREAM, 0, 0),
+                    Some(Fd::Listener { .. } | Fd::Link { .. } | Fd::Conn { .. }) => (nr::FILETYPE_SOCKET_STREAM, 0, 0),
+                    Some(Fd::Net) => (nr::FILETYPE_UNKNOWN, 0, 0),
                     None => return Some(nr::EBADF),
                 };
                 write_filestat(pm, a[1], st)
@@ -716,6 +759,10 @@ impl Proc {
                     crate::links::shut(self.fds.owner(), id, crate::links::ACCEPTOR, true);
                     nr::SUCCESS
                 }
+                Some(Fd::Conn { id }) => {
+                    crate::links::shut(self.fds.owner(), id, crate::links::CONNECTOR, true);
+                    nr::SUCCESS
+                }
                 Some(_) => nr::SUCCESS,
                 None => nr::EBADF,
             },
@@ -729,6 +776,12 @@ impl Proc {
                         if *nonblock { nr::FDFLAGS_NONBLOCK } else { 0 },
                         nr::RIGHT_FD_READ | nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE | nr::RIGHT_SOCK_SHUTDOWN,
                     ),
+                    Some(Fd::Conn { .. }) => (
+                        nr::FILETYPE_SOCKET_STREAM,
+                        nr::FDFLAGS_NONBLOCK,
+                        nr::RIGHT_FD_READ | nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE | nr::RIGHT_SOCK_SHUTDOWN,
+                    ),
+                    Some(Fd::Net) => (nr::FILETYPE_UNKNOWN, 0, nr::RIGHT_POLL_FD_READWRITE),
                     Some(Fd::Dir { .. }) => (nr::FILETYPE_DIRECTORY, 0, nr::RIGHTS_RO_DIR),
                     Some(Fd::File { .. }) => (nr::FILETYPE_REGULAR_FILE, 0, nr::RIGHTS_RO_FILE),
                     None => return Some(nr::EBADF),
@@ -992,9 +1045,10 @@ const WAIT: u64 = u64::MAX;
 /// The most bytes one read or write on a link moves.
 const LINK_IO: u64 = 1 << 20;
 
-/// Read from link `id` (the accepting end) into the iovecs at `iov`: the
-/// bytes read (0: the other end is done), or `Err(WAIT)`.
-fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
+/// Read from end `side` of link `id` into the iovecs at `iov`: the bytes
+/// read (0: the other end is done), or `Err(WAIT)`. The connecting end of a
+/// link the core refused (its tenant took no request) reads `CONNREFUSED`.
+fn link_recv(owner: u8, id: usize, side: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
     let pm = crate::cur_pm();
     let v = abi::read_iovecs(pm, iov, cnt, 64).map_err(|e| from_linux(e.wrapping_neg()))?;
     // Every buffer must be the task's before a byte is taken.
@@ -1005,7 +1059,7 @@ fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result
     if want == 0 {
         return Ok(0);
     }
-    match crate::links::read(owner, id, crate::links::ACCEPTOR, want as usize) {
+    match crate::links::read(owner, id, side, want as usize) {
         crate::links::Read::Data(d) => {
             let mut at = 0usize;
             for (b, l) in v {
@@ -1019,6 +1073,7 @@ fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result
             }
             Ok(d.len() as u64)
         }
+        crate::links::Read::Refused if side == crate::links::CONNECTOR => Err(nr::ECONNREFUSED),
         crate::links::Read::End | crate::links::Read::Refused => Ok(0),
         crate::links::Read::Wait if nonblock => Err(nr::EAGAIN),
         crate::links::Read::Wait => Err(WAIT),
@@ -1026,12 +1081,12 @@ fn link_recv(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result
     }
 }
 
-/// Write the iovecs at `iov` to link `id` (the accepting end), as much as
-/// it has room for: the bytes written, or `Err(WAIT)` while it has none.
-fn link_send(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
+/// Write the iovecs at `iov` to end `side` of link `id`, as much as it has
+/// room for: the bytes written, or `Err(WAIT)` while it has none.
+fn link_send(owner: u8, id: usize, side: usize, nonblock: bool, iov: u64, cnt: u64) -> Result<u64, u64> {
     let pm = crate::cur_pm();
     let v = abi::read_iovecs(pm, iov, cnt, 64).map_err(|e| from_linux(e.wrapping_neg()))?;
-    let room = match crate::links::room(owner, id, crate::links::ACCEPTOR) {
+    let room = match crate::links::room(owner, id, side) {
         None => return Err(nr::EPIPE),
         Some(0) if nonblock => return Err(nr::EAGAIN),
         Some(0) => return Err(WAIT),
@@ -1046,5 +1101,87 @@ fn link_send(owner: u8, id: usize, nonblock: bool, iov: u64, cnt: u64) -> Result
         let Some(d) = sys::read_user(pm, b, take) else { return Err(nr::EFAULT) };
         bytes.extend_from_slice(&d);
     }
-    crate::links::write(owner, id, crate::links::ACCEPTOR, &bytes).map(|n| n as u64).ok_or(nr::EPIPE)
+    crate::links::write(owner, id, side, &bytes).map(|n| n as u64).ok_or(nr::EPIPE)
+}
+
+/// A link end's number, which end it is, and whether it is non-blocking
+/// (a connecting end always is).
+fn end_of(f: Option<&Fd>) -> Option<(usize, usize, bool)> {
+    match f {
+        Some(&Fd::Link { id, nonblock }) => Some((id, crate::links::ACCEPTOR, nonblock)),
+        Some(&Fd::Conn { id }) => Some((id, crate::links::CONNECTOR, true)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------ a gateway's calls --
+
+impl Proc {
+    /// `link_connect(name, len, *fd)`: the connecting end of a link to the
+    /// listener `name`, which this task's command line names (`link=`,
+    /// checked by the link table: `links::connect`).
+    fn link_connect(&mut self, name: u64, len: u64, pfd: u64) -> u64 {
+        if len == 0 || len > 64 {
+            return nr::EINVAL;
+        }
+        if !crate::user_can(pfd, 4, true) {
+            return nr::EFAULT;
+        }
+        let Some(n) = sys::read_user(crate::cur_pm(), name, len) else { return nr::EFAULT };
+        let owner = self.fds.owner();
+        let id = match crate::links::connect(owner, &n) {
+            crate::links::Connect::Made(id) => id,
+            crate::links::Connect::NotAllowed => return nr::ENOTCAPABLE,
+            crate::links::Connect::Full => return nr::EAGAIN,
+        };
+        match self.cap.t.connected(id) {
+            Some(fd) if abi::write_u32(crate::cur_pm(), pfd, fd as u32) => nr::SUCCESS,
+            Some(fd) => {
+                // Checked writable above; never here.
+                let _ = self.cap.t.close(fd as u64);
+                crate::links::shut(owner, id, crate::links::CONNECTOR, true);
+                nr::EFAULT
+            }
+            None => {
+                crate::links::shut(owner, id, crate::links::CONNECTOR, true);
+                nr::EMFILE
+            }
+        }
+    }
+
+    /// `net_claim(fd, port)`, `net_take(fd, buf, len, *n)` and
+    /// `net_send(fd, buf, len, *n)` on the task's network descriptor: the
+    /// Linux layer's calls for an app's own TCP (`own_call`: the verified
+    /// port table and frame check), with WASI's results.
+    fn net_call(&mut self, big: &mut crate::Big, n: u64, a: [u64; 6]) -> u64 {
+        match self.cap.get(a[0]) {
+            Some(Fd::Net) => {}
+            Some(_) => return nr::ENOTCAPABLE,
+            None => return nr::EBADF,
+        }
+        if n != nr::NET_CLAIM && !crate::user_can(a[3], 8, true) {
+            return nr::EFAULT;
+        }
+        // Claiming a port and taking frames reach the stack (under the
+        // lock); sending goes to the card through the frame check.
+        let mut none: Option<crate::netstack::NetStack> = None;
+        let net: &mut Option<crate::netstack::NetStack> = if n == nr::NET_SEND { &mut none } else { big.net_polled() };
+        match n {
+            nr::NET_CLAIM => match self.own_call(net, 0x1002, [a[1], 0, 0, 0, 0, 0]) {
+                0 => nr::SUCCESS,
+                -98 => nr::EADDRINUSE,
+                -13 => nr::EACCES,
+                -105 => nr::ENOBUFS,
+                r => from_linux(r),
+            },
+            nr::NET_SEND if a[2] == 0 => put_u64(a[3], 0),
+            _ => {
+                let call = if n == nr::NET_TAKE { 0x1004 } else { 0x1005 };
+                match self.own_call(net, call, [a[1], a[2], 0, 0, 0, 0]) {
+                    r if r >= 0 => put_u64(a[3], r as u64),
+                    r => from_linux(r),
+                }
+            }
+        }
+    }
 }

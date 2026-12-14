@@ -1,0 +1,221 @@
+//! A small executor for the gateway's one thread: a task per balancer
+//! connection, each an `async` function, woken by what it waits on. A TCP
+//! socket wakes its task through smoltcp's wakers; a link (a descriptor in
+//! the core) and a timer are waited on with `poll_oneoff`, together with the
+//! network descriptor, in the main loop (`wait`).
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+use capabi::{nr, Event, Subscription};
+
+use crate::rt::{now_us, Global};
+
+/// The tasks to poll, each once however often it was woken.
+struct Ready {
+    queue: Vec<usize>,
+    queued: Vec<bool>,
+}
+
+static READY: Global<Ready> = Global::new(Ready { queue: Vec::new(), queued: Vec::new() });
+
+/// The task being polled (what a link or timer that is not ready wakes).
+static CURRENT: Global<usize> = Global::new(usize::MAX);
+
+/// What the tasks wait for besides their TCP sockets: a link to be
+/// readable or writable (descriptor, write, task), and a time (in µs on the
+/// monotonic clock, task).
+struct Waits {
+    fds: Vec<(u32, bool, usize)>,
+    timers: Vec<(u64, usize)>,
+}
+
+static WAITS: Global<Waits> = Global::new(Waits { fds: Vec::new(), timers: Vec::new() });
+
+fn wake_task(i: usize) {
+    READY.with(|r| {
+        if r.queued.len() <= i {
+            r.queued.resize(i + 1, false);
+        }
+        if !r.queued[i] {
+            r.queued[i] = true;
+            r.queue.push(i);
+        }
+    });
+}
+
+// A waker is its task's number.
+static VTABLE: RawWakerVTable = RawWakerVTable::new(
+    |d| RawWaker::new(d, &VTABLE),
+    |d| wake_task(d as usize),
+    |d| wake_task(d as usize),
+    |_| {},
+);
+
+fn waker(i: usize) -> Waker {
+    // SAFETY: the vtable's functions take the data as a number only.
+    unsafe { Waker::from_raw(RawWaker::new(i as *const (), &VTABLE)) }
+}
+
+fn current() -> usize {
+    CURRENT.with(|c| *c)
+}
+
+/// The current task waits for link `fd` to be readable (or writable).
+pub fn wait_fd(fd: u32, write: bool) {
+    let me = current();
+    WAITS.with(|w| {
+        if !w.fds.iter().any(|&(f, wr, t)| f == fd && wr == write && t == me) {
+            w.fds.push((fd, write, me));
+        }
+    });
+}
+
+/// Link `fd` is closed: nothing waits on it any more.
+pub fn forget_fd(fd: u32) {
+    WAITS.with(|w| w.fds.retain(|&(f, _, _)| f != fd));
+}
+
+/// The current task waits until `at` (µs, monotonic).
+pub fn wait_until(at: u64) {
+    let me = current();
+    WAITS.with(|w| {
+        if !w.timers.iter().any(|&(d, t)| d == at && t == me) {
+            w.timers.push((at, me));
+        }
+    });
+}
+
+/// Ready once the monotonic clock reaches `at`.
+pub async fn sleep_until(at: u64) {
+    core::future::poll_fn(|_| {
+        if now_us() >= at {
+            Poll::Ready(())
+        } else {
+            wait_until(at);
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+pub struct Exec {
+    tasks: Vec<Option<Pin<Box<dyn Future<Output = ()>>>>>,
+    free: Vec<usize>,
+}
+
+impl Exec {
+    pub fn new() -> Exec {
+        Exec { tasks: Vec::new(), free: Vec::new() }
+    }
+
+    pub fn spawn(&mut self, f: impl Future<Output = ()> + 'static) {
+        let f: Pin<Box<dyn Future<Output = ()>>> = Box::pin(f);
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.tasks[i] = Some(f);
+                i
+            }
+            None => {
+                self.tasks.push(Some(f));
+                self.tasks.len() - 1
+            }
+        };
+        wake_task(i);
+    }
+
+    /// Poll every task that was woken, until none is. Whether any was.
+    pub fn run(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let next = READY.with(|r| {
+                let i = r.queue.pop()?;
+                r.queued[i] = false;
+                Some(i)
+            });
+            let Some(i) = next else { return any };
+            any = true;
+            let Some(Some(f)) = self.tasks.get_mut(i) else { continue };
+            let w = waker(i);
+            let mut cx = Context::from_waker(&w);
+            CURRENT.with(|c| *c = i);
+            let done = f.as_mut().poll(&mut cx).is_ready();
+            CURRENT.with(|c| *c = usize::MAX);
+            if done {
+                // Dropped here: its socket and links close (their `Drop`).
+                self.tasks[i] = None;
+                self.free.push(i);
+            }
+        }
+    }
+}
+
+/// The most subscriptions a poll takes (`nr::MAX_POLL`).
+const MAX_SUBS: usize = nr::MAX_POLL as usize;
+
+/// Wait until the network descriptor `net` has frames, a link a task waits
+/// on is ready, a task's timer is due, or `until` (µs, monotonic: the
+/// network stack's own timers), and wake the tasks it was for. Whether
+/// frames wait.
+pub fn wait(net: u32, until: u64) -> bool {
+    let now = now_us();
+    let (mut subs, fds, first) = WAITS.with(|w| {
+        let first = w.timers.iter().map(|&(d, _)| d).min().unwrap_or(u64::MAX).min(until);
+        let mut fds: Vec<(u32, bool)> = Vec::new();
+        for &(f, wr, _) in &w.fds {
+            if !fds.contains(&(f, wr)) {
+                fds.push((f, wr));
+            }
+        }
+        (Vec::with_capacity(fds.len() + 2), fds, first)
+    });
+    subs.push(Subscription::fd(0, net, false));
+    // More links than one poll takes: the rest are tried again soon.
+    let room = MAX_SUBS - 2;
+    let first = if fds.len() > room { first.min(now + 1000) } else { first };
+    for (k, &(f, wr)) in fds.iter().take(room).enumerate() {
+        subs.push(Subscription::fd(2 + k as u64, f, wr));
+    }
+    if first != u64::MAX {
+        subs.push(Subscription::clock(1, first.saturating_sub(now).saturating_mul(1000), false));
+    }
+    let mut out = alloc::vec![Event::default(); subs.len()];
+    let n = capabi::poll_oneoff(&subs, &mut out).unwrap_or(0);
+    let mut frames = false;
+    let mut woke: Vec<(u32, bool)> = Vec::new();
+    for e in out.iter().take(n) {
+        match e.userdata {
+            0 => frames = true,
+            1 => {}
+            k => {
+                if let Some(&fw) = fds.get((k - 2) as usize) {
+                    woke.push(fw);
+                }
+            }
+        }
+    }
+    let now = now_us();
+    let mut wake: Vec<usize> = Vec::new();
+    WAITS.with(|w| {
+        w.fds.retain(|&(f, wr, t)| {
+            let hit = woke.contains(&(f, wr));
+            if hit {
+                wake.push(t);
+            }
+            !hit
+        });
+        w.timers.retain(|&(d, t)| {
+            if d <= now {
+                wake.push(t);
+            }
+            d > now
+        });
+    });
+    for t in wake {
+        wake_task(t);
+    }
+    frames
+}

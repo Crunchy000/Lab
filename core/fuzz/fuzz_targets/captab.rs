@@ -21,6 +21,8 @@ enum M {
     Stderr,
     Listener(usize, bool),
     Link(usize, bool),
+    Conn(usize),
+    Net,
     Dir(Vec<u8>, Option<Vec<u8>>),
     File(Vec<u8>, u64),
 }
@@ -32,6 +34,8 @@ fn view(f: &Fd) -> M {
         Fd::Stderr => M::Stderr,
         Fd::Listener { li, nonblock } => M::Listener(*li, *nonblock),
         Fd::Link { id, nonblock } => M::Link(*id, *nonblock),
+        Fd::Conn { id } => M::Conn(*id),
+        Fd::Net => M::Net,
         Fd::Dir { path, name } => M::Dir(path.clone(), name.clone()),
         Fd::File { path, pos } => M::File(path.clone(), *pos),
     }
@@ -122,7 +126,7 @@ fn saved(m: &[Option<M>], listeners: &[usize]) -> Option<Vec<u8>> {
                 text(&mut v, p);
                 v.extend_from_slice(&pos.to_le_bytes());
             }
-            Some(M::Link(..)) => return None,
+            Some(M::Link(..) | M::Conn(..) | M::Net) => return None,
         }
     }
     Some(v)
@@ -142,7 +146,8 @@ fn put(m: &mut Vec<Option<M>>, x: M) -> Option<usize> {
     }
 }
 
-fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>]) {
+fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>], own: bool) {
+    assert!(own || !m.iter().any(|e| matches!(e, Some(M::Net))), "a network descriptor in a table that runs no TCP");
     assert_eq!(t.len(), m.len(), "the table's length");
     for (k, e) in m.iter().enumerate() {
         assert_eq!(t.get(k as u64).map(view), *e, "slot {k}");
@@ -156,7 +161,10 @@ fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>]) {
 
 fuzz_target!(|data: &[u8]| {
     let mut i = Input(data);
-    let mut t = Caps::new();
+    // Does the task run its own TCP (the gateway)? Only then a network
+    // descriptor.
+    let mut own = i.bool();
+    let mut t = Caps::new(own);
     let mut m: Vec<Option<M>> = vec![Some(M::Stdin), Some(M::Stdout), Some(M::Stderr)];
     let mut roots: Vec<Vec<u8>> = Vec::new();
     let mut step = 0;
@@ -212,10 +220,20 @@ fuzz_target!(|data: &[u8]| {
                 };
                 assert_eq!(t.set_pos(fd, pos), want, "set_pos({fd})");
             }
-            4 => {
-                let (id, nb) = (i.below(64), i.bool());
-                assert_eq!(t.accepted(id, nb), put(&mut m, M::Link(id, nb)));
-            }
+            4 => match i.below(3) {
+                0 => {
+                    let (id, nb) = (i.below(64), i.bool());
+                    assert_eq!(t.accepted(id, nb), put(&mut m, M::Link(id, nb)));
+                }
+                1 => {
+                    let id = i.below(64);
+                    assert_eq!(t.connected(id), put(&mut m, M::Conn(id)));
+                }
+                _ => {
+                    let want = if own { put(&mut m, M::Net) } else { None };
+                    assert_eq!(t.net(), want, "net, own {own}");
+                }
+            },
             5 | 6 => {
                 // An open: beneath a descriptor, then open what it names.
                 let rel = path(&mut i, false);
@@ -274,10 +292,11 @@ fuzz_target!(|data: &[u8]| {
                 if i.bool() {
                     // A clone: each listener to its copy, if it has one.
                     let copies: Vec<(usize, usize)> = (0..i.below(6)).map(|_| (i.below(8), 100 + i.below(8))).collect();
-                    t = t.for_clone(&copies);
+                    own = i.bool();
+                    t = t.for_clone(&copies, own);
                     for e in m.iter_mut() {
                         *e = match e.take() {
-                            Some(M::Link(..)) | None => None,
+                            Some(M::Link(..) | M::Conn(..) | M::Net) | None => None,
                             Some(M::Listener(li, nb)) => copies.iter().find(|c| c.0 == li).map(|c| M::Listener(c.1, nb)),
                             x => x,
                         };
@@ -295,13 +314,13 @@ fuzz_target!(|data: &[u8]| {
                             for k in 0..n {
                                 let e = r.get(k as u64).map(view);
                                 match &e {
-                                    Some(M::Link(..)) => panic!("a restored table holds a link end"),
+                                    Some(M::Link(..) | M::Conn(..) | M::Net) => panic!("a restored table holds a link end or its own frames"),
                                     Some(M::Listener(li, _)) => assert!(listeners.contains(li), "a restored listener not the layer's"),
                                     _ => {}
                                 }
                                 rm.push(e);
                             }
-                            check(&r, &rm, &roots);
+                            check(&r, &rm, &roots, own);
                             if i.bool() {
                                 t = r;
                                 m = rm;
@@ -313,6 +332,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        check(&t, &m, &roots);
+        check(&t, &m, &roots, own);
     }
 });

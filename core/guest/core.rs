@@ -5877,11 +5877,12 @@ pub fn cap_only(k: usize) -> bool {
     CAP_ONLY.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
-/// A word a capability task may not have: each asks for something only the
-/// Linux calls give (its own TCP, a lambda port, ports to bind or reach, a
-/// raw disk region).
+/// A word a capability task may not have: it asks for something only the
+/// Linux calls give (a raw disk region). Its own TCP (`tcp=own`, a lambda
+/// port, the ports of `net=` and `out=`) it has through the network
+/// descriptor (`net_open`), as the shared gateway does.
 fn not_for_cap(w: &str) -> bool {
-    w == "tcp=own" || w.starts_with("lambda=") || w.starts_with("net=") || w.starts_with("out=") || region_mib(w).is_some()
+    region_mib(w).is_some()
 }
 
 fn abi_setup(nproc: usize) {
@@ -5946,8 +5947,8 @@ fn dirs_setup(nproc: usize) {
 
 /// `listen=NAME` on a capability task's command line: a listener it takes
 /// connections from (`sock_accept` on a preopened descriptor, in the order
-/// of the words); `link=NAME` on other tasks' command lines: the tasks that
-/// may open connections to it (the HTTP gateway). Each name is listened on
+/// of the words); `link=NAME` on other capability tasks' command lines: the
+/// tasks that may open connections to it (the HTTP gateway, `link_connect`). Each name is listened on
 /// once. It is linked to by one task, or by the copies of one gateway: a
 /// port group (`lambda=PORT`, one tenant), typically one copy per core.
 /// `links.rs`.
@@ -5971,8 +5972,16 @@ fn links_setup(nproc: usize) {
     let mut registry_relays: Vec<u8> = Vec::new();
     for k in 0..nproc.min(MAX_PROCS) {
         for name in cmd_words(k, "link=") {
-            if cap_only(k) {
-                fatal(&format!("process {k}: link={name}: a capability task accepts connections, it does not open them"));
+            // Only a capability task opens links (the gateway:
+            // `link_connect`), so no Linux call reaches a tenant's handler;
+            // and not one whose memory another task starts from, or that
+            // starts from another's: a link end is never in a template's or
+            // clone's table (verified, `captab::Caps::for_clone`).
+            if !cap_only(k) {
+                fatal(&format!("process {k}: link={name} is for a capability task (abi=cap): the gateway"));
+            }
+            if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
+                fatal(&format!("process {k}: link={name}: a template, clone, builder or runner accepts connections, it does not open them"));
             }
             if let Some(rt) = name.strip_prefix('@') {
                 let ok = (0..nproc).any(|j| cmd_word(j, "template=").as_deref() == Some(rt) && cmd_word(j, "tenants=").is_some());
@@ -5990,6 +5999,7 @@ fn links_setup(nproc: usize) {
                 continue;
             }
             match ls.iter_mut().find(|l| l.name == name) {
+                Some(l) if l.owner as usize == k => fatal(&format!("process {k}: link={name}: a task does not link to its own listener")),
                 Some(l) => {
                     if l.relays.contains(&(k as u8)) {
                         fatal(&format!("process {k}: link={name} twice"));
@@ -7316,10 +7326,11 @@ fn run(c: usize) -> ! {
             netstack::mark_fresh();
         }
         // An app that runs its own TCP waiting on its descriptors (an epoll
-        // wait): it looks at the card first, with no lock, so its frames
-        // reach it even when no other call does.
+        // wait, or a capability task's poll_oneoff): it looks at the card
+        // first, with no lock, so its frames reach it even when no other
+        // call does.
         #[cfg(not(feature = "fuzz"))]
-        if linux_abi && nr == 22 && netstack::is_own(k as u8) {
+        if ((linux_abi && nr == 22) || (matches!(layer, capgate::Layer::Cap) && nr == linux::cap::nr::POLL_ONEOFF)) && netstack::is_own(k as u8) {
             if netstack::poll_card() {
                 PROGRESS.fetch_add(1, Ordering::SeqCst);
                 send_wake(wake_mask(c));

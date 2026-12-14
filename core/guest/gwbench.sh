@@ -17,7 +17,7 @@ cargo build --release --features isolation -q
 (cd linux/dispatch && cargo build --release -q)
 (cd linux/relay && cargo build --release -q)
 disp=linux/dispatch/target/aarch64-unknown-none/release/dispatch
-relay=linux/relay/target/aarch64-unknown-linux-musl/release/relay
+relay=linux/relay/target/aarch64-unknown-none/release/relay
 tmp="$(mktemp -d)"; qpid=
 trap 'kill $qpid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 tar --format=ustar --owner=0 --group=0 -C linux/rootfs -cf "$tmp/base.tar" .
@@ -47,7 +47,7 @@ else
 fi
 for ((g = 0; g < gws; g++)); do
   # Every copy from image slot 2 (there are four, 4 MiB each).
-  cmd $k "relay 8080 acme beta lambda=8080 tenant=9 image=2 core=$g link=acme link=beta restarts=0"
+  cmd $k "abi=cap relay 8080 acme beta lambda=8080 tenant=9 image=2 core=$g link=acme link=beta restarts=0"
   k=$((k + 1))
 done
 ld+=(-device "loader,file=$relay,addr=0x47800000,force-raw=on")
