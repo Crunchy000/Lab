@@ -267,6 +267,9 @@ static CTX: [AtomicUsize; CPUS] = [const { AtomicUsize::new(CORE) }; CPUS];
 static WHO: AtomicUsize = AtomicUsize::new(0);
 /// Each container's spill into the reserve (`op_end`).
 static SPILLED: [AtomicBool; ARENAS] = [const { AtomicBool::new(false) }; ARENAS];
+/// Each container's allocations from its own arena alone, never its reserve
+/// segment (`arena_only`).
+static ARENA_ONLY: [AtomicBool; ARENAS] = [const { AtomicBool::new(false) }; ARENAS];
 /// Bytes allocated in each context's current call, and the most any call took.
 static OP: [AtomicUsize; ARENAS] = [const { AtomicUsize::new(0) }; ARENAS];
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -408,17 +411,22 @@ unsafe impl GlobalAlloc for Heap {
             FOREIGN.fetch_add(1, Ordering::Relaxed);
             return self.alloc_locked(a, l);
         }
+        let only = ARENA_ONLY.get(a).is_some_and(|x| x.load(Ordering::Relaxed));
         let own = &own.0;
         own.take_remote();
         let ar = &mut *own.arena.get();
         let mut p = ar.alloc(l);
         if p.is_null() {
-            p = self.alloc_locked(a, l);
+            if !only {
+                p = self.alloc_locked(a, l);
+            }
         } else {
             ar.live = ar.live.saturating_add(l.size());
             own.used.store(ar.next.saturating_sub(ar.lo), Ordering::Relaxed);
         }
-        if !p.is_null() {
+        // From the arena alone, it cannot use up the reserve the rest of
+        // the call relies on: not counted against the call.
+        if !p.is_null() && !only {
             count_op(a, l.size());
         }
         p
@@ -763,6 +771,26 @@ pub fn arena_reset_if_idle(a: usize) -> bool {
     }
     own.0.used.store(0, Ordering::Relaxed);
     true
+}
+
+/// `f`, with the calling container's allocations from its own arena alone:
+/// one that does not fit there fails instead of reaching its reserve
+/// segment, and is not counted against the call (`op_peak`). For a
+/// fallible allocation (`try_reserve`) bigger than a call may take of the
+/// reserve (LOAD's image, `core.rs`): from the reserve, it could leave too
+/// little of the segment for the rest of the call, whose allocations
+/// cannot fail. The core's own allocations (no container) are unchanged.
+pub fn arena_only<R>(f: impl FnOnce() -> R) -> R {
+    let a = cpu().and_then(|c| CTX.get(c)).map_or(CORE, |x| x.load(Ordering::Relaxed)).min(CORE);
+    let flag = if a < CORE { ARENA_ONLY.get(a) } else { None };
+    if let Some(x) = flag {
+        x.store(true, Ordering::Relaxed);
+    }
+    let r = f();
+    if let Some(x) = flag {
+        x.store(false, Ordering::Relaxed);
+    }
+    r
 }
 
 /// Bytes allocated so far in context `a`'s current call.
