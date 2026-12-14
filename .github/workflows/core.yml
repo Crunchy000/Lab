@@ -438,8 +438,9 @@ jobs:
     # handle(request) behind the gateway: a template's fresh clone per
     # request, and registry tenants on a shared CPython (guest/pyhttp.sh).
     # Then templates, clones and layers on their own (clone.sh, layers.sh,
-    # clone-bench.sh). The interpreter is cached on its inputs (about 6
-    # minutes without).
+    # clone-bench.sh), and outgoing requests from Python and JS tenants
+    # (fetch.sh). The interpreter is cached on its inputs (about 6 minutes
+    # without).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -447,8 +448,8 @@ jobs:
         working-directory: core
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc and CPython)
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm
+      - name: Install QEMU and LLVM (clang, lld, llvm-ar for wasi-libc, CPython and ring; libclang for jsrt's bindings)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-arm clang lld llvm libclang-dev
       - uses: actions/cache@v4
         with:
           path: core/guest/linux/wasilibc/cache/*.tar.xz
@@ -467,6 +468,10 @@ jobs:
         run: BENCH_RUNS=10 guest/clone-bench.sh
       - name: Hostile HTTP into the gateway and Python registry tenants (30 s) - no response reaches the wrong connection or tenant, a canary tenant keeps answering, the invariants hold
         run: GW_RT=python FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/gwfuzz.sh
+      - name: Outgoing requests' bytes on the host - a run's request, an origin's head, chunked bodies, DNS over TCP, the egress task's answer
+        run: cd guest/linux/fetchproto && cargo test --release -q --target x86_64-unknown-linux-gnu
+      - name: Outgoing requests (fetch) from JS and Python registry tenants through the egress task - by name over HTTP and TLS, at most fetch= a request and six at once, private and node addresses refused (two cores)
+        run: guest/fetch.sh
 
   net:
     needs: changes

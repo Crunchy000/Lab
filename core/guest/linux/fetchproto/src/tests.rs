@@ -153,3 +153,11 @@ fn urls_not_ascii() {
         assert!(parse_url(u).is_err(), "{u:?}");
     }
 }
+
+#[test]
+fn request_target_not_ascii() {
+    // httparse passes bytes past 0x7f in a request target; the URL check
+    // must refuse them, not slice through them.
+    let r = parse_request("GET http:/\u{e9}x/ HTTP/1.1\r\n\r\n".as_bytes(), 1024);
+    assert!(matches!(r, ReqParse::Bad(_)), "{r:?}");
+}
