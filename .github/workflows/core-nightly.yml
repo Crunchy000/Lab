@@ -281,6 +281,9 @@ jobs:
       - name: Capability ABI fuzzing (5 min), a fresh seed
         if: ${{ !cancelled() }}
         run: FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
+      - name: Capability ABI fuzzing as a tenant's control task (5 min), a fresh seed
+        if: ${{ !cancelled() }}
+        run: FUZZ_ROLE=control FUZZ_SECS=300 FUZZ_SEED=$RANDOM guest/capfuzz.sh
       - name: System-call fuzzing, four cores (5 min)
         if: ${{ !cancelled() }}
         run: QEMU_SMP=4 FUZZ_SECS=300 FUZZ_CORPUS="$PWD/fuzz/state/guest-corpus.txt" guest/fuzz.sh

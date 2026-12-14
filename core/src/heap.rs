@@ -30,7 +30,9 @@
 //! allocates more than `SEG` (1 MiB) on top of what its own arena had left.
 //! That every call stays under it is measured, not proven: the core records
 //! the most any one call allocated (`rt::op_peak`), the tests print it and the
-//! fuzz build fails if it ever goes over `SEG`.
+//! fuzz build fails if it ever goes over `SEG`. An allocation that may fail and is
+//! taken from the container's arena alone (`rt::arena_only`: LOAD's image)
+//! never reaches the reserve, so is not counted.
 //!
 //! Trusted: the arenas themselves (`guest/rt.rs`), and that the allocator
 //! calls `free` once for each block it handed out of a segment.

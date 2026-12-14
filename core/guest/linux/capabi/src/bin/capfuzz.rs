@@ -471,11 +471,15 @@ impl Fuzz {
                 a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
                 a[1] = self.out();
             }
-            // A control task's and the shipper's calls: this task has no
-            // role, so the verified envelope refuses each; what is fuzzed
-            // is everything around it (its pointers, lengths, numbers).
+            // A control task's and the shipper's calls: with no role the
+            // verified envelope refuses each; as tenant 1's control task
+            // (capfuzz.sh, FUZZ_ROLE=control) the logs, stats and nonce
+            // calls run, and a load into the canary meets the ELF check.
+            // What is fuzzed is everything around the gate (its pointers,
+            // lengths, numbers).
             nr::CORE_LOAD..=nr::CORE_TSHIP => {
-                a[0] = if self.r.chance(2) { self.r.below(20) } else { self.r.next() };
+                // Processes 0 and 1 (itself, the canary) are tenant 1's.
+                a[0] = if self.r.chance(2) { self.r.below(2) } else if self.r.chance(2) { self.r.below(20) } else { self.r.next() };
                 let len = self.len();
                 let p = self.ptr(len.min(4096));
                 match n {
@@ -487,6 +491,13 @@ impl Fuzz {
                         a[2] = self.ptr(l2.min(4096));
                         a[3] = l2;
                         a[4] = self.out();
+                    }
+                    // core_stats(target, buf, len, *n): the count's place
+                    // is the fourth.
+                    nr::CORE_STATS => {
+                        a[1] = p;
+                        a[2] = len;
+                        a[3] = self.out();
                     }
                     _ => {
                         a[1] = p;

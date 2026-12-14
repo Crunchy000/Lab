@@ -469,7 +469,7 @@ jobs:
     # core, the others start, restart and wake on time (backoff.sh). And a
     # task on the capability ABI making random calls with hostile arguments
     # neither breaks an invariant nor reaches a file outside its directory
-    # (capfuzz.sh).
+    # (capfuzz.sh), with no role and as a tenant's control task.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -491,6 +491,8 @@ jobs:
         run: guest/cap.sh
       - name: The capability ABI fuzzed from EL0 (30 s, hostile arguments); nothing outside the task's directory reaches it, the invariants hold, a Linux canary keeps serving
         run: FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
+      - name: The same as a tenant's control task (30 s); the control calls run past the verified gate with hostile arguments, and a load into the canary never takes
+        run: FUZZ_ROLE=control FUZZ_SECS=30 FUZZ_SEED=${{ github.run_number }} guest/capfuzz.sh
 
   dispatch:
     needs: changes
