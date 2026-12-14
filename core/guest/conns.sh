@@ -7,7 +7,7 @@
 # on the same connection.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/web && cargo build --release -q)
 elf=linux/web/target/aarch64-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"

@@ -10,7 +10,7 @@
 #   guest/apptcp.sh qjs      one (qjs or python)
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 which=("$@")
 [[ ${#which[@]} == 0 ]] && which=(qjs python)
 tmp="$(mktemp -d)"

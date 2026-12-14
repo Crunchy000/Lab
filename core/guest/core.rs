@@ -5880,9 +5880,17 @@ fn homes(core: &Core, ncores: usize) -> Vec<u8> {
 /// is read (the verified gate, `src/capgate.rs`). Set once at boot.
 static CAP_ONLY: [AtomicBool; MAX_IDS] = [const { AtomicBool::new(false) }; MAX_IDS];
 
-/// Is process `k` limited to the capability ABI (`abi=cap`)?
+/// Whether this core has the Linux layer at all (the `linux` feature):
+/// the Linux system calls (`linux.rs`, `sock.rs`, `vfs.rs`) and the native
+/// calls. Without it every task is a capability task, the gate below can
+/// answer nothing but the capability ABI (or stop the task), and the code
+/// of the other two layers is never reached, so it is not in the binary.
+pub const LINUX: bool = cfg!(feature = "linux");
+
+/// Is process `k` limited to the capability ABI (`abi=cap`)? Every
+/// process is, on a core without the Linux layer.
 pub fn cap_only(k: usize) -> bool {
-    CAP_ONLY.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
+    !LINUX || CAP_ONLY.get(k).is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
 /// A word a capability task may not have: it asks for something only the
@@ -5895,7 +5903,12 @@ fn not_for_cap(w: &str) -> bool {
 
 fn abi_setup(nproc: usize) {
     for k in 0..nproc.min(MAX_PROCS) {
-        let Some(w) = cmd_word(k, "abi=") else { continue };
+        let Some(w) = cmd_word(k, "abi=") else {
+            if !LINUX {
+                fatal(&format!("process {k}: no abi=cap: this core has no Linux layer (built without the `linux` feature), so every task is a capability task"));
+            }
+            continue;
+        };
         if w != "cap" {
             fatal(&format!("process {k}: abi={w}: the one value is `cap` (only the capability ABI)"));
         }
@@ -7291,7 +7304,7 @@ fn run(c: usize) -> ! {
             cur = after;
             continue;
         }
-        let linux_abi = matches!(layer, capgate::Layer::Linux);
+        let linux_abi = LINUX && matches!(layer, capgate::Layer::Linux);
         // The call's number and arguments (not a copy of every register).
         // A new call: no look at the card is fresh for it yet (one that
         // ended without its `Big` being dropped leaves none behind).
@@ -7442,7 +7455,9 @@ fn run(c: usize) -> ! {
                 syslog_note(k, i, nr, a, *r);
             }
             n
-        } else if matches!(layer, capgate::Layer::Cap) {
+        } else if !LINUX || matches!(layer, capgate::Layer::Cap) {
+            // Without the Linux layer the gate gave Cap (Stop was handled
+            // above), so this is the only layer there is.
             let (n, h) = linux::cap::call(&mut big, i, c, k, nr, a);
             hint = h;
             n

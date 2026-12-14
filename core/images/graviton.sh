@@ -60,7 +60,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cd "$core/guest"
-cargo build --release --features isolation --bin core -q
+cargo build --release --features isolation,linux --bin core -q
 elf="$core/guest/target/aarch64-unknown-none/release/core"
 tar=()
 case "$test" in

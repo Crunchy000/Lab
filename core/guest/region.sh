@@ -16,7 +16,7 @@
 # controller instead.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/hello && cargo build --release -q)
 hello=linux/hello/target/aarch64-unknown-linux-musl/release/hello
 case "${REGION_DISK:-virtio-blk}" in

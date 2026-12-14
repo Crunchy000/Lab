@@ -7,7 +7,7 @@
 # QuickJS's engine for WASI (linux/quickjs/build.sh, jsrun) runs a module.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 py=linux/python/out
 js=linux/quickjs/out
 [[ -f $py/python.wasm && -f $py/wasm-rootfs/usr/lib/python314.zip ]] || linux/python/build.sh

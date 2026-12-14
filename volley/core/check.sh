@@ -17,7 +17,7 @@ n="${N:-2}" secs="${SECS:-3}" conns="${CONNS:-8}"
 host_volley="$here/../target/release/volley"
 [[ -x $host_volley ]] || (cd "$here/.." && cargo build --release -q)
 [[ -x $here/out/volley ]] || "$here/build.sh"
-(cd "$guest" && cargo build --release --features isolation -q)
+(cd "$guest" && cargo build --release --features isolation,linux -q)
 tmp="$(mktemp -d)"
 spid=
 trap 'kill $spid 2>/dev/null || true; rm -rf "$tmp"' EXIT

@@ -10,7 +10,7 @@
 # zeros, and a token of its own.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 py=linux/python/out
 [[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/build.sh
 runs="${CLONE_RUNS:-10}"

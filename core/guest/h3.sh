@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 python3 -c "import aioquic" 2>/dev/null || pip install -q aioquic
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/h3 && cargo build --release -q)
 elf=linux/h3/target/aarch64-unknown-linux-musl/release/h3srv
 tmp="$(mktemp -d)"

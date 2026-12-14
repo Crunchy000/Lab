@@ -10,7 +10,7 @@
 # restarted wiped while the others go on serving.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/lambda && cargo build --release -q)
 lam=linux/lambda/target/aarch64-unknown-linux-musl/release/lambda
 tmp="$(mktemp -d)"

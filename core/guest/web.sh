@@ -21,7 +21,7 @@ case "$arch" in
   x86_64)  qemu=(./qemu-x86_64.sh); level="ring 3"; fault="page fault"; fetch="instruction fetch fault" ;;
   *) echo "usage: $0 [aarch64|x86_64]" >&2; exit 2 ;;
 esac
-cargo build --release --target "$arch-unknown-none" --features isolation -q
+cargo build --release --target "$arch-unknown-none" --features isolation,linux -q
 (cd linux/web && cargo build --release -q --target "$arch-unknown-linux-musl")
 elf=linux/web/target/$arch-unknown-linux-musl/release/web
 tmp="$(mktemp -d)"

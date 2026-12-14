@@ -177,6 +177,10 @@ jobs:
         run: python3 tests/mmu_asm_proof.py guest/target/aarch64-unknown-none/release/core
       - name: No panic reachable after boot, except where proven or an allocation failure
         run: python3 tools/panic_audit.py guest/target/aarch64-unknown-none/release/core
+      - name: The same audit on a core with the Linux layer (the tests still built with it)
+        run: |
+          (cd guest && CARGO_TARGET_DIR=target/linux cargo build --release --features isolation,linux --bin core -q)
+          python3 tools/panic_audit.py guest/target/linux/aarch64-unknown-none/release/core
       - name: The panic audit catches each of ten planted panics
         run: python3 tests/panic_mutants.py
       - name: The same audit on the x86-64 core
@@ -512,6 +516,8 @@ jobs:
         with:
           path: core/guest/linux/wasilibc/cache/*.tar.xz
           key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
+      - name: The core without its Linux layer (the default build) runs capability tasks only, and holds none of that layer's code
+        run: guest/nolinux.sh
       - name: A C program on wasi-libc built native runs under abi=cap
         run: guest/wasilibc.sh
       - name: HTTP from the host, through the relay, answered by the dispatcher in a capability-only sandbox

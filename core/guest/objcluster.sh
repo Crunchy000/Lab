@@ -20,7 +20,7 @@
 # rejoins both by itself.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/objstore && cargo build --release -q --target aarch64-unknown-linux-musl)
 app=linux/objstore/target/aarch64-unknown-linux-musl/release/objstore
 tmp="$(mktemp -d)"

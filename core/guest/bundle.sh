@@ -25,7 +25,7 @@ $tool keygen "$tmp/release.key"
 pub="$tmp/release.key.pub"
 $tool keygen "$tmp/other.key" >/dev/null
 # A core with this run's key pinned, in its own target directory.
-CORE_RELEASE_KEY="$(cd "$tmp" && pwd)/release.key.pub" CARGO_TARGET_DIR=target/bundle cargo build --release --features isolation --bin core -q
+CORE_RELEASE_KEY="$(cd "$tmp" && pwd)/release.key.pub" CARGO_TARGET_DIR=target/bundle cargo build --release --features isolation,linux --bin core -q
 kernel=target/bundle/aarch64-unknown-none/release/core
 (cd linux/hello && cargo build --release -q)
 elf=linux/hello/target/aarch64-unknown-linux-musl/release/hello

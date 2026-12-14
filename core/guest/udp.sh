@@ -9,7 +9,7 @@
 # corrupted frame.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release --features isolation -q
+cargo build --release --features isolation,linux -q
 (cd linux/udp && cargo build --release -q)
 elf=linux/udp/target/aarch64-unknown-linux-musl/release/udp
 tmp="$(mktemp -d)"
