@@ -414,6 +414,38 @@ pub open spec fn body_ok(
     &&& forall|i: int| 0 <= i < pieces.len() ==> (#[trigger] pieces[i]).len() > 0
 }
 
+/// More of the handler's body (`b`): passed on as a chunk (`c`), or, for a
+/// bodiless answer, dropped.
+proof fn lemma_body_more(
+    rh: RHead, f0: Seq<u8>, b: Seq<u8>, head_method: bool, close: bool, bodiless: bool,
+    p0: Seq<Seq<u8>>, o0: Seq<u8>, c: Seq<u8>,
+)
+    requires
+        body_ok(rh, f0, head_method, close, bodiless, p0, o0, false),
+        b.len() > 0,
+        c == (if bodiless { Seq::empty() } else { chunk(b) }),
+    ensures
+        body_ok(rh, f0 + b, head_method, close, bodiless, if bodiless { p0 } else { p0.push(b) }, o0 + c, false),
+{
+    reveal(body_ok);
+    let f1 = f0 + b;
+    assert(rh.rs =~= f1.subrange(0, rh.rs.len() as int));
+    if bodiless {
+        assert(o0 + c =~= o0);
+    } else {
+        let p1 = p0.push(b);
+        assert(p1.drop_last() =~= p0);
+        assert(p1.last() == b);
+        assert(cat(p1) =~= f1.subrange(rh.end, f1.len() as int));
+        assert(o0 + c =~= head_out(rh, false, close) + chunks(p1));
+        assert forall|i: int| 0 <= i < p1.len() implies (#[trigger] p1[i]).len() > 0 by {
+            if i < p0.len() {
+                assert(p1[i] == p0[i]);
+            }
+        }
+    }
+}
+
 /// One request and its answer, as the connection saw them.
 pub ghost struct Ex {
     /// The request's bytes.
@@ -508,7 +540,7 @@ fn step(then: Then) -> (r: Step)
     Step { to_handler: Vec::new(), shut_handler: false, to_client: Vec::new(), then }
 }
 
-/// `b[i..j]` onto `out`.
+/// `b[i..j]` onto `out`, in one copy.
 fn append(out: &mut Vec<u8>, b: &[u8], i: usize, j: usize)
     requires
         i <= j <= b@.len(),
@@ -516,17 +548,15 @@ fn append(out: &mut Vec<u8>, b: &[u8], i: usize, j: usize)
         final(out)@ == old(out)@ + b@.subrange(i as int, j as int),
 {
     let ghost o = out@;
-    let mut k = i;
-    while k < j
-        invariant
-            i <= k <= j <= b@.len(),
-            out@ == o + b@.subrange(i as int, k as int),
-        decreases j - k,
-    {
-        out.push(b[k]);
-        k += 1;
-        assert(out@ =~= o + b@.subrange(i as int, k as int));
+    let s = vstd::slice::slice_subrange(b, i, j);
+    out.extend_from_slice(s);
+    // A byte's clone is the byte.
+    assert forall|k: int| 0 <= k < out@.len() implies #[trigger] out@[k] == (o + b@.subrange(i as int, j as int))[k] by {
+        if k >= o.len() {
+            assert(cloned::<u8>(s@[k - o.len()], out@[k]));
+        }
     }
+    assert(out@ =~= o + b@.subrange(i as int, j as int));
 }
 
 /// `n` in hex onto `out`.
@@ -571,8 +601,14 @@ fn drop_front(v: &mut Vec<u8>, n: usize)
     ensures
         final(v)@ == old(v)@.subrange(n as int, old(v)@.len() as int),
 {
-    let rest = v.split_off(n);
-    *v = rest;
+    if n == v.len() {
+        // The usual case (all of it): keep the buffer for the next request.
+        v.clear();
+        assert(v@ =~= old(v)@.subrange(n as int, old(v)@.len() as int));
+    } else {
+        let rest = v.split_off(n);
+        *v = rest;
+    }
 }
 
 /// The gateway's error reply with status `code` (`err_reply`): constant
@@ -1346,32 +1382,22 @@ impl Conn {
                 && final(self).got_from_handler() == old(self).got_from_handler() + b@,
     {
         let ghost f0 = self.from_h@;
-        proof { reveal(body_ok); }
-        self.from_h = Ghost(f0 + b@);
         let ghost rh = self.rh@;
-        assert(rh.rs =~= self.from_h@.subrange(0, rh.rs.len() as int));
+        let ghost p0 = self.pieces@;
+        let ghost o0 = self.out@;
+        self.from_h = Ghost(f0 + b@);
         if self.bodiless {
-            assert(body_ok(rh, self.from_h@, self.head_method, self.close, self.bodiless, self.pieces@, self.out@, false));
+            proof { lemma_body_more(rh, f0, b@, self.head_method, self.close, true, p0, o0, Seq::empty()); }
             return step(Then::Wait);
         }
         let mut out: Vec<u8> = Vec::new();
         push_chunk(&mut out, b, 0, b.len());
-        let ghost p0 = self.pieces@;
-        let ghost p1 = p0.push(b@);
         proof {
-            assert(p1.drop_last() =~= p0);
             assert(b@.subrange(0, b@.len() as int) =~= b@);
-            assert(cat(p1) =~= self.from_h@.subrange(rh.end, self.from_h@.len() as int));
-            assert(self.out@ + out@ =~= head_out(rh, false, self.close) + chunks(p1));
-            assert forall|i: int| 0 <= i < p1.len() implies (#[trigger] p1[i]).len() > 0 by {
-                if i < p0.len() {
-                    assert(p1[i] == p0[i]);
-                }
-            }
+            lemma_body_more(rh, f0, b@, self.head_method, self.close, false, p0, o0, out@);
         }
-        self.pieces = Ghost(p1);
-        self.out = Ghost(self.out@ + out@);
-        assert(body_ok(rh, self.from_h@, self.head_method, self.close, self.bodiless, self.pieces@, self.out@, false));
+        self.pieces = Ghost(p0.push(b@));
+        self.out = Ghost(o0 + out@);
         Step { to_handler: Vec::new(), shut_handler: false, to_client: out, then: Then::Wait }
     }
 

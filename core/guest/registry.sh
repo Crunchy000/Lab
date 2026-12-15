@@ -89,6 +89,19 @@ def serial():
     with open(log, "rb") as f:
         return f.read().decode("utf-8", "replace")
 
+# The console is buffered (#271): a line the core writes as it answers can
+# reach the log after the reply reaches us. Wait for it, up to 10 s.
+def settled(ok, secs=10):
+    t0 = time.time()
+    while True:
+        out = serial()
+        if ok(out) or time.time() - t0 > secs:
+            return out
+        time.sleep(0.1)
+
+def loads(name, out):
+    return len(re.findall(rf"registry: {name} \(tenant \d+\) loaded", out))
+
 # Up: the gateway answers (an unknown tenant: 404).
 t0 = time.time()
 while True:
@@ -102,7 +115,7 @@ while True:
 assert s == 404, s
 assert "registry: nope" not in serial()
 print("ok    registry: an unknown tenant is 404, and nothing is loaded for it")
-assert "ok    sharing: each process starts only from its own tenant's memory" in serial(), "the verified sharing gate did not admit the machine"
+assert "ok    sharing: each process starts only from its own tenant's memory" in settled(lambda o: "ok    sharing:" in o), "the verified sharing gate did not admit the machine"
 
 # A tenant's first request: its layer is built (the gateway waits for it),
 # then answered by a runner, as the tenant.
@@ -110,7 +123,7 @@ t0 = time.time()
 s, b = req(conn(), "alpha.example")
 first_ms = (time.time() - t0) * 1000
 assert s == 200 and b.startswith(b"hello from tenant alpha"), (s, b)
-out = serial()
+out = settled(lambda o: re.search(r"registry: alpha \(tenant 20\) loaded", o) and "a layer of the shared runtime, for alpha" in o)
 assert re.search(r"registry: alpha \(tenant 20\) loaded", out), "no load line for alpha"
 assert "a layer of the shared runtime, for alpha (LAYER_GREETING=alpha-from-its-own-env)" in out, "alpha's layer did not set up with its own arguments and env= file"
 print(f"ok    registry: alpha's first request built its layer and was answered in {first_ms:.0f} ms (QEMU), as alpha, with its own env= file")
@@ -149,7 +162,7 @@ t0 = time.time()
 for i in range(1, 22):
     s, b = req(conn(), f"t{i}.example")
     assert s == 200 and b.startswith(f"hello from tenant t{i}:".encode()), (i, s, b)
-loaded = set(re.findall(r"registry: (\S+) \(tenant \d+\) loaded", serial()))
+loaded = set(re.findall(r"registry: (\S+) \(tenant \d+\) loaded", settled(lambda o: loads("t21", o))))
 assert len(loaded) == 24, sorted(loaded)
 print(f"ok    registry: 21 more tenants loaded on their first request ({(time.time() - t0) / 21 * 1000:.0f} ms each, QEMU): 24 tenants on six process slots")
 
@@ -175,7 +188,7 @@ print("ok    registry: six tenants at once, 24 requests on two runners, each ans
 for _ in range(2):
     s, _ = req(conn(10), "boom.example")
     assert s == 503, s
-assert serial().count("tenant boom fails its setup") == 1, "boom was built more than once"
+assert settled(lambda o: "tenant boom fails its setup" in o).count("tenant boom fails its setup") == 1, "boom was built more than once"
 print("ok    registry: a tenant whose layer fails to build is answered 503, and is not built again for each request")
 
 # 24 more tenants: 48 loaded, every id; then 5 more, each loaded in place of
@@ -183,8 +196,7 @@ print("ok    registry: a tenant whose layer fails to build is answered 503, and 
 for i in range(22, 51):
     s, b = req(conn(), f"t{i}.example")
     assert s == 200 and b.startswith(f"hello from tenant t{i}:".encode()), (i, s, b)
-time.sleep(1)
-out = serial()
+out = settled(lambda o: loads("t50", o) and len(re.findall(r"dropped to make room", o)) >= 5)
 room = re.findall(r"registry: (\S+) dropped to make room", out)
 assert len(room) == 5, room
 loaded = set(re.findall(r"registry: (\S+) \(tenant \d+\) loaded", out))
@@ -193,12 +205,12 @@ print(f"ok    registry: 53 tenants loaded on six process slots; with all 48 laye
 
 # Idle: every layer is dropped, its pages back; the next request loads it again.
 time.sleep(idle + 1.5)
-out = serial()
+out = settled(lambda o: len(re.findall(r"idle for \d+ ms: its layer dropped", o)) >= 48)
 idle_names = set(re.findall(r"registry: (\S+) idle for \d+ ms: its layer dropped", out))
 assert len(idle_names) == 48, len(idle_names)
 s, b = req(conn(), "alpha.example")
 assert s == 200 and b.startswith(b"hello from tenant alpha"), (s, b)
-assert len(re.findall(r"registry: alpha \(tenant 20\) loaded", serial())) >= 2, "alpha was not loaded again"
+assert loads("alpha", settled(lambda o: loads("alpha", o) >= 2)) >= 2, "alpha was not loaded again"
 print(f"ok    registry: after {idle:.0f} s idle every loaded layer was dropped, its pages back to the pool; alpha's next request loaded it again")
 PY
 kill $qpid 2>/dev/null || true
