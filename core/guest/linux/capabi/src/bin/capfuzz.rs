@@ -263,6 +263,15 @@ impl Fuzz {
         n as u64
     }
 
+    /// The word at `at` in the arena, if it is there.
+    fn mem_u64(&self, at: u64) -> Option<u64> {
+        if at < self.arena || at + 8 > self.arena + ARENA {
+            return None;
+        }
+        let o = (at - self.arena) as usize;
+        Some(u64::from_le_bytes(self.mem()[o..o + 8].try_into().unwrap_or([0; 8])))
+    }
+
     fn put_u64(&self, at: u64, v: u64) {
         let o = (at - self.arena) as usize;
         self.mem()[o..o + 8].copy_from_slice(&v.to_le_bytes());
@@ -486,6 +495,25 @@ impl Fuzz {
                     self.put_u64(blk + 8 * k as u64, v);
                 }
                 a[0] = if self.r.chance(10) { self.ptr(72) } else { blk };
+                let r = unsafe { call(n, &a) };
+                self.count(n, r);
+                // Read what it opened: a random descriptor rarely lands on
+                // one, and fd_read must be reached in every run.
+                let at = self.mem_u64(blk + 64);
+                if r == nr::SUCCESS && a[0] == blk {
+                    let (lo, hi) = (self.arena + PATHS, self.arena + ARENA);
+                    if let Some(got) = at.filter(|&o| o >= lo && o + 8 <= hi) {
+                        let fd = self.mem_u64(got).unwrap_or(0) & 0xffff_ffff;
+                        let buf = self.arena + PATHS + self.r.below(ARENA - PATHS - 64);
+                        self.put_u64(p, buf);
+                        let len = 1 + self.r.below(64);
+                        self.put_u64(p + 8, len);
+                        let out = self.out();
+                        let r = unsafe { call(nr::FD_READ, &[fd, p, 1, out]) };
+                        self.count(nr::FD_READ, r);
+                    }
+                }
+                return;
             }
             nr::MEM_MAP => {
                 a[0] = if self.r.chance(4) { self.len() } else { PAGE * (1 + self.r.below(16)) };

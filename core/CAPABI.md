@@ -184,6 +184,30 @@ strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
 * **Once a response has begun, nothing from the client reaches that
   handler** (`gateway::client_dest`), and the bytes held for a head never
   exceed 16 KiB (`gateway::may_hold`).
+* **Each connection gets only its own requests' answers (proved).** Every
+  decision about a connection is the verified `gateway::Conn`'s; the
+  gateway's loop only moves the bytes its steps name. For any sequence of
+  calls: the requests, one after another, are exactly the balancer's bytes
+  from the start; each request's link is opened to the tenant its own head
+  names, gets only that request's bytes, and is the only link whose bytes
+  are taken while it is current (links are numbered per request); what the
+  client gets for it is that handler's status line, its clean non-framing
+  lines, the gateway's framing and exactly that handler's body, or, only
+  before any of that, an error reply that depends on its status code alone,
+  and then the end. `fuzz/fuzz_targets/gwconn.rs` drives it with hostile
+  handlers and reads the result back with its own RFC 9112 parser.
+* **Nothing hangs a connection.** A request that makes no progress for
+  75 s (no byte of its body from the balancer, none of its answer from the
+  handler, neither side taking what is written) is answered 408 or 504, or
+  reset once its answer has begun; a failure after an answer has begun
+  resets the connection (RST), so the balancer never takes a cut answer for
+  a whole one. A copy serves at most 512 connections at once; past that a
+  new one is reset at once.
+* **No `unsafe` in the gateway, its runtime or smoltcp.** Each
+  `forbid(unsafe_code)` at its root (`tools/unsafe_check.py`, in CI). What
+  Rust allows only as `unsafe` (the raw call, the entry point, a one-thread
+  `static`, the heap) is in `capabi`, the WASI-shaped crate every Rust
+  capability task is built on, Rust's counterpart to wasi-libc.
 * **One copy per core.** The gateway keeps nothing between requests, so it
   runs as a port group: copies on one port (`lambda=8080 tenant=G
   core=N`), each linked to every tenant, and the core spreads the

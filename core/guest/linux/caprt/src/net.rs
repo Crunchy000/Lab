@@ -446,6 +446,12 @@ impl Tcp {
     pub fn shutdown(&self) {
         with(|st| st.tcp(self.0).close());
     }
+
+    /// Reset the connection (RST): nothing more is sent, and what was
+    /// written and not yet sent is dropped.
+    pub fn abort(&self) {
+        with(|st| st.tcp(self.0).abort());
+    }
 }
 
 impl Drop for Tcp {

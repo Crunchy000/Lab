@@ -224,6 +224,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gwconn"
+path = "fuzz_targets/gwconn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "vmem"
 path = "fuzz_targets/vmem.rs"
 test = false

@@ -5,96 +5,16 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::alloc::{GlobalAlloc, Layout};
-use core::cell::RefCell;
-
 use capabi::nr;
 
-/// A value the task's one thread uses; a second borrow while one is held is
-/// a bug, and panics.
-pub struct Global<T>(RefCell<T>);
-
-// SAFETY: a task on this runtime has one thread (nothing here calls
-// `thread_spawn`, and a program on it must not).
-unsafe impl<T> Sync for Global<T> {}
-
-impl<T> Global<T> {
-    pub const fn new(v: T) -> Global<T> {
-        Global(RefCell::new(v))
-    }
-
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        f(&mut self.0.borrow_mut())
-    }
-}
+/// A value the task's one thread keeps in a `static` (`capabi::heap`).
+pub use capabi::Global;
 
 // --------------------------------------------------------------- heap --
 
-/// Small blocks come from free lists, one per power of two from 16 bytes to
-/// 64 KiB, carved from 256 KiB pieces of `mem_map`; anything larger is its
-/// own mapping, unmapped when freed.
-struct Heap {
-    free: [usize; CLASSES],
-}
-
-const MIN_SHIFT: u32 = 4;
-const MAX_SHIFT: u32 = 16;
-const CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
-const PIECE: usize = 256 * 1024;
-const PAGE: usize = 4096;
-
-fn class(l: Layout) -> Option<usize> {
-    let size = l.size().max(l.align()).max(1 << MIN_SHIFT);
-    if size > 1 << MAX_SHIFT {
-        return None;
-    }
-    Some((size.next_power_of_two().trailing_zeros() - MIN_SHIFT) as usize)
-}
-
-struct Alloc(Global<Heap>);
-
-unsafe impl GlobalAlloc for Alloc {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if l.align() > PAGE {
-            return core::ptr::null_mut();
-        }
-        let Some(c) = class(l) else {
-            return capabi::mem_map(l.size().next_multiple_of(PAGE) as u64, nr::PROT_READ | nr::PROT_WRITE).unwrap_or(core::ptr::null_mut());
-        };
-        self.0.with(|h| {
-            if h.free[c] == 0 {
-                // A new piece, cut into blocks of this class.
-                let size = 1usize << (c as u32 + MIN_SHIFT);
-                let Ok(p) = capabi::mem_map(PIECE as u64, nr::PROT_READ | nr::PROT_WRITE) else { return core::ptr::null_mut() };
-                let mut at = PIECE;
-                while at >= size {
-                    at -= size;
-                    let b = p.add(at) as *mut usize;
-                    *b = h.free[c];
-                    h.free[c] = b as usize;
-                }
-            }
-            let b = h.free[c] as *mut usize;
-            h.free[c] = *b;
-            b as *mut u8
-        })
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        match class(l) {
-            Some(c) => self.0.with(|h| {
-                *(p as *mut usize) = h.free[c];
-                h.free[c] = p as usize;
-            }),
-            None => {
-                let _ = capabi::mem_unmap(p, l.size().next_multiple_of(PAGE) as u64);
-            }
-        }
-    }
-}
-
+/// The heap (`capabi::heap::Alloc`: free lists over `mem_map`).
 #[global_allocator]
-static HEAP: Alloc = Alloc(Global::new(Heap { free: [0; CLASSES] }));
+static HEAP: capabi::heap::Alloc = capabi::heap::Alloc::new();
 
 // ------------------------------------------------------------ console --
 
