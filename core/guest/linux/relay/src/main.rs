@@ -7,12 +7,17 @@
 //! (`CAPABI.md`, "The shared gateway"). Anything unusual is answered with a
 //! status and the connection closed.
 //!
-//! The balancer's connections are TCP the gateway runs itself (`caprt`'s
-//! `net`, on its network descriptor); each request goes to its handler
-//! over a link (`caprt::link`); a task per connection (`caprt::exec`) does
-//! what follows.
+//! Every decision about a connection is the verified `gateway::Conn`'s
+//! (`src/gateway.rs`): which tenant's link each request opens, which bytes
+//! go to it, what the client gets and when the connection ends. This file
+//! only moves the bytes its steps name. The balancer's connections are TCP
+//! the gateway runs itself (`caprt`'s `net`, on its network descriptor);
+//! each request goes to its handler over a link (`caprt::link`); a task per
+//! connection (`caprt::exec`) runs `serve`. No `unsafe` here, in `caprt`
+//! or in smoltcp (`forbid(unsafe_code)`): all of it is in `capabi`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![no_main]
 
 extern crate alloc;
@@ -31,6 +36,7 @@ caprt::entry!("relay", main);
 
 use alloc::format;
 use alloc::rc::Rc;
+use core::cell::Cell;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::poll_fn;
@@ -43,324 +49,204 @@ use caprt::net::{self, Tcp};
 use caprt::rt::{self, errno_name, now_us};
 use caprt::exec;
 
-fn reply(code: u16, why: &str) -> Vec<u8> {
-    let reason = match code {
-        400 => "Bad Request",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        505 => "HTTP Version Not Supported",
-        _ => "Error",
-    };
-    let body = format!("{why}\n");
-    format!("HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
-}
-
-/// What a select over the client and the handler saw first.
+/// What a wait saw first.
 enum Ev {
     Client(Result<usize, &'static str>),
     Handler(Result<usize, Errno>),
+    Timeout,
 }
 
-/// One connection from the balancer: request after request, each to the
-/// handler of the tenant its Host names, each response framed here.
-/// Returns why it ended early, for the log.
+/// One connection from the balancer. Every decision is the verified
+/// `gateway::Conn`'s (which link, which bytes to it, what the client gets,
+/// when to close); this loop only moves the bytes its steps name, between
+/// the connection, the current request's link and the clock. Returns why
+/// it ended early, for the log.
 async fn serve(tcp: &Tcp, tenants: &[String]) -> Result<(), String> {
     let mut buf = alloc::vec![0u8; 16 * 1024];
     let mut rbuf = alloc::vec![0u8; 16 * 1024];
-    // What the client sent that no handler has had yet.
-    let mut inb: Vec<u8> = Vec::new();
+    let mut c = gateway::Conn::new();
+    // The current request's link, and its number (`Conn::gen`).
+    let mut link: Option<(Link, u64)> = None;
+    let mut why = String::new();
+    let mut step = c.next();
     loop {
-        // The head: where this request ends, and its tenant.
-        let h = loop {
-            match h1::parse_head(&inb) {
-                h1::Parse::Ok(h) => break h,
-                h1::Parse::Bad(code) => {
-                    let _ = tcp.write_all(&reply(code, "refused by the gateway (strict HTTP/1.1)")).await;
-                    return Err(format!("refused a request: {code}"));
+        if !step.to_handler.is_empty() {
+            let Some((hd, gen)) = &link else {
+                tcp.abort();
+                return Err("bytes for a handler with no link".into());
+            };
+            let at = now_us().saturating_add(STALL_S * 1_000_000);
+            match exec::deadline(at, hd.write_all(&step.to_handler)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    why = format!("{}: {}", tenant_name(&c), errno_name(e));
+                    step = c.link_failed(*gen, failed_code(hd, e));
+                    continue;
                 }
-                h1::Parse::More => {
-                    let deadline = now_us().saturating_add(IDLE_S * 1_000_000);
-                    let k = poll_fn(|cx| {
+                None => {
+                    why = format!("{}: took no request bytes in {STALL_S} s", tenant_name(&c));
+                    step = c.timeout();
+                    continue;
+                }
+            }
+        }
+        if step.shut_handler {
+            if let Some((hd, _)) = &link {
+                hd.shutdown();
+            }
+        }
+        if !step.to_client.is_empty() {
+            let at = now_us().saturating_add(STALL_S * 1_000_000);
+            match exec::deadline(at, tcp.write_all(&step.to_client)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    tcp.abort();
+                    return Err(String::from(e));
+                }
+                None => {
+                    tcp.abort();
+                    return Err(format!("the client took nothing in {STALL_S} s"));
+                }
+            }
+        }
+        step = match step.then {
+            gateway::Then::Reset => {
+                tcp.abort();
+                return Err(if why.is_empty() { "reset".into() } else { why });
+            }
+            gateway::Then::Close => {
+                tcp.shutdown();
+                return if why.is_empty() { Ok(()) } else { Err(why) };
+            }
+            gateway::Then::Next => {
+                link = None;
+                c.next()
+            }
+            gateway::Then::Go => c.next(),
+            gateway::Then::Open => {
+                let gen = c.gen();
+                let name = tenant_name(&c);
+                match open(&name, tenants).await {
+                    Ok(hd) => {
+                        link = Some((hd, gen));
+                        c.linked(gen)
+                    }
+                    Err(code) => {
+                        why = format!("{name}: no link ({code})");
+                        c.link_failed(gen, code)
+                    }
+                }
+            }
+            gateway::Then::Wait => {
+                let want_client = c.wants_client();
+                let want_handler = c.wants_handler();
+                let secs = if c.idle() { IDLE_S } else { STALL_S };
+                let deadline = now_us().saturating_add(secs * 1_000_000);
+                let hd = link.as_ref().map(|(h, _)| h);
+                let ev = poll_fn(|cx| {
+                    if want_client {
                         if let Poll::Ready(r) = tcp.poll_read(cx, &mut buf) {
-                            return Poll::Ready(Some(r));
+                            return Poll::Ready(Ev::Client(r));
                         }
-                        if now_us() >= deadline {
-                            return Poll::Ready(None);
+                    }
+                    if want_handler {
+                        if let Some(hd) = hd {
+                            if let Poll::Ready(r) = hd.poll_read(cx, &mut rbuf) {
+                                return Poll::Ready(Ev::Handler(r));
+                            }
                         }
-                        exec::wait_until(deadline);
-                        Poll::Pending
-                    })
-                    .await;
-                    let k = match k {
-                        Some(k) => k?,
-                        None => return Ok(()),
-                    };
-                    if k == 0 {
-                        return Ok(());
                     }
-                    if !gateway::may_hold(inb.len(), k) {
-                        let _ = tcp.write_all(&reply(431, "request head over 16 KiB")).await;
-                        return Err("head over 16 KiB".into());
+                    if now_us() >= deadline {
+                        return Poll::Ready(Ev::Timeout);
                     }
-                    inb.extend_from_slice(&buf[..k]);
+                    exec::wait_until(deadline);
+                    Poll::Pending
+                })
+                .await;
+                let gen = link.as_ref().map_or(0, |(_, g)| *g);
+                match ev {
+                    Ev::Client(Ok(0)) => c.client_eof(),
+                    Ev::Client(Ok(k)) => c.client(&buf[..k.min(buf.len())]),
+                    Ev::Client(Err(e)) => {
+                        tcp.abort();
+                        return Err(String::from(e));
+                    }
+                    Ev::Handler(Ok(0)) => c.handler_eof(gen),
+                    Ev::Handler(Ok(k)) => c.handler(gen, &rbuf[..k.min(rbuf.len())]),
+                    Ev::Handler(Err(e)) => {
+                        why = format!("{}: {}", tenant_name(&c), errno_name(e));
+                        let code = match &link {
+                            Some((hd, _)) => failed_code(hd, e),
+                            None => 502,
+                        };
+                        c.link_failed(gen, code)
+                    }
+                    Ev::Timeout => {
+                        why = format!("{}: no progress in {secs} s", tenant_name(&c));
+                        c.timeout()
+                    }
                 }
             }
         };
-        let name: String = inb[h.tenant..h.tenant + h.tenant_len].iter().map(|b| b.to_ascii_lowercase() as char).collect();
-        // `*` among the tenants: any name, as the core decides (a registry's
-        // tenants, `link=@RUNTIME`): one it does not know is refused there.
-        if !tenants.iter().any(|t| *t == name || t == "*") {
-            let _ = tcp.write_all(&reply(404, "no such tenant")).await;
-            return Ok(());
-        }
-        // A tenant whose handler is a template answers each request in a
-        // fresh clone; while every clone slot is busy the core queues the
-        // link for the next one free, and says EAGAIN only with its queue
-        // full. Then wait, a little (BUSY_MS), before answering 503.
-        let mut tries = 0u64;
-        let got = loop {
-            match Link::connect(&name) {
-                Err(nr::EAGAIN) if tries < BUSY_MS => {
-                    tries += 1;
-                    exec::sleep_until(now_us().saturating_add(1000)).await;
-                }
-                r => break r,
+    }
+}
+
+/// The current request's tenant (letters, digits and `-`: `h1`'s
+/// `tenant_byte`, lower-cased).
+fn tenant_name(c: &gateway::Conn) -> String {
+    c.tenant().iter().map(|&b| b as char).collect()
+}
+
+/// A link to tenant `name`'s handler, or the status to answer.
+async fn open(name: &str, tenants: &[String]) -> Result<Link, u16> {
+    // `*` among the tenants: any name, as the core decides (a registry's
+    // tenants, `link=@RUNTIME`): one it does not know is refused there.
+    if !tenants.iter().any(|t| t == name || t == "*") {
+        return Err(404);
+    }
+    // A tenant whose handler is a template answers each request in a
+    // fresh clone; while every clone slot is busy the core queues the
+    // link for the next one free, and says EAGAIN only with its queue
+    // full. Then wait, a little (BUSY_MS), before answering 503.
+    let mut tries = 0u64;
+    loop {
+        match Link::connect(name) {
+            Err(nr::EAGAIN) if tries < BUSY_MS => {
+                tries += 1;
+                exec::sleep_until(now_us().saturating_add(1000)).await;
             }
-        };
-        let hd = match got {
-            Ok(x) => x,
+            Ok(hd) => return Ok(hd),
             // A name the core lets this gateway reach no tenant by (`*`).
-            Err(nr::ENOTCAPABLE) => {
-                let _ = tcp.write_all(&reply(404, "no such tenant")).await;
-                return Err(format!("{name}: {}", errno_name(nr::ENOTCAPABLE)));
-            }
-            Err(e) => {
-                let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
-                return Err(format!("{name}: {}", errno_name(e)));
-            }
-        };
-
-        // The request: exactly its head and body, nothing after.
-        let total = h.end + h.body as usize;
-        let now = total.min(inb.len());
-        let mut left = total - now;
-        if let Err(e) = hd.write_all(&inb[..now]).await {
-            return Err(refused_or(tcp, &hd, &name, e).await);
-        }
-        inb.drain(..now);
-        let mut phase = gateway::Phase::Request;
-        let mut resp: Vec<u8> = Vec::new();
-        while left > 0 {
-            let ev = poll_fn(|cx| {
-                if let Poll::Ready(r) = tcp.poll_read(cx, &mut buf) {
-                    return Poll::Ready(Ev::Client(r));
-                }
-                if phase == gateway::Phase::Request {
-                    if let Poll::Ready(r) = hd.poll_read(cx, &mut rbuf) {
-                        return Poll::Ready(Ev::Handler(r));
-                    }
-                }
-                Poll::Pending
-            })
-            .await;
-            match ev {
-                Ev::Client(k) => {
-                    let k = k?;
-                    if k == 0 {
-                        return Err("the client ended inside a body".into());
-                    }
-                    let mine = k.min(left);
-                    left -= mine;
-                    if matches!(gateway::client_dest(&phase), gateway::Dest::Handler) {
-                        if let Err(e) = hd.write_all(&buf[..mine]).await {
-                            return Err(refused_or(tcp, &hd, &name, e).await);
-                        }
-                    }
-                    if !gateway::may_hold(inb.len(), k - mine) {
-                        return Err("more than a head after a body".into());
-                    }
-                    inb.extend_from_slice(&buf[mine..k]);
-                }
-                Ev::Handler(k) => {
-                    let k = match k {
-                        Ok(k) => k,
-                        Err(e) => return Err(refused_or(tcp, &hd, &name, e).await),
-                    };
-                    if k == 0 {
-                        let _ = tcp.write_all(&reply(502, "the handler ended without answering")).await;
-                        return Err(format!("{name}: no answer"));
-                    }
-                    resp.extend_from_slice(&rbuf[..k]);
-                    phase = gateway::Phase::Response;
-                }
-            }
-        }
-        hd.shutdown();
-
-        // The response head: the handler's status line and clean,
-        // non-framing header lines; the framing is the gateway's.
-        let (end, first, code) = loop {
-            match h1::response_head(&resp) {
-                h1::Resp::Ok(e, f, c) => break (e, f, c),
-                h1::Resp::Bad => {
-                    let _ = tcp.write_all(&reply(502, "the handler's response head is not one the gateway passes on")).await;
-                    return Err(format!("{name}: bad response head"));
-                }
-                h1::Resp::More => {
-                    let k = match hd.read(&mut rbuf).await {
-                        Ok(k) => k,
-                        Err(e) if resp.is_empty() => return Err(refused_or(tcp, &hd, &name, e).await),
-                        Err(e) => return Err(String::from(errno_name(e))),
-                    };
-                    if k == 0 {
-                        let _ = tcp.write_all(&reply(502, "the handler ended inside its response head")).await;
-                        return Err(format!("{name}: short response head"));
-                    }
-                    resp.extend_from_slice(&rbuf[..k]);
-                }
-            }
-        };
-        let bodiless = h.head_method || code == 204 || code == 304;
-        let mut out: Vec<u8> = Vec::with_capacity(end + 64);
-        out.extend_from_slice(&resp[..first]);
-        let mut p = first;
-        while p < end - 2 {
-            let (keep, next) = h1::resp_field(&resp, end, p);
-            match keep {
-                h1::Keep::Keep => out.extend_from_slice(&resp[p..next]),
-                h1::Keep::Drop => {}
-                h1::Keep::Bad => {
-                    let _ = tcp.write_all(&reply(502, "a response header the gateway does not pass on")).await;
-                    return Err(format!("{name}: bad response header"));
-                }
-            }
-            p = next;
-        }
-        if !bodiless {
-            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-        }
-        if h.close {
-            out.extend_from_slice(gateway::CLOSE);
-        }
-        out.extend_from_slice(b"\r\n");
-        tcp.write_all(&out).await?;
-
-        // The body, in the gateway's chunks, until the handler is done.
-        let chunk = |data: &[u8], out: &mut Vec<u8>| {
-            if !bodiless && !data.is_empty() {
-                out.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
-                out.extend_from_slice(data);
-                out.extend_from_slice(b"\r\n");
-            }
-        };
-        let mut out: Vec<u8> = Vec::new();
-        chunk(&resp[end..], &mut out);
-        tcp.write_all(&out).await?;
-        let mut client_gone = false;
-        loop {
-            // What the client sends now is its next request (client_dest:
-            // not this handler's), held for the next head.
-            let ev = poll_fn(|cx| {
-                if let Poll::Ready(r) = hd.poll_read(cx, &mut rbuf) {
-                    return Poll::Ready(Ev::Handler(r));
-                }
-                if !client_gone && inb.len() < gateway::MAX_HOLD {
-                    if let Poll::Ready(r) = tcp.poll_read(cx, &mut buf) {
-                        return Poll::Ready(Ev::Client(r));
-                    }
-                }
-                Poll::Pending
-            })
-            .await;
-            match ev {
-                Ev::Handler(k) => {
-                    let k = k.map_err(|e| String::from(errno_name(e)))?;
-                    if k == 0 {
-                        break;
-                    }
-                    out.clear();
-                    chunk(&rbuf[..k], &mut out);
-                    send(tcp, &out, &mut inb, &mut client_gone).await?;
-                }
-                Ev::Client(k) => match k {
-                    Ok(k) if k > 0 && gateway::may_hold(inb.len(), k) => inb.extend_from_slice(&buf[..k]),
-                    Ok(0) => client_gone = true,
-                    _ => return Err("the client sent too much, or failed, during a response".into()),
-                },
-            }
-        }
-        if !bodiless {
-            tcp.write_all(b"0\r\n\r\n").await?;
-        }
-        drop(hd);
-        if h.close {
-            tcp.shutdown();
-            return Ok(());
+            Err(nr::ENOTCAPABLE) => return Err(404),
+            Err(_) => return Err(503),
         }
     }
 }
 
-/// The handler's link failed before any response. Refused (the core
-/// queued the request for a run of its tenant, and then the tenant could
-/// take none: a layer that failed to build) is the tenant not taking
-/// requests, 503; any other failure is passed on as it was. A failed write
-/// is told apart by a read, which on a refused link says so.
-async fn refused_or(tcp: &Tcp, hd: &Link, name: &str, e: Errno) -> String {
+/// The status for a link that failed before any answer: refused (the
+/// core queued the request for a run of its tenant, and then the tenant
+/// could take none: a layer that failed to build) is the tenant not taking
+/// requests, 503; anything else, 502. A failed write is told apart by a
+/// read, which on a refused link says so.
+fn failed_code(hd: &Link, e: Errno) -> u16 {
     let refused = e == nr::ECONNREFUSED || {
         let mut b = [0u8; 1];
         // Non-blocking (the link's descriptor is): at once, whatever it says.
         hd.read_now(&mut b) == Err(nr::ECONNREFUSED)
     };
-    if refused {
-        let _ = tcp.write_all(&reply(503, "the tenant is not taking requests")).await;
-        return format!("{name}: refused");
-    }
-    String::from(errno_name(e))
+    if refused { 503 } else { 502 }
 }
 
-/// Write `data` to the client while also reading from it, as the client may
-/// send its next request meanwhile (held in `inb` for the next head), or
-/// close.
-async fn send(tcp: &Tcp, data: &[u8], inb: &mut Vec<u8>, client_gone: &mut bool) -> Result<(), String> {
-    let mut off = 0;
-    let mut buf = [0u8; 4096];
-    while off < data.len() {
-        let ev = poll_fn(|cx| {
-            if let Poll::Ready(r) = tcp.poll_write(cx, &data[off..]) {
-                return Poll::Ready(Ev::Client(r));
-            }
-            if !*client_gone && inb.len() < gateway::MAX_HOLD {
-                if let Poll::Ready(r) = tcp.poll_read(cx, &mut buf) {
-                    return Poll::Ready(Ev::Handler(r.map_err(|_| nr::EPIPE)));
-                }
-            }
-            Poll::Pending
-        })
-        .await;
-        match ev {
-            // Written.
-            Ev::Client(n) => {
-                let n = n?;
-                if n == 0 {
-                    return Err("the client stopped taking the response".into());
-                }
-                off += n;
-            }
-            // Read.
-            Ev::Handler(k) => match k {
-                Ok(k) if k > 0 && gateway::may_hold(inb.len(), k) => inb.extend_from_slice(&buf[..k]),
-                Ok(0) => *client_gone = true,
-                _ => return Err("the client sent too much, or failed, during a response".into()),
-            },
-        }
-    }
-    Ok(())
-}
+/// The most connections one copy serves at once (each holds about 130 KiB:
+/// its socket's buffers, its read buffers, a head each way); past it a new
+/// one is reset at once, and the balancer tries again.
+const MAX_CONNS: usize = 512;
+
+/// How long a request may make no progress (no byte from the client while
+/// its body is due, none from its handler while its answer is) before it
+/// is answered 408 or 504, or, once its answer has begun, reset. Above an
+/// ALB's default idle timeout of 60 s, so the balancer gives up first.
+const STALL_S: u64 = 75;
 
 /// How long a request may wait for a free clone of its tenant's handler
 /// (about: 1 ms a try) before the gateway answers 503.
@@ -395,16 +281,24 @@ fn main() {
     say!("relay: HTTP/1.1 on port {port}, each request to the tenant its Host names, of {:?}", tenants);
     let mut ex = exec::Exec::new();
     let mut n: u64 = 0;
+    let live: Rc<Cell<usize>> = Rc::new(Cell::new(0));
     exec::run_net(&mut ex, fd, |ex, tcp| {
+        if live.get() >= MAX_CONNS {
+            tcp.abort();
+            return;
+        }
         n += 1;
         if n == 1 || n % 100 == 0 {
             say!("relay: {n} connections");
         }
         let tenants = tenants.clone();
+        let live = live.clone();
+        live.set(live.get() + 1);
         ex.spawn(async move {
             if let Err(e) = serve(&tcp, &tenants).await {
                 say!("relay: {e}");
             }
+            live.set(live.get() - 1);
         });
     })
 }

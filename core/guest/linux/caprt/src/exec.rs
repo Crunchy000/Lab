@@ -8,7 +8,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use alloc::sync::Arc;
+use alloc::task::Wake;
+use core::task::{Context, Poll, Waker};
 
 use capabi::{nr, Event, Subscription};
 
@@ -47,17 +49,16 @@ fn wake_task(i: usize) {
     });
 }
 
-// A waker is its task's number.
-static VTABLE: RawWakerVTable = RawWakerVTable::new(
-    |d| RawWaker::new(d, &VTABLE),
-    |d| wake_task(d as usize),
-    |d| wake_task(d as usize),
-    |_| {},
-);
+/// A task's waker: its number. (`Wake`, so no raw waker and no `unsafe`.)
+struct TaskWaker(usize);
 
-fn waker(i: usize) -> Waker {
-    // SAFETY: the vtable's functions take the data as a number only.
-    unsafe { Waker::from_raw(RawWaker::new(i as *const (), &VTABLE)) }
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        wake_task(self.0);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        wake_task(self.0);
+    }
 }
 
 fn current() -> usize {
@@ -120,12 +121,14 @@ pub async fn deadline<F: Future>(at: u64, f: F) -> Option<F::Output> {
 
 pub struct Exec {
     tasks: Vec<Option<Pin<Box<dyn Future<Output = ()>>>>>,
+    /// Each slot's waker, made once.
+    wakers: Vec<Waker>,
     free: Vec<usize>,
 }
 
 impl Exec {
     pub fn new() -> Exec {
-        Exec { tasks: Vec::new(), free: Vec::new() }
+        Exec { tasks: Vec::new(), wakers: Vec::new(), free: Vec::new() }
     }
 
     pub fn spawn(&mut self, f: impl Future<Output = ()> + 'static) {
@@ -137,7 +140,9 @@ impl Exec {
             }
             None => {
                 self.tasks.push(Some(f));
-                self.tasks.len() - 1
+                let i = self.tasks.len() - 1;
+                self.wakers.push(Waker::from(Arc::new(TaskWaker(i))));
+                i
             }
         };
         wake_task(i);
@@ -155,8 +160,7 @@ impl Exec {
             let Some(i) = next else { return any };
             any = true;
             let Some(Some(f)) = self.tasks.get_mut(i) else { continue };
-            let w = waker(i);
-            let mut cx = Context::from_waker(&w);
+            let mut cx = Context::from_waker(&self.wakers[i]);
             CURRENT.with(|c| *c = i);
             let done = f.as_mut().poll(&mut cx).is_ready();
             CURRENT.with(|c| *c = usize::MAX);

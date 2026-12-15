@@ -59,9 +59,18 @@ id = "gateway"
 layer = "el0"
 name = "Shared HTTP gateway: every tenant's requests from the balancer, each to its tenant's handler, every response framed by the gateway"
 status = "tested"
-evidence = "guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs; hostile HTTP into it and a registry behind it on each runtime, on the fuzz build (guest/gwfuzz.sh: no response to the wrong connection or tenant); a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh"
-files = ["guest/linux/relay", "guest/linux/caprt", "guest/dispatch.sh", "guest/gwfuzz.sh", "fuzz/fuzz_targets/h1.rs"]
-relies = ["h1gate", "links", "capgate", "capglue"]
+evidence = "its decisions are the verified gwconn's (the loop only moves bytes; no unsafe: forbid(unsafe_code) in relay, caprt and smoltcp, tools/unsafe_check.py); guest/dispatch.sh (refusals, pipelining, a handler's forged response, a crashed tenant); fuzz/fuzz_targets/h1.rs, gwconn.rs; hostile HTTP into it and a registry behind it on each runtime, on the fuzz build (guest/gwfuzz.sh: no response to the wrong connection or tenant); a capability task (abi=cap): guest/cap.sh, guest/capfuzz.sh"
+files = ["guest/linux/relay", "guest/linux/caprt", "guest/linux/capabi", "guest/dispatch.sh", "guest/gwfuzz.sh", "fuzz/fuzz_targets/h1.rs", "tools/unsafe_check.py"]
+relies = ["gwconn", "h1gate", "links", "capgate", "capglue"]
+
+[[component]]
+id = "gwconn"
+layer = "el0"
+name = "Gateway connections: each request to the tenant its head names, exactly its bytes, and the client gets only that handler's answer, framed by the gateway"
+status = "proven"
+evidence = "src/gateway.rs: Conn (wf, emits, same_from, lemma_story), ex_ok, reqs, body_ok; 7 mutants; fuzz/fuzz_targets/gwconn.rs"
+files = ["src/gateway.rs", "fuzz/fuzz_targets/gwconn.rs"]
+relies = ["h1gate"]
 
 [[component]]
 id = "h1gate"

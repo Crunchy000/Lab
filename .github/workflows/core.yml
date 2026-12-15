@@ -72,6 +72,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/diagram.py --check
+      - name: The gateway, its runtime and smoltcp forbid unsafe code (all of it is in capabi)
+        run: python3 tools/unsafe_check.py
 
   wasm:
     # The browser build (core/wasm): the verified sources compiled to wasm32,

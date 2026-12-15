@@ -1,10 +1,24 @@
 //! The task side of the capability ABI: WASI preview 1's calls (and the few
-//! a machine needs that Wasm has as instructions) as system calls. No std,
-//! no allocation. See `CAPABI.md` in the core for what each call does.
+//! a machine needs that Wasm has as instructions) as system calls, for Rust
+//! what wasi-libc is for C. No std, no allocation. See `CAPABI.md` in the
+//! core for what each call does.
+//!
+//! **Every `unsafe` a Rust capability task needs is here**, so that the
+//! crates on top (`caprt`, the gateway, smoltcp) `forbid(unsafe_code)`:
+//! the raw call (`svc #2` / `syscall`: inline assembly is `unsafe` in Rust
+//! by definition) and the one-line wrappers that pass it a slice's pointer
+//! and length; the program's entry point (`entry!`); a `static` for a
+//! one-thread task (`Global`); and the heap (`heap::Alloc`). Nothing else.
+//! The core checks every pointer and length it is given against the task's
+//! page map (verified `sys::read_user`, `write_user`), so a wrong one here
+//! can reach only the task's own memory.
 
 #![no_std]
 
 pub mod nr;
+pub mod heap;
+
+pub use heap::Global;
 
 /// Call `n` with six arguments: the raw system call. Its result is a WASI
 /// errno (0: success).
@@ -368,4 +382,56 @@ pub fn core_code(line: u32, version: u64, sha256: &[u8; 32], files: &[u8]) -> Re
     head[..8].copy_from_slice(&version.to_le_bytes());
     head[8..].copy_from_slice(sha256);
     ok(unsafe { call(nr::CORE_CODE, &[line as u64, head.as_ptr() as u64, files.as_ptr() as u64, files.len() as u64]) })
+}
+
+// ------------------------------------------------------ start and panic --
+
+/// The console, for `core::fmt` (a panic's message needs no heap).
+pub struct Console;
+
+impl core::fmt::Write for Console {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let mut b = s.as_bytes();
+        while !b.is_empty() {
+            match fd_write(nr::STDOUT, b) {
+                Ok(n) if n > 0 => b = &b[n.min(b.len())..],
+                _ => return Err(core::fmt::Error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A panic: say why on the console, then end the task with 101.
+pub fn panic_exit(name: &str, info: &core::panic::PanicInfo) -> ! {
+    let _ = core::fmt::Write::write_fmt(&mut Console, format_args!("{}: panic: {}\n", name, info.message()));
+    proc_exit(101)
+}
+
+/// The program's start and its panic: `capabi::entry!("name", main);`
+/// (or `caprt::entry!`, the same). The core enters at `_start` with the
+/// stack set up and nothing else (no constructors, no thread-local
+/// storage); `main` returning ends the task with 0, a panic with 101 after
+/// saying why on the console. The one exported symbol and the entry
+/// instructions live here, beside the raw calls, so that a program and
+/// the crates it uses can `forbid(unsafe_code)`.
+#[macro_export]
+macro_rules! entry {
+    ($name:literal, $main:path) => {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(".globl _start", "_start:", "bl cap_start", "1: b 1b");
+        #[cfg(target_arch = "x86_64")]
+        core::arch::global_asm!(".globl _start", "_start:", "and rsp, -16", "call cap_start", "ud2");
+
+        #[no_mangle]
+        extern "C" fn cap_start() -> ! {
+            $main();
+            $crate::proc_exit(0)
+        }
+
+        #[panic_handler]
+        fn panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::panic_exit($name, info)
+        }
+    };
 }

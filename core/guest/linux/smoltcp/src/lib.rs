@@ -1,5 +1,5 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 // Since we have many different flags that can come on and off, we expect some variables to
 // be unused sometimes, and we allow that.
 #![cfg_attr(not(ci_forbid_unused), allow(unused, irrefutable_let_patterns))]
