@@ -146,7 +146,10 @@ const JOINED: usize = 4;
 const STACK: u64 = 32 * 1024;
 static mut JOIN: [u32; JOINED] = [0; JOINED];
 /// Threads it does not join (no word, or one it may unmap or not write)
-/// each get a stack of their own, never reused: at most this many.
+/// each get a stack of their own, never reused: at most this many. They
+/// are mapped at its start, before any region it unmaps: a stack mapped
+/// later could land in a hole it left in one of those regions, and go
+/// with the rest of that region.
 const UNJOINED: u64 = 48;
 
 struct Fuzz {
@@ -157,8 +160,9 @@ struct Fuzz {
     keep: [u64; 2],
     role: u8,
     /// The joined threads' stacks (`JOINED` of them, a guard page below
-    /// each), and how many fresh stacks it may still map.
+    /// each); the others' (`UNJOINED`), and how many of those are left.
     stacks: u64,
+    fresh: u64,
     spare: u64,
     arena: u64,
     /// Regions it mapped to be unmapped and re-protected: (addr, len).
@@ -178,6 +182,7 @@ impl Fuzz {
             keep: c.keep,
             role: c.role,
             stacks: 0,
+            fresh: 0,
             spare: 0,
             arena: c.arena,
             victims: [(0, 0); 8],
@@ -540,9 +545,12 @@ impl Fuzz {
                     a[0] = self.r.pick(&HOSTILE);
                     a[1] = self.len();
                 } else {
-                    let pages = vl / PAGE;
-                    a[0] = v + PAGE * self.r.below(pages.max(1)) + if self.r.chance(8) { self.r.below(PAGE) } else { 0 };
-                    a[1] = PAGE * (1 + self.r.below(pages.max(1)));
+                    // Never past the region's end: the next mapping is its
+                    // own memory (a thread's stack, the arena).
+                    let pages = (vl / PAGE).max(1);
+                    let first = self.r.below(pages);
+                    a[0] = v + PAGE * first + if self.r.chance(8) { self.r.below(PAGE) } else { 0 };
+                    a[1] = PAGE * (1 + self.r.below(pages - first));
                 }
                 a[2] = self.r.next() & 0xf;
             }
@@ -728,10 +736,7 @@ impl Fuzz {
                 if self.spare == 0 {
                     return;
                 }
-                let mut sp: u64 = 0;
-                if unsafe { call(nr::MEM_MAP, &[STACK, nr::PROT_READ | nr::PROT_WRITE, &mut sp as *mut u64 as u64]) } != nr::SUCCESS {
-                    return;
-                }
+                let sp = self.fresh + (UNJOINED - self.spare) * STACK;
                 self.spare -= 1;
                 // No word; one in a region it may unmap while the thread
                 // runs; one in the arena; or one it may not write.
@@ -937,7 +942,14 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     let cfg = Cfg { arena: at + PAGE, net: u64::from(net), keep, role };
     unsafe { CFG = cfg };
     let mut f = Fuzz::new(cfg, seed, false);
+    // The unjoined threads' stacks.
+    let mut fresh: u64 = 0;
+    if unsafe { call(nr::MEM_MAP, &[UNJOINED * STACK, nr::PROT_READ | nr::PROT_WRITE, &mut fresh as *mut u64 as u64]) } != nr::SUCCESS {
+        say!("FAIL  capfuzz: no stacks for its threads");
+        proc_exit(1);
+    }
     f.stacks = stacks;
+    f.fresh = fresh;
     f.spare = UNJOINED;
     say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}, keeps descriptors {:?}, peer {:?}, role {role}", f.arena, keep, core::str::from_utf8(f.peer()).unwrap_or("?"));
 
