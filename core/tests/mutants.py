@@ -951,7 +951,7 @@ MUTANTS = [
     ("gateway.rs", "the tenant read one byte off from its Host",
      "                    let b = self.inb[i];", "                    let b = self.inb[i + 1];"),
     ("gateway.rs", "a handler's body bytes passed on without their chunk size",
-     "        push_chunk(&mut out, b, 0, b.len());\n        let ghost p0", "        append(&mut out, b, 0, b.len());\n        let ghost p0"),
+     "        push_chunk(&mut out, b, 0, b.len());\n        proof {\n            assert(b@.subrange", "        append(&mut out, b, 0, b.len());\n        proof {\n            assert(b@.subrange"),
     ("gateway.rs", "the last chunk left off when the answer ends (the next answer read as this body)",
      "        if !self.bodiless {\n            let z: [u8; 5]", "        if false {\n            let z: [u8; 5]"),
     ("gateway.rs", "an error reply sent after part of the answer",

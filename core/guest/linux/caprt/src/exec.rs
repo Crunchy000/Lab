@@ -29,10 +29,14 @@ static CURRENT: Global<usize> = Global::new(usize::MAX);
 
 /// What the tasks wait for besides their TCP sockets: a link to be
 /// readable or writable (descriptor, write, task), and a time (in µs on the
-/// monotonic clock, task).
+/// monotonic clock), one per task, indexed by task: the earliest it asked
+/// for (`u64::MAX`: none). One is enough: a task woken by its timer asks
+/// again, as it polls, for each later time it still waits for. A list of
+/// every time asked for grew with each request (a fresh deadline each
+/// time, kept until it passed) and was searched on every wait.
 struct Waits {
     fds: Vec<(u32, bool, usize)>,
-    timers: Vec<(u64, usize)>,
+    timers: Vec<u64>,
 }
 
 static WAITS: Global<Waits> = Global::new(Waits { fds: Vec::new(), timers: Vec::new() });
@@ -83,10 +87,14 @@ pub fn forget_fd(fd: u32) {
 /// The current task waits until `at` (µs, monotonic).
 pub fn wait_until(at: u64) {
     let me = current();
+    if me == usize::MAX {
+        return;
+    }
     WAITS.with(|w| {
-        if !w.timers.iter().any(|&(d, t)| d == at && t == me) {
-            w.timers.push((at, me));
+        if w.timers.len() <= me {
+            w.timers.resize(me + 1, u64::MAX);
         }
+        w.timers[me] = w.timers[me].min(at);
     });
 }
 
@@ -167,6 +175,12 @@ impl Exec {
             if done {
                 // Dropped here: its socket and links close (their `Drop`).
                 self.tasks[i] = None;
+                // Its timer is not the next task's in this slot.
+                WAITS.with(|w| {
+                    if let Some(d) = w.timers.get_mut(i) {
+                        *d = u64::MAX;
+                    }
+                });
                 self.free.push(i);
             }
         }
@@ -183,7 +197,7 @@ const MAX_SUBS: usize = nr::MAX_POLL as usize;
 pub fn wait(net: u32, until: u64) -> bool {
     let now = now_us();
     let (mut subs, fds, first) = WAITS.with(|w| {
-        let first = w.timers.iter().map(|&(d, _)| d).min().unwrap_or(u64::MAX).min(until);
+        let first = w.timers.iter().copied().min().unwrap_or(u64::MAX).min(until);
         let mut fds: Vec<(u32, bool)> = Vec::new();
         for &(f, wr, _) in &w.fds {
             if !fds.contains(&(f, wr)) {
@@ -227,12 +241,12 @@ pub fn wait(net: u32, until: u64) -> bool {
             }
             !hit
         });
-        w.timers.retain(|&(d, t)| {
-            if d <= now {
+        for (t, d) in w.timers.iter_mut().enumerate() {
+            if *d <= now {
                 wake.push(t);
+                *d = u64::MAX;
             }
-            d > now
-        });
+        }
     });
     for t in wake {
         wake_task(t);
