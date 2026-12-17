@@ -171,10 +171,14 @@ crate, fuzzed as `fetchproto` is.
 
 **Routing.** One ALB target group per shard, every node registered in
 each, the health check on port 8091 at `/shard/N/health` (interval 5 s,
-the shortest ALB allows). How a function's requests reach its shard's
-target group is still to decide: the shard in the host name
-(`NAME.sN.DOMAIN`, one wildcard rule per shard) or a rule per function
-written from the registry file. When a shard's owner dies its target
+the shortest ALB allows). **The shard is in the host name** (chosen
+2026-12-17): a function is served at `NAME.sN.DOMAIN`, and each shard has
+one ALB rule, host `*.sN.DOMAIN`, to its target group. The gateway already
+takes the tenant from the first label, so it does not change; the
+function's registry line says `db=N` too, and the db task answers 503
+naming the mismatch if the two ever disagree. This needs no per-function
+configuration at the balancer and scales to any number of functions;
+moving a function to another shard changes its host name. When a shard's owner dies its target
 group has no healthy target and the ALB fails open, sending its requests
 to every node; the first node whose lease view has run out takes the
 shard, and its health check passes within two intervals.
@@ -211,7 +215,7 @@ the machines' own network, as for the code loader).
    the tag, the proofs and fuzzers.
 4. [ ] The batch API for Python and JavaScript, end to end on QEMU.
 5. [ ] The AWS driver: a target group per shard, health checks on 8091,
-   the routing rules.
+   one `*.sN.DOMAIN` rule per shard.
 6. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
    transports, promotion, write-all, forwarding) and its CI job, keeping
    what moved: the frame calls, the VFS, and the restore drills' ideas.
