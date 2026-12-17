@@ -4,7 +4,9 @@
 //   console, setTimeout/setInterval/clear*, queueMicrotask, performance.now,
 //   TextEncoder/TextDecoder, atob/btoa,
 //   Headers, Request, Response, fetch (outgoing requests through the
-//   machine's egress task: fetch_open, CAPABI.md "Outgoing requests").
+//   machine's egress task: fetch_open, CAPABI.md "Outgoing requests"),
+//   and OBJECTS (the tenant's own object storage through the objects
+//   task: obj_open, CAPABI.md "Object storage").
 //
 // Bodies are bytes (no ReadableStream yet). Buffer, URL,
 // URLSearchParams and crypto (with crypto.subtle) are LLRT's, native
@@ -352,7 +354,8 @@
   // request (and each redirect followed) against the tenant's fetch=, and
   // lets six be open at once: a seventh waits for one to end.
   const inflight = new Map();
-  const waiting = [];
+  // Calls waiting for one of their kind to end (BUSY): [fetches, object calls].
+  const waiting = [[], []];
   function wire(method, url, headers, bytes) {
     let head = `${method} ${url} HTTP/1.1\r\n`;
     for (const [k, v] of headers) {
@@ -377,17 +380,24 @@
     19: "fetch: too many subrequests: this request has made all its tenant allows (fetch=)",
     76: "fetch: this function may make no outgoing requests (no fetch= on its tenant's line)",
   };
+  const OBJ_REFUSED = {
+    19: "objects: too many object calls: this request has made all its tenant allows (obj=)",
+    76: "objects: this function may not use object storage (no obj= on its tenant's line, or no objects task)",
+  };
   // start(): the link's id, or minus the WASI errno (N.fetchStart,
   // N.callStart); refused: the message for DQUOT (19) and NOTCAPABLE (76).
-  function send(start, refused, what) {
+  // kind: 0 for the egress task's links (requests and calls), 1 for object
+  // calls (to the objects task), each kind with its own six at once.
+  function send(start, refused, what, kind = 0) {
     return new Promise((resolve, reject) => {
       let tries = 0;
       const go = () => {
         const id = start();
-        if (id > 0) { inflight.set(id, { resolve, reject }); return; }
+        if (id > 0) { inflight.set(id, { resolve, reject, kind }); return; }
         const e = -id;
-        if (e === 10 && inflight.size > 0) { waiting.push(go); return; } // BUSY: when one of ours ends
-        if ((e === 6 || e === 10) && tries++ < 100) { setTimeout(go, 20); return; } // AGAIN: the egress task is full
+        const mine = [...inflight.values()].some((f) => f.kind === kind);
+        if (e === 10 && mine) { waiting[kind].push(go); return; } // BUSY: when one of ours ends
+        if ((e === 6 || e === 10) && tries++ < 100) { setTimeout(go, 20); return; } // AGAIN: the task is full
         if (refused[e]) reject(failure(refused[e], "HTTP-request-denied"));
         else reject(failure(`${what}: the request could not be made (errno ${e})`, "connection-limit-reached"));
       };
@@ -397,8 +407,7 @@
   function settle(id) {
     const f = inflight.get(id);
     inflight.delete(id);
-    const w = waiting.splice(0);
-    for (const go of w) go();
+    if (f) for (const go of waiting[f.kind].splice(0)) go();
     return f;
   }
   function fetched(id, status, headers, body) {
@@ -471,6 +480,119 @@
     return answer(r, target, false);
   }
 
+  // ---- OBJECTS: the tenant's own object storage (CAPABI.md, "Object
+  // storage"), in the shape of an R2 binding: each method one object call
+  // (obj_open) to the objects task, which keeps every key beneath this
+  // tenant's own prefix. On env as env.OBJECTS (and globalThis.OBJECTS).
+  const keyPath = (key) => {
+    if (typeof key !== "string" || key.length === 0) throw new TypeError("objects: a key is a non-empty string");
+    return "/" + key.split("/").map(encodeURIComponent).join("/");
+  };
+  async function objCall(method, target, headers, bytes) {
+    let head = `${method} ${target} HTTP/1.1\r\n`;
+    for (const [k, v] of headers) head += `${k}: ${v}\r\n`;
+    if (bytes) head += `content-length: ${bytes.length}\r\n`;
+    const h = N.utf8Encode(head + "\r\n");
+    let wire = h;
+    if (bytes && bytes.length) {
+      wire = new Uint8Array(h.length + bytes.length);
+      wire.set(h);
+      wire.set(bytes, h.length);
+    }
+    return send(() => N.fetchStart(wire, true), OBJ_REFUSED, "objects", 1);
+  }
+  const field = (r, k) => { const p = r.headers.find((x) => x[0].toLowerCase() === k); return p ? p[1] : undefined; };
+  function objFailed(what, r) {
+    const why = new TextDecoder().decode(r.body);
+    const e = new Error(`objects: ${what}: ${r.status} ${why}`);
+    e.status = r.status;
+    return e;
+  }
+  function objectOf(key, r, body) {
+    const httpEtag = field(r, "etag") || "";
+    const lm = field(r, "last-modified");
+    const o = {
+      key,
+      size: Number(field(r, "size") || 0),
+      etag: httpEtag.replace(/^"|"$/g, ""),
+      httpEtag,
+      uploaded: lm ? new Date(lm) : new Date(),
+      httpMetadata: field(r, "content-type") ? { contentType: field(r, "content-type") } : {},
+    };
+    if (body !== undefined) {
+      const bytes = body;
+      Object.assign(o, {
+        bodyUsed: false,
+        async bytes() { return bytes.slice(); },
+        async arrayBuffer() { return bytes.slice().buffer; },
+        async text() { return new TextDecoder().decode(bytes); },
+        async json() { return JSON.parse(new TextDecoder().decode(bytes)); },
+        async blob() { return typeof Blob === "function" ? new Blob([bytes]) : bytes.slice(); },
+      });
+    }
+    return o;
+  }
+  function toBytes(v) {
+    if (v === null || v === undefined) return new Uint8Array(0);
+    if (typeof v === "string") return N.utf8Encode(v);
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    throw new TypeError("objects: put takes a string, an ArrayBuffer or a typed array");
+  }
+  const OBJECTS = Object.freeze({
+    async get(key) {
+      const r = await objCall("GET", keyPath(key), [], null);
+      if (r.status === 404) return null;
+      if (r.status !== 200) throw objFailed("get", r);
+      return objectOf(key, r, r.body);
+    },
+    async head(key) {
+      const r = await objCall("HEAD", keyPath(key), [], null);
+      if (r.status === 404) return null;
+      if (r.status !== 200) throw objFailed("head", r);
+      return objectOf(key, r);
+    },
+    async put(key, value, opts = {}) {
+      const bytes = toBytes(value);
+      const hs = [];
+      const ct = (opts.httpMetadata && opts.httpMetadata.contentType) || opts.contentType || (typeof value === "string" ? "text/plain;charset=UTF-8" : undefined);
+      if (ct) hs.push(["content-type", ct]);
+      const only = opts.onlyIf || {};
+      if (only.etagMatches !== undefined) hs.push(["if-match", `"${String(only.etagMatches).replace(/^"|"$/g, "")}"`]);
+      else if (only.etagDoesNotMatch === "*") hs.push(["if-none-match", "*"]);
+      const r = await objCall("PUT", keyPath(key), hs, bytes);
+      if (r.status === 412) return null;
+      if (r.status !== 200) throw objFailed("put", r);
+      const o = objectOf(key, r);
+      if (ct) o.httpMetadata = { contentType: ct };
+      o.size = bytes.length;
+      return o;
+    },
+    async delete(keys) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        const r = await objCall("DELETE", keyPath(k), [], null);
+        if (r.status !== 204) throw objFailed("delete", r);
+      }
+    },
+    async list(opts = {}) {
+      const q = [];
+      if (opts.prefix) q.push(`prefix=${encodeURIComponent(opts.prefix)}`);
+      if (opts.cursor) q.push(`after=${encodeURIComponent(opts.cursor)}`);
+      if (opts.limit !== undefined) q.push(`limit=${Math.trunc(opts.limit)}`);
+      if (opts.delimiter !== undefined) q.push(`delimiter=${encodeURIComponent(opts.delimiter)}`);
+      const r = await objCall("GET", "/?" + q.join("&"), [], null);
+      if (r.status !== 200) throw objFailed("list", r);
+      const l = JSON.parse(new TextDecoder().decode(r.body));
+      const out = {
+        objects: l.objects.map((o) => ({ key: o.key, size: o.size, etag: o.etag.replace(/^"|"$/g, ""), httpEtag: o.etag, uploaded: new Date(o.uploaded), httpMetadata: {} })),
+        delimitedPrefixes: l.prefixes,
+        truncated: l.truncated,
+      };
+      if (l.truncated) out.cursor = l.cursor;
+      return out;
+    },
+  });
+
   if (typeof G.DOMException !== "function") {
     G.DOMException = class DOMException extends Error {
       constructor(message = "", name = "Error") { super(message); this.name = name; }
@@ -482,6 +604,7 @@
   define(G, {
     console,
     fetch,
+    OBJECTS,
     call,
     setTimeout: (fn, ms, ...a) => addTimer(fn, ms, a, false),
     setInterval: (fn, ms, ...a) => addTimer(fn, ms, a, true),
@@ -580,10 +703,11 @@
 
   // ---- the handler
   let app = null;
-  let env = Object.freeze(Object.assign(Object.create(null), N.env));
+  // The handler's env: its environment, and its tenant's object storage.
+  let env = Object.freeze(Object.assign(Object.create(null), N.env, { OBJECTS }));
   // A layer of a shared base (main.rs) has its own environment.
   function setEnv(e) {
-    env = Object.freeze(Object.assign(Object.create(null), e));
+    env = Object.freeze(Object.assign(Object.create(null), e, { OBJECTS }));
     if (typeof G.process === "object") G.process.env = Object.assign({}, e);
   }
   function init(a) {

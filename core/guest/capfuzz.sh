@@ -220,9 +220,10 @@ want = (9, 11, 30, 39, 64, 67, 74) + granted
 missing = [n for n in want if ok.get(n, 0) == 0]
 # No call of a role it does not have ever succeeds; core_load never takes
 # random bytes, nor core_tlogs a request with no tenant's signature.
-# Nor does an outgoing request (fetch_open, 88) or a call (call_open, 90):
-# no task here is a registry run whose tenant has fetch= or call=.
-wrong = [n for n in list(range(80, 89)) + [90] if ok.get(n, 0) and n not in granted]
+# Nor does an outgoing request (fetch_open, 88), a call (call_open, 90) or
+# an object call (obj_open, 91): no task here is a registry run whose
+# tenant has fetch=, call= or obj=.
+wrong = [n for n in list(range(80, 89)) + [90, 91] if ok.get(n, 0) and n not in granted]
 if wrong:
     fail(f"calls {wrong} succeeded for a task without their role (role {role})")
 if missing:

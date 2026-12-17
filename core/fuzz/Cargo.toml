@@ -29,6 +29,9 @@ miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-
 # Outgoing requests (fetchproto target): the egress task's and the
 # runtimes' parsers, and the HTTP parser they use, as a reference too.
 fetchproto = { path = "../guest/linux/fetchproto" }
+# Object calls (objproto target): the objects task's parser of a run's
+# call and of the store's listing.
+objproto = { path = "../guest/linux/objproto" }
 httparse = { version = "1", default-features = false }
 
 [lib]
@@ -358,6 +361,13 @@ bench = false
 [[bin]]
 name = "fetchproto"
 path = "fuzz_targets/fetchproto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "objproto"
+path = "fuzz_targets/objproto.rs"
 test = false
 doc = false
 bench = false

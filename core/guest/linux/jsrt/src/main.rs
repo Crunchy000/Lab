@@ -258,9 +258,12 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     )?;
     n.set(
         "fetchStart",
-        Function::new(ctx.clone(), |wire: TypedArray<'js, u8>| -> f64 {
+        Function::new(ctx.clone(), |wire: TypedArray<'js, u8>, objects: Opt<bool>| -> f64 {
             let b = unsafe { wire.as_bytes() }.unwrap_or(&[]).to_vec();
-            match libc::fetch_open() {
+            // An outgoing request (to the egress task), or an object call
+            // (to the objects task): the same link, and the same answer.
+            let open = if objects.0 == Some(true) { libc::obj_open() } else { libc::fetch_open() };
+            match open {
                 Ok(fd) => {
                     let id = (FETCH_ID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff).max(1) as u32;
                     FETCH_NEW.0.borrow_mut().push((id, fd, b));
@@ -586,8 +589,10 @@ fn fetch_io(f: &mut Out, buf: &mut [u8]) {
         if k > 0 {
             f.sent += k as usize;
         } else if libc::errno() != libc::EAGAIN {
-            unsafe { libc::close(f.fd) };
-            f.fd = -1;
+            // The other end takes no more: it may have answered before
+            // reading it all (a refusal: too large). Read what it wrote;
+            // a link with nothing on it ends there.
+            f.sent = f.out.len();
         }
         return;
     }

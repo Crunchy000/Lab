@@ -1,0 +1,35 @@
+[package]
+name = "objects"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The machine's objects task (role=objects): tenants' object calls (obj_open, call 91), each to its own tenant's prefix of S3-compatible object storage; a capability task"
+
+# A capability task (`abi=cap`, ../../../CAPABI.md, "Object storage"): no
+# std, no libc. It accepts the runs' calls on its one listener (each link
+# tagged by the core with the run's tenant), checks each call
+# (../objproto), puts its key beneath that tenant's prefix, and makes it
+# on the object store over its own TCP (../s3cap, SigV4 over the verified
+# SHA-256), at the one address its `out=` names. It holds the store's
+# keys; no tenant does.
+
+[workspace]
+
+[[bin]]
+name = "objects"
+path = "src/main.rs"
+test = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }
+s3cap = { path = "../s3cap" }
+objproto = { path = "../objproto" }

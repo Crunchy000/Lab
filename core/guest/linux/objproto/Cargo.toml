@@ -1,0 +1,20 @@
+[package]
+name = "objproto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Object calls (obj_open, call 91): the bytes between a run and the objects task (the call, its key, the answer) and the store's listing read back, parsed strictly with no std"
+
+# No std: used by the objects task (../objects), fuzzed by ../../../fuzz
+# (fuzz_targets/objproto.rs). `cargo test` here runs on the host. The
+# answer is in fetchproto's format, so a runtime reads it as it reads a
+# fetch()'s (`fetchproto::parse_down`).
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+httparse = { version = "1", default-features = false }
+fetchproto = { path = "../fetchproto" }

@@ -266,6 +266,21 @@ pub const CALL_MAX: u32 = 32;
 /// caller's tenant number, a space, its name, a space, the function
 /// called, a newline.
 pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
+/// `obj_open(*fd: u32)`: an object call (`CAPABI.md`, "Object storage"):
+/// the connecting end of a link to the machine's objects task
+/// (`role=objects`), which holds the object store's keys and reaches only
+/// the run's own tenant's objects, always non-blocking. The core has
+/// written `OBJ_TAG` and the caller's tenant first; the caller then writes
+/// one call (`GET /KEY HTTP/1.1`, `PUT`, `HEAD`, `DELETE`, or a listing,
+/// `GET /?prefix=...`: `linux/objproto`) and reads one answer, which ends
+/// when the link does. Counted as `fetch_open` is, against its tenant's
+/// `obj=`, at most `FETCH_MAX_OPEN` open at once. `NOTCAPABLE`: no `obj=`,
+/// not serving a request, or no objects task; `DQUOT`, `BUSY`, `AGAIN` as
+/// for `fetch_open`. (89 is `db_open`'s, 90 a call to another function's.)
+pub const OBJ_OPEN: u64 = 91;
+/// What the core's tag on an object call's link starts with: `OBJ_TAG`,
+/// the tenant's number, a space, its name, a newline.
+pub const OBJ_TAG: &[u8] = b"LAB-OBJ/1 ";
 
 /// A `core_codewant` record's size, and its flags.
 pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;

@@ -21,6 +21,9 @@
  *                   minus the WASI errno (NOTCAPABLE 76: NAME is not on
  *                   this run's call=; DQUOT 19: all its calls made for this
  *                   request; BUSY 10: six open; AGAIN 6: try again)
+ *   obj_open()      obj_open (call 91): an object call's link to the
+ *                   objects task (the tenant's own object storage), the
+ *                   same way (NOTCAPABLE 76: no obj=, or no objects task)
  *
  * No other system call: each is the C library's or the core's own.
  */
@@ -140,16 +143,17 @@ static PyObject *lab_shutdown(PyObject *self, PyObject *arg) {
     Py_RETURN_NONE;
 }
 
-static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) {
+/* fetch_open (88) or obj_open (91): a link to a machine service. */
+static PyObject *service_open(unsigned long nr) {
     uint32_t fd = 0;
     unsigned long r;
 #if defined(__aarch64__)
     register unsigned long x0 __asm__("x0") = (unsigned long)&fd;
-    register unsigned long x8 __asm__("x8") = 88;
+    register unsigned long x8 __asm__("x8") = nr;
     __asm__ volatile("svc #2" : "+r"(x0) : "r"(x8) : "memory");
     r = x0;
 #elif defined(__x86_64__)
-    unsigned long rax = 88UL | (1UL << 62);
+    unsigned long rax = nr | (1UL << 62);
     register unsigned long rdi __asm__("rdi") = (unsigned long)&fd;
     __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi) : "rcx", "r11", "memory");
     r = rax;
@@ -158,6 +162,10 @@ static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) {
         return PyLong_FromLong(-(long)r);
     return PyLong_FromUnsignedLong(fd);
 }
+
+static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) { return service_open(88); }
+
+static PyObject *lab_obj_open(PyObject *self, PyObject *unused) { return service_open(91); }
 
 static PyObject *lab_call_open(PyObject *self, PyObject *arg) {
     Py_ssize_t len = 0;
@@ -195,6 +203,7 @@ static PyMethodDef methods[] = {
     {"shutdown", lab_shutdown, METH_O, "No more to send on a connection."},
     {"fetch_open", lab_fetch_open, METH_NOARGS, "An outgoing request's link to the egress task, or minus the WASI errno."},
     {"call_open", lab_call_open, METH_O, "A call's link to the egress task, routed to the function named, or minus the WASI errno."},
+    {"obj_open", lab_obj_open, METH_NOARGS, "An object call's link to the objects task, or minus the WASI errno."},
     {NULL, NULL, 0, NULL},
 };
 

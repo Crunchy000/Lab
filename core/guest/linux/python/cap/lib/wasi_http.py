@@ -310,8 +310,11 @@ def _dechunk(b):
         at += n + 2
 
 
-def _exchange(wire, timeout, callee=None):
-    fd = _open(callee)
+def _exchange(wire, timeout, callee=None, opener=None):
+    """Write `wire` on a fresh link to a machine service (the egress task,
+    for a request or a call to `callee`, or `opener`'s: lab_objects') and
+    read its whole answer."""
+    fd = opener() if opener else _open(callee)
     try:
         sent = 0
         got = bytearray()
@@ -326,6 +329,10 @@ def _exchange(wire, timeout, callee=None):
                     sent += _os.write(fd, wire[sent:sent + 65536])
                 except BlockingIOError:
                     pass
+                except OSError:
+                    # The other end takes no more: it may have answered
+                    # before reading it all (a refusal: too large).
+                    sent = len(wire)
                 continue
             _select.select([fd], [], [], left)
             try:
@@ -349,6 +356,11 @@ def send(request, timeout=60):
 
 
 def _answer(raw, url):
+    return IncomingResponse(*_down(raw), url)
+
+
+def _down(raw):
+    """A service's whole answer: (status, Fields, body), or HTTPError."""
     if raw.startswith(b"LAB-ERR "):
         raise HTTPError(raw[8:].split(b"\r\n", 1)[0].decode("ascii", "replace"))
     head, sep, rest = raw.partition(b"\r\n\r\n")
@@ -368,7 +380,7 @@ def _answer(raw, url):
         raise HTTPError("HTTP-response-incomplete")
     if len(body) > _MAX:
         raise HTTPError("HTTP-response-body-size")
-    return IncomingResponse(int(parts[1]), fields, body, url)
+    return int(parts[1]), fields, body
 
 
 def _body(headers, body):
