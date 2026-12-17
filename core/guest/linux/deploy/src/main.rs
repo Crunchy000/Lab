@@ -234,7 +234,7 @@ async fn deploy(cfg: &Config, b: &[u8]) -> Answer {
         // Named by its hash, and never written again: a conflict means the
         // same bytes are there already.
         match cfg.store.put_if(&zkey, d.zip, Cond::Absent).await {
-            Ok(()) | Err(PutErr::Conflict) => {}
+            Ok(_) | Err(PutErr::Conflict) => {}
             Err(PutErr::Other(e)) => {
                 say!("deploy: {name}: cannot store zip {hx}: {e}");
                 return refuse(503, "refused: the object store did not take the zip; try again");
@@ -247,7 +247,7 @@ async fn deploy(cfg: &Config, b: &[u8]) -> Answer {
     let rec = [d.signed, d.sig].concat();
     let skey = msg::sig_key(name, d.version);
     match cfg.store.put_if(&skey, &rec, Cond::Absent).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(PutErr::Conflict) => match cfg.store.get(&skey, msg::HDR + MAX_SIG).await {
             Ok(Some((b, _))) if b == rec => {}
             Ok(_) => return refuse(409, format!("refused: another message of version {} came first; sign a higher one", d.version)),
@@ -268,7 +268,7 @@ async fn deploy(cfg: &Config, b: &[u8]) -> Answer {
         (None, _) => Cond::Absent,
     };
     match cfg.store.put_if(&mkey, m.text().as_bytes(), cond).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(PutErr::Conflict) => return refuse(409, "refused: another deploy of this tenant came first; try again"),
         Err(PutErr::Other(e)) => {
             say!("deploy: {name}: cannot write its manifest: {e}");

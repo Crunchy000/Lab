@@ -1,6 +1,8 @@
 //! An object store client for capability tasks: S3's `PUT` of an object
 //! (plain, or only if the object is as last read: `If-Match`, or absent:
-//! `If-None-Match: *`), its `GET` and its `ListObjectsV2`, path-style,
+//! `If-None-Match: *`), its `GET` and its `ListObjectsV2` (from a key on:
+//! `start-after`), and any call on one object or on the bucket for a task
+//! that passes calls on (`object`, `bucket_get`: the objects task), path-style,
 //! signed with AWS Signature Version 4, over the task's own TCP
 //! (`caprt::net`), plain HTTP. Any S3-compatible store answers these (our
 //! own `linux/objstore`, MinIO, S3).
@@ -44,6 +46,15 @@ pub struct Response {
     pub body: Vec<u8>,
     /// The `ETag` header, if any, as sent (quotes included).
     pub etag: Option<String>,
+    /// Every header, its name in lower case, its value trimmed.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Response {
+    /// Header `name` (lower case), if it came.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// What a `put_if` asks of the object already there.
@@ -122,23 +133,25 @@ impl S3 {
 
     /// Store `body` as `key`.
     pub async fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
-        self.put_if(key, body, Cond::Any).await.map_err(|e| match e {
+        self.put_if(key, body, Cond::Any).await.map(|_| ()).map_err(|e| match e {
             PutErr::Conflict => format!("PUT {key}: a conflict"),
             PutErr::Other(e) => e,
         })
     }
 
-    /// Store `body` as `key`, only if the object there is as `cond` says.
-    pub async fn put_if(&self, key: &str, body: &[u8], cond: Cond<'_>) -> Result<(), PutErr> {
+    /// Store `body` as `key`, only if the object there is as `cond` says:
+    /// the new object's `ETag` as the store sent it (quotes included; ""
+    /// if it sent none).
+    pub async fn put_if(&self, key: &str, body: &[u8], cond: Cond<'_>) -> Result<String, PutErr> {
         let path = format!("/{}/{}{}", self.bucket, self.prefix, key);
-        let extra = match cond {
-            Cond::Any => None,
-            Cond::Match(e) => Some((String::from("if-match"), String::from(e))),
-            Cond::Absent => Some((String::from("if-none-match"), String::from("*"))),
+        let extra: Vec<(String, String)> = match cond {
+            Cond::Any => Vec::new(),
+            Cond::Match(e) => alloc::vec![(String::from("if-match"), String::from(e))],
+            Cond::Absent => alloc::vec![(String::from("if-none-match"), String::from("*"))],
         };
-        let r = self.call(&self.request("PUT", &path, &[], extra, body), MAX_ANSWER).await.map_err(PutErr::Other)?;
+        let r = self.call(&self.request("PUT", &path, &[], &extra, body), MAX_ANSWER, false).await.map_err(PutErr::Other)?;
         match r.status {
-            200 | 201 | 204 => Ok(()),
+            200 | 201 | 204 => Ok(r.etag.unwrap_or_default()),
             409 | 412 => Err(PutErr::Conflict),
             st => Err(PutErr::Other(format!("PUT {key}: HTTP {st}"))),
         }
@@ -148,7 +161,7 @@ impl S3 {
     /// at most `max` bytes.
     pub async fn get(&self, key: &str, max: usize) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
         let path = format!("/{}/{}{}", self.bucket, self.prefix, key);
-        let r = self.call(&self.request("GET", &path, &[], None, b""), max.saturating_add(64 << 10)).await?;
+        let r = self.call(&self.request("GET", &path, &[], &[], b""), max.saturating_add(64 << 10), false).await?;
         match r.status {
             200 if r.body.len() <= max => Ok(Some((r.body, r.etag))),
             200 => Err(format!("GET {key}: over {max} bytes")),
@@ -159,14 +172,22 @@ impl S3 {
 
     /// Every object name under `prefix`, sorted.
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.list_after(prefix, None).await
+    }
+
+    /// Every object name under `prefix` that sorts after `after` (a whole
+    /// name, as `list` gives them), sorted.
+    pub async fn list_after(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut q = alloc::vec![(String::from("list-type"), String::from("2")), (String::from("prefix"), format!("{}{prefix}", self.prefix))];
             if let Some(t) = &token {
                 q.push((String::from("continuation-token"), t.clone()));
+            } else if let Some(a) = after {
+                q.push((String::from("start-after"), format!("{}{a}", self.prefix)));
             }
-            let r = self.call(&self.request("GET", &format!("/{}", self.bucket), &q, None, b""), MAX_ANSWER).await?;
+            let r = self.call(&self.request("GET", &format!("/{}", self.bucket), &q, &[], b""), MAX_ANSWER, false).await?;
             if r.status != 200 {
                 return Err(format!("LIST {prefix}: HTTP {}", r.status));
             }
@@ -186,17 +207,33 @@ impl S3 {
         Ok(out)
     }
 
-    /// A whole HTTP/1.1 request, signed (with `extra`, a lower-case header
-    /// name and its value, signed too).
-    fn request(&self, method: &str, path: &str, query: &[(String, String)], extra: Option<(String, String)>, body: &[u8]) -> Vec<u8> {
+    /// Any call on object `key` (beneath the prefix): `method` with the
+    /// lower-case headers `extra` (signed) and `body`; the answer, at most
+    /// `max` bytes of it (a `HEAD`'s has no body, whatever it says).
+    pub async fn object(&self, method: &str, key: &str, extra: &[(String, String)], body: &[u8], max: usize) -> Result<Response, String> {
+        let path = format!("/{}/{}{}", self.bucket, self.prefix, key);
+        self.call(&self.request(method, &path, &[], extra, body), max.saturating_add(64 << 10), method == "HEAD").await
+    }
+
+    /// A `GET` on the bucket with `query` (a listing: `list-type=2`, its
+    /// `prefix`, which the caller puts beneath `prefix()`), its answer.
+    pub async fn bucket_get(&self, query: &[(String, String)]) -> Result<Response, String> {
+        self.call(&self.request("GET", &format!("/{}", self.bucket), query, &[], b""), MAX_ANSWER, false).await
+    }
+
+    /// What every key is beneath ("" or ending in `/`).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// A whole HTTP/1.1 request, signed (with `extra`, lower-case header
+    /// names and their values, signed too).
+    fn request(&self, method: &str, path: &str, query: &[(String, String)], extra: &[(String, String)], body: &[u8]) -> Vec<u8> {
         let date = amz_date(wall_us() / 1_000_000);
         let ph = hex(&sha256(&[body]));
         let mut headers = alloc::vec![(String::from("host"), self.host.clone()), (String::from("x-amz-content-sha256"), ph.clone()), (String::from("x-amz-date"), date.clone())];
-        let more = match &extra {
-            Some((k, v)) => format!("{k}: {v}\r\n"),
-            None => String::new(),
-        };
-        headers.extend(extra);
+        let more: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        headers.extend(extra.iter().cloned());
         let auth = sign(method, path, query, &headers, &ph, &date, &self.region, &self.key_id, &self.secret);
         let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k, false), enc(v, false))).collect();
         q.sort();
@@ -212,8 +249,8 @@ impl S3 {
     }
 
     /// One request on a connection of its own, and its answer (at most
-    /// `max` bytes of it).
-    async fn call(&self, req: &[u8], max: usize) -> Result<Response, String> {
+    /// `max` bytes of it; `head`: to a `HEAD`, so with no body).
+    async fn call(&self, req: &[u8], max: usize, head: bool) -> Result<Response, String> {
         let at = now_us().saturating_add(REQUEST_US);
         let tcp = net::with(|st| st.connect(self.ip, self.port)).map_err(|e| format!("{}: {}", self.host, caprt::rt::errno_name(e)))?;
         let go = async {
@@ -226,10 +263,10 @@ impl S3 {
             let mut want: Option<usize> = None;
             loop {
                 if want.is_none_or(|w| buf.len() >= w) {
-                    if let Some(r) = parse_response(&buf).map_err(|_| "a malformed answer")? {
+                    if let Some(r) = parse_answer(&buf, head).map_err(|_| "a malformed answer")? {
                         return Ok(r);
                     }
-                    want = whole_len(&buf);
+                    want = if head { None } else { whole_len(&buf) };
                 }
                 if buf.len() > max {
                     return Err("an answer too large");
@@ -267,6 +304,12 @@ fn tags(x: &str, t: &str) -> Vec<String> {
 /// end, which this client never waits for (`Connection: close` is asked
 /// for, and S3 gives a length).
 pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
+    parse_answer(buf, false)
+}
+
+/// As `parse_response`; `head`: the answer to a `HEAD`, whose head is all
+/// of it (its Content-Length is the object's).
+pub fn parse_answer(buf: &[u8], head_req: bool) -> Result<Option<Response>, ()> {
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(None) };
     let head = String::from_utf8_lossy(&buf[..end]);
     let mut lines = head.split("\r\n");
@@ -274,9 +317,11 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
     let mut len = None;
     let mut chunked = false;
     let mut etag = None;
+    let mut headers = Vec::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
+            headers.push((k.clone(), v.trim().to_string()));
             if k == "etag" {
                 etag = Some(v.trim().to_string());
             } else if k == "content-length" {
@@ -287,6 +332,9 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
         }
     }
     let at = end + 4;
+    if head_req || status == 204 || status == 304 {
+        return Ok(Some(Response { status, body: Vec::new(), etag, headers }));
+    }
     if chunked {
         let mut body = Vec::new();
         let mut i = at;
@@ -298,7 +346,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
             if n == 0 {
                 let Some(e2) = buf.get(i..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")) else { return Ok(None) };
                 let _ = e2;
-                return Ok(Some(Response { status, body, etag }));
+                return Ok(Some(Response { status, body, etag, headers }));
             }
             let Some(chunk) = i.checked_add(n).and_then(|j| buf.get(i..j)) else { return Ok(None) };
             if buf.len() < i + n + 2 {
@@ -310,7 +358,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
     }
     let n = len.unwrap_or(0);
     let Some(body) = at.checked_add(n).and_then(|j| buf.get(at..j)) else { return Ok(None) };
-    Ok(Some(Response { status, body: body.to_vec(), etag }))
+    Ok(Some(Response { status, body: body.to_vec(), etag, headers }))
 }
 
 /// The length of the whole answer at the front of `buf`, once its head has

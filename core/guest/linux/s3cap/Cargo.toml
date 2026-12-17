@@ -3,10 +3,10 @@ name = "s3cap"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "An S3 client for capability tasks: PUT (plain or conditional), GET and ListObjectsV2, path-style, signed with SigV4 over the verified SHA-256, on caprt's own TCP"
+description = "An S3 client for capability tasks: PUT (plain or conditional, its ETag), GET, ListObjectsV2 (from a key on) and any call on an object or the bucket, path-style, signed with SigV4 over the verified SHA-256, on caprt's own TCP"
 
-# Used by the log shipper (../logship), the deploy service (../deploy) and
-# the code loader (../loader).
+# Used by the log shipper (../logship), the deploy service (../deploy),
+# the code loader (../loader) and the objects task (../objects).
 
 [workspace]
 

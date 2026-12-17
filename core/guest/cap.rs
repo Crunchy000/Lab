@@ -39,6 +39,10 @@ pub struct Caps {
     /// Its outgoing requests since it last accepted one (verified
     /// `fetch::Fetches`): none until a run accepts a request.
     fetches: crate::fetch::Fetches,
+    /// Its object calls (`obj_open`) since it last accepted a request,
+    /// counted the same way (verified `fetch::Fetches`) against its
+    /// tenant's `obj=`.
+    objs: crate::fetch::Fetches,
     /// The files of its run's `/tmp` it holds open: (descriptor, the
     /// file's number in `tmp::Tmp`). A descriptor follows its file, not
     /// its name (`guest/tmp.rs`).
@@ -57,7 +61,7 @@ impl Caps {
     /// runs its own TCP (`tcp=own`), the only table that may open its
     /// network descriptor (verified `captab::Caps::net`).
     pub fn new(own: bool) -> Caps {
-        Caps { t: crate::captab::Caps::new(own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
+        Caps { t: crate::captab::Caps::new(own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), objs: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     /// A clone's table (`linux::Proc::for_clone`): the template's where it
@@ -68,7 +72,7 @@ impl Caps {
     /// clone's to accept on (verified `captab::Caps::for_clone`).
     pub fn for_clone(&self, own: bool, listener: impl Fn(usize) -> Option<usize>) -> Caps {
         let copies: Vec<(usize, usize)> = self.t.listener_ids().into_iter().filter_map(|li| listener(li).map(|c| (li, c))).collect();
-        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
+        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), objs: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     /// The table as a saved layer keeps it (the layer store, `core.rs`):
@@ -127,7 +131,7 @@ impl Caps {
 
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
-        Caps { t: crate::captab::Caps::none(), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
+        Caps { t: crate::captab::Caps::none(), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), objs: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     fn get(&self, fd: u64) -> Option<&Fd> {
@@ -168,7 +172,7 @@ impl Proc {
     pub fn restore_fds(&mut self, b: &[u8], listeners: &[usize]) -> bool {
         match self.cap.t.restore(b, listeners) {
             Some(t) => {
-                self.cap = Caps { t, polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() };
+                self.cap = Caps { t, polls: Vec::new(), fetches: crate::fetch::Fetches::none(), objs: crate::fetch::Fetches::none(), tmp_ids: Vec::new() };
                 true
             }
             None => false,
@@ -597,7 +601,8 @@ impl Proc {
                 }
             }
             nr::LINK_CONNECT => self.link_connect(a[0], a[1], a[2]),
-            nr::FETCH_OPEN => self.fetch_open(a[0]),
+            nr::FETCH_OPEN => self.service_open(a[0], crate::linktab::SVC_EGRESS),
+            nr::OBJ_OPEN => self.service_open(a[0], crate::linktab::SVC_OBJECTS),
             nr::NET_OPEN => {
                 if !self.own_tcp {
                     return Some(nr::ENOTCAPABLE);
@@ -643,6 +648,7 @@ impl Proc {
                 // A run took a request: its outgoing requests count from
                 // here, up to its tenant's `fetch=` (0 for any other task).
                 self.cap.fetches.start(crate::fetch_cap_of(owner));
+                self.cap.objs.start(crate::obj_cap_of(owner));
                 match self.cap.t.accepted(id, a[1] != 0) {
                     Some(fd) if abi::write_u32(pm, a[2], fd as u32) => nr::SUCCESS,
                     Some(fd) => {
@@ -1485,31 +1491,33 @@ impl Proc {
     /// one more for the request it serves (verified `fetch::Fetches`): the
     /// connecting end of a link to the egress task, which reads first the
     /// core's tag for this task's tenant (verified
-    /// `linktab::Table::connect_tagged`).
-    fn fetch_open(&mut self, pfd: u64) -> u64 {
+    /// `linktab::Table::connect_tagged`). `obj_open(*fd)` is the same for
+    /// an object call, to the objects task, against the tenant's `obj=`.
+    fn service_open(&mut self, pfd: u64, svc: u8) -> u64 {
         if !crate::user_can(pfd, 4, true) {
             return nr::EFAULT;
         }
         let owner = self.owner;
-        if self.cap.fetches.cap() == 0 {
+        let count = if svc == crate::linktab::SVC_OBJECTS { &mut self.cap.objs } else { &mut self.cap.fetches };
+        if count.cap() == 0 {
             return nr::ENOTCAPABLE;
         }
-        let open = u32::try_from(crate::links::fetches_of(owner)).unwrap_or(u32::MAX);
-        match self.cap.fetches.take(open) {
+        let open = u32::try_from(crate::links::tagged_of(owner, svc)).unwrap_or(u32::MAX);
+        match count.take(open) {
             crate::fetch::Take::Granted => {}
             crate::fetch::Take::Spent => return nr::EDQUOT,
             crate::fetch::Take::Busy => return nr::EBUSY,
         }
-        let tag = crate::fetch_tag(owner);
-        let id = match crate::links::fetch_connect(owner, &tag) {
+        let tag = crate::service_tag(owner, svc);
+        let id = match crate::links::service_connect(owner, svc, &tag) {
             crate::links::Connect::Made(id) => id,
             // Not made: it does not count.
             crate::links::Connect::NotAllowed => {
-                self.cap.fetches.give_back();
+                count.give_back();
                 return nr::ENOTCAPABLE;
             }
             crate::links::Connect::Full => {
-                self.cap.fetches.give_back();
+                count.give_back();
                 return nr::EAGAIN;
             }
         };

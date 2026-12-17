@@ -1760,7 +1760,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("fetch=") || w.starts_with("tmp=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("fetch=") || w.starts_with("obj=") || w.starts_with("tmp=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -3614,10 +3614,21 @@ pub fn fetch_cap_of(k: u8) -> u32 {
     template_of(k as usize).and_then(|t| FETCH.get(t)).map_or(0, |a| a.load(Ordering::Acquire))
 }
 
-/// The core's tag on task `k`'s outgoing request (`nr::FETCH_TAG`): its
-/// tenant's number and name, which the egress task reads before anything
-/// `k` writes.
-pub fn fetch_tag(k: u8) -> Vec<u8> {
+/// The object calls a run of template `t` may make for each request it
+/// serves (`obj=` on its command line or its registry line; 0: none).
+static OBJ: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
+
+/// What task `k`'s tenant lets each of its requests make of object calls
+/// (`obj_open`): as `fetch_cap_of`, from its template's `obj=`.
+pub fn obj_cap_of(k: u8) -> u32 {
+    template_of(k as usize).and_then(|t| OBJ.get(t)).map_or(0, |a| a.load(Ordering::Acquire))
+}
+
+/// The core's tag on task `k`'s link to service `svc` (`nr::FETCH_TAG` for
+/// the egress task, `nr::OBJ_TAG` for the objects task): its tenant's
+/// number and name, which the service reads before anything `k` writes.
+/// The objects task keeps each tenant's objects apart by that number.
+pub fn service_tag(k: u8, svc: u8) -> Vec<u8> {
     let t = template_of(k as usize);
     let name = match t {
         Some(t) if t >= MAX_PROCS => registry::entry_of(t).map(|e| e.name.clone()),
@@ -3625,7 +3636,7 @@ pub fn fetch_tag(k: u8) -> Vec<u8> {
         None => None,
     }
     .unwrap_or_else(|| String::from("-"));
-    let mut v = Vec::from(linux::cap::nr::FETCH_TAG);
+    let mut v = Vec::from(if svc == linktab::SVC_OBJECTS { linux::cap::nr::OBJ_TAG } else { linux::cap::nr::FETCH_TAG });
     v.extend_from_slice(format!("{} {}\n", tenant_of(k as usize), name).as_bytes());
     v
 }
@@ -3812,8 +3823,8 @@ fn clone_setup(nproc: usize) {
     let unit = mmu::APP_SIZE >> 20;
     for k in 0..nproc.min(MAX_PROCS) {
         let Some(name) = cmd_word(k, "template=") else {
-            if cmd_word(k, "pool=").is_some() || cmd_word(k, "reuse=").is_some() || cmd_word(k, "fetch=").is_some() {
-                fatal(&format!("process {k}: pool=, reuse= or fetch= without template="));
+            if cmd_word(k, "pool=").is_some() || cmd_word(k, "reuse=").is_some() || cmd_word(k, "fetch=").is_some() || cmd_word(k, "obj=").is_some() {
+                fatal(&format!("process {k}: pool=, reuse=, fetch= or obj= without template="));
             }
             continue;
         };
@@ -3825,6 +3836,16 @@ fn clone_setup(nproc: usize) {
                     }
                 }
                 _ => fatal(&format!("process {k}: fetch={w}: a template's outgoing requests per request, 0 to {} (on a tenant's template or registry line, not a shared runtime)", fetch::MAX_CAP)),
+            }
+        }
+        if let Some(w) = cmd_word(k, "obj=") {
+            match w.parse::<u32>() {
+                Ok(n) if n <= fetch::MAX_CAP && cmd_word(k, "shared=").as_deref() != Some("1") => {
+                    if let Some(a) = OBJ.get(k) {
+                        a.store(n, Ordering::Relaxed);
+                    }
+                }
+                _ => fatal(&format!("process {k}: obj={w}: a template's object calls per request, 0 to {} (on a tenant's template or registry line, not a shared runtime)", fetch::MAX_CAP)),
             }
         }
         if let Some(w) = cmd_word(k, "reuse=") {
@@ -4159,6 +4180,7 @@ pub fn registry_load(name: &str) -> Option<usize> {
     POOL_UNITS.get(s)?.store(1, Ordering::Release);
     REUSE.get(s)?.store(e.reuse, Ordering::Release);
     FETCH.get(s)?.store(e.fetch, Ordering::Release);
+    OBJ.get(s)?.store(e.obj, Ordering::Release);
     TMP.get(s)?.store(e.tmp_kib, Ordering::Release);
     QUOTA.get(s)?.store(e.pool_mib.saturating_mul(256), Ordering::Release);
     DYN_TENANT.get(s)?.store(e.tenant as u16, Ordering::Release);
@@ -5903,8 +5925,33 @@ fn links_setup(nproc: usize) {
         println!("ok    egress: process {k} may connect to public addresses on ports {:?} (not our network, not {} denied ranges)", fetch::PORTS, deny.len());
         netstack::set_egress(k as u8, deny);
         for l in mine {
-            l.egress = true;
+            l.svc = linktab::SVC_EGRESS;
             println!("ok    egress: process {k} takes the outgoing requests of tenants with fetch= on listener {}, reached by no task by name", l.name);
+        }
+    }
+    // The objects task (`role=objects`, `CAPABI.md`, "Object storage"):
+    // its one listener takes the runs' object calls (`obj_open`), which no
+    // task reaches by name. It holds the object store's keys and reaches
+    // the store over its own TCP, at the address its `out=` names; it is
+    // not a template or a clone (its memory is no tenant's).
+    let objects: Vec<usize> = (0..nproc.min(MAX_PROCS)).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "objects")).collect();
+    if objects.len() > 1 {
+        fatal(&format!("processes {objects:?}: role=objects: one objects task on a machine"));
+    }
+    if let Some(&k) = objects.first() {
+        let mine: Vec<&mut links::Listener> = ls.iter_mut().filter(|l| l.owner as usize == k).collect();
+        if mine.len() != 1 || cmd_word(k, "tcp=").as_deref() != Some("own") {
+            fatal(&format!("process {k}: role=objects: the objects task listens on one listener (listen=NAME) and runs its own TCP (tcp=own)"));
+        }
+        if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
+            fatal(&format!("process {k}: role=objects: not a template, clone, builder or runner"));
+        }
+        if cmd_words(k, "role=").iter().any(|w| w == "egress") {
+            fatal(&format!("process {k}: role=objects and role=egress: the task that holds the store's keys parses nothing from the internet"));
+        }
+        for l in mine {
+            l.svc = linktab::SVC_OBJECTS;
+            println!("ok    objects: process {k} takes the object calls of tenants with obj= on listener {}, reached by no task by name; each call tagged with its tenant", l.name);
         }
     }
     // The copies of one gateway: one tenant, one shared port.
@@ -5938,7 +5985,7 @@ fn links_setup(nproc: usize) {
                 continue;
             }
             match ls.iter_mut().find(|l| l.name == name) {
-                Some(l) if l.egress => fatal(&format!("process {k}: link={name}: the egress task's listener is reached only by tenants' fetch_open")),
+                Some(l) if l.svc != linktab::SVC_NONE => fatal(&format!("process {k}: link={name}: a service's listener (the egress task's, the objects task's) is reached only by tenants' fetch_open and obj_open")),
                 Some(l) if l.owner as usize == k => fatal(&format!("process {k}: link={name}: a task does not link to its own listener")),
                 Some(l) => {
                     if l.relays.contains(&(k as u8)) {
@@ -5957,7 +6004,7 @@ fn links_setup(nproc: usize) {
             }
         }
     }
-    if let Some(l) = ls.iter().find(|l| l.relays.is_empty() && !l.egress) {
+    if let Some(l) = ls.iter().find(|l| l.relays.is_empty() && l.svc == linktab::SVC_NONE) {
         fatal(&format!("process {}: listen={}: no task links to it (link=)", l.owner, l.name));
     }
     // Each clone slot of a template that listens has a copy of each of its
