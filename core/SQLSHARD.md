@@ -1,0 +1,221 @@
+# SQLite for functions: one writer per shard, object storage as the backplane
+
+The plan, set on 2026-12-17: bring the database back for functions on the
+capability ABI, replacing `sqlrep`'s node-to-node replication (SQLITE.md)
+with something simpler to deploy, configure, maintain and debug.
+
+* **Nodes never talk to each other.** No peer ports, no discovery, no
+  failure detection between nodes. Each node talks only to object storage.
+  Every node is the same and needs only the bucket and the shard count.
+* **One writer per shard.** Functions' databases are grouped in shards (a
+  shard holds many functions, of any tenants). Whoever holds a shard's
+  **lease** in object storage serves every database in it. Each database
+  keeps its own log.
+* **A commit is answered only once object storage holds it.** Each group of
+  commits is one numbered object, written only if no object of that number
+  exists (`If-None-Match: *`). A node that takes over a database first
+  **seals** its log, so an old owner's next commit finds its number taken
+  and is refused before anyone is told it happened. That settles any
+  conflict between an old and a new owner before a commit is accepted.
+* **The load balancer does the routing.** One target group per shard,
+  whose health check passes only on the node holding that shard's lease.
+
+The accepted costs are a failover of roughly 20 to 40 s, and an object
+storage round trip on every commit (shared by the commits that arrive
+while one is in flight).
+
+## What is in object storage
+
+Every piece of cluster state is a small object a person can read with
+`aws s3 cp`. With bucket versioning on, each lease object's history is a
+log of who owned the shard and when.
+
+```text
+shard/0003/lease                  owner=NODE epoch=E renewal=R lease_ms=D
+db/NAME/log/00000000000000000001  a record: a group of commits' WAL frames, or an epoch's start
+db/NAME/log/00000000000000000002  ...
+db/NAME/snap/00000000000000000040 the whole database after record 40
+```
+
+The library that decides all of this is `guest/linux/dbshard` (no I/O,
+no std: the db task carries it out).
+
+### The lease (`dbshard::lease`)
+
+* **The owner** writes the lease object again every third of the lease
+  (10 s by default), `renewal` one higher, each time only if it is still
+  the version it wrote last (`If-Match`). It counts itself the owner until
+  the lease, less an eighth, has passed since it *sent* the last renewal
+  that stored. A renewal that finds another version there was deposed and
+  stops at once.
+* **Every node reads every shard's lease** every third of a lease. A node
+  takes a shard only when a request for it has arrived, and only once it
+  has seen the same version stay there for a whole lease by its own clock.
+  It writes itself in with the epoch one higher, only if that version is
+  still there. With no lease object yet, the first node that wants the
+  shard writes one, epoch 1, only if there is still none.
+* **No clocks are compared between nodes.** Each node measures only its own
+  durations; the eighth left off covers clock rates that differ by up to
+  that much.
+* **A put whose outcome is not known** (a timeout, a dropped connection) is
+  tried again with the same body. If the object then holds exactly that
+  body, it stored, and the lease counts from when it was first sent.
+* **A node shutting down** can release its leases: it stops serving, then
+  writes the lease as lasting 0 ms, and the next node to want it takes it
+  at once.
+
+The lease decides which node serves, and makes sure a node that lost a
+shard stops answering reads before another begins. It never decides
+whether a commit is accepted: the log does.
+
+### The log (`dbshard::log`, `dbshard::rec`)
+
+* **Records** are numbered from 1 with no gaps. Each names the SHA-256 of
+  the record before it and ends with the SHA-256 of its own bytes, so a
+  restore checks one unbroken history and names any damaged, missing or
+  swapped object instead of skipping it. The epoch is *inside* each record
+  (for the person reading it), not in its name: two owners trying the same
+  number must collide, or the conditional write would decide nothing.
+* **Opening a database** (on the first request for it after its shard is
+  taken): the newest snapshot that checks out (an older one if not), every
+  record after it, then the seal, a `Start` record under the node's epoch
+  at the next number. If an old owner took that number meanwhile, its
+  record is read too and the seal goes at the number after. Once a seal
+  stores, no other node can add to the log: a node writes a record only
+  after the one before it, and the one before the seal was already there.
+* **A commit** is a record at the next number, answered once it stores. If
+  the number is taken by a record that is not the node's own, the node was
+  deposed: the commit is refused (a definite no, safe to retry elsewhere)
+  and the database is dropped from memory. If a put's outcome stays
+  unknown past its deadline (5 s), the answer is 503 "outcome unknown" and
+  the database is dropped; opening it again finds out.
+* **A node that gets a shard back** while it still holds a database in
+  memory tries the seal at its own next number (`Log::reseal`). If that
+  stores, nothing was written since, and what it holds is the whole
+  history; if not, it opens the database again from the store.
+* **Snapshots** are the whole database after a record, written by the
+  owner every so many records; any snapshot is a valid starting point,
+  since it reflects records that can never change.
+
+### Checked (`guest/linux/dbshard`, `cargo test`, in CI)
+
+Case by case, against a store with S3's rules for conditional puts: a
+lease taken, renewed under watch for 40 s and never taken over, then taken
+only after it ran out, and the old owner deposed on its return; a release
+taken at once; a renewal that stored but went unanswered recognised as
+the node's own; a new owner sealing and the old one refused; an old
+owner's commit that stored late kept, with the seal after it; a seal
+stepping past two records an old owner adds while it seals; restores from
+the newest good snapshot, from an older one when the newest is damaged,
+and refused, naming the object, on a damaged, missing or swapped record.
+
+Then a simulation, 40 runs of three nodes: clocks at rates up to 6% apart,
+store calls interleaved at random, 3% failing before and 3% after taking
+effect, 2% of answers up to 3 s late, nodes cut off from the store for up
+to four leases while still running, and nodes restarted with nothing in
+memory. It checks at every step that at most one node counts itself the
+owner, at every read that the node holds exactly the store's history, at
+every answered commit that the node's history is the store's, and at the
+end that every answered commit is in the history in the order answered.
+About 11,000 commits, 11,000 reads and 1,700 takeovers in all.
+
+`planted.py` plants seven bugs, each of which the tests must catch: a
+takeover after half a lease, a lease counted from the answer instead of
+from sending, no margin for clock rates, a database opened without a seal,
+a taken number counted as the node's own commit, a restore that ignores
+the chain, and a restore past a missing record.
+
+## How it runs on the capability ABI
+
+The rest is to build, one pull request a step.
+
+**The db task** (`role=db`, one per node, like the egress task): Rust
+without std on caprt, libSQL's amalgamation built against native wasi-libc
+(as CPython and QuickJS are), its own TCP to object storage through
+`s3cap` (which needs to return a put's `ETag` and take `start-after` on a
+listing). Each database lives in the task's memory, behind a VFS over
+memory (the WAL and database parts of `sqlrep`'s `region.rs`), in WAL mode
+with exclusive locking. A commit's frames are read with
+`libsql_wal_get_frame` and become the payload of one record; a restore
+applies them with `libsql_wal_insert_begin/frame/end`, as `sqlrep`'s
+replicas do. Object storage is the only durable copy, so the node has no
+disk to look after. The price is that a database is held in RAM: its size
+is capped by the task's `heap=` share until capability tasks get a raw
+region to cache on.
+
+* **Group commit.** One record in flight per database. Requests that
+  arrive meanwhile run as the next group once it lands, and all of a
+  group's answers, reads included, go out when its record stores. So no
+  answer ever shows a commit that may yet be refused.
+* **Health.** The task listens on its own port (8091 by default) and
+  answers `GET /shard/N/health` with 200 only while it serves shard N.
+  The gateway does not change. `GET /status` shows every lease's line.
+* **Not the owner.** A request for a shard the node does not serve is
+  answered 503 with `Retry-After: 1` and wakes that shard's lease, so the
+  node takes it if it has run out.
+
+**`db_open` (call 89)**, mirroring `fetch_open` (call 88): a link to the db
+task's listener, which no task reaches by name or `link=`. Before the run
+holds its end, the core writes a tag into it from the run's own registry
+line, `LAB-DB/1 TENANT NAME SHARD`, so a function can open only its own
+database and the db task trusts nothing the run says about itself. It is
+granted only to registry tenants whose line says `db=SHARD`. This is the
+one addition the capability ABI needs: the verified `connect_tagged` takes
+a second kind of listener, and `capgate` and the fuzzers learn call 89.
+
+**Python and JavaScript** get a batch API in the shape of D1's: a call
+runs a list of statements with their parameters as one transaction and
+returns each one's rows, so no transaction is held open across round
+trips. The wire between a run and the db task is parsed by a small no-std
+crate, fuzzed as `fetchproto` is.
+
+**Routing.** One ALB target group per shard, every node registered in
+each, the health check on port 8091 at `/shard/N/health` (interval 5 s,
+the shortest ALB allows). **The shard is in the host name** (chosen
+2026-12-17): a function is served at `NAME.sN.DOMAIN`, and each shard has
+one ALB rule, host `*.sN.DOMAIN`, to its target group. The gateway already
+takes the tenant from the first label, so it does not change; the
+function's registry line says `db=N` too, and the db task answers 503
+naming the mismatch if the two ever disagree. This needs no per-function
+configuration at the balancer and scales to any number of functions;
+moving a function to another shard changes its host name. When a shard's owner dies its target
+group has no healthy target and the ALB fails open, sending its requests
+to every node; the first node whose lease view has run out takes the
+shard, and its health check passes within two intervals.
+
+**Failover, end to end.** The owner dies. Its lease runs out 10 s after
+its last renewal, by which time the ALB has also seen two failed checks
+(10 s) and fails open. The next request that reaches any node takes the
+shard and is served once the database is restored; the ALB sends the
+shard only to that node after two passing checks (10 s more). Requests on
+other nodes meanwhile get 503 to retry. About 20 to 25 s in all.
+
+**What it costs in requests** (S3 Standard, $0.005 per 1,000 writes): a
+renewal every 3.3 s is about $4 a month per shard; each node's reads of
+each lease about $0.30 a month per shard; and each group of commits is a
+write, $5 per million groups. A busy database is the main cost: 100
+groups a second is about $1.30 an hour. S3 Express One Zone writes cost
+about a quarter as much and answer in single-digit milliseconds;
+whether its directory buckets take both conditional headers is to check
+before using it.
+
+**Still to come**, after these steps: deleting records older than the
+oldest kept snapshot, and old snapshots (retention); a database bigger
+than RAM; TLS to object storage (the store is reached over plain HTTP on
+the machines' own network, as for the code loader).
+
+## The migration, step by step
+
+1. [x] The lease and the log, as a library with its tests and planted
+   bugs (`guest/linux/dbshard`), and this plan.
+2. [ ] The db task: libSQL on wasi-libc in memory, `s3cap` with ETags and
+   `start-after`, group commit, the health port; tested on the host against
+   moto (conditional writes) and on QEMU.
+3. [ ] `db_open` (call 89) in the core, the `db=` key on a registry line,
+   the tag, the proofs and fuzzers.
+4. [ ] The batch API for Python and JavaScript, end to end on QEMU.
+5. [ ] The AWS driver: a target group per shard, health checks on 8091,
+   one `*.sN.DOMAIN` rule per shard.
+6. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
+   transports, promotion, write-all, forwarding) and its CI job, keeping
+   what moved: the frame calls, the VFS, and the restore drills' ideas.

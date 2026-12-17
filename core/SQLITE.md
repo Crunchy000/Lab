@@ -1,5 +1,9 @@
 # SQLite for apps on the core, replicated
 
+> **Being replaced (2026-12-17)** by one writer per shard with object
+> storage as the only thing nodes share: `SQLSHARD.md`. What follows is
+> `sqlrep`, the Linux app that design migrates from.
+
 The goal, set on 2026-12-10: a SQLite database that an app on the core owns
 and uses in-process, as a Cloudflare Durable Object does, with copies on
 other machines. Version 1 replicates **asynchronously**: a commit is local
