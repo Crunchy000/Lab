@@ -28,6 +28,7 @@ the operator says otherwise). A call that cannot be made raises
 from wasi_http when the link itself failed.
 """
 
+import builtins as _builtins
 import json as _json
 import time as _time
 from urllib.parse import quote as _quote
@@ -151,7 +152,7 @@ def put(key, data, content_type=None, if_match=None, if_none_match=None):
     if isinstance(data, str):
         data = data.encode("utf-8")
         content_type = content_type or "text/plain; charset=utf-8"
-    elif isinstance(data, (dict, list)):
+    elif isinstance(data, (dict, _builtins.list)):
         data = _json.dumps(data, separators=(",", ":")).encode("utf-8")
         content_type = content_type or "application/json"
     else:

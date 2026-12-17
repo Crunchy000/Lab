@@ -230,7 +230,7 @@ need(call("alpha", "/del", k=P + "never-was")["ok"], "a delete of a key that is 
 # Size.
 r = call("alpha", "/putbig", k=P + "big", n=1536 * 1024)
 g = call("alpha", "/get", k=P + "big", sum=1)
-need(r["stored"] and g["len"] == 1536 * 1024 and g["pattern"], "1.5 MiB written and read back", {**g})
+need(r.get("stored") and g.get("len") == 1536 * 1024 and g.get("pattern"), "1.5 MiB written and read back", [r, g])
 r = call("alpha", "/putbig", k=P + "huge", n=3 << 20)
 need(not r["ok"] and r["status"] == 413, "3 MiB refused (the objects task's max_mib=2): 413", r)
 
