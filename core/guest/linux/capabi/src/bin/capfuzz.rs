@@ -834,7 +834,7 @@ impl Fuzz {
 }
 
 /// The calls it makes, as a weighted pool (repeats are weights).
-const CALLS: [u64; 64] = [
+const CALLS: [u64; 65] = [
     nr::ARGS_SIZES_GET, nr::ARGS_GET, nr::ENVIRON_SIZES_GET, nr::ENVIRON_GET, nr::CLOCK_RES_GET, nr::CLOCK_TIME_GET,
     nr::RANDOM_GET, nr::SCHED_YIELD, nr::POLL_ONEOFF, nr::POLL_ONEOFF, nr::FD_WRITE, nr::FD_READ, nr::FD_READ, nr::FD_READ,
     nr::FD_CLOSE, nr::FD_FDSTAT_GET, nr::FD_PRESTAT_GET, nr::FD_PRESTAT_DIR_NAME, nr::SOCK_ACCEPT, nr::SOCK_RECV, nr::SOCK_SEND,

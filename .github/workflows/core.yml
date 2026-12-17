@@ -444,9 +444,10 @@ jobs:
     # Then templates, clones and layers on their own (clone.sh, layers.sh,
     # clone-bench.sh), and outgoing requests from Python and JS tenants
     # (fetch.sh). The interpreter is cached on its inputs (about 6 minutes
-    # without).
+    # without). Then object storage from tenants through the objects task
+    # (objects.sh), on an S3 emulator.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     defaults:
       run:
         working-directory: core
@@ -476,6 +477,12 @@ jobs:
         run: cd guest/linux/fetchproto && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: Outgoing requests (fetch) from JS and Python registry tenants through the egress task - by name over HTTP and TLS, at most fetch= a request and six at once, private and node addresses refused (two cores)
         run: guest/fetch.sh
+      - name: Object calls' bytes on the host - a run's call, its key checks, the objects task's answer, a listing kept to the tenant's own prefix
+        run: cd guest/linux/objproto && cargo test --release -q --target x86_64-unknown-linux-gnu
+      - name: An S3 emulator for the objects task (moto)
+        run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
+      - name: Object storage (obj_open) from JS and Python registry tenants through the objects task - each tenant's own space in a shared bucket, conditional puts, listings with cursors, at most obj= calls a request, tenants without obj= refused (two cores)
+        run: OBJECTS_MOTO=/tmp/moto/bin/moto_server guest/objects.sh
 
   net:
     needs: changes

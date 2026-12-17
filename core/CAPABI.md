@@ -83,6 +83,7 @@ library both include.
 | 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
 | 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
 | 88 | `fetch_open(*fd)` | a registry run's outgoing request: the connecting end of a link to the egress task (`role=egress`), the core's tag for the run's tenant already in it. NOTCAPABLE without `fetch=` on its tenant's line, DQUOT once this request has made its `fetch=`, BUSY with six open, AGAIN while the egress task's backlog is full (below, "Outgoing requests") |
+| 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage"). 89 and 90 are kept for `db_open` and a call to another function |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -102,7 +103,7 @@ gate `envelope::may_install_code_exec`), and that role may make no other
 core call (`lemma_loader_only_code`).
 Call 88 is a run's outgoing request (below): any task may make it, and
 only a run of a registry tenant whose line says `fetch=N` gets anything
-but NOTCAPABLE.
+but NOTCAPABLE. Call 91, an object call, is the same with `obj=N`.
 
 ## Ephemeral files
 
@@ -557,6 +558,67 @@ x86-64 egress task (ring's assembly for that target needs SSE, which the
 task build turns off), HTTP/2 to origins, streaming bodies, and
 wasi:config (configuration by name), which is the next part of
 wasi-cloud-core to follow.
+
+## Object storage
+
+A function reads and writes its tenant's own space in S3-compatible object
+storage (our `objstore`, S3, MinIO) as a Worker uses an R2 binding:
+`env.OBJECTS.get/put/head/delete/list` in JavaScript, `lab_objects` in
+Python. No run holds the store's keys or a connection to it: each call is
+a link to one task on the node, the objects task, which does.
+
+* **Whose objects.** `obj=N` on a registry tenant's line (or a template's)
+  lets each request a run serves make N object calls (0 to 10,000; none
+  without it), at most six open at once: the same verified count as
+  `fetch=` (`fetch::Fetches`, a second one per run), started again at each
+  `sock_accept`. `obj_open` opens a link to the objects task's listener,
+  which no task reaches by name or `link=`, and the core writes its tag
+  first, `LAB-OBJ/1 TENANT NAME`, from the run's own registry line
+  (verified `linktab::connect_tagged`: only a listener of the service
+  asked for, `SVC_OBJECTS`, the tag first). The objects task trusts that
+  tag and nothing the run writes about itself, and puts every key beneath
+  that tenant's prefix, `s3://BUCKET/PREFIX/T/KEY`: every function of
+  tenant T shares the space, and no other tenant reaches it.
+* **The call** (`guest/linux/objproto`, no std, strict, fuzzed): one per
+  link, HTTP/1.1-shaped. `GET`, `HEAD`, `DELETE /KEY`; `PUT /KEY` with a
+  Content-Length body, an optional Content-Type and `If-Match: ETAG` or
+  `If-None-Match: *` (412 when not met); a listing, `GET
+  /?prefix=P&after=K&limit=N&delimiter=/`, answered as JSON (`objects`
+  with key, size, ETag and time, `prefixes`, `truncated`, `cursor`: the
+  name to list after). A key is 1 to 1024 bytes of UTF-8, no control
+  character or `\`, and no empty, `.` or `..` part between slashes (a
+  trailing slash is allowed), so even a store or proxy that resolves them
+  keeps it beneath the prefix; anything else is 400. A listing keeps only
+  the keys beneath the tenant's prefix, whatever the store answers. The
+  answer is in the egress task's format (status, fields `etag`, `size`,
+  `content-type`, `last-modified`, chunked body), so the runtimes read it
+  as they read a `fetch()`'s.
+* **The objects task** (`guest/linux/objects`, `role=objects`, one on a
+  node, its own TCP, not a template or a clone, and never also the egress
+  task: the task that holds the keys parses nothing from the internet):
+
+  ```text
+  abi=cap objects s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] [max_mib=8]
+      role=objects tcp=own listen=NAME out=A.B.C.D:PORT env=/secrets/T/objects.env
+  ```
+
+  It signs each call with SigV4 (`s3cap`, over the verified SHA-256), with
+  the keys of its `env=` file, and reaches the store only at the address
+  its `out=` names (the core drops any other frame). It logs each call as
+  `tenant T NAME: METHOD -> status`, never its key. Limits: `max_mib` an
+  object (8 by default, at most 64; 413 past it), 32 calls at once and 8
+  for one tenant (429), 30 s for the store and for a run's call.
+
+`guest/objects.sh` checks it all from JS and from Python tenants against
+moto on the host: put, get, head, delete; the object at `fn/20/KEY` in the
+bucket and nowhere else; a second function of the same tenant sharing it
+and another tenant not seeing it, in a get or a listing; conditional puts;
+listings with a delimiter and paged with a cursor; 1.5 MiB read back and 3
+MiB refused; keys with `..` and empty parts refused with nothing written;
+the ninth call of a request refused under `obj=8`, and a tenant without
+`obj=` refused. Not yet: ranged reads and streamed bodies (an object is
+held whole, up to `max_mib`), multipart uploads, a quota of bytes per
+tenant, and presigned URLs a function could hand its own clients.
 
 ## wasi-libc, native
 
