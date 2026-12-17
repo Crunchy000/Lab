@@ -205,6 +205,29 @@ pub fn fetch_open() -> Result<c_int, u64> {
     if r == 0 { Ok(fd as c_int) } else { Err(r) }
 }
 
+/// The capability ABI's `call_open` (capabi/src/nr.rs CALL_OPEN, 90): the
+/// connecting end of a link to the machine's egress task, for one call to
+/// function `name`, which routes it there; non-blocking; else the WASI
+/// errno (NOTCAPABLE: `name` is not on this run's `call=`; DQUOT: it has
+/// made all the calls it may for this request; BUSY: six are open; AGAIN:
+/// the egress task is full; INVAL: no name, or one over 64 bytes).
+pub fn call_open(name: &[u8]) -> Result<c_int, u64> {
+    let mut fd: u32 = 0;
+    let p = &mut fd as *mut u32 as u64;
+    let r: u64;
+    // SAFETY: the core reads `name` (its own bytes, `len` of them) and
+    // writes four bytes at `p`, our own `fd`, or nothing.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("svc #2", inout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64, in("x2") p, in("x8") 90u64, options(nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inout("rax") 90u64 | (1u64 << 62) => r, in("rdi") name.as_ptr() as u64, in("rsi") name.len() as u64, in("rdx") p, out("rcx") _, out("r11") _, options(nostack));
+    }
+    if r == 0 { Ok(fd as c_int) } else { Err(r) }
+}
+
 /// A whole file, beneath a preopened directory, at most `max` bytes; else
 /// errno.
 pub fn read_file(path: &str, max: usize) -> Result<alloc::vec::Vec<u8>, c_int> {

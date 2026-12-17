@@ -50,6 +50,11 @@ pub const MAX_URI: usize = 8 * 1024;
 /// The core's tag: `TAG`, the tenant's number, a space, its name, a newline.
 pub const TAG: &[u8] = b"LAB-FETCH/1 ";
 
+/// The core's tag on a call to another function (`call_open`): `CALL_TAG`,
+/// the caller's tenant number, a space, its name, a space, the function
+/// called, a newline.
+pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
+
 /// What starts an error answer.
 pub const ERR: &[u8] = b"LAB-ERR ";
 
@@ -128,23 +133,57 @@ pub fn err_line(c: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------------ tag --
 
-/// The tag the core wrote: (tenant number, tenant name, its length in
-/// bytes). `None` until the newline has come (or if it is not one: the
+/// Who the core says asks, from its tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    /// The caller's tenant number.
+    pub tenant: u8,
+    /// The caller's name (its registry line's, or its listener's).
+    pub name: String,
+    /// A call to another function (`CALL_TAG`): the function called, which
+    /// the caller's line lets it call. `None`: an outgoing request
+    /// (`TAG`).
+    pub callee: Option<String>,
+    /// The tag's length in bytes, its newline included.
+    pub len: usize,
+}
+
+/// A name in a tag: 1 to 64 bytes, no space.
+fn tag_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && !n.contains(' ')
+}
+
+/// The tag the core wrote: an outgoing request's (`TAG`: the tenant's
+/// number and name) or a call's (`CALL_TAG`: the same, then the function
+/// called). `None` until the newline has come (or if it is not one: the
 /// core writes only well-formed tags, so the task drops the link).
-pub fn tag(b: &[u8]) -> Option<Result<(u8, String, usize), ()>> {
+pub fn tag(b: &[u8]) -> Option<Result<Tag, ()>> {
     let nl = match b.iter().position(|&c| c == b'\n') {
         Some(i) => i,
-        None => return if b.len() > TAG.len() + 4 + 64 { Some(Err(())) } else { None },
+        None => return if b.len() > CALL_TAG.len() + 4 + 64 + 1 + 64 { Some(Err(())) } else { None },
     };
     let line = &b[..nl];
-    let Some(rest) = line.strip_prefix(TAG) else { return Some(Err(())) };
+    let (rest, call) = match (line.strip_prefix(TAG), line.strip_prefix(CALL_TAG)) {
+        (Some(r), _) => (r, false),
+        (None, Some(r)) => (r, true),
+        (None, None) => return Some(Err(())),
+    };
     let Ok(text) = core::str::from_utf8(rest) else { return Some(Err(())) };
-    let Some((t, name)) = text.split_once(' ') else { return Some(Err(())) };
+    let Some((t, names)) = text.split_once(' ') else { return Some(Err(())) };
     let Ok(t) = t.parse::<u8>() else { return Some(Err(())) };
-    if name.is_empty() || name.len() > 64 || name.contains(' ') {
+    let (name, callee) = if call {
+        let Some((n, c)) = names.split_once(' ') else { return Some(Err(())) };
+        if !tag_name(c) {
+            return Some(Err(()));
+        }
+        (n, Some(String::from(c)))
+    } else {
+        (names, None)
+    };
+    if !tag_name(name) {
         return Some(Err(()));
     }
-    Some(Ok((t, String::from(name), nl + 1)))
+    Some(Ok(Tag { tenant: t, name: String::from(name), callee, len: nl + 1 }))
 }
 
 // ------------------------------------------------------------- requests --

@@ -596,6 +596,14 @@ impl Fuzz {
             // An outgoing request: no task here is a registry run with
             // `fetch=`, so it is refused, whatever the pointer.
             nr::FETCH_OPEN => a[0] = self.out(),
+            // A call to another function: no task here is a registry run
+            // with `call=`, so it is refused, whatever the name.
+            nr::CALL_OPEN => {
+                let len = if self.r.chance(4) { self.len() } else { 1 + self.r.below(70) };
+                a[0] = self.ptr(len);
+                a[1] = len;
+                a[2] = self.out();
+            }
             nr::NET_CLAIM => {
                 a[0] = if self.r.chance(2) { self.net } else { self.r.below(16) };
                 a[1] = if self.r.chance(2) { self.r.below(65536) } else { self.r.next() };
@@ -833,7 +841,7 @@ impl Fuzz {
 }
 
 /// The calls it makes, as a weighted pool (repeats are weights).
-const CALLS: [u64; 64] = [
+const CALLS: [u64; 65] = [
     nr::ARGS_SIZES_GET, nr::ARGS_GET, nr::ENVIRON_SIZES_GET, nr::ENVIRON_GET, nr::CLOCK_RES_GET, nr::CLOCK_TIME_GET,
     nr::RANDOM_GET, nr::SCHED_YIELD, nr::POLL_ONEOFF, nr::POLL_ONEOFF, nr::FD_WRITE, nr::FD_READ, nr::FD_READ, nr::FD_READ,
     nr::FD_CLOSE, nr::FD_FDSTAT_GET, nr::FD_PRESTAT_GET, nr::FD_PRESTAT_DIR_NAME, nr::SOCK_ACCEPT, nr::SOCK_RECV, nr::SOCK_SEND,
@@ -843,7 +851,7 @@ const CALLS: [u64; 64] = [
     nr::THREAD_SET_TLS, nr::TASK_FREEZE, nr::FD_PWRITE, nr::PATH_UNLINK_FILE, nr::FD_RENUMBER,
     nr::LINK_CONNECT, nr::NET_OPEN, nr::NET_CLAIM, nr::NET_TAKE, nr::NET_SEND, nr::NET_INFO, nr::NET_BLOCK,
     nr::CORE_LOAD, nr::CORE_LOGS, nr::CORE_STATS, nr::CORE_TNONCE, nr::CORE_TLOGS, nr::CORE_TSHIP,
-    nr::CORE_CODEWANT, nr::CORE_CODE, nr::FETCH_OPEN,
+    nr::CORE_CODEWANT, nr::CORE_CODE, nr::FETCH_OPEN, nr::CALL_OPEN,
 ];
 
 /// A thread of the fuzzer: random calls on the shared arena for a while,

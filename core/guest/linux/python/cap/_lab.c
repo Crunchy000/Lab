@@ -16,6 +16,11 @@
  *                   egress task, non-blocking, or minus the WASI errno
  *                   (NOTCAPABLE 76: none allowed; DQUOT 19: all made for
  *                   this request; BUSY 10: six open; AGAIN 6: try again)
+ *   call_open(name) call_open (call 90): a call's link to the egress task,
+ *                   which routes it to function NAME, non-blocking, or
+ *                   minus the WASI errno (NOTCAPABLE 76: NAME is not on
+ *                   this run's call=; DQUOT 19: all its calls made for this
+ *                   request; BUSY 10: six open; AGAIN 6: try again)
  *
  * No other system call: each is the C library's or the core's own.
  */
@@ -154,6 +159,33 @@ static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) {
     return PyLong_FromUnsignedLong(fd);
 }
 
+static PyObject *lab_call_open(PyObject *self, PyObject *arg) {
+    Py_ssize_t len = 0;
+    const char *name = PyUnicode_AsUTF8AndSize(arg, &len);
+    if (name == NULL)
+        return NULL;
+    uint32_t fd = 0;
+    unsigned long r;
+#if defined(__aarch64__)
+    register unsigned long x0 __asm__("x0") = (unsigned long)name;
+    register unsigned long x1 __asm__("x1") = (unsigned long)len;
+    register unsigned long x2 __asm__("x2") = (unsigned long)&fd;
+    register unsigned long x8 __asm__("x8") = 90;
+    __asm__ volatile("svc #2" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    r = x0;
+#elif defined(__x86_64__)
+    unsigned long rax = 90UL | (1UL << 62);
+    register unsigned long rdi __asm__("rdi") = (unsigned long)name;
+    register unsigned long rsi __asm__("rsi") = (unsigned long)len;
+    register unsigned long rdx __asm__("rdx") = (unsigned long)&fd;
+    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi), "r"(rsi), "r"(rdx) : "rcx", "r11", "memory");
+    r = rax;
+#endif
+    if (r != 0)
+        return PyLong_FromLong(-(long)r);
+    return PyLong_FromUnsignedLong(fd);
+}
+
 static PyMethodDef methods[] = {
     {"freeze", lab_freeze, METH_NOARGS, "task_freeze: 0 in a clone or layer of the frozen task, else the WASI errno."},
     {"args", lab_args, METH_NOARGS, "The command line as the core holds it now."},
@@ -162,6 +194,7 @@ static PyMethodDef methods[] = {
     {"accept", lab_accept, METH_O, "A connection on a listener (non-blocking), or None."},
     {"shutdown", lab_shutdown, METH_O, "No more to send on a connection."},
     {"fetch_open", lab_fetch_open, METH_NOARGS, "An outgoing request's link to the egress task, or minus the WASI errno."},
+    {"call_open", lab_call_open, METH_O, "A call's link to the egress task, routed to the function named, or minus the WASI errno."},
     {NULL, NULL, 0, NULL},
 };
 

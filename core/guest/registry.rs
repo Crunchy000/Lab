@@ -5,7 +5,7 @@
 //! tenants, one a line:
 //!
 //! ```text
-//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [fetch=N] [tmp=KiB] [key=HEX] [code=GUEST] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [fetch=N] [call=NAME,...] [tmp=KiB] [key=HEX] [code=GUEST] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
 //! ```
 //!
 //! `code=GUEST` (an absolute path, `/app` say): the tenant's code comes from
@@ -21,6 +21,12 @@
 //! `fetch=N`: each request the tenant serves may make N outgoing requests
 //! through the machine's egress task (`fetch_open`, `src/fetch.rs`); none
 //! without it.
+//!
+//! `call=NAME,...`: each request the tenant serves may call these other
+//! functions (`call_open`, call 90), up to `nr::CALL_MAX` times, through
+//! the egress task, which routes each call to NAME's layer and retries it
+//! while NAME cannot take it yet. Each NAME is a line of this file with
+//! the same `tenant=`: a function calls only its own tenant's functions.
 //!
 //! `tmp=KiB`: each run of the tenant has its own empty `/tmp` of up to
 //! that much, writable (`guest/tmp.rs`), gone when the run ends.
@@ -105,6 +111,9 @@ pub struct Entry {
     /// `fetch=N`: the outgoing requests each of its runs may make for each
     /// request it serves (`fetch_open`; 0, none, if not given).
     pub fetch: u32,
+    /// `call=NAME,...`: the functions each of its runs may call
+    /// (`call_open`), each of its own tenant (empty: none).
+    pub call: Vec<String>,
     /// `tmp=KiB`: each run's ephemeral `/tmp` (0, none, if not given).
     pub tmp_kib: u32,
     /// Its layer's arguments.
@@ -294,7 +303,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, code: None, fetch: 0, tmp_kib: 0, args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, code: None, fetch: 0, call: Vec::new(), tmp_kib: 0, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
@@ -316,6 +325,17 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 e.tmp_kib = v.parse::<u32>().ok().filter(|&n| (1..=crate::TMP_MAX_KIB).contains(&n)).ok_or_else(|| alloc::format!("line {at}: tmp={v} is not 1 to {} (KiB)", crate::TMP_MAX_KIB))?;
             } else if let Some(v) = w.strip_prefix("fetch=") {
                 e.fetch = v.parse::<u32>().ok().filter(|&n| n <= crate::fetch::MAX_CAP).ok_or_else(|| alloc::format!("line {at}: fetch={v} is not 0 to {}", crate::fetch::MAX_CAP))?;
+            } else if let Some(v) = w.strip_prefix("call=") {
+                for c in v.split(',') {
+                    let ok = !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                    if !ok || e.call.iter().any(|x| x == c) {
+                        return Err(alloc::format!("line {at}: call={v}: give the names of other functions of its tenant, each once, by commas"));
+                    }
+                    e.call.push(String::from(c));
+                }
+                if e.call.len() > MAX_CALL_NAMES {
+                    return Err(alloc::format!("line {at}: call={v}: at most {MAX_CALL_NAMES} functions"));
+                }
             } else if let Some(v) = w.strip_prefix("key=") {
                 e.key = Some(key_of(v).ok_or_else(|| alloc::format!("line {at}: key= is not a public key (120 hex digits)"))?);
             } else if let Some(v) = w.strip_prefix("code=") {
@@ -329,7 +349,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
             } else if let Some(v) = w.strip_prefix("dir=") {
                 e.dirs.push(crate::parse_dir(v).ok_or_else(|| alloc::format!("line {at}: dir={v}: give HOST::GUEST:ro, both absolute"))?);
             } else if w.contains('=') && e.args.is_empty() {
-                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, fetch=, tmp=, key=, code=, env= and dir=, then its arguments"));
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, fetch=, call=, tmp=, key=, code=, env= and dir=, then its arguments"));
             } else {
                 e.args.push(String::from(w));
             }
@@ -340,8 +360,21 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         }
         out.push(e);
     }
+    // Each function called is a line of the file, of the caller's tenant.
+    for e in &out {
+        for c in &e.call {
+            match out.iter().find(|x| x.name == *c) {
+                Some(x) if x.tenant == e.tenant => {}
+                Some(x) => return Err(alloc::format!("{}: call={c}: {c} is tenant {}'s, not tenant {}'s: a function calls only its own tenant's functions", e.name, x.tenant, e.tenant)),
+                None => return Err(alloc::format!("{}: call={c}: no line names {c}", e.name)),
+            }
+        }
+    }
     Ok(out)
 }
+
+/// The most functions one line may name in `call=`.
+pub const MAX_CALL_NAMES: usize = 16;
 
 // Each layer id's state, tenant, runs under way and generation: the
 // verified `regids::Ids`, under its own lock (taken last: nothing else is
