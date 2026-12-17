@@ -6,8 +6,10 @@
 //! and empty components resolved as if the directory were the root. And
 //! after every step, every directory and file in the table is checked
 //! here to be canonical and at or beneath a directory that was granted:
-//! whatever was asked, through `grant_dir`, `open`, `for_clone` or
-//! `restore` from any bytes.
+//! whatever was asked, through `grant_dir`, `grant_tmp`, `open`,
+//! `for_clone` or `restore` from any bytes; and every one with the write
+//! right is at or beneath a directory granted writable (`grant_tmp`), never
+//! only a read-only one.
 #![no_main]
 
 use core_fuzz::captab::{Caps, Fd};
@@ -23,8 +25,8 @@ enum M {
     Link(usize, bool),
     Conn(usize),
     Net,
-    Dir(Vec<u8>, Option<Vec<u8>>),
-    File(Vec<u8>, u64),
+    Dir(Vec<u8>, Option<Vec<u8>>, bool),
+    File(Vec<u8>, u64, bool, bool),
 }
 
 fn view(f: &Fd) -> M {
@@ -36,8 +38,8 @@ fn view(f: &Fd) -> M {
         Fd::Link { id, nonblock } => M::Link(*id, *nonblock),
         Fd::Conn { id } => M::Conn(*id),
         Fd::Net => M::Net,
-        Fd::Dir { path, name } => M::Dir(path.clone(), name.clone()),
-        Fd::File { path, pos } => M::File(path.clone(), *pos),
+        Fd::Dir { path, name, write } => M::Dir(path.clone(), name.clone(), *write),
+        Fd::File { path, pos, write, append } => M::File(path.clone(), *pos, *write, *append),
     }
 }
 
@@ -110,8 +112,8 @@ fn saved(m: &[Option<M>], listeners: &[usize]) -> Option<Vec<u8>> {
                 let ord = listeners.iter().position(|l| l == li)?;
                 v.extend_from_slice(&[4, ord as u8, *nb as u8]);
             }
-            Some(M::Dir(p, n)) => {
-                v.push(5);
+            Some(M::Dir(p, n, w)) => {
+                v.push(if *w { 7 } else { 5 });
                 text(&mut v, p);
                 match n {
                     Some(n) => {
@@ -121,7 +123,8 @@ fn saved(m: &[Option<M>], listeners: &[usize]) -> Option<Vec<u8>> {
                     None => v.push(0),
                 }
             }
-            Some(M::File(p, pos)) => {
+            Some(M::File(_, _, true, _)) => return None,
+            Some(M::File(p, pos, ..)) => {
                 v.push(6);
                 text(&mut v, p);
                 v.extend_from_slice(&pos.to_le_bytes());
@@ -146,14 +149,15 @@ fn put(m: &mut Vec<Option<M>>, x: M) -> Option<usize> {
     }
 }
 
-fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>], own: bool) {
+fn check(t: &Caps, m: &[Option<M>], roots: &[Vec<u8>], wroots: &[Vec<u8>], own: bool) {
     assert!(own || !m.iter().any(|e| matches!(e, Some(M::Net))), "a network descriptor in a table that runs no TCP");
     assert_eq!(t.len(), m.len(), "the table's length");
     for (k, e) in m.iter().enumerate() {
         assert_eq!(t.get(k as u64).map(view), *e, "slot {k}");
-        if let Some(M::Dir(p, _) | M::File(p, _)) = e {
+        if let Some(M::Dir(p, _, w) | M::File(p, _, w, _)) = e {
             assert!(canonical(p), "slot {k}: {:?} is not canonical", String::from_utf8_lossy(p));
             assert!(roots.iter().any(|r| under(p, r)), "slot {k}: {:?} is beneath no granted directory", String::from_utf8_lossy(p));
+            assert!(!*w || wroots.iter().any(|r| under(p, r)), "slot {k}: {:?} has the write right beneath no writable directory", String::from_utf8_lossy(p));
         }
     }
     assert!(t.get(m.len() as u64).is_none() && t.get(u64::MAX).is_none());
@@ -167,6 +171,7 @@ fuzz_target!(|data: &[u8]| {
     let mut t = Caps::new(own);
     let mut m: Vec<Option<M>> = vec![Some(M::Stdin), Some(M::Stdout), Some(M::Stderr)];
     let mut roots: Vec<Vec<u8>> = Vec::new();
+    let mut wroots: Vec<Vec<u8>> = Vec::new();
     let mut step = 0;
     while !i.done() && step < 200 {
         step += 1;
@@ -180,15 +185,19 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(t.grant_listener(li), put(&mut m, M::Listener(li, false)));
             }
             1 => {
-                // Granted: canonical paths only.
+                // Granted, read-only or writable: canonical paths only.
                 let p = path(&mut i, false);
                 let name = i.some(8).to_vec();
-                let got = t.grant_dir(p.clone(), name.clone());
+                let w = i.u8() % 4 == 0;
+                let got = if w { t.grant_tmp(p.clone(), name.clone()) } else { t.grant_dir(p.clone(), name.clone()) };
                 if canonical(&p) {
-                    let want = put(&mut m, M::Dir(p.clone(), Some(name)));
-                    assert_eq!(got, want, "grant_dir");
+                    let want = put(&mut m, M::Dir(p.clone(), Some(name), w));
+                    assert_eq!(got, want, "grant_dir, writable {w}");
                     if want.is_some() {
-                        roots.push(p);
+                        roots.push(p.clone());
+                        if w {
+                            wroots.push(p);
+                        }
                     }
                 } else {
                     assert_eq!(got, None, "a path that is not canonical was granted: {:?}", String::from_utf8_lossy(&p));
@@ -212,7 +221,7 @@ fuzz_target!(|data: &[u8]| {
                 let pos = i.u64();
                 let e = usize::try_from(fd).ok().and_then(|k| m.get_mut(k)).and_then(|e| e.as_mut());
                 let want = match e {
-                    Some(M::File(_, p)) => {
+                    Some(M::File(_, p, ..)) => {
                         *p = pos;
                         true
                     }
@@ -238,13 +247,19 @@ fuzz_target!(|data: &[u8]| {
                 // An open: beneath a descriptor, then open what it names.
                 let rel = path(&mut i, false);
                 let dir = i.bool();
+                let (w, ap) = (i.bool(), i.bool());
                 let base = usize::try_from(fd).ok().and_then(|k| m.get(k)).cloned().flatten();
                 match (t.beneath(fd, &rel), base) {
-                    (Ok(p), Some(M::Dir(b, _))) => {
+                    (Ok(p), Some(M::Dir(b, _, _))) => {
                         assert_eq!(p, resolve(&b, &rel), "beneath {:?} of {:?}", String::from_utf8_lossy(&rel), String::from_utf8_lossy(&b));
-                        let got = t.open(p.clone(), dir);
-                        let want = put(&mut m, if dir { M::Dir(p, None) } else { M::File(p, 0) });
-                        assert_eq!(got.ok(), want, "an open beneath a held directory");
+                        let wok = wroots.iter().any(|r| under(&p, r));
+                        let got = t.open(p.clone(), dir, w, ap);
+                        if w && !wok {
+                            assert_eq!(got, Err(true), "an open for writing beneath no writable directory");
+                        } else {
+                            let want = put(&mut m, if dir { M::Dir(p, None, w) } else { M::File(p, 0, w, w && ap) });
+                            assert_eq!(got.ok(), want, "an open beneath a held directory");
+                        }
                     }
                     (Err(true), Some(e)) => assert!(!matches!(e, M::Dir(..))),
                     (Err(false), None) => {}
@@ -256,11 +271,12 @@ fuzz_target!(|data: &[u8]| {
                 let lead = i.bool();
                 let p = path(&mut i, lead);
                 let dir = i.bool();
-                let ok = canonical(&p) && roots.iter().any(|r| under(&p, r));
-                match t.open(p.clone(), dir) {
+                let (w, ap) = (i.bool(), i.bool());
+                let ok = canonical(&p) && roots.iter().any(|r| under(&p, r)) && (!w || wroots.iter().any(|r| under(&p, r)));
+                match t.open(p.clone(), dir, w, ap) {
                     Ok(k) => {
-                        assert!(ok, "opened {:?}, beneath no granted directory", String::from_utf8_lossy(&p));
-                        assert_eq!(Some(k), put(&mut m, if dir { M::Dir(p, None) } else { M::File(p, 0) }));
+                        assert!(ok, "opened {:?} (write {w}), beneath no directory granted for it", String::from_utf8_lossy(&p));
+                        assert_eq!(Some(k), put(&mut m, if dir { M::Dir(p, None, w) } else { M::File(p, 0, w, w && ap) }));
                     }
                     Err(true) => assert!(!ok, "refused {:?}, beneath a granted directory", String::from_utf8_lossy(&p)),
                     Err(false) => assert!(ok && put(&mut m.clone(), M::Stdin).is_none()),
@@ -320,7 +336,7 @@ fuzz_target!(|data: &[u8]| {
                                 }
                                 rm.push(e);
                             }
-                            check(&r, &rm, &roots, own);
+                            check(&r, &rm, &roots, &wroots, own);
                             if i.bool() {
                                 t = r;
                                 m = rm;
@@ -332,6 +348,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        check(&t, &m, &roots, own);
+        check(&t, &m, &roots, &wroots, own);
     }
 });

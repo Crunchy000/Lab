@@ -179,6 +179,10 @@ pub mod phy;
 pub mod vfs;
 #[cfg(test)]
 #[allow(unused_imports, unused_variables, dead_code)]
+#[path = "../../guest/tmp.rs"]
+pub mod tmp;
+#[cfg(test)]
+#[allow(unused_imports, unused_variables, dead_code)]
 #[path = "../../guest/vol.rs"]
 pub mod vol;
 

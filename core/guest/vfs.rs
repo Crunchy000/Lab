@@ -1,5 +1,7 @@
 //! A task's filesystem: a read-only view of the base image, and of a
-//! registry tenant's code at `CODE_ROOT`. Nothing a task does changes it.
+//! registry tenant's code at `CODE_ROOT`, which nothing a task does
+//! changes; and, for a task granted `tmp=`, its run's ephemeral files at
+//! `tmp::ROOT` (`guest/tmp.rs`), the only place it writes.
 //!
 //! * **Base.** A tar archive QEMU stages at `BASE_ADDR`
 //!   (`-device loader,...,force-raw=on`). The core parses it once per view
@@ -22,6 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::files;
+use crate::tmp::{self, Tmp};
 
 pub const BASE_ADDR: usize = 0x4600_0000;
 pub const BASE_MAX: usize = 0x0100_0000;
@@ -198,18 +201,21 @@ pub struct Vfs {
     /// A registry tenant's code, for its layer and the layer's runs
     /// (`mount_code`): read-only, at `CODE_ROOT`.
     code: Option<alloc::sync::Arc<Tree>>,
+    /// The run's ephemeral files (`tmp=`, `mount_tmp`), at `tmp::ROOT`:
+    /// the base image's own `/tmp`, if any, is hidden behind them.
+    tmp: Option<Tmp>,
 }
 
 impl Vfs {
     /// A filesystem with nothing in it, which allocates nothing: what a
     /// stopped process holds while it waits to be restarted.
     pub fn empty() -> Vfs {
-        Vfs { base: Base { files: BTreeMap::new(), dirs: BTreeSet::new() }, code: None }
+        Vfs { base: Base { files: BTreeMap::new(), dirs: BTreeSet::new() }, code: None, tmp: None }
     }
 
     /// The base image as tenant `tenant` sees it.
     pub fn new(tenant: u8) -> Vfs {
-        Vfs { base: Base::parse(tenant), code: None }
+        Vfs { base: Base::parse(tenant), code: None, tmp: None }
     }
 
     /// Show `tree` at `CODE_ROOT`, read-only (a registry tenant's layer
@@ -218,7 +224,30 @@ impl Vfs {
         self.code = Some(tree);
     }
 
+    /// Give the task an empty `/tmp` of at most `cap` bytes (its run's
+    /// ephemeral files; `tmp::Tmp`).
+    pub fn mount_tmp(&mut self, cap: u64) {
+        self.tmp = Some(Tmp::new(cap));
+    }
+
+    /// Its ephemeral files, if it has any.
+    pub fn tmp(&self) -> Option<&Tmp> {
+        self.tmp.as_ref()
+    }
+
+    pub fn tmp_mut(&mut self) -> Option<&mut Tmp> {
+        self.tmp.as_mut()
+    }
+
+    /// Is `path` (normalized) one of the run's ephemeral files' paths?
+    pub fn in_tmp(&self, path: &str) -> bool {
+        self.tmp.is_some() && tmp::within(path)
+    }
+
     pub fn stat(&self, path: &str) -> Option<Stat> {
+        if let Some(t) = self.tmp.as_ref().filter(|_| tmp::within(path)) {
+            return t.stat(path).map(|s| Stat { dir: s.dir, size: s.size });
+        }
         if in_code(path) {
             return self.code.as_ref()?.stat(path);
         }
@@ -235,6 +264,10 @@ impl Vfs {
     /// `[off, off + len)` cut at the end, whatever `off` and `len` are).
     /// `None` unless `path` names a file.
     pub fn read(&self, path: &str, off: u64, len: usize) -> Option<Vec<u8>> {
+        if let Some(t) = self.tmp.as_ref().filter(|_| tmp::within(path)) {
+            let st = t.stat(path).filter(|s| !s.dir)?;
+            return t.read(st.id, off, len);
+        }
         if in_code(path) {
             let data = self.code.as_ref()?.bytes_of(path)?;
             let (a, b) = files::span(off, len, data.len());
@@ -256,6 +289,9 @@ impl Vfs {
     pub fn list(&self, path: &str) -> Vec<(String, bool)> {
         let prefix = if path == "/" { String::from("/") } else { alloc::format!("{path}/") };
         let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        if let Some(t) = self.tmp.as_ref().filter(|_| tmp::within(path)) {
+            return t.list(path);
+        }
         if in_code(path) {
             if let Some(t) = &self.code {
                 for (k, dir) in t.files.keys().map(|k| (k, false)).chain(t.dirs.iter().map(|k| (k, true))) {
@@ -280,6 +316,11 @@ impl Vfs {
         }
         for k in &self.base.dirs {
             add(k, true);
+        }
+        if self.tmp.is_some() {
+            if let Some(name) = tmp::ROOT.strip_prefix(prefix.as_str()) {
+                out.insert(String::from(name), true);
+            }
         }
         out.into_iter().collect()
     }

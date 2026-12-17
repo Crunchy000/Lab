@@ -39,6 +39,10 @@ pub struct Caps {
     /// Its outgoing requests since it last accepted one (verified
     /// `fetch::Fetches`): none until a run accepts a request.
     fetches: crate::fetch::Fetches,
+    /// The files of its run's `/tmp` it holds open: (descriptor, the
+    /// file's number in `tmp::Tmp`). A descriptor follows its file, not
+    /// its name (`guest/tmp.rs`).
+    tmp_ids: Vec<(u64, usize)>,
 }
 
 /// A path the table holds, as the filesystem view takes it. Every one came
@@ -53,7 +57,7 @@ impl Caps {
     /// runs its own TCP (`tcp=own`), the only table that may open its
     /// network descriptor (verified `captab::Caps::net`).
     pub fn new(own: bool) -> Caps {
-        Caps { t: crate::captab::Caps::new(own), polls: Vec::new(), fetches: crate::fetch::Fetches::none() }
+        Caps { t: crate::captab::Caps::new(own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     /// A clone's table (`linux::Proc::for_clone`): the template's where it
@@ -64,7 +68,7 @@ impl Caps {
     /// clone's to accept on (verified `captab::Caps::for_clone`).
     pub fn for_clone(&self, own: bool, listener: impl Fn(usize) -> Option<usize>) -> Caps {
         let copies: Vec<(usize, usize)> = self.t.listener_ids().into_iter().filter_map(|li| listener(li).map(|c| (li, c))).collect();
-        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new(), fetches: crate::fetch::Fetches::none() }
+        Caps { t: self.t.for_clone(&copies, own), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     /// The table as a saved layer keeps it (the layer store, `core.rs`):
@@ -94,8 +98,9 @@ impl Caps {
                     let ord = listeners.iter().position(|&l| l == li)?;
                     v.extend_from_slice(&[4, u8::try_from(ord).ok()?, nonblock as u8]);
                 }
-                Some(Fd::Dir { path, name }) => {
-                    v.push(5);
+                Some(Fd::Dir { path, name, write }) => {
+                    // 7: with the write right (`/tmp`, or beneath it).
+                    v.push(if *write { 7 } else { 5 });
                     str(&mut v, path)?;
                     match name {
                         Some(nm) => {
@@ -105,7 +110,11 @@ impl Caps {
                         None => v.push(0),
                     }
                 }
-                Some(Fd::File { path, pos }) => {
+                // A file of the run's `/tmp`: its layer's clones start with
+                // an empty one, so a layer holding one is not saved.
+                Some(Fd::File { write: true, .. }) => return None,
+                Some(Fd::File { path, .. }) if text(path).is_some_and(crate::tmp::within) => return None,
+                Some(Fd::File { path, pos, .. }) => {
                     v.push(6);
                     str(&mut v, path)?;
                     v.extend_from_slice(&pos.to_le_bytes());
@@ -118,11 +127,16 @@ impl Caps {
 
     /// Nothing at all (a task between runs).
     pub fn none() -> Caps {
-        Caps { t: crate::captab::Caps::none(), polls: Vec::new(), fetches: crate::fetch::Fetches::none() }
+        Caps { t: crate::captab::Caps::none(), polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() }
     }
 
     fn get(&self, fd: u64) -> Option<&Fd> {
         self.t.get(fd)
+    }
+
+    /// The `/tmp` file descriptor `fd` holds open, if it is one.
+    fn tmp_id(&self, fd: u64) -> Option<usize> {
+        self.tmp_ids.iter().find(|(f, _)| *f == fd).map(|&(_, id)| id)
     }
 
     /// When thread `i`'s poll began (now, if this is its first try).
@@ -154,19 +168,22 @@ impl Proc {
     pub fn restore_fds(&mut self, b: &[u8], listeners: &[usize]) -> bool {
         match self.cap.t.restore(b, listeners) {
             Some(t) => {
-                self.cap = Caps { t, polls: Vec::new(), fetches: crate::fetch::Fetches::none() };
+                self.cap = Caps { t, polls: Vec::new(), fetches: crate::fetch::Fetches::none(), tmp_ids: Vec::new() };
                 true
             }
             None => false,
         }
     }
 
-    /// Would a clone of this template, granted `dirs` (`grant_dirs`),
-    /// take these bytes in `restore_fds`?
-    pub fn fds_fit(&self, b: &[u8], listeners: &[usize], dirs: &[(String, String)]) -> bool {
+    /// Would a clone of this template, granted `dirs` (`grant_dirs`) and
+    /// `/tmp` if `tmp` (`grant_tmp`), take these bytes in `restore_fds`?
+    pub fn fds_fit(&self, b: &[u8], listeners: &[usize], dirs: &[(String, String)], tmp: bool) -> bool {
         let mut t = self.cap.t.for_clone(&[], self.own_tcp);
         for (path, name) in dirs {
             let _ = t.grant_dir(path.as_bytes().to_vec(), name.as_bytes().to_vec());
+        }
+        if tmp {
+            let _ = t.grant_tmp(Vec::from(crate::tmp::ROOT), Vec::from(crate::tmp::ROOT));
         }
         t.restore(b, listeners).is_some()
     }
@@ -185,6 +202,15 @@ impl Proc {
         for (path, name) in dirs {
             let _ = self.cap.t.grant_dir(path.into_bytes(), name.into_bytes());
         }
+    }
+
+    /// Its run's ephemeral files (`tmp=`): an empty `/tmp` of at most `cap`
+    /// bytes, and the writable directory that reaches it as the next
+    /// descriptor (after its `dir=`s), named `/tmp` (verified
+    /// `captab::Caps::grant_tmp`).
+    pub fn grant_tmp(&mut self, cap: u64) {
+        self.vfs.mount_tmp(cap);
+        let _ = self.cap.t.grant_tmp(Vec::from(crate::tmp::ROOT), Vec::from(crate::tmp::ROOT));
     }
 }
 
@@ -206,6 +232,9 @@ fn from_linux(r: i64) -> u64 {
         13 => nr::EACCES,
         14 => nr::EFAULT,
         17 => nr::EEXIST,
+        16 => nr::EBUSY,
+        18 => nr::EXDEV,
+        27 => nr::EFBIG,
         20 => nr::ENOTDIR,
         21 => nr::EISDIR,
         22 => nr::EINVAL,
@@ -432,7 +461,9 @@ fn poll(i: usize, c: usize, k: usize, a: [u64; 6]) -> (TNext, u64) {
                     None => event(&mut out, userdata, nr::EBADF, tag, 0),
                     Some(Fd::Stdin) if read => event(&mut out, userdata, nr::SUCCESS, tag, nr::EVENT_FD_READWRITE_HANGUP),
                     Some(Fd::Stdout | Fd::Stderr) if !read => event(&mut out, userdata, nr::SUCCESS, tag, 0),
-                    Some(Fd::File { .. }) if read => event(&mut out, userdata, nr::SUCCESS, tag, 0),
+                    // A file is always ready, to read or (with the write
+                    // right) to write.
+                    Some(Fd::File { .. }) => event(&mut out, userdata, nr::SUCCESS, tag, 0),
                     Some(Fd::Listener { li, .. }) if read => {
                         if crate::links::pending(k8, *li) {
                             event(&mut out, userdata, nr::SUCCESS, tag, 0);
@@ -655,6 +686,67 @@ impl Proc {
                     None => nr::EBADF,
                 }
             }
+            // A file of the run's `/tmp`, through a descriptor with the
+            // write right.
+            nr::FD_WRITE if matches!(self.cap.get(a[0]), Some(Fd::File { .. } | Fd::Dir { .. })) => self.file_write(a[0], None, a[1], a[2], a[3]),
+            nr::FD_PWRITE => self.file_write(a[0], Some(a[3]), a[1], a[2], a[4]),
+            nr::FD_FILESTAT_SET_SIZE => match self.writable_file(a[0]) {
+                Ok(id) => self.tmp_do(|t| t.truncate(id, a[1])),
+                Err(e) => e,
+            },
+            nr::FD_ALLOCATE => match self.writable_file(a[0]) {
+                Ok(id) => {
+                    let Some(end) = a[1].checked_add(a[2]) else { return Some(nr::EFBIG) };
+                    let size = self.vfs.tmp().and_then(|t| t.size(id)).unwrap_or(0);
+                    if end <= size { nr::SUCCESS } else { self.tmp_do(|t| t.truncate(id, end)) }
+                }
+                Err(e) => e,
+            },
+            // The files are in memory: nothing to wait for.
+            nr::FD_SYNC | nr::FD_DATASYNC => match self.cap.get(a[0]) {
+                Some(Fd::File { .. } | Fd::Dir { .. }) => nr::SUCCESS,
+                Some(_) => nr::EINVAL,
+                None => nr::EBADF,
+            },
+            // No times are kept: setting them changes nothing, but only
+            // in the run's `/tmp`.
+            nr::FD_FILESTAT_SET_TIMES => match self.cap.get(a[0]) {
+                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) if text(path).is_some_and(|p| self.vfs.in_tmp(p)) => nr::SUCCESS,
+                Some(Fd::File { .. } | Fd::Dir { .. }) => nr::ENOTCAPABLE,
+                Some(_) => nr::EINVAL,
+                None => nr::EBADF,
+            },
+            nr::PATH_FILESTAT_SET_TIMES => {
+                let Some(raw) = sys::read_user(pm, a[0], 56) else { return Some(nr::EFAULT) };
+                let arg = |i: usize| le_u64(&raw, i.saturating_mul(8));
+                match self.beneath_w(arg(0), arg(2), arg(3)) {
+                    Ok(path) if self.vfs.stat(&path).is_some() => nr::SUCCESS,
+                    Ok(_) => nr::ENOENT,
+                    Err(e) => e,
+                }
+            }
+            nr::PATH_CREATE_DIRECTORY => match self.beneath_w(a[0], a[1], a[2]) {
+                Ok(path) => self.tmp_do(|t| t.mkdir(&path)),
+                Err(e) => e,
+            },
+            nr::PATH_UNLINK_FILE => match self.beneath_w(a[0], a[1], a[2]) {
+                Ok(path) => self.tmp_do(|t| t.unlink(&path)),
+                Err(e) => e,
+            },
+            nr::PATH_REMOVE_DIRECTORY => match self.beneath_w(a[0], a[1], a[2]) {
+                Ok(path) => self.tmp_do(|t| t.rmdir(&path)),
+                Err(e) => e,
+            },
+            nr::PATH_RENAME => {
+                let from = match self.beneath_w(a[0], a[1], a[2]) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                match self.beneath_w(a[3], a[4], a[5]) {
+                    Ok(to) => self.tmp_do(|t| t.rename(&from, &to)),
+                    Err(e) => e,
+                }
+            }
             nr::FD_WRITE => {
                 let fd = match self.cap.get(a[0]) {
                     Some(Fd::Stdout) => 1,
@@ -684,9 +776,10 @@ impl Proc {
             nr::FD_READ => match self.cap.get(a[0]) {
                 Some(Fd::Stdin) if abi::read_iovecs(pm, a[1], a[2], 1024).is_err() => nr::EFAULT,
                 Some(Fd::Stdin) => put_u64(a[3], 0),
-                Some(Fd::File { path, pos }) => {
-                    let (path, pos) = (String::from(text(path).unwrap_or_default()), *pos);
-                    match self.file_read(&path, pos, a[1], a[2], a[3]) {
+                Some(Fd::File { pos, .. }) => {
+                    let pos = *pos;
+                    let src = self.src(a[0]);
+                    match self.file_read(&src, pos, a[1], a[2], a[3]) {
                         Ok(n) => {
                             self.cap.t.set_pos(a[0], pos.saturating_add(n));
                             nr::SUCCESS
@@ -698,9 +791,9 @@ impl Proc {
                 _ => nr::EBADF,
             },
             nr::FD_PREAD => match self.cap.get(a[0]) {
-                Some(Fd::File { path, .. }) => {
-                    let path = String::from(text(path).unwrap_or_default());
-                    self.file_read(&path, a[3], a[1], a[2], a[4]).err().unwrap_or(nr::SUCCESS)
+                Some(Fd::File { .. }) => {
+                    let src = self.src(a[0]);
+                    self.file_read(&src, a[3], a[1], a[2], a[4]).err().unwrap_or(nr::SUCCESS)
                 }
                 Some(Fd::Dir { .. }) => nr::EISDIR,
                 Some(_) => nr::ESPIPE,
@@ -708,7 +801,7 @@ impl Proc {
             },
             nr::FD_SEEK => {
                 let (size, pos) = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, pos }) => (text(path).and_then(|p| self.vfs.stat(p)).map_or(0, |st| st.size), *pos),
+                    Some(Fd::File { pos, .. }) => (self.src_stat(&self.src(a[0])).map_or(0, |st| st.1), *pos),
                     Some(Fd::Dir { .. }) => return Some(nr::EISDIR),
                     Some(_) => return Some(nr::ESPIPE),
                     None => return Some(nr::EBADF),
@@ -737,7 +830,11 @@ impl Proc {
             },
             nr::FD_FILESTAT_GET => {
                 let st = match self.cap.get(a[0]) {
-                    Some(Fd::File { path, .. }) | Some(Fd::Dir { path, .. }) => match text(path).and_then(|p| self.vfs.stat(p)) {
+                    Some(Fd::File { .. }) => match self.src_stat(&self.src(a[0])) {
+                        Some((_, size, ino)) => (nr::FILETYPE_REGULAR_FILE, size, ino),
+                        None => return Some(nr::EBADF),
+                    },
+                    Some(Fd::Dir { path, .. }) => match text(path).and_then(|p| self.vfs.stat(p)) {
                         Some(st) => (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path)),
                         None => return Some(nr::ENOENT),
                     },
@@ -754,7 +851,7 @@ impl Proc {
                     Err(e) => return Some(e),
                 };
                 match self.vfs.stat(&path) {
-                    Some(st) => write_filestat(pm, a[4], (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, ino(path.as_bytes()))),
+                    Some(st) => write_filestat(pm, a[4], (if st.dir { nr::FILETYPE_DIRECTORY } else { nr::FILETYPE_REGULAR_FILE }, st.size, self.ino_at(&path))),
                     None => nr::ENOENT,
                 }
             }
@@ -767,6 +864,15 @@ impl Proc {
                 self.readdir(&path, a[1], a[2], a[3], a[4])
             }
             nr::FD_CLOSE => match self.cap.t.close(a[0]) {
+                Some(Fd::File { .. }) => {
+                    if let Some(id) = self.cap.tmp_id(a[0]) {
+                        self.cap.tmp_ids.retain(|(f, _)| *f != a[0]);
+                        if let Some(t) = self.vfs.tmp_mut() {
+                            t.close(id);
+                        }
+                    }
+                    nr::SUCCESS
+                }
                 Some(Fd::Link { id, .. }) => {
                     crate::links::shut(self.owner, id, crate::links::ACCEPTOR, true);
                     nr::SUCCESS
@@ -794,7 +900,9 @@ impl Proc {
                         nr::RIGHT_FD_READ | nr::RIGHT_FD_WRITE | nr::RIGHT_POLL_FD_READWRITE | nr::RIGHT_SOCK_SHUTDOWN,
                     ),
                     Some(Fd::Net) => (nr::FILETYPE_UNKNOWN, 0, nr::RIGHT_POLL_FD_READWRITE),
+                    Some(Fd::Dir { write: true, .. }) => (nr::FILETYPE_DIRECTORY, 0, nr::RIGHTS_RW_DIR),
                     Some(Fd::Dir { .. }) => (nr::FILETYPE_DIRECTORY, 0, nr::RIGHTS_RO_DIR),
+                    Some(Fd::File { write: true, append, .. }) => (nr::FILETYPE_REGULAR_FILE, if *append { nr::FDFLAGS_APPEND as u16 } else { 0 }, nr::RIGHTS_RW_FILE),
                     Some(Fd::File { .. }) => (nr::FILETYPE_REGULAR_FILE, 0, nr::RIGHTS_RO_FILE),
                     None => return Some(nr::EBADF),
                 };
@@ -802,8 +910,13 @@ impl Proc {
                 // read-only rights, or a directory's; and `fd_write`, so an
                 // open for writing asks for it (libc masks the rights it
                 // asks by these) and is refused, ENOTCAPABLE, rather than
-                // opened read-only.
-                let inherit = if kind == nr::FILETYPE_DIRECTORY { nr::RIGHTS_RO_FILE | nr::RIGHTS_RO_DIR | nr::RIGHT_FD_WRITE } else { 0 };
+                // opened read-only. Beneath a writable one (`/tmp`): a
+                // writable file's or directory's.
+                let inherit = match self.cap.get(a[0]) {
+                    Some(Fd::Dir { write: true, .. }) => nr::RIGHTS_RW_FILE | nr::RIGHTS_RW_DIR,
+                    Some(Fd::Dir { .. }) => nr::RIGHTS_RO_FILE | nr::RIGHTS_RO_DIR | nr::RIGHT_FD_WRITE,
+                    _ => 0,
+                };
                 let mut b = [0u8; nr::FDSTAT_SIZE as usize];
                 if let Some(t) = b.get_mut(0) {
                     *t = kind;
@@ -860,8 +973,24 @@ impl Proc {
     }
 }
 
-/// The most bytes one `fd_read` or `fd_pread` of a file moves.
+/// The most bytes one `fd_read`, `fd_pread`, `fd_write` or `fd_pwrite` of
+/// a file moves.
 const FILE_IO: u64 = 1 << 20;
+
+/// Where a file descriptor's bytes are (`Proc::src`).
+enum Src {
+    /// A read-only file of the task's view, by path.
+    Path(String),
+    /// A file of the run's `/tmp`, by its number (`tmp.rs`).
+    Tmp(usize),
+    /// A `/tmp` path it holds no number for.
+    Gone,
+}
+
+/// The inode of `/tmp` file `id`: its own range, never 0.
+fn tmp_ino(id: usize) -> u64 {
+    0x7470_0000_0000_0000 | (id as u64).saturating_add(1)
+}
 
 /// A path's inode number for `filestat`: a hash of its path (FNV-1a), the
 /// same for the same file, never 0.
@@ -917,8 +1046,13 @@ impl Proc {
 
     /// `path_open`, its nine arguments as a block at `blk` (`nr.rs`): fd,
     /// dirflags, path, path length, oflags, rights, inheriting rights,
-    /// fdflags, where the new descriptor goes. Read-only: anything that
-    /// would create, truncate, append or write is ENOTCAPABLE.
+    /// fdflags, where the new descriptor goes. Beneath a read-only
+    /// directory, read-only: anything that would create, truncate, append
+    /// or write is ENOTCAPABLE. Beneath a writable one (`/tmp`, `tmp=`), a
+    /// file may be created, truncated and opened for writing, in the run's
+    /// own ephemeral store (`tmp.rs`); the new descriptor has the write
+    /// right only if one was asked for (and the verified table gives it
+    /// only beneath a directory granted writable, `captab::Caps::open`).
     fn path_open(&mut self, blk: u64) -> u64 {
         let pm = crate::cur_pm();
         let Some(raw) = sys::read_user(pm, blk, 72) else { return nr::EFAULT };
@@ -928,20 +1062,31 @@ impl Proc {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if oflags & (nr::OFLAGS_CREAT | nr::OFLAGS_TRUNC | nr::OFLAGS_EXCL) != 0 || fdflags & nr::FDFLAGS_APPEND != 0 || rights & !(nr::RIGHTS_RO_FILE | nr::RIGHTS_RO_DIR) != 0 {
+        let dir_w = matches!(self.cap.get(fd), Some(Fd::Dir { write: true, .. }));
+        let (create, excl, trunc, append) = (oflags & nr::OFLAGS_CREAT != 0, oflags & nr::OFLAGS_EXCL != 0, oflags & nr::OFLAGS_TRUNC != 0, fdflags & nr::FDFLAGS_APPEND != 0);
+        let changes = create || excl || trunc || append || rights & nr::RIGHTS_FILE_WRITE != 0;
+        let allowed = if dir_w { nr::RIGHTS_RW_FILE | nr::RIGHTS_RW_DIR } else { nr::RIGHTS_RO_FILE | nr::RIGHTS_RO_DIR };
+        if (changes && !dir_w) || rights & !allowed != 0 {
             return nr::ENOTCAPABLE;
         }
-        if oflags & !nr::OFLAGS_DIRECTORY != 0 {
+        if oflags & !(nr::OFLAGS_CREAT | nr::OFLAGS_DIRECTORY | nr::OFLAGS_EXCL | nr::OFLAGS_TRUNC) != 0 {
             return nr::EINVAL;
+        }
+        if !crate::user_can(out, 4, true) {
+            return nr::EFAULT;
+        }
+        if self.vfs.in_tmp(&path) {
+            return self.tmp_open(path, dir_w, oflags, rights, append, out);
+        }
+        if changes {
+            // A writable directory outside `/tmp`: there is none.
+            return nr::ENOTCAPABLE;
         }
         let Some(st) = self.vfs.stat(&path) else { return nr::ENOENT };
         if oflags & nr::OFLAGS_DIRECTORY != 0 && !st.dir {
             return nr::ENOTDIR;
         }
-        if !crate::user_can(out, 4, true) {
-            return nr::EFAULT;
-        }
-        match self.cap.t.open(path.into_bytes(), st.dir) {
+        match self.cap.t.open(path.into_bytes(), st.dir, false, false) {
             Ok(n) if abi::write_u32(pm, out, n as u32) => nr::SUCCESS,
             Ok(n) => {
                 let _ = self.cap.t.close(n as u64);
@@ -952,10 +1097,178 @@ impl Proc {
         }
     }
 
-    /// Read file `path` from `off` into the iovecs at `iov` (`cnt` of
+    /// `path_open` of `path` in the run's `/tmp` (checked by `path_open`:
+    /// `dir_w` says whether the directory it was named from has the write
+    /// right, and only then are `oflags` or `rights` that change anything
+    /// here).
+    fn tmp_open(&mut self, path: String, dir_w: bool, oflags: u64, rights: u64, append: bool, out: u64) -> u64 {
+        let how = crate::tmp::How { create: oflags & nr::OFLAGS_CREAT != 0, excl: oflags & nr::OFLAGS_EXCL != 0, trunc: oflags & nr::OFLAGS_TRUNC != 0, dir: oflags & nr::OFLAGS_DIRECTORY != 0 };
+        let Some(t) = self.vfs.tmp_mut() else { return nr::ENOENT };
+        let node = match t.open(&path, how) {
+            Ok(n) => n,
+            Err(e) => return from_linux(e.wrapping_neg()),
+        };
+        let (dir, write, id) = match node {
+            crate::tmp::Node::Dir if rights & nr::RIGHTS_FILE_WRITE != 0 || append => return nr::EISDIR,
+            crate::tmp::Node::Dir => (true, dir_w && rights & nr::RIGHTS_DIR_WRITE != 0, None),
+            crate::tmp::Node::File(id) => (false, dir_w && rights & nr::RIGHTS_FILE_WRITE != 0, Some(id)),
+        };
+        let undo = |p: &mut Proc| {
+            if let (Some(id), Some(t)) = (id, p.vfs.tmp_mut()) {
+                t.close(id);
+            }
+        };
+        match self.cap.t.open(path.into_bytes(), dir, write, append) {
+            Ok(n) => {
+                if let Some(id) = id {
+                    self.cap.tmp_ids.retain(|(f, _)| *f != n as u64);
+                    self.cap.tmp_ids.push((n as u64, id));
+                }
+                if abi::write_u32(crate::cur_pm(), out, n as u32) {
+                    nr::SUCCESS
+                } else {
+                    // Checked writable above; never here.
+                    let _ = self.cap.t.close(n as u64);
+                    self.cap.tmp_ids.retain(|(f, _)| *f != n as u64);
+                    undo(self);
+                    nr::EFAULT
+                }
+            }
+            Err(e) => {
+                undo(self);
+                if e { nr::ENOTCAPABLE } else { nr::EMFILE }
+            }
+        }
+    }
+
+    /// Where file descriptor `fd`'s bytes are: a file of the run's `/tmp`
+    /// by its number, or a read-only file by its path; `Gone` for a `/tmp`
+    /// path it holds no number for (a template's, which its clone's empty
+    /// `/tmp` does not have).
+    fn src(&self, fd: u64) -> Src {
+        if let Some(id) = self.cap.tmp_id(fd) {
+            return Src::Tmp(id);
+        }
+        match self.cap.get(fd) {
+            Some(Fd::File { path, .. }) => match text(path) {
+                Some(p) if !self.vfs.in_tmp(p) => Src::Path(String::from(p)),
+                _ => Src::Gone,
+            },
+            _ => Src::Gone,
+        }
+    }
+
+    /// A file's kind (false: a file), size and inode.
+    fn src_stat(&self, src: &Src) -> Option<(bool, u64, u64)> {
+        match src {
+            Src::Path(p) => self.vfs.stat(p).map(|st| (st.dir, st.size, ino(p.as_bytes()))),
+            Src::Tmp(id) => self.vfs.tmp()?.size(*id).map(|n| (false, n, tmp_ino(*id))),
+            Src::Gone => None,
+        }
+    }
+
+    /// The inode `filestat` gives for `path`: a `/tmp` file's is its
+    /// number's, so it is the same through a rename and through `fd`s.
+    fn ino_at(&self, path: &str) -> u64 {
+        match self.vfs.tmp().filter(|_| self.vfs.in_tmp(path)).and_then(|t| t.stat(path)) {
+            Some(st) if !st.dir => tmp_ino(st.id),
+            _ => ino(path.as_bytes()),
+        }
+    }
+
+    /// The `/tmp` file descriptor `fd` holds with the write right: its
+    /// number, or the error a write through it gets.
+    fn writable_file(&self, fd: u64) -> Result<usize, u64> {
+        match self.cap.get(fd) {
+            Some(Fd::File { write: true, .. }) => self.cap.tmp_id(fd).ok_or(nr::EBADF),
+            Some(Fd::File { .. } | Fd::Dir { .. }) => Err(nr::EBADF),
+            Some(_) => Err(nr::EINVAL),
+            None => Err(nr::EBADF),
+        }
+    }
+
+    /// `f` on the run's `/tmp`, its error as WASI's.
+    fn tmp_do(&mut self, f: impl FnOnce(&mut crate::tmp::Tmp) -> Result<(), i64>) -> u64 {
+        match self.vfs.tmp_mut() {
+            Some(t) => match f(t) {
+                Ok(()) => nr::SUCCESS,
+                Err(e) => from_linux(e.wrapping_neg()),
+            },
+            None => nr::ENOTCAPABLE,
+        }
+    }
+
+    /// The path `[ptr, ptr + len)` names beneath directory `fd`, which must
+    /// have the write right, as a path the task may change: at or beneath
+    /// a directory it was granted writable (verified
+    /// `captab::Caps::admits_write`), in its run's `/tmp`.
+    fn beneath_w(&self, fd: u64, ptr: u64, len: u64) -> Result<String, u64> {
+        match self.cap.get(fd) {
+            Some(Fd::Dir { write: true, .. }) => {}
+            Some(Fd::Dir { .. }) => return Err(nr::ENOTCAPABLE),
+            Some(_) => return Err(nr::ENOTDIR),
+            None => return Err(nr::EBADF),
+        }
+        let path = self.beneath(fd, ptr, len)?;
+        if !self.cap.t.admits_write(path.as_bytes()) || !self.vfs.in_tmp(&path) {
+            return Err(nr::ENOTCAPABLE);
+        }
+        Ok(path)
+    }
+
+    /// `fd_write` (`at` None: at the descriptor's position, or its file's
+    /// end if it appends, and the position moves past what was written) or
+    /// `fd_pwrite` (at `at`) of the iovecs at `iov` to a `/tmp` file, at
+    /// most `FILE_IO` bytes; the count goes to `nwritten`.
+    fn file_write(&mut self, fd: u64, at: Option<u64>, iov: u64, cnt: u64, nwritten: u64) -> u64 {
+        let (pos, append) = match self.cap.get(fd) {
+            Some(&Fd::File { pos, append, .. }) => (pos, append),
+            Some(Fd::Dir { .. }) => return nr::EBADF,
+            Some(_) if at.is_some() => return nr::ESPIPE,
+            Some(_) => return nr::EBADF,
+            None => return nr::EBADF,
+        };
+        let id = match self.writable_file(fd) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        let pm = crate::cur_pm();
+        if !crate::user_can(nwritten, 8, true) {
+            return nr::EFAULT;
+        }
+        let v = match abi::read_iovecs(pm, iov, cnt, 1024) {
+            Ok(v) => v,
+            Err(e) => return from_linux(e.wrapping_neg()),
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        for (base, len) in v {
+            let take = len.min(FILE_IO.saturating_sub(bytes.len() as u64));
+            if take == 0 {
+                break;
+            }
+            let Some(d) = sys::read_user(pm, base, take) else { return nr::EFAULT };
+            bytes.extend_from_slice(&d);
+        }
+        let Some(t) = self.vfs.tmp_mut() else { return nr::EBADF };
+        let off = match at {
+            Some(o) => o,
+            None if append => t.size(id).unwrap_or(0),
+            None => pos,
+        };
+        let n = match t.write(id, off, &bytes) {
+            Ok(n) => n as u64,
+            Err(e) => return from_linux(e.wrapping_neg()),
+        };
+        if at.is_none() {
+            self.cap.t.set_pos(fd, off.saturating_add(n));
+        }
+        put_u64(nwritten, n)
+    }
+
+    /// Read file `src` from `off` into the iovecs at `iov` (`cnt` of
     /// them), at most `FILE_IO` bytes; the count goes to `nread`. The bytes
     /// read.
-    fn file_read(&self, path: &str, off: u64, iov: u64, cnt: u64, nread: u64) -> Result<u64, u64> {
+    fn file_read(&self, src: &Src, off: u64, iov: u64, cnt: u64, nread: u64) -> Result<u64, u64> {
         let pm = crate::cur_pm();
         if !crate::user_can(nread, 8, true) {
             return Err(nr::EFAULT);
@@ -967,7 +1280,13 @@ impl Proc {
             if want == 0 {
                 break;
             }
-            let Some(b) = self.vfs.read(path, off.saturating_add(total), want as usize) else {
+            let at = off.saturating_add(total);
+            let got = match src {
+                Src::Path(path) => self.vfs.read(path, at, want as usize),
+                Src::Tmp(id) => self.vfs.tmp().and_then(|t| t.read(*id, at, want as usize)),
+                Src::Gone => return Err(nr::EBADF),
+            };
+            let Some(b) = got else {
                 return Err(if total == 0 { nr::ENOENT } else { break });
             };
             if !b.is_empty() && !sys::write_user(pm, base, b.len() as u64, &b) {
@@ -1001,7 +1320,8 @@ impl Proc {
             let child = if path == "/" { alloc::format!("/{name}") } else { alloc::format!("{path}/{name}") };
             let mut d = [0u8; nr::DIRENT_SIZE as usize];
             let next = (i as u64).saturating_add(1);
-            for (o, v) in [(0usize, next), (8, ino(child.as_bytes()))] {
+            let child_ino = if *dir { ino(child.as_bytes()) } else { self.ino_at(&child) };
+            for (o, v) in [(0usize, next), (8, child_ino)] {
                 for (dst, s) in d.iter_mut().skip(o).zip(v.to_le_bytes()) {
                     *dst = s;
                 }

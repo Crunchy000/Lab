@@ -471,3 +471,22 @@ fn a_tenants_code_tree_is_read_only_and_only_where_mounted() {
     assert_eq!(names, ["app.js", "lib"]);
     assert!(v.stat("/elsewhere/app.js").is_none(), "only where it is mounted");
 }
+
+#[test]
+fn a_runs_tmp_hides_the_base_images_and_holds_only_its_own_files() {
+    let entries = [file("tmp/from-the-image", b"base"), file("etc/hosts", b"h"), dir("tmpx")];
+    let mut v = view(&entries, 1);
+    assert_eq!(v.read("/tmp/from-the-image", 0, 10).as_deref(), Some(&b"base"[..]), "without tmp=, the base image's /tmp");
+    assert!(!v.in_tmp("/tmp"));
+    v.mount_tmp(4096);
+    assert!(v.in_tmp("/tmp") && v.in_tmp("/tmp/a") && !v.in_tmp("/tmpx") && !v.in_tmp("/etc/hosts"));
+    assert!(v.stat("/tmp").is_some_and(|s| s.dir), "an empty /tmp of its own");
+    assert!(v.list("/tmp").is_empty() && v.stat("/tmp/from-the-image").is_none() && v.read("/tmp/from-the-image", 0, 10).is_none(), "the image's is hidden");
+    let t = v.tmp_mut().expect("mounted");
+    let Ok(crate::tmp::Node::File(id)) = t.open("/tmp/new", crate::tmp::How { create: true, ..Default::default() }) else { panic!() };
+    t.write(id, 0, b"run's own").unwrap();
+    assert_eq!(v.read("/tmp/new", 0, 100).as_deref(), Some(&b"run's own"[..]));
+    assert_eq!(v.list("/tmp"), vec![(String::from("new"), false)]);
+    assert!(v.list("/").contains(&(String::from("tmp"), true)) && v.list("/").contains(&(String::from("tmpx"), true)));
+    assert_eq!(v.read("/etc/hosts", 0, 10).as_deref(), Some(&b"h"[..]), "the rest of the view is as it was");
+}

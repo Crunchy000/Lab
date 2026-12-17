@@ -804,6 +804,12 @@ pub fn op_peak() -> usize {
     PEAK.load(Ordering::Relaxed)
 }
 
+/// The size of container `a`'s share of the heap, in bytes (0 for the
+/// core's own, or none).
+pub fn arena_size(a: usize) -> usize {
+    HI.get(a).map_or(0, |v| v.load(Ordering::Relaxed)).saturating_sub(LO.get(a).map_or(0, |v| v.load(Ordering::Relaxed)))
+}
+
 /// Bytes in use (bump) and size of each arena (the core's: its pool).
 pub fn arena_use() -> [(usize, usize); ARENAS] {
     let mut r = [(0, 0); ARENAS];

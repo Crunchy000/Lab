@@ -2,6 +2,7 @@
 # set-up interpreter per request).
 import errno
 import hashlib
+import os
 import random
 
 from wasi_http import Response
@@ -35,6 +36,20 @@ def handle(request):
             return "written\n"
         except OSError as e:
             return f"refused {errno.errorcode.get(e.errno, e.errno)}\n"
+    if p == "/tmp":
+        # The run's own /tmp (tmp=): empty in each fresh clone.
+        try:
+            with open("/tmp/count") as f:
+                n = int(f.read())
+        except FileNotFoundError:
+            n = 0
+        os.makedirs("/tmp/d/e", exist_ok=True)
+        with open("/tmp/d/e/count", "w") as f:
+            f.write(str(n + 1))
+        os.rename("/tmp/d/e/count", "/tmp/count")
+        with open("/tmp/log", "a") as f:
+            f.write("x" * 1000)
+        return {"count": n + 1, "files": sorted(os.listdir("/tmp")), "log": os.path.getsize("/tmp/log")}
     if p == "/escape":
         try:
             return open("/app/../../etc/tenants").read()

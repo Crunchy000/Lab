@@ -199,6 +199,13 @@ impl Proc {
         self.vfs.mount_code(tree);
     }
 
+    /// A run's own empty `/tmp` of at most `cap` bytes (`tmp=`), behind the
+    /// `/tmp` descriptor its table took from its template or layer
+    /// (`cap::Proc::grant_tmp` grants both at once).
+    pub fn mount_tmp(&mut self, cap: u64) {
+        self.vfs.mount_tmp(cap);
+    }
+
     pub fn become_layer(&mut self, args: Vec<String>, listeners: Vec<usize>) {
         self.args = args;
         self.grant_listeners(listeners);
