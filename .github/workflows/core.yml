@@ -447,7 +447,7 @@ jobs:
     # without). Then object storage from tenants through the objects task
     # (objects.sh), on an S3 emulator.
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 70
     defaults:
       run:
         working-directory: core
@@ -477,6 +477,8 @@ jobs:
         run: cd guest/linux/fetchproto && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: Outgoing requests (fetch) from JS and Python registry tenants through the egress task - by name over HTTP and TLS, at most fetch= a request and six at once, private and node addresses refused (two cores)
         run: guest/fetch.sh
+      - name: Calls between functions (call) from JS and Python registry tenants through the egress task - routed to each function's layer, a chain of two, retried while a layer builds and for a GET whose run ended unanswered (not a POST), at most 32 a request, only names on call= and only within a tenant (two cores)
+        run: guest/calls.sh
       - name: Object calls' bytes on the host - a run's call, its key checks, the objects task's answer, a listing kept to the tenant's own prefix
         run: cd guest/linux/objproto && cargo test --release -q --target x86_64-unknown-linux-gnu
       - name: An S3 emulator for the objects task (moto)

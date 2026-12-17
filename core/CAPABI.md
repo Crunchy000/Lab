@@ -83,7 +83,8 @@ library both include.
 | 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
 | 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
 | 88 | `fetch_open(*fd)` | a registry run's outgoing request: the connecting end of a link to the egress task (`role=egress`), the core's tag for the run's tenant already in it. NOTCAPABLE without `fetch=` on its tenant's line, DQUOT once this request has made its `fetch=`, BUSY with six open, AGAIN while the egress task's backlog is full (below, "Outgoing requests") |
-| 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage"). 89 and 90 are kept for `db_open` and a call to another function |
+| 90 | `call_open(name, len, *fd)` | a run's call to another function, NAME, of its own tenant: the connecting end of a link to the egress task, which routes it to NAME; the core's tag (caller and NAME) already in it. NOTCAPABLE unless its tenant's line names NAME in `call=`, DQUOT past 32 for this request, BUSY with six open (calls and outgoing requests together), AGAIN while the egress task's backlog is full (below, "Calls between functions") |
+| 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage"). 89 is kept for `db_open` |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -103,7 +104,10 @@ gate `envelope::may_install_code_exec`), and that role may make no other
 core call (`lemma_loader_only_code`).
 Call 88 is a run's outgoing request (below): any task may make it, and
 only a run of a registry tenant whose line says `fetch=N` gets anything
-but NOTCAPABLE. Call 91, an object call, is the same with `obj=N`.
+but NOTCAPABLE. Call 90 is a run's call to another function (below), the
+same way: only a run of a registry tenant whose line says `call=` gets
+anything but NOTCAPABLE, and only for a name there. Call 91, an object call, is the same
+with `obj=N`. (89 is kept for the database's `db_open`, `SQLSHARD.md`.)
 
 ## Ephemeral files
 
@@ -558,6 +562,91 @@ x86-64 egress task (ring's assembly for that target needs SSE, which the
 task build turns off), HTTP/2 to origins, streaming bodies, and
 wasi:config (configuration by name), which is the next part of
 wasi-cloud-core to follow.
+
+## Calls between functions
+
+A function calls another function of its tenant as a Cloudflare Worker
+calls one through a service binding: by name, with an HTTP request, and
+gets its response. JavaScript has `call(name, input, init)`, Python
+`wasi_http.call(name, path, method, headers, body)`:
+
+```js
+const r = await call("users", "/v1/42");                     // a Response
+await call("orders", "/v1", { method: "POST", body: JSON.stringify(o) });
+```
+
+```python
+r = call("users", "/v1/42")                                  # an IncomingResponse
+call("orders", "/v1", "POST", body={"item": 7})
+```
+
+* **Who may call whom.** A registry tenant's line names the functions it
+  may call: `call=NAME,...` (at most 16). Each must be a line of the same
+  `tenant=`, or the boot stops: a function never calls another tenant's.
+  `call_open` (call 90) gives a run a link to the egress task only for a
+  name on its line (NOTCAPABLE otherwise), and the core writes the tag
+  first, `LAB-CALL/1 TENANT CALLER CALLEE`, as for `fetch_open`
+  (`linktab::connect_tagged`, the same verified path): the egress task
+  trusts that line, and nothing the run writes about itself.
+* **The count.** At most 32 calls for each request a run serves
+  (Cloudflare's 32 Worker invocations a request), counted in the core with
+  the same verified counter as outgoing requests (`fetch::Fetches`, a
+  count of its own, started again at each `sock_accept`), and six open at
+  once, calls and outgoing requests together.
+* **Routing.** The egress task holds `link=@RUNTIME`, as the gateway
+  does: the core lets the egress task, besides the gateway's copies, open
+  links to the registry's tenants. It reads the run's request (the same
+  strict `fetchproto` parse, `METHOD http://CALLEE/path HTTP/1.1`), opens a
+  link to CALLEE's layer (loading it on its first, as for a gateway's
+  request) and sends the request as the gateway would (origin form,
+  `Host: CALLEE`, Content-Length, nothing hop-by-hop). The function's
+  answer is parsed as an origin's (`response_head`, the body's framing)
+  and comes back to the caller as a fetch's does: its status, fields and
+  body in chunks, or `LAB-ERR CODE`.
+* **Retries.** Only what cannot have reached the function, or what is
+  safe to send twice. While the core says the function cannot take the
+  link yet (AGAIN: its layer building, its code being fetched, its backlog
+  full) the egress task tries again, backing off from 1 to 50 ms, for up
+  to 10 s, then answers `destination-unavailable`. A run that ends before
+  a byte of its answer (a crash, `run_cpu_ms=`) is sent the request again,
+  to a fresh run, if its method is idempotent (GET, HEAD, OPTIONS, PUT,
+  DELETE; RFC 9110), up to three times in all; a POST or PATCH gets
+  `connection-terminated`. A layer that failed to build is
+  `destination-unavailable` at once. A 5xx the function chose to answer
+  is its answer, passed on.
+* **Limits.** At most `call_max=` (8 by default, on the egress task's
+  command line) calls of one tenant under way at once; past that a call
+  gets `connection-limit-reached`. Each step of a chain of calls holds a
+  run while it waits for the next, so this also bounds a chain (or a
+  function calling itself in a loop), and the registry needs runners for
+  every step of the longest chain its tenants make: a step with no runner
+  free waits in the backlog, and a chain that holds every runner waits
+  until its calls time out (30 s with no byte, 120 s in all). A call has
+  the egress task's other limits: an 8 MiB request, a 32 MiB answer.
+  The egress task logs each call as `tenant T CALLER: call CALLEE: METHOD
+  -> status`, never the path.
+* **What the function sees.** A request like any other, with `Host:` its
+  own name. It is not told who called: the gateway passes on what a
+  client sends, so a field naming the caller could be forged by anyone
+  who can reach the function from the internet.
+
+**Across nodes (to come, with `SQLSHARD.md`).** Every node serves every
+registry tenant, so a call goes to the callee's layer on the caller's own
+node and never leaves it. Once functions have databases in shards, a
+function whose shard another node owns answers its database's calls only
+there (the db task's 503 with `Retry-After: 1` elsewhere). The egress
+task will then route a call to a function with `db=N` on another node's
+shard through the balancer, at `CALLEE.sN.DOMAIN`, the address the
+internet uses, retrying that 503 as it does AGAIN here, so the
+caller still names only the function.
+
+`guest/calls.sh` checks it all from JS and from Python tenants: calls
+answered as the callee saw them, the first while the callee's layer was
+built; a chain of two; names not on `call=` and tenants without it
+refused; the 33rd call in a request refused; a GET whose run ended
+unanswered sent again and answered, and a POST not; five at once with
+`call_max=3`, two refused; and a tenants file whose `call=` names another
+tenant's function, or no line, refused at boot.
 
 ## Object storage
 

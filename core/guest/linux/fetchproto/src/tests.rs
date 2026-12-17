@@ -10,7 +10,12 @@ fn done(b: &[u8]) -> Request {
 
 #[test]
 fn tags() {
-    assert_eq!(tag(b"LAB-FETCH/1 20 alpha\nGET"), Some(Ok((20, String::from("alpha"), 21))));
+    assert_eq!(tag(b"LAB-FETCH/1 20 alpha\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: None, len: 21 })));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha beta\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: Some(String::from("beta")), len: 25 })));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha\n"), Some(Err(())));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha beta gamma\n"), Some(Err(())));
+    assert_eq!(tag(b"LAB-FETCH/1 20 alpha beta\n"), Some(Err(())));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha \n"), Some(Err(())));
     assert_eq!(tag(b"LAB-FETCH/1 20 alp"), None);
     assert_eq!(tag(b"LAB-FETCH/1 300 alpha\n"), Some(Err(())));
     assert_eq!(tag(b"GET / HTTP/1.1\n"), Some(Err(())));

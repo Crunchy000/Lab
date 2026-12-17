@@ -29,6 +29,16 @@ Both return an `IncomingResponse`, or raise `HTTPError`, whose `code` is
 wasi:http's error-code name (`destination-IP-prohibited`, say). `fetch`
 follows redirects (each a request of its own against the cap); `send`
 makes exactly the one request.
+
+Calls to the tenant's other functions, which its line names
+(`call=NAME,...`; at most 32 for each request it serves):
+
+    r = call("users", "/v1/42")
+    r = call("orders", "/v1", "POST", body={"item": 7})
+
+The node's egress task routes each call to that function and retries what
+cannot have reached it yet. It returns an `IncomingResponse` too, or raises
+`HTTPError`.
 """
 
 import json as _json
@@ -37,7 +47,7 @@ import select as _select
 import time as _time
 from urllib.parse import parse_qsl as _parse_qsl, urljoin as _urljoin, urlsplit as _urlsplit
 
-__all__ = ["Fields", "Request", "Response", "IncomingResponse", "HTTPError", "to_response", "send", "fetch"]
+__all__ = ["Fields", "Request", "Response", "IncomingResponse", "HTTPError", "to_response", "send", "fetch", "call"]
 
 
 class Fields:
@@ -230,7 +240,7 @@ class IncomingResponse:
         return f"IncomingResponse({self.status_code}, {len(self.body)} bytes, {self.url})"
 
 
-# The WASI errno fetch_open gives (CAPABI.md, call 88).
+# The WASI errno fetch_open and call_open give (CAPABI.md, calls 88, 90).
 _EAGAIN, _EBUSY, _EDQUOT, _ENOTCAPABLE = 6, 10, 19, 76
 _MAX = int(_os.environ.get("PY_FETCH_MB", "32")) << 20
 _DROP = {"host", "content-length", "transfer-encoding", "connection"}
@@ -249,21 +259,33 @@ def _wire(method, url, headers, body):
     return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + (body or b"")
 
 
-def _open():
+_FETCH_REFUSED = {
+    _EDQUOT: "too many subrequests: this request has made all its tenant allows (fetch=)",
+    _ENOTCAPABLE: "this function may make no outgoing requests (no fetch= on its tenant's line)",
+}
+
+
+def _open(callee=None):
     import _lab
 
+    if callee is None:
+        start, refused, what = _lab.fetch_open, _FETCH_REFUSED, "fetch_open"
+    else:
+        start, what = (lambda: _lab.call_open(callee)), "call_open"
+        refused = {
+            _EDQUOT: "too many calls: this request has made all it may (32)",
+            _ENOTCAPABLE: f"{callee} is not a function this one may call (call= on its tenant's line)",
+        }
     for _ in range(100):
-        fd = _lab.fetch_open()
+        fd = start()
         if fd >= 0:
             return fd
         if -fd in (_EAGAIN, _EBUSY):
             _time.sleep(0.02)
             continue
-        if -fd == _EDQUOT:
-            raise HTTPError("HTTP-request-denied", "too many subrequests: this request has made all its tenant allows (fetch=)")
-        if -fd == _ENOTCAPABLE:
-            raise HTTPError("HTTP-request-denied", "this function may make no outgoing requests (no fetch= on its tenant's line)")
-        raise HTTPError("internal-error", f"fetch_open: errno {-fd}")
+        if -fd in refused:
+            raise HTTPError("HTTP-request-denied", refused[-fd])
+        raise HTTPError("internal-error", f"{what}: errno {-fd}")
     raise HTTPError("connection-limit-reached")
 
 
@@ -288,10 +310,11 @@ def _dechunk(b):
         at += n + 2
 
 
-def _exchange(wire, timeout, opener=None):
+def _exchange(wire, timeout, callee=None, opener=None):
     """Write `wire` on a fresh link to a machine service (the egress task,
-    or `opener`'s: lab_objects') and read its whole answer."""
-    fd = (opener or _open)()
+    for a request or a call to `callee`, or `opener`'s: lab_objects') and
+    read its whole answer."""
+    fd = opener() if opener else _open(callee)
     try:
         sent = 0
         got = bytearray()
@@ -329,9 +352,11 @@ def send(request, timeout=60):
     """One outgoing request (wasi:http `client.send`): a `Request` with
     its scheme and authority. Its response, or `HTTPError`."""
     url = f"{request.scheme}://{request.authority}{request.path_with_query or '/'}"
-    raw = _exchange(_wire(request.method, url, request.headers, request.body), timeout)
-    status, fields, body = _down(raw)
-    return IncomingResponse(status, fields, body, url)
+    return _answer(_exchange(_wire(request.method, url, request.headers, request.body), timeout), url)
+
+
+def _answer(raw, url):
+    return IncomingResponse(*_down(raw), url)
 
 
 def _down(raw):
@@ -358,11 +383,9 @@ def _down(raw):
     return int(parts[1]), fields, body
 
 
-def fetch(url, method="GET", headers=None, body=None, *, redirect="follow", timeout=60):
-    """An outgoing request to `url`, as the Fetch API makes it: redirects
-    followed (each one a request against the tenant's cap) unless
-    `redirect` is "manual" (or "error": an HTTPError). `body` may be str,
-    bytes, or a dict or list (sent as JSON)."""
+def _body(headers, body):
+    """Fields and bytes for a request's `headers` and `body` (str, bytes,
+    or a dict or list, sent as JSON)."""
     hs = headers if isinstance(headers, Fields) else Fields(headers)
     if isinstance(body, str):
         body = body.encode("utf-8")
@@ -374,6 +397,31 @@ def fetch(url, method="GET", headers=None, body=None, *, redirect="follow", time
             hs.append("content-type", "application/json")
     elif body is not None:
         body = bytes(body)
+    return hs, body
+
+
+def call(name, path="/", method="GET", headers=None, body=None, *, timeout=60):
+    """A call to another function of this tenant, `name`, which its line's
+    `call=` names (CAPABI.md, "Calls between functions"): the node's
+    egress task routes it to that function and retries what cannot have
+    reached it yet. `path` is the path and query it is asked for; `body`
+    as for `fetch`. Its response (redirects are not followed), or
+    `HTTPError`."""
+    if not isinstance(name, str) or not 1 <= len(name) <= 64 or not all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in name):
+        raise HTTPError("destination-not-found", f"{name!r} is not a function's name")
+    if not path.startswith("/"):
+        path = "/" + path
+    hs, body = _body(headers, body)
+    url = f"http://{name}{path}"
+    return _answer(_exchange(_wire(method.upper(), url, hs, body or b""), timeout, name), url)
+
+
+def fetch(url, method="GET", headers=None, body=None, *, redirect="follow", timeout=60):
+    """An outgoing request to `url`, as the Fetch API makes it: redirects
+    followed (each one a request against the tenant's cap) unless
+    `redirect` is "manual" (or "error": an HTTPError). `body` may be str,
+    bytes, or a dict or list (sent as JSON)."""
+    hs, body = _body(headers, body)
     method = method.upper()
     for hop in range(21):
         u = _urlsplit(url)._replace(fragment="")

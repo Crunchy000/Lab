@@ -376,24 +376,30 @@
     if (code) e.code = code;
     return e;
   }
-  // `objects`: an object call (N.fetchStart's second argument: obj_open,
-  // to the objects task, counted against the tenant's obj=), which answers
-  // in the same form.
-  function send(bytes, objects = false) {
-    const kind = objects ? 1 : 0;
-    const what = objects ? "objects" : "fetch";
+  const FETCH_REFUSED = {
+    19: "fetch: too many subrequests: this request has made all its tenant allows (fetch=)",
+    76: "fetch: this function may make no outgoing requests (no fetch= on its tenant's line)",
+  };
+  const OBJ_REFUSED = {
+    19: "objects: too many object calls: this request has made all its tenant allows (obj=)",
+    76: "objects: this function may not use object storage (no obj= on its tenant's line, or no objects task)",
+  };
+  // start(): the link's id, or minus the WASI errno (N.fetchStart,
+  // N.callStart); refused: the message for DQUOT (19) and NOTCAPABLE (76).
+  // kind: 0 for the egress task's links (requests and calls), 1 for object
+  // calls (to the objects task), each kind with its own six at once.
+  function send(start, refused, what, kind = 0) {
     return new Promise((resolve, reject) => {
       let tries = 0;
       const go = () => {
-        const id = N.fetchStart(bytes, objects);
+        const id = start();
         if (id > 0) { inflight.set(id, { resolve, reject, kind }); return; }
         const e = -id;
         const mine = [...inflight.values()].some((f) => f.kind === kind);
         if (e === 10 && mine) { waiting[kind].push(go); return; } // BUSY: when one of ours ends
         if ((e === 6 || e === 10) && tries++ < 100) { setTimeout(go, 20); return; } // AGAIN: the task is full
-        if (e === 19) reject(failure(objects ? "objects: too many object calls: this request has made all its tenant allows (obj=)" : "fetch: too many subrequests: this request has made all its tenant allows (fetch=)", "HTTP-request-denied"));
-        else if (e === 76) reject(failure(objects ? "objects: this function may not use object storage (no obj= on its tenant's line, or no objects task)" : "fetch: this function may make no outgoing requests (no fetch= on its tenant's line)", "HTTP-request-denied"));
-        else reject(failure(`${what}: the call could not be made (errno ${e})`, "connection-limit-reached"));
+        if (refused[e]) reject(failure(refused[e], "HTTP-request-denied"));
+        else reject(failure(`${what}: the request could not be made (errno ${e})`, "connection-limit-reached"));
       };
       go();
     });
@@ -422,7 +428,8 @@
       const u = new URL(url);
       if (u.protocol !== "http:" && u.protocol !== "https:") throw failure(`fetch: ${u.protocol} is not http: or https:`, "HTTP-request-URI-invalid");
       u.hash = "";
-      const r = await send(wire(method, u.href, headers, body));
+      const bytes = wire(method, u.href, headers, body);
+      const r = await send(() => N.fetchStart(bytes), FETCH_REFUSED, "fetch");
       const loc = r.headers.find((p) => p[0].toLowerCase() === "location");
       if (REDIRECTS.includes(r.status) && loc && req.redirect !== "manual") {
         if (req.redirect === "error") throw failure("fetch: redirected, and redirect is \"error\"");
@@ -437,15 +444,40 @@
         url = next.href;
         continue;
       }
-      const hs = new Headers();
-      for (const [k, v] of r.headers) {
-        try { hs.append(k, v); } catch (_) { /* a field a Headers cannot hold */ }
-      }
-      const nobody = NULL_BODY.includes(r.status) || r.body.length === 0;
-      const res = new Response(nobody ? null : r.body, { status: r.status < 200 ? 200 : r.status, headers: hs });
-      Response[SETURL](res, u.href, hop > 0);
-      return res;
+      return answer(r, u.href, hop > 0);
     }
+  }
+  function answer(r, url, redirected) {
+    const hs = new Headers();
+    for (const [k, v] of r.headers) {
+      try { hs.append(k, v); } catch (_) { /* a field a Headers cannot hold */ }
+    }
+    const nobody = NULL_BODY.includes(r.status) || r.body.length === 0;
+    const res = new Response(nobody ? null : r.body, { status: r.status < 200 ? 200 : r.status, headers: hs });
+    Response[SETURL](res, url, redirected);
+    return res;
+  }
+
+  // ---- call: a call to another function of this tenant (one its line's
+  // call= names), as one link to the egress task (N.callStart: call_open),
+  // which routes it to that function and retries what cannot have reached
+  // it yet. call(name, input, init): input is a path ("/x?y", the default
+  // "/"), a URL (its path and query are used) or a Request; init as
+  // fetch's. Its Response, as the function answered; redirects are not
+  // followed. The core counts calls apart from fetches (at most 32 a
+  // request), and six of either may be open at once.
+  const CALL_NAME = /^[a-z0-9-]{1,64}$/;
+  async function call(name, input = "/", init) {
+    if (typeof name !== "string" || !CALL_NAME.test(name)) throw failure(`call: ${String(name)} is not a function's name`, "destination-not-found");
+    const req = new Request(input instanceof Request ? input : new URL(String(input), `http://${name}/`).href, init);
+    const u = new URL(req.url);
+    const target = `http://${name}${u.pathname}${u.search}`;
+    const bytes = wire(req.method, target, new Headers(req.headers), req[BYTES] || null);
+    const r = await send(() => N.callStart(name, bytes), {
+      19: `call: too many calls: this request has made all it may (32)`,
+      76: `call: ${name} is not a function this one may call (call= on its tenant's line)`,
+    }, "call");
+    return answer(r, target, false);
   }
 
   // ---- OBJECTS: the tenant's own object storage (CAPABI.md, "Object
@@ -467,7 +499,7 @@
       wire.set(h);
       wire.set(bytes, h.length);
     }
-    return send(wire, true);
+    return send(() => N.fetchStart(wire, true), OBJ_REFUSED, "objects", 1);
   }
   const field = (r, k) => { const p = r.headers.find((x) => x[0].toLowerCase() === k); return p ? p[1] : undefined; };
   function objFailed(what, r) {
@@ -573,6 +605,7 @@
     console,
     fetch,
     OBJECTS,
+    call,
     setTimeout: (fn, ms, ...a) => addTimer(fn, ms, a, false),
     setInterval: (fn, ms, ...a) => addTimer(fn, ms, a, true),
     clearTimeout: clearTimer,

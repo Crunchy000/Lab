@@ -3641,6 +3641,34 @@ pub fn service_tag(k: u8, svc: u8) -> Vec<u8> {
     v
 }
 
+/// The registry entry task `k` runs a layer of, if it is a registry run.
+fn registry_entry_of_task(k: u8) -> Option<&'static registry::Entry> {
+    match template_of(k as usize) {
+        Some(t) if t >= MAX_PROCS => registry::entry_of(t),
+        _ => None,
+    }
+}
+
+/// The calls task `k` may make for each request it serves (`call_open`):
+/// `nr::CALL_MAX` if it runs a registry tenant whose line says `call=`,
+/// else none.
+pub fn call_cap_of(k: u8) -> u32 {
+    registry_entry_of_task(k).map_or(0, |e| if e.call.is_empty() { 0 } else { linux::cap::nr::CALL_MAX })
+}
+
+/// The core's tag on task `k`'s call to function `callee`
+/// (`nr::CALL_TAG`): its tenant's number, its own name and the callee's,
+/// which the egress task reads before anything `k` writes. `None` unless
+/// `k` runs a registry tenant whose `call=` names `callee` (each name
+/// there is a tenant of the same `tenant=`, checked as the file is read).
+pub fn call_tag(k: u8, callee: &[u8]) -> Option<Vec<u8>> {
+    let e = registry_entry_of_task(k)?;
+    let c = e.call.iter().find(|c| c.as_bytes() == callee)?;
+    let mut v = Vec::from(linux::cap::nr::CALL_TAG);
+    v.extend_from_slice(format!("{} {} {}\n", e.tenant, e.name, c).as_bytes());
+    Some(v)
+}
+
 /// `tmp=KiB` of each process and registry layer: its run's ephemeral
 /// files (`guest/tmp.rs`; 0: none). A clone's runs take their template's.
 static TMP: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
@@ -5974,7 +6002,16 @@ fn links_setup(nproc: usize) {
                 if !ok {
                     fatal(&format!("process {k}: link={name}: no runtime template={rt} with a tenants file (tenants=)"));
                 }
-                if let Some(&j) = registry_relays.first() {
+                // Besides the gateway (one task, or the copies of one),
+                // the egress task may link to the registry's tenants: it
+                // carries the calls functions make to each other
+                // (`call_open`, CAPABI.md "Calls between functions").
+                if egress.contains(&k) {
+                    registry_relays.push(k as u8);
+                    println!("ok    link: process {k} (the egress task) may open connections to the tenants of registry {rt}: the calls of functions whose line says call=");
+                    continue;
+                }
+                if let Some(&j) = registry_relays.iter().find(|&&j| !egress.contains(&(j as usize))) {
                     let (gj, gk) = (group(j as usize), group(k));
                     if gj.1.is_none() || gj != gk {
                         fatal(&format!("process {k}: link={name}: process {j} links to it too, and they are not copies of one task sharing a port (lambda=PORT, the same tenant)"));

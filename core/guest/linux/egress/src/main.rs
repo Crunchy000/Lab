@@ -1,6 +1,7 @@
 //! `egress [dns=IP:PORT] [allow=IP:PORT,...] [deny=CIDR,...] [ca=PATH]
-//! [max_mib=N] [req_mib=N]` (Cargo.toml): the machine's egress task
-//! (`role=egress`, `CAPABI.md`, "Outgoing requests"), a capability task.
+//! [max_mib=N] [req_mib=N] [call_max=N]` (Cargo.toml): the machine's egress
+//! task (`role=egress`, `CAPABI.md`, "Outgoing requests" and "Calls
+//! between functions"), a capability task.
 //!
 //! Each run that its tenant lets make outgoing requests (`fetch=` on its
 //! line) opens a link here with `fetch_open`; the core has written its
@@ -15,8 +16,23 @@
 //! answer back: its status and fields, then its body in chunks, or an
 //! error code (`LAB-ERR`).
 //!
+//! A run whose line says `call=` opens a link here with `call_open` to
+//! call another function of its tenant; the core's tag names the caller
+//! and the function called. This task routes the call: it opens a link to
+//! that function's layer on this machine (`link=@RUNTIME` on its command
+//! line, as the gateway's), sends the request (`Host:` the function's
+//! name), and streams the answer back as for an origin. It retries what
+//! cannot have reached the function yet: while the core says the function
+//! cannot take it (its layer building, its code being fetched, its backlog
+//! full), for up to `CALL_WAIT_S`; and, for a method that is safe to send
+//! twice (RFC 9110's idempotent ones), a run that ended before it answered
+//! a byte, up to `CALL_TRIES` in all. At most `call_max=` (default
+//! `CALL_MAX_TENANT`) calls of one tenant are under way at once, which also
+//! bounds a chain of calls (each step holds a run while it waits).
+//!
 //! The origin is the internet: everything it sends is parsed by
-//! `fetchproto` (fuzzed), and every wait has a deadline.
+//! `fetchproto` (fuzzed), and every wait has a deadline. A function's
+//! answer is parsed the same way.
 
 #![no_std]
 #![no_main]
@@ -60,6 +76,14 @@ const IDLE_S: u64 = 30;
 /// Requests under way at once, and for one tenant.
 const MAX_ACTIVE: usize = 256;
 const MAX_TENANT: usize = 64;
+/// Calls under way at once for one tenant, unless `call_max=` says.
+const CALL_MAX_TENANT: usize = 8;
+/// How long a call waits for its function to take it (the core says AGAIN
+/// while its layer builds, its code is fetched or its backlog is full).
+const CALL_WAIT_S: u64 = 10;
+/// The most times a call is sent (an idempotent one whose run ended before
+/// answering is sent again).
+const CALL_TRIES: u32 = 3;
 
 struct Cfg {
     dns: Option<([u8; 4], u16)>,
@@ -69,6 +93,8 @@ struct Cfg {
     own: (u32, u8),
     max_body: u64,
     max_req: usize,
+    /// Calls under way at once for one tenant (`call_max=`).
+    call_max: usize,
     tls: Arc<rustls::ClientConfig>,
 }
 
@@ -76,6 +102,8 @@ struct Cfg {
 static NEW: Global<Vec<Link>> = Global::new(Vec::new());
 /// Requests under way: (tenant, count).
 static ACTIVE: Global<Vec<(u8, usize)>> = Global::new(Vec::new());
+/// Calls under way (a subset of `ACTIVE`): (tenant, count).
+static CALLS: Global<Vec<(u8, usize)>> = Global::new(Vec::new());
 /// Names looked up: (name, addresses, until µs).
 static DNS_CACHE: Global<Vec<(String, Vec<[u8; 4]>, u64)>> = Global::new(Vec::new());
 
@@ -145,9 +173,10 @@ fn main() {
     let mut ca = None;
     let mut max_mib = 32u64;
     let mut req_mib = 8usize;
+    let mut call_max = CALL_MAX_TENANT;
     for a in args.iter().skip(1) {
         let bad = || -> ! {
-            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N)\n").as_bytes());
+            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N call_max=N)\n").as_bytes());
             capabi::proc_exit(2)
         };
         if let Some(v) = a.strip_prefix("dns=") {
@@ -166,7 +195,9 @@ fn main() {
             max_mib = v.parse().unwrap_or_else(|_| bad());
         } else if let Some(v) = a.strip_prefix("req_mib=") {
             req_mib = v.parse().unwrap_or_else(|_| bad());
-        } else if a == "role=egress" {
+        } else if let Some(v) = a.strip_prefix("call_max=") {
+            call_max = v.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| bad());
+        } else if a == "role=egress" || a.starts_with("link=@") {
             // The core's (links_setup), and so on its argv too.
         } else if a.contains('=') {
             bad();
@@ -207,10 +238,10 @@ fn main() {
         capabi::proc_exit(2);
     }
     let (ip, prefix, _, _) = capabi::net_info(netfd).unwrap_or(([0; 4], 32, [0; 4], [0; 6]));
-    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, tls: Arc::new(tls) });
+    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, call_max, tls: Arc::new(tls) });
     rt::print(
         format!(
-            "egress: taking outgoing requests on its listener; DNS {}; public addresses and {} allowed; {} denied ranges; {} Mozilla roots and {extra} of its own; at most {max_mib} MiB an answer\n",
+            "egress: taking outgoing requests and calls on its listener; DNS {}; public addresses and {} allowed; {} denied ranges; {} Mozilla roots and {extra} of its own; at most {max_mib} MiB an answer; {call_max} calls of a tenant at once\n",
             cfg.dns.map_or(String::from("none (addresses only)"), |(a, p)| format!("at {}.{}.{}.{}:{p}", a[0], a[1], a[2], a[3])),
             cfg.allow.len(),
             cfg.deny.len(),
@@ -249,34 +280,60 @@ fn main() {
     }
 }
 
-/// A request under way for tenant `t`: counted while it lives.
-struct Slot(u8);
+/// A request (or a call) under way for tenant `t`: counted while it lives,
+/// in `ACTIVE`, and in `CALLS` too for a call.
+struct Slot(u8, bool);
+
+/// Count one more for tenant `t` in `table`, if fewer than `mine` of its
+/// own and `all` in all are counted.
+fn count_in(table: &Global<Vec<(u8, usize)>>, t: u8, mine: usize, all: usize) -> bool {
+    table.with(|a| {
+        let total: usize = a.iter().map(|&(_, n)| n).sum();
+        let own = a.iter().find(|&&(x, _)| x == t).map_or(0, |&(_, n)| n);
+        if total >= all || own >= mine {
+            return false;
+        }
+        match a.iter_mut().find(|(x, _)| *x == t) {
+            Some((_, n)) => *n += 1,
+            None => a.push((t, 1)),
+        }
+        true
+    })
+}
+
+fn uncount(table: &Global<Vec<(u8, usize)>>, t: u8) {
+    table.with(|a| {
+        if let Some((_, n)) = a.iter_mut().find(|(x, _)| *x == t) {
+            *n -= 1;
+        }
+        a.retain(|&(_, n)| n > 0);
+    });
+}
 
 impl Slot {
     fn take(t: u8) -> Option<Slot> {
-        ACTIVE.with(|a| {
-            let all: usize = a.iter().map(|&(_, n)| n).sum();
-            let mine = a.iter().find(|&&(x, _)| x == t).map_or(0, |&(_, n)| n);
-            if all >= MAX_ACTIVE || mine >= MAX_TENANT {
-                return None;
-            }
-            match a.iter_mut().find(|(x, _)| *x == t) {
-                Some((_, n)) => *n += 1,
-                None => a.push((t, 1)),
-            }
-            Some(Slot(t))
-        })
+        count_in(&ACTIVE, t, MAX_TENANT, MAX_ACTIVE).then_some(Slot(t, false))
+    }
+
+    /// A call: within the tenant's calls (`call_max`) as well.
+    fn take_call(t: u8, call_max: usize) -> Option<Slot> {
+        if !count_in(&CALLS, t, call_max, MAX_ACTIVE) {
+            return None;
+        }
+        if !count_in(&ACTIVE, t, MAX_TENANT, MAX_ACTIVE) {
+            uncount(&CALLS, t);
+            return None;
+        }
+        Some(Slot(t, true))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        ACTIVE.with(|a| {
-            if let Some((_, n)) = a.iter_mut().find(|(x, _)| *x == self.0) {
-                *n -= 1;
-            }
-            a.retain(|&(_, n)| n > 0);
-        });
+        uncount(&ACTIVE, self.0);
+        if self.1 {
+            uncount(&CALLS, self.0);
+        }
     }
 }
 
@@ -297,7 +354,7 @@ async fn serve(cfg: Rc<Cfg>, link: Link) {
     let until = t0 + TOTAL_S * 1_000_000;
     let mut inb: Vec<u8> = Vec::new();
     // The core's tag: who asks.
-    let (tenant, name, at) = loop {
+    let who = loop {
         match fetchproto::tag(&inb) {
             Some(Ok(x)) => break x,
             Some(Err(())) => {
@@ -311,6 +368,7 @@ async fn serve(cfg: Rc<Cfg>, link: Link) {
             }
         }
     };
+    let (tenant, name, at) = (who.tenant, who.name.as_str(), who.len);
     let req = loop {
         match fetchproto::parse_request(&inb[at..], cfg.max_req) {
             ReqParse::Done(r) => break r,
@@ -327,6 +385,10 @@ async fn serve(cfg: Rc<Cfg>, link: Link) {
         }
     };
     drop(inb);
+    if let Some(callee) = &who.callee {
+        serve_call(&cfg, &link, tenant, name, callee, &req, t0, until).await;
+        return;
+    }
     let what = format!("{} {}://{}", req.method, if req.url.https { "https" } else { "http" }, req.url.authority());
     let Some(_slot) = Slot::take(tenant) else {
         rt::print(format!("egress: tenant {tenant} {name}: {what}: {}\n", code::CONNECTION_LIMIT_REACHED).as_bytes());
@@ -408,10 +470,12 @@ async fn lookup(cfg: &Cfg, n: &str, until: u64) -> Result<Vec<[u8; 4]>, &'static
     Ok(v)
 }
 
-/// The connection to the origin: plain, or TLS over it.
+/// The connection to the origin: plain, or TLS over it; or the link to a
+/// function called.
 enum Up {
     Plain(Tcp),
     Tls(Tcp, tls::Tls),
+    Link(Link),
 }
 
 impl Up {
@@ -456,6 +520,7 @@ impl Up {
     async fn write_all(&mut self, b: &[u8]) -> Result<(), &'static str> {
         match self {
             Up::Plain(tcp) => tcp.write_all(b).await.map_err(|_| code::CONNECTION_TERMINATED),
+            Up::Link(l) => l.write_all(b).await.map_err(|e| if e == capabi::nr::ECONNREFUSED { code::CONNECTION_REFUSED } else { code::CONNECTION_TERMINATED }),
             Up::Tls(tcp, t) => {
                 t.send(b);
                 t.pump()?;
@@ -468,6 +533,9 @@ impl Up {
     async fn read(&mut self, b: &mut [u8]) -> Result<usize, &'static str> {
         match self {
             Up::Plain(tcp) => tcp.read(b).await.map_err(|_| code::CONNECTION_TERMINATED),
+            // A link the core refused (the function's layer failed to
+            // build) says so; any other end is the run's.
+            Up::Link(l) => l.read(b).await.map_err(|e| if e == capabi::nr::ECONNREFUSED { code::CONNECTION_REFUSED } else { code::CONNECTION_TERMINATED }),
             Up::Tls(tcp, t) => loop {
                 if t.has_plain() {
                     return Ok(t.take_plain(b));
@@ -540,6 +608,12 @@ async fn fetch(cfg: &Cfg, req: &fetchproto::Request, link: &Link, until: u64, se
         None => return Err(code::CONNECTION_TIMEOUT),
     }
     exec::deadline(until, up.write_all(&fetchproto::upstream(req))).await.ok_or(code::HTTP_RESPONSE_TIMEOUT)??;
+    relay(cfg, &mut up, req, link, until, sent_head).await
+}
+
+/// Read the answer to `req` from `up` and send it down `link`: (status,
+/// body bytes), or why not (`sent_head`: the head went already).
+async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, until: u64, sent_head: &mut bool) -> Result<(u16, u64), &'static str> {
     let head_req = req.method.eq_ignore_ascii_case("HEAD");
     let mut rb: Vec<u8> = Vec::new();
     let mut b = alloc::vec![0u8; 16 * 1024];
@@ -628,4 +702,97 @@ async fn fetch(cfg: &Cfg, req: &fetchproto::Request, link: &Link, until: u64, se
     }
     down(link, fetchproto::LAST_CHUNK.to_vec()).await?;
     Ok((head.status, total))
+}
+
+/// RFC 9110's idempotent methods: sent twice, the same as once.
+fn idempotent(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].iter().any(|m| m.eq_ignore_ascii_case(method))
+}
+
+/// A link to function `callee`'s layer on this machine, waiting while the
+/// core says it cannot take one yet (AGAIN: its layer building, its code
+/// being fetched, its backlog full), at most `CALL_WAIT_S` from `t0` and
+/// never past `until`.
+async fn open_callee(callee: &str, t0: u64, until: u64) -> Result<Link, &'static str> {
+    let by = until.min(t0 + CALL_WAIT_S * 1_000_000);
+    let mut pause = 1_000u64;
+    loop {
+        match Link::connect(callee) {
+            Ok(l) => return Ok(l),
+            Err(capabi::nr::EAGAIN) if now_us() + pause < by => {
+                exec::sleep_until(now_us() + pause).await;
+                pause = (pause * 2).min(50_000);
+            }
+            Err(capabi::nr::EAGAIN) => return Err(code::DESTINATION_UNAVAILABLE),
+            // No layer of that name this task may reach (no `link=@RUNTIME`
+            // on its command line, or not a registry tenant).
+            Err(capabi::nr::ENOTCAPABLE) => return Err(code::DESTINATION_NOT_FOUND),
+            Err(_) => return Err(code::CONNECTION_LIMIT_REACHED),
+        }
+    }
+}
+
+/// Call `callee` with `req` and send its answer down `link`: (status, body
+/// bytes), or why not (`sent_head`: the head went already). `tries`: how
+/// many times it was sent.
+async fn call(cfg: &Cfg, req: &fetchproto::Request, callee: &str, link: &Link, t0: u64, until: u64, sent_head: &mut bool, tries: &mut u32) -> Result<(u16, u64), &'static str> {
+    // The request as the function's runtime takes it from the gateway:
+    // origin form, `Host:` its name, Content-Length, nothing hop-by-hop.
+    let mut to = req.clone();
+    to.url.host = Host::Name(String::from(callee));
+    to.url.https = false;
+    to.url.port = 80;
+    to.url.explicit_port = false;
+    let bytes = fetchproto::upstream(&to);
+    loop {
+        *tries += 1;
+        let mut up = Up::Link(open_callee(callee, t0, until).await?);
+        let sent = match exec::deadline(until, up.write_all(&bytes)).await {
+            Some(r) => r,
+            None => return Err(code::HTTP_RESPONSE_TIMEOUT),
+        };
+        let r = match sent {
+            Ok(()) => relay(cfg, &mut up, req, link, until, sent_head).await,
+            Err(c) => Err(c),
+        };
+        match r {
+            // The run ended (or its link was cut) before a byte of its
+            // answer: nothing reached the caller, and a method safe to send
+            // twice is sent again, to a fresh run.
+            Err(code::CONNECTION_TERMINATED) if !*sent_head && idempotent(&req.method) && *tries < CALL_TRIES && now_us() < until => continue,
+            // The function's layer failed to build: it takes no requests
+            // for a while (the core's), so not again now.
+            Err(code::CONNECTION_REFUSED) => return Err(code::DESTINATION_UNAVAILABLE),
+            r => return r,
+        }
+    }
+}
+
+/// A call from tenant `tenant`'s function `name` to its function `callee`
+/// (the core's tag says both, and that `name` may call `callee`).
+#[allow(clippy::too_many_arguments)]
+async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str, req: &fetchproto::Request, t0: u64, until: u64) {
+    let what = format!("call {callee}: {}", req.method);
+    let Some(_slot) = Slot::take_call(tenant, cfg.call_max) else {
+        rt::print(format!("egress: tenant {tenant} {name}: {what}: {} ({} calls of the tenant under way)\n", code::CONNECTION_LIMIT_REACHED, cfg.call_max).as_bytes());
+        let _ = link.write_all(&fetchproto::err_line(code::CONNECTION_LIMIT_REACHED)).await;
+        return;
+    };
+    let mut sent_head = false;
+    let mut tries = 0u32;
+    let r = call(cfg, req, callee, link, t0, until, &mut sent_head, &mut tries).await;
+    let ms = (now_us() - t0) / 1000;
+    let again = if tries > 1 { format!(", sent {tries} times") } else { String::new() };
+    match r {
+        Ok((status, n)) => {
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {status}, {n} bytes in {ms} ms{again}\n").as_bytes());
+        }
+        Err(c) => {
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {c} after {ms} ms{again}\n").as_bytes());
+            if !sent_head {
+                let _ = link.write_all(&fetchproto::err_line(c)).await;
+            }
+        }
+    }
+    link.shutdown();
 }
