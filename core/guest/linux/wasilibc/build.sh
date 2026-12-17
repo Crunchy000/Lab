@@ -9,6 +9,7 @@
 #
 #   build.sh  -> out/sysroot/include, out/sysroot/lib/{libc.a,crt1.o}
 #                out/hello   test/hello.c, the test guest/wasilibc.sh runs
+#                out/tmpfiles test/tmpfiles.c, the test guest/tmpfiles.sh runs
 #
 # Needs clang, lld, llvm-ar (any recent LLVM; CI's runner has 18).
 set -euo pipefail
@@ -59,5 +60,7 @@ rlib=("$(rustc --print sysroot)/lib/rustlib/$rtarget/lib/"libcompiler_builtins-*
 rm -rf "$cache/builtins-$arch" && mkdir -p "$cache/builtins-$arch"
 (cd "$cache/builtins-$arch" && llvm-ar x "${rlib[0]}" && rm -f lib.rmeta*)
 llvm-ar crs "$lib/libbuiltins.a" "$cache/builtins-$arch"/*.o
-"${cc[@]}" -o "$out/hello" "$here/test/hello.c" "$lib/crt1.o" "$lib/libc.a" "$lib/libbuiltins.a"
-echo "built $out/hello"
+for t in hello tmpfiles; do
+  "${cc[@]}" -o "$out/$t" "$here/test/$t.c" "$lib/crt1.o" "$lib/libc.a" "$lib/libbuiltins.a"
+  echo "built $out/$t"
+done

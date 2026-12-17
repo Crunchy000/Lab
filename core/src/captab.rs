@@ -9,7 +9,9 @@
 //! of a link it accepted, or the connecting end of one it opened
 //! (`link=NAME`: the gateway); the frames of its own TCP (`tcp=own`: the
 //! gateway); a directory it was granted (`dir=HOST::GUEST:ro`) or one
-//! opened beneath it; a file opened beneath one.
+//! opened beneath it; a file opened beneath one. A directory granted
+//! writable (`tmp=`: a run's ephemeral files, `guest/tmp.rs`) and what is
+//! opened beneath it for writing carry a write right.
 //!
 //! Proven here, for every sequence of calls with any arguments:
 //!
@@ -21,10 +23,15 @@
 //!   caller can add one that is not; `beneath` builds the path an open asks
 //!   for from the directory descriptor it names, with the verified
 //!   `policy::normalize`. (`wf`, `confined`.)
-//! * **Read-only.** There is nothing here that writes: a directory or file
-//!   descriptor carries a path and a position, and the only change to one
-//!   is its position (`set_pos`). The glue reads files only through the
-//!   view's `stat`, `read` and `list`.
+//! * **Writes only where a writable directory was granted.** A directory
+//!   or file descriptor carries a path, a position and a write right, and
+//!   the only change to one is its position (`set_pos`). Every descriptor
+//!   with the write right is at or beneath a directory the task was
+//!   granted writable (`wroots`, `grant_tmp`), checked at run time as
+//!   every path is (`open`, `restore`); one granted read-only
+//!   (`grant_dir`) never gives a write right to anything beneath it. The
+//!   glue writes only through a descriptor with the right, and only to the
+//!   run's own ephemeral store (`guest/tmp.rs`). (`wf`, `wconfined`.)
 //! * **One slot at a time.** Each call changes at most the slot it names (or
 //!   the lowest free one, for a new descriptor), and never changes what kind
 //!   of thing a live slot is, or which listener or link it names; at most
@@ -77,12 +84,14 @@ pub enum Fd {
     Conn { id: usize },
     /// The frames of the TCP the task runs itself (`tcp=own`: the gateway).
     Net,
-    /// A directory, read-only: granted (`name`: the guest name wasi-libc
-    /// sees it as), or opened beneath one.
-    Dir { path: Vec<u8>, name: Option<Vec<u8>> },
-    /// A file opened beneath a directory, read-only, and where its next
-    /// sequential read starts.
-    File { path: Vec<u8>, pos: u64 },
+    /// A directory: granted (`name`: the guest name wasi-libc sees it as),
+    /// or opened beneath one. `write`: what is beneath it may be created,
+    /// written and removed through it.
+    Dir { path: Vec<u8>, name: Option<Vec<u8>>, write: bool },
+    /// A file opened beneath a directory, and where its next sequential
+    /// read or write starts. `write`: it may be written (`append`: each
+    /// write at its end).
+    File { path: Vec<u8>, pos: u64, write: bool, append: bool },
 }
 
 /// A path the filesystem view takes as it is: `/`, or canonical.
@@ -114,6 +123,20 @@ pub open spec fn fd_ok(f: Fd, roots: Seq<Seq<u8>>) -> bool {
     }
 }
 
+/// A descriptor with the write right is at or beneath a writable root.
+pub open spec fn wfd_ok(f: Fd, wroots: Seq<Seq<u8>>) -> bool {
+    match f {
+        Fd::Dir { path, write, .. } => write ==> inside(path@, wroots),
+        Fd::File { path, write, .. } => write ==> inside(path@, wroots),
+        _ => true,
+    }
+}
+
+/// Every live slot of `s` is `wfd_ok`.
+pub open spec fn wconfined(s: Seq<Option<Fd>>, wroots: Seq<Seq<u8>>) -> bool {
+    forall|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] is Some ==> wfd_ok(s[i]->Some_0, wroots)
+}
+
 /// Every live slot of `s` is `fd_ok`.
 pub open spec fn confined(s: Seq<Option<Fd>>, roots: Seq<Seq<u8>>) -> bool {
     forall|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] is Some ==> fd_ok(s[i]->Some_0, roots)
@@ -134,12 +157,12 @@ pub open spec fn same(a: Fd, b: Fd) -> bool {
         (Fd::Link { id: x, nonblock: m }, Fd::Link { id: y, nonblock: n }) => x == y && m == n,
         (Fd::Conn { id: x }, Fd::Conn { id: y }) => x == y,
         (Fd::Net, Fd::Net) => true,
-        (Fd::Dir { path: p, name: m }, Fd::Dir { path: q, name: n }) => p@ == q@ && match (m, n) {
+        (Fd::Dir { path: p, name: m, write: u }, Fd::Dir { path: q, name: n, write: w }) => p@ == q@ && u == w && match (m, n) {
             (Some(x), Some(y)) => x@ == y@,
             (None, None) => true,
             _ => false,
         },
-        (Fd::File { path: p, pos: x }, Fd::File { path: q, pos: y }) => p@ == q@ && x == y,
+        (Fd::File { path: p, pos: x, write: u, append: a }, Fd::File { path: q, pos: y, write: w, append: b }) => p@ == q@ && x == y && u == w && a == b,
         _ => false,
     }
 }
@@ -312,6 +335,23 @@ proof fn lemma_confined_more(s: Seq<Option<Fd>>, a: Seq<Seq<u8>>, b: Seq<Seq<u8>
     }
 }
 
+proof fn lemma_wconfined_more(s: Seq<Option<Fd>>, a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
+    requires
+        wconfined(s, a),
+        a.len() <= b.len(),
+        forall|k: int| 0 <= k < a.len() ==> b[k] == a[k],
+    ensures
+        wconfined(s, b),
+{
+    assert forall|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] is Some implies wfd_ok(s[i]->Some_0, b) by {
+        match s[i]->Some_0 {
+            Fd::Dir { path, write, .. } => if write { lemma_inside_more(path@, a, b) },
+            Fd::File { path, write, .. } => if write { lemma_inside_more(path@, a, b) },
+            _ => {},
+        }
+    }
+}
+
 /// Reads byte `at` of `b`, and where the next starts.
 fn rd_u8(b: &[u8], at: usize) -> (r: Option<(u8, usize)>)
     ensures
@@ -388,6 +428,9 @@ pub struct Caps {
     /// The directories it was granted, each `ok_path`: everything it opens
     /// is at or beneath one.
     roots: Vec<Vec<u8>>,
+    /// Those of them granted writable (`grant_tmp`): everything it holds
+    /// with the write right is at or beneath one.
+    wroots: Vec<Vec<u8>>,
     /// The task runs its own TCP (`tcp=own`: the gateway). Only such a
     /// table holds `Fd::Net`.
     own: bool,
@@ -400,6 +443,10 @@ impl Caps {
 
     pub closed spec fn rootv(self) -> Seq<Seq<u8>> {
         self.roots@.map_values(|r: Vec<u8>| r@)
+    }
+
+    pub closed spec fn wrootv(self) -> Seq<Seq<u8>> {
+        self.wroots@.map_values(|r: Vec<u8>| r@)
     }
 
     /// The task runs its own TCP: set when the table is made, never after.
@@ -418,6 +465,7 @@ impl Caps {
         &&& self.inner()
         &&& self.slots().len() <= MAX_FDS
         &&& confined(self.slots(), self.rootv())
+        &&& wconfined(self.slots(), self.wrootv())
         &&& (!self.owns() ==> no_net(self.slots()))
     }
 
@@ -435,16 +483,18 @@ impl Caps {
         v.push(Some(Fd::Stdout));
         v.push(Some(Fd::Stderr));
         let roots: Vec<Vec<u8>> = Vec::new();
+        let wroots: Vec<Vec<u8>> = Vec::new();
         assert(roots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
+        assert(wroots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
         match Slots::from_vec(v, MAX_FDS) {
             Ok(fds) => {
-                let c = Caps { fds, roots, own };
+                let c = Caps { fds, roots, wroots, own };
                 assert(c.slots() =~= seq![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)]);
                 c
             },
             Err(_) => {
                 assert(false);
-                Caps { fds: Slots::new(MAX_FDS), roots, own }
+                Caps { fds: Slots::new(MAX_FDS), roots, wroots, own }
             },
         }
     }
@@ -458,8 +508,10 @@ impl Caps {
             !c.owns(),
     {
         let roots: Vec<Vec<u8>> = Vec::new();
+        let wroots: Vec<Vec<u8>> = Vec::new();
         assert(roots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
-        Caps { fds: Slots::new(0), roots, own: false }
+        assert(wroots@.map_values(|r: Vec<u8>| r@) =~= Seq::<Seq<u8>>::empty());
+        Caps { fds: Slots::new(0), roots, wroots, own: false }
     }
 
     /// One past the highest slot in use.
@@ -493,12 +545,15 @@ impl Caps {
         requires
             old(self).wf(),
             fd_ok(x, old(self).rootv()),
+            wfd_ok(x, old(self).wrootv()),
             x is Net ==> old(self).owns(),
         ensures
             final(self).wf(),
             final(self).owns() == old(self).owns(),
             final(self).rootv() == old(self).rootv(),
+            final(self).wrootv() == old(self).wrootv(),
             final(self).roots@ == old(self).roots@,
+            final(self).wroots@ == old(self).wroots@,
             r is Some ==> put(old(self).slots(), final(self).slots(), r->Some_0 as int, x),
             r is None ==> final(self).slots() == old(self).slots(),
     {
@@ -509,6 +564,11 @@ impl Caps {
                 let ghost s1 = self.fds.seq();
                 assert(s1[i as int] == Some(x));
                 assert forall|j: int| #![trigger s1[j]] 0 <= j < s1.len() && s1[j] is Some implies fd_ok(s1[j]->Some_0, self.rootv()) by {
+                    if j != i {
+                        assert(s1[j] == s0[j]);
+                    }
+                }
+                assert forall|j: int| #![trigger s1[j]] 0 <= j < s1.len() && s1[j] is Some implies wfd_ok(s1[j]->Some_0, self.wrootv()) by {
                     if j != i {
                         assert(s1[j] == s0[j]);
                     }
@@ -541,13 +601,14 @@ impl Caps {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).wrootv() == old(self).wrootv(),
             r is Some ==> ok_path(path@) && final(self).rootv() == old(self).rootv().push(path@),
             r is Some ==> {
                 let s = final(self).slots();
                 let i = r->Some_0 as int;
                 &&& 0 <= i < s.len()
                 &&& s[i] is Some
-                &&& same_thing(s[i]->Some_0, Fd::Dir { path, name: Some(name) })
+                &&& same(s[i]->Some_0, Fd::Dir { path, name: Some(name), write: false })
                 &&& forall|j: int| 0 <= j < old(self).slots().len() && j != i ==> s[j] == old(self).slots()[j]
                 &&& (i < old(self).slots().len() ==> old(self).slots()[i] is None)
             },
@@ -567,11 +628,65 @@ impl Caps {
         proof {
             lemma_confined_more(self.fds.seq(), r0, r1);
         }
-        let r = self.add(Fd::Dir { path, name: Some(name) });
+        let r = self.add(Fd::Dir { path, name: Some(name), write: false });
         if r.is_none() {
             self.roots.pop();
             assert(self.roots@ =~= rs0);
             assert(self.rootv() =~= r0);
+        }
+        r
+    }
+
+    /// Grant directory `path` writable (`tmp=`: the run's ephemeral files,
+    /// shown as `name`), as the lowest free descriptor: everything beneath
+    /// it becomes the task's to open, and to open for writing. Nothing, if
+    /// `path` is not canonical or the table is full.
+    pub fn grant_tmp(&mut self, path: Vec<u8>, name: Vec<u8>) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r is Some ==> ok_path(path@) && final(self).rootv() == old(self).rootv().push(path@) && final(self).wrootv() == old(self).wrootv().push(path@),
+            r is Some ==> {
+                let s = final(self).slots();
+                let i = r->Some_0 as int;
+                &&& 0 <= i < s.len()
+                &&& s[i] is Some
+                &&& same(s[i]->Some_0, Fd::Dir { path, name: Some(name), write: true })
+                &&& forall|j: int| 0 <= j < old(self).slots().len() && j != i ==> s[j] == old(self).slots()[j]
+                &&& (i < old(self).slots().len() ==> old(self).slots()[i] is None)
+            },
+            r is None ==> final(self).slots() == old(self).slots() && final(self).rootv() == old(self).rootv() && final(self).wrootv() == old(self).wrootv(),
+    {
+        if !is_ok_path(path.as_slice()) {
+            return None;
+        }
+        let ghost r0 = self.rootv();
+        let ghost rs0 = self.roots@;
+        let ghost w0 = self.wrootv();
+        let ghost ws0 = self.wroots@;
+        self.roots.push(copy_bytes(path.as_slice()));
+        self.wroots.push(copy_bytes(path.as_slice()));
+        let ghost r1 = self.rootv();
+        let ghost w1 = self.wrootv();
+        assert(r1 =~= r0.push(path@));
+        assert(w1 =~= w0.push(path@));
+        assert(under(path@, r1[r0.len() as int]));
+        assert(under(path@, w1[w0.len() as int]));
+        assert(inside(path@, r1));
+        assert(inside(path@, w1));
+        proof {
+            lemma_confined_more(self.fds.seq(), r0, r1);
+            lemma_wconfined_more(self.fds.seq(), w0, w1);
+        }
+        let r = self.add(Fd::Dir { path, name: Some(name), write: true });
+        if r.is_none() {
+            self.roots.pop();
+            self.wroots.pop();
+            assert(self.roots@ =~= rs0);
+            assert(self.rootv() =~= r0);
+            assert(self.wroots@ =~= ws0);
+            assert(self.wrootv() =~= w0);
         }
         r
     }
@@ -632,7 +747,7 @@ impl Caps {
                 &&& final(self).slots().len() == old(self).slots().len()
                 &&& forall|j: int| 0 <= j < old(self).slots().len() && j != fd ==> final(self).slots()[j] == old(self).slots()[j]
                 &&& match old(self).slots()[fd as int] {
-                    Some(Fd::File { path, .. }) => final(self).slots()[fd as int] == Some(Fd::File { path, pos }),
+                    Some(Fd::File { path, write, append, .. }) => final(self).slots()[fd as int] == Some(Fd::File { path, pos, write, append }),
                     _ => false,
                 }
             },
@@ -648,8 +763,8 @@ impl Caps {
         let ghost s0 = self.fds.seq();
         let out = self.fds.replace(i, Fd::Stdin);
         match out {
-            Some(Fd::File { path, .. }) => {
-                let _ = self.fds.replace(i, Fd::File { path, pos });
+            Some(Fd::File { path, write, append, .. }) => {
+                let _ = self.fds.replace(i, Fd::File { path, pos, write, append });
                 let ghost s2 = self.fds.seq();
                 assert(s2 =~= s0.update(i as int, s2[i as int]));
                 assert forall|j: int| #![trigger s2[j]] 0 <= j < s2.len() && s2[j] is Some implies fd_ok(s2[j]->Some_0, self.rootv()) by {
@@ -657,6 +772,13 @@ impl Caps {
                         assert(s2[j] == s0[j]);
                     } else {
                         assert(fd_ok(s0[j]->Some_0, self.rootv()));
+                    }
+                }
+                assert forall|j: int| #![trigger s2[j]] 0 <= j < s2.len() && s2[j] is Some implies wfd_ok(s2[j]->Some_0, self.wrootv()) by {
+                    if j != i {
+                        assert(s2[j] == s0[j]);
+                    } else {
+                        assert(wfd_ok(s0[j]->Some_0, self.wrootv()));
                     }
                 }
                 true
@@ -741,6 +863,36 @@ impl Caps {
         false
     }
 
+    /// Does the table take `p` as a path it may write (`admitted`, and at or
+    /// beneath a writable root)?
+    pub fn admits_write(&self, p: &[u8]) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r ==> admitted(p@, self.rootv()) && inside(p@, self.wrootv()),
+    {
+        if !self.admits(p) {
+            return false;
+        }
+        let n = self.wroots.len();
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                n == self.wroots@.len(),
+                k <= n,
+                admitted(p@, self.rootv()),
+            decreases n - k,
+        {
+            if is_under(p, self.wroots[k].as_slice()) {
+                assert(self.wrootv()[k as int] == self.wroots@[k as int]@);
+                assert(under(p@, self.wrootv()[k as int]));
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
     /// The path `rel` names beneath directory `fd`: `rel` resolved from the
     /// directory as if it were the root (`policy::normalize`), so never
     /// above it. `Err(true)`: `fd` is not a directory; `Err(false)`: no such
@@ -788,23 +940,27 @@ impl Caps {
         Ok(out)
     }
 
-    /// Open `path` (from `beneath`) as a directory or a file, read-only, as
-    /// the lowest free descriptor. `Err(true)`: not a path this table takes
-    /// (`admits`); `Err(false)`: the table is full.
-    pub fn open(&mut self, path: Vec<u8>, dir: bool) -> (r: Result<usize, bool>)
+    /// Open `path` (from `beneath`) as a directory or a file, as the
+    /// lowest free descriptor: with the write right if `write` (and, for a
+    /// file, `append`). `Err(true)`: not a path this table takes
+    /// (`admits`), or, with `write`, not one it may write
+    /// (`admits_write`); `Err(false)`: the table is full.
+    pub fn open(&mut self, path: Vec<u8>, dir: bool, write: bool, append: bool) -> (r: Result<usize, bool>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).rootv() == old(self).rootv(),
+            final(self).wrootv() == old(self).wrootv(),
             r is Ok ==> admitted(path@, old(self).rootv()),
+            r is Ok && write ==> inside(path@, old(self).wrootv()),
             r is Ok ==> {
                 let s = final(self).slots();
                 let i = r->Ok_0 as int;
                 &&& 0 <= i < s.len()
                 &&& s[i] is Some
-                &&& (dir ==> same(s[i]->Some_0, Fd::Dir { path, name: None }))
-                &&& (!dir ==> same(s[i]->Some_0, Fd::File { path, pos: 0 }))
+                &&& (dir ==> same(s[i]->Some_0, Fd::Dir { path, name: None, write }))
+                &&& (!dir ==> same(s[i]->Some_0, Fd::File { path, pos: 0, write, append: write && append }))
                 &&& forall|j: int| 0 <= j < old(self).slots().len() && j != i ==> s[j] == old(self).slots()[j]
                 &&& (i < old(self).slots().len() ==> old(self).slots()[i] is None)
             },
@@ -813,8 +969,11 @@ impl Caps {
         if !self.admits(path.as_slice()) {
             return Err(true);
         }
+        if write && !self.admits_write(path.as_slice()) {
+            return Err(true);
+        }
         let ghost pv = path@;
-        let x = if dir { Fd::Dir { path, name: None } } else { Fd::File { path, pos: 0 } };
+        let x = if dir { Fd::Dir { path, name: None, write } } else { Fd::File { path, pos: 0, write, append: write && append } };
         match self.add(x) {
             Some(i) => Ok(i),
             None => Err(false),
@@ -828,6 +987,7 @@ impl Caps {
         ensures
             final(self).wf(),
             final(self).rootv() == old(self).rootv(),
+            final(self).wrootv() == old(self).wrootv(),
             final(self).slots().len() == old(self).slots().len(),
             r is Some <==> (fd < old(self).slots().len() && old(self).slots()[fd as int] is Some),
             r is Some ==> old(self).slots()[fd as int] == r && final(self).slots()[fd as int] is None,
@@ -840,6 +1000,9 @@ impl Caps {
         let r = self.fds.remove(fd as usize);
         let ghost s1 = self.fds.seq();
         assert forall|j: int| #![trigger s1[j]] 0 <= j < s1.len() && s1[j] is Some implies fd_ok(s1[j]->Some_0, self.rootv()) by {
+            assert(s1[j] == s0[j]);
+        }
+        assert forall|j: int| #![trigger s1[j]] 0 <= j < s1.len() && s1[j] is Some implies wfd_ok(s1[j]->Some_0, self.wrootv()) by {
             assert(s1[j] == s0[j]);
         }
         r
@@ -867,6 +1030,28 @@ impl Caps {
             i += 1;
         }
         v
+    }
+
+    fn copy_wroots(&self) -> (r: Vec<Vec<u8>>)
+        ensures
+            r@.map_values(|x: Vec<u8>| x@) == self.wrootv(),
+    {
+        let n = self.wroots.len();
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                n == self.wroots@.len(),
+                k <= n,
+                out@.len() == k,
+                forall|j: int| 0 <= j < k ==> out@[j]@ == self.wroots@[j]@,
+            decreases n - k,
+        {
+            out.push(copy_bytes(self.wroots[k].as_slice()));
+            k += 1;
+        }
+        assert(out@.map_values(|x: Vec<u8>| x@) =~= self.wrootv());
+        out
     }
 
     fn copy_roots(&self) -> (r: Vec<Vec<u8>>)
@@ -902,6 +1087,7 @@ impl Caps {
             c.wf(),
             c.owns() == own,
             c.rootv() == self.rootv(),
+            c.wrootv() == self.wrootv(),
             c.slots().len() == self.slots().len(),
             forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() ==> match self.slots()[i] {
                 None => c.slots()[i] is None,
@@ -934,6 +1120,7 @@ impl Caps {
                     Some(f) => v@[j] is Some && same(f, v@[j]->Some_0),
                 },
                 confined(v@, self.rootv()),
+                wconfined(v@, self.wrootv()),
             decreases n - i,
         {
             let x: Option<Fd> = match self.fds.get(i) {
@@ -962,23 +1149,24 @@ impl Caps {
                         None => None,
                     }
                 },
-                Some(Fd::Dir { path, name }) => {
+                Some(Fd::Dir { path, name, write }) => {
                     let nm = match name {
                         Some(n) => Some(copy_bytes(n.as_slice())),
                         None => None,
                     };
-                    Some(Fd::Dir { path: copy_bytes(path.as_slice()), name: nm })
+                    Some(Fd::Dir { path: copy_bytes(path.as_slice()), name: nm, write: *write })
                 },
-                Some(Fd::File { path, pos }) => Some(Fd::File { path: copy_bytes(path.as_slice()), pos: *pos }),
+                Some(Fd::File { path, pos, write, append }) => Some(Fd::File { path: copy_bytes(path.as_slice()), pos: *pos, write: *write, append: *append }),
             };
             let ghost v0 = v@;
             v.push(x);
             assert(v@ =~= v0.push(x));
             assert(v@[i as int] == x);
             assert(fd_ok(s[i as int]->Some_0, self.rootv()) || s[i as int] is None);
+            assert(wfd_ok(s[i as int]->Some_0, self.wrootv()) || s[i as int] is None);
             proof {
                 match s[i as int] {
-                    Some(Fd::Dir { path, name }) => {
+                    Some(Fd::Dir { path, name, .. }) => {
                         assert(x is Some);
                         assert(x->Some_0 is Dir);
                         assert(same(s[i as int]->Some_0, x->Some_0));
@@ -1012,11 +1200,12 @@ impl Caps {
             i += 1;
         }
         let roots = self.copy_roots();
+        let wroots = self.copy_wroots();
         match Slots::from_vec(v, MAX_FDS) {
-            Ok(fds) => Caps { fds, roots, own },
+            Ok(fds) => Caps { fds, roots, wroots, own },
             Err(_) => {
                 assert(false);
-                Caps { fds: Slots::new(MAX_FDS), roots, own }
+                Caps { fds: Slots::new(MAX_FDS), roots, wroots, own }
             },
         }
     }
@@ -1035,6 +1224,7 @@ impl Caps {
                 &&& c.wf()
                 &&& c.owns() == self.owns()
                 &&& c.rootv() == self.rootv()
+                &&& c.wrootv() == self.wrootv()
                 &&& forall|i: int| #![trigger c.slots()[i]] 0 <= i < c.slots().len() && c.slots()[i] is Some ==> match c.slots()[i]->Some_0 {
                     Fd::Link { .. } | Fd::Conn { .. } | Fd::Net => false,
                     Fd::Listener { li, .. } => listeners@.contains(li),
@@ -1057,6 +1247,7 @@ impl Caps {
                 at <= b@.len(),
                 v@.len() == i,
                 confined(v@, self.rootv()),
+                wconfined(v@, self.wrootv()),
                 forall|j: int| #![trigger v@[j]] 0 <= j < i && v@[j] is Some ==> match v@[j]->Some_0 {
                     Fd::Link { .. } | Fd::Conn { .. } | Fd::Net => false,
                     Fd::Listener { li, .. } => listeners@.contains(li),
@@ -1085,7 +1276,7 @@ impl Caps {
                 let li = listeners[ord];
                 assert(listeners@.contains(li));
                 Some(Fd::Listener { li, nonblock: nb != 0 })
-            } else if tag == 5 {
+            } else if tag == 5 || tag == 7 {
                 let (path, a2) = rd_text(b, at)?;
                 let (has, a3) = rd_u8(b, a2)?;
                 at = a3;
@@ -1099,7 +1290,13 @@ impl Caps {
                 if !self.admits(path.as_slice()) {
                     return None;
                 }
-                Some(Fd::Dir { path, name })
+                // Tag 7: a directory with the write right (`grant_tmp`'s,
+                // or one opened beneath it).
+                let write = tag == 7;
+                if write && !self.admits_write(path.as_slice()) {
+                    return None;
+                }
+                Some(Fd::Dir { path, name, write })
             } else if tag == 6 {
                 let (path, a2) = rd_text(b, at)?;
                 let (pos, a3) = rd_u64(b, a2)?;
@@ -1107,7 +1304,7 @@ impl Caps {
                 if !self.admits(path.as_slice()) {
                     return None;
                 }
-                Some(Fd::File { path, pos })
+                Some(Fd::File { path, pos, write: false, append: false })
             } else {
                 return None;
             };
@@ -1120,8 +1317,9 @@ impl Caps {
             return None;
         }
         let roots = self.copy_roots();
+        let wroots = self.copy_wroots();
         match Slots::from_vec(v, MAX_FDS) {
-            Ok(fds) => Some(Caps { fds, roots, own: self.own }),
+            Ok(fds) => Some(Caps { fds, roots, wroots, own: self.own }),
             Err(_) => None,
         }
     }

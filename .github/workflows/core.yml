@@ -400,6 +400,8 @@ jobs:
         run: guest/nolinux.sh
       - name: A C program on wasi-libc built native runs under abi=cap
         run: guest/wasilibc.sh
+      - name: Ephemeral files under abi=cap - each task's own /tmp (tmp=KiB), written only through a directory granted writable; a task without tmp= has none, bad sizes stop the boot
+        run: guest/tmpfiles.sh
       - name: HTTP from the host, through the relay, answered by the dispatcher in a capability-only sandbox
         run: guest/dispatch.sh
       - name: The tenant registry - 53 tenants on six slots, each layer built on its first request, run by shared runners, dropped when idle (two cores)

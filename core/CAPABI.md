@@ -43,7 +43,7 @@ library both include.
 | 7 | `random_get(buf, len)` | the entropy device; waits for it, never weaker bytes |
 | 8 | `sched_yield()` | |
 | 9 | `poll_oneoff(in, out, n, *nevents)` | clocks (relative or absolute) and descriptors |
-| 10, 11 | `fd_write`, `fd_read` | iovecs; a file opened beneath a granted directory reads at most 1 MiB a call |
+| 10, 11 | `fd_write`, `fd_read` | iovecs; a file opened beneath a granted directory reads at most 1 MiB a call; a file is written only if it was opened for writing, beneath `/tmp` (below, "Ephemeral files") |
 | 12 | `fd_close(fd)` | |
 | 13 | `fd_fdstat_get(fd, *fdstat)` | type and rights |
 | 14, 15 | `fd_prestat_get`, `fd_prestat_dir_name` | the preopened directories (`dir=HOST::GUEST:ro`), named GUEST, numbered after the task's listeners; NOTSUP for any other open descriptor and EBADF past the last, so wasi-libc's scan skips a listener (its `__wasilibc_rescan_preopens` reads them again after a layer's start) |
@@ -51,12 +51,18 @@ library both include.
 | 17, 18, 19 | `sock_recv`, `sock_send`, `sock_shutdown` | on a link (below) |
 | 20 | `fd_fdstat_set_flags(fd, flags)` | `NONBLOCK` |
 | 21 | `fd_advise` | files: accepted, ignored |
+| 22, 26 | `fd_allocate`, `fd_filestat_set_size` | a file opened for writing: grow or cut it, within the run's `tmp=` |
+| 23, 33 | `fd_datasync`, `fd_sync` | success: nothing is kept past the run |
+| 27, 37 | `fd_filestat_set_times`, `path_filestat_set_times` | accepted, ignored, beneath `/tmp`; NOTCAPABLE elsewhere |
 | 25 | `fd_filestat_get(fd, *filestat)` | any descriptor: type, size, an inode from the path |
-| 28 | `fd_pread(fd, iovs, n, offset, *nread)` | files |
+| 28, 29 | `fd_pread(fd, iovs, n, offset, *nread)`, `fd_pwrite` | files; `fd_pwrite` only to one opened for writing |
 | 30 | `fd_readdir(fd, buf, len, cookie, *used)` | `.`, `..`, then the entries in name order |
 | 32, 34 | `fd_seek`, `fd_tell` | files |
+| 35 | `path_create_directory(fd, path, len)` | beneath a writable directory (`/tmp`) only |
 | 36 | `path_filestat_get(fd, flags, path, len, *filestat)` | beneath a directory held |
-| 39 | `path_open(block)` | its nine arguments as a block; read-only: create, truncate, append or a write right is ENOTCAPABLE |
+| 39 | `path_open(block)` | its nine arguments as a block; create, truncate, append or a write right only beneath a writable directory (`/tmp`), ENOTCAPABLE beneath a read-only one |
+| 41, 44 | `path_remove_directory`, `path_unlink_file` | beneath a writable directory only; `/tmp` itself is BUSY |
+| 42 | `path_rename(fd, path, len, fd2, path2, len2)` | both beneath writable directories; POSIX's rules (a directory onto an empty one, never into itself) |
 | 64 | `mem_map(len, prot, *addr)` | the verified `vmem.rs`; never writable and executable |
 | 65, 66 | `mem_unmap`, `mem_protect` | |
 | 67 | `thread_spawn(entry, sp, tls, arg, done, *tid)` | wasi-threads' `thread-spawn` with what a machine needs; the verified `threads.rs` |
@@ -97,6 +103,51 @@ core call (`lemma_loader_only_code`).
 Call 88 is a run's outgoing request (below): any task may make it, and
 only a run of a registry tenant whose line says `fetch=N` gets anything
 but NOTCAPABLE.
+
+## Ephemeral files
+
+A function gets scratch space the same way it gets everything else: as a
+descriptor. `tmp=KiB` on a capability task's command line, a template's
+or a registry tenant's line gives each run its own empty `/tmp`, up to
+KiB, preopened as a directory descriptor named `/tmp` after its other
+directories. It is the only writable directory a task can hold:
+
+* **Write rights are in the verified table.** Each directory and file in a
+  task's descriptors (`src/captab.rs`) carries whether it may be written,
+  and the table's invariant is that a writable one lies beneath a
+  directory granted writable (`wconfined`), as every one lies beneath a
+  directory granted at all. `dir=` grants only read-only directories;
+  `tmp=` grants `/tmp`, writable. `path_open` for writing (a write right,
+  create, truncate or append) beneath anything else is NOTCAPABLE, and so
+  are `path_create_directory`, `path_unlink_file`,
+  `path_remove_directory` and `path_rename`. A layer's restored table is
+  checked the same way: a writable directory in it must lie beneath a
+  writable grant of the task's own. A file opened for writing is never
+  saved in a layer (it would be a run's), so a layer with one is not
+  stored.
+* **Each run's own, and gone with it.** A template's clone, a registry
+  run and a run kept for `reuse=N` requests each start with an empty
+  `/tmp`, wherever the layer they were cloned from left its own: the
+  bytes live in the run's heap arena and are dropped with it. Requests a
+  run keeps for `reuse=N` share its `/tmp`, as they share its memory.
+  The size is capped at 3/4 of the run's heap share; a write past
+  `tmp=` is NOSPC and a file past the store's file limit (8 MiB in a
+  `/tmp` of up to 16 MiB) is FBIG.
+* **POSIX's rules, on a small store.** Files and directories, `O_CREAT`,
+  `O_EXCL`, `O_TRUNC`, `O_APPEND`, seek, `pread` and `pwrite` (a hole reads
+  zeros), `ftruncate`, `mkdir`, `unlink` (an open file stays readable
+  until closed), `rmdir` (NOTEMPTY, BUSY for `/tmp`), `rename` (onto a
+  file, a directory onto an empty one, never into itself), `readdir` and
+  `stat`. At most 128 files and directories. The store is `guest/tmp.rs`, over the
+  verified `files::Store`; `unit/src/tests/tmp.rs` checks it against a
+  model of POSIX's rules with random calls.
+
+`guest/tmpfiles.sh` runs a C program on wasi-libc (`wasilibc/test/tmpfiles.c`)
+that checks each call and refusal from two tasks at once (each sees only its
+own files), a task without `tmp=` (no `/tmp`), and bad `tmp=` values, which
+stop the boot. `guest/pyhttp.sh` writes `/tmp` from Python: a template's fresh
+clones, a registry run kept for three requests, and a layer read back from the
+store.
 
 ## Listeners and links
 
@@ -618,14 +669,14 @@ Each step is one pull request, merged once CI is green:
    `fd_tell`, `fd_readdir`, `fd_filestat_get` and `path_filestat_get`.
    Every path is relative to a directory the task holds and is resolved
    lexically with the verified `policy::normalize`, as if that directory
-   were the root, so never above it. Opening for writing, creating,
+   were the root, so never above it. Beneath a `dir=` directory, opening for writing, creating,
    truncating or appending is ENOTCAPABLE. A boot with a writable
    `dir=`, or one the task cannot see, stops.
    `guest/wasilibc.sh` checks each from C (open, read, fstat, lseek,
-   pread, stat, readdir, and the refusals, `..` included). Still to come:
-   writable directories (`path_create_directory`, `path_unlink_file`,
-   `path_remove_directory`, `path_rename`, `fd_pwrite`, `fd_write` to a
-   file) over a volume.
+   pread, stat, readdir, and the refusals, `..` included). Writable, for
+   scratch space: each run's own `/tmp` (`tmp=KiB`, above, "Ephemeral
+   files"). Still to come: a writable directory that outlives a run, over
+   a volume.
 3. **A libc for Python and JavaScript** (wasi-libc chosen and built; see
    above). CPython and QuickJS already build
    against wasi-libc for the Wasm runs (`guest/linux/python`,
@@ -703,7 +754,8 @@ Nothing proven before changes. The gate is proved (`src/capgate.rs`, with
 three planted bugs in `tests/mutants.py`). The calls reuse the verified
 memory handlers, thread table, user copies and slot table. A task's
 descriptors are the verified `src/captab.rs`: every directory and file in
-them is beneath a directory the task was granted, a clone's table holds no
+them is beneath a directory the task was granted, a writable one beneath a
+directory granted writable (`/tmp`), a clone's table holds no
 link end and only its own listeners, and a layer's restored table is
 checked the same way. Links and listeners are the verified
 `src/linktab.rs`, which answers only the task holding an end. The

@@ -286,6 +286,8 @@ pub const ECONNREFUSED: u64 = 14;
 pub const ENOBUFS: u64 = 42;
 pub const EADDRNOTAVAIL: u64 = 4;
 pub const ENOEXEC: u64 = 45;
+pub const EFBIG: u64 = 22;
+pub const EXDEV: u64 = 75;
 
 // ------------------------------------------------------------------ fds --
 
@@ -323,6 +325,38 @@ pub const RIGHT_FD_FILESTAT_GET: u64 = 1 << 21;
 /// inheriting rights are a file's: what `path_open` beneath it may ask).
 pub const RIGHTS_RO_FILE: u64 = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL | RIGHT_FD_ADVISE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE;
 pub const RIGHTS_RO_DIR: u64 = RIGHT_PATH_OPEN | RIGHT_FD_READDIR | RIGHT_PATH_FILESTAT_GET | RIGHT_FD_FILESTAT_GET;
+pub const RIGHT_FD_DATASYNC: u64 = 1 << 0;
+pub const RIGHT_FD_SYNC: u64 = 1 << 4;
+pub const RIGHT_FD_ALLOCATE: u64 = 1 << 8;
+pub const RIGHT_PATH_CREATE_DIRECTORY: u64 = 1 << 9;
+pub const RIGHT_PATH_CREATE_FILE: u64 = 1 << 10;
+pub const RIGHT_PATH_RENAME_SOURCE: u64 = 1 << 16;
+pub const RIGHT_PATH_RENAME_TARGET: u64 = 1 << 17;
+pub const RIGHT_PATH_FILESTAT_SET_SIZE: u64 = 1 << 19;
+pub const RIGHT_PATH_FILESTAT_SET_TIMES: u64 = 1 << 20;
+pub const RIGHT_FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
+pub const RIGHT_FD_FILESTAT_SET_TIMES: u64 = 1 << 23;
+pub const RIGHT_PATH_REMOVE_DIRECTORY: u64 = 1 << 25;
+pub const RIGHT_PATH_UNLINK_FILE: u64 = 1 << 26;
+/// What writing a file takes: any of these asked in `path_open` opens it
+/// for writing, which only beneath a writable directory (`tmp=`) is
+/// granted. (wasi-libc asks for exactly these for `O_WRONLY` and leaves
+/// them out for `O_RDONLY`.)
+pub const RIGHTS_FILE_WRITE: u64 = RIGHT_FD_WRITE | RIGHT_FD_DATASYNC | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE;
+/// A writable file's rights (`tmp=`).
+pub const RIGHTS_RW_FILE: u64 = RIGHTS_RO_FILE | RIGHTS_FILE_WRITE | RIGHT_FD_SYNC | RIGHT_FD_FILESTAT_SET_TIMES;
+/// What changing a directory's entries takes.
+pub const RIGHTS_DIR_WRITE: u64 = RIGHT_PATH_CREATE_DIRECTORY
+    | RIGHT_PATH_CREATE_FILE
+    | RIGHT_PATH_RENAME_SOURCE
+    | RIGHT_PATH_RENAME_TARGET
+    | RIGHT_PATH_FILESTAT_SET_SIZE
+    | RIGHT_PATH_FILESTAT_SET_TIMES
+    | RIGHT_PATH_REMOVE_DIRECTORY
+    | RIGHT_PATH_UNLINK_FILE;
+/// A writable directory's rights: `/tmp` (`tmp=`) and what is opened
+/// beneath it with any of `RIGHTS_DIR_WRITE`.
+pub const RIGHTS_RW_DIR: u64 = RIGHTS_RO_DIR | RIGHTS_DIR_WRITE | RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
 /// `path_open`'s `oflags`: create, directory, exclusive, truncate.
 pub const OFLAGS_CREAT: u64 = 1;
 pub const OFLAGS_DIRECTORY: u64 = 2;

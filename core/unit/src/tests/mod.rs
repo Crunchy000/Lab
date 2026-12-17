@@ -37,6 +37,7 @@ mod slots;
 mod sys;
 mod tasks;
 mod threads;
+mod tmp;
 mod udp;
 mod vfs;
 mod virtq;

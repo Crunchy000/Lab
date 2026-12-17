@@ -120,6 +120,9 @@ pub mod support;
 #[allow(unused_imports, dead_code)]
 #[path = "../../guest/vfs.rs"]
 pub mod vfs;
+#[allow(unused_imports, dead_code)]
+#[path = "../../guest/tmp.rs"]
+pub mod tmp;
 
 /// Reads fuzz input as a sequence of small numbers; zeros once it runs out.
 pub struct Input<'a>(pub &'a [u8]);

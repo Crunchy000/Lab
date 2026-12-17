@@ -158,6 +158,7 @@ mod cpu;
 mod store;
 use registry::MAX_IDS;
 mod vfs;
+mod tmp;
 mod vol;
 mod linux;
 #[cfg(feature = "fuzz")]
@@ -1759,7 +1760,7 @@ fn cmdline(k: usize) -> (Vec<String>, Option<Vec<u16>>, Option<Vec<u64>>) {
                 // A capability task's directories (`dirs_setup`); on a Linux
                 // task `dir=` is the program's own argument (sqlrep, objstore).
                 _ if w.starts_with("dir=") && cap => {}
-                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("fetch=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
+                _ if w.starts_with("restarts=") || w.starts_with("backoff=") || w.starts_with("heap=") || w.starts_with("image=") || w.starts_with("slot=") || w.starts_with("scratch=") || w.starts_with("tenant_") || region_mib(w).is_some() || w.starts_with("env=") || w.starts_with("mem=") || w.starts_with("core=") || w.starts_with("lockstats=") || w.starts_with("netpoll=") || w.starts_with("yield_us=") || w.starts_with("task_cpu=") || w.starts_with("run_cpu_ms=") || w.starts_with("cpu_report_s=") || w.starts_with("ip=") || w.starts_with("gw=") || w.starts_with("deadline=") || w.starts_with("clock_us=") || w.starts_with("abi=") || w.starts_with("listen=") || w.starts_with("link=") || w.starts_with("template=") || w.starts_with("clone_of=") || w.starts_with("pool=") || w.starts_with("runs=") || w.starts_with("tenant=") || w.starts_with("reuse=") || w.starts_with("fetch=") || w.starts_with("tmp=") || w.starts_with("shared=") || w.starts_with("builder=") || w.starts_with("runner=") || w.starts_with("tenants=") || w.starts_with("idle_ms=") || w.starts_with("store=") => {} // read by `tenant_of`, `heap_kib`, `image_base`, `tenant_word`, the regions, `load_app`, `homes`, `net_address`, `deadline_setup`
                 _ => words.push(String::from(w)),
             }
             first = false;
@@ -1841,6 +1842,9 @@ fn load_app(held: Held, k: usize, im: &Image) -> Option<(Ctx, linux::Proc)> {
     }
     proc.grant_listeners(links::listeners_of(k as u8));
     proc.grant_dirs(dirs_of(k));
+    if tmp_kib(k) > 0 {
+        proc.grant_tmp(tmp_cap(k, tmp_kib(k)));
+    }
     let sp = proc.initial_stack(held, im.phdr, im.phent, im.phnum, im.entry)?;
     Some((Ctx::start(im.entry, sp), proc))
 }
@@ -3626,6 +3630,25 @@ pub fn fetch_tag(k: u8) -> Vec<u8> {
     v
 }
 
+/// `tmp=KiB` of each process and registry layer: its run's ephemeral
+/// files (`guest/tmp.rs`; 0: none). A clone's runs take their template's.
+static TMP: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
+
+/// The most `tmp=` may ask for, in KiB: a run's `/tmp` lives in its slot's
+/// share of the core's heap, of which it may take three quarters.
+pub const TMP_MAX_KIB: u32 = 1 << 20;
+
+/// `tmp=` of process or layer `k` (KiB; 0: none).
+fn tmp_kib(k: usize) -> u32 {
+    TMP.get(k).map_or(0, |a| a.load(Ordering::Acquire))
+}
+
+/// The bytes a `/tmp` of `kib` KiB holds in slot `k`, whose share of the
+/// core's heap holds it (`tmp::cap_for`).
+fn tmp_cap(k: usize, kib: u32) -> u64 {
+    tmp::cap_for(u64::from(kib), rt::arena_size(k) as u64)
+}
+
 /// `reuse=` of each template (0: not given).
 static REUSE: [core::sync::atomic::AtomicU32; MAX_IDS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_IDS];
 
@@ -4136,6 +4159,7 @@ pub fn registry_load(name: &str) -> Option<usize> {
     POOL_UNITS.get(s)?.store(1, Ordering::Release);
     REUSE.get(s)?.store(e.reuse, Ordering::Release);
     FETCH.get(s)?.store(e.fetch, Ordering::Release);
+    TMP.get(s)?.store(e.tmp_kib, Ordering::Release);
     QUOTA.get(s)?.store(e.pool_mib.saturating_mul(256), Ordering::Release);
     DYN_TENANT.get(s)?.store(e.tenant as u16, Ordering::Release);
     FROZEN.get(s)?.store(false, Ordering::Release);
@@ -4572,6 +4596,7 @@ impl Core {
         // restored (`grant_dirs`): what its paths are checked against.
         let dirs: Vec<(String, String)> = registry::entry_of(s).map_or(Vec::new(), layer_dirs);
         let dirs = dirs.as_slice();
+        let tmp = tmp_kib(s) > 0;
         let name = registry::entry_of(s).map_or("?", |e| e.name.as_str());
         // A layer saved from other code than this id was claimed with is
         // not loaded back: it is built again from the new.
@@ -4620,7 +4645,7 @@ impl Core {
                         let h = store::parse(&head, n, mmu::P_RX).filter(|h| h.own.len() as u64 == pages);
                         let fits = h.as_ref().and_then(|h| {
                             let c = Ctx::from_saved(&h.ctx, like)?;
-                            (tp.mm_fits(h.brk, &h.reserved) && tp.fds_fit(&h.fds, &listeners, dirs)).then_some(c)
+                            (tp.mm_fits(h.brk, &h.reserved) && tp.fds_fit(&h.fds, &listeners, dirs, tmp)).then_some(c)
                         });
                         match (h, fits) {
                             (Some(h), Some(c)) => loaded = Some((h, c)),
@@ -4965,6 +4990,11 @@ impl Core {
                 if let Some(code) = registry::layer_code(building(k).unwrap_or(t)) {
                     p.mount_code(code.tree.clone());
                 }
+                // Its run's ephemeral files (`tmp=`): a layer is granted
+                // `/tmp` below (its clones hold the descriptor from it);
+                // every run starts with an empty one of its own, in its
+                // slot's share of the heap.
+                let tmp = tmp_kib(building(k).unwrap_or(if is_template(k) { k } else { t }));
                 // A layer sets itself up for its tenant: from its own
                 // command line (`args_get` again after its template's
                 // freeze returns), taking its own listeners.
@@ -4974,6 +5004,9 @@ impl Core {
                     let (s, e) = e;
                     p.become_layer(e.args.clone(), links::listeners_of(s as u8));
                     p.grant_dirs(layer_dirs(e));
+                    if tmp > 0 {
+                        p.grant_tmp(tmp_cap(k, tmp));
+                    }
                     for path in &e.env {
                         if let Err(why) = p.load_env(path) {
                             println!("core: {} (a layer, by builder {k}): environment file {path} not loaded: {why}", e.name);
@@ -4989,6 +5022,9 @@ impl Core {
                 } else if is_template(k) {
                     p.become_layer(args, links::listeners_of(k as u8));
                     p.grant_dirs(dirs_of(k));
+                    if tmp > 0 {
+                        p.grant_tmp(tmp_cap(k, tmp));
+                    }
                     // And its own environment files on top of its
                     // template's (`environ_get` again), read in its own
                     // tenant's view: they may hold that tenant's secrets.
@@ -4997,6 +5033,10 @@ impl Core {
                             println!("core: process {k} (a layer): environment file {path} not loaded: {why}");
                         }
                     }
+                } else if tmp > 0 {
+                    // A run: its layer's or template's `/tmp` descriptor,
+                    // on an empty `/tmp` of its own.
+                    p.mount_tmp(tmp_cap(k, tmp));
                 }
                 p
             })
@@ -5795,6 +5835,27 @@ fn dirs_setup(nproc: usize) {
     }
 }
 
+/// Read `tmp=KiB` off the command lines (boot, after `clone_setup`): a
+/// task's, a template's (its clones' runs each get their own) or a layered
+/// template's. Not on a shared runtime, which sets up for no tenant, nor on
+/// a clone slot, whose runs take their template's.
+fn tmp_setup(nproc: usize) {
+    for k in 0..nproc.min(MAX_PROCS) {
+        let Some(w) = cmd_word(k, "tmp=") else { continue };
+        let kib = match w.parse::<u32>() {
+            Ok(n) if (1..=TMP_MAX_KIB).contains(&n) => n,
+            _ => fatal(&format!("process {k}: tmp={w}: the KiB of each run's ephemeral /tmp, 1 to {TMP_MAX_KIB}")),
+        };
+        if cmd_word(k, "shared=").as_deref() == Some("1") || (cmd_word(k, "clone_of=").is_some() && cmd_word(k, "template=").is_none()) {
+            fatal(&format!("process {k}: tmp= is a tenant's: on its template, layer, registry line or task, not on a shared runtime or a clone slot"));
+        }
+        if let Some(a) = TMP.get(k) {
+            a.store(kib, Ordering::Relaxed);
+        }
+        println!("ok    tmp: process {k}: each run has its own empty /tmp of up to {kib} KiB, writable through its descriptor only, gone when the run ends");
+    }
+}
+
 /// `listen=NAME` on a capability task's command line: a listener it takes
 /// connections from (`sock_accept` on a preopened descriptor, in the order
 /// of the words); `link=NAME` on other capability tasks' command lines: the
@@ -6061,6 +6122,7 @@ extern "C" fn guest_main() -> ! {
     dirs_setup(nproc);
     links_setup(nproc);
     clone_setup(nproc);
+    tmp_setup(nproc);
     registry_setup(nproc);
     sharing_check(nproc);
     deadline_setup();

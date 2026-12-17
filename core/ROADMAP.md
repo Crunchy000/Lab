@@ -82,7 +82,8 @@ rough order. Tick an item when it lands.
   - [ ] An operator endpoint for the CPU usage report (it is on the console only), and the core's own work (restarts, polls) charged to whoever caused it
   - [ ] A branch-predictor context per registry tenant rather than per runner slot
   - [x] Read-only preopened directories for capability tasks (`dir=HOST::GUEST:ro`, `path_open`, `fd_read`, `fd_seek`, `fd_readdir`, the stats), so a tenant's code is a file rather than an `env=` variable (`guest/wasilibc.sh`)
-  - [ ] Writable directories for capability tasks, over a volume
+  - [x] Ephemeral files for functions: each run's own empty `/tmp` (`tmp=KiB` on a task's, template's or registry tenant's line), a preopened directory whose write right is in the verified descriptor table (a writable descriptor only beneath a directory granted writable, `captab::wconfined`), with POSIX's file and directory calls over a store in the run's heap arena (`CAPABI.md`, "Ephemeral files"; `guest/tmpfiles.sh`, `guest/pyhttp.sh`)
+  - [ ] Writable directories for capability tasks that outlive a run, over a volume
   - [x] Python handlers, wasi:http-style: CPython 3.14's own WASI port built native against wasi-libc (`guest/linux/python/cap`: its only system calls WASI preview 1 calls and `task_freeze`), serving an app's `handle(request)` (sync or async; str, bytes, a dict, None or a `Response`) behind the gateway, as a template (a fresh clone per request) or as registry tenants on a shared CPython (`guest/pyhttp.sh`)
   - [ ] JavaScript handlers on the registry, code from a preopened directory (jsrt)
   - [ ] Websockets through the gateway

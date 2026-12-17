@@ -16,7 +16,8 @@
 #          runtime (shared=1, frozen warm with no app): each one's layer
 #          loads its app on its first request, and runners answer from it.
 #          alpha's handler is async and has its own env= file; beta keeps
-#          a run for three requests (reuse=3). The runtime has a layer
+#          a run for three requests (reuse=3). Each run has its own /tmp
+#          (tmp=), empty in a fresh clone. The runtime has a layer
 #          store on an NVMe disk (store=): alpha's layer is saved after its
 #          build, and once dropped for being idle its next request loads it
 #          from the disk; with the disk zeroed behind the core's back, the
@@ -56,9 +57,9 @@ cp linux/python/cap/test/beta.py "$root/srv/beta/app.py"
 printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$root/etc/python.env"
 echo "GREETING=alpha-from-its-own-env" > "$root/etc/alpha.env"
 {
-  echo "# NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [env=PATH] [dir=HOST::GUEST:ro] ARGS..."
-  echo "alpha tenant=20 env=/etc/alpha.env dir=/srv/alpha::/app:ro python /app/app.py"
-  echo "beta tenant=21 reuse=3 dir=/srv/beta::/app:ro python /app/app.py"
+  echo "# NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tmp=KiB] [env=PATH] [dir=HOST::GUEST:ro] ARGS..."
+  echo "alpha tenant=20 tmp=64 env=/etc/alpha.env dir=/srv/alpha::/app:ro python /app/app.py"
+  echo "beta tenant=21 reuse=3 tmp=64 dir=/srv/beta::/app:ro python /app/app.py"
 } > "$root/etc/tenants"
 tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/base.tar" .
 disk="$tmp/disk.img"
@@ -75,7 +76,7 @@ pyw="abi=cap slot=0+8 env=/etc/python.env dir=/usr::/usr:ro"
 printf '%s\0' "abi=cap relay 8080 hello * lambda=8080 tenant=9 image=2 core=0 link=hello link=@rt restarts=0" > "$tmp/cmd0"
 printf '%s\0' "abi=cap relay 8080 hello * lambda=8080 tenant=9 image=2 core=1 link=hello link=@rt restarts=0" > "$tmp/cmd1"
 # hello: a template, and a clone slot on each core.
-printf '%s\0' "$pyw mem=128 tenant=1 template=hello pool=64 listen=hello dir=/srv/hello::/app:ro python /usr/lib/lab/serve.py /app/app.py" > "$tmp/cmd2"
+printf '%s\0' "$pyw mem=128 tenant=1 template=hello pool=64 tmp=256 listen=hello dir=/srv/hello::/app:ro python /usr/lib/lab/serve.py /app/app.py" > "$tmp/cmd2"
 printf '%s\0' "clone abi=cap slot=0+8 tenant=1 clone_of=hello core=0" > "$tmp/cmd3"
 printf '%s\0' "clone abi=cap slot=0+8 tenant=1 clone_of=hello core=1" > "$tmp/cmd4"
 # The shared runtime with the registry; a builder; two runners.
@@ -198,6 +199,11 @@ s, b, r = req(c, "hello.example", "/escape")
 assert s == 200 and b.startswith(b"refused"), b
 print("ok    pyhttp: writing beneath /app is refused, and so is a path above it")
 
+for _ in range(3):
+    s, b, r = req(c, "hello.example", "/tmp")
+    assert s == 200 and json.loads(b) == {"count": 1, "files": ["count", "d", "log"], "log": 1000}, (s, b)
+print("ok    pyhttp: each fresh clone has its own empty /tmp (tmp=): a file written, a directory made, a rename and an append, gone by the next request")
+
 # The registry: an unknown tenant, then alpha's first request loads it.
 s, b, r = req(conn(), "nope.example")
 assert s == 404, s
@@ -221,9 +227,14 @@ got = []
 for _ in range(7):
     s, b, r = req(c, "beta.example")
     assert s == 200, (s, b)
-    got.append(json.loads(b)["count"])
+    j = json.loads(b)
+    assert j["kept"] == j["count"], j
+    got.append(j["count"])
 assert got == [1, 2, 3, 1, 2, 3, 1], got
-print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms each in QEMU); beta (reuse=3) three to a run, then a fresh one")
+for _ in range(2):
+    s, b, r = req(c, "alpha.example", "/tmp")
+    assert s == 200 and json.loads(b) == {"tenant": "alpha", "tmp": 1}, (s, b)
+print(f"ok    pyhttp: registry: alpha's next requests on its layer ({per:.0f} ms each in QEMU); beta (reuse=3) three to a run, then a fresh one, its /tmp kept for the run's three and empty in the next")
 
 # What a request costs, by kind, one at a time; then two at once.
 import threading
@@ -304,6 +315,8 @@ assert len(re.findall(r"registry: alpha's layer saved to the store", out)) == 1,
 # And it keeps answering, a fresh clone each.
 for _ in range(3):
     alpha_again("/after")
+s, b, r = req(conn(), "alpha.example", "/tmp")
+assert s == 200 and json.loads(b) == {"tenant": "alpha", "tmp": 1}, (s, b)
 print(f"ok    pyhttp: store: dropped when idle, alpha's next request loaded its layer from the disk ({load_us / 1000:.0f} ms for {saved_pages} pages: {read_us / 1000:.0f} ms reading, {hash_us / 1000:.0f} ms checking digests) and was answered in {back_ms:.0f} ms, against {first_ms:.0f} ms when it was built (QEMU)")
 
 # The disk is not trusted: zeroed behind the core's back, the next load is
