@@ -214,11 +214,15 @@ fuzz_target!(|data: &[u8]| {
                 for k in got.iter().map(|(k, _)| k).chain(l.prefixes.iter()) {
                     assert!(c.as_bytes() >= k.as_bytes(), "cursor {c:?} before {k:?}");
                 }
-                // Past a rolled-up prefix: past every name beginning with it.
-                for p in &l.prefixes {
-                    if c.starts_with(p.as_str()) {
-                        assert!(c.as_bytes() > format!("{p}{}", "\u{10FFFE}".repeat(3)).as_bytes(), "cursor {c:?} inside prefix {p:?}");
-                    }
+                // The greatest name given; past it, when it is a rolled-up
+                // prefix, every name beginning with it.
+                let top_key = got.iter().map(|(k, _)| k.as_str()).max();
+                let top_pre = l.prefixes.iter().map(|p| p.as_str()).max();
+                match (top_key, top_pre) {
+                    (Some(k), Some(p)) if k > p => assert_eq!(c, k),
+                    (_, Some(p)) => assert!(c.as_bytes() > format!("{p}{}", "\u{10FFFE}".repeat(3)).as_bytes(), "cursor {c:?} inside prefix {p:?}"),
+                    (Some(k), None) => assert_eq!(c, k),
+                    (None, None) => panic!("a cursor with no names"),
                 }
             }
             let _ = list_json(&l);
