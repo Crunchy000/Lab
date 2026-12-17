@@ -270,6 +270,20 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
             }
         })?,
     )?;
+    n.set(
+        "callStart",
+        Function::new(ctx.clone(), |name: String, wire: TypedArray<'js, u8>| -> f64 {
+            let b = unsafe { wire.as_bytes() }.unwrap_or(&[]).to_vec();
+            match libc::call_open(name.as_bytes()) {
+                Ok(fd) => {
+                    let id = (FETCH_ID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff).max(1) as u32;
+                    FETCH_NEW.0.borrow_mut().push((id, fd, b));
+                    id as f64
+                }
+                Err(e) => -(e as f64),
+            }
+        })?,
+    )?;
     n.set("env", env_object(ctx, &libc::env())?)?;
     Ok(n)
 }

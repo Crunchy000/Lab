@@ -373,18 +373,23 @@
     if (code) e.code = code;
     return e;
   }
-  function send(bytes) {
+  const FETCH_REFUSED = {
+    19: "fetch: too many subrequests: this request has made all its tenant allows (fetch=)",
+    76: "fetch: this function may make no outgoing requests (no fetch= on its tenant's line)",
+  };
+  // start(): the link's id, or minus the WASI errno (N.fetchStart,
+  // N.callStart); refused: the message for DQUOT (19) and NOTCAPABLE (76).
+  function send(start, refused, what) {
     return new Promise((resolve, reject) => {
       let tries = 0;
       const go = () => {
-        const id = N.fetchStart(bytes);
+        const id = start();
         if (id > 0) { inflight.set(id, { resolve, reject }); return; }
         const e = -id;
         if (e === 10 && inflight.size > 0) { waiting.push(go); return; } // BUSY: when one of ours ends
         if ((e === 6 || e === 10) && tries++ < 100) { setTimeout(go, 20); return; } // AGAIN: the egress task is full
-        if (e === 19) reject(failure("fetch: too many subrequests: this request has made all its tenant allows (fetch=)", "HTTP-request-denied"));
-        else if (e === 76) reject(failure("fetch: this function may make no outgoing requests (no fetch= on its tenant's line)", "HTTP-request-denied"));
-        else reject(failure(`fetch: the request could not be made (errno ${e})`, "connection-limit-reached"));
+        if (refused[e]) reject(failure(refused[e], "HTTP-request-denied"));
+        else reject(failure(`${what}: the request could not be made (errno ${e})`, "connection-limit-reached"));
       };
       go();
     });
@@ -414,7 +419,8 @@
       const u = new URL(url);
       if (u.protocol !== "http:" && u.protocol !== "https:") throw failure(`fetch: ${u.protocol} is not http: or https:`, "HTTP-request-URI-invalid");
       u.hash = "";
-      const r = await send(wire(method, u.href, headers, body));
+      const bytes = wire(method, u.href, headers, body);
+      const r = await send(() => N.fetchStart(bytes), FETCH_REFUSED, "fetch");
       const loc = r.headers.find((p) => p[0].toLowerCase() === "location");
       if (REDIRECTS.includes(r.status) && loc && req.redirect !== "manual") {
         if (req.redirect === "error") throw failure("fetch: redirected, and redirect is \"error\"");
@@ -429,15 +435,40 @@
         url = next.href;
         continue;
       }
-      const hs = new Headers();
-      for (const [k, v] of r.headers) {
-        try { hs.append(k, v); } catch (_) { /* a field a Headers cannot hold */ }
-      }
-      const nobody = NULL_BODY.includes(r.status) || r.body.length === 0;
-      const res = new Response(nobody ? null : r.body, { status: r.status < 200 ? 200 : r.status, headers: hs });
-      Response[SETURL](res, u.href, hop > 0);
-      return res;
+      return answer(r, u.href, hop > 0);
     }
+  }
+  function answer(r, url, redirected) {
+    const hs = new Headers();
+    for (const [k, v] of r.headers) {
+      try { hs.append(k, v); } catch (_) { /* a field a Headers cannot hold */ }
+    }
+    const nobody = NULL_BODY.includes(r.status) || r.body.length === 0;
+    const res = new Response(nobody ? null : r.body, { status: r.status < 200 ? 200 : r.status, headers: hs });
+    Response[SETURL](res, url, redirected);
+    return res;
+  }
+
+  // ---- call: a call to another function of this tenant (one its line's
+  // call= names), as one link to the egress task (N.callStart: call_open),
+  // which routes it to that function and retries what cannot have reached
+  // it yet. call(name, input, init): input is a path ("/x?y", the default
+  // "/"), a URL (its path and query are used) or a Request; init as
+  // fetch's. Its Response, as the function answered; redirects are not
+  // followed. The core counts calls apart from fetches (at most 32 a
+  // request), and six of either may be open at once.
+  const CALL_NAME = /^[a-z0-9-]{1,64}$/;
+  async function call(name, input = "/", init) {
+    if (typeof name !== "string" || !CALL_NAME.test(name)) throw failure(`call: ${String(name)} is not a function's name`, "destination-not-found");
+    const req = new Request(input instanceof Request ? input : new URL(String(input), `http://${name}/`).href, init);
+    const u = new URL(req.url);
+    const target = `http://${name}${u.pathname}${u.search}`;
+    const bytes = wire(req.method, target, new Headers(req.headers), req[BYTES] || null);
+    const r = await send(() => N.callStart(name, bytes), {
+      19: `call: too many calls: this request has made all it may (32)`,
+      76: `call: ${name} is not a function this one may call (call= on its tenant's line)`,
+    }, "call");
+    return answer(r, target, false);
   }
 
   if (typeof G.DOMException !== "function") {
@@ -451,6 +482,7 @@
   define(G, {
     console,
     fetch,
+    call,
     setTimeout: (fn, ms, ...a) => addTimer(fn, ms, a, false),
     setInterval: (fn, ms, ...a) => addTimer(fn, ms, a, true),
     clearTimeout: clearTimer,

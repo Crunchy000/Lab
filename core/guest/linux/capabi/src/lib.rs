@@ -279,6 +279,15 @@ pub fn fetch_open() -> Result<u32, Errno> {
     Ok(fd)
 }
 
+/// A call to function `name` (`call_open`): the connecting end of a link
+/// to the egress task, which routes it there, its tag already written by
+/// the core.
+pub fn call_open(name: &[u8]) -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::CALL_OPEN, &[name.as_ptr() as u64, name.len() as u64, &mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
 /// The descriptor of this task's own TCP frames (`tcp=own`).
 pub fn net_open() -> Result<u32, Errno> {
     let mut fd: u32 = 0;

@@ -148,6 +148,16 @@ Each Node module has its `node:` name as well.
   `code`, wasi:http's error name (`HTTP-request-denied` past the cap,
   `destination-IP-prohibited` for an address that is not public). Answers
   are read whole, up to `JSRT_FETCH_MB` (32 MiB). `guest/fetch.sh`.
+* `call(name, input, init)` for calls to the tenant's other functions,
+  from a registry tenant whose line names them (`call=NAME,...`; CAPABI.md,
+  "Calls between functions"): `input` is a path (`"/v1?x=1"`, the default
+  `"/"`), a URL (its path and query) or a `Request`, `init` as `fetch`'s,
+  and it resolves to the function's `Response`. Each is a link to the
+  node's egress task (`call_open`), which routes it to that function and
+  retries what cannot have reached it; at most 32 for each request, six
+  open at once with the fetches. Redirects are not followed. A refusal is
+  a `TypeError` with `code` (`HTTP-request-denied` for a name not on
+  `call=`). `guest/calls.sh`.
 * `structuredClone`, by JSON for now.
 * `Buffer`, LLRT's native one (see [llrt/VENDORED.md](llrt/VENDORED.md)), as a
   global and as `buffer` or `node:buffer`. It has:

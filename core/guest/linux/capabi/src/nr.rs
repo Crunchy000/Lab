@@ -243,6 +243,29 @@ pub const FETCH_MAX_OPEN: u32 = 6;
 /// What the core's tag on a request's link starts with: `FETCH_TAG`, the
 /// tenant's number, a space, its name, a newline.
 pub const FETCH_TAG: &[u8] = b"LAB-FETCH/1 ";
+/// `call_open(name: *u8, len, *fd: u32)`: a call to another function
+/// (`CAPABI.md`, "Calls between functions"): the connecting end of a link
+/// to the egress task, as `fetch_open` gives, whose first bytes the core
+/// wrote: `CALL_TAG`, the caller's tenant number and name, and the
+/// function called, NAME (1 to 64 bytes), which the caller's registry line
+/// names in its `call=`. The caller then writes one request (`GET
+/// http://NAME/path HTTP/1.1`, its fields, a Content-Length body) and reads
+/// one response, as for `fetch_open`; the egress task routes it to NAME and
+/// retries it while NAME cannot take it yet. Counted against the run: at
+/// most `CALL_MAX` for each request it serves, and open at once with its
+/// outgoing requests, at most `FETCH_MAX_OPEN` in all. `NOTCAPABLE`: NAME
+/// is not on its `call=` (or it is not serving a request); `DQUOT`: it has
+/// made `CALL_MAX` for this request; `BUSY`: `FETCH_MAX_OPEN` are open;
+/// `AGAIN`: the egress task's backlog is full; `INVAL`: NAME is empty or
+/// over 64 bytes.
+pub const CALL_OPEN: u64 = 90;
+/// The most calls a run may make for each request it serves (Cloudflare's
+/// 32 Worker invocations a request).
+pub const CALL_MAX: u32 = 32;
+/// What the core's tag on a call's link starts with: `CALL_TAG`, the
+/// caller's tenant number, a space, its name, a space, the function
+/// called, a newline.
+pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
 
 /// A `core_codewant` record's size, and its flags.
 pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;
