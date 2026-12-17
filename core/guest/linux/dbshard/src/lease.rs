@@ -1,0 +1,332 @@
+//! Who owns a shard: one small object, `shard/NNNN/lease`, as text a
+//! person can read (`aws s3 cp s3://BUCKET/shard/0003/lease -`):
+//!
+//! ```text
+//! owner=NODE epoch=E renewal=R lease_ms=D
+//! ```
+//!
+//! * **The owner** writes it again every third of the lease (`renewal`
+//!   one higher), each time only if it is still the version the owner
+//!   wrote last (`If-Match`). It counts itself the owner until the lease,
+//!   less an eighth, has passed since it *sent* the last renewal that
+//!   stored: so for at most that long after its last word, whatever the
+//!   network does. A renewal that finds another version there was
+//!   deposed: it stops at once.
+//! * **Another node** takes the shard only when one wants it (a request
+//!   for it arrived) and only once it has seen the same version stay there
+//!   for a whole lease (`lease_ms` as the owner wrote it) by its own clock:
+//!   the owner, whose last renewal stored before that version was first
+//!   read, has stopped counting itself the owner by then, if the clocks'
+//!   rates differ by less than an eighth. It writes itself in with the
+//!   epoch one higher, again only if that version is still there. With no
+//!   lease object at all, the first node that wants the shard writes one,
+//!   epoch 1, only if there is still none (`If-None-Match: *`).
+//! * **A put whose outcome is not known** (a timeout, a dropped
+//!   connection) is tried again with the same body. If the body there is
+//!   then exactly the one this node tried, it stored, and the node counts
+//!   the lease from when it first sent it.
+//!
+//! The lease never decides whether a commit is accepted: the log's seal
+//! does (`crate::log`). It decides which node serves, and makes sure a
+//! node that lost the shard stops answering reads before another begins.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::{Cond, Env, PutErr};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// How long a lease lasts without a renewal (10 s by default).
+    pub lease_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { lease_ms: 10_000 }
+    }
+}
+
+impl Config {
+    /// How often the owner renews, and a watcher reads the lease again.
+    pub fn renew_ms(&self) -> u64 {
+        (self.lease_ms / 3).max(1)
+    }
+    /// What the owner leaves off its own count, for clocks whose rates differ.
+    pub fn margin_ms(&self) -> u64 {
+        self.lease_ms / 8
+    }
+}
+
+/// The lease object's contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Body {
+    pub owner: String,
+    pub epoch: u64,
+    pub renewal: u64,
+    pub lease_ms: u64,
+}
+
+impl Body {
+    pub fn encode(&self) -> Vec<u8> {
+        format!("owner={} epoch={} renewal={} lease_ms={}\n", self.owner, self.epoch, self.renewal, self.lease_ms).into_bytes()
+    }
+
+    pub fn parse(b: &[u8]) -> Option<Body> {
+        let s = core::str::from_utf8(b).ok()?.trim_end_matches('\n');
+        let (mut owner, mut epoch, mut renewal, mut lease_ms) = (None, None, None, None);
+        for w in s.split(' ') {
+            match w.split_once('=')? {
+                ("owner", v) if !v.is_empty() => owner = Some(v.to_string()),
+                ("epoch", v) => epoch = v.parse().ok(),
+                ("renewal", v) => renewal = v.parse().ok(),
+                ("lease_ms", v) => lease_ms = v.parse().ok(),
+                _ => return None,
+            }
+        }
+        Some(Body { owner: owner?, epoch: epoch?, renewal: renewal?, lease_ms: lease_ms? })
+    }
+}
+
+/// The lease object as this node last read it.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub etag: String,
+    /// When this node first read this version (its own clock).
+    pub since: u64,
+    /// `None` if it does not parse (then it counts as lasting a default lease).
+    pub body: Option<Body>,
+}
+
+#[derive(Clone, Debug)]
+enum State {
+    /// Not read yet, or the last read failed.
+    Unknown,
+    /// There is no lease object.
+    Absent,
+    /// Someone else's (or no longer this node's).
+    Other(Seen),
+    /// This node's.
+    Owned { epoch: u64, renewal: u64, etag: String, valid_until: u64 },
+}
+
+/// A put this node sent whose outcome it does not know yet: its body, and
+/// when it was first sent.
+#[derive(Clone, Debug)]
+struct Pending {
+    body: Vec<u8>,
+    sent: u64,
+}
+
+pub struct Lease {
+    pub shard: u32,
+    key: String,
+    me: String,
+    cfg: Config,
+    state: State,
+    pending: Option<Pending>,
+    /// When `step` has something to do next.
+    next: u64,
+}
+
+impl Lease {
+    /// The lease on `shard`, as node `me` (a name no other node, and no
+    /// earlier run of this one, uses).
+    pub fn new(shard: u32, me: &str, cfg: Config) -> Lease {
+        Lease { shard, key: Self::key_of(shard), me: me.to_string(), cfg, state: State::Unknown, pending: None, next: 0 }
+    }
+
+    pub fn key_of(shard: u32) -> String {
+        format!("shard/{shard:04}/lease")
+    }
+
+    /// The epoch this node serves the shard under, while it may.
+    pub fn serving(&self, now: u64) -> Option<u64> {
+        match &self.state {
+            State::Owned { epoch, valid_until, .. } if now < *valid_until => Some(*epoch),
+            _ => None,
+        }
+    }
+
+    /// A request for the shard came in and this node does not serve it:
+    /// read the lease at the next `step` rather than wait for its turn.
+    pub fn wake(&mut self) {
+        if !matches!(self.state, State::Owned { .. }) {
+            self.next = 0;
+        }
+    }
+
+    /// Until when (this node's clock) it counts itself the owner, if it does.
+    pub fn valid_until(&self) -> Option<u64> {
+        match &self.state {
+            State::Owned { valid_until, .. } => Some(*valid_until),
+            _ => None,
+        }
+    }
+
+    /// Whether `step` has work now (a renewal, or a read of the lease).
+    pub fn due(&self, now: u64) -> bool {
+        now >= self.next
+    }
+
+    /// When `step` has work next.
+    pub fn next_ms(&self) -> u64 {
+        self.next
+    }
+
+    /// One line for `/status` and the log.
+    pub fn status(&self, now: u64) -> String {
+        let s = self.shard;
+        match &self.state {
+            State::Unknown => format!("shard {s}: not read yet"),
+            State::Absent => format!("shard {s}: no owner"),
+            State::Other(seen) => {
+                let age = now.saturating_sub(seen.since);
+                match &seen.body {
+                    Some(b) => format!("shard {s}: owner {} epoch {} renewal {}, unchanged for {age} ms of {}", b.owner, b.epoch, b.renewal, b.lease_ms),
+                    None => format!("shard {s}: an unreadable lease, unchanged for {age} ms"),
+                }
+            }
+            State::Owned { epoch, renewal, valid_until, .. } => {
+                if now < *valid_until {
+                    format!("shard {s}: this node, epoch {epoch} renewal {renewal}, {} ms left", valid_until - now)
+                } else {
+                    format!("shard {s}: this node's, epoch {epoch}, lapsed (renewals failing)")
+                }
+            }
+        }
+    }
+
+    /// Renew the lease when due, or read it; with `want` (a request for the
+    /// shard came in), take it when it has run out. An error is only for
+    /// the log: the state stays as safe as before.
+    pub async fn step<E: Env>(&mut self, env: &E, want: bool) -> Result<(), String> {
+        let now = env.now_ms();
+        if now < self.next {
+            return Ok(());
+        }
+        self.next = now + self.cfg.renew_ms();
+        match self.state.clone() {
+            State::Owned { epoch, renewal, etag, .. } => {
+                let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: self.cfg.lease_ms };
+                self.put(env, body, Cond::Match(&etag)).await
+            }
+            _ => {
+                self.read(env).await?;
+                if !want {
+                    return Ok(());
+                }
+                let now = env.now_ms();
+                match self.state.clone() {
+                    State::Absent => {
+                        let body = Body { owner: self.me.clone(), epoch: 1, renewal: 0, lease_ms: self.cfg.lease_ms };
+                        self.put(env, body, Cond::Absent).await
+                    }
+                    State::Other(seen) => {
+                        let (epoch, lease_ms) = match &seen.body {
+                            Some(b) => (b.epoch, b.lease_ms),
+                            None => (0, self.cfg.lease_ms),
+                        };
+                        if now.saturating_sub(seen.since) < lease_ms {
+                            // Look again once it may have run out.
+                            self.next = self.next.min(seen.since + lease_ms);
+                            return Ok(());
+                        }
+                        let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms };
+                        self.put(env, body, Cond::Match(&seen.etag)).await
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Give the shard up (a node shutting down): stop serving at once, then
+    /// write the lease as lasting 0 ms, so that the next node to want it
+    /// takes it without waiting.
+    pub async fn release<E: Env>(&mut self, env: &E) -> Result<(), String> {
+        if let State::Owned { epoch, renewal, etag, .. } = self.state.clone() {
+            self.state = State::Unknown;
+            let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: 0 };
+            match env.put(&self.key, &body.encode(), Cond::Match(&etag)).await {
+                Ok(_) | Err(PutErr::Conflict) => {}
+                Err(PutErr::Other(e)) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the lease object, and take it as this node's if it holds the
+    /// body of a put this node is not sure of.
+    async fn read<E: Env>(&mut self, env: &E) -> Result<(), String> {
+        let got = env.get(&self.key).await;
+        let now = env.now_ms();
+        match got {
+            Err(e) => {
+                self.state = State::Unknown;
+                Err(e)
+            }
+            Ok(None) => {
+                // A put this node was unsure of did not store, or did and
+                // was replaced since: either way it is not this node's now.
+                self.pending = None;
+                self.state = State::Absent;
+                Ok(())
+            }
+            Ok(Some((b, etag))) => {
+                if let Some(p) = self.pending.take() {
+                    if p.body == b {
+                        return self.mine(&b, etag, p.sent);
+                    }
+                }
+                let since = match &self.state {
+                    State::Other(s) if s.etag == etag => s.since,
+                    _ => now,
+                };
+                self.state = State::Other(Seen { etag, since, body: Body::parse(&b) });
+                Ok(())
+            }
+        }
+    }
+
+    /// The lease object now holds `b`, which this node first sent at `sent`.
+    fn mine(&mut self, b: &[u8], etag: String, sent: u64) -> Result<(), String> {
+        let body = Body::parse(b).ok_or("the lease this node wrote does not parse")?;
+        let valid_until = sent + self.cfg.lease_ms - self.cfg.margin_ms();
+        self.state = State::Owned { epoch: body.epoch, renewal: body.renewal, etag, valid_until };
+        self.next = sent + self.cfg.renew_ms();
+        Ok(())
+    }
+
+    /// Write `body` if the lease object is as `cond` says.
+    async fn put<E: Env>(&mut self, env: &E, body: Body, cond: Cond<'_>) -> Result<(), String> {
+        // A put not known to have failed is tried again with the same body,
+        // so that finding it there later means it was this node's.
+        let b = match &self.pending {
+            Some(p) => p.body.clone(),
+            None => body.encode(),
+        };
+        let now = env.now_ms();
+        let sent = self.pending.as_ref().map_or(now, |p| p.sent);
+        match env.put(&self.key, &b, cond).await {
+            Ok(etag) => {
+                self.pending = None;
+                self.mine(&b, etag, sent)
+            }
+            Err(PutErr::Conflict) => {
+                // Someone else's, or this node's own earlier try: the read
+                // tells them apart. Until it does, this node serves nothing.
+                self.state = State::Unknown;
+                self.pending = Some(Pending { body: b, sent });
+                self.read(env).await
+            }
+            Err(PutErr::Other(e)) => {
+                self.pending = Some(Pending { body: b, sent });
+                // Try again soon, whatever the state.
+                self.next = now + (self.cfg.renew_ms() / 4).max(1);
+                Err(e)
+            }
+        }
+    }
+}

@@ -42,6 +42,23 @@ jobs:
       - name: Every planted bug still has its place in the source (the bugs themselves run nightly)
         run: python3 mutants.py --places
 
+  dbshard:
+    # The functions' database (SQLSHARD.md): the shard lease and each
+    # database's log in object storage, case by case and in a simulation
+    # (one owner at a time, no answered commit lost), and every planted
+    # bug caught (about a minute in all).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: core/guest/linux/dbshard
+    steps:
+      - uses: actions/checkout@v4
+      - name: The lease and the log, against a store with S3's conditional puts
+        run: cargo test --release --target x86_64-unknown-linux-gnu
+      - name: Planted bugs (a takeover too early, no seal, a taken number counted as stored, ...)
+        run: python3 planted.py x86_64-unknown-linux-gnu
+
   coverage:
     # Lines of core/src, and of the guest glue built there, that the host
     # tests reach, per file, in the job summary.

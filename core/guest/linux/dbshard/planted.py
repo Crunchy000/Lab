@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Planted bugs: each one changes the lease or the log in a way that would
+lose a commit, show a stale read, or let two nodes own a shard, and the
+tests (src/tests.rs) must fail with it. Run from this directory:
+
+    python3 planted.py [TARGET]        # TARGET defaults to x86_64-unknown-linux-gnu
+"""
+import os
+import subprocess
+import sys
+
+TARGET = sys.argv[1] if len(sys.argv) > 1 else "x86_64-unknown-linux-gnu"
+
+BUGS = [
+    ("takes over after half a lease", "src/lease.rs",
+     "if now.saturating_sub(seen.since) < lease_ms {",
+     "if now.saturating_sub(seen.since) < lease_ms / 2 {"),
+    ("counts its lease from the answer, not from sending", "src/lease.rs",
+     "                self.pending = None;\n                self.mine(&b, etag, sent)",
+     "                self.pending = None;\n                self.mine(&b, etag, env.now_ms())"),
+    ("no margin for clocks that run at different rates", "src/lease.rs",
+     "let valid_until = sent + self.cfg.lease_ms - self.cfg.margin_ms();",
+     "let valid_until = sent + self.cfg.lease_ms + self.cfg.margin_ms();"),
+    ("opens a database without sealing its log", "src/log.rs",
+     "        // The seal.\n",
+     "        if true { return Ok((log, out)); }\n"),
+    ("takes a number someone else holds as its own commit", "src/log.rs",
+     "Ok(Some(other)) => return Err(Taken(other)),",
+     "Ok(Some(_)) => return Ok(()),"),
+    ("restores records that do not follow the one before", "src/log.rs",
+     "if &r.prev != prev {",
+     "if false && &r.prev != prev {"),
+    ("restores past a missing record", "src/log.rs",
+     "Some(_) => return Err(Error::Broken(format!(\"{}: missing (the next is {key})\", log_key(prefix, next)))),",
+     "Some(s) => next = s,"),
+]
+
+
+def main():
+    caught = 0
+    for name, path, old, new in BUGS:
+        src = open(path).read()
+        assert src.count(old) == 1, f"{name}: the code it changes is not there once"
+        open(path, "w").write(src.replace(old, new))
+        try:
+            r = subprocess.run(["cargo", "test", "--release", "-q", "--target", TARGET],
+                               capture_output=True, text=True)
+        finally:
+            open(path, "w").write(src)
+        ok = r.returncode != 0 and "test result: FAILED" in r.stdout + r.stderr
+        caught += ok
+        print(f"{'caught ' if ok else 'MISSED '} {name}", flush=True)
+    print(f"{caught} of {len(BUGS)} planted bugs caught")
+    sys.exit(0 if caught == len(BUGS) else 1)
+
+
+if __name__ == "__main__":
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    main()
