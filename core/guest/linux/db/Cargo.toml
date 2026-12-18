@@ -39,6 +39,9 @@ panic = "abort"
 [dependencies]
 dbshard = { path = "../dbshard" }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# The links between nodes' db tasks (src/peer.rs): ChaCha20-Poly1305 and
+# HMAC-SHA256. The same ring as s3cap's TLS (patched below).
+ring = { version = "0.17", default-features = false }
 capabi = { path = "../capabi", optional = true }
 caprt = { path = "../caprt", optional = true }
 s3cap = { path = "../s3cap", optional = true }

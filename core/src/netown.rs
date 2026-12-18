@@ -1299,8 +1299,10 @@ pub open spec fn opens(m: Seq<u8>) -> bool {
 /// which the core sends as fragments. The glue allows a segment or datagram
 /// only from a port the app holds (TCP: alone, through a block, or its
 /// group; UDP: its own claim), and a segment that opens a connection only
-/// to a destination its `out=` list names (`policy::dest_allowed`): an app
-/// cannot reach a host the operator did not let it connect to.
+/// to a destination its `out=` list names (`policy::out_allowed`: an
+/// address and port, or `subnet:PORT`, another address on the node's own
+/// subnet): an app cannot reach a host the operator did not let it
+/// connect to.
 pub enum AppEgress {
     Refuse,
     Arp,

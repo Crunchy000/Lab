@@ -245,32 +245,46 @@ fn objects_round_trip() {
     assert!(log_key(DB, 9) < log_key(DB, 10));
     assert_eq!(key_seq(&log_key(DB, 12345)), Some(12345));
     assert_eq!(key_seq("db/app/log/12"), None);
-    let body = Body { owner: "n1-ab".into(), epoch: 4, renewal: 99, lease_ms: 9000 };
-    assert_eq!(Body::parse(&body.encode()), Some(body));
+    let body = Body { owner: "n1-ab".into(), epoch: 4, renewal: 99, lease_ms: 9000, addr: None };
+    assert_eq!(Body::parse(&body.encode()), Some(body.clone()));
     assert_eq!(Body::parse(b"owner=x epoch=1"), None);
+    // The owner's address for other nodes' batches: kept, and only an
+    // address and a port.
+    let with = Body { addr: Some("10.0.3.7:8091".into()), ..body };
+    assert_eq!(with.encode(), b"owner=n1-ab epoch=4 renewal=99 lease_ms=9000 addr=10.0.3.7:8091\n");
+    assert_eq!(Body::parse(&with.encode()), Some(with));
+    for bad in ["10.0.3.7", "10.0.3:8091", "10.0.3.7.1:8091", "10.0.3.256:8091", "10.0.3.7:0", "10.0.3.7:65536", "10.0.3.7:+1", "10.0.3.07a:1", "host:8091", "10.0.3.7:8091 "] {
+        assert_eq!(Body::parse(format!("owner=x epoch=1 renewal=0 lease_ms=9 addr={bad}").as_bytes()), None, "{bad}");
+    }
+    assert_eq!(Body::parse(b"owner=x epoch=1 renewal=0 lease_ms=9 addr=1.2.3.4:5 addr=1.2.3.4:5"), None, "addr twice");
+    assert_eq!(lease::parse_addr("192.168.0.1:443"), Some(([192, 168, 0, 1], 443)));
 }
 
 #[test]
 fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     let w: W = Rc::new(RefCell::new(World::new(1)));
     let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
-    let mut a = Lease::new(3, "a", cfg());
-    let mut b = Lease::new(3, "b", cfg());
+    let mut a = Lease::new(3, "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
+    let mut b = Lease::new(3, "b", cfg()).with_addr(Some("10.0.0.2:8091".into()));
     // No one wants it: no one takes it.
     step(&w, &ea, &mut a, 1_000, false);
     assert_eq!(a.serving(1_000), None);
+    assert_eq!(a.elsewhere(1_000), None, "no lease: no one holds it");
     assert!(w.borrow().objects.is_empty());
     // A wants it: epoch 1.
     a.wake();
     step(&w, &ea, &mut a, 1_000, true);
     assert_eq!(a.serving(1_000), Some(1));
+    assert_eq!(a.elsewhere(1_000), None, "its own lease is not elsewhere");
     assert_eq!(Body::parse(&w.borrow().objects["shard/0003/lease"].0).unwrap().owner, "a");
-    // B wants it too, and watches it renewed: never takes it.
+    // B wants it too, and watches it renewed: never takes it, and sees A
+    // there, at A's address, the whole time.
     for t in (1_000..40_000).step_by(1_000) {
         step(&w, &ea, &mut a, t, true);
         step(&w, &eb, &mut b, t, true);
         assert_eq!(a.serving(t), Some(1), "{}", a.status(t));
         assert_eq!(b.serving(t), None);
+        assert_eq!(b.elsewhere(t), Some(lease::Owner { node: "a".into(), epoch: 1, addr: Some("10.0.0.1:8091".into()) }), "{}", b.status(t));
     }
     // A stops (dead). A counts itself the owner until 7/8 of a lease after
     // it sent its last renewal; B takes over only a whole lease after it
@@ -279,14 +293,23 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     let a_until = a.valid_until().unwrap();
     assert!(a_until <= last + 9_000 - 1_125);
     let mut took = None;
+    // The last time B saw A there, before it took the shard.
+    let mut seen_a = 0;
     for t in (last..last + 20_000).step_by(100) {
         step(&w, &eb, &mut b, t, true);
+        if b.elsewhere(t).is_some_and(|o| o.node == "a") {
+            seen_a = t;
+        }
         if b.serving(t).is_some() {
             took = Some(t);
             break;
         }
     }
     let took = took.unwrap();
+    // B saw A there for most of a lease after A stopped, and no longer
+    // once A's lease ran out by B's clock (a lease that ran out is no
+    // one's), which is before B took it.
+    assert!(seen_a >= last + 5_000 && seen_a < took && seen_a < last + 9_000 + 3_000, "B saw A until {seen_a}, took it at {took}");
     assert!(took >= a_until, "B at {took}, A until {a_until}");
     assert!(took <= last + 9_000 + 3_000 + 100, "B took {took}");
     assert_eq!(b.serving(took), Some(2));
@@ -294,6 +317,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     step(&w, &ea, &mut a, took + 1, true);
     assert_eq!(a.serving(took + 1), None);
     assert!(a.status(took + 1).contains("owner b epoch 2"), "{}", a.status(took + 1));
+    assert_eq!(a.elsewhere(took + 1), Some(lease::Owner { node: "b".into(), epoch: 2, addr: Some("10.0.0.2:8091".into()) }));
 }
 
 #[test]

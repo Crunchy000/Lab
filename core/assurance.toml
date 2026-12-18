@@ -517,8 +517,8 @@ id = "db"
 layer = "el0"
 name = "Db task: functions' own SQL databases (SQLite in memory), each commit stored in S3-compatible object storage before it is answered, one node per shard by a lease there (the operator's)"
 status = "contained"
-evidence = "guest/linux/db, a capability task (abi=cap: capgate, its own TCP out only to its out= address and its health port, netown); it learns a call's function from the core's tag (dbcalls); the lease and log (guest/linux/dbshard) tested with a simulation of nodes, faults and skewed clocks, and 7 planted bugs; SQL batches under an authorizer and a step budget; guest/db.sh"
-files = ["guest/linux/db/src/main.rs", "guest/linux/db/src/shelf.rs", "guest/linux/dbshard/src/lease.rs", "guest/linux/dbshard/src/log.rs"]
+evidence = "guest/linux/db, a capability task (abi=cap: capgate, its own TCP out only to its out= addresses and its health port, netown); it learns a call's function from the core's tag (dbcalls); the lease and log (guest/linux/dbshard) tested with a simulation of nodes, faults and skewed clocks, and 7 planted bugs; SQL batches under an authorizer and a step budget; batches from other nodes only over links sealed with the cluster's key (ChaCha20-Poly1305, each direction its own key and frame numbers; host-tested against another key, changed, replayed, reordered, reflected and foreign frames), to and from other nodes only at out= addresses or subnet:PORT (policy::out_allowed, Verus); guest/db.sh, guest/dbpeer.sh"
+files = ["guest/linux/db/src/main.rs", "guest/linux/db/src/shelf.rs", "guest/linux/db/src/peer.rs", "guest/linux/dbshard/src/lease.rs", "guest/linux/dbshard/src/log.rs", "guest/dbpeer.sh"]
 relies = ["dbcalls", "capgate", "capglue"]
 
 [[component]]
