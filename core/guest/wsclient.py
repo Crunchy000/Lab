@@ -5,6 +5,7 @@ gateway sends back byte by byte.
 
     python3 wsclient.py dispatch PORT    # the checks against linux/dispatch's echo
     python3 wsclient.py python PORT LOG  # the Python SDK's, in guest/pyhttp.sh
+    python3 wsclient.py js PORT LOG [clone]  # jsrt's WebSocketPair, in guest/jsrt.sh
 """
 
 import base64
@@ -435,7 +436,84 @@ def python(port, log):
     ok("python: the app's close (4000), an exception in on_message (1011, its traceback logged), text that is not UTF-8 (1007), a WebSocket for a plain GET (500), and the next request answered")
 
 
+def js(port, log, clone=False):
+    """The checks against linux/jsrt/test/app.js's /ws, behind the gateway:
+    the runtime's WebSocketPair (prelude.js), Workers-style. `clone`: the
+    handler is a template, each connection a fresh clone."""
+    def logged(text, secs=10):
+        end = time.time() + secs
+        while text not in open(log, "rb").read().decode("utf-8", "replace"):
+            assert time.time() < end, f"not logged: {text}"
+            time.sleep(0.1)
+
+    w = WS(port, "js.example", extra=b"Sec-WebSocket-Protocol: chat, echo\r\n")
+    assert w.header(b"sec-websocket-protocol") == b"echo" and w.header(b"x-app") == b"jsrt", w.headers
+    hello = w.recv_text()
+    assert hello.startswith("hello from jsrt, "), hello
+    if clone:
+        assert hello == "hello from jsrt, 1", hello
+        w.text("n")
+        assert w.recv_text() == "1"
+        w.close()
+        w.expect_close({1000})
+        w.ended()
+        ok("jsrt: a WebSocket in a fresh clone of the frozen handler (its handler's first request), kept open past the request")
+        return
+    for t in ("hi", "é ü ☃ 🐍", "x" * 70000):
+        w.text(t)
+        assert w.recv_text() == t
+    for n in (0, 1, 300 << 10):
+        b = os.urandom(n)
+        w.send(2, b)
+        assert w.recv() == (2, b)
+    w.send(1, "fragmented ".encode(), fin=False)
+    w.send(9, b"between")
+    w.send(0, "text ☃".encode(), fin=False)
+    w.send(0, b"", fin=True)
+    assert w.recv([]) == (1, "fragmented text ☃".encode())
+    w.text("later")
+    assert w.recv_text() == "later 8"
+    w.text("n")
+    assert w.recv_text() == "9"
+    w.close()
+    w.expect_close({1000})
+    w.ended()
+    logged("js: socket closed 1000 true after 9 messages")
+    ok("jsrt: a WebSocketPair: its protocol and header in the 101, a greeting, text, binary up to 300 KiB, a fragmented message (a ping between), an async listener, the client's close (a close event, wasClean)")
+
+    w = WS(port, "js.example")
+    w.recv_text()
+    assert w.header(b"sec-websocket-protocol") is None
+    w.text("close")
+    assert w.expect_close({4000}) == 4000
+    w.close()
+    w.ended()
+    w = WS(port, "js.example")
+    w.recv_text()
+    w.text("throw")
+    w.expect_close({1011})
+    w.ended()
+    logged("Error: asked to throw in a listener")
+    w = WS(port, "js.example")
+    w.recv_text()
+    w.send(1, b"\xff\xfe not utf-8")
+    w.expect_close({1007})
+    w.ended()
+    w = WS(port, "js.example")
+    w.recv_text()
+    w.s.close()
+    logged("js: socket closed 1006 false after 0 messages")
+    r = raw_http(port, b"GET /ws/plain HTTP/1.1\r\nHost: js.example\r\nConnection: close\r\n\r\n")
+    assert r.startswith(b"HTTP/1.1 500"), r[:100]
+    r = raw_http(port, b"GET /ws HTTP/1.1\r\nHost: js.example\r\nConnection: close\r\n\r\n")
+    assert r.startswith(b"HTTP/1.1 426"), r[:100]
+    ok("jsrt: the handler's close (4000), a listener that throws (1011, logged), text that is not UTF-8 (1007), a client gone (close event 1006), a WebSocket's Response for a plain GET (500)")
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "js":
+        js(int(sys.argv[2]), sys.argv[3], len(sys.argv) > 4)
+        sys.exit(0)
     if sys.argv[1] == "python":
         python(int(sys.argv[2]), sys.argv[3])
         sys.exit(0)

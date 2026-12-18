@@ -132,6 +132,26 @@ pub fn response(status: u16, status_text: &str, headers: &[(String, String)], bo
     out
 }
 
+/// The 101 that takes a WebSocket handshake: the handler's clean header
+/// lines (its Sec-WebSocket-Protocol, say) and no framing. The gateway
+/// adds its own Upgrade, Connection and Sec-WebSocket-Accept lines, and
+/// from then on each message is a record (src/ws.rs).
+pub fn switching(headers: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    for (k, v) in headers {
+        if !is_token(k) || hop(k) || v.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
+            continue;
+        }
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 /// A response the runtime gives itself (a refused request, a handler that
 /// failed or took too long).
 pub fn plain(status: u16, msg: &str) -> Vec<u8> {

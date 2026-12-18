@@ -292,14 +292,161 @@
     get [Symbol.toStringTag]() { return "Request"; }
   }
 
+  // ---- WebSockets (Workers-style): `new WebSocketPair()` gives a client
+  // end, returned in `new Response(null, { status: 101, webSocket })`, and
+  // a server end the handler keeps: `accept()`, then `send`, `close` and
+  // "message" and "close" events. The gateway speaks RFC 6455 to the
+  // client (src/ws.rs); between it and this runtime each message is a
+  // record: FIN and opcode, a 4-byte length, the payload.
+  const WS_MAX = 1 << 20;
+  const PEER = Symbol("peer"), WS_ID = Symbol("wsId"), ACCEPTED = Symbol("accepted"), QUEUED = Symbol("queued");
+  const sockets = new Map();
+  function record(op, bytes) {
+    const r = new Uint8Array(5 + bytes.length);
+    r[0] = 0x80 | op;
+    new DataView(r.buffer).setUint32(1, bytes.length);
+    r.set(bytes, 5);
+    return r;
+  }
+  class WebSocket {
+    static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+    #listeners = new Map();
+    #frag = null;
+    #op = 0;
+    constructor() {
+      if (new.target === WebSocket && !WebSocket[ACCEPTED]) throw new TypeError("a WebSocket here comes from new WebSocketPair(): outgoing sockets are not supported yet");
+      this.readyState = 0;
+      this.protocol = "";
+      this.extensions = "";
+      this.binaryType = "arraybuffer";
+      this.onmessage = this.onclose = this.onerror = this.onopen = null;
+      this[WS_ID] = 0;
+      this[ACCEPTED] = false;
+      this[QUEUED] = [];
+    }
+    accept() {
+      if (this[PEER] === undefined || this[PEER][PEER] !== this || this[ACCEPTED]) throw new TypeError("accept() is for the server end of a WebSocketPair, once");
+      this[ACCEPTED] = true;
+      this.readyState = 1;
+    }
+    addEventListener(type, fn) {
+      if (typeof fn !== "function" && !(fn && typeof fn.handleEvent === "function")) return;
+      if (!this.#listeners.has(type)) this.#listeners.set(type, []);
+      const l = this.#listeners.get(type);
+      if (!l.includes(fn)) l.push(fn);
+    }
+    removeEventListener(type, fn) {
+      const l = this.#listeners.get(type);
+      if (l) { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }
+    }
+    dispatchEvent(ev) {
+      const fns = [...(this.#listeners.get(ev.type) || [])];
+      const on = this["on" + ev.type];
+      if (typeof on === "function") fns.push(on);
+      for (const f of fns) {
+        const r = typeof f === "function" ? f.call(this, ev) : f.handleEvent(ev);
+        if (r && typeof r.then === "function") r.then(undefined, (e) => this.#failed(e));
+      }
+      return true;
+    }
+    #failed(e) {
+      console.error("jsrt: a WebSocket listener failed:", e);
+      if (this.readyState === 1) this.close(1011, "internal error");
+    }
+    #write(r) {
+      if (this[WS_ID]) N.wsSend(this[WS_ID], r);
+      else this[QUEUED].push(r);
+    }
+    send(message) {
+      if (this.readyState !== 1) throw new DOMException(this.readyState === 0 ? "accept() the WebSocket first" : "the WebSocket is closed", "InvalidStateError");
+      let op, b;
+      if (typeof message === "string") { op = 1; b = N.utf8Encode(wellFormed(message)); }
+      else if (message instanceof ArrayBuffer || ArrayBuffer.isView(message)) { op = 2; b = bytesOf(message); }
+      else { op = 1; b = N.utf8Encode(wellFormed(String(message))); }
+      if (b.length > WS_MAX) throw new RangeError(`a WebSocket message is at most ${WS_MAX} bytes`);
+      this.#write(record(op, b));
+    }
+    close(code = 1000, reason = "") {
+      if (this.readyState >= 2) return;
+      code = Number(code);
+      if (!((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999))) throw new DOMException(`invalid close code: ${code}`, "InvalidAccessError");
+      const r = N.utf8Encode(wellFormed(String(reason)));
+      if (r.length > 123) throw new DOMException("a close reason is at most 123 bytes", "SyntaxError");
+      const p = new Uint8Array(2 + r.length);
+      p[0] = code >> 8; p[1] = code & 255; p.set(r, 2);
+      this.#write(record(8, p));
+      this.readyState = 2;
+      if (this[WS_ID]) { N.wsEnd(this[WS_ID]); sockets.delete(this[WS_ID]); }
+    }
+    // A record from the gateway (wsRecord, main.rs).
+    static [Symbol.for("jsrt.ws.record")](ws, b0, p) {
+      const fin = (b0 & 0x80) !== 0, op = b0 & 0x7f;
+      if (op === 8) {
+        const code = p.length >= 2 ? (p[0] << 8) | p[1] : 1005;
+        const reason = N.utf8Decode(p.subarray(2), false);
+        ws.#ended(code, reason, true);
+        return;
+      }
+      if (op === 1 || op === 2) { ws.#op = op; ws.#frag = fin ? null : [p]; }
+      else if (ws.#frag) ws.#frag.push(p);
+      if (!fin) return;
+      let data = p;
+      if (op === 0) {
+        const parts = ws.#frag || [];
+        ws.#frag = null;
+        data = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
+        let at = 0;
+        for (const x of parts) { data.set(x, at); at += x.length; }
+      }
+      if (ws.readyState !== 1) return;
+      if (ws.#op === 1) {
+        try { data = N.utf8Decode(data, true, true); } catch { ws.close(1007, "text that is not UTF-8"); return; }
+      } else {
+        data = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      }
+      try { ws.dispatchEvent({ type: "message", data, target: ws }); } catch (e) { ws.#failed(e); }
+    }
+    // The client's close (wasClean), or the link's end (1006).
+    #ended(code, reason, wasClean) {
+      const was = this.readyState;
+      this.readyState = 3;
+      if (this[WS_ID]) { N.wsEnd(this[WS_ID]); sockets.delete(this[WS_ID]); }
+      if (was >= 2) return;
+      try { this.dispatchEvent({ type: "close", code, reason, wasClean, target: this }); } catch (e) { console.error("jsrt: a WebSocket listener failed:", e); }
+    }
+    static [Symbol.for("jsrt.ws.gone")](ws) { ws.#ended(1006, "", false); }
+    get [Symbol.toStringTag]() { return "WebSocket"; }
+  }
+  class WebSocketPair {
+    constructor() {
+      WebSocket[ACCEPTED] = true;
+      let a, b;
+      try { a = new WebSocket(); b = new WebSocket(); } finally { WebSocket[ACCEPTED] = false; }
+      a[PEER] = b; b[PEER] = a;
+      this[0] = a; this[1] = b;
+    }
+    *[Symbol.iterator]() { yield this[0]; yield this[1]; }
+  }
+  function wsRecord(id, b0, p) {
+    const ws = sockets.get(id);
+    if (ws) WebSocket[Symbol.for("jsrt.ws.record")](ws, b0, p);
+  }
+  function wsGone(id) {
+    const ws = sockets.get(id);
+    if (ws) WebSocket[Symbol.for("jsrt.ws.gone")](ws);
+  }
+
   const SETURL = Symbol("setUrl");
   class Response extends Body {
-    #status; #statusText; #headers; #type = "default"; #url = ""; #redirected = false;
+    #status; #statusText; #headers; #type = "default"; #url = ""; #redirected = false; #webSocket = null;
     static [SETURL](r, url, redirected) { r.#url = url; r.#redirected = redirected; r.#type = "basic"; }
     constructor(body = null, init = {}) {
       super();
       const status = init.status === undefined ? 200 : Number(init.status);
-      if (!Number.isInteger(status) || status < 200 || status > 599) throw new RangeError(`invalid status: ${init.status}`);
+      if (init.webSocket !== undefined && init.webSocket !== null) {
+        if (status !== 101 || !(init.webSocket instanceof WebSocket) || !init.webSocket[PEER]) throw new TypeError("webSocket is the client end of a WebSocketPair, with status 101");
+        this.#webSocket = init.webSocket;
+      } else if (!Number.isInteger(status) || status < 200 || status > 599) throw new RangeError(`invalid status: ${init.status}`);
       const text = init.statusText === undefined ? "" : String(init.statusText);
       if (/[^\t\x20-\x7e\x80-\xff]/.test(text)) throw new TypeError("invalid statusText");
       this.#status = status;
@@ -334,9 +481,11 @@
     get type() { return this.#type; }
     get url() { return this.#url; }
     get redirected() { return this.#redirected; }
+    get webSocket() { return this.#webSocket; }
     get body() { return null; }
     clone() {
       if (this[USED]) throw new TypeError("Body has already been used");
+      if (this.#webSocket) throw new TypeError("a WebSocket's Response cannot be cloned");
       const r = new Response(null, { status: this.#status === 0 ? 200 : this.#status, statusText: this.#statusText, headers: this.#headers });
       r[BYTES] = this[BYTES];
       r.#type = this.#type;
@@ -491,7 +640,7 @@
       if (typeof fn !== "function") throw new TypeError("the callback must be a function");
       Promise.resolve().then(() => fn());
     },
-    TextEncoder, TextDecoder, Headers, Request, Response,
+    TextEncoder, TextDecoder, Headers, Request, Response, WebSocket, WebSocketPair,
   });
   if (typeof G.performance !== "object") define(G, { performance });
   if (typeof G.atob !== "function") define(G, { atob, btoa });
@@ -617,6 +766,18 @@
     p.then((res) => {
       if (!(res instanceof Response)) throw new TypeError("fetch() must return a Response (or a promise of one)");
       if (res.type === "error") { N.respond(id, 502, "", [], null); return; }
+      if (res.webSocket) {
+        const up = (req.headers.get("upgrade") || "").toLowerCase() === "websocket";
+        if (method !== "GET" || !up) throw new TypeError("a WebSocket's Response is for a WebSocket handshake (GET, Upgrade: websocket)");
+        const server = res.webSocket[PEER];
+        if (!server[ACCEPTED]) throw new TypeError("call accept() on the server end before returning its client end");
+        N.upgrade(id, [...res.headers]);
+        server[WS_ID] = id;
+        sockets.set(id, server);
+        for (const r of server[QUEUED].splice(0)) N.wsSend(id, r);
+        if (server.readyState >= 2) { N.wsEnd(id); sockets.delete(id); }
+        return;
+      }
       const b = method === "HEAD" ? null : res[BYTES];
       N.respond(id, res.status, res.statusText, [...res.headers], b);
     }).catch((e) => fail(id, e));
@@ -644,5 +805,5 @@
     writable: true, configurable: true, enumerable: false,
   });
 
-  return { init, serve, next, tick, reseed, setEnv, fetched, fetchFailed };
+  return { init, serve, next, tick, reseed, setEnv, fetched, fetchFailed, wsRecord, wsGone };
 })
