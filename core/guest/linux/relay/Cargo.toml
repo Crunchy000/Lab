@@ -11,7 +11,9 @@ publish = false
 # head with the verified strict parser (../../../src/h1.rs, compiled here
 # unchanged); sends exactly that request to the tenant its Host names (a
 # link, `link_connect`, as its command line's `link=NAME` allows); and
-# frames the handler's response itself (../../../src/gateway.rs).
+# frames the handler's response itself (../../../src/gateway.rs). A
+# WebSocket the handler takes is the verified ../../../src/ws.rs's from
+# then on: RFC 6455 frames to the client, records to the handler.
 
 [workspace]
 
