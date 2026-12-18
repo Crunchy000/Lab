@@ -28,6 +28,17 @@ layers on a shared runtime (`../../pyhttp.sh`; `../../../CAPABI.md`,
 `../../clone.sh` (`cap/test/clone.py`), `../../layers.sh`
 (`cap/test/layers.py`, `cap/test/tenant.py`) and `../../clone-bench.sh`.
 
+A handler takes a WebSocket by returning one for a handshake
+(`request.websocket`): `wasi_http.WebSocket`, subclassed or given
+`on_open`, `on_message` and `on_close` (each sync or async), with `send`
+(str as text, bytes as binary, at most 1 MiB) and `close(code, reason)`.
+The gateway does the framing (`../../../CAPABI.md`, "WebSockets"), so
+`serve.py` gets each message as a record, joins fragments, checks text as
+UTF-8 (else it closes with 1007) and closes with 1011 if a callback
+raises. A socket is never closed for being idle (the gateway pings), and
+keeps its clone or run going until it closes. `../../pyhttp.sh` checks it
+(`cap/test/hello.py`'s `/ws`).
+
 The Linux build of the same CPython (a static `aarch64-linux-musl` binary
 on the core's Linux system calls) went with the Linux layer (December
 2026): customers' Python runs as capability tasks.

@@ -46,6 +46,30 @@ export default {
         const b = gunzipSync(new Uint8Array(await request.arrayBuffer()));
         return new Response(gzipSync(b), { headers: { "content-encoding": "gzip", "x-plain-length": String(b.length) } });
       }
+      case "/ws": {
+        // A WebSocket: a greeting, then each message back; "n" is how many
+        // came, "close" closes (4000), "throw" throws in the listener.
+        if (request.headers.get("upgrade") !== "websocket") return new Response("a WebSocket handshake, please\n", { status: 426 });
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        let n = 0;
+        server.addEventListener("message", async (ev) => {
+          n++;
+          if (ev.data === "n") server.send(String(n));
+          else if (ev.data === "close") server.close(4000, "asked to close");
+          else if (ev.data === "throw") throw new Error("asked to throw in a listener");
+          else if (ev.data === "later") { await sleep(20); server.send("later " + n); }
+          else server.send(ev.data);
+        });
+        server.addEventListener("close", (ev) => console.log(`js: socket closed ${ev.code} ${ev.wasClean} after ${n} messages`));
+        server.send(`hello from jsrt, ${served}`);
+        const offered = (request.headers.get("sec-websocket-protocol") || "").split(",").map((s) => s.trim());
+        const headers = offered.includes("echo") ? { "sec-websocket-protocol": "echo", "x-app": "jsrt" } : { "x-app": "jsrt" };
+        return new Response(null, { status: 101, webSocket: client, headers });
+      }
+      case "/ws/plain":
+        // A WebSocket's Response to a request that is no handshake: a 500.
+        { const p = new WebSocketPair(); p[1].accept(); return new Response(null, { status: 101, webSocket: p[0] }); }
       case "/sleep": {
         // Requests overlap: each waits on its own timer.
         const ms = Number(url.searchParams.get("ms") || 50);

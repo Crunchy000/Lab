@@ -55,6 +55,7 @@ pub mod abi_x86;
 pub mod capgate;
 pub mod gateway;
 pub mod h1;
+pub mod ws;
 pub mod linktab;
 pub mod fetch;
 pub mod regids;

@@ -9,8 +9,10 @@
 //!
 //! Every decision about a connection is the verified `gateway::Conn`'s
 //! (`src/gateway.rs`): which tenant's link each request opens, which bytes
-//! go to it, what the client gets and when the connection ends. This file
-//! only moves the bytes its steps name. The balancer's connections are TCP
+//! go to it, what the client gets and when the connection ends; once a
+//! handler takes a WebSocket handshake, the verified `ws::Session`'s
+//! (`src/ws.rs`), on that request's link. This file only moves the bytes
+//! their steps name. The balancer's connections are TCP
 //! the gateway runs itself (`caprt`'s `net`, on its network descriptor);
 //! each request goes to its handler over a link (`caprt::link`); a task per
 //! connection (`caprt::exec`) runs `serve`. No `unsafe` here, in `caprt`
@@ -28,6 +30,9 @@ mod gateway;
 #[path = "../../../../src/h1.rs"]
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod h1;
+#[path = "../../../../src/ws.rs"]
+#[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+mod ws;
 
 #[macro_use]
 extern crate caprt;
@@ -123,6 +128,19 @@ async fn serve(tcp: &Tcp, tenants: &[String]) -> Result<(), String> {
                 c.next()
             }
             gateway::Then::Go => c.next(),
+            gateway::Then::Upgrade => {
+                // The handler took a WebSocket (its `101` is written): the
+                // connection is that request's link's from now on.
+                let Some((hd, _)) = link.take() else {
+                    tcp.abort();
+                    return Err("an upgrade with no link".into());
+                };
+                let name = tenant_name(&c);
+                let (cr, hr) = (c.client_rest().to_vec(), c.handler_rest().to_vec());
+                drop(buf);
+                drop(rbuf);
+                return websocket(tcp, &hd, &cr, &hr).await.map_err(|e| format!("{name}: websocket: {e}"));
+            }
             gateway::Then::Open => {
                 let gen = c.gen();
                 let name = tenant_name(&c);
@@ -190,6 +208,139 @@ async fn serve(tcp: &Tcp, tenants: &[String]) -> Result<(), String> {
         };
     }
 }
+
+/// A WebSocket, after the handshake: every decision is the verified
+/// `ws::Session`'s (frames to records and back, pings and pongs, the close
+/// handshake, the limits); this loop moves the bytes its steps name
+/// between the connection and the handshake's own link, and keeps the
+/// time: a ping after `PING_S` without a byte from the client (an ALB
+/// closes a connection idle for 60 s), the client gone after another
+/// without one, and `CLOSE_S` for the client to answer a close.
+async fn websocket(tcp: &Tcp, hd: &Link, client_first: &[u8], handler_first: &[u8]) -> Result<(), String> {
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let mut rbuf = alloc::vec![0u8; 16 * 1024];
+    let mut s = ws::Session::new();
+    // What the handler sent after its `101`, then what the client sent
+    // after its handshake.
+    let mut step = s.handler(handler_first);
+    let mut first = Some(client_first);
+    let mut heard = now_us();
+    let mut close_at: Option<u64> = None;
+    let mut why = String::new();
+    loop {
+        if !step.to_handler.is_empty() {
+            let at = now_us().saturating_add(STALL_S * 1_000_000);
+            match exec::deadline(at, hd.write_all(&step.to_handler)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    why = format!("the handler's link: {}", errno_name(e));
+                    step = s.handler_eof();
+                    continue;
+                }
+                None => {
+                    why = format!("the handler took nothing in {STALL_S} s");
+                    step = s.handler_eof();
+                    continue;
+                }
+            }
+        }
+        if step.shut_handler {
+            hd.shutdown();
+        }
+        if !step.to_client.is_empty() {
+            let at = now_us().saturating_add(STALL_S * 1_000_000);
+            match exec::deadline(at, tcp.write_all(&step.to_client)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    tcp.abort();
+                    return Err(String::from(e));
+                }
+                None => {
+                    tcp.abort();
+                    return Err(format!("the client took nothing in {STALL_S} s"));
+                }
+            }
+        }
+        match step.then {
+            gateway::Then::Wait => {}
+            gateway::Then::Close => {
+                tcp.shutdown();
+                return if why.is_empty() { Ok(()) } else { Err(why) };
+            }
+            _ => {
+                tcp.abort();
+                return Err(if why.is_empty() { "reset".into() } else { why });
+            }
+        }
+        if let Some(b) = first.take() {
+            if !b.is_empty() {
+                heard = now_us();
+                step = s.client(b);
+                continue;
+            }
+        }
+        let deadline = if s.awaiting_close() {
+            *close_at.get_or_insert(now_us().saturating_add(CLOSE_S * 1_000_000))
+        } else {
+            heard.saturating_add(PING_S * 1_000_000)
+        };
+        let (want_client, want_handler) = (s.wants_client(), s.wants_handler());
+        let ev = poll_fn(|cx| {
+            if want_client {
+                if let Poll::Ready(r) = tcp.poll_read(cx, &mut buf) {
+                    return Poll::Ready(Ev::Client(r));
+                }
+            }
+            if want_handler {
+                if let Poll::Ready(r) = hd.poll_read(cx, &mut rbuf) {
+                    return Poll::Ready(Ev::Handler(r));
+                }
+            }
+            if now_us() >= deadline {
+                return Poll::Ready(Ev::Timeout);
+            }
+            exec::wait_until(deadline);
+            Poll::Pending
+        })
+        .await;
+        step = match ev {
+            Ev::Client(Ok(0)) => s.client_eof(),
+            Ev::Client(Ok(k)) => {
+                heard = now_us();
+                s.client(&buf[..k.min(buf.len())])
+            }
+            Ev::Client(Err(e)) => {
+                tcp.abort();
+                return Err(String::from(e));
+            }
+            Ev::Handler(Ok(0)) => s.handler_eof(),
+            Ev::Handler(Ok(k)) => s.handler(&rbuf[..k.min(rbuf.len())]),
+            Ev::Handler(Err(e)) => {
+                why = format!("the handler's link: {}", errno_name(e));
+                s.handler_eof()
+            }
+            Ev::Timeout => {
+                if s.awaiting_close() {
+                    why = format!("no close from the client in {CLOSE_S} s");
+                    s.timeout()
+                } else {
+                    // A ping; with one already out, the client is gone.
+                    heard = now_us();
+                    s.idle()
+                }
+            }
+        };
+    }
+}
+
+/// How long a WebSocket may go without a byte from the client before the
+/// gateway pings it, and, after a ping, before it is taken for gone: below
+/// an ALB's default idle timeout of 60 s, so the balancer always sees
+/// traffic on a live socket (and the pongs that answer).
+const PING_S: u64 = 30;
+
+/// How long the client has to answer the gateway's close frame.
+const CLOSE_S: u64 = 10;
 
 /// The current request's tenant (letters, digits and `-`: `h1`'s
 /// `tenant_byte`, lower-cased).

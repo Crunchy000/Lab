@@ -22,8 +22,11 @@
 //! * exactly one `Host`; the tenant is its first label (letters, digits,
 //!   `-`, 1 to `MAX_TENANT` bytes);
 //! * at most one `Content-Length`, 1 to 12 digits and nothing else, at most
-//!   `MAX_BODY`; no `Transfer-Encoding` (501), `Expect` (417) or `Upgrade`
-//!   (400) at all.
+//!   `MAX_BODY`; no `Transfer-Encoding` (501) or `Expect` (417) at all;
+//! * no `Upgrade` (400) but a WebSocket opening handshake (RFC 6455 4.1): a
+//!   `GET` with no Content-Length, one `Upgrade: websocket`, `upgrade` among
+//!   its Connection tokens, `Sec-WebSocket-Version: 13` (else 426) and one
+//!   `Sec-WebSocket-Key` of 22 base64 bytes and `==` (else 400).
 //!
 //! Proven here, for every byte string a client can send:
 //!
@@ -37,6 +40,12 @@
 //! * **The tenant is the one its Host names.** There is exactly one Host
 //!   line, and the tenant is the run of tenant bytes at the start of its
 //!   value, ended by `.`, `:` or the end of the value.
+//! * **An upgrade is a WebSocket handshake, and its key is the one key.**
+//!   A head with an Upgrade line is taken only as a `GET` with no body, its
+//!   one Upgrade line, and exactly one Sec-WebSocket-Key line whose value is
+//!   22 base64 bytes and `==` (`key_form`); the gateway's accept value is
+//!   made from those 24 bytes (`gateway.rs`). A head without one has no
+//!   Upgrade line at all.
 
 #![allow(unused_imports)]
 
@@ -119,6 +128,29 @@ pub open spec fn te_word() -> Seq<u8> {
 }
 pub open spec fn expect_word() -> Seq<u8> { seq![101u8, 120u8, 112u8, 101u8, 99u8, 116u8] }
 pub open spec fn upgrade_word() -> Seq<u8> { seq![117u8, 112u8, 103u8, 114u8, 97u8, 100u8, 101u8] }
+/// `sec-websocket-key`.
+pub open spec fn key_word() -> Seq<u8> {
+    seq![115u8, 101u8, 99u8, 45u8, 119u8, 101u8, 98u8, 115u8, 111u8, 99u8, 107u8, 101u8, 116u8, 45u8, 107u8, 101u8, 121u8]
+}
+
+/// A base64 byte (RFC 4648 4): letters, digits, `+`, `/`.
+pub open spec fn b64_byte(b: u8) -> bool {
+    alnum(b) || b == 43 || b == 47
+}
+
+/// The length of a WebSocket key: 16 bytes in base64 (RFC 6455 4.1).
+pub const KEY_LEN: usize = 24;
+
+/// The Sec-WebSocket-Key line at `p` has its key at `k`: after the colon
+/// and optional white space, 22 base64 bytes and `==`, then a CR or white
+/// space, within a head of `end` bytes.
+pub open spec fn key_form(s: Seq<u8>, end: int, p: int, k: int) -> bool {
+    &&& p + 18 <= k && k + KEY_LEN < end
+    &&& forall|i: int| p + 18 <= i < k ==> ows(#[trigger] s[i])
+    &&& forall|i: int| k <= i < k + 22 ==> b64_byte(#[trigger] s[i])
+    &&& s[k + 22] == 61 && s[k + 23] == 61
+    &&& { let b = s[k + KEY_LEN]; b == 13 || ows(b) }
+}
 
 /// A word's bytes are lower-case letters and `-`: never `:`.
 pub open spec fn plain_word(w: Seq<u8>) -> bool {
@@ -153,6 +185,31 @@ pub struct Head {
     pub head_method: bool,
     /// `Connection: close`.
     pub close: bool,
+    /// A WebSocket opening handshake (`ws_ok`): where its Upgrade line
+    /// starts, where its Sec-WebSocket-Key line starts, and its key's
+    /// `KEY_LEN` bytes.
+    pub ws: bool,
+    pub upgrade: usize,
+    pub key_line: usize,
+    pub key: usize,
+}
+
+/// `GET ` starts the request line.
+pub open spec fn get_method(s: Seq<u8>) -> bool {
+    s.len() >= 4 && s[0] == 71 && s[1] == 69 && s[2] == 84 && s[3] == 32
+}
+
+/// A WebSocket opening handshake: a GET with no body, one Upgrade line,
+/// and one Sec-WebSocket-Key line, its key at `h.key` (`key_form`).
+pub open spec fn ws_ok(s: Seq<u8>, h: Head) -> bool {
+    let (first, end) = (h.first as int, h.end as int);
+    &&& get_method(s)
+    &&& h.cl is None && h.body == 0
+    &&& field_at(s, first, end, h.upgrade as int) && named(s, h.upgrade as int, upgrade_word())
+    &&& forall|p: int| field_at(s, first, end, p) && named(s, p, upgrade_word()) ==> p == h.upgrade
+    &&& field_at(s, first, end, h.key_line as int) && named(s, h.key_line as int, key_word())
+    &&& forall|p: int| field_at(s, first, end, p) && named(s, p, key_word()) ==> p == h.key_line
+    &&& key_form(s, end, h.key_line as int, h.key as int)
 }
 
 pub enum Parse {
@@ -180,10 +237,11 @@ pub open spec fn good(s: Seq<u8>, h: Head) -> bool {
     &&& forall|i: int| h.host + 5 <= i < h.tenant ==> ows(#[trigger] s[i])
     &&& forall|i: int| h.tenant <= i < h.tenant + h.tenant_len ==> tenant_byte(#[trigger] s[i])
     &&& { let b = s[h.tenant + h.tenant_len]; b == 46 || b == 58 || b == 13 || ows(b) }
-    // No Transfer-Encoding, Expect or Upgrade line.
+    // No Transfer-Encoding or Expect line.
     &&& forall|p: int| field_at(s, h.first as int, end, p) ==> !named(s, p, te_word())
     &&& forall|p: int| field_at(s, h.first as int, end, p) ==> !named(s, p, expect_word())
-    &&& forall|p: int| field_at(s, h.first as int, end, p) ==> !named(s, p, upgrade_word())
+    // No Upgrade line, or a WebSocket handshake.
+    &&& if h.ws { ws_ok(s, h) } else { forall|p: int| field_at(s, h.first as int, end, p) ==> !named(s, p, upgrade_word()) }
     // The body: the one Content-Length's value, or nothing.
     &&& match h.cl {
         None => h.body == 0 && forall|p: int| field_at(s, h.first as int, end, p) ==> !named(s, p, cl_word()),
@@ -624,7 +682,15 @@ pub open spec fn only_named(s: Seq<u8>, first: int, end: int, hi: int, w: Seq<u8
 pub enum Field {
     Host(usize, usize),
     Length(usize, usize, u64),
-    Close(bool),
+    /// Connection: whether `close`, whether `upgrade`, among its tokens.
+    Conn(bool, bool),
+    /// Upgrade: whether its value is `websocket`.
+    Upgrade(bool),
+    /// Sec-WebSocket-Key: where its key starts, if its value is one
+    /// (`key_form`).
+    Key(Option<usize>),
+    /// Sec-WebSocket-Version: whether it is `13`.
+    Version(bool),
     Other,
     Bad(u16),
 }
@@ -645,11 +711,14 @@ fn field(s: &[u8], end: usize, p: usize) -> (r: (Field, usize))
             &&& p < next <= end - 2 && line_start(s@, next as int)
             &&& forall|q: int| p < q < next ==> !line_start(s@, q)
             &&& (f matches Field::Bad(_)) || {
-                &&& !named(s@, p as int, te_word()) && !named(s@, p as int, expect_word()) && !named(s@, p as int, upgrade_word())
+                &&& !named(s@, p as int, te_word()) && !named(s@, p as int, expect_word())
+                &&& (named(s@, p as int, upgrade_word()) <==> f matches Field::Upgrade(_))
+                &&& (named(s@, p as int, key_word()) <==> f matches Field::Key(_))
                 &&& (named(s@, p as int, host_word()) <==> f matches Field::Host(_, _))
                 &&& (named(s@, p as int, cl_word()) <==> f matches Field::Length(_, _, _))
                 &&& (f matches Field::Host(t, n) ==> host_ok(s@, end as int, p as int, t as int, n as int))
                 &&& (f matches Field::Length(d, n, val) ==> cl_ok(s@, end as int, p as int, d as int, n as int, val as nat))
+                &&& (f matches Field::Key(Some(k)) ==> key_form(s@, end as int, p as int, k as int))
             }
         }),
 {
@@ -709,20 +778,26 @@ fn field(s: &[u8], end: usize, p: usize) -> (r: (Field, usize))
     let w_expect: [u8; 6] = [101, 120, 112, 101, 99, 116];
     let w_upgrade: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
     let w_conn: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110];
+    let w_key: [u8; 17] = [115, 101, 99, 45, 119, 101, 98, 115, 111, 99, 107, 101, 116, 45, 107, 101, 121];
+    let w_version: [u8; 21] = [115, 101, 99, 45, 119, 101, 98, 115, 111, 99, 107, 101, 116, 45, 118, 101, 114, 115, 105, 111, 110];
     assert(w_host@ =~= host_word());
     assert(w_cl@ =~= cl_word());
     assert(w_te@ =~= te_word());
     assert(w_expect@ =~= expect_word());
     assert(w_upgrade@ =~= upgrade_word());
     assert(w_conn@ =~= conn_word());
+    assert(w_key@ =~= key_word());
     assert(plain_word(w_host@));
     assert(plain_word(w_cl@));
     assert(plain_word(w_te@));
     assert(plain_word(w_expect@));
     assert(plain_word(w_upgrade@));
     assert(plain_word(w_conn@));
+    assert(plain_word(w_key@));
+    assert(plain_word(w_version@));
     let is_host = is_named(s, p, colon, &w_host);
     let is_cl = is_named(s, p, colon, &w_cl);
+    let is_key = is_named(s, p, colon, &w_key);
     if is_named(s, p, colon, &w_te) {
         return (Field::Bad(501), next);
     }
@@ -730,7 +805,21 @@ fn field(s: &[u8], end: usize, p: usize) -> (r: (Field, usize))
         return (Field::Bad(417), next);
     }
     if is_named(s, p, colon, &w_upgrade) {
-        return (Field::Bad(400), next);
+        let w_ws: [u8; 9] = [119, 101, 98, 115, 111, 99, 107, 101, 116];
+        return (Field::Upgrade(is_value(s, colon + 1, e, &w_ws)), next);
+    }
+    if is_key {
+        assert(colon == p + 17) by {
+            assert(s@[p + key_word().len()] == 58);
+            if colon < p + 17 {
+                assert(lower(s@[p + (colon - p) as int]) == key_word()[(colon - p) as int]);
+            }
+        }
+        return (Field::Key(key_value(s, colon + 1, e, end)), next);
+    }
+    if is_named(s, p, colon, &w_version) {
+        let w13: [u8; 2] = [49, 51];
+        return (Field::Version(is_value(s, colon + 1, e, &w13)), next);
     }
     if is_host {
         match host_value(s, colon + 1, e) {
@@ -759,8 +848,10 @@ fn field(s: &[u8], end: usize, p: usize) -> (r: (Field, usize))
             None => (Field::Bad(400), next),
         }
     } else if is_named(s, p, colon, &w_conn) {
-        // `close` among its tokens (a balancer sends close or keep-alive).
-        (Field::Close(has_close(s, colon + 1, e)), next)
+        // `close` among its tokens (a balancer sends close or keep-alive),
+        // `upgrade` for a WebSocket handshake.
+        let w_close: [u8; 5] = [99, 108, 111, 115, 101];
+        (Field::Conn(has_token(s, colon + 1, e, &w_close), has_token(s, colon + 1, e, &w_upgrade)), next)
     } else {
         (Field::Other, next)
     }
@@ -768,12 +859,22 @@ fn field(s: &[u8], end: usize, p: usize) -> (r: (Field, usize))
 
 pub open spec fn keepalive_word() -> Seq<u8> { seq![107u8, 101u8, 101u8, 112u8, 45u8, 97u8, 108u8, 105u8, 118u8, 101u8] }
 pub open spec fn trailer_word() -> Seq<u8> { seq![116u8, 114u8, 97u8, 105u8, 108u8, 101u8, 114u8] }
+/// `sec-websocket-accept`, `sec-websocket-extensions`.
+pub open spec fn accept_word() -> Seq<u8> {
+    seq![115u8, 101u8, 99u8, 45u8, 119u8, 101u8, 98u8, 115u8, 111u8, 99u8, 107u8, 101u8, 116u8, 45u8, 97u8, 99u8, 99u8, 101u8, 112u8, 116u8]
+}
+pub open spec fn ext_word() -> Seq<u8> {
+    seq![115u8, 101u8, 99u8, 45u8, 119u8, 101u8, 98u8, 115u8, 111u8, 99u8, 107u8, 101u8, 116u8, 45u8, 101u8, 120u8, 116u8, 101u8, 110u8, 115u8, 105u8, 111u8, 110u8, 115u8]
+}
 
 /// A response header that says how the response is framed or how the
-/// connection goes on: the gateway decides those, never a handler.
+/// connection goes on: the gateway decides those, never a handler. A
+/// WebSocket's accept value is the gateway's, and it takes no extensions
+/// (a handler's `permessage-deflate` would have the client compress).
 pub open spec fn framing(s: Seq<u8>, p: int) -> bool {
     named(s, p, cl_word()) || named(s, p, te_word()) || named(s, p, conn_word())
     || named(s, p, keepalive_word()) || named(s, p, upgrade_word()) || named(s, p, trailer_word())
+    || named(s, p, accept_word()) || named(s, p, ext_word())
 }
 
 pub enum Keep {
@@ -862,6 +963,12 @@ pub fn resp_field(s: &[u8], end: usize, p: usize) -> (r: (Keep, usize))
     let w_ka: [u8; 10] = [107, 101, 101, 112, 45, 97, 108, 105, 118, 101];
     let w_upgrade: [u8; 7] = [117, 112, 103, 114, 97, 100, 101];
     let w_trailer: [u8; 7] = [116, 114, 97, 105, 108, 101, 114];
+    let w_accept: [u8; 20] = [115, 101, 99, 45, 119, 101, 98, 115, 111, 99, 107, 101, 116, 45, 97, 99, 99, 101, 112, 116];
+    let w_ext: [u8; 24] = [115, 101, 99, 45, 119, 101, 98, 115, 111, 99, 107, 101, 116, 45, 101, 120, 116, 101, 110, 115, 105, 111, 110, 115];
+    assert(w_accept@ =~= accept_word());
+    assert(w_ext@ =~= ext_word());
+    assert(plain_word(w_accept@));
+    assert(plain_word(w_ext@));
     assert(w_cl@ =~= cl_word());
     assert(w_te@ =~= te_word());
     assert(w_conn@ =~= conn_word());
@@ -875,7 +982,8 @@ pub fn resp_field(s: &[u8], end: usize, p: usize) -> (r: (Keep, usize))
     assert(plain_word(w_upgrade@));
     assert(plain_word(w_trailer@));
     let drop = is_named(s, p, colon, &w_cl) || is_named(s, p, colon, &w_te) || is_named(s, p, colon, &w_conn)
-        || is_named(s, p, colon, &w_ka) || is_named(s, p, colon, &w_upgrade) || is_named(s, p, colon, &w_trailer);
+        || is_named(s, p, colon, &w_ka) || is_named(s, p, colon, &w_upgrade) || is_named(s, p, colon, &w_trailer)
+        || is_named(s, p, colon, &w_accept) || is_named(s, p, colon, &w_ext);
     (if drop { Keep::Drop } else { Keep::Keep }, next)
 }
 
@@ -890,8 +998,10 @@ pub enum Resp {
 
 /// A handler's response head: one the gateway passes on is clean, ends at
 /// its first blank line, and starts with a status line `gateway::status`
-/// accepts. Its header lines are then checked one by one (`resp_field`).
-pub fn response_head(s: &[u8]) -> (r: Resp)
+/// accepts, or, answering a WebSocket handshake (`upgrade`), a `101` line
+/// (`gateway::status101`). Its header lines are then checked one by one
+/// (`resp_field`).
+pub fn response_head(s: &[u8], upgrade: bool) -> (r: Resp)
     ensures
         match r {
             Resp::Ok(end, first, code) => {
@@ -899,8 +1009,11 @@ pub fn response_head(s: &[u8]) -> (r: Resp)
                 &&& forall|m: int| 4 <= m < end ==> !blank_at(s@, m)
                 &&& clean(s@, end as int)
                 &&& 2 <= first <= end - 2 && line_start(s@, first as int)
-                &&& crate::gateway::status_line(s@, first as int)
-                &&& 200 <= code <= 599
+                &&& if code == 101 {
+                    upgrade && crate::gateway::status101_line(s@, first as int)
+                } else {
+                    crate::gateway::status_line(s@, first as int) && 200 <= code <= 599
+                }
             },
             Resp::More => s@.len() < MAX_HEAD,
             Resp::Bad => true,
@@ -914,6 +1027,11 @@ pub fn response_head(s: &[u8]) -> (r: Resp)
     };
     if end > MAX_HEAD || !check_clean(s, end) {
         return Resp::Bad;
+    }
+    if upgrade {
+        if let Some(n) = crate::gateway::status101(s) {
+            return if n > end - 2 { Resp::Bad } else { Resp::Ok(end, n, 101) };
+        }
     }
     match crate::gateway::status(s) {
         crate::gateway::Status::Line(n) => {
@@ -967,6 +1085,17 @@ pub fn parse_head(s: &[u8]) -> (r: Parse)
     let mut val: u64 = 0;
     let mut has_cl = false;
     let mut close = false;
+    // Upgrade: (line, websocket); Sec-WebSocket-Key: (line, key, valid);
+    // Sec-WebSocket-Version 13; `upgrade` among the Connection tokens.
+    let mut ul: usize = 0;
+    let mut has_up = false;
+    let mut up_ws = false;
+    let mut kl: usize = 0;
+    let mut key: usize = 0;
+    let mut has_key = false;
+    let mut key_ok = false;
+    let mut version_ok = false;
+    let mut conn_up = false;
     let mut p = first;
     while p < end - 2
         invariant
@@ -979,7 +1108,13 @@ pub fn parse_head(s: &[u8]) -> (r: Parse)
             line_start(sq, p as int),
             none_named(sq, fi, en, p as int, te_word()),
             none_named(sq, fi, en, p as int, expect_word()),
-            none_named(sq, fi, en, p as int, upgrade_word()),
+            !has_up ==> none_named(sq, fi, en, p as int, upgrade_word()),
+            has_up ==> fi <= ul < p && field_at(sq, fi, en, ul as int) && named(sq, ul as int, upgrade_word())
+                && only_named(sq, fi, en, p as int, upgrade_word(), ul as int),
+            !has_key ==> none_named(sq, fi, en, p as int, key_word()),
+            has_key ==> fi <= kl < p && field_at(sq, fi, en, kl as int) && named(sq, kl as int, key_word())
+                && only_named(sq, fi, en, p as int, key_word(), kl as int),
+            key_ok ==> has_key && key_form(sq, en, kl as int, key as int),
             !has_host ==> none_named(sq, fi, en, p as int, host_word()),
             has_host ==> fi <= hl < p && field_at(sq, fi, en, hl as int) && named(sq, hl as int, host_word())
                 && only_named(sq, fi, en, p as int, host_word(), hl as int) && host_ok(sq, en, hl as int, t as int, tn as int),
@@ -1018,8 +1153,34 @@ pub fn parse_head(s: &[u8]) -> (r: Parse)
                 val = vv;
                 has_cl = true;
             }
-            Field::Close(b) => {
-                close = close || b;
+            Field::Conn(c, u) => {
+                close = close || c;
+                conn_up = conn_up || u;
+            }
+            Field::Upgrade(w) => {
+                if has_up {
+                    return Parse::Bad(400);
+                }
+                ul = p;
+                has_up = true;
+                up_ws = w;
+            }
+            Field::Key(k) => {
+                if has_key {
+                    return Parse::Bad(400);
+                }
+                kl = p;
+                has_key = true;
+                match k {
+                    Some(k) => {
+                        key = k;
+                        key_ok = true;
+                    }
+                    None => {}
+                }
+            }
+            Field::Version(v) => {
+                version_ok = version_ok || v;
             }
             Field::Other => {}
         }
@@ -1028,38 +1189,167 @@ pub fn parse_head(s: &[u8]) -> (r: Parse)
     if !has_host {
         return Parse::Bad(400);
     }
+    // An upgrade only to a WebSocket (RFC 6455 4.2.1): a GET with no body,
+    // `Connection: upgrade`, one valid key; another version is 426.
+    if has_up {
+        let get = s[0] == 71 && s[1] == 69 && s[2] == 84 && s[3] == 32;
+        if !up_ws || !get || has_cl || !conn_up || !has_key || !key_ok {
+            return Parse::Bad(400);
+        }
+        if !version_ok {
+            return Parse::Bad(426);
+        }
+    }
     let h = Head {
         end, first, host: hl, tenant: t, tenant_len: tn,
         cl: if has_cl { Some(c) } else { None },
         digits: d, ndigits: dn, body: if has_cl { val } else { 0 }, head_method, close,
+        ws: has_up, upgrade: ul, key_line: kl, key,
     };
     assert(p == end - 2);
     assert forall|q: int| field_at(sq, fi, en, q) implies fi <= q < p by {}
     Parse::Ok(h)
 }
 
-/// `close`, in any case, somewhere in `s[v..e]` as a whole token.
-fn has_close(s: &[u8], v: usize, e: usize) -> bool
+/// `w` (lower case), in any case, somewhere in `s[v..e]` as a whole token.
+fn has_token(s: &[u8], v: usize, e: usize, w: &[u8]) -> bool
     requires
         v <= e <= s@.len(),
+        w@.len() > 0,
 {
-    let w: [u8; 5] = [99, 108, 111, 115, 101];
+    let n = w.len();
     let mut i = v;
-    while i < e && e - i >= 5
+    while i < e && e - i >= n
         invariant
             v <= i,
             e <= s@.len(),
+            n == w@.len(),
+            n > 0,
         decreases e - i,
     {
         let before = i == v || s[i - 1] == 32 || s[i - 1] == 9 || s[i - 1] == 44;
-        let after = i + 5 == e || s[i + 5] == 32 || s[i + 5] == 9 || s[i + 5] == 44;
-        if before && after && low(s[i]) == w[0] && low(s[i + 1]) == w[1] && low(s[i + 2]) == w[2]
-            && low(s[i + 3]) == w[3] && low(s[i + 4]) == w[4] {
-            return true;
+        let after = i + n == e || s[i + n] == 32 || s[i + n] == 9 || s[i + n] == 44;
+        if before && after {
+            let mut k = 0;
+            while k < n && low(s[i + k]) == w[k]
+                invariant
+                    k <= n,
+                    n == w@.len(),
+                    i + n <= e,
+                    e <= s@.len(),
+                decreases n - k,
+            {
+                k += 1;
+            }
+            if k == n {
+                return true;
+            }
         }
         i += 1;
     }
     false
+}
+
+/// `s[v..e]` is `w` (lower case) in any case, with white space around it.
+fn is_value(s: &[u8], v: usize, e: usize, w: &[u8]) -> bool
+    requires
+        v <= e <= s@.len(),
+{
+    let mut a = v;
+    while a < e && (s[a] == 32 || s[a] == 9)
+        invariant
+            v <= a <= e,
+            e <= s@.len(),
+        decreases e - a,
+    {
+        a += 1;
+    }
+    let mut b = e;
+    while b > a && (s[b - 1] == 32 || s[b - 1] == 9)
+        invariant
+            a <= b <= e,
+            e <= s@.len(),
+        decreases b - a,
+    {
+        b -= 1;
+    }
+    if b - a != w.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < w.len()
+        invariant
+            k <= w@.len(),
+            a + w@.len() == b,
+            b <= s@.len(),
+        decreases w.len() - k,
+    {
+        if low(s[a + k]) != w[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// A Sec-WebSocket-Key value in `s[v..e]`: where its key starts, if it is
+/// one (`key_form`, of the line whose colon is at `v - 1`).
+fn key_value(s: &[u8], v: usize, e: usize, end: usize) -> (r: Option<usize>)
+    requires
+        18 <= v <= e < end - 2,
+        end <= s@.len(),
+        s@[e as int] == 13,
+    ensures
+        r matches Some(k) ==> key_form(s@, end as int, v - 18, k as int),
+{
+    let mut k = v;
+    while k < e && (s[k] == 32 || s[k] == 9)
+        invariant
+            v <= k <= e,
+            e < s@.len(),
+            forall|i: int| v <= i < k ==> ows(#[trigger] s@[i]),
+        decreases e - k,
+    {
+        k += 1;
+    }
+    if e - k < KEY_LEN {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < 22
+        invariant
+            i <= 22,
+            k + KEY_LEN <= e,
+            e < s@.len(),
+            forall|j: int| k <= j < k + i ==> b64_byte(#[trigger] s@[j]),
+        decreases 22 - i,
+    {
+        let b = s[k + i];
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 43 || b == 47) {
+            return None;
+        }
+        i += 1;
+    }
+    if s[k + 22] != 61 || s[k + 23] != 61 {
+        return None;
+    }
+    let mut t = k + KEY_LEN;
+    let b = s[t];
+    if !(b == 13 || b == 32 || b == 9) {
+        return None;
+    }
+    while t < e
+        invariant
+            k + KEY_LEN <= t <= e,
+            e < s@.len(),
+        decreases e - t,
+    {
+        if !(s[t] == 32 || s[t] == 9) {
+            return None;
+        }
+        t += 1;
+    }
+    Some(k)
 }
 
 } // verus!

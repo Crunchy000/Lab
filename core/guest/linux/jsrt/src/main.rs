@@ -101,8 +101,15 @@ unsafe impl<T> Sync for Global<T> {}
 /// While JavaScript runs, the time it must stop by (0: no limit); the
 /// interrupt handler reads it.
 static RUN_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// Responses the handler gave (`respond`), for the loop to send.
-static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
+/// Responses the handler gave (`respond`), for the loop to send; true for
+/// a 101 that makes its connection a WebSocket (`upgrade`).
+static RESPONSES: Global<RefCell<Vec<(u32, Vec<u8>, bool)>>> = Global(RefCell::new(Vec::new()));
+/// What WebSockets send (`wsSend`: records), and those that end
+/// (`wsEnd`), for the loop to write.
+static WS_OUT: Global<RefCell<Vec<(u32, Vec<u8>, bool)>>> = Global(RefCell::new(Vec::new()));
+/// A record from the gateway is at most this (src/ws.rs: a message of
+/// 1 MiB and its 5-byte header).
+const WS_MAX: usize = (1 << 20) + 5;
 /// Outgoing requests the handler started (`fetchStart`): (id, the
 /// descriptor, the request's bytes), for the loop to take.
 static FETCH_NEW: Global<RefCell<Vec<(u32, c_int, Vec<u8>)>>> = Global(RefCell::new(Vec::new()));
@@ -133,6 +140,9 @@ enum St {
     Waiting,
     /// Sending the response, then closing.
     Writing,
+    /// A WebSocket (the handler's 101 sent first): records both ways, no
+    /// deadline, until either side ends it.
+    Socket,
 }
 
 struct Conn {
@@ -143,6 +153,8 @@ struct Conn {
     out: Vec<u8>,
     sent: usize,
     deadline: u64,
+    /// A WebSocket that is done: its last records, then the close.
+    ending: bool,
 }
 
 fn log(s: &str) {
@@ -251,10 +263,35 @@ fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
                     headers.push((p.get::<String>(0)?, p.get::<String>(1)?));
                 }
                 let b = body.as_ref().and_then(|b| unsafe { b.as_bytes() }).unwrap_or(&[]);
-                RESPONSES.0.borrow_mut().push((id, http::response(status, &text, &headers, b)));
+                RESPONSES.0.borrow_mut().push((id, http::response(status, &text, &headers, b), false));
                 Ok(())
             },
         )?,
+    )?;
+    n.set(
+        "upgrade",
+        Function::new(ctx.clone(), |id: u32, hs: Array<'js>| -> rquickjs::Result<()> {
+            let mut headers = Vec::new();
+            for p in hs.iter::<Array>() {
+                let p = p?;
+                headers.push((p.get::<String>(0)?, p.get::<String>(1)?));
+            }
+            RESPONSES.0.borrow_mut().push((id, http::switching(&headers), true));
+            Ok(())
+        })?,
+    )?;
+    n.set(
+        "wsSend",
+        Function::new(ctx.clone(), |id: u32, rec: TypedArray<'js, u8>| {
+            let b = unsafe { rec.as_bytes() }.unwrap_or(&[]).to_vec();
+            WS_OUT.0.borrow_mut().push((id, b, false));
+        })?,
+    )?;
+    n.set(
+        "wsEnd",
+        Function::new(ctx.clone(), |id: u32| {
+            WS_OUT.0.borrow_mut().push((id, Vec::new(), true));
+        })?,
     )?;
     n.set(
         "fetchStart",
@@ -573,7 +610,11 @@ fn script_loop(ctx: &Ctx, hooks: &Object) -> ! {
 /// When the loop must next look at a connection: its deadline, or for one
 /// being written (a slow reader), that much again before it is dropped.
 fn due(c: &Conn) -> u64 {
-    if c.st == St::Writing { c.deadline + REQUEST_MS.load(Ordering::Relaxed) } else { c.deadline }
+    match c.st {
+        St::Writing => c.deadline + REQUEST_MS.load(Ordering::Relaxed),
+        St::Socket => u64::MAX,
+        _ => c.deadline,
+    }
 }
 
 /// Poll entries at and past this are outgoing requests.
@@ -650,6 +691,14 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                 St::Reading => libc::POLLIN,
                 St::Writing => libc::POLLOUT,
                 St::Waiting => continue,
+                St::Socket => {
+                    let w = if c.sent < c.out.len() { libc::POLLOUT } else { 0 };
+                    let r = if c.ending { 0 } else { libc::POLLIN };
+                    if w | r == 0 {
+                        continue;
+                    }
+                    w | r
+                }
             };
             fds.push(libc::pollfd { fd: c.fd, events: ev, revents: 0 });
             who.push(i);
@@ -671,6 +720,9 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
         }
         let now = libc::now_ms();
         let mut ready: Vec<(u32, http::Request)> = Vec::new();
+        // Records from the gateway to WebSockets, and those it ended.
+        let mut records: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+        let mut gone: Vec<u32> = Vec::new();
         for (p, &i) in fds.iter().zip(who.iter()) {
             if p.revents == 0 {
                 continue;
@@ -692,16 +744,58 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                     if fd < 0 {
                         break;
                     }
-                    conns.push(Conn { id: next_id, fd, st: St::Reading, inb: Vec::new(), out: Vec::new(), sent: 0, deadline: now + REQUEST_MS.load(Ordering::Relaxed) });
+                    conns.push(Conn { id: next_id, fd, st: St::Reading, inb: Vec::new(), out: Vec::new(), sent: 0, deadline: now + REQUEST_MS.load(Ordering::Relaxed), ending: false });
                     next_id = next_id.wrapping_add(1).max(1);
                 }
                 continue;
             }
             let c = &mut conns[i];
             if p.revents & libc::POLLNVAL != 0 {
-                c.st = St::Writing;
+                if c.st == St::Socket {
+                    if !c.ending {
+                        gone.push(c.id);
+                    }
+                    c.ending = true;
+                } else {
+                    c.st = St::Writing;
+                }
                 c.out.clear();
                 c.sent = 0;
+                continue;
+            }
+            if c.st == St::Socket && !c.ending && p.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut eof = false;
+                loop {
+                    let k = unsafe { libc::read(c.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+                    if k > 0 {
+                        c.inb.extend_from_slice(&buf[..k as usize]);
+                        if c.inb.len() > 2 * WS_MAX {
+                            break;
+                        }
+                    } else {
+                        eof = k == 0 || libc::errno() != libc::EAGAIN;
+                        break;
+                    }
+                }
+                let mut at = 0;
+                while c.inb.len() - at >= 5 {
+                    let n = u32::from_be_bytes([c.inb[at + 1], c.inb[at + 2], c.inb[at + 3], c.inb[at + 4]]) as usize;
+                    if n + 5 > WS_MAX {
+                        // Not the gateway's: end it.
+                        eof = true;
+                        break;
+                    }
+                    if c.inb.len() - at < 5 + n {
+                        break;
+                    }
+                    records.push((c.id, c.inb[at], c.inb[at + 5..at + 5 + n].to_vec()));
+                    at += 5 + n;
+                }
+                c.inb.drain(..at);
+                if eof {
+                    gone.push(c.id);
+                    c.ending = true;
+                }
                 continue;
             }
             if c.st == St::Reading {
@@ -787,23 +881,46 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
             });
             drain(ctx);
             if ok.is_none() {
-                RESPONSES.0.borrow_mut().push((id, http::plain(500, "internal error\n")));
+                RESPONSES.0.borrow_mut().push((id, http::plain(500, "internal error\n"), false));
             }
+        }
+        // WebSockets' records, in order, and their ends.
+        for (id, b0, payload) in records {
+            enter(ctx, "a WebSocket", || {
+                let p = TypedArray::<u8>::new(ctx.clone(), payload)?;
+                hooks.get::<_, Function>("wsRecord")?.call::<_, ()>((id, b0, p))
+            });
+            drain(ctx);
+        }
+        for id in gone {
+            enter(ctx, "a WebSocket", || hooks.get::<_, Function>("wsGone")?.call::<_, ()>((id,)));
+            drain(ctx);
         }
         run_timers(ctx, hooks);
 
         // The responses, and the requests that took too long.
         let rs = core::mem::take(&mut *RESPONSES.0.borrow_mut());
-        for (id, bytes) in rs {
+        for (id, bytes, upgrade) in rs {
             if let Some(c) = conns.iter_mut().find(|c| c.id == id && c.st == St::Waiting) {
                 c.out = bytes;
                 c.sent = 0;
-                c.st = St::Writing;
+                c.st = if upgrade { St::Socket } else { St::Writing };
+            }
+        }
+        let ws = core::mem::take(&mut *WS_OUT.0.borrow_mut());
+        for (id, bytes, end) in ws {
+            if let Some(c) = conns.iter_mut().find(|c| c.id == id && c.st == St::Socket) {
+                if c.sent == c.out.len() {
+                    c.out.clear();
+                    c.sent = 0;
+                }
+                c.out.extend_from_slice(&bytes);
+                c.ending |= end;
             }
         }
         let now = libc::now_ms();
         for c in conns.iter_mut() {
-            if c.deadline <= now && c.st != St::Writing {
+            if c.deadline <= now && c.st != St::Writing && c.st != St::Socket {
                 if c.st == St::Waiting {
                     c.out = http::plain(504, "the handler did not answer in time\n");
                 }
@@ -811,7 +928,7 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
                 c.st = St::Writing;
             }
         }
-        for c in conns.iter_mut().filter(|c| c.st == St::Writing) {
+        for c in conns.iter_mut().filter(|c| c.st == St::Writing || c.st == St::Socket) {
             while c.sent < c.out.len() {
                 let rest = &c.out[c.sent..];
                 let k = unsafe { libc::write(c.fd, rest.as_ptr() as *const c_void, rest.len()) };
@@ -827,7 +944,11 @@ fn serve_loop<'js>(ctx: &Ctx<'js>, hooks: &Object<'js>, clone: bool) -> ! {
             }
         }
         conns.retain(|c| {
-            let done = c.st == St::Writing && (c.sent >= c.out.len() || due(c) <= now);
+            let done = match c.st {
+                St::Writing => c.sent >= c.out.len() || due(c) <= now,
+                St::Socket => c.ending && c.sent >= c.out.len(),
+                _ => false,
+            };
             if done {
                 unsafe {
                     libc::shutdown(c.fd, libc::SHUT_WR);

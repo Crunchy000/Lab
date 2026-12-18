@@ -178,6 +178,68 @@ pub fn status(b: &[u8]) -> (r: Status)
     Status::More
 }
 
+/// `s[..n]` is a whole `101` status line: `HTTP/1.1 101 `, a reason of
+/// visible characters, CR LF (a handler taking a WebSocket handshake).
+pub open spec fn status101_line(s: Seq<u8>, n: int) -> bool {
+    15 <= n <= MAX_STATUS && n <= s.len()
+    && (forall|i: int| 0 <= i < 9 ==> #[trigger] s[i] == version(i))
+    && s[9] == 49 && s[10] == 48 && s[11] == 49 && s[12] == 32
+    && (forall|i: int| 13 <= i < n - 2 ==> reason_byte(#[trigger] s[i]))
+    && s[n - 2] == 13 && s[n - 1] == 10
+}
+
+/// The handler's whole response head `b`: its `101` status line, if it
+/// starts with one.
+pub fn status101(b: &[u8]) -> (r: Option<usize>)
+    ensures
+        r matches Some(n) ==> status101_line(b@, n as int),
+{
+    let len = b.len();
+    if len < 15 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < 9
+        invariant
+            i <= 9,
+            len == b@.len(),
+            len >= 15,
+            forall|j: int| 0 <= j < i ==> #[trigger] b@[j] == version(j),
+        decreases 9 - i,
+    {
+        if b[i] != version_byte(i) {
+            return None;
+        }
+        i += 1;
+    }
+    if b[9] != 49 || b[10] != 48 || b[11] != 49 || b[12] != 32 {
+        return None;
+    }
+    let mut j: usize = 13;
+    while j < len - 1 && j < MAX_STATUS - 1
+        invariant
+            13 <= j <= len,
+            len == b@.len(),
+            forall|k: int| 0 <= k < 9 ==> #[trigger] b@[k] == version(k),
+            b@[9] == 49 && b@[10] == 48 && b@[11] == 49 && b@[12] == 32,
+            forall|k: int| 13 <= k < j ==> reason_byte(#[trigger] b@[k]),
+        decreases len - j,
+    {
+        let c = b[j];
+        if c == 13 {
+            if b[j + 1] == 10 && j + 2 >= 15 {
+                return Some(j + 2);
+            }
+            return None;
+        }
+        if !(c == 9 || (c >= 32 && c <= 126)) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
 /// `s[n-4..n]` is CR LF CR LF.
 pub open spec fn blank_at(s: Seq<u8>, n: int) -> bool {
     4 <= n <= s.len() && s[n - 4] == 13 && s[n - 3] == 10 && s[n - 2] == 13 && s[n - 1] == 10
@@ -380,6 +442,35 @@ pub open spec fn head_out(r: RHead, bodiless: bool, close: bool) -> Seq<u8> {
         + crlf()
 }
 
+/// `HTTP/1.1 101 Switching Protocols`, `Upgrade: websocket`, `Connection:
+/// Upgrade` (each with its CR LF), then `Sec-WebSocket-Accept: `.
+pub open spec fn switching() -> Seq<u8> {
+    seq![72u8, 84u8, 84u8, 80u8, 47u8, 49u8, 46u8, 49u8, 32u8, 49u8, 48u8, 49u8, 32u8, 83u8, 119u8, 105u8, 116u8, 99u8, 104u8, 105u8, 110u8, 103u8, 32u8, 80u8, 114u8, 111u8, 116u8, 111u8, 99u8, 111u8, 108u8, 115u8, 13u8, 10u8, 85u8, 112u8, 103u8, 114u8, 97u8, 100u8, 101u8, 58u8, 32u8, 119u8, 101u8, 98u8, 115u8, 111u8, 99u8, 107u8, 101u8, 116u8, 13u8, 10u8, 67u8, 111u8, 110u8, 110u8, 101u8, 99u8, 116u8, 105u8, 111u8, 110u8, 58u8, 32u8, 85u8, 112u8, 103u8, 114u8, 97u8, 100u8, 101u8, 13u8, 10u8, 83u8, 101u8, 99u8, 45u8, 87u8, 101u8, 98u8, 83u8, 111u8, 99u8, 107u8, 101u8, 116u8, 45u8, 65u8, 99u8, 99u8, 101u8, 112u8, 116u8, 58u8, 32u8]
+}
+
+/// The accept value for a WebSocket key (RFC 6455 4.2.2: the base64 of the
+/// SHA-1 of the key and the protocol's GUID), as `accept` computes it.
+pub uninterp spec fn ws_accept(key: Seq<u8>) -> Seq<u8>;
+
+/// A handler's `101` head as the gateway read it (as `rhead_ok`, but the
+/// status line is a `101` one).
+pub open spec fn ws_rhead_ok(r: RHead) -> bool {
+    &&& crate::h1::blank_at(r.rs, r.end) && r.end <= crate::h1::MAX_HEAD
+    &&& forall|m: int| 4 <= m < r.end ==> !crate::h1::blank_at(r.rs, m)
+    &&& crate::h1::clean(r.rs, r.end)
+    &&& 2 <= r.first <= r.end - 2 && crate::h1::line_start(r.rs, r.first)
+    &&& status101_line(r.rs, r.first)
+    &&& r.code == 101
+    &&& kept_ok(r.rs, r.first, r.end, r.kept)
+}
+
+/// The head the gateway sends when the handler takes a WebSocket with key
+/// `key`: its own status, upgrade and accept lines, then the handler's
+/// clean non-framing lines (a subprotocol, cookies).
+pub open spec fn ws_head_out(key: Seq<u8>, r: RHead) -> Seq<u8> {
+    switching() + ws_accept(key) + crlf() + kcat(r.rs, r.kept) + crlf()
+}
+
 /// The gateway's own error reply with status `code`: a function of the
 /// code alone (`reply`).
 pub uninterp spec fn err_reply(code: u16) -> Seq<u8>;
@@ -500,6 +591,8 @@ pub enum St {
     RespHead,
     /// Sending the handler's body, in chunks.
     RespBody,
+    /// The handler took a WebSocket: the connection is now its (`ws.rs`).
+    Upgraded,
     /// Nothing more.
     Done,
 }
@@ -519,6 +612,11 @@ pub enum Then {
     Close,
     /// Reset the connection: send nothing more.
     Reset,
+    /// The handler took the WebSocket handshake: write `to_client` (the
+    /// gateway's `101` head), then carry the connection and this link on
+    /// as a WebSocket (`ws::Session`), starting from `client_rest()` and
+    /// `handler_rest()`.
+    Upgrade,
 }
 
 /// Do these in order: write `to_handler` to the current link, shut the
@@ -627,6 +725,7 @@ fn reply(code: u16) -> (r: Vec<u8>)
         408 => ("Request Timeout", "the request's body did not come in time"),
         413 => ("Content Too Large", "refused by the gateway (strict HTTP/1.1)"),
         417 => ("Expectation Failed", "refused by the gateway (strict HTTP/1.1)"),
+        426 => ("Upgrade Required", "the gateway takes WebSocket version 13 only"),
         431 => ("Request Header Fields Too Large", "request head over 16 KiB"),
         501 => ("Not Implemented", "refused by the gateway (strict HTTP/1.1)"),
         502 => ("Bad Gateway", "the handler's response is not one the gateway passes on"),
@@ -634,13 +733,27 @@ fn reply(code: u16) -> (r: Vec<u8>)
         504 => ("Gateway Timeout", "the handler did not answer in time"),
         _ => ("Error", "refused by the gateway"),
     };
+    // RFC 6455 4.4: a 426 names the version the gateway takes.
+    let extra = if code == 426 { "Sec-WebSocket-Version: 13\r\n" } else { "" };
     alloc::format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}\n",
+        "HTTP/1.1 {code} {reason}\r\n{extra}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}\n",
         why.len() + 1
     )
     .into_bytes()
 }
 
+
+/// The accept value for a WebSocket key (`ws_accept`, RFC 6455 4.2.2).
+/// Trusted: that it is SHA-1 and base64 (`sha1`, `base64` below), checked
+/// against the RFC's example and other implementations
+/// (`fuzz/fuzz_targets/ws.rs`, `guest/websocket.sh`).
+#[verifier::external_body]
+fn accept(key: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == ws_accept(key@),
+{
+    ws_accept_exec(key)
+}
 
 /// The handler's status line and the header lines `resp_field` keeps, of
 /// the head `s[..end]` (`response_head`'s); false if one is refused.
@@ -726,7 +839,21 @@ impl Conn {
                 &&& used + self.sent_to_handler().len() <= self.client_seq().len()
                 &&& self.sent_to_handler() == self.client_seq().subrange(used, used + self.sent_to_handler().len())
             }),
+            // A WebSocket: the current request is a handshake (read from
+            // the client's own bytes where it starts), its handler answered
+            // with a `101` head, and the client got the gateway's `101`
+            // head with the accept value of that request's one key.
+            self.upgraded() ==> {
+                let (hs, h) = (self.head_seq(), self.head_spec());
+                let used = reqs(self.history()).len() as int;
+                &&& self.busy()
+                &&& crate::h1::good(hs, h) && h.ws && crate::h1::ws_ok(hs, h)
+                &&& used + hs.len() <= self.client_seq().len() && hs == self.client_seq().subrange(used, used + hs.len())
+                &&& ws_rhead_ok(self.resp_head()) && self.resp_head().rs == self.got_from_handler()
+                &&& self.sent_to_client() == ws_head_out(hs.subrange(h.key as int, h.key + crate::h1::KEY_LEN), self.resp_head())
+            },
     {
+        reveal(req_ok);
     }
 }
 
@@ -753,6 +880,9 @@ pub struct Conn {
     gen: u64,
     /// The tenant of the current request, lower case.
     tenant: Vec<u8>,
+    /// The current request is a WebSocket handshake, with this key.
+    ws: bool,
+    key: Vec<u8>,
     /// Everything the client sent.
     cl: Ghost<Seq<u8>>,
     /// The requests answered.
@@ -774,9 +904,28 @@ impl Conn {
     /// A request is under way.
     pub closed spec fn busy(self) -> bool {
         match self.st {
-            St::Open | St::Body | St::RespHead | St::RespBody => true,
+            St::Open | St::Body | St::RespHead | St::RespBody | St::Upgraded => true,
             _ => false,
         }
+    }
+
+    /// The handler took the current request's WebSocket handshake.
+    pub closed spec fn upgraded(self) -> bool {
+        self.st is Upgraded
+    }
+
+    /// The current request's head, the bytes it was read from, and the
+    /// handler's response head.
+    pub closed spec fn head_spec(self) -> crate::h1::Head {
+        self.h@
+    }
+
+    pub closed spec fn head_seq(self) -> Seq<u8> {
+        self.hs@
+    }
+
+    pub closed spec fn resp_head(self) -> RHead {
+        self.rh@
     }
 
     pub closed spec fn opening(self) -> bool {
@@ -832,6 +981,8 @@ impl Conn {
         &&& self.busy() ==> {
             &&& self.gen as int == self.hist@.len() + 1
             &&& req_ok(self.hs@, self.h@, self.total@, self.tenant@)
+            &&& self.ws == self.h@.ws
+            &&& self.ws ==> self.key@ == self.hs@.subrange(self.h@.key as int, self.h@.key + crate::h1::KEY_LEN)
             &&& self.head_method == self.h@.head_method && self.close == self.h@.close
             &&& used + self.hs@.len() <= self.cl@.len()
             &&& self.hs@ == self.cl@.subrange(used, used + self.hs@.len())
@@ -853,6 +1004,13 @@ impl Conn {
         &&& self.st is RespHead ==> self.left == 0 && self.resp@ == self.from_h@ && self.out@.len() == 0
         &&& self.st is RespBody ==> self.left == 0 && body_ok(
             self.rh@, self.from_h@, self.head_method, self.close, self.bodiless, self.pieces@, self.out@, false)
+        &&& self.st is Upgraded ==> {
+            &&& self.left == 0 && self.ws
+            &&& ws_rhead_ok(self.rh@)
+            &&& self.rh@.rs == self.from_h@
+            &&& self.resp@ == self.from_h@.subrange(self.rh@.end, self.from_h@.len() as int)
+            &&& self.out@ == ws_head_out(self.key@, self.rh@)
+        }
     }
 
     /// What a step emits is what the connection's record says (see above):
@@ -882,6 +1040,13 @@ impl Conn {
             }
         }
         &&& r.then is Open ==> new.st is Open && !self.busy()
+        &&& r.then is Upgrade ==> {
+            &&& self.st is RespHead && new.st is Upgraded
+            &&& new.hist@ == self.hist@
+            &&& pre_out.len() == 0 && r.to_handler@.len() == 0
+            &&& new.to_h@ == pre_to && new.out@ == r.to_client@
+            &&& new.gen == self.gen && new.tenant@ == self.tenant@
+        }
         &&& r.then is Next ==> new.st is Head && finished
         &&& r.then is Close ==> {
             &&& new.st is Done
@@ -909,7 +1074,7 @@ impl Conn {
     {
         let r = Conn {
             st: St::Head, inb: Vec::new(), resp: Vec::new(), left: 0, h_done: false, head_method: false,
-            close: false, bodiless: false, client_done: false, gen: 0, tenant: Vec::new(),
+            close: false, bodiless: false, client_done: false, gen: 0, tenant: Vec::new(), ws: false, key: Vec::new(),
             cl: Ghost(Seq::empty()), hist: Ghost(Seq::empty()), total: Ghost(0), hs: Ghost(Seq::empty()),
             h: Ghost(arbitrary()), to_h: Ghost(Seq::empty()), from_h: Ghost(Seq::empty()), rh: Ghost(arbitrary()),
             pieces: Ghost(Seq::empty()), out: Ghost(Seq::empty()),
@@ -940,6 +1105,39 @@ impl Conn {
             r == self.opening(),
     {
         matches!(self.st, St::Open)
+    }
+
+    /// The handler took a WebSocket (`Then::Upgrade`).
+    pub fn is_upgraded(&self) -> (r: bool)
+        ensures
+            r == self.upgraded(),
+    {
+        matches!(self.st, St::Upgraded)
+    }
+
+    /// Once upgraded: what the client sent after the handshake, which the
+    /// WebSocket starts from.
+    pub fn client_rest(&self) -> (r: &[u8])
+        requires
+            self.wf(),
+            self.upgraded(),
+        ensures
+            r@ == self.client_seq().subrange(reqs(self.history()).len() + self.head_spec().end, self.client_seq().len() as int),
+    {
+        proof { reveal(req_ok); }
+        self.inb.as_slice()
+    }
+
+    /// Once upgraded: what the handler sent after its `101` head, the
+    /// start of its messages.
+    pub fn handler_rest(&self) -> (r: &[u8])
+        requires
+            self.wf(),
+            self.upgraded(),
+        ensures
+            r@ == self.got_from_handler().subrange(self.resp_head().end, self.got_from_handler().len() as int),
+    {
+        self.resp.as_slice()
     }
 
     /// Waiting between requests (the idle timeout applies).
@@ -1073,7 +1271,14 @@ impl Conn {
                     i += 1;
                     assert(t@ =~= lower_seq(sq.subrange(h.tenant as int, i as int)));
                 }
+                // A WebSocket handshake's key, for the accept value.
+                let mut key: Vec<u8> = Vec::new();
+                if h.ws {
+                    append(&mut key, self.inb.as_slice(), h.key, h.key + crate::h1::KEY_LEN);
+                }
                 let total = h.end as u64 + h.body;
+                self.ws = h.ws;
+                self.key = key;
                 self.tenant = t;
                 self.gen = self.gen + 1;
                 self.left = total;
@@ -1112,12 +1317,15 @@ impl Conn {
             old(self).same_from(*final(self)),
             final(self).client_seq() == old(self).client_seq(),
     {
-        match crate::h1::response_head(self.resp.as_slice()) {
+        match crate::h1::response_head(self.resp.as_slice(), self.ws) {
             crate::h1::Resp::More => {
                 if self.h_done { self.fail(502) } else { step(Then::Wait) }
             },
             crate::h1::Resp::Bad => self.fail(502),
             crate::h1::Resp::Ok(end, first, code) => {
+                if code == 101 {
+                    return self.upgrade(end, first);
+                }
                 let ghost s = self.resp@;
                 assert(s == self.from_h@);
                 let (ok, mut out, Ghost(ks)) = head_lines(self.resp.as_slice(), end, first);
@@ -1183,6 +1391,57 @@ impl Conn {
         }
     }
 
+    /// The handler took the WebSocket handshake with a `101` head of `end`
+    /// bytes whose status line ends at `first`: the gateway's own `101`
+    /// head with the accept value of the request's key, the handler's
+    /// clean non-framing lines; then the connection is a WebSocket.
+    #[verifier::loop_isolation(false)]
+    fn upgrade(&mut self, end: usize, first: usize) -> (r: Step)
+        requires
+            old(self).wf(),
+            old(self).st is RespHead,
+            old(self).ws,
+            crate::h1::blank_at(old(self).resp@, end as int) && end <= crate::h1::MAX_HEAD,
+            forall|m: int| 4 <= m < end ==> !crate::h1::blank_at(old(self).resp@, m),
+            crate::h1::clean(old(self).resp@, end as int),
+            2 <= first <= end - 2 && crate::h1::line_start(old(self).resp@, first as int),
+            status101_line(old(self).resp@, first as int),
+        ensures
+            final(self).history() == old(self).history(),
+            final(self).wf(),
+            old(self).emits(*final(self), r),
+            old(self).same_from(*final(self)),
+            final(self).client_seq() == old(self).client_seq(),
+    {
+        let ghost s = self.resp@;
+        assert(s == self.from_h@);
+        let (ok, lines, Ghost(ks)) = head_lines(self.resp.as_slice(), end, first);
+        if !ok {
+            return self.fail(502);
+        }
+        let sw: [u8; 97] = [72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 49, 32, 83, 119, 105, 116, 99, 104, 105, 110, 103, 32, 80, 114, 111, 116, 111, 99, 111, 108, 115, 13, 10, 85, 112, 103, 114, 97, 100, 101, 58, 32, 119, 101, 98, 115, 111, 99, 107, 101, 116, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 85, 112, 103, 114, 97, 100, 101, 13, 10, 83, 101, 99, 45, 87, 101, 98, 83, 111, 99, 107, 101, 116, 45, 65, 99, 99, 101, 112, 116, 58, 32];
+        assert(sw@ =~= switching());
+        let mut out: Vec<u8> = Vec::new();
+        append(&mut out, &sw, 0, 97);
+        let acc = accept(self.key.as_slice());
+        append(&mut out, acc.as_slice(), 0, acc.len());
+        out.push(13);
+        out.push(10);
+        assert(lines@.subrange(first as int, lines@.len() as int) =~= kcat(s, ks));
+        append(&mut out, lines.as_slice(), first, lines.len());
+        out.push(13);
+        out.push(10);
+        let ghost rh = RHead { rs: s, end: end as int, first: first as int, code: 101, kept: ks };
+        assert(acc@.subrange(0, acc@.len() as int) =~= acc@);
+        assert(out@ =~= ws_head_out(self.key@, rh));
+        self.rh = Ghost(rh);
+        self.out = Ghost(out@);
+        // What the handler sent after its head: the start of its messages.
+        drop_front(&mut self.resp, end);
+        self.st = St::Upgraded;
+        Step { to_handler: Vec::new(), shut_handler: false, to_client: out, then: Then::Upgrade }
+    }
+
     /// Bytes from the client: held for the next head, or (`Body`) sent on
     /// as the request's.
     pub fn client(&mut self, b: &[u8]) -> (r: Step)
@@ -1197,7 +1456,7 @@ impl Conn {
         let ghost c0 = self.cl@;
         let ghost used = reqs(self.hist@).len() as int;
         let ok = match self.st {
-            St::Done => false,
+            St::Done | St::Upgraded => false,
             St::Body => true,
             _ => may_hold(self.inb.len(), b.len()),
         };
@@ -1234,7 +1493,7 @@ impl Conn {
             r == self.busy(),
     {
         match self.st {
-            St::Open | St::Body | St::RespHead | St::RespBody => true,
+            St::Open | St::Body | St::RespHead | St::RespBody | St::Upgraded => true,
             _ => false,
         }
     }
@@ -1274,7 +1533,9 @@ impl Conn {
         if self.inb.len() > MAX_HOLD {
             return self.reset();
         }
-        Step { to_handler: th, shut_handler: true, to_client: Vec::new(), then: Then::Go }
+        // The request is whole: the handler's side is shut, but for a
+        // WebSocket handshake, whose link goes on to carry its messages.
+        Step { to_handler: th, shut_handler: !self.ws, to_client: Vec::new(), then: Then::Go }
     }
 
     /// The driver opened link `gen` to `tenant()`: the request starts.
@@ -1532,3 +1793,74 @@ impl Conn {
 }
 
 } // verus!
+
+/// RFC 6455 4.2.2: base64(SHA-1(key ++ GUID)).
+pub fn ws_accept_exec(key: &[u8]) -> Vec<u8> {
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut m = Vec::with_capacity(key.len() + GUID.len());
+    m.extend_from_slice(key);
+    m.extend_from_slice(GUID);
+    base64(&sha1(&m))
+}
+
+/// SHA-1 (FIPS 180-4 6.1), for the WebSocket accept value only (RFC 6455
+/// uses it as a checksum, not for security).
+pub fn sha1(msg: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bits = (msg.len() as u64).wrapping_mul(8);
+    let mut m = Vec::with_capacity(msg.len() + 72);
+    m.extend_from_slice(msg);
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&bits.to_be_bytes());
+    for block in m.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/// Standard base64 with padding (RFC 4648 4).
+pub fn base64(b: &[u8]) -> Vec<u8> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63]);
+        out.push(T[(n >> 12) as usize & 63]);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] } else { b'=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] } else { b'=' });
+    }
+    out
+}

@@ -16,7 +16,8 @@
 #    Web APIs, headers (two Set-Cookie), a custom status, a redirect; a
 #    handler that throws, rejects, returns no Response, spins (interrupted)
 #    or never answers (504) is answered 500 or 504 and the next request is
-#    served; then a rate with keep-alive.
+#    served; a WebSocket (WebSocketPair, wsclient.py js); then a rate with
+#    keep-alive.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -96,7 +97,7 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
-python3 - "$port" <<'PY' || fail "the HTTP checks failed"
+python3 - "$port" "$log" <<'PY' || fail "the HTTP checks failed"
 import http.client, json, sys, threading, time
 port = int(sys.argv[1])
 H = "js.example"
@@ -194,6 +195,11 @@ s, b, _ = req(c, "HEAD", "/")
 assert s == 200 and b == b"", (s, b)
 print("ok    jsrt: 204 with two Set-Cookie lines, 418 with its reason, a 307 redirect, 404, HEAD")
 
+# WebSockets: a WebSocketPair, Workers-style (wsclient.py).
+sys.path.insert(0, ".")
+import wsclient
+wsclient.js(port, sys.argv[2])
+
 for path, code in [("/throw", 500), ("/reject", 500), ("/notresponse", 500), ("/spin", 500), ("/hang", 504)]:
     k = conn(30)
     t = time.time()
@@ -248,7 +254,7 @@ timeout 300 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device virtio-net-pci,romfile=,netdev=n0 &
 qpid=$!
 
-python3 - "$port" <<'PY' || fail "the HTTP checks of the cloned handler failed"
+python3 - "$port" "$log" <<'PY' || fail "the HTTP checks of the cloned handler failed"
 import http.client, json, sys, time
 port = int(sys.argv[1])
 
@@ -292,6 +298,9 @@ for _ in range(n):
     assert s == 200
 rate = n / (time.time() - t)
 print(f"ok    jsrt: each request in a fresh clone of the frozen handler (6 on one connection, each its handler's first, each with its own Math.random and randomUUID); {rate:.0f} req/s under QEMU")
+sys.path.insert(0, ".")
+import wsclient
+wsclient.js(port, sys.argv[2], clone=True)
 PY
 need "ok    template: app[0] froze" "the handler did not freeze as a template"
 grep -aq "abi=cap: a system call outside" "$log" && fail "a clone made a call outside the capability ABI"

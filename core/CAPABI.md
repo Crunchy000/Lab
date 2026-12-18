@@ -222,7 +222,9 @@ strict, and its parsing is proved (`src/h1.rs`, `src/gateway.rs`):
   obs-text, a request line other than `METHOD /target HTTP/1.1`, a header
   name other than letters, digits and `-`, no Host or two, two
   Content-Lengths or one that is not 1 to 12 digits (400), more than 64 MiB
-  (413), any Transfer-Encoding (501), Expect (417) or Upgrade (400).
+  (413), any Transfer-Encoding (501), Expect (417), or an Upgrade that is
+  not a WebSocket handshake (400; 426 for a WebSocket version other than
+  13, below).
 * **Where each request ends and whose it is.** `h1::parse_head` is proved
   to find the end of the head at its first blank line and the body's length
   from the one Content-Length, and the tenant from the one Host (its first
@@ -278,6 +280,82 @@ same functions against a reference written line by line from RFC 9112, and
 `guest/dispatch.sh` sends the refusals, pipelined requests split at
 Content-Length, and a handler's forged response through the running
 gateway.
+
+### WebSockets
+
+A WebSocket comes in as an HTTP request and stays as a connection, so the
+gateway takes the handshake and then speaks RFC 6455 to the client itself;
+a handler never sees a frame. Each side's part is proved (`src/h1.rs`,
+`src/gateway.rs`, `src/ws.rs`):
+
+* **The handshake (RFC 6455 4.1).** A head with an `Upgrade` line is taken
+  only as a WebSocket handshake: a `GET` with no body, one `Upgrade:
+  websocket`, `upgrade` among its Connection tokens, one
+  `Sec-WebSocket-Key` of 22 base64 bytes and `==`, and
+  `Sec-WebSocket-Version: 13`. Anything else is refused (400; 426 naming
+  13 for another version). The request goes to its tenant's handler as
+  any other does.
+* **The handler says yes with `101`.** Only to a handshake: a handler's
+  101 to anything else is not passed on (`h1::response_head`). The client
+  gets the gateway's own `101` (`gateway::ws_head_out`): `Upgrade`,
+  `Connection`, and `Sec-WebSocket-Accept` made from the request's one key
+  (SHA-1 and base64), then the handler's own clean lines (its
+  `Sec-WebSocket-Protocol`, say), but never an accept or extensions line of
+  the handler's: no extension is taken, so no reserved bit is ever set.
+  Any other answer is passed on as usual (a 403, say).
+* **Then frames to the client, records to the handler** (`ws::Session`).
+  Between the gateway and the handler, on the same link, each message (or
+  fragment) is a record: one byte of FIN and opcode (0 continuation, 1
+  text, 2 binary, 8 close), its length in 4 bytes big-endian, the payload.
+  Each data or close frame from the client becomes one record, unmasked;
+  each record from the handler becomes one frame. The gateway answers
+  pings, drops pongs, and keeps the closing handshake: a client's close
+  goes to the handler as a record and is answered at once with the same
+  code; a handler's close record goes out as a close frame and the
+  client's answer is awaited (10 s).
+* **Limits.** A message is at most 1 MiB either way (else the client gets
+  1009); a control frame is whole and at most 125 bytes; client frames are
+  masked and use the fewest length bytes; fragments come in order; close
+  codes are ones an endpoint may send. A broken client frame is answered
+  with a close of 1002, and a handler's broken record, or a link that ends
+  without a close record (a crash), with 1011. The gateway holds at most a
+  frame's header and one control frame for a connection: payloads stream
+  through. Text is not checked as UTF-8 by the gateway; the runtimes'
+  libraries check it and close with 1007.
+* **Idle balancers.** An ALB closes a connection idle for 60 s, so after
+  30 s with nothing from the client the gateway pings it; another 30 s
+  with nothing back and the connection is reset. A socket has no request
+  deadline.
+* **Proved**, for every byte string either side sends: no panic, no read
+  outside the input, no overflow; a client frame header is read as RFC
+  6455 5.2 lays it out and taken only under the rules above; unmasking is
+  RFC 6455 5.3 across any split of the payload; every frame header and
+  record header the gateway writes is exactly the spec's bytes; each
+  frame's payload goes whole and in order, so neither side can make the
+  gateway write bytes the other reads as a header of its choosing; and a
+  session ends with a clean close only when no frame to the client is cut
+  short (else a reset). 11 planted bugs (`tests/mutants.py`) are each
+  rejected; `fuzz/fuzz_targets/ws.rs` drives the handshake through
+  `gateway::Conn` and then a session with hostile frames and records,
+  against frame and record parsers and a SHA-1 written there; and
+  `guest/websocket.sh` runs a client written from the RFC against the
+  running gateway.
+
+In the runtimes: Python's `wasi_http.WebSocket` (return one from
+`handle`; `on_open`, `on_message`, `on_close`, `send`, `close`) and
+JavaScript's `WebSocketPair` (Workers-style: `accept()`, a `message` and
+`close` event, `send`, `close`, returned in `new Response(null, {status:
+101, webSocket})`), both checked on QEMU (`guest/pyhttp.sh`,
+`guest/jsrt.sh`). A socket keeps its run going (a template's clone, or a
+registry runner) until it closes.
+
+What it does not do yet: outgoing WebSockets from a function (through the
+egress task), `permessage-deflate`, and anything that moves a socket: a
+gateway copy that restarts, a deploy or a node drained resets its sockets,
+and clients reconnect (a balancer's draining sends no close frame). Once
+the database shards' leases land (`SQLSHARD.md`), a function that loses
+its shard should close its sockets with 1012 (service restart) so clients
+reconnect to the new owner.
 
 **A fresh clone for each request.** A tenant's handler can be a
 template (`abi=cap listen=NAME template=NAME pool=MiB`) with clone slots
@@ -861,11 +939,12 @@ Each step is one pull request, merged once CI is green:
    (request and response resources, body streams), so code written against
    the component model's bindings (wit-bindgen) can be linked to stubs
    generated from the same WIT.
-5. **Websockets.** wasi:http has none, so: when the handler accepts an
-   upgrade, the gateway answers 101, does the framing, ping and pong and the
-   size limits, and gives the handler a two-way descriptor of messages
-   (text, binary, close). Long-lived connections need concurrency, so the
-   Python SDK runs on asyncio over `poll_oneoff`.
+5. **Websockets** (done: "WebSockets", above). wasi:http has none, so: when
+   the handler accepts an upgrade, the gateway answers 101, does the
+   framing, ping and pong and the size limits, and the handler gets the
+   messages as records on the same link (text, binary, close). The Python
+   SDK serves them from its own poll loop over `poll_oneoff`, its callbacks
+   sync or async.
 6. **Outgoing HTTP, fuzzing, proofs.** Outgoing HTTP is done another way
    than first planned: not the gateway but one egress task makes the
    connections, so a task never needs a socket, and the core counts each

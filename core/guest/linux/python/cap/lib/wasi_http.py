@@ -39,6 +39,27 @@ Calls to the tenant's other functions, which its line names
 The node's egress task routes each call to that function and retries what
 cannot have reached it yet. It returns an `IncomingResponse` too, or raises
 `HTTPError`.
+
+WebSockets: return a `WebSocket` (a subclass of it) to take a handshake;
+the gateway answers 101, does the framing, pings and limits, and the
+socket's methods are called as its messages come (a method may be async):
+
+    class Echo(WebSocket):
+        def on_open(self):                 # once the 101 is out
+            self.send("hello")
+        def on_message(self, message):     # str (text) or bytes (binary), whole
+            self.send(message)
+        def on_close(self, code, reason):  # the client closed, or went
+            pass
+
+    def handle(request):
+        if request.websocket:
+            return Echo(protocol="chat")   # the subprotocol, if any
+        return "a plain request"
+
+`send(str | bytes)` sends a message (at most 1 MiB), `close(code=1000,
+reason="")` closes. A run that holds a socket lives as long as it does, and
+serves its other connections meanwhile.
 """
 
 import json as _json
@@ -47,7 +68,7 @@ import select as _select
 import time as _time
 from urllib.parse import parse_qsl as _parse_qsl, urljoin as _urljoin, urlsplit as _urlsplit
 
-__all__ = ["Fields", "Request", "Response", "IncomingResponse", "HTTPError", "to_response", "send", "fetch", "call"]
+__all__ = ["Fields", "Request", "Response", "IncomingResponse", "HTTPError", "WebSocket", "to_response", "send", "fetch", "call"]
 
 
 class Fields:
@@ -140,6 +161,17 @@ class Request:
             self._query = dict(_parse_qsl(q, keep_blank_values=True))
         return self._query
 
+    @property
+    def websocket(self):
+        """A WebSocket handshake (the gateway passes on only RFC 6455's):
+        return a `WebSocket` to take it."""
+        return self.method == "GET" and (self.headers.get("upgrade") or "").lower() == "websocket"
+
+    @property
+    def protocols(self):
+        """The subprotocols the client offers, in its order."""
+        return [p.strip() for v in self.headers.get_all("sec-websocket-protocol") for p in v.split(",") if p.strip()]
+
     def text(self):
         return self.body.decode("utf-8")
 
@@ -182,9 +214,64 @@ class Response:
         return f"Response({self.status_code}, {len(self.body)} bytes)"
 
 
+class WebSocket:
+    """A WebSocket the handler took (see above): subclass it, or pass
+    `on_open`, `on_message` and `on_close` callables. The gateway in front
+    speaks RFC 6455 to the client; between the two, each message is a
+    record (FIN and opcode, a 4-byte length, the payload)."""
+
+    MAX_MESSAGE = 1 << 20
+
+    def __init__(self, protocol=None, headers=None, *, on_open=None, on_message=None, on_close=None):
+        self.protocol = protocol
+        self.headers = Fields(headers)
+        self.request = None
+        self.closed = False
+        self._out = None
+        for name, f in (("on_open", on_open), ("on_message", on_message), ("on_close", on_close)):
+            if f is not None:
+                setattr(self, name, f)
+
+    def on_open(self):
+        pass
+
+    def on_message(self, message):
+        pass
+
+    def on_close(self, code, reason):
+        pass
+
+    def send(self, message):
+        """Send a message: text for a str, binary for bytes."""
+        if self.closed:
+            raise RuntimeError("the WebSocket is closed")
+        if isinstance(message, str):
+            op, data = 1, message.encode("utf-8")
+        elif isinstance(message, (bytes, bytearray, memoryview)):
+            op, data = 2, bytes(message)
+        else:
+            raise TypeError("a WebSocket message is str or bytes")
+        if len(data) > self.MAX_MESSAGE:
+            raise ValueError(f"a WebSocket message is at most {self.MAX_MESSAGE} bytes")
+        self._out(_record(op, data))
+
+    def close(self, code=1000, reason=""):
+        """Close the socket with `code` (1000, 3000 to 4999 for an app's
+        own) and a reason of at most 123 bytes."""
+        if self.closed:
+            return
+        r = reason.encode("utf-8")[:123]
+        self._out(_record(8, int(code).to_bytes(2, "big") + r))
+        self.closed = True
+
+
+def _record(op, data, fin=True):
+    return bytes([(0x80 if fin else 0) | op]) + len(data).to_bytes(4, "big") + data
+
+
 def to_response(result):
     """What a handler returned, as a Response (the friendly wrapper)."""
-    if isinstance(result, Response):
+    if isinstance(result, (Response, WebSocket)):
         return result
     if isinstance(result, IncomingResponse):
         return Response(result.body, result.status_code, Fields([(k, v) for k, v in result.headers if k != "content-length"]))

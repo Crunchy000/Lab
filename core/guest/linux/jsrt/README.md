@@ -158,6 +158,20 @@ Each Node module has its `node:` name as well.
   open at once with the fetches. Redirects are not followed. A refusal is
   a `TypeError` with `code` (`HTTP-request-denied` for a name not on
   `call=`). `guest/calls.sh`.
+* `WebSocketPair` and `WebSocket`, Workers-style, for a handler that takes
+  a WebSocket handshake: `const [client, server] = Object.values(new
+  WebSocketPair())`, `server.accept()`, `server.addEventListener("message",
+  ...)` (and `"close"`, or `onmessage`), `server.send(text or bytes)`,
+  `server.close(code, reason)`, then `return new Response(null, { status:
+  101, webSocket: client, headers })`. The gateway does the framing, pings
+  and limits (CAPABI.md, "WebSockets"); messages arrive whole (text as a
+  string, checked as UTF-8, else the socket closes with 1007; binary as an
+  `ArrayBuffer`), at most 1 MiB. A listener that throws (or an async one
+  that rejects) closes it with 1011, and a client that goes away is a
+  `close` event with 1006. A socket has no request deadline, and keeps a
+  clone going until it closes. A `webSocket` Response to a request that is
+  no handshake is a 500. Outgoing WebSockets (`new WebSocket(url)`) are not
+  there yet. `guest/jsrt.sh`.
 * `structuredClone`, by JSON for now.
 * `Buffer`, LLRT's native one (see [llrt/VENDORED.md](llrt/VENDORED.md)), as a
   global and as `buffer` or `node:buffer`. It has:
