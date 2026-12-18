@@ -1,10 +1,10 @@
 """The function's own SQL database (SQLSHARD.md; CAPABI.md, "Databases").
 
 Each call is one batch on a link to the machine's db task (`db_open`, call
-89), which runs it on this function's database (SQLite, in memory on the
-node that holds its shard) and answers once its commit is stored in the
+89), which runs it on this function's database (SQLite, on the node that
+holds its lease, from any node) and answers once its commit is stored in the
 database's log in object storage. No transaction is held open between
-calls: a batch is all or nothing. The function's line must say `db=SHARD`;
+calls: a batch is all or nothing. The function's line must say `db`;
 each request it serves may make 32 calls. In the shape of a D1 binding:
 
     import lab_db as db
@@ -23,7 +23,7 @@ each request it serves may make 32 calls. In the shape of a D1 binding:
 A value is None, an int, a float, a str, or bytes (a blob); True and False
 are 1 and 0. A call that fails raises `DbError`: `.kind` is "sql" (the
 batch's own error; nothing of it kept), "retry" (certainly not applied:
-this node does not hold the database's shard just now; tried twice more
+no node could serve the database just now; tried twice more
 here first, then raised, with `.retryable` true) or "unknown" (the store
 did not confirm the commit: it may or may not have been applied).
 """
@@ -104,7 +104,7 @@ def _open():
         if -fd == _EDQUOT:
             raise DbError("db: too many database calls: this request has made all it may (32)", "refused")
         if -fd == _ENOTCAPABLE:
-            raise DbError("db: this function has no database (no db= on its tenant's line, or no db task)", "refused")
+            raise DbError("db: this function has no database (no db on its tenant's line, or no db task)", "refused")
         raise DbError(f"db: db_open: errno {-fd}", "refused")
     raise DbError("db: too many database calls open at once", "refused")
 

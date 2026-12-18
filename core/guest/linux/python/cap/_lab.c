@@ -26,7 +26,7 @@
  *                   same way (NOTCAPABLE 76: no obj=, or no objects task)
  *   db_open()       db_open (call 89): a database call's link to the db
  *                   task (the function's own database), the same way
- *                   (NOTCAPABLE 76: no db=, or no db task)
+ *                   (NOTCAPABLE 76: no db, or no db task)
  *
  * No other system call: each is the C library's or the core's own.
  */

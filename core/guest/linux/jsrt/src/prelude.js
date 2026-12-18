@@ -754,7 +754,7 @@
   // On env as env.DB (and globalThis.DB).
   const DB_REFUSED = {
     19: "db: too many database calls: this request has made all it may (32)",
-    76: "db: this function has no database (no db= on its tenant's line, or no db task)",
+    76: "db: this function has no database (no db on its tenant's line, or no db task)",
   };
   function dbParam(v) {
     if (v === null || v === undefined) return null;

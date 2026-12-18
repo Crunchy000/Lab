@@ -10,8 +10,8 @@
 # the store. Each language on its own prefix (sql-js/, sql-py/);
 # DB_LANGS="js" for one.
 #
-#   alpha  tenant=20 db=0     alpha2 tenant=20 db=0 (a database of its own)
-#   beta   tenant=21 db=1     gamma  tenant=22 (no db=: none)
+#   alpha  tenant=20 db       alpha2 tenant=20 db (a database of its own)
+#   beta   tenant=21 db       gamma  tenant=22 (no db: none)
 #   the db task: tenant 7, s3://lab/sql-LANG, lease_ms=3000, idle_s=8,
 #   snap_every=5, its keys in /secrets/7/db.env, health on port 8091
 #
@@ -93,10 +93,10 @@ stage() {
     ttail="python /app/app.py"
   fi
   {
-    echo "# NAME tenant=T [db=SHARD] ... ARGS..."
-    echo "alpha tenant=20 db=0 dir=/srv/app::/app:ro $ttail"
-    echo "alpha2 tenant=20 db=0 dir=/srv/app::/app:ro $ttail"
-    echo "beta tenant=21 db=1 dir=/srv/app::/app:ro $ttail"
+    echo "# NAME tenant=T [db] ... ARGS..."
+    echo "alpha tenant=20 db dir=/srv/app::/app:ro $ttail"
+    echo "alpha2 tenant=20 db dir=/srv/app::/app:ro $ttail"
+    echo "beta tenant=21 db dir=/srv/app::/app:ro $ttail"
     echo "gamma tenant=22 dir=/srv/app::/app:ro $ttail"
   } > "$root/etc/tenants"
   printf 'AWS_ACCESS_KEY_ID=dbkey\nAWS_SECRET_ACCESS_KEY=dbsecret0123456789\n' > "$root/secrets/7/db.env"
@@ -146,7 +146,7 @@ boot() {
   kill $qpid 2>/dev/null || true
   wait $qpid 2>/dev/null || true
   qpid=
-  grep -aq -- "ok    db: process 6 takes the database calls of tenants with db=" "$log" || fail "the db task was not set up"
+  grep -aq -- "ok    db: process 6 takes the database calls of tenants with db on" "$log" || fail "the db task was not set up"
   grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
   grep -aq "^FAIL" "$log" && fail "the core reported a failure"
   return 0
@@ -157,10 +157,9 @@ import http.client, json, re, sys, time, urllib.parse
 phase, port, hport, log, s3port, lang = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
 P = f"sql-{lang}/"
 
-def call(fn, route, timeout=120, shard=None, **q):
-    # The shard is in the host name (SQLSHARD.md, "Routing"); the gateway
-    # takes the function from the first label.
-    host = f"{fn}.s{shard}.example" if shard is not None else f"{fn}.example"
+def call(fn, route, timeout=120, **q):
+    # The gateway takes the function from the host name's first label.
+    host = f"{fn}.example"
     t0 = time.time()
     while True:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -169,7 +168,7 @@ def call(fn, route, timeout=120, shard=None, **q):
         b = r.read()
         assert r.status == 200, (fn, route, q, r.status, b)
         j = json.loads(b)
-        # Retryable: this node does not hold the shard yet (a new node
+        # Retryable: this node does not hold the database yet (a new node
         # waits for the old one's lease to run out).
         if j.get("retryable") and time.time() - t0 < 60:
             time.sleep(0.5)
@@ -213,52 +212,52 @@ while True:
         time.sleep(0.5)
 
 if phase == 1:
-    r = call("alpha", "/setup", shard=0)
+    r = call("alpha", "/setup")
     need(r["ok"], "a table made", r)
-    r = call("alpha", "/put", shard=0, k="a", v="apple")
+    r = call("alpha", "/put", k="a", v="apple")
     need(r["ok"] and r["meta"]["changes"] == 1 and r["meta"]["last_row_id"] == 1, "a row written: its changes and row id", r)
-    call("alpha", "/put", shard=0, k="b", v="banana")
-    r = call("alpha", "/get", shard=0, k="a")
+    call("alpha", "/put", k="b", v="banana")
+    r = call("alpha", "/get", k="a")
     need(r["row"] == {"k": "a", "v": "apple"} and r["v"] == "apple", "read back with first() and first(column)", r)
-    need(call("alpha", "/get", shard=0, k="zzz")["row"] is None, "first() of no rows: null")
-    r = call("alpha", "/raw", shard=0)
+    need(call("alpha", "/get", k="zzz")["row"] is None, "first() of no rows: null")
+    r = call("alpha", "/raw")
     need(r["raw"] == [["k", "v"], ["a", "apple"], ["b", "banana"]], "raw() with its column names", r)
-    r = call("alpha", "/types", shard=0)
+    r = call("alpha", "/types")
     need(r["i"] == -42 and r["r"] == 2.5 and r["s"] == "héllo ✓" and r["b"] == [0, 1, 2, 254, 255] and r["bIsBytes"] and r["tb"] == "blob" and r["n"] is None and r["f"] == 1,
          "every kind of value back as it went in (bytes as a blob)", r)
-    r = call("alpha", "/batch", shard=0, ok=0, tag="x")
+    r = call("alpha", "/batch", ok=0, tag="x")
     need(not r["ok"] and r["kind"] == "sql" and "UNIQUE" in r["error"], "a batch whose third statement fails: an error", r)
-    need(call("alpha", "/get", shard=0, k="x1")["row"] is None, "and none of its statements kept")
-    r = call("alpha", "/batch", shard=0, ok=1, tag="y")
-    need(r["ok"] and r["n"] == 3 and r["changes"] == [1, 1, 1] and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "a batch that runs: all three kept", r)
+    need(call("alpha", "/get", k="x1")["row"] is None, "and none of its statements kept")
+    r = call("alpha", "/batch", ok=1, tag="y")
+    need(r["ok"] and r["n"] == 3 and r["changes"] == [1, 1, 1] and call("alpha", "/get", k="y3")["v"] == "z", "a batch that runs: all three kept", r)
     def tally():  # alpha's groups and batches so far, from the status page
         m = re.search(r"^db alpha: .*, (\d+) groups of (\d+) batches", health("/status")[1], re.M)
         return (int(m[1]), int(m[2])) if m else (None, None)
     g0, b0 = tally()
-    r = call("alpha", "/together", shard=0, n=20)
+    r = call("alpha", "/together", n=20)
     need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "twenty writes at once from one request: each answered" + (" (in one batch)" if lang == "py" else ""), r)
     g1, b1 = tally()
     if lang == "js":
         need(None not in (g0, g1) and b1 - b0 == 20 and g1 - g0 < 20, f"in {None if None in (g0, g1) else g1 - g0} groups, not 20 (group commit)", (g0, b0, g1, b1))
     else:
         need(None not in (g0, g1) and b1 - b0 == 1 and g1 - g0 == 1, "in one group", (g0, b0, g1, b1))
-    r = call("alpha", "/refused", shard=0)
+    r = call("alpha", "/refused")
     need(r["begin"] == "sql" and r["pragma"] == "sql" and r["attach"] == "sql", "BEGIN, a writable PRAGMA and ATTACH refused", r)
-    r = call("alpha2", "/count", shard=0)
+    r = call("alpha2", "/count")
     need(not r["ok"] and "no such table" in r["error"], "alpha2, another function of tenant 20: a database of its own, without alpha's table", r)
-    call("alpha2", "/setup", shard=0)
-    call("alpha2", "/put", shard=0, k="a", v="alpha2's")
-    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("alpha", "/get", shard=0, k="a")["v"] == "apple", "each keeps its own rows")
-    call("beta", "/setup", shard=1)
-    call("beta", "/put", shard=1, k="b", v="beta's row")
-    need(call("beta", "/get", shard=1, k="b")["v"] == "beta's row", "beta's database")
+    call("alpha2", "/setup")
+    call("alpha2", "/put", k="a", v="alpha2's")
+    need(call("alpha2", "/get", k="a")["v"] == "alpha2's" and call("alpha", "/get", k="a")["v"] == "apple", "each keeps its own rows")
+    call("beta", "/setup")
+    call("beta", "/put", k="b", v="beta's row")
+    need(call("beta", "/get", k="b")["v"] == "beta's row", "beta's database")
     for _ in range(2):
-        r = call("alpha", "/many", shard=0, n=34)
+        r = call("alpha", "/many", n=34)
         need(r["ok"] == 32 and r["failed"] == 2 and "32" in (r["error"] or ""), "alpha's 33rd call in a request refused, 32 again in the next", r)
     r = call("gamma", "/count")
-    need(not r["ok"] and "no db=" in r["error"], "gamma (no db=) refused", r)
+    need(not r["ok"] and "no db on" in r["error"], "gamma (no db) refused", r)
     for d in ("alpha", "alpha2", "beta"):
-        call(d, "/count", shard=1 if d == "beta" else 0)
+        call(d, "/count")
         st, b = health(f"/db/{d}/health")
         need(st == 200 and f"serving {d}" in b, f"{d}'s health check: 200 on this node", (st, b))
     st, b = health("/db/nope/health")
@@ -284,23 +283,23 @@ if phase == 1:
     body = c.getresponse().read().decode()
     need(" lease_ms=0" in body, "the store's lease on it lasts 0 ms", body)
     t1 = time.time()
-    need(call("beta", "/get", shard=1, k="b")["v"] == "beta's row", f"beta's next request: taken again and restored ({time.time() - t1:.2f} s)")
+    need(call("beta", "/get", k="b")["v"] == "beta's row", f"beta's next request: taken again and restored ({time.time() - t1:.2f} s)")
     m = re.findall(r"db: beta: restored under epoch (\d+): .* in (\d+) ms", serial())
     need(len(m) >= 2 and int(m[-1][0]) == int(m[0][0]) + 1, f"under the next epoch, restored in {m and m[-1][1]} ms", serial()[-2000:])
-    n = call("alpha", "/count", shard=0)
+    n = call("alpha", "/count")
     open(sys.argv[4] + ".count", "w").write(json.dumps(n))
 else:
     t1 = time.time()
-    r = call("alpha", "/count", shard=0)
+    r = call("alpha", "/count")
     need(r["ok"] and r["n"] == 25, f"alpha's rows read through the new node after it took alpha's lease ({time.time() - t1:.1f} s)", r)
-    need(call("alpha", "/get", shard=0, k="t19")["v"] == "together 19" and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "the same rows as written")
-    need(call("alpha", "/types", shard=0)["b"] == [0, 1, 2, 254, 255], "and blobs")
-    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("beta", "/get", shard=1, k="b")["v"] == "beta's row", "alpha2's and beta's too")
+    need(call("alpha", "/get", k="t19")["v"] == "together 19" and call("alpha", "/get", k="y3")["v"] == "z", "the same rows as written")
+    need(call("alpha", "/types")["b"] == [0, 1, 2, 254, 255], "and blobs")
+    need(call("alpha2", "/get", k="a")["v"] == "alpha2's" and call("beta", "/get", k="b")["v"] == "beta's row", "alpha2's and beta's too")
     out = serial()
     m = re.search(r"db: alpha: restored under epoch (\d+): the snapshot at record \d+, \d+ records after it", out)
     need(m and int(m.group(1)) >= 2, f"alpha restored from its snapshot and the records after it, under a new epoch ({m and m.group(1)})", out[-3000:])
-    call("alpha", "/put", shard=0, k="after", v="written by the second node")
-    need(call("alpha", "/get", shard=0, k="after")["v"] == "written by the second node", "a write on the new node, kept")
+    call("alpha", "/put", k="after", v="written by the second node")
+    need(call("alpha", "/get", k="after")["v"] == "written by the second node", "a write on the new node, kept")
     st, b = health("/status")
     need(st == 200, "the status page", b)
 PY

@@ -613,7 +613,7 @@ impl Fuzz {
             }
             nr::NET_OPEN => a[0] = self.out(),
             // An outgoing request, an object call or a database call: no
-            // task here is a registry run with `fetch=`, `obj=` or `db=`,
+            // task here is a registry run with `fetch=`, `obj=` or `db`,
             // so it is refused, whatever the pointer.
             nr::FETCH_OPEN | nr::OBJ_OPEN | nr::DB_OPEN => a[0] = self.out(),
             // A call to another function: no task here is a registry run

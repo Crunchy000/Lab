@@ -1,7 +1,7 @@
 //! What one node's db task says to another's: a run's batch for a database
-//! in a shard the other node holds, and its answer (`SQLSHARD.md`,
-//! "Batches from any node"). A function's run can then be on any node: only
-//! its database calls go to the shard's owner, as a Worker's D1 calls do.
+//! the other node holds, and its answer (`SQLSHARD.md`, "Batches from any
+//! node"). A function's run can then be on any node: only its database
+//! calls go to the database's owner, as a Worker's D1 calls do.
 //!
 //! The link is a TCP connection to the owner's health port (the address in
 //! its lease), kept open for later batches. It is encrypted and
@@ -27,12 +27,12 @@
 //! owner trusts as it trusts its own core's, then the run's JSON batch:
 //!
 //! ```text
-//! request   TENANT NAME SHARD\n BATCH
+//! request   TENANT NAME\n BATCH
 //! answer    KIND HTTP_ANSWER        (KIND: b'A' an answer to pass on, b'R' retry)
 //! ```
 //!
-//! `R` (retry) is certainly not applied: the owner did not serve the shard
-//! when the batch came, so the node may look again for where the shard is.
+//! `R` (retry) is certainly not applied: the owner did not serve the
+//! database when the batch came, so the node may look again for where it is.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -226,7 +226,6 @@ impl Channel {
 pub struct Request {
     pub tenant: String,
     pub name: String,
-    pub shard: u32,
     pub body: Vec<u8>,
 }
 
@@ -236,7 +235,7 @@ fn word_ok(w: &str) -> bool {
 
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = alloc::format!("{} {} {}\n", self.tenant, self.name, self.shard).into_bytes();
+        let mut v = alloc::format!("{} {}\n", self.tenant, self.name).into_bytes();
         v.extend_from_slice(&self.body);
         v
     }
@@ -247,11 +246,10 @@ impl Request {
         let mut w = line.split(' ');
         let tenant = w.next().filter(|t| word_ok(t))?.to_string();
         let name = w.next().filter(|t| word_ok(t))?.to_string();
-        let s = w.next()?;
-        if w.next().is_some() || s.is_empty() || s.len() > 4 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        if w.next().is_some() {
             return None;
         }
-        Some(Request { tenant, name, shard: s.parse().ok()?, body: b[end + 1..].to_vec() })
+        Some(Request { tenant, name, body: b[end + 1..].to_vec() })
     }
 }
 
@@ -260,7 +258,7 @@ impl Request {
 pub enum Reply {
     /// An answer for the run, as `wire::http_answer` gave it.
     Answer(Vec<u8>),
-    /// Certainly not applied: the owner did not serve the shard. The run
+    /// Certainly not applied: the owner did not serve the database. The run
     /// gets these bytes if the node gives up.
     Retry(Vec<u8>),
 }
@@ -395,9 +393,9 @@ mod tests {
 
     #[test]
     fn requests_and_replies_round_trip_and_refuse_what_is_not_one() {
-        let r = Request { tenant: "20".into(), name: "alpha".into(), shard: 4095, body: b"{\"batch\": []}\n x".to_vec() };
+        let r = Request { tenant: "20".into(), name: "alpha".into(), body: b"{\"batch\": []}\n x".to_vec() };
         assert_eq!(Request::decode(&r.encode()), Some(r));
-        for bad in [&b"20 alpha\n{}"[..], b"20 alpha 1 2\n{}", b"20 alpha x\n{}", b"20 alpha 12345\n{}", b"20  alpha 1\n{}", b"20 alpha 1", b" alpha 1\n", b"20 al\xffpha 1\n"] {
+        for bad in [&b"20\n{}"[..], b"20 alpha 1\n{}", b"20 alpha \n{}", b"20  alpha\n{}", b"20 alpha", b" alpha\n", b"20 al\xffpha\n"] {
             assert_eq!(Request::decode(bad), None, "{:?}", core::str::from_utf8(bad));
         }
         let a = Reply::Answer(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
