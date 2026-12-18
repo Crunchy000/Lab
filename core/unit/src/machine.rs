@@ -88,10 +88,13 @@ pub struct Bytes {
 }
 
 impl Bytes {
+    /// Addresses wrap at the top of the address space, as the devices'
+    /// do (a disk the fuzzer makes as large as 2^64 sectors is addressed
+    /// `sector * 512` modulo 2^64, `device.rs`).
     pub fn write(&mut self, addr: u64, src: &[u8]) {
         let mut done = 0;
         while done < src.len() {
-            let a = addr + done as u64;
+            let a = addr.wrapping_add(done as u64);
             let (page, off) = (a / 4096, (a % 4096) as usize);
             let n = (4096 - off).min(src.len() - done);
             self.pages.entry(page).or_insert_with(|| Box::new([0; 4096]))[off..off + n].copy_from_slice(&src[done..done + n]);
@@ -113,17 +116,18 @@ impl Bytes {
         }
     }
 
+    /// Addresses wrap, as in `write`.
     pub fn read(&self, addr: u64, len: usize) -> Vec<u8> {
         let mut v = vec![0; len];
-        let end = addr as u128 + len as u128;
-        for (&page, bytes) in self.pages.range(addr / 4096..) {
-            let base = page as u128 * 4096;
-            if base >= end {
-                break;
+        let mut done = 0;
+        while done < len {
+            let a = addr.wrapping_add(done as u64);
+            let (page, off) = (a / 4096, (a % 4096) as usize);
+            let n = (4096 - off).min(len - done);
+            if let Some(p) = self.pages.get(&page) {
+                v[done..done + n].copy_from_slice(&p[off..off + n]);
             }
-            let from = (addr as u128).max(base);
-            let to = end.min(base + 4096);
-            v[(from - addr as u128) as usize..(to - addr as u128) as usize].copy_from_slice(&bytes[(from - base) as usize..(to - base) as usize]);
+            done += n;
         }
         v
     }
