@@ -11,7 +11,8 @@
 #   alpha tenant=20 db=0      beta tenant=21 db=1
 #   db tasks: s3://lab/sql, shards=2, lease_ms=3000, snap_every=5
 #
-# Checks: B takes both shards and writes rows. A, booted next, answers
+# Checks: B takes both shards and writes rows (and no node reads a lease
+# it does not need: none while the owner answers). A, booted next, answers
 # alpha's and beta's requests: reads of B's rows, writes, a batch that
 # fails keeping none of it, twenty writes at once, every one run on B (A
 # holds no database in memory; A tells where it sent them, B's status page
@@ -186,6 +187,11 @@ def stored():
     assert r.status == 200, (r.status, b)
     return sorted(re.findall(r"<Key>([^<]+)</Key>", b.decode()))
 
+def lease_reads():
+    # Reads of any lease, from moto's request log.
+    with open(f"{tmp}/moto.log", "rb") as f:
+        return len(re.findall(rb'"(?:\x1b\[[0-9;]*m)?GET /lab/sql/shard/\d{4}/lease', f.read()))
+
 def in_memory(node, db):
     return re.search(rf"^db {db}: shard \d+, in memory", health(node, "/status")[1], re.M) is not None
 
@@ -249,10 +255,24 @@ elif phase == "ab":
     need(closed, "a frame under another key: B drops the link, answering nothing")
     s.close()
     t0 = time.time()
-    while "a link from another node whose batch did not open" not in serial("b") and time.time() - t0 < 10:
+    said = "a link from another node whose batch did not open (another key?): dropped"
+    while said not in serial("b") and time.time() - t0 < 30:
         time.sleep(0.2)
-    need("a link from another node whose batch did not open (another key?): dropped" in serial("b"), "and says so")
+    need(said in serial("b"), f"and says so ({time.time() - t0:.1f} s)", serial("b")[-1500:])
     need(call("a", "alpha", "/get", 0, k="y3")["v"] == "z", "A's batches still run on B")
+    # Leases are read only when asked: while B answers, A sends it
+    # batches with no read of the store, and B, which holds both, reads
+    # neither.
+    def counts(node):
+        s = health(node, "/status")[1]
+        return [tuple(int(x) for x in m) for m in re.findall(r"; (\d+) reads of its lease while not held, (\d+) batches turned away, (\d+) not sent", s)]
+    r0, a0, b0 = lease_reads(), counts("a"), counts("b")
+    for i in range(10):
+        call("a", "alpha", "/get", 0, k="a")
+        call("a", "beta", "/get", 1, k="b")
+    time.sleep(4)
+    r1, a1, b1 = lease_reads(), counts("a"), counts("b")
+    need(r0 > 0 and r1 == r0, f"forty batches through A and four seconds idle: no lease read ({r0} reads before, {r1 - r0} since; A's per shard {a0} then {a1}, B's {b0} then {b1})", (r0, r1, a0, a1, b0, b1, health("a", "/status")[1], health("b", "/status")[1]))
     n = call("a", "alpha", "/count", 0)
     need(n["ok"] and n["n"] == 25, "alpha's rows: 25", n)
 

@@ -3,9 +3,11 @@
 //! [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]` (Cargo.toml): the
 //! machine's db task (`role=db`, `SQLSHARD.md`), a capability task.
 //!
-//! * **Leases.** It reads every shard's lease every third of a lease, renews
-//!   the ones it holds, and takes one that has run out when a request for it
-//!   arrives (`dbshard::lease`). `node=` names this node in the lease
+//! * **Leases.** It renews the leases it holds every third of a lease, and
+//!   reads one it does not hold only when a request needs it: to find the
+//!   owner, again when that owner turns a batch away or cannot be reached,
+//!   and every third of a lease while a request waits to take it, which it
+//!   does once it has run out (`dbshard::lease`). `node=` names this node in the lease
 //!   objects; the task adds a random suffix, so no restart reuses a name.
 //! * **Requests.** Each run of a function with a database (`db=N` on its
 //!   registry line) opens a link here with `db_open`; the core writes its
@@ -147,6 +149,11 @@ struct Shard {
     /// When a failure to reach the owner was last told (`now_us`): at most
     /// one line every 10 s a shard.
     told_fail: u64,
+    /// Reads of its lease while this node did not hold it, and batches the
+    /// owner turned away (`retry`) or that found no link to it.
+    reads: u64,
+    turned: u64,
+    unsent: u64,
 }
 
 /// A batch waiting for its group, and where its answer goes.
@@ -382,7 +389,12 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
             if wake && l.serving(st.store.now_ms()).is_none() {
                 l.wake();
             }
-            if l.due(st.store.now_ms()) {
+            // A lease this node does not hold is read only for a request
+            // that needs it (SQLSHARD.md, "Reads only when asked").
+            if (l.busy() || want || wake) && l.due(st.store.now_ms()) {
+                if !l.busy() {
+                    st.shards[i].borrow_mut().reads += 1;
+                }
                 let before = l.serving(st.store.now_ms());
                 if let Err(e) = l.step(&st.store, want).await {
                     say(&format!("shard {i}: {e}"));
@@ -400,10 +412,18 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
                 sh.wanted_until = 0;
             }
             sh.status = l.status(now);
-            sh.elsewhere = l.elsewhere(now);
+            sh.elsewhere = l.elsewhere();
         }
         prune_pool(&st);
-        let next = ls.iter().map(|l| l.next_ms()).min().unwrap_or(0).max(st.store.now_ms() + 20);
+        let now_us_ = now_us();
+        let next = ls
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.busy() || now_us_ < st.shards[*i].borrow().wanted_until)
+            .map(|(_, l)| l.next_ms())
+            .min()
+            .unwrap_or(u64::MAX)
+            .max(st.store.now_ms() + 20);
         // Wake early for a request that wants a shard.
         let until = next.min(st.store.now_ms() + 100);
         exec::sleep_until(until * 1000).await;
@@ -515,7 +535,8 @@ enum Routed {
 /// just lost the shard, or could not be reached).
 async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
     let give_up = now_us() + TAKE_WAIT_MS * 1000;
-    // The lease is read at once at most once a request.
+    // The lease is read at once at most once a request: when no owner is
+    // known, or the one known did not run it.
     let mut woke = false;
     loop {
         if serving(st, shard).is_some() {
@@ -524,16 +545,19 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
         let owner = st.shards[shard as usize].borrow().elsewhere.clone();
         let to = owner.filter(|_| st.peers).and_then(|o| o.addr.map(|a| (o.node, a)));
         let key_known = st.key.borrow().is_some();
-        let mut wake = true;
         if let (Some((node, addr)), true) = (&to, key_known) {
-            // Read the lease at its turn, not at once: a live owner is
-            // the usual case, and every request would be a read.
-            wake = false;
+            // The owner this node last read: no read of the store while it
+            // answers. One that turns the batch away or cannot be reached
+            // is looked up again (below).
             match send_to(st, addr, req).await {
                 Sent::Reply(Reply::Answer(b)) => {
                     let new = {
                         let mut sh = st.shards[shard as usize].borrow_mut();
                         sh.sent += 1;
+                        // The owner answers: no need to watch its lease
+                        // for a takeover (another request that cannot
+                        // reach it wants it again).
+                        sh.wanted_until = 0;
                         let new = sh.sent_to.as_deref() != Some(node.as_str());
                         sh.sent_to = Some(node.clone());
                         new
@@ -543,10 +567,11 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
                     }
                     return Routed::There(b);
                 }
-                Sent::Reply(Reply::Retry(_)) => {}
+                Sent::Reply(Reply::Retry(_)) => st.shards[shard as usize].borrow_mut().turned += 1,
                 Sent::NotSent(e) => {
                     let tell = {
                         let mut sh = st.shards[shard as usize].borrow_mut();
+                        sh.unsent += 1;
                         let due = sh.told_fail == 0 || now_us() >= sh.told_fail + TELL_US;
                         if due {
                             sh.told_fail = now_us();
@@ -566,7 +591,7 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
         {
             let mut sh = st.shards[shard as usize].borrow_mut();
             sh.wanted_until = sh.wanted_until.max(give_up);
-            if wake && !woke {
+            if !woke {
                 sh.wake = true;
                 woke = true;
             }
@@ -944,6 +969,7 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
             if sh.sent > 0 {
                 s.push_str(&format!("; {} batches sent to its owner", sh.sent));
             }
+            s.push_str(&format!("; {} reads of its lease while not held, {} batches turned away, {} not sent", sh.reads, sh.turned, sh.unsent));
             s.push('\n');
         }
         for (n, e) in st.dbs.borrow().iter() {

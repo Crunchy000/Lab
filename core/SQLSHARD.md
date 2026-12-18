@@ -54,9 +54,18 @@ no std: the db task carries it out).
   the lease, less an eighth, has passed since it *sent* the last renewal
   that stored. A renewal that finds another version there was deposed and
   stops at once.
-* **Every node reads every shard's lease** every third of a lease. A node
+* **Reads only when asked** (matt, 2026-12-18: not all the time). A node
+  reads a lease it does not hold only for a request that needs it: once
+  when the request comes and it knows no owner, or when the owner it
+  last read turns a batch away or cannot be reached; and every third of a
+  lease while a request waits to take the shard. A node that is asked
+  nothing about a shard reads nothing for it, however many shards there
+  are; the owner writes only its own renewals. (Until then every node read
+  every lease every third of a lease: 10 nodes and 4096 shards would have
+  been some 12,000 reads a second.) A node
   takes a shard only when a request for it has arrived, and only once it
-  has seen the same version stay there for a whole lease by its own clock.
+  has seen the same version stay there for a whole lease by its own clock
+  (counted from when it first read that version, however long ago).
   It writes itself in with the epoch one higher, only if that version is
   still there. With no lease object yet, the first node that wants the
   shard writes one, epoch 1, only if there is still none.
@@ -205,10 +214,12 @@ is (`guest/linux/db/src/peer.rs`; `peers=off` turns it off).
 
 * **Where.** Each owner writes, in every lease body, where it takes
   other nodes' batches: `addr=`, its own address and health port unless
-  given. A node that has seen the lease renewed less than a lease ago
-  (`Lease::elsewhere`) sends the batch there; one whose lease ran out, or
-  that no one holds, it takes as before. Nothing else is looked up: the
-  lease view the node already keeps answers, at no store request.
+  given. A node sends the batch to the owner its last read of the lease
+  names (`Lease::elsewhere`), unless it saw that same version stay there
+  for a whole lease (it ran out), and keeps doing so with no read of the
+  store while the owner answers; one that answers `retry` or cannot be
+  reached makes it read the lease again. A shard no one holds it takes as
+  before.
 * **The link** is a TCP connection to the owner's health port, kept open
   for the next batch (20 s on the sending side, 60 s on the other, so the
   sender is never the one to find it closed under a batch), at most 16
@@ -286,9 +297,8 @@ first database call taking the lease if it is free; held by another node,
 and the egress task sends the call through the balancer to
 `CALLEE.sN.DOMAIN`, so it runs on the owner, retrying the 503 a node
 gives while a lease moves. A callee with no database runs locally as
-today. Each hop of a chain decides on the node it runs on, so nodes still
-never talk to each other, and the answer costs no store request: the db
-task already reads every lease.
+today. Each hop of a chain decides on the node it runs on, and the answer
+comes from the lease as the db task last read it.
 
 **Python and JavaScript** get a batch API in the shape of D1's: a call
 runs a list of statements with their parameters as one transaction and
@@ -316,11 +326,17 @@ its last renewal, by which time the ALB has also seen two failed checks
 (10 s) and fails open. The next request that reaches any node takes the
 shard and is served once the database is restored; the ALB sends the
 shard only to that node after two passing checks (10 s more). Requests on
-other nodes meanwhile get 503 to retry. About 20 to 25 s in all.
+other nodes meanwhile get 503 to retry. About 20 to 25 s in all. A node
+counts the lease out from when it first reads the dead owner's last
+renewal, which, now that it reads only when asked, is when the first
+request after the death reaches it (or its link to the old owner fails):
+a shard with steady requests fails over as before, and one that sat idle
+takes a lease longer from its first new request.
 
 **What it costs in requests** (S3 Standard, $0.005 per 1,000 writes): a
-renewal every 3.3 s is about $4 a month per shard; each node's reads of
-each lease about $0.30 a month per shard; and each group of commits is a
+renewal every 3.3 s is about $4 a month per shard; a node that does not
+hold a shard reads its lease only when asked (a read is $0.0004 per
+1,000), so nothing while its owner answers; and each group of commits is a
 write, $5 per million groups. A busy database is the main cost: 100
 groups a second is about $1.30 an hour. S3 Express One Zone writes cost
 about a quarter as much and answer in single-digit milliseconds.
