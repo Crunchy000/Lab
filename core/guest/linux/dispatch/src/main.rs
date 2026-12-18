@@ -12,7 +12,8 @@
 //! Routes: `GET /` (who answers), `GET /health`, `POST /echo` (the body
 //! back), `GET /info` (JSON: requests served, connections, uptime, random
 //! bytes), `GET /big` (64 KiB), `GET /crash` (panics: the core restarts the
-//! task), `GET /quit` (answers, then exits). Anything else: 404.
+//! task), `GET /quit` (answers, then exits), `GET /ws` (a WebSocket echo,
+//! `http::ws`). Anything else: 404.
 #![no_std]
 #![no_main]
 
@@ -47,6 +48,8 @@ struct Conn {
     /// The peer closed its side.
     eof: bool,
     last: u64,
+    /// A WebSocket: the connection carries the gateway's records.
+    ws: bool,
 }
 
 #[no_mangle]
@@ -108,7 +111,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         // an event on each entry).
         let skip = usize::from(!room);
         let now = libc::now_ms();
-        let mut wait = conns.iter().map(|c| (c.last + IDLE_MS).saturating_sub(now)).min().unwrap_or(IDLE_MS);
+        let mut wait = conns.iter().filter(|c| !c.ws).map(|c| (c.last + IDLE_MS).saturating_sub(now)).min().unwrap_or(IDLE_MS);
         if clone && conns.is_empty() {
             wait = wait.min((busy_at + CLONE_IDLE_MS).saturating_sub(now));
         }
@@ -134,7 +137,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                     break;
                 }
                 st.conns += 1;
-                conns.push(Conn { fd, inb: Vec::new(), out: Vec::new(), sent: 0, closing: false, eof: false, last: now });
+                conns.push(Conn { fd, inb: Vec::new(), out: Vec::new(), sent: 0, closing: false, eof: false, last: now, ws: false });
             }
         }
 
@@ -158,12 +161,28 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                     }
                 }
                 while !c.closing {
+                    if c.ws {
+                        match http::ws(&c.inb, &st) {
+                            http::Ws::More => break,
+                            http::Ws::Answer { used, reply, close } => {
+                                c.inb.drain(..used);
+                                c.out.extend_from_slice(&reply);
+                                c.closing |= close;
+                            }
+                        }
+                        continue;
+                    }
                     match http::next(&c.inb, &mut st) {
                         http::Next::More => break,
                         http::Next::Answer { used, reply, close } => {
                             c.inb.drain(..used);
                             c.out.extend_from_slice(&reply);
                             c.closing |= close;
+                        }
+                        http::Next::Upgrade { used, reply } => {
+                            c.inb.drain(..used);
+                            c.out.extend_from_slice(&reply);
+                            c.ws = true;
                         }
                     }
                 }
@@ -204,7 +223,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         // Close the finished ones, and the idle.
         conns.retain(|c| {
             let done = c.out.is_empty() && (c.closing || c.eof);
-            let idle = now.saturating_sub(c.last) >= IDLE_MS;
+            let idle = !c.ws && now.saturating_sub(c.last) >= IDLE_MS;
             if done || idle {
                 unsafe { libc::close(c.fd) };
                 false

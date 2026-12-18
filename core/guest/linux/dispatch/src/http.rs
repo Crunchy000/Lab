@@ -22,6 +22,9 @@ pub enum Next {
     /// A request of `used` bytes, its reply, and whether the connection
     /// ends after it.
     Answer { used: usize, reply: Vec<u8>, close: bool },
+    /// A WebSocket handshake taken (`101`): the connection carries the
+    /// gateway's records from now on (`ws`).
+    Upgrade { used: usize, reply: Vec<u8> },
 }
 
 /// The first request in `b`, if it is all there.
@@ -41,6 +44,8 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
         return fail(431, "Request Header Fields Too Large", "request head over 16 KiB\n");
     }
     let mut len = 0usize;
+    let mut upgrade = false;
+    let mut protocol = false;
     // A tenant's handler behind the gateway gets one request per
     // connection: it closes after answering.
     let mut close = req.version == Some(0) || !st.tenant.is_empty();
@@ -50,6 +55,10 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
                 Some(n) => len = n,
                 None => return fail(400, "Bad Request", "bad Content-Length\n"),
             }
+        } else if h.name.eq_ignore_ascii_case("upgrade") {
+            upgrade = h.value.eq_ignore_ascii_case(b"websocket");
+        } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            protocol = h.value.split(|&c| c == b',').any(|p| p.trim_ascii() == b"echo");
         } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
             return fail(501, "Not Implemented", "chunked request bodies are not supported\n");
         } else if h.name.eq_ignore_ascii_case("connection") {
@@ -101,6 +110,28 @@ pub fn next(b: &[u8], st: &mut State) -> Next {
         ("GET", "/badstatus") => {
             return Next::Answer { used: head + len, reply: b"HTTP/1.0 200 OK\r\n\r\nold".to_vec(), close: true };
         }
+        // WebSockets (`ws` below): an echo; the gateway's accept value and
+        // framing are its own, so the 101 says only what the handler
+        // chooses (a subprotocol). `/ws/forge` sends a 101 and then bytes
+        // that are no record; `/ws/deny` refuses the handshake.
+        ("GET", "/ws" | "/ws/forge") if upgrade => {
+            let mut r = b"HTTP/1.1 101 Switching Protocols\r\nX-Tenant: ".to_vec();
+            r.extend_from_slice(st.tenant.as_bytes());
+            r.extend_from_slice(b"\r\n");
+            if protocol {
+                r.extend_from_slice(b"Sec-WebSocket-Protocol: echo\r\n");
+            }
+            // Its own accept value and an extension: the gateway drops both.
+            r.extend_from_slice(b"Sec-WebSocket-Accept: forged\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+            if path == "/ws/forge" {
+                r.extend_from_slice(b"\x81\x05hello");
+            } else {
+                // A greeting, as soon as the socket is open.
+                r.extend_from_slice(&record(true, 1, format!("hello from {}", st.tenant).as_bytes()));
+            }
+            return Next::Upgrade { used: head + len, reply: r };
+        }
+        ("GET", "/ws/deny") if upgrade => (403, "Forbidden", "text/plain", b"no sockets here\n".to_vec()),
         ("GET", "/quit") => {
             st.quit = true;
             close = true;
@@ -146,4 +177,54 @@ fn reply(code: u16, reason: &str, kind: &str, body: &[u8], close: bool) -> Vec<u
 /// (what follows it cannot be found).
 fn fail(code: u16, reason: &str, msg: &str) -> Next {
     Next::Answer { used: 0, reply: reply(code, reason, "text/plain", msg.as_bytes(), true), close: true }
+}
+
+/// A record on the link to the gateway (`src/ws.rs`): FIN and opcode, the
+/// length in 4 bytes, the payload.
+pub fn record(fin: bool, op: u8, p: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(5 + p.len());
+    r.push(if fin { 0x80 | op } else { op });
+    r.extend_from_slice(&(p.len() as u32).to_be_bytes());
+    r.extend_from_slice(p);
+    r
+}
+
+pub enum Ws {
+    /// Not a whole record yet.
+    More,
+    /// A record of `used` bytes answered with `reply`; `close`: the
+    /// socket is done (the link is shut once the reply is out).
+    Answer { used: usize, reply: Vec<u8>, close: bool },
+}
+
+/// The first record from the gateway in `b`, and the echo's answer: each
+/// text or binary record back as it came (fragments too); `who` says the
+/// tenant; `big N` sends N bytes; `bye` closes with 1000; `crash` panics;
+/// `bad` sends a record the gateway refuses; a close from the client ends
+/// the socket.
+pub fn ws(b: &[u8], st: &State) -> Ws {
+    if b.len() < 5 {
+        return Ws::More;
+    }
+    let n = u32::from_be_bytes([b[1], b[2], b[3], b[4]]) as usize;
+    let Some(p) = b.get(5..5 + n) else { return Ws::More };
+    let (fin, op) = (b[0] & 0x80 != 0, b[0] & 0x7f);
+    let used = 5 + n;
+    let reply = match (op, p) {
+        (8, _) => return Ws::Answer { used, reply: Vec::new(), close: true },
+        (1, b"who") => record(true, 1, format!("tenant {}", st.tenant).as_bytes()),
+        (1, b"bye") => {
+            let mut c = 1000u16.to_be_bytes().to_vec();
+            c.extend_from_slice(b"bye");
+            return Ws::Answer { used, reply: record(true, 8, &c), close: true };
+        }
+        (1, b"crash") => panic!("asked to crash by a WebSocket message"),
+        (1, b"bad") => b"\x07\x00\x00\x00\x00".to_vec(),
+        (1, t) if t.starts_with(b"big ") => {
+            let k = core::str::from_utf8(&t[4..]).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1 << 20);
+            record(true, 2, &(0..k).map(|i| (i % 251) as u8).collect::<Vec<u8>>())
+        }
+        _ => record(fin, op, p),
+    };
+    Ws::Answer { used, reply, close: false }
 }
