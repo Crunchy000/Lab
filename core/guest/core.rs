@@ -1729,7 +1729,7 @@ fn ipv4_of(s: &str) -> Option<[u8; 4]> {
 /// outgoing TCP connections to (none without it). Each as `policy::dest`.
 /// `subnet:PORT` is any other address on this node's subnet at PORT
 /// (`policy::out_allowed`): the db task's batches to the node that holds a
-/// shard (`SQLSHARD.md`, "Batches from any node").
+/// database (`SQLSHARD.md`, "Batches from any node").
 fn out_list(w: &str) -> Vec<u64> {
     w.split(',')
         .filter_map(|d| {
@@ -3664,20 +3664,19 @@ pub fn call_cap_of(k: u8) -> u32 {
 
 /// The database calls task `k` may make for each request it serves
 /// (`db_open`): `nr::DB_MAX` if it runs a registry tenant whose line says
-/// `db=`, else none.
+/// `db`, else none.
 pub fn db_cap_of(k: u8) -> u32 {
-    registry_entry_of_task(k).map_or(0, |e| if e.db.is_some() { linux::cap::nr::DB_MAX } else { 0 })
+    registry_entry_of_task(k).map_or(0, |e| if e.db { linux::cap::nr::DB_MAX } else { 0 })
 }
 
 /// The core's tag on task `k`'s database call (`nr::DB_TAG`): its
-/// tenant's number, its own name (its database is that function's) and
-/// its database's shard, which the db task reads before anything `k`
-/// writes. `None` unless `k` runs a registry tenant whose line says `db=`.
+/// tenant's number and its own name (its database is that function's),
+/// which the db task reads before anything `k` writes. `None` unless `k`
+/// runs a registry tenant whose line says `db`.
 pub fn db_tag(k: u8) -> Option<Vec<u8>> {
-    let e = registry_entry_of_task(k)?;
-    let shard = e.db?;
+    let e = registry_entry_of_task(k).filter(|e| e.db)?;
     let mut v = Vec::from(linux::cap::nr::DB_TAG);
-    v.extend_from_slice(format!("{} {} {}\n", e.tenant, e.name, shard).as_bytes());
+    v.extend_from_slice(format!("{} {}\n", e.tenant, e.name).as_bytes());
     Some(v)
 }
 
@@ -6009,8 +6008,8 @@ fn links_setup(nproc: usize) {
     }
     // The db task (`role=db`, `SQLSHARD.md`): its one listener takes the
     // runs' database calls (`db_open`), which no task reaches by name. It
-    // holds the object store's keys, where each shard's lease and each
-    // database's log are, and reaches the store over its own TCP; it is
+    // holds the object store's keys, where each database's lease and
+    // log are, and reaches the store over its own TCP; it is
     // not a template or a clone. Its health port is on the same TCP.
     let dbt: Vec<usize> = (0..nproc.min(MAX_PROCS)).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "db")).collect();
     if dbt.len() > 1 {
@@ -6029,7 +6028,7 @@ fn links_setup(nproc: usize) {
         }
         for l in mine {
             l.svc = linktab::SVC_DB;
-            println!("ok    db: process {k} takes the database calls of tenants with db= on listener {}, reached by no task by name; each call tagged with its function and shard", l.name);
+            println!("ok    db: process {k} takes the database calls of tenants with db on listener {}, reached by no task by name; each call tagged with its function", l.name);
         }
     }
     // The copies of one gateway: one tenant, one shared port.

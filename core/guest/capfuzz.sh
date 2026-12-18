@@ -225,7 +225,7 @@ missing = [n for n in want if ok.get(n, 0) == 0]
 # random bytes, nor core_tlogs a request with no tenant's signature.
 # Nor does an outgoing request (fetch_open, 88), a database call (db_open,
 # 89), a call (call_open, 90) or an object call (obj_open, 91): no task
-# here is a registry run whose tenant has fetch=, db=, call= or obj=.
+# here is a registry run whose tenant has fetch=, db, call= or obj=.
 wrong = [n for n in list(range(80, 92)) if ok.get(n, 0) and n not in granted]
 if wrong:
     fail(f"calls {wrong} succeeded for a task without their role (role {role})")

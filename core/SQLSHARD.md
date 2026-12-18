@@ -246,9 +246,8 @@ is (`guest/linux/db/src/peer.rs`; `peers=off` turns it off).
   node that can read the bucket has it, which is what can already read
   every database; `DB_PEER_KEY` keeps it from whoever can read the bucket
   but should not write through a node.
-* **What crosses.** The core's tag on the sending node (`TENANT NAME
-  SHARD`, the shard unused until it leaves the tag) and the run's JSON
-  batch, which the owner runs as one of its
+* **What crosses.** The core's tag on the sending node (`TENANT NAME`)
+  and the run's JSON batch, which the owner runs as one of its
   own (in the same group commit as its local batches), trusting the tag
   as it trusts its own core's, since only a node with the key can send it.
   Its answer goes back to the run as it is.
@@ -291,11 +290,10 @@ in the new leases.
 **`db_open` (call 89)**, mirroring `fetch_open` (call 88) and `obj_open`
 (call 91): a link to the db task's listener, which no task reaches by name or `link=`. Before the run
 holds its end, the core writes a tag into it from the run's own registry
-line, `LAB-DB/1 TENANT NAME SHARD`, so a function can open only its own
+line, `LAB-DB/1 TENANT NAME`, so a function can open only its own
 database and the db task trusts nothing the run says about itself. It is
-granted only to registry tenants whose line says `db=SHARD`. (The db task
-no longer uses the shard; the next step makes the key plain `db` and
-takes the number out of the tag.) This is the
+granted only to registry tenants whose line says `db` (`db=SHARD` until
+each database had its own lease). This is the
 one addition the capability ABI needs: the verified `connect_tagged`
 takes one more kind of listener (`SVC_DB`, beside `SVC_EGRESS` and
 `SVC_OBJECTS`), and `capgate` and the fuzzers learn call 89.
@@ -416,7 +414,7 @@ endpoint is an address, resolved when the command line is written).
    leases and the health port; its database side tested on the host, the
    task built for the core (`s3cap`'s ETags and `start-after` came with
    the objects task). Run on QEMU with step 3, when a run can reach it.
-3. [x] `db_open` (call 89) in the core, the `db=` key on a registry line,
+3. [x] `db_open` (call 89) in the core, the `db` word on a registry line,
    the tag, the fuzzers; JavaScript's `env.DB` (D1's shape); the db task
    on QEMU against moto, a second node taking the databases over and
    restoring every database (`guest/db.sh`). The wire between a run and
@@ -436,5 +434,5 @@ endpoint is an address, resolved when the command line is written).
 Beside these steps: [x] batches from any node, sent to the database's
 owner over an authenticated link ("Batches from any node",
 `guest/dbpeer.sh`); [x] leases read only when asked; [x] a lease per
-database, taken on the first request and given up when idle; [ ] the
+database, taken on the first request and given up when idle; [x] the
 core's `db=N` made plain `db`, the shard out of the tag.

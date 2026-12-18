@@ -14,9 +14,9 @@
 //!   reached, and every third of a lease while a request waits to take it.
 //!   `node=` names this node in the lease objects; the task adds a random
 //!   suffix, so no restart reuses a name.
-//! * **Requests.** Each run of a function with a database (`db=` on its
+//! * **Requests.** Each run of a function with a database (`db` on its
 //!   registry line) opens a link here with `db_open`; the core writes its
-//!   tag first, `LAB-DB/1 TENANT NAME SHARD` (the shard is not used), and
+//!   tag first, `LAB-DB/1 TENANT NAME`, and
 //!   the run writes one JSON batch as `POST /` with its length
 //!   (`db::wire`); the answer ends the link. The database is `db/NAME/` in
 //!   the store.
@@ -143,7 +143,7 @@ struct Held {
     /// Requests for it came in while this node did not serve it, the last
     /// of them waiting until then (µs): the lease loop tries to take it
     /// until then, and no longer. (A flag that stayed set until the node
-    /// served made a standby node, asked once for a shard another node
+    /// served made a standby node, asked once for a database another node
     /// held, read that lease every 100 ms for as long as it was held.)
     wanted_until: u64,
     /// A request came in since the lease loop last looked: read the lease
@@ -482,9 +482,8 @@ fn idle(st: &State, name: &str, idle_us: u64) -> bool {
     quiet && st.dbs.borrow().get(name).is_none_or(|e| !e.running && e.queue.is_empty())
 }
 
-/// The core's tag: `LAB-DB/1 TENANT NAME SHARD\n`; (tenant, name, shard,
-/// bytes). The shard is not used: each database has its own lease.
-fn tag(b: &[u8]) -> Option<Result<(String, String, u32, usize), ()>> {
+/// The core's tag: `LAB-DB/1 TENANT NAME\n`; (tenant, name, bytes).
+fn tag(b: &[u8]) -> Option<Result<(String, String, usize), ()>> {
     let end = match b.iter().position(|&c| c == b'\n') {
         Some(i) => i,
         None if b.len() > 256 => return Some(Err(())),
@@ -499,8 +498,7 @@ fn tag(b: &[u8]) -> Option<Result<(String, String, u32, usize), ()>> {
         }
         let tenant = w.next()?.to_string();
         let name = w.next()?.to_string();
-        let shard = w.next()?.parse().ok()?;
-        w.next().is_none().then_some((tenant, name, shard, end + 1))
+        w.next().is_none().then_some((tenant, name, end + 1))
     })();
     Some(r.ok_or(()))
 }
@@ -509,7 +507,7 @@ async fn serve(st: Rc<State>, link: Link) {
     let until = now_us() + REQUEST_S * 1_000_000;
     let mut inb: Vec<u8> = Vec::new();
     let mut buf = alloc::vec![0u8; 64 << 10];
-    let (tenant, name, shard, at) = loop {
+    let (tenant, name, at) = loop {
         match tag(&inb) {
             Some(Ok(t)) => break t,
             Some(Err(())) => return say("a link without the core's tag: dropped"),
@@ -547,7 +545,7 @@ async fn serve(st: Rc<State>, link: Link) {
     // A database this node does not serve: to the node that does, or wait
     // a little for this node to take it.
     if serving(&st, &name).is_none() {
-        let req = Request { tenant, name: name.clone(), shard, body: inb[start..start + len].to_vec() }.encode();
+        let req = Request { tenant, name: name.clone(), body: inb[start..start + len].to_vec() }.encode();
         drop(inb);
         match route(&st, &name, &req).await {
             Routed::Here => {}

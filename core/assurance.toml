@@ -182,7 +182,7 @@ relies = ["fetch", "links", "capglue"]
 [[component]]
 id = "dbcalls"
 layer = "core"
-name = "Database calls: each run of a function with db= at most 32 a request, six open; each a link only to the db task, tagged with the function and its shard"
+name = "Database calls: each run of a function with db at most 32 a request, six open; each a link only to the db task, tagged with the function"
 status = "proven"
 evidence = "src/fetch.rs (Fetches) and linktab::connect_tagged (a listener of the service asked for only), Verus; the linktab mutants; fuzz target linktab; guest/db.sh"
 files = ["src/linktab.rs", "guest/cap.rs", "guest/db.sh"]

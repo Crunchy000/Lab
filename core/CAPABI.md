@@ -83,7 +83,7 @@ library both include.
 | 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
 | 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
 | 88 | `fetch_open(*fd)` | a registry run's outgoing request: the connecting end of a link to the egress task (`role=egress`), the core's tag for the run's tenant already in it. NOTCAPABLE without `fetch=` on its tenant's line, DQUOT once this request has made its `fetch=`, BUSY with six open, AGAIN while the egress task's backlog is full (below, "Outgoing requests") |
-| 89 | `db_open(*fd)` | a registry run's database call: the connecting end of a link to the db task (`role=db`), the core's tag (the run's tenant, its function and its database's shard) already in it. NOTCAPABLE without `db=` on its line, DQUOT past 32 for this request, BUSY with six open, AGAIN while the db task's backlog is full (below, "Databases") |
+| 89 | `db_open(*fd)` | a registry run's database call: the connecting end of a link to the db task (`role=db`), the core's tag (the run's tenant and its function) already in it. NOTCAPABLE without `db` on its line, DQUOT past 32 for this request, BUSY with six open, AGAIN while the db task's backlog is full (below, "Databases") |
 | 90 | `call_open(name, len, *fd)` | a run's call to another function, NAME, of its own tenant: the connecting end of a link to the egress task, which routes it to NAME; the core's tag (caller and NAME) already in it. NOTCAPABLE unless its tenant's line names NAME in `call=`, DQUOT past 32 for this request, BUSY with six open (calls and outgoing requests together), AGAIN while the egress task's backlog is full (below, "Calls between functions") |
 | 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage") |
 
@@ -108,7 +108,7 @@ only a run of a registry tenant whose line says `fetch=N` gets anything
 but NOTCAPABLE. Call 90 is a run's call to another function (below), the
 same way: only a run of a registry tenant whose line says `call=` gets
 anything but NOTCAPABLE, and only for a name there. Call 91, an object call, is the same
-with `obj=N`, and call 89, a database call, with `db=SHARD`.
+with `obj=N`, and call 89, a database call, with `db`.
 
 ## Ephemeral files
 
@@ -798,14 +798,13 @@ it on the function's database in memory and answers once its commit is in
 the database's log in object storage. `SQLSHARD.md` has the design: a
 lease per database, the log, failover and routing.
 
-* **Whose database.** `db=SHARD` on a registry function's line (0 to 4095;
-  the db task no longer uses the number, and it goes in the next step)
-  gives it a database of its own, and lets each request a
+* **Whose database.** `db` on a registry function's line gives it a
+  database of its own, and lets each request a
   run serves make 32 database calls (`nr::DB_MAX`), at most six open at
   once: the same verified count as `fetch=` (a third `fetch::Fetches` per
   run), started again at each `sock_accept`. `db_open` opens a link to the
   db task's listener (`SVC_DB`), which no task reaches by name or `link=`,
-  and the core writes its tag first, `LAB-DB/1 TENANT NAME SHARD`, from the
+  and the core writes its tag first, `LAB-DB/1 TENANT NAME`, from the
   run's own registry line (`db_tag`; verified `connect_tagged`). The db
   task trusts that tag and nothing the run writes about itself: the
   database is `db/NAME/` in the store, so two functions of one tenant
@@ -879,7 +878,7 @@ once from one request answered in fewer groups than writes (its status
 page's count), BEGIN, a
 writable PRAGMA and ATTACH refused, two functions of one tenant with
 databases apart, the 33rd call of a request refused and a function without
-`db=` refused, each database's health check and lease object, a lease
+`db` refused, each database's health check and lease object, a lease
 given up idle and taken again under the next epoch; then a new node that
 takes the databases over once the first's leases lapse and restores every
 database from its snapshot and the records after it. `guest/dbpeer.sh`

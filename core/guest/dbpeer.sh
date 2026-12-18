@@ -8,7 +8,7 @@
 # its lease as where it takes other nodes' batches (addr=), since every
 # guest is 10.0.2.15 to itself.
 #
-#   alpha tenant=20 db=0      beta tenant=21 db=1
+#   alpha tenant=20 db        beta tenant=21 db
 #   db tasks: s3://lab/sql, lease_ms=3000, snap_every=5
 #
 # Checks: B takes both databases and writes rows (and no node reads a lease
@@ -68,9 +68,9 @@ mkdir -p "$root/etc" "$root/srv/app" "$root/secrets/7"
 cp -r linux/rootfs/. "$root/"
 cp linux/jsrt/test/db.js "$root/srv/app/app.js"
 {
-  echo "# NAME tenant=T [db=SHARD] ... ARGS..."
-  echo "alpha tenant=20 db=0 dir=/srv/app::/app:ro jsrt"
-  echo "beta tenant=21 db=1 dir=/srv/app::/app:ro jsrt"
+  echo "# NAME tenant=T [db] ... ARGS..."
+  echo "alpha tenant=20 db dir=/srv/app::/app:ro jsrt"
+  echo "beta tenant=21 db dir=/srv/app::/app:ro jsrt"
 } > "$root/etc/tenants"
 printf 'AWS_ACCESS_KEY_ID=dbkey\nAWS_SECRET_ACCESS_KEY=dbsecret0123456789\n' > "$root/secrets/7/db.env"
 tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/root.tar" .
@@ -130,11 +130,11 @@ phase, tmp, s3port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 gw = {"a": int(sys.argv[4]), "b": int(sys.argv[6]), "c": int(sys.argv[8])}
 hp = {"a": int(sys.argv[5]), "b": int(sys.argv[7]), "c": int(sys.argv[9])}
 
-def call(node, fn, route, shard, timeout=120, **q):
+def call(node, fn, route, timeout=120, **q):
     t0 = time.time()
     while True:
         c = http.client.HTTPConnection("127.0.0.1", gw[node], timeout=timeout)
-        c.request("GET", f"{route}?{urllib.parse.urlencode(q)}", headers={"Host": f"{fn}.s{shard}.example"})
+        c.request("GET", f"{route}?{urllib.parse.urlencode(q)}", headers={"Host": f"{fn}.example"})
         r = c.getresponse()
         b = r.read()
         assert r.status == 200, (node, fn, route, q, r.status, b)
@@ -197,10 +197,10 @@ def in_memory(node, db):
 
 if phase == "b":
     up("b")
-    need(call("b", "alpha", "/setup", 0)["ok"], "B: alpha's table made (B takes its lease)")
-    call("b", "alpha", "/put", 0, k="a", v="written on B")
-    need(call("b", "beta", "/setup", 1)["ok"], "B: beta's table made (B takes its lease)")
-    call("b", "beta", "/put", 1, k="b", v="beta on B")
+    need(call("b", "alpha", "/setup")["ok"], "B: alpha's table made (B takes its lease)")
+    call("b", "alpha", "/put", k="a", v="written on B")
+    need(call("b", "beta", "/setup")["ok"], "B: beta's table made (B takes its lease)")
+    call("b", "beta", "/put", k="b", v="beta on B")
     for d in ("alpha", "beta"):
         st, b = health("b", f"/db/{d}/health")
         need(st == 200, f"B serves {d}", b)
@@ -210,21 +210,21 @@ if phase == "b":
 elif phase == "ab":
     up("a")
     t1 = time.time()
-    r = call("a", "alpha", "/get", 0, k="a")
+    r = call("a", "alpha", "/get", k="a")
     need(r["row"] == {"k": "a", "v": "written on B"}, f"A: B's row, read through A ({time.time() - t1:.2f} s)", r)
-    r = call("a", "alpha", "/put", 0, k="w", v="written through A")
+    r = call("a", "alpha", "/put", k="w", v="written through A")
     need(r["ok"] and r["meta"]["changes"] == 1, "A: a write, its changes", r)
-    need(call("b", "alpha", "/get", 0, k="w")["v"] == "written through A", "and B has it: run there")
-    r = call("a", "alpha", "/batch", 0, ok=0, tag="x")
+    need(call("b", "alpha", "/get", k="w")["v"] == "written through A", "and B has it: run there")
+    r = call("a", "alpha", "/batch", ok=0, tag="x")
     need(not r["ok"] and r["kind"] == "sql" and "UNIQUE" in r["error"], "A: a batch whose third statement fails: B's error, as it is", r)
-    need(call("b", "alpha", "/get", 0, k="x1")["row"] is None, "and none of it kept")
-    r = call("a", "alpha", "/batch", 0, ok=1, tag="y")
+    need(call("b", "alpha", "/get", k="x1")["row"] is None, "and none of it kept")
+    r = call("a", "alpha", "/batch", ok=1, tag="y")
     need(r["ok"] and r["changes"] == [1, 1, 1], "A: a batch that runs", r)
-    r = call("a", "alpha", "/together", 0, n=20)
+    r = call("a", "alpha", "/together", n=20)
     need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "A: twenty writes at once, each answered", r)
-    r = call("a", "beta", "/get", 1, k="b")
+    r = call("a", "beta", "/get", k="b")
     need(r["v"] == "beta on B", "A: beta's row", r)
-    r = call("a", "alpha", "/types", 0)
+    r = call("a", "alpha", "/types")
     need(r["b"] == [0, 1, 2, 254, 255] and r["bIsBytes"] and r["s"] == "héllo ✓", "A: every kind of value, through A and back", r)
     need(not in_memory("a", "alpha") and not in_memory("a", "beta"), "A holds no database in memory", health("a", "/status")[1])
     need(in_memory("b", "alpha") and in_memory("b", "beta"), "B holds both", health("b", "/status")[1])
@@ -259,7 +259,7 @@ elif phase == "ab":
     while said not in serial("b") and time.time() - t0 < 30:
         time.sleep(0.2)
     need(said in serial("b"), f"and says so ({time.time() - t0:.1f} s)", serial("b")[-1500:])
-    need(call("a", "alpha", "/get", 0, k="y3")["v"] == "z", "A's batches still run on B")
+    need(call("a", "alpha", "/get", k="y3")["v"] == "z", "A's batches still run on B")
     # Leases are read only when asked: while B answers, A sends it
     # batches with no read of the store, and B, which holds both, reads
     # neither.
@@ -268,31 +268,31 @@ elif phase == "ab":
         return [tuple(int(x) for x in m) for m in re.findall(r"; (\d+) reads of its lease while not held, (\d+) batches turned away, (\d+) not sent", s)]
     r0, a0, b0 = lease_reads(), counts("a"), counts("b")
     for i in range(10):
-        call("a", "alpha", "/get", 0, k="a")
-        call("a", "beta", "/get", 1, k="b")
+        call("a", "alpha", "/get", k="a")
+        call("a", "beta", "/get", k="b")
     time.sleep(4)
     r1, a1, b1 = lease_reads(), counts("a"), counts("b")
     need(r0 > 0 and r1 == r0, f"forty batches through A and four seconds idle: no lease read ({r0} reads before, {r1 - r0} since; A's per lease {a0} then {a1}, B's {b0} then {b1})", (r0, r1, a0, a1, b0, b1, health("a", "/status")[1], health("b", "/status")[1]))
-    n = call("a", "alpha", "/count", 0)
+    n = call("a", "alpha", "/count")
     need(n["ok"] and n["n"] == 25, "alpha's rows: 25", n)
 
 elif phase == "a":
     # B is gone. A takes each database once B's lease on it runs out.
     t1 = time.time()
-    r = call("a", "alpha", "/count", 0)
+    r = call("a", "alpha", "/count")
     need(r["ok"] and r["n"] == 25, f"A took alpha's lease over and restored it: every row, those written through A too ({time.time() - t1:.1f} s)", r)
-    need(call("a", "alpha", "/get", 0, k="w")["v"] == "written through A" and call("a", "beta", "/get", 1, k="b")["v"] == "beta on B", "the rows as written")
+    need(call("a", "alpha", "/get", k="w")["v"] == "written through A" and call("a", "beta", "/get", k="b")["v"] == "beta on B", "the rows as written")
     need(in_memory("a", "alpha"), "A holds alpha now")
     st, b = health("a", "/db/alpha/health")
     need(st == 200, "A's health check for alpha: 200", b)
-    call("a", "alpha", "/put", 0, k="after", v="written on A, the new owner")
+    call("a", "alpha", "/put", k="after", v="written on A, the new owner")
 
 elif phase == "ac":
     up("c")
-    r = call("c", "alpha", "/get", 0, k="after")
+    r = call("c", "alpha", "/get", k="after")
     need(r["v"] == "written on A, the new owner", "C: A's row, through C", r)
-    call("c", "alpha", "/put", 0, k="c", v="written through C")
-    need(call("a", "alpha", "/get", 0, k="c")["v"] == "written through C", "and run on A")
+    call("c", "alpha", "/put", k="c", v="written through C")
+    need(call("a", "alpha", "/get", k="c")["v"] == "written through C", "and run on A")
     need(re.search(r"db: alpha: batches go to nodea-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", serial("c")), "C sent them to A, from A's lease")
     need(not in_memory("c", "alpha"), "C holds no database")
 PY

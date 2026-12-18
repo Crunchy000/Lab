@@ -49,7 +49,7 @@ pub struct Caps {
     objs: crate::fetch::Fetches,
     /// Its database calls (`db_open`) since it last accepted a request,
     /// counted the same way, its cap `nr::DB_MAX` for a registry run whose
-    /// line says `db=`, else 0.
+    /// line says `db`, else 0.
     dbs: crate::fetch::Fetches,
     /// The files of its run's `/tmp` it holds open: (descriptor, the
     /// file's number in `tmp::Tmp`). A descriptor follows its file, not
