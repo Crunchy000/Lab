@@ -129,39 +129,82 @@ the chain, and a restore past a missing record.
 
 The rest is to build, one pull request a step.
 
-**The db task** (`role=db`, one per node, like the egress task): Rust
-without std on caprt, libSQL's amalgamation built against native wasi-libc
-(as CPython and QuickJS are), its own TCP to object storage through
-`s3cap` (which needs to return a put's `ETag` and take `start-after` on a
-listing). Each database lives in the task's memory, behind a VFS over
-memory (the WAL and database parts of `sqlrep`'s `region.rs`), in WAL mode
-with exclusive locking. A commit's frames are read with
-`libsql_wal_get_frame` and become the payload of one record; a restore
-applies them with `libsql_wal_insert_begin/frame/end`, as `sqlrep`'s
-replicas do. Object storage is the only durable copy, so the node has no
-disk to look after. The price is that a database is held in RAM: its size
-is capped by the task's `heap=` share until capability tasks get a raw
-region to cache on.
+**The db task** (`role=db`, one per node, like the egress and objects
+tasks; `guest/linux/db`, built in step 2): Rust without std on caprt, its
+own TCP to object storage through `s3cap`, and **plain SQLite** (the
+3.55.0 amalgamation, fetched pinned by its SHA-256) built with no OS layer.
+libSQL was used by `sqlrep` only for its WAL frame calls; with a VFS of our
+own they are not needed, so the db task does not use libSQL. It has no
+libc either: SQLite is compiled against wasi-libc's headers, and the dozen
+C functions it calls (the heap, string functions) are Rust's
+(`db/src/libc.rs`).
 
-* **Group commit.** One record in flight per database. Requests that
-  arrive meanwhile run as the next group once it lands, and all of a
-  group's answers, reads included, go out when its record stores. So no
-  answer ever shows a commit that may yet be refused.
-* **Health.** The task listens on its own port (8091 by default) and
-  answers `GET /shard/N/health` with 200 only while it serves shard N.
-  The gateway does not change. `GET /status` shows every lease's line.
-* **Not the owner.** A request for a shard the node does not serve is
-  answered 503 with `Retry-After: 1` and wakes that shard's lease, so the
-  node takes it if it has run out.
+* **The database in memory.** Each database is a byte vector behind the
+  task's VFS (`db/src/vfs.rs`), with the journal in SQLite's memory
+  (`journal_mode=MEMORY`) and no WAL. Object storage is the only durable
+  copy, so the node has no disk to look after. The price is that a
+  database is held in RAM: `max_mib=` caps each one (64 MiB by default)
+  until capability tasks get a raw region to cache on.
+* **What a record holds.** The VFS marks every 4 KiB piece of the file a
+  write touches. After a group, the record's payload is the file's size
+  and each marked piece as it is now (`db/src/pages.rs`). Only committed
+  state is ever in it: the group is taken between transactions, and a
+  batch that rolled back leaves its pieces as they were. Applying the
+  records in order to the snapshot before them gives the database byte
+  for byte (tested over 300 random groups, a shrinking file included).
+* **A batch** (`db/src/sql.rs`) is a list of statements with their
+  parameters, run as one transaction; an error in any undoes all of it.
+  The authorizer refuses a batch's `BEGIN`, `COMMIT`, `ROLLBACK`,
+  `SAVEPOINT`, `ATTACH`, `DETACH`, and every `PRAGMA` but those that read
+  or check the schema. A batch has a budget of SQLite VM steps (`steps_k=`),
+  so a runaway query ends in an error instead of holding the task, which
+  serves every database on the node from one thread. Foreign keys are on,
+  as in D1.
+* **Group commit** (`db/src/shelf.rs`). One group in flight per database.
+  Batches that arrive while its record is being stored wait, and form the
+  next group together. So concurrent requests share one put, and no answer
+  ever shows a commit that may yet be refused. A group that changed
+  nothing (reads only) is answered at once if the node still holds the
+  lease. A group whose record stored is answered as run. A group whose
+  number was taken is answered `retry` (certainly not applied) and the
+  database dropped from memory; one whose put stayed unanswered past 5 s
+  is `unknown` for the batches that changed something, and the database
+  is dropped (opening it again finds out what stored).
+* **Health.** The task listens on its own port (`health=`, 8091 by
+  default) and answers `GET /shard/N/health` with 200 only while it serves
+  shard N. The gateway does not change. `GET /status` shows every lease's
+  line and the databases in memory.
+* **Not the owner.** A request for a shard the node does not serve wakes
+  that shard's lease, so the node takes it if it has run out, and waits up
+  to 2 s for it; then it is answered `retry`.
 
-**`db_open` (call 89)**, mirroring `fetch_open` (call 88): a link to the db
-task's listener, which no task reaches by name or `link=`. Before the run
+```text
+abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
+    role=db tcp=own net=8091 out=A.B.C.D:PORT env=/secrets/T/db.env
+```
+
+**`db_open` (call 89)**, mirroring `fetch_open` (call 88) and `obj_open`
+(call 91): a link to the db task's listener, which no task reaches by name or `link=`. Before the run
 holds its end, the core writes a tag into it from the run's own registry
 line, `LAB-DB/1 TENANT NAME SHARD`, so a function can open only its own
 database and the db task trusts nothing the run says about itself. It is
 granted only to registry tenants whose line says `db=SHARD`. This is the
-one addition the capability ABI needs: the verified `connect_tagged` takes
-a second kind of listener, and `capgate` and the fuzzers learn call 89.
+one addition the capability ABI needs: the verified `connect_tagged`
+takes one more kind of listener (`SVC_DB`, beside `SVC_EGRESS` and
+`SVC_OBJECTS`), and `capgate` and the fuzzers learn call 89.
+
+**Calls between functions** (`call_open`, call 90) stay on the caller's
+node unless the callee's database is in a shard another node holds
+(matt's rule, 2026-12-17). For a callee with `db=N`, the egress task asks
+its own node's db task where shard N is: held here, or held by no one
+(its lease lapsed or was never taken), and the call runs on this node, its
+first database call taking the lease if it is free; held by another node,
+and the egress task sends the call through the balancer to
+`CALLEE.sN.DOMAIN`, so it runs on the owner, retrying the 503 a node
+gives while a lease moves. A callee with no database runs locally as
+today. Each hop of a chain decides on the node it runs on, so nodes still
+never talk to each other, and the answer costs no store request: the db
+task already reads every lease.
 
 **Python and JavaScript** get a batch API in the shape of D1's: a call
 runs a list of statements with their parameters as one transaction and
@@ -175,8 +218,8 @@ the shortest ALB allows). **The shard is in the host name** (chosen
 2026-12-17): a function is served at `NAME.sN.DOMAIN`, and each shard has
 one ALB rule, host `*.sN.DOMAIN`, to its target group. The gateway already
 takes the tenant from the first label, so it does not change; the
-function's registry line says `db=N` too, and the db task answers 503
-naming the mismatch if the two ever disagree. This needs no per-function
+function's registry line says `db=N` too, which the core puts in
+`db_open`'s tag. This needs no per-function
 configuration at the balancer and scales to any number of functions;
 moving a function to another shard changes its host name. When a shard's owner dies its target
 group has no healthy target and the ALB fails open, sending its requests
@@ -208,14 +251,17 @@ the machines' own network, as for the code loader).
 
 1. [x] The lease and the log, as a library with its tests and planted
    bugs (`guest/linux/dbshard`), and this plan.
-2. [ ] The db task: libSQL on wasi-libc in memory, `s3cap` with ETags and
-   `start-after`, group commit, the health port; tested on the host against
-   moto (conditional writes) and on QEMU.
+2. [x] The db task (`guest/linux/db`): SQLite on an in-memory VFS, the
+   changed pieces as each record's payload, batches, group commit, the
+   leases and the health port; its database side tested on the host, the
+   task built for the core (`s3cap`'s ETags and `start-after` came with
+   the objects task). Run on QEMU with step 3, when a run can reach it.
 3. [ ] `db_open` (call 89) in the core, the `db=` key on a registry line,
-   the tag, the proofs and fuzzers.
+   the tag, the proofs and fuzzers; the egress task routing calls to a
+   callee whose shard another node holds; the db task on QEMU against moto.
 4. [ ] The batch API for Python and JavaScript, end to end on QEMU.
 5. [ ] The AWS driver: a target group per shard, health checks on 8091,
    one `*.sN.DOMAIN` rule per shard.
 6. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
    transports, promotion, write-all, forwarding) and its CI job, keeping
-   what moved: the frame calls, the VFS, and the restore drills' ideas.
+   what moved: the restore drills' ideas.

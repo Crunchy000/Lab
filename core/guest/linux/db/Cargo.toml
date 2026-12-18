@@ -1,0 +1,49 @@
+[package]
+name = "db"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The machine's db task (role=db): functions' SQLite databases, one writer per shard by a lease in object storage, each commit group stored there before it is answered; a capability task"
+
+# The design is ../../../SQLSHARD.md. The library (src/lib.rs) is the
+# database side: SQLite (the plain amalgamation, fetched by build.sh, pinned
+# by its SHA-256) on an in-memory VFS that records which 4 KiB pieces of the
+# database each group of commits changed, a batch of statements as one
+# transaction, group commit over ../dbshard's log, and the JSON a run sends.
+# It is tested on the host (`./build.sh test`). The task (src/main.rs,
+# `--features task`) is the glue on the capability ABI: caprt's executor and
+# TCP, s3cap for the store, the runs' tagged links, the health port.
+# No std and no libc: the dozen C functions SQLite calls are in src/libc.rs.
+
+[workspace]
+
+[lib]
+
+[[bin]]
+name = "db"
+path = "src/main.rs"
+test = false
+required-features = ["task"]
+
+[features]
+task = ["dep:caprt", "dep:capabi", "dep:s3cap"]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+[dependencies]
+dbshard = { path = "../dbshard" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+capabi = { path = "../capabi", optional = true }
+caprt = { path = "../caprt", optional = true }
+s3cap = { path = "../s3cap", optional = true }
+# Must match ../dbshard (and ../../Cargo.toml, tools/get-verus.sh).
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+
+[build-dependencies]
+cc = "1"
