@@ -43,7 +43,7 @@ use core::task::Poll;
 pub const RESTORE_WINDOW: usize = 16;
 
 /// Every future of `futs` run to its end, together; their outputs in order.
-async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+pub async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut futs: Vec<Pin<alloc::boxed::Box<F>>> = futs.into_iter().map(alloc::boxed::Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
     core::future::poll_fn(|cx| {
@@ -248,10 +248,21 @@ impl Log {
         }
     }
 
+    /// The SHA-256 of the last record (zeros before the first).
+    pub fn head(&self) -> [u8; 32] {
+        self.head
+    }
+
     /// Store `image`, the database after the last record, as a snapshot. A
     /// snapshot already there for that record is as good.
     pub async fn snapshot<E: Env>(&self, env: &E, image: Vec<u8>) -> Result<(), Error> {
-        let s = Snapshot { epoch: self.epoch, seq: self.last(), head: self.head, image };
+        self.snapshot_of(env, self.last(), self.head, image).await
+    }
+
+    /// Store `image` as the snapshot after record `seq`, whose SHA-256 is
+    /// `head` (as `last` and `head` were when the image was taken).
+    pub async fn snapshot_of<E: Env>(&self, env: &E, seq: u64, head: [u8; 32], image: Vec<u8>) -> Result<(), Error> {
+        let s = Snapshot { epoch: self.epoch, seq, head, image };
         match env.put(&snap_key(&self.prefix, s.seq), &s.encode(), Cond::Absent).await {
             Ok(_) | Err(PutErr::Conflict) => Ok(()),
             Err(PutErr::Other(e)) => Err(Error::Store(e)),

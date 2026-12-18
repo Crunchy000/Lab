@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod disk;
 pub mod ffi;
 #[cfg(target_os = "none")]
 mod libc;

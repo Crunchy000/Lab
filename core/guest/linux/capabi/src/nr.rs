@@ -298,6 +298,26 @@ pub const DB_MAX: u32 = 32;
 /// the tenant's number, a space, the function's name, a newline.
 pub const DB_TAG: &[u8] = b"LAB-DB/1 ";
 
+/// `region_size(*bytes: u64)`: the size of this task's raw region of the
+/// node's disk (`region=MiB` on its line; only the db task, `role=db`, may
+/// have one, for its chunk cache: `SQLSHARD.md`, "The local disk cache").
+/// `NOTCAPABLE`: it has none.
+pub const REGION_SIZE: u64 = 92;
+/// `region_read(offset: u64, buf, len, *n: u64)`: up to `len` bytes (at
+/// most `REGION_IO_MAX`) at byte `offset` of its region into `buf`; `*n`,
+/// the bytes read (fewer at the region's end, none past it). Bounds
+/// checked by the verified region layout and `volume::at` for every
+/// sector. `NOTCAPABLE`: no region; `FAULT`: `buf` or `n` not its own
+/// writable memory; `IO`: the device failed.
+pub const REGION_READ: u64 = 93;
+/// `region_write(offset: u64, buf, len, *n: u64)`: up to `len` bytes of
+/// `buf` at byte `offset` of its region, done once the device has them;
+/// `*n`, the bytes written (cut short at the region's end). `NOSPC`: at or
+/// past the end. As `region_read` otherwise.
+pub const REGION_WRITE: u64 = 94;
+/// The most bytes one region call moves.
+pub const REGION_IO_MAX: u64 = 1 << 20;
+
 /// A `core_codewant` record's size, and its flags.
 pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;
 /// A request waits for this tenant and the core holds no code for it.

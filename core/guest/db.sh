@@ -126,7 +126,9 @@ boot() {
   # The db task: its own TCP (its health port, and the store's one
   # address, out=, which the core checks), the store's keys in its own
   # tenant's secrets.
-  printf '%s\0' "net=8091 abi=cap db s3://lab/sql-$lang?endpoint=10.0.2.2:$s3port node=node$phase lease_ms=3000 idle_s=8 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql-$lang?endpoint=10.0.2.2:$s3port node=node$phase lease_ms=3000 idle_s=8 snap_every=5 max_mib=8 region=64 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
+  # The db task's disk cache (region=64): a disk of its own each boot.
+  truncate -s 80M "$tmp/$lang-disk$phase.img"
   local loaders=()
   for k in 0 1 2 3 4 5 6; do
     loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
@@ -135,6 +137,7 @@ boot() {
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+    -drive "file=$tmp/$lang-disk$phase.img,if=none,format=raw,id=d0" -device virtio-blk-pci,drive=d0 \
     -device "loader,file=$rt,addr=0x47000000,force-raw=on" \
     -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
     -device "loader,file=$dbt,addr=0x47c00000,force-raw=on" \
@@ -286,6 +289,28 @@ if phase == 1:
     need(call("beta", "/get", k="b")["v"] == "beta's row", f"beta's next request: taken again and restored ({time.time() - t1:.2f} s)")
     m = re.findall(r"db: beta: restored under epoch (\d+): .* in (\d+) ms", serial())
     need(len(m) >= 2 and int(m[-1][0]) == int(m[0][0]) + 1, f"under the next epoch, restored in {m and m[-1][1]} ms", serial()[-2000:])
+    if lang == "js":
+        # A database bigger than its cache (max_mib=8), from JavaScript (the
+        # same db task serves both languages): 12 MB of rows in
+        # alpha2, folded into its page table by a checkpoint.
+        for i in range(4):
+            r = call("alpha2", "/fill", **{"from": i * 3000, "n": 3000})
+            need(r["ok"] and r["changes"] == 3000, f"alpha2: 3000 rows of 1000 bytes ({i + 1} of 4)", r)
+        r = call("alpha2", "/big")
+        need(r["n"] == 12000 and r["bytes"] == 12_000_000, "alpha2: 12,000 rows, 12 MB, more than its 8 MiB cache", r)
+        snaps = r"db: alpha2: a snapshot at record (\d+): (\d+) KiB of changed pages folded into its table in (\d+) ms; (\d+) KiB of it cached"
+        t0 = time.time()
+        while not any(int(x[1]) > 10_000 for x in re.findall(snaps, serial())) and time.time() - t0 < 30:
+            call("alpha2", "/put", k="tick", v=str(time.time()))
+            time.sleep(0.2)
+        m = [x for x in re.findall(snaps, serial()) if int(x[1]) > 10_000]
+        need(m, "alpha2's checkpoint: its changed pages folded into its table", serial()[-3000:])
+        keys = stored()
+        chunks = [k for k in keys if k.startswith(P + "db/alpha2/chunk/")]
+        need(len(chunks) >= 40 and any(k.startswith(P + "db/alpha2/table/") for k in keys), f"alpha2's table in the store: {len(chunks)} chunks of 256 KiB and its leaf ({m[-1][1]} KiB folded in {m[-1][2]} ms)", keys)
+        st, b = health("/status")
+        c = re.search(r"^db alpha2: .*; (\d+) KiB of pages changed since its table, (\d+) KiB of its chunks cached", b, re.M)
+        need(c and int(c[2]) <= 8192, f"alpha2 in memory: {c and c[2]} KiB of its chunks cached, at most 8 MiB", b)
     n = call("alpha", "/count")
     open(sys.argv[4] + ".count", "w").write(json.dumps(n))
 else:
@@ -296,8 +321,33 @@ else:
     need(call("alpha", "/types")["b"] == [0, 1, 2, 254, 255], "and blobs")
     need(call("alpha2", "/get", k="a")["v"] == "alpha2's" and call("beta", "/get", k="b")["v"] == "beta's row", "alpha2's and beta's too")
     out = serial()
-    m = re.search(r"db: alpha: restored under epoch (\d+): the snapshot at record \d+, \d+ records after it", out)
+    m = re.search(r"db: alpha: restored under epoch (\d+): the (?:table|snapshot) at record \d+.*, \d+ records after it", out)
     need(m and int(m.group(1)) >= 2, f"alpha restored from its snapshot and the records after it, under a new epoch ({m and m.group(1)})", out[-3000:])
+    if lang == "js":
+        # alpha2, restored from its table's root and leaf and page 1's chunk:
+        # a row by its key reads a few chunks, a scan all of them.
+        t1 = time.time()
+        r = call("alpha2", "/bigget", k=7777)
+        need(r["len"] == 1000, f"alpha2: a row of its 12 MB by its key ({time.time() - t1:.2f} s)", r)
+        m = re.search(r"db: alpha2: restored under epoch \d+: the table at record \d+ \(1 leaves\), \d+ records after it \((\d+) bytes\), (\d+) bytes, in (\d+) ms", serial())
+        need(m and int(m[2]) > 12_000_000, f"alpha2 restored from its table: {m and m[2]} bytes, {m and m[1]} bytes of records after it, in {m and m[3]} ms", serial()[-3000:])
+        st, b = health("/status")
+        c = re.search(r"^db alpha2: .*; (\d+) KiB of pages changed since its table, (\d+) KiB of its chunks cached", b, re.M)
+        need(c and int(c[2]) <= 2048, f"and only {c and c[2]} KiB of its chunks read for it", b)
+        t1 = time.time()
+        r = call("alpha2", "/big")
+        need(r["n"] == 12000 and r["bytes"] == 12_000_000, f"alpha2: a scan of all of it ({time.time() - t1:.2f} s)", r)
+        st, b = health("/status")
+        c = re.search(r"^db alpha2: .*; (\d+) KiB of pages changed since its table, (\d+) KiB of its chunks cached", b, re.M)
+        need(c and int(c[2]) <= 8192, f"and {c and c[2]} KiB of its chunks cached after, at most 8 MiB", b)
+        d = re.search(r"^disk cache: (\d+) of (\d+) slots of 256 KiB in use; (\d+) chunks read, (\d+) written, (\d+) calls failed", b, re.M)
+        need(d and int(d[1]) >= 40 and int(d[4]) >= 40 and d[5] == "0", f"the disk cache (region=64): {d and d[1]} of {d and d[2]} slots in use, {d and d[4]} chunks written", b)
+        t1 = time.time()
+        r = call("alpha2", "/big")
+        need(r["n"] == 12000, f"a second scan ({time.time() - t1:.2f} s)", r)
+        st, b2 = health("/status")
+        d2 = re.search(r"^disk cache: (\d+) of (\d+) slots of 256 KiB in use; (\d+) chunks read, (\d+) written", b2, re.M)
+        need(d2 and int(d2[3]) - int(d[3]) >= 10 and int(d2[4]) == int(d[4]), f"what its 8 MiB in memory did not hold, from the disk: {d2 and int(d2[3]) - int(d[3])} chunks read there, none from the store", (b, b2))
     call("alpha", "/put", k="after", v="written by the second node")
     need(call("alpha", "/get", k="after")["v"] == "written by the second node", "a write on the new node, kept")
     st, b = health("/status")

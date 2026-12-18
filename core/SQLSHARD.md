@@ -44,7 +44,8 @@ db/NAME/lease                     owner=NODE epoch=E renewal=R lease_ms=D [addr=
 peer/key                          the key of the links between nodes (64 hex digits)
 db/NAME/log/00000000000000000001  a record: a group of commits' WAL frames, or an epoch's start
 db/NAME/log/00000000000000000002  ...
-db/NAME/snap/00000000000000000040 the whole database after record 40
+db/NAME/snap/00000000000000000040 the page table's root after record 40 (below)
+db/NAME/table/HEX, chunk/HEX      its leaves and chunks, each named by its SHA-256
 ```
 
 The library that decides all of this is `guest/linux/dbshard` (no I/O,
@@ -166,8 +167,9 @@ C functions it calls (the heap, string functions) are Rust's
   task's VFS (`db/src/vfs.rs`), with the journal in SQLite's memory
   (`journal_mode=MEMORY`) and no WAL. Object storage is the only durable
   copy, so the node has no disk to look after. The price is that a
-  database is held in RAM: `max_mib=` caps each one (64 MiB by default)
-  until capability tasks get a raw region to cache on.
+  database was held in RAM, capped by `max_mib=`; now a database is a page
+  table, read a chunk at a time, `max_mib=` is the RAM each may cache, and
+  `max_gib=` caps its size ("Databases bigger than RAM", below).
 * **What a record holds.** The VFS marks every 4 KiB piece of the file a
   write touches. After a group, the record's payload is the file's size
   and each marked piece as it is now (`db/src/pages.rs`). Only committed
@@ -209,9 +211,9 @@ C functions it calls (the heap, string functions) are Rust's
   reading it every 100 ms).
 
 ```text
-abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [steps_k=100000]
+abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
     [peers=on|off] [addr=A.B.C.D:PORT]
-    role=db tcp=own net=8091 out=A.B.C.D:PORT,subnet:8091 env=/secrets/T/db.env
+    role=db tcp=own [region=MiB] net=8091 out=A.B.C.D:PORT,subnet:8091 env=/secrets/T/db.env
 ```
 
 **Batches from any node** (matt's ask, 2026-12-18: "network accessible
@@ -401,9 +403,175 @@ come from its instance role (`keys=imds`), never from its image.
 **Still to come**, after these steps: a database by name that any
 function may be bound to, not only its own (a binding in the registry
 line); deleting records older than the
-oldest kept snapshot, and old snapshots (retention); a database bigger
-than RAM; names for the store (a capability task looks up none: the
+oldest kept snapshot, and old snapshots (retention, step 4 below); names
+for the store (a capability task looks up none: the
 endpoint is an address, resolved when the command line is written).
+
+## Databases bigger than RAM
+
+The plan, set on 2026-12-18 (matt: "I'd also like to support 10GB
+database, with local disk caching, and page tables"). Until now a database
+is a byte vector in the db task's memory, restored whole from its newest
+snapshot, so `max_mib=` (64 MiB by default) caps it and a cold start reads
+all of it. The aim is databases up to 10 GiB (`max_gib=`, 10 by default)
+whose cold start reads a few small objects, whatever the size, while the
+node's RAM holds only the pages in use and its local disk the pages used
+lately.
+
+Nothing changes in who owns a database (its lease), how a commit is
+decided (a record at the next number, the seal), or the records
+themselves (each group's changed 4 KiB pages, as now). What changes is
+the snapshot, which becomes a **page table**, and where a page is read
+from.
+
+### In object storage
+
+```text
+db/NAME/log/00000000000000000041  a record: a group's changed pages (as now)
+db/NAME/snap/00000000000000000040 the root of the page table after record 40
+db/NAME/table/0000/...            a leaf of the page table, by its SHA-256
+db/NAME/chunk/...                 64 pages (256 KiB) of the database, by its SHA-256
+```
+
+* **A chunk** is 64 consecutive pages, the unit read from the store and
+  cached on disk. It is named by the SHA-256 of its bytes, written only if
+  absent, and never changed. An all-zero chunk is not stored.
+* **A leaf** lists 1024 chunks (256 MiB of the database): for each, its
+  SHA-256, or none (zeros). It is named by its own SHA-256 too.
+* **The root** (`snap/N`, as the snapshot is now) is the file's size and
+  the SHA-256 of each leaf: 40 leaves for 10 GiB, a little over a kilobyte.
+  Like an MMU's, the table has two levels so a checkpoint rewrites only
+  the leaves it touched.
+
+So a database is one hash tree: the root names leaves by hash, the leaves
+name chunks by hash, and the db task checks every object it reads against
+the hash it came by, the same way a restore now checks the log's chain.
+The store, the disk and the network are not trusted for content.
+
+### Opening a database (a cold start)
+
+The root, the leaves (a 10 GiB database's 40, about 1.3 MiB, fetched 16
+at a time), then the records after it, each a group's pages, kept in RAM
+as the **overlay**: the pages changed since the root. Then the seal, as
+now. No chunk is read. On Express that is roughly 30 to 50 ms for any
+size (Standard: 0.2 to 0.4 s), plus the records since the last
+checkpoint.
+
+### Reading a page
+
+The VFS's read of page P looks in order:
+
+1. the overlay (pages changed since the root), then the RAM cache
+   (`max_mib=`, least recently used chunks);
+2. the local disk cache (below), checked against the chunk's SHA-256 from
+   the leaf;
+3. the store: a GET of the chunk, checked, then kept in both caches.
+
+SQLite's VFS calls are synchronous, and the db task runs every database
+from one thread, so step 3 cannot wait inside a read. A read that misses
+both caches **faults**: the VFS notes the chunk and answers an I/O error,
+SQLite rolls the batch back (a batch is one transaction, its journal in
+memory), and the task fetches the noted chunks and runs the batch again.
+A batch that faulted changed nothing, so running it again is safe, and
+nobody was answered yet (a batch whose statements passed over a fault,
+as `integrity_check` does, is undone all the same). While a batch runs,
+no chunk it read leaves the cache, so each run gets further; up to four
+times `max_mib=`, past which the batch is given up with `retry` rather
+than hold more. A cold point lookup in a B-tree four levels deep faults
+at most four times (one store round trip each, 5 to 10 ms on Express);
+the next one finds most of those pages cached. When a fault follows the
+last one's chunk (a scan), the chunks after it come too, twice as many
+each time up to 64 (16 MiB), and a batch gives up with `retry` after 64
+runs. Other databases' groups go on meanwhile: only the faulting batch
+waits. With the disk cache (below), a chunk on disk is read inside the
+VFS call, so only the store faults.
+
+### Writing, and checkpoints
+
+A group's changed pages go in its record (as now) and into the overlay.
+A **checkpoint** folds the overlay into the table: for each chunk the
+overlay touches, the chunk as it was (from a cache or the store) with the
+overlay's pages on it, put by its hash (skipped if it exists: the same
+bytes have the same name); then each leaf that changed; then the root at
+`snap/N`. It runs between groups once the overlay passes 16 MiB or
+`snap_every=` records, and the overlay drops what it folded only after
+the root stored. The database's next group waits while it runs (on QEMU
+against moto, 12 MiB folded in about 1.2 s; on Express a few hundred ms);
+pages written while a plan is built would stay in the overlay, so a later
+change can let groups go on meanwhile. A checkpoint that dies halfway leaves
+unreferenced chunks, nothing wrong: the root is the only thing a restore
+believes.
+
+Retention: once a root has stored, records up to it and roots before the
+last two are deleted; chunks and leaves that neither kept root names are
+deleted a lease later (a slow reader of the old root never finds a chunk
+gone mid-read). The pass lists `chunk/` and `table/` in pages and runs
+behind checkpoints, at most one at a time.
+
+### The local disk cache
+
+* **Where.** A raw region of the node's NVMe disk (instance store on AWS,
+  e.g. c7gd) or virtio-blk on QEMU, given to the db task alone:
+  `role=db region=MiB`. Only the db task may have `region=`; the boot stops
+  for any other task that asks (`guest/cap.sh`). Three calls reach it:
+  `region_size` (92), `region_read(offset, buf, len)` (93) and
+  `region_write(...)` (94), at most 1 MiB a call, through `vol.rs`'s
+  `region_io` (which the layer store already uses) under the kernel lock:
+  every sector through the verified `volume::at`, regions disjoint and on
+  the disk (`src/volume.rs`), on the verified NVMe and virtio-blk drivers.
+  Nothing is flushed: the cache is never needed after a crash.
+* **What.** Slots of 256 KiB, one chunk each. The map (chunk hash to slot,
+  and each slot's last use) is in RAM only, 40 bytes a slot (40 KiB for
+  1,000 slots, 4 MiB for a 100 GiB region); eviction by CLOCK.
+* **Not trusted, not kept.** A chunk read from disk is checked against
+  its hash and fetched again if wrong. The cache starts empty at each
+  boot and is never needed: a node without `region=` reads through RAM
+  only. A database moving to another node moves nothing but its lease:
+  the new owner's cache fills as it reads.
+* **Sizing.** A 10 GiB database fits a 16 GiB region whole. With several
+  big databases a node caches each one's working set; RAM (`max_mib=`)
+  holds the hottest chunks of all of them.
+
+### What it costs
+
+A cold point read of an uncached page: one GET per B-tree level not
+cached (Express $0.0002 per 1,000 GETs, Standard $0.0004). A checkpoint
+of 16 MiB of scattered changes: up to 64 chunk puts and a few leaf puts
+(a fraction of a cent). Holding 10 GiB in Standard: about $0.23 a month,
+plus the chunks of the last two roots while retention catches up.
+
+### Steps
+
+1. [x] The page table as a library (`dbshard::table`, no I/O): chunks,
+   leaves, the root, the checks, the overlay, checkpoints' plans, faults.
+   Tested against a model of the file over 30 random runs (writes,
+   shrinks, reads, checkpoints with writes while they are built, restores
+   from the root, a two-chunk cache), with five more planted bugs: a chunk
+   or a leaf kept without its hash checked, an overlay page dropped though
+   written during a checkpoint, and a shrunk database's old bytes read or
+   folded back.
+2. [x] The db task's VFS reading through the overlay and a RAM cache, the
+   fault and retry, fetching ahead on scans; checkpoints and restore by
+   the table; `max_gib=`; a snapshot from before page tables still
+   restores. Host test: a database of 6 MiB with 2 MiB of cache, restored
+   from its root, a lookup by key (at most four chunks), a scan, a damaged
+   chunk refused. `guest/db.sh`: 12 MB of rows with `max_mib=8`, folded
+   into 49 chunks; the next node restores it in 48 ms, finds a row by key
+   reading 768 KiB, and scans all of it.
+3. [x] `region=` for the db task: the three calls in the core (`cap.rs`),
+   the fuzzer making them in every role and none ever succeeding
+   (`guest/capfuzz.sh`), `region=` refused to any other task
+   (`guest/cap.sh`); the disk cache in the db task (`db/src/disk.rs`).
+   Host test: chunks served from the disk again after the RAM cache let
+   them go, and a disk that corrupts every seventh read: each corrupted
+   chunk is refused and fetched from the store again. `guest/db.sh`: the
+   next node, with a 64 MiB region on a fresh disk, scans the 12 MB
+   database once (51 slots written, about 1 s), then again in 0.15 s with
+   16 chunks read from disk and none from the store.
+4. [ ] Retention of records, roots, leaves and chunks.
+5. [ ] 10 GiB on AWS (c7gd with instance store, Express and Standard):
+   cold start, a cold and a warm point read, a scan, commits a second
+   with the database far bigger than RAM, and a checkpoint's time.
 
 ## The migration, step by step
 

@@ -5834,12 +5834,14 @@ pub fn cap_only(_k: usize) -> bool {
     true
 }
 
-/// A word a capability task may not have: it asks for something only the
-/// Linux calls give (a raw disk region). Its own TCP (`tcp=own`, a lambda
-/// port, the ports of `net=` and `out=`) it has through the network
-/// descriptor (`net_open`), as the shared gateway does.
-fn not_for_cap(w: &str) -> bool {
-    region_mib(w).is_some()
+/// A word a capability task may not have. A raw disk region (`region=`)
+/// only the db task (`role=db`) has, through `region_read` and
+/// `region_write`, for its chunk cache (`SQLSHARD.md`, "The local disk
+/// cache"). Its own TCP (`tcp=own`, a lambda port, the ports of `net=` and
+/// `out=`) a task has through the network descriptor (`net_open`), as the
+/// shared gateway does.
+fn not_for_cap(k: usize, w: &str) -> bool {
+    region_mib(w).is_some() && !cmd_words(k, "role=").iter().any(|r| r == "db")
 }
 
 fn abi_setup(nproc: usize) {
@@ -5852,8 +5854,8 @@ fn abi_setup(nproc: usize) {
             Some(_) => true,
         };
         let text = cmd_text(k).unwrap_or_default();
-        if let Some(bad) = text.split_whitespace().find(|t| not_for_cap(t)) {
-            fatal(&format!("process {k}: abi=cap with {bad}: a capability task has no Linux calls to use it"));
+        if let Some(bad) = text.split_whitespace().find(|t| not_for_cap(k, t)) {
+            fatal(&format!("process {k}: {bad}: only the db task (role=db) has a raw disk region"));
         }
         if !said {
             println!("ok    abi: process {k} is a capability task (this core has no Linux layer): any other system call stops it");

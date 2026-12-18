@@ -52,11 +52,13 @@ pub struct Limits {
     pub max_bytes: u64,
     /// SQLite VM steps one batch may take, in thousands.
     pub steps_k: u64,
+    /// Bytes of the database's chunks kept in memory (`max_mib=`).
+    pub cache_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_bytes: 64 << 20, steps_k: 100_000 }
+        Limits { max_bytes: 64 << 20, steps_k: 100_000, cache_bytes: 64 << 20 }
     }
 }
 
@@ -124,9 +126,17 @@ fn errmsg(db: *mut sqlite3) -> String {
 
 impl Db {
     /// Open the database whose file is `bytes` (empty: a new database).
+    /// A database of these bytes, all in memory (a test's, or a snapshot
+    /// from before page tables).
     pub fn open(bytes: Vec<u8>, limits: Limits) -> Result<Db, String> {
+        Db::open_image(crate::pages::image_of(&bytes, limits.cache_bytes, limits.max_bytes)?, limits)
+    }
+
+    /// The database `img` (`dbshard::table::Image`): its page table, the
+    /// pages changed since, its cache.
+    pub fn open_image(img: dbshard::table::Image, limits: Limits) -> Result<Db, String> {
         let name = format!("db{}", GEN.fetch_add(1, Ordering::Relaxed));
-        let file = vfs::install(&name, bytes);
+        let file = vfs::install(&name, img);
         let mut db = ptr::null_mut();
         let cname = CString::new(name.as_str()).unwrap();
         let rc = unsafe { sqlite3_open_v2(cname.as_ptr(), &mut db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXRESCODE, c"mem".as_ptr()) };
@@ -174,9 +184,13 @@ impl Db {
         &self.file
     }
 
-    /// A copy of the database file (for a snapshot).
+    /// A copy of the database file, if all of it is in memory (a test's).
     pub fn image(&self) -> Vec<u8> {
-        self.file.with(|d| d.bytes.clone())
+        self.file.with(|d| {
+            let mut v = alloc::vec![0u8; d.img.size() as usize];
+            d.img.read(0, &mut v).expect("all of it in memory");
+            v
+        })
     }
 
     /// Run `batch` as one transaction: every statement's result, or the
@@ -184,8 +198,14 @@ impl Db {
     pub fn batch(&mut self, batch: &[Stmt]) -> Result<Vec<Out>, String> {
         self.exec("BEGIN IMMEDIATE")?;
         self.guard.budget.set(self.limits.steps_k);
-        let r = self.run_all(batch);
+        let mut r = self.run_all(batch);
         self.guard.user.set(false);
+        // A read that faulted may have been passed over (integrity_check
+        // reports it as a finding): the batch is undone whatever it
+        // answered, and run again once the chunks are in.
+        if r.is_ok() && vfs::fault_pending() {
+            r = Err("a page not in memory".into());
+        }
         match r {
             Ok(outs) => match self.exec("COMMIT") {
                 Ok(()) => Ok(outs),

@@ -3,7 +3,7 @@ name = "dbshard"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "One writer per shard by a lease in object storage, and each database's log there: numbered records written only if absent, a seal on takeover, restore. No I/O; the db task carries it out"
+description = "One writer per database by a lease in object storage, each database's log there (numbered records written only if absent, a seal on takeover, restore) and its page table (chunks and leaves by SHA-256, faults, checkpoints). No I/O; the db task carries it out"
 
 # No std: the db task (role=db) is a capability task (../../../CAPABI.md).
 # The tests run on the host with std (cargo test --target <host>).

@@ -13,8 +13,8 @@
 #   3. `captest linux` makes one Linux call (getpid): the core stops it
 #      before the call is read, and says why. `captest native` makes one of
 #      the core's native calls (svc #1): the same.
-#   4. Words a capability task cannot use (region=) and any other `abi=`
-#      stop the boot with the reason; with `tcp=own` it has its own TCP's
+#   4. Words a capability task cannot use (region=, but for the db task)
+#      and any other `abi=` stop the boot with the reason; with `tcp=own` it has its own TCP's
 #      network descriptor (the gateway's).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -93,11 +93,12 @@ for mode in linux:0:$getpid native:1:1; do
   echo "ok    captest $m: the core stopped it at its first call outside the capability ABI (ABI $abi)"
 done
 
-# 4. What a capability task cannot be given: a raw disk region, or
-# another ABI. Its own TCP it may have (the gateway's): `net_open` then
-# works, and the frames' calls answer.
+# 4. What a capability task cannot be given: a raw disk region (only the
+# db task, role=db, has one, for its chunk cache: db.sh), or another ABI.
+# Its own TCP it may have (the gateway's): `net_open` then works, and the
+# frames' calls answer.
 boot "abi=cap region=4 captest all"
-has "abi=cap with region=4: a capability task has no Linux calls to use it" || fail "abi=cap with region=4 was not refused"
+has "region=4: only the db task (role=db) has a raw disk region" || fail "abi=cap with region=4 was not refused"
 boot "abi=wasm captest all"
 has "abi=wasm: the one value is \`cap\`" || fail "abi=wasm was not refused"
 echo "ok    abi=cap with region=, and abi=wasm, stop the boot with the reason"

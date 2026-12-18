@@ -1,7 +1,13 @@
 //! An in-memory VFS (`mem`), SQLite's only one here (`SQLITE_OS_OTHER`).
 //!
-//! A database is a byte vector the db task registers by name before it
-//! opens it ([`install`]), with the image it restored. Every write marks
+//! A database is a `dbshard::table::Image` the db task registers by name
+//! before it opens it ([`install`]): its page table, the pages changed
+//! since, and a cache of chunks (`SQLSHARD.md`, "Databases bigger than
+//! RAM"). A read of a page whose chunk is not in memory **faults**: it
+//! answers `SQLITE_IOERR_READ`, which fails the batch (SQLite rolls its
+//! transaction back from the journal in memory), and [`faulted`] says so;
+//! the task fetches the chunks (`Image::faults`) and runs the batch again.
+//! Every write marks
 //! the 4 KiB pieces it touched; `pages::take` hands the task those pieces,
 //! as they are now, and the file's size: one group of commits, ready to
 //! store (`crate::pages`). Nothing else is a file: the journal is kept in
@@ -16,11 +22,12 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use dbshard::table::{Image, Miss, Table, PAGE};
 
 use crate::ffi::*;
 
@@ -51,22 +58,41 @@ impl<T> Lock<T> {
     }
 }
 
-#[derive(Default)]
 pub struct Data {
-    pub bytes: Vec<u8>,
+    pub img: Image,
     /// Pieces written since the last `take`.
     pub dirty: BTreeSet<u32>,
     /// Whether the size changed since the last `take`.
     pub resized: bool,
 }
 
+impl Default for Data {
+    fn default() -> Data {
+        Data { img: Image::new(Table::empty(), 0, u64::MAX / 2), dirty: BTreeSet::new(), resized: false }
+    }
+}
+
 pub type File = Arc<Lock<Data>>;
+
+/// Set by a read (or a write of part of a page) that needed a chunk not in
+/// memory.
+static FAULT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a fault happened since the last call.
+pub fn faulted() -> bool {
+    FAULT.swap(false, Ordering::Relaxed)
+}
+
+/// Whether a fault happened since `faulted` was last called (kept).
+pub fn fault_pending() -> bool {
+    FAULT.load(Ordering::Relaxed)
+}
 
 static FILES: Lock<BTreeMap<String, File>> = Lock::new(BTreeMap::new());
 
-/// Register database `name` holding `bytes`, for `sqlite3_open_v2` to find.
-pub fn install(name: &str, bytes: Vec<u8>) -> File {
-    let f: File = Arc::new(Lock::new(Data { bytes, dirty: BTreeSet::new(), resized: false }));
+/// Register database `name` as `img`, for `sqlite3_open_v2` to find.
+pub fn install(name: &str, img: Image) -> File {
+    let f: File = Arc::new(Lock::new(Data { img, dirty: BTreeSet::new(), resized: false }));
     FILES.with(|m| m.insert(String::from(name), f.clone()));
     f
 }
@@ -116,16 +142,14 @@ unsafe extern "C" fn x_close(f: *mut sqlite3_file) -> c_int {
 unsafe extern "C" fn x_read(f: *mut sqlite3_file, buf: *mut c_void, n: c_int, off: i64) -> c_int {
     let out = core::slice::from_raw_parts_mut(buf as *mut u8, n as usize);
     file_of(f).with(|d| {
-        let off = off as usize;
-        let have = d.bytes.len().saturating_sub(off).min(out.len());
-        if have > 0 {
-            out[..have].copy_from_slice(&d.bytes[off..off + have]);
-        }
-        if have < out.len() {
-            out[have..].fill(0);
-            SQLITE_IOERR_SHORT_READ
-        } else {
-            SQLITE_OK
+        let off = off as u64;
+        match d.img.read(off, out) {
+            Ok(()) if off + out.len() as u64 > d.img.size() => SQLITE_IOERR_SHORT_READ,
+            Ok(()) => SQLITE_OK,
+            Err(_) => {
+                FAULT.store(true, Ordering::Relaxed);
+                SQLITE_IOERR_READ
+            }
         }
     })
 }
@@ -141,33 +165,47 @@ fn mark(d: &mut Data, from: usize, to: usize) {
 unsafe extern "C" fn x_write(f: *mut sqlite3_file, buf: *const c_void, n: c_int, off: i64) -> c_int {
     let src = core::slice::from_raw_parts(buf as *const u8, n as usize);
     file_of(f).with(|d| {
-        let (off, end) = (off as usize, off as usize + src.len());
-        if end > d.bytes.len() {
-            if d.bytes.try_reserve(end - d.bytes.len()).is_err() {
-                return SQLITE_FULL;
+        let (off, end) = (off as u64, off as u64 + src.len() as u64);
+        let old = d.img.size();
+        // Bytes skipped over are written as zeros (so the pages they fall
+        // in are in memory, to record), and recorded too.
+        let r = if off > old { d.img.write(old, &alloc::vec![0u8; (off - old) as usize]) } else { Ok(()) };
+        match r.and_then(|()| d.img.write(off, src)) {
+            Ok(()) => {}
+            Err(Miss::Full) => return SQLITE_FULL,
+            Err(Miss::Fault) => {
+                FAULT.store(true, Ordering::Relaxed);
+                return SQLITE_IOERR_WRITE;
             }
-            // Bytes skipped over read as zeros, and are recorded too.
-            let old = d.bytes.len();
-            d.bytes.resize(end, 0);
-            mark(d, old, end);
+        }
+        if end > old {
+            mark(d, old as usize, end as usize);
             d.resized = true;
         }
-        d.bytes[off..end].copy_from_slice(src);
-        mark(d, off, end);
+        mark(d, off as usize, end as usize);
         SQLITE_OK
     })
 }
 
 unsafe extern "C" fn x_truncate(f: *mut sqlite3_file, size: i64) -> c_int {
     file_of(f).with(|d| {
-        let size = size as usize;
-        if size < d.bytes.len() {
-            d.bytes.truncate(size);
-            d.resized = true;
-            // The piece the end now falls in is shorter.
-            if size % PIECE != 0 {
-                d.dirty.insert((size / PIECE) as u32);
+        let size = size as u64;
+        if size < d.img.size() {
+            // The piece the end now falls in is shorter: in memory first, to
+            // record.
+            if size % PIECE as u64 != 0 {
+                let at = size - size % PIECE as u64;
+                let mut b = [0u8; PAGE];
+                if d.img.read(at, &mut b).and_then(|()| d.img.write(at, &b)).is_err() {
+                    FAULT.store(true, Ordering::Relaxed);
+                    return SQLITE_IOERR_TRUNCATE;
+                }
+                d.dirty.insert((size / PIECE as u64) as u32);
             }
+            if d.img.set_size(size).is_err() {
+                return SQLITE_FULL;
+            }
+            d.resized = true;
         }
         SQLITE_OK
     })
@@ -178,7 +216,7 @@ unsafe extern "C" fn x_sync(_: *mut sqlite3_file, _: c_int) -> c_int {
 }
 
 unsafe extern "C" fn x_file_size(f: *mut sqlite3_file, out: *mut i64) -> c_int {
-    *out = file_of(f).with(|d| d.bytes.len() as i64);
+    *out = file_of(f).with(|d| d.img.size() as i64);
     SQLITE_OK
 }
 

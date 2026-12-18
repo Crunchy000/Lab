@@ -37,9 +37,12 @@ mod sha256;
 pub mod lease;
 pub mod log;
 pub mod rec;
+pub mod table;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod table_tests;
 
 use alloc::string::String;
 use alloc::vec::Vec;
