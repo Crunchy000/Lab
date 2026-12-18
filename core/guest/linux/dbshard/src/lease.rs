@@ -138,6 +138,8 @@ pub struct Seen {
     pub etag: String,
     /// When this node first read this version (its own clock).
     pub since: u64,
+    /// When it last read it (the same version still there).
+    pub read: u64,
     /// `None` if it does not parse (then it counts as lasting a default lease).
     pub body: Option<Body>,
 }
@@ -201,18 +203,29 @@ impl Lease {
         }
     }
 
-    /// Another node that holds the shard, as this node sees it at `now`:
-    /// one whose lease this node has seen renewed (a new version) less than
-    /// a lease ago. `None` if this node serves it, if no one does (no
-    /// lease, one that ran out, one that does not parse), or if the lease
-    /// was not read yet. A batch for one of its databases goes to that
-    /// node (`SQLSHARD.md`, "Batches from any node"); its log's seal, not
-    /// this view, keeps a deposed owner from accepting a commit.
-    pub fn elsewhere(&self, now: u64) -> Option<Owner> {
+    /// Another node that holds the shard, as this node last read its
+    /// lease: its owner, unless this node has seen that same version stay
+    /// there for a whole lease (it ran out). `None` if this node serves it,
+    /// if no one does (no lease, one that ran out or was released, one that
+    /// does not parse), or if the lease was not read yet. The read may be
+    /// old: the db task reads a lease only when a request needs it, and
+    /// again when the owner it names turns a batch away or cannot be
+    /// reached (`SQLSHARD.md`, "Batches from any node"). Its log's seal,
+    /// not this view, keeps a deposed owner from accepting a commit.
+    pub fn elsewhere(&self) -> Option<Owner> {
         match &self.state {
-            State::Other(Seen { since, body: Some(b), .. }) if now.saturating_sub(*since) < b.lease_ms && b.owner != self.me => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
+            State::Other(Seen { since, read, body: Some(b), .. }) if read.saturating_sub(*since) < b.lease_ms && b.owner != self.me => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
             _ => None,
         }
+    }
+
+    /// Whether `step` has work whether or not a request wants the shard:
+    /// a lease this node holds (renewed, or found lapsed), or a put whose
+    /// outcome it does not know yet. A lease it does not hold needs a read
+    /// only when a request wants it (`SQLSHARD.md`, "Reads only when
+    /// asked").
+    pub fn busy(&self) -> bool {
+        matches!(self.state, State::Owned { .. }) || self.pending.is_some()
     }
 
     /// A request for the shard came in and this node does not serve it:
@@ -350,7 +363,7 @@ impl Lease {
                     State::Other(s) if s.etag == etag => s.since,
                     _ => now,
                 };
-                self.state = State::Other(Seen { etag, since, body: Body::parse(&b) });
+                self.state = State::Other(Seen { etag, since, read: now, body: Body::parse(&b) });
                 Ok(())
             }
         }

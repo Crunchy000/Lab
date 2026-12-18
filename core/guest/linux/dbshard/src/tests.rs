@@ -43,11 +43,13 @@ struct World {
     cut: Vec<u64>,
     /// How many times a call yields before it takes effect, at most.
     yields: u64,
+    /// Reads so far.
+    gets: u64,
 }
 
 impl World {
     fn new(seed: u64) -> World {
-        World { objects: BTreeMap::new(), etags: 0, clock: 1_000, rng: seed | 1, fail_before: 0, fail_after: 0, slow_answer: 0, auto_clock: true, cut: vec![0; 16], yields: 0 }
+        World { objects: BTreeMap::new(), etags: 0, clock: 1_000, rng: seed | 1, fail_before: 0, fail_after: 0, slow_answer: 0, auto_clock: true, cut: vec![0; 16], yields: 0, gets: 0 }
     }
     fn rand(&mut self, n: u64) -> u64 {
         // xorshift64*
@@ -174,7 +176,11 @@ impl Env for NodeEnv {
         }
     }
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, String> {
-        self.call(|w| Ok(w.objects.get(key).cloned())).await
+        self.call(|w| {
+            w.gets += 1;
+            Ok(w.objects.get(key).cloned())
+        })
+        .await
     }
     async fn put(&self, key: &str, body: &[u8], cond: Cond<'_>) -> Result<String, PutErr> {
         let mut conflict = false;
@@ -269,13 +275,13 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     // No one wants it: no one takes it.
     step(&w, &ea, &mut a, 1_000, false);
     assert_eq!(a.serving(1_000), None);
-    assert_eq!(a.elsewhere(1_000), None, "no lease: no one holds it");
+    assert_eq!(a.elsewhere(), None, "no lease: no one holds it");
     assert!(w.borrow().objects.is_empty());
     // A wants it: epoch 1.
     a.wake();
     step(&w, &ea, &mut a, 1_000, true);
     assert_eq!(a.serving(1_000), Some(1));
-    assert_eq!(a.elsewhere(1_000), None, "its own lease is not elsewhere");
+    assert_eq!(a.elsewhere(), None, "its own lease is not elsewhere");
     assert_eq!(Body::parse(&w.borrow().objects["shard/0003/lease"].0).unwrap().owner, "a");
     // B wants it too, and watches it renewed: never takes it, and sees A
     // there, at A's address, the whole time.
@@ -284,7 +290,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
         step(&w, &eb, &mut b, t, true);
         assert_eq!(a.serving(t), Some(1), "{}", a.status(t));
         assert_eq!(b.serving(t), None);
-        assert_eq!(b.elsewhere(t), Some(lease::Owner { node: "a".into(), epoch: 1, addr: Some("10.0.0.1:8091".into()) }), "{}", b.status(t));
+        assert_eq!(b.elsewhere(), Some(lease::Owner { node: "a".into(), epoch: 1, addr: Some("10.0.0.1:8091".into()) }), "{}", b.status(t));
     }
     // A stops (dead). A counts itself the owner until 7/8 of a lease after
     // it sent its last renewal; B takes over only a whole lease after it
@@ -297,7 +303,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     let mut seen_a = 0;
     for t in (last..last + 20_000).step_by(100) {
         step(&w, &eb, &mut b, t, true);
-        if b.elsewhere(t).is_some_and(|o| o.node == "a") {
+        if b.elsewhere().is_some_and(|o| o.node == "a") {
             seen_a = t;
         }
         if b.serving(t).is_some() {
@@ -317,7 +323,55 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     step(&w, &ea, &mut a, took + 1, true);
     assert_eq!(a.serving(took + 1), None);
     assert!(a.status(took + 1).contains("owner b epoch 2"), "{}", a.status(took + 1));
-    assert_eq!(a.elsewhere(took + 1), Some(lease::Owner { node: "b".into(), epoch: 2, addr: Some("10.0.0.2:8091".into()) }));
+    assert_eq!(a.elsewhere(), Some(lease::Owner { node: "b".into(), epoch: 2, addr: Some("10.0.0.2:8091".into()) }));
+}
+
+/// A node that reads a lease only when asked (the db task, for a shard it
+/// does not hold): its last read names the owner for as long as it does
+/// not read again, and a takeover still waits for a whole lease of the
+/// same version by its own clock, counted from when it first read it.
+#[test]
+fn a_lease_read_only_when_asked_names_its_owner_and_is_taken_only_after_a_lease() {
+    let w: W = Rc::new(RefCell::new(World::new(4)));
+    let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
+    let mut a = Lease::new(0, "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
+    let mut b = Lease::new(0, "b", cfg());
+    assert!(!b.busy(), "nothing to do for a lease it does not hold");
+    step(&w, &ea, &mut a, 1_000, true);
+    assert!(a.busy(), "the owner renews");
+    // B reads once, at 2 000, and not again for a minute while A renews.
+    b.wake();
+    step(&w, &eb, &mut b, 2_000, false);
+    let reads = w.borrow().gets;
+    for t in (2_000..60_000).step_by(1_000) {
+        step(&w, &ea, &mut a, t, true);
+        assert_eq!(b.elsewhere().map(|o| o.node), Some("a".into()), "B's view at {t}: its last read");
+    }
+    assert_eq!(w.borrow().gets, reads, "B read nothing meanwhile");
+    // A stops at 59 000. C, which wants nothing, reads it at 60 000 and
+    // again at 70 000: the same version for a whole lease, so no one's.
+    let ec = NodeEnv::new(&w, 2);
+    let mut c = Lease::new(0, "c", cfg());
+    for t in [60_000, 70_000] {
+        c.wake();
+        step(&w, &ec, &mut c, t, false);
+    }
+    assert_eq!(c.elsewhere(), None, "a lease seen unchanged for a whole lease is no one's");
+    assert_eq!(c.serving(70_000), None, "and C, wanting nothing, took nothing");
+    // B is asked at 71 000: the version it reads now is new to it, so it
+    // waits a whole lease from now, then takes it.
+    let mut took = None;
+    for t in (71_000..100_000).step_by(100) {
+        step(&w, &eb, &mut b, t, true);
+        if b.serving(t).is_some() {
+            took = Some(t);
+            break;
+        }
+    }
+    let took = took.unwrap();
+    assert!(took >= 71_000 + 9_000 && took <= 71_000 + 9_000 + 3_100, "B took it at {took}");
+    assert!(took >= a.valid_until().unwrap(), "after A stopped counting itself the owner");
+    assert_eq!(b.serving(took), Some(2));
 }
 
 #[test]
