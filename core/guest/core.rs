@@ -1727,10 +1727,16 @@ fn ipv4_of(s: &str) -> Option<[u8; 4]> {
 
 /// An `out=IP:PORT,...` word: the only destinations process `k` may open
 /// outgoing TCP connections to (none without it). Each as `policy::dest`.
+/// `subnet:PORT` is any other address on this node's subnet at PORT
+/// (`policy::out_allowed`): the db task's batches to the node that holds a
+/// shard (`SQLSHARD.md`, "Batches from any node").
 fn out_list(w: &str) -> Vec<u64> {
     w.split(',')
         .filter_map(|d| {
             let (ip, port) = d.split_once(':')?;
+            if ip == "subnet" {
+                return Some((crate::policy::SUBNET as u64) << 16 | port.parse::<u16>().ok()? as u64);
+            }
             let mut o = [0u8; 4];
             let mut it = ip.split('.');
             for b in o.iter_mut() {

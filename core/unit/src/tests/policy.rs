@@ -336,6 +336,41 @@ fn no_two_destinations_are_confused() {
     });
 }
 
+/// `subnet:PORT`: another address on the node's own subnet at that port,
+/// and nothing past it: not the node itself, not another port, not a
+/// neighbouring subnet, and not for a subnet wider than /8 or a /31 or /32.
+#[test]
+fn a_subnet_entry_allows_only_other_addresses_on_the_nodes_subnet_at_its_port() {
+    let ip = |a: u8, b: u8, c: u8, d: u8| u32::from_be_bytes([a, b, c, d]);
+    let dest = |ip: u32, port: u16| ip as u64 * 65536 + port as u64;
+    let own = ip(10, 0, 3, 7);
+    let list = [dest(ip(10, 0, 2, 2), 443), dest(SUBNET, 8091)];
+    assert!(out_allowed(&list, ip(10, 0, 2, 2), 443, own, 24), "a listed address, wherever it is");
+    assert!(out_allowed(&list, ip(10, 0, 3, 8), 8091, own, 24));
+    assert!(out_allowed(&list, ip(10, 0, 3, 255), 8091, own, 24));
+    assert!(out_allowed(&list, ip(10, 0, 3, 1), 8091, own, 24));
+    assert!(!out_allowed(&list, own, 8091, own, 24), "not the node itself");
+    assert!(!out_allowed(&list, ip(10, 0, 3, 8), 8092, own, 24), "only the listed port");
+    assert!(!out_allowed(&list, ip(10, 0, 4, 8), 8091, own, 24), "not the next subnet");
+    assert!(out_allowed(&list, ip(10, 0, 4, 8), 8091, own, 16), "which a /16 holds");
+    assert!(!out_allowed(&list, ip(11, 0, 3, 8), 8091, own, 8));
+    assert!(!out_allowed(&list, ip(10, 9, 9, 9), 8091, own, 7), "a subnet wider than /8 allows no one");
+    assert!(!out_allowed(&list, ip(10, 0, 3, 6), 8091, own, 31), "nor a /31");
+    assert!(!out_allowed(&list, ip(10, 0, 3, 8), 8091, own, 32));
+    assert!(!out_allowed(&[dest(ip(10, 0, 2, 2), 443)], ip(10, 0, 3, 8), 8091, own, 24), "no subnet entry: no subnet");
+    // Against the plain reading, at random.
+    cases(4000, |r: &mut Rng| {
+        let prefix = r.near(&[0, 7, 8, 16, 24, 30, 31, 32]) as u8;
+        let own = r.near(&[0, 0x0a00_0307, u32::MAX as u64]) as u32;
+        let ip2 = r.near(&[0, own as u64, own as u64 ^ 1, own as u64 ^ 0x100, own as u64 ^ 0x0100_0000]) as u32;
+        let port = r.near(&[0, 8091, 8092]) as u16;
+        let list = [dest(SUBNET, 8091)];
+        let same = prefix >= 8 && prefix <= 30 && ip2 != own && (ip2 >> (32 - prefix as u32)) == (own >> (32 - prefix as u32));
+        let listed = ip2 == SUBNET && port == 8091;
+        assert_eq!(out_allowed(&list, ip2, port, own, prefix), listed || (same && port == 8091), "{ip2:#x}:{port} from {own:#x}/{prefix}");
+    });
+}
+
 // ------------------------------------------------------------------ paths --
 
 fn norm(p: &str) -> String {

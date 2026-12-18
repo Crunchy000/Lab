@@ -67,7 +67,7 @@ jobs:
         with:
           path: core/guest/linux/wasilibc/cache/*.tar.xz
           key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
-      - name: The db task's database side - SQLite on the in-memory VFS, batches, groups replayed byte for byte, group commit and takeover
+      - name: The db task's database side - SQLite on the in-memory VFS, batches, groups replayed byte for byte, group commit and takeover; the sealed links between nodes
         run: db/build.sh test
       - name: The db task, built for the core (no libc; SQLite against wasi-libc's headers only)
         run: db/build.sh

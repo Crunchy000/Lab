@@ -828,7 +828,8 @@ shards, their leases, the log, failover and routing.
   ```text
   net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
       shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
-      role=db tcp=own listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80] [env=/secrets/T/db.env]
+      [peers=on|off] [addr=A.B.C.D:PORT]
+      role=db tcp=own listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
   ```
 
   The store over plain HTTP, or HTTPS (`s3cap`'s TLS, `guest/linux/captls`:
@@ -841,6 +842,19 @@ shards, their leases, the log, failover and routing.
   EC2 instance's role's, from the instance metadata (IMDSv2, plain HTTP to
   169.254.169.254, which `out=` names), fetched again before they expire.
   The endpoint is an address: a task looks up no names.
+
+  **From any node.** A batch for a shard another node holds goes to
+  that node's db task, at the address its lease names (`addr=`, else its
+  own address and health port), and the run gets the owner's answer: a
+  function's runs can be on any node, as a Worker's are while its D1
+  calls go to its database (`SQLSHARD.md`, "Batches from any node"). The
+  link is encrypted and authenticated with the cluster's key
+  (`DB_PEER_KEY` in its `env=` file, else `peer/key` in the store), and
+  carries the sending node's core's tag, which the owner trusts as its
+  own core's. `subnet:PORT` in `out=` lets it connect to any other
+  address on the node's own subnet at that port (verified
+  `policy::out_allowed`), since other nodes' addresses are known only
+  from their leases. `peers=off` sends nothing and takes nothing.
 
   It counts each database's groups of commits on its status page
   (`GET /status`: `db NAME: ..., G groups of B batches: ...`) and logs
@@ -858,7 +872,11 @@ writable PRAGMA and ATTACH refused, two functions of one tenant with
 databases apart, the 33rd call of a request refused and a function without
 `db=` refused, each shard's health check; then a new node that takes the
 shards over once the first's leases lapse and restores every database
-from its snapshot and the records after it.
+from its snapshot and the records after it. `guest/dbpeer.sh` checks
+batches from any node with three nodes: every kind of call through a
+node that holds no shard, run on the one that does; a forged link
+refused; a takeover, and a third node sending its batches to the new
+owner.
 
 ## wasi-libc, native
 
