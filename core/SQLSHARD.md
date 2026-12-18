@@ -200,8 +200,8 @@ its own node's db task where shard N is: held here, or held by no one
 (its lease lapsed or was never taken), and the call runs on this node, its
 first database call taking the lease if it is free; held by another node,
 and the egress task sends the call through the balancer to
-`CALLEE.sN.DOMAIN`, so it runs on the owner, retrying the 503 a node
-gives while a lease moves. A callee with no database runs locally as
+`CALLEE.sN.DOMAIN`, so it runs on the owner, retrying a 502 or 503 from
+the balancer while a lease moves (a method safe to send twice). A callee with no database runs locally as
 today. Each hop of a chain decides on the node it runs on, so nodes still
 never talk to each other, and the answer costs no store request: the db
 task already reads every lease.
@@ -264,8 +264,11 @@ the machines' own network, as for the code loader).
    the db task is HTTP/1.1-shaped (`POST /` with a JSON body, the answer
    chunked), so the runtimes read it with the parser they use for
    `fetch()`, which is already fuzzed.
-4. [ ] The egress task routing calls to a callee whose shard another node
-   holds, through the balancer to `CALLEE.sN.DOMAIN`.
+4. [x] The egress task routing calls to a callee whose shard another node
+   holds, through the balancer to `CALLEE.sN.DOMAIN`: the shard in the
+   call's tag, the db task's second listener answering where a shard is
+   (`dbshard::lease::Lease::holder`), `guest/dbcalls.sh` with two nodes
+   and a balancer in the AWS one's shape on the host.
 5. [ ] The batch API for Python, end to end on QEMU.
 6. [ ] The AWS driver: a target group per shard, health checks on 8091,
    one `*.sN.DOMAIN` rule per shard.

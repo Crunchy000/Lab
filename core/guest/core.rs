@@ -3684,7 +3684,13 @@ pub fn call_tag(k: u8, callee: &[u8]) -> Option<Vec<u8>> {
     let e = registry_entry_of_task(k)?;
     let c = e.call.iter().find(|c| c.as_bytes() == callee)?;
     let mut v = Vec::from(linux::cap::nr::CALL_TAG);
-    v.extend_from_slice(format!("{} {} {}\n", e.tenant, e.name, c).as_bytes());
+    v.extend_from_slice(format!("{} {} {}", e.tenant, e.name, c).as_bytes());
+    // The callee's database's shard: the egress task runs the call on the
+    // node that holds it (`SQLSHARD.md`, "Calls between functions").
+    if let Some(s) = registry::find(c.as_bytes()).and_then(|(_, ce)| ce.db) {
+        v.extend_from_slice(format!(" {s}").as_bytes());
+    }
+    v.push(b'\n');
     Some(v)
 }
 
@@ -6005,15 +6011,18 @@ fn links_setup(nproc: usize) {
     // runs' database calls (`db_open`), which no task reaches by name. It
     // holds the object store's keys, where each shard's lease and each
     // database's log are, and reaches the store over its own TCP; it is
-    // not a template or a clone. Its health port is on the same TCP.
+    // not a template or a clone. Its health port is on the same TCP. A
+    // second listener, if it has one, is a plain one: the egress task's
+    // `link=` to it asks where a shard is (one line each way), so a call
+    // to a function in a shard another node holds goes there.
     let dbt: Vec<usize> = (0..nproc.min(MAX_PROCS)).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "db")).collect();
     if dbt.len() > 1 {
         fatal(&format!("processes {dbt:?}: role=db: one db task on a machine"));
     }
     if let Some(&k) = dbt.first() {
         let mine: Vec<&mut links::Listener> = ls.iter_mut().filter(|l| l.owner as usize == k).collect();
-        if mine.len() != 1 || cmd_word(k, "tcp=").as_deref() != Some("own") {
-            fatal(&format!("process {k}: role=db: the db task listens on one listener (listen=NAME) and runs its own TCP (tcp=own)"));
+        if !(1..=2).contains(&mine.len()) || cmd_word(k, "tcp=").as_deref() != Some("own") {
+            fatal(&format!("process {k}: role=db: the db task listens on one listener for the runs' calls, and perhaps a second for the egress task (listen=NAME [listen=NAME]), and runs its own TCP (tcp=own)"));
         }
         if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
             fatal(&format!("process {k}: role=db: not a template, clone, builder or runner"));
@@ -6021,9 +6030,13 @@ fn links_setup(nproc: usize) {
         if cmd_words(k, "role=").iter().any(|w| w == "egress" || w == "objects") {
             fatal(&format!("process {k}: role=db with role=egress or role=objects: one service a task"));
         }
-        for l in mine {
-            l.svc = linktab::SVC_DB;
-            println!("ok    db: process {k} takes the database calls of tenants with db= on listener {}, reached by no task by name; each call tagged with its function and shard", l.name);
+        for (i, l) in mine.into_iter().enumerate() {
+            if i == 0 {
+                l.svc = linktab::SVC_DB;
+                println!("ok    db: process {k} takes the database calls of tenants with db= on listener {}, reached by no task by name; each call tagged with its function and shard", l.name);
+            } else {
+                println!("ok    db: process {k} answers where a shard is on listener {}, for the task that links to it", l.name);
+            }
         }
     }
     // The copies of one gateway: one tenant, one shared port.

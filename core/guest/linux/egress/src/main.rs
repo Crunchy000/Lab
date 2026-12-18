@@ -1,5 +1,6 @@
 //! `egress [dns=IP:PORT] [allow=IP:PORT,...] [deny=CIDR,...] [ca=PATH]
-//! [max_mib=N] [req_mib=N] [call_max=N]` (Cargo.toml): the machine's egress
+//! [max_mib=N] [req_mib=N] [call_max=N] [db_where=LINK
+//! shard_url=http[s]://DOMAIN[:PORT] [shard_addr=IP:PORT]]` (Cargo.toml): the machine's egress
 //! task (`role=egress`, `CAPABI.md`, "Outgoing requests" and "Calls
 //! between functions"), a capability task.
 //!
@@ -29,6 +30,18 @@
 //! a byte, up to `CALL_TRIES` in all. At most `call_max=` (default
 //! `CALL_MAX_TENANT`) calls of one tenant are under way at once, which also
 //! bounds a chain of calls (each step holds a run while it waits).
+//!
+//! A call to a function with a database (the core's tag ends with its
+//! shard) runs on the node that holds that shard (`SQLSHARD.md`, "Calls
+//! between functions"). The egress task asks its own node's db task
+//! (`db_where=`: the link to the db task's second listener) where the
+//! shard is: held here or by no one, and the call runs here, as any other;
+//! held by another node, and it goes through the balancer to
+//! `CALLEE.sN.DOMAIN` (`shard_url=`; at `shard_addr=` instead of the
+//! name's DNS address if given, which `allow=` and `out=` must name), where
+//! the balancer sends it to the shard's owner. A 502 or 503 there (the
+//! shard moving) is tried again, for a method safe to send twice, as a
+//! connection that failed before anything was sent is for any method.
 //!
 //! The origin is the internet: everything it sends is parsed by
 //! `fetchproto` (fuzzed), and every wait has a deadline. A function's
@@ -95,7 +108,36 @@ struct Cfg {
     max_req: usize,
     /// Calls under way at once for one tenant (`call_max=`).
     call_max: usize,
+    /// The link to the db task's second listener (`db_where=`), and where
+    /// a call to a function whose shard another node holds goes
+    /// (`shard_url=`, `shard_addr=`).
+    shards: Option<Shards>,
     tls: Arc<rustls::ClientConfig>,
+}
+
+struct Shards {
+    link: String,
+    https: bool,
+    domain: String,
+    port: u16,
+    explicit_port: bool,
+    addr: Option<([u8; 4], u16)>,
+}
+
+/// `http[s]://DOMAIN[:PORT]`.
+fn shard_url(v: &str) -> Option<(bool, String, u16, bool)> {
+    let (https, rest) = match (v.strip_prefix("https://"), v.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (None, Some(r)) => (false, r),
+        _ => return None,
+    };
+    let rest = rest.trim_end_matches('/');
+    let (d, port, explicit) = match rest.rsplit_once(':') {
+        Some((d, p)) => (d, p.parse::<u16>().ok()?, true),
+        None => (rest, if https { 443 } else { 80 }, false),
+    };
+    let ok = !d.is_empty() && d.len() <= 200 && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !l.starts_with('-') && !l.ends_with('-'));
+    ok.then(|| (https, String::from(d), port, explicit))
 }
 
 /// Links taken from the listener, for the main loop to start a task on.
@@ -174,9 +216,10 @@ fn main() {
     let mut max_mib = 32u64;
     let mut req_mib = 8usize;
     let mut call_max = CALL_MAX_TENANT;
+    let (mut db_where, mut s_url, mut s_addr) = (None, None, None);
     for a in args.iter().skip(1) {
         let bad = || -> ! {
-            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N call_max=N)\n").as_bytes());
+            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N call_max=N db_where=LINK shard_url=http[s]://DOMAIN[:PORT] shard_addr=IP:PORT)\n").as_bytes());
             capabi::proc_exit(2)
         };
         if let Some(v) = a.strip_prefix("dns=") {
@@ -197,12 +240,26 @@ fn main() {
             req_mib = v.parse().unwrap_or_else(|_| bad());
         } else if let Some(v) = a.strip_prefix("call_max=") {
             call_max = v.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| bad());
-        } else if a == "role=egress" || a.starts_with("link=@") {
+        } else if let Some(v) = a.strip_prefix("db_where=") {
+            db_where = Some(String::from(v));
+        } else if let Some(v) = a.strip_prefix("shard_url=") {
+            s_url = Some(shard_url(v).unwrap_or_else(|| bad()));
+        } else if let Some(v) = a.strip_prefix("shard_addr=") {
+            s_addr = Some(ip_port(v).unwrap_or_else(|| bad()));
+        } else if a == "role=egress" || a.starts_with("link=") {
             // The core's (links_setup), and so on its argv too.
         } else if a.contains('=') {
             bad();
         }
     }
+    let shards = match (db_where, s_url) {
+        (Some(link), Some((https, domain, port, explicit_port))) => Some(Shards { link, https, domain, port, explicit_port, addr: s_addr }),
+        (None, None) if s_addr.is_none() => None,
+        _ => {
+            rt::print(b"egress: db_where= and shard_url= go together (and shard_addr= only with them)\n");
+            capabi::proc_exit(2)
+        }
+    };
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut extra = 0;
@@ -238,7 +295,7 @@ fn main() {
         capabi::proc_exit(2);
     }
     let (ip, prefix, _, _) = capabi::net_info(netfd).unwrap_or(([0; 4], 32, [0; 4], [0; 6]));
-    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, call_max, tls: Arc::new(tls) });
+    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, call_max, shards, tls: Arc::new(tls) });
     rt::print(
         format!(
             "egress: taking outgoing requests and calls on its listener; DNS {}; public addresses and {} allowed; {} denied ranges; {} Mozilla roots and {extra} of its own; at most {max_mib} MiB an answer; {call_max} calls of a tenant at once\n",
@@ -249,6 +306,18 @@ fn main() {
         )
         .as_bytes(),
     );
+    if let Some(s) = &cfg.shards {
+        rt::print(
+            format!(
+                "egress: a call to a function in a shard another node holds goes to {}://CALLEE.sN.{}{} (asking {} where each shard is)\n",
+                if s.https { "https" } else { "http" },
+                s.domain,
+                s.addr.map_or(String::new(), |(a, p)| format!(" at {}.{}.{}.{}:{p}", a[0], a[1], a[2], a[3])),
+                s.link
+            )
+            .as_bytes(),
+        );
+    }
     let mut ex = Exec::new();
     ex.spawn(async {
         loop {
@@ -386,7 +455,7 @@ async fn serve(cfg: Rc<Cfg>, link: Link) {
     };
     drop(inb);
     if let Some(callee) = &who.callee {
-        serve_call(&cfg, &link, tenant, name, callee, &req, t0, until).await;
+        serve_call(&cfg, &link, tenant, name, callee, who.shard, &req, t0, until).await;
         return;
     }
     let what = format!("{} {}://{}", req.method, if req.url.https { "https" } else { "http" }, req.url.authority());
@@ -608,12 +677,14 @@ async fn fetch(cfg: &Cfg, req: &fetchproto::Request, link: &Link, until: u64, se
         None => return Err(code::CONNECTION_TIMEOUT),
     }
     exec::deadline(until, up.write_all(&fetchproto::upstream(req))).await.ok_or(code::HTTP_RESPONSE_TIMEOUT)??;
-    relay(cfg, &mut up, req, link, until, sent_head).await
+    relay(cfg, &mut up, req, link, until, sent_head, false).await
 }
 
 /// Read the answer to `req` from `up` and send it down `link`: (status,
 /// body bytes), or why not (`sent_head`: the head went already).
-async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, until: u64, sent_head: &mut bool) -> Result<(u16, u64), &'static str> {
+/// `moving`: a 502 or 503 is not sent down but answered `SHARD_MOVING`
+/// (a call through the balancer, tried again).
+async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, until: u64, sent_head: &mut bool, moving: bool) -> Result<(u16, u64), &'static str> {
     let head_req = req.method.eq_ignore_ascii_case("HEAD");
     let mut rb: Vec<u8> = Vec::new();
     let mut b = alloc::vec![0u8; 16 * 1024];
@@ -633,6 +704,9 @@ async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, u
             }
         }
     };
+    if moving && (head.status == 502 || head.status == 503) {
+        return Err(SHARD_MOVING);
+    }
     if matches!(head.framing, Framing::Length(len) if len > cfg.max_body) {
         return Err(code::HTTP_RESPONSE_BODY_SIZE);
     }
@@ -704,6 +778,93 @@ async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, u
     Ok((head.status, total))
 }
 
+/// Not a code a run sees: the balancer answered 502 or 503 for a call to
+/// a shard's owner (`relay`'s `moving`), and it is tried again.
+const SHARD_MOVING: &str = "lab-shard-moving";
+
+/// Where shard `n` is, as this node's db task says: `here EPOCH`, `other
+/// NODE`, `nobody` or `none`; `None` if it could not be asked.
+async fn shard_where(s: &Shards, n: u32) -> Option<String> {
+    let link = Link::connect(&s.link).ok()?;
+    let until = now_us() + 2_000_000;
+    exec::deadline(until, link.write_all(format!("SHARD {n}\n").as_bytes())).await?.ok()?;
+    let mut inb = Vec::new();
+    let mut b = [0u8; 128];
+    loop {
+        if let Some(i) = inb.iter().position(|&c| c == b'\n') {
+            return core::str::from_utf8(&inb[..i]).ok().map(String::from);
+        }
+        match exec::deadline(until, link.read(&mut b)).await? {
+            Ok(k) if k > 0 && inb.len() < 128 => inb.extend_from_slice(&b[..k]),
+            _ => return None,
+        }
+    }
+}
+
+/// A call to `callee` in shard `n`, which another node holds, through the
+/// balancer to `CALLEE.sN.DOMAIN`: as `call`, tried again (up to
+/// `CALL_TRIES` in all) while the balancer answers 502 or 503 (the shard
+/// moving) for a method safe to send twice, and while the connection
+/// fails before anything was sent, for any method.
+#[allow(clippy::too_many_arguments)]
+async fn forward(cfg: &Cfg, s: &Shards, req: &fetchproto::Request, callee: &str, n: u32, link: &Link, until: u64, sent_head: &mut bool, tries: &mut u32) -> Result<(u16, u64), &'static str> {
+    let mut to = req.clone();
+    to.url.host = Host::Name(format!("{callee}.s{n}.{}", s.domain));
+    to.url.https = s.https;
+    to.url.port = s.port;
+    to.url.explicit_port = s.explicit_port;
+    let port = s.addr.map_or(s.port, |(_, p)| p);
+    let bytes = fetchproto::upstream(&to);
+    loop {
+        *tries += 1;
+        let left = *tries < CALL_TRIES && now_us() < until;
+        let addr = match s.addr {
+            Some((a, _)) => a,
+            None => {
+                let Host::Name(name) = &to.url.host else { return Err(code::HTTP_REQUEST_URI_INVALID) };
+                *lookup(cfg, name, until).await?.iter().find(|a| may_reach(cfg, **a, port)).ok_or(code::DESTINATION_IP_PROHIBITED)?
+            }
+        };
+        if !may_reach(cfg, addr, port) {
+            return Err(code::DESTINATION_IP_PROHIBITED);
+        }
+        // Not yet sent: a failure here reached no one, and is tried again
+        // whatever the method.
+        let by = until.min(now_us() + CONNECT_S * 1_000_000);
+        let mut up = match connect(addr, port, by).await {
+            Ok(tcp) if to.url.https => {
+                let Host::Name(name) = &to.url.host else { return Err(code::HTTP_REQUEST_URI_INVALID) };
+                let sn = rustls::pki_types::ServerName::try_from(name.clone()).map_err(|_| code::HTTP_REQUEST_URI_INVALID)?;
+                Up::Tls(tcp, tls::Tls::new(cfg.tls.clone(), sn)?)
+            }
+            Ok(tcp) => Up::Plain(tcp),
+            Err(_) if left => {
+                exec::sleep_until(now_us() + 500_000).await;
+                continue;
+            }
+            Err(c) => return Err(c),
+        };
+        match exec::deadline(by, up.handshake()).await {
+            Some(Ok(())) => {}
+            _ if left => {
+                exec::sleep_until(now_us() + 500_000).await;
+                continue;
+            }
+            Some(Err(c)) => return Err(c),
+            None => return Err(code::CONNECTION_TIMEOUT),
+        }
+        exec::deadline(until, up.write_all(&bytes)).await.ok_or(code::HTTP_RESPONSE_TIMEOUT)??;
+        // A 502 or 503 (the balancer with no owner for the shard just now,
+        // or the function's own) is tried again for a method safe to send
+        // twice, while tries are left; the last answer goes down as it is.
+        match relay(cfg, &mut up, req, link, until, sent_head, left && idempotent(&req.method)).await {
+            Err(SHARD_MOVING) => exec::sleep_until(now_us() + 500_000).await,
+            r => return r,
+        }
+    }
+}
+
+
 /// RFC 9110's idempotent methods: sent twice, the same as once.
 fn idempotent(method: &str) -> bool {
     ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].iter().any(|m| m.eq_ignore_ascii_case(method))
@@ -752,7 +913,7 @@ async fn call(cfg: &Cfg, req: &fetchproto::Request, callee: &str, link: &Link, t
             None => return Err(code::HTTP_RESPONSE_TIMEOUT),
         };
         let r = match sent {
-            Ok(()) => relay(cfg, &mut up, req, link, until, sent_head).await,
+            Ok(()) => relay(cfg, &mut up, req, link, until, sent_head, false).await,
             Err(c) => Err(c),
         };
         match r {
@@ -771,7 +932,7 @@ async fn call(cfg: &Cfg, req: &fetchproto::Request, callee: &str, link: &Link, t
 /// A call from tenant `tenant`'s function `name` to its function `callee`
 /// (the core's tag says both, and that `name` may call `callee`).
 #[allow(clippy::too_many_arguments)]
-async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str, req: &fetchproto::Request, t0: u64, until: u64) {
+async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str, shard: Option<u32>, req: &fetchproto::Request, t0: u64, until: u64) {
     let what = format!("call {callee}: {}", req.method);
     let Some(_slot) = Slot::take_call(tenant, cfg.call_max) else {
         rt::print(format!("egress: tenant {tenant} {name}: {what}: {} ({} calls of the tenant under way)\n", code::CONNECTION_LIMIT_REACHED, cfg.call_max).as_bytes());
@@ -780,15 +941,31 @@ async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str
     };
     let mut sent_head = false;
     let mut tries = 0u32;
-    let r = call(cfg, req, callee, link, t0, until, &mut sent_head, &mut tries).await;
+    // A callee with a database runs where its shard is held.
+    let mut via = String::new();
+    let mut away = None;
+    if let (Some(n), Some(s)) = (shard, &cfg.shards) {
+        match shard_where(s, n).await {
+            Some(w) if w.starts_with("other ") => {
+                via = format!(" (shard {n} on {}, through the balancer)", &w[6..]);
+                away = Some((s, n));
+            }
+            Some(_) => {}
+            None => via = format!(" (shard {n}: the db task did not say where; run here)"),
+        }
+    }
+    let r = match away {
+        Some((s, n)) => forward(cfg, s, req, callee, n, link, until, &mut sent_head, &mut tries).await,
+        None => call(cfg, req, callee, link, t0, until, &mut sent_head, &mut tries).await,
+    };
     let ms = (now_us() - t0) / 1000;
     let again = if tries > 1 { format!(", sent {tries} times") } else { String::new() };
     match r {
         Ok((status, n)) => {
-            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {status}, {n} bytes in {ms} ms{again}\n").as_bytes());
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {status}, {n} bytes in {ms} ms{again}{via}\n").as_bytes());
         }
         Err(c) => {
-            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {c} after {ms} ms{again}\n").as_bytes());
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {c} after {ms} ms{again}{via}\n").as_bytes());
             if !sent_head {
                 let _ = link.write_all(&fetchproto::err_line(c)).await;
             }

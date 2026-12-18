@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::vec::Vec;
 use std::{format, vec};
 
-use crate::lease::{self, Body, Lease};
+use crate::lease::{self, Body, Holder, Lease};
 use crate::log::{self, Error, Log};
 use crate::rec::{key_seq, log_key, snap_key, Kind, Record, Snapshot};
 use crate::{Cond, Env, PutErr};
@@ -259,6 +259,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     // No one wants it: no one takes it.
     step(&w, &ea, &mut a, 1_000, false);
     assert_eq!(a.serving(1_000), None);
+    assert_eq!(a.holder(1_000), Holder::Nobody);
     assert!(w.borrow().objects.is_empty());
     // A wants it: epoch 1.
     a.wake();
@@ -271,6 +272,10 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
         step(&w, &eb, &mut b, t, true);
         assert_eq!(a.serving(t), Some(1), "{}", a.status(t));
         assert_eq!(b.serving(t), None);
+        assert_eq!(a.holder(t), Holder::Here(1));
+        if t > 1_000 {
+            assert_eq!(b.holder(t), Holder::Other("a".into()), "{}", b.status(t));
+        }
     }
     // A stops (dead). A counts itself the owner until 7/8 of a lease after
     // it sent its last renewal; B takes over only a whole lease after it
@@ -287,6 +292,9 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
         }
     }
     let took = took.unwrap();
+    // Until B took it, B saw A's lease held, then run out: no one's, so a
+    // call would run on B (and take it) rather than go to A.
+    assert_eq!(b.holder(took), Holder::Here(2));
     assert!(took >= a_until, "B at {took}, A until {a_until}");
     assert!(took <= last + 9_000 + 3_000 + 100, "B took {took}");
     assert_eq!(b.serving(took), Some(2));

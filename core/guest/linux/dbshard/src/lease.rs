@@ -99,6 +99,14 @@ pub struct Seen {
     pub body: Option<Body>,
 }
 
+/// Who holds a shard (`Lease::holder`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Here(u64),
+    Other(String),
+    Nobody,
+}
+
 #[derive(Clone, Debug)]
 enum State {
     /// Not read yet, or the last read failed.
@@ -146,6 +154,27 @@ impl Lease {
         match &self.state {
             State::Owned { epoch, valid_until, .. } if now < *valid_until => Some(*epoch),
             _ => None,
+        }
+    }
+
+    /// Who holds the shard as this node sees it at `now`: this node (its
+    /// epoch); another node, whose lease this node has seen renewed less
+    /// than a lease ago (its name); or no one (none, a lapsed lease, or
+    /// not read yet). A call to a function in a shard another node holds
+    /// goes there (`SQLSHARD.md`, "Calls between functions"); one in a
+    /// shard no one holds runs here and takes it.
+    pub fn holder(&self, now: u64) -> Holder {
+        match &self.state {
+            State::Owned { epoch, valid_until, .. } if now < *valid_until => Holder::Here(*epoch),
+            State::Other(seen) => {
+                let lease = seen.body.as_ref().map_or(self.cfg.lease_ms, |b| b.lease_ms);
+                if now.saturating_sub(seen.since) < lease {
+                    Holder::Other(seen.body.as_ref().map_or_else(|| String::from("?"), |b| b.owner.clone()))
+                } else {
+                    Holder::Nobody
+                }
+            }
+            _ => Holder::Nobody,
         }
     }
 

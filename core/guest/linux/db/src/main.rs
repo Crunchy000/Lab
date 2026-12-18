@@ -20,6 +20,13 @@
 //!   /shard/N/health` 200 only while it serves shard N (the balancer's
 //!   check for shard N's target group), and `GET /status` with every
 //!   lease's line and the databases in memory.
+//! * **Where a shard is.** On its second listener, if it has one (a second
+//!   `listen=`, which the egress task reaches by `link=`), a link carries
+//!   one question, `SHARD N`, and its answer: `here EPOCH`, `other NODE`
+//!   (another node renewed its lease less than a lease ago), `nobody` (no
+//!   lease, or one that ran out) or `none` (no such shard). The egress
+//!   task sends a call to a function in a shard held elsewhere to that
+//!   node, through the balancer (`SQLSHARD.md`, "Calls between functions").
 //!
 //! The store's keys come from `AWS_ACCESS_KEY_ID` and
 //! `AWS_SECRET_ACCESS_KEY` (an `env=` file under its own `/secrets/T/`).
@@ -50,12 +57,15 @@ use caprt::rt::{self, now_us, wall_us, Global};
 use db::shelf::{self, Shelf};
 use db::sql::{Limits, Stmt};
 use db::wire::{self, Answer};
-use dbshard::lease::{self, Lease};
+use dbshard::lease::{self, Holder, Lease};
 use dbshard::{Cond, Env, PutErr};
 use s3cap::s3::{self, S3};
 
 /// The listener for the runs' links, the first descriptor after stdio.
 const LISTENER: u32 = 3;
+/// Its second listener, if the core gave it one (a second `listen=`):
+/// where a shard is, asked by the egress task (`link=` to it).
+const WHERE: u32 = 4;
 /// The largest batch a run may send.
 const MAX_REQUEST: usize = 4 << 20;
 /// How long a run has to send its batch.
@@ -101,6 +111,8 @@ struct Shard {
     /// A request for it came in while this node did not serve it.
     wanted: bool,
     status: String,
+    /// Who holds it, as the lease loop last saw (at most 100 ms ago).
+    holder: Option<Holder>,
 }
 
 /// A batch waiting for its group, and where its answer goes.
@@ -155,6 +167,7 @@ struct State {
 }
 
 static NEW_LINKS: Global<Vec<Link>> = Global::new(Vec::new());
+static WHERE_LINKS: Global<Vec<Link>> = Global::new(Vec::new());
 
 fn say(s: &str) {
     rt::print(format!("db: {s}\n").as_bytes());
@@ -221,6 +234,19 @@ fn main() {
             }
         }
     });
+    ex.spawn(async {
+        loop {
+            match Link::accept(WHERE).await {
+                Ok(l) => WHERE_LINKS.with(|q| q.push(l)),
+                // No second listener: no one asks.
+                Err(capabi::nr::EBADF | capabi::nr::ENOTSOCK | capabi::nr::ENOTCAPABLE) => return,
+                Err(e) => {
+                    say(&format!("accept (where): {}", rt::errno_name(e)));
+                    exec::sleep_until(now_us() + 100_000).await;
+                }
+            }
+        }
+    });
     let mut take = true;
     loop {
         for h in net::with(|n| n.drive(take)) {
@@ -228,10 +254,14 @@ fn main() {
         }
         let ran = ex.run();
         let links: Vec<Link> = NEW_LINKS.with(core::mem::take);
+        let asks: Vec<Link> = WHERE_LINKS.with(core::mem::take);
         let names: Vec<String> = core::mem::take(&mut *st.start.borrow_mut());
-        let started = !links.is_empty() || !names.is_empty();
+        let started = !links.is_empty() || !names.is_empty() || !asks.is_empty();
         for l in links {
             ex.spawn(serve(st.clone(), l));
+        }
+        for l in asks {
+            ex.spawn(answer_where(st.clone(), l));
         }
         for n in names {
             ex.spawn(worker(st.clone(), n));
@@ -273,6 +303,7 @@ async fn leases(st: Rc<State>, me: String, cfg: lease::Config) {
                 sh.wanted = false;
             }
             sh.status = l.status(now);
+            sh.holder = Some(l.holder(now));
         }
         let next = ls.iter().map(|l| l.next_ms()).min().unwrap_or(0).max(st.store.now_ms() + 20);
         // Wake early for a request that wants a shard.
@@ -430,6 +461,38 @@ async fn worker(st: Rc<State>, name: String) {
         }
         st.dbs.borrow_mut().get_mut(&name).unwrap().shelf = Some(shelf);
     }
+}
+
+/// One question on the second listener: `SHARD N\n`, answered with one
+/// line (the module's comment).
+async fn answer_where(st: Rc<State>, link: Link) {
+    let until = now_us() + 2_000_000;
+    let mut inb: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64];
+    let n = loop {
+        if let Some(i) = inb.iter().position(|&c| c == b'\n') {
+            break core::str::from_utf8(&inb[..i]).ok().and_then(|l| l.strip_prefix("SHARD ")).and_then(|n| n.parse::<u32>().ok());
+        }
+        if inb.len() > 32 {
+            break None;
+        }
+        match exec::deadline(until, link.read(&mut buf)).await {
+            Some(Ok(k)) if k > 0 => inb.extend_from_slice(&buf[..k]),
+            _ => return,
+        }
+    };
+    let line = match n {
+        Some(n) if (n as usize) < st.shards.len() => match serving(&st, n) {
+            Some(e) => format!("here {e}\n"),
+            None => match st.shards[n as usize].borrow().holder.clone() {
+                Some(Holder::Other(node)) => format!("other {node}\n"),
+                _ => String::from("nobody\n"),
+            },
+        },
+        _ => String::from("none\n"),
+    };
+    let _ = link.write_all(line.as_bytes()).await;
+    link.shutdown();
 }
 
 /// `GET /shard/N/health` and `GET /status` on the health port.

@@ -490,6 +490,8 @@ jobs:
         run: OBJECTS_MOTO=/tmp/moto/bin/moto_server guest/objects.sh
       - name: Functions' own SQL databases (db_open) from JS registry tenants through the db task - each commit in the shard's log in object storage before it is answered, group commit, a batch all or nothing, 32 calls a request, functions without db= refused; a second node takes the shards over and restores each database (two cores, two boots)
         run: DB_MOTO=/tmp/moto/bin/moto_server guest/db.sh
+      - name: Calls to a function whose database another node holds - two nodes on one bucket and a balancer on the host that sends each shard's host name to the node whose health check passes; the call goes there, calls to functions without a database or in a shard no one holds run where they were made (two nodes, two cores each)
+        run: DB_MOTO=/tmp/moto/bin/moto_server guest/dbcalls.sh
 
   net:
     needs: changes

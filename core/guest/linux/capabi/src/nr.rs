@@ -264,7 +264,8 @@ pub const CALL_OPEN: u64 = 90;
 pub const CALL_MAX: u32 = 32;
 /// What the core's tag on a call's link starts with: `CALL_TAG`, the
 /// caller's tenant number, a space, its name, a space, the function
-/// called, a newline.
+/// called, and if that function's line says `db=SHARD`, a space and the
+/// shard (where the egress task runs the call, `SQLSHARD.md`); a newline.
 pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
 /// `obj_open(*fd: u32)`: an object call (`CAPABI.md`, "Object storage"):
 /// the connecting end of a link to the machine's objects task

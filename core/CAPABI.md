@@ -709,15 +709,35 @@ call("orders", "/v1", "POST", body={"item": 7})
   client sends, so a field naming the caller could be forged by anyone
   who can reach the function from the internet.
 
-**Across nodes (to come, with `SQLSHARD.md`).** Every node serves every
-registry tenant, so a call goes to the callee's layer on the caller's own
-node and never leaves it. Once functions have databases in shards, a
-function whose shard another node owns answers its database's calls only
-there (the db task's 503 with `Retry-After: 1` elsewhere). The egress
-task will then route a call to a function with `db=N` on another node's
-shard through the balancer, at `CALLEE.sN.DOMAIN`, the address the
-internet uses, retrying that 503 as it does AGAIN here, so the
-caller still names only the function.
+**Across nodes** (`SQLSHARD.md`). Every node serves every registry
+tenant, so a call goes to the callee's layer on the caller's own node,
+unless the callee has a database (`db=N`) in a shard another node holds.
+The core puts the callee's shard at the end of the call's tag (`LAB-CALL/1
+TENANT CALLER CALLEE N`), and the egress task asks its own node's db task
+where shard N is, over a link to the db task's second listener
+(`db_where=`): held here or by no one, and the call runs here as any
+other (its first database call takes a free shard); held by another node,
+and the egress task sends it through the balancer to `CALLEE.sN.DOMAIN`
+(`shard_url=http[s]://DOMAIN`, at `shard_addr=IP:PORT` instead of the
+name's DNS address if given, which `allow=` and `out=` must name), where
+the balancer's rule for shard N sends it to the node whose health check
+passes. A 502 or 503 there is tried again for a method safe to send twice,
+and a connection that fails before anything is sent for any method, up to
+three times in all, so the caller still names only the function. Each hop
+of a chain decides on its own node; nodes never talk to each other.
+
+```text
+abi=cap egress ... db_where=LINK shard_url=http[s]://DOMAIN[:PORT] [shard_addr=IP:PORT]
+    role=egress ... link=@RUNTIME link=LINK
+abi=cap db ... role=db ... listen=NAME listen=LINK
+```
+
+`guest/dbcalls.sh` checks it with two nodes on one bucket and a balancer
+on the host that sends a shard's host name to the node whose
+`/shard/N/health` passes: a call on node A to a function whose shard node
+B holds is written on B, through the balancer, and A never opens its
+database; a call to a function without a database, or in a shard no one
+holds, runs on A (which then takes that shard).
 
 `guest/calls.sh` checks it all from JS and from Python tenants: calls
 answered as the callee saw them, the first while the callee's layer was
