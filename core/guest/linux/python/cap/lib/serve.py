@@ -22,6 +22,13 @@ The gateway in front is the strict HTTP/1.1 parser; this one is strict
 too and answers anything else with an error and a close. Limits: 120
 connections, a head of 16 KiB (431), a body of 1 MiB (413), Content-Length
 bodies only (chunked: 501), 30 s idle.
+
+A handler that returns a `WebSocket` for a handshake gets the connection
+from then on: the gateway's records (src/ws.rs: FIN and opcode, a 4-byte
+length, the payload) become the socket's `on_message` calls, whole
+messages, text checked as UTF-8 (else closed with 1007); its `send` and
+`close` become records back. A socket is not closed for being idle (the
+gateway pings the client), and keeps its run going.
 """
 
 import os
@@ -32,7 +39,7 @@ import time
 
 import _lab
 import wasi_http
-from wasi_http import Request, Response, to_response
+from wasi_http import Request, Response, WebSocket, to_response
 
 MAX_CONNS = 120
 MAX_HEAD = 16 * 1024
@@ -175,6 +182,21 @@ def error(status):
     return render(Response(f"{REASONS.get(status, 'error').lower()}\n", status), False, True)
 
 
+def upgrade_head(ws):
+    """The 101 that takes a WebSocket handshake: the gateway adds its own
+    Upgrade, Connection and accept lines, and drops any of these."""
+    out = ["HTTP/1.1 101 Switching Protocols\r\n"]
+    lines = list(ws.headers)
+    if ws.protocol:
+        lines.append(("sec-websocket-protocol", str(ws.protocol)))
+    for k, v in lines:
+        if not k or not set(k.encode("latin-1", "replace")) <= TOKEN or not safe(v):
+            return None
+        out.append(f"{k}: {v}\r\n")
+    out.append("\r\n")
+    return "".join(out).encode("latin-1", "replace")
+
+
 # --------------------------------------------------------------- handler --
 
 def make_runner():
@@ -227,13 +249,26 @@ def make_runner():
             traceback.print_exc()
             return Response("internal server error\n", 500)
 
+    def event(f, *args):
+        """A WebSocket's method; False if it raised."""
+        try:
+            r = f(*args)
+            if hasattr(r, "__await__"):
+                drive(r)
+            return True
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return False
+
+    run.event = event
     return run
 
 
 # ------------------------------------------------------------- the loop --
 
 class Conn:
-    __slots__ = ("fd", "inb", "out", "closing", "eof", "last")
+    __slots__ = ("fd", "inb", "out", "closing", "eof", "last", "ws", "frag_op", "frag")
 
     def __init__(self, fd, now):
         self.fd = fd
@@ -242,6 +277,75 @@ class Conn:
         self.closing = False
         self.eof = False
         self.last = now
+        # A WebSocket the handler took; the message part way (its opcode
+        # and its fragments so far).
+        self.ws = None
+        self.frag_op = 0
+        self.frag = bytearray()
+
+
+def take_websocket(c, ws, req, run):
+    """The handler took the handshake: the 101, then the socket's own."""
+    head = upgrade_head(ws)
+    if head is None:
+        c.out += render(Response("a WebSocket header is not valid HTTP\n", 500), False, True)
+        c.closing = True
+        return
+    c.out += head
+    c.ws = ws
+    ws.request = req
+    ws._out = c.out.extend
+    if not run.event(ws.on_open):
+        fail_websocket(c, 1011)
+    c.closing |= ws.closed
+
+
+def fail_websocket(c, code, reason=""):
+    ws = c.ws
+    if not ws.closed:
+        ws.close(code, reason)
+    c.closing = True
+
+
+def websocket_record(c, run):
+    """One record from the gateway, if whole: False for more bytes."""
+    b = c.inb
+    if len(b) < 5:
+        return False
+    n = int.from_bytes(b[1:5], "big")
+    if len(b) < 5 + n:
+        return False
+    fin, op = b[0] & 0x80, b[0] & 0x7F
+    data = bytes(b[5:5 + n])
+    del b[:5 + n]
+    ws = c.ws
+    if op == 8:
+        code = int.from_bytes(data[:2], "big") if len(data) >= 2 else 1005
+        ws.closed = True
+        run.event(ws.on_close, code, data[2:].decode("utf-8", "replace"))
+        c.closing = True
+        return True
+    if op in (1, 2):
+        c.frag_op = op
+        c.frag = bytearray(data)
+    else:
+        c.frag += data
+    if not fin:
+        return True
+    msg = bytes(c.frag)
+    c.frag = bytearray()
+    if c.frag_op == 1:
+        try:
+            msg = msg.decode("utf-8")
+        except UnicodeDecodeError:
+            fail_websocket(c, 1007, "text that is not UTF-8")
+            return True
+    if not ws.closed and not run.event(ws.on_message, msg):
+        fail_websocket(c, 1011)
+    # The app closed it: its close record, then the link shut (the gateway
+    # finishes the closing handshake with the client).
+    c.closing |= ws.closed
+    return True
 
 
 def serve(lfd, handle, run, clone):
@@ -264,7 +368,7 @@ def serve(lfd, handle, run, clone):
             if c.out:
                 ev |= select.POLLOUT
             p.register(c.fd, ev or select.POLLIN)
-        wait = min([c.last + IDLE_S - now for c in conns] or [IDLE_S])
+        wait = min([c.last + IDLE_S - now for c in conns if c.ws is None] or [IDLE_S])
         if clone and not conns:
             wait = min(wait, busy_at + CLONE_IDLE_S - now)
         events = dict(p.poll(max(0, int(wait * 1000))))
@@ -299,6 +403,10 @@ def serve(lfd, handle, run, clone):
                     if len(c.inb) > MAX_HEAD + MAX_BODY + 4:
                         break
                 while not c.closing:
+                    if c.ws is not None:
+                        if not websocket_record(c, run):
+                            break
+                        continue
                     try:
                         got = parse(c.inb)
                     except Bad as e:
@@ -311,8 +419,17 @@ def serve(lfd, handle, run, clone):
                     del c.inb[:used]
                     resp = run(handle, req)
                     served += 1
+                    if isinstance(resp, WebSocket):
+                        if req.websocket:
+                            take_websocket(c, resp, req, run)
+                            continue
+                        resp = Response("a WebSocket for a request that is no handshake\n", 500)
                     c.out += render(resp, req.method == "HEAD", close)
                     c.closing |= close
+                if c.eof and c.ws is not None and not c.ws.closed:
+                    # The link ended with no close: the client is gone.
+                    c.ws.closed = True
+                    run.event(c.ws.on_close, 1006, "")
                 if c.eof and c.inb and not c.closing:
                     c.closing = True
             if r & select.POLLNVAL:
@@ -337,7 +454,7 @@ def serve(lfd, handle, run, clone):
 
         keep = []
         for c in conns:
-            if (not c.out and (c.closing or c.eof)) or now - c.last >= IDLE_S:
+            if (not c.out and (c.closing or c.eof)) or (c.ws is None and now - c.last >= IDLE_S):
                 os.close(c.fd)
             else:
                 keep.append(c)

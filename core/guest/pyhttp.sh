@@ -26,7 +26,8 @@
 # Checks: answers and their framing, a 256 KiB echo, a handler that fails
 # (500, then the next request is fine), writes and a path above /app
 # refused, a forged header refused (500), every clone its own random seed
-# and a fresh COUNT, the registry's loads, reuse, and an unknown tenant.
+# and a fresh COUNT, a WebSocket handler (wsclient.py python), the
+# registry's loads, reuse, and an unknown tenant.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --features isolation -q
@@ -203,6 +204,11 @@ for _ in range(3):
     s, b, r = req(c, "hello.example", "/tmp")
     assert s == 200 and json.loads(b) == {"count": 1, "files": ["count", "d", "log"], "log": 1000}, (s, b)
 print("ok    pyhttp: each fresh clone has its own empty /tmp (tmp=): a file written, a directory made, a rename and an append, gone by the next request")
+
+# WebSockets: the SDK's WebSocket class, in a template's clone (wsclient.py).
+sys.path.insert(0, ".")
+import wsclient
+wsclient.python(port, log)
 
 # The registry: an unknown tenant, then alpha's first request loads it.
 s, b, r = req(conn(), "nope.example")

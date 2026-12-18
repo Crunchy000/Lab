@@ -4,6 +4,7 @@
 gateway sends back byte by byte.
 
     python3 wsclient.py dispatch PORT    # the checks against linux/dispatch's echo
+    python3 wsclient.py python PORT LOG  # the Python SDK's, in guest/pyhttp.sh
 """
 
 import base64
@@ -376,5 +377,66 @@ def dispatch(port):
         ok(f"a quiet socket pinged by the gateway after {time.time() - t:.0f} s (under an ALB's 60 s), the pong taken, the socket still open")
 
 
+def python(port, log):
+    """The checks against linux/python/cap/test/hello.py's /ws, behind the
+    gateway: the SDK's WebSocket class (wasi_http.py) in a template's clone."""
+    def logged(text, secs=10):
+        end = time.time() + secs
+        while text not in open(log, "rb").read().decode("utf-8", "replace"):
+            assert time.time() < end, f"not logged: {text}"
+            time.sleep(0.1)
+
+    w = WS(port, "hello.example", extra=b"Sec-WebSocket-Protocol: chat, echo\r\n")
+    assert w.header(b"sec-websocket-protocol") == b"echo" and w.header(b"x-app") == b"hello", w.headers
+    assert w.recv_text() == "hello from python, echo"
+    for t in ("hi", "é ü ☃ 🐍", "x" * 70000):
+        w.text(t)
+        assert w.recv_text() == t
+    for n in (0, 1, 300 << 10):
+        b = os.urandom(n)
+        w.send(2, b)
+        assert w.recv() == (2, b)
+    w.send(1, "fragmented ".encode(), fin=False)
+    w.send(9, b"between")
+    w.send(0, "text ☃".encode(), fin=False)
+    w.send(0, b"", fin=True)
+    pongs = []
+    assert w.recv(pongs) == (1, "fragmented text ☃".encode())
+    w.text("n")
+    assert w.recv_text() == "8"
+    w.close()
+    w.expect_close({1000})
+    w.ended()
+    logged("hello app: socket closed 1000 after 8 messages")
+    ok("python: a WebSocket handler: its protocol and header in the 101, a greeting, text, binary up to 300 KiB, a fragmented message (a ping between), the socket's state kept, the client's close (on_close 1000)")
+
+    w = WS(port, "hello.example")
+    assert w.recv_text() == "hello from python, no protocol"
+    assert w.header(b"sec-websocket-protocol") is None
+    w.text("close")
+    assert w.expect_close({4000}) == 4000
+    w.close()
+    w.ended()
+    w = WS(port, "hello.example")
+    w.recv_text()
+    w.text("crash")
+    w.expect_close({1011})
+    w.ended()
+    logged("RuntimeError: asked to crash the socket")
+    w = WS(port, "hello.example")
+    w.recv_text()
+    w.send(1, b"\xff\xfe not utf-8")
+    w.expect_close({1007})
+    w.ended()
+    r = raw_http(port, b"GET /ws HTTP/1.1\r\nHost: hello.example\r\nConnection: close\r\n\r\n")
+    assert r.startswith(b"HTTP/1.1 500"), r[:100]
+    r = raw_http(port, b"GET /?name=after HTTP/1.1\r\nHost: hello.example\r\nConnection: close\r\n\r\n")
+    assert r.startswith(b"HTTP/1.1 200") and b"hello from python, after\n" in r, r[:300]
+    ok("python: the app's close (4000), an exception in on_message (1011, its traceback logged), text that is not UTF-8 (1007), a WebSocket for a plain GET (500), and the next request answered")
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "python":
+        python(int(sys.argv[2]), sys.argv[3])
+        sys.exit(0)
     {"dispatch": dispatch}[sys.argv[1]](int(sys.argv[2]))
