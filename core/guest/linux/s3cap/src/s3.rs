@@ -4,8 +4,13 @@
 //! `start-after`), and any call on one object or on the bucket for a task
 //! that passes calls on (`object`, `bucket_get`: the objects task), path-style,
 //! signed with AWS Signature Version 4, over the task's own TCP
-//! (`caprt::net`), plain HTTP. Any S3-compatible store answers these (our
-//! own `linux/objstore`, MinIO, S3).
+//! (`caprt::net`), plain HTTP, on connections kept open between calls.
+//! Any S3-compatible store answers these (our own `linux/objstore`,
+//! MinIO, S3). For AWS S3 itself: `host=s3.REGION.amazonaws.com` and
+//! `region=REGION` on the URL (S3 routes and signs by name), and temporary
+//! keys' `AWS_SESSION_TOKEN` beside the key. A directory bucket (S3 Express
+//! One Zone, `--x-s3`) lists without `start-after`, which it does not take;
+//! its HTTPS and session keys are still to do.
 //!
 //! A capability task has no name lookup: the endpoint is an address,
 //! `A.B.C.D:PORT`, and the task's command line must allow it (`out=`), or
@@ -15,6 +20,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use caprt::exec;
 use caprt::net;
@@ -39,7 +45,22 @@ pub struct S3 {
     region: String,
     key_id: String,
     secret: String,
+    /// `AWS_SESSION_TOKEN`, for temporary keys (a role's, or `aws login`'s):
+    /// sent and signed as `x-amz-security-token`.
+    token: Option<String>,
+    /// The Host header, if not the address: `host=NAME` (AWS S3 routes
+    /// and signs by name, `s3.REGION.amazonaws.com`, whatever address the
+    /// connection went to).
+    host_header: Option<String>,
+    /// A directory bucket (S3 Express One Zone, its name ending
+    /// `--x-s3`): its listings take no `start-after` and come unsorted.
+    directory: bool,
+    /// Connections a call left open (keep-alive), for the next calls.
+    idle: RefCell<Vec<net::Tcp>>,
 }
+
+/// The most idle connections kept for later calls.
+const IDLE_MAX: usize = 8;
 
 pub struct Response {
     pub status: u16,
@@ -103,10 +124,12 @@ impl S3 {
         }
         let mut endpoint = None;
         let mut region = String::from("us-east-1");
+        let mut host_header = None;
         for kv in q.split('&').filter(|x| !x.is_empty()) {
             match kv.split_once('=') {
                 Some(("endpoint", v)) => endpoint = Some(v.trim_start_matches("http://").trim_end_matches('/').to_string()),
                 Some(("region", v)) => region = v.to_string(),
+                Some(("host", v)) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b)) => host_header = Some(v.to_string()),
                 _ => return Err(format!("{s}: unknown option {kv}")),
             }
         }
@@ -123,6 +146,10 @@ impl S3 {
             region,
             key_id: need("AWS_ACCESS_KEY_ID")?,
             secret: need("AWS_SECRET_ACCESS_KEY")?,
+            token: env("AWS_SESSION_TOKEN").filter(|t| !t.is_empty()),
+            host_header,
+            directory: bucket.ends_with("--x-s3"),
+            idle: RefCell::new(Vec::new()),
         })
     }
 
@@ -184,7 +211,7 @@ impl S3 {
             let mut q = alloc::vec![(String::from("list-type"), String::from("2")), (String::from("prefix"), format!("{}{prefix}", self.prefix))];
             if let Some(t) = &token {
                 q.push((String::from("continuation-token"), t.clone()));
-            } else if let Some(a) = after {
+            } else if let Some(a) = after.filter(|_| !self.directory) {
                 q.push((String::from("start-after"), format!("{}{a}", self.prefix)));
             }
             let r = self.call(&self.request("GET", &format!("/{}", self.bucket), &q, &[], b""), MAX_ANSWER, false).await?;
@@ -202,6 +229,11 @@ impl S3 {
             if token.is_none() {
                 break;
             }
+        }
+        // A directory bucket answers start-after with 501 NotSupported, so
+        // the whole prefix was listed: what sorts after `after`, here.
+        if let (true, Some(a)) = (self.directory, after) {
+            out.retain(|k| k.as_str() > a);
         }
         out.sort();
         Ok(out)
@@ -231,7 +263,12 @@ impl S3 {
     fn request(&self, method: &str, path: &str, query: &[(String, String)], extra: &[(String, String)], body: &[u8]) -> Vec<u8> {
         let date = amz_date(wall_us() / 1_000_000);
         let ph = hex(&sha256(&[body]));
-        let mut headers = alloc::vec![(String::from("host"), self.host.clone()), (String::from("x-amz-content-sha256"), ph.clone()), (String::from("x-amz-date"), date.clone())];
+        let host = self.host_header.as_deref().unwrap_or(&self.host);
+        let mut headers = alloc::vec![(String::from("host"), String::from(host)), (String::from("x-amz-content-sha256"), ph.clone()), (String::from("x-amz-date"), date.clone())];
+        let mut extra = extra.to_vec();
+        if let Some(t) = &self.token {
+            extra.push((String::from("x-amz-security-token"), t.clone()));
+        }
         let more: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         headers.extend(extra.iter().cloned());
         let auth = sign(method, path, query, &headers, &ph, &date, &self.region, &self.key_id, &self.secret);
@@ -239,8 +276,7 @@ impl S3 {
         q.sort();
         let target = if q.is_empty() { enc(path, true) } else { format!("{}?{}", enc(path, true), q.join("&")) };
         let mut r = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\n{more}Authorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.host,
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nx-amz-content-sha256: {ph}\r\nx-amz-date: {date}\r\n{more}Authorization: {auth}\r\nContent-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -252,35 +288,74 @@ impl S3 {
     /// `max` bytes of it; `head`: to a `HEAD`, so with no body).
     async fn call(&self, req: &[u8], max: usize, head: bool) -> Result<Response, String> {
         let at = now_us().saturating_add(REQUEST_US);
+        // A connection an earlier call left open first (a new connection
+        // per call cost a round trip each: a TCP handshake, more with TLS).
+        // One the store has closed meanwhile fails before any answer comes:
+        // then once more on a new one. (A put sent twice that way is safe:
+        // dbshard reads back a conflict to see whether it was its own.)
+        let kept = self.idle.borrow_mut().pop();
+        if let Some(tcp) = kept {
+            match exec::deadline(at, self.exchange(&tcp, req, max, head)).await {
+                Some(Ok((r, keep))) => {
+                    self.keep(tcp, keep);
+                    return Ok(r);
+                }
+                Some(Err((e, true))) => return Err(format!("{}: {e}", self.host)),
+                Some(Err((_, false))) => {}
+                None => return Err(format!("{}: no answer within {} s", self.host, REQUEST_US / 1_000_000)),
+            }
+        }
         let tcp = net::with(|st| st.connect(self.ip, self.port)).map_err(|e| format!("{}: {}", self.host, caprt::rt::errno_name(e)))?;
         let go = async {
-            core::future::poll_fn(|cx| tcp.poll_connected(cx)).await?;
-            tcp.write_all(req).await?;
-            let mut buf = Vec::new();
-            let mut b = alloc::vec![0u8; 16 * 1024];
-            // Once the head is in, the whole answer's length (with a
-            // Content-Length): no parse until it has all arrived.
-            let mut want: Option<usize> = None;
-            loop {
-                if want.is_none_or(|w| buf.len() >= w) {
-                    if let Some(r) = parse_answer(&buf, head).map_err(|_| "a malformed answer")? {
-                        return Ok(r);
-                    }
-                    want = if head { None } else { whole_len(&buf) };
-                }
-                if buf.len() > max {
-                    return Err("an answer too large");
-                }
-                match tcp.read(&mut b).await? {
-                    0 => return Err("the connection closed before a whole answer"),
-                    n => buf.extend_from_slice(&b[..n]),
-                }
-            }
+            core::future::poll_fn(|cx| tcp.poll_connected(cx)).await.map_err(|e| (e, false))?;
+            self.exchange(&tcp, req, max, head).await
         };
         match exec::deadline(at, go).await {
-            Some(Ok(r)) => Ok(r),
-            Some(Err(e)) => Err(format!("{}: {e}", self.host)),
+            Some(Ok((r, keep))) => {
+                self.keep(tcp, keep);
+                Ok(r)
+            }
+            Some(Err((e, _))) => Err(format!("{}: {e}", self.host)),
             None => Err(format!("{}: no answer within {} s", self.host, REQUEST_US / 1_000_000)),
+        }
+    }
+
+    /// One request and its answer on `tcp`; whether the connection may be
+    /// used again. An error says whether any of an answer had come.
+    async fn exchange(&self, tcp: &net::Tcp, req: &[u8], max: usize, head: bool) -> Result<(Response, bool), (&'static str, bool)> {
+        tcp.write_all(req).await.map_err(|e| (e, false))?;
+        let mut buf = Vec::new();
+        let mut b = alloc::vec![0u8; 16 * 1024];
+        // Once the head is in, the whole answer's length (with a
+        // Content-Length): no parse until it has all arrived.
+        let mut want: Option<usize> = None;
+        loop {
+            if want.is_none_or(|w| buf.len() >= w) {
+                if let Some(r) = parse_answer(&buf, head).map_err(|_| ("a malformed answer", true))? {
+                    // Again only if the store will keep it open, and the
+                    // answer said where it ends.
+                    let close = r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+                    let framed = head || r.status == 204 || r.status == 304 || r.header("content-length").is_some() || r.header("transfer-encoding").is_some();
+                    return Ok((r, !close && framed));
+                }
+                want = if head { None } else { whole_len(&buf) };
+            }
+            if buf.len() > max {
+                return Err(("an answer too large", true));
+            }
+            match tcp.read(&mut b).await {
+                Ok(0) => return Err(("the connection closed before a whole answer", !buf.is_empty())),
+                Ok(n) => buf.extend_from_slice(&b[..n]),
+                Err(e) => return Err((e, !buf.is_empty())),
+            }
+        }
+    }
+
+    /// Keep `tcp` for a later call, if it may be used again and is still open.
+    fn keep(&self, tcp: net::Tcp, ok: bool) {
+        let mut idle = self.idle.borrow_mut();
+        if ok && idle.len() < IDLE_MAX && tcp.reusable() {
+            idle.push(tcp);
         }
     }
 }
@@ -301,8 +376,8 @@ fn tags(x: &str, t: &str) -> Vec<String> {
 
 /// A whole response at the front of `buf` (Content-Length or chunked), if
 /// it has all arrived. An answer with no length ends at the connection's
-/// end, which this client never waits for (`Connection: close` is asked
-/// for, and S3 gives a length).
+/// end, which this client never waits for (S3 gives a length; a call
+/// does not use such a connection again).
 pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, ()> {
     parse_answer(buf, false)
 }

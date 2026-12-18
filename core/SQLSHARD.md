@@ -78,11 +78,12 @@ whether a commit is accepted: the log does.
   number must collide, or the conditional write would decide nothing.
 * **Opening a database** (on the first request for it after its shard is
   taken): the newest snapshot that checks out (an older one if not), every
-  record after it, then the seal, a `Start` record under the node's epoch
-  at the next number. If an old owner took that number meanwhile, its
-  record is read too and the seal goes at the number after. Once a seal
-  stores, no other node can add to the log: a node writes a record only
-  after the one before it, and the one before the seal was already there.
+  record after it (read 16 at a time, each checked in order), then the
+  seal, a `Start` record under the node's epoch at the next number. If an
+  old owner took that number meanwhile, its record is read too and the
+  seal goes at the number after. Once a seal stores, no other node can add
+  to the log: a node writes a record only after the one before it, and the
+  one before the seal was already there.
 * **A commit** is a record at the next number, answered once it stores. If
   the number is taken by a record that is not the node's own, the node was
   deposed: the commit is refused (a definite no, safe to retry elsewhere)
@@ -175,8 +176,11 @@ C functions it calls (the heap, string functions) are Rust's
   shard N. The gateway does not change. `GET /status` shows every lease's
   line and the databases in memory.
 * **Not the owner.** A request for a shard the node does not serve wakes
-  that shard's lease, so the node takes it if it has run out, and waits up
-  to 2 s for it; then it is answered `retry`.
+  that shard's lease (one read at once), so the node takes it if it has
+  run out, and waits up to 2 s for it; then it is answered `retry`. The
+  node wants the shard only while a request waits for it: past that, it
+  reads the lease at its turn again (a standby node once asked kept
+  reading it every 100 ms).
 
 ```text
 abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
@@ -239,9 +243,27 @@ renewal every 3.3 s is about $4 a month per shard; each node's reads of
 each lease about $0.30 a month per shard; and each group of commits is a
 write, $5 per million groups. A busy database is the main cost: 100
 groups a second is about $1.30 an hour. S3 Express One Zone writes cost
-about a quarter as much and answer in single-digit milliseconds;
-whether its directory buckets take both conditional headers is to check
-before using it.
+about a quarter as much and answer in single-digit milliseconds.
+
+**Measured on AWS** (2026-12-18, eu-north-1a: the db task on the core on
+c7g.large, booted natively, its store reached through a signing relay on
+a helper in the same zone; p50 / p99 ms):
+
+| | S3 Standard | S3 Express One Zone |
+|---|---|---|
+| a record's put (`If-None-Match: *`) | 33 / 78 | 8 / 10 |
+| a renewal (`If-Match`) | 42 / 89 | 8 / 9 |
+| a record's get (restore) | 24 / 62 | 5 / 6 |
+| a commit, one client, end to end | 37 / 66 | 11 / 31 |
+
+Directory buckets take both conditional headers, and the races behave as
+on Standard (exactly one of four writers wins, the rest 412). But their
+`ListObjectsV2` takes no `start-after` (501), lists unsorted, and takes
+only prefixes ending in `/`; and they have no versioning, so the lease's
+history is not kept there. `s3cap` lists the whole prefix of a directory
+bucket (a name ending `--x-s3`) and drops what sorts up to `after`
+itself; it sorts every listing anyway. Directory buckets also take only
+HTTPS and their own session keys (`CreateSession`): to do.
 
 **Still to come**, after these steps: deleting records older than the
 oldest kept snapshot, and old snapshots (retention); a database bigger

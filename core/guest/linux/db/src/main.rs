@@ -98,8 +98,15 @@ impl Env for Store {
 struct Shard {
     /// The epoch this node serves it under, and until when (µs).
     serving: Option<(u64, u64)>,
-    /// A request for it came in while this node did not serve it.
-    wanted: bool,
+    /// Requests for it came in while this node did not serve it, the last
+    /// of them waiting until then (µs): the lease loop tries to take it
+    /// until then, and no longer. (A flag that stayed set until the node
+    /// served made a standby node, asked once for a shard another node
+    /// holds, read that lease every 100 ms for as long as it was held.)
+    wanted_until: u64,
+    /// A request came in since the lease loop last looked: read the lease
+    /// at once rather than at its turn (once per request, not every pass).
+    wake: bool,
     status: String,
 }
 
@@ -251,8 +258,11 @@ async fn leases(st: Rc<State>, me: String, cfg: lease::Config) {
     let mut ls: Vec<Lease> = (0..st.shards.len() as u32).map(|s| Lease::new(s, &me, cfg)).collect();
     loop {
         for (i, l) in ls.iter_mut().enumerate() {
-            let want = st.shards[i].borrow().wanted;
-            if want && l.serving(st.store.now_ms()).is_none() {
+            let (want, wake) = {
+                let mut sh = st.shards[i].borrow_mut();
+                (now_us() < sh.wanted_until, core::mem::take(&mut sh.wake))
+            };
+            if wake && l.serving(st.store.now_ms()).is_none() {
                 l.wake();
             }
             if l.due(st.store.now_ms()) {
@@ -270,7 +280,7 @@ async fn leases(st: Rc<State>, me: String, cfg: lease::Config) {
             let mut sh = st.shards[i].borrow_mut();
             sh.serving = l.serving(now).zip(l.valid_until()).map(|(e, u)| (e, u * 1000));
             if sh.serving.is_some() {
-                sh.wanted = false;
+                sh.wanted_until = 0;
             }
             sh.status = l.status(now);
         }
@@ -353,8 +363,12 @@ async fn serve(st: Rc<State>, link: Link) {
     }
     // A shard this node does not serve: ask for it, and wait a little.
     if serving(&st, shard).is_none() {
-        st.shards[shard as usize].borrow_mut().wanted = true;
         let give_up = now_us() + TAKE_WAIT_MS * 1000;
+        {
+            let mut sh = st.shards[shard as usize].borrow_mut();
+            sh.wanted_until = sh.wanted_until.max(give_up);
+            sh.wake = true;
+        }
         while serving(&st, shard).is_none() && now_us() < give_up {
             exec::sleep_until(now_us() + 20_000).await;
         }
