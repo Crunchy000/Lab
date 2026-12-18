@@ -1,4 +1,4 @@
-//! One database as the owner of its shard serves it: restored from the
+//! One database as its owner serves it: restored from the
 //! store on the first request under an epoch, then groups of batches, each
 //! group's changes stored as one log record before any of its answers go
 //! out (group commit).
@@ -80,7 +80,7 @@ impl Shelf {
         self.open.is_some()
     }
 
-    /// Drop the database from memory (the shard was lost).
+    /// Drop the database from memory (its lease was lost).
     pub fn drop_db(&mut self) {
         self.open = None;
     }
@@ -101,6 +101,7 @@ impl Shelf {
                 }
             }
         }
+        let t0 = env.now_ms();
         let (log, r) = Log::open(env, &self.prefix, epoch, self.cfg.log).await.map_err(|e| err(&e))?;
         let snap = r.image.is_some();
         let mut bytes = r.image.unwrap_or_default();
@@ -108,10 +109,11 @@ impl Shelf {
             pages::apply(&mut bytes, p)?;
         }
         self.note = Some(alloc::format!(
-            "restored under epoch {epoch}: {}, {} records after it, {} bytes",
+            "restored under epoch {epoch}: {}, {} records after it, {} bytes, in {} ms",
             if snap { alloc::format!("the snapshot at record {}", r.base) } else { "no snapshot".to_string() },
             r.payloads.len(),
-            bytes.len()
+            bytes.len(),
+            env.now_ms().saturating_sub(t0)
         ));
         let db = Db::open(bytes, self.cfg.limits)?;
         // Opening wrote nothing; start the record of changes clean anyway.

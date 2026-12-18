@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Functions' own SQL databases (db_open, SQLSHARD.md): JS and Python
-# registry tenants (env.DB, test/db.js; lab_db, test/db.py) running batches on their own database through the node's db
-# task (linux/db, role=db), which holds each shard's lease in
-# S3-compatible object storage (moto, on the host) and writes every
-# commit to the database's log there before it answers. Two boots of one
-# node on the same bucket: the second is a new node (its own name), which
-# takes the shards once the first's leases run out and restores each
-# database from the store. Each language on its own prefix (sql-js/,
-# sql-py/); DB_LANGS="js" for one.
+# registry tenants (env.DB, test/db.js; lab_db, test/db.py) running
+# batches on their own database through the node's db task (linux/db,
+# role=db), which holds each database's lease in S3-compatible object
+# storage (moto, on the host) and writes every commit to the database's
+# log there before it answers. Two boots of one node on the same bucket:
+# the second is a new node (its own name), which takes each database once
+# the first's lease on it runs out (or was given up) and restores it from
+# the store. Each language on its own prefix (sql-js/, sql-py/);
+# DB_LANGS="js" for one.
 #
 #   alpha  tenant=20 db=0     alpha2 tenant=20 db=0 (a database of its own)
 #   beta   tenant=21 db=1     gamma  tenant=22 (no db=: none)
-#   the db task: tenant 7, s3://lab/sql-LANG, shards=2, lease_ms=3000,
+#   the db task: tenant 7, s3://lab/sql-LANG, lease_ms=3000, idle_s=8,
 #   snap_every=5, its keys in /secrets/7/db.env, health on port 8091
 #
 # Checks, in the first boot: a table made, rows written and read (first(),
@@ -21,13 +22,15 @@
 # from one request all answered, in fewer groups than writes (group
 # commit; Python's in one batch); BEGIN, a writable PRAGMA and ATTACH refused; alpha2, another
 # function of the same tenant, has a database of its own; beta's database
-# in shard 1; the 33rd call in a request refused, 32 again in the next;
-# gamma refused; each shard's health check 200 on this node, 404 for a
-# shard there is not; the store holds each shard's lease and each
-# database's log and a snapshot, under sql-LANG/ only, nothing for gamma. In
-# the second: the same rows, read through a new node that took the
-# shards over (a new epoch) and restored each database from its snapshot
-# and the records after it; a write there, kept.
+# too; the 33rd call in a request refused, 32 again in the next; gamma
+# refused; each database's health check 200 on this node, 503 for one it
+# does not hold; the store holds each database's lease, log and a
+# snapshot, under sql-LANG/ only, nothing for gamma; beta, idle for 8 s,
+# has its lease given up (the store's lease lasts 0 ms) and is taken again
+# and restored on its next request. In the second: the same rows, read
+# through a new node that took each database over (a new epoch) and
+# restored it from its snapshot and the records after it; a write there,
+# kept.
 set -euo pipefail
 cd "$(dirname "$0")"
 moto="${DB_MOTO:-${OBJECTS_MOTO:-$(command -v moto_server || echo /tmp/moto/bin/moto_server)}}"
@@ -123,7 +126,7 @@ boot() {
   # The db task: its own TCP (its health port, and the store's one
   # address, out=, which the core checks), the store's keys in its own
   # tenant's secrets.
-  printf '%s\0' "net=8091 abi=cap db s3://lab/sql-$lang?endpoint=10.0.2.2:$s3port shards=2 node=node$phase lease_ms=3000 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql-$lang?endpoint=10.0.2.2:$s3port node=node$phase lease_ms=3000 idle_s=8 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
   local loaders=()
   for k in 0 1 2 3 4 5 6; do
     loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
@@ -247,36 +250,52 @@ if phase == 1:
     call("alpha2", "/put", shard=0, k="a", v="alpha2's")
     need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("alpha", "/get", shard=0, k="a")["v"] == "apple", "each keeps its own rows")
     call("beta", "/setup", shard=1)
-    call("beta", "/put", shard=1, k="b", v="beta in shard 1")
-    need(call("beta", "/get", shard=1, k="b")["v"] == "beta in shard 1", "beta's database, in shard 1")
+    call("beta", "/put", shard=1, k="b", v="beta's row")
+    need(call("beta", "/get", shard=1, k="b")["v"] == "beta's row", "beta's database")
     for _ in range(2):
         r = call("alpha", "/many", shard=0, n=34)
         need(r["ok"] == 32 and r["failed"] == 2 and "32" in (r["error"] or ""), "alpha's 33rd call in a request refused, 32 again in the next", r)
     r = call("gamma", "/count")
     need(not r["ok"] and "no db=" in r["error"], "gamma (no db=) refused", r)
-    for s in (0, 1):
-        st, b = health(f"/shard/{s}/health")
-        need(st == 200 and f"serving shard {s}" in b, f"shard {s}'s health check: 200 on this node", (st, b))
-    st, b = health("/shard/7/health")
-    need(st == 404, "a shard there is not: 404", (st, b))
+    for d in ("alpha", "alpha2", "beta"):
+        call(d, "/count", shard=1 if d == "beta" else 0)
+        st, b = health(f"/db/{d}/health")
+        need(st == 200 and f"serving {d}" in b, f"{d}'s health check: 200 on this node", (st, b))
+    st, b = health("/db/nope/health")
+    need(st == 503, "a database it does not hold: 503", (st, b))
     st, b = health("/status")
     need(st == 200 and "alpha" in b, "the status page names the databases in memory", b)
     keys = stored()
-    need(P + "shard/0000/lease" in keys and P + "shard/0001/lease" in keys, "each shard's lease", keys)
+    need(all(P + f"db/{d}/lease" in keys for d in ("alpha", "alpha2", "beta")) and not any(k.startswith(P + "shard/") for k in keys), "each database's lease, beside its log", keys)
     need(any(k.startswith(P + "db/alpha/log/") for k in keys) and any(k.startswith(P + "db/alpha2/log/") for k in keys) and any(k.startswith(P + "db/beta/log/") for k in keys), "each database's log", keys)
     need(any(k.startswith(P + "db/alpha/snap/") for k in keys), "alpha's snapshot (snap_every=5)", keys)
     need(not any("gamma" in k for k in keys), "nothing for gamma")
     out = serial()
     need(re.search(r"db: alpha: a snapshot at record \d+", out), "the db task logs its snapshots", out[-2000:])
+    # Idle for idle_s: beta's lease given up, then taken again.
+    t0 = time.time()
+    while "db: beta: no request for 8 s: its lease given up" not in serial() and time.time() - t0 < 30:
+        time.sleep(0.5)
+    need("db: beta: no request for 8 s: its lease given up" in serial(), f"beta, idle 8 s: its lease given up ({time.time() - t0:.1f} s)", serial()[-2000:])
+    st, b = health("/db/beta/health")
+    need(st == 503, "and no longer served", b)
+    c = http.client.HTTPConnection("127.0.0.1", s3port, timeout=30)
+    c.request("GET", f"/lab/{P}db/beta/lease", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
+    body = c.getresponse().read().decode()
+    need(" lease_ms=0" in body, "the store's lease on it lasts 0 ms", body)
+    t1 = time.time()
+    need(call("beta", "/get", shard=1, k="b")["v"] == "beta's row", f"beta's next request: taken again and restored ({time.time() - t1:.2f} s)")
+    m = re.findall(r"db: beta: restored under epoch (\d+): .* in (\d+) ms", serial())
+    need(len(m) >= 2 and int(m[-1][0]) == int(m[0][0]) + 1, f"under the next epoch, restored in {m and m[-1][1]} ms", serial()[-2000:])
     n = call("alpha", "/count", shard=0)
     open(sys.argv[4] + ".count", "w").write(json.dumps(n))
 else:
     t1 = time.time()
     r = call("alpha", "/count", shard=0)
-    need(r["ok"] and r["n"] == 25, f"alpha's rows read through the new node after it took shard 0 ({time.time() - t1:.1f} s)", r)
+    need(r["ok"] and r["n"] == 25, f"alpha's rows read through the new node after it took alpha's lease ({time.time() - t1:.1f} s)", r)
     need(call("alpha", "/get", shard=0, k="t19")["v"] == "together 19" and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "the same rows as written")
     need(call("alpha", "/types", shard=0)["b"] == [0, 1, 2, 254, 255], "and blobs")
-    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("beta", "/get", shard=1, k="b")["v"] == "beta in shard 1", "alpha2's and beta's too")
+    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("beta", "/get", shard=1, k="b")["v"] == "beta's row", "alpha2's and beta's too")
     out = serial()
     m = re.search(r"db: alpha: restored under epoch (\d+): the snapshot at record \d+, \d+ records after it", out)
     need(m and int(m.group(1)) >= 2, f"alpha restored from its snapshot and the records after it, under a new epoch ({m and m.group(1)})", out[-3000:])

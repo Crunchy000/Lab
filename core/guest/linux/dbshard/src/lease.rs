@@ -1,14 +1,20 @@
-//! Who owns a shard: one small object, `shard/NNNN/lease`, as text a
-//! person can read (`aws s3 cp s3://BUCKET/shard/0003/lease -`):
+//! Who owns a database: one small object beside its log,
+//! `db/NAME/lease`, as text a person can read (`aws s3 cp
+//! s3://BUCKET/db/NAME/lease -`):
 //!
 //! ```text
 //! owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT]
 //! ```
 //!
+//! A node takes a database's lease on the first request for it and gives
+//! it up once the database has been idle a while (`release`), so the
+//! leases being renewed are the databases in use, each on the node its
+//! requests reached first (`SQLSHARD.md`, "A lease per database").
+//!
 //! `addr` is where the owner's db task takes other nodes' batches for the
-//! shard's databases (`SQLSHARD.md`, "Batches from any node"): a node that
-//! does not serve a shard sends a run's batch there, so a function's run
-//! can be on any node. It decides nothing about who owns the shard.
+//! database (`SQLSHARD.md`, "Batches from any node"): a node that does not
+//! serve it sends a run's batch there, so a function's run can be on any
+//! node. It decides nothing about who owns the database.
 //!
 //! * **The owner** writes it again every third of the lease (`renewal`
 //!   one higher), each time only if it is still the version the owner
@@ -17,14 +23,14 @@
 //!   stored: so for at most that long after its last word, whatever the
 //!   network does. A renewal that finds another version there was
 //!   deposed: it stops at once.
-//! * **Another node** takes the shard only when one wants it (a request
+//! * **Another node** takes the database only when one wants it (a request
 //!   for it arrived) and only once it has seen the same version stay there
 //!   for a whole lease (`lease_ms` as the owner wrote it) by its own clock:
 //!   the owner, whose last renewal stored before that version was first
 //!   read, has stopped counting itself the owner by then, if the clocks'
 //!   rates differ by less than an eighth. It writes itself in with the
 //!   epoch one higher, again only if that version is still there. With no
-//!   lease object at all, the first node that wants the shard writes one,
+//!   lease object at all, the first node that wants it writes one,
 //!   epoch 1, only if there is still none (`If-None-Match: *`).
 //! * **A put whose outcome is not known** (a timeout, a dropped
 //!   connection) is tried again with the same body. If the body there is
@@ -33,7 +39,8 @@
 //!
 //! The lease never decides whether a commit is accepted: the log's seal
 //! does (`crate::log`). It decides which node serves, and makes sure a
-//! node that lost the shard stops answering reads before another begins.
+//! node that lost the database stops answering reads before another
+//! begins.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -122,7 +129,7 @@ pub fn parse_addr(v: &str) -> Option<([u8; 4], u16)> {
     Some((o, port))
 }
 
-/// Another node that holds a shard, as this node last saw its lease
+/// Another node that holds a database, as this node last saw its lease
 /// (`Lease::elsewhere`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -165,7 +172,8 @@ struct Pending {
 }
 
 pub struct Lease {
-    pub shard: u32,
+    /// The database's name.
+    pub db: String,
     key: String,
     me: String,
     /// Written into each of this node's lease bodies (`Body::addr`).
@@ -178,10 +186,10 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// The lease on `shard`, as node `me` (a name no other node, and no
+    /// The lease on database `db`, as node `me` (a name no other node, and no
     /// earlier run of this one, uses).
-    pub fn new(shard: u32, me: &str, cfg: Config) -> Lease {
-        Lease { shard, key: Self::key_of(shard), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0 }
+    pub fn new(db: &str, me: &str, cfg: Config) -> Lease {
+        Lease { db: db.to_string(), key: Self::key_of(db), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0 }
     }
 
     /// The same, saying in each lease body it writes that this node takes
@@ -191,11 +199,11 @@ impl Lease {
         self
     }
 
-    pub fn key_of(shard: u32) -> String {
-        format!("shard/{shard:04}/lease")
+    pub fn key_of(db: &str) -> String {
+        format!("db/{db}/lease")
     }
 
-    /// The epoch this node serves the shard under, while it may.
+    /// The epoch this node serves the database under, while it may.
     pub fn serving(&self, now: u64) -> Option<u64> {
         match &self.state {
             State::Owned { epoch, valid_until, .. } if now < *valid_until => Some(*epoch),
@@ -203,7 +211,7 @@ impl Lease {
         }
     }
 
-    /// Another node that holds the shard, as this node last read its
+    /// Another node that holds the database, as this node last read its
     /// lease: its owner, unless this node has seen that same version stay
     /// there for a whole lease (it ran out). `None` if this node serves it,
     /// if no one does (no lease, one that ran out or was released, one that
@@ -219,7 +227,7 @@ impl Lease {
         }
     }
 
-    /// Whether `step` has work whether or not a request wants the shard:
+    /// Whether `step` has work whether or not a request wants the database:
     /// a lease this node holds (renewed, or found lapsed), or a put whose
     /// outcome it does not know yet. A lease it does not hold needs a read
     /// only when a request wants it (`SQLSHARD.md`, "Reads only when
@@ -228,7 +236,7 @@ impl Lease {
         matches!(self.state, State::Owned { .. }) || self.pending.is_some()
     }
 
-    /// A request for the shard came in and this node does not serve it:
+    /// A request for the database came in and this node does not serve it:
     /// read the lease at the next `step` rather than wait for its turn.
     pub fn wake(&mut self) {
         if !matches!(self.state, State::Owned { .. }) {
@@ -256,29 +264,29 @@ impl Lease {
 
     /// One line for `/status` and the log.
     pub fn status(&self, now: u64) -> String {
-        let s = self.shard;
+        let s = &self.db;
         match &self.state {
-            State::Unknown => format!("shard {s}: not read yet"),
-            State::Absent => format!("shard {s}: no owner"),
+            State::Unknown => format!("db {s}: not read yet"),
+            State::Absent => format!("db {s}: no owner"),
             State::Other(seen) => {
                 let age = now.saturating_sub(seen.since);
                 match &seen.body {
-                    Some(b) => format!("shard {s}: owner {} epoch {} renewal {}, unchanged for {age} ms of {}", b.owner, b.epoch, b.renewal, b.lease_ms),
-                    None => format!("shard {s}: an unreadable lease, unchanged for {age} ms"),
+                    Some(b) => format!("db {s}: owner {} epoch {} renewal {}, unchanged for {age} ms of {}", b.owner, b.epoch, b.renewal, b.lease_ms),
+                    None => format!("db {s}: an unreadable lease, unchanged for {age} ms"),
                 }
             }
             State::Owned { epoch, renewal, valid_until, .. } => {
                 if now < *valid_until {
-                    format!("shard {s}: this node, epoch {epoch} renewal {renewal}, {} ms left", valid_until - now)
+                    format!("db {s}: this node, epoch {epoch} renewal {renewal}, {} ms left", valid_until - now)
                 } else {
-                    format!("shard {s}: this node's, epoch {epoch}, lapsed (renewals failing)")
+                    format!("db {s}: this node's, epoch {epoch}, lapsed (renewals failing)")
                 }
             }
         }
     }
 
     /// Renew the lease when due, or read it; with `want` (a request for the
-    /// shard came in), take it when it has run out. An error is only for
+    /// database came in), take it when it has run out. An error is only for
     /// the log: the state stays as safe as before.
     pub async fn step<E: Env>(&mut self, env: &E, want: bool) -> Result<(), String> {
         let now = env.now_ms();
@@ -321,9 +329,9 @@ impl Lease {
         }
     }
 
-    /// Give the shard up (a node shutting down): stop serving at once, then
-    /// write the lease as lasting 0 ms, so that the next node to want it
-    /// takes it without waiting.
+    /// Give the database up (idle a while, or a node shutting down): stop
+    /// serving at once, then write the lease as lasting 0 ms, so that the
+    /// next node to want it takes it without waiting.
     pub async fn release<E: Env>(&mut self, env: &E) -> Result<(), String> {
         if let State::Owned { epoch, renewal, etag, .. } = self.state.clone() {
             self.state = State::Unknown;
