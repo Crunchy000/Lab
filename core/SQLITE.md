@@ -528,7 +528,8 @@ three real machines.
 apps query over the network, with the same replication and bookmarks.
 
 **Before production**: TLS to object storage (plain HTTP to the S3
-endpoint for now; rustls is already linked by the web app), conditional
+endpoint for now; rustls is already linked by the web app, and s3cap has
+it for the db task, `guest/linux/captls`), conditional
 writes (`If-None-Match: *`) to enforce write-once on the server too,
 retention (deleting objects older than the restore window, a snapshot
 boundary at a time), authenticate the replication connection

@@ -4274,6 +4274,25 @@ pub enum UartKind {
 
 pub const EFI_MAP_MAGIC: [u8; 8] = *b"LABEMAP1";
 
+/// The firmware's clock as the EFI loader read it (UEFI GetTime), for a
+/// machine with no real-time clock the core reads itself (an AWS Graviton
+/// instance), in the 32 bytes before the memory map: `EFI_TIME_MAGIC`,
+/// seconds since the Unix epoch (u64), nanoseconds (u64), and the virtual
+/// counter (CNTVCT_EL0) just after (u64).
+pub const EFI_TIME_MAGIC: [u8; 8] = *b"LABTIME1";
+
+/// The firmware's clock in a blob, if the loader left it: (seconds since
+/// the epoch, nanoseconds, the counter then).
+pub fn efi_time(b: &[u8]) -> Option<(u64, u64, u64)> {
+    Acpi::from_blob(b)?;
+    let at = (rd32(b, 12)? as usize).checked_sub(32)?;
+    if b.get(at..at.checked_add(8)?)? != EFI_TIME_MAGIC {
+        return None;
+    }
+    let (secs, ns, cnt) = (rd64(b, at + 8)?, rd64(b, at + 16)?, rd64(b, at + 24)?);
+    (secs > 0 && ns < 1_000_000_000).then_some((secs, ns, cnt))
+}
+
 /// The memory map in a blob.
 #[derive(Clone, Copy)]
 pub struct EfiMap<'a> {

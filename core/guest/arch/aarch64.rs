@@ -8,6 +8,15 @@ const UART: usize = 0x0900_0000;
 pub const MACHINE: &str = "QEMU -M virt";
 /// The clock `rtc_init` reads, for the boot log.
 pub const RTC: &str = "PL031 real-time clock";
+
+/// The wall clock's source, as `rtc_init` found it.
+pub fn rtc_name() -> &'static str {
+    if crate::hw::on_qemu() {
+        RTC
+    } else {
+        "the firmware's clock (UEFI GetTime, read by the EFI loader)"
+    }
+}
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "EL0";
 pub const CPU_ON: &str = "PSCI CPU_ON";
@@ -699,13 +708,20 @@ pub fn now_us() -> u64 {
 static BOOT_EPOCH_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Read the real-time clock once, at boot: its whole seconds, less the time
-/// since boot. Returns the seconds read (0: no clock).
-pub fn rtc_init() -> u64 {
+/// since boot (`blob`: what the EFI loader left, for its clock). Returns
+/// the seconds read (0: no clock).
+pub fn rtc_init(blob: &[u8]) -> u64 {
     // PL031: RTCDR (offset 0) is seconds since the epoch; the peripheral ID
     // at 0xfe0 reads 0x31 for a PL031, so a missing device is not taken for
     // the clock.
     if !crate::hw::on_qemu() {
-        return 0; // only QEMU's machine has its PL031 here
+        // Only QEMU's machine has its PL031 here. Booted through UEFI (an
+        // AWS instance), the firmware's clock as the loader read it, and
+        // the counter then.
+        let Some((secs, ns, cnt)) = crate::hw::efi_time(blob) else { return 0 };
+        let at = secs.saturating_mul(1_000_000).saturating_add(ns / 1000).saturating_sub(count_us(cnt));
+        BOOT_EPOCH_US.store(at, core::sync::atomic::Ordering::Relaxed);
+        return secs;
     }
     let base = 0x0901_0000usize;
     let id = unsafe { crate::hw::mmio::r32(base + 0xfe0) } & 0xff;

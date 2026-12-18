@@ -570,7 +570,8 @@ until a gap of one sweep), and adding a tenant without editing the
 registry file.
 
 The store is reached by address, over plain HTTP, as for the log shipper:
-a capability task looks up no names and has no TLS yet. So the store is
+a capability task looks up no names, and the loader is built without
+s3cap's TLS (its `tls` feature, which the db task uses). So the store is
 one on the machines' own network (MinIO, or our own object store once it
 is back) or a TLS-ending proxy there in front of S3 or R2.
 
@@ -825,18 +826,34 @@ shards, their leases, the log, failover and routing.
   not a template or a clone, nor also the egress or objects task):
 
   ```text
-  net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT shards=N node=NAME
-      [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
-      role=db tcp=own listen=NAME out=A.B.C.D:PORT env=/secrets/T/db.env
+  net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
+      shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
+      role=db tcp=own listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80] [env=/secrets/T/db.env]
   ```
 
-  It logs each group of commits (`NAME: a group of K: ... log at record
-  N`), each restore and each snapshot, never a statement or a value.
+  The store over plain HTTP, or HTTPS (`s3cap`'s TLS, `guest/linux/captls`:
+  rustls on ring, the Mozilla roots), on connections kept open. On AWS S3:
+  `host=s3.REGION.amazonaws.com` (the Host header and the certificate's
+  name); a directory bucket (S3 Express One Zone, `NAME--ZONE--x-s3`) at
+  its zone's endpoint, which s3cap names itself, with session keys from
+  `CreateSession`. Its keys from `env=` (`AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), or with `keys=imds` the
+  EC2 instance's role's, from the instance metadata (IMDSv2, plain HTTP to
+  169.254.169.254, which `out=` names), fetched again before they expire.
+  The endpoint is an address: a task looks up no names.
+
+  It counts each database's groups of commits on its status page
+  (`GET /status`: `db NAME: ..., G groups of B batches: ...`) and logs
+  them every 10 s (`NAME: G groups of B batches: ... in T ms; log at
+  record N`; a line a group was the limit on EC2, whose serial console
+  takes about 30 such lines a second), each restore and each snapshot,
+  never a statement or a value.
 
 `guest/db.sh` checks it from JS tenants against moto on the host, in two
 boots of a node on one bucket: rows written and read back, every kind of
 value, a batch that fails keeping none of its statements, twenty writes at
-once from one request answered in fewer groups than writes, BEGIN, a
+once from one request answered in fewer groups than writes (its status
+page's count), BEGIN, a
 writable PRAGMA and ATTACH refused, two functions of one tenant with
 databases apart, the 33rd call of a request refused and a function without
 `db=` refused, each shard's health check; then a new node that takes the

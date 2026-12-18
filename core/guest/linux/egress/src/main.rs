@@ -43,8 +43,6 @@ extern crate alloc;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod fetch;
 
-mod tls;
-
 extern crate caprt;
 
 caprt::entry!("egress", main);
@@ -56,6 +54,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 
+use captls::Conn;
 use caprt::exec::{self, Exec};
 use caprt::link::Link;
 use caprt::net::{self, Tcp};
@@ -149,22 +148,6 @@ fn read_ca(path: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[derive(Debug)]
-struct Now;
-
-impl rustls::time_provider::TimeProvider for Now {
-    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
-        let us = rt::wall_us();
-        (us > 0).then(|| rustls::pki_types::UnixTime::since_unix_epoch(core::time::Duration::from_micros(us)))
-    }
-}
-
-fn entropy(b: &mut [u8]) -> Result<(), getrandom::Error> {
-    capabi::random_get(b).map_err(|_| getrandom::Error::UNSUPPORTED)
-}
-
-getrandom::register_custom_getrandom!(entropy);
-
 fn main() {
     let args = rt::args();
     let mut dns = None;
@@ -219,7 +202,7 @@ fn main() {
     // deprecation note is that it has no post-quantum key exchange.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = match rustls::ClientConfig::builder_with_details(provider, Arc::new(Now)).with_safe_default_protocol_versions() {
+    let tls = match rustls::ClientConfig::builder_with_details(provider, Arc::new(captls::Now)).with_safe_default_protocol_versions() {
         Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
         Err(e) => {
             rt::print(format!("egress: TLS: {e:?}\n").as_bytes());
@@ -473,90 +456,32 @@ async fn lookup(cfg: &Cfg, n: &str, until: u64) -> Result<Vec<[u8; 4]>, &'static
 /// The connection to the origin: plain, or TLS over it; or the link to a
 /// function called.
 enum Up {
-    Plain(Tcp),
-    Tls(Tcp, tls::Tls),
+    Conn(Conn),
     Link(Link),
 }
 
 impl Up {
-    async fn flush(tcp: &Tcp, t: &mut tls::Tls) -> Result<(), &'static str> {
-        if !t.out.is_empty() {
-            tcp.write_all(&t.out).await.map_err(|_| code::CONNECTION_TERMINATED)?;
-            t.out.clear();
-        }
-        Ok(())
-    }
-
-    /// TLS bytes from the origin; false at its end.
-    async fn fill(tcp: &Tcp, t: &mut tls::Tls) -> Result<bool, &'static str> {
-        let room = t.room();
-        if room.is_empty() {
-            return Err(code::TLS_PROTOCOL_ERROR);
-        }
-        let k = tcp.read(room).await.map_err(|_| code::CONNECTION_TERMINATED)?;
-        t.filled(k);
-        Ok(k > 0)
-    }
-
     async fn handshake(&mut self) -> Result<(), &'static str> {
-        let Up::Tls(tcp, t) = self else { return Ok(()) };
-        loop {
-            let need = t.pump()?;
-            Self::flush(tcp, t).await?;
-            if t.ready {
-                return Ok(());
-            }
-            match need {
-                tls::Need::Done => return Err(code::TLS_PROTOCOL_ERROR),
-                tls::Need::Input => {
-                    if !Self::fill(tcp, t).await? {
-                        return Err(code::TLS_PROTOCOL_ERROR);
-                    }
-                }
-            }
+        match self {
+            Up::Conn(c) => c.handshake().await,
+            Up::Link(_) => Ok(()),
         }
     }
 
     async fn write_all(&mut self, b: &[u8]) -> Result<(), &'static str> {
         match self {
-            Up::Plain(tcp) => tcp.write_all(b).await.map_err(|_| code::CONNECTION_TERMINATED),
+            Up::Conn(c) => c.write_all(b).await,
             Up::Link(l) => l.write_all(b).await.map_err(|e| if e == capabi::nr::ECONNREFUSED { code::CONNECTION_REFUSED } else { code::CONNECTION_TERMINATED }),
-            Up::Tls(tcp, t) => {
-                t.send(b);
-                t.pump()?;
-                Self::flush(tcp, t).await
-            }
         }
     }
 
     /// Some of the answer into `b`: how many (0: the origin is done).
     async fn read(&mut self, b: &mut [u8]) -> Result<usize, &'static str> {
         match self {
-            Up::Plain(tcp) => tcp.read(b).await.map_err(|_| code::CONNECTION_TERMINATED),
+            Up::Conn(c) => c.read(b).await,
             // A link the core refused (the function's layer failed to
             // build) says so; any other end is the run's.
             Up::Link(l) => l.read(b).await.map_err(|e| if e == capabi::nr::ECONNREFUSED { code::CONNECTION_REFUSED } else { code::CONNECTION_TERMINATED }),
-            Up::Tls(tcp, t) => loop {
-                if t.has_plain() {
-                    return Ok(t.take_plain(b));
-                }
-                if t.peer_closed {
-                    return Ok(0);
-                }
-                let need = t.pump()?;
-                Self::flush(tcp, t).await?;
-                if t.has_plain() {
-                    continue;
-                }
-                if t.peer_closed || matches!(need, tls::Need::Done) {
-                    return Ok(0);
-                }
-                // The origin's end without close_notify: the framing says
-                // whether the answer was whole.
-                if !Self::fill(tcp, t).await? {
-                    return Ok(0);
-                }
-            },
         }
     }
 
@@ -599,9 +524,9 @@ async fn fetch(cfg: &Cfg, req: &fetchproto::Request, link: &Link, until: u64, se
             Host::Ip(a) => rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::V4(rustls::pki_types::Ipv4Addr::from(*a))),
             Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| code::HTTP_REQUEST_URI_INVALID)?,
         };
-        Up::Tls(tcp, tls::Tls::new(cfg.tls.clone(), name)?)
+        Up::Conn(Conn::tls(tcp, cfg.tls.clone(), name)?)
     } else {
-        Up::Plain(tcp)
+        Up::Conn(Conn::Plain(tcp))
     };
     match exec::deadline(by, up.handshake()).await {
         Some(r) => r?,
