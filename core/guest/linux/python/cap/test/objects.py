@@ -15,9 +15,8 @@ def fields(o):
 
 
 def pattern(n):
-    """n bytes, i & 255 at byte i: made in C, not a byte at a time (a
-    generator of 3 MiB takes seconds of CPU under QEMU, past the core's
-    3 s watchdog for a run that makes no call)."""
+    # i & 255 at byte i, built in C: a generator of 3 MiB under TCG runs
+    # past the clone's 3 s without a syscall.
     return (bytes(range(256)) * (n // 256 + 1))[:n]
 
 

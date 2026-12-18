@@ -4,9 +4,14 @@ The plan, set on 2026-12-17: bring the database back for functions on the
 capability ABI, replacing `sqlrep`'s node-to-node replication (SQLITE.md)
 with something simpler to deploy, configure, maintain and debug.
 
-* **Nodes never talk to each other.** No peer ports, no discovery, no
-  failure detection between nodes. Each node talks only to object storage.
-  Every node is the same and needs only the bucket and the shard count.
+* **Nodes share nothing but object storage.** No discovery, no failure
+  detection, no replication between nodes: who owns what, and every
+  commit, is decided there. Every node is the same and needs only the
+  bucket and the shard count. The one thing a node sends another is a
+  run's batch for a shard the other holds, to the address in that shard's
+  lease (see "Batches from any node"), so a function can run on any node
+  while its database calls go to its shard's owner, as a Worker's D1
+  calls do.
 * **One writer per shard.** Functions' databases are grouped in shards (a
   shard holds many functions, of any tenants). Whoever holds a shard's
   **lease** in object storage serves every database in it. Each database
@@ -31,7 +36,8 @@ Every piece of cluster state is a small object a person can read with
 log of who owned the shard and when.
 
 ```text
-shard/0003/lease                  owner=NODE epoch=E renewal=R lease_ms=D
+shard/0003/lease                  owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT]
+peer/key                          the key of the links between nodes (64 hex digits)
 db/NAME/log/00000000000000000001  a record: a group of commits' WAL frames, or an epoch's start
 db/NAME/log/00000000000000000002  ...
 db/NAME/snap/00000000000000000040 the whole database after record 40
@@ -78,11 +84,12 @@ whether a commit is accepted: the log does.
   number must collide, or the conditional write would decide nothing.
 * **Opening a database** (on the first request for it after its shard is
   taken): the newest snapshot that checks out (an older one if not), every
-  record after it, then the seal, a `Start` record under the node's epoch
-  at the next number. If an old owner took that number meanwhile, its
-  record is read too and the seal goes at the number after. Once a seal
-  stores, no other node can add to the log: a node writes a record only
-  after the one before it, and the one before the seal was already there.
+  record after it (read 16 at a time, each checked in order), then the
+  seal, a `Start` record under the node's epoch at the next number. If an
+  old owner took that number meanwhile, its record is read too and the
+  seal goes at the number after. Once a seal stores, no other node can add
+  to the log: a node writes a record only after the one before it, and the
+  one before the seal was already there.
 * **A commit** is a record at the next number, answered once it stores. If
   the number is taken by a record that is not the node's own, the node was
   deposed: the commit is refused (a definite no, safe to retry elsewhere)
@@ -174,14 +181,91 @@ C functions it calls (the heap, string functions) are Rust's
   default) and answers `GET /shard/N/health` with 200 only while it serves
   shard N. The gateway does not change. `GET /status` shows every lease's
   line and the databases in memory.
-* **Not the owner.** A request for a shard the node does not serve wakes
-  that shard's lease, so the node takes it if it has run out, and waits up
-  to 2 s for it; then it is answered `retry`.
+* **Not the owner.** A request for a shard another node holds goes to
+  that node ("Batches from any node"). One for a shard no node holds
+  wakes that shard's lease (one read at once), so the node takes it if it
+  has run out, and waits up to 2 s for it; then it is answered `retry`.
+  The node wants the shard only while a request waits for it: past that,
+  it reads the lease at its turn again (a standby node once asked kept
+  reading it every 100 ms).
 
 ```text
 abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
-    role=db tcp=own net=8091 out=A.B.C.D:PORT env=/secrets/T/db.env
+    [peers=on|off] [addr=A.B.C.D:PORT]
+    role=db tcp=own net=8091 out=A.B.C.D:PORT,subnet:8091 env=/secrets/T/db.env
 ```
+
+**Batches from any node** (matt's ask, 2026-12-18: "network accessible
+D1 databases, not just durable objects"). A run's database calls reach
+its own node's db task, as before; if another node holds the shard, that
+task sends the batch on to the owner's db task and gives the run its
+answer. So a function's run can be on any node, and only its database
+calls go to the owner, as a Worker's D1 calls go to wherever its database
+is (`guest/linux/db/src/peer.rs`; `peers=off` turns it off).
+
+* **Where.** Each owner writes, in every lease body, where it takes
+  other nodes' batches: `addr=`, its own address and health port unless
+  given. A node that has seen the lease renewed less than a lease ago
+  (`Lease::elsewhere`) sends the batch there; one whose lease ran out, or
+  that no one holds, it takes as before. Nothing else is looked up: the
+  lease view the node already keeps answers, at no store request.
+* **The link** is a TCP connection to the owner's health port, kept open
+  for the next batch (20 s on the sending side, 60 s on the other, so the
+  sender is never the one to find it closed under a batch), at most 16
+  idle to one node and 64 served at once. It is encrypted and
+  authenticated with the cluster's key: each end sends a fresh 32-byte
+  nonce, each direction has its own key (HMAC-SHA256 of the cluster's
+  key, the direction and both nonces), and each frame is sealed with
+  ChaCha20-Poly1305 under its number in that direction. A frame that does
+  not open (another key, changed, replayed, reordered, from another
+  connection, or sent back the other way) ends the link; the tests try
+  each. The key is `DB_PEER_KEY` (64 hex digits, in the task's `env=`
+  file) if given, else `peer/key` in the store, which the first node to
+  look writes only if there is none. Keeping it in the store means every
+  node that can read the bucket has it, which is what can already read
+  every database; `DB_PEER_KEY` keeps it from whoever can read the bucket
+  but should not write through a node.
+* **What crosses.** The core's tag on the sending node (`TENANT NAME
+  SHARD`) and the run's JSON batch, which the owner runs as one of its
+  own (in the same group commit as its local batches), trusting the tag
+  as it trusts its own core's, since only a node with the key can send it.
+  Its answer goes back to the run as it is.
+* **When ownership moves mid-call.** The owner answers `retry` (certainly
+  not run) for a shard it no longer serves, and a node that cannot set up
+  a link sent nothing: either way the node looks again at where the shard
+  is and sends it there, or takes the shard itself once the lease runs
+  out, for up to 2 s; then it answers the run `retry`, which the
+  runtimes' bindings try again. A link that breaks after the batch went
+  is `unknown`, as a store put that went unanswered is: it may have run.
+  The log's seal, not the lease view, still keeps a deposed owner from
+  accepting a commit.
+* **The core** lets the db task open connections only to its `out=`
+  list. `subnet:PORT` there is any other address on the node's own
+  subnet at that port (`policy::out_allowed`, verified; 8 to 30 bits of
+  prefix, never the node itself), so nodes whose addresses are not known
+  when the command line is written reach each other's health port and
+  nothing else.
+* **Cost.** One round trip between nodes in the zone per batch (a
+  fraction of a millisecond), beside a commit's store round trip (9 ms on
+  Express, 35 ms on Standard). Not yet measured on AWS.
+* **With the balancer.** The shard in the host name and step 4's calls
+  through the balancer still send most requests straight to the owner;
+  forwarding covers the rest: a request the balancer sends elsewhere
+  (failing open, or before its health checks catch up), a function
+  served without a shard in its host name, a node behind a plain
+  balancer.
+
+`guest/dbpeer.sh` checks it on QEMU with three nodes on one moto bucket,
+each guest's health port forwarded from the host and named in its lease
+(`addr=`), since each guest is 10.0.2.15 to itself: B takes both shards
+and writes; A, booted next, answers alpha's and beta's requests, every
+read, write, failing batch, value kind and twenty writes at once run on
+B (A holds no database, says where it sent them and counts them on its
+status page); a forged link to B's port (the right hello, a frame under
+another key) is dropped and B goes on answering A; B stops, A takes the
+shards once B's leases run out and restores every row, those written
+through it included; and C, booted last, sends its batches to A, found
+in the new leases.
 
 **`db_open` (call 89)**, mirroring `fetch_open` (call 88) and `obj_open`
 (call 91): a link to the db task's listener, which no task reaches by name or `link=`. Before the run
@@ -239,14 +323,59 @@ renewal every 3.3 s is about $4 a month per shard; each node's reads of
 each lease about $0.30 a month per shard; and each group of commits is a
 write, $5 per million groups. A busy database is the main cost: 100
 groups a second is about $1.30 an hour. S3 Express One Zone writes cost
-about a quarter as much and answer in single-digit milliseconds;
-whether its directory buckets take both conditional headers is to check
-before using it.
+about a quarter as much and answer in single-digit milliseconds.
 
-**Still to come**, after these steps: deleting records older than the
+**Measured on AWS** (2026-12-18, eu-north-1a: the db task on the core on
+c7g.large, booted natively, to its store straight over TLS with the
+instance role's keys; a load generator on a third instance in the zone;
+p50 / p99 ms, or commits a second):
+
+| | S3 Standard | S3 Express One Zone |
+|---|---|---|
+| a commit, one client, end to end | 35 / 54 | 9.4 / 10.7 |
+| commits a second: 1, 4, 16, 64 clients of one database | 28, 57, 139, 141 | 107, 259, 374, 360 |
+| commits a second: 8 databases, 8 clients each | 131 | 413 |
+| a commit just after a takeover | 35 / 43 | 9.1 / 31 |
+| a read (no call to the store) | 2.6 / 3.0 | 2.6 / 2.9 |
+| the first answer after the owner is cut off (lease 10 s) | about 10 s | about 10 s |
+
+Through a signing relay in the zone, which timed each call (earlier the
+same day): a record's put (`If-None-Match: *`) 33 / 78 on Standard and
+8 / 10 on Express; a renewal (`If-Match`) 42 / 89 and 8 / 9; a record's
+get (restore) 24 / 62 and 5 / 6. The Standard column is from a build
+that logged a console line per group, which on EC2 was the cap: the
+instance's serial console takes about 2.4 KB a second, some 30 such
+lines, and the task waits for it once the core's 64 KiB ring is full
+(the same build gave Express 56, 52, 133, 136 and 51 commits a second).
+The task now logs each database's groups every 10 s; Standard's figures
+past one client are lower bounds. TLS cost nothing measurable: connections are kept open, so a
+handshake is rare.
+
+Directory buckets take both conditional headers, and the races behave as
+on Standard (exactly one of four writers wins, the rest 412). But their
+`ListObjectsV2` takes no `start-after` (501), lists unsorted, and takes
+only prefixes ending in `/`; and they have no versioning, so the lease's
+history is not kept there. `s3cap` lists the whole prefix of a directory
+bucket (a name ending `--x-s3`) and drops what sorts up to `after`
+itself; it sorts every listing anyway. Directory buckets take only HTTPS,
+virtual-hosted at the zone's endpoint, with their own session keys:
+`s3cap` (with its `tls` feature, as the db task builds it) names the
+endpoint from the bucket, makes a session with `CreateSession` (signed as
+service `s3express`), signs every call with its keys and the
+`x-amz-s3session-token`, and makes a new one after four of its five
+minutes.
+
+On EC2 the core had no wall clock (no PL031 there), so certificates' dates
+and signatures could not be checked; the EFI loader now reads the
+firmware's clock (UEFI GetTime) and leaves it for the core. A node's keys
+come from its instance role (`keys=imds`), never from its image.
+
+**Still to come**, after these steps: a database by name that any
+function may be bound to, not only its own (a binding in the registry
+line, the database's shard named with it); deleting records older than the
 oldest kept snapshot, and old snapshots (retention); a database bigger
-than RAM; TLS to object storage (the store is reached over plain HTTP on
-the machines' own network, as for the code loader).
+than RAM; names for the store (a capability task looks up none: the
+endpoint is an address, resolved when the command line is written).
 
 ## The migration, step by step
 
@@ -275,3 +404,7 @@ the machines' own network, as for the code loader).
 7. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
    transports, promotion, write-all, forwarding) and its CI job, keeping
    what moved: the restore drills' ideas.
+
+Beside these steps: [x] batches from any node, sent to the shard's
+owner over an authenticated link ("Batches from any node",
+`guest/dbpeer.sh`).

@@ -35,6 +35,33 @@ use alloc::vec::Vec;
 use crate::rec::{key_seq, log_key, snap_key, Kind, Record, Snapshot};
 use crate::{sha256, Cond, Env, PutErr};
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::Poll;
+
+/// How many records a restore reads from the store at once.
+pub const RESTORE_WINDOW: usize = 16;
+
+/// Every future of `futs` run to its end, together; their outputs in order.
+async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+    let mut futs: Vec<Pin<alloc::boxed::Box<F>>> = futs.into_iter().map(alloc::boxed::Box::pin).collect();
+    let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
+    core::future::poll_fn(|cx| {
+        let mut done = true;
+        for (f, o) in futs.iter_mut().zip(out.iter_mut()) {
+            if o.is_none() {
+                match f.as_mut().poll(cx) {
+                    Poll::Ready(v) => *o = Some(v),
+                    Poll::Pending => done = false,
+                }
+            }
+        }
+        if done { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
 /// What a database is, as restored from the store: a snapshot's image (or
 /// none: the empty database), then each later group of commits.
 #[derive(Debug, Default)]
@@ -143,6 +170,11 @@ impl Log {
         if out.image.is_none() && !skipped.is_empty() && keys.first().and_then(|k| key_seq(k)) != Some(1) {
             return Err(Error::Broken(format!("no snapshot checks out ({}) and the log does not start at 1", skipped.join("; "))));
         }
+        // Which records follow on, first; then their bodies, `RESTORE_WINDOW`
+        // at a time (a restore read them one by one: about 1000 store round
+        // trips one after another, with a snapshot every 1000 records), each
+        // checked against the one before, in order.
+        let mut todo: Vec<(u64, &String)> = Vec::new();
         for key in &keys {
             match key_seq(key) {
                 Some(s) if s == next => {}
@@ -150,9 +182,15 @@ impl Log {
                 Some(_) => return Err(Error::Broken(format!("{}: missing (the next is {key})", log_key(prefix, next)))),
                 None => continue,
             }
-            let b = env.get(key).await.map_err(Error::Store)?.ok_or_else(|| Error::Broken(format!("{key}: listed, then gone")))?.0;
-            head = Self::take(&mut out, &b, key, next, &head)?;
+            todo.push((next, key));
             next += 1;
+        }
+        for chunk in todo.chunks(RESTORE_WINDOW) {
+            let got = join_all(chunk.iter().map(|&(_, key)| env.get(key)).collect()).await;
+            for (&(seq, key), g) in chunk.iter().zip(got) {
+                let b = g.map_err(Error::Store)?.ok_or_else(|| Error::Broken(format!("{key}: listed, then gone")))?.0;
+                head = Self::take(&mut out, &b, key, seq, &head)?;
+            }
         }
         let mut log = Log { prefix: String::from(prefix), epoch, next, head, cfg };
         // The seal.

@@ -1,0 +1,28 @@
+[package]
+name = "captls"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TLS for capability tasks: rustls's unbuffered client on ring, over caprt's own TCP, with webpki-roots and the core's clock and entropy"
+
+# Used by the egress task (../egress) and, with its `tls` feature, by
+# s3cap (../s3cap) for the db task (../db). A task that uses this crate
+# patches ring with ring-none/ (made by ring.sh, which its build.sh runs):
+#
+#   [patch.crates-io]
+#   ring = { path = "../captls/ring-none" }
+
+[workspace]
+
+[lib]
+test = false
+
+[dependencies]
+capabi = { path = "../capabi" }
+caprt = { path = "../caprt" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# ring's randomness on a target with no OS: getrandom's custom hook, which
+# this crate points at the core's entropy (random_get).
+ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2", features = ["custom"] }

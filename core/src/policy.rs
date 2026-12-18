@@ -213,6 +213,46 @@ pub fn dest_allowed(allowed: &[u64], ip: u32, port: u16) -> (b: bool)
     false
 }
 
+/// The address of an `out=` entry `subnet:PORT`: any other address on
+/// the node's own subnet, at that port (the db task's batches to the node
+/// that holds a shard, whose address only its lease says: `SQLSHARD.md`).
+/// No connection goes to address 0 itself.
+pub const SUBNET: u32 = 0;
+
+/// `ip` is another address on the subnet `own`/`prefix`, a subnet of 8 to
+/// 30 bits (so never the whole Internet, nor a link of two).
+pub open spec fn on_subnet(ip: u32, own: u32, prefix: u8) -> bool {
+    &&& 8 <= prefix <= 30
+    &&& ip != own
+    &&& ip >> ((32 - prefix) as u32) == own >> ((32 - prefix) as u32)
+}
+
+/// What an `out=` list allows: a listed address and port, or another
+/// address on the node's subnet at a port listed as `subnet:PORT`.
+pub open spec fn out_ok(allowed: Seq<u64>, ip: u32, port: u16, own: u32, prefix: u8) -> bool {
+    (exists|k: int| 0 <= k < allowed.len() && allowed[k] as int == dest(ip, port))
+        || (on_subnet(ip, own, prefix) && exists|k: int| 0 <= k < allowed.len() && allowed[k] as int == dest(SUBNET, port))
+}
+
+/// May a process whose `out=` list is `allowed`, on a node at `own`/`prefix`,
+/// open a connection to `ip`:`port`?
+pub fn out_allowed(allowed: &[u64], ip: u32, port: u16, own: u32, prefix: u8) -> (b: bool)
+    ensures
+        b == out_ok(allowed@, ip, port, own, prefix),
+{
+    if dest_allowed(allowed, ip, port) {
+        return true;
+    }
+    if prefix < 8 || prefix > 30 || ip == own {
+        return false;
+    }
+    let s: u32 = (32 - prefix) as u32;
+    if ip >> s != own >> s {
+        return false;
+    }
+    dest_allowed(allowed, SUBNET, port)
+}
+
 pub open spec fn held_in(e: Seq<Option<Claim>>, port: u16, owner: u8) -> bool {
     exists|i: int| 0 <= i < e.len() && e[i] == Some(Claim { port, owner })
 }

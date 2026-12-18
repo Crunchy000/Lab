@@ -24,6 +24,7 @@ check() {
 run() {
   local how="$1"
   check "core-uefi: ACPI tables copied to 0x4000_0000" "$how: the loader copied the firmware's ACPI tables"
+  check "core-uefi: the firmware's clock: 0x" "$how: the loader read the firmware's clock (GetTime), for a machine with no real-time clock of its own"
   check "core-uefi: boot services left; jumping to the core" "$how: the loader said on the SPCR's UART that it left boot services"
   check "ok    console: PL011 at 0x9000000" "$how: the core's console is the UART the SPCR names"
   check "ok    memory map: usable from 0x40000000 to" "$how: the core's memory came from the UEFI memory map"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the db task (Cargo.toml): SQLite's amalgamation fetched once, pinned
 # by its SHA-256 (sqlite/), wasi-libc's headers (../wasilibc/build.sh: only
-# its headers are used, none of its code), then the task.
+# its headers are used, none of its code), ring patched for the task's
+# target (../captls/ring.sh: s3cap's TLS), then the task.
 #
 #   build.sh            the task, for the core (aarch64; CORE_ARCH=x86_64)
 #   build.sh test       the library's tests on this machine
@@ -18,6 +19,7 @@ if [[ ! -f sqlite/.ok-$v ]]; then
   rm sqlite/a.zip
   touch "sqlite/.ok-$v"
 fi
+../captls/ring.sh
 host="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ ${1:-} == test ]]; then
   shift

@@ -2,8 +2,13 @@
 //! person can read (`aws s3 cp s3://BUCKET/shard/0003/lease -`):
 //!
 //! ```text
-//! owner=NODE epoch=E renewal=R lease_ms=D
+//! owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT]
 //! ```
+//!
+//! `addr` is where the owner's db task takes other nodes' batches for the
+//! shard's databases (`SQLSHARD.md`, "Batches from any node"): a node that
+//! does not serve a shard sends a run's batch there, so a function's run
+//! can be on any node. It decides nothing about who owns the shard.
 //!
 //! * **The owner** writes it again every third of the lease (`renewal`
 //!   one higher), each time only if it is still the version the owner
@@ -66,27 +71,65 @@ pub struct Body {
     pub epoch: u64,
     pub renewal: u64,
     pub lease_ms: u64,
+    /// Where the owner takes other nodes' batches, if it does.
+    pub addr: Option<String>,
 }
 
 impl Body {
     pub fn encode(&self) -> Vec<u8> {
-        format!("owner={} epoch={} renewal={} lease_ms={}\n", self.owner, self.epoch, self.renewal, self.lease_ms).into_bytes()
+        let addr = self.addr.as_ref().map_or(String::new(), |a| format!(" addr={a}"));
+        format!("owner={} epoch={} renewal={} lease_ms={}{addr}\n", self.owner, self.epoch, self.renewal, self.lease_ms).into_bytes()
     }
 
     pub fn parse(b: &[u8]) -> Option<Body> {
         let s = core::str::from_utf8(b).ok()?.trim_end_matches('\n');
-        let (mut owner, mut epoch, mut renewal, mut lease_ms) = (None, None, None, None);
+        let (mut owner, mut epoch, mut renewal, mut lease_ms, mut addr) = (None, None, None, None, None);
         for w in s.split(' ') {
             match w.split_once('=')? {
                 ("owner", v) if !v.is_empty() => owner = Some(v.to_string()),
                 ("epoch", v) => epoch = v.parse().ok(),
                 ("renewal", v) => renewal = v.parse().ok(),
                 ("lease_ms", v) => lease_ms = v.parse().ok(),
+                ("addr", v) if addr.is_none() && is_addr(v) => addr = Some(v.to_string()),
                 _ => return None,
             }
         }
-        Some(Body { owner: owner?, epoch: epoch?, renewal: renewal?, lease_ms: lease_ms? })
+        Some(Body { owner: owner?, epoch: epoch?, renewal: renewal?, lease_ms: lease_ms?, addr })
     }
+}
+
+/// `A.B.C.D:PORT`, four numbers to 255 and a port from 1, nothing else.
+pub fn is_addr(v: &str) -> bool {
+    parse_addr(v).is_some()
+}
+
+/// `A.B.C.D:PORT` as its address and port.
+pub fn parse_addr(v: &str) -> Option<([u8; 4], u16)> {
+    let (ip, port) = v.split_once(':')?;
+    let mut o = [0u8; 4];
+    let mut it = ip.split('.');
+    for b in o.iter_mut() {
+        let w = it.next()?;
+        if w.is_empty() || w.len() > 3 || !w.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *b = w.parse().ok()?;
+    }
+    if it.next().is_some() || port.is_empty() || !port.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok().filter(|&p| p > 0)?;
+    Some((o, port))
+}
+
+/// Another node that holds a shard, as this node last saw its lease
+/// (`Lease::elsewhere`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub node: String,
+    pub epoch: u64,
+    /// Where it takes other nodes' batches, if its lease says.
+    pub addr: Option<String>,
 }
 
 /// The lease object as this node last read it.
@@ -97,14 +140,6 @@ pub struct Seen {
     pub since: u64,
     /// `None` if it does not parse (then it counts as lasting a default lease).
     pub body: Option<Body>,
-}
-
-/// Who holds a shard (`Lease::holder`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Holder {
-    Here(u64),
-    Other(String),
-    Nobody,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +166,8 @@ pub struct Lease {
     pub shard: u32,
     key: String,
     me: String,
+    /// Written into each of this node's lease bodies (`Body::addr`).
+    addr: Option<String>,
     cfg: Config,
     state: State,
     pending: Option<Pending>,
@@ -142,7 +179,14 @@ impl Lease {
     /// The lease on `shard`, as node `me` (a name no other node, and no
     /// earlier run of this one, uses).
     pub fn new(shard: u32, me: &str, cfg: Config) -> Lease {
-        Lease { shard, key: Self::key_of(shard), me: me.to_string(), cfg, state: State::Unknown, pending: None, next: 0 }
+        Lease { shard, key: Self::key_of(shard), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0 }
+    }
+
+    /// The same, saying in each lease body it writes that this node takes
+    /// other nodes' batches at `addr` (`A.B.C.D:PORT`).
+    pub fn with_addr(mut self, addr: Option<String>) -> Lease {
+        self.addr = addr;
+        self
     }
 
     pub fn key_of(shard: u32) -> String {
@@ -157,24 +201,17 @@ impl Lease {
         }
     }
 
-    /// Who holds the shard as this node sees it at `now`: this node (its
-    /// epoch); another node, whose lease this node has seen renewed less
-    /// than a lease ago (its name); or no one (none, a lapsed lease, or
-    /// not read yet). A call to a function in a shard another node holds
-    /// goes there (`SQLSHARD.md`, "Calls between functions"); one in a
-    /// shard no one holds runs here and takes it.
-    pub fn holder(&self, now: u64) -> Holder {
+    /// Another node that holds the shard, as this node sees it at `now`:
+    /// one whose lease this node has seen renewed (a new version) less than
+    /// a lease ago. `None` if this node serves it, if no one does (no
+    /// lease, one that ran out, one that does not parse), or if the lease
+    /// was not read yet. A batch for one of its databases goes to that
+    /// node (`SQLSHARD.md`, "Batches from any node"); its log's seal, not
+    /// this view, keeps a deposed owner from accepting a commit.
+    pub fn elsewhere(&self, now: u64) -> Option<Owner> {
         match &self.state {
-            State::Owned { epoch, valid_until, .. } if now < *valid_until => Holder::Here(*epoch),
-            State::Other(seen) => {
-                let lease = seen.body.as_ref().map_or(self.cfg.lease_ms, |b| b.lease_ms);
-                if now.saturating_sub(seen.since) < lease {
-                    Holder::Other(seen.body.as_ref().map_or_else(|| String::from("?"), |b| b.owner.clone()))
-                } else {
-                    Holder::Nobody
-                }
-            }
-            _ => Holder::Nobody,
+            State::Other(Seen { since, body: Some(b), .. }) if now.saturating_sub(*since) < b.lease_ms && b.owner != self.me => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
+            _ => None,
         }
     }
 
@@ -238,7 +275,7 @@ impl Lease {
         self.next = now + self.cfg.renew_ms();
         match self.state.clone() {
             State::Owned { epoch, renewal, etag, .. } => {
-                let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: self.cfg.lease_ms };
+                let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
                 self.put(env, body, Cond::Match(&etag)).await
             }
             _ => {
@@ -249,7 +286,7 @@ impl Lease {
                 let now = env.now_ms();
                 match self.state.clone() {
                     State::Absent => {
-                        let body = Body { owner: self.me.clone(), epoch: 1, renewal: 0, lease_ms: self.cfg.lease_ms };
+                        let body = Body { owner: self.me.clone(), epoch: 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
                         self.put(env, body, Cond::Absent).await
                     }
                     State::Other(seen) => {
@@ -262,7 +299,7 @@ impl Lease {
                             self.next = self.next.min(seen.since + lease_ms);
                             return Ok(());
                         }
-                        let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms };
+                        let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
                         self.put(env, body, Cond::Match(&seen.etag)).await
                     }
                     _ => Ok(()),
@@ -277,7 +314,7 @@ impl Lease {
     pub async fn release<E: Env>(&mut self, env: &E) -> Result<(), String> {
         if let State::Owned { epoch, renewal, etag, .. } = self.state.clone() {
             self.state = State::Unknown;
-            let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: 0 };
+            let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: 0, addr: self.addr.clone() };
             match env.put(&self.key, &body.encode(), Cond::Match(&etag)).await {
                 Ok(_) | Err(PutErr::Conflict) => {}
                 Err(PutErr::Other(e)) => return Err(e),

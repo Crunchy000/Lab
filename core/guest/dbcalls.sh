@@ -146,7 +146,7 @@ node() {
   # a shard is (link=dbwhere, the db task's second listener), and the
   # balancer, which allow= and out= name.
   printf '%s\0' "abi=cap egress allow=10.0.2.2:$bport db_where=dbwhere shard_url=http://example shard_addr=10.0.2.2:$bport role=egress tenant=8 slot=8+2 core=1 tcp=own listen=egress out=10.0.2.2:$bport link=@rt link=dbwhere" > "$d/cmd6"
-  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port shards=2 node=node$n lease_ms=3000 role=db tenant=7 slot=10+2 core=1 tcp=own listen=db listen=dbwhere out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$d/cmd7"
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port shards=2 node=node$n lease_ms=3000 role=db tenant=7 slot=10+3 core=1 tcp=own listen=db listen=dbwhere out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$d/cmd7"
   local loaders=()
   for k in 0 1 2 3 4 5 6 7; do
     loaders+=(-device "loader,file=$d/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
@@ -242,7 +242,7 @@ need(re.search(r"egress: tenant 20 caller: call plain: GET -> 200, \d+ bytes in 
 # caller on A calls beta, whose shard 1 no one holds: runs on A, which takes it.
 r = call(pa, "caller", "/call", fn="beta", path="/setup")
 need(r["status"] == 200 and r["body"]["ok"], "caller on A called beta (shard 1, held by no one)", r)
-need(re.search(r"egress: tenant 20 caller: call beta: GET -> 200, \d+ bytes in \d+ ms\n", log("a")) and "db: beta: a group of" in log("a"), "it ran on A", log("a")[-2000:])
+need(re.search(r"egress: tenant 20 caller: call beta: GET -> 200, \d+ bytes in \d+ ms\n", log("a")) and "db: beta: restored under epoch" in log("a"), "it ran on A", log("a")[-2000:])
 need(health(ha, 1) == 200 and health(hb, 1) == 503, "and A took shard 1")
 
 # Another call to alpha: through the balancer once.

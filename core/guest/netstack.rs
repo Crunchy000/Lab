@@ -586,7 +586,7 @@ pub fn own_may_send(proc: u8, m: &[u8], out: &[u64]) -> OwnOut {
         netown::AppEgress::Tcp { sport, dst, dport, opens } => {
             let o = PORT_OWNER.get(sport as usize).map_or(FREE, |o| o.load(Ordering::Acquire));
             GROUPS.get().is_some_and(|gs| netown::may_use_port(gs, o, proc))
-                && (!opens || crate::policy::dest_allowed(out, u32::from_be_bytes(dst), dport) || egress_may_open(proc, dst, dport))
+                && (!opens || crate::policy::out_allowed(out, u32::from_be_bytes(dst), dport, u32::from_be_bytes(our_ip()), prefix()) || egress_may_open(proc, dst, dport))
         }
         netown::AppEgress::Udp { sport } => udp_holder(sport) == proc,
         netown::AppEgress::UdpBig { sport, dst } => {

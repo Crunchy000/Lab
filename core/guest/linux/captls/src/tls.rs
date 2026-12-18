@@ -10,7 +10,7 @@ use rustls::pki_types::ServerName;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, InsufficientSizeError};
 use rustls::ClientConfig;
 
-use fetchproto::code;
+use crate::code;
 
 /// The most TLS bytes held unprocessed: a record is at most 16 KiB and
 /// some, so two of them.
