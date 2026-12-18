@@ -1,11 +1,11 @@
-//! One writer per shard, with object storage as the only thing the nodes
-//! share (`core/SQLSHARD.md`). No I/O here: the db task (`role=db`) gives
-//! it a store and a clock (`Env`), and it decides.
+//! One writer per database, with object storage as the only thing the
+//! nodes share (`core/SQLSHARD.md`). No I/O here: the db task (`role=db`)
+//! gives it a store and a clock (`Env`), and it decides.
 //!
-//! * **[`lease`]**: which node owns a shard. The owner renews a small
-//!   object, `shard/NNNN/lease`, every third of the lease, each time only
+//! * **[`lease`]**: which node owns a database. The owner renews a small
+//!   object, `db/NAME/lease`, every third of the lease, each time only
 //!   if it is still the version it wrote (`If-Match`). Another node takes
-//!   the shard, with the epoch one higher, only once it has seen that
+//!   the database, with the epoch one higher, only once it has seen that
 //!   object stay the same for a whole lease, again only if it is still
 //!   that version. Clocks are only compared with themselves, so they need
 //!   not agree; their rates may differ by up to an eighth.

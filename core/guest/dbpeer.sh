@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Batches from any node (SQLSHARD.md, "Batches from any node"): a
-# function's run on a node that does not hold its database's shard gets
+# function's run on a node that does not hold its database's lease gets
 # its database calls answered all the same, by the node that does, as a
 # Worker's D1 calls are. Nodes A, B and C on one bucket (moto on the
 # host), each a QEMU guest with the gateway, the JS runtime and the db
@@ -9,9 +9,9 @@
 # guest is 10.0.2.15 to itself.
 #
 #   alpha tenant=20 db=0      beta tenant=21 db=1
-#   db tasks: s3://lab/sql, shards=2, lease_ms=3000, snap_every=5
+#   db tasks: s3://lab/sql, lease_ms=3000, snap_every=5
 #
-# Checks: B takes both shards and writes rows (and no node reads a lease
+# Checks: B takes both databases and writes rows (and no node reads a lease
 # it does not need: none while the owner answers). A, booted next, answers
 # alpha's and beta's requests: reads of B's rows, writes, a batch that
 # fails keeping none of it, twenty writes at once, every one run on B (A
@@ -19,7 +19,7 @@
 # has them, A's counts them), and B's rows after A's writes are A's. The
 # store holds the cluster's key (peer/key), made by the first node. A
 # forged link to B's port (the right hello, a frame under another key) is
-# dropped, and B goes on answering A. Then B stops: A takes the shards
+# dropped, and B goes on answering A. Then B stops: A takes the databases
 # once B's leases run out, restores each database, and has every row,
 # those written through it included. C, booted last, sends its batches to
 # A, the new owner, which it finds in the new leases.
@@ -96,7 +96,7 @@ start() {
   printf '%s\0' "abi=cap tenant=6 slot=0+8 builder=rt core=0" > "$d/3"
   printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=0" > "$d/4"
   printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=1" > "$d/5"
-  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port shards=2 node=node$n lease_ms=3000 snap_every=5 max_mib=8 addr=10.0.2.2:${hport[$n]} role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=$outs env=/secrets/7/db.env" > "$d/6"
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port node=node$n lease_ms=3000 snap_every=5 max_mib=8 addr=10.0.2.2:${hport[$n]} role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=$outs env=/secrets/7/db.env" > "$d/6"
   local loaders=()
   for k in 0 1 2 3 4 5 6; do
     loaders+=(-device "loader,file=$d/$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
@@ -190,20 +190,20 @@ def stored():
 def lease_reads():
     # Reads of any lease, from moto's request log.
     with open(f"{tmp}/moto.log", "rb") as f:
-        return len(re.findall(rb'"(?:\x1b\[[0-9;]*m)?GET /lab/sql/shard/\d{4}/lease', f.read()))
+        return len(re.findall(rb'"(?:\x1b\[[0-9;]*m)?GET /lab/sql/db/[^/ ]+/lease', f.read()))
 
 def in_memory(node, db):
-    return re.search(rf"^db {db}: shard \d+, in memory", health(node, "/status")[1], re.M) is not None
+    return re.search(rf"^db {db}: in memory", health(node, "/status")[1], re.M) is not None
 
 if phase == "b":
     up("b")
-    need(call("b", "alpha", "/setup", 0)["ok"], "B: alpha's table made (B takes shard 0)")
+    need(call("b", "alpha", "/setup", 0)["ok"], "B: alpha's table made (B takes its lease)")
     call("b", "alpha", "/put", 0, k="a", v="written on B")
-    need(call("b", "beta", "/setup", 1)["ok"], "B: beta's table made (B takes shard 1)")
+    need(call("b", "beta", "/setup", 1)["ok"], "B: beta's table made (B takes its lease)")
     call("b", "beta", "/put", 1, k="b", v="beta on B")
-    for s in (0, 1):
-        st, b = health("b", f"/shard/{s}/health")
-        need(st == 200, f"B serves shard {s}", b)
+    for d in ("alpha", "beta"):
+        st, b = health("b", f"/db/{d}/health")
+        need(st == 200, f"B serves {d}", b)
     need("sql/peer/key" in stored(), "the cluster's key in the store, made by the first node that looked", stored())
     need(re.search(r"db: the key for links between nodes: peer/key in the store", serial("b")), "B took the key from the store")
 
@@ -223,18 +223,18 @@ elif phase == "ab":
     r = call("a", "alpha", "/together", 0, n=20)
     need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "A: twenty writes at once, each answered", r)
     r = call("a", "beta", "/get", 1, k="b")
-    need(r["v"] == "beta on B", "A: beta's row, in shard 1", r)
+    need(r["v"] == "beta on B", "A: beta's row", r)
     r = call("a", "alpha", "/types", 0)
     need(r["b"] == [0, 1, 2, 254, 255] and r["bIsBytes"] and r["s"] == "héllo ✓", "A: every kind of value, through A and back", r)
     need(not in_memory("a", "alpha") and not in_memory("a", "beta"), "A holds no database in memory", health("a", "/status")[1])
     need(in_memory("b", "alpha") and in_memory("b", "beta"), "B holds both", health("b", "/status")[1])
     out = serial("a")
-    need(re.search(r"db: shard 0: batches go to nodeb-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", out) and re.search(r"db: shard 1: batches go to nodeb-", out), "A tells where it sent each shard's batches", out[-2000:])
+    need(re.search(r"db: alpha: batches go to nodeb-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", out) and re.search(r"db: beta: batches go to nodeb-", out), "A tells where it sent each database's batches", out[-2000:])
     st, s = health("a", "/status")
-    m = re.search(r"^shard 0: owner nodeb-\S+ .*, at 10\.0\.2\.2:\d+; (\d+) batches sent to its owner", s, re.M)
-    need(m and int(m[1]) >= 25, f"A's status page: shard 0's owner, its address, {m and m[1]} batches sent there", s)
-    st, b = health("a", "/shard/0/health")
-    need(st == 503, "A's health check for shard 0: 503 (the balancer's view is B's alone)", b)
+    m = re.search(r"^lease db alpha: owner nodeb-\S+ .*, at 10\.0\.2\.2:\d+; (\d+) batches sent to its owner", s, re.M)
+    need(m and int(m[1]) >= 25, f"A's status page: alpha's owner, its address, {m and m[1]} batches sent there", s)
+    st, b = health("a", "/db/alpha/health")
+    need(st == 503, "A's health check for alpha: 503", b)
     # A forged link: the hello, then a frame under another key.
     s = socket.create_connection(("127.0.0.1", hp["b"]), 10)
     s.sendall(b"LAB-PEER/1 " + os.urandom(32).hex().encode() + b"\n")
@@ -272,19 +272,19 @@ elif phase == "ab":
         call("a", "beta", "/get", 1, k="b")
     time.sleep(4)
     r1, a1, b1 = lease_reads(), counts("a"), counts("b")
-    need(r0 > 0 and r1 == r0, f"forty batches through A and four seconds idle: no lease read ({r0} reads before, {r1 - r0} since; A's per shard {a0} then {a1}, B's {b0} then {b1})", (r0, r1, a0, a1, b0, b1, health("a", "/status")[1], health("b", "/status")[1]))
+    need(r0 > 0 and r1 == r0, f"forty batches through A and four seconds idle: no lease read ({r0} reads before, {r1 - r0} since; A's per lease {a0} then {a1}, B's {b0} then {b1})", (r0, r1, a0, a1, b0, b1, health("a", "/status")[1], health("b", "/status")[1]))
     n = call("a", "alpha", "/count", 0)
     need(n["ok"] and n["n"] == 25, "alpha's rows: 25", n)
 
 elif phase == "a":
-    # B is gone. A takes the shards once B's leases run out.
+    # B is gone. A takes each database once B's lease on it runs out.
     t1 = time.time()
     r = call("a", "alpha", "/count", 0)
-    need(r["ok"] and r["n"] == 25, f"A took shard 0 over and restored alpha: every row, those written through A too ({time.time() - t1:.1f} s)", r)
+    need(r["ok"] and r["n"] == 25, f"A took alpha's lease over and restored it: every row, those written through A too ({time.time() - t1:.1f} s)", r)
     need(call("a", "alpha", "/get", 0, k="w")["v"] == "written through A" and call("a", "beta", "/get", 1, k="b")["v"] == "beta on B", "the rows as written")
     need(in_memory("a", "alpha"), "A holds alpha now")
-    st, b = health("a", "/shard/0/health")
-    need(st == 200, "A's health check for shard 0: 200", b)
+    st, b = health("a", "/db/alpha/health")
+    need(st == 200, "A's health check for alpha: 200", b)
     call("a", "alpha", "/put", 0, k="after", v="written on A, the new owner")
 
 elif phase == "ac":
@@ -293,7 +293,7 @@ elif phase == "ac":
     need(r["v"] == "written on A, the new owner", "C: A's row, through C", r)
     call("c", "alpha", "/put", 0, k="c", v="written through C")
     need(call("a", "alpha", "/get", 0, k="c")["v"] == "written through C", "and run on A")
-    need(re.search(r"db: shard 0: batches go to nodea-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", serial("c")), "C sent them to A, from A's lease")
+    need(re.search(r"db: alpha: batches go to nodea-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", serial("c")), "C sent them to A, from A's lease")
     need(not in_memory("c", "alpha"), "C holds no database")
 PY
 
@@ -310,4 +310,4 @@ for n in a b c; do
   grep -aq "abi=cap: a system call outside" "$tmp/node$n.log" && fail "node $n: a sandboxed task made a call outside the capability ABI"
   grep -aq "^FAIL" "$tmp/node$n.log" && fail "node $n: the core reported a failure"
 done
-echo "ok    dbpeer: a function's database calls from any node, run on the node that holds its shard over an authenticated link, and on the new owner after a takeover"
+echo "ok    dbpeer: a function's database calls from any node, run on the node that holds its lease over an authenticated link, and on the new owner after a takeover"

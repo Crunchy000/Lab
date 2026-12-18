@@ -270,8 +270,8 @@ fn objects_round_trip() {
 fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     let w: W = Rc::new(RefCell::new(World::new(1)));
     let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
-    let mut a = Lease::new(3, "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
-    let mut b = Lease::new(3, "b", cfg()).with_addr(Some("10.0.0.2:8091".into()));
+    let mut a = Lease::new("app3", "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
+    let mut b = Lease::new("app3", "b", cfg()).with_addr(Some("10.0.0.2:8091".into()));
     // No one wants it: no one takes it.
     step(&w, &ea, &mut a, 1_000, false);
     assert_eq!(a.serving(1_000), None);
@@ -282,7 +282,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     step(&w, &ea, &mut a, 1_000, true);
     assert_eq!(a.serving(1_000), Some(1));
     assert_eq!(a.elsewhere(), None, "its own lease is not elsewhere");
-    assert_eq!(Body::parse(&w.borrow().objects["shard/0003/lease"].0).unwrap().owner, "a");
+    assert_eq!(Body::parse(&w.borrow().objects["db/app3/lease"].0).unwrap().owner, "a");
     // B wants it too, and watches it renewed: never takes it, and sees A
     // there, at A's address, the whole time.
     for t in (1_000..40_000).step_by(1_000) {
@@ -334,8 +334,8 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
 fn a_lease_read_only_when_asked_names_its_owner_and_is_taken_only_after_a_lease() {
     let w: W = Rc::new(RefCell::new(World::new(4)));
     let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
-    let mut a = Lease::new(0, "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
-    let mut b = Lease::new(0, "b", cfg());
+    let mut a = Lease::new("app", "a", cfg()).with_addr(Some("10.0.0.1:8091".into()));
+    let mut b = Lease::new("app", "b", cfg());
     assert!(!b.busy(), "nothing to do for a lease it does not hold");
     step(&w, &ea, &mut a, 1_000, true);
     assert!(a.busy(), "the owner renews");
@@ -351,7 +351,7 @@ fn a_lease_read_only_when_asked_names_its_owner_and_is_taken_only_after_a_lease(
     // A stops at 59 000. C, which wants nothing, reads it at 60 000 and
     // again at 70 000: the same version for a whole lease, so no one's.
     let ec = NodeEnv::new(&w, 2);
-    let mut c = Lease::new(0, "c", cfg());
+    let mut c = Lease::new("app", "c", cfg());
     for t in [60_000, 70_000] {
         c.wake();
         step(&w, &ec, &mut c, t, false);
@@ -378,8 +378,8 @@ fn a_lease_read_only_when_asked_names_its_owner_and_is_taken_only_after_a_lease(
 fn a_released_lease_is_taken_at_once() {
     let w: W = Rc::new(RefCell::new(World::new(2)));
     let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
-    let mut a = Lease::new(0, "a", cfg());
-    let mut b = Lease::new(0, "b", cfg());
+    let mut a = Lease::new("app", "a", cfg());
+    let mut b = Lease::new("app", "b", cfg());
     step(&w, &ea, &mut a, 1_000, true);
     step(&w, &eb, &mut b, 1_000, true);
     block_on(a.release(&ea)).unwrap();
@@ -392,7 +392,7 @@ fn a_released_lease_is_taken_at_once() {
 fn a_renewal_that_stored_but_was_not_answered_is_recognised() {
     let w: W = Rc::new(RefCell::new(World::new(3)));
     let ea = NodeEnv::new(&w, 0);
-    let mut a = Lease::new(0, "a", cfg());
+    let mut a = Lease::new("app", "a", cfg());
     step(&w, &ea, &mut a, 1_000, true);
     // Every call now takes effect and then fails.
     w.borrow_mut().fail_after = 1000;
@@ -560,7 +560,7 @@ struct Shared {
 
 async fn node(env: NodeEnv, run: u64, sh: Rc<RefCell<Shared>>, lease_ms: u64) {
     let me = format!("n{}-{run}", env.node);
-    let mut lease = Lease::new(0, &me, lease::Config { lease_ms });
+    let mut lease = Lease::new("app", &me, lease::Config { lease_ms });
     let mut db: Option<(Log, Vec<Vec<u8>>)> = None;
     let mut n = 0u64;
     let lcfg = log::Config { put_deadline_ms: 2_000, seal_tries: 16 };

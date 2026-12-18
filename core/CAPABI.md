@@ -353,10 +353,9 @@ registry runner) until it closes.
 What it does not do yet: outgoing WebSockets from a function (through the
 egress task), `permessage-deflate`, and anything that moves a socket: a
 gateway copy that restarts, a deploy or a node drained resets its sockets,
-and clients reconnect (a balancer's draining sends no close frame). Once
-the database shards' leases land (`SQLSHARD.md`), a function that loses
-its shard should close its sockets with 1012 (service restart) so clients
-reconnect to the new owner.
+and clients reconnect (a balancer's draining sends no close frame). A function's
+sockets need not move with its database's lease (`SQLSHARD.md`): its
+database calls reach the owner from any node.
 
 **A fresh clone for each request.** A tenant's handler can be a
 template (`abi=cap listen=NAME template=NAME pool=MiB`) with clone slots
@@ -712,13 +711,11 @@ call("orders", "/v1", "POST", body={"item": 7})
 
 **Across nodes (to come, with `SQLSHARD.md`).** Every node serves every
 registry tenant, so a call goes to the callee's layer on the caller's own
-node and never leaves it. Once functions have databases in shards, a
-function whose shard another node owns answers its database's calls only
-there (the db task's 503 with `Retry-After: 1` elsewhere). The egress
-task will then route a call to a function with `db=N` on another node's
-shard through the balancer, at `CALLEE.sN.DOMAIN`, the address the
-internet uses, retrying that 503 as it does AGAIN here, so the
-caller still names only the function.
+node and never leaves it. A callee's database calls already reach its
+database's owner from any node (below, "From any node"). The egress task
+will route a call to a function whose database another node holds to that
+node, at the address in its lease, retrying the db task's 503 as it does
+AGAIN here, so the caller still names only the function.
 
 `guest/calls.sh` checks it all from JS and from Python tenants: calls
 answered as the callee saw them, the first while the callee's layer was
@@ -797,11 +794,12 @@ binding: `env.DB.prepare(sql).bind(...).all()`, `run()`, `first()`,
 `SQLSHARD.md`). No run holds the store's keys, a file, or a transaction
 across calls: each call is one batch on a link to the db task, which runs
 it on the function's database in memory and answers once its commit is in
-the database's log in object storage. `SQLSHARD.md` has the design: the
-shards, their leases, the log, failover and routing.
+the database's log in object storage. `SQLSHARD.md` has the design: a
+lease per database, the log, failover and routing.
 
-* **Whose database.** `db=SHARD` on a registry function's line (0 to 4095)
-  gives it a database of its own, in that shard, and lets each request a
+* **Whose database.** `db=SHARD` on a registry function's line (0 to 4095;
+  the db task no longer uses the number, and it goes in the next step)
+  gives it a database of its own, and lets each request a
   run serves make 32 database calls (`nr::DB_MAX`), at most six open at
   once: the same verified count as `fetch=` (a third `fetch::Fetches` per
   run), started again at each `sock_accept`. `db_open` opens a link to the
@@ -817,8 +815,8 @@ shards, their leases, the log, failover and routing.
   ...]}`, 1 to 100 statements run as one transaction; the answer is
   `{"results": [{"columns", "rows", "changes", "last_row_id"}, ...]}`
   (200), or `{"error", "kind"}`: `sql` (400, the batch's own error, nothing
-  of it kept), `retry` (503, certainly not applied: this node does not hold
-  the shard now), `unknown` (504, the store did not confirm the commit). A
+  of it kept), `retry` (503, certainly not applied: no node could take the
+  database within 2 s), `unknown` (504, the store did not confirm the commit). A
   value is null, a number, text, or bytes as `{"blob": BASE64}`. The JS
   binding tries a `retry` twice more, 250 ms apart, then throws a
   `DbError` whose `kind` and `retryable` say which.
@@ -827,7 +825,7 @@ shards, their leases, the log, failover and routing.
 
   ```text
   net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
-      shards=N node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
+      node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [steps_k=100000]
       [peers=on|off] [addr=A.B.C.D:PORT]
       role=db tcp=own listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
   ```
@@ -843,7 +841,16 @@ shards, their leases, the log, failover and routing.
   169.254.169.254, which `out=` names), fetched again before they expire.
   The endpoint is an address: a task looks up no names.
 
-  **From any node.** A batch for a shard another node holds goes to
+  **A lease per database**, `db/NAME/lease` in the store, taken on the
+  first request for that database and given up (lasting 0 ms, the
+  database dropped from memory) once no request has come for `idle_s`; the
+  next request, on any node, takes it at once and restores the database.
+  It logs how long after the request it took the lease and how long the
+  restore took. Its health port answers `GET /health` (200 while it runs,
+  for the balancer), `GET /db/NAME/health` (200 only while it serves NAME)
+  and `GET /status`.
+
+  **From any node.** A batch for a database another node holds goes to
   that node's db task, at the address its lease names (`addr=`, else its
   own address and health port), and the run gets the owner's answer: a
   function's runs can be on any node, as a Worker's are while its D1
@@ -870,11 +877,12 @@ once from one request answered in fewer groups than writes (its status
 page's count), BEGIN, a
 writable PRAGMA and ATTACH refused, two functions of one tenant with
 databases apart, the 33rd call of a request refused and a function without
-`db=` refused, each shard's health check; then a new node that takes the
-shards over once the first's leases lapse and restores every database
-from its snapshot and the records after it. `guest/dbpeer.sh` checks
-batches from any node with three nodes: every kind of call through a
-node that holds no shard, run on the one that does; a forged link
+`db=` refused, each database's health check and lease object, a lease
+given up idle and taken again under the next epoch; then a new node that
+takes the databases over once the first's leases lapse and restores every
+database from its snapshot and the records after it. `guest/dbpeer.sh`
+checks batches from any node with three nodes: every kind of call through
+a node that holds no database, run on the one that does; a forged link
 refused; a takeover, and a third node sending its batches to the new
 owner.
 

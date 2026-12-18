@@ -1,39 +1,45 @@
-//! `db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] shards=N
-//! node=NAME [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64]
-//! [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]` (Cargo.toml): the
-//! machine's db task (`role=db`, `SQLSHARD.md`), a capability task.
+//! `db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] node=NAME
+//! [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000]
+//! [max_mib=64] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]`
+//! (Cargo.toml): the machine's db task (`role=db`, `SQLSHARD.md`), a
+//! capability task.
 //!
-//! * **Leases.** It renews the leases it holds every third of a lease, and
-//!   reads one it does not hold only when a request needs it: to find the
-//!   owner, again when that owner turns a batch away or cannot be reached,
-//!   and every third of a lease while a request waits to take it, which it
-//!   does once it has run out (`dbshard::lease`). `node=` names this node in the lease
-//!   objects; the task adds a random suffix, so no restart reuses a name.
-//! * **Requests.** Each run of a function with a database (`db=N` on its
+//! * **A lease per database** (`db/NAME/lease`, `dbshard::lease`). The
+//!   first request for a database that no node holds makes this node take
+//!   its lease, once it has run out, and restore the database; this node
+//!   renews it every third of a lease while it holds it, and gives it up
+//!   (and the database's memory) once no request has come for `idle_s`. It
+//!   reads a lease it does not hold only when a request needs it: to find
+//!   the owner, again when that owner turns a batch away or cannot be
+//!   reached, and every third of a lease while a request waits to take it.
+//!   `node=` names this node in the lease objects; the task adds a random
+//!   suffix, so no restart reuses a name.
+//! * **Requests.** Each run of a function with a database (`db=` on its
 //!   registry line) opens a link here with `db_open`; the core writes its
-//!   tag first, `LAB-DB/1 TENANT NAME SHARD`, and the run writes one JSON
-//!   batch as `POST /` with its length (`db::wire`); the answer ends the
-//!   link. The database is `db/NAME/` in the store.
+//!   tag first, `LAB-DB/1 TENANT NAME SHARD` (the shard is not used), and
+//!   the run writes one JSON batch as `POST /` with its length
+//!   (`db::wire`); the answer ends the link. The database is `db/NAME/` in
+//!   the store.
 //! * **Batches from any node** (`peers=on`, the default; `db::peer`). A
-//!   request for a shard another node holds goes to that node's db task,
-//!   at the address in its lease (`addr=`, or this node's own address and
-//!   health port), over a link encrypted and authenticated with the
-//!   cluster's key (`DB_PEER_KEY`, else `peer/key` in the store, made by
-//!   the first node that needs it); the owner runs it as one of its own
-//!   and the answer comes back to the run. So a function's runs can be on
-//!   any node. A request for a shard no one holds wakes that shard's lease
-//!   and waits up to 2 s for this node to take it; one the owner answers
-//!   `retry` (it lost the shard meanwhile) is sent again to wherever the
-//!   shard is then, for those same 2 s; then it is answered `retry`.
+//!   request for a database another node holds goes to that node's db
+//!   task, at the address in its lease (`addr=`, or this node's own
+//!   address and health port), over a link encrypted and authenticated
+//!   with the cluster's key (`DB_PEER_KEY`, else `peer/key` in the store,
+//!   made by the first node that needs it); the owner runs it as one of its
+//!   own and the answer comes back to the run. So a function's runs can be
+//!   on any node. A request for a database no one holds waits up to 2 s
+//!   for this node to take it; one the owner answers `retry` (it lost the
+//!   database meanwhile) is sent again to wherever it is then, for those
+//!   same 2 s; then it is answered `retry`.
 //! * **Group commit.** One group in flight per database (`db::shelf`);
 //!   batches that arrive meanwhile wait and form the next group. Each
 //!   database's groups are counted (`/status`) and told on the console at
 //!   most every 10 s.
-//! * **Health.** Its own TCP port (`health=`) answers `GET
-//!   /shard/N/health` 200 only while it serves shard N (the balancer's
-//!   check for shard N's target group), and `GET /status` with every
-//!   lease's line and the databases, with their groups so far. Other
-//!   nodes' links (`LAB-PEER/1 ...`) come to this port too.
+//! * **Health.** Its own TCP port (`health=`) answers `GET /health` 200,
+//!   `GET /db/NAME/health` 200 only while it serves database NAME, and
+//!   `GET /status` with every lease it knows of and the databases in
+//!   memory, with their groups so far. Other nodes' links (`LAB-PEER/1
+//!   ...`) come to this port too.
 //!
 //! The store's keys come from `AWS_ACCESS_KEY_ID` and
 //! `AWS_SECRET_ACCESS_KEY` (an `env=` file under its own `/secrets/T/`),
@@ -77,8 +83,8 @@ const LISTENER: u32 = 3;
 const MAX_REQUEST: usize = 4 << 20;
 /// How long a run has to send its batch.
 const REQUEST_S: u64 = 30;
-/// How long a request waits for this node to take its shard, or for an
-/// owner that will run it.
+/// How long a request waits for this node to take its database, or for
+/// an owner that will run it.
 const TAKE_WAIT_MS: u64 = 2_000;
 /// Where the cluster's key for links between nodes is kept, if not in
 /// `DB_PEER_KEY`.
@@ -94,6 +100,9 @@ const PEER_IDLE_US: u64 = 60_000_000;
 /// at once.
 const PEER_POOL: usize = 16;
 const PEER_SESSIONS: u32 = 64;
+/// How long a lease this node neither holds nor wants is remembered after
+/// its last request (its owner, cached).
+const FORGET_US: u64 = 600_000_000;
 
 struct Store {
     s3: S3,
@@ -125,16 +134,17 @@ impl Env for Store {
     }
 }
 
-/// One shard as the lease loop last left it, for the other tasks.
+/// One database's lease as the lease loop last left it, for the other
+/// tasks (`State::held`, made on the first request for it).
 #[derive(Default)]
-struct Shard {
+struct Held {
     /// The epoch this node serves it under, and until when (µs).
     serving: Option<(u64, u64)>,
     /// Requests for it came in while this node did not serve it, the last
     /// of them waiting until then (µs): the lease loop tries to take it
     /// until then, and no longer. (A flag that stayed set until the node
     /// served made a standby node, asked once for a shard another node
-    /// holds, read that lease every 100 ms for as long as it was held.)
+    /// held, read that lease every 100 ms for as long as it was held.)
     wanted_until: u64,
     /// A request came in since the lease loop last looked: read the lease
     /// at once rather than at its turn (once per request, not every pass).
@@ -142,13 +152,16 @@ struct Shard {
     status: String,
     /// Another node that holds it, as the lease loop last saw.
     elsewhere: Option<lease::Owner>,
-    /// Batches this node sent to the shard's owner, and where it sent the
-    /// last (told on the console when it changes).
+    /// Batches this node sent to the database's owner, and where it sent
+    /// the last (told on the console when it changes).
     sent: u64,
     sent_to: Option<String>,
     /// When a failure to reach the owner was last told (`now_us`): at most
-    /// one line every 10 s a shard.
+    /// one line every 10 s a database.
     told_fail: u64,
+    /// When a request for it last came, here or from another node
+    /// (`now_us`): it is given up `idle_s` after.
+    used: u64,
     /// Reads of its lease while this node did not hold it, and batches the
     /// owner turned away (`retry`) or that found no link to it.
     reads: u64,
@@ -192,7 +205,6 @@ impl Future for Wait {
 
 /// One database: its shelf (out while a group runs) and what waits for it.
 struct Entry {
-    shard: u32,
     shelf: Option<Shelf>,
     queue: Vec<Waiting>,
     running: bool,
@@ -232,7 +244,7 @@ const TELL_US: u64 = 10_000_000;
 
 struct State {
     store: Store,
-    shards: Vec<RefCell<Shard>>,
+    held: RefCell<BTreeMap<String, Held>>,
     dbs: RefCell<BTreeMap<String, Entry>>,
     cfg: shelf::Config,
     /// Workers to start (the main loop spawns them).
@@ -271,16 +283,16 @@ fn quit(s: &str) -> ! {
 
 fn main() {
     let mut url = None;
-    let (mut shards, mut node, mut health, mut lease_ms, mut snap_every, mut max_mib, mut steps_k) = (0u32, None, 8091u16, 10_000u64, 1000u64, 64u64, 100_000u64);
+    let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut steps_k) = (None, 8091u16, 10_000u64, 300u64, 1000u64, 64u64, 100_000u64);
     let (mut peers, mut addr) = (true, None);
     for a in rt::args().iter().skip(1) {
         let num = |v: &str, lo: u64, hi: u64| v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).unwrap_or_else(|| quit(&format!("{a}: out of range ({lo} to {hi})")));
         match a.split_once('=') {
             _ if a.starts_with("s3://") => url = Some(a.clone()),
-            Some(("shards", v)) => shards = num(v, 1, 4096) as u32,
             Some(("node", v)) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.') => node = Some(v.to_string()),
             Some(("health", v)) => health = num(v, 1, 65535) as u16,
             Some(("lease_ms", v)) => lease_ms = num(v, 1000, 600_000),
+            Some(("idle_s", v)) => idle_s = num(v, 1, 86_400),
             Some(("snap_every", v)) => snap_every = num(v, 1, 1_000_000),
             Some(("max_mib", v)) => max_mib = num(v, 1, 4096),
             Some(("steps_k", v)) => steps_k = num(v, 1, 1 << 40),
@@ -288,13 +300,10 @@ fn main() {
             Some(("peers", "off")) => peers = false,
             Some(("addr", v)) if lease::is_addr(v) => addr = Some(v.to_string()),
             Some(("role", "db")) => {}
-            _ => quit(&format!("{a}: not a word it takes (s3://... shards=N node=NAME [health=] [lease_ms=] [snap_every=] [max_mib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT])")),
+            _ => quit(&format!("{a}: not a word it takes (s3://... node=NAME [health=] [lease_ms=] [idle_s=] [snap_every=] [max_mib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT])")),
         }
     }
     let url = url.unwrap_or_else(|| quit("give the store, s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT"));
-    if shards == 0 {
-        quit("give the number of shards, shards=N (the same on every node)");
-    }
     let node = node.unwrap_or_else(|| quit("give this node's name, node=NAME"));
     let s3 = S3::parse(&url, rt::env).unwrap_or_else(|e| quit(&e));
     let mut seed = [0u8; 16];
@@ -317,15 +326,15 @@ fn main() {
         Some(k) => Some(Key::parse(k.as_bytes()).unwrap_or_else(|| quit("DB_PEER_KEY: give 64 hex digits (32 bytes)"))),
         None => None,
     };
-    say(&format!("node {me}: {shards} shards, leases of {lease_ms} ms in {} at {}; health on port {health}", s3.prefix(), s3.host()));
+    say(&format!("node {me}: a lease of {lease_ms} ms per database, given up after {idle_s} s idle, in {} at {}; health on port {health}", s3.prefix(), s3.host()));
     match &addr {
-        Some(a) => say(&format!("batches from other nodes at {a}, and to the node that holds a shard")),
+        Some(a) => say(&format!("batches from other nodes at {a}, and to the node that holds a database")),
         None => say("no batches to or from other nodes (peers=off)"),
     }
     let cfg = shelf::Config { log: dbshard::log::Config::default(), limits: Limits { max_bytes: max_mib << 20, steps_k }, snap_every };
     let st = Rc::new(State {
         store: Store { s3, max_get: ((max_mib as usize) << 20) + (1 << 20) },
-        shards: (0..shards).map(|_| RefCell::new(Shard::default())).collect(),
+        held: RefCell::new(BTreeMap::new()),
         dbs: RefCell::new(BTreeMap::new()),
         cfg,
         start: RefCell::new(Vec::new()),
@@ -337,7 +346,7 @@ fn main() {
     });
 
     let mut ex = Exec::new();
-    ex.spawn(leases(st.clone(), me, addr, lease::Config { lease_ms }));
+    ex.spawn(leases(st.clone(), me, addr, lease::Config { lease_ms }, idle_s * 1_000_000));
     if peers {
         ex.spawn(peer_key(st.clone(), env_key));
     }
@@ -377,15 +386,15 @@ fn main() {
     }
 }
 
-/// Every shard's lease: read, renewed, taken when wanted.
-async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Config) {
-    let mut ls: Vec<Lease> = (0..st.shards.len() as u32).map(|s| Lease::new(s, &me, cfg).with_addr(addr.clone())).collect();
+/// Every lease this node knows of: renewed, read, taken when wanted,
+/// given up when idle, forgotten when long unused.
+async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Config, idle_us: u64) {
+    let mut ls: BTreeMap<String, Lease> = BTreeMap::new();
     loop {
-        for (i, l) in ls.iter_mut().enumerate() {
-            let (want, wake) = {
-                let mut sh = st.shards[i].borrow_mut();
-                (now_us() < sh.wanted_until, core::mem::take(&mut sh.wake))
-            };
+        let names: Vec<String> = st.held.borrow().keys().cloned().collect();
+        for name in &names {
+            let l = ls.entry(name.clone()).or_insert_with(|| Lease::new(name, &me, cfg).with_addr(addr.clone()));
+            let (want, wake) = held(&st, name, |h| (now_us() < h.wanted_until, core::mem::take(&mut h.wake)));
             if wake && l.serving(st.store.now_ms()).is_none() {
                 l.wake();
             }
@@ -393,11 +402,11 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
             // that needs it (SQLSHARD.md, "Reads only when asked").
             if (l.busy() || want || wake) && l.due(st.store.now_ms()) {
                 if !l.busy() {
-                    st.shards[i].borrow_mut().reads += 1;
+                    held(&st, name, |h| h.reads += 1);
                 }
                 let before = l.serving(st.store.now_ms());
                 if let Err(e) = l.step(&st.store, want).await {
-                    say(&format!("shard {i}: {e}"));
+                    say(&format!("{name}: {e}"));
                 }
                 let now = st.store.now_ms();
                 let after = l.serving(now);
@@ -405,38 +414,76 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
                     say(&l.status(now));
                 }
             }
-            let now = st.store.now_ms();
-            let mut sh = st.shards[i].borrow_mut();
-            sh.serving = l.serving(now).zip(l.valid_until()).map(|(e, u)| (e, u * 1000));
-            if sh.serving.is_some() {
-                sh.wanted_until = 0;
+            // Idle: give it up, and the database's memory, so the leases
+            // renewed are those of the databases in use.
+            if l.serving(st.store.now_ms()).is_some() && idle(&st, name, idle_us) {
+                st.dbs.borrow_mut().remove(name);
+                held(&st, name, |h| h.serving = None);
+                match l.release(&st.store).await {
+                    Ok(()) => say(&format!("{name}: no request for {} s: its lease given up", idle_us / 1_000_000)),
+                    Err(e) => say(&format!("{name}: no request for {} s: its lease given up, but writing it failed ({e}); it runs out", idle_us / 1_000_000)),
+                }
             }
-            sh.status = l.status(now);
-            sh.elsewhere = l.elsewhere();
+            let now = st.store.now_ms();
+            held(&st, name, |h| {
+                h.serving = l.serving(now).zip(l.valid_until()).map(|(e, u)| (e, u * 1000));
+                if h.serving.is_some() {
+                    h.wanted_until = 0;
+                }
+                h.status = l.status(now);
+                h.elsewhere = l.elsewhere();
+            });
+        }
+        // Forget leases neither held nor wanted that no request has needed
+        // for a while (their cached owners).
+        let now = now_us();
+        let gone: Vec<String> = names
+            .iter()
+            .filter(|n| !ls.get(*n).is_some_and(|l| l.busy()) && held(&st, n, |h| h.serving.is_none() && !h.wake && now >= h.wanted_until && now >= h.used + FORGET_US))
+            .cloned()
+            .collect();
+        for n in gone {
+            ls.remove(&n);
+            st.held.borrow_mut().remove(&n);
         }
         prune_pool(&st);
-        let now_us_ = now_us();
         let next = ls
             .iter()
-            .enumerate()
-            .filter(|(i, l)| l.busy() || now_us_ < st.shards[*i].borrow().wanted_until)
+            .filter(|(n, l)| l.busy() || now < held(&st, n, |h| h.wanted_until))
             .map(|(_, l)| l.next_ms())
             .min()
             .unwrap_or(u64::MAX)
             .max(st.store.now_ms() + 20);
-        // Wake early for a request that wants a shard.
+        // Wake early for a request that wants a database.
         let until = next.min(st.store.now_ms() + 100);
         exec::sleep_until(until * 1000).await;
     }
 }
 
-fn serving(st: &State, shard: u32) -> Option<u64> {
-    let sh = st.shards[shard as usize].borrow();
-    sh.serving.filter(|&(_, until)| now_us() < until).map(|(e, _)| e)
+/// What the lease loop and the requests share about database `name`'s
+/// lease, made on first use.
+fn held<R>(st: &State, name: &str, f: impl FnOnce(&mut Held) -> R) -> R {
+    let mut m = st.held.borrow_mut();
+    if !m.contains_key(name) {
+        m.insert(name.to_string(), Held { used: now_us(), ..Held::default() });
+    }
+    f(m.get_mut(name).unwrap())
+}
+
+/// The epoch this node serves database `name` under, if it does.
+fn serving(st: &State, name: &str) -> Option<u64> {
+    st.held.borrow().get(name).and_then(|h| h.serving).filter(|&(_, until)| now_us() < until).map(|(e, _)| e)
+}
+
+/// No request for database `name` for `idle_us`, and none waiting or
+/// running.
+fn idle(st: &State, name: &str, idle_us: u64) -> bool {
+    let quiet = st.held.borrow().get(name).is_some_and(|h| now_us() >= h.used + idle_us);
+    quiet && st.dbs.borrow().get(name).is_none_or(|e| !e.running && e.queue.is_empty())
 }
 
 /// The core's tag: `LAB-DB/1 TENANT NAME SHARD\n`; (tenant, name, shard,
-/// bytes).
+/// bytes). The shard is not used: each database has its own lease.
 fn tag(b: &[u8]) -> Option<Result<(String, String, u32, usize), ()>> {
     let end = match b.iter().position(|&c| c == b'\n') {
         Some(i) => i,
@@ -496,31 +543,28 @@ async fn serve(st: Rc<State>, link: Link) {
         Ok(b) => b,
         Err(e) => return answer(&link, &Answer::Sql(e)).await,
     };
-    if shard as usize >= st.shards.len() {
-        say(&format!("{name}: shard {shard}, but there are {}", st.shards.len()));
-        return answer(&link, &Answer::Sql(format!("shard {shard} does not exist (shards={})", st.shards.len()))).await;
-    }
-    // A shard this node does not serve: to the node that does, or wait a
-    // little for this node to take it.
-    if serving(&st, shard).is_none() {
+    held(&st, &name, |h| h.used = now_us());
+    // A database this node does not serve: to the node that does, or wait
+    // a little for this node to take it.
+    if serving(&st, &name).is_none() {
         let req = Request { tenant, name: name.clone(), shard, body: inb[start..start + len].to_vec() }.encode();
         drop(inb);
-        match route(&st, shard, &req).await {
+        match route(&st, &name, &req).await {
             Routed::Here => {}
             Routed::There(b) => {
                 let _ = link.write_all(&b).await;
                 return link.shutdown();
             }
-            Routed::Retry => return answer(&link, &Answer::Retry(format!("this node does not serve shard {shard} now, and no node that does answered"))).await,
+            Routed::Retry => return answer(&link, &Answer::Retry(format!("this node does not serve {name} now, and no node that does answered"))).await,
         }
     }
-    let a = run_batch(&st, &name, shard, batch).await;
+    let a = run_batch(&st, &name, batch).await;
     answer(&link, &a).await;
 }
 
-/// Where a request for a shard this node does not serve went.
+/// Where a request for a database this node does not serve went.
 enum Routed {
-    /// This node serves the shard now: run it here.
+    /// This node serves the database now: run it here.
     Here,
     /// The owner's answer, for the run as it is.
     There(Vec<u8>),
@@ -528,21 +572,23 @@ enum Routed {
     Retry,
 }
 
-/// A request (`Request::encode`) for a shard this node does not serve: to
+/// A request (`Request::encode`) for a database this node does not serve: to
 /// the node whose lease holds it, if it says where it takes batches; or,
 /// if no one holds it, wait for this node to take it. For up to 2 s, while
 /// the answer is that it was certainly not run (`retry`: the owner had
-/// just lost the shard, or could not be reached).
-async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
+/// just lost the database, or could not be reached).
+async fn route(st: &Rc<State>, name: &str, req: &[u8]) -> Routed {
     let give_up = now_us() + TAKE_WAIT_MS * 1000;
     // The lease is read at once at most once a request: when no owner is
     // known, or the one known did not run it.
     let mut woke = false;
+    let t0 = now_us();
     loop {
-        if serving(st, shard).is_some() {
+        if serving(st, name).is_some() {
+            say(&format!("{name}: its lease taken by this node, {} ms after the request came", (now_us() - t0) / 1000));
             return Routed::Here;
         }
-        let owner = st.shards[shard as usize].borrow().elsewhere.clone();
+        let owner = held(st, name, |h| h.elsewhere.clone());
         let to = owner.filter(|_| st.peers).and_then(|o| o.addr.map(|a| (o.node, a)));
         let key_known = st.key.borrow().is_some();
         if let (Some((node, addr)), true) = (&to, key_known) {
@@ -551,8 +597,7 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
             // is looked up again (below).
             match send_to(st, addr, req).await {
                 Sent::Reply(Reply::Answer(b)) => {
-                    let new = {
-                        let mut sh = st.shards[shard as usize].borrow_mut();
+                    let new = held(st, name, |sh| {
                         sh.sent += 1;
                         // The owner answers: no need to watch its lease
                         // for a takeover (another request that cannot
@@ -561,41 +606,39 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
                         let new = sh.sent_to.as_deref() != Some(node.as_str());
                         sh.sent_to = Some(node.clone());
                         new
-                    };
+                    });
                     if new {
-                        say(&format!("shard {shard}: batches go to {node} at {addr}, which holds it"));
+                        say(&format!("{name}: batches go to {node} at {addr}, which holds it"));
                     }
                     return Routed::There(b);
                 }
-                Sent::Reply(Reply::Retry(_)) => st.shards[shard as usize].borrow_mut().turned += 1,
+                Sent::Reply(Reply::Retry(_)) => held(st, name, |h| h.turned += 1),
                 Sent::NotSent(e) => {
-                    let tell = {
-                        let mut sh = st.shards[shard as usize].borrow_mut();
+                    let tell = held(st, name, |sh| {
                         sh.unsent += 1;
                         let due = sh.told_fail == 0 || now_us() >= sh.told_fail + TELL_US;
                         if due {
                             sh.told_fail = now_us();
                         }
                         due
-                    };
+                    });
                     if tell {
-                        say(&format!("shard {shard}: {node} at {addr}, which holds it: {e}"));
+                        say(&format!("{name}: {node} at {addr}, which holds it: {e}"));
                     }
                 }
                 Sent::Lost(e) => {
-                    say(&format!("shard {shard}: {node} at {addr}: {e}; the batch's outcome is unknown"));
-                    return Routed::There(wire::http_answer(&Answer::Unknown(format!("the node that holds shard {shard} did not answer: {e}"))));
+                    say(&format!("{name}: {node} at {addr}: {e}; the batch's outcome is unknown"));
+                    return Routed::There(wire::http_answer(&Answer::Unknown(format!("the node that holds {name} did not answer: {e}"))));
                 }
             }
         }
-        {
-            let mut sh = st.shards[shard as usize].borrow_mut();
+        held(st, name, |sh| {
             sh.wanted_until = sh.wanted_until.max(give_up);
             if !woke {
                 sh.wake = true;
                 woke = true;
             }
-        }
+        });
         if now_us() >= give_up {
             return Routed::Retry;
         }
@@ -603,14 +646,13 @@ async fn route(st: &Rc<State>, shard: u32, req: &[u8]) -> Routed {
     }
 }
 
-/// A batch on this node's own database `name`, in shard `shard`: queued
-/// for the database's next group, and its answer.
-async fn run_batch(st: &Rc<State>, name: &str, shard: u32, batch: Vec<Stmt>) -> Answer {
+/// A batch on this node's own database `name`: queued for the database's
+/// next group, and its answer.
+async fn run_batch(st: &Rc<State>, name: &str, batch: Vec<Stmt>) -> Answer {
     let reply = Rc::new(Slot::default());
     {
         let mut dbs = st.dbs.borrow_mut();
-        let e = dbs.entry(name.to_string()).or_insert_with(|| Entry { shard, shelf: Some(Shelf::new(name, st.cfg)), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
-        e.shard = shard;
+        let e = dbs.entry(name.to_string()).or_insert_with(|| Entry { shelf: Some(Shelf::new(name, st.cfg)), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
         e.queue.push(Waiting { batch, reply: reply.clone() });
         if !e.running {
             e.running = true;
@@ -628,25 +670,26 @@ async fn answer(link: &Link, a: &Answer) {
 /// One database's groups, one at a time, while batches wait for it.
 async fn worker(st: Rc<State>, name: String) {
     loop {
-        let (shard, mut shelf, waiting) = {
+        let (mut shelf, waiting) = {
             let mut dbs = st.dbs.borrow_mut();
             let e = dbs.get_mut(&name).unwrap();
             if e.queue.is_empty() {
                 e.running = false;
                 return;
             }
-            (e.shard, e.shelf.take().unwrap(), core::mem::take(&mut e.queue))
+            (e.shelf.take().unwrap(), core::mem::take(&mut e.queue))
         };
-        let answers = match serving(&st, shard) {
+        let answers = match serving(&st, &name) {
             None => {
                 shelf.drop_db();
-                waiting.iter().map(|_| Answer::Retry(format!("this node does not serve shard {shard} now"))).collect()
+                waiting.iter().map(|_| Answer::Retry(format!("this node does not serve {name} now"))).collect()
             }
             Some(epoch) => {
                 db::vfs::set_wall_ms(wall_us() / 1000);
                 let batches: Vec<Vec<Stmt>> = waiting.iter().map(|w| w.batch.clone()).collect();
                 let st2 = st.clone();
-                shelf.group(&st.store, epoch, &batches, move || serving(&st2, shard) == Some(epoch)).await
+                let n2 = name.clone();
+                shelf.group(&st.store, epoch, &batches, move || serving(&st2, &n2) == Some(epoch)).await
             }
         };
         if let Some(n) = shelf.note() {
@@ -860,7 +903,7 @@ async fn send_to(st: &Rc<State>, addr: &str, req: &[u8]) -> Sent {
 }
 
 /// A link from another node (its hello read: `cn`, then `inb`): batches
-/// for shards this node holds, one at a time, each answered, until it
+/// for databases this node holds, one at a time, each answered, until it
 /// closes or stays idle for a minute.
 async fn peer_session(st: Rc<State>, tcp: Tcp, cn: [u8; 32], mut inb: Vec<u8>) {
     let Some(key) = st.key.borrow().clone() else { return tcp.abort() };
@@ -900,27 +943,25 @@ async fn peer_session(st: Rc<State>, tcp: Tcp, cn: [u8; 32], mut inb: Vec<u8>) {
     }
 }
 
-/// Another node's batch: run here if this node serves its shard, else
+/// Another node's batch: run here if this node serves its database, else
 /// `retry` (certainly not run), and that node looks again.
 async fn owner_batch(st: &Rc<State>, req: Request) -> Reply {
-    let shard = req.shard;
-    if shard as usize >= st.shards.len() {
-        return Reply::Answer(wire::http_answer(&Answer::Sql(format!("shard {shard} does not exist (shards={})", st.shards.len()))));
-    }
-    if serving(st, shard).is_none() {
-        return Reply::Retry(wire::http_answer(&Answer::Retry(format!("{} does not serve shard {shard} now", st.me))));
+    held(st, &req.name, |h| h.used = now_us());
+    if serving(st, &req.name).is_none() {
+        return Reply::Retry(wire::http_answer(&Answer::Retry(format!("{} does not serve {} now", st.me, req.name))));
     }
     let batch = match wire::parse_request(&req.body) {
         Ok(b) => b,
         Err(e) => return Reply::Answer(wire::http_answer(&Answer::Sql(e))),
     };
-    match run_batch(st, &req.name, shard, batch).await {
+    match run_batch(st, &req.name, batch).await {
         a @ Answer::Retry(_) => Reply::Retry(wire::http_answer(&a)),
         a => Reply::Answer(wire::http_answer(&a)),
     }
 }
 
-/// `GET /shard/N/health` and `GET /status` on the health port, and links
+/// `GET /health`, `GET /db/NAME/health` and `GET /status` on the health
+/// port, and links
 /// from other nodes (`LAB-PEER/1 ...`, `peer_session`).
 async fn health_check(st: Rc<State>, tcp: Tcp) {
     let until = now_us() + 5_000_000;
@@ -950,34 +991,33 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
     }
     let line = inb.split(|&c| c == b'\r').next().and_then(|l| core::str::from_utf8(l).ok()).unwrap_or("");
     let path = line.strip_prefix("GET ").and_then(|r| r.strip_suffix(" HTTP/1.1").or_else(|| r.strip_suffix(" HTTP/1.0"))).unwrap_or("");
-    let (status, body) = if let Some(n) = path.strip_prefix("/shard/").and_then(|r| r.strip_suffix("/health")).and_then(|n| n.parse::<u32>().ok()) {
-        match (n as usize) < st.shards.len() {
-            true => match serving(&st, n) {
-                Some(e) => ("200 OK", format!("serving shard {n}, epoch {e}\n")),
-                None => ("503 Service Unavailable", format!("not serving shard {n}\n")),
-            },
-            false => ("404 Not Found", format!("no shard {n}\n")),
+    let (status, body) = if let Some(n) = path.strip_prefix("/db/").and_then(|r| r.strip_suffix("/health")).filter(|n| !n.is_empty() && !n.contains('/')) {
+        match serving(&st, n) {
+            Some(e) => ("200 OK", format!("serving {n}, epoch {e}\n")),
+            None => ("503 Service Unavailable", format!("not serving {n}\n")),
         }
+    } else if path == "/health" {
+        ("200 OK", String::from("up\n"))
     } else if path == "/status" {
         let mut s = String::new();
-        for sh in st.shards.iter() {
-            let sh = sh.borrow();
-            s.push_str(&sh.status);
-            if let Some(a) = sh.elsewhere.as_ref().and_then(|o| o.addr.as_ref()) {
+        for h in st.held.borrow().values() {
+            s.push_str("lease ");
+            s.push_str(&h.status);
+            if let Some(a) = h.elsewhere.as_ref().and_then(|o| o.addr.as_ref()) {
                 s.push_str(&format!(", at {a}"));
             }
-            if sh.sent > 0 {
-                s.push_str(&format!("; {} batches sent to its owner", sh.sent));
+            if h.sent > 0 {
+                s.push_str(&format!("; {} batches sent to its owner", h.sent));
             }
-            s.push_str(&format!("; {} reads of its lease while not held, {} batches turned away, {} not sent", sh.reads, sh.turned, sh.unsent));
+            s.push_str(&format!("; {} reads of its lease while not held, {} batches turned away, {} not sent", h.reads, h.turned, h.unsent));
             s.push('\n');
         }
         for (n, e) in st.dbs.borrow().iter() {
-            s.push_str(&format!("db {n}: shard {}, {}, {} waiting, {}\n", e.shard, if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
+            s.push_str(&format!("db {n}: {}, {} waiting, {}\n", if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
         }
         ("200 OK", s)
     } else {
-        ("404 Not Found", String::from("GET /shard/N/health or /status\n"))
+        ("404 Not Found", String::from("GET /health, /db/NAME/health or /status\n"))
     };
     let resp = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     let _ = tcp.write_all(resp.as_bytes()).await;
