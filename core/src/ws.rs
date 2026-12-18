@@ -385,7 +385,7 @@ pub fn handler_hdr(s: &[u8]) -> (r: Option<(bool, u8, u64)>)
     if !(op <= 2 || op == 8) {
         return None;
     }
-    if s[1] != 0 || s[2] >= 16 {
+    if s[1] != 0 || s[2] > 16 {
         return None;
     }
     let n = s[2] as u64 * 65536 + s[3] as u64 * 256 + s[4] as u64;
