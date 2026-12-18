@@ -448,7 +448,8 @@ jobs:
     # (fetch.sh). The interpreter is cached on its inputs (about 6 minutes
     # without). Then object storage from tenants through the objects task
     # (objects.sh), and functions' own databases through the db task
-    # (db.sh), from any node (dbpeer.sh), on an S3 emulator.
+    # (db.sh), from any node (dbpeer.sh), calls sent to a database's node
+    # (dbcalls.sh), on an S3 emulator.
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     defaults:
@@ -492,6 +493,8 @@ jobs:
         run: DB_MOTO=/tmp/moto/bin/moto_server guest/db.sh
       - name: Functions' databases from any node - a node that holds no shard sends each batch to the one that does over a link sealed with the cluster's key, a forged link dropped, a takeover, and a third node sending to the new owner (three nodes, two at a time)
         run: DB_MOTO=/tmp/moto/bin/moto_server guest/dbpeer.sh
+      - name: Calls to a function whose database another node holds - two nodes on one bucket; the call goes to the node holding the callee's database, calls to functions without a database or whose database no one holds run where they were made (two nodes, two cores each)
+        run: DB_MOTO=/tmp/moto/bin/moto_server guest/dbcalls.sh
 
   net:
     needs: changes
